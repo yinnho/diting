@@ -898,6 +898,7 @@ pub(crate) fn stretch_block_children_in_aligned_parent(
     node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
     styles: &HashMap<NodeId, ComputedStyle>,
     children: &[diting_taffy::tree::NodeId],
+    vert_rl: bool,
 ) {
     for &n in children {
         let Some(&dom) = node_map.get(&n) else {
@@ -914,7 +915,12 @@ pub(crate) fn stretch_block_children_in_aligned_parent(
             continue;
         }
         if let Ok(mut st) = taffy_tree.style(n).cloned() {
-            st.align_self = Some(AlignSelf::STRETCH);
+            // In `vertical-rl` / `sideways-rl`, definite-width block children
+            // align to the right (block-start) edge via the parent's `FLEX_END`
+            // rather than `STRETCH` (which would left-align definite widths).
+            if !vert_rl || st.size.width.is_auto() {
+                st.align_self = Some(AlignSelf::STRETCH);
+            }
             // A block child never shrinks along the block axis: the flex
             // column stands in for a block container, whose content
             // overflows a definite height instead (it would otherwise hide

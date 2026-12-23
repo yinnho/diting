@@ -471,6 +471,10 @@ pub struct JsState {
     /// drops the paint caches, never the taffy solve (#395).
     #[cfg(feature = "screenshot")]
     pub(crate) css_time: Option<f64>,
+    /// Live wall-clock CSS animation elapsed time (seconds) driven by
+    /// `anim_lifecycle` while active `@keyframes` animations are running.
+    #[cfg(feature = "screenshot")]
+    pub(crate) live_css_time: std::cell::Cell<Option<f64>>,
     /// Max (delay + duration) over every element's computed `animation`,
     /// recomputed each layout run. The video pump uses it as the timeline
     /// extent for CSS-animated pages (no `__timelines` needed).
@@ -806,6 +810,13 @@ impl JsState {
     /// still moves: the pixels DID change, and damage-signature consumers
     /// key on it.
     #[cfg(feature = "screenshot")]
+    /// Effective CSS animation clock: explicit `set_css_time` wins over the
+    /// live wall-clock animation driver.
+    #[cfg(feature = "screenshot")]
+    pub(crate) fn effective_css_time(&self) -> Option<f64> {
+        self.css_time.or_else(|| self.live_css_time.get())
+    }
+
     pub(crate) fn drop_paint_only(&self) {
         self.invalidate_layout_caches_for_burst();
         self.layout_rev.set(self.layout_rev.get().wrapping_add(1));
@@ -1015,6 +1026,8 @@ impl JsState {
             sticky_shift_cache: std::cell::RefCell::new(None),
             #[cfg(feature = "screenshot")]
             css_time: None,
+            #[cfg(feature = "screenshot")]
+            live_css_time: std::cell::Cell::new(None),
             #[cfg(feature = "screenshot")]
             css_extent: std::cell::Cell::new(0.0),
             #[cfg(feature = "screenshot")]

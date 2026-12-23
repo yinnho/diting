@@ -777,11 +777,15 @@ pub(crate) fn collect_used_font_families(gs: &JsState, dom: &DomTree, doc_nid: u
                 || tag.eq_ignore_ascii_case("template")
                 || tag.eq_ignore_ascii_case("noscript")
             {
-                return Some((true, None));
+                return Some((true, None, None));
             }
-            Some((false, n.get_attribute("style").map(str::to_string)))
+            Some((
+                false,
+                n.get_attribute("style").map(str::to_string),
+                n.get_attribute("font-family").map(str::to_string),
+            ))
         });
-        let Some(Some((skip, style_attr))) = info else {
+        let Some(Some((skip, style_attr, ff_attr))) = info else {
             continue;
         };
         if skip {
@@ -790,6 +794,18 @@ pub(crate) fn collect_used_font_families(gs: &JsState, dom: &DomTree, doc_nid: u
         if let Some(style_s) = style_attr {
             let mut local_hits = std::collections::HashSet::new();
             scan_decl_block_for_families(&style_s, &declared, &mut local_hits);
+            if !local_hits.is_empty() && subtree_has_non_empty_text(dom, nid) {
+                used.extend(local_hits);
+            }
+        }
+        if let Some(ff_s) = ff_attr {
+            let mut local_hits = std::collections::HashSet::new();
+            for fam in ff_s.split(',') {
+                let norm = norm_family(fam);
+                if declared.contains(&norm) {
+                    local_hits.insert(norm);
+                }
+            }
             if !local_hits.is_empty() && subtree_has_non_empty_text(dom, nid) {
                 used.extend(local_hits);
             }

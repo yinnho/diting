@@ -619,3 +619,275 @@ async fn phase7b_cluster12_media_query_list_serialization_interop_and_iframe() {
         "{v}"
     );
 }
+
+#[cfg(feature = "screenshot")]
+#[tokio::test(flavor = "current_thread")]
+async fn track_b2_resize_observer_depth_loop_ordering_and_cross_realm() {
+    let mut rt = setup_runtime(
+        r#"<!doctype html><html><head><style>
+            html, body { margin: 0; padding: 0; }
+            #parent { width: 120px; height: 60px; }
+            #child { width: 80px; height: 40px; }
+            svg { display: block; width: 200px; height: 100px; }
+        </style></head><body>
+            <div id="parent"><div id="child"></div></div>
+            <svg><rect id="srect" x="10" y="10" width="50" height="30"></rect></svg>
+        </body></html>"#,
+    );
+    let res = rt
+        .call_function_on_remote(
+            r#"async () => {
+                const out = {};
+                const raf2 = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+                // 1. RO fires strictly before IO in the same animation frame ("Update the rendering")
+                const parent = document.getElementById('parent');
+                const child = document.getElementById('child');
+                const order = [];
+                const io = new IntersectionObserver(() => order.push('io'));
+                const roOrder = new ResizeObserver(() => order.push('ro'));
+                io.observe(parent);
+                roOrder.observe(parent);
+                await raf2();
+                out.roBeforeIo = order.indexOf('ro') >= 0 && order.indexOf('io') > order.indexOf('ro');
+                io.disconnect();
+                roOrder.disconnect();
+
+                // 2. Idempotent observe() with same box does not re-deliver
+                let idemCount = 0;
+                const roIdem = new ResizeObserver(() => { idemCount++; });
+                roIdem.observe(child);
+                await raf2();
+                roIdem.observe(child);
+                await raf2();
+                out.idempotentObserveCount = idemCount;
+                roIdem.disconnect();
+
+                // 3. Depth-limited delivery triggers ResizeObserver loop ErrorEvent when shallower node resizes
+                let loopErrors = [];
+                const errHandler = e => loopErrors.push(e.message);
+                window.addEventListener('error', errHandler);
+                let step = 0;
+                const roLoop = new ResizeObserver(entries => {
+                    for (const e of entries) {
+                        if (e.target === child && step === 0) {
+                            step = 1;
+                            parent.style.width = '180px';
+                        }
+                    }
+                });
+                roLoop.observe(parent);
+                roLoop.observe(child);
+                await raf2();
+                await raf2();
+                window.removeEventListener('error', errHandler);
+                roLoop.disconnect();
+                out.loopErrorFired = loopErrors.some(m => m.includes('ResizeObserver loop'));
+
+                // 4. SVG shape observation reports SVG bbox dimensions
+                const srect = document.getElementById('srect');
+                const svgGot = [];
+                const roSvg = new ResizeObserver(es => svgGot.push(...es));
+                roSvg.observe(srect);
+                await raf2();
+                roSvg.disconnect();
+                out.svgRect = svgGot.length === 1 ? {
+                    w: svgGot[0].contentRect.width,
+                    h: svgGot[0].contentRect.height,
+                } : null;
+
+                // 5. Cross-realm callback exception reports on callback's iframe window.onerror
+                const ifr = document.createElement('iframe');
+                ifr.srcdoc = '<!doctype html><script>window.__caught = 0; window.addEventListener("error", e => { window.__caught++; e.preventDefault(); }); window.makeCb = () => () => { throw new Error("ro-boom"); };</script>';
+                document.body.appendChild(ifr);
+                await new Promise(r => { ifr.onload = r; });
+                let topCaught = 0;
+                const topErr = () => { topCaught++; };
+                window.addEventListener('error', topErr);
+                const roCross = new ResizeObserver(ifr.contentWindow.makeCb());
+                roCross.observe(parent);
+                await raf2();
+                window.removeEventListener('error', topErr);
+                roCross.disconnect();
+                out.crossRealm = { iframeCaught: ifr.contentWindow.__caught, topCaught };
+                ifr.remove();
+
+                return out;
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let v = res.value.unwrap();
+    assert_eq!(v["roBeforeIo"], true, "{v}");
+    assert_eq!(v["idempotentObserveCount"], 1, "{v}");
+    assert_eq!(v["loopErrorFired"], true, "{v}");
+    assert_eq!(v["svgRect"], serde_json::json!({ "w": 50, "h": 30 }), "{v}");
+    assert_eq!(
+        v["crossRealm"],
+        serde_json::json!({ "iframeCaught": 1, "topCaught": 0 }),
+        "{v}"
+    );
+}
+
+#[cfg(feature = "screenshot")]
+#[tokio::test(flavor = "current_thread")]
+async fn track_b2_intersection_observer_cb_clip_svg_v2_and_iframe_incumbent() {
+    let mut rt = setup_runtime(
+        r#"<!doctype html><html><head><style>
+            html, body { margin: 0; padding: 0; }
+            #cb-root { width: 100px; height: 100px; }
+            #cb-abs { position: absolute; left: 0; top: 0; width: 40px; height: 40px; }
+            #clip-box {
+                width: 100px; height: 100px;
+                padding: 10px;
+                overflow: clip;
+                overflow-clip-margin: content-box 20px;
+            }
+            #clip-child { width: 200px; height: 200px; }
+            #vrl-root {
+                width: 200px; height: 100px;
+                overflow: hidden;
+                border-left: 50px solid black;
+                writing-mode: vertical-rl;
+            }
+            #vrl-target { width: 100px; height: 100px; }
+            #opa-parent { opacity: 0; width: 60px; height: 60px; }
+            #opa-target { width: 60px; height: 60px; }
+            #fl-box { width: 100px; height: 60px; font-size: 20px; line-height: 20px; }
+            #fl-box::first-line { background: red; }
+            #fl-target { width: 50px; height: 20px; }
+        </style></head><body>
+            <div id="cb-root"><div id="cb-abs"></div></div>
+            <div id="clip-box"><div id="clip-child"></div></div>
+            <div id="vrl-root"><div id="vrl-target"></div></div>
+            <svg width="200" height="200" style="display:block">
+                <defs><clipPath id="cp"><rect x="0" y="0" width="40" height="50"></rect></clipPath></defs>
+                <rect id="svg-stroke" x="30" y="30" width="40" height="40" stroke="black" stroke-width="20"></rect>
+                <rect id="svg-clipped" x="0" y="0" width="100" height="100" clip-path="url(#cp)"></rect>
+            </svg>
+            <div id="opa-parent"><div id="opa-target"></div></div>
+            <div id="fl-box"><div id="fl-target"></div></div>
+        </body></html>"#,
+    );
+    let res = rt
+        .call_function_on_remote(
+            r#"async () => {
+                const out = {};
+                const raf2 = () => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+                const sample = async (target, opts = {}) => {
+                    let entry = null;
+                    const io = new IntersectionObserver(es => { entry = es[es.length - 1]; }, opts);
+                    io.observe(target);
+                    await raf2();
+                    io.disconnect();
+                    return entry;
+                };
+
+                // 1. Explicit Document root
+                const eDoc = await sample(document.getElementById('vrl-target'), { root: document });
+                out.docRoot = !!eDoc && eDoc.isIntersecting && !!eDoc.rootBounds &&
+                    eDoc.rootBounds.width === document.documentElement.clientWidth;
+
+                // 2. CSS containing-block chain: abspos child of static root is NOT in CB chain of root
+                const eCb = await sample(document.getElementById('cb-abs'), {
+                    root: document.getElementById('cb-root')
+                });
+                out.notInCbChain = !!eCb && eCb.isIntersecting === false && eCb.intersectionRatio === 0;
+
+                // 3. overflow: clip + overflow-clip-margin: content-box 20px -> 100 + 20 = 120px
+                const eClip = await sample(document.getElementById('clip-child'));
+                out.clipMargin = eClip ? {
+                    w: Math.round(eClip.intersectionRect.width),
+                    h: Math.round(eClip.intersectionRect.height),
+                } : null;
+
+                // 4. writing-mode: vertical-rl root places target at right (block-start) edge (50+100..50+200)
+                const eVrl = await sample(document.getElementById('vrl-target'), {
+                    root: document.getElementById('vrl-root')
+                });
+                out.vrlRight = eVrl ? {
+                    left: Math.round(eVrl.boundingClientRect.left),
+                    right: Math.round(eVrl.boundingClientRect.right),
+                    intersecting: eVrl.isIntersecting,
+                } : null;
+
+                // 5. SVG stroke paint bbox expansion & clip-path: url(#cp)
+                const eStroke = await sample(document.getElementById('svg-stroke'));
+                out.svgStroke = eStroke ? {
+                    w: Math.round(eStroke.boundingClientRect.width),
+                    h: Math.round(eStroke.boundingClientRect.height),
+                } : null;
+                const eSvgClip = await sample(document.getElementById('svg-clipped'));
+                out.svgClip = eSvgClip ? {
+                    w: Math.round(eSvgClip.intersectionRect.width),
+                    h: Math.round(eSvgClip.intersectionRect.height),
+                } : null;
+
+                // 6. IOv2 ancestor opacity: 0 makes target not visible
+                const eOpa = await sample(document.getElementById('opa-target'), {
+                    trackVisibility: true,
+                    delay: 100,
+                });
+                out.v2AncestorOpacity = !!eOpa && eOpa.isIntersecting === true && eOpa.isVisible === false;
+
+                // 7. Nested iframe IO callback preserves incumbent window for postMessage event.source
+                const ifr = document.createElement('iframe');
+                ifr.style.width = '200px';
+                ifr.style.height = '200px';
+                ifr.srcdoc = `<!doctype html><div id="t" style="width:50px;height:50px"></div><script>
+                    new IntersectionObserver(es => {
+                        parent.postMessage({ ok: es[0].isIntersecting }, '*');
+                    }).observe(document.getElementById('t'));
+                </script>`;
+                const msgP = new Promise(resolve => {
+                    const h = ev => {
+                        if (ev.source === ifr.contentWindow) {
+                            window.removeEventListener('message', h);
+                            resolve({ matchedSource: true, ok: ev.data.ok });
+                        }
+                    };
+                    window.addEventListener('message', h);
+                });
+                document.body.appendChild(ifr);
+                out.iframeIncumbent = await msgP;
+                ifr.remove();
+
+                return out;
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let v = res.value.unwrap();
+    assert_eq!(v["docRoot"], true, "{v}");
+    assert_eq!(v["notInCbChain"], true, "{v}");
+    assert_eq!(
+        v["clipMargin"],
+        serde_json::json!({ "w": 120, "h": 120 }),
+        "{v}"
+    );
+    assert_eq!(
+        v["vrlRight"],
+        serde_json::json!({ "left": 150, "right": 250, "intersecting": true }),
+        "{v}"
+    );
+    assert_eq!(
+        v["svgStroke"],
+        serde_json::json!({ "w": 60, "h": 60 }),
+        "{v}"
+    );
+    assert_eq!(v["svgClip"], serde_json::json!({ "w": 40, "h": 50 }), "{v}");
+    assert_eq!(v["v2AncestorOpacity"], true, "{v}");
+    assert_eq!(
+        v["iframeIncumbent"],
+        serde_json::json!({ "matchedSource": true, "ok": true }),
+        "{v}"
+    );
+}

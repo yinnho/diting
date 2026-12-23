@@ -530,6 +530,7 @@ webidl_cb!(fn cb_raf_frame(scope, _args) -> Option<()> {
                 .and_then(|f| f.call(scope, p.into(), &[]))
         })
         .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
+    rctx.set_index(scope, 5, ts);
     let pending = idx_map(scope, rctx, 2)?;
     let flat = pending.as_array(scope);
     let count = flat.length() / 2;
@@ -545,6 +546,9 @@ webidl_cb!(fn cb_raf_frame(scope, _args) -> Option<()> {
     let raf_ts_k = istr(scope, b"diting:raf_ts");
     let raf_ts_sym = v8::Private::for_api(scope, Some(raf_ts_k));
     let _ = global.set_private(scope, raf_ts_sym, ts);
+    // Advance live CSS `@keyframes` animation clock before rendering callbacks.
+    let keep_css_anim_ticking =
+        crate::webidl::anim::anim_lifecycle::sync_live_css_animations_on_frame(scope, global);
     // HTML "Update the rendering": clamp tracked scroll offsets against the
     // latest layout range before running requestAnimationFrame callbacks.
     crate::webidl::dom::domcore_elem_scroll::cross_frame::clamp_tracked_scrollers_on_frame(
@@ -563,6 +567,14 @@ webidl_cb!(fn cb_raf_frame(scope, _args) -> Option<()> {
                 }
             }
         }
+    }
+    // W3C Resize Observer §4.2 ("Update the rendering"): deliver resize
+    // observations right after requestAnimationFrame callbacks, followed by
+    // W3C Intersection Observer §3.2 ("Update intersection observations steps").
+    crate::webidl::dom::resize_observer::deliver_resize_observations_on_frame(scope, global);
+    crate::webidl::dom::intersection_api::deliver_intersection_observations_on_frame(scope, global);
+    if keep_css_anim_ticking {
+        ensure_raf_scheduled(scope, global);
     }
     if let Some(clear_fn) = idx_fn(scope, rctx, 4) {
         diting_runtime::vm::enqueue_current_microtask(scope, clear_fn);
@@ -590,22 +602,64 @@ webidl_cb!(fn cb_raf(scope, args, mut rv) -> Option<()> {
     if let Some(pending) = idx_map(scope, rctx, 2) {
         let _ = pending.set(scope, id_v, cb);
     }
+    ensure_raf_scheduled(scope, global);
+    rv.set(id_v);
+});
+
+/// Headless rendering frame cadence (8 ms ≈ 120 Hz): preserves strict
+/// `rAF -> ResizeObserver -> IntersectionObserver` ordering while letting
+/// single-frame observer updates settle ahead of 15 ms macrotask polling.
+const RAF_FRAME_MS: i32 = 8;
+
+/// Arm the next rendering frame timer aligned to a periodic vsync boundary
+/// (`last_frame_start + RAF_FRAME_MS`) if no frame tick is currently pending.
+pub(crate) fn ensure_raf_scheduled(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) {
+    let Some(rctx) = super::v8_util::priv_get_arr(scope, global, b"diting#s:raf_ctx") else {
+        return;
+    };
     let timer = idx_i32(scope, rctx, 1).unwrap_or(0);
     if timer == 0 {
-        let global = scope.get_current_context().global(scope);
+        let Some(frame_fn) = rctx.get_index(scope, 3) else {
+            return;
+        };
+        let last_ms = rctx
+            .get_index(scope, 5)
+            .and_then(|v| v.number_value(scope))
+            .filter(|n| n.is_finite())
+            .unwrap_or(-1.0);
+        let delay_ms = if last_ms >= 0.0 {
+            let now_ms =
+                crate::webidl::dom::intersection_api::observer_cache::perf_now_ms(scope, global);
+            if now_ms >= last_ms + f64::from(RAF_FRAME_MS) {
+                // Overdue vsync deadline (main thread spent >= 1 frame rendering):
+                // dispatch on the immediate macrotask turn ahead of later timers.
+                let mk = istr(scope, b"_runAsMacrotask");
+                if let Some(mt) = global.get(scope, mk.into()).and_then(as_fn) {
+                    rctx.set_index(scope, 1, v8::Integer::new(scope, -1).into());
+                    let _ = mt.call(scope, global.into(), &[frame_fn]);
+                    return;
+                }
+                0
+            } else {
+                (last_ms + f64::from(RAF_FRAME_MS) - now_ms)
+                    .clamp(1.0, f64::from(RAF_FRAME_MS))
+                    .ceil() as i32
+            }
+        } else {
+            RAF_FRAME_MS
+        };
         let stk = istr(scope, b"setTimeout");
-        if let (Some(st), Some(frame_fn)) = (
-            global.get(scope, stk.into()).and_then(as_fn),
-            rctx.get_index(scope, 3),
-        ) {
-            let ms: Local<v8::Value> = v8::Integer::new(scope, 16).into();
+        if let Some(st) = global.get(scope, stk.into()).and_then(as_fn) {
+            let ms: Local<v8::Value> = v8::Integer::new(scope, delay_ms).into();
             if let Some(tid) = st.call(scope, global.into(), &[frame_fn, ms]) {
                 rctx.set_index(scope, 1, tid);
             }
         }
     }
-    rv.set(id_v);
-});
+}
 
 webidl_cb!(fn cb_caf(scope, args) -> Option<()> {
     let global = scope.get_current_context().global(scope);
@@ -617,12 +671,13 @@ webidl_cb!(fn cb_caf(scope, args) -> Option<()> {
 });
 
 pub fn install_raf(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    let rctx = v8::Array::new(scope, 5);
+    let rctx = v8::Array::new(scope, 6);
     let zv: Local<v8::Value> = v8::Integer::new(scope, 0).into();
     let pending = v8::Map::new(scope);
     rctx.set_index(scope, 0, zv);
     rctx.set_index(scope, 1, zv);
     rctx.set_index(scope, 2, pending.into());
+    rctx.set_index(scope, 5, v8::Number::new(scope, -1.0).into());
     priv_set(scope, global, b"diting#s:raf_ctx", rctx.into());
     if let Some(frame_fn) = make_native_fn(scope, cb_raf_frame, "", 0, None) {
         rctx.set_index(scope, 3, frame_fn.into());

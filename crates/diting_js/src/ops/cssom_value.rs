@@ -180,6 +180,10 @@ pub(crate) const COMPUTED_STYLE_PROPS: &[&str] = &[
     "mask-image",
     "-webkit-mask-image",
     "clip-path",
+    "contain",
+    "will-change",
+    "transform-style",
+    "overflow-clip-margin",
     "font-family",
     "padding-top",
     "padding-right",
@@ -789,6 +793,29 @@ fn computed_color_spacing(
         // normalizes shape whitespace/case; the declared form of real pages
         // already matches) and `none` for the initial/unset.
         "clip-path" => Some(s.clip_path.clone().unwrap_or_else(|| "none".into())),
+        "contain" => Some(
+            s.rare_layout
+                .as_deref()
+                .and_then(|r| r.contain_raw.clone())
+                .unwrap_or_else(|| "none".into()),
+        ),
+        "will-change" => Some(
+            s.rare_layout
+                .as_deref()
+                .and_then(|r| r.will_change.clone())
+                .unwrap_or_else(|| "auto".into()),
+        ),
+        "transform-style" => Some(if s.transform_style_preserve_3d {
+            "preserve-3d".into()
+        } else {
+            "flat".into()
+        }),
+        "overflow-clip-margin" => Some(
+            s.rare_layout
+                .as_deref()
+                .and_then(|r| r.overflow_clip_margin.clone())
+                .unwrap_or_else(|| "0px".into()),
+        ),
         // Same posture as background-image: the author's stack, verbatim.
         "font-family" => s.font_family.as_deref().map(str::to_string),
         // Padding/margin longhands: Chrome reports the used px — percentage
@@ -1290,18 +1317,21 @@ fn computed_transform_motion(
         "animation-play-state" => Some("running".into()),
         "animation-timeline" => Some(
             s.animation_timeline
-                .clone()
-                .unwrap_or_else(|| "auto".into()),
+                .as_deref()
+                .unwrap_or("auto")
+                .to_string(),
         ),
         "animation-range-start" => Some(
             s.animation_range_start
-                .clone()
-                .unwrap_or_else(|| "normal".into()),
+                .as_deref()
+                .unwrap_or("normal")
+                .to_string(),
         ),
         "animation-range-end" => Some(
             s.animation_range_end
-                .clone()
-                .unwrap_or_else(|| "normal".into()),
+                .as_deref()
+                .unwrap_or("normal")
+                .to_string(),
         ),
         // CSS transition longhands from the shorthand's TransitionSpec. Chrome
         // spells an unset transition-property "all" (the initial), and the

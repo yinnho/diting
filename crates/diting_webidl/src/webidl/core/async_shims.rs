@@ -13,14 +13,15 @@ use super::value_families::{is_instance_of_global, reflect_construct};
 use crate::webidl::core::v8_helpers::def_fn_ne;
 use crate::webidl::core::v8_util::priv_get;
 use crate::webidl::dom::dom_shims_core::install_hidden_val;
-use crate::webidl::finalize::finalize_window::make_native_fn;
-use crate::webidl::streams::broadcast_channel::{
-    cb_bc_close, cb_bc_ctor, cb_bc_deliver, cb_bc_fire, cb_bc_post_message, cb_ro_ctor,
-    cb_ro_disconnect, cb_ro_fire_for, cb_ro_microtask, cb_ro_mo_cb, cb_ro_observe, cb_ro_timer,
-    cb_ro_unobserve, cb_roe_get, cb_roe_illegal_ctor, cb_ros_illegal_ctor,
+pub use crate::webidl::dom::resize_observer::install_resize_observer;
+use crate::webidl::dom::resize_observer::{
+    cb_ro_ctor, cb_ro_disconnect, cb_ro_fire_for, cb_ro_mo_cb, cb_ro_observe, cb_ro_unobserve,
+    cb_roe_get, cb_roe_illegal_ctor, cb_ros_illegal_ctor,
 };
-pub use crate::webidl::streams::broadcast_channel::{
-    install_broadcastchannel, install_resize_observer,
+use crate::webidl::finalize::finalize_window::make_native_fn;
+pub use crate::webidl::streams::broadcast_channel::install_broadcastchannel;
+use crate::webidl::streams::broadcast_channel::{
+    cb_bc_close, cb_bc_ctor, cb_bc_deliver, cb_bc_fire, cb_bc_post_message,
 };
 use crate::webidl::window::tail_chrome157::make_ctor;
 use crate::webidl::window::tail_dom_canvas::{alloc_patch_slot, define_accessor, proto_of};
@@ -29,7 +30,7 @@ use v8::{Local, Name, PropertyAttribute};
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_probe_inflight_fetches, cb_arm_fetch_probe, cb_fr_ctor, cb_fr_read_as,
     cb_fr_read_tick, cb_fr_abort, cb_fr_fire, cb_ro_ctor, cb_ro_fire_for, cb_ro_observe,
-    cb_ro_microtask, cb_ro_timer, cb_ro_unobserve, cb_ro_disconnect, cb_bc_ctor,
+    cb_ro_unobserve, cb_ro_disconnect, cb_bc_ctor,
     cb_bc_post_message, cb_bc_deliver, cb_bc_fire, cb_bc_close, cb_roe_illegal_ctor, cb_roe_get,
     cb_ros_illegal_ctor, cb_ro_mo_cb,
 );

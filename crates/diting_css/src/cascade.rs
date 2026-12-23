@@ -676,6 +676,25 @@ fn cascade_element_with_candidates(
             style.position = Some(PositionMode::Absolute);
         }
     }
+    // SVG 2 UA stylesheet rule: `svg:not(:root) { overflow: hidden; }`.
+    if tag == "svg" && parent.is_some() {
+        style.overflow_x = Some(crate::style_kw::Overflow::Hidden);
+        style.overflow_y = Some(crate::style_kw::Overflow::Hidden);
+    }
+    // SVG presentation attribute `clip-path` (lower priority than author CSS).
+    if !is_html_ns {
+        if let Some(cp) = tree
+            .with_node(node_id, |n| {
+                n.get_attribute("clip-path").map(str::to_string)
+            })
+            .flatten()
+        {
+            let trimmed = cp.trim();
+            if !trimmed.is_empty() {
+                style.clip_path = Some(trimmed.to_string());
+            }
+        }
+    }
 
     // Presentational attribute hints (td/th/tr height/width/valign/nowrap + dir)
     // collected in the single upfront `tree.with_node` scan above.

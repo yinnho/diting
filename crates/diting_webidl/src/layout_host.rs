@@ -84,6 +84,7 @@ pub struct DomIoStyleProps {
     pub overflow_x: String,
     pub overflow_y: String,
     pub clip_path: String,
+    pub overflow_clip_margin: String,
 }
 
 /// Plain Rust scan payload returned directly by [`LayoutStyleHost::scan_append`],
@@ -371,6 +372,7 @@ pub trait LayoutStyleHost {
     fn registered_prop_query(&self, name: Option<&str>) -> RegisteredPropReply;
     fn css_zoom(&self, nid: i32) -> f64;
     fn anim_candidate_selectors(&self) -> Option<(String, String)>;
+    fn set_live_css_time(&self, _t: Option<f64>) {}
     #[allow(clippy::too_many_arguments)]
     fn add_css_transition(
         &self,

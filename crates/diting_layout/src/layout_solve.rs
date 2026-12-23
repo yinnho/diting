@@ -425,7 +425,9 @@ fn compute_baseline_shifts(
                 continue;
             };
             // Whitespace-only word leaves carry no height and no ink.
-            if l.size.height <= 0.0 {
+            // Real DOM elements (e.g. an empty 0x0 `display: inline-block` with
+            // `box-shadow`) still participate in baseline alignment per CSS 2.1 §10.8.1.
+            if l.size.height <= 0.0 && !node_map.contains_key(&child) {
                 continue;
             }
             let b = item_baseline(
@@ -646,6 +648,8 @@ pub struct SolvedGeometry {
     /// Settled classic-scrollbar reservation per scroll container (the root
     /// element carries the viewport's); see `scrollbars`.
     pub(crate) used_scrollbars: HashMap<NodeId, diting_css::UsedScrollbar>,
+    /// Document viewport height (CSS px) for viewport-relative SVG units (`vh`/`vw`).
+    pub(crate) viewport_height: f32,
 }
 
 impl SolvedGeometry {
@@ -736,6 +740,7 @@ impl SolvedGeometry {
             text_src: Default::default(),
             float_lines: Default::default(),
             used_scrollbars: HashMap::new(),
+            viewport_height: 0.0,
         }
     }
 }
@@ -1255,6 +1260,7 @@ fn solve_pass(
             text_src: text_src::take(),
             float_lines: float_lines::take_slots(),
             used_scrollbars: HashMap::new(),
+            viewport_height,
         },
         can_fast_vp,
     )

@@ -871,27 +871,33 @@ pub(crate) fn apply_position(
             if low == "none" {
                 style.contain_layout = false;
                 style.contain_paint = false;
+                style.rare_layout_mut().contain_raw = Some("none".to_string());
                 true
             } else if low == "strict" || low == "content" {
                 style.contain_layout = true;
                 style.contain_paint = true;
+                style.rare_layout_mut().contain_raw = Some(low);
                 true
             } else {
                 let mut layout = false;
                 let mut paint = false;
                 let mut valid = false;
+                let mut toks = Vec::new();
                 for tok in low.split_whitespace() {
                     match tok {
                         "layout" => {
                             layout = true;
                             valid = true;
+                            toks.push(tok);
                         }
                         "paint" => {
                             paint = true;
                             valid = true;
+                            toks.push(tok);
                         }
                         "size" | "inline-size" | "style" => {
                             valid = true;
+                            toks.push(tok);
                         }
                         _ => return Some(false),
                     }
@@ -901,6 +907,7 @@ pub(crate) fn apply_position(
                 }
                 style.contain_layout = layout;
                 style.contain_paint = paint;
+                style.rare_layout_mut().contain_raw = Some(toks.join(" "));
                 true
             }
         }
@@ -908,12 +915,13 @@ pub(crate) fn apply_position(
             let low = v.to_ascii_lowercase();
             if low == "auto" {
                 style.will_change_cb = false;
+                style.rare_layout_mut().will_change = Some("auto".to_string());
                 true
             } else {
                 let mut cb = false;
-                let mut any = false;
+                let mut toks = Vec::new();
                 for tok in low.split(',').map(str::trim).filter(|t| !t.is_empty()) {
-                    any = true;
+                    toks.push(tok);
                     if matches!(
                         tok,
                         "transform"
@@ -929,12 +937,65 @@ pub(crate) fn apply_position(
                         cb = true;
                     }
                 }
-                if !any {
+                if toks.is_empty() {
                     return Some(false);
                 }
                 style.will_change_cb = cb;
+                style.rare_layout_mut().will_change = Some(toks.join(", "));
                 true
             }
+        }
+        "transform-style" => {
+            let low = v.to_ascii_lowercase();
+            match low.as_str() {
+                "preserve-3d" => {
+                    style.transform_style_preserve_3d = true;
+                    true
+                }
+                "flat" => {
+                    style.transform_style_preserve_3d = false;
+                    true
+                }
+                _ => return Some(false),
+            }
+        }
+        "overflow-clip-margin" => {
+            let low = v.to_ascii_lowercase();
+            let mut visual_box: Option<&str> = None;
+            let mut margin_px: Option<f32> = None;
+            let mut count = 0usize;
+            for tok in low.split_whitespace() {
+                count += 1;
+                if count > 2 {
+                    return Some(false);
+                }
+                match tok {
+                    "content-box" | "padding-box" | "border-box" if visual_box.is_none() => {
+                        visual_box = Some(tok);
+                    }
+                    _ if margin_px.is_none() => {
+                        let Some(Length::Px(n)) = css_len(tok, fonts) else {
+                            return Some(false);
+                        };
+                        if !n.is_finite() || n < 0.0 {
+                            return Some(false);
+                        }
+                        margin_px = Some(n);
+                    }
+                    _ => return Some(false),
+                }
+            }
+            if count == 0 {
+                return Some(false);
+            }
+            let norm = match (visual_box, margin_px) {
+                (Some(vb), Some(px)) if px > 0.0 => format!("{vb} {px}px"),
+                (Some(vb), _) => vb.to_string(),
+                (None, Some(px)) => format!("{px}px"),
+                (None, None) => return Some(false),
+            };
+            style.rare_layout_mut().overflow_clip_margin = Some(norm);
+            true
         }
         "content" => match parse_content_value(value) {
             // none/normal (or unparseable) leave the field unset: no pseudo

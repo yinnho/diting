@@ -468,6 +468,11 @@ fn start_animation(
     ) {
         let _ = tracked.set(scope, nid, entry.into());
     }
+    let _ = crate::layout_host::with_layout_host(scope, |h| {
+        h.set_live_css_time(Some(start_elapsed.max(0.0)));
+    });
+    crate::webidl::core::bootstrap::bump_mutation_epoch(scope, global);
+    crate::webidl::core::runtime_shims::ensure_raf_scheduled(scope, global);
     dispatch_animation_event(scope, global, el, "animationstart", name, start_elapsed);
     if (facts.infinite || facts.iterations > 1.0) && facts.duration > 0.0 {
         arm_iteration_timer(
@@ -965,6 +970,7 @@ pub fn install_animation_lifecycle(
     state.set_index(scope, ST_ANIM_CSS_SHEET_EPOCH, neg1.into());
     state.set_index(scope, ST_ANIM_CSS_HAS_SHEET, f.into());
     crate::webidl::dom::domcore_node::cache_anim_state(scope, global, state);
+    priv_set(scope, global, b"diting#g:anim_state", state.into());
 
     let slot = alloc_patch_slot(scope, global, state.into());
     if let Some(dfn) = make_native_fn(scope, cb_drain_sweep_slice, "", 0, Some(slot)) {
@@ -1040,4 +1046,45 @@ pub fn install_animation_lifecycle(
         Some(slot),
         true,
     );
+}
+
+/// Advance the live CSS `@keyframes` clock on each rendering frame while any
+/// tracked CSS animation is running, returning `true` if another animation
+/// frame should be scheduled.
+pub(crate) fn sync_live_css_animations_on_frame(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> bool {
+    let Some(state) = priv_get_arr(scope, global, b"diting#g:anim_state") else {
+        return false;
+    };
+    let Some(tracked) = st_map(scope, state, ST_ANIM_TRACKED) else {
+        return false;
+    };
+    if tracked.size() == 0 {
+        let _ = crate::layout_host::with_layout_host(scope, |h| h.set_live_css_time(None));
+        return false;
+    }
+    let now_wall = date_now(scope, global);
+    let flat = tracked.as_array(scope);
+    let pairs = flat.length() / 2;
+    let mut best_elapsed: Option<f64> = None;
+    for i in 0..pairs {
+        let Some(entry) = idx_obj(scope, flat, i * 2 + 1) else {
+            continue;
+        };
+        let sw = prop_f64(scope, entry, "startWall").unwrap_or(now_wall);
+        let se = prop_f64(scope, entry, "startElapsed").unwrap_or(0.0);
+        let el_t = ((now_wall - sw) / 1000.0 + se).max(0.0);
+        best_elapsed = Some(best_elapsed.map_or(el_t, |cur| cur.max(el_t)));
+    }
+    if let Some(t) = best_elapsed {
+        let _ = crate::layout_host::with_layout_host(scope, |h| h.set_live_css_time(Some(t)));
+        crate::webidl::core::bootstrap::bump_mutation_epoch(scope, global);
+        crate::webidl::dom::intersection_api::schedule_intersection_recheck(scope, global);
+        true
+    } else {
+        let _ = crate::layout_host::with_layout_host(scope, |h| h.set_live_css_time(None));
+        false
+    }
 }

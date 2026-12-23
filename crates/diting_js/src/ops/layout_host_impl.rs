@@ -409,6 +409,7 @@ impl LayoutStyleHost for JsLayoutStyleHost {
                     overflow_x: get("overflow-x"),
                     overflow_y: get("overflow-y"),
                     clip_path: get("clip-path"),
+                    overflow_clip_margin: get("overflow-clip-margin"),
                 }
             };
             if let Some(res) =
@@ -528,6 +529,22 @@ impl LayoutStyleHost for JsLayoutStyleHost {
         #[cfg(not(feature = "screenshot"))]
         {
             None
+        }
+    }
+
+    fn set_live_css_time(&self, t: Option<f64>) {
+        #[cfg(feature = "screenshot")]
+        {
+            let valid = t.filter(|v| v.is_finite() && *v >= 0.0);
+            let gs = self.shared.borrow();
+            if gs.live_css_time.get() != valid {
+                gs.live_css_time.set(valid);
+                gs.drop_paint_only();
+            }
+        }
+        #[cfg(not(feature = "screenshot"))]
+        {
+            let _ = t;
         }
     }
 

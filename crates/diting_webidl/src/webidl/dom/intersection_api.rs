@@ -26,12 +26,11 @@ pub(crate) use observer_cache::{
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_ioe_illegal_ctor, cb_ioe_get, cb_io_ctor, cb_io_prop_get, cb_io_disconnect,
-    cb_io_observe, cb_io_take_records, cb_io_unobserve, cb_io_fire_microtask, cb_io_fire_burst,
-    cb_io_mo_cb, cb_io_refire_microtask,
+    cb_io_observe, cb_io_take_records, cb_io_unobserve, cb_io_fire_burst,
+    cb_io_mo_cb,
 );
 
 const MAX_FIRES: u32 = 256;
-const IO_FRAME_MS: f64 = 16.0;
 const IOE_PROPS: &[&str] = &[
     "time",
     "rootBounds",
@@ -167,9 +166,14 @@ fn fire_observer(
     }
 
     let pk = istr(scope, b"performance");
-    let now_time = global
-        .get(scope, pk.into())
+    let owk = istr(scope, b"ownerWin");
+    let perf_obj = st
+        .get(scope, owk.into())
         .and_then(as_obj)
+        .and_then(|w| w.get(scope, pk.into()))
+        .and_then(as_obj)
+        .or_else(|| global.get(scope, pk.into()).and_then(as_obj));
+    let now_time = perf_obj
         .and_then(|p| call_method(scope, p, "now", &[]))
         .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
     let now_ms = now_time.number_value(scope).unwrap_or(0.0);
@@ -220,7 +224,11 @@ fn fire_observer(
             let is_conn = to
                 .get(scope, conn_k.into())
                 .is_some_and(|v| v.boolean_value(scope));
-            if root_ctx.root_el.is_none() || !is_conn {
+            let is_explicit_root = !matches!(
+                root_ctx.root_kind,
+                super::intersection_root::RootKind::Implicit
+            );
+            if !is_explicit_root || !is_conn {
                 continue;
             }
         }
@@ -283,18 +291,22 @@ fn fire_observer(
         let Some(entry) = object_create(scope, ep) else {
             continue;
         };
-        let root_b = if tg.active && !tg.zero_root_bounds {
-            make_rect_init(
-                scope,
-                root_ctx.rb_x0,
-                root_ctx.rb_y0,
-                (root_ctx.rb_x1 - root_ctx.rb_x0).max(0.0),
-                (root_ctx.rb_y1 - root_ctx.rb_y0).max(0.0),
-            )
+        let root_ro: Local<v8::Value> = if tg.null_root_bounds {
+            v8::null(scope).into()
         } else {
-            make_rect_init(scope, 0.0, 0.0, 0.0, 0.0)
+            let root_b = if tg.active && !tg.zero_root_bounds {
+                make_rect_init(
+                    scope,
+                    root_ctx.rb_x0,
+                    root_ctx.rb_y0,
+                    (root_ctx.rb_x1 - root_ctx.rb_x0).max(0.0),
+                    (root_ctx.rb_y1 - root_ctx.rb_y0).max(0.0),
+                )
+            } else {
+                make_rect_init(scope, 0.0, 0.0, 0.0, 0.0)
+            };
+            ro_rect(scope, global, root_b.into())
         };
-        let root_ro = ro_rect(scope, global, root_b.into());
         let bcr_init = if tg.active {
             make_rect_init(scope, tg.rx, tg.ry, tg.rw, tg.rh)
         } else {
@@ -362,14 +374,41 @@ fn fire_observer(
     let cbk = istr(scope, b"callback");
     if let Some(cb) = st.get(scope, cbk.into()).and_then(as_fn) {
         outcome.fired_callback = true;
-        v8::tc_scope!(let tc, scope);
-        if cb
-            .call(tc, obs.into(), &[records.into(), obs.into()])
-            .is_none()
-        {
-            if let Some(exc) = tc.exception() {
+        let cb_win =
+            crate::webidl::iframe::iframe_context::object_iframe_win(scope, global, cb.into());
+        let is_xo = cb_win
+            .is_some_and(|w| crate::webidl::iframe::iframe_context::is_win_xo_or_sb(scope, w));
+        let next_incumbent: Local<v8::Value> = cb_win
+            .map(Into::into)
+            .unwrap_or_else(|| v8::undefined(scope).into());
+        let saved =
+            crate::webidl::iframe::iframe_nav::swap_incumbent_window(scope, global, next_incumbent);
+        let uncaught = {
+            let _xo_guard = crate::realm_state::enter_xo_child_guard(scope, is_xo);
+            v8::tc_scope!(let tc, scope);
+            if cb
+                .call(tc, obs.into(), &[records.into(), obs.into()])
+                .is_none()
+            {
+                tc.exception().map(|exc| {
+                    let g = v8::Global::new(tc, exc);
+                    tc.reset();
+                    g
+                })
+            } else {
+                None
+            }
+        };
+        crate::webidl::iframe::iframe_nav::restore_incumbent_window(scope, global, saved);
+        if let Some(exc_g) = uncaught {
+            let exc = Local::new(scope, exc_g);
+            if let Some(child_win) = cb_win {
+                crate::webidl::iframe::iframe_scripts::report_iframe_uncaught_error(
+                    scope, global, child_win, exc,
+                );
+            } else {
                 let _ = crate::webidl::core::v8_util::priv_call(
-                    tc,
+                    scope,
                     global,
                     b"diting#g:reportUncaughtError",
                     &[exc],
@@ -380,17 +419,14 @@ fn fire_observer(
     outcome
 }
 
-fn ensure_mo_wired(
+fn wire_io_mo_on_doc(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
     ctx_arr: Local<v8::Array>,
+    doc: Local<v8::Object>,
 ) {
-    let dk = istr(scope, b"document");
     let dek = istr(scope, b"documentElement");
     let bk = istr(scope, b"body");
-    let Some(doc) = global.get(scope, dk.into()).and_then(as_obj) else {
-        return;
-    };
     let Some(root_node) = doc
         .get(scope, dek.into())
         .and_then(as_obj)
@@ -434,6 +470,24 @@ fn ensure_mo_wired(
     let _ = call_method(tc, mo, "observe", &[root_node.into(), opts.into()]);
     let pk_w = io_priv(tc, b"diting:io_wired");
     let _ = root_raw.set_private(tc, pk_w, t);
+}
+
+fn ensure_mo_wired(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<v8::Object>,
+    ctx_arr: Local<v8::Array>,
+    target_opt: Option<Local<v8::Object>>,
+) {
+    let dk = istr(scope, b"document");
+    if let Some(doc) = global.get(scope, dk.into()).and_then(as_obj) {
+        wire_io_mo_on_doc(scope, global, ctx_arr, doc);
+    }
+    if let Some(target) = target_opt {
+        let odk = istr(scope, b"ownerDocument");
+        if let Some(tdoc) = target.get(scope, odk.into()).and_then(as_obj) {
+            wire_io_mo_on_doc(scope, global, ctx_arr, tdoc);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -492,8 +546,13 @@ webidl_cb!(fn cb_io_ctor(scope, args, mut rv) -> Option<()> {
     }
     let root_in_other_doc =
         as_obj(root).is_some_and(|ro| observer_cache::is_node_in_other_doc(scope, global, ro));
+    let owner_win_v: Local<v8::Value> =
+        crate::webidl::iframe::iframe_win_native::current_realm_win(scope, global)
+            .or_else(|| crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global))
+            .map(Into::into)
+            .unwrap_or_else(|| v8::null(scope).into());
     let st = v8::Object::new(scope);
-    let pairs: [(&str, Local<v8::Value>); 17] = [
+    let pairs: [(&str, Local<v8::Value>); 18] = [
         ("callback", cb),
         ("root", root),
         (
@@ -523,6 +582,7 @@ webidl_cb!(fn cb_io_ctor(scope, args, mut rv) -> Option<()> {
             "hasIframeTarget",
             v8::Boolean::new(scope, root_in_other_doc).into(),
         ),
+        ("ownerWin", owner_win_v),
     ];
     for (k, v) in pairs {
         let ks = v8::String::new(scope, k).unwrap();
@@ -615,140 +675,26 @@ webidl_cb!(fn cb_io_disconnect(scope, args) {
     }
 });
 
-webidl_cb!(fn cb_io_fire_microtask(scope, args) -> Option<()> {
-    let arr = as_arr(args.data())?;
-    let (Some(ctx_arr), Some(obs), Some(st)) = (
-        idx_arr(scope, arr, 0),
-        idx_obj(scope, arr, 1),
-        idx_obj(scope, arr, 2),
-    ) else {
-        return None;
-    };
-    let qk = istr(scope, b"queued");
-    let _ = st.set(scope, qk.into(), v8::Boolean::new(scope, false).into());
-    let ck = istr(scope, b"connected");
-    if !st
-        .get(scope, ck.into())
-        .is_some_and(|v| v.boolean_value(scope))
-    {
-        return None;
-    }
-    let pk = istr(scope, b"pending");
-    let tk = istr(scope, b"targets");
-    let (Some(pset), Some(tset)) = (
-        st.get(scope, pk.into()).and_then(as_set),
-        st.get(scope, tk.into()).and_then(as_set),
-    ) else {
-        return None;
-    };
-    let parr = pset.as_array(scope);
-    pset.clear();
-    if parr.length() == 0 {
-        return None;
-    }
-    let mut batch = Vec::with_capacity(parr.length() as usize);
-    for i in 0..parr.length() {
-        if let Some(el) = parr.get_index(scope, i) {
-            if tset.has(scope, el).unwrap_or(false) {
-                batch.push(el);
-            }
-        }
-    }
-    if batch.is_empty() {
-        return None;
-    }
-    let global = scope.get_current_context().global(scope);
-    let hit_k = istr(scope, b"hasIframeTarget");
-    let has_iframe = st
-        .get(scope, hit_k.into())
-        .is_some_and(|v| v.boolean_value(scope));
-    let all_targets = tset.size() == batch.len();
-    let stamp_before = if all_targets && !has_iframe {
-        observer_cache::current_io_stamp(scope, global)
-    } else {
-        String::new()
-    };
-    let mut pass_cache = IoPassCache::default();
-    let outcome = fire_observer(
-        scope,
-        global,
-        ctx_arr,
-        obs,
-        st,
-        &batch,
-        FireMode::Initial,
-        &mut pass_cache,
-    );
-    if outcome.saw_iframe {
-        let _ = st.set(scope, hit_k.into(), v8::Boolean::new(scope, true).into());
-    } else if !stamp_before.is_empty()
-        && !outcome.deferred_by_delay
-        && (!outcome.fired_callback
-            || observer_cache::current_io_stamp(scope, global) == stamp_before)
-    {
-        set_st_str(scope, st, "lastStamp", &stamp_before);
-    }
-});
-
-webidl_cb!(fn cb_io_fire_burst(scope, args) -> Option<()> {
-    let arr = as_arr(args.data())?;
-    let (Some(ctx_arr), Some(obs), Some(st)) = (
-        idx_arr(scope, arr, 0),
-        idx_obj(scope, arr, 1),
-        idx_obj(scope, arr, 2),
-    ) else {
-        return None;
-    };
-    let bk = istr(scope, b"burstScheduled");
-    let _ = st.set(scope, bk.into(), v8::Boolean::new(scope, false).into());
-    let ck = istr(scope, b"connected");
-    let tk = istr(scope, b"targets");
-    if !st
-        .get(scope, ck.into())
-        .is_some_and(|v| v.boolean_value(scope))
-    {
-        return None;
-    }
-    let tset = st.get(scope, tk.into()).and_then(as_set)?;
-    let tarr = tset.as_array(scope);
-    if tarr.length() == 0 {
-        return None;
-    }
-    let mut targets = Vec::with_capacity(tarr.length() as usize);
-    for i in 0..tarr.length() {
-        if let Some(el) = tarr.get_index(scope, i) {
-            targets.push(el);
-        }
-    }
-    let global = scope.get_current_context().global(scope);
-    let mut pass_cache = IoPassCache::default();
-    let _ = fire_observer(
-        scope,
-        global,
-        ctx_arr,
-        obs,
-        st,
-        &targets,
-        FireMode::ChangedOnly,
-        &mut pass_cache,
-    );
-});
-
-webidl_cb!(fn cb_io_refire_microtask(scope, args) -> Option<()> {
-    let ctx_arr = as_arr(args.data())?;
-    ctx_arr.set_index(scope, 2, v8::Boolean::new(scope, false).into());
+/// W3C Intersection Observer §3.2 ("Update intersection observations steps"):
+/// runs inside the HTML "Update the rendering" step (`cb_raf_frame`) strictly
+/// AFTER `ResizeObserver` notifications so observer ordering matches spec.
+pub(crate) fn deliver_intersection_observations_on_frame(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) {
     if scope.is_execution_terminating() {
-        return None;
+        return;
     }
-    let live_arr = idx_arr(scope, ctx_arr, 0)?;
+    let Some(ctx_arr) = priv_get_arr(scope, global, b"diting#g:io_ctx") else {
+        return;
+    };
+    let Some(live_arr) = idx_arr(scope, ctx_arr, 0) else {
+        return;
+    };
+    let refire_due = idx_bool(scope, ctx_arr, 2);
+    ctx_arr.set_index(scope, 2, v8::Boolean::new(scope, false).into());
     if live_arr.length() == 0 {
-        return None;
-    }
-    let global = scope.get_current_context().global(scope);
-    let stamp_start = observer_cache::current_io_stamp(scope, global);
-    let last_clean = idx_str(scope, ctx_arr, 3).unwrap_or_default();
-    if !stamp_start.is_empty() && last_clean == stamp_start {
-        return None;
+        return;
     }
     let mut snapshot = Vec::with_capacity(live_arr.length() as usize);
     for i in 0..live_arr.length() {
@@ -756,20 +702,119 @@ webidl_cb!(fn cb_io_refire_microtask(scope, args) -> Option<()> {
             snapshot.push(obs);
         }
     }
-    let start_ms = observer_cache::perf_now_ms(scope, global);
     let ck = istr(scope, b"connected");
     let tk = istr(scope, b"targets");
+    let pk = istr(scope, b"pending");
+    let qk = istr(scope, b"queued");
     let hit_k = istr(scope, b"hasIframeTarget");
     let bk = istr(scope, b"burstScheduled");
     let mut pass_cache = IoPassCache::default();
+
+    // Pass 1: flush initial observations for newly observed targets.
+    let mut initially_flushed: Vec<bool> = vec![false; snapshot.len()];
+    let mut any_pass1_fired = false;
+    for (idx, &obs) in snapshot.iter().enumerate() {
+        if scope.is_execution_terminating() {
+            return;
+        }
+        let Some(st) = get_io_st(scope, obs) else {
+            continue;
+        };
+        let _ = st.set(scope, qk.into(), v8::Boolean::new(scope, false).into());
+        if !st
+            .get(scope, ck.into())
+            .is_some_and(|v| v.boolean_value(scope))
+        {
+            continue;
+        }
+        let (Some(pset), Some(tset)) = (
+            st.get(scope, pk.into()).and_then(as_set),
+            st.get(scope, tk.into()).and_then(as_set),
+        ) else {
+            continue;
+        };
+        let parr = pset.as_array(scope);
+        if parr.length() == 0 {
+            continue;
+        }
+        pset.clear();
+        let mut batch = Vec::with_capacity(parr.length() as usize);
+        for i in 0..parr.length() {
+            if let Some(el) = parr.get_index(scope, i) {
+                if tset.has(scope, el).unwrap_or(false) {
+                    batch.push(el);
+                }
+            }
+        }
+        if batch.is_empty() {
+            continue;
+        }
+        let has_iframe = st
+            .get(scope, hit_k.into())
+            .is_some_and(|v| v.boolean_value(scope));
+        let all_targets = tset.size() == batch.len();
+        let stamp_before = if all_targets && !has_iframe {
+            observer_cache::current_io_stamp(scope, global)
+        } else {
+            String::new()
+        };
+        let outcome = fire_observer(
+            scope,
+            global,
+            ctx_arr,
+            obs,
+            st,
+            &batch,
+            FireMode::Initial,
+            &mut pass_cache,
+        );
+        if all_targets {
+            initially_flushed[idx] = true;
+        }
+        if outcome.saw_iframe {
+            let _ = st.set(scope, hit_k.into(), v8::Boolean::new(scope, true).into());
+        } else if !stamp_before.is_empty()
+            && !outcome.deferred_by_delay
+            && (!outcome.fired_callback
+                || observer_cache::current_io_stamp(scope, global) == stamp_before)
+        {
+            set_st_str(scope, st, "lastStamp", &stamp_before);
+        }
+        if outcome.fired_callback {
+            any_pass1_fired = true;
+            pass_cache.clear();
+        }
+    }
+
+    // Pass 2: if a mutation/scroll/animation recheck was requested (or any
+    // observer watches cross-document iframe targets whose parent/child frame
+    // may have scrolled), re-evaluate ChangedOnly observers.
+    let any_iframe_obs = snapshot.iter().any(|&obs| {
+        get_io_st(scope, obs).is_some_and(|st| {
+            st.get(scope, hit_k.into())
+                .is_some_and(|v| v.boolean_value(scope))
+        })
+    });
+    if !refire_due && !any_iframe_obs {
+        return;
+    }
+    let stamp_start = observer_cache::current_io_stamp(scope, global);
+    let last_clean = idx_str(scope, ctx_arr, 3).unwrap_or_default();
+    if !any_iframe_obs && !stamp_start.is_empty() && last_clean == stamp_start {
+        return;
+    }
+    let start_ms = observer_cache::perf_now_ms(scope, global);
     let mut cur_stamp = stamp_start.clone();
     let mut any_evaluated = false;
     let mut any_deferred = false;
     let mut any_iframe = false;
     let mut stamp_changed = false;
-    for obs in snapshot {
+    for (idx, obs) in snapshot.into_iter().enumerate() {
         if scope.is_execution_terminating() {
-            return None;
+            return;
+        }
+        if initially_flushed[idx] {
+            continue;
         }
         let Some(st) = get_io_st(scope, obs) else {
             continue;
@@ -847,8 +892,10 @@ webidl_cb!(fn cb_io_refire_microtask(scope, args) -> Option<()> {
         ctx_arr.set_index(scope, 4, v8::Number::new(scope, start_ms).into());
     }
     let clean_ok = !any_iframe
+        && !any_iframe_obs
         && !any_deferred
         && !stamp_changed
+        && !any_pass1_fired
         && !stamp_start.is_empty()
         && observer_cache::current_io_stamp(scope, global) == stamp_start;
     if clean_ok {
@@ -857,6 +904,50 @@ webidl_cb!(fn cb_io_refire_microtask(scope, args) -> Option<()> {
     } else {
         ctx_arr.set_index(scope, 3, v8::String::empty(scope).into());
     }
+}
+
+webidl_cb!(fn cb_io_fire_burst(scope, args) -> Option<()> {
+    let arr = as_arr(args.data())?;
+    let (Some(ctx_arr), Some(obs), Some(st)) = (
+        idx_arr(scope, arr, 0),
+        idx_obj(scope, arr, 1),
+        idx_obj(scope, arr, 2),
+    ) else {
+        return None;
+    };
+    let bk = istr(scope, b"burstScheduled");
+    let _ = st.set(scope, bk.into(), v8::Boolean::new(scope, false).into());
+    let ck = istr(scope, b"connected");
+    let tk = istr(scope, b"targets");
+    if !st
+        .get(scope, ck.into())
+        .is_some_and(|v| v.boolean_value(scope))
+    {
+        return None;
+    }
+    let tset = st.get(scope, tk.into()).and_then(as_set)?;
+    let tarr = tset.as_array(scope);
+    if tarr.length() == 0 {
+        return None;
+    }
+    let mut targets = Vec::with_capacity(tarr.length() as usize);
+    for i in 0..tarr.length() {
+        if let Some(el) = tarr.get_index(scope, i) {
+            targets.push(el);
+        }
+    }
+    let global = scope.get_current_context().global(scope);
+    let mut pass_cache = IoPassCache::default();
+    let _ = fire_observer(
+        scope,
+        global,
+        ctx_arr,
+        obs,
+        st,
+        &targets,
+        FireMode::ChangedOnly,
+        &mut pass_cache,
+    );
 });
 
 webidl_cb!(fn cb_io_mo_cb(scope, args) -> Option<()> {
@@ -883,40 +974,7 @@ fn schedule_io_refire(scope: &mut v8::PinScope<'_, '_>, ctx_arr: Local<v8::Array
         }
     }
     ctx_arr.set_index(scope, 2, v8::Boolean::new(scope, true).into());
-    let Some(cb) = v8::Function::builder_raw(cb_io_refire_microtask)
-        .data(ctx_arr.into())
-        .constructor_behavior(v8::ConstructorBehavior::Throw)
-        .build(scope)
-    else {
-        ctx_arr.set_index(scope, 2, v8::Boolean::new(scope, false).into());
-        return;
-    };
-    // W3C IntersectionObserver §3.2 ("Update intersection observations steps"):
-    // schedule mutation/scroll rechecks on a macrotask turn rather than inside
-    // the same microtask checkpoint, coalesced to at most once per 16ms frame
-    // during rapid load bursts while firing on the leading edge (0ms) after idle.
-    let now_ms = observer_cache::perf_now_ms(scope, global);
-    let last_ms = idx_f64(scope, ctx_arr, 4).unwrap_or(0.0);
-    let elapsed = now_ms - last_ms;
-    let delay_ms = if last_ms > 0.0 && (0.0..IO_FRAME_MS).contains(&elapsed) {
-        (IO_FRAME_MS - elapsed).ceil().clamp(1.0, IO_FRAME_MS) as i32
-    } else {
-        0
-    };
-    let stk = istr(scope, b"setTimeout");
-    if let Some(st_fn) = global.get(scope, stk.into()).and_then(as_fn) {
-        let dv = v8::Integer::new(scope, delay_ms);
-        if st_fn
-            .call(scope, global.into(), &[cb.into(), dv.into()])
-            .is_some()
-        {
-            return;
-        }
-    }
-    if let Some(resolver) = v8::PromiseResolver::new(scope) {
-        let _ = resolver.resolve(scope, v8::undefined(scope).into());
-        let _ = resolver.get_promise(scope).then(scope, cb);
-    }
+    crate::webidl::core::runtime_shims::ensure_raf_scheduled(scope, global);
 }
 
 pub(crate) fn schedule_intersection_recheck(
@@ -951,7 +1009,7 @@ webidl_cb!(fn cb_io_observe(scope, args) {
         fail(scope, "parameter 1 is not of type 'Element'.", Some(PRE));
         return;
     }
-    ensure_mo_wired(scope, global, ctx_arr);
+    ensure_mo_wired(scope, global, ctx_arr, as_obj(el));
 
     let ck = istr(scope, b"connected");
     let tk = istr(scope, b"targets");
@@ -981,27 +1039,13 @@ webidl_cb!(fn cb_io_observe(scope, args) {
         let _ = pset.add(scope, el);
     }
 
-    let payload = v8::Array::new(scope, 3);
-    payload.set_index(scope, 0, ctx_arr.into());
-    payload.set_index(scope, 1, this.into());
-    payload.set_index(scope, 2, st.into());
-
     let qk = istr(scope, b"queued");
     let already_queued = st
         .get(scope, qk.into())
         .is_some_and(|v| v.boolean_value(scope));
     if !already_queued {
         let _ = st.set(scope, qk.into(), v8::Boolean::new(scope, true).into());
-        if let Some(resolver) = v8::PromiseResolver::new(scope) {
-            let _ = resolver.resolve(scope, v8::undefined(scope).into());
-            if let Some(cb) = v8::Function::builder_raw(cb_io_fire_microtask)
-                .data(payload.into())
-                .constructor_behavior(v8::ConstructorBehavior::Throw)
-                .build(scope)
-            {
-                let _ = resolver.get_promise(scope).then(scope, cb);
-            }
-        }
+        crate::webidl::core::runtime_shims::ensure_raf_scheduled(scope, global);
     }
 });
 

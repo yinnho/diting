@@ -473,6 +473,14 @@ pub(crate) fn flush_run_into(
     }
 }
 
+#[inline(never)]
+fn disable_flex_shrink(taffy_tree: &mut TaffyTree<TextLeaf>, node: diting_taffy::tree::NodeId) {
+    if let Ok(mut ls) = taffy_tree.style(node).cloned() {
+        ls.flex_shrink = 0.0;
+        let _ = taffy_tree.set_style(node, ls);
+    }
+}
+
 /// The non-float child partition shared by `build_element_inner` and
 /// `flow_column::build_flow_column`: block-level children mount directly,
 /// inline content gathers into runs flushed as measured leaves.
@@ -582,6 +590,7 @@ pub(crate) fn build_flow_children(
             if !line_has_content && child_display != Some(CssDisplay::None) {
                 let (_, _, lh) = font_context(tree, child, styles, fonts);
                 if let Some(strut) = br_strut_leaf(taffy_tree, lh) {
+                    node_map.insert(strut, child);
                     direct.push(strut);
                 }
             }
@@ -601,6 +610,10 @@ pub(crate) fn build_flow_children(
             let leaf = build_replaced_leaf(tree, child, styles, images, taffy_tree, node_map, sd);
             if let Some(leaf) = leaf {
                 if inline_atom && !atomic_container && !out_of_flow && !floated {
+                    // Inline-level replaced atoms inside an anonymous inline-run
+                    // flex wrapper must keep their intrinsic/specified width
+                    // rather than flex-shrinking to the line width (CSS 2.1 §10.3.2).
+                    disable_flex_shrink(taffy_tree, leaf);
                     run.push(RunSeg::Nodes(vec![leaf]));
                 } else {
                     flush_run_into(
@@ -1136,7 +1149,8 @@ fn build_element_inner(
         taffy_style.align_items = AlignItems::default();
     }
     if is_alignment_promote(&taffy_style) {
-        stretch_block_children_in_aligned_parent(taffy_tree, node_map, styles, &direct);
+        let vert_rl = crate::style_map::is_non_scrolling_vert_rl(&style);
+        stretch_block_children_in_aligned_parent(taffy_tree, node_map, styles, &direct, vert_rl);
     }
     let node = if direct.is_empty() {
         taffy_tree.new_leaf(taffy_style).ok()?
@@ -1208,6 +1222,7 @@ pub(crate) fn build_normal_sibling(
             if let Some(leaf) =
                 build_replaced_leaf(tree, child, styles, images, taffy_tree, node_map, sd)
             {
+                disable_flex_shrink(taffy_tree, leaf);
                 // A lone inline atom still gets the wrapping-run stand-in so
                 // it lays out on the text baseline path like the main loop.
                 if let Ok(wrapper) = taffy_tree.new_with_children(

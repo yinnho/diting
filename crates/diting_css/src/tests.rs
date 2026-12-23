@@ -4849,14 +4849,18 @@ fn overflow_shorthand_and_longhands() {
 
 #[test]
 fn overflow_pair_coercion_and_merge() {
-    // §3.1: visible + non-visible coerces the visible side to auto,
-    // and the undeclared axis reads as visible before coercion.
+    // §3.1: visible paired with non-(visible|clip) coerces visible -> auto,
+    // clip paired with non-(visible|clip) coerces clip -> hidden,
+    // while visible + clip keeps both axes uncoerced.
     let mut s = ComputedStyle::default();
     apply_declarations(&mut s, "overflow-x: hidden");
     assert_eq!(s.resolved_overflow(), (Overflow::Hidden, Overflow::Auto));
     let mut s = ComputedStyle::default();
     apply_declarations(&mut s, "overflow-y: clip");
-    assert_eq!(s.resolved_overflow(), (Overflow::Auto, Overflow::Clip));
+    assert_eq!(s.resolved_overflow(), (Overflow::Visible, Overflow::Clip));
+    let mut s = ComputedStyle::default();
+    apply_declarations(&mut s, "overflow: hidden clip");
+    assert_eq!(s.resolved_overflow(), (Overflow::Hidden, Overflow::Hidden));
     // Both visible (or undeclared) stays visible; both non-visible passes through.
     assert_eq!(
         ComputedStyle::default().resolved_overflow(),

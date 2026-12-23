@@ -1,9 +1,14 @@
 //! Native WebIDL iframe `location`, `history`, and cross-origin Proxy.
 //! Split partner of `iframe_doc_d1n.rs` and `iframe_win_d1n.rs`.
 
+pub(crate) use super::iframe_origin::{
+    compute_iframe_coi, find_named_child_frame, is_ascii_digits, is_same_origin_domain_windows,
+    is_same_origin_frame, is_same_origin_with_host, is_xo_allowed, parent_frame_el,
+    throw_xo_sec_err,
+};
 pub(crate) use super::iframe_proxy::{
     cb_frame_window_face, cb_xo_empty_keys, cb_xo_loc_replace, cb_xo_loc_trap, cb_xo_win_trap,
-    frame_window_face_for, window_proxy_for_receiver,
+    window_proxy_for_receiver,
 };
 use crate::webidl::core::convert::new_dom_exception;
 use crate::webidl::core::v8_util::{
@@ -269,6 +274,16 @@ pub(crate) fn window_origin(
     win_opt: Option<Local<'_, v8::Object>>,
     fallback: &str,
 ) -> String {
+    window_origin_depth(scope, global, win_opt, fallback, 0)
+}
+
+fn window_origin_depth(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    win_opt: Option<Local<'_, v8::Object>>,
+    fallback: &str,
+    depth: u8,
+) -> String {
     if let Some(w) = win_opt {
         let fe = frame_el_of_win(scope, w);
         if let Some(fe) = fe {
@@ -298,6 +313,21 @@ pub(crate) fn window_origin(
             return "null".to_string();
         }
         if url_inherits_parent_origin(&u) {
+            if depth < 16 {
+                let parent_w = target_w
+                    .and_then(|tw| prop_obj(scope, tw, "_parentWin"))
+                    .or_else(|| {
+                        fe.and_then(|el| parent_frame_el(scope, el))
+                            .and_then(|pfe| prop_obj(scope, pfe, "_iframeWin"))
+                    });
+                if let Some(pw) = parent_w {
+                    if !pw.strict_equals(global.into())
+                        && target_w.is_none_or(|tw| !pw.strict_equals(tw.into()))
+                    {
+                        return window_origin_depth(scope, global, Some(pw), fallback, depth + 1);
+                    }
+                }
+            }
             return page_origin(scope, global, fallback);
         }
         if let Some(o) = parse_origin_rust(&u) {
@@ -1264,203 +1294,4 @@ pub(crate) fn make_frame_history<'s>(
         }
     }
     h
-}
-
-#[rustfmt::skip]
-pub(crate) fn is_xo_allowed(prop: &str) -> bool {
-    matches!(
-        prop,
-        "postMessage" | "closed" | "frames" | "length" | "location" | "opener" | "parent"
-        | "self" | "top" | "window" | "blur" | "close" | "focus" | "then"
-    )
-}
-
-pub(crate) use crate::webidl::core::v8_util::is_ascii_digits;
-
-pub(crate) fn throw_xo_sec_err(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let inc = active_incumbent_window(scope, global);
-    let po = window_origin(scope, global, inc, "null");
-    let msg = format!("Blocked a frame with origin \"{po}\" from accessing a cross-origin frame.");
-    let exc = new_dom_exception(scope, &msg, "SecurityError");
-    scope.throw_exception(exc);
-}
-
-pub(crate) fn is_same_origin_with_host(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    el: Local<'_, v8::Object>,
-) -> bool {
-    if is_sandboxed_opaque(scope, el) {
-        return false;
-    }
-    if el_attr_native(scope, el, "srcdoc").is_some() {
-        return true;
-    }
-    let frame_url = prop_obj(scope, el, "_iframeDoc")
-        .and_then(|d| get_prop(scope, d, "_url"))
-        .filter(|v| v.boolean_value(scope))
-        .or_else(|| get_prop(scope, el, "src").filter(|v| v.boolean_value(scope)))
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    if url_inherits_parent_origin(&frame_url) {
-        return true;
-    }
-    let host_origin = page_origin(scope, global, "");
-    if host_origin.is_empty() || host_origin == "null" {
-        return false;
-    }
-    let Some(fo) = parse_origin_rust(&frame_url) else {
-        return false;
-    };
-    fo != "null" && host_origin == fo
-}
-
-/// HTML §7.5 "same origin-domain" check: true when both `win_a` and `win_b`
-/// explicitly relaxed `document.domain` to the same effective domain and share
-/// a non-opaque URL scheme.
-pub(crate) fn is_same_origin_domain_windows(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    win_a: Option<Local<'_, v8::Object>>,
-    win_b: Option<Local<'_, v8::Object>>,
-) -> bool {
-    let doc_of = |sc: &mut v8::PinScope<'_, '_>,
-                  w: Option<Local<'_, v8::Object>>|
-     -> Option<(String, String)> {
-        let wo = w.unwrap_or(global);
-        let doc = if wo.strict_equals(global.into()) {
-            prop_obj(sc, global, "document")?
-        } else {
-            prop_obj(sc, wo, "_doc")
-                .or_else(|| frame_el_of_win(sc, wo).and_then(|fe| prop_obj(sc, fe, "_iframeDoc")))?
-        };
-        if !prop_bool(sc, doc, "_domainSet") {
-            return None;
-        }
-        let dom = prop_str(sc, doc, "_domainOverride").filter(|s| !s.is_empty())?;
-        let orig = window_origin(sc, global, Some(wo), "");
-        if orig.is_empty() || orig == "null" {
-            return None;
-        }
-        let scheme = orig.split("://").next().unwrap_or("").to_ascii_lowercase();
-        if scheme.is_empty() {
-            return None;
-        }
-        Some((scheme, dom))
-    };
-    let (Some((sa, da)), Some((sb, db))) = (doc_of(scope, win_a), doc_of(scope, win_b)) else {
-        return false;
-    };
-    sa == sb && da == db
-}
-
-pub(crate) fn is_same_origin_frame(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    el: Local<'_, v8::Object>,
-) -> bool {
-    if is_sandboxed_opaque(scope, el) {
-        return false;
-    }
-    let inc = active_incumbent_window(scope, global);
-    let caller_origin = window_origin(scope, global, inc, "");
-    let host_origin = page_origin(scope, global, "");
-    let caller_is_host_realm = inc.is_none_or(|w| w.strict_equals(global.into()));
-    let frame_url = prop_obj(scope, el, "_iframeDoc")
-        .and_then(|d| get_prop(scope, d, "_url"))
-        .filter(|v| v.boolean_value(scope))
-        .or_else(|| get_prop(scope, el, "src").filter(|v| v.boolean_value(scope)))
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let inherits_parent_origin =
-        el_attr_native(scope, el, "srcdoc").is_some() || url_inherits_parent_origin(&frame_url);
-    let either_domain_set = |sc: &mut v8::PinScope<'_, '_>, tw: Option<Local<'_, v8::Object>>| {
-        let has_ds = |sc2: &mut v8::PinScope<'_, '_>, w: Option<Local<'_, v8::Object>>| {
-            let wo = w.unwrap_or(global);
-            prop_obj(sc2, wo, "document").is_some_and(|d| prop_bool(sc2, d, "_domainSet"))
-        };
-        has_ds(sc, inc) || has_ds(sc, tw)
-    };
-    let target_win = prop_obj(scope, el, "_iframeWin");
-    if inherits_parent_origin {
-        if caller_origin == "null" {
-            return host_origin == "null"
-                && (caller_is_host_realm
-                    || inc.is_some_and(|w| {
-                        prop_obj(scope, w, "frameElement")
-                            .is_some_and(|fe| !is_sandboxed_opaque(scope, fe))
-                    }));
-        }
-        if !caller_origin.is_empty()
-            && caller_origin == host_origin
-            && !either_domain_set(scope, target_win)
-        {
-            return true;
-        }
-        return is_same_origin_domain_windows(scope, global, inc, target_win);
-    }
-    if caller_origin.is_empty() || caller_origin == "null" {
-        return false;
-    }
-    let Some(fo) = parse_origin_rust(&frame_url) else {
-        return false;
-    };
-    if fo != "null" && caller_origin == fo && !either_domain_set(scope, target_win) {
-        return true;
-    }
-    is_same_origin_domain_windows(scope, global, inc, target_win)
-}
-
-pub(crate) fn find_named_child_frame<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    win: Local<'_, v8::Object>,
-    want_name: &str,
-) -> Option<Local<'s, v8::Value>> {
-    if want_name.is_empty() {
-        return None;
-    }
-    let frames = prop_arr(scope, win, "__ditingFrames")?;
-    let nk = v8_str(scope, "name");
-    for i in 0..frames.length() {
-        let Some(el) = idx_obj(scope, frames, i) else {
-            continue;
-        };
-        let nm = call_method(scope, el, "getAttribute", &[nk.into()])
-            .filter(|v| v.boolean_value(scope))
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        if nm == want_name {
-            return frame_window_face_for(scope, global, el);
-        }
-    }
-    None
-}
-
-pub(crate) fn compute_iframe_coi(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    owner_el: Local<'_, v8::Value>,
-    frame_origin: &str,
-) -> bool {
-    let parent_coi = prop_bool(scope, global, "crossOriginIsolated");
-    if !parent_coi || frame_origin == "null" {
-        return false;
-    }
-    let parent_origin = prop_str(scope, global, "origin").unwrap_or_default();
-    if parent_origin.is_empty() || frame_origin != parent_origin {
-        return false;
-    }
-    let allow_attr = as_obj(owner_el)
-        .and_then(|o| {
-            let ak = v8_str(scope, "allow");
-            call_method(scope, o, "getAttribute", &[ak.into()])
-        })
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
-        .unwrap_or_default();
-    !allow_attr.split(';').any(|part| {
-        let mut toks = part.split_ascii_whitespace();
-        toks.next() == Some("cross-origin-isolated") && toks.any(|t| t == "'none'")
-    })
 }

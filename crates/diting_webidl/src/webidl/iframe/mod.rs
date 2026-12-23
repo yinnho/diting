@@ -6,6 +6,7 @@ mod iframe_html;
 pub(crate) mod iframe_module;
 pub(crate) mod iframe_nav;
 pub(crate) mod iframe_nav_api;
+pub(crate) mod iframe_origin;
 pub(crate) mod iframe_proxy;
 pub(crate) mod iframe_registry;
 pub(crate) mod iframe_runner;

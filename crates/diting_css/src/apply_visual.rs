@@ -1007,7 +1007,7 @@ pub(crate) fn apply_text_sizing(
                 })
                 .is_some()
         }
-        "width" | "inline-size" => {
+        "width" => {
             // `auto` is a LEGAL value (None IS the auto slot) — dropping it
             // would strand an earlier `width: 200px` past an intended reset,
             // the #65 height trap in miniature. Everything else that fails
@@ -1038,7 +1038,7 @@ pub(crate) fn apply_text_sizing(
         // then never clears the screen value, so the §10.5 fold (#65) has
         // nothing to fold (the computed height stays a viewport percent and
         // the deck stays pinned at one screen tall).
-        "height" | "block-size" => {
+        "height" => {
             let l = if v.eq_ignore_ascii_case("auto") {
                 Some(Length::Auto)
             } else {
@@ -1046,47 +1046,108 @@ pub(crate) fn apply_text_sizing(
             };
             l.map(|l| style.height = Some(l)).is_some()
         }
-        "min-inline-size" => {
-            if v.eq_ignore_ascii_case("auto") {
-                style.min_width = None;
+        "inline-size" | "block-size" => {
+            let is_vert = matches!(
+                style.writing_mode,
+                Some(
+                    WritingMode::VerticalRl
+                        | WritingMode::VerticalLr
+                        | WritingMode::SidewaysRl
+                        | WritingMode::SidewaysLr
+                )
+            );
+            let maps_to_width = (name == "inline-size") != is_vert;
+            if maps_to_width {
+                if v.eq_ignore_ascii_case("auto") {
+                    style.width = None;
+                    style.width_expr = None;
+                    return Some(true);
+                }
+                match (len_sizing(v), calc::pct_math(v, fonts)) {
+                    (Some(l), _) => {
+                        style.width = Some(l);
+                        style.width_expr = None;
+                        true
+                    }
+                    (None, Some((l, e))) => {
+                        style.width = Some(l);
+                        style.width_expr = Some(e);
+                        true
+                    }
+                    (None, None) => false,
+                }
+            } else {
+                let l = if v.eq_ignore_ascii_case("auto") {
+                    Some(Length::Auto)
+                } else {
+                    len(v)
+                };
+                l.map(|l| style.height = Some(l)).is_some()
+            }
+        }
+        "min-inline-size" | "min-block-size" => {
+            let is_vert = matches!(
+                style.writing_mode,
+                Some(
+                    WritingMode::VerticalRl
+                        | WritingMode::VerticalLr
+                        | WritingMode::SidewaysRl
+                        | WritingMode::SidewaysLr
+                )
+            );
+            let maps_to_width = (name == "min-inline-size") != is_vert;
+            if maps_to_width {
+                if v.eq_ignore_ascii_case("auto") {
+                    style.min_width = None;
+                    style.min_width_expr = None;
+                    return Some(true);
+                }
+                style.min_width = len(v);
                 style.min_width_expr = None;
-                return Some(true);
+                if let (None, Some((l, e))) = (style.min_width, calc::pct_math(v, fonts)) {
+                    (style.min_width, style.min_width_expr) = (Some(l), Some(e));
+                }
+                style.min_width.is_some()
+            } else {
+                if v.eq_ignore_ascii_case("auto") {
+                    style.min_height = None;
+                    return Some(true);
+                }
+                style.min_height = len(v);
+                style.min_height.is_some()
             }
-            style.min_width = len(v);
-            style.min_width_expr = None;
-            if let (None, Some((l, e))) = (style.min_width, calc::pct_math(v, fonts)) {
-                (style.min_width, style.min_width_expr) = (Some(l), Some(e));
-            }
-            style.min_width.is_some()
         }
-        "max-inline-size" => {
-            if v.eq_ignore_ascii_case("none") {
-                style.max_width = None;
+        "max-inline-size" | "max-block-size" => {
+            let is_vert = matches!(
+                style.writing_mode,
+                Some(
+                    WritingMode::VerticalRl
+                        | WritingMode::VerticalLr
+                        | WritingMode::SidewaysRl
+                        | WritingMode::SidewaysLr
+                )
+            );
+            let maps_to_width = (name == "max-inline-size") != is_vert;
+            if maps_to_width {
+                if v.eq_ignore_ascii_case("none") {
+                    style.max_width = None;
+                    style.max_width_expr = None;
+                    return Some(true);
+                }
+                style.max_width = len(v);
                 style.max_width_expr = None;
-                return Some(true);
+                if let (None, Some((l, e))) = (style.max_width, calc::pct_math(v, fonts)) {
+                    (style.max_width, style.max_width_expr) = (Some(l), Some(e));
+                }
+                style.max_width.is_some()
+            } else {
+                if v.eq_ignore_ascii_case("none") {
+                    style.max_height = None;
+                    return Some(true);
+                }
+                style.max_height = len(v);
+                style.max_height.is_some()
             }
-            style.max_width = len(v);
-            style.max_width_expr = None;
-            if let (None, Some((l, e))) = (style.max_width, calc::pct_math(v, fonts)) {
-                (style.max_width, style.max_width_expr) = (Some(l), Some(e));
-            }
-            style.max_width.is_some()
-        }
-        "min-block-size" => {
-            if v.eq_ignore_ascii_case("auto") {
-                style.min_height = None;
-                return Some(true);
-            }
-            style.min_height = len(v);
-            style.min_height.is_some()
-        }
-        "max-block-size" => {
-            if v.eq_ignore_ascii_case("none") {
-                style.max_height = None;
-                return Some(true);
-            }
-            style.max_height = len(v);
-            style.max_height.is_some()
         }
         "inset-block-start" => css_box_offset(&mut style.top, v, fonts),
         "inset-block-end" => css_box_offset(&mut style.bottom, v, fonts),

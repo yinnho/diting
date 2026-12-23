@@ -166,6 +166,62 @@ fn fmt_kf_num(x: f64) -> String {
     }
 }
 
+fn interp_clip_path(a: &str, b: &str, p: f64) -> String {
+    let ta = a.trim();
+    let tb = b.trim();
+    if let (Some(ia), Some(ib)) = (
+        ta.strip_prefix("inset(").and_then(|s| s.strip_suffix(')')),
+        tb.strip_prefix("inset(").and_then(|s| s.strip_suffix(')')),
+    ) {
+        let pa = ia.split("round").next().unwrap_or(ia).trim();
+        let pb = ib.split("round").next().unwrap_or(ib).trim();
+        let expand4 = |s: &str| -> Option<[(f64, f64); 4]> {
+            let toks: Vec<(f64, f64)> = s
+                .split_whitespace()
+                .map(|t| {
+                    if t == "0" {
+                        Some((0.0, 0.0))
+                    } else {
+                        parse_lp(t)
+                    }
+                })
+                .collect::<Option<Vec<_>>>()?;
+            match toks.len() {
+                1 => Some([toks[0], toks[0], toks[0], toks[0]]),
+                2 => Some([toks[0], toks[1], toks[0], toks[1]]),
+                3 => Some([toks[0], toks[1], toks[2], toks[1]]),
+                4 => Some([toks[0], toks[1], toks[2], toks[3]]),
+                _ => None,
+            }
+        };
+        if let (Some(va), Some(vb)) = (expand4(pa), expand4(pb)) {
+            let fmt_side = |(p0, l0): (f64, f64), (p1, l1): (f64, f64)| -> String {
+                let pm = p0 + (p1 - p0) * p;
+                let lm = l0 + (l1 - l0) * p;
+                if pm.abs() < 1e-9 {
+                    format!("{}px", fmt_kf_num(lm))
+                } else if lm.abs() < 1e-9 {
+                    format!("{}%", fmt_kf_num(pm))
+                } else {
+                    format!("calc({}% + {}px)", fmt_kf_num(pm), fmt_kf_num(lm))
+                }
+            };
+            return format!(
+                "inset({} {} {} {})",
+                fmt_side(va[0], vb[0]),
+                fmt_side(va[1], vb[1]),
+                fmt_side(va[2], vb[2]),
+                fmt_side(va[3], vb[3]),
+            );
+        }
+    }
+    if p < 0.5 {
+        ta.to_string()
+    } else {
+        tb.to_string()
+    }
+}
+
 fn lerp_color_str(a: &str, b: &str, p: f64, cur_color: Option<Color>) -> Option<String> {
     let parse_c = |s: &str| -> Option<Color> {
         let t = s.trim();
@@ -477,6 +533,26 @@ fn apply_stops(
         let c1 = stop_color(s1, "background-color", &style.custom).unwrap_or(base);
         style.background_color = Some(lerp_color(c0, c1, local));
         style.background_color_modern = None;
+    }
+
+    if stops
+        .iter()
+        .any(|st| st.decls.iter().any(|(k, _)| k == "clip-path"))
+    {
+        let stop_raw = |stop: &KeyframeStop| -> Option<String> {
+            let (_, raw) = stop.decls.iter().rev().find(|(k, _)| k == "clip-path")?;
+            let sub = substitute_vars(raw, &style.custom, 0).unwrap_or_else(|| raw.clone());
+            Some(sub.trim().to_string())
+        };
+        let base_cp = style.clip_path.clone().unwrap_or_else(|| "none".into());
+        let a = stop_raw(s0).unwrap_or_else(|| base_cp.clone());
+        let b = stop_raw(s1).unwrap_or(base_cp);
+        let interp = interp_clip_path(&a, &b, local as f64);
+        style.clip_path = if interp.eq_ignore_ascii_case("none") {
+            None
+        } else {
+            Some(interp)
+        };
     }
 
     // Sample `--*` custom properties declared across keyframe stops.

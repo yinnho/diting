@@ -728,16 +728,6 @@ webidl_cb!(fn cb_el_gbcr(scope, args, mut rv) {
             if let Some(ivp) = call_global(scope, global, "_ditingIframeViewport", &[this.into()])
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
-                if is_viewport_root(scope, this) {
-                    let iw = get_prop(scope, ivp, "w")
-                        .and_then(|v| v.number_value(scope))
-                        .unwrap_or(0.0);
-                    let ih = get_prop(scope, ivp, "h")
-                        .and_then(|v| v.number_value(scope))
-                        .unwrap_or(0.0);
-                    rv_opt(&mut rv, new_dom_rect(scope, global, 0.0, 0.0, iw, ih));
-                    return;
-                }
                 let iw = get_prop(scope, ivp, "w")
                     .and_then(|v| v.number_value(scope))
                     .unwrap_or(300.0) as f32;
@@ -748,10 +738,17 @@ webidl_cb!(fn cb_el_gbcr(scope, args, mut rv) {
                     crate::layout_host::with_layout_host_ref(scope, |h| {
                         h.layout_rect(nid, Some((iw, ih)))
                     })
-                        .flatten()
-                        .map(clean_rect4);
+                    .flatten()
+                    .map(clean_rect4);
                 if let Some((x, y, w, h)) = rect_opt {
                     rv_opt(&mut rv, new_dom_rect(scope, global, x, y, w, h));
+                    return;
+                }
+                if is_viewport_root(scope, this) {
+                    rv_opt(
+                        &mut rv,
+                        new_dom_rect(scope, global, 0.0, 0.0, f64::from(iw), f64::from(ih)),
+                    );
                     return;
                 }
             }

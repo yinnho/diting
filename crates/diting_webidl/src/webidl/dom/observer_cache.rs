@@ -14,9 +14,7 @@ use crate::webidl::dom::intersection_geom::{
     cs_str, flat_tree_parent, implicit_root_viewport, parse_margin_px, rect_nums,
     snap_margin_collapse, ClipBox,
 };
-use crate::webidl::dom::intersection_proj::{
-    has_degenerate_3d_transform_from_cs, parse_clip_path_bbox,
-};
+use crate::webidl::dom::intersection_proj::has_degenerate_3d_transform_from_cs;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 
 // ---------------------------------------------------------------------------
@@ -178,41 +176,6 @@ pub(crate) fn current_io_stamp(
     format!("{base}:{iw}:{ih}")
 }
 
-pub(crate) fn current_ro_stamp(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-) -> String {
-    let base = raw_geom_stamp(scope);
-    if base.is_empty() {
-        return String::new();
-    }
-    let mut parts = base.split(':');
-    let (Some(le), Some(lr), _, _, _, Some(vw), Some(vh)) = (
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-    ) else {
-        return String::new();
-    };
-    let iw = get_prop(scope, global, "innerWidth")
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0)
-        .to_bits();
-    let ih = get_prop(scope, global, "innerHeight")
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0)
-        .to_bits();
-    let dpr = get_prop(scope, global, "devicePixelRatio")
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(1.0)
-        .to_bits();
-    format!("{le}:{lr}:{vw}:{vh}:{iw}:{ih}:{dpr}")
-}
-
 pub(crate) fn is_node_in_other_doc(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -358,12 +321,14 @@ pub(crate) fn eval_ancestor_clip_uncached(
     } else {
         None
     };
-    let (pos_fixed, ox, oy, cp_raw) = match io_props {
+    let (pos_fixed, ox, oy, cp_raw, ocm_raw, cs_opt) = match io_props {
         Some(p) if is_definitely_non_degenerate_transform(&p.transform) => (
             p.position == "fixed",
             p.overflow_x,
             p.overflow_y,
             p.clip_path,
+            p.overflow_clip_margin,
+            None,
         ),
         _ => {
             let Some(cs) = call_global(scope, global, "getComputedStyle", &[anc.into()])
@@ -379,6 +344,8 @@ pub(crate) fn eval_ancestor_clip_uncached(
                 cs_str(scope, cs, "overflowX"),
                 cs_str(scope, cs, "overflowY"),
                 cs_str(scope, cs, "clipPath"),
+                cs_str(scope, cs, "overflowClipMargin"),
+                Some(cs),
             )
         }
     };
@@ -424,29 +391,24 @@ pub(crate) fn eval_ancestor_clip_uncached(
     };
 
     let cb = if ox_clips || oy_clips {
-        if let Some(g) = query_client_offset_geom(scope, global, anc, false) {
+        let pad_box = if let Some(g) = query_client_offset_geom(scope, global, anc, false) {
             let z = query_node_css_zoom(scope, global, anc);
-            ClipBox {
-                pos_fixed,
-                ox_clips,
-                oy_clips,
-                is_scroll_container,
-                x: bx + g[1] * z,
-                y: by + g[0] * z,
-                w: g[2] * z,
-                h: g[3] * z,
-            }
+            (bx + g[1] * z, by + g[0] * z, g[2] * z, g[3] * z)
         } else {
-            ClipBox {
-                pos_fixed,
-                ox_clips,
-                oy_clips,
-                is_scroll_container,
-                x: bx,
-                y: by,
-                w: bw,
-                h: bh,
-            }
+            (bx, by, bw, bh)
+        };
+        let (x, y, w, h) = super::super::intersection_root::apply_overflow_clip_margin(
+            scope, global, anc, cs_opt, bx, by, bw, bh, pad_box, &ox, &oy, &ocm_raw,
+        );
+        ClipBox {
+            pos_fixed,
+            ox_clips,
+            oy_clips,
+            is_scroll_container,
+            x,
+            y,
+            w,
+            h,
         }
     } else {
         ClipBox {
@@ -461,7 +423,9 @@ pub(crate) fn eval_ancestor_clip_uncached(
         }
     };
     let cp = if has_clip_path {
-        parse_clip_path_bbox(cp_trimmed, cb.x, cb.y, cb.w, cb.h)
+        super::super::intersection_proj::parse_clip_path_bbox_for_el(
+            scope, anc, cp_trimmed, cb.x, cb.y, cb.w, cb.h,
+        )
     } else {
         None
     };
@@ -706,6 +670,12 @@ impl IoPassCache {
                     break;
                 }
             }
+            if super::super::intersection_root::body_propagates_overflow_to_viewport(
+                scope, global, anc,
+            ) {
+                cur = super::super::intersection_root::containing_block_parent(scope, global, anc);
+                continue;
+            }
             let (deg_3d, cb_opt, cp_bbox) = self.eval_ancestor_clip(scope, global, anc);
             if deg_3d {
                 base = None;
@@ -731,7 +701,7 @@ impl IoPassCache {
             if stop_fixed {
                 break;
             }
-            cur = flat_tree_parent(scope, anc);
+            cur = super::super::intersection_root::containing_block_parent(scope, global, anc);
         }
         let mut acc = base;
         for (anc_nid_opt, (cx0, cy0, cx1, cy1)) in steps.into_iter().rev() {

@@ -86,6 +86,18 @@ pub(crate) fn inset_rect(
     }
 }
 
+/// True for non-scrolling `vertical-rl` / `sideways-rl` blocks whose block-start
+/// edge is the physical right edge (shared by `to_taffy_style` and child alignment).
+pub(crate) fn is_non_scrolling_vert_rl(style: &ComputedStyle) -> bool {
+    matches!(
+        style.writing_mode,
+        Some(diting_css::WritingMode::VerticalRl | diting_css::WritingMode::SidewaysRl)
+    ) && !matches!(
+        style.overflow_x,
+        Some(diting_css::Overflow::Scroll | diting_css::Overflow::Auto)
+    )
+}
+
 /// Map a computed style onto a taffy style. Mirrors upstream `to_taffy_style`
 /// for the modeled subset, including the block→flex-column promotion that
 /// stands in for text alignment in a block formatting context.
@@ -105,11 +117,17 @@ pub(crate) fn to_taffy_style(style: &ComputedStyle, pct_h_resolves: bool) -> Sty
     // Logical alignment resolves physical here (#188-3, blitz#981) — an rtl
     // block with no text-align right-aligns its inline content like Chrome;
     // ltr pages resolve to Left and keep the no-promote fast path.
+    // Non-scrolling `vertical-rl` / `sideways-rl` blocks also start on the
+    // right edge (block-start = right), so they share the flex-column promote
+    // path while preserving native `Display::Block` for scroll containers and
+    // float environments (`element_build.rs`).
+    let is_vert_rl = is_non_scrolling_vert_rl(style);
     let text_align = style.physical_text_align();
     let promote = matches!(
         display,
         CssDisplay::Block | CssDisplay::TableCell | CssDisplay::InlineBlock
-    ) && matches!(text_align, Some(TextAlign::Center) | Some(TextAlign::Right));
+    ) && (is_vert_rl
+        || matches!(text_align, Some(TextAlign::Center) | Some(TextAlign::Right)));
     s.display = match display {
         CssDisplay::Block if promote => Display::Flex,
         CssDisplay::TableCell if promote => Display::Flex,
@@ -121,13 +139,7 @@ pub(crate) fn to_taffy_style(style: &ComputedStyle, pct_h_resolves: bool) -> Sty
         // An inline-block's INTERIOR is its own block formatting context
         // (§9.4.1: an inline-block establishes an independent BFC): children
         // stack vertically and block width:auto fills the box, same as any
-        // block container's children. Routing it through the flex-row IFC
-        // stand-in made block children ROW items — content-sized
-        // shrink-to-fit instead of fill (#166: Fusion Loading's
-        // `.next-loading-wrap` collapsed the cascade columns to min-content,
-        // 21px-wide category trees). The box's ATOMIC shrink-to-fit against
-        // the parent run lives in the run machinery (RunSeg::Nodes), not
-        // here.
+        // block container's children.
         CssDisplay::InlineBlock if promote => Display::Flex,
         CssDisplay::InlineBlock => Display::Block,
         // Table stand-ins (table layout batch): a table is a column of row
@@ -139,10 +151,14 @@ pub(crate) fn to_taffy_style(style: &ComputedStyle, pct_h_resolves: bool) -> Sty
     };
     if promote {
         s.flex_direction = FlexDirection::Column;
-        s.align_items = match text_align {
-            Some(TextAlign::Center) => AlignItems::CENTER,
-            Some(TextAlign::Right) => AlignItems::FLEX_END,
-            _ => AlignItems::NORMAL,
+        s.align_items = if is_vert_rl {
+            AlignItems::FLEX_END
+        } else {
+            match text_align {
+                Some(TextAlign::Center) => AlignItems::CENTER,
+                Some(TextAlign::Right) => AlignItems::FLEX_END,
+                _ => AlignItems::NORMAL,
+            }
         };
     } else if display == CssDisplay::Table {
         s.flex_direction = FlexDirection::Column;
@@ -267,13 +283,18 @@ pub(crate) fn to_taffy_style(style: &ComputedStyle, pct_h_resolves: bool) -> Sty
     };
 
     // --- flex/grid pass-through (batch 2c), mirroring upstream to_taffy_style ---
+    let is_rtl = matches!(style.direction, Some(diting_css::TextDirection::Rtl));
     if let Some(fd) = style.flex_direction {
-        s.flex_direction = match fd {
-            CssFlexDirection::Row => FlexDirection::Row,
-            CssFlexDirection::RowReverse => FlexDirection::RowReverse,
-            CssFlexDirection::Column => FlexDirection::Column,
-            CssFlexDirection::ColumnReverse => FlexDirection::ColumnReverse,
+        s.flex_direction = match (fd, is_rtl && display == CssDisplay::Flex) {
+            (CssFlexDirection::Row, true) => FlexDirection::RowReverse,
+            (CssFlexDirection::RowReverse, true) => FlexDirection::Row,
+            (CssFlexDirection::Row, false) => FlexDirection::Row,
+            (CssFlexDirection::RowReverse, false) => FlexDirection::RowReverse,
+            (CssFlexDirection::Column, _) => FlexDirection::Column,
+            (CssFlexDirection::ColumnReverse, _) => FlexDirection::ColumnReverse,
         };
+    } else if display == CssDisplay::Flex && is_rtl {
+        s.flex_direction = FlexDirection::RowReverse;
     }
     if let Some(fw) = style.flex_wrap {
         s.flex_wrap = match fw {

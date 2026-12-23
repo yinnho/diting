@@ -116,6 +116,8 @@ pub(crate) fn build_iframe_doc_win_ct(
     if let Some(old_win) = prop_obj(scope, el, "_iframeWin") {
         crate::webidl::streams::websocket::close_iframe_owned_websockets(scope, old_win);
         crate::webidl::iframe::iframe_context::dispose_for_win_safe(scope, old_win);
+        let nl = v8::null(scope);
+        def_own_hidden(scope, el, "_iframeWin", nl.into());
     }
     if let Some(proxy) = prop_obj(scope, el, "_iframeWinProxy") {
         crate::webidl::iframe::iframe_proxy::clear_window_proxy_listeners(scope, proxy);
@@ -397,15 +399,23 @@ pub(crate) fn load_iframe_request_impl(
     // `<iframe src="/embed?target=https://example.com">`).
     let mut full_url = url.to_string();
     if !has_non_fetch_iframe_scheme(&full_url) {
-        let parent_win =
-            prop_obj(scope, el, "_parentWin").filter(|pw| !pw.strict_equals(global.into()));
-        let parent_doc_base = parent_win
-            .and_then(|pw| get_prop(scope, pw, "document"))
-            .and_then(as_obj)
+        let owner_iframe_base = prop_obj(scope, el, "ownerDocument")
+            .filter(|d| prop_obj(scope, *d, "_iframeEl").is_some())
             .and_then(|d| get_prop(scope, d, "baseURI"))
             .filter(|v| v.is_string())
             .map(|v| v.to_rust_string_lossy(scope))
             .filter(|s| s.contains("://"));
+        let parent_win =
+            prop_obj(scope, el, "_parentWin").filter(|pw| !pw.strict_equals(global.into()));
+        let parent_doc_base = owner_iframe_base.or_else(|| {
+            parent_win
+                .and_then(|pw| get_prop(scope, pw, "document"))
+                .and_then(as_obj)
+                .and_then(|d| get_prop(scope, d, "baseURI"))
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .filter(|s| s.contains("://"))
+        });
         let parent_href = parent_doc_base
             .or_else(|| {
                 parent_win

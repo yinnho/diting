@@ -129,6 +129,7 @@ pub(crate) struct Ctx<'a> {
     pub(crate) baseline_shifts: &'a HashMap<diting_taffy::tree::NodeId, f32>,
     pub(crate) collapsed_edges: &'a HashMap<NodeId, [bool; 4]>,
     pub(crate) viewport_width: f32,
+    pub(crate) viewport_height: f32,
     pub(crate) collect_paint: bool,
     pub(crate) record_abs_by_node: bool,
 }

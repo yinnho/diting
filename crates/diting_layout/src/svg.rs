@@ -148,13 +148,22 @@ pub fn compile_svg(
     root: NodeId,
 ) -> SvgRender {
     let fonts = crate::diting_fonts::font_book();
-    compile_svg_with_fonts(tree, styles, &fonts, root, 1.0, (300.0, 150.0))
+    compile_svg_with_fonts(
+        tree,
+        styles,
+        &fonts,
+        root,
+        1.0,
+        (300.0, 150.0),
+        (1280.0, 720.0),
+    )
 }
 
 /// Compile `<svg>` with explicit `FontBook`, `user_scale` (zoom × outer
-/// diagonal transform when `viewBox` is absent), and unzoomed viewport extent
-/// `(vp_w, vp_h)` for `%` SVG lengths. Also computes per-node bounding boxes
-/// in SVG user units for `getBoundingClientRect` / `Range.getClientRects`.
+/// diagonal transform when `viewBox` is absent), unzoomed viewport extent
+/// `(vp_w, vp_h)` for `%` SVG lengths, and document viewport `(doc_vw, doc_vh)`
+/// for `vw`/`vh` CSS units. Also computes per-node bounding boxes in SVG user
+/// units for `getBoundingClientRect` / `Range.getClientRects`.
 pub fn compile_svg_with_fonts(
     tree: &DomTree,
     styles: &HashMap<NodeId, ComputedStyle>,
@@ -162,6 +171,7 @@ pub fn compile_svg_with_fonts(
     root: NodeId,
     user_scale: f32,
     viewport_size: (f32, f32),
+    doc_viewport: (f32, f32),
 ) -> SvgRender {
     let view_box = tree
         .with_node(root, |n| n.get_attribute("viewBox").map(str::to_string))
@@ -198,6 +208,7 @@ pub fn compile_svg_with_fonts(
         stroke_w: None,
         dash: None,
         view_box_extent: Some(extent),
+        doc_vp: doc_viewport,
         font_size: root_fs,
         bold: root_cs
             .and_then(|s| s.font_weight)
@@ -233,6 +244,8 @@ struct Ctx {
     /// viewBox (w, h) in user units — percentage CSS transforms resolve
     /// against it (the svg referencing model's only size truth).
     view_box_extent: Option<(f32, f32)>,
+    /// Document layout viewport `(vw, vh)` for CSS viewport-percentage units (`vw`/`vh`).
+    doc_vp: (f32, f32),
     font_size: f32,
     bold: bool,
     /// Accumulated group `opacity` (ancestor product). SVG composites a
@@ -359,9 +372,10 @@ fn walk(
         mul(&ctx.m, &tf)
     };
     let mut view_box_extent = ctx.view_box_extent;
+    let (vb_w, vb_h) = view_box_extent.unwrap_or((0.0, 0.0));
     if id != root && tag == "svg" {
-        let nx = attr_f(tree, id, "x").unwrap_or(0.0);
-        let ny = attr_f(tree, id, "y").unwrap_or(0.0);
+        let nx = geom::attr_len_vp(tree, id, "x", vb_w, ctx.doc_vp, ctx.font_size).unwrap_or(0.0);
+        let ny = geom::attr_len_vp(tree, id, "y", vb_h, ctx.doc_vp, ctx.font_size).unwrap_or(0.0);
         if nx != 0.0 || ny != 0.0 {
             m = mul(&m, &[1.0, 0.0, 0.0, 1.0, nx, ny]);
         }
@@ -370,8 +384,10 @@ fn walk(
             .flatten()
             .and_then(|v| parse_view_box(&v))
         {
-            let nw = attr_f(tree, id, "width").unwrap_or(vw);
-            let nh = attr_f(tree, id, "height").unwrap_or(vh);
+            let nw =
+                geom::attr_len_vp(tree, id, "width", vb_w, ctx.doc_vp, ctx.font_size).unwrap_or(vw);
+            let nh = geom::attr_len_vp(tree, id, "height", vb_h, ctx.doc_vp, ctx.font_size)
+                .unwrap_or(vh);
             if nw > 0.0 && nh > 0.0 {
                 let s = (nw / vw).min(nh / vh);
                 let ox = (nw - vw * s) / 2.0 - vx * s;
@@ -469,6 +485,7 @@ fn walk(
         stroke_w,
         dash: dash.clone().or(ctx.dash),
         view_box_extent,
+        doc_vp: ctx.doc_vp,
         font_size,
         bold,
         opacity: ctx.opacity * group_op,
@@ -520,15 +537,16 @@ fn walk(
     } else {
         None
     };
+    let (cur_vb_w, cur_vb_h) = view_box_extent.unwrap_or((0.0, 0.0));
+    let cur_fs = attr_fs.or(unzoomed_cs_fs).unwrap_or(ctx.font_size);
+    let len_x = |name: &str| geom::attr_len_vp(tree, id, name, cur_vb_w, ctx.doc_vp, cur_fs);
+    let len_y = |name: &str| geom::attr_len_vp(tree, id, name, cur_vb_h, ctx.doc_vp, cur_fs);
     let bbox: Option<[f32; 4]> = match tag.as_str() {
         "rect" => {
-            let (x, y) = (
-                attr_f(tree, id, "x").unwrap_or(0.0),
-                attr_f(tree, id, "y").unwrap_or(0.0),
-            );
+            let (x, y) = (len_x("x").unwrap_or(0.0), len_y("y").unwrap_or(0.0));
             let (w, h) = (
-                attr_f(tree, id, "width").unwrap_or(0.0),
-                attr_f(tree, id, "height").unwrap_or(0.0),
+                len_x("width").unwrap_or(0.0),
+                len_y("height").unwrap_or(0.0),
             );
             if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
                 if let Some(idx) = box_slot {
@@ -536,8 +554,8 @@ fn walk(
                 }
                 return None;
             }
-            let mut rx = attr_f(tree, id, "rx").unwrap_or(0.0);
-            let mut ry = attr_f(tree, id, "ry").unwrap_or(rx);
+            let mut rx = len_x("rx").unwrap_or(0.0);
+            let mut ry = len_y("ry").unwrap_or(rx);
             if ry == 0.0 && rx > 0.0 {
                 ry = rx;
             }
@@ -574,18 +592,13 @@ fn walk(
             bb
         }
         "circle" | "ellipse" => {
-            let (cx, cy) = (
-                attr_f(tree, id, "cx").unwrap_or(0.0),
-                attr_f(tree, id, "cy").unwrap_or(0.0),
-            );
+            let (cx, cy) = (len_x("cx").unwrap_or(0.0), len_y("cy").unwrap_or(0.0));
             let (rx, ry) = if tag == "circle" {
-                let r = attr_f(tree, id, "r").unwrap_or(0.0);
+                let r =
+                    geom::attr_len_vp(tree, id, "r", pct_diag, ctx.doc_vp, cur_fs).unwrap_or(0.0);
                 (r, r)
             } else {
-                (
-                    attr_f(tree, id, "rx").unwrap_or(0.0),
-                    attr_f(tree, id, "ry").unwrap_or(0.0),
-                )
+                (len_x("rx").unwrap_or(0.0), len_y("ry").unwrap_or(0.0))
             };
             if rx <= 0.0 || ry <= 0.0 {
                 if let Some(idx) = box_slot {
@@ -695,26 +708,30 @@ fn walk(
             emit_markers(tree, id, markers, &all, sw, ops);
             bb
         }
-        "image" => geom::rect_box_mapped(tree, id, &m, view_box_extent).map(|(bb, loc)| {
-            if m[1] != 0.0 || m[2] != 0.0 {
-                node_local.insert(id, (loc, m));
-            }
-            bb
-        }),
+        "image" => geom::rect_box_mapped(tree, id, &m, view_box_extent, ctx.doc_vp, cur_fs).map(
+            |(bb, loc)| {
+                if m[1] != 0.0 || m[2] != 0.0 {
+                    node_local.insert(id, (loc, m));
+                }
+                bb
+            },
+        ),
         "foreignObject" => geom::layout_foreign_object(
             tree,
             styles,
             id,
             &m,
             view_box_extent,
+            ctx.doc_vp,
+            cur_fs,
             node_boxes,
             node_local,
         ),
         "use" => geom::href_fragment_id(tree, id)
             .and_then(|fid| geom::find_element_by_id(tree, &fid))
             .and_then(|target| {
-                let ux = attr_f(tree, id, "x").unwrap_or(0.0);
-                let uy = attr_f(tree, id, "y").unwrap_or(0.0);
+                let ux = len_x("x").unwrap_or(0.0);
+                let uy = len_y("y").unwrap_or(0.0);
                 let mut uctx = next.clone();
                 if ux != 0.0 || uy != 0.0 {
                     uctx.m = mul(&uctx.m, &[1.0, 0.0, 0.0, 1.0, ux, uy]);

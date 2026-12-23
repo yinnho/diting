@@ -1,12 +1,12 @@
 //! Pure geometry, margin parsing, layout-viewport, and ancestor clipping
 //! helpers split out of `intersection_api.rs` (Cluster 1 / god-file hygiene).
 
+use super::resize_observer::{PRIV_ROE_VALS, PRIV_ROS_VALS};
 use crate::webidl::core::convert::{boolean, dom_string, double, fail, throw_dom_exception};
 use crate::webidl::core::v8_util::{as_map, priv_set};
 use crate::webidl::core::value_families::{call_method, is_instance_of_global, object_create};
 use crate::webidl::cssom::font_presence::display_none_rust;
 use crate::webidl::fetch::blob_form::{call_global, get_prop, v8_str};
-use crate::webidl::streams::broadcast_channel::{PRIV_ROE_VALS, PRIV_ROS_VALS};
 use v8::{Local, PropertyAttribute};
 
 /// Parse and normalize one CSS margin token (`px`, `%`, or absolute CSS length
@@ -271,20 +271,39 @@ pub(crate) fn elem_overflow_clip_box_from_cs(
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
     let (bx, by, bw, bh) = rect_nums(scope, bcr);
     if ox_clips || oy_clips {
-        if let Some(g) = super::domcore_elem_box::query_client_offset_geom(scope, global, el, false)
+        let pad_box = if let Some(g) =
+            super::domcore_elem_box::query_client_offset_geom(scope, global, el, false)
         {
             let z = super::domcore_elem_box::query_node_css_zoom(scope, global, el);
-            return Some(ClipBox {
-                pos_fixed,
-                ox_clips,
-                oy_clips,
-                is_scroll_container,
-                x: bx + g[1] * z,
-                y: by + g[0] * z,
-                w: g[2] * z,
-                h: g[3] * z,
-            });
-        }
+            (bx + g[1] * z, by + g[0] * z, g[2] * z, g[3] * z)
+        } else {
+            (bx, by, bw, bh)
+        };
+        let ocm = cs_str(scope, cs, "overflowClipMargin");
+        let (x, y, w, h) = super::intersection_root::apply_overflow_clip_margin(
+            scope,
+            global,
+            el,
+            Some(cs),
+            bx,
+            by,
+            bw,
+            bh,
+            pad_box,
+            &ox,
+            &oy,
+            &ocm,
+        );
+        return Some(ClipBox {
+            pos_fixed,
+            ox_clips,
+            oy_clips,
+            is_scroll_container,
+            x,
+            y,
+            w,
+            h,
+        });
     }
     Some(ClipBox {
         pos_fixed,
@@ -332,40 +351,6 @@ pub(crate) fn flat_tree_parent<'s>(
     pn.get(scope, hk.into())
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .filter(|h| !h.strict_equals(node.into()))
-}
-
-/// True iff `node` is a strict shadow-including descendant of `ancestor`
-/// (returns `false` when `node === ancestor`, per W3C IO §3.2.8).
-pub(crate) fn is_shadow_including_descendant(
-    scope: &mut v8::PinScope<'_, '_>,
-    node: Local<'_, v8::Object>,
-    ancestor: Local<'_, v8::Object>,
-) -> bool {
-    if node.strict_equals(ancestor.into()) {
-        return false;
-    }
-    let pnk = v8::String::new(scope, "parentNode").unwrap();
-    let hk = v8::String::new(scope, "host").unwrap();
-    let mut cur = node
-        .get(scope, pnk.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    for _ in 0..4096 {
-        let Some(p) = cur else {
-            return false;
-        };
-        if p.strict_equals(ancestor.into()) {
-            return true;
-        }
-        let next = p
-            .get(scope, pnk.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .or_else(|| {
-                p.get(scope, hk.into())
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            });
-        cur = next.filter(|n| !n.strict_equals(p.into()));
-    }
-    false
 }
 
 /// True iff `el` is connected to an active document (not detached and not in a
@@ -431,37 +416,9 @@ pub(crate) fn snap_margin_collapse(lo: f64, hi: f64) -> (f64, f64) {
     }
 }
 
-pub(crate) struct RootClipContext<'s> {
-    pub root_el: Option<Local<'s, v8::Object>>,
-    pub root_has_box: bool,
-    /// `rootBounds` after `rootMargin` (reported on `IntersectionObserverEntry.rootBounds`).
-    pub rb_x0: f64,
-    pub rb_y0: f64,
-    pub rb_x1: f64,
-    pub rb_y1: f64,
-    /// Intersection clip rect after `rootMargin` + root `scrollMargin` (used for clipping).
-    pub clip_x0: f64,
-    pub clip_y0: f64,
-    pub clip_x1: f64,
-    pub clip_y1: f64,
-    pub scroll_margin: String,
-}
-
-pub(crate) struct TargetGeom {
-    pub active: bool,
-    pub rx: f64,
-    pub ry: f64,
-    pub rw: f64,
-    pub rh: f64,
-    pub ix0: f64,
-    pub iy0: f64,
-    pub iw: f64,
-    pub ih: f64,
-    pub overlaps: bool,
-    pub ratio: f64,
-    pub zero_root_bounds: bool,
-    pub used_iframe: bool,
-}
+pub(crate) use super::intersection_root::{
+    build_root_clip_context, RootClipContext, RootKind, TargetGeom,
+};
 
 pub(crate) fn evaluate_target_intersection(
     scope: &mut v8::PinScope<'_, '_>,
@@ -485,8 +442,34 @@ pub(crate) fn evaluate_target_intersection(
             overlaps: false,
             ratio: 0.0,
             zero_root_bounds: true,
+            null_root_bounds: false,
             used_iframe: false,
         };
+    }
+
+    if let RootKind::Document(root_doc) = root_ctx.root_kind {
+        let same_doc = super::intersection_root::doc_of_node(scope, to)
+            .is_some_and(|td| td.strict_equals(root_doc.into()));
+        if !same_doc {
+            // W3C IO §3.2.8: explicit Document root observing a target in a
+            // different document produces an all-zero non-intersecting entry.
+            return TargetGeom {
+                active: true,
+                rx: 0.0,
+                ry: 0.0,
+                rw: 0.0,
+                rh: 0.0,
+                ix0: 0.0,
+                iy0: 0.0,
+                iw: 0.0,
+                ih: 0.0,
+                overlaps: false,
+                ratio: 0.0,
+                zero_root_bounds: true,
+                null_root_bounds: false,
+                used_iframe: true,
+            };
+        }
     }
 
     if super::intersection_proj::needs_iframe_projection(scope, global, root_ctx, to) {
@@ -496,9 +479,9 @@ pub(crate) fn evaluate_target_intersection(
         );
     }
 
-    let in_root_tree = root_ctx
-        .root_el
-        .is_none_or(|r| is_shadow_including_descendant(scope, to, r));
+    let in_root_tree = root_ctx.root_el.is_none_or(|r| {
+        super::intersection_root::is_in_containing_block_chain(scope, global, to, r)
+    });
     let has_box = root_ctx.root_has_box && !cache.has_display_none_chain(scope, global, to);
     if !has_box {
         return TargetGeom {
@@ -514,11 +497,14 @@ pub(crate) fn evaluate_target_intersection(
             overlaps: false,
             ratio: 0.0,
             zero_root_bounds: true,
+            null_root_bounds: false,
             used_iframe: false,
         };
     }
 
     let (rx, ry, rw, rh) = cache.bcr(scope, to);
+    let (rx, ry, rw, rh) =
+        super::intersection_root::expand_svg_stroke_rect(scope, global, to, rx, ry, rw, rh);
     if !in_root_tree {
         return TargetGeom {
             active: true,
@@ -533,6 +519,7 @@ pub(crate) fn evaluate_target_intersection(
             overlaps: false,
             ratio: 0.0,
             zero_root_bounds: false,
+            null_root_bounds: false,
             used_iframe: false,
         };
     }
@@ -552,6 +539,7 @@ pub(crate) fn evaluate_target_intersection(
             overlaps: false,
             ratio: 0.0,
             zero_root_bounds: false,
+            null_root_bounds: false,
             used_iframe: false,
         };
     }
@@ -563,7 +551,7 @@ pub(crate) fn evaluate_target_intersection(
 
     if let Some(ref cp_raw) = tstyle.clip_path {
         if let Some((px0, py0, px1, py1)) =
-            super::intersection_proj::parse_clip_path_bbox(cp_raw, rx, ry, rw, rh)
+            super::intersection_proj::parse_clip_path_bbox_for_el(scope, to, cp_raw, rx, ry, rw, rh)
         {
             ix0 = ix0.max(px0);
             iy0 = iy0.max(py0);
@@ -573,7 +561,9 @@ pub(crate) fn evaluate_target_intersection(
     }
 
     if !tstyle.pos_fixed || root_ctx.root_el.is_some() {
-        if let Some(first_anc) = flat_tree_parent(scope, to) {
+        if let Some(first_anc) =
+            super::intersection_root::containing_block_parent(scope, global, to)
+        {
             match cache.eval_ancestor_chain_clip(
                 scope,
                 global,
@@ -598,13 +588,15 @@ pub(crate) fn evaluate_target_intersection(
     let iw = if overlaps { (ix1 - ix0).max(0.0) } else { 0.0 };
     let ih = if overlaps { (iy1 - iy0).max(0.0) } else { 0.0 };
     let area = rw * rh;
+    let eps_x = (rw * 1e-4).min(0.05);
+    let eps_y = (rh * 1e-4).min(0.05);
     let ratio = if !overlaps {
         0.0
     } else if area <= 0.0
-        || ((ix0 - rx).abs() < 0.05
-            && (ix1 - (rx + rw)).abs() < 0.05
-            && (iy0 - ry).abs() < 0.05
-            && (iy1 - (ry + rh)).abs() < 0.05)
+        || ((ix0 - rx).abs() <= eps_x
+            && (ix1 - (rx + rw)).abs() <= eps_x
+            && (iy0 - ry).abs() <= eps_y
+            && (iy1 - (ry + rh)).abs() <= eps_y)
     {
         1.0
     } else {
@@ -624,7 +616,8 @@ pub(crate) fn evaluate_target_intersection(
         overlaps,
         ratio,
         zero_root_bounds: false,
-        used_iframe: false,
+        null_root_bounds: false,
+        used_iframe: root_ctx.root_doc.is_some(),
     }
 }
 
@@ -752,94 +745,6 @@ pub(crate) fn parse_io_init<'s>(
         thresholds,
         track_visibility,
     })
-}
-
-pub(crate) fn build_root_clip_context<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    st: Local<'_, v8::Object>,
-    cache: &mut super::intersection_api::IoPassCache,
-) -> RootClipContext<'s> {
-    let (vw, vh) = cache.viewport(scope, global);
-    let root_k = v8::String::new(scope, "root").unwrap();
-    let root_el = st
-        .get(scope, root_k.into())
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .filter(|o| is_instance_of_global(scope, global, (*o).into(), "Element"));
-    let root_has_box = root_el.is_none_or(|el| {
-        is_target_in_active_document(scope, el) && !cache.has_display_none_chain(scope, global, el)
-    });
-    if !root_has_box {
-        return RootClipContext {
-            root_el,
-            root_has_box: false,
-            rb_x0: 0.0,
-            rb_y0: 0.0,
-            rb_x1: 0.0,
-            rb_y1: 0.0,
-            clip_x0: 0.0,
-            clip_y0: 0.0,
-            clip_x1: 0.0,
-            clip_y1: 0.0,
-            scroll_margin: String::new(),
-        };
-    }
-    let root_cs = root_el.and_then(|el| {
-        call_global(scope, global, "getComputedStyle", &[el.into()])
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    });
-    let root_cb = root_el
-        .zip(root_cs)
-        .and_then(|(el, cs)| elem_overflow_clip_box_from_cs(scope, global, el, cs));
-    let (rb_x, rb_y, rb_w, rb_h) = root_cb
-        .map(|cb| (cb.x, cb.y, cb.w, cb.h))
-        .unwrap_or((0.0, 0.0, vw, vh));
-    let rmk = v8::String::new(scope, "rootMargin").unwrap();
-    let rm_str = st
-        .get(scope, rmk.into())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let (mt, mr, mb, ml) = parse_margin_px(&rm_str, rb_w, rb_h);
-    let (mut rb_x0, mut rb_x1) = snap_margin_collapse(rb_x - ml, rb_x + rb_w + mr);
-    let (mut rb_y0, mut rb_y1) = snap_margin_collapse(rb_y - mt, rb_y + rb_h + mb);
-    if let Some(cs) = root_cs {
-        if let Some((px0, py0, px1, py1)) =
-            super::intersection_proj::elem_clip_path_bbox_from_cs(scope, cs, rb_x, rb_y, rb_w, rb_h)
-        {
-            rb_x0 = rb_x0.max(px0 - ml);
-            rb_x1 = rb_x1.min(px1 + mr);
-            rb_y0 = rb_y0.max(py0 - mt);
-            rb_y1 = rb_y1.min(py1 + mb);
-        }
-    }
-
-    let smk = v8::String::new(scope, "scrollMargin").unwrap();
-    let sm_str = st
-        .get(scope, smk.into())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    let root_is_scroller = root_el.is_none() || root_cb.is_some_and(|cb| cb.is_scroll_container);
-    let (clip_x0, clip_x1, clip_y0, clip_y1) = if root_is_scroller {
-        let (smt, smr, smb, sml) = parse_margin_px(&sm_str, rb_w, rb_h);
-        let (cx0, cx1) = snap_margin_collapse(rb_x0 - sml, rb_x1 + smr);
-        let (cy0, cy1) = snap_margin_collapse(rb_y0 - smt, rb_y1 + smb);
-        (cx0, cx1, cy0, cy1)
-    } else {
-        (rb_x0, rb_x1, rb_y0, rb_y1)
-    };
-    RootClipContext {
-        root_el,
-        root_has_box: true,
-        rb_x0,
-        rb_y0,
-        rb_x1,
-        rb_y1,
-        clip_x0,
-        clip_y0,
-        clip_x1,
-        clip_y1,
-        scroll_margin: sm_str,
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1171,6 +1076,39 @@ fn mk_frozen_ro_size<'s>(
         }
     }
     arr.into()
+}
+
+/// Read-only check for W3C Resize Observer §4.2 ("gather active observations"):
+/// returns true iff `target`'s observed box size differs from `_sent` without
+/// mutating `_sent` (skipped targets must retain their previous reported size).
+pub(crate) fn is_resize_target_changed(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    sent: Option<Local<v8::Object>>,
+    boxes: Option<Local<v8::Object>>,
+    target: Local<v8::Object>,
+    cache: &mut RoPassCache,
+) -> bool {
+    let m = measure_resize_target(scope, global, target, cache);
+    let box_mode = boxes
+        .and_then(as_map)
+        .and_then(|map| map.get(scope, target.into()))
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| "content-box".to_string());
+    let key = match box_mode.as_str() {
+        "border-box" => format!("b:{:.4}x{:.4}", m.b_inl, m.b_blk),
+        "device-pixel-content-box" => format!("d:{}x{}", m.dp_inl, m.dp_blk),
+        _ => format!("c:{:.4}x{:.4}", m.c_inl, m.c_blk),
+    };
+    if let Some(map) = sent.and_then(as_map) {
+        if let Some(prev) = map.get(scope, target.into()) {
+            if prev.is_string() && prev.to_rust_string_lossy(scope) == key {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 pub(crate) fn build_resize_entry<'s>(

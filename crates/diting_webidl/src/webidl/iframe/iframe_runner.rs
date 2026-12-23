@@ -623,7 +623,19 @@ fn finish_srcdoc_load(
         let _ = priv_call(tc, global, b"diting#g:frameEvent", &[nk.into(), el.into()]);
     }
     if let Some(ev_ctor) = ev_ctor {
-        dispatch_frame_event(scope, ev_ctor, el, "load", false);
+        let owner_win = super::iframe_origin::parent_frame_el(scope, el)
+            .and_then(|pfe| prop_obj(scope, pfe, "_iframeWin"));
+        if let Some(ow) = owner_win {
+            let is_xo = super::iframe_context::is_win_xo_or_sb(scope, ow);
+            let saved = super::iframe_nav::swap_incumbent_window(scope, global, ow.into());
+            {
+                let _xo_guard = crate::realm_state::enter_xo_child_guard(scope, is_xo);
+                dispatch_frame_event(scope, ev_ctor, el, "load", false);
+            }
+            super::iframe_nav::restore_incumbent_window(scope, global, saved);
+        } else {
+            dispatch_frame_event(scope, ev_ctor, el, "load", false);
+        }
     }
 }
 

@@ -304,9 +304,9 @@ pub struct ComputedStyle {
     /// `column-count`. `None` is `auto`. `Some(n)` is an integer ≥ 1.
     pub column_count: Option<u32>,
     pub column_span: Option<ColumnSpan>,
-    pub animation_timeline: Option<String>,
-    pub animation_range_start: Option<String>,
-    pub animation_range_end: Option<String>,
+    pub animation_timeline: Option<Box<str>>,
+    pub animation_range_start: Option<Box<str>>,
+    pub animation_range_end: Option<Box<str>>,
     pub background_position_x: Option<String>,
     pub background_position_y: Option<String>,
     /// Track list (px / rem / fr / auto / minmax). `None` = not declared.
@@ -568,6 +568,25 @@ pub struct ComputedStyle {
     /// descendants when listing `transform`/`perspective`/`filter`/`backdrop-filter`/`contain`
     /// (CSS Will Change Level 1 §2.2), non-inherited.
     pub will_change_cb: bool,
+    /// `transform-style: preserve-3d` (CSS Transforms L2), non-inherited.
+    pub transform_style_preserve_3d: bool,
+    /// Rare non-inherited raw computed spellings (`contain`, `will-change`,
+    /// `overflow-clip-margin`) boxed off the hot `ComputedStyle` struct.
+    pub rare_layout: Option<Box<RareLayoutStrings>>,
+}
+
+/// Boxed storage for rare non-inherited string-valued layout/containment properties.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RareLayoutStrings {
+    pub contain_raw: Option<String>,
+    pub will_change: Option<String>,
+    pub overflow_clip_margin: Option<String>,
+}
+
+impl ComputedStyle {
+    pub fn rare_layout_mut(&mut self) -> &mut RareLayoutStrings {
+        self.rare_layout.get_or_insert_with(Default::default)
+    }
 }
 
 impl ComputedStyle {
@@ -581,19 +600,22 @@ impl ComputedStyle {
             .filter(|_| self.webkit_box.is_some() && self.webkit_box_vertical)
     }
 
-    /// css-overflow-3 §3.1 pair rule: when one axis is `visible` and the
-    /// other is not, the visible side computes to `auto`. Chrome reports the
-    /// coerced pair (body{overflow-x:hidden} → y reads "auto"), so the
-    /// getComputedStyle face and the internal consumers both read through
-    /// this.
+    /// css-overflow-3 §3.1 pair rule: if one axis is neither `visible` nor
+    /// `clip`, `visible` computes to `auto` and `clip` computes to `hidden`.
+    /// Pairing `visible` with `clip` keeps both axes uncoerced.
     pub fn resolved_overflow(&self) -> (Overflow, Overflow) {
         let x = self.overflow_x.unwrap_or(Overflow::Visible);
         let y = self.overflow_y.unwrap_or(Overflow::Visible);
-        match (x, y) {
-            (Overflow::Visible, o) if o != Overflow::Visible => (Overflow::Auto, o),
-            (o, Overflow::Visible) if o != Overflow::Visible => (o, Overflow::Auto),
-            pair => pair,
+        let is_vis_or_clip = |o: Overflow| matches!(o, Overflow::Visible | Overflow::Clip);
+        if is_vis_or_clip(x) && is_vis_or_clip(y) {
+            return (x, y);
         }
+        let coerce = |o: Overflow| match o {
+            Overflow::Visible => Overflow::Auto,
+            Overflow::Clip => Overflow::Hidden,
+            other => other,
+        };
+        (coerce(x), coerce(y))
     }
 
     /// The single-value merge the coarse internal consumers classify with
@@ -819,6 +841,7 @@ impl ComputedStyle {
         self.outline_offset = None;
         self.pointer_events_none = false;
         self.pointer_events_bounding_box = false;
+        self.rare_layout = None;
         self.custom = Default::default();
         self.raw_custom_with_var = None;
         if let Some(pair) = self.pseudos.as_mut() {
@@ -1011,12 +1034,15 @@ impl ComputedStyle {
             contain_layout,
             contain_paint,
             will_change_cb,
+            transform_style_preserve_3d,
+            rare_layout: _,
         } = self;
 
         hash_opt_disc(display, h);
         contain_layout.hash(h);
         contain_paint.hash(h);
         will_change_cb.hash(h);
+        transform_style_preserve_3d.hash(h);
         display_from_ua.hash(h);
         display_inline_flex.hash(h);
         display_inline_grid.hash(h);

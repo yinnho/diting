@@ -177,12 +177,58 @@ pub(super) fn href_fragment_id(tree: &DomTree, id: NodeId) -> Option<String> {
     (!frag.is_empty()).then(|| frag.to_string())
 }
 
-/// Parse an SVG coordinate/dimension attribute with optional `%` against `pct_base`.
-pub(super) fn attr_len_pct(tree: &DomTree, id: NodeId, name: &str, pct_base: f32) -> Option<f32> {
+/// Parse an SVG length supporting bare numbers, `px`, `%`, `em`, `rem`,
+/// `vw`, `vh`, `vmin`, and `vmax`.
+pub(super) fn parse_svg_len_vp(
+    raw: &str,
+    pct_base: f32,
+    doc_vp: (f32, f32),
+    font_size: f32,
+) -> Option<f32> {
+    let s = raw.trim();
+    if let Some(p) = s.strip_suffix('%') {
+        let v = p.trim().parse::<f32>().ok()?;
+        let out = v * pct_base / 100.0;
+        return (v.is_finite() && out.is_finite()).then_some(out);
+    }
+    let low = s.to_ascii_lowercase();
+    let val = if let Some(n) = low.strip_suffix("vmin") {
+        n.trim()
+            .parse::<f32>()
+            .ok()
+            .map(|v| v * doc_vp.0.min(doc_vp.1) / 100.0)
+    } else if let Some(n) = low.strip_suffix("vmax") {
+        n.trim()
+            .parse::<f32>()
+            .ok()
+            .map(|v| v * doc_vp.0.max(doc_vp.1) / 100.0)
+    } else if let Some(n) = low.strip_suffix("vw") {
+        n.trim().parse::<f32>().ok().map(|v| v * doc_vp.0 / 100.0)
+    } else if let Some(n) = low.strip_suffix("vh") {
+        n.trim().parse::<f32>().ok().map(|v| v * doc_vp.1 / 100.0)
+    } else if let Some(n) = low.strip_suffix("rem") {
+        n.trim().parse::<f32>().ok().map(|v| v * 16.0)
+    } else if let Some(n) = low.strip_suffix("em") {
+        n.trim().parse::<f32>().ok().map(|v| v * font_size)
+    } else {
+        strip_single_px_suffix(s).trim().parse::<f32>().ok()
+    }?;
+    val.is_finite().then_some(val)
+}
+
+/// Parse an SVG coordinate/dimension attribute with optional `%` or CSS viewport/font units.
+pub(super) fn attr_len_vp(
+    tree: &DomTree,
+    id: NodeId,
+    name: &str,
+    pct_base: f32,
+    doc_vp: (f32, f32),
+    font_size: f32,
+) -> Option<f32> {
     let raw = tree
         .with_node(id, |n| n.get_attribute(name).map(str::to_string))
         .flatten()?;
-    parse_svg_len_pct(&raw, pct_base)
+    parse_svg_len_vp(&raw, pct_base, doc_vp, font_size)
 }
 
 /// Compute mapped bounding box (and optional pre-transform local box) for a
@@ -192,12 +238,14 @@ pub(super) fn rect_box_mapped(
     id: NodeId,
     m: &[f32; 6],
     view_box_extent: Option<(f32, f32)>,
+    doc_vp: (f32, f32),
+    font_size: f32,
 ) -> Option<([f32; 4], [f32; 4])> {
     let (vb_w, vb_h) = view_box_extent.unwrap_or((0.0, 0.0));
-    let x = attr_len_pct(tree, id, "x", vb_w).unwrap_or(0.0);
-    let y = attr_len_pct(tree, id, "y", vb_h).unwrap_or(0.0);
-    let w = attr_len_pct(tree, id, "width", vb_w).unwrap_or(0.0);
-    let h = attr_len_pct(tree, id, "height", vb_h).unwrap_or(0.0);
+    let x = attr_len_vp(tree, id, "x", vb_w, doc_vp, font_size).unwrap_or(0.0);
+    let y = attr_len_vp(tree, id, "y", vb_h, doc_vp, font_size).unwrap_or(0.0);
+    let w = attr_len_vp(tree, id, "width", vb_w, doc_vp, font_size).unwrap_or(0.0);
+    let h = attr_len_vp(tree, id, "height", vb_h, doc_vp, font_size).unwrap_or(0.0);
     if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
         return None;
     }
@@ -219,10 +267,13 @@ pub(super) fn layout_foreign_object(
     id: NodeId,
     m: &[f32; 6],
     view_box_extent: Option<(f32, f32)>,
+    doc_vp: (f32, f32),
+    font_size: f32,
     node_boxes: &mut Vec<(NodeId, [f32; 4])>,
     node_local: &mut HashMap<NodeId, ([f32; 4], [f32; 6])>,
 ) -> Option<[f32; 4]> {
-    let (fo_bb, [fx, fy, fw, fh]) = rect_box_mapped(tree, id, m, view_box_extent)?;
+    let (fo_bb, [fx, fy, fw, fh]) =
+        rect_box_mapped(tree, id, m, view_box_extent, doc_vp, font_size)?;
     if m[1] != 0.0 || m[2] != 0.0 {
         node_local.insert(id, ([fx, fy, fw, fh], *m));
     }
@@ -234,6 +285,7 @@ pub(super) fn layout_foreign_object(
             _ => None,
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn walk_fo_html(
         tree: &DomTree,
         styles: &HashMap<NodeId, ComputedStyle>,
@@ -243,6 +295,8 @@ pub(super) fn layout_foreign_object(
         pw: f32,
         ph: f32,
         m: &[f32; 6],
+        doc_vp: (f32, f32),
+        font_size: f32,
         node_boxes: &mut Vec<(NodeId, [f32; 4])>,
         node_local: &mut HashMap<NodeId, ([f32; 4], [f32; 6])>,
         depth: usize,
@@ -276,8 +330,12 @@ pub(super) fn layout_foreign_object(
                 .unwrap_or(0.0);
             let cw = cs
                 .and_then(|s| resolve_dim(&s.width, pw))
+                .or_else(|| attr_len_vp(tree, child, "width", pw, doc_vp, font_size))
                 .unwrap_or((pw - ml - mr).max(0.0));
-            let ch = cs.and_then(|s| resolve_dim(&s.height, ph)).unwrap_or(0.0);
+            let ch = cs
+                .and_then(|s| resolve_dim(&s.height, ph))
+                .or_else(|| attr_len_vp(tree, child, "height", ph, doc_vp, font_size))
+                .unwrap_or(0.0);
             let cx = px + ml;
             let cy = cursor_y + mt;
             if cw > 0.0 && ch > 0.0 {
@@ -289,9 +347,10 @@ pub(super) fn layout_foreign_object(
                 ];
                 if let Some(bb) = pts_bbox(&corners) {
                     node_boxes.push((child, bb));
-                    if m[1] != 0.0 || m[2] != 0.0 {
-                        node_local.insert(child, ([cx, cy, cw, ch], *m));
-                    }
+                    // Always record pre-viewBox local CSS box for hosted
+                    // foreignObject children (e.g. `<svg id="foreign-svg">`
+                    // observed by ResizeObserver).
+                    node_local.insert(child, ([cx, cy, cw, ch], *m));
                 }
             }
             walk_fo_html(
@@ -303,6 +362,8 @@ pub(super) fn layout_foreign_object(
                 cw,
                 if ch > 0.0 { ch } else { ph },
                 m,
+                doc_vp,
+                font_size,
                 node_boxes,
                 node_local,
                 depth + 1,
@@ -311,7 +372,7 @@ pub(super) fn layout_foreign_object(
         }
     }
     walk_fo_html(
-        tree, styles, id, fx, fy, fw, fh, m, node_boxes, node_local, 0,
+        tree, styles, id, fx, fy, fw, fh, m, doc_vp, font_size, node_boxes, node_local, 0,
     );
     Some(fo_bb)
 }

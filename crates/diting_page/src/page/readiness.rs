@@ -1453,10 +1453,10 @@ mod tests {
                 list.appendChild(item);\
                 ro.observe(item);\
               }\
-              Promise.resolve().then(() => {\
+              requestAnimationFrame(() => requestAnimationFrame(() => {\
                 ro.disconnect();\
                 ro.observe(list);\
-              });\
+              }));\
               setTimeout(() => {\
                 document.getElementById('delayed-mount').textContent = 'HydratedAfter450ms';\
               }, 450);\

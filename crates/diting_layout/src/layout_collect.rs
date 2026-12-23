@@ -156,6 +156,7 @@ fn run_collect_pass(
         baseline_shifts: &solved.baseline_shifts,
         collapsed_edges: &solved.collapsed_edges,
         viewport_width,
+        viewport_height: solved.viewport_height,
         collect_paint,
         record_abs_by_node: collect_paint || !solved.flattened.is_empty(),
     };

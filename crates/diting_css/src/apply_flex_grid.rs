@@ -769,8 +769,13 @@ pub(crate) fn apply_flex_grid(
             if !ok {
                 return Some(false);
             }
-            style.animation_timeline =
-                Some(trimmed.split_whitespace().collect::<Vec<_>>().join(" "));
+            style.animation_timeline = Some(
+                trimmed
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .into_boxed_str(),
+            );
             true
         }
         "animation-range-start" | "animation-range-end" => {
@@ -812,9 +817,9 @@ pub(crate) fn apply_flex_grid(
                     .join(" ")
             };
             if name == "animation-range-start" {
-                style.animation_range_start = Some(spelled);
+                style.animation_range_start = Some(spelled.into_boxed_str());
             } else {
-                style.animation_range_end = Some(spelled);
+                style.animation_range_end = Some(spelled.into_boxed_str());
             }
             true
         }
