@@ -1274,4 +1274,101 @@ mod starve_zero_progress_tests {
         );
         diting::route_table::note_direct("[::1]", true);
     }
+
+    #[tokio::test]
+    async fn direct_pdf_fetch_reuses_downloaded_bytes_without_duplicate_get() {
+        let _net = net_env_guard();
+        let text_body = "Attention Is All You Need — Diting single-GET PDF reuse test. ".repeat(6);
+        let stream = format!("BT /F1 12 Tf ({text_body}) Tj ET");
+        let pdf = format!(
+            "%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+             2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+             3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n\
+             4 0 obj\n<< /Length {} >>\nstream\n{}\nendstream\nendobj\n\
+             5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n\
+             trailer\n<< /Root 1 0 R >>\n%%EOF\n",
+            stream.len(),
+            stream
+        )
+        .into_bytes();
+
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = std::sync::Arc::clone(&hits);
+        let pdf_srv = pdf.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let h = std::sync::Arc::clone(&hits_srv);
+                let body = pdf_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                });
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{port}/paper.pdf");
+
+        // 1. Browser tier: navigation captures raw PDF bytes and extracts text with 1 GET.
+        let req_browser: FetchRequest = serde_json::from_value(serde_json::json!({
+            "url": url,
+            "format": "markdown",
+            "render_tier": "browser",
+            "sanitize": false,
+            "auto_bypass_challenge": false
+        }))
+        .unwrap();
+        let resp_browser = crate::render::smart_fetch(req_browser)
+            .await
+            .expect("browser-tier PDF fetch must succeed");
+        assert!(
+            resp_browser
+                .content
+                .contains("Diting single-GET PDF reuse test"),
+            "unexpected browser PDF content: {:?}",
+            resp_browser.content
+        );
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "browser-tier PDF fetch must not re-download the PDF"
+        );
+
+        // 2. Auto tier (Tier 1 HTTP): extracts directly without V8 or a second GET.
+        let req_auto: FetchRequest = serde_json::from_value(serde_json::json!({
+            "url": url,
+            "format": "markdown",
+            "render_tier": "auto",
+            "sanitize": false,
+            "auto_bypass_challenge": false
+        }))
+        .unwrap();
+        let resp_auto = crate::render::smart_fetch(req_auto)
+            .await
+            .expect("auto-tier PDF fetch must succeed");
+        assert_eq!(resp_auto.tier, Some("http"));
+        assert!(
+            resp_auto
+                .content
+                .contains("Diting single-GET PDF reuse test"),
+            "unexpected auto PDF content: {:?}",
+            resp_auto.content
+        );
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "auto-tier PDF fetch must issue exactly one HTTP GET"
+        );
+
+        server.abort();
+    }
 }

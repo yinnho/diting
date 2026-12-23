@@ -55,6 +55,7 @@ pub use fetch::{do_click, do_eval, do_fetch};
 pub use fetch::{
     do_click_async, do_eval_async, do_fetch_async, do_fetch_with_prefetch_async, FetchWaitUntil,
 };
+pub(crate) use fetch_documents::extract_binary_document_bytes;
 #[cfg(test)]
 pub(crate) use fetch_facts::parse_layout_facts;
 #[cfg(all(test, feature = "screenshot"))]

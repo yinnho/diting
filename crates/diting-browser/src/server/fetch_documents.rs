@@ -6,6 +6,24 @@
 use crate::FetchRequest;
 use std::sync::Arc;
 
+/// Extract readable text from already-downloaded PDF or DOCX bytes via the
+/// built-in salvage extractors. Returns `None` when the magic bytes do not
+/// match or when extraction yields fewer than 200 trimmed bytes.
+pub(crate) fn extract_binary_document_bytes(bytes: &[u8]) -> Option<String> {
+    let text = if bytes.starts_with(b"%PDF") {
+        crate::server::pdf_text::pdf_to_text(bytes)
+    } else if bytes.starts_with(b"PK\x03\x04") {
+        crate::server::docx_text::docx_to_text(bytes)
+    } else {
+        None
+    }?;
+    // A parse that yielded soup or nothing is not an answer.
+    if text.trim().len() < 200 {
+        return None;
+    }
+    Some(text)
+}
+
 /// Byte-fetch a binary document (PDF / DOCX) and pull its text out with the
 /// salvage extractor ([`crate::server::pdf_text`]). `None` on any failure —
 /// the caller then keeps the binary-document refusal, so a parser miss
@@ -52,18 +70,7 @@ pub(super) async fn binary_document_text(
     if resp.status != 200 {
         return None;
     }
-    let text = if resp.body.starts_with(b"%PDF") {
-        crate::server::pdf_text::pdf_to_text(&resp.body)
-    } else if resp.body.starts_with(b"PK\x03\x04") {
-        crate::server::docx_text::docx_to_text(&resp.body)
-    } else {
-        None
-    }?;
-    // A parse that yielded soup or nothing is not an answer.
-    if text.trim().len() < 200 {
-        return None;
-    }
-    Some(text)
+    extract_binary_document_bytes(&resp.body)
 }
 
 /// Embedded-document splicer for text/markdown fetches: probes two families

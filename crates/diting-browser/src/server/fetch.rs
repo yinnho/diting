@@ -7,7 +7,9 @@
 use super::browser::run_on_local_runtime;
 use super::browser::{inject_cookies, run_on_local_runtime_async};
 use super::challenge::{maybe_bypass_byte_waf, maybe_bypass_challenge, ride_out_challenges};
-use super::fetch_documents::{binary_document_text, embedded_documents_text};
+use super::fetch_documents::{
+    binary_document_text, embedded_documents_text, extract_binary_document_bytes,
+};
 use super::fetch_facts::{parse_layout_facts, prefetch_resource_facts};
 use super::route_fallback::{
     effective_nav_ceiling_ms, nav_deadline_hit_before_commit, navigation_uses_direct,
@@ -487,14 +489,18 @@ async fn do_fetch_with_prefetch_inner(
             || content_type.contains("wordprocessingml")
             || content_type == "application/octet-stream")
         {
-            let total_budget_ms = req.timeout_ms.unwrap_or(30_000).clamp(1_000, 120_000);
-            let remaining = std::time::Duration::from_millis(
-                total_budget_ms.saturating_sub(started.elapsed().as_millis() as u64),
-            )
-            .max(std::time::Duration::from_millis(500));
-            if let Some(raw_text) =
-                binary_document_text(&req.url, req.use_proxy, remaining, false).await
-            {
+            let extracted = match page.inner.take_document_binary_body() {
+                Some(bytes) => extract_binary_document_bytes(&bytes),
+                None => {
+                    let total_budget_ms = req.timeout_ms.unwrap_or(30_000).clamp(1_000, 120_000);
+                    let remaining = std::time::Duration::from_millis(
+                        total_budget_ms.saturating_sub(started.elapsed().as_millis() as u64),
+                    )
+                    .max(std::time::Duration::from_millis(500));
+                    binary_document_text(&req.url, req.use_proxy, remaining, false).await
+                }
+            };
+            if let Some(raw_text) = extracted {
                 let (sanitized, sanitize_report) = if req.sanitize {
                     let (clean, report) = crate::sanitize::sanitize_text(&raw_text, &[]);
                     let report = if report.is_clean() {
@@ -618,9 +624,10 @@ async fn do_fetch_with_prefetch_inner(
         wait_until,
         diting::diting_browser::lifecycle::WaitUntil::DomContentLoaded
             | diting::diting_browser::lifecycle::WaitUntil::Load
+            | diting::diting_browser::lifecycle::WaitUntil::DomStable
             | diting::diting_browser::lifecycle::WaitUntil::NetworkIdle0
             | diting::diting_browser::lifecycle::WaitUntil::NetworkIdle2
-    );
+    ) || explicit_wait_ms.is_some();
     let content_budget = std::time::Duration::from_millis(
         deadline_ms.saturating_sub(started.elapsed().as_millis() as u64),
     );

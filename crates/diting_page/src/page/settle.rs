@@ -328,7 +328,12 @@ impl Page {
                 return;
             }
             if self.has_pending_navigation() {
-                if let Err(e) = self.process_pending_navigation().await {
+                let rem_ms = cap.saturating_duration_since(now).as_millis() as u64;
+                let prev_timeout = self.navigation_timeout_ms;
+                self.set_navigation_timeout(Some(rem_ms.max(500)));
+                let nav_res = self.process_pending_navigation().await;
+                self.set_navigation_timeout(prev_timeout);
+                if let Err(e) = nav_res {
                     tracing::warn!("wait_network_idle: JS navigation failed: {e}");
                 }
                 observed_activity_epoch = None;
@@ -531,7 +536,12 @@ impl Page {
                 return;
             }
             if self.has_pending_navigation() {
-                if let Err(e) = self.process_pending_navigation().await {
+                let rem_ms = cap.saturating_duration_since(now).as_millis() as u64;
+                let prev_timeout = self.navigation_timeout_ms;
+                self.set_navigation_timeout(Some(rem_ms.max(500)));
+                let nav_res = self.process_pending_navigation().await;
+                self.set_navigation_timeout(prev_timeout);
+                if let Err(e) = nav_res {
                     tracing::warn!("{}: JS navigation failed: {}", mode.label(), e);
                 }
                 saw_runtime_work = true;
@@ -632,7 +642,14 @@ impl Page {
             }
             let idle = self.settle_until_idle(step_ms).await;
             if self.has_pending_navigation() {
-                if let Err(e) = self.process_pending_navigation().await {
+                let rem_ms = cap
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .as_millis() as u64;
+                let prev_timeout = self.navigation_timeout_ms;
+                self.set_navigation_timeout(Some(rem_ms.max(500)));
+                let nav_res = self.process_pending_navigation().await;
+                self.set_navigation_timeout(prev_timeout);
+                if let Err(e) = nav_res {
                     tracing::warn!("{}: JS navigation failed: {}", mode.label(), e);
                 }
                 saw_runtime_work = true;

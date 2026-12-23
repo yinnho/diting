@@ -288,6 +288,17 @@ async fn dispatch_tool(app: &Router, name: &str, args: Value) -> ToolOutcome {
             }
             finish_http(oneshot_json(app, Method::POST, "/fetch", Some(args)).await)
         }
+        "diting_download" => {
+            if args
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+            {
+                return ToolOutcome::InvalidParams("missing required string 'url'".to_string());
+            }
+            finish_http(oneshot_json(app, Method::POST, "/download", Some(args)).await)
+        }
         "diting_search" => {
             if args
                 .get("q")
@@ -502,7 +513,7 @@ async fn dispatch_tool(app: &Router, name: &str, args: Value) -> ToolOutcome {
 }
 
 fn tool_definitions() -> Value {
-    json!([
+    let mut tools = match json!([
         {
             "name": "diting_health",
             "description": "Report Diting engine version, commit, embedded V8 version, RSS memory, and enabled build capabilities.",
@@ -541,7 +552,12 @@ fn tool_definitions() -> Value {
                     "wait_until": { "type": "string", "enum": ["domcontentloaded", "load", "networkidle", "domstable", "done"], "description": "Explicit page readiness condition." },
                     "timeout_ms": { "type": "integer", "description": "Overall deadline budget in milliseconds." },
                     "max_chars": { "type": "integer", "description": "Maximum characters returned (default 50000; 0 = unlimited)." },
+                    "full_document": { "type": "boolean", "description": "Skip main-content landmark pruning and convert the full document (default false)." },
                     "sanitize": { "type": "boolean", "description": "Strip prompt-injection carriers from content (default true)." },
+                    "auto_bypass_challenge": { "type": "boolean", "description": "Automatically wait out in-page JS/WAF interstitials when detected (default true)." },
+                    "use_proxy": { "type": "boolean", "description": "Route traffic through DITING_PROXY if configured (default false)." },
+                    "layout": { "type": "boolean", "description": "Force a layout pass and include page geometry in 'layout' (default false)." },
+                    "resources": { "type": "boolean", "description": "Prefetch page image/media subresource metadata in 'resources' (default false)." },
                     "js_extract": {
                         "type": "object",
                         "description": "Optional JS expression evaluated after page settle.",
@@ -564,6 +580,33 @@ fn tool_definitions() -> Value {
                 "readOnlyHint": true,
                 "destructiveHint": false,
                 "idempotentHint": true,
+                "openWorldHint": true
+            }
+        },
+        {
+            "name": "diting_download",
+            "description": "Stream-download an HTTP/HTTPS file (images, videos, archives, documents) to Diting's download directory and return its local path, content_type, size_bytes, and SHA-256.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "Target HTTP/HTTPS URL to download." },
+                    "filename": { "type": "string", "description": "Optional explicit output filename (default: Content-Disposition or URL tail)." },
+                    "dir": { "type": "string", "description": "Optional relative subdirectory under Diting's download directory." },
+                    "resume": { "type": "boolean", "description": "Resume an existing partial download via HTTP Range when supported (default false)." },
+                    "use_proxy": { "type": "boolean", "description": "Route through DITING_PROXY if configured (default false)." },
+                    "cookies": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional Set-Cookie-style strings scoped to the target host."
+                    }
+                },
+                "required": ["url"]
+            },
+            "annotations": {
+                "title": "Download File",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
                 "openWorldHint": true
             }
         },
@@ -616,7 +659,12 @@ fn tool_definitions() -> Value {
                 "idempotentHint": true,
                 "openWorldHint": true
             }
-        },
+        }
+    ]) {
+        Value::Array(items) => items,
+        _ => Vec::new(),
+    };
+    if let Value::Array(rest) = json!([
         {
             "name": "diting_session_create",
             "description": "Create a stateful V8 browser session (persistent cookies, Web Storage, native WebMCP enabled) and optionally navigate to an initial URL.",
@@ -831,7 +879,10 @@ fn tool_definitions() -> Value {
                 "openWorldHint": true
             }
         }
-    ])
+    ]) {
+        tools.extend(rest);
+    }
+    Value::Array(tools)
 }
 
 #[cfg(test)]
@@ -885,8 +936,9 @@ mod tests {
             .await
             .expect("tools/list returns response");
         let tools = list["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 16);
         assert!(tools.iter().any(|t| t["name"] == "diting_fetch"));
+        assert!(tools.iter().any(|t| t["name"] == "diting_download"));
         assert!(tools.iter().any(|t| t["name"] == "diting_webmcp_list"));
         assert!(tools.iter().any(|t| t["name"] == "diting_webmcp_call"));
 
@@ -1075,5 +1127,75 @@ mod tests {
             .await
             .expect("close reply");
         assert_eq!(closed["result"]["isError"], false, "close failed: {closed}");
+    }
+
+    #[tokio::test]
+    async fn mcp_download_tool_roundtrip_and_guards() {
+        let _net = crate::server::test_util::net_env_guard();
+        let app = test_router();
+
+        // Missing url returns -32602
+        let missing = handle_line(
+            &app,
+            r#"{"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"diting_download","arguments":{}}}"#,
+        )
+        .await
+        .expect("missing url reply");
+        assert_eq!(missing["error"]["code"], -32602);
+
+        // Minimal valid 1x1 PNG bytes served over local HTTP
+        let png_bytes: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body_vec = png_bytes.to_vec();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body_vec.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&body_vec).await;
+            }
+        });
+
+        let sub = format!("mcp-dl-test-{}", std::process::id());
+        let dl_req = json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "diting_download",
+                "arguments": {
+                    "url": format!("http://127.0.0.1:{port}/pixel.png"),
+                    "dir": sub
+                }
+            }
+        });
+        let reply = handle_line(&app, &dl_req.to_string())
+            .await
+            .expect("download reply");
+        assert_eq!(
+            reply["result"]["isError"], false,
+            "download failed: {reply}"
+        );
+        let parsed: Value = serde_json::from_str(
+            reply["result"]["content"][0]["text"]
+                .as_str()
+                .expect("text"),
+        )
+        .expect("json");
+        assert_eq!(parsed["size_bytes"], png_bytes.len());
+        assert_eq!(parsed["content_type"], "image/png");
+        let saved_path = std::path::PathBuf::from(parsed["path"].as_str().expect("path"));
+        assert_eq!(std::fs::read(&saved_path).unwrap(), png_bytes);
+        let _ = std::fs::remove_file(&saved_path);
+        if let Some(parent) = saved_path.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
+        server.abort();
     }
 }

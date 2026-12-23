@@ -507,6 +507,10 @@ pub struct Page {
     /// `/zh-hans`) instead of spending the caller's budget parsing and loading
     /// the localized page's CSS/JS before failing over.
     abort_on_cn_geo_redirect: bool,
+    /// Raw bytes of a non-text binary document (PDF / DOCX) received on the
+    /// latest navigation commit (capped at 32 MiB) so `/fetch` can extract
+    /// document text directly without issuing a duplicate HTTP GET.
+    pub(super) last_document_binary_body: Option<Vec<u8>>,
 }
 
 impl Page {
@@ -600,6 +604,7 @@ impl Page {
             preloaded_module_graph: None,
             prefetched_document: None,
             abort_on_cn_geo_redirect: false,
+            last_document_binary_body: None,
         }
     }
 
@@ -655,6 +660,12 @@ impl Page {
     /// DOM is megabytes of binary soup in every text face.
     pub fn content_type(&self) -> String {
         self.document.content_type()
+    }
+
+    /// Take the retained raw bytes of the current navigation's binary document
+    /// payload (PDF / DOCX), if one was captured during navigation commit.
+    pub fn take_document_binary_body(&mut self) -> Option<Vec<u8>> {
+        self.last_document_binary_body.take()
     }
 
     /// Write the live document, or the in-flight draft when a navigation

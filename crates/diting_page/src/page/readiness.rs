@@ -469,12 +469,15 @@ impl Page {
         match wait_until {
             WaitUntil::DomContentLoaded => {
                 let mut hops = 0usize;
-                self.drain_pending_readiness_navigations(&mut hops).await;
+                self.drain_pending_readiness_navigations(&mut hops, Some(tail_budget_ms))
+                    .await;
             }
             WaitUntil::Load => {
-                self.settle(200).await;
+                self.settle(200.min(tail_budget_ms)).await;
                 let mut hops = 0usize;
-                self.drain_pending_readiness_navigations(&mut hops).await;
+                let rem = tail_budget_ms.saturating_sub(200);
+                self.drain_pending_readiness_navigations(&mut hops, Some(rem))
+                    .await;
             }
             WaitUntil::DomStable => {
                 let floor_ms = explicit_wait_ms.unwrap_or(0);
@@ -493,17 +496,35 @@ impl Page {
                     self.settle_content_stable(floor_ms, tail_budget_ms).await;
                 } else {
                     let mut hops = 0usize;
-                    self.drain_pending_readiness_navigations(&mut hops).await;
+                    self.drain_pending_readiness_navigations(&mut hops, Some(tail_budget_ms))
+                        .await;
                 }
             }
         }
     }
 
-    async fn drain_pending_readiness_navigations(&mut self, hops: &mut usize) -> bool {
+    async fn drain_pending_readiness_navigations(
+        &mut self,
+        hops: &mut usize,
+        max_budget_ms: Option<u64>,
+    ) -> bool {
+        let started = Instant::now();
         let mut navigated = false;
         while *hops < MAX_READINESS_REDIRECT_HOPS && self.has_pending_navigation() {
+            let prev_timeout = self.navigation_timeout_ms;
+            if let Some(budget) = max_budget_ms {
+                let rem = budget.saturating_sub(started.elapsed().as_millis() as u64);
+                if rem == 0 {
+                    break;
+                }
+                self.set_navigation_timeout(Some(rem.max(500)));
+            }
             *hops += 1;
-            match self.process_pending_navigation().await {
+            let nav_res = self.process_pending_navigation().await;
+            if max_budget_ms.is_some() {
+                self.set_navigation_timeout(prev_timeout);
+            }
+            match nav_res {
                 Ok(true) => {
                     navigated = true;
                 }
@@ -590,9 +611,10 @@ impl Page {
         let mut prev_snapshot_key: Option<(u64, u64, u64, u64)> = None;
         let mut unchanged_slices = 0u32;
         loop {
-            if started.elapsed() < max_budget
+            let rem_nav_ms = max_budget.saturating_sub(started.elapsed()).as_millis() as u64;
+            if rem_nav_ms > 0
                 && self
-                    .drain_pending_readiness_navigations(&mut redirect_hops)
+                    .drain_pending_readiness_navigations(&mut redirect_hops, Some(rem_nav_ms))
                     .await
             {
                 prev_output = None;
@@ -655,22 +677,33 @@ impl Page {
         selector: Option<&str>,
         max_budget: Duration,
     ) -> String {
-        self.wait_for_rendered_output(max_budget, |p| p.export_rendered_markdown(selector))
-            .await
+        self.wait_for_rendered_markdown_with_options(
+            &super::markdown::RenderedMarkdownOptions {
+                selector,
+                ..super::markdown::RenderedMarkdownOptions::default()
+            },
+            max_budget,
+        )
+        .await
     }
 
     /// Export rendered Markdown with custom options (`only_main_content`,
     /// `exclude_selectors`, `reference_links`) once the page readiness state
     /// machine settles (or `max_budget` expires).
+    ///
+    /// Readiness polling uses the lightweight rendered-text walk (zero CSS
+    /// cascade per 250ms tick), running the full CSS-styled Markdown export
+    /// once after readiness settles so large dynamic DOMs do not pay repeated
+    /// full-document style cascades during settlement.
     pub async fn wait_for_rendered_markdown_with_options(
         &mut self,
         opts: &super::markdown::RenderedMarkdownOptions<'_>,
         max_budget: Duration,
     ) -> String {
-        self.wait_for_rendered_output(max_budget, |p| {
-            p.export_rendered_markdown_with_options(opts)
-        })
-        .await
+        let _ = self
+            .wait_for_rendered_output(max_budget, |p| p.export_rendered_text(opts.selector))
+            .await;
+        self.export_rendered_markdown_with_options(opts)
     }
 
     /// Export rendered plain text once the page readiness state machine settles

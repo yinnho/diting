@@ -933,6 +933,7 @@ impl Page {
             self.response_body_order.clear();
             self.response_body_bytes = 0;
         }
+        self.last_document_binary_body = None;
         self.record_network_event_with_body(
             url.as_str(),
             log_method,
@@ -1029,14 +1030,6 @@ impl Page {
             }));
         }
 
-        // Honor the response charset: HTTP Content-Type → <meta charset> sniff
-        // in the first 1KB → UTF-8 fallback. Without this, every non-UTF-8
-        // page (GBK, Big5, Shift-JIS, Windows-125x, EUC-KR, ISO-8859-x)
-        // came through as replacement characters.
-        let (body_text, encoding_name) =
-            diting_net::decode_response_with_name(&response.body, response.content_type());
-        let draft = self.draft();
-        draft.set_encoding(encoding_name);
         // Main-response MIME (lowercased, parameters stripped) backs
         // `document.contentType`. An absent Content-Type stays empty so the
         // JS layer keeps its URL-sniffing fallback. The local is what the
@@ -1046,6 +1039,35 @@ impl Page {
             .content_type()
             .map(|ct| ct.split(';').next().unwrap_or("").trim().to_lowercase())
             .filter(|ct| !ct.is_empty());
+
+        // Retain raw PDF/DOCX bytes up to 32 MiB so `/fetch` extracts text
+        // directly without a duplicate HTTP GET, and skip decoding/HTML5-
+        // parsing multi-megabyte binary payloads into garbage DOM nodes.
+        const MAX_RETAINED_BINARY_DOC_BYTES: usize = 32 * 1024 * 1024;
+        let is_binary_doc_payload = response.status == 200
+            && !response.body.is_empty()
+            && response.body.len() <= MAX_RETAINED_BINARY_DOC_BYTES
+            && (response.body.starts_with(b"%PDF") || response.body.starts_with(b"PK\x03\x04"))
+            && content_type.as_deref().is_some_and(|ct| {
+                ct.contains("pdf")
+                    || ct.contains("wordprocessingml")
+                    || ct == "application/octet-stream"
+            });
+        if is_binary_doc_payload {
+            self.last_document_binary_body = Some(response.body.clone());
+        }
+
+        // Honor the response charset: HTTP Content-Type → <meta charset> sniff
+        // in the first 1KB → UTF-8 fallback. Without this, every non-UTF-8
+        // page (GBK, Big5, Shift-JIS, Windows-125x, EUC-KR, ISO-8859-x)
+        // came through as replacement characters.
+        let (body_text, encoding_name) = if is_binary_doc_payload {
+            (String::new(), "UTF-8")
+        } else {
+            diting_net::decode_response_with_name(&response.body, response.content_type())
+        };
+        let draft = self.draft();
+        draft.set_encoding(encoding_name);
         draft.set_content_type(content_type.as_deref().unwrap_or(""));
         // Referrer Policy §"Determine request's Referrer Policy": a policy
         // delivered via the response header wins outright over <meta>. Keep

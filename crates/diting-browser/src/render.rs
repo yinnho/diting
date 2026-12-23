@@ -932,8 +932,68 @@ async fn http_fetch_inner(
         });
     }
 
-    // Non-HTML → Tier 1 can't render; defer.
+    // Non-HTML → handle direct PDF/DOCX text extraction straight from the
+    // downloaded bytes without spinning up V8 or re-fetching; other non-HTML
+    // responses defer to Tier 2.
     if !resp.is_html() {
+        if matches!(
+            format,
+            OutputFormat::Markdown | OutputFormat::Citations | OutputFormat::Text
+        ) && (resp.body.starts_with(b"%PDF") || resp.body.starts_with(b"PK\x03\x04"))
+        {
+            if let Some(raw_text) = crate::server::extract_binary_document_bytes(&resp.body) {
+                let (sanitized, sanitize_report) = if sanitize {
+                    let (clean, report) = crate::sanitize::sanitize_text(&raw_text, &[]);
+                    let report = if report.is_clean() {
+                        None
+                    } else {
+                        Some(report)
+                    };
+                    (clean, report)
+                } else {
+                    (raw_text, None)
+                };
+                let (content, truncated) = if max_chars > 0 && sanitized.chars().count() > max_chars
+                {
+                    (sanitized.chars().take(max_chars).collect(), true)
+                } else {
+                    (sanitized, false)
+                };
+                tracing::info!(
+                    url = %parsed,
+                    chars = content.len(),
+                    "http_fetch: extracted binary document text directly at Tier 1"
+                );
+                return Ok(Tier1Outcome::Served {
+                    response: FetchResponse {
+                        url: resp.url.to_string(),
+                        title: None,
+                        content,
+                        status: Some(resp.status),
+                        document_language: None,
+                        truncated,
+                        captcha_event: None,
+                        js_extract_result: None,
+                        tier: Some("http"),
+                        redirected_from: resp
+                            .redirected_from
+                            .iter()
+                            .map(|u| u.to_string())
+                            .collect(),
+                        content_hash: None,
+                        changed_since_prev: None,
+                        sanitize_report,
+                        xhr: Vec::new(),
+                        media: Vec::new(),
+                        layout: None,
+                        resources: Vec::new(),
+                        references: Vec::new(),
+                        chunks: Vec::new(),
+                        tables: Vec::new(),
+                    },
+                });
+            }
+        }
         tracing::debug!(
             "http_fetch: non-HTML content-type for {}, deferring to Tier 2",
             parsed
