@@ -1222,7 +1222,7 @@ fn tier1_eligible(req: &crate::FetchRequest) -> bool {
     // (#279) are the same deal: `layout` needs the engine's layout pass,
     // `resources` fetches bodies through the page's own client — neither
     // exists on the plain-HTTP tier.
-    if req.capture_xhr.is_some() || req.layout || req.resources {
+    if req.capture_xhr.is_some() || req.layout || req.resources || req.viewport.is_some() {
         return false;
     }
     !matches!(req.render_tier, RenderTier::Browser)

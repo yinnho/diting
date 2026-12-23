@@ -1371,4 +1371,44 @@ mod starve_zero_progress_tests {
 
         server.abort();
     }
+
+    #[tokio::test]
+    async fn fetch_viewport_and_html_done_readiness() {
+        let _net = net_env_guard();
+        let html = concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n\r\n",
+            "<!doctype html><html><body>",
+            "<div id='vp'></div><main id='app'></main>",
+            "<script>",
+            "document.getElementById('vp').textContent = window.innerWidth + 'x' + window.innerHeight;",
+            "setTimeout(function() {",
+            "  document.getElementById('app').innerHTML = '<p>Hydrated HTML Body ' + 'word '.repeat(80) + '</p>';",
+            "}, 250);",
+            "</script></body></html>"
+        );
+        let (port, _hits) = crate::server::test_util::recording_server(&[("GET /", html)]);
+        let req: FetchRequest = serde_json::from_value(serde_json::json!({
+            "url": format!("http://127.0.0.1:{port}/"),
+            "format": "html",
+            "render_tier": "browser",
+            "wait_until": "done",
+            "viewport": { "width": 1920, "height": 6000 },
+            "sanitize": false,
+            "auto_bypass_challenge": false
+        }))
+        .unwrap();
+        let resp = crate::render::smart_fetch(req)
+            .await
+            .expect("html done fetch with viewport must succeed");
+        assert!(
+            resp.content.contains("1920x6000"),
+            "viewport override must reach JS window.innerWidth/innerHeight: {:?}",
+            &resp.content[..resp.content.len().min(400)]
+        );
+        assert!(
+            resp.content.contains("Hydrated HTML Body"),
+            "format=html + wait_until=done must wait for delayed hydration: {:?}",
+            &resp.content[..resp.content.len().min(400)]
+        );
+    }
 }

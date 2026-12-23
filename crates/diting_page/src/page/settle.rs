@@ -529,6 +529,7 @@ impl Page {
         const ARIA_BUSY_MAX_WAIT_MS: u64 = 3_000;
         let mut last = self.stability_sample(mode).await;
         let mut quiet_since: Option<tokio::time::Instant> = None;
+        let mut delayed_shell_window_ms: Option<u64> = None;
 
         loop {
             let now = tokio::time::Instant::now();
@@ -548,6 +549,7 @@ impl Page {
                 saw_long_timeout_for_obs = false;
                 last = self.stability_sample(mode).await;
                 quiet_since = None;
+                delayed_shell_window_ms = None;
                 continue;
             }
 
@@ -595,20 +597,33 @@ impl Page {
                 }
             }
 
+            let quiet_elapsed_ms = quiet_since
+                .map(|since| now.saturating_duration_since(since).as_millis() as u64)
+                .unwrap_or(0);
             let target_window_opt = match mode {
                 StabilityMode::TextLen => Some(if saw_runtime_work || aria_busy {
                     runtime_window_ms
                 } else {
                     base_window_ms
                 }),
-                StabilityMode::DomEpoch => dom_stable_window_ms(
-                    probe.ready_state_stage,
-                    saw_runtime_work || aria_busy,
-                    saw_long_timeout_for_obs
-                        || probe
-                            .ms_to_next_timeout
-                            .is_some_and(|ms| ms > base_window_ms),
-                ),
+                StabilityMode::DomEpoch => {
+                    let base_win = dom_stable_window_ms(
+                        probe.ready_state_stage,
+                        saw_runtime_work || aria_busy,
+                        saw_long_timeout_for_obs
+                            || probe
+                                .ms_to_next_timeout
+                                .is_some_and(|ms| ms > base_window_ms),
+                    );
+                    extend_dom_stable_for_delayed_shell(
+                        base_win,
+                        probe.ms_to_next_timeout,
+                        elapsed_ms,
+                        quiet_elapsed_ms,
+                        self.body_text_is_short_shell(),
+                        &mut delayed_shell_window_ms,
+                    )
+                }
             };
             let stable_remaining_ms = match (target_window_opt, quiet_since) {
                 (Some(win_ms), Some(since)) => {
@@ -656,6 +671,7 @@ impl Page {
                 saw_long_timeout_for_obs = false;
                 last = self.stability_sample(mode).await;
                 quiet_since = None;
+                delayed_shell_window_ms = None;
                 continue;
             }
 
@@ -683,23 +699,38 @@ impl Page {
                 saw_long_timeout_for_obs = has_long_timeout;
                 last = sample;
                 quiet_since = None;
+                delayed_shell_window_ms = None;
                 continue;
             }
             saw_long_timeout_for_obs |= has_long_timeout;
 
+            let post_quiet_elapsed_ms = quiet_since
+                .map(|since| now.saturating_duration_since(since).as_millis() as u64)
+                .unwrap_or_else(|| now.saturating_duration_since(iter_start).as_millis() as u64);
             let Some(win_ms) = (match mode {
                 StabilityMode::TextLen => Some(if saw_runtime_work {
                     runtime_window_ms
                 } else {
                     base_window_ms
                 }),
-                StabilityMode::DomEpoch => dom_stable_window_ms(
-                    post_probe.ready_state_stage,
-                    saw_runtime_work,
-                    saw_long_timeout_for_obs,
-                ),
+                StabilityMode::DomEpoch => {
+                    let base_win = dom_stable_window_ms(
+                        post_probe.ready_state_stage,
+                        saw_runtime_work,
+                        saw_long_timeout_for_obs,
+                    );
+                    extend_dom_stable_for_delayed_shell(
+                        base_win,
+                        post_probe.ms_to_next_timeout,
+                        post_elapsed_ms,
+                        post_quiet_elapsed_ms,
+                        self.body_text_is_short_shell(),
+                        &mut delayed_shell_window_ms,
+                    )
+                }
             }) else {
                 quiet_since = None;
+                delayed_shell_window_ms = None;
                 continue;
             };
             let target_window = tokio::time::Duration::from_millis(win_ms);
@@ -731,6 +762,98 @@ impl Page {
             }
         }
     }
+
+    /// True when the document body currently holds fewer than 200 non-whitespace
+    /// text bytes (an empty or skeleton SPA shell waiting for a delayed timer).
+    fn body_text_is_short_shell(&self) -> bool {
+        const SHORT_SHELL_BYTES: usize = 200;
+        self.with_dom(|dom| {
+            let root = dom
+                .query_selector("body")
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| dom.document());
+            let mut non_ws = 0usize;
+            let mut stack = vec![root];
+            let mut steps = 0usize;
+            while let Some(nid) = stack.pop() {
+                steps += 1;
+                if steps > 4_096 {
+                    return false;
+                }
+                let Some((is_text, text, skip)) = dom.with_node(nid, |n| match &n.data {
+                    diting_dom::NodeData::Text { contents } => (true, contents.clone(), false),
+                    diting_dom::NodeData::Element { name, .. } => {
+                        let skip = matches!(
+                            name.local.as_ref(),
+                            "script" | "style" | "template" | "noscript" | "head"
+                        );
+                        (false, String::new(), skip)
+                    }
+                    _ => (false, String::new(), false),
+                }) else {
+                    continue;
+                };
+                if is_text {
+                    for b in text.bytes() {
+                        if !b.is_ascii_whitespace() {
+                            non_ws += 1;
+                            if non_ws >= SHORT_SHELL_BYTES {
+                                return false;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if skip {
+                    continue;
+                }
+                for child in dom.children(nid).into_iter().rev() {
+                    stack.push(child);
+                }
+            }
+            true
+        })
+        .unwrap_or(true)
+    }
+}
+
+/// When a `domstable` wait observes an unhydrated short shell (`< 200` visible
+/// bytes) with a pending timer due within `5_000ms` of settle start (e.g.
+/// `setTimeout(render, 3000)`), latch the stability window past that timer for
+/// the current quiet spell so delayed hydration runs before export (instead of
+/// snapping back to `1_200ms` once the countdown drops below `1_200ms`). Using
+/// `elapsed_ms + next_ms` keeps distant timers (e.g. a 7s no-op timer) from
+/// masquerading as <= 5s once 2s have elapsed. Populated pages and repeating
+/// short intervals keep the standard `350ms` / `1_200ms` window.
+fn extend_dom_stable_for_delayed_shell(
+    base_win: Option<u64>,
+    ms_to_next_timeout: Option<u64>,
+    elapsed_ms: u64,
+    quiet_elapsed_ms: u64,
+    short_shell: bool,
+    latched_win: &mut Option<u64>,
+) -> Option<u64> {
+    const MAX_DELAYED_SHELL_TIMER_MS: u64 = 5_000;
+    const MAX_DELAYED_SHELL_WIN_MS: u64 = 5_500;
+    let win = base_win?;
+    if !short_shell {
+        *latched_win = None;
+        return Some(win);
+    }
+    if latched_win.is_none() {
+        if let Some(next_ms) = ms_to_next_timeout {
+            let total_due_ms = elapsed_ms.saturating_add(next_ms);
+            if next_ms > win && total_due_ms <= MAX_DELAYED_SHELL_TIMER_MS {
+                let needed = quiet_elapsed_ms
+                    .saturating_add(next_ms)
+                    .saturating_add(300)
+                    .min(MAX_DELAYED_SHELL_WIN_MS);
+                *latched_win = Some(needed);
+            }
+        }
+    }
+    Some(latched_win.map_or(win, |l| win.max(l)))
 }
 
 fn dom_stable_window_ms(

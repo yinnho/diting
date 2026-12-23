@@ -163,6 +163,10 @@ pub(super) async fn proxy_retry_pair(
             .inner
             .set_layout_policy(diting::diting_browser::LayoutPolicy::OnDemand);
     }
+    if let Some(vp) = req.viewport {
+        let (w, h) = vp.clamped_f32();
+        page2.set_viewport_override(w, h, false, None);
+    }
     let nav_wait = if dcl_only {
         diting::diting_browser::lifecycle::WaitUntil::DomContentLoaded
     } else {

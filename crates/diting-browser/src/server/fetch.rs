@@ -266,6 +266,10 @@ async fn navigate_with_recovery(
         page.inner
             .set_layout_policy(diting::diting_browser::LayoutPolicy::OnDemand);
     }
+    if let Some(vp) = req.viewport {
+        let (w, h) = vp.clamped_f32();
+        page.set_viewport_override(w, h, false, None);
+    }
 
     let nav_progress = page.inner.nav_progress();
     let nav_result = if starve_ms > 0 {
@@ -632,6 +636,11 @@ async fn do_fetch_with_prefetch_inner(
         deadline_ms.saturating_sub(started.elapsed().as_millis() as u64),
     );
     let needs_rendered_html = req.tables || req.format == OutputFormat::Html;
+    if needs_rendered_html && !explicit_stage_settled && req.format == OutputFormat::Html {
+        let _ = page
+            .wait_for_rendered_text(req.selector.as_deref(), content_budget)
+            .await;
+    }
     let rendered_html = if needs_rendered_html {
         page.export_rendered_dom(&diting::diting_dom::DomExportOptions::html_document())
             .html

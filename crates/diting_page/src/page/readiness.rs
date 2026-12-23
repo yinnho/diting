@@ -1631,4 +1631,22 @@ mod tests {
 
         server.abort();
     }
+
+    #[tokio::test]
+    async fn domstable_waits_for_delayed_oneshot_hydration_on_short_shell() {
+        let mut page = crate::page::tests::test_page();
+        let html = "<!doctype html><html><body><div id='slot'>Loading...</div>\
+            <script>setTimeout(function(){\
+              document.getElementById('slot').textContent = 'DelayedHydratedPayload ' + 'x'.repeat(250);\
+            }, 1500);</script></body></html>";
+        page.navigate(&format!("data:text/html,{html}"))
+            .await
+            .unwrap();
+        page.wait_dom_stable(0, 6_000).await;
+        let text = page.export_rendered_text(None);
+        assert!(
+            text.contains("DelayedHydratedPayload"),
+            "wait_dom_stable must hold a short shell for a 1500ms hydration timer, got: {text:?}"
+        );
+    }
 }

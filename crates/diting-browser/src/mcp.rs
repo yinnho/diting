@@ -557,6 +557,15 @@ fn tool_definitions() -> Value {
                     "auto_bypass_challenge": { "type": "boolean", "description": "Automatically wait out in-page JS/WAF interstitials when detected (default true)." },
                     "use_proxy": { "type": "boolean", "description": "Route traffic through DITING_PROXY if configured (default false)." },
                     "layout": { "type": "boolean", "description": "Force a layout pass and include page geometry in 'layout' (default false)." },
+                    "viewport": {
+                        "type": "object",
+                        "description": "Optional browser viewport override ({width, height} in CSS px) for IntersectionObserver / virtualized lists.",
+                        "properties": {
+                            "width": { "type": "integer" },
+                            "height": { "type": "integer" }
+                        },
+                        "required": ["width", "height"]
+                    },
                     "resources": { "type": "boolean", "description": "Prefetch page image/media subresource metadata in 'resources' (default false)." },
                     "js_extract": {
                         "type": "object",

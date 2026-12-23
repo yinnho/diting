@@ -116,6 +116,28 @@ pub struct FetchRequest {
     /// live-DOM extraction to static `outerHTML` re-parse).
     #[serde(default)]
     pub full_document: bool,
+    /// Optional browser viewport override (`width` × `height` CSS pixels,
+    /// clamped to 1..=7680 × 1..=20000) so `IntersectionObserver`, media
+    /// queries, and virtualized lists observe the requested viewport size.
+    /// Forces `render_tier=browser`.
+    #[serde(default)]
+    pub viewport: Option<FetchViewport>,
+}
+
+/// Viewport dimensions for stateless `/fetch` browser renders.
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+pub struct FetchViewport {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl FetchViewport {
+    pub(crate) fn clamped_f32(self) -> (f32, f32) {
+        (
+            self.width.clamp(1, 7_680) as f32,
+            self.height.clamp(1, 20_000) as f32,
+        )
+    }
 }
 
 impl Default for FetchRequest {
@@ -144,6 +166,7 @@ impl Default for FetchRequest {
             chunk_max_chars: None,
             tables: false,
             full_document: false,
+            viewport: None,
         }
     }
 }
@@ -591,7 +614,7 @@ pub(crate) async fn fetch_handler(
 fn fetch_cache_key(req: &FetchRequest) -> String {
     use sha2::{Digest as _, Sha256};
     let raw = format!(
-        "{}|{:?}|{:?}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{}|{}|{:?}|{:?}|{:?}|{}|{:?}|{}|{:?}|{}|{}",
+        "{}|{:?}|{:?}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{}|{}|{:?}|{:?}|{:?}|{}|{:?}|{}|{:?}|{}|{}|{:?}",
         req.url,
         req.format,
         req.selector,
@@ -615,6 +638,7 @@ fn fetch_cache_key(req: &FetchRequest) -> String {
         req.chunk_max_chars,
         req.tables,
         req.full_document,
+        req.viewport,
     );
     let digest = Sha256::digest(raw.as_bytes());
     let mut hex = String::with_capacity(64);

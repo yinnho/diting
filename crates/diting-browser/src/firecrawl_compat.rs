@@ -447,6 +447,7 @@ async fn scrape_with_fetch(
         chunk_max_chars: None,
         tables: false,
         full_document: !req.only_main_content,
+        viewport: None,
     };
 
     match under_deadline(deadline, smart_fetch(fetch_req)).await {
