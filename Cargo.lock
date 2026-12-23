@@ -710,7 +710,7 @@ dependencies = [
 
 [[package]]
 name = "diting"
-version = "0.18.2"
+version = "0.18.3"
 dependencies = [
  "diting_css",
  "diting_dom",
@@ -723,7 +723,7 @@ dependencies = [
 
 [[package]]
 name = "diting-browser"
-version = "0.18.2"
+version = "0.18.3"
 dependencies = [
  "aes",
  "anyhow",
@@ -767,7 +767,7 @@ dependencies = [
 
 [[package]]
 name = "diting_authoring"
-version = "0.18.2"
+version = "0.18.3"
 dependencies = [
  "base64 0.23.1",
  "diting",
@@ -782,7 +782,7 @@ dependencies = [
 
 [[package]]
 name = "diting_css"
-version = "0.18.2"
+version = "0.18.3"
 dependencies = [
  "diting_dom",
  "url",
@@ -803,7 +803,7 @@ dependencies = [
 
 [[package]]
 name = "diting_dom"
-version = "0.18.2"
+version = "0.18.3"
 dependencies = [
  "diting_cssparser",
  "diting_html5ever",
@@ -813,7 +813,7 @@ dependencies = [
 
 [[package]]
 name = "diting_env"
-version = "0.18.2"
+version = "0.18.3"
 dependencies = [
  "diting_profiles",
  "libc",
@@ -824,7 +824,7 @@ dependencies = [
 
 [[package]]
 name = "diting_html2md"
-version = "0.18.2"
+version = "0.18.3"
 dependencies = [
  "diting_dom",
  "icu_properties",
@@ -841,7 +841,7 @@ dependencies = [
 
 [[package]]
 name = "diting_imgcodec"
-version = "0.18.2"
+version = "0.18.3"
 dependencies = [
  "diting_dom",
  "diting_png",
@@ -849,7 +849,7 @@ dependencies = [
 
 [[package]]
 name = "diting_js"
-version = "0.18.2"
+version = "0.18.3"
 dependencies = [
  "aes",
  "base64 0.23.1",
@@ -905,7 +905,7 @@ dependencies = [
 
 [[package]]
 name = "diting_layout"
-version = "0.18.2"
+version = "0.18.3"
 dependencies = [
  "base64 0.23.1",
  "brotli-decompressor",
@@ -935,7 +935,7 @@ dependencies = [
 
 [[package]]
 name = "diting_net"
-version = "0.18.2"
+version = "0.18.3"
 dependencies = [
  "base64 0.23.1",
  "diting_env",
@@ -963,7 +963,7 @@ dependencies = [
 
 [[package]]
 name = "diting_page"
-version = "0.18.2"
+version = "0.18.3"
 dependencies = [
  "base64 0.23.1",
  "diting_dom",
@@ -1068,7 +1068,7 @@ dependencies = [
 
 [[package]]
 name = "diting_webidl"
-version = "0.18.2"
+version = "0.18.3"
 dependencies = [
  "base64 0.23.1",
  "diting_css",
