@@ -665,6 +665,8 @@ webidl_cb!(fn cb_io_disconnect(scope, args) {
     }
     let qk = istr(scope, b"queued");
     let _ = st.set(scope, qk.into(), v8::Boolean::new(scope, false).into());
+    let hit_k = istr(scope, b"hasIframeTarget");
+    let _ = st.set(scope, hit_k.into(), v8::Boolean::new(scope, false).into());
     let idx_v = call_method(scope, live_arr.into(), "indexOf", &[this.into()])
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(-1);
@@ -1023,11 +1025,23 @@ webidl_cb!(fn cb_io_observe(scope, args) {
 
     let ck = istr(scope, b"connected");
     let tk = istr(scope, b"targets");
+    // W3C Intersection Observer §2.2: `observe()` after `disconnect()` MUST
+    // reactivate the observer and re-register it in `live_arr`.
     if !st
         .get(scope, ck.into())
         .is_some_and(|v| v.boolean_value(scope))
     {
-        return;
+        let _ = st.set(scope, ck.into(), v8::Boolean::new(scope, true).into());
+    }
+    if let Some(live_arr) = idx_arr(scope, ctx_arr, 0) {
+        let this = args.this();
+        let idx_v = call_method(scope, live_arr.into(), "indexOf", &[this.into()])
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(-1);
+        if idx_v < 0 {
+            let len = live_arr.length();
+            live_arr.set_index(scope, len, this.into());
+        }
     }
     let Some(tset) = st.get(scope, tk.into()).and_then(as_set) else {
         return;
@@ -1097,6 +1111,29 @@ webidl_cb!(fn cb_io_unobserve(scope, args) {
     let ltk = istr(scope, b"lastTimes");
     if let Some(lt_map) = st.get(scope, ltk.into()).and_then(as_map) {
         let _ = lt_map.delete(scope, el);
+    }
+    let empty_now = st
+        .get(scope, tk.into())
+        .and_then(as_set)
+        .is_some_and(|tset| tset.size() == 0);
+    if empty_now {
+        let hit_k = istr(scope, b"hasIframeTarget");
+        let _ = st.set(scope, hit_k.into(), v8::Boolean::new(scope, false).into());
+        let qk = istr(scope, b"queued");
+        let _ = st.set(scope, qk.into(), v8::Boolean::new(scope, false).into());
+        if let Some(ctx_arr) = priv_get_arr(scope, global, b"diting#g:io_ctx") {
+            if let Some(live_arr) = idx_arr(scope, ctx_arr, 0) {
+                let this = args.this();
+                let idx_v = call_method(scope, live_arr.into(), "indexOf", &[this.into()])
+                    .and_then(|v| v.int32_value(scope))
+                    .unwrap_or(-1);
+                if idx_v >= 0 {
+                    let iv: Local<v8::Value> = v8::Integer::new(scope, idx_v).into();
+                    let one: Local<v8::Value> = v8::Integer::new(scope, 1).into();
+                    let _ = call_method(scope, live_arr.into(), "splice", &[iv, one]);
+                }
+            }
+        }
     }
 });
 

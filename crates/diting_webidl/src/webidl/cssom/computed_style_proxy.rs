@@ -223,7 +223,7 @@ webidl_cb!(pub(crate) fn cb_cs_px_get(scope, args, mut rv) {
             return;
         }
         "item" => {
-            if let Some(f) = idx_fn(scope, ctx, 6) {
+            if let Some(f) = idx_fn(scope, ctx, 7) {
                 rv.set(f.into());
                 return;
             }
@@ -232,7 +232,7 @@ webidl_cb!(pub(crate) fn cb_cs_px_get(scope, args, mut rv) {
                 .constructor_behavior(v8::ConstructorBehavior::Throw)
                 .build(scope)
             {
-                ctx.set_index(scope, 6, f.into());
+                ctx.set_index(scope, 7, f.into());
                 rv.set(f.into());
             }
             return;
@@ -456,7 +456,7 @@ webidl_cb!(pub(crate) fn cb_get_computed_style(scope, args, mut rv) {
         .unwrap_or_else(|| v8::Object::new(scope));
 
     let snapshot = get_snapshot_obj(scope, global, el, pseudo_opt.as_deref());
-    let ctx = v8::Array::new(scope, 7);
+    let ctx = v8::Array::new(scope, 8);
     ctx.set_index(scope, 0, el);
     ctx.set_index(scope, 1, style.into());
     let pv: Local<v8::Value> = match &pseudo_opt {

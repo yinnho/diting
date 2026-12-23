@@ -110,8 +110,13 @@ pub fn decode_data_url_dimensions(src: &str) -> Option<(u32, u32)> {
     if mime.eq_ignore_ascii_case("image/png") {
         return decode_png_dimensions(&header);
     }
-    if mime.eq_ignore_ascii_case("image/gif")
-        || mime.eq_ignore_ascii_case("image/webp")
+    if mime.eq_ignore_ascii_case("image/gif") {
+        // GIF87a/89a logical screen descriptor (13B) may be followed by a
+        // 256-color Global Color Table (768B) before the first image descriptor.
+        let (_, head) = diting_dom::data_url::decode_data_url_prefix(src, 1024)?;
+        return decode_image_dimensions(&head);
+    }
+    if mime.eq_ignore_ascii_case("image/webp")
         || mime.eq_ignore_ascii_case("image/bmp")
         || mime.eq_ignore_ascii_case("image/x-ms-bmp")
     {
@@ -445,5 +450,57 @@ fn parse_xml_attrs<'a>(mut s: &'a str, mut on_attr: impl FnMut(&'a str, &'a str)
             on_attr(name, &s[..end]);
             s = &s[end..];
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave_s_p1_16_decode_data_url_dimensions_handles_large_gct_gif() {
+        fn b64(bytes: &[u8]) -> String {
+            const T: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+            for ch in bytes.chunks(3) {
+                let b0 = ch[0] as u32;
+                let b1 = ch.get(1).copied().unwrap_or(0) as u32;
+                let b2 = ch.get(2).copied().unwrap_or(0) as u32;
+                let n = (b0 << 16) | (b1 << 8) | b2;
+                out.push(T[((n >> 18) & 63) as usize] as char);
+                out.push(T[((n >> 12) & 63) as usize] as char);
+                out.push(if ch.len() > 1 {
+                    T[((n >> 6) & 63) as usize] as char
+                } else {
+                    '='
+                });
+                out.push(if ch.len() > 2 {
+                    T[(n & 63) as usize] as char
+                } else {
+                    '='
+                });
+            }
+            out
+        }
+        // Minimal valid GIF89a with a 256-color Global Color Table (768 bytes)
+        // + image descriptor (10 bytes), dimensions 42 x 19.
+        let mut gif = Vec::with_capacity(800);
+        gif.extend_from_slice(b"GIF89a");
+        gif.extend_from_slice(&42u16.to_le_bytes());
+        gif.extend_from_slice(&19u16.to_le_bytes());
+        gif.push(0xF7); // GCT flag=1, size=7 => 2^(7+1)=256 entries (768 bytes)
+        gif.push(0); // bg color
+        gif.push(0); // aspect
+        gif.resize(13 + 768, 0);
+        gif.push(0x2C); // Image Separator
+        gif.extend_from_slice(&0u16.to_le_bytes());
+        gif.extend_from_slice(&0u16.to_le_bytes());
+        gif.extend_from_slice(&42u16.to_le_bytes());
+        gif.extend_from_slice(&19u16.to_le_bytes());
+        gif.push(0);
+        gif.push(0x3B);
+        let url = format!("data:image/gif;base64,{}", b64(&gif));
+        assert_eq!(decode_data_url_dimensions(&url), Some((42, 19)));
     }
 }

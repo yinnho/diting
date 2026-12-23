@@ -1185,65 +1185,14 @@ pub(in crate::ops) fn collect_iframe_css(
 /// Strict W3C `xml-stylesheet` `PseudoAtts` parser for `data:text/css,...` PIs.
 #[cfg(feature = "screenshot")]
 fn extract_valid_xml_stylesheet_data_css(raw: &str) -> Option<String> {
-    let b = raw.as_bytes();
-    let mut i = 0usize;
+    let attrs = diting_webidl::parse_xml_stylesheet_pseudo_attrs(raw)?;
     let mut href: Option<String> = None;
     let mut ty: Option<String> = None;
-    let skip_ws = |idx: &mut usize| {
-        while *idx < b.len() && matches!(b[*idx], b' ' | b'\t' | b'\r' | b'\n') {
-            *idx += 1;
-        }
-    };
-    let is_name_start = |c: u8| c.is_ascii_alphabetic() || c == b'_' || c == b':';
-    let is_name_char = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b':');
-    skip_ws(&mut i);
-    while i < b.len() {
-        if !is_name_start(b[i]) {
-            return None;
-        }
-        let n_start = i;
-        i += 1;
-        while i < b.len() && is_name_char(b[i]) {
-            i += 1;
-        }
-        let name = &raw[n_start..i];
-        skip_ws(&mut i);
-        if i >= b.len() || b[i] != b'=' {
-            return None;
-        }
-        i += 1;
-        skip_ws(&mut i);
-        if i >= b.len() || (b[i] != b'"' && b[i] != b'\'') {
-            return None;
-        }
-        let q = b[i];
-        i += 1;
-        let v_start = i;
-        while i < b.len() && b[i] != q {
-            if b[i] == b'<' {
-                return None;
-            }
-            i += 1;
-        }
-        if i >= b.len() {
-            return None;
-        }
-        let val = raw[v_start..i]
-            .replace("&amp;", "&")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&apos;", "'");
-        i += 1;
+    for (name, val) in attrs {
         if name == "href" {
             href = Some(val);
         } else if name == "type" {
             ty = Some(val);
-        }
-        let ws_start = i;
-        skip_ws(&mut i);
-        if i < b.len() && i == ws_start {
-            return None;
         }
     }
     if let Some(ref t) = ty {

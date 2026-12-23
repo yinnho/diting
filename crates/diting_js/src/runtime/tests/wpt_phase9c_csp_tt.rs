@@ -1301,9 +1301,14 @@ async fn track_a1_tainted_script_doc_write_and_worker_sw_surface() {
             ],
             r#"let fnBlocked = false;
             let impBlocked = false;
-            try { Function('return 1'); } catch (e) { fnBlocked = e instanceof TypeError; }
+            try { Function('return 1'); } catch (e) { fnBlocked = e instanceof EvalError; }
             try { importScripts('/dep.js'); } catch (e) { impBlocked = e instanceof TypeError; }
-            self.__swRes = { fnBlocked, impBlocked };"#
+            self.__swRes = { fnBlocked, impBlocked };
+            self.addEventListener('message', (e) => {
+                if (e.source && e.source.postMessage) {
+                    e.source.postMessage(self.__swRes);
+                }
+            });"#
                 .into(),
         ),
         "/w.js" => (
@@ -1320,8 +1325,16 @@ async fn track_a1_tainted_script_doc_write_and_worker_sw_surface() {
     rt2.evaluate(
         r#"(() => {
             globalThis.__a1w = null;
+            globalThis.__swTt = null;
             const w = new Worker('/w.js');
             w.onmessage = e => { globalThis.__a1w = e.data; };
+            navigator.serviceWorker.addEventListener('message', (e) => {
+                globalThis.__swTt = e.data;
+            });
+            navigator.serviceWorker.register('/sw.js').then((reg) => {
+                const sw = reg.active || reg.installing || reg.waiting;
+                if (sw) sw.postMessage('check');
+            });
         })()"#,
     )
     .unwrap();
@@ -1330,5 +1343,14 @@ async fn track_a1_tainted_script_doc_write_and_worker_sw_surface() {
     assert_eq!(
         wres["hasSw"], true,
         "Worker must expose navigator.serviceWorker: {wres}"
+    );
+    let sw_tt = rt2.evaluate("globalThis.__swTt").unwrap();
+    assert_eq!(
+        sw_tt["fnBlocked"], true,
+        "ServiceWorker require-trusted-types-for 'script' must block Function(): {sw_tt}"
+    );
+    assert_eq!(
+        sw_tt["impBlocked"], true,
+        "ServiceWorker require-trusted-types-for 'script' must block importScripts(): {sw_tt}"
     );
 }

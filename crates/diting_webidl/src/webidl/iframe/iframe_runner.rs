@@ -296,70 +296,85 @@ pub(crate) fn handle_iframe_fetch_rt_and_disposition(
     }
 }
 
+/// Parse an HTML `<meta http-equiv="refresh" content="...">` value per
+/// HTML Living Standard §4.2.5.3 ("Pragma directives").
+///
+/// Returns `Some((delay_seconds, optional_target_url))` when valid, supporting
+/// fractional delays, `;` or `,` delimiters, optional `url=` prefix, and
+/// single/double quoted URLs.
+pub fn parse_meta_refresh_seconds(content: &str) -> Option<(f64, Option<String>)> {
+    let s = content.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let bytes = s.as_bytes();
+    let int_len = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+    if int_len == 0 {
+        return None;
+    }
+    let mut num_end = int_len;
+    if bytes.get(num_end) == Some(&b'.') {
+        let frac_len = bytes[num_end + 1..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        if frac_len > 0 {
+            num_end += 1 + frac_len;
+        }
+    }
+    let delay_secs: f64 = s[..num_end].parse().ok()?;
+    if !delay_secs.is_finite() || delay_secs < 0.0 {
+        return None;
+    }
+    // HTML §4.2.5.3 step 8: skip any remaining ASCII digits and U+002E FULL STOP.
+    let mut rest = &s[num_end..];
+    rest = rest.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+    rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    if rest.is_empty() {
+        return Some((delay_secs, None));
+    }
+    let sep = rest.as_bytes()[0];
+    if sep != b';' && sep != b',' {
+        return None;
+    }
+    rest = rest[1..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+    if rest.is_empty() {
+        return Some((delay_secs, None));
+    }
+    // Optional `url` + optional whitespace + `=` (only consumed when `=` is present,
+    // so relative targets like `0; url-guide.html` stay intact).
+    if rest
+        .as_bytes()
+        .get(..3)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"url"))
+    {
+        let after_url = rest[3..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+        if let Some(after_eq) = after_url.strip_prefix('=') {
+            rest = after_eq.trim_start_matches(|c: char| c.is_ascii_whitespace());
+        }
+    }
+    if let Some(quote) = rest.chars().next().filter(|&c| c == '\'' || c == '"') {
+        let inner = &rest[quote.len_utf8()..];
+        rest = match inner.find(quote) {
+            Some(end) => &inner[..end],
+            None => inner,
+        };
+    }
+    let cleaned: String = rest
+        .chars()
+        .filter(|&c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let trimmed = cleaned.trim_matches(|c: char| c.is_ascii_whitespace());
+    if trimmed.is_empty() {
+        Some((delay_secs, None))
+    } else {
+        Some((delay_secs, Some(trimmed.to_string())))
+    }
+}
+
 /// HTML §4.2.5.3 declarative `<meta http-equiv="refresh">` content parser.
 /// Returns `(delay_ms, target_url_opt)`.
 pub(crate) fn parse_meta_refresh_content(content: &str) -> Option<(u64, Option<String>)> {
-    let s = content.trim_start();
-    if s.is_empty() {
-        return None;
-    }
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    let mut secs: f64 = 0.0;
-    let mut saw_digit = false;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        saw_digit = true;
-        secs = secs * 10.0 + f64::from(bytes[i] - b'0');
-        i += 1;
-    }
-    if i < bytes.len() && bytes[i] == b'.' {
-        i += 1;
-        let mut frac = 0.1;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            saw_digit = true;
-            secs += f64::from(bytes[i] - b'0') * frac;
-            frac *= 0.1;
-            i += 1;
-        }
-    }
-    if !saw_digit {
-        return None;
-    }
+    let (secs, target) = parse_meta_refresh_seconds(content)?;
     let delay_ms = (secs.clamp(0.0, 60.0) * 1000.0).round() as u64;
-    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
-        i += 1;
-    }
-    if i >= bytes.len() {
-        return Some((delay_ms, None));
-    }
-    if matches!(bytes[i], b';' | b',') {
-        i += 1;
-    }
-    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
-        i += 1;
-    }
-    if i >= bytes.len() {
-        return Some((delay_ms, None));
-    }
-    let mut rest = &s[i..];
-    if rest.len() >= 3 && rest.as_bytes()[..3].eq_ignore_ascii_case(b"url") {
-        let after_url = rest[3..].trim_start();
-        if let Some(after_eq) = after_url.strip_prefix('=') {
-            rest = after_eq.trim_start();
-        }
-    }
-    let target = if let Some(stripped) = rest.strip_prefix('"') {
-        stripped.split('"').next().unwrap_or("").trim()
-    } else if let Some(stripped) = rest.strip_prefix('\'') {
-        stripped.split('\'').next().unwrap_or("").trim()
-    } else {
-        rest.trim()
-    };
-    if target.is_empty() {
-        Some((delay_ms, None))
-    } else {
-        Some((delay_ms, Some(target.to_string())))
-    }
+    Some((delay_ms, target))
 }
 
 fn schedule_iframe_meta_refresh(

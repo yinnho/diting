@@ -941,7 +941,14 @@ async fn http_fetch_inner(
             OutputFormat::Markdown | OutputFormat::Citations | OutputFormat::Text
         ) && (resp.body.starts_with(b"%PDF") || resp.body.starts_with(b"PK\x03\x04"))
         {
-            if let Some(raw_text) = crate::server::extract_binary_document_bytes(&resp.body) {
+            let body_bytes = resp.body.clone();
+            let extracted = tokio::task::spawn_blocking(move || {
+                crate::server::extract_binary_document_bytes(&body_bytes)
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(raw_text) = extracted {
                 let (sanitized, sanitize_report) = if sanitize {
                     let (clean, report) = crate::sanitize::sanitize_text(&raw_text, &[]);
                     let report = if report.is_clean() {
@@ -1222,7 +1229,17 @@ fn tier1_eligible(req: &crate::FetchRequest) -> bool {
     // (#279) are the same deal: `layout` needs the engine's layout pass,
     // `resources` fetches bodies through the page's own client — neither
     // exists on the plain-HTTP tier.
-    if req.capture_xhr.is_some() || req.layout || req.resources || req.viewport.is_some() {
+    // Requests requiring JS execution, browser settle waits, layout, or
+    // engine-side resource inspection cannot be satisfied on the plain HTTP tier.
+    if req.capture_xhr.is_some()
+        || req.layout
+        || req.resources
+        || req.viewport.is_some()
+        || req.js_extract.is_some()
+        || req.wait_ms.is_some()
+        || req.wait_secs.is_some()
+        || req.wait_until.is_some()
+    {
         return false;
     }
     !matches!(req.render_tier, RenderTier::Browser)
@@ -2075,5 +2092,57 @@ mod tests {
         assert_eq!(www_fallback_url("https://api.github.com/repos"), None);
         assert_eq!(www_fallback_url("http://localhost:8080/"), None);
         assert_eq!(www_fallback_url("http://127.0.0.1:8080/"), None);
+    }
+
+    #[test]
+    fn wave_s_p1_22_tier1_eligible_defers_js_extract_and_wait_options() {
+        let base = crate::FetchRequest {
+            url: "https://example.com/".to_string(),
+            format: OutputFormat::Markdown,
+            selector: None,
+            wait_secs: None,
+            wait_ms: None,
+            wait_until: None,
+            timeout_ms: None,
+            use_proxy: false,
+            cookies: vec![],
+            max_chars: 0,
+            auto_bypass_challenge: false,
+            render_tier: RenderTier::Auto,
+            tls_fingerprint: None,
+            js_extract: None,
+            sanitize: false,
+            capture_xhr: None,
+            layout: false,
+            resources: false,
+            reference_links: false,
+            exclude_selectors: vec![],
+            chunks: false,
+            chunk_max_chars: None,
+            tables: false,
+            full_document: false,
+            viewport: None,
+            disable_css: false,
+        };
+        assert!(tier1_eligible(&base));
+
+        let mut with_js = base.clone();
+        with_js.js_extract = Some(crate::JsExtractConfig {
+            expression: "document.title".to_string(),
+            timeout_ms: 1000,
+        });
+        assert!(!tier1_eligible(&with_js));
+
+        let mut with_wait_ms = base.clone();
+        with_wait_ms.wait_ms = Some(500);
+        assert!(!tier1_eligible(&with_wait_ms));
+
+        let mut with_wait_secs = base.clone();
+        with_wait_secs.wait_secs = Some(2);
+        assert!(!tier1_eligible(&with_wait_secs));
+
+        let mut with_wait_until = base.clone();
+        with_wait_until.wait_until = Some(crate::server::FetchWaitUntil::NetworkIdle);
+        assert!(!tier1_eligible(&with_wait_until));
     }
 }

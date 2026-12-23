@@ -1033,6 +1033,8 @@ pub(crate) fn populate_bare_worker_context(
         crate::webidl::core::v8_util::priv_get(scope, wself_raw, b"diting#wgs_performance");
     let csp_chk_priv =
         crate::webidl::core::v8_util::priv_get(scope, wself_raw, b"diting#g:checkWorkerCsp");
+    let sw_csp_meta_priv =
+        crate::webidl::core::v8_util::priv_get(scope, wself_raw, b"diting#swCspMeta");
     let part_key_priv =
         crate::webidl::core::v8_util::priv_get(scope, wself_raw, b"diting:worker_part_key");
     let wloc_state_priv = prop_obj(scope, wself_raw, "location")
@@ -1109,6 +1111,9 @@ pub(crate) fn populate_bare_worker_context(
         }
         if let Some(chk) = csp_chk_priv {
             crate::webidl::core::v8_util::priv_set(wscope, wg, b"diting#g:checkWorkerCsp", chk);
+        }
+        if let Some(meta) = sw_csp_meta_priv {
+            crate::webidl::core::v8_util::priv_set(wscope, wg, b"diting#swCspMeta", meta);
         }
         if let Some(pk) = part_key_priv {
             crate::webidl::core::v8_util::priv_set(wscope, wg, b"diting:worker_part_key", pk);

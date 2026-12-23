@@ -311,72 +311,76 @@ where
 
 const SUBSTANTIVE_LANDMARK_MIN_CHARS: usize = 60;
 
-fn subtree_non_ws_chars<D: Dom + ?Sized>(dom: &D, root: D::NodeId, cap: usize) -> usize {
-    let mut count = 0usize;
-    let mut stack = vec![root];
+/// Whether `root` contains an explicit HTML5/WAI-ARIA primary content landmark
+/// (`<main>`, `<article>`, or `[role="main"]`) outside boilerplate containers
+/// (`<aside>`, `<footer>`, `<nav>`, `<header>`) carrying substantive text
+/// (`>= 60` non-whitespace chars — excluding empty or search-form-only `<main>`).
+/// Single-pass `O(N)` iterative post-order DFS.
+pub fn has_main_landmark<D: Dom + ?Sized>(dom: &D, root: D::NodeId) -> bool {
+    // Frame: `(node, is_landmark, exited)` — post-order accumulation avoids
+    // quadratic re-traversal when pages contain many `<article>` cards.
+    let mut stack: Vec<(D::NodeId, bool, bool)> = vec![(root, false, false)];
+    let mut text_counts: Vec<usize> = vec![0];
     let mut visited = 0usize;
-    while let Some(node) = stack.pop() {
+    while let Some((node, is_landmark, exited)) = stack.pop() {
+        if exited {
+            let sub = text_counts.pop().unwrap_or(0);
+            if is_landmark && sub >= SUBSTANTIVE_LANDMARK_MIN_CHARS {
+                return true;
+            }
+            if let Some(parent_cnt) = text_counts.last_mut() {
+                *parent_cnt = parent_cnt.saturating_add(sub);
+            }
+            continue;
+        }
         visited += 1;
         if visited > MAX_BOILERPLATE_NODES {
             break;
         }
         match dom.node_kind(node) {
             NodeKind::Text(t) => {
-                count += t.chars().filter(|c| !c.is_whitespace()).count();
-                if count >= cap {
-                    return count;
+                if let Some(cur) = text_counts.last_mut() {
+                    *cur = cur.saturating_add(t.chars().filter(|c| !c.is_whitespace()).count());
                 }
             }
-            NodeKind::Element(_) | NodeKind::Document => {
+            NodeKind::Element(tag) => {
+                // Never treat sidebar/footer/nav/header cards as primary main landmarks.
+                if matches!(tag, "aside" | "footer" | "nav" | "header") {
+                    continue;
+                }
+                let lm = matches!(tag, "main" | "article")
+                    || dom
+                        .attribute(node, "role")
+                        .is_some_and(|r| r.trim().eq_ignore_ascii_case("main"));
+                stack.push((node, lm, true));
+                text_counts.push(0);
                 for child in dom.children(node) {
-                    stack.push(child);
+                    stack.push((child, false, false));
+                }
+            }
+            NodeKind::Document => {
+                stack.push((node, false, true));
+                text_counts.push(0);
+                for child in dom.children(node) {
+                    stack.push((child, false, false));
                 }
             }
             NodeKind::Other => {}
-        }
-    }
-    count
-}
-
-/// Whether `root` contains an explicit HTML5/WAI-ARIA primary content landmark
-/// (`<main>`, `<article>`, or `[role="main"]`) carrying substantive text
-/// (`>= 60` non-whitespace chars — excluding empty or search-form-only `<main>`).
-pub fn has_main_landmark<D: Dom + ?Sized>(dom: &D, root: D::NodeId) -> bool {
-    let mut stack = vec![root];
-    let mut visited = 0usize;
-    while let Some(node) = stack.pop() {
-        visited += 1;
-        if visited > MAX_BOILERPLATE_NODES {
-            break;
-        }
-        if let NodeKind::Element(tag) = dom.node_kind(node) {
-            if (matches!(tag, "main" | "article")
-                || dom
-                    .attribute(node, "role")
-                    .is_some_and(|r| r.trim().eq_ignore_ascii_case("main")))
-                && subtree_non_ws_chars(dom, node, SUBSTANTIVE_LANDMARK_MIN_CHARS)
-                    >= SUBSTANTIVE_LANDMARK_MIN_CHARS
-            {
-                return true;
-            }
-        }
-        for child in dom.children(node) {
-            stack.push(child);
         }
     }
     false
 }
 
 /// Decide whether pruned main-content output should be kept over the full
-/// unpruned tree.
+/// unpruned tree. Strictly monotonic in `pruned_len` for every `(full_len,
+/// has_landmark)` so shrinking pruned output can never flip `false -> true`.
 ///
 /// Keeps pruned output when:
-/// - it has at least 200 chars and retains at least 20% of the full text, OR
-/// - the document declares a substantive `<main>`/`<article>`/`[role="main"]`
-///   landmark (`>= 60` non-ws chars) and pruning leaves `>= 40` chars (or
-///   `>= 20%` of full text), OR
-/// - on a short non-landmark page, pruning leaves `>= 40` chars and `>= 50%` of
-///   the full document text.
+/// - with a substantive pruned `<main>`/`<article>`/`[role="main"]` landmark:
+///   `pruned_len >= 40` and either `pruned_len >= 10%` of `full_len` or the
+///   page is short (`full_len <= 1000`);
+/// - without a landmark: `pruned_len >= 200 && pruned_len >= 20%` of `full_len`,
+///   or on a short page `pruned_len >= 40 && pruned_len >= 50%` of `full_len`.
 pub fn should_keep_pruned(pruned_len: usize, full_len: usize, has_landmark: bool) -> bool {
     if pruned_len == 0 {
         return false;
@@ -384,13 +388,11 @@ pub fn should_keep_pruned(pruned_len: usize, full_len: usize, has_landmark: bool
     if full_len == 0 {
         return true;
     }
-    if pruned_len >= 200 {
-        return pruned_len * 5 >= full_len;
-    }
     if has_landmark {
-        return pruned_len * 5 >= full_len || pruned_len >= 40;
+        return pruned_len >= 40 && (pruned_len * 10 >= full_len || full_len <= 1000);
     }
-    pruned_len >= 40 && pruned_len * 2 >= full_len
+    (pruned_len >= 200 && pruned_len * 5 >= full_len)
+        || (pruned_len >= 40 && pruned_len * 2 >= full_len)
 }
 
 /// Convert the main-content view of `root`: landmark chrome, off-main
@@ -408,14 +410,15 @@ where
     if hidden.is_empty() {
         return converter.convert(dom, root);
     }
-    let pruned = converter.convert(&Pruned::new(dom, hidden), root);
+    let pruned_dom = Pruned::new(dom, hidden);
+    let pruned = converter.convert(&pruned_dom, root);
     let pruned_len = pruned.trim().chars().count();
     if pruned_len == 0 {
         return converter.convert(dom, root);
     }
     let full = converter.convert(dom, root);
     let full_len = full.trim().chars().count();
-    let has_landmark = has_main_landmark(dom, root);
+    let has_landmark = has_main_landmark(&pruned_dom, root);
     if should_keep_pruned(pruned_len, full_len, has_landmark) {
         pruned
     } else {
@@ -471,5 +474,30 @@ mod tests {
         let pruned = prune_boilerplate(&dom, 0, true);
         // Header inside <article> must NOT be pruned as top-level site chrome.
         assert!(!pruned.contains(&2));
+    }
+
+    #[test]
+    fn wave_s_p1_21_should_keep_pruned_is_strictly_monotonic() {
+        for has_landmark in [false, true] {
+            for full_len in [0usize, 50, 100, 500, 1000, 1500, 5000, 10_000] {
+                let mut seen_true = false;
+                for pruned_len in 0..=full_len.min(3000) {
+                    let keep = should_keep_pruned(pruned_len, full_len, has_landmark);
+                    if seen_true {
+                        assert!(
+                            keep,
+                            "non-monotonic cliff: full={full_len} landmark={has_landmark} flipped true->false at pruned={pruned_len}"
+                        );
+                    }
+                    if keep {
+                        seen_true = true;
+                    }
+                }
+            }
+        }
+        // Specific regression: 199 chars out of 10,000 must NOT be kept even with landmark.
+        assert!(!should_keep_pruned(199, 10_000, true));
+        assert!(!should_keep_pruned(45, 10_000, true));
+        assert!(should_keep_pruned(1500, 10_000, true));
     }
 }

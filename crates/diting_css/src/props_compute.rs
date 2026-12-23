@@ -999,14 +999,24 @@ pub(crate) fn resolve_urls_in_image_list<'a>(v: &'a str, base_url: Option<&str>)
     while i < bytes.len() {
         let b = bytes[i];
         if let Some(q) = quote {
-            out.push(b as char);
             if b == b'\\' && i + 1 < bytes.len() {
+                out.push('\\');
                 i += 1;
-                out.push(bytes[i] as char);
-            } else if b == q {
-                quote = None;
+                if let Some(ch) = v[i..].chars().next() {
+                    out.push(ch);
+                    i += ch.len_utf8();
+                }
+            } else {
+                if b == q {
+                    quote = None;
+                }
+                if let Some(ch) = v[i..].chars().next() {
+                    out.push(ch);
+                    i += ch.len_utf8();
+                } else {
+                    i += 1;
+                }
             }
-            i += 1;
             continue;
         }
         if b == b'"' || b == b'\'' {

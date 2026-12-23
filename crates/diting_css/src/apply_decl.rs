@@ -578,6 +578,18 @@ pub(crate) fn apply_css_wide_keyword(
         return true;
     }
     let _ = is_initial;
+    if matches!(name, "appearance" | "-webkit-appearance") {
+        if is_inherit {
+            let p_bit = parent.map_or(0, |p| p.ua_chrome_flags & 4);
+            style.ua_chrome_flags = (style.ua_chrome_flags & !4) | p_bit;
+        } else if matches!(keyword, "revert" | "revert-layer") {
+            style.ua_chrome_flags &= !4;
+        } else {
+            // CSS Basic UI 4 §7.1: initial value of `appearance` is `none`.
+            style.ua_chrome_flags |= 4;
+        }
+        return true;
+    }
     let mut applied = false;
     let single = [name];
     let expanded: &[&str] = css_wide_expand(name).unwrap_or(&single);
@@ -603,6 +615,36 @@ pub(crate) fn apply_css_wide_keyword(
                 }
             }
             applied = true;
+        }
+    }
+    if applied {
+        if name == "all" {
+            if is_inherit {
+                style.ua_chrome_flags = parent.map_or(0, |p| p.ua_chrome_flags);
+            } else if matches!(keyword, "revert" | "revert-layer") {
+                style.ua_chrome_flags = 0;
+            } else {
+                // `all: initial` / `all: unset` resets appearance/background/border to initial.
+                style.ua_chrome_flags |= 1 | 2 | 4;
+            }
+        } else if matches!(name, "background" | "background-color" | "background-image") {
+            if is_inherit {
+                let p_bit = parent.map_or(0, |p| p.ua_chrome_flags & 1);
+                style.ua_chrome_flags = (style.ua_chrome_flags & !1) | p_bit;
+            } else if matches!(keyword, "revert" | "revert-layer") {
+                style.ua_chrome_flags &= !1;
+            } else {
+                style.ua_chrome_flags |= 1;
+            }
+        } else if name == "border" || name.starts_with("border-") {
+            if is_inherit {
+                let p_bit = parent.map_or(0, |p| p.ua_chrome_flags & 2);
+                style.ua_chrome_flags = (style.ua_chrome_flags & !2) | p_bit;
+            } else if matches!(keyword, "revert" | "revert-layer") {
+                style.ua_chrome_flags &= !2;
+            } else {
+                style.ua_chrome_flags |= 2;
+            }
         }
     }
     applied

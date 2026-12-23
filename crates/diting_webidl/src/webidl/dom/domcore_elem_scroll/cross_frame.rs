@@ -25,10 +25,6 @@ pub(crate) fn is_el_connected_any_frame(
     for _ in 0..16 {
         let Some(idoc) = call_global(scope, global, "_ditingIframeDoc", &[cur.into()])
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .or_else(|| {
-                get_prop(scope, cur, "ownerDocument")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            })
         else {
             return false;
         };

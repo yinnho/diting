@@ -415,17 +415,12 @@ async fn scrape_with_fetch(
         _ => acc,
     });
     let wait_ms = req.wait_for.unwrap_or(0).max(extra_wait_ms).min(60_000);
-    let wait_secs = if wait_ms > 0 {
-        Some(wait_ms.div_ceil(1000))
-    } else {
-        None
-    };
     let fetch_req = FetchRequest {
         url: req.url.clone(),
         format: format.clone(),
         selector: eff_selector,
-        wait_secs,
-        wait_ms: None,
+        wait_secs: None,
+        wait_ms: (wait_ms > 0).then_some(wait_ms),
         wait_until: None,
         timeout_ms: deadline.map(|(_, ms)| ms),
         use_proxy: false,

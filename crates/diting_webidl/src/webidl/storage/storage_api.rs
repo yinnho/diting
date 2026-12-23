@@ -80,7 +80,9 @@ fn storage_backing_parts<'s>(
             } else {
                 skey
             };
-            let sk_v = v8::String::new(scope, &eff_skey).unwrap();
+            let Some(sk_v) = v8::String::new(scope, &eff_skey) else {
+                return Some((persistent, fallback_data));
+            };
             if let Some(existing) = areas_map
                 .get(scope, sk_v.into())
                 .filter(|v| !v.is_undefined())

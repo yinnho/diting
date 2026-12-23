@@ -190,7 +190,7 @@ webidl_cb!(pub(crate) fn cb_xhr_resp_then(scope, args, mut rv) -> Option<()> {
         .filter(|b| prop_fn(scope, *b, "getReader").is_some())
     {
         if let Some(reader) = call_method(scope, body_stream, "getReader", &[]).and_then(as_obj) {
-            let scfg = v8::Array::new(scope, 9);
+            let scfg = v8::Array::new(scope, 11);
             scfg.set_index(scope, 0, xhr.into());
             scfg.set_index(scope, 1, bag.into());
             let ctv = v8_str(scope, &ctype);
@@ -206,6 +206,10 @@ webidl_cb!(pub(crate) fn cb_xhr_resp_then(scope, args, mut rv) -> Option<()> {
             scfg.set_index(scope, 7, z0.into());
             let fl = v8::Boolean::new(scope, false);
             scfg.set_index(scope, 8, fl.into());
+            let nl: Local<v8::Value> = v8::null(scope).into();
+            scfg.set_index(scope, 9, nl);
+            let empty_s = v8::String::empty(scope);
+            scfg.set_index(scope, 10, empty_s.into());
             rv_opt(&mut rv, xhr_stream_pump_next(scope, reader, scfg));
             return None;
         }
@@ -258,7 +262,7 @@ fn concat_chunk_bytes<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     chunks: Local<'_, v8::Array>,
     total_len: usize,
-) -> (Local<'s, v8::ArrayBuffer>, Local<'s, v8::Uint8Array>) {
+) -> Option<(Local<'s, v8::ArrayBuffer>, Local<'s, v8::Uint8Array>)> {
     let ab = v8::ArrayBuffer::new(scope, total_len);
     if total_len > 0 {
         let store = ab.get_backing_store();
@@ -282,8 +286,65 @@ fn concat_chunk_bytes<'s>(
             off += n;
         }
     }
-    let u8a = v8::Uint8Array::new(scope, ab, 0, total_len).expect("Uint8Array alloc");
-    (ab, u8a)
+    let u8a = v8::Uint8Array::new(scope, ab, 0, total_len)?;
+    Some((ab, u8a))
+}
+
+fn xhr_stream_decode_chunk<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    scfg: Local<'_, v8::Array>,
+    bag: Local<'_, v8::Object>,
+    ctype: &str,
+    chunk_v: Local<'_, v8::Value>,
+) -> Option<Local<'s, v8::String>> {
+    let decoder = match scfg.get_index(scope, 9).and_then(as_obj) {
+        Some(td) => td,
+        None => {
+            let td_ctor = prop_fn(scope, global, "TextDecoder")?;
+            let override_cs = get_prop(scope, bag, "overrideCharset")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .filter(|s| !s.is_empty());
+            let label = override_cs.unwrap_or_else(|| {
+                let cs = super::xhr_gate::extract_charset(ctype);
+                if cs.is_empty() {
+                    "utf-8".to_string()
+                } else {
+                    cs
+                }
+            });
+            let lv = v8::String::new(scope, &label)?;
+            let td = {
+                v8::tc_scope!(let tc, scope);
+                let res = td_ctor.new_instance(tc, &[lv.into()]);
+                if tc.has_caught() {
+                    tc.reset();
+                }
+                res
+            }
+            .or_else(|| {
+                let u8s = v8_str(scope, "utf-8");
+                td_ctor.new_instance(scope, &[u8s.into()])
+            })?;
+            scfg.set_index(scope, 9, td.into());
+            td
+        }
+    };
+    let opts = v8::Object::new(scope);
+    let stream_k = v8_str(scope, "stream");
+    let tv = v8::Boolean::new(scope, true);
+    opts.set(scope, stream_k.into(), tv.into());
+    let piece = call_method(scope, decoder, "decode", &[chunk_v, opts.into()])
+        .and_then(|v| Local::<v8::String>::try_from(v).ok())?;
+    let prev = scfg
+        .get_index(scope, 10)
+        .and_then(|v| Local::<v8::String>::try_from(v).ok())
+        .unwrap_or_else(|| v8::String::empty(scope));
+    // V8 `String::concat` creates an O(1) ConsString rope node (no O(N^2) copy).
+    let combined = v8::String::concat(scope, prev, piece)?;
+    scfg.set_index(scope, 10, combined.into());
+    Some(combined)
 }
 
 webidl_cb!(pub(crate) fn cb_xhr_stream_step(scope, args, mut rv) -> Option<()> {
@@ -329,17 +390,12 @@ webidl_cb!(pub(crate) fn cb_xhr_stream_step(scope, args, mut rv) -> Option<()> {
 
                     let rtype_cur = prop_str_lossy(scope, xs, "responseType").unwrap_or_default();
                     if rtype_cur.is_empty() || rtype_cur == "text" {
-                        let (_, u8a) = concat_chunk_bytes(scope, chunks, loaded_bytes as usize);
-                        let text = super::xhr_helpers::decode_xhr_response_text(
-                            scope,
-                            global,
-                            u8a.into(),
-                            &ctype,
-                            Some(bag),
-                            &rtype_cur,
-                        );
-                        set_prop(scope, xs, "responseText", text.into());
-                        set_prop(scope, xs, "response", text.into());
+                        if let Some(text) =
+                            xhr_stream_decode_chunk(scope, global, scfg, bag, &ctype, chunk_v)
+                        {
+                            set_prop(scope, xs, "responseText", text.into());
+                            set_prop(scope, xs, "response", text.into());
+                        }
                     }
                     let (total_bytes, length_computable) =
                         if cl_hdr > 0.0 && status_cur != 204 && loaded_bytes <= cl_hdr {
@@ -386,7 +442,7 @@ webidl_cb!(pub(crate) fn cb_xhr_stream_step(scope, args, mut rv) -> Option<()> {
     }
 
     // Stream completed: finalize response object, readyState=4, load, loadend.
-    let (ab, u8a) = concat_chunk_bytes(scope, chunks, loaded_bytes as usize);
+    let (ab, u8a) = concat_chunk_bytes(scope, chunks, loaded_bytes as usize)?;
     let rtype_cur = prop_str_lossy(scope, xs, "responseType").unwrap_or_default();
     let text = super::xhr_helpers::decode_xhr_response_text(
         scope,

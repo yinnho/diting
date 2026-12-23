@@ -1569,21 +1569,6 @@
           const hit = typeof doc.elementFromPoint === "function" ? doc.elementFromPoint(cx, cy) : null;
           if (hit && (hit === element || element.contains(hit))) {
             await callCdpBridge("dispatch_mouse_down", { x: cx, y: cy });
-            const focusable = findFocusableTarget(element);
-            if (focusable && doc.activeElement !== focusable && typeof focusable.focus === "function") {
-              try {
-                focusable.focus();
-              } catch (_) {}
-            } else if (
-              !focusable &&
-              doc.activeElement &&
-              doc.activeElement !== doc.body &&
-              typeof doc.activeElement.blur === "function"
-            ) {
-              try {
-                doc.activeElement.blur();
-              } catch (_) {}
-            }
             await callCdpBridge("dispatch_mouse_up", { x: cx, y: cy });
             return;
           }

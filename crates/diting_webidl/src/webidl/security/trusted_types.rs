@@ -842,6 +842,11 @@ fn find_active_shared_worker_meta<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
+    if let Some(meta) = crate::webidl::core::v8_util::priv_get(scope, global, b"diting#swCspMeta")
+        .and_then(crate::webidl::core::v8_util::as_arr)
+    {
+        return Some(meta);
+    }
     if let Some(meta) = prop_obj(scope, global, "self")
         .and_then(|s| crate::webidl::core::v8_util::priv_get(scope, s, b"diting#swCspMeta"))
         .and_then(crate::webidl::core::v8_util::as_arr)

@@ -970,11 +970,46 @@ pub fn install_domsmall_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     }
 }
 
+/// Single-pass XML predefined entity unescape so `&amp;lt;` decodes to `&lt;`
+/// instead of double-unescaping to `<`.
+fn decode_xml_entities(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp..];
+        if let Some(tail) = after.strip_prefix("&amp;") {
+            out.push('&');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&lt;") {
+            out.push('<');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&gt;") {
+            out.push('>');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&quot;") {
+            out.push('"');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&apos;") {
+            out.push('\'');
+            rest = tail;
+        } else {
+            out.push('&');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// W3C `xml-stylesheet` §4 strict `PseudoAtts` parser:
 /// `S? (Name S? '=' S? ('"' [^"<&]* '"' | "'" [^'<&]* "'") S?)*`
-/// (with basic XML entity decoding inside values). Any trailing junk or
+/// (with single-pass XML entity decoding inside values). Any trailing junk or
 /// malformed token returns `None` so the PI has `sheet === null`.
-fn parse_xml_stylesheet_pseudo_attrs(raw: &str) -> Option<Vec<(String, String)>> {
+pub fn parse_xml_stylesheet_pseudo_attrs(raw: &str) -> Option<Vec<(String, String)>> {
     let b = raw.as_bytes();
     let mut i = 0usize;
     let mut out = Vec::new();
@@ -1017,12 +1052,7 @@ fn parse_xml_stylesheet_pseudo_attrs(raw: &str) -> Option<Vec<(String, String)>>
         if i >= b.len() {
             return None;
         }
-        let val = raw[v_start..i]
-            .replace("&amp;", "&")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&apos;", "'");
+        let val = decode_xml_entities(&raw[v_start..i]);
         i += 1;
         out.push((name, val));
         let ws_start = i;

@@ -278,15 +278,46 @@ impl DomTree {
             if inner.parser_reparent_depth == 0 && !inner.parser_form_owners.is_empty() {
                 // HTML §4.10.18.3: once a form or control is detached from its
                 // home subtree, reset any parser-assigned form owner whose root
-                // no longer matches the control's root.
-                let mut dead = Vec::new();
-                for (&ctrl, &form) in &inner.parser_form_owners {
-                    if Self::root_of_inner(&inner, ctrl) != Self::root_of_inner(&inner, form) {
-                        dead.push(ctrl);
+                // no longer matches the control's root. Since every node inside
+                // the detached subtree now has root `node_id`, a `(ctrl, form)`
+                // pair diverged iff exactly one endpoint lies inside `node_id`.
+                let mut dead: Vec<(NodeId, NodeId)> = Vec::new();
+                let mut stack = vec![node_id];
+                while let Some(cur) = stack.pop() {
+                    if let Some(&form) = inner.parser_form_owners.get(&cur) {
+                        if Self::root_of_inner(&inner, form) != node_id {
+                            dead.push((cur, form));
+                        }
+                    }
+                    if let Some(ctrls) = inner.parser_form_by_form.get(&cur) {
+                        for &ctrl in ctrls {
+                            if Self::root_of_inner(&inner, ctrl) != node_id {
+                                dead.push((ctrl, cur));
+                            }
+                        }
+                    }
+                    let mut child = inner
+                        .nodes
+                        .get(cur.index())
+                        .and_then(Option::as_ref)
+                        .and_then(|n| n.first_child);
+                    while let Some(c) = child {
+                        stack.push(c);
+                        child = inner
+                            .nodes
+                            .get(c.index())
+                            .and_then(Option::as_ref)
+                            .and_then(|n| n.next_sibling);
                     }
                 }
-                for ctrl in dead {
+                for (ctrl, form) in dead {
                     inner.parser_form_owners.remove(&ctrl);
+                    if let Some(vec) = inner.parser_form_by_form.get_mut(&form) {
+                        vec.retain(|&c| c != ctrl);
+                        if vec.is_empty() {
+                            inner.parser_form_by_form.remove(&form);
+                        }
+                    }
                 }
             }
             if let Some(anc) = detach_anc {
@@ -516,8 +547,19 @@ impl DomTree {
                 inner.form_associated_elements.remove(&id);
                 inner.hidden_nonces.remove(&id);
                 if !inner.parser_form_owners.is_empty() {
-                    inner.parser_form_owners.remove(&id);
-                    inner.parser_form_owners.retain(|_, &mut form| form != id);
+                    if let Some(form) = inner.parser_form_owners.remove(&id) {
+                        if let Some(vec) = inner.parser_form_by_form.get_mut(&form) {
+                            vec.retain(|&c| c != id);
+                            if vec.is_empty() {
+                                inner.parser_form_by_form.remove(&form);
+                            }
+                        }
+                    }
+                    if let Some(ctrls) = inner.parser_form_by_form.remove(&id) {
+                        for c in ctrls {
+                            inner.parser_form_owners.remove(&c);
+                        }
+                    }
                 }
                 inner.custom_invalid_elements.remove(&id);
                 inner.shadow_root_flags.remove(&id);

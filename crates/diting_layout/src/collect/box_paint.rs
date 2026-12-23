@@ -589,6 +589,16 @@ pub(super) fn paint_replaced(
         // `none`), `border` (including `none`/`0`), or `appearance: none`.
         // Non-form replaced placeholders (missing/unloaded media) still paint
         // the gray fallback whenever there is no opaque authored background.
+        let form = match form {
+            Some(FormRun::Select)
+                if styles
+                    .get(dom_id)
+                    .is_some_and(|s| (s.ua_chrome_flags & 4) != 0) =>
+            {
+                Some(FormRun::SelectPlain)
+            }
+            other => other,
+        };
         let fill_placeholder = if form.is_some() {
             styles.get(dom_id).is_none_or(|s| {
                 s.ua_chrome_flags == 0

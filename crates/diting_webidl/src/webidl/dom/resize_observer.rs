@@ -664,8 +664,10 @@ webidl_cb!(pub(crate) fn cb_ro_unobserve(scope, args) {
         );
         return;
     }
+    let mut empty_now = false;
     if let Some(targets) = prop_set(scope, this, "_targets") {
         let _ = targets.delete(scope, el);
+        empty_now = targets.size() == 0;
     }
     if let Some(pending) = prop_set(scope, this, "_pending") {
         let _ = pending.delete(scope, el);
@@ -674,6 +676,10 @@ webidl_cb!(pub(crate) fn cb_ro_unobserve(scope, args) {
         if let Some(wm) = prop_obj(scope, this, wm_name) {
             let _ = call_method(scope, wm, "delete", &[el]);
         }
+    }
+    if empty_now {
+        ro_set_iframe_target(scope, this, false);
+        remove_ro_live(scope, global, this);
     }
 });
 

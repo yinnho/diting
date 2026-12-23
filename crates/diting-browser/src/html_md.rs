@@ -111,24 +111,77 @@ pub(crate) fn effective_document_base(doc: &DomTree, fallback_base: Option<&Url>
 
 /// Convert an HTML document to markdown with landmark chrome pruning, optional
 /// `exclude_selectors` removal, and optional numbered-citation link folding.
+/// Parses the HTML ONCE and reuses the parsed DOM + resolved URL map across
+/// pruned conversion, landmark check, and full-tree fallback.
 pub fn parse_main_html_filtered(
     html: &str,
     base_url: Option<&Url>,
     exclude_selectors: &[String],
     reference_links: bool,
 ) -> String {
-    let pruned = parse_html_with_options(html, true, base_url, exclude_selectors, reference_links);
-    let pruned_len = pruned.trim().chars().count();
-    let full = parse_html_with_options(html, false, base_url, exclude_selectors, reference_links);
-    let full_len = full.trim().chars().count();
     let doc = dom_query::parse_html(html);
+    let eff_base = effective_document_base(&doc, base_url);
+    let resolved_urls = collect_resolved_urls(&doc, eff_base.as_ref());
+    let mut excluded: HashSet<NodeId> = HashSet::new();
+    for raw_sel in exclude_selectors {
+        let trimmed = raw_sel.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(ids) = doc.query_selector_all(trimmed) {
+            excluded.extend(ids);
+        }
+    }
     let view = doc.read_view();
-    let dom = StaticDom {
+    let root = view.document();
+    let converter = Converter::new(Options {
+        hoist_fences: true,
+        reference_links,
+        ..Options::default()
+    });
+    let dom_pruned_cfg = StaticDom {
+        view: &view,
+        strip_chrome: true,
+        resolved_urls,
+    };
+    let mut hidden = prune_boilerplate(&dom_pruned_cfg, root, false);
+    hidden.extend(excluded.iter().copied());
+    let (pruned_raw, has_landmark) = if hidden.is_empty() {
+        (
+            converter.convert(&dom_pruned_cfg, root),
+            has_main_landmark(&dom_pruned_cfg, root),
+        )
+    } else {
+        let pruned_view = Pruned::new(&dom_pruned_cfg, hidden);
+        (
+            converter.convert(&pruned_view, root),
+            has_main_landmark(&pruned_view, root),
+        )
+    };
+    let format_md = |out: String| {
+        if out.is_empty() {
+            String::new()
+        } else if out.ends_with('\n') {
+            out
+        } else {
+            out + "\n"
+        }
+    };
+    let pruned = format_md(pruned_raw);
+    let pruned_len = pruned.trim().chars().count();
+
+    let dom_full_cfg = StaticDom {
         view: &view,
         strip_chrome: false,
-        resolved_urls: HashMap::new(),
+        resolved_urls: dom_pruned_cfg.resolved_urls,
     };
-    let has_landmark = has_main_landmark(&dom, view.document());
+    let full_raw = if excluded.is_empty() {
+        converter.convert(&dom_full_cfg, root)
+    } else {
+        converter.convert(&Pruned::new(&dom_full_cfg, excluded), root)
+    };
+    let full = format_md(full_raw);
+    let full_len = full.trim().chars().count();
     if should_keep_pruned(pruned_len, full_len, has_landmark) {
         pruned
     } else {

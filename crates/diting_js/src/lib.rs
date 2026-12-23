@@ -18,7 +18,7 @@ pub use diting_runtime::inspector::{InspectorCommand, NotificationSink};
 pub use diting_runtime::vm::LifecycleTarget;
 pub use diting_runtime::{whatwg_url_origin, whatwg_url_origin_str, ModuleId};
 pub use diting_webidl::worker_bridge::SharedOriginContext;
-pub use diting_webidl::{Document, NavActivation};
+pub use diting_webidl::{parse_meta_refresh_seconds, tao_header_allows, Document, NavActivation};
 pub use import_map::ImportMap;
 pub use layout_policy::LayoutPolicy;
 pub use ops::ed25519::verify_ed25519;

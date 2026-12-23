@@ -74,8 +74,9 @@ pub fn is_css_wide_or_default(v: &str) -> bool {
     )
 }
 
-/// Strip `/* ... */` comments outside quoted strings and `url(...)`, emitting
-/// a single space where a comment stood so adjacent tokens never merge.
+/// Strip `/* ... */` comments outside quoted strings and escapes, emitting
+/// a single space where a comment stood so adjacent tokens never merge, while
+/// preserving multi-byte UTF-8 text verbatim.
 pub fn strip_css_comments(s: &str) -> String {
     if !s.contains("/*") {
         return s.to_string();
@@ -83,27 +84,33 @@ pub fn strip_css_comments(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut i = 0usize;
+    let mut chunk_start = 0usize;
     let mut quote: Option<u8> = None;
     while i < bytes.len() {
         let b = bytes[i];
         if let Some(q) = quote {
-            out.push(b as char);
             if b == b'\\' && i + 1 < bytes.len() {
                 i += 1;
-                out.push(bytes[i] as char);
-            } else if b == q || matches!(b, b'\n' | b'\r' | 0x0C) {
-                quote = None;
+                i += s[i..].chars().next().map_or(1, char::len_utf8);
+            } else {
+                if b == q || matches!(b, b'\n' | b'\r' | 0x0C) {
+                    quote = None;
+                }
+                i += if b < 0x80 {
+                    1
+                } else {
+                    s[i..].chars().next().map_or(1, char::len_utf8)
+                };
             }
-            i += 1;
             continue;
         }
         if b == b'"' || b == b'\'' {
             quote = Some(b);
-            out.push(b as char);
             i += 1;
             continue;
         }
         if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            out.push_str(&s[chunk_start..i]);
             i += 2;
             while i < bytes.len() {
                 if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
@@ -115,12 +122,16 @@ pub fn strip_css_comments(s: &str) -> String {
             if !out.ends_with(|c: char| c.is_ascii_whitespace()) {
                 out.push(' ');
             }
+            chunk_start = i;
             continue;
         }
-        let ch = s[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        i += if b < 0x80 {
+            1
+        } else {
+            s[i..].chars().next().map_or(1, char::len_utf8)
+        };
     }
+    out.push_str(&s[chunk_start..]);
     out
 }
 
@@ -862,4 +873,16 @@ pub fn parse_at_property_rule(prelude: &str, body: &str) -> Option<ParsedAtPrope
         inherits,
         initial_value: initial_raw,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave_s_p1_24_strip_css_comments_preserves_multibyte_utf8_in_quotes() {
+        let raw = r#""你好/*保留*/世界"/*删除*/"中文测试""#;
+        let out = strip_css_comments(raw);
+        assert_eq!(out, r#""你好/*保留*/世界" "中文测试""#);
+    }
 }

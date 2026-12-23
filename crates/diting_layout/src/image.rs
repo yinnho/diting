@@ -275,15 +275,8 @@ impl PersistentImageCache {
         network_bytes: Option<&HashMap<String, Arc<Vec<u8>>>>,
     ) -> Option<(u32, u32)> {
         let net_arc = Self::lookup_source(src, network_bytes)?;
-        if let Some(hit) = self
-            .rgba
-            .borrow()
-            .get(src)
-            .filter(|e| e.stamp.matches(net_arc))
-            .map(|e| (e.image.width, e.image.height))
-        {
-            return Some(hit);
-        }
+        // Check intrinsic `dims` BEFORE `rgba` so downscaled raster buffers
+        // (e.g. >8MP SVG capped to 32 MiB) never shadow intrinsic dimensions.
         if let Some(hit) = self
             .dims
             .borrow()
@@ -292,6 +285,15 @@ impl PersistentImageCache {
             .map(|e| e.dims)
         {
             return hit;
+        }
+        if let Some(hit) = self
+            .rgba
+            .borrow()
+            .get(src)
+            .filter(|e| e.stamp.matches(net_arc))
+            .map(|e| (e.image.width, e.image.height))
+        {
+            return Some(hit);
         }
         #[cfg(test)]
         self.dims_decode_count
@@ -337,7 +339,19 @@ impl PersistentImageCache {
             None => SourceStamp::DataUrl,
             Some(a) => SourceStamp::Network(Arc::downgrade(a)),
         };
-        self.insert_dims(src, stamp.clone(), Some((arc.width, arc.height)));
+        let has_intrinsic_dims = self
+            .dims
+            .borrow()
+            .get(src)
+            .is_some_and(|e| e.stamp.matches(net_arc) && e.dims.is_some());
+        if !has_intrinsic_dims {
+            let intrinsic = match net_arc {
+                None => decode_data_url_dimensions(src),
+                Some(bytes) => decode_image_dimensions(bytes),
+            }
+            .unwrap_or((arc.width, arc.height));
+            self.insert_dims(src, stamp.clone(), Some(intrinsic));
+        }
         self.insert_rgba(src, stamp, Arc::clone(&arc));
         Some(arc)
     }
@@ -401,13 +415,28 @@ impl PersistentImageCache {
             for handle in handles {
                 if let Ok(rows) = handle.join() {
                     for (src, decoded) in rows {
-                        let stamp = match Self::lookup_source(&src, network_bytes) {
-                            Some(Some(a)) => SourceStamp::Network(Arc::downgrade(a)),
-                            Some(None) => SourceStamp::DataUrl,
+                        let net_arc = match Self::lookup_source(&src, network_bytes) {
+                            Some(n) => n,
                             None => continue,
                         };
+                        let stamp = match net_arc {
+                            Some(a) => SourceStamp::Network(Arc::downgrade(a)),
+                            None => SourceStamp::DataUrl,
+                        };
                         let arc = Arc::new(decoded);
-                        self.insert_dims(&src, stamp.clone(), Some((arc.width, arc.height)));
+                        let has_intrinsic_dims = self
+                            .dims
+                            .borrow()
+                            .get(&src)
+                            .is_some_and(|e| e.stamp.matches(net_arc) && e.dims.is_some());
+                        if !has_intrinsic_dims {
+                            let intrinsic = match net_arc {
+                                None => decode_data_url_dimensions(&src),
+                                Some(bytes) => decode_image_dimensions(bytes),
+                            }
+                            .unwrap_or((arc.width, arc.height));
+                            self.insert_dims(&src, stamp.clone(), Some(intrinsic));
+                        }
                         self.insert_rgba(&src, stamp, arc);
                     }
                 }
@@ -586,6 +615,9 @@ pub fn decode_data_url(src: &str) -> Option<DecodedImage> {
     let decoded =
         diting_dom::data_url::decode_data_url_bounded(src, Some(MAX_DATA_URL_IMAGE_BYTES)).ok()?;
     let mime = decoded.meta.mime.split(';').next().unwrap_or("").trim();
+    if !mime.is_empty() && !mime.to_ascii_lowercase().starts_with("image/") {
+        return None;
+    }
     if mime.eq_ignore_ascii_case("image/svg+xml") {
         return decode_svg_bytes(&decoded.bytes);
     }
@@ -628,7 +660,9 @@ pub fn decode_bytes(bytes: &[u8]) -> Option<DecodedImage> {
 pub fn decode_svg_bytes(bytes: &[u8]) -> Option<DecodedImage> {
     const MAX_SVG_BYTES: usize = 4 * 1024 * 1024;
     const MAX_SVG_RASTER_SIDE: u32 = 4096;
-    const MAX_SVG_RASTER_PIXELS: u64 = 16 * 1024 * 1024;
+    // 8 MP × 4 B/px = 32 MiB == MAX_PERSISTENT_RGBA_BYTES so decoded SVGs
+    // stay cacheable instead of re-rasterizing on every frame.
+    const MAX_SVG_RASTER_PIXELS: u64 = 8 * 1024 * 1024;
 
     if bytes.is_empty() || bytes.len() > MAX_SVG_BYTES {
         return None;
@@ -665,25 +699,37 @@ pub fn decode_svg_bytes(bytes: &[u8]) -> Option<DecodedImage> {
     let svg_id = find_first_svg(&tree, tree.document())?;
     let mut css = String::new();
     collect_svg_style_text(&tree, svg_id, &mut css);
-    let rules = if css.is_empty() {
-        Vec::new()
-    } else {
-        diting_css::parse_stylesheet_for(
-            &css,
-            (rw as f32, rh as f32),
-            diting_css::CssMediaType::Screen,
-        )
-    };
-    let styles = crate::compute_styles(&tree, &rules, (rw as f32, rh as f32));
+    // Isolate all CSS thread-locals (`@property`, `@layer`, animation custom
+    // overrides, document base URL) so main-thread `<img src="…svg">` decoding
+    // neither wipes nor inherits the host page's cascade state.
+    let styles = diting_css::props::with_session_props(None, &[], || {
+        diting_css::with_isolated_layers(|| {
+            crate::with_anim_custom_overrides(None, || {
+                diting_css::with_doc_base_url(None, || {
+                    let rules = if css.is_empty() {
+                        Vec::new()
+                    } else {
+                        diting_css::parse_stylesheet_for(
+                            &css,
+                            (w as f32, h as f32),
+                            diting_css::CssMediaType::Screen,
+                        )
+                    };
+                    crate::compute_styles(&tree, &rules, (w as f32, h as f32))
+                })
+            })
+        })
+    });
     let fonts = crate::diting_fonts::font_book();
+    let user_scale = ((rw as f32 / w.max(1) as f32).min(rh as f32 / h.max(1) as f32)).min(1.0);
     let render = crate::svg::compile_svg_with_fonts(
         &tree,
         &styles,
         &fonts,
         svg_id,
-        1.0,
-        (rw as f32, rh as f32),
-        (rw as f32, rh as f32),
+        user_scale,
+        (w as f32, h as f32),
+        (w as f32, h as f32),
     );
     let mut canvas = crate::paint::Canvas::new_transparent(rw, rh);
     crate::svg::paint_svg(
@@ -1734,5 +1780,41 @@ mod tests {
         let jpg_img = decode_data_url(&data_jpg).expect("jpeg data URL decodes");
         assert_eq!((jpg_img.width, jpg_img.height), (2, 1));
         assert!(jpg_img.has_pixels());
+    }
+
+    #[test]
+    fn wave_s_p1_16_svg_decode_rejects_non_image_data_url_and_caps_raster_under_32mib() {
+        // Non-image MIME data URL carrying an `<svg>` payload must be rejected.
+        let bad = "data:text/html;utf8,%3Csvg%20width%3D%2220%22%20height%3D%2210%22%3E%3C/svg%3E";
+        assert!(
+            decode_data_url(bad).is_none(),
+            "decode_data_url must reject non-image MIME types"
+        );
+
+        // Large 4000x4000 SVG (16MP = 64 MiB naive) must scale down to <= 32 MiB
+        // (MAX_PERSISTENT_RGBA_BYTES) and preserve host CSS @property TLS.
+        let huge_svg = br#"<svg width="4000" height="4000"><style>@property --inner { syntax: "<color>"; inherits: false; initial-value: red; }</style><rect width="4000" height="4000" fill="blue"/></svg>"#;
+        let host_props = vec![(
+            "--host-token".to_string(),
+            "<color>".to_string(),
+            false,
+            Some("rgb(1, 2, 3)".to_string()),
+        )];
+        diting_css::props::with_session_props(None, &host_props, || {
+            let img = decode_svg_bytes(huge_svg).expect("huge svg rasterizes bounded");
+            assert!(
+                img.rgba.len() <= MAX_PERSISTENT_RGBA_BYTES,
+                "rasterized SVG ({} bytes) must fit inside MAX_PERSISTENT_RGBA_BYTES",
+                img.rgba.len()
+            );
+            let host_val = diting_css::props::initial_with_fonts(
+                "--host-token",
+                &diting_css::FontCtx::default(),
+            );
+            assert!(
+                host_val.is_some(),
+                "decode_svg_bytes must not wipe host @property thread-local registry"
+            );
+        });
     }
 }

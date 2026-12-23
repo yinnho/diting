@@ -147,8 +147,10 @@ pub(crate) fn minimize_content_type(raw: &str) -> String {
     lowered
 }
 
-/// Check W3C Resource Timing `Timing-Allow-Origin` header against `page_origin`.
-pub(crate) fn tao_header_allows(tao_header: &str, page_origin: &str) -> bool {
+/// Check W3C Resource Timing / Fetch §4.5 `Timing-Allow-Origin` header against
+/// `page_origin`. Case-sensitive exact match (including opaque `"null"` when
+/// explicitly listed) or `"*"`.
+pub fn tao_header_allows(tao_header: &str, page_origin: &str) -> bool {
     let valid_origin = !page_origin.is_empty();
     for raw_tok in tao_header.split(',') {
         let tok = raw_tok.trim_matches(|c: char| matches!(c, ' ' | '\t'));

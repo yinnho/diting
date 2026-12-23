@@ -172,6 +172,10 @@ pub fn get_iframe_el<'s>(
     webidl::core::v8_util::priv_get_obj(scope, iframe_doc, b"diting#iframeEl")
 }
 
+pub use webidl::dom::domsmall_api::parse_xml_stylesheet_pseudo_attrs;
+pub use webidl::iframe::iframe_runner::parse_meta_refresh_seconds;
+pub use webidl::perf::perf_rt::tao_header_allows;
+
 /// Register `diting_webidl`'s snapshot external references and runtime hooks
 /// (native Segment-0 faces, Trusted Types / CSP codegen gates, worker module
 /// interceptors) into `diting_runtime`.

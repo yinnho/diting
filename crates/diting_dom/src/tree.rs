@@ -373,6 +373,9 @@ pub(crate) struct DomTreeInner {
     /// preserved across foster parenting and pruned when tree mutations separate
     /// a control from its parser form owner's home subtree.
     pub(crate) parser_form_owners: HashMap<NodeId, NodeId>,
+    /// Reverse index `form_id -> [control_ids]` so `detach()` only checks
+    /// parser-assigned form ownership for nodes inside the detached subtree.
+    pub(crate) parser_form_by_form: HashMap<NodeId, Vec<NodeId>>,
     /// Nesting depth of active `TreeSink` reparenting operations so adoption-agency
     /// moves during HTML parsing do not prematurely clear `parser_form_owners`.
     pub(crate) parser_reparent_depth: u32,
@@ -516,6 +519,7 @@ impl DomTree {
                 custom_states: HashMap::new(),
                 form_associated_elements: HashSet::new(),
                 parser_form_owners: HashMap::new(),
+                parser_form_by_form: HashMap::new(),
                 parser_reparent_depth: 0,
                 hidden_nonces: HashMap::new(),
                 custom_invalid_elements: HashSet::new(),
@@ -553,10 +557,24 @@ impl DomTree {
     }
 
     pub fn set_parser_form_owner(&self, target: NodeId, form: NodeId) {
-        self.inner
-            .borrow_mut()
-            .parser_form_owners
-            .insert(target, form);
+        let mut inner = self.inner.borrow_mut();
+        if let Some(prev_form) = inner.parser_form_owners.insert(target, form) {
+            if prev_form != form {
+                if let Some(vec) = inner.parser_form_by_form.get_mut(&prev_form) {
+                    vec.retain(|&c| c != target);
+                    if vec.is_empty() {
+                        inner.parser_form_by_form.remove(&prev_form);
+                    }
+                }
+            } else {
+                return;
+            }
+        }
+        inner
+            .parser_form_by_form
+            .entry(form)
+            .or_default()
+            .push(target);
     }
 
     pub(crate) fn inc_parser_reparent(&self) {

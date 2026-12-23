@@ -477,14 +477,7 @@ pub(super) struct ImportedCssEntry {
 pub(super) type ImportedCssLog = std::sync::Arc<std::sync::Mutex<Vec<ImportedCssEntry>>>;
 
 fn tao_allows_origin(tao: &str, origin: &str) -> bool {
-    let valid_origin = !origin.is_empty() && origin != "null";
-    for raw in tao.split(',') {
-        let tok = raw.trim_matches(|c: char| matches!(c, ' ' | '\t'));
-        if tok == "*" || (valid_origin && tok == origin) {
-            return true;
-        }
-    }
-    false
+    diting_js::tao_header_allows(tao, origin)
 }
 
 /// Build an expanded [`diting_js::ops::ResourceTimingRecord`] from a real

@@ -28,6 +28,8 @@ pub enum FormRun {
     /// Select: like Input plus a 16px arrow zone reserved at the right,
     /// where the executor paints the closed control's ▼ mark.
     Select,
+    /// Select with `appearance: none`: dropdown ▼ mark suppressed.
+    SelectPlain,
 }
 
 /// A checkable input's native widget (form paint batch): the replaced box

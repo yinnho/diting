@@ -486,6 +486,8 @@ impl JsRuntime {
                 let mut used_families: std::collections::HashSet<String> =
                     std::collections::HashSet::new();
                 let mut discovered_bg: Vec<String> = Vec::new();
+                let mut scan_seen: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
                 for nid in nids {
                     let Some(st) = styles.get(&nid) else {
                         continue;
@@ -504,6 +506,10 @@ impl JsRuntime {
                     if let Some(bg) = st.background_image.as_deref() {
                         if discovered_bg.len() < MAX_BG_URLS + MAX_SUBRESOURCE_BG_URLS {
                             for abs in extract_css_bg_urls(bg, base.as_ref()) {
+                                if self.css_bg_seen.contains(&abs) || !scan_seen.insert(abs.clone())
+                                {
+                                    continue;
+                                }
                                 discovered_bg.push(abs);
                                 if discovered_bg.len() >= MAX_BG_URLS + MAX_SUBRESOURCE_BG_URLS {
                                     break;

@@ -104,6 +104,8 @@ fn parse_stylesheet(css: &str) -> Vec<ParsedRule> {
     // was deleted. Tests read this via `use super::*`.
     parse_stylesheet_for(css, (1280.0, 720.0), CssMediaType::Screen)
 }
+pub use layers::with_isolated_layers;
+pub use props_syntax::strip_css_comments;
 pub use scrollbar::{
     ScrollbarColors, ScrollbarGutter, ScrollbarWidth, UsedScrollbar, SCROLLBAR_AUTO_PX,
     SCROLLBAR_THIN_PX,

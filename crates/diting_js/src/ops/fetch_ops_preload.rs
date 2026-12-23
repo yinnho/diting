@@ -49,19 +49,7 @@ pub(crate) fn header_present(headers: &HashMap<String, String>, name: &str) -> b
 
 /// Fetch §4.5 Timing-Allow-Origin header check against `page_origin`.
 pub(crate) fn tao_header_allows(tao_val: Option<&str>, page_origin: &str) -> bool {
-    let Some(raw) = tao_val else {
-        return false;
-    };
-    for tok in raw.split(',') {
-        let t = tok.trim();
-        if t == "*" {
-            return true;
-        }
-        if !page_origin.is_empty() && t == page_origin {
-            return true;
-        }
-    }
-    false
+    tao_val.is_some_and(|raw| diting_webidl::tao_header_allows(raw, page_origin))
 }
 
 /// Per-hop TAO check per Fetch §4.9.1:

@@ -922,24 +922,6 @@ fn extract_decl_urls(val: &str) -> Vec<String> {
     out
 }
 
-#[cfg(feature = "screenshot")]
-fn strip_css_comments(css: &str) -> String {
-    if !css.contains("/*") {
-        return css.to_string();
-    }
-    let mut out = String::with_capacity(css.len());
-    let mut rest = css;
-    while let Some((before, after)) = rest.split_once("/*") {
-        out.push_str(before);
-        match after.split_once("*/") {
-            Some((_, tail)) => rest = tail,
-            None => return out,
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
 /// Collect matched CSS image (`list-style-image`, `background-image`) and
 /// external SVG (`clip-path`, `filter`, `backdrop-filter`, `fill`, `stroke`,
 /// `marker-*`) resource URLs for `doc_nid`, carrying each declaring stylesheet's
@@ -964,13 +946,96 @@ pub(crate) fn collect_css_demand_resources(
             continue;
         }
         let base_parsed = Url::parse(&base_url).ok();
-        let cleaned = strip_css_comments(&strip_font_face_blocks(&css_text));
-        let mut rest = cleaned.as_str();
-        while let Some((head, after_open)) = rest.split_once('{') {
-            let Some((body, tail)) = after_open.split_once('}') else {
+        let cleaned = diting_css::strip_css_comments(&strip_font_face_blocks(&css_text));
+        // Walk leaf rule blocks (skipping wrapper `@media`/`@supports`/`@layer`
+        // preludes so nested rules inside at-rules are scanned cleanly).
+        let mut cur = 0usize;
+        let bytes = cleaned.as_bytes();
+        while cur < bytes.len() {
+            // Find next `{` outside quotes.
+            let head_start = cur;
+            let mut open_pos = None;
+            let mut q: Option<u8> = None;
+            let mut p = cur;
+            while p < bytes.len() {
+                let b = bytes[p];
+                if let Some(qc) = q {
+                    if b == b'\\' && p + 1 < bytes.len() {
+                        p += 2;
+                        continue;
+                    }
+                    if b == qc {
+                        q = None;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    q = Some(b);
+                } else if b == b'{' {
+                    open_pos = Some(p);
+                    break;
+                } else if b == b'}' {
+                    // Closing brace of an enclosing `@media`/`@layer` wrapper;
+                    // reset prelude start past it.
+                    cur = p + 1;
+                    p += 1;
+                    continue;
+                }
+                p += 1;
+            }
+            let Some(ob) = open_pos else {
                 break;
             };
-            rest = tail;
+            let head = &cleaned[head_start.max(cur)..ob];
+            let head_trim = head.trim_start();
+            // Wrapper at-rules (`@media`, `@supports`, `@layer`, `@container`,
+            // `@document`, `@scope`) contain nested rules — step inside `{`.
+            if let Some(after_at) = head_trim.strip_prefix('@') {
+                let at_name = after_at
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                    .next()
+                    .unwrap_or("");
+                if at_name.eq_ignore_ascii_case("media")
+                    || at_name.eq_ignore_ascii_case("supports")
+                    || at_name.eq_ignore_ascii_case("layer")
+                    || at_name.eq_ignore_ascii_case("container")
+                    || at_name.eq_ignore_ascii_case("scope")
+                {
+                    cur = ob + 1;
+                    continue;
+                }
+            }
+            // Find matching `}` for this rule block.
+            let mut depth = 1usize;
+            let mut close_pos = None;
+            q = None;
+            p = ob + 1;
+            while p < bytes.len() {
+                let b = bytes[p];
+                if let Some(qc) = q {
+                    if b == b'\\' && p + 1 < bytes.len() {
+                        p += 2;
+                        continue;
+                    }
+                    if b == qc {
+                        q = None;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    q = Some(b);
+                } else if b == b'{' {
+                    depth += 1;
+                } else if b == b'}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_pos = Some(p);
+                        break;
+                    }
+                }
+                p += 1;
+            }
+            let Some(cb) = close_pos else {
+                break;
+            };
+            let body = &cleaned[ob + 1..cb];
+            cur = cb + 1;
             if !body.contains("url(") && !body.contains("URL(") {
                 continue;
             }

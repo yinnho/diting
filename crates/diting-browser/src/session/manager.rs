@@ -1311,6 +1311,29 @@ impl SessionManager {
     /// out snapshots nobody revived. When active sessions transition from
     /// non-empty to zero, flushes idle global caches and releases freed pages.
     pub fn evict_expired(&mut self) {
+        if let SnapshotStore::Global = self.snapshots {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let snapshots = self.snapshots.clone();
+                let (became_idle, _waits, to_delete) = self.evict_expired_with_waits_inner(false);
+                if became_idle {
+                    diting::flush_idle_global_caches();
+                    crate::server::clear_idle_caches();
+                    crate::release_mem::release_to_os();
+                }
+                if !to_delete.is_empty() || became_idle {
+                    handle.spawn_blocking(move || {
+                        for id in &to_delete {
+                            snapshots.delete(id);
+                        }
+                        snapshots.purge(SNAPSHOT_MAX_AGE_SECS);
+                        if became_idle {
+                            crate::store::shrink_memory();
+                        }
+                    });
+                }
+                return;
+            }
+        }
         let (became_idle, _waits) = self.evict_expired_with_waits();
         if became_idle {
             diting::flush_idle_global_caches();

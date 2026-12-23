@@ -74,6 +74,23 @@ pub fn clear_thread_layer_table() {
     reset();
 }
 
+/// Run `f` with a fresh, isolated thread-local `@layer` table, restoring the
+/// caller's table on return or unwind (used when parsing embedded SVG `<style>`
+/// sheets during main-thread layout).
+pub fn with_isolated_layers<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<Table>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(prev) = self.0.take() {
+                TABLE.with(|t| *t.borrow_mut() = prev);
+            }
+        }
+    }
+    let prev = TABLE.with(|t| std::mem::replace(&mut *t.borrow_mut(), Table::new()));
+    let _guard = Guard(Some(prev));
+    f()
+}
+
 /// `@layer a, b.c;` — declare names (relative to the enclosing layer) so
 /// their order is fixed before any block of the same name appears.
 pub(crate) fn declare_list(prelude: &str) {

@@ -26,7 +26,9 @@ crate::webidl::core::v8_util::ext_refs!(=>
 
 webidl_cb!(fn cb_reflect_url_get(scope, global, args, mut rv) {
     let attr = args.data().to_rust_string_lossy(scope);
-    let ak = v8::String::new(scope, &attr).unwrap();
+    let Some(ak) = v8::String::new(scope, &attr) else {
+        return;
+    };
     let Some(raw) = crate::webidl::fetch::blob_form::call_method(
         scope,
         args.this(),
@@ -52,14 +54,20 @@ webidl_cb!(fn cb_reflect_url_get(scope, global, args, mut rv) {
         .or_else(|| url::Url::parse(&base).ok().and_then(|b| b.join(raw.trim()).ok()))
         .map(|u| u.to_string())
         .unwrap_or(raw);
-    rv.set(v8::String::new(scope, &resolved).unwrap().into());
+    if let Some(s) = v8::String::new(scope, &resolved) {
+        rv.set(s.into());
+    }
 });
 
 webidl_cb!(fn cb_reflect_url_set(scope, args) {
     let attr = args.data().to_rust_string_lossy(scope);
-    let ak = v8::String::new(scope, &attr).unwrap();
+    let Some(ak) = v8::String::new(scope, &attr) else {
+        return;
+    };
     let val = args.get(0).to_rust_string_lossy(scope);
-    let vv = v8::String::new(scope, &val).unwrap();
+    let Some(vv) = v8::String::new(scope, &val) else {
+        return;
+    };
     let _ = crate::webidl::fetch::blob_form::call_method(
         scope,
         args.this(),

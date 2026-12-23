@@ -394,6 +394,14 @@ impl DitingWorker {
                     call_timeout,
                 )
                 .await;
+            let _ = self
+                .cdp_call(
+                    "Runtime.runIfWaitingForDebugger",
+                    json!({}),
+                    Some(&popup_sid),
+                    call_timeout,
+                )
+                .await;
         }
         while let Some((call_sid_opt, raw_payload)) = self.pending_bridge_calls.pop_front() {
             let active_sid = call_sid_opt.as_deref().unwrap_or(session_id);
@@ -667,8 +675,9 @@ impl DitingWorker {
             return Ok(false);
         }
         let mut found = false;
-        for idx in 0..(count as usize).min(64) {
-            let obj_res = self
+        let mut scan_err: Option<anyhow::Error> = None;
+        for idx in 0..(count as usize).min(256) {
+            let obj_res = match self
                 .cdp_call(
                     "Runtime.evaluate",
                     json!({
@@ -678,7 +687,14 @@ impl DitingWorker {
                     Some(session_id),
                     timeout,
                 )
-                .await?;
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    scan_err = Some(e);
+                    break;
+                }
+            };
             let Some(oid) = obj_res.pointer("/result/objectId").and_then(Value::as_str) else {
                 continue;
             };
@@ -717,6 +733,9 @@ impl DitingWorker {
                 timeout,
             )
             .await;
+        if let Some(err) = scan_err {
+            return Err(err);
+        }
         Ok(found)
     }
 
@@ -832,7 +851,7 @@ impl DitingWorker {
                 "Target.setAutoAttach",
                 json!({
                     "autoAttach": true,
-                    "waitForDebuggerOnStart": false,
+                    "waitForDebuggerOnStart": true,
                     "flatten": true,
                 }),
                 None,
