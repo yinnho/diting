@@ -264,3 +264,113 @@ fn p1_1_dialog_closedby_overlay_and_esc_close_regressions() {
         "ESC must close modal dialog"
     );
 }
+
+#[test]
+fn p1_2_forms_resize_input_sanitize_and_active_space_tab_regressions() {
+    let mut rt = setup_runtime(
+        r#"<!DOCTYPE html><html><body>
+            <select id="s" multiple style="resize:both;overflow:auto"><option>a</option><div><optgroup><option>b</option></optgroup></div></select>
+            <input id="i" value="foo">
+            <button id="b1">one</button>
+            <button id="b2">two</button>
+            <div id="ce" contenteditable="true">hello</div>
+        </body></html>"#,
+    );
+    let out = rt
+        .evaluate(
+            r#"(function() {
+                const s = document.getElementById('s');
+                const rz = getComputedStyle(s).resize;
+                const optCount = s.options.length;
+                const i = document.getElementById('i');
+                i.type = 'email';
+                const emailVal = i.value;
+                i.setAttribute('value', 'bar@example.com');
+                const nonDirtyAfterTypeChange = i.value;
+                const b1 = document.getElementById('b1');
+                b1.focus();
+                return { rz, optCount, emailVal, nonDirtyAfterTypeChange };
+            })()"#,
+        )
+        .expect("eval");
+    assert_eq!(out["rz"], "both", "out={out}");
+    assert_eq!(out["optCount"], 2, "out={out}");
+    assert_eq!(out["emailVal"], "foo", "out={out}");
+    assert_eq!(
+        out["nonDirtyAfterTypeChange"], "bar@example.com",
+        "out={out}"
+    );
+
+    // Spacebar keydown sets :active on b1 only (never <html>/<body>), and Tab clears :active.
+    let space_down = crate::runtime::NativeKeyEvent {
+        kind: crate::runtime::NativeKeyKind::RawKeyDown,
+        key: " ".to_string(),
+        code: "Space".to_string(),
+        text: " ".to_string(),
+        modifiers: 0,
+        vk: 32,
+        commands: Vec::new(),
+    };
+    rt.dispatch_key_event_native(&space_down, std::time::Duration::from_secs(2))
+        .expect("space down");
+    let active_on_space = rt
+        .evaluate("({ first: document.querySelector(':active') && document.querySelector(':active').id, htmlActive: document.documentElement.matches(':active') })")
+        .expect("eval");
+    assert_eq!(active_on_space["first"], "b1", "active={active_on_space}");
+    assert_eq!(
+        active_on_space["htmlActive"], false,
+        "Spacebar :active must be self-only: {active_on_space}"
+    );
+
+    let tab_down = crate::runtime::NativeKeyEvent {
+        kind: crate::runtime::NativeKeyKind::RawKeyDown,
+        key: "Tab".to_string(),
+        code: "Tab".to_string(),
+        text: String::new(),
+        modifiers: 0,
+        vk: 9,
+        commands: Vec::new(),
+    };
+    rt.dispatch_key_event_native(&tab_down, std::time::Duration::from_secs(2))
+        .expect("tab down");
+    let active_after_tab = rt
+        .evaluate("({ active: document.querySelector(':active'), focused: document.activeElement && document.activeElement.id })")
+        .expect("eval");
+    assert_eq!(active_after_tab["active"], serde_json::Value::Null);
+    assert_eq!(active_after_tab["focused"], "b2");
+
+    // Ctrl+A in contenteditable fires cancelable selectstart when collapsed.
+    let ss_out = rt
+        .evaluate(
+            r#"(function() {
+                const ce = document.getElementById('ce');
+                ce.focus();
+                const sel = window.getSelection();
+                sel.collapse(ce.firstChild, 2);
+                window.__ssFired = 0;
+                document.addEventListener('selectstart', e => {
+                    window.__ssFired++;
+                    e.preventDefault();
+                });
+                return sel.isCollapsed;
+            })()"#,
+        )
+        .expect("eval");
+    assert_eq!(ss_out, serde_json::json!(true));
+    let ctrl_a = crate::runtime::NativeKeyEvent {
+        kind: crate::runtime::NativeKeyKind::RawKeyDown,
+        key: "a".to_string(),
+        code: "KeyA".to_string(),
+        text: String::new(),
+        modifiers: 2,
+        vk: 65,
+        commands: Vec::new(),
+    };
+    rt.dispatch_key_event_native(&ctrl_a, std::time::Duration::from_secs(2))
+        .expect("ctrl+a");
+    let after_a = rt
+        .evaluate("({ ss: window.__ssFired, collapsed: window.getSelection().isCollapsed })")
+        .expect("eval");
+    assert_eq!(after_a["ss"], 1, "after_a={after_a}");
+    assert_eq!(after_a["collapsed"], true, "after_a={after_a}");
+}

@@ -39,6 +39,7 @@ pub(crate) mod domhit_subres;
 pub(crate) mod domparser;
 pub(crate) mod domsmall_api;
 pub(crate) mod event_classes;
+pub(crate) mod event_click_act;
 pub(crate) mod event_hooks;
 pub(crate) mod event_subclasses;
 pub(crate) mod events_handlers;

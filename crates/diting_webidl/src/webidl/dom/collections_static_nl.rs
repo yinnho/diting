@@ -204,13 +204,47 @@ webidl_cb!(pub(crate) fn cb_opt_len_set(scope, args) -> Option<()> {
         "Failed to set the 'length' property on 'HTMLOptionsCollection'",
     )?;
     let n = n_f as u32;
-    if n > 100_000 {
+    let ok = istr(scope, b"owner");
+    let sel_opt = st.get(scope, ok.into()).and_then(as_obj);
+    let native_opt_nids = sel_opt
+        .and_then(|sel| crate::dom_wrapper::dom_node_nid(scope, sel))
+        .and_then(|pnid| {
+            crate::dom_direct::with_dom_tree_ref(scope, |d| {
+                (
+                    pnid,
+                    crate::webidl::html::html_select_bulk::select_option_nids_tree(d.tree(), pnid),
+                )
+            })
+        });
+    if let (Some(sel), Some((pnid, opt_nids))) = (sel_opt, native_opt_nids) {
+        let cur = opt_nids.len() as u32;
+        if n < cur {
+            let tail = &opt_nids[n as usize..];
+            crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                crate::webidl::html::html_select_bulk::bulk_remove_nodes_tree(d.tree(), tail)
+            });
+            let global = scope.get_current_context().global(scope);
+            crate::webidl::core::bootstrap::bump_mutation_epoch(scope, global);
+            crate::webidl::html::html_controls_sel::select_ask_for_reset(scope, global, sel);
+        } else if n > cur {
+            if n > 100_000 {
+                return None;
+            }
+            crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                crate::webidl::html::html_select_bulk::bulk_append_empty_options_tree(
+                    d.tree(),
+                    pnid,
+                    n - cur,
+                )
+            });
+            let global = scope.get_current_context().global(scope);
+            crate::webidl::core::bootstrap::bump_mutation_epoch(scope, global);
+            crate::webidl::html::html_controls_sel::select_ask_for_reset(scope, global, sel);
+        }
         return None;
     }
     let arr = slot_arr(scope, st)?;
     let cur = arr.length();
-    let ok = istr(scope, b"owner");
-    let sel_opt = st.get(scope, ok.into()).and_then(as_obj);
     if n < cur {
         let pnk = istr(scope, b"parentNode");
         for i in (n..cur).rev() {
@@ -231,6 +265,9 @@ webidl_cb!(pub(crate) fn cb_opt_len_set(scope, args) -> Option<()> {
             crate::webidl::html::html_controls_sel::select_ask_for_reset(scope, global, sel);
         }
     } else if n > cur {
+        if n > 100_000 {
+            return None;
+        }
         let sel = sel_opt?;
         let odk = istr(scope, b"ownerDocument");
         let doc = sel.get(scope, odk.into()).and_then(as_obj)?;

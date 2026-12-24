@@ -386,6 +386,7 @@ pub(super) fn cond_prop_bit(prop: &str) -> Option<u16> {
         "font-family" => 1 << 11,
         "flex-basis" => 1 << 12,
         "transform" => 1 << 13,
+        "resize" => 1 << 14,
         _ => return None,
     })
 }

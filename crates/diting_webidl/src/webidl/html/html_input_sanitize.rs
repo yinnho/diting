@@ -14,20 +14,169 @@ use v8::Local;
 const PRIV_USER_EDITED: &[u8] = b"diting#user_edited";
 const PRIV_BAD_INPUT: &[u8] = b"diting#bad_input";
 const PRIV_FILE_LIST_CACHE: &[u8] = b"diting#file_list_cache";
+pub(crate) const PRIV_RAW_EDIT_VAL: &[u8] = b"diting#rawEditVal";
+const PRIV_FOCUS_BASELINE_VAL: &[u8] = b"diting#focusBaselineVal";
+const PRIV_USER_DIRTY_FOCUS: &[u8] = b"diting#userDirtyFocus";
+
+pub(crate) fn raw_edit_val(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> Option<String> {
+    priv_get(scope, el, PRIV_RAW_EDIT_VAL)
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+}
+
+fn is_change_on_blur_control(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
+    let ln = get_prop(scope, el, "localName")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    if ln == "textarea" {
+        return true;
+    }
+    if ln != "input" {
+        return false;
+    }
+    let ty = get_prop(scope, el, "type")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
+        .unwrap_or_else(|| "text".to_string());
+    !matches!(
+        ty.as_str(),
+        "button" | "submit" | "reset" | "image" | "checkbox" | "radio" | "file" | "hidden"
+    )
+}
+
+pub(crate) fn record_focus_baseline(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) {
+    if !is_change_on_blur_control(scope, el) {
+        return;
+    }
+    let cur = raw_edit_val(scope, el).unwrap_or_else(|| {
+        get_prop(scope, el, "value")
+            .filter(|v| !v.is_null_or_undefined())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default()
+    });
+    let sv = v8_str(scope, &cur);
+    let fl = v8::Boolean::new(scope, false);
+    priv_set(scope, el, PRIV_FOCUS_BASELINE_VAL, sv.into());
+    priv_set(scope, el, PRIV_USER_DIRTY_FOCUS, fl.into());
+}
+
+pub(crate) fn maybe_fire_change_on_blur(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) {
+    if !is_change_on_blur_control(scope, el) {
+        return;
+    }
+    let dirty = priv_get(scope, el, PRIV_USER_DIRTY_FOCUS).is_some_and(|v| v.boolean_value(scope));
+    if !dirty {
+        return;
+    }
+    let fl = v8::Boolean::new(scope, false);
+    priv_set(scope, el, PRIV_USER_DIRTY_FOCUS, fl.into());
+    let cur = get_prop(scope, el, "value")
+        .filter(|v| !v.is_null_or_undefined())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let baseline = priv_get(scope, el, PRIV_FOCUS_BASELINE_VAL)
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let sv = v8_str(scope, &cur);
+    priv_set(scope, el, PRIV_FOCUS_BASELINE_VAL, sv.into());
+    if cur == baseline {
+        return;
+    }
+    if let Some(ev_ctor) = crate::webidl::core::v8_util::prop_fn(scope, global, "Event") {
+        let init = v8::Object::new(scope);
+        let tr = v8::Boolean::new(scope, true);
+        let fl2 = v8::Boolean::new(scope, false);
+        crate::webidl::fetch::blob_form::set_prop(scope, init, "bubbles", tr.into());
+        crate::webidl::fetch::blob_form::set_prop(scope, init, "cancelable", fl2.into());
+        crate::webidl::fetch::blob_form::set_prop(scope, init, "composed", fl2.into());
+        let ck = v8_str(scope, "change");
+        if let Some(ev) = ev_ctor.new_instance(scope, &[ck.into(), init.into()]) {
+            let ev_v: Local<v8::Value> = crate::webidl::core::v8_util::priv_call(
+                scope,
+                global,
+                b"diting#g:markTrusted",
+                &[ev.into()],
+            )
+            .unwrap_or_else(|| ev.into());
+            let _ = call_method(scope, el, "dispatchEvent", &[ev_v]);
+        }
+    }
+}
+
+/// Normalize a user-typed `<input type=number>` string into `(live_value, bad_input)`:
+/// - Leading `'+'` is accepted by browsers (`"+1e+1"` -> `"1e+1"`, `badInput = false`)
+/// - Trailing `'.'` after digits (`"1."`, `"-1."`) is parsable (`"1"`, `badInput = false`)
+/// - Unparsable incomplete exponents (`"1.e"`, `"123e"`) clear `value` and set `badInput = true`.
+fn classify_user_number_edit(raw: &str) -> (String, bool) {
+    if raw.is_empty() {
+        return (String::new(), false);
+    }
+    let no_plus = raw.strip_prefix('+').unwrap_or(raw);
+    if parse_html_float(no_plus).is_some() {
+        return (no_plus.to_string(), false);
+    }
+    if let Some(before_dot) = no_plus.strip_suffix('.') {
+        if !before_dot.contains('.')
+            && !before_dot.contains(['e', 'E'])
+            && parse_html_float(before_dot).is_some()
+        {
+            return (before_dot.to_string(), false);
+        }
+    }
+    (String::new(), true)
+}
 
 pub(crate) fn mark_user_edit(
     scope: &mut v8::PinScope<'_, '_>,
-    _global: Local<'_, v8::Object>,
+    global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
     raw_text: &str,
 ) {
     let tr = v8::Boolean::new(scope, true);
     priv_set(scope, el, PRIV_USER_EDITED, tr.into());
-    let is_num = get_prop(scope, el, "localName")
-        .is_some_and(|v| v.to_rust_string_lossy(scope) == "input")
-        && get_prop(scope, el, "type").is_some_and(|v| v.to_rust_string_lossy(scope) == "number");
-    let bad = is_num && !raw_text.is_empty() && parse_html_float(raw_text).is_none();
-    let bv = v8::Boolean::new(scope, bad);
+    priv_set(scope, el, PRIV_USER_DIRTY_FOCUS, tr.into());
+    let is_input =
+        get_prop(scope, el, "localName").is_some_and(|v| v.to_rust_string_lossy(scope) == "input");
+    let ty = if is_input {
+        get_prop(scope, el, "type")
+            .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    if ty == "number" {
+        let rv = v8_str(scope, raw_text);
+        priv_set(scope, el, PRIV_RAW_EDIT_VAL, rv.into());
+        let (live_val, bad) = classify_user_number_edit(raw_text);
+        if let Some(nid_i) = crate::dom_wrapper::dom_node_nid(scope, el) {
+            crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                d.set_live_value(nid_i, &live_val)
+            });
+        }
+        let bv = v8::Boolean::new(scope, bad);
+        priv_set(scope, el, PRIV_BAD_INPUT, bv.into());
+        return;
+    }
+    if ty == "email" {
+        let rv = v8_str(scope, raw_text);
+        priv_set(scope, el, PRIV_RAW_EDIT_VAL, rv.into());
+        let clean = sanitize_input_value_mode(scope, global, el, "email", raw_text);
+        if let Some(nid_i) = crate::dom_wrapper::dom_node_nid(scope, el) {
+            crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                d.set_live_value(nid_i, &clean)
+            });
+        }
+    }
+    let bv = v8::Boolean::new(scope, false);
     priv_set(scope, el, PRIV_BAD_INPUT, bv.into());
 }
 
@@ -38,6 +187,7 @@ pub(crate) fn clear_user_edit(
 ) {
     priv_delete(scope, el, PRIV_USER_EDITED);
     priv_delete(scope, el, PRIV_BAD_INPUT);
+    priv_delete(scope, el, PRIV_RAW_EDIT_VAL);
 }
 
 pub(crate) fn set_checked_clean_after_reset(
@@ -94,19 +244,124 @@ pub(crate) fn sanitize_input_on_type_change(
             "hidden" | "submit" | "image" | "reset" | "button" | "checkbox" | "radio" | "file"
         )
     };
-    if !is_val_mode(old_type) || !is_val_mode(new_type) {
-        return;
-    }
+    let is_default_mode = |t: &str| {
+        matches!(
+            t,
+            "hidden" | "submit" | "image" | "reset" | "button" | "checkbox" | "radio"
+        )
+    };
+    let is_selectable = |t: &str| matches!(t, "text" | "search" | "url" | "tel" | "password");
     let Some(nid_i) = crate::dom_wrapper::dom_node_nid(scope, el) else {
         return;
     };
-    let Some(live_s) =
-        crate::dom_direct::with_dom_tree_ref(scope, |d| d.get_live_value(nid_i)).flatten()
-    else {
+    let vk = v8_str(scope, "value");
+    let live_opt =
+        crate::dom_direct::with_dom_tree_ref(scope, |d| d.get_live_value(nid_i)).flatten();
+    let attr_opt = call_method(scope, el, "getAttribute", &[vk.into()])
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope));
+    let mut final_val_for_sel: Option<String> = None;
+
+    if is_val_mode(old_type) && is_default_mode(new_type) {
+        // HTML §4.10.5 step 2: value mode -> default / default-on mode.
+        let cur_val = live_opt.or(attr_opt).unwrap_or_default();
+        if !cur_val.is_empty() {
+            let sv = v8_str(scope, &cur_val);
+            let _ = call_method(scope, el, "setAttribute", &[vk.into(), sv.into()]);
+        }
+        crate::dom_direct::mutate_dom_and_invalidate(scope, |d| d.clear_live_value(nid_i));
+    } else if !is_val_mode(old_type) && is_val_mode(new_type) {
+        // HTML §4.10.5 step 3-4: default/default-on/file -> value mode.
+        // Dirty value flag becomes false; for `file` -> value, clear value.
+        if old_type == "file" {
+            let clean = sanitize_input_value_mode(scope, global, el, new_type, "");
+            crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                d.set_live_value(nid_i, &clean)
+            });
+            final_val_for_sel = Some(clean);
+        } else {
+            let base = attr_opt.unwrap_or_default();
+            let clean = sanitize_input_value_mode(scope, global, el, new_type, &base);
+            crate::dom_direct::mutate_dom_and_invalidate(scope, |d| d.clear_live_value(nid_i));
+            final_val_for_sel = Some(clean);
+        }
+    } else if is_val_mode(old_type) && is_val_mode(new_type) {
+        // HTML §4.10.5: value -> value preserves the dirty value flag! Only
+        // rewrite `live_value` when already dirty; when non-dirty, keep
+        // `live_value = None` so subsequent `setAttribute("value", ...)` or
+        // type switches see dirty == false while the `value` getter sanitizes on read.
+        if let Some(live) = live_opt {
+            let clean = sanitize_input_value_mode(scope, global, el, new_type, &live);
+            crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                d.set_live_value(nid_i, &clean)
+            });
+            final_val_for_sel = Some(clean);
+        } else {
+            let base = attr_opt.unwrap_or_default();
+            let clean = sanitize_input_value_mode(scope, global, el, new_type, &base);
+            final_val_for_sel = Some(clean);
+        }
+    } else if new_type == "file" {
+        crate::dom_direct::mutate_dom_and_invalidate(scope, |d| d.clear_live_value(nid_i));
+    }
+
+    // HTML §4.10.5 step 9: selection state transitions.
+    let prev_sel = is_selectable(old_type);
+    let now_sel = is_selectable(new_type);
+    if !prev_sel && now_sel {
+        crate::webidl::dom::dom_wrap_sel::sel_start_set(scope, el, 0);
+        crate::webidl::dom::dom_wrap_sel::sel_end_set(scope, el, 0);
+        crate::webidl::dom::dom_wrap_sel::sel_dir_set(scope, el, "none");
+        let _ = call_global(scope, global, "_ns_mirrorSelection", &[el.into()]);
+    } else if prev_sel && now_sel {
+        if let Some(clean) = final_val_for_sel {
+            let len = clean.encode_utf16().count() as u32;
+            let s = crate::webidl::dom::dom_wrap_sel::sel_start_get(scope, el)
+                .unwrap_or(0)
+                .min(len);
+            let e = crate::webidl::dom::dom_wrap_sel::sel_end_get(scope, el)
+                .unwrap_or(0)
+                .min(len);
+            crate::webidl::dom::dom_wrap_sel::sel_start_set(scope, el, s);
+            crate::webidl::dom::dom_wrap_sel::sel_end_set(scope, el, e);
+            let _ = call_global(scope, global, "_ns_mirrorSelection", &[el.into()]);
+        }
+    }
+}
+
+/// HTML §4.10.10: mutating children of a non-dirty `<textarea>` clamps (or resets
+/// to 0 on child removal / replacement like `textContent = ...`) its stored selection.
+pub(crate) fn clamp_nondirty_textarea_selection(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    reset_zero: bool,
+) {
+    let Some(nid_i) = crate::dom_wrapper::dom_node_nid(scope, el) else {
         return;
     };
-    let clean = sanitize_input_value_mode(scope, global, el, new_type, &live_s);
-    crate::dom_direct::mutate_dom_and_invalidate(scope, |d| d.set_live_value(nid_i, &clean));
+    let is_nondirty_ta = crate::dom_direct::with_dom_tree_ref(scope, |d| {
+        d.raw_tag_name(nid_i).eq_ignore_ascii_case("textarea") && d.get_live_value(nid_i).is_none()
+    })
+    .unwrap_or(false);
+    if !is_nondirty_ta {
+        return;
+    }
+    let max_len = if reset_zero {
+        0u32
+    } else {
+        get_prop(scope, el, "value")
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope).encode_utf16().count() as u32)
+            .unwrap_or(0)
+    };
+    let s = crate::webidl::dom::dom_wrap_sel::sel_start_get(scope, el)
+        .unwrap_or(0)
+        .min(max_len);
+    let e = crate::webidl::dom::dom_wrap_sel::sel_end_get(scope, el)
+        .unwrap_or(0)
+        .min(max_len);
+    crate::webidl::dom::dom_wrap_sel::sel_start_set(scope, el, s);
+    crate::webidl::dom::dom_wrap_sel::sel_end_set(scope, el, e);
 }
 
 pub(crate) fn cache_file_list<'s>(

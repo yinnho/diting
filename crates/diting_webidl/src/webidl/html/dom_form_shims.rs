@@ -45,6 +45,29 @@ fn fl_state<'s>(
     None
 }
 
+pub(crate) fn update_filelist_in_place(
+    scope: &mut v8::PinScope<'_, '_>,
+    list: Local<'_, v8::Object>,
+    new_arr: Local<'_, v8::Array>,
+) {
+    let old_len = priv_get_val_obj(scope, list.into(), PRIV_FILELIST_FILES)
+        .and_then(|o| {
+            let lk = istr(scope, b"length");
+            o.get(scope, lk.into()).and_then(|v| v.uint32_value(scope))
+        })
+        .unwrap_or(0);
+    let new_len = new_arr.length();
+    priv_set(scope, list, PRIV_FILELIST_FILES, new_arr.into());
+    for i in 0..new_len {
+        if let Some(item) = new_arr.get_index(scope, i) {
+            list.set_index(scope, i, item);
+        }
+    }
+    for i in new_len..old_len {
+        let _ = list.delete_index(scope, i);
+    }
+}
+
 webidl_cb!(pub(crate) fn cb_make_filelist(scope, global, args, mut rv) -> Option<()> {
     let idx = args.data().int32_value(scope).unwrap_or(-1);
     let proto = read_slot_obj(scope, global, idx)?;

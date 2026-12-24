@@ -332,6 +332,29 @@ webidl_cb!(fn cb_coll_len_get(scope, args, mut rv) {
         illegal_invocation(scope);
         return;
     };
+    let spk = istr(scope, b"liveSpec");
+    if let Some(spec) = st.get(scope, spk.into()).and_then(as_obj) {
+        let kk = istr(scope, b"kind");
+        if spec
+            .get(scope, kk.into())
+            .filter(|v| v.is_string())
+            .is_some_and(|v| v.to_rust_string_lossy(scope) == "selectOptions")
+        {
+            let ok = istr(scope, b"owner");
+            if let Some(nid) = st
+                .get(scope, ok.into())
+                .and_then(as_obj)
+                .and_then(|o| crate::dom_wrapper::dom_node_nid(scope, o))
+            {
+                if let Some(nids) = crate::dom_direct::with_dom_tree_ref(scope, |d| {
+                    crate::webidl::html::html_select_bulk::select_option_nids_tree(d.tree(), nid)
+                }) {
+                    rv.set_uint32(nids.len() as u32);
+                    return;
+                }
+            }
+        }
+    }
     let len = slot_arr(scope, st).map(|a| a.length()).unwrap_or(0);
     rv.set_uint32(len);
 });

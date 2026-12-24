@@ -259,6 +259,7 @@ css_wide_longhands! {
     "pointer-events" => pointer_events_none, true;
     // --- non-inherited (unset behaves like initial) ---
     "content-visibility" => content_visibility, false;
+    "resize" => resize, false;
     "color-scheme" => color_scheme, false;
     "display" => display, false;
     "background-color" => background_color, false;

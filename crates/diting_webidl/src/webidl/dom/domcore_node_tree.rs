@@ -803,6 +803,12 @@ webidl_cb!(pub(crate) fn cb_node_remove_child(scope, global, args, mut rv) -> Op
         if this_kind == ELEM_KIND_STYLE {
             crate::webidl::cssom::cssom_sheets::detach_style_sheet_obj(scope, global, this);
         }
+        crate::webidl::html::html_input_sanitize::clamp_nondirty_textarea_selection(
+            scope, this, false,
+        );
+        if c_is_elem {
+            crate::webidl::html::forms_act::enforce_radio_group_on_subtree_remove(scope, c);
+        }
         rv.set(c_v);
         return None;
     }
@@ -820,6 +826,10 @@ webidl_cb!(pub(crate) fn cb_node_remove_child(scope, global, args, mut rv) -> Op
         let _ = call_global(scope, global, "__moArm", &[]);
     }
     post_remove_scan_reactions_ex(scope, global, sr_arr, c_v, scan_ok, bits, c_is_elem);
+    crate::webidl::html::html_input_sanitize::clamp_nondirty_textarea_selection(scope, this, false);
+    if c_is_elem {
+        crate::webidl::html::forms_act::enforce_radio_group_on_subtree_remove(scope, c);
+    }
     crate::webidl::html::html_dialog::on_dialog_removed_subtree(scope, global);
     if (bits & 0x800) != 0 {
         crate::webidl::html::html_controls_sel::maybe_ask_select_reset(scope, global, this, None);

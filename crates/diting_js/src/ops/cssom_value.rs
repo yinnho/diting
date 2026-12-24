@@ -115,6 +115,7 @@ pub(crate) const COMPUTED_STYLE_PROPS: &[&str] = &[
     "display",
     "visibility",
     "pointer-events",
+    "resize",
     "list-style-position",
     "float",
     "clear",
@@ -400,6 +401,17 @@ fn computed_box(
             .into()
         }),
         "pointer-events" => s.pointer_events_none.then(|| "none".into()),
+        "resize" => s.resize.map(|r| {
+            match r {
+                diting_css::ResizeMode::None => "none",
+                diting_css::ResizeMode::Both => "both",
+                diting_css::ResizeMode::Horizontal => "horizontal",
+                diting_css::ResizeMode::Vertical => "vertical",
+                diting_css::ResizeMode::Inline => "inline",
+                diting_css::ResizeMode::Block => "block",
+            }
+            .into()
+        }),
         "list-style-position" => Some(
             if s.list_style_position_inside == Some(true) {
                 "inside"

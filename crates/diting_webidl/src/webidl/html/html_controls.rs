@@ -335,19 +335,18 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) -> Option<()> {
         5 => {
             let v = args.get(0);
             let is_fl = is_instance_of_global(scope, global, v, "FileList");
+            if !v.is_null() && !v.is_undefined() && !is_fl {
+                throw_type_error(
+                    scope,
+                    "Failed to set the 'files' property on 'HTMLInputElement': Failed to convert value to 'FileList'.",
+                );
+                return None;
+            }
             if input_type(scope, this) != "file" {
-                if !v.is_null() && !v.is_undefined() && !is_fl {
-                    throw_type_error(
-                        scope,
-                        "Failed to set the 'files' property on 'HTMLInputElement': Failed to convert value to 'FileList'.",
-                    );
-                }
                 return None;
             }
             let nid = crate::dom_wrapper::dom_node_nid_val(scope, this);
-            let file_is_fn = get_prop(scope, global, "File").is_some_and(|x| x.is_function());
-            let is_file = file_is_fn && is_instance_of_global(scope, global, v, "File");
-            set_input_files_value(scope, global, this, nid, v, is_fl, is_file);
+            set_input_files_value(scope, global, this, nid, v, is_fl, false);
         }
         6 => {
             // get valueAsNumber

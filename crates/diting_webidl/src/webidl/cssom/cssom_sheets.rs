@@ -975,6 +975,7 @@ webidl_cb!(fn cb_dispatch_event_state_hook(scope, global, args, mut rv) -> Optio
     let this = args.this();
     let orig = read_patch_slot(scope, global, slot).and_then(as_fn)?;
     let mut is_reset = false;
+    let mut trusted_select_click_nid: Option<i32> = None;
     let ev = args.get(0);
     if let Some(ev_obj) = as_obj(ev) {
         if let Some(tv) = get_prop(scope, ev_obj, "type").and_then(as_str) {
@@ -1041,6 +1042,7 @@ webidl_cb!(fn cb_dispatch_event_state_hook(scope, global, args, mut rv) -> Optio
                         crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
                             d.set_active_node(nid)
                         });
+                        crate::webidl::dom::dom_shims_core::sync_active_label_control(scope, this);
                     }
                 }
                 "pointerup" | "mouseup" | "pointercancel" => {
@@ -1048,28 +1050,21 @@ webidl_cb!(fn cb_dispatch_event_state_hook(scope, global, args, mut rv) -> Optio
                         d.set_active_node(-1)
                     });
                 }
-                "click" => {
+                "click"
+                    if prop_bool(scope, ev_obj, "isTrusted")
+                        && prop_str(scope, this, "localName").as_deref() == Some("select") =>
+                {
                     if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, this) {
-                        if prop_str(scope, this, "localName").as_deref() == Some("select") {
-                            let mk = v8_str(scope, "multiple");
-                            let is_mult = call_method(scope, this, "hasAttribute", &[mk.into()])
-                                .is_some_and(|v| v.boolean_value(scope));
-                            let sk = v8_str(scope, "size");
-                            let size_gt1 = call_method(scope, this, "getAttribute", &[sk.into()])
-                                .filter(|v| v.is_string())
-                                .and_then(|v| v.to_rust_string_lossy(scope).trim().parse::<i32>().ok())
-                                .is_some_and(|n| n > 1);
-                            if !is_mult && !size_gt1 {
-                                let was_open =
-                                    crate::dom_direct::with_dom_tree_ref(scope, |d| {
-                                        d.is_picker_open(nid)
-                                    })
-                                    .unwrap_or(false);
-                                let next = if was_open { -1 } else { nid };
-                                crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
-                                    d.set_open_picker(next)
-                                });
-                            }
+                        let mk = v8_str(scope, "multiple");
+                        let is_mult = call_method(scope, this, "hasAttribute", &[mk.into()])
+                            .is_some_and(|v| v.boolean_value(scope));
+                        let sk = v8_str(scope, "size");
+                        let size_gt1 = call_method(scope, this, "getAttribute", &[sk.into()])
+                            .filter(|v| v.is_string())
+                            .and_then(|v| v.to_rust_string_lossy(scope).trim().parse::<i32>().ok())
+                            .is_some_and(|n| n > 1);
+                        if !is_mult && !size_gt1 {
+                            trusted_select_click_nid = Some(nid);
                         }
                     }
                 }
@@ -1092,6 +1087,17 @@ webidl_cb!(fn cb_dispatch_event_state_hook(scope, global, args, mut rv) -> Optio
         if is_reset {
             let ok = res.boolean_value(scope);
             super::css_state::on_dispatch_event_post(scope, global, this, "reset", ok);
+        } else if let Some(nid) = trusted_select_click_nid {
+            if res.boolean_value(scope) {
+                let was_open = crate::dom_direct::with_dom_tree_ref(scope, |d| {
+                    d.is_picker_open(nid)
+                })
+                .unwrap_or(false);
+                let next = if was_open { -1 } else { nid };
+                crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
+                    d.set_open_picker(next)
+                });
+            }
         }
         rv.set(res);
     }

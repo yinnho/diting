@@ -56,7 +56,7 @@
       }, 3000);
       st.pending.set(id, { resolve, reject, timer });
       try {
-        host.__ditingWptBridge(JSON.stringify(Object.assign({ id, cmd }, payload || {})));
+        host.__ditingWptBridge(JSON.stringify(Object.assign({}, payload || {}, { id, cmd })));
       } catch (e) {
         clearTimeout(timer);
         st.pending.delete(id);
@@ -388,6 +388,16 @@
     "\uE051": { key: "Control", code: "ControlRight", keyCode: 17, location: 2, modifier: "ctrlKey" },
     "\uE052": { key: "Alt", code: "AltRight", keyCode: 18, location: 2, modifier: "altKey" },
     "\uE053": { key: "Meta", code: "MetaRight", keyCode: 93, location: 2, modifier: "metaKey" },
+    "\uE054": { key: "PageUp", code: "Numpad9", keyCode: 33, location: 3 },
+    "\uE055": { key: "PageDown", code: "Numpad3", keyCode: 34, location: 3 },
+    "\uE056": { key: "End", code: "Numpad1", keyCode: 35, location: 3 },
+    "\uE057": { key: "Home", code: "Numpad7", keyCode: 36, location: 3 },
+    "\uE058": { key: "ArrowLeft", code: "Numpad4", keyCode: 37, location: 3 },
+    "\uE059": { key: "ArrowUp", code: "Numpad8", keyCode: 38, location: 3 },
+    "\uE05A": { key: "ArrowRight", code: "Numpad6", keyCode: 39, location: 3 },
+    "\uE05B": { key: "ArrowDown", code: "Numpad2", keyCode: 40, location: 3 },
+    "\uE05C": { key: "Insert", code: "Numpad0", keyCode: 45, location: 3 },
+    "\uE05D": { key: "Delete", code: "NumpadDecimal", keyCode: 46, location: 3 },
   };
 
   function mapWebDriverKey(rawValue) {
@@ -1081,12 +1091,18 @@
     if (info.key !== "Escape") {
       triggerUserActivation(win);
     }
-    if (getBridgeHost() && isScrollOrCaretKey(info.key)) {
+    if (getBridgeHost() && doc === global.document) {
+      const hasPrintable =
+        info.printable &&
+        !inputState.modifiers.ctrlKey &&
+        !inputState.modifiers.metaKey &&
+        !inputState.modifiers.altKey;
       try {
         await callCdpBridge("dispatch_key_down", {
           key: info.key,
           code: info.code,
           keyCode: info.keyCode,
+          text: hasPrintable ? info.printable : "",
           modifiers: modsBitmask(inputState.modifiers),
         });
         return;
@@ -1188,7 +1204,7 @@
     }
     const target = getActiveTarget(doc);
     if (!target) return;
-    if (getBridgeHost() && isScrollOrCaretKey(info.key)) {
+    if (getBridgeHost() && doc === global.document) {
       try {
         await callCdpBridge("dispatch_key_up", {
           key: info.key,
@@ -1302,7 +1318,7 @@
               type: "touchStart",
               x: pt.x,
               y: pt.y,
-              id: ps.pointerId || 1,
+              pointerId: ps.pointerId || 1,
             });
             return;
           } catch (_) {
@@ -1388,7 +1404,7 @@
             type: "touchEnd",
             x: pt.x,
             y: pt.y,
-            id: usePs ? (ps.pointerId || 1) : (saved.id || 1),
+            pointerId: usePs ? (ps.pointerId || 1) : (saved.id || 1),
           });
           return;
         } catch (_) {}
@@ -1641,7 +1657,7 @@
     }
     const win = resolveContextWin(null, element);
     const doc = element.ownerDocument || win.document;
-    if (typeof element.focus === "function") {
+    if (doc.activeElement !== element && typeof element.focus === "function") {
       element.focus();
     }
     const inputState = getInputState(win);
@@ -1649,10 +1665,6 @@
     for (const ch of text) {
       await performKeyDown(win, doc, inputState, ch);
       await performKeyUp(win, doc, inputState, ch);
-    }
-    const Ev = winCtor(win, "Event");
-    if ("value" in element && Ev) {
-      element.dispatchEvent(new Ev("change", { bubbles: true }));
     }
   };
 

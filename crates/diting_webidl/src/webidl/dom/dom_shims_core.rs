@@ -13,6 +13,7 @@
 use crate::webidl::core::v8_helpers::{def_hidden_fn, rv_opt, set_istr};
 use crate::webidl::core::v8_util::{as_arr, as_fn, as_obj, idx_obj, istr, priv_set, webidl_cb};
 use crate::webidl::core::value_families::push_hide_list;
+use crate::webidl::fetch::blob_form::get_prop;
 use crate::webidl::finalize::finalize_window::make_native_fn;
 use crate::webidl::html::dom_form_shims::{
     cb_filelist_ctor, cb_filelist_item, cb_filelist_iter, cb_filelist_len, cb_input_format_number,
@@ -370,25 +371,67 @@ pub fn install_scan_bridge(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
 // 7. hover_bridges.js
 // ---------------------------------------------------------------------------
 
+pub(crate) fn sync_active_label_control(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) {
+    let mut cur = Some(el);
+    let mut ctrl_nid: i32 = -1;
+    for _ in 0..256 {
+        let Some(node) = cur else {
+            break;
+        };
+        let is_label = get_prop(scope, node, "localName")
+            .filter(|v| v.is_string())
+            .is_some_and(|v| v.to_rust_string_lossy(scope) == "label");
+        if is_label {
+            if let Some(ctrl) = get_prop(scope, node, "control").and_then(as_obj) {
+                if let Some(cnid) = crate::dom_wrapper::dom_node_nid(scope, ctrl) {
+                    ctrl_nid = cnid;
+                }
+            }
+            break;
+        }
+        cur = get_prop(scope, node, "parentElement").and_then(as_obj);
+    }
+    if ctrl_nid >= 0 {
+        crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
+            d.set_active_control(ctrl_nid)
+        });
+    }
+}
+
 webidl_cb!(fn cb_hover_active_bridge(scope, args) -> Option<()> {
     let is_active = args.data().int32_value(scope).unwrap_or(0) != 0;
     let nid_of = |sc: &mut v8::PinScope<'_, '_>, v: Local<v8::Value>| -> Option<i32> {
         let o = as_obj(v)?;
         crate::dom_wrapper::dom_node_nid(sc, o)
     };
+    let next_obj = as_obj(args.get(1));
     let call_pair = if let Some(nid) = nid_of(scope, args.get(1)) {
         Some((nid, true))
     } else {
         nid_of(scope, args.get(0)).map(|nid| (nid, false))
     };
-    let (nid, on) = call_pair?;
+    let Some((nid, on)) = call_pair else {
+        if is_active {
+            crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| d.set_active_node(-1));
+        }
+        return None;
+    };
+    let self_only = args.length() >= 3 && args.get(2).boolean_value(scope);
     crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
         if is_active {
-            d.set_active_flag(nid, on)
+            d.set_active_flag_mode(nid, on, self_only)
         } else {
             d.set_hover(nid, on)
         }
     });
+    if is_active && on && !self_only {
+        if let Some(el) = next_obj {
+            sync_active_label_control(scope, el);
+        }
+    }
 });
 
 pub fn install_hover_bridges(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {

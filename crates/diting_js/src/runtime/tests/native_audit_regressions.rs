@@ -2287,7 +2287,8 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
                 finp.type = 'file';
                 const sparseFiles = { length: 0xFFFFFFFF };
                 sparseFiles[0] = new File(['ok'], 'a.txt');
-                finp.files = sparseFiles;
+                let sparseFilesErr = '';
+                try { finp.files = sparseFiles; } catch (e) { sparseFilesErr = e.name; }
                 const sparseFilesLen = finp.files.length;
 
                 const idbSparseKeys = await new Promise((resolve, reject) => {
@@ -2481,6 +2482,7 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
                     nlNewlineLen,
                     roundRectSparseErr,
                     fakeCsLen,
+                    sparseFilesErr,
                     sparseFilesLen,
                     idbSparseKeys,
                     deepSelThrew,
@@ -2524,7 +2526,8 @@ async fn js_to_rust_port_symbol_clone_and_leading_zero_index_contracts() {
     assert_eq!(ov["nlNewlineLen"], 0, "{ov}");
     assert_eq!(ov["roundRectSparseErr"], "RangeError", "{ov}");
     assert!(ov["fakeCsLen"].as_u64().unwrap() > 0, "{ov}");
-    assert_eq!(ov["sparseFilesLen"], 1, "{ov}");
+    assert_eq!(ov["sparseFilesErr"], "TypeError", "{ov}");
+    assert_eq!(ov["sparseFilesLen"], 0, "{ov}");
     assert_eq!(ov["idbSparseKeys"], serde_json::json!([1, 1]), "{ov}");
     assert_eq!(ov["deepSelThrew"], true, "{ov}");
     assert_eq!(ov["deepXpathParenThrew"], true, "{ov}");

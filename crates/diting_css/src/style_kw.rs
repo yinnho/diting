@@ -1021,6 +1021,16 @@ pub enum WritingMode {
     SidewaysLr,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResizeMode {
+    None,
+    Both,
+    Horizontal,
+    Vertical,
+    Inline,
+    Block,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FontStyle {
     Normal,

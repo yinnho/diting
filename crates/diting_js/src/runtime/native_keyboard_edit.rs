@@ -143,18 +143,12 @@ pub(super) fn handle_text_control_caret_key(
     if key == " " {
         return;
     }
-    let val = get_str_opt(scope, active, "value").unwrap_or_default();
-    let units: Vec<u16> = val.encode_utf16().collect();
+    if super::native_keyboard_forms::handle_radio_arrow_key(scope, global, active, key) {
+        return;
+    }
+    let units = super::native_keyboard_forms::get_edit_utf16_val(scope, active);
     let vlen = units.len();
-    let start = get_prop(scope, active, "selectionStart")
-        .and_then(|v| v.int32_value(scope))
-        .map(|n| (n.max(0) as usize).min(vlen))
-        .unwrap_or(0);
-    let end = get_prop(scope, active, "selectionEnd")
-        .and_then(|v| v.int32_value(scope))
-        .map(|n| (n.max(0) as usize).min(vlen))
-        .unwrap_or(start)
-        .max(start);
+    let (start, end) = super::native_keyboard_forms::edit_sel_bounds(scope, active, vlen);
     let dir = get_str_opt(scope, active, "selectionDirection").unwrap_or_default();
     let (anchor, focus) = if dir == "backward" {
         (end, start)
@@ -162,11 +156,14 @@ pub(super) fn handle_text_control_caret_key(
         (start, end)
     };
     let shift = (modifiers & 8) != 0;
+    let meta = (modifiers & 4) != 0;
     let word = (modifiers & 0b011) != 0;
 
     let next_pos = match key {
         "ArrowRight" => {
-            if !shift && !word && start != end {
+            if meta {
+                vlen
+            } else if !shift && !word && start != end {
                 end
             } else if word {
                 word_step_utf16(&units, focus, true)
@@ -175,7 +172,9 @@ pub(super) fn handle_text_control_caret_key(
             }
         }
         "ArrowLeft" => {
-            if !shift && !word && start != end {
+            if meta {
+                0
+            } else if !shift && !word && start != end {
                 start
             } else if word {
                 word_step_utf16(&units, focus, false)
@@ -188,30 +187,27 @@ pub(super) fn handle_text_control_caret_key(
         _ => focus,
     };
 
-    {
+    if shift {
         v8::tc_scope!(let tc, scope);
-        if shift {
-            let (ns, ne, nd) = if next_pos < anchor {
-                (next_pos, anchor, "backward")
-            } else {
-                (anchor, next_pos, "forward")
-            };
-            let sv = v8::Integer::new(tc, ns as i32);
-            let ev = v8::Integer::new(tc, ne as i32);
-            let dv = s_val(tc, nd);
-            let _ = call_method(
-                tc,
-                active,
-                "setSelectionRange",
-                &[sv.into(), ev.into(), dv.into()],
-            );
+        let (ns, ne, nd) = if next_pos < anchor {
+            (next_pos, anchor, "backward")
         } else {
-            let pv = v8::Integer::new(tc, next_pos as i32);
-            let _ = call_method(tc, active, "setSelectionRange", &[pv.into(), pv.into()]);
-        }
+            (anchor, next_pos, "forward")
+        };
+        let sv = v8::Integer::new(tc, ns as i32);
+        let ev = v8::Integer::new(tc, ne as i32);
+        let dv = s_val(tc, nd);
+        let _ = call_method(
+            tc,
+            active,
+            "setSelectionRange",
+            &[sv.into(), ev.into(), dv.into()],
+        );
         if tc.has_caught() {
             tc.reset();
         }
+    } else {
+        super::native_keyboard_forms::set_edit_sel_caret(scope, active, next_pos);
     }
 
     let cw = num_p(scope, active, "clientWidth");

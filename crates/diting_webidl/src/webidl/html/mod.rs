@@ -12,6 +12,7 @@ pub(crate) mod html_dialog;
 pub(crate) mod html_form_submit;
 pub(crate) mod html_input_sanitize;
 pub(crate) mod html_insert;
+pub(crate) mod html_select_bulk;
 pub(crate) mod html_table;
 pub(crate) mod htmlelem_core;
 pub(crate) mod htmlelem_form_iframe;

@@ -258,6 +258,153 @@ fn dispatch_img_ev_in_realm(
     }
 }
 
+fn parse_svg_len_px(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() || s.ends_with('%') {
+        return None;
+    }
+    let (num_s, unit) = if let Some(p) = s.strip_suffix("px") {
+        (p, 1.0)
+    } else if let Some(p) = s.strip_suffix("pt") {
+        (p, 96.0 / 72.0)
+    } else if let Some(p) = s.strip_suffix("pc") {
+        (p, 16.0)
+    } else if let Some(p) = s.strip_suffix("in") {
+        (p, 96.0)
+    } else if let Some(p) = s.strip_suffix("cm") {
+        (p, 96.0 / 2.54)
+    } else if let Some(p) = s.strip_suffix("mm") {
+        (p, 96.0 / 25.4)
+    } else if let Some(p) = s.strip_suffix("em") {
+        (p, 16.0)
+    } else {
+        (s, 1.0)
+    };
+    let v = num_s.trim().parse::<f64>().ok()?;
+    (v.is_finite() && v > 0.0).then_some(v * unit)
+}
+
+/// Extract intrinsic `(natural_width, natural_height, optional_aspect_ratio)`
+/// from an SVG payload using the CSS Images §5.3 default sizing algorithm
+/// against the 300×150 default object size.
+fn parse_svg_intrinsic_info(bytes: &[u8]) -> Option<(f64, f64, Option<f64>)> {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let head = std::str::from_utf8(&bytes[..bytes.len().min(8192)]).ok()?;
+    let lower = head.to_ascii_lowercase();
+    let svg_pos = lower.find("<svg")?;
+    let after_name = lower.as_bytes().get(svg_pos + 4).copied()?;
+    if !matches!(after_name, b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/') {
+        return None;
+    }
+    let rest = &head[svg_pos + 4..];
+    let mut quote: Option<u8> = None;
+    let mut close_idx = None;
+    for (idx, b) in rest.bytes().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            close_idx = Some(idx);
+            break;
+        }
+    }
+    let attrs_s = &rest[..close_idx?];
+    let mut width_v: Option<f64> = None;
+    let mut height_v: Option<f64> = None;
+    let mut vb_ratio: Option<f64> = None;
+    let ab = attrs_s.as_bytes();
+    let mut i = 0;
+    while i < ab.len() {
+        while i < ab.len() && (ab[i].is_ascii_whitespace() || ab[i] == b'/') {
+            i += 1;
+        }
+        let ns = i;
+        while i < ab.len() && !ab[i].is_ascii_whitespace() && ab[i] != b'=' && ab[i] != b'/' {
+            i += 1;
+        }
+        let name = &attrs_s[ns..i];
+        while i < ab.len() && ab[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= ab.len() || ab[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < ab.len() && ab[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= ab.len() {
+            break;
+        }
+        let val = if ab[i] == b'"' || ab[i] == b'\'' {
+            let q = ab[i];
+            i += 1;
+            let vs = i;
+            while i < ab.len() && ab[i] != q {
+                i += 1;
+            }
+            let v = &attrs_s[vs..i];
+            if i < ab.len() {
+                i += 1;
+            }
+            v
+        } else {
+            let vs = i;
+            while i < ab.len() && !ab[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            &attrs_s[vs..i]
+        };
+        if name.eq_ignore_ascii_case("width") {
+            width_v = parse_svg_len_px(val);
+        } else if name.eq_ignore_ascii_case("height") {
+            height_v = parse_svg_len_px(val);
+        } else if name.eq_ignore_ascii_case("viewbox") {
+            let nums: Vec<f64> = val
+                .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| s.parse::<f64>().ok())
+                .collect();
+            if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+                vb_ratio = Some(nums[2] / nums[3]);
+            }
+        }
+    }
+    match (width_v, height_v, vb_ratio) {
+        (Some(w), Some(h), _) => Some((w, h, Some(w / h))),
+        (Some(w), None, Some(r)) => Some((w, (w / r).round().max(1.0), Some(r))),
+        (None, Some(h), Some(r)) => Some(((h * r).round().max(1.0), h, Some(r))),
+        (None, None, Some(r)) => {
+            // Contain constraint inside 300x150 default object size.
+            if 300.0 / r <= 150.0 {
+                Some((300.0, (300.0 / r).round().max(1.0), Some(r)))
+            } else {
+                Some(((150.0 * r).round().max(1.0), 150.0, Some(r)))
+            }
+        }
+        (Some(w), None, None) => Some((w, 150.0, None)),
+        (None, Some(h), None) => Some((300.0, h, None)),
+        (None, None, None) => Some((300.0, 150.0, None)),
+    }
+}
+
+fn set_img_natural_ratio(
+    scope: &mut v8::PinScope<'_, '_>,
+    st: Local<'_, v8::Object>,
+    ratio: Option<f64>,
+) {
+    match ratio {
+        Some(r) if r.is_finite() && r > 0.0 => set_num(scope, st, "naturalRatio", r),
+        _ => {
+            let nl = v8::null(scope);
+            set_prop(scope, st, "naturalRatio", nl.into());
+        }
+    }
+}
+
 fn img_succeed(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -269,17 +416,22 @@ fn img_succeed(
     if let Some((dw, dh)) = dims {
         set_num(scope, st, "naturalWidth", dw);
         set_num(scope, st, "naturalHeight", dh);
+        if get_prop(scope, st, "naturalRatio").is_none_or(|v| v.is_undefined()) {
+            let r = (dw > 0.0 && dh > 0.0).then_some(dw / dh);
+            set_img_natural_ratio(scope, st, r);
+        }
+    } else {
+        let nw = get_num(scope, img, "naturalWidth")
+            .filter(|&v| v != 0.0 && !v.is_nan())
+            .or_else(|| get_num(scope, img, "width").filter(|&v| v != 0.0 && !v.is_nan()))
+            .unwrap_or(0.0);
+        let nh = get_num(scope, img, "naturalHeight")
+            .filter(|&v| v != 0.0 && !v.is_nan())
+            .or_else(|| get_num(scope, img, "height").filter(|&v| v != 0.0 && !v.is_nan()))
+            .unwrap_or(0.0);
+        set_num(scope, st, "naturalWidth", nw);
+        set_num(scope, st, "naturalHeight", nh);
     }
-    let nw = get_num(scope, img, "naturalWidth")
-        .filter(|&v| v != 0.0 && !v.is_nan())
-        .or_else(|| get_num(scope, img, "width").filter(|&v| v != 0.0 && !v.is_nan()))
-        .unwrap_or(0.0);
-    let nh = get_num(scope, img, "naturalHeight")
-        .filter(|&v| v != 0.0 && !v.is_nan())
-        .or_else(|| get_num(scope, img, "height").filter(|&v| v != 0.0 && !v.is_nan()))
-        .unwrap_or(0.0);
-    set_num(scope, st, "naturalWidth", nw);
-    set_num(scope, st, "naturalHeight", nh);
     dispatch_img_ev_in_realm(scope, global, img, "load");
     notify_img_barrier(scope, global, img);
 }
@@ -341,8 +493,27 @@ webidl_cb!(pub(crate) fn cb_img_timer_data_blob(scope, args) -> Option<()> {
         return None;
     }
     if !is_blob {
-        let b64 = full_url.split_once(',').map(|(_, p)| p).unwrap_or("");
-        let dims = dims_from_b64(scope, global, b64);
+        let dims = if let Ok(decoded) =
+            diting_dom::data_url::decode_data_url_bounded(&full_url, None)
+        {
+            if decoded.meta.mime.eq_ignore_ascii_case("image/svg+xml") {
+                if let Some((w, h, ratio)) = parse_svg_intrinsic_info(&decoded.bytes) {
+                    set_img_natural_ratio(scope, st, ratio);
+                    Some((w, h))
+                } else {
+                    None
+                }
+            } else {
+                let d = dims_from_b64(scope, global, &base64_encode_u8(&decoded.bytes));
+                if let Some((w, h)) = d {
+                    set_img_natural_ratio(scope, st, (w > 0.0 && h > 0.0).then_some(w / h));
+                }
+                d
+            }
+        } else {
+            let b64 = full_url.split_once(',').map(|(_, p)| p).unwrap_or("");
+            dims_from_b64(scope, global, b64)
+        };
         img_succeed(scope, global, img, st, dims);
         return None;
     }
@@ -603,7 +774,20 @@ webidl_cb!(pub(crate) fn cb_img_fetch_ok(scope, args) -> Option<()> {
         );
     }
     if ok {
-        let dims = dims_from_b64(scope, global, &body_b64);
+        let mut dims = dims_from_b64(scope, global, &body_b64);
+        if let Some((w, h)) = dims {
+            set_img_natural_ratio(scope, st, (w > 0.0 && h > 0.0).then_some(w / h));
+        } else if !body_b64.is_empty() {
+            if let Ok(raw) = base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                body_b64.as_bytes(),
+            ) {
+                if let Some((w, h, ratio)) = parse_svg_intrinsic_info(&raw) {
+                    set_img_natural_ratio(scope, st, ratio);
+                    dims = Some((w, h));
+                }
+            }
+        }
         set_bool(scope, st, "tainted", tainted);
         if let (Some(od), Some(full_url_s), Some(parsed)) = (
             idx_obj(scope, ctx, 10),

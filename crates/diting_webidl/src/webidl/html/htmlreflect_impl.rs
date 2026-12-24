@@ -314,6 +314,41 @@ fn out_st<'s>(
     Some(s)
 }
 
+/// HTML §2.3.4.2 rules for parsing non-negative integers (parses as a signed
+/// integer first, so `-0` and `-0.5` yield `Some(0.0)` while `-10` yields `None`).
+fn parse_html_nonneg_int(raw: &str) -> Option<f64> {
+    let s = raw.trim_start_matches(['\t', '\n', '\x0C', '\r', ' ']);
+    let mut chars = s.bytes().peekable();
+    let neg = match chars.peek().copied() {
+        Some(b'+') => {
+            chars.next();
+            false
+        }
+        Some(b'-') => {
+            chars.next();
+            true
+        }
+        _ => false,
+    };
+    let mut digits = false;
+    let mut acc: u64 = 0;
+    while let Some(&b) = chars.peek() {
+        if !b.is_ascii_digit() {
+            break;
+        }
+        digits = true;
+        chars.next();
+        acc = acc.saturating_mul(10).saturating_add(u64::from(b - b'0'));
+    }
+    if !digits {
+        return None;
+    }
+    if neg && acc > 0 {
+        return None;
+    }
+    (acc <= 4_294_967_295).then_some(acc as f64)
+}
+
 fn img_dim(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, attr: &str) -> f64 {
     let ty = get_attr(scope, el, "type")
         .unwrap_or_default()
@@ -321,10 +356,70 @@ fn img_dim(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, attr: &str) 
     if ty != "image" {
         return 0.0;
     }
-    let raw = get_attr(scope, el, attr).unwrap_or_default();
-    match parse_int_attr(&raw) {
-        Some(n) if (0.0..=4294967295.0).contains(&n) => n,
-        _ => 0.0,
+    let aw = get_attr(scope, el, "width").and_then(|s| parse_html_nonneg_int(&s));
+    let ah = get_attr(scope, el, "height").and_then(|s| parse_html_nonneg_int(&s));
+    let (nat_w, nat_h, nat_ratio) =
+        crate::webidl::core::v8_util::priv_get(scope, el, super::htmlelem_img_win::PRIV_IMG_STATE)
+            .and_then(as_obj)
+            .map(|st| {
+                let nw = get_prop(scope, st, "naturalWidth")
+                    .and_then(|v| v.number_value(scope))
+                    .filter(|v| v.is_finite() && *v > 0.0);
+                let nh = get_prop(scope, st, "naturalHeight")
+                    .and_then(|v| v.number_value(scope))
+                    .filter(|v| v.is_finite() && *v > 0.0);
+                let nr = get_prop(scope, st, "naturalRatio")
+                    .and_then(|v| v.number_value(scope))
+                    .filter(|v| v.is_finite() && *v > 0.0);
+                (nw, nh, nr)
+            })
+            .unwrap_or((None, None, None));
+
+    let global = scope.get_current_context().global(scope);
+    let rendered = prop_bool(scope, el, "isConnected")
+        && !crate::webidl::dom::intersection_geom::has_display_none_in_chain(scope, global, el);
+    if !rendered {
+        return if attr == "width" {
+            aw.or(nat_w).unwrap_or(0.0)
+        } else {
+            ah.or(nat_h).unwrap_or(0.0)
+        };
+    }
+
+    // Rendered Image Button: CSS content box size if explicitly styled, else
+    // CSS replaced element sizing over HTML dimension attributes + natural dims/ratio.
+    if let Some(st_obj) = prop_obj(scope, el, "style") {
+        let css_raw = get_prop(scope, st_obj, attr)
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        if !css_raw.trim().is_empty() {
+            if let Some(rect) = call_m(scope, el, "getBoundingClientRect", &[]).and_then(as_obj) {
+                if let Some(v) = get_prop(scope, rect, attr)
+                    .and_then(|v| v.number_value(scope))
+                    .filter(|v| v.is_finite())
+                {
+                    return v.round().max(0.0);
+                }
+            }
+        }
+    }
+    let (rw, rh) = match (aw, ah) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => (
+            w,
+            nat_ratio.map(|r| (w / r).round()).or(nat_h).unwrap_or(0.0),
+        ),
+        (None, Some(h)) => (
+            nat_ratio.map(|r| (h * r).round()).or(nat_w).unwrap_or(0.0),
+            h,
+        ),
+        (None, None) => (nat_w.unwrap_or(0.0), nat_h.unwrap_or(0.0)),
+    };
+    if attr == "width" {
+        rw
+    } else {
+        rh
     }
 }
 
@@ -1109,6 +1204,32 @@ match tag {
     }
 });
 
+fn throw_dom_ex_in_view(
+    scope: &mut v8::PinScope<'_, '_>,
+    dv: Option<Local<v8::Object>>,
+    msg: &str,
+    name: &str,
+) {
+    use crate::webidl::fetch::blob_form::v8_str;
+    if let Some(w) = dv {
+        let child_g = crate::webidl::iframe::iframe_context::win_for_child_global(scope, w)
+            .and_then(|cw| crate::webidl::core::v8_util::prop_obj(scope, cw, "_ditingChildGlobal"))
+            .or_else(|| crate::webidl::core::v8_util::prop_obj(scope, w, "_ditingChildGlobal"));
+        let ctor = child_g
+            .and_then(|g| prop_fn(scope, g, "DOMException"))
+            .or_else(|| prop_fn(scope, w, "DOMException"));
+        if let Some(c) = ctor {
+            let mv = v8_str(scope, msg);
+            let nv = v8_str(scope, name);
+            if let Some(inst) = c.new_instance(scope, &[mv.into(), nv.into()]) {
+                scope.throw_exception(inst.into());
+                return;
+            }
+        }
+    }
+    throw_dom_exception(scope, msg, name);
+}
+
 fn run_show_picker(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, is_select: bool) {
     use crate::webidl::fetch::blob_form::{get_prop, v8_str};
     let global = scope.get_current_context().global(scope);
@@ -1117,14 +1238,18 @@ fn run_show_picker(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, is_s
     } else {
         "HTMLInputElement"
     };
+    let dv = prop_obj(scope, el, "ownerDocument")
+        .and_then(|d| get_prop(scope, d, "defaultView"))
+        .and_then(as_obj);
 
     // 1. Mutable check (disabled, or readonly for applicable input types).
     let dis_sel = v8_str(scope, ":disabled");
     let is_disabled = get_attr(scope, el, "disabled").is_some()
         || call_m(scope, el, "matches", &[dis_sel.into()]).is_some_and(|v| v.boolean_value(scope));
     if is_disabled {
-        throw_dom_exception(
+        throw_dom_ex_in_view(
             scope,
+            dv,
             &format!("Failed to execute 'showPicker' on '{iface}': showPicker() cannot be used on immutable controls."),
             "InvalidStateError",
         );
@@ -1161,8 +1286,9 @@ fn run_show_picker(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, is_s
                 | "submit"
         );
         if !no_readonly && get_attr(scope, el, "readonly").is_some() {
-            throw_dom_exception(
+            throw_dom_ex_in_view(
                 scope,
+                dv,
                 "Failed to execute 'showPicker' on 'HTMLInputElement': HTMLInputElement::showPicker() cannot be used on immutable controls.",
                 "InvalidStateError",
             );
@@ -1171,33 +1297,40 @@ fn run_show_picker(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, is_s
     }
 
     // 2. Cross-origin iframe check (file and color inputs are exempt per HTML §4.10.5.3).
-    let dv = prop_obj(scope, el, "ownerDocument")
-        .and_then(|d| get_prop(scope, d, "defaultView"))
-        .and_then(as_obj);
     let exempt_xorig = !is_select && (itype == "file" || itype == "color");
     if !exempt_xorig {
         let is_xorig = if let Some(w) = dv {
-            if !w.strict_equals(global.into()) {
+            let top_g =
+                crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, w)
+                    .or_else(|| {
+                        crate::webidl::iframe::iframe_context::top_global_for_child_global(
+                            scope, global,
+                        )
+                    })
+                    .unwrap_or(global);
+            let child_w =
+                crate::webidl::iframe::iframe_context::win_for_child_global(scope, w).unwrap_or(w);
+            if !child_w.strict_equals(top_g.into()) {
                 let wo = crate::webidl::iframe::iframe_nav::window_origin(
                     scope,
-                    global,
-                    Some(w),
+                    top_g,
+                    Some(child_w),
                     "null",
                 );
                 let to =
-                    crate::webidl::iframe::iframe_nav::window_origin(scope, global, None, "null");
+                    crate::webidl::iframe::iframe_nav::window_origin(scope, top_g, None, "null");
                 wo == "null" || to == "null" || wo != to
             } else if let Some(top_w) = prop_obj(scope, global, "top") {
                 if !top_w.strict_equals(global.into()) {
                     let wo = crate::webidl::iframe::iframe_nav::window_origin(
                         scope,
-                        global,
+                        top_g,
                         Some(global),
                         "null",
                     );
                     let to = crate::webidl::iframe::iframe_nav::window_origin(
                         scope,
-                        global,
+                        top_g,
                         Some(top_w),
                         "null",
                     );
@@ -1212,8 +1345,9 @@ fn run_show_picker(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, is_s
             false
         };
         if is_xorig {
-            throw_dom_exception(
+            throw_dom_ex_in_view(
                 scope,
+                dv,
                 &format!("Failed to execute 'showPicker' on '{iface}': showPicker() called from cross-origin iframe."),
                 "SecurityError",
             );
@@ -1242,7 +1376,7 @@ fn run_show_picker(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, is_s
         } else {
             "Failed to execute 'showPicker' on 'HTMLInputElement': HTMLInputElement::showPicker() requires user activation."
         };
-        throw_dom_exception(scope, msg, "NotAllowedError");
+        throw_dom_ex_in_view(scope, dv, msg, "NotAllowedError");
         return;
     }
 
@@ -1250,8 +1384,9 @@ fn run_show_picker(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, is_s
     if is_select {
         let connected = prop_bool(scope, el, "isConnected");
         if !connected || !is_element_being_rendered(scope, global, el) {
-            throw_dom_exception(
+            throw_dom_ex_in_view(
                 scope,
+                dv,
                 "Failed to execute 'showPicker' on 'HTMLSelectElement': showPicker() cannot be called on a select element that is not being rendered.",
                 "NotSupportedError",
             );

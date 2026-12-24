@@ -73,7 +73,14 @@ pub(crate) fn queue_js_nav(
             .filter(|w| !w.strict_equals(global.into()))
             .map(Into::into)
             .unwrap_or_else(|| v8::null(scope).into());
-    let payload = v8::Array::new(scope, 8);
+    let nav_seq = if target_kind == TARGET_IFRAME {
+        target_obj
+            .map(|el| crate::webidl::html::html_form_submit::next_planned_nav_seq(scope, el))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let payload = v8::Array::new(scope, 9);
     let tk = v8::Integer::new(scope, target_kind);
     let rv = v8_str(scope, raw_url);
     let to: Local<v8::Value> = target_obj
@@ -85,6 +92,7 @@ pub(crate) fn queue_js_nav(
     let fv = v8_str(scope, &file);
     let lv = v8::Integer::new_from_unsigned(scope, line);
     let cv = v8::Integer::new_from_unsigned(scope, col);
+    let nsv = v8::Integer::new_from_unsigned(scope, nav_seq);
     payload.set_index(scope, 0, tk.into());
     payload.set_index(scope, 1, rv.into());
     payload.set_index(scope, 2, to);
@@ -93,6 +101,7 @@ pub(crate) fn queue_js_nav(
     payload.set_index(scope, 5, lv.into());
     payload.set_index(scope, 6, cv.into());
     payload.set_index(scope, 7, inc_win);
+    payload.set_index(scope, 8, nsv.into());
     if let Some(cb) = make_native_fn(scope, cb_js_nav_microtask, "", 0, Some(payload.into())) {
         let _ = call_global(scope, global, "queueMicrotask", &[cb.into()]);
     }
@@ -343,12 +352,22 @@ webidl_cb!(fn cb_js_nav_microtask(scope, global, args) -> Option<()> {
     let line = idx_u32(scope, payload, 5).unwrap_or(0);
     let col = idx_u32(scope, payload, 6).unwrap_or(0);
     let inc_win = idx_obj(scope, payload, 7);
+    let expected_nav_seq = idx_u32(scope, payload, 8).unwrap_or(0);
 
     if target_kind == TARGET_IFRAME {
         if let Some(el) = target_obj {
             let pk = v8_str(scope, "diting:pending_js_nav");
             let priv_k = v8::Private::for_api(scope, Some(pk));
             let _ = el.delete_private(scope, priv_k);
+            let cur_seq = crate::webidl::core::v8_util::prop_u32(
+                scope,
+                el,
+                "__diting_planned_nav_seq",
+            )
+            .unwrap_or(0);
+            if cur_seq != expected_nav_seq {
+                return None;
+            }
         }
     }
     if let Some(el) = connected_el {

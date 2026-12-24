@@ -1015,6 +1015,39 @@ webidl_cb!(fn cb_selection_method(scope, global, args, mut rv) -> Option<()> {
         }
         17 => {
             // toString()
+            if let Some(ae) = prop_obj(scope, this, "_doc")
+                .or_else(|| prop_obj(scope, global, "document"))
+                .and_then(|d| prop_obj(scope, d, "activeElement"))
+            {
+                let ln = get_prop(scope, ae, "localName")
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                if ln == "input" || ln == "textarea" {
+                    let s_opt = super::dom_wrap_sel::sel_start_get(scope, ae);
+                    let e_opt = super::dom_wrap_sel::sel_end_get(scope, ae);
+                    if let (Some(s), Some(e)) = (s_opt, e_opt) {
+                        if e > s {
+                            let full =
+                                crate::webidl::html::html_input_sanitize::raw_edit_val(scope, ae)
+                                    .unwrap_or_else(|| {
+                                        get_prop(scope, ae, "value")
+                                            .filter(|v| !v.is_null_or_undefined())
+                                            .map(|v| v.to_rust_string_lossy(scope))
+                                            .unwrap_or_default()
+                                    });
+                            let u16s: Vec<u16> = full.encode_utf16().collect();
+                            let lo = (s as usize).min(u16s.len());
+                            let hi = (e as usize).min(u16s.len());
+                            if hi > lo {
+                                let slice = String::from_utf16_lossy(&u16s[lo..hi]);
+                                rv.set(v8_str(scope, &slice).into());
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
             let Some(r) = prop_obj(scope, this, "_range") else {
                 rv.set(v8_str(scope, "").into());
                 return None;

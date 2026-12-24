@@ -930,6 +930,22 @@ impl<'a> DirectDom<'a> {
     }
 
     #[inline]
+    pub(crate) fn tree(self) -> &'a DomTree {
+        self.0
+    }
+
+    pub(crate) fn clear_live_value(self, nid: i32) -> Option<bool> {
+        if nid < 0 {
+            return None;
+        }
+        let id = NodeId::new(nid as u32);
+        let conn = self.0.is_connected(id);
+        self.0.with_node_mut(id, |n| n.clear_live_value());
+        self.0.note_live_change();
+        Some(conn)
+    }
+
+    #[inline]
     pub(crate) fn get_live_checked(self, nid: i32) -> i32 {
         self.with_node_or(nid, -1, |n| match n.live_checked() {
             None => -1,
@@ -1073,14 +1089,18 @@ impl<'a> DirectDom<'a> {
     }
 
     pub(crate) fn set_active_flag(self, nid: i32, on: bool) -> Option<bool> {
+        self.set_active_flag_mode(nid, on, false)
+    }
+
+    pub(crate) fn set_active_flag_mode(self, nid: i32, on: bool, self_only: bool) -> Option<bool> {
         if nid < 0 {
             return None;
         }
         let id = NodeId::new(nid as u32);
         let conn = self.0.is_connected(id);
         if on {
-            self.0.set_active_node(Some(id));
-        } else if self.0.active_node() == Some(id) {
+            self.0.set_active_node_mode(Some(id), self_only);
+        } else if self.0.active_node() == Some(id) || self.0.active_control() == Some(id) {
             self.0.set_active_node(None);
         }
         Some(conn)
@@ -1098,6 +1118,21 @@ impl<'a> DirectDom<'a> {
         };
         let conn = target.is_none_or(|id| self.0.is_connected(id));
         self.0.set_active_node(target);
+        Some(conn)
+    }
+
+    pub(crate) fn set_active_control(self, nid: i32) -> Option<bool> {
+        let target = if nid >= 0 {
+            let id = NodeId::new(nid as u32);
+            if !self.0.has_node(id) {
+                return None;
+            }
+            Some(id)
+        } else {
+            None
+        };
+        let conn = target.is_none_or(|id| self.0.is_connected(id));
+        self.0.set_active_control(target);
         Some(conn)
     }
 

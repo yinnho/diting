@@ -208,6 +208,7 @@ window.open = function open(url, target, features) {
   };
   var feat = (features === undefined || features === null) ? '' : String(features).toLowerCase();
   var noopener = false;
+  var noreferrer = false;
   if (feat) {
     var fparts = feat.split(/[,\s]+/);
     for (var fi = 0; fi < fparts.length; fi++) {
@@ -217,13 +218,20 @@ window.open = function open(url, target, features) {
       var fk = eq >= 0 ? fp.slice(0, eq).trim() : fp.trim();
       var fv = eq >= 0 ? fp.slice(eq + 1).trim() : '';
       if (fk === 'noopener' || fk === 'noreferrer') {
+        var fval = false;
         if (eq < 0 || fv === '' || fv === 'yes' || fv === 'true') {
-          noopener = true;
+          fval = true;
         } else if (fv === 'no' || fv === 'false' || fv === '0') {
-          noopener = false;
+          fval = false;
         } else {
           var fnum = parseInt(fv, 10);
-          noopener = !isNaN(fnum) && fnum !== 0;
+          fval = !isNaN(fnum) && fnum !== 0;
+        }
+        if (fk === 'noreferrer') {
+          noreferrer = fval;
+          if (fval) noopener = true;
+        } else {
+          noopener = fval || noreferrer;
         }
       }
     }
@@ -270,6 +278,7 @@ window.open = function open(url, target, features) {
       url: resolved,
       target: tgt,
       noopener: noopener,
+      noreferrer: noreferrer,
       background: false,
       openerOrigin: openerOrigin,
       sessionSnapshot: sessionSnapshot
@@ -277,7 +286,7 @@ window.open = function open(url, target, features) {
   }
   return noopener ? null : handle;
 };
-globalThis.__diting_openFormPostPopup = function(url, target, postMethod, postBody, noopener) {
+globalThis.__diting_openFormPostPopup = function(url, target, postMethod, postBody, noopener, noreferrer) {
   var tgt = (target === undefined || target === null) ? '_blank' : String(target);
   var resolved = _resolve(url);
   var pid = 'popup_' + (++_seq);
@@ -351,6 +360,7 @@ globalThis.__diting_openFormPostPopup = function(url, target, postMethod, postBo
     url: resolved,
     target: tgt,
     noopener: !!noopener,
+    noreferrer: !!noreferrer,
     background: false,
     openerOrigin: openerOrigin,
     sessionSnapshot: [],
@@ -688,6 +698,10 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
                 .get("noopener")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let noreferrer = params
+                .get("noreferrer")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let background = params
                 .get("background")
                 .and_then(Value::as_bool)
@@ -734,7 +748,7 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
                     .unwrap_or("")
                     .to_string()
             });
-            let initiator_url = (!source_url.is_empty()).then_some(source_url);
+            let initiator_url = (!noreferrer && !source_url.is_empty()).then_some(source_url);
             tokio::spawn(async move {
                 open_popup_target(
                     shared,
@@ -787,7 +801,11 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
             if !js_nav_allowed(&source_url, &url) {
                 return true;
             }
-            let initiator_url = (!source_url.is_empty()).then_some(source_url);
+            let noreferrer = params
+                .get("noreferrer")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let initiator_url = (!noreferrer && !source_url.is_empty()).then_some(source_url);
             tokio::spawn(async move {
                 navigate_popup_target(shared, tid, popup_id, url, initiator_url).await;
             });

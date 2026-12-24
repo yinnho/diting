@@ -384,6 +384,16 @@ webidl_cb!(fn cb_iframe_doc_acc(scope, global, args, mut rv) {
                 .and_then(|w| get_prop(scope, w, "location"));
             rv_opt(&mut rv, loc);
         }
+        27 => {
+            if let Some(loc) = prop_obj(scope, this, "_iframeEl")
+                .and_then(|el| get_prop(scope, el, "contentWindow"))
+                .and_then(as_obj)
+                .and_then(|w| get_prop(scope, w, "location"))
+                .and_then(as_obj)
+            {
+                set_prop(scope, loc, "href", args.get(0));
+            }
+        }
         9 => {
             let cw = prop_obj(scope, this, "_iframeEl")
                 .and_then(|el| get_prop(scope, el, "contentWindow"));
@@ -1373,7 +1383,7 @@ pub(crate) fn install_iframe_doc_and_xo<'s>(
             ("nodeValue", 22, None),
             ("firstChild", 23, None),
             ("lastChild", 24, None),
-            ("location", 8, None),
+            ("location", 8, Some(27)),
             ("defaultView", 9, None),
             ("ownerDocument", 10, None),
             ("compatMode", 11, None),

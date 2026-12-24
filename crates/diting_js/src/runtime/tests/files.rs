@@ -222,7 +222,10 @@ fn file_input_files_value_and_formdata() {
             out.push('textfiles:' + (document.getElementById('txt').files === null));
             const fileA = new File([new Uint8Array([104, 105])], 'a.png', { type: 'image/png' });
             const fileB = new File([new Uint8Array([66])], 'b.jpg');
-            f1.files = [fileA, fileB];
+            const dtAB = new DataTransfer();
+            dtAB.items.add(fileA);
+            dtAB.items.add(fileB);
+            f1.files = dtAB.files;
             const fl = f1.files;
             out.push('len:' + fl.length);
             out.push('item:' + fl.item(0).name + ',' + fl.item(1).name + ',oob:' + fl.item(5));
@@ -232,13 +235,13 @@ fn file_input_files_value_and_formdata() {
             out.push('tag:' + Object.prototype.toString.call(fl));
             out.push('value:' + f1.value);
             out.push('size:' + fileA.size + ',type:' + fileA.type);
-            // Junk tolerance: non-array-like and non-File entries are dropped
-            // silently, the way Chrome tolerates polyfill reassignments. An
-            // ignored assignment keeps the previous selection intact.
-            f1.files = 'nope';
-            out.push('junkstr:' + f1.files.length);
-            f1.files = [fileA, 'string', null];
-            out.push('junkmix:' + f1.files.length + ':' + f1.files.item(0).name);
+            // WebIDL contract: non-FileList values throw TypeError and keep previous selection intact.
+            let junkErr = '';
+            try { f1.files = 'nope'; } catch (e) { junkErr = e.name; }
+            out.push('junkstr:' + junkErr + ':' + f1.files.length);
+            let arrErr = '';
+            try { f1.files = [fileA, 'string', null]; } catch (e) { arrErr = e.name; }
+            out.push('junkmix:' + arrErr + ':' + f1.files.length + ':' + f1.files.item(0).name);
             // Value assignment: non-empty throws InvalidStateError (Chrome
             // message contract), empty clears the selection.
             let threw = ''; try { f1.value = 'C:\\x'; } catch (e) { threw = e.name; }
@@ -247,7 +250,9 @@ fn file_input_files_value_and_formdata() {
             out.push('cleared:' + f1.files.length + ':' + f1.value);
             // FormData(form): the selection rides as File entries, an unset
             // file input still yields an empty octet-stream part.
-            f1.files = [fileA];
+            const dtA = new DataTransfer();
+            dtA.items.add(fileA);
+            f1.files = dtA.files;
             const entries = [];
             for (const [k, v] of new FormData(document.getElementById('f')).entries())
                 entries.push(k + '=' + (typeof File === 'function' && v instanceof File ? 'File(' + v.name + ',' + v.type + ',' + v.size + ')' : v));
@@ -268,8 +273,8 @@ fn file_input_files_value_and_formdata() {
         "tag:[object FileList]",
         "value:C:\\fakepath\\a.png",
         "size:2,type:image/png",
-        "junkstr:2",
-        "junkmix:1:a.png",
+        "junkstr:TypeError:2",
+        "junkmix:TypeError:2:a.png",
         "setthrow:InvalidStateError",
         "cleared:0:",
         "fd:up=File(a.png,image/png,2)|t=x|empty=File(,application/octet-stream,0)",
@@ -470,7 +475,7 @@ fn blob_constructor_conversion_order_and_single_getters() {
 /// one-entry selection; the silent no-op cost the xhs send batch a debug
 /// cycle. The wrapped FileList keeps length/item/index/iteration shape.
 #[test]
-fn input_files_accepts_bare_file() {
+fn input_files_rejects_bare_file_per_webidl() {
     let mut rt = setup_runtime("<html><body><input id=\"f\" type=\"file\"></body></html>");
     let _out = rt
         .evaluate(
@@ -478,11 +483,15 @@ fn input_files_accepts_bare_file() {
         const inp = document.getElementById('f');
         const before = inp.files.length;
         const file = new File(['abc'], 'a.txt', { type: 'text/plain' });
-        inp.files = file;
+        let bareErr = '';
+        try { inp.files = file; } catch (e) { bareErr = e.name; }
+        const dt = new DataTransfer();
+        dt.items.add(file);
+        inp.files = dt.files;
         let iterated = [];
         for (const f of inp.files) iterated.push(f.name);
         globalThis.__out = JSON.stringify([
-            before, inp.files.length, inp.files[0] === file,
+            before, bareErr, inp.files.length, inp.files[0] === file,
             inp.files.item(0).name, inp.files.item(9), iterated,
         ]);
     "#,
@@ -492,8 +501,8 @@ fn input_files_accepts_bare_file() {
         serde_json::from_str(rt.evaluate("globalThis.__out").unwrap().as_str().unwrap()).unwrap();
     assert_eq!(
         v,
-        serde_json::json!([0, 1, true, "a.txt", null, ["a.txt"]]),
-        "a bare File must land as a one-entry FileList with full list shape"
+        serde_json::json!([0, "TypeError", 1, true, "a.txt", null, ["a.txt"]]),
+        "a bare File throws TypeError per WebIDL, while DataTransfer.files sets the FileList"
     );
 }
 

@@ -228,6 +228,12 @@ impl Node {
         }
     }
 
+    pub fn clear_live_value(&mut self) {
+        if let NodeData::Element { live_value, .. } = &mut self.data {
+            *live_value = None;
+        }
+    }
+
     pub fn live_checked(&self) -> Option<bool> {
         match &self.data {
             NodeData::Element { live_checked, .. } => *live_checked,
@@ -376,6 +382,11 @@ pub(crate) struct DomTreeInner {
     /// The element mid-press (mousedown → mouseup window) — see
     /// [`DomTree::active_node`] (#152).
     active_node: Option<NodeId>,
+    /// Labeled control associated with an active `<label>` ancestor (HTML §4.16.3).
+    active_control: Option<NodeId>,
+    /// True when `:active` came from keyboard Spacebar activation (matches only
+    /// `active_node` itself, never ancestor elements like `<body>`/`<html>`).
+    active_self_only: bool,
     /// Decoded URL fragment that `:target` matches. Empty means the
     /// document has no fragment, so nothing is the target.
     css_target: String,
@@ -541,6 +552,8 @@ impl DomTree {
                 focused_node: None,
                 hovered_node: None,
                 active_node: None,
+                active_control: None,
+                active_self_only: false,
                 css_target: String::new(),
                 selection: None,
                 open_popovers: HashSet::new(),

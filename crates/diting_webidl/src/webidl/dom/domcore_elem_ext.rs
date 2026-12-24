@@ -118,43 +118,23 @@ webidl_cb!(fn cb_el_click(scope, args) {
             set_prop(scope, global, "__ditingFileChooser", rec.into());
         }
     }
-    if prop_bool(scope, this, "_ditingClickInProgress") {
+    if prop_bool(scope, this, "_ditingInClick") {
         return;
     }
     let bt = v8::Boolean::new(scope, true);
-    def_own_hidden(scope, this, "_ditingClickInProgress", bt.into());
+    def_own_hidden(scope, this, "_ditingInClick", bt.into());
     {
         v8::tc_scope!(let tc, scope);
-        let flip = call_global(tc, global, "_preClickFlip", &[this.into()])
-            .unwrap_or_else(|| v8::null(tc).into());
         if let Some(me_ctor) = prop_fn(tc, global, "MouseEvent") {
             let init = v8::Object::new(tc);
             set_bool(tc, init, "bubbles", true);
             set_bool(tc, init, "cancelable", true);
             let ct = v8_str(tc, "click");
             if let Some(ev) = me_ctor.new_instance(tc, &[ct.into(), init.into()]) {
-                if let Some(dispatched) = call_method(tc, this, "dispatchEvent", &[ev.into()]) {
-                    if !dispatched.boolean_value(tc) {
-                        let _ = call_global(tc, global, "_cancelPreClickFlip", &[flip]);
-                    } else {
-                        let _ = call_global(tc, global, "_commitPreClickFlip", &[flip]);
-                        let reverted = as_obj(flip)
-                            .filter(|_| flip.boolean_value(tc))
-                            .and_then(|fo| {
-                                let el_o = prop_obj(tc, fo, "el")?;
-                                let cur_c = get_prop(tc, el_o, "checked")?;
-                                let old_c = get_prop(tc, fo, "oldChecked")?;
-                                Some(!cur_c.strict_equals(old_c))
-                            })
-                            .unwrap_or(false);
-                        if !reverted {
-                            let _ = call_global(tc, global, "_postClickActivation", &[this.into()]);
-                        }
-                    }
-                }
+                let _ = call_method(tc, this, "dispatchEvent", &[ev.into()]);
             }
         }
-        set_bool(tc, this, "_ditingClickInProgress", false);
+        set_bool(tc, this, "_ditingInClick", false);
         if tc.has_caught() {
             tc.rethrow();
         }
@@ -251,6 +231,7 @@ webidl_cb!(fn cb_el_focus(scope, args) {
     }
     crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:focused", this.into());
     crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:clickTarget", this.into());
+    crate::webidl::html::html_input_sanitize::record_focus_baseline(scope, this);
     if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, this) {
         crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| d.set_focused(nid, true));
         // Set `:focus-visible` state BEFORE synchronously dispatching `focus` and

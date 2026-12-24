@@ -385,6 +385,7 @@ pub(crate) fn load_iframe_request_impl(
     let fu_s = v8_str(scope, &full_url);
     def_own_hidden(scope, el, "_iframeLoadSeq", seq_num.into());
     def_own_hidden(scope, el, "_iframeLoadUrl", fu_s.into());
+    let _ = super::html_form_submit::next_planned_nav_seq(scope, el);
     let fl_blk = v8::Boolean::new(scope, false);
     def_own_hidden(scope, el, "_iframeBlocked", fl_blk.into());
     let pwin = get_prop(scope, el, "_parentWin").unwrap_or_else(|| v8::undefined(scope).into());

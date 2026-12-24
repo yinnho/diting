@@ -649,6 +649,12 @@ impl JsRuntime {
                             cur.push(' ');
                             let nv = s_val(tc, &cur);
                             set_field_value(tc, global, el, "value", nv.into());
+                            let _ = diting_webidl::global_priv_call(
+                                tc,
+                                global,
+                                b"diting#g:markUserEdit",
+                                &[el.into(), nv.into()],
+                            );
                             dispatch_trusted_simple(tc, global, el, "input", true, false);
                         }
                         let up_ok = dispatch_trusted_key(
@@ -679,14 +685,17 @@ impl JsRuntime {
                             cur.push(ch);
                             let nv = s_val(tc, &cur);
                             set_field_value(tc, global, el, "value", nv.into());
+                            let _ = diting_webidl::global_priv_call(
+                                tc,
+                                global,
+                                b"diting#g:markUserEdit",
+                                &[el.into(), nv.into()],
+                            );
                             dispatch_trusted_simple(tc, global, el, "input", true, false);
                         }
                         dispatch_trusted_key(tc, global, el, "keyup", &key_s, None, code, false);
                     }
                 }
-            }
-            if has_val {
-                dispatch_trusted_simple(tc, global, el, "change", true, false);
             }
             if tc.has_caught() {
                 tc.reset();

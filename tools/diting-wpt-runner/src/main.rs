@@ -631,7 +631,7 @@ impl DitingWorker {
                         .unwrap_or("touchStart");
                     let x = req.get("x").and_then(Value::as_f64).unwrap_or(0.0);
                     let y = req.get("y").and_then(Value::as_f64).unwrap_or(0.0);
-                    let id = req.get("id").and_then(Value::as_i64).unwrap_or(1);
+                    let id = req.get("pointerId").and_then(Value::as_i64).unwrap_or(1);
                     let points = if kind == "touchEnd" || kind == "touchCancel" {
                         json!([])
                     } else {
@@ -670,29 +670,33 @@ impl DitingWorker {
                     .map(|_| Value::Bool(true))
                 }
                 "dispatch_key_down" | "dispatch_key_up" => {
+                    let key = req.get("key").and_then(Value::as_str).unwrap_or("");
+                    let code = req.get("code").and_then(Value::as_str).unwrap_or("");
+                    let text = req.get("text").and_then(Value::as_str).unwrap_or("");
+                    let vk = req.get("keyCode").and_then(Value::as_i64).unwrap_or(0);
+                    let modifiers = req.get("modifiers").and_then(Value::as_i64).unwrap_or(0);
                     let kind = if cmd == "dispatch_key_down" {
-                        "rawKeyDown"
+                        if !text.is_empty() {
+                            "keyDown"
+                        } else {
+                            "rawKeyDown"
+                        }
                     } else {
                         "keyUp"
                     };
-                    let key = req.get("key").and_then(Value::as_str).unwrap_or("");
-                    let code = req.get("code").and_then(Value::as_str).unwrap_or("");
-                    let vk = req.get("keyCode").and_then(Value::as_i64).unwrap_or(0);
-                    let modifiers = req.get("modifiers").and_then(Value::as_i64).unwrap_or(0);
-                    self.cdp_call(
-                        "Input.dispatchKeyEvent",
-                        json!({
-                            "type": kind,
-                            "key": key,
-                            "code": code,
-                            "windowsVirtualKeyCode": vk,
-                            "modifiers": modifiers
-                        }),
-                        Some(active_sid),
-                        call_timeout,
-                    )
-                    .await
-                    .map(|_| Value::Bool(true))
+                    let mut params = json!({
+                        "type": kind,
+                        "key": key,
+                        "code": code,
+                        "windowsVirtualKeyCode": vk,
+                        "modifiers": modifiers
+                    });
+                    if !text.is_empty() && cmd == "dispatch_key_down" {
+                        params["text"] = json!(text);
+                    }
+                    self.cdp_call("Input.dispatchKeyEvent", params, Some(active_sid), call_timeout)
+                        .await
+                        .map(|_| Value::Bool(true))
                 }
                 other => Err(anyhow!("unsupported WPT bridge command: {other}")),
             };

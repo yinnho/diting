@@ -10,14 +10,17 @@ use v8::Local;
 
 use super::native_interact::{
     dispatch_native_event, focus_text_entry, frame_scope_of, in_frame_scope, mark_trusted,
-    set_field_value,
 };
 use super::native_mouse_ev::{
     build_pointer_or_mouse_ev, compute_screen_xy, resolve_iframe_drag_target, track_movement_xy,
     MouseEventCoords,
 };
+use super::native_mouse_forms::{
+    listbox_select_mouse_down, range_mouse_down_ext, range_mouse_move, resize_handle_mouse_down,
+    resize_handle_mouse_move, text_selection_mouse_down, text_selection_mouse_move,
+};
 use super::subresource_boot::{
-    call_method, el_get_attr, get_bool, get_fn, get_obj, get_prop, get_str_opt, s_val, set_prop,
+    call_method, get_bool, get_fn, get_obj, get_prop, get_str_opt, s_val, set_prop,
 };
 use super::JsRuntime;
 
@@ -826,76 +829,6 @@ fn press_active(
         diting_webidl::global_priv_call(scope, global, b"diting#g:setActiveTree", &[prev, next]);
 }
 
-fn range_mouse_down(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    t: Local<'_, v8::Object>,
-    x: f64,
-) {
-    v8::tc_scope!(let tc, scope);
-    if get_str_opt(tc, t, "localName").as_deref() != Some("input") || get_bool(tc, t, "disabled") {
-        return;
-    }
-    if !el_get_attr(tc, t, "type")
-        .unwrap_or_default()
-        .eq_ignore_ascii_case("range")
-    {
-        return;
-    }
-    let Some(r) = call_method(tc, t, "getBoundingClientRect", &[])
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    else {
-        return;
-    };
-    let width = get_prop(tc, r, "width")
-        .and_then(|v| v.number_value(tc))
-        .unwrap_or(0.0);
-    if width <= 0.0 {
-        return;
-    }
-    let left = get_prop(tc, r, "left")
-        .and_then(|v| v.number_value(tc))
-        .unwrap_or(0.0);
-    let min = get_str_opt(tc, t, "min")
-        .and_then(|s| s.trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite())
-        .unwrap_or(0.0);
-    let max = get_str_opt(tc, t, "max")
-        .and_then(|s| s.trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite() && *v >= min)
-        .unwrap_or(min.max(100.0));
-    let step = get_str_opt(tc, t, "step")
-        .and_then(|s| s.trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(1.0);
-    let thumb = 7.0;
-    let span = (width - thumb * 2.0).max(1.0);
-    let frac = ((x - left - thumb) / span).clamp(0.0, 1.0);
-    let raw = min + frac * (max - min);
-    let v = (min + ((raw - min) / step).round() * step).clamp(min, max);
-    let old = get_str_opt(tc, t, "value").unwrap_or_default();
-    let v_str = s_val(tc, &v.to_string());
-    set_field_value(tc, global, t, "value", v_str.into());
-    if let Some(ev_ctor) = get_native_ctor(tc, global, "Event") {
-        let kv = s_val(tc, "input");
-        let init = v8::Object::new(tc);
-        let tv = v8::Boolean::new(tc, true);
-        set_prop(tc, init, "bubbles", tv.into());
-        if let Some(ev) = ev_ctor.new_instance(tc, &[kv.into(), init.into()]) {
-            let ev = mark_trusted(tc, global, ev);
-            let _ = dispatch_native_event(tc, global, t, ev);
-        }
-    }
-    let rd = v8::Object::new(tc);
-    let old_v = s_val(tc, &old);
-    set_prop(tc, rd, "el", t.into());
-    set_prop(tc, rd, "old", old_v.into());
-    set_prop(tc, global, "__diting_range_down", rd.into());
-    if tc.has_caught() {
-        tc.reset();
-    }
-}
-
 impl JsRuntime {
     /// Dispatch a coordinate mouse event (`Down` / `Move` / `Up`) natively via
     /// V8 APIs (replaces `INPUT_HELPERS` + `mouse_down_js`/`mouse_move_js`/`mouse_up_js`
@@ -914,6 +847,9 @@ impl JsRuntime {
 
             match ev.kind {
                 NativeMouseKind::Down => {
+                    if ev.button_code == 0 && resize_handle_mouse_down(tc, global, ev.x, ev.y) {
+                        return;
+                    }
                     if ev.button_code == 0 && scrollbar_mouse_down(tc, global, ev.x, ev.y) {
                         if !get_obj(tc, global, "__diting_mouse_down")
                             .is_some_and(|m| get_bool(tc, m, "thumb"))
@@ -1029,7 +965,20 @@ impl JsRuntime {
                                 } else {
                                     focus_text_entry_or_iframe(s, global, target);
                                     if ev.button_code == 0 {
-                                        range_mouse_down(s, global, target, ex);
+                                        let is_range = range_mouse_down_ext(s, global, target, ex);
+                                        let is_listbox = !is_range
+                                            && listbox_select_mouse_down(
+                                                s,
+                                                global,
+                                                target,
+                                                ey,
+                                                ev.modifiers,
+                                            );
+                                        if !is_range && !is_listbox {
+                                            text_selection_mouse_down(
+                                                s, global, win, target, ex, ey,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -1040,6 +989,9 @@ impl JsRuntime {
                     // Pointer movement ends any active wheel-event target transaction.
                     let nv_null = v8::null(tc);
                     set_prop(tc, global, "__diting_wheel_txn", nv_null.into());
+                    if resize_handle_mouse_move(tc, global, ev.x, ev.y) {
+                        return;
+                    }
                     if let Some(md) = get_obj(tc, global, "__diting_mouse_down") {
                         if get_bool(tc, md, "thumb") {
                             if let Some(el) = get_obj(tc, md, "el") {
@@ -1202,10 +1154,18 @@ impl JsRuntime {
                         ) {
                             let _ = dispatch_native_event(s, global, target, mm);
                         }
+                        if !range_mouse_move(s, global, ev.buttons, ex) {
+                            text_selection_mouse_move(s, global, win, target, ev.buttons, ex, ey);
+                        }
                     });
                 }
                 NativeMouseKind::Up => {
                     if let Some(md) = get_obj(tc, global, "__diting_mouse_down") {
+                        if get_bool(tc, md, "resize") {
+                            let nv_null = v8::null(tc);
+                            set_prop(tc, global, "__diting_mouse_down", nv_null.into());
+                            return;
+                        }
                         if get_bool(tc, md, "thumb") {
                             let scrolled = get_bool(tc, md, "scrolled");
                             let is_root = get_bool(tc, md, "isRoot");
@@ -1392,7 +1352,7 @@ impl JsRuntime {
                             if let Some(aux) = build_pointer_or_mouse_ev(
                                 s,
                                 global,
-                                false,
+                                true,
                                 "auxclick",
                                 true,
                                 true,
@@ -1412,11 +1372,11 @@ impl JsRuntime {
                         if let Some(click) = build_pointer_or_mouse_ev(
                             s,
                             global,
-                            false,
+                            true,
                             "click",
                             true,
                             true,
-                            false,
+                            true,
                             win,
                             coords,
                             0,

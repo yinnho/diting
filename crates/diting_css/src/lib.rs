@@ -123,9 +123,9 @@ pub use style_kw::{
     BorderSides, BorderStyle, BoxSizing, ClearSide, ColumnSpan, ContentVisibility, DecoStyle,
     DecoThick, Display, FlexDirection, FlexWrapMode, FloatSide, FontStyle, FontVariantEmoji,
     FontVariantPosition, GridTrack, JustifyMode, ListStyleType, MathNode, ObjectFit,
-    ObjectPositionPart, OutlineStyle, Overflow, OverflowWrap, PositionMode, TableLayout,
-    TextDecorations, TextOverflow, TrackSize, VerticalAlign, Visibility, WebkitBoxKind, WhiteSpace,
-    WhiteSpaceCollapse, WritingMode,
+    ObjectPositionPart, OutlineStyle, Overflow, OverflowWrap, PositionMode, ResizeMode,
+    TableLayout, TextDecorations, TextOverflow, TrackSize, VerticalAlign, Visibility,
+    WebkitBoxKind, WhiteSpace, WhiteSpaceCollapse, WritingMode,
 };
 pub use supports::supports_declaration;
 pub use supports_cond::supports_condition_applies;

@@ -320,6 +320,103 @@ pub(crate) fn enforce_radio_group_exclusivity(
     }
 }
 
+/// HTML §4.10.5.1.16: insertion-triggered radio group exclusivity only applies
+/// when the inserted radio has a form owner or is connected (NOT when inserted
+/// into a disconnected ownerless subtree like a detached `<div>`).
+pub(crate) fn enforce_radio_group_exclusivity_on_insert(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) {
+    let has_form = get_prop(scope, el, "form").is_some_and(|v| v.is_object() && !v.is_null());
+    if !has_form && !prop_bool(scope, el, "isConnected") {
+        return;
+    }
+    enforce_radio_group_exclusivity(scope, el);
+}
+
+pub(crate) fn enforce_radio_group_on_inner_html(
+    scope: &mut v8::PinScope<'_, '_>,
+    container: Local<'_, v8::Object>,
+) {
+    let q = v8_str(scope, "input[type=radio]");
+    let Some(list) =
+        call_method(scope, container, "querySelectorAll", &[q.into()]).and_then(as_obj)
+    else {
+        return;
+    };
+    let len = prop_u32(scope, list, "length").unwrap_or(0);
+    for i in (0..len).rev() {
+        if let Some(r) = idx_obj(scope, list, i) {
+            if prop_bool(scope, r, "checked") {
+                enforce_radio_group_exclusivity_on_insert(scope, r);
+            }
+        }
+    }
+}
+
+pub(crate) fn enforce_radio_group_for_form_id_change(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) {
+    if !elem_tag(scope, el).eq_ignore_ascii_case("FORM") {
+        return;
+    }
+    let Some(root) = call_method(scope, el, "getRootNode", &[])
+        .and_then(as_obj)
+        .filter(|r| get_prop(scope, *r, "querySelectorAll").is_some_and(|v| v.is_function()))
+    else {
+        return;
+    };
+    let q = v8_str(scope, "input[type=radio][form]");
+    let Some(list) = call_method(scope, root, "querySelectorAll", &[q.into()]).and_then(as_obj)
+    else {
+        return;
+    };
+    let len = prop_u32(scope, list, "length").unwrap_or(0);
+    for i in 0..len {
+        if let Some(r) = idx_obj(scope, list, i) {
+            if prop_bool(scope, r, "checked") {
+                enforce_radio_group_exclusivity(scope, r);
+            }
+        }
+    }
+}
+
+/// When a subtree is disconnected, a `<input type=radio form="...">` inside an
+/// ancestor `<form>` loses its `form="id"` association and falls back to that
+/// ancestor `<form>`, so it must uncheck other checked radios in that `<form>`.
+pub(crate) fn enforce_radio_group_on_subtree_remove(
+    scope: &mut v8::PinScope<'_, '_>,
+    root: Local<'_, v8::Object>,
+) {
+    if elem_tag(scope, root).eq_ignore_ascii_case("INPUT")
+        && elem_has_attr(scope, root, "form")
+        && prop_bool(scope, root, "checked")
+        && get_prop(scope, root, "form").is_some_and(|v| v.is_object() && !v.is_null())
+    {
+        enforce_radio_group_exclusivity(scope, root);
+        return;
+    }
+    if !get_prop(scope, root, "querySelectorAll").is_some_and(|v| v.is_function()) {
+        return;
+    }
+    let q = v8_str(scope, "input[type=radio][form]");
+    let Some(list) = call_method(scope, root, "querySelectorAll", &[q.into()]).and_then(as_obj)
+    else {
+        return;
+    };
+    let len = prop_u32(scope, list, "length").unwrap_or(0);
+    for i in 0..len {
+        if let Some(r) = idx_obj(scope, list, i) {
+            if prop_bool(scope, r, "checked")
+                && get_prop(scope, r, "form").is_some_and(|v| v.is_object() && !v.is_null())
+            {
+                enforce_radio_group_exclusivity(scope, r);
+            }
+        }
+    }
+}
+
 webidl_cb!(fn cb_is_submit_button(scope, args, mut rv) {
     let ok = is_submit_button_impl(scope, args.get(0));
     rv.set_bool(ok);
@@ -340,10 +437,15 @@ webidl_cb!(fn cb_is_form_control_disabled(scope, args, mut rv) {
 webidl_cb!(fn cb_fire_blur_family(scope, global, args) -> Option<()> {
     let null_v = v8::null(scope);
     crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:focused", null_v.into());
+    crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:spaceActiveEl", null_v.into());
     let el = as_obj(args.get(0))?;
     if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) {
-        crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| d.set_focused(nid, false));
+        crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
+            d.set_focused(nid, false);
+            d.set_active_flag(nid, false)
+        });
     }
+    super::html_input_sanitize::maybe_fire_change_on_blur(scope, global, el);
     let rel: Local<v8::Value> = if args.length() >= 2 && !args.get(1).is_undefined() {
         args.get(1)
     } else {
@@ -481,10 +583,14 @@ webidl_cb!(fn cb_dispatch_trusted_click(scope, global, args, mut rv) {
                         }
                         result = true;
                     } else {
-                        let activated =
-                            call_global(tc, global, "_postClickActivation", &[target.into()])
-                                .map(|v| v.boolean_value(tc))
-                                .unwrap_or(false);
+                        let activated = call_global(
+                            tc,
+                            global,
+                            "_postClickActivation",
+                            &[target.into(), event],
+                        )
+                        .map(|v| v.boolean_value(tc))
+                        .unwrap_or(false);
                         if !tc.has_caught() && !activated && triple {
                             let tag = elem_tag(tc, target);
                             if tag == "INPUT" || tag == "TEXTAREA" {

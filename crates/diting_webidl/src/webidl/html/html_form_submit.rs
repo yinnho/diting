@@ -170,7 +170,7 @@ pub(crate) fn hard_wrap_textarea_value(val: &str, cols: usize) -> String {
     out_lines.join("\n")
 }
 
-fn next_planned_nav_seq(
+pub(crate) fn next_planned_nav_seq(
     scope: &mut v8::PinScope<'_, '_>,
     target_nav: Local<'_, v8::Object>,
 ) -> u32 {
@@ -182,6 +182,84 @@ fn next_planned_nav_seq(
     seq
 }
 
+fn next_form_planned_nav_seq(scope: &mut v8::PinScope<'_, '_>, form: Local<'_, v8::Object>) -> u32 {
+    let prev = prop_u32(scope, form, "__diting_form_planned_nav_seq").unwrap_or(0);
+    let next = prev.wrapping_add(1);
+    let seq = if next == 0 { 1 } else { next };
+    let sv = v8::Integer::new_from_unsigned(scope, seq);
+    def_own_hidden(scope, form, "__diting_form_planned_nav_seq", sv.into());
+    seq
+}
+
+fn consume_form_user_activation(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    form: Local<'_, v8::Object>,
+) {
+    let fl = v8::Boolean::new(scope, false);
+    if let Some(ua) = prop_obj(scope, form, "ownerDocument")
+        .and_then(|d| get_prop(scope, d, "defaultView"))
+        .and_then(as_obj)
+        .and_then(|w| get_prop(scope, w, "navigator"))
+        .and_then(as_obj)
+        .and_then(|n| get_prop(scope, n, "userActivation"))
+        .and_then(as_obj)
+    {
+        set_prop(scope, ua, "_isActive", fl.into());
+    }
+    if let Some(ua) = prop_obj(scope, global, "navigator")
+        .and_then(|n| get_prop(scope, n, "userActivation"))
+        .and_then(as_obj)
+    {
+        set_prop(scope, ua, "_isActive", fl.into());
+    }
+    if let Some(ua) =
+        crate::webidl::core::v8_util::priv_get_obj(scope, global, b"diting#g:userActivation")
+    {
+        set_prop(scope, ua, "_isActive", fl.into());
+    }
+}
+
+/// Re-encode a raw form `action` URL's query portion using the document's
+/// character encoding (WHATWG URL §4.3 query state with encoding override)
+/// before passing it to `new URL(...)`, which otherwise always UTF-8 encodes.
+fn encode_action_query_for_charset(action: &str, doc_enc: &str) -> Option<String> {
+    let enc_l = doc_enc.trim().to_ascii_lowercase();
+    if enc_l.is_empty()
+        || enc_l == "utf-8"
+        || enc_l == "utf8"
+        || enc_l == "utf-16"
+        || enc_l == "utf-16be"
+        || enc_l == "utf-16le"
+    {
+        return None;
+    }
+    let q_idx = action.find('?')?;
+    let after_q = &action[q_idx + 1..];
+    let (raw_q, frag) = match after_q.find('#') {
+        Some(h) => (&after_q[..h], &after_q[h..]),
+        None => (after_q, ""),
+    };
+    if raw_q.is_ascii() {
+        return None;
+    }
+    let bytes = crate::webidl::fetch::form_data::encode_form_bytes(raw_q, doc_enc);
+    let mut out = String::with_capacity(action.len() + 16);
+    out.push_str(&action[..=q_idx]);
+    for &b in &bytes {
+        if !(0x20..=0x7E).contains(&b) || matches!(b, b' ' | b'"' | b'#' | b'<' | b'>' | b'\'') {
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        } else {
+            out.push(b as char);
+        }
+    }
+    out.push_str(frag);
+    Some(out)
+}
+
 /// HTML §4.10.21.3 planned navigation for iframe targets: queues a 0ms task
 /// whose sequence number is checked before executing `load_iframe_request_impl`
 /// so any subsequent `submit()` / `requestSubmit()` supersedes the earlier one.
@@ -191,25 +269,28 @@ fn schedule_planned_form_nav(
     global: Local<'_, v8::Object>,
     form: Local<'_, v8::Object>,
     fe: Local<'_, v8::Object>,
-    seq: u32,
+    fe_seq: u32,
+    form_seq: u32,
     url: &str,
     method: &str,
     headers_json: &str,
     body: &str,
 ) {
-    let payload = v8::Array::new(scope, 7);
+    let payload = v8::Array::new(scope, 8);
     payload.set_index(scope, 0, form.into());
     payload.set_index(scope, 1, fe.into());
-    let sv = v8::Integer::new_from_unsigned(scope, seq);
+    let sv = v8::Integer::new_from_unsigned(scope, fe_seq);
     payload.set_index(scope, 2, sv.into());
     let uv = v8_str(scope, url);
     let mv = v8_str(scope, method);
     let hv = v8_str(scope, headers_json);
     let bv = v8_str(scope, body);
+    let fsv = v8::Integer::new_from_unsigned(scope, form_seq);
     payload.set_index(scope, 3, uv.into());
     payload.set_index(scope, 4, mv.into());
     payload.set_index(scope, 5, hv.into());
     payload.set_index(scope, 6, bv.into());
+    payload.set_index(scope, 7, fsv.into());
     if let Some(cb) = v8::Function::builder_raw(cb_form_planned_nav)
         .data(payload.into())
         .constructor_behavior(v8::ConstructorBehavior::Throw)
@@ -224,9 +305,15 @@ webidl_cb!(pub(crate) fn cb_form_planned_nav(scope, args) -> Option<()> {
     let payload = as_arr(args.data())?;
     let form = idx_obj(scope, payload, 0)?;
     let fe = idx_obj(scope, payload, 1)?;
-    let expected_seq = idx_u32(scope, payload, 2).unwrap_or(0);
-    let current_seq = prop_u32(scope, form, "__diting_planned_nav_seq").unwrap_or(0);
-    if expected_seq == 0 || current_seq != expected_seq {
+    let expected_fe_seq = idx_u32(scope, payload, 2).unwrap_or(0);
+    let expected_form_seq = idx_u32(scope, payload, 7).unwrap_or(0);
+    let current_fe_seq = prop_u32(scope, fe, "__diting_planned_nav_seq").unwrap_or(0);
+    let current_form_seq = prop_u32(scope, form, "__diting_form_planned_nav_seq").unwrap_or(0);
+    if expected_fe_seq == 0
+        || current_fe_seq != expected_fe_seq
+        || expected_form_seq == 0
+        || current_form_seq != expected_form_seq
+    {
         return None;
     }
     let url = idx_str_lossy(scope, payload, 3).unwrap_or_default();
@@ -276,9 +363,11 @@ fn form_can_navigate(scope: &mut v8::PinScope<'_, '_>, form: Local<'_, v8::Objec
     if prop_bool(scope, doc, "_detachedDoc") {
         return false;
     }
+    if let Some(fe) = prop_obj(scope, doc, "_iframeEl") {
+        return prop_bool(scope, fe, "isConnected")
+            && prop_obj(scope, fe, "_iframeDoc").is_some_and(|cur| cur.strict_equals(doc.into()));
+    }
     get_prop(scope, doc, "defaultView").is_some_and(|v| v.is_object() && !v.is_null())
-        || get_prop(scope, doc, "_win").is_some_and(|v| v.is_object() && !v.is_null())
-        || get_prop(scope, doc, "_iframeEl").is_some_and(|v| v.is_object() && !v.is_null())
 }
 
 fn find_ancestor_dialog<'s>(
@@ -438,10 +527,22 @@ pub(crate) fn navigate_form_submit(
         .filter(|v| v.is_string() && v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_else(|| doc_url.clone());
+    let doc_enc = doc_obj
+        .and_then(|d| get_prop(scope, d, "characterSet"))
+        .filter(|v| v.is_string() && v.boolean_value(scope))
+        .map(|v| v.to_rust_string_lossy(scope))
+        .or_else(|| {
+            call_global(scope, global, "_docEncoding", &[])
+                .filter(|v| v.is_string() && v.boolean_value(scope))
+                .map(|v| v.to_rust_string_lossy(scope))
+        })
+        .unwrap_or_else(|| "UTF-8".to_string());
     let target_url = if action.is_empty() {
         doc_url
     } else {
-        resolve_url_against(scope, global, &action, &base_url).unwrap_or_else(|| action.clone())
+        let action_enc =
+            encode_action_query_for_charset(&action, &doc_enc).unwrap_or_else(|| action.clone());
+        resolve_url_against(scope, global, &action_enc, &base_url).unwrap_or(action_enc)
     };
 
     let Some(ops) = prop_obj(scope, global, "_OPS") else {
@@ -454,7 +555,12 @@ pub(crate) fn navigate_form_submit(
     if !check_form_action_csp(scope, global, &target_url) {
         return;
     }
-    let nav_seq = next_planned_nav_seq(scope, el);
+    let form_seq = next_form_planned_nav_seq(scope, el);
+    let nav_seq = if let Some(fe) = iframe_target {
+        next_planned_nav_seq(scope, fe)
+    } else {
+        0
+    };
 
     if method == "POST" && enctype == "multipart/form-data" {
         let charset = crate::webidl::fetch::form_data::resolve_form_charset(
@@ -532,6 +638,7 @@ pub(crate) fn navigate_form_submit(
                 el,
                 fe,
                 nav_seq,
+                form_seq,
                 &target_url,
                 "POST",
                 &hdrs,
@@ -565,16 +672,6 @@ pub(crate) fn navigate_form_submit(
     }
 
     let accept_cs = el_get_attr(scope, el, "accept-charset").unwrap_or_default();
-    let doc_enc = doc_obj
-        .and_then(|d| get_prop(scope, d, "characterSet"))
-        .filter(|v| v.is_string() && v.boolean_value(scope))
-        .map(|v| v.to_rust_string_lossy(scope))
-        .or_else(|| {
-            call_global(scope, global, "_docEncoding", &[])
-                .filter(|v| v.is_string() && v.boolean_value(scope))
-                .map(|v| v.to_rust_string_lossy(scope))
-        })
-        .unwrap_or_else(|| "UTF-8".to_string());
     let eff_charset = if accept_cs.trim().is_empty() {
         doc_enc.clone()
     } else {
@@ -637,6 +734,7 @@ pub(crate) fn navigate_form_submit(
                 el,
                 fe,
                 nav_seq,
+                form_seq,
                 &target_url,
                 "POST",
                 "{\"Content-Type\":\"text/plain\",\"__diting_body_b64\":\"1\"}",
@@ -697,6 +795,7 @@ pub(crate) fn navigate_form_submit(
                 el,
                 fe,
                 nav_seq,
+                form_seq,
                 &target_url,
                 "POST",
                 "{\"Content-Type\":\"application/x-www-form-urlencoded\"}",
@@ -795,10 +894,13 @@ pub(crate) fn navigate_form_submit(
             } else {
                 full
             };
-            schedule_planned_form_nav(scope, global, el, fe, nav_seq, &fe_url, "GET", "{}", "");
+            schedule_planned_form_nav(
+                scope, global, el, fe, nav_seq, form_seq, &fe_url, "GET", "{}", "",
+            );
             return;
         }
         if let Some(tname) = popup_target {
+            consume_form_user_activation(scope, global, el);
             let rel_raw = el_get_attr(scope, el, "rel").unwrap_or_default();
             let rel_tokens: Vec<String> = rel_raw
                 .split_ascii_whitespace()
@@ -844,25 +946,34 @@ fn submit_form_post_to_popup(
     post_method: &str,
     post_body: &str,
 ) -> bool {
+    consume_form_user_activation(scope, global, el);
     let rel_raw = el_get_attr(scope, el, "rel").unwrap_or_default();
     let rel_tokens: Vec<String> = rel_raw
         .split_ascii_whitespace()
         .map(|t| t.to_ascii_lowercase())
         .collect();
-    let has_noopener = rel_tokens
-        .iter()
-        .any(|t| t == "noreferrer" || t == "noopener")
+    let has_noreferrer = rel_tokens.iter().any(|t| t == "noreferrer");
+    let has_noopener = has_noreferrer
+        || rel_tokens.iter().any(|t| t == "noopener")
         || (tname.eq_ignore_ascii_case("_blank") && !rel_tokens.iter().any(|t| t == "opener"));
     let uv = v8_str(scope, target_url);
     let tv = v8_str(scope, tname);
     let mv = v8_str(scope, post_method);
     let bv = v8_str(scope, post_body);
     let no_v = v8::Boolean::new(scope, has_noopener);
+    let nr_v = v8::Boolean::new(scope, has_noreferrer);
     call_global(
         scope,
         global,
         "__diting_openFormPostPopup",
-        &[uv.into(), tv.into(), mv.into(), bv.into(), no_v.into()],
+        &[
+            uv.into(),
+            tv.into(),
+            mv.into(),
+            bv.into(),
+            no_v.into(),
+            nr_v.into(),
+        ],
     )
     .is_some()
 }

@@ -209,6 +209,10 @@ pub(super) fn build_pointer_or_mouse_ev<'s>(
         set_prop(scope, init, "pressure", press_v.into());
         set_prop(scope, init, "width", one_v.into());
         set_prop(scope, init, "height", one_v.into());
+        if detail > 0 || matches!(kind, "click" | "auxclick" | "dblclick") {
+            let det_v = v8::Integer::new(scope, detail as i32);
+            set_prop(scope, init, "detail", det_v.into());
+        }
     } else {
         let det_v = v8::Integer::new(scope, detail as i32);
         set_prop(scope, init, "detail", det_v.into());

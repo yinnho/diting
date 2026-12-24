@@ -876,6 +876,9 @@ webidl_cb!(fn cb_eh_act_post(scope, args, mut rv) -> Option<()> {
     let flip = args.get(2);
     let ty = prop_str_lossy(scope, ev, "type").unwrap_or_default();
     if ty == "click" {
+        if as_obj(target).is_some_and(|tobj| prop_bool(scope, tobj, "_ditingClickInProgress")) {
+            return None;
+        }
         if let Some(override_ret) = super::event_subclasses::act_post_click(scope, global, ev, flip)
         {
             rv.set_bool(override_ret);

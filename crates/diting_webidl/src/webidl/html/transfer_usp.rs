@@ -153,7 +153,17 @@ webidl_cb!(fn cb_dt_files_get(scope, global, args, mut rv) {
         }
     }
     let arr = v8::Array::new_with_elements(scope, &files);
-    rv_opt(&mut rv, call_global(scope, global, "_makeFileList", &[arr.into()]));
+    if let Some(existing) =
+        crate::webidl::core::v8_util::priv_get_obj(scope, args.this(), b"diting#dtFilesView")
+    {
+        super::dom_form_shims::update_filelist_in_place(scope, existing, arr);
+        rv.set(existing.into());
+        return;
+    }
+    if let Some(fl) = call_global(scope, global, "_makeFileList", &[arr.into()]) {
+        crate::webidl::core::v8_util::priv_set(scope, args.this(), b"diting#dtFilesView", fl);
+        rv.set(fl);
+    }
 });
 
 webidl_cb!(fn cb_dt_items_get(scope, args, mut rv) {

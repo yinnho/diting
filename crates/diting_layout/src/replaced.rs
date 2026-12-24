@@ -431,20 +431,61 @@ pub(crate) fn build_replaced_leaf(
                 _ => (177.0, 22.0, false),
             }
         }
-        "textarea" => (177.0, 38.0, false),
+        "textarea" => {
+            let rows = tree
+                .with_node(id, |n| {
+                    n.get_attribute("rows")
+                        .and_then(|v| v.trim().parse::<i32>().ok())
+                        .filter(|&r| r > 0)
+                })
+                .flatten()
+                .unwrap_or(2) as f32;
+            let lh = match style.line_height {
+                Some(diting_css::LineHeightSpec::Px(px)) if px.is_finite() && px > 0.0 => px,
+                Some(diting_css::LineHeightSpec::Number(n)) if n.is_finite() && n > 0.0 => {
+                    n * style.font_size.unwrap_or(16.0)
+                }
+                _ => 19.0,
+            };
+            (177.0, rows * lh, false)
+        }
         // An atomic replaced box like the others: options never lay out as
         // page text (a closed select paints one label). Width tracks the
         // label it will paint — the same precedence form_control_run
         // resolves — with control padding and dropdown-arrow room added,
         // matching how the button arm sizes from its label.
+        // Listbox `<select>` (`multiple` or `size > 1`) sizes height from
+        // visible rows (default 4 for `multiple`, else `size`) × 18px.
         "select" => {
+            let (is_multiple, size_attr) = tree
+                .with_node(id, |n| {
+                    let mult = n.get_attribute("multiple").is_some();
+                    let sz = n
+                        .get_attribute("size")
+                        .and_then(|v| v.trim().parse::<u32>().ok())
+                        .filter(|&s| s > 0);
+                    (mult, sz)
+                })
+                .unwrap_or((false, None));
+            let is_listbox = is_multiple || size_attr.is_some_and(|s| s > 1);
             let label = tree
                 .with_node(id, |n| n.live_value().map(|v| v.to_string()))
                 .flatten()
                 .filter(|s| !s.trim().is_empty())
                 .or_else(|| selected_option_label(tree, id))
                 .unwrap_or_default();
-            (label.chars().count() as f32 * 8.8 + 36.0, 22.0, false)
+            let w = (label.chars().count() as f32 * 8.8 + 36.0).max(if is_listbox {
+                80.0
+            } else {
+                36.0
+            });
+            let h = if is_listbox {
+                let rows = size_attr.unwrap_or(if is_multiple { 4 } else { 1 }).max(1);
+                rows as f32 * 18.0
+            } else {
+                22.0
+            };
+            (w, h, false)
         }
         "canvas" => (aw.unwrap_or(300.0), ah.unwrap_or(150.0), true),
         "video" | "iframe" | "embed" | "object" => {

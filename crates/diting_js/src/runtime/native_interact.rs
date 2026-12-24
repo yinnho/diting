@@ -997,7 +997,10 @@ impl JsRuntime {
                     "type": get_str_opt(tc, file_obj, "type").unwrap_or_else(|| mime.to_string()),
                 }));
             }
-            set_prop(tc, el, "files", out_arr.into());
+            let file_list = get_fn(tc, global, "_makeFileList")
+                .and_then(|f| f.call(tc, global.into(), &[out_arr.into()]))
+                .unwrap_or_else(|| out_arr.into());
+            set_prop(tc, el, "files", file_list);
             dispatch_bubbles_event(tc, global, el, "input");
             dispatch_bubbles_event(tc, global, el, "change");
             let mut resp = serde_json::Map::new();

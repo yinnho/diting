@@ -649,6 +649,11 @@ fn set_element_attr_impl(
                             Some(val_s.into()),
                         );
                     }
+                } else if tag.eq_ignore_ascii_case("INPUT")
+                    && !val_s.to_rust_string_lossy(scope).trim().is_empty()
+                    && normalized_input_type(scope, this).as_deref() == Some("image")
+                {
+                    crate::webidl::html::htmlelem_img_win::trigger_img_load(scope, global, this);
                 } else if tag.eq_ignore_ascii_case("EMBED")
                     && (get_prop(scope, this, "isConnected")
                         .is_some_and(|v| v.boolean_value(scope))
@@ -742,6 +747,8 @@ fn set_element_attr_impl(
     }
     if matches!(n_s, "type" | "name" | "form") {
         crate::webidl::html::forms_act::enforce_radio_group_exclusivity(scope, this);
+    } else if n_s == "id" {
+        crate::webidl::html::forms_act::enforce_radio_group_for_form_id_change(scope, this);
     } else if n_s == "disabled" {
         if let Some(foc) =
             crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:focused")
@@ -753,11 +760,21 @@ fn set_element_attr_impl(
                 let _ = call_global(scope, global, "_fireBlurFamily", &[foc]);
             }
         }
-    } else if let Some(old_t) = old_input_type {
+    }
+    if let Some(old_t) = old_input_type {
         if let Some(new_t) = normalized_input_type(scope, this) {
             crate::webidl::html::html_input_sanitize::sanitize_input_on_type_change(
                 scope, global, this, &old_t, &new_t,
             );
+            if new_t == "image" && old_t != "image" {
+                let sk = v8_str(scope, "src");
+                let has_src = call_method(scope, this, "getAttribute", &[sk.into()])
+                    .filter(|v| v.is_string())
+                    .is_some_and(|v| !v.to_rust_string_lossy(scope).trim().is_empty());
+                if has_src {
+                    crate::webidl::html::htmlelem_img_win::trigger_img_load(scope, global, this);
+                }
+            }
         }
     }
     if is_face_sync_attr(n_s) {
@@ -1120,6 +1137,8 @@ pub(crate) fn remove_element_attr_native(
     }
     if matches!(n_s, "type" | "name" | "form") {
         crate::webidl::html::forms_act::enforce_radio_group_exclusivity(scope, this);
+    } else if n_s == "id" {
+        crate::webidl::html::forms_act::enforce_radio_group_for_form_id_change(scope, this);
     }
     if is_face_sync_attr(n_s) {
         crate::webidl::window::face::sync_face_after_attr(scope, global, this, n_s);

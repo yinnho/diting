@@ -594,6 +594,18 @@ pub(crate) fn apply_paint_text(
             style.pointer_events_bounding_box = bbox;
             true
         }
+        "resize" => {
+            style.resize = match v {
+                "none" => Some(crate::style_kw::ResizeMode::None),
+                "both" => Some(crate::style_kw::ResizeMode::Both),
+                "horizontal" => Some(crate::style_kw::ResizeMode::Horizontal),
+                "vertical" => Some(crate::style_kw::ResizeMode::Vertical),
+                "inline" => Some(crate::style_kw::ResizeMode::Inline),
+                "block" => Some(crate::style_kw::ResizeMode::Block),
+                _ => return Some(false),
+            };
+            true
+        }
         _ => return None,
     })
 }

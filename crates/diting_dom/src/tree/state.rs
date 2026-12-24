@@ -342,13 +342,44 @@ impl DomTree {
         self.inner.borrow().active_node
     }
 
+    pub fn active_control(&self) -> Option<NodeId> {
+        self.inner.borrow().active_control
+    }
+
+    pub fn active_self_only(&self) -> bool {
+        self.inner.borrow().active_self_only
+    }
+
     pub fn set_active_node(&self, id: Option<NodeId>) {
+        self.set_active_node_mode(id, false);
+    }
+
+    pub fn set_active_node_mode(&self, id: Option<NodeId>, self_only: bool) {
         {
             let mut inner = self.inner.borrow_mut();
-            if inner.active_node == id {
+            let eff_self_only = id.is_some() && self_only;
+            if inner.active_node == id
+                && inner.active_self_only == eff_self_only
+                && (id.is_some() || inner.active_control.is_none())
+            {
                 return;
             }
             inner.active_node = id;
+            inner.active_control = None;
+            inner.active_self_only = eff_self_only;
+            inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
+            inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+        }
+        self.note_state_change();
+    }
+
+    pub fn set_active_control(&self, id: Option<NodeId>) {
+        {
+            let mut inner = self.inner.borrow_mut();
+            if inner.active_control == id {
+                return;
+            }
+            inner.active_control = id;
             inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
             inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
         }

@@ -618,6 +618,7 @@ pub(crate) fn set_element_html_native_with_cmd(
         );
     }
     super::dom_shims_events::on_details_inserted_subtree(scope, global, this, true);
+    crate::webidl::html::forms_act::enforce_radio_group_on_inner_html(scope, this);
 }
 
 webidl_cb!(fn cb_el_inner_html_set(scope, args) -> Option<()> {

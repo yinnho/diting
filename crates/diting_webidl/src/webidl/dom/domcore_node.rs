@@ -934,6 +934,11 @@ pub(crate) fn node_text_content_set_elem_packed(
             let global = scope.get_current_context().global(scope);
             notify_element_children_changed(scope, global, this);
         }
+        if had_children {
+            crate::webidl::html::html_input_sanitize::clamp_nondirty_textarea_selection(
+                scope, this, true,
+            );
+        }
         return;
     }
     node_text_content_set_impl(scope, this, val);
@@ -1026,6 +1031,11 @@ pub(crate) fn node_text_content_set_impl(
                     let global = scope.get_current_context().global(scope);
                     notify_element_children_changed(scope, global, this);
                 }
+                if had_children {
+                    crate::webidl::html::html_input_sanitize::clamp_nondirty_textarea_selection(
+                        scope, this, true,
+                    );
+                }
                 return;
             }
         }
@@ -1095,6 +1105,11 @@ pub(crate) fn node_text_content_set_impl(
                 || (tag_id == 0 && is_style_elem_fast(scope, global, this)));
         if !style_noop {
             notify_element_children_changed(scope, global, this);
+        }
+        if old_children.length() > 0 {
+            crate::webidl::html::html_input_sanitize::clamp_nondirty_textarea_selection(
+                scope, this, true,
+            );
         }
     }
 }

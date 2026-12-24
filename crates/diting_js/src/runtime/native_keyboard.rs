@@ -11,9 +11,13 @@ use v8::Local;
 
 use super::native_interact::{dispatch_native_event, mark_trusted};
 use super::native_keyboard_edit::{
-    dispatch_synthetic_activation_click, handle_contenteditable_caret_key,
-    handle_contenteditable_delete, handle_text_control_caret_key, is_enter_activatable,
+    dispatch_synthetic_activation_click, handle_contenteditable_delete, is_enter_activatable,
     is_space_activatable,
+};
+use super::native_keyboard_forms::{
+    do_implicit_submit_form, edit_sel_bounds, flush_key_scrollend_on_keyup, get_edit_utf16_val,
+    handle_scroll_or_caret_key, handle_select_typeahead, handle_space_keydown_active,
+    handle_space_keyup_activate, handle_tab_key, set_edit_sel_caret, validate_number_key_edit,
 };
 use super::native_mouse::{get_input_natives, get_native_ctor};
 use super::subresource_boot::{
@@ -57,14 +61,14 @@ pub struct NativeKeyEvent {
     pub commands: Vec<String>,
 }
 
-struct ActiveCtx<'s> {
-    el: Option<Local<'s, v8::Object>>,
-    doc: Local<'s, v8::Object>,
-    win: Local<'s, v8::Object>,
-    frame: Option<Local<'s, v8::Object>>,
+pub(super) struct ActiveCtx<'s> {
+    pub(super) el: Option<Local<'s, v8::Object>>,
+    pub(super) doc: Local<'s, v8::Object>,
+    pub(super) win: Local<'s, v8::Object>,
+    pub(super) frame: Option<Local<'s, v8::Object>>,
 }
 
-fn resolve_active<'s>(
+pub(super) fn resolve_active<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<ActiveCtx<'s>> {
@@ -225,7 +229,7 @@ fn get_ctor_in_realm<'s>(
     get_native_ctor(scope, global, name)
 }
 
-fn dispatch_native(
+pub(super) fn dispatch_native(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     target: Local<'_, v8::Object>,
@@ -721,14 +725,37 @@ fn run_text_insert(
     }
 
     if is_text_control(scope, edit_el) {
-        let cur_val = get_utf16_val(scope, edit_el);
-        let (s, e) = sel_bounds(scope, edit_el, cur_val.len());
+        let cur_val = get_edit_utf16_val(scope, edit_el);
+        let (s, e) = edit_sel_bounds(scope, edit_el, cur_val.len());
+        if !validate_number_key_edit(scope, edit_el, &cur_val, s, e, &text) {
+            return;
+        }
         let sel_changed =
             edit_el.same_value(el.into()) && (cur_val != pre_val || s != pre_start || e != pre_end);
         let mut ins_u16: Vec<u16> = text.encode_utf16().collect();
-        if let Some(max_len) = get_prop(scope, edit_el, "maxLength")
-            .and_then(|v| v.int32_value(scope))
-            .filter(|&m| m >= 0)
+        let maxlength_applies = {
+            let ln = get_str_opt(scope, edit_el, "localName").unwrap_or_default();
+            if ln == "textarea" {
+                true
+            } else if ln == "input" {
+                let ty = el_get_attr(scope, edit_el, "type")
+                    .unwrap_or_else(|| "text".to_string())
+                    .to_ascii_lowercase();
+                matches!(
+                    ty.as_str(),
+                    "text" | "search" | "url" | "tel" | "email" | "password"
+                )
+            } else {
+                false
+            }
+        };
+        if let Some(max_len) = maxlength_applies
+            .then(|| {
+                get_prop(scope, edit_el, "maxLength")
+                    .and_then(|v| v.int32_value(scope))
+                    .filter(|&m| m >= 0)
+            })
+            .flatten()
         {
             let kept = cur_val.len().saturating_sub(e.saturating_sub(s));
             let mut avail = (max_len as usize).saturating_sub(kept);
@@ -750,7 +777,7 @@ fn run_text_insert(
         } else {
             s + ins_u16.len()
         };
-        set_sel_caret(scope, edit_el, caret);
+        set_edit_sel_caret(scope, edit_el, caret);
         let _ = diting_webidl::global_priv_call(
             scope,
             global,
@@ -913,13 +940,38 @@ fn do_select_all(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>
         }
     } else if get_bool(scope, el, "isContentEditable") {
         v8::tc_scope!(let tc, scope);
-        if let Some(r) = call_method(tc, ctx.doc, "createRange", &[])
+        if let Some(s) = call_method(tc, ctx.win, "getSelection", &[])
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            let _ = call_method(tc, r, "selectNodeContents", &[el.into()]);
-            if let Some(s) = call_method(tc, ctx.win, "getSelection", &[])
+            let range_count = get_prop(tc, s, "rangeCount")
+                .and_then(|v| v.uint32_value(tc))
+                .unwrap_or(0);
+            let is_collapsed = range_count == 0 || get_bool(tc, s, "isCollapsed");
+            if is_collapsed {
+                let ss_target = get_obj(tc, s, "focusNode")
+                    .or_else(|| get_obj(tc, s, "anchorNode"))
+                    .unwrap_or(el);
+                if let Some(ctor) = get_native_ctor(tc, global, "Event") {
+                    let kv = s_val(tc, "selectstart");
+                    let init = v8::Object::new(tc);
+                    let tv = v8::Boolean::new(tc, true);
+                    set_prop(tc, init, "bubbles", tv.into());
+                    set_prop(tc, init, "cancelable", tv.into());
+                    if let Some(ev) = ctor.new_instance(tc, &[kv.into(), init.into()]) {
+                        let ev = mark_trusted(tc, global, ev);
+                        if !dispatch_native_event(tc, global, ss_target, ev) {
+                            if tc.has_caught() {
+                                tc.reset();
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+            if let Some(r) = call_method(tc, ctx.doc, "createRange", &[])
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
+                let _ = call_method(tc, r, "selectNodeContents", &[el.into()]);
                 let _ = call_method(tc, s, "removeAllRanges", &[]);
                 let _ = call_method(tc, s, "addRange", &[r.into()]);
             }
@@ -947,8 +999,8 @@ fn do_delete(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>, fo
     if get_bool(scope, el, "readOnly") || get_bool(scope, el, "disabled") {
         return;
     }
-    let cur = get_utf16_val(scope, el);
-    let (mut s, mut e) = sel_bounds(scope, el, cur.len());
+    let cur = get_edit_utf16_val(scope, el);
+    let (mut s, mut e) = edit_sel_bounds(scope, el, cur.len());
     if !forward {
         if s == e && s > 0 {
             s -= 1;
@@ -992,7 +1044,7 @@ fn do_delete(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>, fo
     let next = splice_utf16(&cur, s, e, &[]);
     set_control_val_native(scope, global, el, &next);
     mark_user_edit(scope, global, el, &next);
-    set_sel_caret(scope, el, s);
+    set_edit_sel_caret(scope, el, s);
     let _ = diting_webidl::global_priv_call(
         scope,
         global,
@@ -1006,259 +1058,8 @@ fn do_delete(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>, fo
 }
 
 fn do_submit_form(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let Some(ctx) = resolve_active(scope, global) else {
-        return;
-    };
-    let Some(el) = ctx.el else {
-        return;
-    };
-    if get_str_opt(scope, el, "tagName").as_deref() == Some("INPUT") {
-        if let Some(form) = get_obj(scope, el, "form") {
-            let ty = el_get_attr(scope, el, "type")
-                .unwrap_or_else(|| "text".to_string())
-                .to_ascii_lowercase();
-            if ty != "button" && ty != "reset" {
-                v8::tc_scope!(let tc, scope);
-                let _ = call_method(tc, form, "requestSubmit", &[]);
-                if tc.has_caught() {
-                    tc.reset();
-                }
-            }
-        }
-    }
-}
-
-fn num_p(scope: &mut v8::PinScope<'_, '_>, o: Local<'_, v8::Object>, k: &str) -> f64 {
-    get_prop(scope, o, k)
-        .and_then(|v| v.number_value(scope))
-        .filter(|v| v.is_finite())
-        .unwrap_or(0.0)
-}
-
-fn interrupt_smooth_on(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) {
-    let opts = v8::Object::new(scope);
-    let inst = s_val(scope, "instant");
-    set_prop(scope, opts, "behavior", inst.into());
-    let sl = num_p(scope, el, "scrollLeft");
-    let st = num_p(scope, el, "scrollTop");
-    let sl_v = v8::Number::new(scope, sl);
-    let st_v = v8::Number::new(scope, st);
-    set_prop(scope, opts, "left", sl_v.into());
-    set_prop(scope, opts, "top", st_v.into());
-    let _ = call_method(scope, el, "scrollTo", &[opts.into()]);
-}
-
-fn dispatch_scroll_only_ev(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    el: Local<'_, v8::Object>,
-    is_root: bool,
-    ev_name: &str,
-) {
-    let ev_t = if is_root {
-        get_obj(scope, el, "ownerDocument").unwrap_or(el)
-    } else {
-        el
-    };
-    if let Some(ctor) = get_fn(scope, global, "Event") {
-        let init = v8::Object::new(scope);
-        let bub = v8::Boolean::new(scope, is_root);
-        set_prop(scope, init, "bubbles", bub.into());
-        let nm = s_val(scope, ev_name);
-        if let Some(ev) = ctor.new_instance(scope, &[nm.into(), init.into()]) {
-            let _ = dispatch_native(scope, global, ev_t, ev);
-        }
-    }
-}
-
-fn handle_scroll_or_caret_key(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    key: &str,
-    modifiers: i64,
-) {
-    let is_scroll_key = matches!(
-        key,
-        "ArrowDown"
-            | "ArrowUp"
-            | "ArrowLeft"
-            | "ArrowRight"
-            | "PageDown"
-            | "PageUp"
-            | "Home"
-            | "End"
-            | " "
-    );
-    if !is_scroll_key {
-        return;
-    }
-    let Some(ctx) = resolve_active(scope, global) else {
-        return;
-    };
-    let doc = ctx.doc;
-    let active = ctx
-        .el
-        .or_else(|| get_obj(scope, doc, "body"))
-        .or_else(|| get_obj(scope, doc, "documentElement"));
-    let Some(active) = active else {
-        return;
-    };
-    let tag = get_str_opt(scope, active, "localName").unwrap_or_default();
-    if tag == "input" || tag == "textarea" {
-        handle_text_control_caret_key(scope, global, active, key, modifiers);
-        return;
-    }
-    if key == " " && is_space_activatable(scope, active) {
-        return;
-    }
-    if get_bool(scope, active, "isContentEditable") {
-        if key != " " {
-            handle_contenteditable_caret_key(scope, global, ctx.win, key, modifiers);
-        }
-        return;
-    }
-    // Interrupt any active smooth scroll on ancestor scrollers and viewport root.
-    let root =
-        get_obj(scope, doc, "scrollingElement").or_else(|| get_obj(scope, doc, "documentElement"));
-    if let Some(r) = root {
-        interrupt_smooth_on(scope, r);
-    }
-    let mut cur_int = Some(active);
-    for _ in 0..64 {
-        let Some(c) = cur_int else { break };
-        interrupt_smooth_on(scope, c);
-        cur_int = get_obj(scope, c, "parentElement");
-    }
-
-    let shift = (modifiers & 8) != 0;
-    let is_horiz = matches!(key, "ArrowLeft" | "ArrowRight");
-    let sign = match key {
-        "ArrowDown" | "ArrowRight" | "PageDown" | "End" => 1.0,
-        "ArrowUp" | "ArrowLeft" | "PageUp" | "Home" => -1.0,
-        " " => {
-            if shift {
-                -1.0
-            } else {
-                1.0
-            }
-        }
-        _ => 0.0,
-    };
-
-    // Find nearest scrollable container (starting at activeElement up to document root).
-    let mut chosen: Option<(Local<'_, v8::Object>, bool)> = None;
-    let mut cur = Some(active);
-    for _ in 0..128 {
-        let Some(c) = cur else { break };
-        let ln = get_str_opt(scope, c, "localName").unwrap_or_default();
-        if ln == "html" || ln == "body" {
-            break;
-        }
-        let cs = call_method(scope, ctx.win, "getComputedStyle", &[c.into()])
-            .or_else(|| {
-                get_fn(scope, global, "getComputedStyle")
-                    .and_then(|f| f.call(scope, global.into(), &[c.into()]))
-            })
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-        let ov = cs
-            .and_then(|s| get_str_opt(scope, s, if is_horiz { "overflowX" } else { "overflowY" }))
-            .unwrap_or_default();
-        if matches!(ov.as_str(), "auto" | "scroll" | "overlay") {
-            let (cur_v, max_v) = if is_horiz {
-                (
-                    num_p(scope, c, "scrollLeft"),
-                    (num_p(scope, c, "scrollWidth") - num_p(scope, c, "clientWidth")).max(0.0),
-                )
-            } else {
-                (
-                    num_p(scope, c, "scrollTop"),
-                    (num_p(scope, c, "scrollHeight") - num_p(scope, c, "clientHeight")).max(0.0),
-                )
-            };
-            let has_room = if sign > 0.0 {
-                cur_v < max_v - 0.5
-            } else {
-                cur_v > 0.5
-            };
-            if has_room {
-                chosen = Some((c, false));
-                break;
-            }
-        }
-        cur = get_obj(scope, c, "parentElement");
-    }
-    if chosen.is_none() {
-        if let Some(r) = root {
-            chosen = Some((r, true));
-        }
-    }
-    let Some((sc, is_root)) = chosen else {
-        return;
-    };
-    let (prop, cur_v, cli_v, max_v) = if is_horiz {
-        let cw = num_p(scope, sc, "clientWidth").max(40.0);
-        (
-            "scrollLeft",
-            num_p(scope, sc, "scrollLeft"),
-            cw,
-            (num_p(scope, sc, "scrollWidth") - cw).max(0.0),
-        )
-    } else {
-        let ch = num_p(scope, sc, "clientHeight").max(40.0);
-        (
-            "scrollTop",
-            num_p(scope, sc, "scrollTop"),
-            ch,
-            (num_p(scope, sc, "scrollHeight") - ch).max(0.0),
-        )
-    };
-    let step = match key {
-        "ArrowDown" | "ArrowUp" | "ArrowLeft" | "ArrowRight" => 40.0 * sign,
-        "PageDown" | "PageUp" | " " => (cli_v * 0.875).max(40.0) * sign,
-        "Home" => -max_v,
-        "End" => max_v,
-        _ => 0.0,
-    };
-    let next_v = (cur_v + step).clamp(0.0, max_v);
-    if (next_v - cur_v).abs() <= 0.5 {
-        return;
-    }
-    let t_v = v8::Boolean::new(scope, true);
-    let nv = v8::Number::new(scope, next_v);
-    let f_v = v8::Boolean::new(scope, false);
-    set_prop(scope, sc, "_scrollSuppress", t_v.into());
-    set_prop(scope, sc, prop, nv.into());
-    set_prop(scope, sc, "_scrollSuppress", f_v.into());
-    let after_v = num_p(scope, sc, prop);
-    if (after_v - cur_v).abs() > 0.5 {
-        dispatch_scroll_only_ev(scope, global, sc, is_root, "scroll");
-        let pend = v8::Object::new(scope);
-        let ir_v = v8::Boolean::new(scope, is_root);
-        let kv = s_val(scope, key);
-        set_prop(scope, pend, "target", sc.into());
-        set_prop(scope, pend, "isRoot", ir_v.into());
-        set_prop(scope, pend, "key", kv.into());
-        set_prop(scope, global, "__diting_key_scroll_pending", pend.into());
-    }
-}
-
-fn flush_key_scrollend_on_keyup(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    key: &str,
-) {
-    let Some(pend) = get_obj(scope, global, "__diting_key_scroll_pending") else {
-        return;
-    };
-    let pkey = get_str_opt(scope, pend, "key").unwrap_or_default();
-    if pkey != key {
-        return;
-    }
-    let nv = v8::null(scope);
-    set_prop(scope, global, "__diting_key_scroll_pending", nv.into());
-    if let Some(sc) = get_obj(scope, pend, "target") {
-        let is_root = get_bool(scope, pend, "isRoot");
-        dispatch_scroll_only_ev(scope, global, sc, is_root, "scrollend");
+    if let Some(el) = resolve_active(scope, global).and_then(|c| c.el) {
+        do_implicit_submit_form(scope, global, el);
     }
 }
 
@@ -1328,12 +1129,9 @@ impl JsRuntime {
                         ev.vk,
                     );
                     flush_key_scrollend_on_keyup(tc, global, key);
-                    if up_ok && key == " " && (ev.modifiers & 0b0111) == 0 {
-                        if let Some(el) = resolve_active(tc, global).and_then(|c| c.el) {
-                            if is_space_activatable(tc, el) && !is_text_control(tc, el) {
-                                dispatch_synthetic_activation_click(tc, global, el);
-                            }
-                        }
+                    if key == " " && (ev.modifiers & 0b0111) == 0 {
+                        let active = resolve_active(tc, global).and_then(|c| c.el);
+                        handle_space_keyup_activate(tc, global, active, up_ok);
                     }
                 }
                 NativeKeyKind::RawKeyDown => {
@@ -1360,6 +1158,10 @@ impl JsRuntime {
                             || has_cmd("deleteForward")
                         {
                             do_delete(tc, global, true);
+                        } else if key == "Tab" && ev.modifiers & 0b0111 == 0 {
+                            if let Some(ctx) = resolve_active(tc, global) {
+                                handle_tab_key(tc, global, ctx.doc, ctx.el, ev.modifiers & 8 != 0);
+                            }
                         } else if key == "Escape" && ev.modifiers & 0b1111 == 0 {
                             let _ = diting_webidl::global_priv_call(
                                 tc,
@@ -1367,6 +1169,24 @@ impl JsRuntime {
                                 b"diting#g:handleCloseRequest",
                                 &[],
                             );
+                        } else if is_enter {
+                            if let Some(el) = resolve_active(tc, global).and_then(|c| c.el) {
+                                if is_enter_activatable(tc, el) {
+                                    dispatch_synthetic_activation_click(tc, global, el);
+                                } else {
+                                    do_submit_form(tc, global);
+                                }
+                            }
+                        } else if key == " " && ev.modifiers & 0b0111 == 0 {
+                            if let Some(el) = resolve_active(tc, global).and_then(|c| c.el) {
+                                if !is_text_control(tc, el) && is_space_activatable(tc, el) {
+                                    handle_space_keydown_active(tc, global, el);
+                                } else {
+                                    handle_scroll_or_caret_key(tc, global, key, ev.modifiers);
+                                }
+                            } else {
+                                handle_scroll_or_caret_key(tc, global, key, ev.modifiers);
+                            }
                         } else {
                             handle_scroll_or_caret_key(tc, global, key, ev.modifiers);
                         }
@@ -1396,6 +1216,10 @@ impl JsRuntime {
                             || has_cmd("deleteForward")
                         {
                             do_delete(tc, global, true);
+                        } else if key == "Tab" && ev.modifiers & 0b0111 == 0 {
+                            if let Some(ctx) = resolve_active(tc, global) {
+                                handle_tab_key(tc, global, ctx.doc, ctx.el, ev.modifiers & 8 != 0);
+                            }
                         } else if key == "Escape" && ev.modifiers & 0b1111 == 0 {
                             let _ = diting_webidl::global_priv_call(
                                 tc,
@@ -1440,10 +1264,25 @@ impl JsRuntime {
                                 press_code,
                             )
                         {
-                            if key == " " {
-                                handle_scroll_or_caret_key(tc, global, key, ev.modifiers);
+                            let active_el = resolve_active(tc, global).and_then(|c| c.el);
+                            if key == " " && ev.modifiers & 0b0111 == 0 {
+                                if let Some(el) = active_el {
+                                    if !is_text_control(tc, el) && is_space_activatable(tc, el) {
+                                        handle_space_keydown_active(tc, global, el);
+                                    } else {
+                                        handle_scroll_or_caret_key(tc, global, key, ev.modifiers);
+                                        run_text_insert(tc, global, &ev.text, false, false);
+                                    }
+                                } else {
+                                    handle_scroll_or_caret_key(tc, global, key, ev.modifiers);
+                                }
+                            } else if let Some(el) = active_el {
+                                if !handle_select_typeahead(tc, global, el, &ev.text) {
+                                    run_text_insert(tc, global, &ev.text, false, false);
+                                }
+                            } else {
+                                run_text_insert(tc, global, &ev.text, false, false);
                             }
-                            run_text_insert(tc, global, &ev.text, false, false);
                         } else {
                             handle_scroll_or_caret_key(tc, global, key, ev.modifiers);
                         }

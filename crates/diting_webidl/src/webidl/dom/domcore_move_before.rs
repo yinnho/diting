@@ -1340,7 +1340,9 @@ pub(crate) fn finish_fragment_insert_reactions<'s>(
         if k_is_elem {
             if let Some(k_o) = as_obj(k_v) {
                 if super::domcore_node::is_input_elem_fast(scope, global, k_o) {
-                    crate::webidl::html::forms_act::enforce_radio_group_exclusivity(scope, k_o);
+                    crate::webidl::html::forms_act::enforce_radio_group_exclusivity_on_insert(
+                        scope, k_o,
+                    );
                 }
             }
         }
@@ -1458,7 +1460,7 @@ pub(crate) fn finish_single_insert_native(
             && super::domcore_node::elem_special_kind(scope, global, sr_arr, c)
                 == super::domcore_node::ELEM_KIND_INPUT
         {
-            crate::webidl::html::forms_act::enforce_radio_group_exclusivity(scope, c);
+            crate::webidl::html::forms_act::enforce_radio_group_exclusivity_on_insert(scope, c);
         }
         return;
     }
@@ -1474,7 +1476,7 @@ pub(crate) fn finish_single_insert_native(
         && super::domcore_node::elem_special_kind(scope, global, sr_arr, c)
             == super::domcore_node::ELEM_KIND_INPUT
     {
-        crate::webidl::html::forms_act::enforce_radio_group_exclusivity(scope, c);
+        crate::webidl::html::forms_act::enforce_radio_group_exclusivity_on_insert(scope, c);
     }
     if (bits & 0x001) != 0 && (bits & 0x10010) != 0 {
         super::domcore_node_tree::run_post_scan_csp_and_prefetch(scope, global, c_v, scan_v);

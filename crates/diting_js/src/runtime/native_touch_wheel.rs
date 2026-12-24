@@ -10,6 +10,7 @@ use v8::Local;
 
 use super::native_interact::{dispatch_native_event, frame_scope_of, in_frame_scope, mark_trusted};
 use super::native_mouse::{get_native_ctor, hit_target, map_to_el_frame};
+use super::native_mouse_forms::listbox_select_touch_tap;
 use super::subresource_boot::{
     call_method, get_bool, get_fn, get_obj, get_prop, get_str_opt, s_val, set_prop,
 };
@@ -146,6 +147,8 @@ fn make_touch_state_obj<'s>(
     set_prop(scope, o, "target", target.into());
     set_prop(scope, o, "rootX", rx_v.into());
     set_prop(scope, o, "rootY", ry_v.into());
+    set_prop(scope, o, "startX", rx_v.into());
+    set_prop(scope, o, "startY", ry_v.into());
     set_prop(scope, o, "cx", cx_v.into());
     set_prop(scope, o, "cy", cy_v.into());
     set_prop(scope, o, "rx", rad_x.into());
@@ -1033,7 +1036,20 @@ impl JsRuntime {
                 };
                 if let Some(ev) = ev {
                     let ev = mark_trusted(s, global, ev);
-                    let _ = dispatch_native_event(s, global, target, ev);
+                    let not_canceled = dispatch_native_event(s, global, target, ev);
+                    if not_canceled
+                        && matches!(kind, NativeTouchKind::End)
+                        && changed.len() == 1
+                        && all_list.is_empty()
+                    {
+                        let st = changed[0];
+                        let dx = (num_prop(s, st, "rootX") - num_prop(s, st, "startX")).abs();
+                        let dy = (num_prop(s, st, "rootY") - num_prop(s, st, "startY")).abs();
+                        if dx + dy < 16.0 {
+                            let cy = num_prop(s, st, "cy");
+                            let _ = listbox_select_touch_tap(s, global, target, cy);
+                        }
+                    }
                 }
             });
             if tc.has_caught() {

@@ -709,6 +709,82 @@ fn new_dom_rect<'s>(
     dr.new_instance(scope, &[xv.into(), yv.into(), wv.into(), hv.into()])
 }
 
+/// Compute a synthetic row rect for an `<option>` inside a rendered listbox
+/// `<select>` (`multiple` or `size > 1`), since `<select>` is an atomic
+/// replaced box in Taffy and its `<option>` children have no standalone layout
+/// boxes.
+fn listbox_option_rect(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    opt: Local<'_, v8::Object>,
+) -> Option<(f64, f64, f64, f64)> {
+    let ln = get_prop(scope, opt, "localName")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))?;
+    if ln != "option" {
+        return None;
+    }
+    if display_none_rust(scope, global, opt) {
+        return None;
+    }
+    let mut cur =
+        get_prop(scope, opt, "parentElement").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    let mut sel = None;
+    for _ in 0..8 {
+        let Some(p) = cur else { break };
+        let pln = get_prop(scope, p, "localName")
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        if pln == "select" {
+            sel = Some(p);
+            break;
+        }
+        cur =
+            get_prop(scope, p, "parentElement").and_then(|v| Local::<v8::Object>::try_from(v).ok());
+    }
+    let sel = sel?;
+    let mk = v8_str(scope, "multiple");
+    let mult = call_method(scope, sel, "hasAttribute", &[mk.into()])
+        .is_some_and(|v| v.boolean_value(scope));
+    let sk = v8_str(scope, "size");
+    let sz = call_method(scope, sel, "getAttribute", &[sk.into()])
+        .filter(|v| v.is_string())
+        .and_then(|v| v.to_rust_string_lossy(scope).trim().parse::<u32>().ok())
+        .unwrap_or(0);
+    if !mult && sz <= 1 {
+        return None;
+    }
+    let sel_nid = nid_i32(scope, sel)?;
+    let (mut sx, mut sy, sw, sh) = crate::layout_host::with_layout_host(scope, |h| {
+        let (mut x, mut y, w, bh) = clean_rect4(h.layout_rect(sel_nid, None)?);
+        let (rsx, rsy) = h.scroll_pos(0, true);
+        let (rsx, rsy) = (
+            if rsx.is_nan() { 0.0 } else { rsx },
+            if rsy.is_nan() { 0.0 } else { rsy },
+        );
+        if (rsx != 0.0 || rsy != 0.0) && !h.is_viewport_fixed(sel_nid) {
+            x -= rsx;
+            y -= rsy;
+        }
+        Some((x, y, w, bh))
+    })
+    .flatten()?;
+    if sw <= 0.0 || sh <= 0.0 {
+        return None;
+    }
+    let opts = crate::webidl::html::html_controls_sel::eval_select_options(scope, sel);
+    let idx = opts.iter().position(|o| o.strict_equals(opt.into()))?;
+    let scroll_top = get_prop(scope, sel, "scrollTop")
+        .and_then(|v| v.number_value(scope))
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let row_h = 18.0;
+    sx += 1.0;
+    sy += 1.0 + (idx as f64) * row_h - scroll_top;
+    Some((sx, sy, (sw - 2.0).max(1.0), row_h))
+}
+
 webidl_cb!(fn cb_el_gbcr(scope, args, mut rv) {
     if scope.is_execution_terminating() {
         return;
@@ -793,7 +869,17 @@ webidl_cb!(fn cb_el_gbcr(scope, args, mut rv) {
         })
         .flatten()
         {
+            if w == 0.0 && h == 0.0 {
+                if let Some((ox, oy, ow, oh)) = listbox_option_rect(scope, global, this) {
+                    rv_opt(&mut rv, new_dom_rect(scope, global, ox, oy, ow, oh));
+                    return;
+                }
+            }
             rv_opt(&mut rv, new_dom_rect(scope, global, x, y, w, h));
+            return;
+        }
+        if let Some((ox, oy, ow, oh)) = listbox_option_rect(scope, global, this) {
+            rv_opt(&mut rv, new_dom_rect(scope, global, ox, oy, ow, oh));
             return;
         }
     }

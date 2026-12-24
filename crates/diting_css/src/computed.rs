@@ -566,6 +566,8 @@ pub struct ComputedStyle {
     /// container elements (`<g>`, nested `<svg>`) and transparent regions hit-test
     /// by bounding box.
     pub pointer_events_bounding_box: bool,
+    /// `resize` (CSS Basic UI L3), non-inherited.
+    pub resize: Option<crate::style_kw::ResizeMode>,
     /// `contain` layout/paint containment flags (CSS Containment 2), non-inherited.
     pub contain_layout: bool,
     pub contain_paint: bool,
@@ -890,6 +892,7 @@ impl ComputedStyle {
         self.outline_offset = None;
         self.pointer_events_none = false;
         self.pointer_events_bounding_box = false;
+        self.resize = None;
         self.rare_layout = None;
         self.custom = Default::default();
         self.raw_custom_with_var = None;
@@ -1082,6 +1085,7 @@ impl ComputedStyle {
             content_visibility,
             pointer_events_none: _,
             pointer_events_bounding_box: _,
+            resize: _,
             contain_layout,
             contain_paint,
             will_change_cb,

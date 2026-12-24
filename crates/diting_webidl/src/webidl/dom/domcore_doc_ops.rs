@@ -571,16 +571,32 @@ webidl_cb!(fn cb_doc_exec_command(scope, args, mut rv) -> Option<()> {
     };
     let val = args.get(2);
     let global = scope.get_current_context().global(scope);
+    let mut insert_html_text: Option<String> = None;
     if cmd == "inserthtml" {
-        crate::webidl::security::trusted_types::get_trusted_type_compliant_string(
+        let compliant = crate::webidl::security::trusted_types::get_trusted_type_compliant_string(
             scope,
             global,
             0,
             val,
             "Document execCommand",
         )?;
-        rv.set_bool(false);
-        return None;
+        let raw_html = compliant.0.to_rust_string_lossy(scope);
+        let plain = if raw_html.contains('<') {
+            let mut out = String::with_capacity(raw_html.len());
+            let mut in_tag = false;
+            for ch in raw_html.chars() {
+                match ch {
+                    '<' => in_tag = true,
+                    '>' => in_tag = false,
+                    _ if !in_tag => out.push(ch),
+                    _ => {}
+                }
+            }
+            out
+        } else {
+            raw_html
+        };
+        insert_html_text = Some(plain);
     }
     if cmd == "delete" || cmd == "forwarddelete" {
         let this = args.this();
@@ -695,7 +711,7 @@ webidl_cb!(fn cb_doc_exec_command(scope, args, mut rv) -> Option<()> {
         rv.set_bool(true);
         return None;
     }
-    if cmd != "inserttext" || val.is_null_or_undefined() {
+    if insert_html_text.is_none() && (cmd != "inserttext" || val.is_null_or_undefined()) {
         rv.set_bool(false);
         return None;
     }
@@ -712,27 +728,11 @@ webidl_cb!(fn cb_doc_exec_command(scope, args, mut rv) -> Option<()> {
         rv.set_bool(false);
         return None;
     }
-    let txt_js = val.to_string(scope)?;
-    let txt_rust = txt_js.to_rust_string_lossy(scope);
-    let Some(ie_ctor) = prop_fn(scope, global, "InputEvent") else {
-        rv.set_bool(false);
-        return None;
+    let txt_rust = if let Some(h) = insert_html_text {
+        h
+    } else {
+        val.to_string(scope)?.to_rust_string_lossy(scope)
     };
-    let it_s = v8_str(scope, "insertText");
-    let bi_init = v8::Object::new(scope);
-    set_prop(scope, bi_init, "inputType", it_s.into());
-    set_prop(scope, bi_init, "data", txt_js.into());
-    set_bool(scope, bi_init, "bubbles", true);
-    set_bool(scope, bi_init, "cancelable", true);
-    let bi_t = v8_str(scope, "beforeinput");
-    if let Some(bi_raw) = ie_ctor.new_instance(scope, &[bi_t.into(), bi_init.into()]) {
-        let bi = crate::webidl::core::v8_util::priv_call(scope, global, b"diting#g:markTrusted", &[bi_raw.into()])
-            .unwrap_or_else(|| bi_raw.into());
-        if !call_method(scope, el, "dispatchEvent", &[bi]).is_some_and(|v| v.boolean_value(scope)) {
-            rv.set_bool(true);
-            return None;
-        }
-    }
     let cur_js = get_prop(scope, el, "value")
         .filter(|v| !v.is_null_or_undefined())
         .and_then(|v| v.to_string(scope))
@@ -745,16 +745,58 @@ webidl_cb!(fn cb_doc_exec_command(scope, args, mut rv) -> Option<()> {
     let e_off = super::dom_wrap_sel::sel_end_get(scope, el)
         .map(|u| (u as usize).clamp(s_off, u16s.len()))
         .unwrap_or(u16s.len());
+    let mut ins_u16: Vec<u16> = txt_rust.encode_utf16().collect();
+    if let Some(max_len) = get_prop(scope, el, "maxLength")
+        .and_then(|v| v.int32_value(scope))
+        .filter(|&m| m >= 0)
+    {
+        let kept = u16s.len().saturating_sub(e_off.saturating_sub(s_off));
+        let mut avail = (max_len as usize).saturating_sub(kept);
+        if avail < ins_u16.len() && avail > 0 {
+            let hi = ins_u16[avail - 1];
+            let lo = ins_u16[avail];
+            if (0xD800..=0xDBFF).contains(&hi) && (0xDC00..=0xDFFF).contains(&lo) {
+                avail -= 1;
+            }
+        }
+        ins_u16.truncate(avail);
+    }
+    let ins_str = String::from_utf16_lossy(&ins_u16);
+    let txt_js = v8_str(scope, &ins_str);
+    let Some(ie_ctor) = prop_fn(scope, global, "InputEvent") else {
+        rv.set_bool(false);
+        return None;
+    };
+    let it_s = v8_str(scope, "insertText");
+    let bi_init = v8::Object::new(scope);
+    set_prop(scope, bi_init, "inputType", it_s.into());
+    set_prop(scope, bi_init, "data", txt_js.into());
+    set_bool(scope, bi_init, "bubbles", true);
+    set_bool(scope, bi_init, "cancelable", true);
+    let bi_t = v8_str(scope, "beforeinput");
+    if let Some(bi_raw) = ie_ctor.new_instance(scope, &[bi_t.into(), bi_init.into()]) {
+        let bi = crate::webidl::core::v8_util::priv_call(
+            scope,
+            global,
+            b"diting#g:markTrusted",
+            &[bi_raw.into()],
+        )
+        .unwrap_or_else(|| bi_raw.into());
+        if !call_method(scope, el, "dispatchEvent", &[bi]).is_some_and(|v| v.boolean_value(scope)) {
+            rv.set_bool(true);
+            return None;
+        }
+    }
     let new_val = format!(
         "{}{}{}",
         String::from_utf16_lossy(&u16s[..s_off]),
-        txt_rust,
+        ins_str,
         String::from_utf16_lossy(&u16s[e_off..])
     );
     let nvv = v8_str(scope, &new_val);
     let vk: Local<Name> = v8_str(scope, "value").into();
     let _ = el.set(scope, vk.into(), nvv.into());
-    let caret = v8::Integer::new_from_unsigned(scope, (s_off + txt_js.length()) as u32);
+    let caret = v8::Integer::new_from_unsigned(scope, (s_off + ins_u16.len()) as u32);
     let _ = call_method(
         scope,
         el,
@@ -767,8 +809,13 @@ webidl_cb!(fn cb_doc_exec_command(scope, args, mut rv) -> Option<()> {
     set_bool(scope, in_init, "bubbles", true);
     let in_t = v8_str(scope, "input");
     if let Some(in_raw) = ie_ctor.new_instance(scope, &[in_t.into(), in_init.into()]) {
-        let in_ev = crate::webidl::core::v8_util::priv_call(scope, global, b"diting#g:markTrusted", &[in_raw.into()])
-            .unwrap_or_else(|| in_raw.into());
+        let in_ev = crate::webidl::core::v8_util::priv_call(
+            scope,
+            global,
+            b"diting#g:markTrusted",
+            &[in_raw.into()],
+        )
+        .unwrap_or_else(|| in_raw.into());
         let _ = call_method(scope, el, "dispatchEvent", &[in_ev]);
     }
     rv.set_bool(true);

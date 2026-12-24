@@ -1146,7 +1146,14 @@ impl<'a> Element for DomElement<'a> {
             // :hover/:active there while el.matches() does not — we keep
             // one matching path, so both faces agree (headed semantics).
             PseudoClass::Hover => self.chain_contains(self.tree.hovered_node()),
-            PseudoClass::Active => self.chain_contains(self.tree.active_node()),
+            PseudoClass::Active => {
+                if self.tree.active_self_only() {
+                    self.tree.active_node() == Some(self.node_id)
+                } else {
+                    self.chain_contains(self.tree.active_node())
+                        || self.tree.active_control() == Some(self.node_id)
+                }
+            }
             // :root = the document element — the one element with no element
             // parent. Automation frameworks probe `:root` as an
             // is-this-document-alive sentinel (Playwright's waitForSelector

@@ -300,6 +300,10 @@ pub(crate) fn select_ask_for_reset(
         return;
     }
     set_prop_bool(scope, select_el, "_selEmpty", false);
+    let dsz = select_display_size(scope, select_el);
+    if super::html_select_bulk::try_select_ask_for_reset_large(scope, global, select_el, dsz) {
+        return;
+    }
     let opts = eval_select_options(scope, select_el);
     let sel: Vec<Local<v8::Object>> = opts
         .iter()
@@ -1259,11 +1263,12 @@ webidl_cb!(pub(crate) fn cb_text_sel_acc(scope, global, args, mut rv) -> Option<
         }
         8 => {
             // select()
-            let val = get_prop(scope, this, "value")?;
-            if val.is_undefined() || val.is_null() {
-                return None;
-            }
-            let len = val.to_rust_string_lossy(scope).encode_utf16().count() as u32;
+            let raw_or_val = super::html_input_sanitize::raw_edit_val(scope, this).or_else(|| {
+                get_prop(scope, this, "value")
+                    .filter(|v| !v.is_undefined() && !v.is_null())
+                    .map(|v| v.to_rust_string_lossy(scope))
+            })?;
+            let len = raw_or_val.encode_utf16().count() as u32;
             let old_s = crate::webidl::dom::dom_wrap_sel::sel_start_get(scope, this).unwrap_or(0).min(len);
             let old_e = crate::webidl::dom::dom_wrap_sel::sel_end_get(scope, this).unwrap_or(0).min(len);
             let old_d = sel_dir_str(scope, this);

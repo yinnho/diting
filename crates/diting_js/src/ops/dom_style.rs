@@ -357,6 +357,35 @@ pub(super) fn compute_scroll_extent(
     let base_h = (oh - bt - bb - reserved.top - reserved.bottom).max(0.0);
     let mut max_w = base_w;
     let mut max_h = base_h;
+    if !is_root {
+        let is_listbox_select = dom
+            .with_node(nid, |n| {
+                n.as_element()
+                    .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("select"))
+                    && (n.get_attribute("multiple").is_some()
+                        || n.get_attribute("size")
+                            .and_then(|v| v.trim().parse::<u32>().ok())
+                            .is_some_and(|s| s > 1))
+            })
+            .unwrap_or(false);
+        if is_listbox_select {
+            let mut opt_count = 0usize;
+            let mut stack: Vec<NodeId> = dom.children(nid);
+            while let Some(c) = stack.pop() {
+                let tag = dom
+                    .with_node(c, |n| n.as_element().map(|e| e.local.to_string()))
+                    .flatten();
+                match tag.as_deref() {
+                    Some("option") => opt_count += 1,
+                    Some("optgroup") => stack.extend(dom.children(c)),
+                    _ => {}
+                }
+            }
+            if opt_count > 0 {
+                max_h = max_h.max(opt_count as f32 * 18.0);
+            }
+        }
+    }
     let self_st = styles.get(&nid);
     let [pt, pr, pb, pl] = self_st.map(padding_sides_px).unwrap_or([0.0; 4]);
     let content_w = (max_w - pl - pr).max(0.0);

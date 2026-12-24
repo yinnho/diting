@@ -90,7 +90,7 @@ pub(super) async fn handle_file_input(
             return {{ __err: 'Node is not a file input element' }};\
         }}\
         var specs = {specs_lit};\
-        var out = [];\
+        var dt = new DataTransfer();\
         for (var i = 0; i < specs.length; i++) {{\
             var s = specs[i];\
             var bin = atob(s.content_base64 || '');\
@@ -99,9 +99,9 @@ pub(super) async fn handle_file_input(
             var name = String(s.name || 'file');\
             var opts = {{ type: String(s.mime || '') }};\
             if (s.last_modified != null) opts.lastModified = Number(s.last_modified);\
-            out.push(new File([bytes], name, opts));\
+            dt.items.add(new File([bytes], name, opts));\
         }}\
-        node.files = out;\
+        node.files = dt.files;\
         var mk = (globalThis.__diting_cdp && globalThis.__diting_cdp.markTrusted) || function(e) {{ return e; }};\
         node.dispatchEvent(mk(new Event('input', {{ bubbles: true }})));\
         node.dispatchEvent(mk(new Event('change', {{ bubbles: true }})));\
