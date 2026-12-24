@@ -25,13 +25,14 @@
 brew install yinnho/tap/diting
 # 或五平台通用安装脚本：
 curl -fsSL https://diting.aginx.net/install.sh -o install.sh && sh install.sh
+diting setup claude-code           # → 一键接入 MCP（另支持 cursor / opencode / codex / windsurf / vscode）
 DITING_BIND=127.0.0.1:8089 diting  # → HTTP、CDP、Firecrawl v1/v2 与原生 WebMCP 共用 :8089
 diting mcp                         # → 内置 MCP JSON-RPC 2.0 stdio 服务（16 工具，零 Node.js）
 ```
 
-![Diting v0.17.0 发布演示（由 Diting v0.17.0 /video 本地无 Chromium 渲染）：DOM1500 提速 6.56×、getComputedStyle 快 12.99×、3 真实 SPA CPU -53.5%、32 项内核旧债清零、按 Tokio Runtime 隔离 HTTP/2 池、7.1 MB 冷启动](https://diting.aginx.net/videos/v0170-release-demo.gif)
+![Diting v0.18.4 vs Headless Chrome/Playwright（由 Diting /video 本地无 Chromium 渲染）：10 并发标签 56 MB vs 1.8 GB、节省 92% Token、diting setup 一键接入 16 工具 MCP、本地零费用 Firecrawl 与 Playwright CDP、47 套件官方 WPT 88.02%](https://diting.aginx.net/videos/v0184-agent-demo.gif)
 
-*1080p 宣传主片：[中文版 (32s, 1080p)](https://diting.aginx.net/videos/diting-v0170-launch-zh.mp4) · [English (32s, 1080p)](https://diting.aginx.net/videos/diting-v0170-launch-en.mp4) · 47 套件交互式 WPT 看板（`v0.18.4` 实测 **88.02%** / `8,949 / 10,167`，**9 套件 100%**、**29 套件 ≥ 90%**、**18m38s**）：[diting.aginx.net/wpt.html](https://diting.aginx.net/wpt.html) · [SCORECARD.md](tools/diting-wpt-runner/SCORECARD.md) · [官网](https://diting.aginx.net/)*
+*演示 MP4：[1080p 总览片 (16s)](https://diting.aginx.net/videos/v0184-agent-demo.mp4) · [v0.17.0 中文片](https://diting.aginx.net/videos/diting-v0170-launch-zh.mp4) / [EN](https://diting.aginx.net/videos/diting-v0170-launch-en.mp4) · 47 套件交互式 WPT 看板（`v0.18.4` 实测 **88.02%** / `8,949 / 10,167`，**9 套件 100%**、**29 套件 ≥ 90%**、**18m38s**）：[diting.aginx.net/wpt.html](https://diting.aginx.net/wpt.html) · [SCORECARD.md](tools/diting-wpt-runner/SCORECARD.md) · [官网](https://diting.aginx.net/)*
 
 ## 为什么 agent 需要自己的信息引擎
 
@@ -40,6 +41,14 @@ diting mcp                         # → 内置 MCP JSON-RPC 2.0 stdio 服务（
 <p align="center">
   <img src="web/charts/fig9-v0180-engine-comparison-zh.png" width="760" alt="主流 Agent 浏览器引擎实力对比：Diting v0.18、Crawl4AI、Lightpanda、Chrome/Playwright、Firecrawl 自托管、Browser Use 在低内存占用、页面加载速度、Token 省耗、网页兼容性、多标签并发密度、零依赖部署、内置 Agent 协议 7 项维度的横向对比。同任务实测对比 Chrome：冷启动 11.8 MB vs 820 MB RSS、LLM Token -92.0%、提取可用正文快 7.6 倍、Lexbench 99.9% / WPT 81.2% 且零 Chromium。">
 </p>
+
+- **7.1 MB 冷启动，10 路并发 V8 会话仅 56.2 MB**（对比 Headless Chrome `~1.8+ GB` 省 **96%** 内存），全关回落至 `14.9–15.3 MB`
+- **比 Headless Chrome 快 5.4× ～ 7.6×** 直出干净 Markdown / 编号引用，多步 Agent 任务**节省 92.0% 模型上下文 Token**（`1,517` vs `18,907`）
+- **一行命令接通全协议栈**：`diting setup <客户端>` 自动把**内置 16 工具 MCP**（零 Node.js）写入 Claude Code / Cursor / OpenCode / Codex / Windsurf / VS Code / Claude Desktop；同一进程 `:8089` 同时提供 **Firecrawl v1/v2 兼容层**、**Playwright CDP**（Lexbench 0.4.2 99.90%）、**21 引擎元搜索**与**原生 WebMCP**
+- **引擎优先的标准兼容与安全底盘**：47 套件官方上游 WPT Tier-A 实测 **88.02%**（`8,949 / 10,167`，**9 套件 100%**、**29 套件 ≥ 90%**、耗时 `-19.7%` 至 `18m38s`）且支持导出标准 `wpt.fyi` **`--wptreport` JSON**，真每 iframe 独立 `v8::Context`，Round 3 全仓安全/UB 审计 **50/50** 清零
+
+<details>
+<summary><strong>详细版本工程更新记录（v0.16.2 – v0.18.4）</strong></summary>
 
 - **官方 WPT Tier-A 冲破 `88.02%`（`+486` 题、提速 `19.7%`）、Round 3 全仓安全质量加固（Waves Q–T 50/50 清零）与 SVG `<img>` 光栅化（`v0.18.4`）**：47 套件官方上游 WPT 单次实测跃升至 **8,949 / 10,167（88.02%）**、子断言 **99.33%**（**9 套件 100%** 含 `url` 79/79、**29 套件 ≥ 90%**、**37 套件 ≥ 80%**），同时全量运行耗时从 `23m12s` 压至 **18m38s（-19.7%）**；一次性清零全部 11 项 P0 严重缺陷（`NodeList` 独占 V8 InternalField 计数、顶层/Worker `swCspMeta` 与 `BroadcastChannel` 彻底迁入 `v8::Private`、封堵 3 条跨域/沙箱 `<iframe>` 逃逸路径、加固 HTTP/1.1 宽松解析并删除 `unsafe HeaderValue`、为 `foreground::drain` 加 Watchdog 哨兵、修复 `Server-Timing`/`::first-letter` UTF-8 切片、封死 SVG `<use>`/深度与 CSS `unit_cycles`/`rewrite_host_has`/`light-dark()` 栈溢出与指数爆炸）；清零全部 24 项 P1（`fetch`/iframe/`<object>` 私有 CSP 槽、ESM 每跳 CORS/CSP、`DeferredDns` fail-closed SSRF 守卫、全局 `AtomicU64` 匿名源分区、`SharedWorker` 重连前 CSP 与并发去重、`IO`/`RO` 复用与防泄漏、`CSSStyleDeclaration.item()` 原型保护、流式 `O(N)` XHR 拼接与重复解析器单栈归一）；落地全部 15 项 P2（`diting_download` 逐段防符号链接、空白弹窗与持久化 SW 继承 CSP、Worker 重定向 `worker-src`、`flow http` 备路超时重置、`/fetch` `tables: true` 延后至 SPA settle、32 MiB `last_document_binary_body` 空闲释放、RAII `IN_SCRIPT_TT_REWRITE` 与 Watchdog `tc_reset_safe!`、SVG hit-test 树序决胜与矩阵逆变、`O(1)` 内联包装展开、10 个热点大文件拆至 1,252 行以内并下沉 CDP `popup_opener` 至原生 Rust、补齐默认特性 CI 矩阵）；并支持 SVG/`data:` `<img>` 直接光栅化与作者透明/无边框表单控件绘制
 - **大型 ES Module 图、CDN 跨域 `Origin` CORS、`disable_css`/`wait_ms` 与 iframe HTML 序列化增强（`v0.18.3`）**：将 ES Module 加载器并发上限由 `64` 提至 `1024`（配合 24 并发信号量限流），消除 Vite/Nuxt/Astro 大型路由分包 `Too many concurrent in-flight module fetches` 报错；为跨域 CDN 模块图及预加载补齐文档级 `initiator_override` 与动态 `<link rel="modulepreload">` 的规范 CORS 模式（`"cors"`/`"same-origin"`）；按导航总预算自适应缩放默认 `script_deadline_ms`（`6s–14s`），并让 `domcontentloaded`/`load` 严格兑现显式 `wait_ms`；为 `/fetch` 与 `diting_fetch` MCP 新增 `disable_css` 与 `wait_ms` 参数（跳过外部样式下载并立即派发 `load` 避免样式分包 Promise 挂死，532 题 LexBench Web Fetch v5.0.0 超时直降 67% `12 → 4`，文章与挑战页均耗时下降 37%–61%）；`format="html"` 下的 `FrameInlineMode::Srcdoc` 补齐 `srcdoc` 转义与嵌套安全降级正文，兼顾 HTML5 解析器与 DOM 文本遍历器
@@ -55,6 +64,8 @@ diting mcp                         # → 内置 MCP JSON-RPC 2.0 stdio 服务（
 - **重型公网 SPA 提速 3×–10×、零 Watchdog 卡死与纯 Rust 视频元数据（`v0.16.2`）**：根治 `IntersectionObserver` 微任务活锁与 `var()` 选择器空转（B 站/腾讯网/网易/知乎 0 次 watchdog 挂死、导航快 3×–10×），会话与 Flow 导航支持 `wait_until`（`domcontentloaded` / `load` / `networkidle`），统一 `DITING_PROXY` 与标准 `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` 路由，`/fetch` 传输失败返回标准 HTTP `502`/`504`（含 `error_kind`），并用零依赖纯 Rust 解析 MP4/MOV/WebM 容器头直供 `HTMLVideoElement`/`HTMLAudioElement`（支持 `blob:`/`data:`/`<source>`、`TimeRanges` 与 `seeking`/`seeked`）
 - 相比传统「CDP 截图 + DOM 快照循环」，多步交互任务**节省 92.0% 模型上下文 Token**
 - Chrome 的 dump-DOM 有 5/40 次连 DOM 都出不来，我们 **0 次硬失败**
+
+</details>
 
 | 内存占用实测（`v0.16.3`，macOS `vmmap` PhysFP / RSS，release 二进制，`DITING_EPHEMERAL=1`） | 优化前（`v0.16.0`） | `v0.16.3`（`K=4` 默认） | `v0.16.3`（`K=8` 高密度） | 降幅 |
 | --- | ---: | ---: | ---: | --- |
@@ -176,9 +187,22 @@ diting mcp  # 内置 MCP JSON-RPC 2.0 stdio 服务（16 工具：抓取、下载
 node examples/webmcp-demo/mcp_server.mjs  # 可选：将页面动态 WebMCP 工具桥接为标准 MCP stdio 服务
 ```
 
-### MCP 客户端一键接入（Claude Desktop / Claude Code / Cursor / VS Code / OpenCode）
+### MCP 客户端一条命令自动接入（Claude Code / Cursor / OpenCode / Codex / Windsurf / VS Code / Claude Desktop）
 
-无需 Node.js 封装或额外常驻 HTTP 守护进程，直接指向单二进制即可：
+无需 Node.js 封装或额外常驻 HTTP 守护进程，一条命令自动合并配置（保留你现有的其他 MCP 服务与设置，支持 `--dry-run` / `--print` / `--local`）：
+
+```bash
+diting setup --list         # 查看各客户端配置文件探测状态
+diting setup claude-code    # 写入 ~/.claude.json（加 --local 写 ./.mcp.json）
+diting setup cursor         # 写入 ~/.cursor/mcp.json
+diting setup opencode       # 写入 ~/.config/opencode/opencode.json（加 --local 写 ./opencode.json）
+diting setup codex          # 更新 ~/.codex/config.toml
+diting setup windsurf       # 写入 ~/.codeium/windsurf/mcp_config.json
+diting setup vscode         # 写入 ./.vscode/mcp.json
+diting setup claude-desktop # 写入系统 Claude Desktop 配置
+```
+
+也可以手动配置：
 
 ```json
 {
@@ -207,6 +231,22 @@ node examples/webmcp-demo/mcp_server.mjs  # 可选：将页面动态 WebMCP 工�
 ```
 
 内置 16 个工具（`tools/list`）：`diting_fetch`、`diting_download`、`diting_search`、`diting_map`、`diting_session_create`、`diting_session_navigate`、`diting_session_snapshot`、`diting_session_click`、`diting_session_input`、`diting_session_eval`、`diting_session_verdict`、`diting_session_close`、`diting_webmcp_list`、`diting_webmcp_call`、`diting_flow_run`、`diting_health`。
+
+### 零费用本地平替 Firecrawl v1/v2（Dify / LangChain / CrewAI / Open-WebUI）
+
+本地拉起 `diting`，把现有 Firecrawl SDK 或工作流节点的 Base URL 指向 `http://127.0.0.1:8089` 即可，`/v1/scrape`、`/v1/search`、`/v1/map`（及 `/v2/*`）直接由内置 V8 和 21 引擎元搜索接管：
+
+```bash
+DITING_BIND=127.0.0.1:8089 diting &
+
+# Dify / Open-WebUI / LangChain / CrewAI 环境变量：
+export FIRECRAWL_API_URL=http://127.0.0.1:8089
+export FIRECRAWL_API_KEY=local
+
+# 直接 HTTP 调用或 Firecrawl Python SDK（FirecrawlApp(api_key="local", api_url="http://127.0.0.1:8089")）：
+curl -sS -X POST http://127.0.0.1:8089/v1/scrape -d '{"url":"https://example.com","formats":["markdown"]}'
+curl -sS -X POST http://127.0.0.1:8089/v1/search -d '{"query":"rust 浏览器引擎","limit":5}'
+```
 
 [![yinnho/diting MCP server](https://glama.ai/mcp/servers/yinnho/diting/badges/score.svg)](https://glama.ai/mcp/servers/yinnho/diting)
 

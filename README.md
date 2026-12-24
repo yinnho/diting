@@ -20,13 +20,14 @@ English | [中文](README.zh-CN.md)
 brew install yinnho/tap/diting
 # or universal 5-platform installer:
 curl -fsSL https://diting.aginx.net/install.sh -o install.sh && sh install.sh
+diting setup claude-code           # → 1-command MCP setup (also: cursor, opencode, codex, windsurf, vscode)
 DITING_BIND=127.0.0.1:8089 diting  # → HTTP, CDP, Firecrawl v1/v2 & native WebMCP on :8089
 diting mcp                         # → built-in MCP JSON-RPC 2.0 stdio server (16 tools, zero Node.js)
 ```
 
-![Diting v0.17.0 Showcase (rendered locally by Diting v0.17.0 /video, zero Chromium): 6.56x faster DOM1500, 12.99x faster getComputedStyle, -53.5% real-SPA CPU, 32/32 kernel debt items cleared, per-Tokio-runtime H2 pool isolation, 7.1 MB cold footprint](https://diting.aginx.net/videos/v0170-release-demo.gif)
+![Diting v0.18.4 vs Headless Chrome/Playwright (rendered locally by Diting /video, zero Chromium): 56 MB vs 1.8 GB across 10 concurrent tabs, -92% LLM tokens, 1-command diting setup for 16 built-in MCP tools, drop-in local Firecrawl v1/v2 and Playwright CDP, 88.02% upstream WPT Tier-A with standard wptreport.json](https://diting.aginx.net/videos/v0184-agent-demo.gif)
 
-*1080p Launch Film: [EN (32s, 1080p)](https://diting.aginx.net/videos/diting-v0170-launch-en.mp4) · [中文 (32s, 1080p)](https://diting.aginx.net/videos/diting-v0170-launch-zh.mp4) · Live 47-suite WPT scorecard (`v0.18.4`: **88.02%** / `8,949 / 10,167`, **9 suites 100%**, **29 ≥ 90%**, **18m38s**): [diting.aginx.net/wpt.html](https://diting.aginx.net/wpt.html) · [SCORECARD.md](tools/diting-wpt-runner/SCORECARD.md) · [Homepage](https://diting.aginx.net/)*
+*Demo MP4: [1080p Overview (16s)](https://diting.aginx.net/videos/v0184-agent-demo.mp4) · [v0.17.0 Film EN](https://diting.aginx.net/videos/diting-v0170-launch-en.mp4) / [中文](https://diting.aginx.net/videos/diting-v0170-launch-zh.mp4) · Live 47-suite WPT scorecard (`v0.18.4`: **88.02%** / `8,949 / 10,167`, **9 suites 100%**, **29 ≥ 90%**, **18m38s**): [diting.aginx.net/wpt.html](https://diting.aginx.net/wpt.html) · [SCORECARD.md](tools/diting-wpt-runner/SCORECARD.md) · [Homepage](https://diting.aginx.net/)*
 
 ## Why agents need their own information engine
 
@@ -35,6 +36,14 @@ Existing "browser automation" was built for humans or one-shot scraping. Agents 
 <p align="center">
   <img src="web/charts/fig9-v0180-engine-comparison-en.png" width="760" alt="Where each agent browser is strong: 6 self-hosted engines (Diting v0.18, Crawl4AI, Lightpanda, Chrome/Playwright, Firecrawl, Browser Use) across 7 real-world dimensions — Low memory, Load speed, Token efficiency, Web compatibility, Multi-tab density, Zero-deps deploy, and Built-in agent stack. Measured vs Chrome: 11.8 MB vs 820 MB cold RSS, -92.0% LLM tokens, 7.6x faster to agent text, 99.9% Lexbench and 81.2% WPT with zero Chromium.">
 </p>
+
+- **7.1 MB cold RAM, 56.2 MB for 10 concurrent V8 sessions** (`-96%` vs. Headless Chrome's `~1.8+ GB`), closing back down to `14.9–15.3 MB`
+- **5.4× – 7.6× faster** to clean Markdown/citations than headless Chrome, using **92.0% fewer model context tokens** (`1,517` vs `18,907` tokens across 10 multi-step agent tasks)
+- **One command, every protocol**: `diting setup <client>` wires **16 built-in MCP tools** (zero Node.js) into Claude Code, Cursor, OpenCode, Codex, Windsurf, VS Code, or Claude Desktop — while `:8089` serves **Firecrawl v1/v2**, **Playwright CDP** (`99.90%` Lexbench 0.4.2 parity), **21-engine meta-search**, and **native WebMCP**
+- **Engine-first standards & security**: **88.02%** (`8,949 / 10,167`, **9 suites 100%**, **29 ≥ 90%**, `-19.7%` faster at `18m38s`) across 47 curated official upstream WPT Tier-A suites with native `wpt.fyi` **`--wptreport` JSON** export, real per-iframe `v8::Context` realms, and **50/50** Round-3 security/UB audit findings cleared
+
+<details>
+<summary><strong>Detailed release engineering changelog (v0.16.2 – v0.18.4)</strong></summary>
 
 - **`88.02%` WPT Tier-A (`+486` cases, `-19.7%` faster), Round 3 full-codebase hardening (50/50 Waves Q–T) & SVG `<img>` rasterization (`v0.18.4`)**: jumps to **8,949 / 10,167 (`88.02%`)** cases and **99.33%** subtests across 47 upstream WPT suites (**9 suites at 100%** incl. `url` 79/79, **29 suites ≥ 90%**, **37 suites ≥ 80%**) while cutting full-suite runtime by **-19.7%** (`23m12s → 18m38s`); closes all 11 P0 UB/sandbox/DoS findings (dedicated `NodeList` V8 internal-field count, `v8::Private` `swCspMeta`/`BroadcastChannel`, 3 cross-origin/sandbox `<iframe>` escape closures, safe HTTP/1.1 lenient parser with zero `unsafe HeaderValue`, `foreground::drain` watchdog sentinel, UTF-8-safe `Server-Timing`/`::first-letter`, and bounded SVG `<use>`/depth & CSS `unit_cycles`/`rewrite_host_has`/`light-dark()` recursion guards); resolves all 24 P1 isolation, concurrency, observer, extraction, and single-stack findings (private CSP flags, per-hop ESM CORS/CSP, fail-closed `DeferredDns` SSRF guard, global `AtomicU64` anonymous origin partitions, `SharedWorker` pre-reconnect CSP & dedup, `IntersectionObserver`/`ResizeObserver` reuse, `CSSStyleDeclaration.item()` prototype preservation, streaming `O(N)` XHR accumulation, and converged single-stack parsers); lands all 15 P2 hardening & structural improvements (symlink-safe `diting_download` MCP tool, blank-popup & persisted-SW CSP inheritance, worker redirect `worker-src`, `flow http` failover deadline reset, post-SPA `/fetch` `tables: true`, 32 MiB binary body idle trim, RAII `IN_SCRIPT_TT_REWRITE`, Watchdog `tc_reset_safe!`, DOM-order & matrix-inverted SVG hit-testing, `O(1)` inline run-wrapper unwrapping, 10 hotspot files split under 1,252 prod lines + native Rust CDP `popup_opener`, and full feature-matrix CI gates); and adds SVG/`data:` `<img>` rasterization plus authored transparent/borderless input rendering
 - **Large ES module graphs, CDN `Origin` CORS, `disable_css`/`wait_ms` & iframe HTML fidelity (`v0.18.3`)**: lifts the ES module loader in-flight cap (`64 → 1024`, semaphore-paced to 24 active wire fetches) so large Vite/Nuxt/Astro route bundles never fail with `Too many concurrent in-flight module fetches`; forwards the document origin as `initiator_override` on cross-origin CDN module fetches and aligns dynamic `<link rel="modulepreload">` to Fetch CORS mode (`"cors"`/`"same-origin"`), unblocking cross-origin CDN SPA module graphs; scales default `script_deadline_ms` adaptively with the navigation budget (`6s–14s`) and honors explicit `wait_ms` on `domcontentloaded`/`load`; adds `disable_css` and `wait_ms` to `/fetch` and `diting_fetch` MCP (skipping stylesheet downloads while firing `load` events so CSS chunk promises never stall, cutting LexBench Web Fetch v5.0.0 timeouts by 67% `12 → 4` and cutting article/challenge latency by 37%–61%); and emits escaped `srcdoc` plus nested-safe flattened iframe fallback bodies in `format="html"` so DOM walkers and HTML5 consumers both observe inline frame content
@@ -50,6 +59,8 @@ Existing "browser automation" was built for humans or one-shot scraping. Agents 
 - **Real-web heavy SPA stability, fast DCL navigation & pure-Rust video metadata (`v0.16.2`)**: eliminates `IntersectionObserver` microtask livelock and `var()` selector thrash on heavy SPAs (**3×–10× faster** on `bilibili.com`/`qq.com`/`163.com`/`zhihu.com` with 0 watchdog hangs), adds `wait_until` (`domcontentloaded` / `load` / `networkidle`) to session & flow navigation, unifies `DITING_PROXY` + standard `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` routing, types `/fetch` transport errors as HTTP `502`/`504` (`error_kind`), and parses MP4/MOV/WebM container metadata natively in Rust for `HTMLVideoElement`/`HTMLAudioElement` (`blob:`/`data:`/`<source>`, `TimeRanges`, and `seeking`/`seeked`)
 - **92.0% fewer model context tokens** than CDP Screenshot + DOM loops across multi-step extraction, form, XHR, WebMCP, and flow tasks
 - **Zero hard failures** where Chrome's dump-DOM produced nothing
+
+</details>
 
 | Memory Footprint (`v0.16.3`, macOS `vmmap` PhysFP / RSS, release binary, `DITING_EPHEMERAL=1`) | Before (`v0.16.0`) | `v0.16.3` (`K=4` default) | `v0.16.3` (`K=8` high-density) | Delta |
 | --- | ---: | ---: | ---: | --- |
@@ -171,9 +182,22 @@ diting mcp  # built-in MCP JSON-RPC 2.0 stdio server (16 tools: fetch, download,
 node examples/webmcp-demo/mcp_server.mjs  # optional CDP-to-MCP dynamic page-tool bridge
 ```
 
-### MCP client config (Claude Desktop / Claude Code / Cursor / VS Code / OpenCode)
+### One-command MCP client setup (Claude Code / Cursor / OpenCode / Codex / Windsurf / VS Code / Claude Desktop)
 
-No Node.js wrapper or separate HTTP daemon required — point any MCP client straight at the single binary:
+No Node.js wrapper or separate HTTP daemon required — configure any supported client in one command (preserves existing servers & settings, supports `--dry-run`, `--print`, and `--local`):
+
+```bash
+diting setup --list         # inspect detected client config paths
+diting setup claude-code    # writes ~/.claude.json (or ./.mcp.json with --local)
+diting setup cursor         # writes ~/.cursor/mcp.json
+diting setup opencode       # writes ~/.config/opencode/opencode.json (or ./opencode.json with --local)
+diting setup codex          # updates ~/.codex/config.toml
+diting setup windsurf       # writes ~/.codeium/windsurf/mcp_config.json
+diting setup vscode         # writes ./.vscode/mcp.json
+diting setup claude-desktop # writes OS Claude Desktop config
+```
+
+Or configure manually:
 
 ```json
 {
@@ -202,6 +226,22 @@ For **[OpenCode](https://opencode.ai)** (`opencode.json` / `opencode.jsonc`):
 ```
 
 Built-in tools (`tools/list`, 16 tools): `diting_fetch`, `diting_download`, `diting_search`, `diting_map`, `diting_session_create`, `diting_session_navigate`, `diting_session_snapshot`, `diting_session_click`, `diting_session_input`, `diting_session_eval`, `diting_session_verdict`, `diting_session_close`, `diting_webmcp_list`, `diting_webmcp_call`, `diting_flow_run`, `diting_health`.
+
+### Drop-in local Firecrawl v1/v2 ($0 API key — Dify / LangChain / CrewAI / Open-WebUI)
+
+Start `diting` locally and point any Firecrawl SDK or workflow node at `http://127.0.0.1:8089` — `/v1/scrape`, `/v1/search`, `/v1/map` (and `/v2/*`) run directly on built-in V8 and 21-engine metasearch:
+
+```bash
+DITING_BIND=127.0.0.1:8089 diting &
+
+# Dify / Open-WebUI / LangChain / CrewAI env vars:
+export FIRECRAWL_API_URL=http://127.0.0.1:8089
+export FIRECRAWL_API_KEY=local
+
+# Direct HTTP or Firecrawl Python SDK (`FirecrawlApp(api_key="local", api_url="http://127.0.0.1:8089")`):
+curl -sS -X POST http://127.0.0.1:8089/v1/scrape -d '{"url":"https://example.com","formats":["markdown"]}'
+curl -sS -X POST http://127.0.0.1:8089/v1/search -d '{"query":"rust browser engine","limit":5}'
+```
 
 [![yinnho/diting MCP server](https://glama.ai/mcp/servers/yinnho/diting/badges/score.svg)](https://glama.ai/mcp/servers/yinnho/diting)
 
