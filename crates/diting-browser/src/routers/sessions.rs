@@ -888,6 +888,14 @@ pub(crate) struct SessionXyBody {
 }
 
 #[derive(Deserialize)]
+pub(crate) struct SessionDragPointBody {
+    x: f64,
+    y: f64,
+    #[serde(default)]
+    delay_ms: u64,
+}
+
+#[derive(Deserialize)]
 pub(crate) struct SessionDragRequest {
     from: SessionXyBody,
     to: SessionXyBody,
@@ -898,11 +906,15 @@ pub(crate) struct SessionDragRequest {
     /// Humanized trajectory (default true); false = exact linear interpolation
     #[serde(default)]
     humanize: Option<bool>,
+    /// Optional real pointer waypoints recorded by `/live` human takeover.
+    #[serde(default)]
+    points: Option<Vec<SessionDragPointBody>>,
 }
 
-/// Drag the mouse from `from` to `to` through mousemove events — the
-/// trajectory is humanized by default (eased velocity, wobble, jittered
-/// timing); `humanize:false` keeps exact linear interpolation.
+/// Drag the mouse from `from` to `to` through mousemove events — replays
+/// recorded `points` verbatim when supplied (e.g. from `/live` human drag),
+/// otherwise generates a humanized trajectory by default (`humanize:false`
+/// keeps exact linear interpolation).
 pub(crate) async fn session_drag_handler(
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(req): Json<SessionDragRequest>,
@@ -915,6 +927,46 @@ pub(crate) async fn session_drag_handler(
         return Err(AppError::BadRequest(
             "drag coordinates must be finite numbers".into(),
         ));
+    }
+    let mut points = Vec::new();
+    if let Some(raw_pts) = req.points {
+        if raw_pts.len() > 1_000 {
+            return Err(AppError::BadRequest(
+                "drag points must not exceed 1000 waypoints".into(),
+            ));
+        }
+        for p in &raw_pts {
+            if !p.x.is_finite() || !p.y.is_finite() {
+                return Err(AppError::BadRequest(
+                    "drag waypoint coordinates must be finite numbers".into(),
+                ));
+            }
+        }
+        const MAX_REPLAY_PTS: usize = 300;
+        if raw_pts.len() <= MAX_REPLAY_PTS {
+            points.extend(raw_pts.into_iter().map(|p| session::DragWaypoint {
+                x: p.x,
+                y: p.y,
+                delay_ms: p.delay_ms.min(2_000),
+            }));
+        } else {
+            let last = raw_pts.len() - 1;
+            let mut acc_delay = 0u64;
+            let mut next_keep = 0usize;
+            for (idx, p) in raw_pts.into_iter().enumerate() {
+                acc_delay = acc_delay.saturating_add(p.delay_ms);
+                let target_idx = (next_keep * last) / (MAX_REPLAY_PTS - 1);
+                if idx >= target_idx || idx == last {
+                    points.push(session::DragWaypoint {
+                        x: p.x,
+                        y: p.y,
+                        delay_ms: acc_delay.min(2_000),
+                    });
+                    acc_delay = 0;
+                    next_keep = (next_keep + 1).min(MAX_REPLAY_PTS - 1);
+                }
+            }
+        }
     }
     let humanize = req.humanize.unwrap_or(true);
     let text = session::send_command(&id, |reply| session::SessionCommand::Drag {
@@ -931,6 +983,7 @@ pub(crate) async fn session_drag_handler(
             .unwrap_or(if humanize { 18 } else { 30 })
             .min(1000),
         humanize,
+        points,
         reply,
     })
     .await

@@ -8,7 +8,7 @@
 use crate::webidl::core::v8_helpers::priv_set_fn;
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, idx_f64, idx_obj, idx_str_lossy, priv_call, priv_get, priv_set, prop_bool,
-    prop_f64, prop_fn, prop_obj, prop_str, prop_str_lossy, prop_to_str, set_prop_bool, webidl_cb,
+    prop_f64, prop_fn, prop_obj, prop_str, prop_str_lossy, prop_to_str, webidl_cb,
 };
 use v8::{FunctionCallbackArguments, Local, ReturnValue};
 
@@ -41,11 +41,11 @@ pub(crate) fn populate_iframe_doc_xml(
         return false;
     };
     if let Some(old_root) = prop_obj(scope, this, "_root") {
-        set_prop_bool(scope, old_root, "_isIframeDocRoot", false);
+        crate::dom_wrapper::set_iframe_doc_root_flag(scope, old_root, false);
     }
     let null_v: Local<v8::Value> = v8::null(scope).into();
     set_prop(scope, this, "_doctype", null_v);
-    set_prop_bool(scope, root, "_isIframeDocRoot", true);
+    crate::dom_wrapper::set_iframe_doc_root_flag(scope, root, true);
     set_prop(scope, root, "_ownerDoc", this.into());
     crate::webidl::dom::domcore_node::raise_foreign_doc_state(
         scope,

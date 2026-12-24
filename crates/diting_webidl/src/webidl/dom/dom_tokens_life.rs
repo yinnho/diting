@@ -12,7 +12,8 @@ use v8::{self, Local, Name};
 use super::dom_shims_core::install_hidden_val;
 use crate::arena::{get_arena_handle, set_arena_handle, ArenaHandle};
 use crate::dom_wrapper::{
-    drain_pending_gc, wrapper_demote_nids, wrapper_get_fast, wrapper_promote_nids,
+    drain_pending_gc, wrapper_demote_nids, wrapper_demote_subtree_if_iframes, wrapper_get_fast,
+    wrapper_is_in_live_iframe, wrapper_promote_nids, wrapper_promote_subtree,
 };
 use crate::layout_host::DomScanPayload;
 use crate::realm_state::{ensure_realm_from_scope, realm_from_scope};
@@ -799,18 +800,37 @@ pub(crate) fn run_scan_op_native(
     let Some(payload) = payload_opt else {
         return Some(None);
     };
-    if !payload.a.is_empty() {
-        match kind {
-            0 | 1 => {
-                if payload.conn {
+    match kind {
+        0 => {
+            if payload.conn {
+                if !payload.a.is_empty() {
                     wrapper_promote_nids(scope, &payload.a, hint_node);
-                } else if payload.moved_conn {
-                    wrapper_demote_nids(scope, &payload.a);
                 }
+            } else if wrapper_is_in_live_iframe(scope, n0) {
+                wrapper_promote_subtree(scope, n1, hint_node);
+            } else if payload.moved_conn && !payload.a.is_empty() {
+                wrapper_demote_nids(scope, &payload.a);
             }
-            2 => wrapper_demote_nids(scope, &payload.a),
-            _ => {}
         }
+        1 => {
+            if payload.conn {
+                if !payload.a.is_empty() {
+                    wrapper_promote_nids(scope, &payload.a, hint_node);
+                }
+            } else if wrapper_is_in_live_iframe(scope, n1) {
+                wrapper_promote_subtree(scope, n0, hint_node);
+            } else if payload.moved_conn && !payload.a.is_empty() {
+                wrapper_demote_nids(scope, &payload.a);
+            }
+        }
+        2 => {
+            if !payload.a.is_empty() {
+                wrapper_demote_nids(scope, &payload.a);
+            } else {
+                wrapper_demote_subtree_if_iframes(scope, n0);
+            }
+        }
+        _ => {}
     }
     if kind != 3 && !payload.sc.is_empty() {
         super::domcore_sub::enqueue_slotchange_i32s(scope, global, &payload.sc);

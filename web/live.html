@@ -89,20 +89,25 @@
     animation: rip .5s ease-out forwards;
   }
   @keyframes rip { from { transform: scale(.3); opacity: 1; } to { transform: scale(1.6); opacity: 0; } }
+  .gate-box {
+    position: absolute; border: 2px dashed var(--warn); border-radius: 6px;
+    background: rgba(210, 153, 34, 0.08); pointer-events: none; z-index: 4;
+  }
   footer { padding: 4px 12px; color: var(--dim); font-size: 11px; }
   footer a { color: var(--link); text-decoration: none; }
 </style>
 </head>
 <body>
 <header>
-  <div class="logo">agin<span>xbrowser</span> live</div>
+  <div class="logo">dit<span>ing</span> live</div>
   <span class="dot" id="dot"></span>
   <input id="urlbar" type="text" placeholder="https:// — navigate the session here" spellcheck="false">
   <button class="primary" id="go">Go</button>
+  <button id="refresh" title="Refresh frame immediately">Refresh</button>
   <select id="ms" title="Frame poll interval">
-    <option value="5000" selected>0.2 fps</option>
+    <option value="5000">0.2 fps</option>
     <option value="2000">0.5 fps</option>
-    <option value="1000">1 fps</option>
+    <option value="1000" selected>1 fps</option>
     <option value="400">2.5 fps</option>
     <option value="250">4 fps</option>
   </select>
@@ -148,7 +153,8 @@
 //   POST /session/:id/state      {}         → text: url=/title=/viewport=WxH + indexed elements
 //   POST /session/:id/screenshot {}         → {url,width,height,image_base64,format}
 //   POST /session/:id/click_xy   {x,y,button?,click_count?}
-//   POST /session/:id/drag       {from:{x,y}, to:{x,y}}
+//   POST /session/:id/drag       {from:{x,y}, to:{x,y}, points?:[{x,y,delay_ms}]}
+//   GET  /session/:id/challenges            → {needs_human, dom_gates:[{kind,in_iframe,rect,hint}], ...}
 //   POST /session/:id/scroll     {direction,amount}
 //   POST /session/:id/input      {index,text,events}
 // ---------------------------------------------------------------------------
@@ -161,13 +167,13 @@ const $ = (id) => document.getElementById(id);
 
 const state = {
   session: qs.get("session") || "",
-  // hosted-incident 10-14: 1 fps default + a viewer who walks away is a
-  // screenshot firehose nobody looks at. Default 0.2 fps; a hidden tab
-  // stops polling entirely; 2 min without interaction drops to a 10 s
-  // heartbeat (any click/key/wheel restores full rate instantly).
-  ms: Number(qs.get("ms")) || Number($("ms").value) || 5000,
+  // Active default 1 fps so sliders/challenges appear promptly for human
+  // takeover; hidden tabs pause completely, and 2 min without interaction
+  // drops to a 10 s heartbeat (any click/drag/key/wheel restores full rate).
+  ms: Number(qs.get("ms")) || Number($("ms").value) || 1000,
   SLOW_MS: 10000, IDLE_SLOW_AFTER_MS: 120000,
   paused: false, hidden: document.hidden, slow: false, lastInteract: Date.now(),
+  challengeActive: false, challengeGates: [],
   img: $("shot"),
   lastFrameAt: 0, frameMs: null, frames: 0, errStreak: 0,
   natW: 0, natH: 0,
@@ -267,7 +273,9 @@ $("newform").onsubmit = async (ev) => {
 
 // --- live loops ------------------------------------------------------------
 function pollMs() {
-  return state.slow ? state.SLOW_MS : state.ms;
+  if (state.slow) return state.SLOW_MS;
+  if (state.challengeActive) return Math.min(state.ms, 600);
+  return state.ms;
 }
 function startLoops() {
   stopLoops();
@@ -277,13 +285,70 @@ function startLoops() {
     state.pollTimer = setTimeout(tick, pollMs());
   };
   const stick = async () => {
-    if (state.session && !state.paused && !document.hidden) await grabState();
-    state.stateTimer = setTimeout(stick, 3000);
+    if (state.session && !state.paused && !document.hidden) {
+      await Promise.all([grabState(), grabChallenges()]);
+    }
+    state.stateTimer = setTimeout(stick, state.challengeActive ? 1500 : 2500);
   };
   tick(); stick();
 }
 function stopLoops() {
   clearTimeout(state.pollTimer); clearTimeout(state.stateTimer);
+  clearGateOverlays();
+}
+
+function clearGateOverlays() {
+  for (const el of $("stagewrap").querySelectorAll(".gate-box")) el.remove();
+}
+
+function renderGateOverlays() {
+  clearGateOverlays();
+  if (!state.challengeActive || !state.challengeGates.length || !state.natW) return;
+  const wrap = $("stagewrap");
+  const r = state.img.getBoundingClientRect();
+  const wr = wrap.getBoundingClientRect();
+  if (!r.width || !r.height) return;
+  for (const g of state.challengeGates) {
+    if (!Array.isArray(g.rect) || g.rect.length !== 4) continue;
+    const [gx, gy, gw, gh] = g.rect;
+    if (gw < 12 || gh < 12) continue;
+    const box = document.createElement("div");
+    box.className = "gate-box";
+    box.style.left = (r.left - wr.left + wrap.scrollLeft + (gx / state.natW) * r.width) + "px";
+    box.style.top = (r.top - wr.top + wrap.scrollTop + (gy / state.natH) * r.height) + "px";
+    box.style.width = ((gw / state.natW) * r.width) + "px";
+    box.style.height = ((gh / state.natH) * r.height) + "px";
+    wrap.appendChild(box);
+  }
+}
+
+async function grabChallenges() {
+  try {
+    const ch = await (await api(`/session/${encodeURIComponent(state.session)}/challenges`)).json();
+    const active = !!ch.needs_human || (Array.isArray(ch.events) && ch.events.length > 0);
+    const gates = Array.isArray(ch.dom_gates) ? ch.dom_gates : [];
+    const wasActive = state.challengeActive;
+    state.challengeActive = active;
+    state.challengeGates = gates;
+    if (active) {
+      const hasSlider = gates.some((g) => g.kind === "slider");
+      const inIframe = gates.some((g) => g.in_iframe);
+      const label = hasSlider
+        ? (inIframe ? "检测到页面内嵌滑块验证：请直接在下方画面上按住滑块拖动完成验证"
+                    : "检测到滑块验证：请直接在下方画面上按住滑块拖动完成验证")
+        : "检测到页面安全验证：请直接在下方画面上完成人工验证";
+      banner(label, false);
+      renderGateOverlays();
+      if (!wasActive) {
+        updateStats();
+        grabFrame();
+      }
+    } else if (wasActive) {
+      banner("");
+      clearGateOverlays();
+      updateStats();
+    }
+  } catch { /* challenge probe is advisory */ }
 }
 
 async function grabFrame() {
@@ -303,6 +368,7 @@ async function grabFrame() {
     state.lastFrameAt = Date.now();
     $("dot").className = "dot live";
     if (r.url) { const ub = $("urlbar"); if (document.activeElement !== ub) ub.value = r.url; }
+    renderGateOverlays();
     updateStats();
   } catch (e) {
     state.errStreak++;
@@ -344,6 +410,7 @@ function updateStats() {
   const fps = state.frameMs ? (1000 / pollMs()).toFixed(1) : "—";
   $("stats").textContent =
     `${state.frameMs != null ? state.frameMs + "ms/frame" : "…"} · poll ${fps}/s · ${state.frames}f` +
+    (state.challengeActive ? " · 需人工验证" : "") +
     (state.slow ? " · idle-slow" : "") +
     (state.errStreak ? ` · ${state.errStreak} err` : "");
 }
@@ -409,35 +476,36 @@ $("stagewrap").addEventListener("wheel", async (ev) => {
   if (await act("scroll", { direction: dir, amount: 1 })) grabFrame();
 }, { passive: false });
 
-// Touch: single tap = click at the tap point (coordinates only; the engine
-// dispatches the full pointer/mouse event sequence itself).
-state.img.addEventListener("pointerdown", (ev) => {
-  if (ev.pointerType !== "touch") return;
-  const p = toNatural(ev); ripple(ev);
-  const hit = elementAt(p.x, p.y);
-  if (hit) { state.targetIndex = hit.index; $("target").textContent = `[${hit.index}] ${hit.tag}`; }
-  act("click_xy", { x: Math.round(p.x), y: Math.round(p.y) }).then((ok) => { if (ok) grabFrame(); });
-});
-
-// Mouse drag → /session/:id/drag. The slider-captcha takeover (taobao x5
-// punish) needs a real drag; from/to are in the frame's natural CSS-pixel
-// space — the same space click_xy and rect= use — and the engine humanizes
-// the trajectory between the endpoints. Movement under DRAG_MIN_PX is left
-// to the click handler; a finished drag arms suppressClick so the synthetic
-// click at the release point doesn't land as a stray click_xy.
+// Unified mouse & touch drag → /session/:id/drag (with real recorded waypoints).
+// Movement under DRAG_MIN_PX acts as a plain click (mouse falls through to the
+// click handler; touch dispatches click_xy on pointerup). For real drags, every
+// human pointer sample (x, y, dt_ms) is preserved so the engine replays genuine
+// human motion instead of discarding it for a synthetic line.
 const DRAG_MIN_PX = 4;
-let drag = null; // {sx, sy, ex, ey, line}
+const MAX_RECORDED_PTS = 200;
+let drag = null; // {pointerId, pointerType, sx, sy, ex, ey, lastTs, points, line}
 state.img.addEventListener("pointerdown", (ev) => {
-  if (ev.pointerType !== "mouse" || ev.button !== 0) return;
+  if (ev.pointerType === "mouse" && ev.button !== 0) return;
+  if (ev.pointerType !== "mouse" && ev.pointerType !== "touch" && ev.pointerType !== "pen") return;
   const p = toNatural(ev);
-  drag = { sx: p.x, sy: p.y, ex: p.x, ey: p.y, line: null };
+  drag = {
+    pointerId: ev.pointerId, pointerType: ev.pointerType,
+    sx: p.x, sy: p.y, ex: p.x, ey: p.y,
+    lastTs: performance.now(), points: [], line: null,
+  };
   try { state.img.setPointerCapture(ev.pointerId); } catch { /* capture is a nicety */ }
 });
 state.img.addEventListener("pointermove", (ev) => {
-  if (!drag) return;
+  if (!drag || ev.pointerId !== drag.pointerId) return;
   const p = toNatural(ev);
+  const now = performance.now();
+  const dt = Math.max(0, Math.round(now - drag.lastTs));
   drag.ex = p.x; drag.ey = p.y;
   if (Math.hypot(drag.ex - drag.sx, drag.ey - drag.sy) < DRAG_MIN_PX) return;
+  if (drag.points.length < MAX_RECORDED_PTS && (dt >= 12 || drag.points.length === 0)) {
+    drag.points.push({ x: Math.round(p.x * 10) / 10, y: Math.round(p.y * 10) / 10, delay_ms: Math.min(dt, 1000) });
+    drag.lastTs = now;
+  }
   if (!drag.line) {
     drag.line = document.createElement("div");
     drag.line.style.cssText =
@@ -458,14 +526,41 @@ state.img.addEventListener("pointermove", (ev) => {
   drag.line.style.transform = "rotate(" + Math.atan2(ey - sy, ex - sx) + "rad)";
 });
 state.img.addEventListener("pointerup", async (ev) => {
-  if (!drag) return;
+  if (!drag || ev.pointerId !== drag.pointerId) return;
   const d = drag; drag = null;
   if (d.line) d.line.remove();
-  if (Math.hypot(d.ex - d.sx, d.ey - d.sy) < DRAG_MIN_PX) return; // plain click
+  const endP = toNatural(ev);
+  d.ex = endP.x; d.ey = endP.y;
+  if (Math.hypot(d.ex - d.sx, d.ey - d.sy) < DRAG_MIN_PX) {
+    if (d.pointerType === "touch" || d.pointerType === "pen") {
+      ripple(ev);
+      const hit = elementAt(d.ex, d.ey);
+      if (hit) { state.targetIndex = hit.index; $("target").textContent = `[${hit.index}] ${hit.tag}`; }
+      if (await act("click_xy", { x: Math.round(d.ex), y: Math.round(d.ey) })) {
+        grabFrame(); grabChallenges();
+      }
+    }
+    return;
+  }
   state.suppressClick = true;
   ripple(ev);
-  if (await act("drag", { from: { x: Math.round(d.sx), y: Math.round(d.sy) },
-                          to: { x: Math.round(d.ex), y: Math.round(d.ey) } })) grabFrame();
+  const endDt = Math.min(1000, Math.max(0, Math.round(performance.now() - d.lastTs)));
+  const lastPt = d.points[d.points.length - 1];
+  const exR = Math.round(d.ex * 10) / 10;
+  const eyR = Math.round(d.ey * 10) / 10;
+  if (!lastPt || Math.hypot(lastPt.x - exR, lastPt.y - eyR) >= 0.5) {
+    d.points.push({ x: exR, y: eyR, delay_ms: endDt });
+  }
+  const payload = {
+    from: { x: Math.round(d.sx * 10) / 10, y: Math.round(d.sy * 10) / 10 },
+    to: { x: exR, y: eyR },
+    points: d.points,
+  };
+  if (await act("drag", payload)) {
+    grabFrame(); grabChallenges();
+    setTimeout(() => { if (state.session && !state.paused) { grabFrame(); grabChallenges(); } }, 450);
+    setTimeout(() => { if (state.session && !state.paused) { grabFrame(); grabChallenges(); } }, 1400);
+  }
 });
 state.img.addEventListener("pointercancel", () => {
   if (drag && drag.line) drag.line.remove();
@@ -482,8 +577,13 @@ $("go").onclick = async () => {
     // polling if the dormant handler had paused us.
     state.errStreak = 0;
     if (state.paused) { state.paused = false; syncPauseBtn(); }
-    grabFrame(); grabState();
+    grabFrame(); grabState(); grabChallenges();
   }
+};
+$("refresh").onclick = () => {
+  if (!state.session) return;
+  state.lastInteract = Date.now();
+  grabFrame(); grabState(); grabChallenges();
 };
 $("urlbar").addEventListener("keydown", (ev) => { if (ev.key === "Enter") $("go").click(); });
 $("ms").onchange = () => { state.ms = Number($("ms").value); updateStats(); };

@@ -48,6 +48,10 @@ pub(crate) struct DomWrapperTable {
     main_doc_nid: i32,
     main_doc_ct_kind: i8,
     ce_binds_ever: bool,
+    /// Root `NodeId`s of active `_IframeDocument` trees (`_isIframeDocRoot = true`)
+    /// so wrappers inside live iframes stay `Strong` across GC cycles just like
+    /// main-document connected nodes.
+    iframe_roots: HashSet<i32>,
 }
 
 impl Default for DomWrapperTable {
@@ -77,6 +81,7 @@ impl DomWrapperTable {
             main_doc_nid: -1,
             main_doc_ct_kind: -1,
             ce_binds_ever: false,
+            iframe_roots: HashSet::new(),
         }
     }
 
@@ -404,6 +409,16 @@ impl DomWrapperTable {
             .unwrap_or_default()
     }
 
+    #[inline]
+    pub(crate) fn has_iframe_roots(&self) -> bool {
+        !self.iframe_roots.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn is_iframe_root(&self, nid: i32) -> bool {
+        !self.iframe_roots.is_empty() && self.iframe_roots.contains(&nid)
+    }
+
     pub(crate) fn clear(&mut self) {
         self.dense.clear();
         self.overflow.clear();
@@ -421,6 +436,7 @@ impl DomWrapperTable {
         self.main_doc_nid = -1;
         self.main_doc_ct_kind = -1;
         self.ce_binds_ever = false;
+        self.iframe_roots.clear();
         self.pending_gc_flag.set(false);
         if let Ok(mut q) = self.pending_gc.try_borrow_mut() {
             q.clear();
@@ -908,6 +924,137 @@ pub(crate) fn set_cached_ce_binds_ever(scope: &v8::PinScope<'_, '_>) {
     });
 }
 
+fn dom_subtree_root(dom: DirectDom<'_>, nid: i32) -> i32 {
+    let mut root = nid;
+    for _ in 0..100_000 {
+        let p = dom.parent_node(root);
+        if p >= 0 {
+            root = p;
+            continue;
+        }
+        let host = dom.shadow_host_nid(root);
+        if host >= 0 {
+            root = host;
+            continue;
+        }
+        break;
+    }
+    root
+}
+
+fn collect_subtree_nids(dom: DirectDom<'_>, root: i32) -> Vec<i32> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    let mut seen = HashSet::new();
+    while let Some(n) = stack.pop() {
+        if !seen.insert(n) || seen.len() > 200_000 {
+            continue;
+        }
+        out.push(n);
+        let mut c = dom.first_child(n);
+        while c >= 0 {
+            if c == n {
+                break;
+            }
+            stack.push(c);
+            c = dom.next_sibling(c);
+        }
+        let sr = dom.shadow_root_nid(n);
+        if sr >= 0 {
+            stack.push(sr);
+        }
+    }
+    out
+}
+
+/// Set `_isIframeDocRoot` on `node` and keep `DomWrapperTable::iframe_roots`
+/// and wrapper strong/weak promotion in sync so wrappers inside a live
+/// `<iframe>` document (and their event listeners / expandos) cannot be
+/// collected by V8 GC.
+pub(crate) fn set_iframe_doc_root_flag(
+    scope: &mut v8::PinScope<'_, '_>,
+    node: Local<'_, v8::Object>,
+    active: bool,
+) {
+    crate::webidl::core::v8_util::set_prop_bool(scope, node, "_isIframeDocRoot", active);
+    let Some(nid) = super::dom_node_nid(scope, node) else {
+        return;
+    };
+    if nid < 0 {
+        return;
+    }
+    if active {
+        let nids = with_dom_tree_ref(scope, |dom| collect_subtree_nids(dom, nid))
+            .unwrap_or_else(|| vec![nid]);
+        let _ = with_wrappers_ref_mut(scope, |scope, tbl| {
+            let mut t = tbl.borrow_mut();
+            t.iframe_roots.insert(nid);
+            t.promote_nids(scope, &nids, Some((nid, node)));
+            if !t.is_live_ref(nid) {
+                t.insert_strong(scope, nid, node);
+            }
+        });
+    } else {
+        let demote = with_dom_tree_ref(scope, |dom| {
+            if dom.is_connected(nid) {
+                Vec::new()
+            } else {
+                collect_subtree_nids(dom, nid)
+            }
+        })
+        .unwrap_or_default();
+        let _ = with_wrappers_ref_mut(scope, |scope, tbl| {
+            let mut t = tbl.borrow_mut();
+            t.iframe_roots.remove(&nid);
+            if !demote.is_empty() {
+                t.demote_nids(scope, &demote);
+            }
+        });
+    }
+}
+
+#[inline]
+pub(crate) fn wrapper_is_in_live_iframe(scope: &v8::PinScope<'_, '_>, nid: i32) -> bool {
+    if nid < 0 || with_wrappers_ref(scope, |tbl| tbl.borrow().has_iframe_roots()) != Some(true) {
+        return false;
+    }
+    let Some(root) = with_dom_tree_ref(scope, |dom| dom_subtree_root(dom, nid)) else {
+        return false;
+    };
+    with_wrappers_ref(scope, |tbl| tbl.borrow().is_iframe_root(root)) == Some(true)
+}
+
+pub(crate) fn wrapper_promote_subtree(
+    scope: &mut v8::PinScope<'_, '_>,
+    root_nid: i32,
+    hint: Option<(i32, Local<'_, v8::Object>)>,
+) {
+    if root_nid < 0 {
+        return;
+    }
+    let nids = with_dom_tree_ref(scope, |dom| collect_subtree_nids(dom, root_nid))
+        .unwrap_or_else(|| vec![root_nid]);
+    wrapper_promote_nids(scope, &nids, hint);
+}
+
+pub(crate) fn wrapper_demote_subtree_if_iframes(scope: &mut v8::PinScope<'_, '_>, root_nid: i32) {
+    if root_nid < 0 || with_wrappers_ref(scope, |tbl| tbl.borrow().has_iframe_roots()) != Some(true)
+    {
+        return;
+    }
+    let nids = with_dom_tree_ref(scope, |dom| {
+        if dom.is_connected(root_nid) {
+            Vec::new()
+        } else {
+            collect_subtree_nids(dom, root_nid)
+        }
+    })
+    .unwrap_or_default();
+    if !nids.is_empty() {
+        wrapper_demote_nids(scope, &nids);
+    }
+}
+
 pub(crate) fn wrapper_birth(
     scope: &mut v8::PinScope<'_, '_>,
     nid: i32,
@@ -920,8 +1067,18 @@ pub(crate) fn wrapper_birth(
     if should_drain {
         drain_pending_gc(scope);
     }
-    let should_be_weak =
-        with_dom_tree_ref(scope, |dom| dom.is_detached_weak_candidate(nid)).unwrap_or(false);
+    let has_iframes = table.borrow().has_iframe_roots();
+    let (weak_cand, root_nid) = with_dom_tree_ref(scope, |dom| {
+        let cand = dom.is_detached_weak_candidate(nid);
+        let root = if cand && has_iframes {
+            dom_subtree_root(dom, nid)
+        } else {
+            -1
+        };
+        (cand, root)
+    })
+    .unwrap_or((false, -1));
+    let should_be_weak = weak_cand && !(has_iframes && table.borrow().is_iframe_root(root_nid));
     if should_be_weak {
         table.borrow_mut().insert_weak(scope, nid, obj);
     } else {
@@ -1048,7 +1205,7 @@ pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealm
         if !checked_roots.insert(root) {
             continue;
         }
-        if dom.is_connected(root) {
+        if dom.is_connected(root) || state.dom_wrappers.borrow().is_iframe_root(root) {
             continue;
         }
         let any_live = state

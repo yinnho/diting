@@ -292,3 +292,61 @@ fn p0_7_server_timing_utf8_backslash_escape_does_not_panic() {
     assert_eq!(parsed_webidl[0].0, "m");
     assert_eq!(parsed_webidl[0].2, "é");
 }
+
+#[test]
+fn iframe_dom_wrappers_and_listeners_survive_full_gc() {
+    let mut rt = JsRuntime::new();
+    rt.set_dom(diting_dom::parse_html("<html><body></body></html>"));
+    let _ = rt
+        .evaluate(
+            r#"(function() {
+                const f = document.createElement('iframe');
+                f.srcdoc = '<!doctype html><html><body><div id="parsed"></div></body></html>';
+                document.body.appendChild(f);
+                const doc = f.contentDocument;
+                globalThis.__hits = [];
+                doc.getElementById('parsed').addEventListener('ping', function() {
+                    globalThis.__hits.push('parsed:' + this.__tag);
+                });
+                doc.getElementById('parsed').__tag = 'kept1';
+                (function() {
+                    const dyn = doc.createElement('span');
+                    dyn.id = 'dyn';
+                    dyn.__tag = 'kept2';
+                    dyn.addEventListener('ping', function() {
+                        globalThis.__hits.push('dyn:' + this.__tag);
+                    });
+                    doc.body.appendChild(dyn);
+                    const ins = doc.createElement('em');
+                    ins.id = 'ins';
+                    ins.__tag = 'kept3';
+                    ins.addEventListener('ping', function() {
+                        globalThis.__hits.push('ins:' + this.__tag);
+                    });
+                    doc.body.insertBefore(ins, dyn);
+                })();
+                globalThis.__f = f;
+            })()"#,
+        )
+        .expect("setup iframe");
+
+    rt.shrink_heap();
+    rt.shrink_heap();
+
+    let res = rt
+        .evaluate(
+            r#"(function() {
+                const doc = globalThis.__f.contentDocument;
+                doc.getElementById('parsed').dispatchEvent(new Event('ping'));
+                doc.getElementById('dyn').dispatchEvent(new Event('ping'));
+                doc.getElementById('ins').dispatchEvent(new Event('ping'));
+                return globalThis.__hits.join(',');
+            })()"#,
+        )
+        .expect("dispatch after GC");
+    assert_eq!(
+        res.as_str(),
+        Some("parsed:kept1,dyn:kept2,ins:kept3"),
+        "live iframe DOM wrappers, listeners, and expandos must survive full GC"
+    );
+}

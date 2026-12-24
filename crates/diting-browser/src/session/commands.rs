@@ -320,6 +320,16 @@ pub type InspectorHandle = (
     std::sync::Arc<std::sync::atomic::AtomicBool>,
 );
 
+/// One real pointer waypoint supplied by a human takeover client (`/live`)
+/// for `POST /session/:id/drag` so the session replays genuine hand motion
+/// instead of discarding it for a synthetic path.
+#[derive(Clone, Debug)]
+pub struct DragWaypoint {
+    pub x: f64,
+    pub y: f64,
+    pub delay_ms: u64,
+}
+
 pub enum SessionCommand {
     Navigate {
         url: String,
@@ -524,10 +534,9 @@ pub enum SessionCommand {
         click_count: u32,
         reply: oneshot::Sender<Result<String, String>>,
     },
-    /// Press at `from`, glide through `steps` interpolated mousemove events
-    /// (delay_ms between each), release at `to` — drags a marker/canvas
-    /// selection the way a real pointer would, so mousemove-driven widgets
-    /// (AMap markers, drag handles) track every intermediate position.
+    /// Press at `from`, glide through `points` (when non-empty) or `steps`
+    /// interpolated mousemove events (`delay_ms` between each), release at `to`
+    /// — drags a marker/canvas/slider handle the way a real pointer would.
     Drag {
         from_x: f64,
         from_y: f64,
@@ -538,6 +547,10 @@ pub enum SessionCommand {
         /// Humanized trajectory (easing + wobble + timing jitter). `false`
         /// keeps the exact linear interpolation legacy callers/tests assert on.
         humanize: bool,
+        /// Optional recorded pointer trajectory (e.g. from `/live` human drag).
+        /// When non-empty, replayed verbatim (within wall-clock bounds) instead
+        /// of synthesizing a curve between `from` and `to`.
+        points: Vec<DragWaypoint>,
         reply: oneshot::Sender<Result<String, String>>,
     },
     /// Acknowledged by the session thread right before it exits. The closer

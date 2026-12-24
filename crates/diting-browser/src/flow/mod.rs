@@ -362,6 +362,7 @@ async fn exec_step(
                         .and_then(|v| v.as_u64())
                         .unwrap_or(if humanize { 18 } else { 30 }),
                     humanize,
+                    points: vec![],
                     reply,
                 })
                 .await

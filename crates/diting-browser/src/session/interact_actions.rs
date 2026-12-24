@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use diting::diting_js::{NativeMouseEvent, NativeMouseKind};
 use serde_json::Value;
 
-use super::commands::SessionClickResponse;
+use super::commands::{DragWaypoint, SessionClickResponse};
 use super::interact::ElementRefMeta;
 use crate::page::Page;
 
@@ -88,6 +88,7 @@ pub(crate) async fn drag_xy(
     steps: u32,
     delay_ms: u64,
     humanize: bool,
+    points: &[DragWaypoint],
 ) -> Result<(), String> {
     let steps = steps.min(MAX_DRAG_STEPS);
     let delay_ms = delay_ms.min(MAX_DRAG_DELAY_MS);
@@ -108,7 +109,35 @@ pub(crate) async fn drag_xy(
     let started = std::time::Instant::now();
     let max_wall = std::time::Duration::from_millis(MAX_TOTAL_DRAG_MS);
     let mut slept_ms: u64 = 0;
-    if humanize {
+    if !points.is_empty() {
+        for pt in points.iter().take(MAX_DRAG_STEPS as usize) {
+            if started.elapsed() >= max_wall {
+                return Err("drag exceeded 30s wall-clock budget".to_string());
+            }
+            let sleep_for = pt
+                .delay_ms
+                .min(MAX_DRAG_DELAY_MS)
+                .min(MAX_TOTAL_DRAG_MS.saturating_sub(slept_ms));
+            if sleep_for > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(sleep_for)).await;
+                slept_ms = slept_ms.saturating_add(sleep_for);
+            }
+            page.inner
+                .dispatch_mouse_event_native(
+                    NativeMouseEvent {
+                        kind: NativeMouseKind::Move,
+                        x: pt.x,
+                        y: pt.y,
+                        button_code: 0,
+                        buttons: 1,
+                        click_count: 0,
+                        modifiers: 0,
+                    },
+                    crate::page::INTERACTION_EVAL_TIMEOUT,
+                )
+                .map_err(|e| format!("mouse_move: {e}"))?;
+        }
+    } else if humanize {
         let plan = humanized_drag_plan(
             from_x,
             from_y,

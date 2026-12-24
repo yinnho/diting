@@ -428,8 +428,7 @@ fn detach_iframe_doc_child(
     let c_v: Local<v8::Value> = child.into();
     let nl: Local<v8::Value> = v8::null(scope).into();
     if get_prop(scope, doc, "_root").is_some_and(|r| r.strict_equals(c_v)) {
-        let fl = v8::Boolean::new(scope, false);
-        crate::webidl::fetch::blob_form::set_prop(scope, child, "_isIframeDocRoot", fl.into());
+        crate::dom_wrapper::set_iframe_doc_root_flag(scope, child, false);
         crate::webidl::fetch::blob_form::set_prop(scope, child, "_ownerDoc", nl);
         crate::webidl::fetch::blob_form::set_prop(scope, doc, "_root", nl);
         crate::webidl::fetch::blob_form::set_prop(scope, doc, "_head", nl);
@@ -462,8 +461,7 @@ fn attach_iframe_doc_child(
         crate::webidl::fetch::blob_form::set_prop(scope, doc, "_doctype", c_v);
         crate::webidl::core::v8_util::owner_doc_set(scope, global, c_v, doc.into());
     } else if ct == 1 {
-        let tr = v8::Boolean::new(scope, true);
-        crate::webidl::fetch::blob_form::set_prop(scope, child, "_isIframeDocRoot", tr.into());
+        crate::dom_wrapper::set_iframe_doc_root_flag(scope, child, true);
         crate::webidl::fetch::blob_form::set_prop(scope, child, "_ownerDoc", doc.into());
         crate::webidl::fetch::blob_form::set_prop(scope, doc, "_root", c_v);
         let mut head_v: Local<v8::Value> = v8::null(scope).into();

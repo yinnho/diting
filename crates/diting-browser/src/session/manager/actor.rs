@@ -761,7 +761,7 @@ pub(crate) async fn run_session_actor_task(
                         SessionCommand::Input { index, text, full_events, reply } => actor.on_input(index, text, full_events, reply).await,
                         SessionCommand::SetFiles { selector, files, reply } => actor.on_set_files(selector, files, reply).await,
                         SessionCommand::ClickXY { x, y, button, click_count, reply } => actor.on_click_xy(x, y, button, click_count, reply).await,
-                        SessionCommand::Drag { from_x, from_y, to_x, to_y, steps, delay_ms, humanize, reply } => actor.on_drag(from_x, from_y, to_x, to_y, steps, delay_ms, humanize, reply).await,
+                        SessionCommand::Drag { from_x, from_y, to_x, to_y, steps, delay_ms, humanize, points, reply } => actor.on_drag(from_x, from_y, to_x, to_y, steps, delay_ms, humanize, points, reply).await,
                         SessionCommand::Scroll { direction, amount, reply } => actor.on_scroll(direction, amount, reply).await,
                         SessionCommand::Viewport { width, height, mobile, reply } => actor.on_viewport(width, height, mobile, reply).await,
                         SessionCommand::Eval { script, timeout_ms, reply } => actor.on_eval(script, timeout_ms, false, reply).await,
@@ -1324,6 +1324,7 @@ impl SessionActor {
         steps: u32,
         delay_ms: u64,
         humanize: bool,
+        points: Vec<super::super::commands::DragWaypoint>,
         reply: oneshot::Sender<Result<String, String>>,
     ) {
         let Self {
@@ -1334,25 +1335,33 @@ impl SessionActor {
         } = self;
         let steps = steps.clamp(1, 200);
         let delay_ms = delay_ms.min(1000);
+        let replayed = points.len();
         let result = match crate::rate::check_page_budget(*pages_loaded) {
             Err(reason) => Err(reason),
             Ok(()) => {
                 let before = page.url();
-                match drag_xy(page, from_x, from_y, to_x, to_y, steps, delay_ms, humanize).await {
+                match drag_xy(
+                    page, from_x, from_y, to_x, to_y, steps, delay_ms, humanize, &points,
+                )
+                .await
+                {
                     Err(stage) => Err(format!("drag dispatch incomplete: {stage}")),
                     Ok(()) => {
                         let _ = page.process_pending_navigation().await;
                         if page.url() != before {
                             *pages_loaded += 1;
                         }
-                        Ok(serde_json::json!({
+                        let mut body = serde_json::json!({
                             "url": page.url(),
                             "from": {"x": from_x, "y": from_y},
                             "to": {"x": to_x, "y": to_y},
-                            "steps": steps,
+                            "steps": if replayed > 0 { replayed as u32 } else { steps },
                             "humanized": humanize,
-                        })
-                        .to_string())
+                        });
+                        if replayed > 0 {
+                            body["replayed_points"] = serde_json::json!(replayed);
+                        }
+                        Ok(body.to_string())
                     }
                 }
             }

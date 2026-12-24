@@ -3868,6 +3868,7 @@ async fn click_xy_and_drag_fire_mouse_chain() {
             steps: 10,
             delay_ms: 0,
             humanize: false,
+            points: vec![],
             reply,
         })
         .await
@@ -3938,6 +3939,7 @@ async fn mouse_chain_before_first_layout_does_not_fault() {
         steps: 4,
         delay_ms: 0,
         humanize: false,
+        points: vec![],
         reply,
     })
     .await
@@ -4043,6 +4045,7 @@ async fn drag_follows_pointer_capture_slider() {
             steps: 10,
             delay_ms: 0,
             humanize: false,
+            points: vec![],
             reply,
         })
         .await
@@ -4242,6 +4245,7 @@ async fn humanized_drag_lands_exact_and_wobbles() {
             steps: 24,
             delay_ms: 0,
             humanize: true,
+            points: vec![],
             reply,
         })
         .await
@@ -7358,4 +7362,362 @@ async fn ordinary_fetch_progresses_on_bg_runtime_while_v8_thread_spins() {
 
     let _ = mgr.close_and_wait(&sid).await;
     server.abort();
+}
+
+/// Real human-takeover slider inside an `<iframe>` using `setPointerCapture` +
+/// recorded pointer waypoints (`points`): verifies child-realm pointer capture
+/// resolves against the top-level capture map, captured `pointermove`/`pointerup`
+/// coordinates are mapped into iframe-local `clientX`/`clientY` (even when the
+/// pointer drifts vertically outside the iframe), and `screenX`/`movementX` are
+/// populated on every step.
+#[tokio::test]
+async fn drag_follows_pointer_capture_slider_inside_iframe() {
+    let _net = crate::server::test_util::net_env_guard();
+    let (port, _hits) = crate::server::test_util::recording_server(&[
+        (
+            "GET /host",
+            "<html><body style=\"margin:0\">\
+             <iframe id=\"f\" src=\"/inner\" style=\"position:absolute;left:100px;top:80px;width:360px;height:120px;border:0\"></iframe>\
+             </body></html>",
+        ),
+        (
+            "GET /inner",
+            "<html><body style=\"margin:0\">\
+             <div id=\"track\" style=\"position:absolute;left:20px;top:30px;width:300px;height:40px;background:#eee\">\
+               <div id=\"handle\" style=\"position:absolute;left:0;top:0;width:44px;height:40px;background:#4a7\"></div>\
+             </div>\
+             <script>\
+             var handle = document.getElementById('handle');\
+             var startX = 0, moved = 0, gotCap = false, lostCap = false;\
+             var clientXs = [], screenXs = [], moveXs = [];\
+             handle.addEventListener('gotpointercapture', function(){ gotCap = true; });\
+             handle.addEventListener('lostpointercapture', function(){ lostCap = true; });\
+             handle.addEventListener('pointerdown', function(e){\
+                 handle.setPointerCapture(e.pointerId);\
+                 startX = e.clientX;\
+                 clientXs.push(Math.round(e.clientX));\
+                 screenXs.push(Math.round(e.screenX));\
+             });\
+             handle.addEventListener('pointermove', function(e){\
+                 if (!handle.hasPointerCapture(e.pointerId)) return;\
+                 moved = Math.max(0, Math.min(256, e.clientX - startX));\
+                 handle.style.transform = 'translateX(' + moved + 'px)';\
+                 clientXs.push(Math.round(e.clientX));\
+                 screenXs.push(Math.round(e.screenX));\
+                 moveXs.push(e.movementX);\
+             });\
+             handle.addEventListener('pointerup', function(e){\
+                 handle.releasePointerCapture(e.pointerId);\
+                 window.__res = { moved: Math.round(moved), gotCap: gotCap, lostCap: lostCap, clientXs: clientXs, screenXs: screenXs, moveXs: moveXs };\
+             });\
+             </script>\
+             </body></html>",
+        ),
+    ]);
+
+    let mut mgr = SessionManager::new();
+    let sid = mgr.create(
+        Some(&format!("http://127.0.0.1:{port}/host")),
+        false,
+        vec![],
+        None,
+        None,
+        None,
+        false,
+        false,
+        None,
+    );
+
+    // Top-level handle center is at (100+20+22=142, 80+30+20=130).
+    // Waypoint #2 intentionally drifts to y=240 (outside the 80..200 iframe box)
+    // to prove pointer capture keeps delivering iframe-local coordinates.
+    let waypoints = vec![
+        super::DragWaypoint {
+            x: 192.0,
+            y: 132.0,
+            delay_ms: 0,
+        },
+        super::DragWaypoint {
+            x: 262.0,
+            y: 240.0,
+            delay_ms: 0,
+        },
+        super::DragWaypoint {
+            x: 362.0,
+            y: 129.0,
+            delay_ms: 0,
+        },
+    ];
+    let out = mgr
+        .send(&sid, |reply| SessionCommand::Drag {
+            from_x: 142.0,
+            from_y: 130.0,
+            to_x: 362.0,
+            to_y: 130.0,
+            steps: 10,
+            delay_ms: 0,
+            humanize: true,
+            points: waypoints,
+            reply,
+        })
+        .await
+        .unwrap();
+    let drag_json: Value = serde_json::from_str(&out).expect("drag JSON");
+    assert_eq!(drag_json["replayed_points"], 3);
+
+    let res = mgr
+        .send(&sid, |reply| SessionCommand::Eval {
+            script: "JSON.stringify(document.getElementById('f').contentWindow.__res)".to_string(),
+            timeout_ms: None,
+            reply,
+        })
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_str(res.as_str().expect("res str")).expect("res json");
+    assert_eq!(
+        v["gotCap"], true,
+        "gotpointercapture must fire inside iframe: {v}"
+    );
+    assert_eq!(
+        v["lostCap"], true,
+        "lostpointercapture must fire inside iframe: {v}"
+    );
+    assert_eq!(
+        v["moved"], 220,
+        "slider must track full 220px drag inside iframe: {v}"
+    );
+    // First clientX must be iframe-local (~42), NOT top-level (142).
+    assert_eq!(
+        v["clientXs"][0], 42,
+        "down clientX must be iframe-local: {v}"
+    );
+    assert_eq!(
+        v["clientXs"][3], 262,
+        "final move clientX must be iframe-local: {v}"
+    );
+    // screenX tracks top-level coordinates (>= 142).
+    assert!(
+        v["screenXs"][0].as_i64().unwrap_or(0) >= 142,
+        "screenX must reflect top-level screen coordinate: {v}"
+    );
+    // movementX must be positive on every rightward move step.
+    let move_xs = v["moveXs"].as_array().expect("moveXs array");
+    assert_eq!(move_xs.len(), 3, "all 3 real waypoints replayed: {v}");
+    assert!(
+        move_xs.iter().all(|m| m.as_i64().unwrap_or(0) > 0),
+        "movementX must be positive on rightward moves: {v}"
+    );
+
+    assert!(mgr.close_and_wait(&sid).await);
+}
+
+/// Classic slider inside an `<iframe>` that listens to `mousedown` on the handle
+/// and `mousemove`/`mouseup` on `document` WITHOUT calling `setPointerCapture`:
+/// dragging horizontally while drifting vertically outside the iframe must still
+/// keep delivering `mousemove` and `mouseup` inside the iframe document.
+#[tokio::test]
+async fn drag_keeps_implicit_iframe_capture_without_set_pointer_capture() {
+    let _net = crate::server::test_util::net_env_guard();
+    let (port, _hits) = crate::server::test_util::recording_server(&[
+        (
+            "GET /host",
+            "<html><body style=\"margin:0\">\
+             <iframe id=\"f\" src=\"/classic\" style=\"position:absolute;left:80px;top:60px;width:340px;height:100px;border:0\"></iframe>\
+             <script>window.__parentUps = 0; window.addEventListener('mouseup', function(){ window.__parentUps++; });</script>\
+             </body></html>",
+        ),
+        (
+            "GET /classic",
+            "<html><body style=\"margin:0\">\
+             <div id=\"nc_1_n1z\" style=\"position:absolute;left:10px;top:20px;width:40px;height:40px;background:#4a7\"></div>\
+             <script>\
+             var dragging = false, startX = 0, lastDx = 0, ended = false, winMoves = 0, winUps = 0, efpId = '';\
+             window.__classic = { dx: 0, ended: false, winMoves: 0, winUps: 0, efpId: '' };\
+             document.getElementById('nc_1_n1z').addEventListener('mousedown', function(e){\
+                 dragging = true; startX = e.clientX;\
+                 var hit = document.elementFromPoint(30, 40);\
+                 efpId = hit ? hit.id : '';\
+             });\
+             window.addEventListener('mousemove', function(e){\
+                 if (!dragging) return; winMoves++; lastDx = Math.round(e.clientX - startX);\
+             });\
+             window.addEventListener('mouseup', function(e){\
+                 if (!dragging) return; dragging = false; ended = true; winUps++;\
+                 lastDx = Math.round(e.clientX - startX);\
+                 window.__classic = { dx: lastDx, ended: ended, winMoves: winMoves, winUps: winUps, efpId: efpId };\
+             });\
+             </script>\
+             </body></html>",
+        ),
+    ]);
+
+    let mut mgr = SessionManager::new();
+    let sid = mgr.create(
+        Some(&format!("http://127.0.0.1:{port}/host")),
+        false,
+        vec![],
+        None,
+        None,
+        None,
+        false,
+        false,
+        None,
+    );
+
+    // Handle center at top-level (80+30=110, 60+40=100); drift way outside iframe (y=250).
+    let waypoints = vec![
+        super::DragWaypoint {
+            x: 200.0,
+            y: 250.0,
+            delay_ms: 0,
+        },
+        super::DragWaypoint {
+            x: 310.0,
+            y: 250.0,
+            delay_ms: 0,
+        },
+    ];
+    mgr.send(&sid, |reply| SessionCommand::Drag {
+        from_x: 110.0,
+        from_y: 100.0,
+        to_x: 310.0,
+        to_y: 250.0,
+        steps: 5,
+        delay_ms: 0,
+        humanize: false,
+        points: waypoints,
+        reply,
+    })
+    .await
+    .unwrap();
+
+    let res = mgr
+        .send(&sid, |reply| SessionCommand::Eval {
+            script: "JSON.stringify({ classic: document.getElementById('f').contentWindow.__classic, parentUps: window.__parentUps })"
+                .to_string(),
+            timeout_ms: None,
+            reply,
+        })
+        .await
+        .unwrap();
+    let outer: Value =
+        serde_json::from_str(res.as_str().expect("classic str")).expect("classic json");
+    let v = &outer["classic"];
+    assert_eq!(
+        v["ended"], true,
+        "mouseup must bubble to iframe.contentWindow even after drift: {outer}"
+    );
+    assert_eq!(
+        v["dx"], 200,
+        "full 200px drag must register inside iframe: {outer}"
+    );
+    assert_eq!(
+        v["winMoves"], 2,
+        "both mousemove waypoints must bubble to iframe.contentWindow: {outer}"
+    );
+    assert_eq!(
+        v["winUps"], 1,
+        "mouseup must bubble to iframe.contentWindow: {outer}"
+    );
+    assert_eq!(
+        v["efpId"], "nc_1_n1z",
+        "elementFromPoint inside iframe mousedown handler must hit-test iframe doc: {outer}"
+    );
+    assert_eq!(
+        outer["parentUps"], 0,
+        "iframe mouseup must not leak to parent window: {outer}"
+    );
+
+    assert!(mgr.close_and_wait(&sid).await);
+}
+
+/// `/session/:id/challenges` must promptly surface visible DOM slider gates
+/// (including inside iframes) with `needs_human: true` and `/live?session=...`
+/// handoff even when no private `DITING_RISK_SIGNALS` table is configured.
+#[tokio::test]
+async fn challenges_surfaces_visible_dom_slider_in_iframe_without_private_signals() {
+    let _net = crate::server::test_util::net_env_guard();
+    let (port, _hits) = crate::server::test_util::recording_server(&[
+        (
+            "GET /clean",
+            "<html><head><title>Normal Product</title></head><body><h1>Item</h1></body></html>",
+        ),
+        (
+            "GET /walled",
+            "<html><head><title>Verify</title></head><body style=\"margin:0\">\
+             <iframe src=\"/gate\" style=\"position:absolute;left:40px;top:50px;width:360px;height:140px;border:0\"></iframe>\
+             </body></html>",
+        ),
+        (
+            "GET /gate",
+            "<html><body style=\"margin:0\">\
+             <div id=\"nc_1_wrapper\" style=\"position:absolute;left:10px;top:20px;width:300px;height:44px\">\
+               请按住滑块，拖动到最右边\
+             </div>\
+             </body></html>",
+        ),
+    ]);
+
+    let mut mgr = SessionManager::new();
+    let sid = mgr.create(
+        Some(&format!("http://127.0.0.1:{port}/clean")),
+        false,
+        vec![],
+        None,
+        None,
+        None,
+        false,
+        false,
+        None,
+    );
+
+    let clean_raw = mgr
+        .send(&sid, |reply| SessionCommand::Challenges { reply })
+        .await
+        .unwrap();
+    let clean_v: Value = serde_json::from_str(&clean_raw).expect("clean JSON");
+    assert_eq!(
+        clean_v["needs_human"], false,
+        "clean page must not alert: {clean_v}"
+    );
+    assert_eq!(clean_v["dom_gates"].as_array().map(Vec::len), Some(0));
+
+    mgr.send(&sid, |reply| SessionCommand::Navigate {
+        url: format!("http://127.0.0.1:{port}/walled"),
+        wait_until: Some(diting::diting_browser::lifecycle::WaitUntil::Load),
+        reply,
+    })
+    .await
+    .unwrap();
+
+    let walled_raw = mgr
+        .send(&sid, |reply| SessionCommand::Challenges { reply })
+        .await
+        .unwrap();
+    let walled_v: Value = serde_json::from_str(&walled_raw).expect("walled JSON");
+    assert_eq!(
+        walled_v["needs_human"], true,
+        "iframe slider must surface: {walled_v}"
+    );
+    assert!(
+        walled_v["handoff"]
+            .as_str()
+            .is_some_and(|h| h.contains(&format!("/live?session={sid}"))),
+        "handoff must link to /live: {walled_v}"
+    );
+    let gates = walled_v["dom_gates"].as_array().expect("dom_gates array");
+    assert!(
+        gates
+            .iter()
+            .any(|g| g["kind"] == "slider" && g["in_iframe"] == true),
+        "must detect slider inside iframe: {walled_v}"
+    );
+    assert!(
+        gates
+            .iter()
+            .any(|g| g["rect"] == serde_json::json!([50, 70, 300, 44])),
+        "iframe slider rect must be mapped to top-level viewport coords (40+10, 50+20): {walled_v}"
+    );
+
+    assert!(mgr.close_and_wait(&sid).await);
 }

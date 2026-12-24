@@ -1,0 +1,222 @@
+//! Pointer/mouse event construction and iframe-aware drag target resolution,
+//! split from `native_mouse.rs` to keep the mouse dispatcher concise.
+
+use v8::Local;
+
+use super::native_interact::mark_trusted;
+use super::native_mouse::{ancestor_iframes, get_native_ctor, map_to_el_frame};
+use super::subresource_boot::{get_obj, get_prop, s_val, set_prop};
+
+/// Screen-space coordinates and per-move deltas shared by `PointerEvent` and
+/// `MouseEvent` instances dispatched for a single pointer action.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct MouseEventCoords {
+    pub(super) client_x: f64,
+    pub(super) client_y: f64,
+    pub(super) screen_x: f64,
+    pub(super) screen_y: f64,
+    pub(super) movement_x: i32,
+    pub(super) movement_y: i32,
+}
+
+impl MouseEventCoords {
+    pub(super) fn new(
+        client_x: f64,
+        client_y: f64,
+        screen: (f64, f64),
+        movement: (i32, i32),
+    ) -> Self {
+        Self {
+            client_x,
+            client_y,
+            screen_x: screen.0,
+            screen_y: screen.1,
+            movement_x: movement.0,
+            movement_y: movement.1,
+        }
+    }
+}
+
+/// Derive `screenX` / `screenY` from top-level viewport coordinates `(top_x, top_y)`
+/// plus the top window's screen origin and chrome height (`outerHeight - innerHeight`).
+pub(super) fn compute_screen_xy(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    top_x: f64,
+    top_y: f64,
+) -> (f64, f64) {
+    let win_sx = get_prop(scope, global, "screenX")
+        .and_then(|v| v.number_value(scope))
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let win_sy = get_prop(scope, global, "screenY")
+        .and_then(|v| v.number_value(scope))
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let inner_h = get_prop(scope, global, "innerHeight")
+        .and_then(|v| v.number_value(scope))
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let outer_h = get_prop(scope, global, "outerHeight")
+        .and_then(|v| v.number_value(scope))
+        .filter(|v| v.is_finite())
+        .unwrap_or(inner_h);
+    let chrome_y = (outer_h - inner_h).max(0.0);
+    (win_sx + top_x, win_sy + chrome_y + top_y)
+}
+
+/// Update top-level pointer position and return `(movementX, movementY)`.
+/// Only `mousemove` / `pointermove` carries a non-zero delta per UI Events spec.
+pub(super) fn track_movement_xy(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    top_x: f64,
+    top_y: f64,
+    is_move: bool,
+) -> (i32, i32) {
+    let delta = if is_move {
+        diting_webidl::global_priv_get(scope, global, b"diting#g:lastMouseXY")
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            .map(|arr| {
+                let px = arr
+                    .get_index(scope, 0)
+                    .and_then(|v| v.number_value(scope))
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(top_x);
+                let py = arr
+                    .get_index(scope, 1)
+                    .and_then(|v| v.number_value(scope))
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(top_y);
+                ((top_x - px).round() as i32, (top_y - py).round() as i32)
+            })
+            .unwrap_or((0, 0))
+    } else {
+        (0, 0)
+    };
+    let next = v8::Array::new(scope, 2);
+    let nx = v8::Number::new(scope, top_x);
+    let ny = v8::Number::new(scope, top_y);
+    next.set_index(scope, 0, nx.into());
+    next.set_index(scope, 1, ny.into());
+    diting_webidl::global_priv_set(scope, global, b"diting#g:lastMouseXY", next.into());
+    delta
+}
+
+/// Keep active drags that began inside an `<iframe>` routed to that iframe's
+/// document even when the pointer drifts outside the iframe's bounding box
+/// (matching Chromium's implicit iframe mouse capture while buttons are held).
+pub(super) fn resolve_iframe_drag_target<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    hit: Option<(Local<'s, v8::Object>, f64, f64)>,
+    top_x: f64,
+    top_y: f64,
+) -> Option<(Local<'s, v8::Object>, f64, f64)> {
+    let md = get_obj(scope, global, "__diting_mouse_down")?;
+    let down_target = get_obj(scope, md, "target")?;
+    if !get_prop(scope, down_target, "isConnected").is_some_and(|v| !v.is_false()) {
+        return hit;
+    }
+    if ancestor_iframes(scope, down_target).is_empty() {
+        return hit;
+    }
+    let down_doc = get_obj(scope, down_target, "ownerDocument");
+    let hit_same_doc = match (&hit, &down_doc) {
+        (Some((he, _, _)), Some(dd)) => {
+            he.same_value((*dd).into())
+                || get_obj(scope, *he, "ownerDocument")
+                    .is_some_and(|hd| hd.same_value((*dd).into()))
+        }
+        _ => false,
+    };
+    if hit_same_doc {
+        return hit;
+    }
+    let (ix, iy) = map_to_el_frame(scope, global, down_target, top_x, top_y);
+    Some((down_target, ix, iy))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_pointer_or_mouse_ev<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    is_pointer: bool,
+    kind: &str,
+    bubbles: bool,
+    cancelable: bool,
+    composed: bool,
+    win: Local<'_, v8::Object>,
+    coords: MouseEventCoords,
+    button: u8,
+    buttons: u64,
+    detail: u64,
+    modifiers: u64,
+    related: Option<Local<'_, v8::Object>>,
+) -> Option<Local<'s, v8::Object>> {
+    let ctor = get_native_ctor(
+        scope,
+        global,
+        if is_pointer {
+            "PointerEvent"
+        } else {
+            "MouseEvent"
+        },
+    )?;
+    let init = v8::Object::new(scope);
+    let b_v = v8::Boolean::new(scope, bubbles);
+    let c_v = v8::Boolean::new(scope, cancelable);
+    set_prop(scope, init, "bubbles", b_v.into());
+    set_prop(scope, init, "cancelable", c_v.into());
+    if composed {
+        let comp_v = v8::Boolean::new(scope, true);
+        set_prop(scope, init, "composed", comp_v.into());
+    }
+    set_prop(scope, init, "view", win.into());
+    let xv = v8::Number::new(scope, coords.client_x);
+    let yv = v8::Number::new(scope, coords.client_y);
+    let sxv = v8::Number::new(scope, coords.screen_x);
+    let syv = v8::Number::new(scope, coords.screen_y);
+    let mxv = v8::Integer::new(scope, coords.movement_x);
+    let myv = v8::Integer::new(scope, coords.movement_y);
+    let btn_v = v8::Integer::new(scope, button as i32);
+    let btns_v = v8::Integer::new(scope, buttons as i32);
+    set_prop(scope, init, "clientX", xv.into());
+    set_prop(scope, init, "clientY", yv.into());
+    set_prop(scope, init, "screenX", sxv.into());
+    set_prop(scope, init, "screenY", syv.into());
+    set_prop(scope, init, "movementX", mxv.into());
+    set_prop(scope, init, "movementY", myv.into());
+    set_prop(scope, init, "button", btn_v.into());
+    set_prop(scope, init, "buttons", btns_v.into());
+    let alt_v = v8::Boolean::new(scope, modifiers & 1 != 0);
+    let ctrl_v = v8::Boolean::new(scope, modifiers & 2 != 0);
+    let meta_v = v8::Boolean::new(scope, modifiers & 4 != 0);
+    let shift_v = v8::Boolean::new(scope, modifiers & 8 != 0);
+    set_prop(scope, init, "altKey", alt_v.into());
+    set_prop(scope, init, "ctrlKey", ctrl_v.into());
+    set_prop(scope, init, "metaKey", meta_v.into());
+    set_prop(scope, init, "shiftKey", shift_v.into());
+    if is_pointer {
+        let pid_v = v8::Integer::new(scope, 1);
+        let ptype_v = s_val(scope, "mouse");
+        let prim_v = v8::Boolean::new(scope, true);
+        let press_v = v8::Number::new(scope, if buttons != 0 { 0.5 } else { 0.0 });
+        let one_v = v8::Integer::new(scope, 1);
+        set_prop(scope, init, "pointerId", pid_v.into());
+        set_prop(scope, init, "pointerType", ptype_v.into());
+        set_prop(scope, init, "isPrimary", prim_v.into());
+        set_prop(scope, init, "pressure", press_v.into());
+        set_prop(scope, init, "width", one_v.into());
+        set_prop(scope, init, "height", one_v.into());
+    } else {
+        let det_v = v8::Integer::new(scope, detail as i32);
+        set_prop(scope, init, "detail", det_v.into());
+    }
+    if let Some(rt) = related {
+        set_prop(scope, init, "relatedTarget", rt.into());
+    }
+    let kv = s_val(scope, kind);
+    let ev = ctor.new_instance(scope, &[kv.into(), init.into()])?;
+    Some(mark_trusted(scope, global, ev))
+}

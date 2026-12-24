@@ -347,6 +347,14 @@ webidl_cb!(fn cb_pointer_event_ctor(scope, args, mut rv) -> Option<()> {
     rv.set(inst.into());
 });
 
+fn ptr_cap_top_global<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+) -> Local<'s, v8::Object> {
+    crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+        .unwrap_or(global)
+}
+
 fn dispatch_pointer_capture_ev(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -355,10 +363,15 @@ fn dispatch_pointer_capture_ev(
     id: Local<'_, v8::Value>,
 ) {
     v8::tc_scope!(let tc, scope);
-    if let Some(pe_ctor) = prop_fn(tc, global, "PointerEvent") {
+    let g_loc = Local::new(tc, global);
+    let top_global = ptr_cap_top_global(tc, g_loc);
+    if let Some(pe_ctor) = prop_fn(tc, top_global, "PointerEvent") {
         let t = v8_str(tc, ev_type);
         let init = v8::Object::new(tc);
+        let tv = v8::Boolean::new(tc, true);
         set_prop(tc, init, "pointerId", id);
+        set_prop(tc, init, "bubbles", tv.into());
+        set_prop(tc, init, "composed", tv.into());
         if let Some(ev) = pe_ctor.new_instance(tc, &[t.into(), init.into()]) {
             let _ = call_method(tc, el, "dispatchEvent", &[ev.into()]);
         }
@@ -369,7 +382,8 @@ fn dispatch_pointer_capture_ev(
 }
 
 webidl_cb!(fn cb_ptr_cap_for(scope, global, args, mut rv) {
-    let Some(map) = priv_get_map(scope, global, b"diting#s:ptr_caps") else {
+    let top = ptr_cap_top_global(scope, global);
+    let Some(map) = priv_get_map(scope, top, b"diting#s:ptr_caps") else {
         rv.set_null();
         return;
     };
@@ -391,12 +405,13 @@ webidl_cb!(fn cb_ptr_cap_for(scope, global, args, mut rv) {
 });
 
 webidl_cb!(fn cb_ptr_cap_release(scope, global, args) -> Option<()> {
-    let map = priv_get_map(scope, global, b"diting#s:ptr_caps")?;
+    let top = ptr_cap_top_global(scope, global);
+    let map = priv_get_map(scope, top, b"diting#s:ptr_caps")?;
     let id = args.get(0);
     let el_v = map.get(scope, id)?;
     let el = as_obj(el_v)?;
     let _ = map.delete(scope, id);
-    dispatch_pointer_capture_ev(scope, global, el, "lostpointercapture", id);
+    dispatch_pointer_capture_ev(scope, top, el, "lostpointercapture", id);
 });
 
 webidl_cb!(fn cb_el_set_ptr_cap(scope, args) -> Option<()> {
@@ -410,11 +425,12 @@ webidl_cb!(fn cb_el_set_ptr_cap(scope, args) -> Option<()> {
         return None;
     }
     let global = scope.get_current_context().global(scope);
-    let map = priv_get_map(scope, global, b"diting#s:ptr_caps")?;
+    let top = ptr_cap_top_global(scope, global);
+    let map = priv_get_map(scope, top, b"diting#s:ptr_caps")?;
     let id = args.get(0);
     let this = args.this();
     let _ = map.set(scope, id, this.into());
-    dispatch_pointer_capture_ev(scope, global, this, "gotpointercapture", id);
+    dispatch_pointer_capture_ev(scope, top, this, "gotpointercapture", id);
 });
 
 webidl_cb!(fn cb_el_release_ptr_cap(scope, args) -> Option<()> {
@@ -428,7 +444,8 @@ webidl_cb!(fn cb_el_release_ptr_cap(scope, args) -> Option<()> {
         return None;
     }
     let global = scope.get_current_context().global(scope);
-    let map = priv_get_map(scope, global, b"diting#s:ptr_caps")?;
+    let top = ptr_cap_top_global(scope, global);
+    let map = priv_get_map(scope, top, b"diting#s:ptr_caps")?;
     let id = args.get(0);
     if map
         .get(scope, id)
@@ -436,7 +453,7 @@ webidl_cb!(fn cb_el_release_ptr_cap(scope, args) -> Option<()> {
     {
         let _ = crate::webidl::core::v8_util::priv_call(
             scope,
-            global,
+            top,
             b"diting#g:pointerCaptureRelease",
             &[id],
         );
@@ -454,7 +471,8 @@ webidl_cb!(fn cb_el_has_ptr_cap(scope, args, mut rv) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    let has = priv_get_map(scope, global, b"diting#s:ptr_caps")
+    let top = ptr_cap_top_global(scope, global);
+    let has = priv_get_map(scope, top, b"diting#s:ptr_caps")
         .and_then(|map| map.get(scope, args.get(0)))
         .is_some_and(|v| v.strict_equals(args.this().into()));
     rv.set_bool(has);
@@ -868,7 +886,9 @@ pub(crate) fn has_active_pointer_captures(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> bool {
-    priv_get_map(scope, global, b"diting#s:ptr_caps").is_some_and(|m| m.size() > 0)
+    let g_loc = Local::new(scope, global);
+    let top = ptr_cap_top_global(scope, g_loc);
+    priv_get_map(scope, top, b"diting#s:ptr_caps").is_some_and(|m| m.size() > 0)
 }
 
 pub(crate) fn release_pointer_capture_subtree(
@@ -876,7 +896,9 @@ pub(crate) fn release_pointer_capture_subtree(
     global: Local<'_, v8::Object>,
     root: Local<'_, v8::Object>,
 ) {
-    let Some(map) = priv_get_map(scope, global, b"diting#s:ptr_caps") else {
+    let g_loc = Local::new(scope, global);
+    let top = ptr_cap_top_global(scope, g_loc);
+    let Some(map) = priv_get_map(scope, top, b"diting#s:ptr_caps") else {
         return;
     };
     if map.size() == 0 {
@@ -899,7 +921,7 @@ pub(crate) fn release_pointer_capture_subtree(
     for pid in to_release {
         let _ = crate::webidl::core::v8_util::priv_call(
             scope,
-            global,
+            top,
             b"diting#g:pointerCaptureRelease",
             &[pid],
         );

@@ -514,6 +514,84 @@ impl SessionActor {
     }
 
     pub(super) async fn on_challenges(&mut self, reply: oneshot::Sender<Result<String, String>>) {
+        // Generic, site-agnostic DOM probe across the main document and
+        // live same-process iframes so visible human-verification widgets
+        // (sliders / CAPTCHAs) surface promptly for `/live` takeover even
+        // when no private `DITING_RISK_SIGNALS` table is configured.
+        const DOM_CHALLENGE_PROBE: &str = r#"(function(){
+          var out = [];
+          var seen = {};
+          function pushGate(kind, inIframe, rect, hint) {
+            if (out.length >= 6) return;
+            var key = kind + '|' + (inIframe ? 1 : 0) + '|' + String(hint).slice(0, 60);
+            if (seen[key]) return;
+            seen[key] = 1;
+            out.push({ kind: kind, in_iframe: !!inIframe, rect: rect, hint: String(hint).trim().slice(0, 120) });
+          }
+          function visRect(el, offX, offY) {
+            try {
+              var cs = getComputedStyle(el);
+              if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0)) return null;
+              var r = el.getBoundingClientRect();
+              if (!r || r.width < 12 || r.height < 12) return null;
+              return [Math.round(r.left + offX), Math.round(r.top + offY), Math.round(r.width), Math.round(r.height)];
+            } catch (e) { return null; }
+          }
+          var SLIDER_SEL = '[id*="nc_1"],[class*="nc-container"],[class*="nc_wrapper"],[id*="baxia"],[class*="baxia-dialog"],[class*="geetest"],[id*="geetest"],[class*="slideverify"],[id*="slideverify"],[class*="slider-verify"],[class*="滑块"],[id*="滑块"]';
+          var CAPTCHA_SEL = '.g-recaptcha,.h-captcha,.cf-turnstile,iframe[src*="captcha"],iframe[src*="punish"],iframe[src*="turnstile"],iframe[src*="geetest"],iframe[src*="baxia"],iframe[src*="recaptcha"],iframe[src*="hcaptcha"]';
+          var SLIDER_TXT = /(请按住滑块|拖动下方滑块|拖动滑块|滑动验证|向右滑动|滑动拼图|slide to verify)/i;
+          var TITLE_TXT = /(验证码拦截|安全验证|人机验证|行为验证|Just a moment|Attention Required)/i;
+          function scanDoc(doc, inIframe, offX, offY, depth) {
+            if (!doc || depth > 2 || out.length >= 6) return;
+            try {
+              var title = String(doc.title || '');
+              if (TITLE_TXT.test(title)) pushGate('captcha', inIframe, null, 'title:' + title);
+            } catch (e) {}
+            try {
+              var els = doc.querySelectorAll(SLIDER_SEL);
+              for (var i = 0; i < els.length && i < 6; i++) {
+                var r = visRect(els[i], offX, offY);
+                if (r) {
+                  var h = (els[i].id || '') + ' ' + (els[i].getAttribute('class') || '');
+                  pushGate('slider', inIframe, r, h || els[i].tagName);
+                }
+              }
+            } catch (e) {}
+            try {
+              var cels = doc.querySelectorAll(CAPTCHA_SEL);
+              for (var j = 0; j < cels.length && j < 6; j++) {
+                var cr = visRect(cels[j], offX, offY);
+                if (cr) {
+                  var ch = (cels[j].getAttribute('src') || '') + ' ' + (cels[j].id || '') + ' ' + (cels[j].getAttribute('class') || '');
+                  pushGate('captcha', inIframe, cr, ch || cels[j].tagName);
+                }
+              }
+            } catch (e) {}
+            try {
+              var txt = (doc.body && doc.body.innerText) ? String(doc.body.innerText).slice(0, 1200) : '';
+              var m = SLIDER_TXT.exec(txt);
+              if (m) pushGate('slider', inIframe, null, 'text:' + m[0]);
+            } catch (e) {}
+            try {
+              var frames = doc.querySelectorAll('iframe');
+              for (var k = 0; k < frames.length && k < 16 && out.length < 6; k++) {
+                var fr = frames[k];
+                var idoc = null;
+                try { idoc = fr.contentDocument; } catch (e) {}
+                if (!idoc) continue;
+                var fx = offX, fy = offY;
+                try {
+                  var br = fr.getBoundingClientRect();
+                  if (br) { fx += br.left; fy += br.top; }
+                } catch (e) {}
+                scanDoc(idoc, true, fx, fy, depth + 1);
+              }
+            } catch (e) {}
+          }
+          scanDoc(document, false, 0, 0, 0);
+          return JSON.stringify(out);
+        })()"#;
+
         let Self {
             page,
             session_id,
@@ -524,42 +602,44 @@ impl SessionActor {
         let events = &record.events;
         let body_of = |rid: &str| page.inner.get_response_body(rid);
         let rows = crate::har::challenge_rows(events, &body_of);
+        let dom_gates: Vec<Value> = page
+            .inner
+            .evaluate_with_timeout_result(
+                DOM_CHALLENGE_PROBE,
+                std::time::Duration::from_millis(800),
+            )
+            .ok()
+            .and_then(|v| v.as_str().and_then(|s| serde_json::from_str(s).ok()))
+            .unwrap_or_default();
+        let needs_human = !rows.is_empty() || !dom_gates.is_empty();
         let mut payload = serde_json::json!({
             "url": page.url(),
             "total": rows.len(),
             "events": rows,
+            "dom_gates": dom_gates,
+            "needs_human": needs_human,
         });
-        if !rows.is_empty() {
-            // Which identity got walled matters as much as
-            // the wall itself — a multi-account run wants
-            // to know whether the scraper or the publisher
-            // hit risk control.
+        if needs_human {
             if let Some((_, name)) = &account {
                 payload["account"] = json!(name);
             }
-            // Human handoff (taobao 0.4.1 report P1-6):
-            // the engine detects and surfaces, it does not
-            // auto-bypass. A person opens the live view
-            // (served by the binary at /live), solves the
-            // slider in this session, and the retry below
-            // rides the x5sec cookie that solving sets.
+            let live_url = format!("/live?session={session_id}");
+            payload["live_url"] = json!(live_url);
+            // Human handoff: detect and surface promptly, never auto-bypass.
+            // A person opens `/live?session=<id>`, drags/solves the challenge
+            // directly on the live session, and subsequent actions reuse the
+            // verified session cookies.
             payload["handoff"] = json!(format!(
-                "anti-bot wall detected — hand this session to a human: open \
-                                     /live?session={session_id} in a browser (this engine's HTTP \
-                                     port; clicks, drags and typing land on the real page), solve \
-                                     the challenge there, then retry the same request in this session"
+                "verification gate detected — hand this session to a human: open \
+                 {live_url} in a browser (this engine's HTTP port; clicks, drags \
+                 and typing land on the real page), complete the verification \
+                 there, then continue in this session"
             ));
         } else {
-            // #102: zero known signatures is not an auth
-            // verdict. `total: 0` reads as "passed" to a
-            // caller who can't see the detector's scope —
-            // say in-band that it means "no wall fired",
-            // and where the login question is actually
-            // answered.
             payload["note"] = json!(
-                "no known challenge signatures in this session's traffic — \
-                                     absence of a wall, not a login verdict; check auth state \
-                                     separately (session_verdict / account_verify)"
+                "no known challenge signatures or visible verification widgets in this \
+                 session — absence of a wall, not a login verdict; check auth state \
+                 separately (session_verdict / account_verify)"
             );
         }
         let _ = reply.send(Ok(payload.to_string()));

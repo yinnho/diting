@@ -54,7 +54,7 @@ fn populate_iframe_doc_html(
     html: &str,
 ) {
     if let Some(old_root) = prop_obj(scope, this, "_root") {
-        set_prop_bool(scope, old_root, "_isIframeDocRoot", false);
+        crate::dom_wrapper::set_iframe_doc_root_flag(scope, old_root, false);
     }
     let doctype_val: Local<v8::Value> = if let Some(dt_name) = extract_doctype_name(html) {
         let nv = v8_str(scope, &dt_name);
@@ -123,7 +123,7 @@ fn populate_iframe_doc_html(
             }
         }
         let _ = call_method(scope, root, "appendChild", &[body.into()]);
-        set_prop_bool(scope, root, "_isIframeDocRoot", true);
+        crate::dom_wrapper::set_iframe_doc_root_flag(scope, root, true);
         set_prop(scope, root, "_ownerDoc", this.into());
         crate::webidl::dom::domcore_node::raise_foreign_doc_state(
             scope,
@@ -1183,7 +1183,7 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
                 }
             }
             if let Some(old_root) = prop_obj(scope, this, "_root") {
-                set_prop_bool(scope, old_root, "_isIframeDocRoot", false);
+                crate::dom_wrapper::set_iframe_doc_root_flag(scope, old_root, false);
             }
             let tr = v8::Boolean::new(scope, true);
             let empty = v8_str(scope, "");
@@ -1247,7 +1247,7 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
                         let nl = v8::null(scope);
                         set_prop(scope, this, "_head", nl.into());
                         set_prop(scope, this, "_body", nl.into());
-                        set_prop_bool(scope, item, "_isIframeDocRoot", true);
+                        crate::dom_wrapper::set_iframe_doc_root_flag(scope, item, true);
                         set_prop(scope, item, "_ownerDoc", this.into());
                         crate::webidl::dom::domcore_node::raise_foreign_doc_state(
                             scope,
@@ -1294,7 +1294,7 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
                 set_prop(scope, this, "_root", nl.into());
                 set_prop(scope, this, "_head", nl.into());
                 set_prop(scope, this, "_body", nl.into());
-                set_prop_bool(scope, child, "_isIframeDocRoot", false);
+                crate::dom_wrapper::set_iframe_doc_root_flag(scope, child, false);
                 rv.set(child.into());
                 return;
             }
@@ -1326,7 +1326,7 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
                 set_prop(scope, this, "_root", nl.into());
                 set_prop(scope, this, "_head", nl.into());
                 set_prop(scope, this, "_body", nl.into());
-                set_prop_bool(scope, old_child, "_isIframeDocRoot", false);
+                crate::dom_wrapper::set_iframe_doc_root_flag(scope, old_child, false);
                 true
             } else if prop_obj(scope, this, "_doctype")
                 .is_some_and(|d| d.strict_equals(old_child.into()))

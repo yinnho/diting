@@ -588,18 +588,6 @@ webidl_cb!(fn cb_eh_parent(scope, args, mut rv) {
     let is_load = as_obj(ev)
         .and_then(|e| get_prop(scope, e, "type"))
         .is_some_and(|v| v.to_rust_string_lossy(scope) == "load");
-    let doc_c = arr.get_index(scope, 1);
-    let live_doc = get_prop(scope, global, "document");
-    if doc_c.is_some_and(|d| target.strict_equals(d))
-        || live_doc.is_some_and(|d| target.strict_equals(d))
-    {
-        if is_load {
-            rv.set_null();
-        } else {
-            rv.set(global.into());
-        }
-        return;
-    }
     if prop_bool(scope, tobj, "_isIframeDocRoot") {
         let od = get_prop(scope, tobj, "_ownerDoc")
             .filter(|v| v.boolean_value(scope))
@@ -613,7 +601,9 @@ webidl_cb!(fn cb_eh_parent(scope, args, mut rv) {
         if !is_load && doc_is_fully_active(scope, global, tobj) {
             if let Some(el) = prop_obj(scope, tobj, "_iframeEl") {
                 if let Some(w) = prop_obj(scope, el, "_iframeWin") {
-                    let et = crate::webidl::iframe::iframe_proxy::event_target_for_iframe_win(scope, global, w);
+                    let et = crate::webidl::iframe::iframe_proxy::event_target_for_iframe_win(
+                        scope, global, w,
+                    );
                     if !et.strict_equals(global.into()) {
                         rv.set(et.into());
                         return;
@@ -628,6 +618,18 @@ webidl_cb!(fn cb_eh_parent(scope, args, mut rv) {
             }
         }
         rv.set_null();
+        return;
+    }
+    let doc_c = arr.get_index(scope, 1);
+    let live_doc = get_prop(scope, global, "document");
+    if doc_c.is_some_and(|d| target.strict_equals(d))
+        || live_doc.is_some_and(|d| target.strict_equals(d))
+    {
+        if is_load {
+            rv.set_null();
+        } else {
+            rv.set(global.into());
+        }
         return;
     }
     rv.set_null();

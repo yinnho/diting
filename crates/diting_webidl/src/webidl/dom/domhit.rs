@@ -248,8 +248,9 @@ webidl_cb!(pub(crate) fn cb_hit_candidates(scope, args, mut rv) {
     }
     let global = scope.get_current_context().global(scope);
     let this = args.this();
-    let main_doc =
-        get_prop(scope, global, "document").is_some_and(|d| d.strict_equals(this.into()));
+    let is_iframe_doc = get_prop(scope, this, "_iframeEl").is_some_and(|v| v.is_object());
+    let main_doc = !is_iframe_doc
+        && get_prop(scope, global, "document").is_some_and(|d| d.strict_equals(this.into()));
     let (w, h) = if main_doc {
         let mw = prop_f64(scope, global, "innerWidth")
             .filter(|v| *v != 0.0 && !v.is_nan())

@@ -12,6 +12,10 @@ use super::native_interact::{
     dispatch_native_event, focus_text_entry, frame_scope_of, in_frame_scope, mark_trusted,
     set_field_value,
 };
+use super::native_mouse_ev::{
+    build_pointer_or_mouse_ev, compute_screen_xy, resolve_iframe_drag_target, track_movement_xy,
+    MouseEventCoords,
+};
 use super::subresource_boot::{
     call_method, el_get_attr, get_bool, get_fn, get_obj, get_prop, get_str_opt, s_val, set_prop,
 };
@@ -665,83 +669,6 @@ fn ht_chain<'s>(
     chain
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_pointer_or_mouse_ev<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    is_pointer: bool,
-    kind: &str,
-    bubbles: bool,
-    cancelable: bool,
-    composed: bool,
-    win: Local<'_, v8::Object>,
-    x: f64,
-    y: f64,
-    button: u8,
-    buttons: u64,
-    detail: u64,
-    modifiers: u64,
-    related: Option<Local<'_, v8::Object>>,
-) -> Option<Local<'s, v8::Object>> {
-    let ctor = get_native_ctor(
-        scope,
-        global,
-        if is_pointer {
-            "PointerEvent"
-        } else {
-            "MouseEvent"
-        },
-    )?;
-    let init = v8::Object::new(scope);
-    let b_v = v8::Boolean::new(scope, bubbles);
-    let c_v = v8::Boolean::new(scope, cancelable);
-    set_prop(scope, init, "bubbles", b_v.into());
-    set_prop(scope, init, "cancelable", c_v.into());
-    if composed {
-        let comp_v = v8::Boolean::new(scope, true);
-        set_prop(scope, init, "composed", comp_v.into());
-    }
-    set_prop(scope, init, "view", win.into());
-    let xv = v8::Number::new(scope, x);
-    let yv = v8::Number::new(scope, y);
-    let btn_v = v8::Integer::new(scope, button as i32);
-    let btns_v = v8::Integer::new(scope, buttons as i32);
-    set_prop(scope, init, "clientX", xv.into());
-    set_prop(scope, init, "clientY", yv.into());
-    set_prop(scope, init, "button", btn_v.into());
-    set_prop(scope, init, "buttons", btns_v.into());
-    if is_pointer {
-        let pid_v = v8::Integer::new(scope, 1);
-        let ptype_v = s_val(scope, "mouse");
-        let prim_v = v8::Boolean::new(scope, true);
-        let press_v = v8::Number::new(scope, if buttons != 0 { 0.5 } else { 0.0 });
-        let one_v = v8::Integer::new(scope, 1);
-        set_prop(scope, init, "pointerId", pid_v.into());
-        set_prop(scope, init, "pointerType", ptype_v.into());
-        set_prop(scope, init, "isPrimary", prim_v.into());
-        set_prop(scope, init, "pressure", press_v.into());
-        set_prop(scope, init, "width", one_v.into());
-        set_prop(scope, init, "height", one_v.into());
-    } else {
-        let det_v = v8::Integer::new(scope, detail as i32);
-        set_prop(scope, init, "detail", det_v.into());
-        let alt_v = v8::Boolean::new(scope, modifiers & 1 != 0);
-        let ctrl_v = v8::Boolean::new(scope, modifiers & 2 != 0);
-        let meta_v = v8::Boolean::new(scope, modifiers & 4 != 0);
-        let shift_v = v8::Boolean::new(scope, modifiers & 8 != 0);
-        set_prop(scope, init, "altKey", alt_v.into());
-        set_prop(scope, init, "ctrlKey", ctrl_v.into());
-        set_prop(scope, init, "metaKey", meta_v.into());
-        set_prop(scope, init, "shiftKey", shift_v.into());
-    }
-    if let Some(rt) = related {
-        set_prop(scope, init, "relatedTarget", rt.into());
-    }
-    let kv = s_val(scope, kind);
-    let ev = ctor.new_instance(scope, &[kv.into(), init.into()])?;
-    Some(mark_trusted(scope, global, ev))
-}
-
 fn hover_move(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -749,6 +676,7 @@ fn hover_move(
     x: f64,
     y: f64,
 ) {
+    let screen = compute_screen_xy(scope, global, x, y);
     let prev = get_obj(scope, global, "__diting_hoverEl");
     let same = match (prev, next_el) {
         (None, None) => true,
@@ -811,9 +739,10 @@ fn hover_move(
         };
         if let Some(p) = fireable {
             let fsc = frame_scope_of(scope, global, p);
+            let ac_coords = MouseEventCoords::new(ac.0, ac.1, screen, (0, 0));
             in_frame_scope(scope, global, fsc, |s, win| {
                 if let Some(ev) = build_pointer_or_mouse_ev(
-                    s, global, is_ptr, out_k, true, true, true, win, ac.0, ac.1, 0, 0, 0, 0,
+                    s, global, is_ptr, out_k, true, true, true, win, ac_coords, 0, 0, 0, 0,
                     rt_leave,
                 ) {
                     let _ = dispatch_native_event(s, global, p, ev);
@@ -823,8 +752,8 @@ fn hover_move(
                 let fsc = frame_scope_of(scope, global, el);
                 in_frame_scope(scope, global, fsc, |s, win| {
                     if let Some(ev) = build_pointer_or_mouse_ev(
-                        s, global, is_ptr, leave_k, false, false, true, win, ac.0, ac.1, 0, 0, 0,
-                        0, rt_leave,
+                        s, global, is_ptr, leave_k, false, false, true, win, ac_coords, 0, 0, 0, 0,
+                        rt_leave,
                     ) {
                         let _ = dispatch_native_event(s, global, el, ev);
                     }
@@ -833,9 +762,10 @@ fn hover_move(
         }
         if let Some(n) = next_el {
             let fsc = frame_scope_of(scope, global, n);
+            let bc_coords = MouseEventCoords::new(bc.0, bc.1, screen, (0, 0));
             in_frame_scope(scope, global, fsc, |s, win| {
                 if let Some(ev) = build_pointer_or_mouse_ev(
-                    s, global, is_ptr, over_k, true, true, true, win, bc.0, bc.1, 0, 0, 0, 0,
+                    s, global, is_ptr, over_k, true, true, true, win, bc_coords, 0, 0, 0, 0,
                     rt_enter,
                 ) {
                     let _ = dispatch_native_event(s, global, n, ev);
@@ -845,8 +775,8 @@ fn hover_move(
                 let fsc = frame_scope_of(scope, global, el);
                 in_frame_scope(scope, global, fsc, |s, win| {
                     if let Some(ev) = build_pointer_or_mouse_ev(
-                        s, global, is_ptr, enter_k, false, false, true, win, bc.0, bc.1, 0, 0, 0,
-                        0, rt_enter,
+                        s, global, is_ptr, enter_k, false, false, true, win, bc_coords, 0, 0, 0, 0,
+                        rt_enter,
                     ) {
                         let _ = dispatch_native_event(s, global, el, ev);
                     }
@@ -986,6 +916,9 @@ impl JsRuntime {
                         return;
                     };
                     let (ex, ey) = hit.map(|(_, hx, hy)| (hx, hy)).unwrap_or((ev.x, ev.y));
+                    let screen = compute_screen_xy(tc, global, ev.x, ev.y);
+                    let movement = track_movement_xy(tc, global, ev.x, ev.y, false);
+                    let coords = MouseEventCoords::new(ex, ey, screen, movement);
                     hover_move(tc, global, hit.map(|(e, _, _)| e), ev.x, ev.y);
                     press_active(tc, global, Some(target));
                     diting_webidl::global_priv_set(
@@ -1013,8 +946,7 @@ impl JsRuntime {
                             true,
                             true,
                             win,
-                            ex,
-                            ey,
+                            coords,
                             ev.button_code,
                             ev.buttons,
                             ev.click_count,
@@ -1032,8 +964,7 @@ impl JsRuntime {
                                 true,
                                 false,
                                 win,
-                                ex,
-                                ey,
+                                coords,
                                 ev.button_code,
                                 ev.buttons,
                                 ev.click_count,
@@ -1118,8 +1049,18 @@ impl JsRuntime {
                     )
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok());
                     let hit = match cap {
-                        Some(c) => Some((c, ev.x, ev.y)),
-                        None => hit_target(tc, global, ev.x, ev.y),
+                        Some(c) => {
+                            let (cx, cy) = map_to_el_frame(tc, global, c, ev.x, ev.y);
+                            Some((c, cx, cy))
+                        }
+                        None => {
+                            let raw = hit_target(tc, global, ev.x, ev.y);
+                            if ev.buttons != 0 {
+                                resolve_iframe_drag_target(tc, global, raw, ev.x, ev.y)
+                            } else {
+                                raw
+                            }
+                        }
                     };
                     let target = hit
                         .map(|(e, _, _)| e)
@@ -1128,6 +1069,9 @@ impl JsRuntime {
                         return;
                     };
                     let (ex, ey) = hit.map(|(_, hx, hy)| (hx, hy)).unwrap_or((ev.x, ev.y));
+                    let screen = compute_screen_xy(tc, global, ev.x, ev.y);
+                    let movement = track_movement_xy(tc, global, ev.x, ev.y, true);
+                    let coords = MouseEventCoords::new(ex, ey, screen, movement);
                     hover_move(tc, global, hit.map(|(e, _, _)| e), ev.x, ev.y);
                     let fsc = frame_scope_of(tc, global, target);
                     in_frame_scope(tc, global, fsc, |s, win| {
@@ -1140,8 +1084,7 @@ impl JsRuntime {
                             true,
                             true,
                             win,
-                            ex,
-                            ey,
+                            coords,
                             0,
                             ev.buttons,
                             0,
@@ -1159,8 +1102,7 @@ impl JsRuntime {
                             true,
                             false,
                             win,
-                            ex,
-                            ey,
+                            coords,
                             0,
                             ev.buttons,
                             0,
@@ -1211,8 +1153,14 @@ impl JsRuntime {
                     )
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok());
                     let hit = match cap {
-                        Some(c) => Some((c, ev.x, ev.y)),
-                        None => hit_target(tc, global, ev.x, ev.y),
+                        Some(c) => {
+                            let (cx, cy) = map_to_el_frame(tc, global, c, ev.x, ev.y);
+                            Some((c, cx, cy))
+                        }
+                        None => {
+                            let raw = hit_target(tc, global, ev.x, ev.y);
+                            resolve_iframe_drag_target(tc, global, raw, ev.x, ev.y)
+                        }
                     };
                     let target = hit
                         .map(|(e, _, _)| e)
@@ -1226,6 +1174,9 @@ impl JsRuntime {
                         return;
                     };
                     let (ex, ey) = hit.map(|(_, hx, hy)| (hx, hy)).unwrap_or((ev.x, ev.y));
+                    let screen = compute_screen_xy(tc, global, ev.x, ev.y);
+                    let movement = track_movement_xy(tc, global, ev.x, ev.y, false);
+                    let coords = MouseEventCoords::new(ex, ey, screen, movement);
                     let down = get_obj(tc, global, "__diting_mouse_down");
                     let null_v = v8::null(tc);
                     set_prop(tc, global, "__diting_mouse_down", null_v.into());
@@ -1245,8 +1196,7 @@ impl JsRuntime {
                             true,
                             true,
                             win,
-                            ex,
-                            ey,
+                            coords,
                             ev.button_code,
                             0,
                             ev.click_count,
@@ -1264,8 +1214,7 @@ impl JsRuntime {
                             true,
                             false,
                             win,
-                            ex,
-                            ey,
+                            coords,
                             ev.button_code,
                             0,
                             ev.click_count,
@@ -1329,8 +1278,7 @@ impl JsRuntime {
                                 true,
                                 true,
                                 win,
-                                ex,
-                                ey,
+                                coords,
                                 ev.button_code,
                                 0,
                                 ev.click_count,
@@ -1350,8 +1298,7 @@ impl JsRuntime {
                             true,
                             false,
                             win,
-                            ex,
-                            ey,
+                            coords,
                             0,
                             0,
                             ev.click_count,
@@ -1385,8 +1332,7 @@ impl JsRuntime {
                                 true,
                                 false,
                                 win,
-                                ex,
-                                ey,
+                                coords,
                                 0,
                                 0,
                                 2,

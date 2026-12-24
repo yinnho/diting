@@ -1172,7 +1172,7 @@ webidl_cb!(fn cb_move_before_v2(scope, global, args) -> Option<()> {
                 priv_set(scope, global, b"diting#g:inMoveBefore", fl_v.into());
             }
         }
-        set_prop_bool(scope, node, "_isIframeDocRoot", true);
+        crate::dom_wrapper::set_iframe_doc_root_flag(scope, node, true);
         set_prop(scope, node, "_ownerDoc", this.into());
         super::domcore_node::raise_foreign_doc_state(
             scope,
