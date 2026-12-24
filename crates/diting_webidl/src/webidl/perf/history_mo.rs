@@ -993,7 +993,20 @@ webidl_cb!(fn cb_mo_flush(scope, global, _) -> Option<()> {
             }
         };
         if let Some(ex) = caught {
-            let _ = crate::webidl::core::v8_util::priv_call(scope, global, b"diting#g:reportUncaughtError", &[ex]);
+            if let Some(child_win) =
+                crate::webidl::iframe::iframe_context::object_iframe_win(scope, global, cb.into())
+            {
+                crate::webidl::iframe::iframe_scripts::report_iframe_uncaught_error(
+                    scope, global, child_win, ex,
+                );
+            } else {
+                let _ = crate::webidl::core::v8_util::priv_call(
+                    scope,
+                    global,
+                    b"diting#g:reportUncaughtError",
+                    &[ex],
+                );
+            }
         }
     }
 });

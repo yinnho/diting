@@ -155,14 +155,43 @@ impl DomTree {
         qualified: &str,
         value: &str,
     ) -> Option<String> {
-        let local = qualified
-            .rsplit_once(':')
-            .map(|(_, l)| l)
-            .unwrap_or(qualified);
+        let local = if ns.is_empty() {
+            qualified
+        } else {
+            qualified
+                .rsplit_once(':')
+                .map(|(_, l)| l)
+                .unwrap_or(qualified)
+        };
         let old = self
             .with_node(id, |n| n.get_attribute_ns(ns, local).map(str::to_string))
             .flatten();
         self.with_node_mut(id, |n| n.set_attribute_ns(ns, qualified, value.to_string()));
+        self.note_attr_change(id, qualified, old.as_deref(), Some(value));
+        old
+    }
+
+    pub fn replace_attribute_node_ns_noted(
+        &self,
+        id: NodeId,
+        ns: &str,
+        qualified: &str,
+        value: &str,
+    ) -> Option<String> {
+        let local = if ns.is_empty() {
+            qualified
+        } else {
+            qualified
+                .rsplit_once(':')
+                .map(|(_, l)| l)
+                .unwrap_or(qualified)
+        };
+        let old = self
+            .with_node(id, |n| n.get_attribute_ns(ns, local).map(str::to_string))
+            .flatten();
+        self.with_node_mut(id, |n| {
+            n.replace_attribute_node_ns(ns, qualified, value.to_string())
+        });
         self.note_attr_change(id, qualified, old.as_deref(), Some(value));
         old
     }

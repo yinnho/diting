@@ -22,7 +22,18 @@ use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_pr
 use crate::webidl::finalize::finalize_window::make_native_fn;
 use v8::Local;
 
-const TRANS_WATCHED: [&str; 4] = ["opacity", "color", "background-color", "transform"];
+const TRANS_WATCHED: [&str; 10] = [
+    "opacity",
+    "color",
+    "background-color",
+    "transform",
+    "left",
+    "top",
+    "right",
+    "bottom",
+    "width",
+    "height",
+];
 
 thread_local! {
     static IN_TRANS_STYLE_PROBE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -43,6 +54,7 @@ pub(crate) fn ensure_before_change_snapshot(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
+    require_duration: bool,
 ) {
     if IN_TRANS_STYLE_PROBE.with(|c| c.get()) {
         return;
@@ -53,20 +65,52 @@ pub(crate) fn ensure_before_change_snapshot(
     if prop_i32(scope, el, "nodeType") != Some(1) || !node_in_document(scope, global, el.into()) {
         return;
     }
-    IN_TRANS_STYLE_PROBE.with(|c| c.set(true));
-    let _guard = TransProbeGuard;
-    let Some(cs) = call_global(scope, global, "getComputedStyle", &[el.into()]).and_then(as_obj)
-    else {
+    let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el).filter(|&n| n >= 0) else {
+        return;
+    };
+    let Some(vals) = with_layout_host(scope, |h| {
+        if require_duration {
+            let dur = h.computed_style_prop(nid, "transition-duration|style_only");
+            if dur.is_empty() || dur == "0s" || !dur.split(',').any(|d| css_seconds(d) > 0.0) {
+                return None;
+            }
+        }
+        Some([
+            h.computed_style_prop(nid, "opacity|style_only"),
+            h.computed_style_prop(nid, "color|style_only"),
+            h.computed_style_prop(nid, "background-color|style_only"),
+            h.computed_style_prop(nid, "transform|style_only"),
+            h.computed_style_prop(nid, "left|style_only"),
+            h.computed_style_prop(nid, "top|style_only"),
+            h.computed_style_prop(nid, "right|style_only"),
+            h.computed_style_prop(nid, "bottom|style_only"),
+            h.computed_style_prop(nid, "width|style_only"),
+            h.computed_style_prop(nid, "height|style_only"),
+        ])
+    })
+    .flatten() else {
         return;
     };
     let snap_obj = v8::Object::new(scope);
-    for &p in &TRANS_WATCHED {
-        let pv = v8_str(scope, p);
-        let v = call_method(scope, cs, "getPropertyValue", &[pv.into()])
-            .filter(|v| !v.is_null_or_undefined())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .unwrap_or_default();
-        set_prop_str(scope, snap_obj, p, &v);
+    let defaults = [
+        "1",
+        "rgb(0, 0, 0)",
+        "rgba(0, 0, 0, 0)",
+        "none",
+        "auto",
+        "auto",
+        "auto",
+        "auto",
+        "auto",
+        "auto",
+    ];
+    for ((&p, v), &def) in TRANS_WATCHED.iter().zip(vals.iter()).zip(defaults.iter()) {
+        set_prop_str(
+            scope,
+            snap_obj,
+            p,
+            if v.is_empty() { def } else { v.as_str() },
+        );
     }
     priv_set(scope, el, PRIV_TRANS_LAST, snap_obj.into());
 }
@@ -104,10 +148,27 @@ pub(crate) fn on_computed_style_flush(
                     h.computed_style_prop(nid, "color|style_only"),
                     h.computed_style_prop(nid, "background-color|style_only"),
                     h.computed_style_prop(nid, "transform|style_only"),
+                    h.computed_style_prop(nid, "left|style_only"),
+                    h.computed_style_prop(nid, "top|style_only"),
+                    h.computed_style_prop(nid, "right|style_only"),
+                    h.computed_style_prop(nid, "bottom|style_only"),
+                    h.computed_style_prop(nid, "width|style_only"),
+                    h.computed_style_prop(nid, "height|style_only"),
                 ]
             }) {
                 let snap_obj = v8::Object::new(scope);
-                let defaults = ["1", "rgb(0, 0, 0)", "rgba(0, 0, 0, 0)", "none"];
+                let defaults = [
+                    "1",
+                    "rgb(0, 0, 0)",
+                    "rgba(0, 0, 0, 0)",
+                    "none",
+                    "auto",
+                    "auto",
+                    "auto",
+                    "auto",
+                    "auto",
+                    "auto",
+                ];
                 for ((&p, v), &def) in TRANS_WATCHED.iter().zip(vals.iter()).zip(defaults.iter()) {
                     set_prop_str(
                         scope,
@@ -183,6 +244,9 @@ fn dispatch_transition_event(
     set_prop_str(tc, init, "pseudoElement", "");
     let tv = v8_str(tc, ev_type);
     if let Some(ev) = ctor.new_instance(tc, &[tv.into(), init.into()]) {
+        if let Some(st) = crate::native::event::state_of(tc, ev) {
+            st.set_index(tc, crate::native::event::S_TRUSTED, t.into());
+        }
         let _ = call_method(tc, el, "dispatchEvent", &[ev.into()]);
     }
 }
@@ -208,6 +272,11 @@ fn clear_trans_timers(
         if let Some(tid) = get_prop(scope, t, k).filter(|v| !v.is_null_or_undefined()) {
             let _ = call_global(scope, global, "clearTimeout", &[tid]);
         }
+    }
+    if let Some(ao) = get_prop(scope, t, "animObj").and_then(as_obj) {
+        super::anim_trans_flush::remove_native_css_transition(scope, ao);
+        let nv: Local<v8::Value> = v8::null(scope).into();
+        set_prop(scope, t, "animObj", nv);
     }
 }
 
@@ -295,6 +364,11 @@ webidl_cb!(fn cb_trans_end_timer(scope, args) -> Option<()> {
     if timers.size() == 0 {
         let _ = tracked.delete(scope, nid);
     }
+    if let Some(ao) = get_prop(scope, t, "animObj").and_then(as_obj) {
+        super::anim_trans_flush::remove_native_css_transition(scope, ao);
+        let nv: Local<v8::Value> = v8::null(scope).into();
+        set_prop(scope, t, "animObj", nv);
+    }
     if !node_in_document(scope, global, el.into()) {
         return None;
     }
@@ -342,6 +416,11 @@ fn arm_transition_events(
     set_prop(scope, t, "start", null_v);
     set_prop(scope, t, "end", null_v);
     set_prop(scope, t, "startWall", null_v);
+    if let Some(ao) = super::anim_trans_flush::register_native_css_transition(
+        scope, global, el, prop, duration, delay,
+    ) {
+        set_prop(scope, t, "animObj", ao.into());
+    }
     let _ = timers.set(scope, pk.into(), t.into());
     dispatch_transition_event(scope, global, el, "transitionrun", prop, 0.0);
     if delay > 0.0 {
@@ -427,7 +506,7 @@ pub(crate) fn transition_check_one(
         return;
     }
     let now_obj = v8::Object::new(scope);
-    let mut now_vals: [String; 4] = Default::default();
+    let mut now_vals: [String; 10] = Default::default();
     for (idx, &p) in TRANS_WATCHED.iter().enumerate() {
         let v = read_prop(scope, p);
         set_prop_str(scope, now_obj, p, &v);
@@ -469,10 +548,16 @@ pub(crate) fn transition_check_one(
                 if now_vals[idx] == prev_v {
                     continue;
                 }
-                let k = props
-                    .iter()
-                    .position(|x| x == p)
-                    .or_else(|| props.iter().position(|x| x == "all"));
+                let k = props.iter().position(|x| x == p).or_else(|| {
+                    // Only include the 6 box-length properties (`idx >= 4`) when
+                    // explicitly listed in `transition-property`, so `transition: all`
+                    // does not start spurious layout-box transitions.
+                    if idx < 4 {
+                        props.iter().position(|x| x == "all")
+                    } else {
+                        None
+                    }
+                });
                 let Some(k) = k else {
                     continue;
                 };
@@ -501,6 +586,8 @@ pub(crate) fn transition_check_one(
                     );
                 });
                 arm_transition_events(scope, global, state, el, p, duration, delay);
+                super::anim_lifecycle::sync_live_css_animations_on_frame(scope, global);
+                crate::webidl::core::runtime_shims::ensure_raf_scheduled(scope, global);
             }
         }
     }

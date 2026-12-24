@@ -168,25 +168,54 @@ pub(crate) fn set_attribute(
     value: &str,
     ns: &str,
 ) -> DomAttrWrite {
+    set_attribute_impl(core, dom, host, nid, name, value, !ns.is_empty(), ns, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn set_attribute_ns_strict(
+    core: &DomCore,
+    dom: &DomTree,
+    host: Option<&dyn LayoutStyleHost>,
+    nid: i32,
+    name: &str,
+    value: &str,
+    ns: &str,
+    replace_prefix: bool,
+) -> DomAttrWrite {
+    set_attribute_impl(core, dom, host, nid, name, value, true, ns, replace_prefix)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn set_attribute_impl(
+    core: &DomCore,
+    dom: &DomTree,
+    host: Option<&dyn LayoutStyleHost>,
+    nid: i32,
+    name: &str,
+    value: &str,
+    has_ns: bool,
+    ns: &str,
+    replace_prefix: bool,
+) -> DomAttrWrite {
     core.bump_mutation_epoch();
     let node_id = NodeId::new(nid.max(0) as u32);
     let ns_opt = (!ns.is_empty()).then_some(ns);
+    let is_null_ns = ns_opt.is_none();
     if let Some(h) = host {
-        if h.has_layout_observers() {
+        if h.has_layout_observers() && is_null_ns {
             h.invalidate_attr_layout(nid, name, Some(value), ns_opt);
         }
     }
     let mut out = DomAttrWrite::default();
     let has_mo = core.has_mo.get();
     let has_ce = core.has_ce.get();
-    let is_null_ns = ns_opt.is_none();
     let is_id = is_null_ns && name == "id";
-    let is_class_or_style = name == "class"
-        || name == "style"
-        || name.eq_ignore_ascii_case("class")
-        || name.eq_ignore_ascii_case("style");
-    let track_slots =
-        ns_opt.is_none() && (name == "slot" || name == "name") && dom.has_shadow_roots();
+    let is_class_or_style = is_null_ns
+        && (name == "class"
+            || name == "style"
+            || name.eq_ignore_ascii_case("class")
+            || name.eq_ignore_ascii_case("style"));
+    let track_slots = is_null_ns && (name == "slot" || name == "name") && dom.has_shadow_roots();
     let slot_roots = if track_slots {
         let mut r = vec![node_id];
         if let Some(p) = dom.with_node(node_id, |n| n.parent).flatten() {
@@ -201,12 +230,17 @@ pub(crate) fn set_attribute(
     } else {
         Vec::new()
     };
-    let (old, fast_conn) = match ns_opt {
-        Some(ns) => (dom.set_attribute_ns_noted(node_id, ns, name, value), false),
-        None => {
-            let need_old = has_mo || has_ce || is_id;
-            dom.set_attribute_fast(node_id, name, value, need_old, is_class_or_style)
-        }
+    let (old, fast_conn) = if has_ns {
+        let ns_str = ns_opt.unwrap_or("");
+        let old = if replace_prefix {
+            dom.replace_attribute_node_ns_noted(node_id, ns_str, name, value)
+        } else {
+            dom.set_attribute_ns_noted(node_id, ns_str, name, value)
+        };
+        (old, false)
+    } else {
+        let need_old = has_mo || has_ce || is_id;
+        dom.set_attribute_fast(node_id, name, value, need_old, is_class_or_style)
     };
     if track_slots {
         let sc = diff_shadow_slots(dom, slot_before, &slot_roots);
@@ -230,7 +264,7 @@ pub(crate) fn set_attribute(
     }
     if has_mo {
         let mo_ns = ns_opt;
-        let mo_local = if mo_ns.is_some() {
+        let mo_local = if has_ns {
             name.split_once(':').map(|(_, l)| l).unwrap_or(name)
         } else {
             name
@@ -249,7 +283,7 @@ pub(crate) fn set_attribute(
             None,
         );
     }
-    if name == "id" || name == "name" {
+    if is_null_ns && (name == "id" || name == "name") {
         let mut reg = core.named_reg.borrow_mut();
         reg.ensure_primed(dom);
         let nd = reg.refresh_attr(dom, node_id);
@@ -257,7 +291,7 @@ pub(crate) fn set_attribute(
             out.nd = Some(nd.touched);
         }
     }
-    if (name == "href" || name == "rel") && shadow_conn(dom, node_id) {
+    if is_null_ns && (name == "href" || name == "rel") && shadow_conn(dom, node_id) {
         let is_link = dom
             .with_node(node_id, |n| {
                 matches!(&n.data, NodeData::Element { name, .. } if name.local.as_str() == "link")
@@ -268,7 +302,7 @@ pub(crate) fn set_attribute(
         }
     }
     if is_class_or_style {
-        out.conn = if ns_opt.is_none() {
+        out.conn = if !has_ns {
             fast_conn
         } else {
             shadow_conn(dom, node_id)
@@ -288,12 +322,13 @@ pub(crate) fn remove_attribute(
 ) -> DomAttrWrite {
     core.bump_mutation_epoch();
     let node_id = NodeId::new(nid.max(0) as u32);
+    let ns_opt = (!ns.is_empty()).then_some(ns);
+    let is_null_ns = !has_ns || ns_opt.is_none();
     if let Some(h) = host {
-        if h.has_layout_observers() {
+        if h.has_layout_observers() && is_null_ns {
             h.invalidate_attr_layout(nid, name, None, has_ns.then_some(ns));
         }
     }
-    let ns_opt = (!ns.is_empty()).then_some(ns);
     let old = dom.get_node(node_id).and_then(|n| {
         if has_ns {
             n.get_attribute_ns(ns_opt.unwrap_or(""), name)
@@ -368,7 +403,7 @@ pub(crate) fn remove_attribute(
             None,
         );
     let mut nd_out = None;
-    if name == "id" || name == "name" {
+    if is_null_ns && (name == "id" || name == "name") {
         let mut reg = core.named_reg.borrow_mut();
         reg.ensure_primed(dom);
         let nd = reg.refresh_attr(dom, node_id);
@@ -376,7 +411,8 @@ pub(crate) fn remove_attribute(
             nd_out = Some(nd.touched);
         }
     }
-    let conn = (name.eq_ignore_ascii_case("class") || name.eq_ignore_ascii_case("style"))
+    let conn = is_null_ns
+        && (name.eq_ignore_ascii_case("class") || name.eq_ignore_ascii_case("style"))
         && shadow_conn(dom, node_id);
     DomAttrWrite {
         nd: nd_out,

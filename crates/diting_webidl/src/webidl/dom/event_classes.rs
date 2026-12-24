@@ -483,10 +483,12 @@ webidl_cb!(fn cb_ev_sub_ctor(scope, args, mut rv) -> Option<()> {
                 .filter(|v| !v.is_undefined())
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_default();
+            let src = opt_or_null(scope, o, "source");
             let osv = v8_str(scope, &os);
             let nsv = v8_str(scope, &ns);
             set_prop(scope, s, "oldState", osv.into());
             set_prop(scope, s, "newState", nsv.into());
+            set_prop(scope, s, "source", src);
         }
         17 => {
             let gp = opt_or_null(scope, o, "gamepad");
@@ -891,7 +893,7 @@ pub fn install_event_classes(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
     let _ = make_ev_subclass(scope, global, "SubmitEvent", 1, 13, "Event");
 
     let te = make_ev_subclass(scope, global, "ToggleEvent", 1, 14, "Event");
-    install_evx_accessors(scope, te.into(), &["oldState", "newState"], false);
+    install_evx_accessors(scope, te.into(), &["oldState", "newState", "source"], false);
     let _ = crate::webidl::core::v8_util::priv_call(
         scope,
         global,

@@ -725,46 +725,35 @@ match tag {
             rv.set_double(pos);
         }
         27 | 28 => {
+            let slot_key: &[u8] = if tag == 27 {
+                b"diting:fieldset_elements"
+            } else {
+                b"diting:map_areas"
+            };
+            if let Some(cached) = crate::webidl::core::v8_util::priv_get(scope, el, slot_key) {
+                if cached.is_object() {
+                    rv.set(cached);
+                    return None;
+                }
+            }
             let sel = if tag == 27 {
-                "button, fieldset, input, object, output, select, textarea"
+                "button, fieldset, input:not([type=\"image\" i]), object, output, select, textarea"
             } else {
                 "area"
             };
-            let sv = v8::String::new(scope, sel).unwrap();
-            let nl = call_m(scope, el, "querySelectorAll", &[sv.into()]).and_then(as_obj)?;
-            let lk = istr(scope, b"length");
-            let lnk = istr(scope, b"localName");
-            let len = nl
-                .get(scope, lk.into())
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
-            let mut items = Vec::new();
-            for i in 0..len {
-                let Some(it) = nl.get_index(scope, i) else {
-                    continue;
-                };
-                if tag == 27 {
-                    if let Some(o) = as_obj(it) {
-                        let is_img_in = o
-                            .get(scope, lnk.into())
-                            .map(|v| v.to_rust_string_lossy(scope) == "input")
-                            .unwrap_or(false)
-                            && get_attr(scope, o, "type")
-                                .map(|t| t.eq_ignore_ascii_case("image"))
-                                .unwrap_or(false);
-                        if is_img_in {
-                            continue;
-                        }
-                    }
-                }
-                items.push(it);
-            }
-            let out = v8::Array::new(scope, items.len() as i32);
-            for (i, it) in items.into_iter().enumerate() {
-                out.set_index(scope, i as u32, it);
-            }
+            let empty = v8::Array::new(scope, 0);
+            let kind = v8::String::new(scope, "collection").unwrap();
+            let sel_v = v8::String::new(scope, sel).unwrap();
             let global = scope.get_current_context().global(scope);
-            rv_opt(&mut rv, priv_call(scope, global, b"diting#g:mkCollection", &[out.into()]));
+            if let Some(col) = priv_call(
+                scope,
+                global,
+                b"diting#g:mkCollection",
+                &[empty.into(), kind.into(), el.into(), sel_v.into()],
+            ) {
+                crate::webidl::core::v8_util::priv_set(scope, el, slot_key, col);
+                rv.set(col);
+            }
         }
         29 => {
             let rs = get_prop(scope, el, "_trackReadyState")

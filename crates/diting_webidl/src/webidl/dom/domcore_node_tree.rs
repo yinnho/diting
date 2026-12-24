@@ -296,6 +296,9 @@ pub(crate) fn check_pre_insert_valid(
         return validate_fragment_for_doc(scope, parent, &kids, child_opt, is_replace, mth);
     }
     if nt == 1 || nt == 10 {
+        if mth == "replaceChildren" {
+            return true;
+        }
         let kids = get_prop(scope, parent, "childNodes")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .map(|cn| collect_array_like(scope, cn))
@@ -894,6 +897,56 @@ webidl_cb!(pub(crate) fn cb_node_replace_child(scope, global, args, mut rv) -> O
             );
             super::selection_text::adjust_ranges_for_insert(scope, global, this, idx, 1);
         }
+        // DOM §4.2.5 replace step 7 + step 10: replacing a child with itself
+        // removes `old_c` and then re-inserts it, queuing two `childList`
+        // mutation records (first removal, then addition).
+        if get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope)) {
+            let onid = nid_val(scope, old_c);
+            let empty = v8::Array::new(scope, 0);
+            let one = v8::Array::new(scope, 1);
+            one.set_index(scope, 0, onid);
+            let nl: Local<v8::Value> = v8::null(scope).into();
+            let prev_nid = get_prop(scope, old_c, "previousSibling")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .map(|o| nid_val(scope, o))
+                .unwrap_or(nl);
+            let next_nid = get_prop(scope, old_c, "nextSibling")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .map(|o| nid_val(scope, o))
+                .unwrap_or(nl);
+            let cl = v8_str(scope, "childList");
+            let pnid = nid_val(scope, this);
+            let _ = call_global(
+                scope,
+                global,
+                "__notifyMutation",
+                &[
+                    cl.into(),
+                    pnid,
+                    empty.into(),
+                    one.into(),
+                    nl,
+                    nl,
+                    prev_nid,
+                    next_nid,
+                ],
+            );
+            let _ = call_global(
+                scope,
+                global,
+                "__notifyMutation",
+                &[
+                    cl.into(),
+                    pnid,
+                    one.into(),
+                    empty.into(),
+                    nl,
+                    nl,
+                    prev_nid,
+                    next_nid,
+                ],
+            );
+        }
         rv.set(old_v);
         return None;
     }
@@ -906,10 +959,81 @@ webidl_cb!(pub(crate) fn cb_node_replace_child(scope, global, args, mut rv) -> O
         let ref_after = get_prop(scope, old_c, "nextSibling")
             .filter(|v| v.is_object() && !v.is_null())
             .unwrap_or_else(|| v8::null(scope).into());
+        let saved_mo = get_prop(scope, global, "__moCount");
+        let has_mo_frag = saved_mo.is_some_and(|v| v.boolean_value(scope));
+        let nl: Local<v8::Value> = v8::null(scope).into();
+        let prev_nid = if has_mo_frag {
+            get_prop(scope, old_c, "previousSibling")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .map(|o| nid_val(scope, o))
+                .unwrap_or(nl)
+        } else {
+            nl
+        };
+        let next_nid = if has_mo_frag {
+            Local::<v8::Object>::try_from(ref_after)
+                .ok()
+                .map(|o| nid_val(scope, o))
+                .unwrap_or(nl)
+        } else {
+            nl
+        };
+        let added = if has_mo_frag {
+            let a = v8::Array::new(scope, kids.len() as i32);
+            for (i, k) in kids.iter().enumerate() {
+                let kv = nid_val(scope, *k);
+                a.set_index(scope, i as u32, kv);
+            }
+            Some(a)
+        } else {
+            None
+        };
+        let bt = v8::Boolean::new(scope, true);
         // Remove old_c first so Document root replacement with a fragment succeeds.
-        call_method(scope, this, "removeChild", &[old_v])?;
-        for k in kids {
-            call_method(scope, this, "insertBefore", &[k.into(), ref_after])?;
+        // Pass silent batch flag when MO is active so a single atomic replace record fires.
+        let mut ok = if has_mo_frag {
+            call_method(scope, this, "removeChild", &[old_v, bt.into()]).is_some()
+        } else {
+            call_method(scope, this, "removeChild", &[old_v]).is_some()
+        };
+        if ok {
+            for k in kids {
+                let res = if has_mo_frag {
+                    call_method(scope, this, "insertBefore", &[k.into(), ref_after, bt.into()])
+                } else {
+                    call_method(scope, this, "insertBefore", &[k.into(), ref_after])
+                };
+                if res.is_none() {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if has_mo_frag && ok {
+            let onid = nid_val(scope, old_c);
+            let removed = v8::Array::new(scope, 1);
+            removed.set_index(scope, 0, onid);
+            let added_arr = added.unwrap_or_else(|| v8::Array::new(scope, 0));
+            let cl = v8_str(scope, "childList");
+            let pnid = nid_val(scope, this);
+            let _ = call_global(
+                scope,
+                global,
+                "__notifyMutation",
+                &[
+                    cl.into(),
+                    pnid,
+                    added_arr.into(),
+                    removed.into(),
+                    nl,
+                    nl,
+                    prev_nid,
+                    next_nid,
+                ],
+            );
+        }
+        if !ok {
+            return None;
         }
         rv.set(old_v);
         return None;
@@ -930,6 +1054,27 @@ webidl_cb!(pub(crate) fn cb_node_replace_child(scope, global, args, mut rv) -> O
     }
     let nnid = nid_val(scope, new_c);
     let onid = nid_val(scope, old_c);
+    let has_mo = get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope));
+    // Capture `new_c`'s old parent & siblings BEFORE moving it so DOM §4.2.3
+    // emits the removal record from its old parent prior to the replacement record.
+    let new_old_mo = if has_mo {
+        get_prop(scope, new_c, "parentNode")
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .map(|op| {
+                let nl: Local<v8::Value> = v8::null(scope).into();
+                let oprev = get_prop(scope, new_c, "previousSibling")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .map(|o| nid_val(scope, o))
+                    .unwrap_or(nl);
+                let onext = get_prop(scope, new_c, "nextSibling")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .map(|o| nid_val(scope, o))
+                    .unwrap_or(nl);
+                (nid_val(scope, op), oprev, onext)
+            })
+    } else {
+        None
+    };
     super::treewalker_api::pre_remove_node_iterators(scope, global, old_c);
     if super::selection_text::has_live_ranges(scope, global) {
         let old_p_opt = parent_obj_for_range(scope, global, nnid, new_c);
@@ -981,12 +1126,33 @@ webidl_cb!(pub(crate) fn cb_node_replace_child(scope, global, args, mut rv) -> O
             let _ = call_global(scope, global, "_namedDelta", &[nd]);
         }
     }
-    if get_prop(scope, global, "__moCount").is_some_and(|v| v.boolean_value(scope)) {
+    if has_mo {
+        let nl: Local<v8::Value> = v8::null(scope).into();
+        let cl = v8_str(scope, "childList");
+        if let Some((op_nid, oprev, onext)) = new_old_mo {
+            let empty = v8::Array::new(scope, 0);
+            let rem_old = v8::Array::new(scope, 1);
+            rem_old.set_index(scope, 0, nnid);
+            let _ = call_global(
+                scope,
+                global,
+                "__notifyMutation",
+                &[
+                    cl.into(),
+                    op_nid,
+                    empty.into(),
+                    rem_old.into(),
+                    nl,
+                    nl,
+                    oprev,
+                    onext,
+                ],
+            );
+        }
         let added = v8::Array::new(scope, 1);
         added.set_index(scope, 0, nnid);
         let removed = v8::Array::new(scope, 1);
         removed.set_index(scope, 0, onid);
-        let nl: Local<v8::Value> = v8::null(scope).into();
         let prev_nid = get_prop(scope, new_c, "previousSibling")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .map(|o| nid_val(scope, o))
@@ -995,7 +1161,6 @@ webidl_cb!(pub(crate) fn cb_node_replace_child(scope, global, args, mut rv) -> O
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .map(|o| nid_val(scope, o))
             .unwrap_or(nl);
-        let cl = v8_str(scope, "childList");
         let pnid = nid_val(scope, this);
         let _ = call_global(
             scope,

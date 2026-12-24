@@ -627,6 +627,7 @@ enum ActKind {
     Radio,
     Submit,
     Reset,
+    Command,
     Link,
     Summary,
     Label,
@@ -639,6 +640,7 @@ impl ActKind {
             ActKind::Radio => "radio",
             ActKind::Submit => "submit",
             ActKind::Reset => "reset",
+            ActKind::Command => "command",
             ActKind::Link => "link",
             ActKind::Summary => "summary",
             ActKind::Label => "label",
@@ -650,6 +652,7 @@ impl ActKind {
             "radio" => Some(ActKind::Radio),
             "submit" => Some(ActKind::Submit),
             "reset" => Some(ActKind::Reset),
+            "command" => Some(ActKind::Command),
             "link" => Some(ActKind::Link),
             "summary" => Some(ActKind::Summary),
             "label" => Some(ActKind::Label),
@@ -779,8 +782,21 @@ fn classify_activation_el(
                 .to_ascii_lowercase();
             match ty.as_str() {
                 "reset" => Some(ActKind::Reset),
-                "button" => None,
-                _ => Some(ActKind::Submit),
+                "submit" => Some(ActKind::Submit),
+                "button" => {
+                    if el_has_attr(scope, el, "commandfor") || el_has_attr(scope, el, "command") {
+                        Some(ActKind::Command)
+                    } else {
+                        None
+                    }
+                }
+                _ => {
+                    if el_has_attr(scope, el, "commandfor") || el_has_attr(scope, el, "command") {
+                        Some(ActKind::Command)
+                    } else {
+                        Some(ActKind::Submit)
+                    }
+                }
             }
         }
         "A" | "AREA" if el_has_attr(scope, el, "href") => Some(ActKind::Link),
@@ -1021,6 +1037,115 @@ fn run_single_activation_behavior(
                 let _ = crate::webidl::fetch::blob_form::call_method(scope, form, "reset", &[]);
             }
         }
+        ActKind::Command => {
+            if el_is_disabled(scope, act_el) {
+                return;
+            }
+            let target =
+                crate::webidl::fetch::blob_form::get_prop(scope, act_el, "commandForElement")
+                    .and_then(as_obj)
+                    .or_else(|| {
+                        let id = el_attr_str(scope, act_el, "commandfor")?;
+                        if id.is_empty() {
+                            return None;
+                        }
+                        let root = crate::webidl::fetch::blob_form::call_method(
+                            scope,
+                            act_el,
+                            "getRootNode",
+                            &[],
+                        )
+                        .and_then(as_obj)
+                        .or_else(|| {
+                            crate::webidl::fetch::blob_form::get_prop(
+                                scope,
+                                act_el,
+                                "ownerDocument",
+                            )
+                            .and_then(as_obj)
+                        })?;
+                        let id_v = crate::webidl::fetch::blob_form::v8_str(scope, &id);
+                        crate::webidl::fetch::blob_form::call_method(
+                            scope,
+                            root,
+                            "getElementById",
+                            &[id_v.into()],
+                        )
+                        .and_then(as_obj)
+                    });
+            let Some(target) = target else {
+                return;
+            };
+            let cmd = crate::webidl::fetch::blob_form::get_prop(scope, act_el, "command")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .filter(|s| !s.is_empty())
+                .or_else(|| el_attr_str(scope, act_el, "command").map(|s| s.to_ascii_lowercase()))
+                .unwrap_or_default();
+            if cmd.is_empty() {
+                return;
+            }
+            let mut allow_default = true;
+            if let Some(ce_ctor) =
+                crate::webidl::fetch::blob_form::get_prop(scope, global, "CommandEvent")
+                    .or_else(|| crate::webidl::fetch::blob_form::get_prop(scope, global, "Event"))
+                    .and_then(as_fn)
+            {
+                let init = v8::Object::new(scope);
+                let tr = v8::Boolean::new(scope, true);
+                let cv = crate::webidl::fetch::blob_form::v8_str(scope, &cmd);
+                crate::webidl::fetch::blob_form::set_prop(scope, init, "cancelable", tr.into());
+                crate::webidl::fetch::blob_form::set_prop(scope, init, "source", act_el.into());
+                crate::webidl::fetch::blob_form::set_prop(scope, init, "command", cv.into());
+                let ty = crate::webidl::fetch::blob_form::v8_str(scope, "command");
+                v8::tc_scope!(let tc, scope);
+                if let Some(cev) = ce_ctor.new_instance(tc, &[ty.into(), init.into()]) {
+                    if let Some(st) = crate::native::event::state_of(tc, cev) {
+                        let t2 = v8::Boolean::new(tc, true);
+                        st.set_index(tc, crate::native::event::S_TRUSTED, t2.into());
+                    }
+                    if let Some(r) = crate::webidl::fetch::blob_form::call_method(
+                        tc,
+                        target,
+                        "dispatchEvent",
+                        &[cev.into()],
+                    ) {
+                        allow_default = r.boolean_value(tc);
+                    }
+                }
+                if tc.has_caught() {
+                    tc.reset();
+                }
+            }
+            if !allow_default {
+                return;
+            }
+            let target_tag = el_tag_upper(scope, target);
+            if target_tag == "DIALOG"
+                && matches!(cmd.as_str(), "show-modal" | "close" | "request-close")
+            {
+                crate::webidl::html::html_dialog::dialog_invoke_command(
+                    scope, global, target, &cmd, act_el,
+                );
+            } else if matches!(
+                cmd.as_str(),
+                "toggle-popover" | "show-popover" | "hide-popover"
+            ) {
+                let opts = v8::Object::new(scope);
+                crate::webidl::fetch::blob_form::set_prop(scope, opts, "source", act_el.into());
+                let mth = match cmd.as_str() {
+                    "toggle-popover" => "togglePopover",
+                    "show-popover" => "showPopover",
+                    _ => "hidePopover",
+                };
+                v8::tc_scope!(let tc, scope);
+                let _ =
+                    crate::webidl::fetch::blob_form::call_method(tc, target, mth, &[opts.into()]);
+                if tc.has_caught() {
+                    tc.reset();
+                }
+            }
+        }
         ActKind::Link => {
             let Some(href) = el_attr_str(scope, act_el, "href") else {
                 return;
@@ -1053,7 +1178,7 @@ fn run_single_activation_behavior(
             }
         }
         ActKind::Label => {
-            const INTERACTIVE_SEL: &str = "a[href],audio[controls],button,details,embed,iframe,img[usemap],input:not([type=hidden]),label,select,textarea,video[controls]";
+            const INTERACTIVE_SEL: &str = "a[href],area[href],audio[controls],button,details,embed,iframe,img[usemap],input:not([type=hidden]),label,select,textarea,video[controls]";
             let sel_v = crate::webidl::fetch::blob_form::v8_str(scope, INTERACTIVE_SEL);
             let mut cur: Option<Local<v8::Object>> = Some(orig_target);
             let mut blocked = false;

@@ -1006,7 +1006,10 @@
       key === "PageUp" ||
       key === "Home" ||
       key === "End" ||
-      key === " "
+      key === " " ||
+      key === "Escape" ||
+      key === "Backspace" ||
+      key === "Delete"
     );
   }
 
@@ -1289,19 +1292,39 @@
         (ps.originHint && ps.originHint.isConnected && ps.originHint.ownerDocument) || doc;
       const targetWin = (targetDoc && targetDoc.defaultView) || win;
       triggerUserActivation(targetWin);
-      if (
-        ps.pointerType !== "touch" &&
-        btn === 0 &&
-        getBridgeHost() &&
-        isPointOnScrollbar(targetDoc, ps.x, ps.y)
-      ) {
+      if (getBridgeHost() && targetDoc === global.document) {
         const pt = toTopViewportPoint(targetWin, ps.x, ps.y);
-        try {
-          ps.nativeScrollbarActive = true;
-          await callCdpBridge("dispatch_mouse_down", { x: pt.x, y: pt.y });
-          return;
-        } catch (_) {
-          ps.nativeScrollbarActive = false;
+        if (ps.pointerType === "touch") {
+          try {
+            ps.nativeTouchActive = true;
+            inputState.nativeTouchActive = { x: pt.x, y: pt.y, id: ps.pointerId || 1 };
+            await callCdpBridge("dispatch_touch", {
+              type: "touchStart",
+              x: pt.x,
+              y: pt.y,
+              id: ps.pointerId || 1,
+            });
+            return;
+          } catch (_) {
+            ps.nativeTouchActive = false;
+            inputState.nativeTouchActive = null;
+          }
+        } else {
+          try {
+            ps.nativeScrollbarActive = true;
+            inputState.nativeMouseActive = { x: pt.x, y: pt.y, button: btn, clickCount: ps.clickCount };
+            await callCdpBridge("dispatch_mouse_down", {
+              x: pt.x,
+              y: pt.y,
+              button: btn,
+              clickCount: ps.clickCount,
+              modifiers: modsBitmask(mods),
+            });
+            return;
+          } catch (_) {
+            ps.nativeScrollbarActive = false;
+            inputState.nativeMouseActive = null;
+          }
         }
       }
       const target = hitTestElement(targetDoc, ps.x, ps.y, ps.originHint);
@@ -1354,11 +1377,36 @@
         (ps.originHint && ps.originHint.isConnected && ps.originHint.ownerDocument) || doc;
       const targetWin = (targetDoc && targetDoc.defaultView) || win;
       triggerUserActivation(targetWin);
-      if (ps.pointerType !== "touch" && ps.nativeScrollbarActive && getBridgeHost()) {
-        ps.nativeScrollbarActive = false;
-        const pt = toTopViewportPoint(targetWin, ps.x, ps.y);
+      if (ps.pointerType === "touch" && (ps.nativeTouchActive || inputState.nativeTouchActive) && getBridgeHost()) {
+        const usePs = !!ps.nativeTouchActive;
+        const saved = inputState.nativeTouchActive;
+        ps.nativeTouchActive = false;
+        inputState.nativeTouchActive = null;
+        const pt = usePs ? toTopViewportPoint(targetWin, ps.x, ps.y) : { x: saved.x, y: saved.y };
         try {
-          await callCdpBridge("dispatch_mouse_up", { x: pt.x, y: pt.y });
+          await callCdpBridge("dispatch_touch", {
+            type: "touchEnd",
+            x: pt.x,
+            y: pt.y,
+            id: usePs ? (ps.pointerId || 1) : (saved.id || 1),
+          });
+          return;
+        } catch (_) {}
+      }
+      if (ps.pointerType !== "touch" && (ps.nativeScrollbarActive || inputState.nativeMouseActive) && getBridgeHost()) {
+        const usePs = !!ps.nativeScrollbarActive;
+        const saved = inputState.nativeMouseActive;
+        ps.nativeScrollbarActive = false;
+        inputState.nativeMouseActive = null;
+        const pt = usePs ? toTopViewportPoint(targetWin, ps.x, ps.y) : { x: saved.x, y: saved.y };
+        try {
+          await callCdpBridge("dispatch_mouse_up", {
+            x: pt.x,
+            y: pt.y,
+            button: btn,
+            clickCount: (usePs ? ps.clickCount : saved.clickCount) || 1,
+            modifiers: modsBitmask(mods),
+          });
           return;
         } catch (_) {}
       }

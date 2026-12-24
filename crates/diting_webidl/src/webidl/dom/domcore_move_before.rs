@@ -382,7 +382,7 @@ pub(crate) fn validate_fragment_for_doc(
         );
         return false;
     }
-    if frag_elems == 1 || frag_dts == 1 {
+    if mth != "replaceChildren" && (frag_elems == 1 || frag_dts == 1) {
         let doc_kids = prop_obj(scope, parent, "childNodes")
             .map(|cn| collect_array_like(scope, cn))
             .unwrap_or_default();
@@ -1316,6 +1316,7 @@ pub(crate) fn finish_fragment_insert_reactions<'s>(
         }
     }
     let (mut need_sel_reset, mut need_base_sync) = (false, false);
+    let mut details_batch: Vec<Local<v8::Object>> = Vec::new();
     for &(k_v, scan_v, k_is_elem) in &inserted {
         if any_script {
             if scan_has_bit(scope, scan_v, 0x010) {
@@ -1325,11 +1326,16 @@ pub(crate) fn finish_fragment_insert_reactions<'s>(
         }
         need_sel_reset |= scan_has_bit(scope, scan_v, 0x800);
         need_base_sync |= scan_has_bit(scope, scan_v, 0x1000);
+        if scan_has_bit(scope, scan_v, 0x8000) {
+            if let Some(k_o) = as_obj(k_v) {
+                details_batch.push(k_o);
+            }
+        }
         if let Some(k_o) = as_obj(k_v) {
             run_pre_script_exec_hooks(scope, global, this, k_o, scan_v);
         }
-        super::domcore_scan::post_insert_scan_reactions_ex(
-            scope, global, sr_arr, k_v, scan_v, k_is_elem,
+        super::domcore_scan::post_insert_scan_reactions_ex_opts(
+            scope, global, sr_arr, k_v, scan_v, k_is_elem, false,
         );
         if k_is_elem {
             if let Some(k_o) = as_obj(k_v) {
@@ -1339,6 +1345,9 @@ pub(crate) fn finish_fragment_insert_reactions<'s>(
             }
         }
         run_post_scan_csp_and_prefetch(scope, global, k_v, scan_v);
+    }
+    if !details_batch.is_empty() {
+        super::dom_shims_events::on_details_inserted_batch(scope, global, &details_batch, false);
     }
     if any_script {
         for (_, sv, _) in &inserted {

@@ -51,15 +51,14 @@ fn resolve_node_realm_window<'s>(
         v.filter(|x| x.is_object() && !x.is_null())
             .and_then(|x| Local::<v8::Object>::try_from(x).ok())
     };
-    if let Some(w) = as_obj(get_prop(scope, receiver, "_win")) {
-        return Some(w);
-    }
-    if let Some(w) = as_obj(get_prop(scope, receiver, "defaultView")) {
+    if let Some(w) = as_obj(get_prop(scope, receiver, "defaultView"))
+        .or_else(|| as_obj(get_prop(scope, receiver, "_win")))
+    {
         return Some(w);
     }
     if let Some(d) = as_obj(get_prop(scope, receiver, "ownerDocument")) {
         if let Some(w) =
-            as_obj(get_prop(scope, d, "_win")).or_else(|| as_obj(get_prop(scope, d, "defaultView")))
+            as_obj(get_prop(scope, d, "defaultView")).or_else(|| as_obj(get_prop(scope, d, "_win")))
         {
             return Some(w);
         }

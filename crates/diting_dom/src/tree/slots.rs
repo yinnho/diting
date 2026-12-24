@@ -33,7 +33,10 @@ impl DomTree {
             return None;
         }
         let name = if node_ref.is_element() {
-            node_ref.get_attribute("slot").unwrap_or("").to_owned()
+            node_ref
+                .get_attribute_ns("", "slot")
+                .unwrap_or("")
+                .to_owned()
         } else {
             String::new()
         };
@@ -55,7 +58,7 @@ impl DomTree {
             self.is_html_slot_element(*candidate)
                 && self
                     .get_node(*candidate)
-                    .and_then(|slot| slot.get_attribute("name").map(str::to_owned))
+                    .and_then(|slot| slot.get_attribute_ns("", "name").map(str::to_owned))
                     .unwrap_or_default()
                     == name
         })
@@ -102,13 +105,13 @@ impl DomTree {
         }
         let name = self
             .get_node(slot)
-            .and_then(|slot| slot.get_attribute("name").map(str::to_owned))
+            .and_then(|slot| slot.get_attribute_ns("", "name").map(str::to_owned))
             .unwrap_or_default();
         let is_same_name_slot = |candidate: NodeId| {
             self.is_html_slot_element(candidate)
                 && self
                     .get_node(candidate)
-                    .and_then(|slot| slot.get_attribute("name").map(str::to_owned))
+                    .and_then(|slot| slot.get_attribute_ns("", "name").map(str::to_owned))
                     .unwrap_or_default()
                     == name
         };
@@ -128,7 +131,7 @@ impl DomTree {
                         return false;
                     };
                     let candidate_name = if node.is_element() {
-                        node.get_attribute("slot").unwrap_or("")
+                        node.get_attribute_ns("", "slot").unwrap_or("")
                     } else if node.text_content_of_text_node().is_some() {
                         ""
                     } else {

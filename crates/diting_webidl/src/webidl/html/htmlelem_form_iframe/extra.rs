@@ -10,7 +10,7 @@ use v8::Local;
 use crate::webidl::core::v8_util::{as_fn, as_obj, idx_obj, prop_obj, prop_u32, webidl_cb};
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::{alloc_patch_slot, read_patch_slot, RawCb};
-use crate::webidl::svg::svg_values::{el_get_attr, svg_proto};
+use crate::webidl::svg::svg_values::{el_get_attr, el_get_attr_ns, svg_proto};
 
 crate::webidl::core::v8_util::ext_refs!(pub(super) EXTERNAL_REFS =>
     cb_input_type_set_wrap, cb_ctrl_autocomplete_get_wrap, cb_ctrl_formaction_get_wrap,
@@ -18,7 +18,7 @@ crate::webidl::core::v8_util::ext_refs!(pub(super) EXTERNAL_REFS =>
 );
 
 fn input_type_lower(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> String {
-    let raw = el_get_attr(scope, el, "type")
+    let raw = el_get_attr_ns(scope, el, "", "type")
         .unwrap_or_default()
         .to_ascii_lowercase();
     match raw.as_str() {

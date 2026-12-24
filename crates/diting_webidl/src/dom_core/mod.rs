@@ -279,6 +279,20 @@ impl DomCore {
         mutate::set_attribute(self, dom, host, nid, name, value, ns)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_attribute_ns_strict(
+        &self,
+        dom: &DomTree,
+        host: Option<&dyn LayoutStyleHost>,
+        nid: i32,
+        name: &str,
+        value: &str,
+        ns: &str,
+        replace_prefix: bool,
+    ) -> DomAttrWrite {
+        mutate::set_attribute_ns_strict(self, dom, host, nid, name, value, ns, replace_prefix)
+    }
+
     pub fn remove_attribute(
         &self,
         dom: &DomTree,

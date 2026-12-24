@@ -405,13 +405,26 @@ fn put_attr<'s>(
         detach_row(scope, ctx, el, &prev_row);
     }
     let val = attr.get(scope, vk.into())?;
-    let q_js: Local<v8::Value> = v8::String::new(scope, &name_s).unwrap().into();
-    if ns_opt.is_some() {
-        if let Some(f) = ctx_fn(scope, ctx, 8) {
-            f.call(scope, el.into(), &[ns_v, q_js, val])?;
+    let val_s = val.to_rust_string_lossy(scope);
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el).filter(|&n| n >= 0) {
+        let ns_str = ns_opt.as_deref().unwrap_or("");
+        if let Some(w) = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+            c.set_attribute_ns_strict(dom, h, nid, &name_s, &val_s, ns_str, true)
+        }) {
+            if w.has_reactions() {
+                let global = scope.get_current_context().global(scope);
+                super::domcore_elem_attr::handle_dom_attr_write(scope, global, el, &w, false);
+            }
         }
-    } else if let Some(f) = ctx_fn(scope, ctx, 9) {
-        f.call(scope, el.into(), &[q_js, val])?;
+    } else {
+        let q_js: Local<v8::Value> = v8::String::new(scope, &name_s).unwrap().into();
+        if ns_opt.is_some() {
+            if let Some(f) = ctx_fn(scope, ctx, 8) {
+                f.call(scope, el.into(), &[ns_v, q_js, val])?;
+            }
+        } else if let Some(f) = ctx_fn(scope, ctx, 9) {
+            f.call(scope, el.into(), &[q_js, val])?;
+        }
     }
     if let Ok(a_obj) = Local::<v8::Object>::try_from(attr_v) {
         let slot_o = crate::webidl::core::runtime_shims::ensure_lift_slot(scope, a_obj);

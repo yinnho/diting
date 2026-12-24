@@ -324,8 +324,20 @@ impl<'a> DirectDom<'a> {
     }
 
     #[inline]
+    pub(crate) fn get_attribute_ns(self, nid: i32, ns: &str, local: &str) -> Option<String> {
+        self.with_node_or(nid, None, |n| {
+            n.get_attribute_ns(ns, local).map(str::to_string)
+        })
+    }
+
+    #[inline]
     pub(crate) fn has_attribute(self, nid: i32, name: &str) -> bool {
         self.with_node_or(nid, false, |n| n.get_attribute(name).is_some())
+    }
+
+    #[inline]
+    pub(crate) fn has_attribute_ns(self, nid: i32, ns: &str, local: &str) -> bool {
+        self.with_node_or(nid, false, |n| n.get_attribute_ns(ns, local).is_some())
     }
 
     pub(crate) fn attributes_info(self, nid: i32) -> Vec<DomAttrRow> {

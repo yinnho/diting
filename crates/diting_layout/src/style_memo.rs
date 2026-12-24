@@ -438,12 +438,13 @@ impl MemoRun {
                         let dir_auto = n
                             .get_attribute("dir")
                             .is_some_and(|d| d.trim().eq_ignore_ascii_case("auto"));
-                        // A popover's UA display flips with its open state, which
-                        // is tree state outside the attribute list the memo keys on.
+                        // A popover's UA display and a `<dialog>`'s UA `:modal`
+                        // rules flip with tree state outside the attribute list.
                         let popover = n.get_attribute("popover").is_some();
+                        let is_dialog = k.tag.eq_ignore_ascii_case("dialog");
                         (
                             n.attrs().map(attrs_fingerprint).unwrap_or_default(),
-                            !dir_auto && !popover,
+                            !dir_auto && !popover && !is_dialog,
                         )
                     })
                     .unwrap_or_default();

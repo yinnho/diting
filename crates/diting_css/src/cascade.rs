@@ -769,6 +769,7 @@ fn cascade_element_with_candidates(
             style.overflow_x = Some(crate::style_kw::Overflow::Auto);
             style.overflow_y = Some(crate::style_kw::Overflow::Auto);
             style.visibility = Some(crate::style_kw::Visibility::Visible);
+            style.visibility_declared = true;
         } else {
             style.position = Some(PositionMode::Absolute);
         }

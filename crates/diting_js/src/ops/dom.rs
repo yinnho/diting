@@ -268,6 +268,16 @@ pub(super) fn add_css_transition_shared(
                             .map(|t| diting_css::TransitionValue::Transform(Some(t)))
                     }
                 }
+                "left" | "top" | "right" | "bottom" | "width" | "height" => {
+                    let t = s.trim();
+                    let num_s = t.strip_suffix("px").unwrap_or(t);
+                    num_s
+                        .trim()
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|n| n.is_finite())
+                        .map(diting_css::TransitionValue::LengthPx)
+                }
                 _ => None,
             }
         };

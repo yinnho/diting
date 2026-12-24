@@ -575,6 +575,10 @@ webidl_cb!(fn cb_iframe_doc_acc(scope, global, args, mut rv) {
                             .or_else(|_| url::Url::parse(raw_href.trim()))
                         {
                             let res_s = resolved.to_string();
+                            let low = res_s.to_ascii_lowercase();
+                            if low.starts_with("data:") || low.starts_with("javascript:") {
+                                break;
+                            }
                             // If this iframe carries CSP, re-verify dynamic `<base>` elements too.
                             let mut blocked = false;
                             if let Some(iframe_csp) = prop_obj(scope, this, "__diting_iframeCsp") {
@@ -985,6 +989,12 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
                 if let Some(r) = rc.new_instance(scope, &[]) {
                     set_prop(scope, r, "_sc", this.into());
                     set_prop(scope, r, "_ec", this.into());
+                    crate::webidl::dom::range::latch_range_realm_from_doc(
+                        scope,
+                        global,
+                        r,
+                        this.into(),
+                    );
                     rv.set(r.into());
                 }
             }

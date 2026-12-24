@@ -929,7 +929,15 @@ webidl_cb!(pub(crate) fn cb_doc_query_mth(scope, args, mut rv) -> Option<()> {
         2 => "querySelectorAll",
         _ => "getElementsByName",
     };
-    if !crate::webidl::finalize::finalize_ladders::check_min_args(scope, args.length(), 1, "Document", mth) {
+    if matches!(mode, 0 | 3)
+        && !crate::webidl::finalize::finalize_ladders::check_min_args(
+            scope,
+            args.length(),
+            1,
+            "Document",
+            mth,
+        )
+    {
         return None;
     }
     let this = args.this();
@@ -979,9 +987,8 @@ webidl_cb!(pub(crate) fn cb_doc_query_mth(scope, args, mut rv) -> Option<()> {
         }
         _ => {
             if args.length() < 1 {
-                throw_type_in_node_realm(
+                svg_throw_type(
                     scope,
-                    this,
                     "Failed to execute 'getElementsByName' on 'Document': 1 argument required, but only 0 present.",
                 );
                 return None;

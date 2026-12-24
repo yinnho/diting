@@ -19,7 +19,9 @@ webidl_cb!(pub(crate) fn cb_refl_str_get(scope, args, mut rv) -> Option<()> {
     if !attr.is_string() {
         return None;
     }
-    let v = call_method(scope, args.this(), "getAttribute", &[attr])?;
+    let nl = v8::null(scope);
+    let v = call_method(scope, args.this(), "getAttributeNS", &[nl.into(), attr])
+        .or_else(|| call_method(scope, args.this(), "getAttribute", &[attr]))?;
     if v.is_null() {
         rv.set(v8_str(scope, "").into());
     } else {
@@ -41,7 +43,10 @@ webidl_cb!(pub(crate) fn cb_refl_null_get(scope, args, mut rv) {
     if !attr.is_string() {
         return;
     }
-    rv_opt(&mut rv, call_method(scope, args.this(), "getAttribute", &[attr]));
+    let nl = v8::null(scope);
+    let v = call_method(scope, args.this(), "getAttributeNS", &[nl.into(), attr])
+        .or_else(|| call_method(scope, args.this(), "getAttribute", &[attr]));
+    rv_opt(&mut rv, v);
 });
 
 webidl_cb!(pub(crate) fn cb_refl_null_set(scope, args) {

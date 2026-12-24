@@ -1346,6 +1346,7 @@ webidl_cb!(fn cb_ready_state_set(scope, global, args) {
             stamp_page_lifecycle_timing(scope, global, "interactive");
             set_lifecycle_flag(scope, global, "_pendingDclLifecycle", true);
             crate::webidl::dom::dom_shims_events::run_details_parser_init(scope, global);
+            crate::webidl::html::html_dialog::run_dialog_and_autofocus_init(scope, global);
         }
         "complete" => {
             stamp_page_lifecycle_timing(scope, global, "complete");

@@ -797,9 +797,60 @@ webidl_cb!(pub(crate) fn cb_ht_set(scope, args) -> Option<()> {
                 replace_html_child_outer_html(scope, global, el, sv);
                 return None;
             }
-            let pos = istr(scope, b"beforebegin");
-            if call_m(scope, el, "insertAdjacentHTML", &[pos.into(), sv.into()]).is_some() {
-                let _ = call_m(scope, el, "remove", &[]);
+            // HTML §8.4 / DOM-Parsing: parse in `parent`'s context into a
+            // `DocumentFragment` and `parent.replaceChild(frag, el)` so
+            // MutationObserver receives a single atomic `childList` record.
+            let global = scope.get_current_context().global(scope);
+            let owner_doc = {
+                let odk = istr(scope, b"ownerDocument");
+                el.get(scope, odk.into())
+                    .and_then(as_obj)
+                    .or_else(|| {
+                        let dk = istr(scope, b"document");
+                        global.get(scope, dk.into()).and_then(as_obj)
+                    })
+            };
+            let ctx_tag = if p_nt == 1 {
+                let lnk = istr(scope, b"localName");
+                parent
+                    .get(scope, lnk.into())
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "div".to_string())
+            } else {
+                "div".to_string()
+            };
+            let mut replaced = false;
+            if let Some(doc) = owner_doc {
+                let ctx_v = v8::String::new(scope, &ctx_tag).unwrap();
+                let frag_opt = call_m(scope, doc, "createElement", &[ctx_v.into()])
+                    .and_then(as_obj)
+                    .and_then(|tmp| {
+                        let ihk = istr(scope, b"innerHTML");
+                        tmp.set(scope, ihk.into(), sv.into())?;
+                        let frag = call_m(scope, doc, "createDocumentFragment", &[])
+                            .and_then(as_obj)?;
+                        let fck = istr(scope, b"firstChild");
+                        for _ in 0..100_000 {
+                            let Some(fc) = tmp.get(scope, fck.into()).filter(|c| c.is_object())
+                            else {
+                                break;
+                            };
+                            call_m(scope, frag, "appendChild", &[fc])?;
+                        }
+                        Some(frag)
+                    });
+                if let Some(frag) = frag_opt {
+                    let _ = call_m(scope, parent, "replaceChild", &[frag.into(), el.into()]);
+                    replaced = true;
+                }
+            }
+            if !replaced {
+                let pos = istr(scope, b"beforebegin");
+                if call_m(scope, el, "insertAdjacentHTML", &[pos.into(), sv.into()]).is_some() {
+                    let _ = call_m(scope, el, "remove", &[]);
+                }
             }
         }
         _ => {}
@@ -895,12 +946,12 @@ match tag {
             }
         }
         2 => {
-            if !require_args(
-                scope,
-                args.length(),
-                1,
-                "Failed to execute 'webkitMatchesSelector' on 'Element'",
-            ) {
+            if args.length() < 1 {
+                crate::webidl::dom::domcore_node::throw_type_in_node_realm(
+                    scope,
+                    el,
+                    "Failed to execute 'webkitMatchesSelector' on 'Element': 1 argument required, but only 0 present.",
+                );
                 return None;
             }
             let res = if let Some(nf) = idx_fn(scope, htctx, 1) {

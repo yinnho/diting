@@ -100,6 +100,71 @@ fn cancel_active_transition(
     let _ = active_obj.delete(scope, pk.into());
 }
 
+/// Register a lightweight `CSSTransition` in the Web Animations live list so
+/// `Element.prototype.getAnimations()` / `document.getAnimations()` observe
+/// transitions tracked by `anim_transition.rs` (e.g. `transform`, `left`, `opacity`).
+pub(crate) fn register_native_css_transition<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    prop: &str,
+    duration_s: f64,
+    delay_s: f64,
+) -> Option<Local<'s, v8::Object>> {
+    let actx = super::anim_api::get_actx(scope)?;
+    let ke_ctor = actx.get_index(scope, 7)?;
+    let trans_ctor = get_prop(scope, global, "CSSTransition")
+        .filter(|v| v.is_function())
+        .or_else(|| actx.get_index(scope, 8))?;
+    let dt = document_timeline(scope, actx)?;
+    let kfs = v8::Array::new(scope, 0);
+    let timing = Timing {
+        delay: delay_s * 1000.0,
+        direction: "normal".to_string(),
+        duration_auto: false,
+        duration: (duration_s * 1000.0).max(0.0),
+        easing: "linear".to_string(),
+        end_delay: 0.0,
+        fill: "none".to_string(),
+        iteration_start: 0.0,
+        iterations: 1.0,
+    };
+    let eff = new_effect(
+        scope,
+        actx,
+        ke_ctor,
+        el.into(),
+        kfs,
+        &timing,
+        "replace",
+        None,
+    )?;
+    let anim = make_animation(scope, actx, trans_ctor, eff, dt)?;
+    let a = priv_get_val_obj(scope, anim, PRIV_ANIM_SLOT)?;
+    set_prop_bool(scope, a, "isCssTransition", true);
+    set_str(scope, a, "transitionProperty", prop);
+    let now = tl_now(scope, actx, a).unwrap_or_else(|| pnow(scope));
+    set_opt_f(scope, a, "startTime", Some(now));
+    set_null(scope, a, "hold");
+    anim_changed(scope, actx, a);
+    Local::<v8::Object>::try_from(anim).ok()
+}
+
+pub(crate) fn remove_native_css_transition(
+    scope: &mut v8::PinScope<'_, '_>,
+    anim_obj: Local<'_, v8::Object>,
+) {
+    let Some(actx) = super::anim_api::get_actx(scope) else {
+        return;
+    };
+    let Some(a) = priv_get_val_obj(scope, anim_obj.into(), PRIV_ANIM_SLOT) else {
+        return;
+    };
+    set_null(scope, a, "startTime");
+    set_null(scope, a, "hold");
+    anim_changed(scope, actx, a);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn create_css_transition<'s>(
     scope: &mut v8::PinScope<'s, '_>,

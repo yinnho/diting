@@ -420,16 +420,31 @@ impl JsRuntime {
             let fsc = frame_scope_of(tc, global, target);
             let mut prevented = false;
             in_frame_scope(tc, global, fsc, |s, win| {
+                let has_non_passive = |sc: &mut v8::PinScope<'_, '_>, ev_ty: &str| -> bool {
+                    let Some(hf) = diting_webidl::global_priv_get(
+                        sc,
+                        global,
+                        b"diting#g:hasNonPassiveListener",
+                    )
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok()) else {
+                        return true;
+                    };
+                    let tv = s_val(sc, ev_ty);
+                    hf.call(sc, global.into(), &[target.into(), tv.into()])
+                        .is_none_or(|v| v.boolean_value(sc))
+                };
                 if let Some(ctor) = get_native_ctor(s, global, "WheelEvent") {
+                    let wheel_cancelable = has_non_passive(s, "wheel");
                     let kv = s_val(s, "wheel");
                     let init = v8::Object::new(s);
                     let tv = v8::Boolean::new(s, true);
+                    let wc_v = v8::Boolean::new(s, wheel_cancelable);
                     let ex_v = v8::Number::new(s, ex);
                     let ey_v = v8::Number::new(s, ey);
                     let dx_v = v8::Number::new(s, dx);
                     let dy_v = v8::Number::new(s, dy);
                     set_prop(s, init, "bubbles", tv.into());
-                    set_prop(s, init, "cancelable", tv.into());
+                    set_prop(s, init, "cancelable", wc_v.into());
                     set_prop(s, init, "composed", tv.into());
                     set_prop(s, init, "view", win.into());
                     set_prop(s, init, "clientX", ex_v.into());
@@ -440,6 +455,38 @@ impl JsRuntime {
                         let ev = mark_trusted(s, global, ev);
                         if !dispatch_native_event(s, global, target, ev) {
                             prevented = true;
+                        }
+                    }
+                    // Legacy `mousewheel` event (UI Events): fires when `wheel`
+                    // was not canceled, with `cancelable` governed by non-passive
+                    // `mousewheel` listeners on the propagation path.
+                    if !prevented {
+                        let mw_cancelable = has_non_passive(s, "mousewheel");
+                        let mwk = s_val(s, "mousewheel");
+                        let mw_init = v8::Object::new(s);
+                        let mwc_v = v8::Boolean::new(s, mw_cancelable);
+                        let wd_x = -dx * 120.0;
+                        let wd_y = -dy * 120.0;
+                        let wd = if wd_y != 0.0 { wd_y } else { wd_x };
+                        set_prop(s, mw_init, "bubbles", tv.into());
+                        set_prop(s, mw_init, "cancelable", mwc_v.into());
+                        set_prop(s, mw_init, "composed", tv.into());
+                        set_prop(s, mw_init, "view", win.into());
+                        set_prop(s, mw_init, "clientX", ex_v.into());
+                        set_prop(s, mw_init, "clientY", ey_v.into());
+                        set_prop(s, mw_init, "deltaX", dx_v.into());
+                        set_prop(s, mw_init, "deltaY", dy_v.into());
+                        if let Some(mwev) = ctor.new_instance(s, &[mwk.into(), mw_init.into()]) {
+                            let wdx_v = v8::Number::new(s, wd_x);
+                            let wdy_v = v8::Number::new(s, wd_y);
+                            let wd_v = v8::Number::new(s, wd);
+                            set_prop(s, mwev, "wheelDeltaX", wdx_v.into());
+                            set_prop(s, mwev, "wheelDeltaY", wdy_v.into());
+                            set_prop(s, mwev, "wheelDelta", wd_v.into());
+                            let mwev = mark_trusted(s, global, mwev);
+                            if !dispatch_native_event(s, global, target, mwev) {
+                                prevented = true;
+                            }
                         }
                     }
                 }
@@ -789,9 +836,17 @@ impl JsRuntime {
             if changed.is_empty() {
                 return;
             }
-            let Some(target) = get_obj(tc, changed[0], "target").or(fallback_el) else {
+            let Some(raw_target) = get_obj(tc, changed[0], "target").or(fallback_el) else {
                 return;
             };
+            let target = diting_webidl::global_priv_call(
+                tc,
+                global,
+                b"diting#g:hitInertTarget",
+                &[raw_target.into()],
+            )
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .unwrap_or(raw_target);
             let (t_name, ptr_name) = match kind {
                 NativeTouchKind::Start => ("touchstart", "pointerdown"),
                 NativeTouchKind::Move => ("touchmove", "pointermove"),
@@ -824,6 +879,18 @@ impl JsRuntime {
                         let zero_v = v8::Integer::new(itc, 0);
                         let btns_v = v8::Integer::new(itc, if is_end { 0 } else { 1 });
                         let pid_v = v8::Number::new(itc, pid);
+                        let cap_el = if !matches!(kind, NativeTouchKind::Start) {
+                            diting_webidl::global_priv_call(
+                                itc,
+                                global,
+                                b"diting#g:pointerCaptureFor",
+                                &[pid_v.into()],
+                            )
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        } else {
+                            None
+                        };
+                        let pe_target = cap_el.unwrap_or(target);
                         let pt_v = s_val(itc, "touch");
                         let prim_v = v8::Boolean::new(itc, idx == 0);
                         let press_v = v8::Number::new(
@@ -854,7 +921,41 @@ impl JsRuntime {
                         set_prop(itc, init, "height", h_v.into());
                         if let Some(ev) = pe_ctor.new_instance(itc, &[kv.into(), init.into()]) {
                             let ev = mark_trusted(itc, global, ev);
-                            let _ = dispatch_native_event(itc, global, target, ev);
+                            let _ = dispatch_native_event(itc, global, pe_target, ev);
+                        }
+                        if idx == 0 {
+                            let rx = num_prop(itc, *sc2, "rootX");
+                            let ry = num_prop(itc, *sc2, "rootY");
+                            let rxv = v8::Number::new(itc, rx);
+                            let ryv = v8::Number::new(itc, ry);
+                            match kind {
+                                NativeTouchKind::Start => {
+                                    let _ = diting_webidl::global_priv_call(
+                                        itc,
+                                        global,
+                                        b"diting#g:lightDismissDown",
+                                        &[pe_target.into(), rxv.into(), ryv.into()],
+                                    );
+                                }
+                                NativeTouchKind::End => {
+                                    let hc = v8::Boolean::new(itc, cap_el.is_some());
+                                    let _ = diting_webidl::global_priv_call(
+                                        itc,
+                                        global,
+                                        b"diting#g:lightDismissUp",
+                                        &[pe_target.into(), rxv.into(), ryv.into(), hc.into()],
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                        if is_end && cap_el.is_some() {
+                            let _ = diting_webidl::global_priv_call(
+                                itc,
+                                global,
+                                b"diting#g:pointerCaptureRelease",
+                                &[pid_v.into()],
+                            );
                         }
                         if itc.has_caught() {
                             itc.reset();
@@ -871,14 +972,35 @@ impl JsRuntime {
                     let t_obj = build_touch_obj(s, global, *st, target);
                     changed_touches.set_index(s, i as u32, t_obj.into());
                 }
+                let touch_cancelable = match kind {
+                    NativeTouchKind::Start | NativeTouchKind::Move => {
+                        match diting_webidl::global_priv_get(
+                            s,
+                            global,
+                            b"diting#g:hasNonPassiveListener",
+                        )
+                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                        {
+                            Some(hf) => {
+                                let tv = s_val(s, t_name);
+                                hf.call(s, global.into(), &[target.into(), tv.into()])
+                                    .is_none_or(|v| v.boolean_value(s))
+                            }
+                            None => true,
+                        }
+                    }
+                    NativeTouchKind::End => true,
+                    NativeTouchKind::Cancel => false,
+                };
                 let ev = {
                     v8::tc_scope!(let itc, s);
                     let built = get_native_ctor(itc, global, "TouchEvent").and_then(|ctor| {
                         let kv = s_val(itc, t_name);
                         let init = v8::Object::new(itc);
                         let tv = v8::Boolean::new(itc, true);
+                        let cv = v8::Boolean::new(itc, touch_cancelable);
                         set_prop(itc, init, "bubbles", tv.into());
-                        set_prop(itc, init, "cancelable", tv.into());
+                        set_prop(itc, init, "cancelable", cv.into());
                         set_prop(itc, init, "composed", tv.into());
                         set_prop(itc, init, "view", win.into());
                         set_prop(itc, init, "touches", touches.into());
@@ -894,8 +1016,9 @@ impl JsRuntime {
                         let kv = s_val(itc, t_name);
                         let init = v8::Object::new(itc);
                         let tv = v8::Boolean::new(itc, true);
+                        let cv = v8::Boolean::new(itc, touch_cancelable);
                         set_prop(itc, init, "bubbles", tv.into());
-                        set_prop(itc, init, "cancelable", tv.into());
+                        set_prop(itc, init, "cancelable", cv.into());
                         let ev = ctor.new_instance(itc, &[kv.into(), init.into()])?;
                         let d_t = v8::PropertyDescriptor::new_from_value(touches.into());
                         let d_c = v8::PropertyDescriptor::new_from_value(changed_touches.into());

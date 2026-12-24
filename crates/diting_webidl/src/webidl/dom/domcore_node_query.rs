@@ -240,6 +240,30 @@ webidl_cb!(pub(crate) fn cb_node_compare_doc_pos(scope, global, args, mut rv) ->
     let other = req_dom_node_arg(scope, global, &args, 0, "Node", "compareDocumentPosition")?;
     let other_v: Local<v8::Value> = other.into();
     let this = args.this();
+    if this.strict_equals(other_v) {
+        rv.set_int32(0);
+        return None;
+    }
+    let this_is_idoc = is_iframe_doc_obj(scope, this);
+    let other_is_idoc = is_iframe_doc_obj(scope, other);
+    if this_is_idoc || other_is_idoc {
+        if this_is_idoc
+            && call_method(scope, this, "contains", &[other_v])
+                .is_some_and(|v| v.boolean_value(scope))
+        {
+            rv.set_int32(16 | 4);
+            return None;
+        }
+        if other_is_idoc
+            && call_method(scope, other, "contains", &[this.into()])
+                .is_some_and(|v| v.boolean_value(scope))
+        {
+            rv.set_int32(8 | 2);
+            return None;
+        }
+        rv.set_int32(1 | 32 | if this_is_idoc { 4 } else { 2 });
+        return None;
+    }
     let n1 = nid_val(scope, this);
     let n2 = nid_val(scope, other);
     if n1.strict_equals(n2) {
@@ -250,6 +274,34 @@ webidl_cb!(pub(crate) fn cb_node_compare_doc_pos(scope, global, args, mut rv) ->
         return None;
     };
     if r1 != r2 {
+        // Two nodes whose Rust DomTree roots differ may still be siblings under
+        // the same `_IframeDocument` (e.g. its `_doctype` and `_root` subtree).
+        fn idoc_of<'s>(
+            sc: &mut v8::PinScope<'s, '_>,
+            node: Local<'_, v8::Object>,
+        ) -> Option<Local<'s, v8::Object>> {
+            let d = get_prop(sc, node, "ownerDocument")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+            if !is_iframe_doc_obj(sc, d) {
+                return None;
+            }
+            call_method(sc, d, "contains", &[node.into()])
+                .is_some_and(|v| v.boolean_value(sc))
+                .then_some(d)
+        }
+        if let (Some(d1), Some(d2)) = (idoc_of(scope, this), idoc_of(scope, other)) {
+            if d1.strict_equals(d2.into()) {
+                let dt_opt = get_prop(scope, d1, "_doctype");
+                if dt_opt.is_some_and(|dt| dt.strict_equals(this.into())) {
+                    rv.set_int32(4);
+                    return None;
+                }
+                if dt_opt.is_some_and(|dt| dt.strict_equals(other_v)) {
+                    rv.set_int32(2);
+                    return None;
+                }
+            }
+        }
         let f1 = n1.number_value(scope).unwrap_or(0.0);
         let f2 = n2.number_value(scope).unwrap_or(0.0);
         let dir = if f1 < f2 { 4 } else { 2 };

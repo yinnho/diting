@@ -7,7 +7,7 @@
 //! - `blob_urls.js`
 
 use crate::webidl::core::v8_helpers::{def_hidden_fn, priv_set_fn};
-use crate::webidl::core::v8_util::priv_get;
+use crate::webidl::core::v8_util::{priv_get, priv_get_arr, priv_set};
 use v8::{self, Local};
 
 use crate::webidl::core::convert::throw_type_error;
@@ -16,7 +16,8 @@ use crate::webidl::dom::dom_shims_core::install_hidden_val;
 use crate::webidl::finalize::finalize_window::make_native_fn;
 
 crate::webidl::core::v8_util::ext_refs!(=>
-    cb_get_elements_by_class_name, cb_dialog_escape_close, cb_platform_from_ua,
+    cb_get_elements_by_class_name, cb_dialog_escape_close, cb_light_dismiss_down,
+    cb_light_dismiss_up, cb_platform_from_ua,
     cb_uadata_platform_from_ua,
     cb_chrome_major_from_ua, cb_brand_list, cb_nearest_build, cb_create_object_url,
     cb_revoke_object_url, cb_webkit_request_fs, cb_fs_get_file, cb_fs_entry_to_url,
@@ -45,8 +46,7 @@ fn del_prop(
 use crate::webidl::fetch::blob_form::call_method;
 
 use crate::webidl::core::v8_util::{
-    as_fn, as_obj, prop_arr, prop_bool, prop_fn, prop_obj, prop_str, prop_u32, set_prop_str,
-    webidl_cb,
+    as_obj, prop_arr, prop_bool, prop_fn, prop_obj, prop_str, prop_u32, set_prop_str, webidl_cb,
 };
 
 // ============================================================================
@@ -85,74 +85,194 @@ pub fn install_dom_query(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
 // 2. interaction_handlers.js
 // ============================================================================
 
-webidl_cb!(fn cb_dialog_escape_close(scope, global, _, mut rv) {
-    let Some(doc_v) = get_prop(scope, global, "document") else {
-        rv.set_bool(false);
-        return;
-    };
-    let Some(doc) = as_obj(doc_v) else {
-        rv.set_bool(false);
-        return;
-    };
-    let mut cur = get_prop(scope, doc, "activeElement");
-    let mut dlg: Option<Local<'_, v8::Object>> = None;
+fn is_open_popover_auto(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
+    get_prop(scope, el, "_popoverState")
+        .filter(|v| v.is_string())
+        .is_some_and(|v| v.to_rust_string_lossy(scope) == "showing")
+        && get_prop(scope, el, "popover")
+            .filter(|v| v.is_string())
+            .is_some_and(|v| v.to_rust_string_lossy(scope) == "auto")
+}
+
+fn is_open_dialog_el(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
+    let is_dialog = get_prop(scope, el, "localName")
+        .and_then(|x| x.to_string(scope))
+        .is_some_and(|s| s.to_rust_string_lossy(scope) == "dialog");
+    if !is_dialog {
+        return false;
+    }
     let open_k = v8_str(scope, "open");
-    let mut steps = 0usize;
-    while let Some(v) = cur {
-        if steps >= 16_384 || ((steps & 0x3ff) == 0 && scope.is_execution_terminating()) {
-            break;
+    prop_fn(scope, el, "hasAttribute")
+        .and_then(|f| f.call(scope, el.into(), &[open_k.into()]))
+        .is_some_and(|r| r.boolean_value(scope))
+}
+
+fn point_inside_el_rect(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    x: f64,
+    y: f64,
+) -> bool {
+    if !x.is_finite() || !y.is_finite() {
+        return false;
+    }
+    v8::tc_scope!(let tc, scope);
+    let Some(r) = call_method(tc, el, "getBoundingClientRect", &[]).and_then(as_obj) else {
+        return false;
+    };
+    let mut num = |k: &str| {
+        get_prop(tc, r, k)
+            .and_then(|v| v.number_value(tc))
+            .filter(|n| n.is_finite())
+            .unwrap_or(0.0)
+    };
+    let left = num("left");
+    let top = num("top");
+    let right = num("right");
+    let bottom = num("bottom");
+    if right <= left && bottom <= top {
+        return false;
+    }
+    x >= left && x <= right && y >= top && y <= bottom
+}
+
+fn topmost_open_closeable<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    if let Some(arr) = priv_get_arr(scope, global, b"diting#g:openCloseables") {
+        for i in (0..arr.length()).rev() {
+            let Some(el) = arr.get_index(scope, i).and_then(as_obj) else {
+                continue;
+            };
+            if !prop_bool(scope, el, "isConnected") {
+                continue;
+            }
+            if is_open_popover_auto(scope, el) || is_open_dialog_el(scope, el) {
+                return Some(el);
+            }
         }
-        steps += 1;
-        let Some(el) = as_obj(v) else {
+    }
+    let doc = get_prop(scope, global, "document").and_then(as_obj)?;
+    let sel = v8_str(scope, "dialog[open]");
+    let all = call_method(scope, doc, "querySelectorAll", &[sel.into()]).and_then(as_obj)?;
+    let len = prop_u32(scope, all, "length").unwrap_or(0);
+    for i in (0..len).rev() {
+        if let Some(item) = all.get_index(scope, i).and_then(as_obj) {
+            if prop_bool(scope, item, "isConnected") {
+                return Some(item);
+            }
+        }
+    }
+    None
+}
+
+webidl_cb!(fn cb_dialog_escape_close(scope, global, _, mut rv) {
+    let Some(top) = topmost_open_closeable(scope, global) else {
+        rv.set_bool(false);
+        return;
+    };
+    if is_open_popover_auto(scope, top) {
+        let _ = call_method(scope, top, "hidePopover", &[]);
+        rv.set_bool(true);
+        return;
+    }
+    if is_open_dialog_el(scope, top) {
+        let cb = crate::webidl::html::html_dialog::dialog_effective_closedby(scope, top);
+        if matches!(cb, "any" | "closerequest") {
+            let undef: Local<v8::Value> = v8::undefined(scope).into();
+            crate::webidl::html::html_dialog::dialog_request_close_impl(
+                scope, global, top, undef, None,
+            );
+            rv.set_bool(true);
+            return;
+        }
+    }
+    rv.set_bool(false);
+});
+
+webidl_cb!(fn cb_light_dismiss_down(scope, global, args) {
+    let info = v8::Array::new(scope, 3);
+    info.set_index(scope, 0, args.get(0));
+    info.set_index(scope, 1, args.get(1));
+    info.set_index(scope, 2, args.get(2));
+    priv_set(scope, global, b"diting#g:lightDismissDownInfo", info.into());
+});
+
+webidl_cb!(fn cb_light_dismiss_up(scope, global, args, mut rv) {
+    let has_capture = args.get(3).boolean_value(scope);
+    let down_info = priv_get_arr(scope, global, b"diting#g:lightDismissDownInfo");
+    let nl = v8::null(scope);
+    priv_set(scope, global, b"diting#g:lightDismissDownInfo", nl.into());
+    if has_capture {
+        rv.set_bool(false);
+        return;
+    }
+    let up_target = as_obj(args.get(0));
+    let ux = args.get(1).number_value(scope).unwrap_or(f64::NAN);
+    let uy = args.get(2).number_value(scope).unwrap_or(f64::NAN);
+    let down_target = down_info.and_then(|a| a.get_index(scope, 0)).and_then(as_obj);
+    let dx = down_info
+        .and_then(|a| a.get_index(scope, 1))
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(ux);
+    let dy = down_info
+        .and_then(|a| a.get_index(scope, 2))
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(uy);
+    let mut dismissed_any = false;
+    for _ in 0..64 {
+        let Some(top) = topmost_open_closeable(scope, global) else {
             break;
         };
-        let is_dialog = get_prop(scope, el, "localName")
-            .and_then(|x| x.to_string(scope))
-            .is_some_and(|s| s.to_rust_string_lossy(scope) == "dialog");
-        if is_dialog {
-            let has_open = prop_fn(scope, el, "hasAttribute")
-                .and_then(|f| f.call(scope, el.into(), &[open_k.into()]))
-                .is_some_and(|r| r.boolean_value(scope));
-            let is_modal = prop_bool(scope, el, "_dialogModal");
-            if has_open && is_modal {
-                dlg = Some(el);
-                break;
+        if is_open_popover_auto(scope, top) {
+            let up_in = up_target.is_some_and(|t| {
+                crate::webidl::html::html_dialog::is_flat_tree_descendant(scope, top, t)
+            });
+            let down_in = down_target.is_some_and(|t| {
+                crate::webidl::html::html_dialog::is_flat_tree_descendant(scope, top, t)
+            });
+            if !up_in && !down_in {
+                let _ = call_method(scope, top, "hidePopover", &[]);
+                dismissed_any = true;
+                continue;
             }
+            break;
         }
-        cur = get_prop(scope, el, "parentElement");
-    }
-    if dlg.is_none() {
-        let sel = v8_str(scope, "dialog[open]");
-        if let Some(all_v) = call_method(scope, doc, "querySelectorAll", &[sel.into()]) {
-            if let Some(all) = as_obj(all_v) {
-                let len = prop_u32(scope, all, "length").unwrap_or(0);
-                for i in (0..len).rev() {
-                    if let Some(item_v) = all.get_index(scope, i) {
-                        if let Some(item) = as_obj(item_v) {
-                            if prop_bool(scope, item, "_dialogModal") {
-                                dlg = Some(item);
-                                break;
-                            }
-                        }
+        if is_open_dialog_el(scope, top)
+            && crate::webidl::html::html_dialog::dialog_effective_closedby(scope, top) == "any"
+        {
+            let mut target_strictly_inside =
+                |t_opt: Option<Local<v8::Object>>, px: f64, py: f64| -> bool {
+                    let Some(t) = t_opt else {
+                        return point_inside_el_rect(scope, top, px, py);
+                    };
+                    if t.strict_equals(top.into()) {
+                        return point_inside_el_rect(scope, top, px, py);
                     }
+                    if crate::webidl::html::html_dialog::is_flat_tree_descendant(scope, top, t) {
+                        return true;
+                    }
+                    point_inside_el_rect(scope, top, px, py)
+                };
+            if !target_strictly_inside(down_target, dx, dy)
+                && !target_strictly_inside(up_target, ux, uy)
+            {
+                let undef: Local<v8::Value> = v8::undefined(scope).into();
+                crate::webidl::html::html_dialog::dialog_request_close_impl(
+                    scope, global, top, undef, None,
+                );
+                dismissed_any = true;
+                // If cancel was defaultPrevented and dialog stayed open, stop looping.
+                if is_open_dialog_el(scope, top) {
+                    break;
                 }
+                continue;
             }
         }
+        break;
     }
-    let Some(dlg_obj) = dlg else {
-        rv.set_bool(false);
-        return;
-    };
-    let Some(rc_v) = get_prop(scope, dlg_obj, "requestClose") else {
-        rv.set_bool(false);
-        return;
-    };
-    let Some(rc_fn) = as_fn(rc_v) else {
-        rv.set_bool(false);
-        return;
-    };
-    let _ = rc_fn.call(scope, dlg_obj.into(), &[]);
-    rv.set_bool(true);
+    rv.set_bool(dismissed_any);
 });
 
 pub fn install_interaction_handlers(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
@@ -163,6 +283,30 @@ pub fn install_interaction_handlers(scope: &mut v8::PinScope<'_, '_>, global: Lo
         "dialogEscapeClose",
         0,
         cb_dialog_escape_close,
+    );
+    priv_set_fn(
+        scope,
+        global,
+        b"diting#g:handleCloseRequest",
+        "handleCloseRequest",
+        0,
+        cb_dialog_escape_close,
+    );
+    priv_set_fn(
+        scope,
+        global,
+        b"diting#g:lightDismissDown",
+        "lightDismissDown",
+        3,
+        cb_light_dismiss_down,
+    );
+    priv_set_fn(
+        scope,
+        global,
+        b"diting#g:lightDismissUp",
+        "lightDismissUp",
+        4,
+        cb_light_dismiss_up,
     );
 }
 

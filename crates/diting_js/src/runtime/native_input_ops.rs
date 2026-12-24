@@ -334,11 +334,19 @@ impl JsRuntime {
                     dispatch_trusted_simple(tc, global, sel, "change", true, false);
                 }
             } else {
-                if get_fn(tc, el, "focus").is_some() {
-                    let _ = call_method(tc, el, "focus", &[]);
-                }
-                if get_fn(tc, el, "click").is_some() {
-                    let _ = call_method(tc, el, "click", &[]);
+                let disabled = get_fn(tc, global, "_isFormControlDisabled")
+                    .and_then(|f| f.call(tc, global.into(), &[el.into()]))
+                    .is_some_and(|v| v.boolean_value(tc));
+                if !disabled {
+                    if !super::native_keyboard_edit::focus_and_place_caret_in_editable(
+                        tc, global, el,
+                    ) && get_fn(tc, el, "focus").is_some()
+                    {
+                        let _ = call_method(tc, el, "focus", &[]);
+                    }
+                    if get_fn(tc, el, "click").is_some() {
+                        let _ = call_method(tc, el, "click", &[]);
+                    }
                 }
             }
             if tc.has_caught() {
@@ -442,6 +450,10 @@ impl JsRuntime {
                                     let _ = call_method(tc, form, "submit", &[]);
                                 }
                             }
+                        } else if ok && super::native_keyboard_edit::is_enter_activatable(tc, el) {
+                            super::native_keyboard_edit::dispatch_synthetic_activation_click(
+                                tc, global, el,
+                            );
                         }
                     }
                     0xE004 => {
@@ -458,7 +470,7 @@ impl JsRuntime {
                         dispatch_trusted_key(tc, global, el, "keyup", "Tab", Some("Tab"), 9, false);
                     }
                     0xE00C => {
-                        dispatch_trusted_key(
+                        let ok = dispatch_trusted_key(
                             tc,
                             global,
                             el,
@@ -468,6 +480,14 @@ impl JsRuntime {
                             27,
                             true,
                         );
+                        if ok {
+                            let _ = diting_webidl::global_priv_call(
+                                tc,
+                                global,
+                                b"diting#g:handleCloseRequest",
+                                &[],
+                            );
+                        }
                         dispatch_trusted_key(
                             tc,
                             global,
@@ -479,23 +499,83 @@ impl JsRuntime {
                             false,
                         );
                     }
-                    0xE003 => {
-                        dispatch_trusted_key(
+                    0xE003 | 0xE017 => {
+                        let forward = code == 0xE017;
+                        let (kname, vk) = if forward {
+                            ("Delete", 46)
+                        } else {
+                            ("Backspace", 8)
+                        };
+                        let ok = dispatch_trusted_key(
                             tc,
                             global,
                             el,
                             "keydown",
-                            "Backspace",
-                            Some("Backspace"),
-                            8,
+                            kname,
+                            Some(kname),
+                            vk,
                             true,
                         );
-                        if has_val {
-                            let mut cur = get_str_opt(tc, el, "value").unwrap_or_default();
-                            if cur.pop().is_some() {
-                                let nv = s_val(tc, &cur);
-                                set_field_value(tc, global, el, "value", nv.into());
-                                dispatch_trusted_simple(tc, global, el, "input", true, false);
+                        if ok {
+                            if has_val {
+                                let cur = get_str_opt(tc, el, "value").unwrap_or_default();
+                                let units: Vec<u16> = cur.encode_utf16().collect();
+                                let len = units.len();
+                                let mut s = get_prop(tc, el, "selectionStart")
+                                    .and_then(|v| v.int32_value(tc))
+                                    .map(|n| (n.max(0) as usize).min(len))
+                                    .unwrap_or(len);
+                                let mut e = get_prop(tc, el, "selectionEnd")
+                                    .and_then(|v| v.int32_value(tc))
+                                    .map(|n| (n.max(0) as usize).min(len))
+                                    .unwrap_or(s)
+                                    .max(s);
+                                if !forward && s == e && s > 0 {
+                                    s -= 1;
+                                    if s > 0
+                                        && (0xDC00..=0xDFFF).contains(&units[s])
+                                        && (0xD800..=0xDBFF).contains(&units[s - 1])
+                                    {
+                                        s -= 1;
+                                    }
+                                } else if forward && s == e && e < len {
+                                    e += 1;
+                                    if e < len
+                                        && (0xD800..=0xDBFF).contains(&units[e - 1])
+                                        && (0xDC00..=0xDFFF).contains(&units[e])
+                                    {
+                                        e += 1;
+                                    }
+                                }
+                                if s < e {
+                                    let mut next_u16 = Vec::with_capacity(len - (e - s));
+                                    next_u16.extend_from_slice(&units[..s]);
+                                    next_u16.extend_from_slice(&units[e..]);
+                                    let next_s = String::from_utf16_lossy(&next_u16);
+                                    let nv = s_val(tc, &next_s);
+                                    set_field_value(tc, global, el, "value", nv.into());
+                                    let pv = v8::Integer::new(tc, s as i32);
+                                    let _ = call_method(
+                                        tc,
+                                        el,
+                                        "setSelectionRange",
+                                        &[pv.into(), pv.into()],
+                                    );
+                                    let _ = diting_webidl::global_priv_call(
+                                        tc,
+                                        global,
+                                        b"diting#g:queueTextSelChange",
+                                        &[el.into()],
+                                    );
+                                    dispatch_trusted_simple(tc, global, el, "input", true, false);
+                                }
+                            } else if get_bool(tc, el, "isContentEditable") {
+                                let win = get_obj(tc, el, "ownerDocument")
+                                    .and_then(|d| get_obj(tc, d, "defaultView"))
+                                    .unwrap_or(global);
+                                let _ = super::native_keyboard_edit::handle_contenteditable_delete(
+                                    tc, global, win, el, forward,
+                                );
                             }
                         }
                         dispatch_trusted_key(
@@ -503,11 +583,93 @@ impl JsRuntime {
                             global,
                             el,
                             "keyup",
-                            "Backspace",
-                            Some("Backspace"),
-                            8,
+                            kname,
+                            Some(kname),
+                            vk,
                             false,
                         );
+                    }
+                    0xE010..=0xE015 => {
+                        let (kname, vk) = match code {
+                            0xE010 => ("End", 35),
+                            0xE011 => ("Home", 36),
+                            0xE012 => ("ArrowLeft", 37),
+                            0xE013 => ("ArrowUp", 38),
+                            0xE014 => ("ArrowRight", 39),
+                            _ => ("ArrowDown", 40),
+                        };
+                        let ok = dispatch_trusted_key(
+                            tc,
+                            global,
+                            el,
+                            "keydown",
+                            kname,
+                            Some(kname),
+                            vk,
+                            true,
+                        );
+                        if ok {
+                            if has_val {
+                                super::native_keyboard_edit::handle_text_control_caret_key(
+                                    tc, global, el, kname, 0,
+                                );
+                            } else if get_bool(tc, el, "isContentEditable") {
+                                let win = get_obj(tc, el, "ownerDocument")
+                                    .and_then(|d| get_obj(tc, d, "defaultView"))
+                                    .unwrap_or(global);
+                                super::native_keyboard_edit::handle_contenteditable_caret_key(
+                                    tc, global, win, kname, 0,
+                                );
+                            }
+                        }
+                        dispatch_trusted_key(
+                            tc,
+                            global,
+                            el,
+                            "keyup",
+                            kname,
+                            Some(kname),
+                            vk,
+                            false,
+                        );
+                    }
+                    0x20 => {
+                        let ok = dispatch_trusted_key(
+                            tc,
+                            global,
+                            el,
+                            "keydown",
+                            " ",
+                            Some("Space"),
+                            32,
+                            true,
+                        );
+                        if ok && has_val {
+                            let mut cur = get_str_opt(tc, el, "value").unwrap_or_default();
+                            cur.push(' ');
+                            let nv = s_val(tc, &cur);
+                            set_field_value(tc, global, el, "value", nv.into());
+                            dispatch_trusted_simple(tc, global, el, "input", true, false);
+                        }
+                        let up_ok = dispatch_trusted_key(
+                            tc,
+                            global,
+                            el,
+                            "keyup",
+                            " ",
+                            Some("Space"),
+                            32,
+                            false,
+                        );
+                        if ok
+                            && up_ok
+                            && !has_val
+                            && super::native_keyboard_edit::is_space_activatable(tc, el)
+                        {
+                            super::native_keyboard_edit::dispatch_synthetic_activation_click(
+                                tc, global, el,
+                            );
+                        }
                     }
                     _ => {
                         let key_s = ch.to_string();

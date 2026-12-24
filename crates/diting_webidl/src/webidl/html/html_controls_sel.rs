@@ -4,8 +4,8 @@
 use crate::webidl::core::convert::{throw_dom_exception, throw_type_error};
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
-    as_fn, as_obj, idx_obj, priv_call, prop_bool, prop_i32, prop_obj, prop_str, prop_str_lossy,
-    prop_u32, set_prop_bool, set_prop_str, webidl_cb,
+    as_fn, as_obj, idx_obj, priv_call, priv_get, priv_set, prop_bool, prop_i32, prop_obj, prop_str,
+    prop_str_lossy, prop_u32, set_prop_bool, set_prop_str, webidl_cb,
 };
 use crate::webidl::core::value_families::call_method;
 use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
@@ -13,6 +13,7 @@ use v8::Local;
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_select_opt_acc, cb_text_sel_acc, cb_option_factory, cb_fire_select_event,
+    cb_fire_text_selchange, cb_queue_text_selchange,
 );
 
 fn strip_collapse_ascii_ws(s: &str) -> String {
@@ -858,6 +859,13 @@ webidl_cb!(pub(crate) fn cb_select_opt_acc(scope, global, args, mut rv) -> Optio
             rv_opt(&mut rv, call_global(scope, global, "_labeledControl", &[this.into()]));
         }
         16 => {
+            const PRIV_DL_OPTS: &[u8] = b"diting:datalist_options";
+            if let Some(cached) = priv_get(scope, this, PRIV_DL_OPTS) {
+                if cached.is_object() {
+                    rv.set(cached);
+                    return None;
+                }
+            }
             let empty = v8::Array::new(scope, 0);
             let kind = v8_str(scope, "collection");
             let ok = v8_str(scope, "option");
@@ -867,6 +875,7 @@ webidl_cb!(pub(crate) fn cb_select_opt_acc(scope, global, args, mut rv) -> Optio
                 b"diting#g:mkCollection",
                 &[empty.into(), kind.into(), this.into(), ok.into()],
             ) {
+                priv_set(scope, this, PRIV_DL_OPTS, col);
                 rv.set(col);
             }
         }
@@ -1007,6 +1016,7 @@ webidl_cb!(pub(crate) fn cb_text_sel_acc(scope, global, args, mut rv) -> Option<
             let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
             if (clamped, new_e, old_d.as_str()) != (old_s, old_e, old_d.as_str()) {
                 queue_select_event(scope, global, this);
+                queue_text_control_selectionchange(scope, global, this);
             }
         }
         2 => {
@@ -1053,6 +1063,7 @@ webidl_cb!(pub(crate) fn cb_text_sel_acc(scope, global, args, mut rv) -> Option<
             let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
             if (new_s, clamped, old_d.as_str()) != (old_s, old_e, old_d.as_str()) {
                 queue_select_event(scope, global, this);
+                queue_text_control_selectionchange(scope, global, this);
             }
         }
         4 => {
@@ -1081,6 +1092,7 @@ webidl_cb!(pub(crate) fn cb_text_sel_acc(scope, global, args, mut rv) -> Option<
             crate::webidl::dom::dom_wrap_sel::sel_dir_set(scope, this, dir);
             if dir != old_d.as_str() {
                 queue_select_event(scope, global, this);
+                queue_text_control_selectionchange(scope, global, this);
             }
         }
         6 => {
@@ -1137,6 +1149,7 @@ webidl_cb!(pub(crate) fn cb_text_sel_acc(scope, global, args, mut rv) -> Option<
             let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
             if (s, e, dir) != (old_s, old_e, old_d.as_str()) {
                 queue_select_event(scope, global, this);
+                queue_text_control_selectionchange(scope, global, this);
             }
         }
         7 => {
@@ -1241,6 +1254,7 @@ webidl_cb!(pub(crate) fn cb_text_sel_acc(scope, global, args, mut rv) -> Option<
             let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
             if (new_s, new_e, new_d) != (old_start, old_end, old_dir.as_str()) {
                 queue_select_event(scope, global, this);
+                queue_text_control_selectionchange(scope, global, this);
             }
         }
         8 => {
@@ -1259,6 +1273,7 @@ webidl_cb!(pub(crate) fn cb_text_sel_acc(scope, global, args, mut rv) -> Option<
             let _ = call_global(scope, global, "_ns_mirrorSelection", &[this.into()]);
             if (0, len, "none") != (old_s, old_e, old_d.as_str()) {
                 queue_select_event(scope, global, this);
+                queue_text_control_selectionchange(scope, global, this);
             }
         }
         _ => {}
@@ -1290,6 +1305,57 @@ fn queue_select_event(
         let _ = call_global(scope, global, "setTimeout", &[cb.into(), z.into()]);
     }
 }
+
+pub(crate) fn queue_text_control_selectionchange(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) {
+    if prop_bool(scope, el, "_ditingSelChangePending") {
+        return;
+    }
+    set_prop_bool(scope, el, "_ditingSelChangePending", true);
+    if let Some(cb) = v8::Function::builder_raw(cb_fire_text_selchange)
+        .data(el.into())
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope)
+    {
+        let z = v8::Integer::new(scope, 0);
+        let _ = call_global(scope, global, "setTimeout", &[cb.into(), z.into()]);
+    }
+}
+
+webidl_cb!(pub(crate) fn cb_queue_text_selchange(scope, global, args) -> Option<()> {
+    let el = as_obj(args.get(0))?;
+    queue_text_control_selectionchange(scope, global, el);
+});
+
+webidl_cb!(pub(crate) fn cb_fire_text_selchange(scope, global, args) -> Option<()> {
+    let el = as_obj(args.data())?;
+    set_prop_bool(scope, el, "_ditingSelChangePending", false);
+    let in_shadow = crate::webidl::dom::event_hooks::is_in_shadow_tree(scope, el);
+    let ev_ctor = crate::webidl::core::v8_util::prop_fn(scope, global, "Event")?;
+    let ty = v8_str(scope, "selectionchange");
+    let init = v8::Object::new(scope);
+    let bub = v8::Boolean::new(scope, !in_shadow);
+    let fl = v8::Boolean::new(scope, false);
+    set_prop(scope, init, "bubbles", bub.into());
+    set_prop(scope, init, "cancelable", fl.into());
+    let ev = ev_ctor.new_instance(scope, &[ty.into(), init.into()])?;
+    let mk = crate::webidl::core::v8_util::priv_get_fn(scope, global, b"diting#g:markTrusted");
+    let ev_v: Local<v8::Value> = match mk {
+        Some(m) => m.call(scope, global.into(), &[ev.into()]).unwrap_or(ev.into()),
+        None => ev.into(),
+    };
+    let target = if in_shadow {
+        prop_obj(scope, el, "ownerDocument")
+            .or_else(|| prop_obj(scope, global, "document"))
+            .unwrap_or(el)
+    } else {
+        el
+    };
+    let _ = call_method(scope, target, "dispatchEvent", &[ev_v]);
+});
 
 webidl_cb!(pub(crate) fn cb_fire_select_event(scope, global, args) -> Option<()> {
     let el = as_obj(args.data())?;

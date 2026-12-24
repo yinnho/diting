@@ -582,6 +582,119 @@ webidl_cb!(fn cb_doc_exec_command(scope, args, mut rv) -> Option<()> {
         rv.set_bool(false);
         return None;
     }
+    if cmd == "delete" || cmd == "forwarddelete" {
+        let this = args.this();
+        let mut el_opt = prop_obj(scope, this, "activeElement");
+        // Walk into shadow trees so focused text controls inside a ShadowRoot
+        // are reachable by `document.execCommand("delete")`.
+        for _ in 0..32 {
+            let Some(cur) = el_opt else { break };
+            let next = prop_obj(scope, cur, "_shadowRoot")
+                .or_else(|| prop_obj(scope, cur, "shadowRoot"))
+                .and_then(|sr| prop_obj(scope, sr, "activeElement"));
+            match next {
+                Some(n) if !n.strict_equals(cur.into()) => el_opt = Some(n),
+                _ => break,
+            }
+        }
+        let Some(el) = el_opt else {
+            rv.set_bool(false);
+            return None;
+        };
+        if !call_global(scope, global, "_ns_isTextEntry", &[el.into()])
+            .is_some_and(|v| v.boolean_value(scope))
+            || prop_bool(scope, el, "disabled")
+            || prop_bool(scope, el, "readOnly")
+        {
+            rv.set_bool(false);
+            return None;
+        }
+        let cur_js = get_prop(scope, el, "value")
+            .filter(|v| !v.is_null_or_undefined())
+            .and_then(|v| v.to_string(scope))
+            .unwrap_or_else(|| v8_str(scope, ""));
+        let mut u16s = vec![0u16; cur_js.length()];
+        cur_js.write_v2(scope, 0, &mut u16s, v8::WriteFlags::empty());
+        let mut s_off = super::dom_wrap_sel::sel_start_get(scope, el)
+            .map(|u| (u as usize).min(u16s.len()))
+            .unwrap_or(u16s.len());
+        let mut e_off = super::dom_wrap_sel::sel_end_get(scope, el)
+            .map(|u| (u as usize).clamp(s_off, u16s.len()))
+            .unwrap_or(u16s.len());
+        if s_off == e_off {
+            if cmd == "delete" && s_off > 0 {
+                s_off -= 1;
+            } else if cmd == "forwarddelete" && e_off < u16s.len() {
+                e_off += 1;
+            }
+        }
+        if s_off == e_off {
+            rv.set_bool(false);
+            return None;
+        }
+        let input_type = if cmd == "forwarddelete" {
+            "deleteContentForward"
+        } else {
+            "deleteContentBackward"
+        };
+        if let Some(ie_ctor) = prop_fn(scope, global, "InputEvent") {
+            let it_s = v8_str(scope, input_type);
+            let bi_init = v8::Object::new(scope);
+            set_prop(scope, bi_init, "inputType", it_s.into());
+            set_bool(scope, bi_init, "bubbles", true);
+            set_bool(scope, bi_init, "cancelable", true);
+            let bi_t = v8_str(scope, "beforeinput");
+            if let Some(bi_raw) = ie_ctor.new_instance(scope, &[bi_t.into(), bi_init.into()]) {
+                let bi = crate::webidl::core::v8_util::priv_call(
+                    scope,
+                    global,
+                    b"diting#g:markTrusted",
+                    &[bi_raw.into()],
+                )
+                .unwrap_or_else(|| bi_raw.into());
+                if !call_method(scope, el, "dispatchEvent", &[bi])
+                    .is_some_and(|v| v.boolean_value(scope))
+                {
+                    rv.set_bool(true);
+                    return None;
+                }
+            }
+        }
+        let new_val = format!(
+            "{}{}",
+            String::from_utf16_lossy(&u16s[..s_off]),
+            String::from_utf16_lossy(&u16s[e_off..])
+        );
+        let nvv = v8_str(scope, &new_val);
+        let vk: Local<Name> = v8_str(scope, "value").into();
+        let _ = el.set(scope, vk.into(), nvv.into());
+        super::dom_wrap_sel::sel_start_set(scope, el, s_off as u32);
+        super::dom_wrap_sel::sel_end_set(scope, el, s_off as u32);
+        super::dom_wrap_sel::sel_dir_set(scope, el, "none");
+        let _ = call_global(scope, global, "_ns_mirrorSelection", &[el.into()]);
+        crate::webidl::html::html_controls_sel::queue_text_control_selectionchange(
+            scope, global, el,
+        );
+        if let Some(ie_ctor) = prop_fn(scope, global, "InputEvent") {
+            let it_s = v8_str(scope, input_type);
+            let in_init = v8::Object::new(scope);
+            set_prop(scope, in_init, "inputType", it_s.into());
+            set_bool(scope, in_init, "bubbles", true);
+            let in_t = v8_str(scope, "input");
+            if let Some(in_raw) = ie_ctor.new_instance(scope, &[in_t.into(), in_init.into()]) {
+                let in_ev = crate::webidl::core::v8_util::priv_call(
+                    scope,
+                    global,
+                    b"diting#g:markTrusted",
+                    &[in_raw.into()],
+                )
+                .unwrap_or_else(|| in_raw.into());
+                let _ = call_method(scope, el, "dispatchEvent", &[in_ev]);
+            }
+        }
+        rv.set_bool(true);
+        return None;
+    }
     if cmd != "inserttext" || val.is_null_or_undefined() {
         rv.set_bool(false);
         return None;

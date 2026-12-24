@@ -130,3 +130,137 @@ fn p1_24_xml_stylesheet_does_not_double_unescape_amp_entities() {
         "&amp;lt; must decode to &lt; (not <)"
     );
 }
+
+#[test]
+fn p1_1_namespaced_attributes_and_validation_regressions() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let out = rt
+        .evaluate(
+            r#"(function() {
+                const ns = 'https://example.com/ns';
+                const inp = document.createElement('input');
+                inp.value = 'abc';
+                inp.setAttributeNS(ns, 'type', 'file');
+                const ifr = document.createElement('iframe');
+                document.body.appendChild(ifr);
+                ifr.setAttributeNS(ns, 'src', 'data:text/html,x');
+
+                const el = document.createElement('div');
+                el.setAttributeNS(ns, 'FOO', '1');
+                const hasUpper = el.hasAttribute('FOO');
+
+                const el2 = document.createElement('div');
+                el2.setAttributeNS('urn:t', 'p:id', 'ns');
+                const plain = document.createAttribute('p:id');
+                plain.value = 'plain';
+                el2.setAttributeNode(plain);
+                const repl = document.createAttributeNS('urn:t', 'q:id');
+                repl.value = 'repl';
+                el2.setAttributeNodeNS(repl);
+                const sameAttrNode = el2.getAttributeNode('p:id') === plain;
+
+                let emptyThrew = false;
+                try { el.setAttribute('', 'v'); } catch (e) { emptyThrew = e.name === 'InvalidCharacterError'; }
+
+                return {
+                    inpType: inp.type,
+                    ifrSrc: ifr.src,
+                    hasUpper,
+                    sameAttrNode,
+                    emptyThrew,
+                };
+            })()"#,
+        )
+        .expect("eval");
+    assert_eq!(out["inpType"], "text", "out={out}");
+    assert_eq!(out["ifrSrc"], "", "out={out}");
+    assert_eq!(out["hasUpper"], false, "out={out}");
+    assert_eq!(out["sameAttrNode"], true, "out={out}");
+    assert_eq!(out["emptyThrew"], true, "out={out}");
+}
+
+#[test]
+fn p1_1_mo_replace_child_and_doc_replace_children_regressions() {
+    let mut rt = setup_runtime("<html><body><div id='d'><p>old</p></div></body></html>");
+    let out = rt
+        .evaluate(
+            r#"(function() {
+                const d = document.getElementById('d');
+                let selfRecs = [];
+                const mo1 = new MutationObserver(rs => { selfRecs = rs; });
+                mo1.observe(d, { childList: true });
+                d.replaceChild(d.firstChild, d.firstChild);
+                selfRecs = mo1.takeRecords();
+                mo1.disconnect();
+
+                let outerRecs = [];
+                const mo2 = new MutationObserver(rs => { outerRecs = rs; });
+                mo2.observe(d, { childList: true });
+                d.firstChild.outerHTML = '<p>new</p>';
+                outerRecs = mo2.takeRecords();
+                mo2.disconnect();
+
+                const doc = document.implementation.createHTMLDocument('t');
+                const nextEl = doc.createElement('html');
+                doc.replaceChildren(nextEl);
+                return {
+                    selfCount: selfRecs.length,
+                    outerCount: outerRecs.length,
+                    docRootSame: doc.documentElement === nextEl,
+                };
+            })()"#,
+        )
+        .expect("eval");
+    assert_eq!(out["selfCount"], 2, "out={out}");
+    assert_eq!(out["outerCount"], 1, "out={out}");
+    assert_eq!(out["docRootSame"], true, "out={out}");
+}
+
+#[test]
+fn p1_1_dialog_closedby_overlay_and_esc_close_regressions() {
+    let mut rt = setup_runtime(
+        "<html><body style='visibility:hidden'><dialog id='dlg'><button>ok</button></dialog></body></html>",
+    );
+    let out = rt
+        .evaluate(
+            r#"(function() {
+                const dlg = document.getElementById('dlg');
+                dlg.show();
+                const nonModalClosedBy = dlg.closedBy;
+                const nonModalVis = getComputedStyle(dlg).visibility;
+                dlg.close();
+                dlg.showModal();
+                const modalClosedBy = dlg.closedBy;
+                const modalVis = getComputedStyle(dlg).visibility;
+                const modalOverlay = getComputedStyle(dlg).overlay;
+                return { nonModalClosedBy, nonModalVis, modalClosedBy, modalVis, modalOverlay, openBeforeEsc: dlg.open };
+            })()"#,
+        )
+        .expect("eval");
+    assert_eq!(out["nonModalClosedBy"], "none", "out={out}");
+    assert_eq!(out["nonModalVis"], "hidden", "out={out}");
+    assert_eq!(out["modalClosedBy"], "closerequest", "out={out}");
+    assert_eq!(out["modalVis"], "visible", "out={out}");
+    assert_eq!(out["modalOverlay"], "auto", "out={out}");
+    assert_eq!(out["openBeforeEsc"], true, "out={out}");
+
+    let esc = crate::runtime::NativeKeyEvent {
+        kind: crate::runtime::NativeKeyKind::RawKeyDown,
+        key: "Escape".to_string(),
+        code: "Escape".to_string(),
+        text: String::new(),
+        modifiers: 0,
+        vk: 27,
+        commands: Vec::new(),
+    };
+    rt.dispatch_key_event_native(&esc, std::time::Duration::from_secs(2))
+        .expect("esc dispatch");
+    let open_after = rt
+        .evaluate("document.getElementById('dlg').open")
+        .expect("eval");
+    assert_eq!(
+        open_after,
+        serde_json::json!(false),
+        "ESC must close modal dialog"
+    );
+}

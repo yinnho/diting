@@ -213,10 +213,14 @@ pub(crate) fn throw_dom_in_realm(
     msg: &str,
     name: &str,
 ) {
-    let win = get_prop(scope, receiver, "_win")
+    let win = get_prop(scope, receiver, "defaultView")
+        .filter(|v| v.is_object() && !v.is_null())
+        .or_else(|| get_prop(scope, receiver, "_win"))
         .or_else(|| {
             prop_obj(scope, receiver, "ownerDocument").and_then(|d| {
-                get_prop(scope, d, "_win").or_else(|| get_prop(scope, d, "defaultView"))
+                get_prop(scope, d, "defaultView")
+                    .filter(|v| v.is_object() && !v.is_null())
+                    .or_else(|| get_prop(scope, d, "_win"))
             })
         })
         .and_then(as_obj);
@@ -238,10 +242,14 @@ pub(crate) fn throw_type_in_realm(
     receiver: Local<'_, v8::Object>,
     msg: &str,
 ) {
-    let win = get_prop(scope, receiver, "_win")
+    let win = get_prop(scope, receiver, "defaultView")
+        .filter(|v| v.is_object() && !v.is_null())
+        .or_else(|| get_prop(scope, receiver, "_win"))
         .or_else(|| {
             prop_obj(scope, receiver, "ownerDocument").and_then(|d| {
-                get_prop(scope, d, "_win").or_else(|| get_prop(scope, d, "defaultView"))
+                get_prop(scope, d, "defaultView")
+                    .filter(|v| v.is_object() && !v.is_null())
+                    .or_else(|| get_prop(scope, d, "_win"))
             })
         })
         .and_then(as_obj);

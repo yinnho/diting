@@ -26,6 +26,7 @@ pub(crate) struct MoTarget {
     nid: NodeId,
     options: MoOptions,
     transient: bool,
+    source_nid: Option<NodeId>,
 }
 
 pub(crate) struct MoRecord {
@@ -143,12 +144,16 @@ pub(crate) fn mo_observe(core: &DomCore, moid: u32, target: u32, opts: DomMoObse
         }
     };
     let nid = NodeId::new(target);
-    obs.targets.retain(|t| t.nid != nid);
+    // DOM §4.3.2 step 7.1: re-observing `nid` replaces its registration AND
+    // removes all transient registered observers sourced from it.
+    obs.targets
+        .retain(|t| t.nid != nid && t.source_nid != Some(nid));
     if obs.targets.len() < MAX_MO_TARGETS_PER_OBSERVER {
         obs.targets.push(MoTarget {
             nid,
             options,
             transient: false,
+            source_nid: None,
         });
     }
     core.has_mo.set(!reg.observers.is_empty());
@@ -260,6 +265,7 @@ pub(crate) fn mo_emit_with_ns(
     let norm_ns = attr_ns.filter(|s| !s.is_empty());
     let mut chain: Option<Vec<NodeId>> = None;
     let mut matched_any = false;
+    let mut any_transients = false;
     let seq = reg.seq.get();
     for (_, obs) in reg.observers.iter_mut() {
         if obs.signal_only && obs.dirty {
@@ -304,6 +310,7 @@ pub(crate) fn mo_emit_with_ns(
                             nid: rem,
                             options: t.options.clone(),
                             transient: true,
+                            source_nid: Some(t.source_nid.unwrap_or(t.nid)),
                         });
                     }
                 }
@@ -332,6 +339,9 @@ pub(crate) fn mo_emit_with_ns(
                 "characterData" if t.options.character_data_old_value => wants_old = true,
                 _ => {}
             }
+        }
+        if !new_transients.is_empty() {
+            any_transients = true;
         }
         for nt in new_transients {
             if obs.targets.len() >= MAX_MO_TARGETS_PER_OBSERVER {
@@ -362,7 +372,7 @@ pub(crate) fn mo_emit_with_ns(
     if matched_any {
         reg.seq.set(seq + 1);
     }
-    matched_any
+    matched_any || any_transients
 }
 
 fn flush_drain_reg(reg: &mut MoRegistry) -> Vec<DomMoBatch> {
@@ -446,6 +456,7 @@ mod tests {
                             attribute_filter: None,
                         },
                         transient: false,
+                        source_nid: None,
                     }],
                     queue: Vec::new(),
                     signal_only: true,
@@ -467,6 +478,7 @@ mod tests {
                             attribute_filter: Some(vec!["style".to_string()]),
                         },
                         transient: false,
+                        source_nid: None,
                     }],
                     queue: Vec::new(),
                     signal_only: true,

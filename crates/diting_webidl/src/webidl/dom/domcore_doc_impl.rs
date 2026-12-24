@@ -176,7 +176,8 @@ webidl_cb!(pub(crate) fn cb_doc_create_event(scope, args, mut rv) -> Option<()> 
     };
     let cls_name = match ev_type.to_ascii_lowercase().as_str() {
         "beforeunloadevent" => Some("BeforeUnloadEvent"),
-        "compositionevent" | "textevent" => Some("CompositionEvent"),
+        "compositionevent" => Some("CompositionEvent"),
+        "textevent" => Some("TextEvent"),
         "customevent" => Some("CustomEvent"),
         "devicemotionevent" => Some("DeviceMotionEvent"),
         "deviceorientationevent" => Some("DeviceOrientationEvent"),
@@ -188,7 +189,14 @@ webidl_cb!(pub(crate) fn cb_doc_create_event(scope, args, mut rv) -> Option<()> 
         "messageevent" => Some("MessageEvent"),
         "mouseevent" | "mouseevents" => Some("MouseEvent"),
         "storageevent" => Some("StorageEvent"),
-        "touchevent" => Some("TouchEvent"),
+        "touchevent" => {
+            let k = v8_str(scope, "ontouchstart");
+            if args.this().has(scope, k.into()).unwrap_or(false) {
+                Some("TouchEvent")
+            } else {
+                None
+            }
+        }
         "uievent" | "uievents" => Some("UIEvent"),
         _ => None,
     };
@@ -205,9 +213,14 @@ webidl_cb!(pub(crate) fn cb_doc_create_event(scope, args, mut rv) -> Option<()> 
         return None;
     };
     let emp = v8_str(scope, "");
-    let ev_opt = if cls_name == Some("BeforeUnloadEvent") {
-        let ev_ctor =
-            get_prop(scope, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok());
+    let ev_opt = if matches!(cls_name, Some("BeforeUnloadEvent" | "TextEvent")) {
+        let base_name = if cls_name == Some("TextEvent") {
+            "UIEvent"
+        } else {
+            "Event"
+        };
+        let ev_ctor = get_prop(scope, global, base_name)
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok());
         let proto = get_prop(scope, ctor.into(), "prototype");
         ev_ctor
             .and_then(|c| c.new_instance(scope, &[emp.into()]))
@@ -236,6 +249,7 @@ webidl_cb!(pub(crate) fn cb_doc_create_range(scope, global, args, mut rv) {
         if let Some(r) = rc.new_instance(scope, &[]) {
             set_prop(scope, r, "_sc", this.into());
             set_prop(scope, r, "_ec", this.into());
+            super::range::latch_range_realm_from_doc(scope, global, r, this.into());
             super::range::register_live_range_node(scope, global, r, this.into());
             rv.set(r.into());
         }

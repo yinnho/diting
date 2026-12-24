@@ -330,6 +330,19 @@ pub(crate) fn post_insert_scan_reactions_ex(
     scan_v: Local<'_, v8::Value>,
     is_elem_known: bool,
 ) {
+    post_insert_scan_reactions_ex_opts(scope, global, sr_arr, node_w, scan_v, is_elem_known, true);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn post_insert_scan_reactions_ex_opts(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    sr_arr: Option<Local<'_, v8::Array>>,
+    node_w: Local<'_, v8::Value>,
+    scan_v: Local<'_, v8::Value>,
+    is_elem_known: bool,
+    run_details: bool,
+) {
     if scan_v.is_int32() && scan_v.int32_value(scope) == Some(0) {
         if has_iframe_docs_fast(scope, global) && in_iframe_doc_root(scope, node_w) {
             if let Some(no) = as_obj(node_w) {
@@ -466,7 +479,7 @@ pub(crate) fn post_insert_scan_reactions_ex(
         }
     }
     crate::webidl::window::face::sync_face_after_dom_mutation(scope, global, node_w);
-    if (bits & 0x8000) != 0 {
+    if run_details && (bits & 0x8000) != 0 {
         if let Some(no) = as_obj(node_w) {
             super::dom_shims_events::on_details_inserted_subtree(scope, global, no, false);
         }

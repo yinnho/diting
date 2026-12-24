@@ -448,6 +448,7 @@ webidl_cb!(fn cb_dtl_remove(scope, args) {
         return;
     };
     let mut toks = dtl_read_tokens(scope, el, &attr);
+    let mut any_valid = false;
     for i in 0..args.length() {
         let Some(s) = args.get(i).to_string(scope) else {
             return;
@@ -457,6 +458,18 @@ webidl_cb!(fn cb_dtl_remove(scope, args) {
             return;
         }
         toks.retain(|x| x != &tok);
+        any_valid = true;
+    }
+    let _ = any_valid;
+    // DOM §4.2.1: if the associated attribute is not present, `remove()` does
+    // not create an empty attribute.
+    let has_attr = {
+        let ak = v8_str(scope, &attr);
+        call_method(scope, el, "hasAttribute", &[ak.into()])
+            .is_none_or(|v| v.boolean_value(scope))
+    };
+    if !has_attr {
+        return;
     }
     dtl_write_tokens(scope, el, &attr, &toks);
 });
@@ -519,18 +532,34 @@ webidl_cb!(fn cb_dtl_replace(scope, args, mut rv) -> Option<()> {
     let sb = args.get(1).to_string(scope)?;
     let a = sa.to_rust_string_lossy(scope);
     let b = sb.to_rust_string_lossy(scope);
+    // DOM §4.2.1: check empty-string (`SyntaxError`) for both arguments BEFORE
+    // checking ASCII whitespace (`InvalidCharacterError`) for either argument.
+    if a.is_empty() || b.is_empty() {
+        let _ = validate_token(scope, "");
+        return None;
+    }
     if !validate_token(scope, &a) || !validate_token(scope, &b) {
         return None;
     }
     let mut toks = dtl_read_tokens(scope, el, &attr);
-    let Some(pos) = toks.iter().position(|x| x == &a) else {
+    let Some(pos_a) = toks.iter().position(|x| x == &a) else {
         rv.set_bool(false);
         return None;
     };
-    if toks.contains(&b) && b != a {
-        toks.remove(pos);
-    } else {
-        toks[pos] = b;
+    if b != a {
+        if let Some(pos_b) = toks.iter().position(|x| x == &b) {
+            // WHATWG Infra ordered set replace: keep the earlier slot as `b`,
+            // remove the later slot.
+            let (keep, drop_idx) = if pos_a < pos_b {
+                (pos_a, pos_b)
+            } else {
+                (pos_b, pos_a)
+            };
+            toks[keep] = b;
+            toks.remove(drop_idx);
+        } else {
+            toks[pos_a] = b;
+        }
     }
     dtl_write_tokens(scope, el, &attr, &toks);
     rv.set_bool(true);

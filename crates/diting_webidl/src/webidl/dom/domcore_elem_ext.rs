@@ -510,6 +510,7 @@ pub(crate) fn popover_type_maybe_changed(
         }
         let hs = v8_str(scope, "hidden");
         def_own_hidden(scope, el, "_popoverState", hs.into());
+        crate::webidl::html::html_dialog::remove_open_closeable(scope, global, el);
         sync_popover_open(scope, global, el, false);
         schedule_popover_toggle(scope, global, el, false);
     } else if !showing && new_type.is_null() && !prev_type.is_null() {
@@ -567,6 +568,12 @@ webidl_cb!(fn cb_show_popover(scope, args) {
     }
     let sh = v8_str(scope, "showing");
     def_own_hidden(scope, this, "_popoverState", sh.into());
+    let is_auto = get_prop(scope, this, "popover")
+        .filter(|v| v.is_string())
+        .is_some_and(|v| v.to_rust_string_lossy(scope) == "auto");
+    if is_auto {
+        crate::webidl::html::html_dialog::push_open_closeable(scope, global, this);
+    }
     sync_popover_open(scope, global, this, true);
     schedule_popover_toggle(scope, global, this, true);
 });
@@ -582,6 +589,7 @@ webidl_cb!(fn cb_hide_popover(scope, args) {
     }
     let hd = v8_str(scope, "hidden");
     def_own_hidden(scope, this, "_popoverState", hd.into());
+    crate::webidl::html::html_dialog::remove_open_closeable(scope, global, this);
     sync_popover_open(scope, global, this, false);
     schedule_popover_toggle(scope, global, this, false);
 });

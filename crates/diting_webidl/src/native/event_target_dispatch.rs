@@ -246,6 +246,16 @@ fn restore_cb_win_event(
     }
 }
 
+fn legacy_event_type_alias(ty: &str) -> Option<&'static str> {
+    match ty {
+        "animationstart" => Some("webkitAnimationStart"),
+        "animationiteration" => Some("webkitAnimationIteration"),
+        "animationend" => Some("webkitAnimationEnd"),
+        "transitionend" => Some("webkitTransitionEnd"),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // DOM §2.9 inner invoke carries phase, capture, and shadow window.event visibility flags
 fn invoke<'a>(
     scope: &mut v8::PinScope<'a, '_>,
@@ -257,6 +267,50 @@ fn invoke<'a>(
     capture_pass: bool,
     hide_win_event: bool,
 ) {
+    let found = invoke_for_type(
+        scope,
+        h,
+        ev,
+        target,
+        ty,
+        phase,
+        capture_pass,
+        hide_win_event,
+    );
+    // DOM §2.9 "invoke" step 6: if no matching listener ran for a trusted
+    // standard animation/transition event on this target, retry with its
+    // legacy `webkit*` alias while temporarily setting `event.type` to that alias.
+    if !found && ev.truthy(scope, S_TRUSTED) && !ev.truthy(scope, S_IMMEDIATE) {
+        let ty_s = ty.to_rust_string_lossy(scope);
+        if let Some(legacy) = legacy_event_type_alias(&ty_s) {
+            let legacy_ty = s(scope, legacy);
+            ev.set(scope, S_TYPE, legacy_ty.into());
+            let _ = invoke_for_type(
+                scope,
+                h,
+                ev,
+                target,
+                legacy_ty,
+                phase,
+                capture_pass,
+                hide_win_event,
+            );
+            ev.set(scope, S_TYPE, ty.into());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn invoke_for_type<'a>(
+    scope: &mut v8::PinScope<'a, '_>,
+    h: Option<Local<'a, v8::Object>>,
+    ev: &EventView<'a>,
+    target: Local<'a, v8::Object>,
+    ty: Local<'a, v8::String>,
+    phase: i32,
+    capture_pass: bool,
+    hide_win_event: bool,
+) -> bool {
     // Listener bookkeeping is optional here: DOM §2.9's inner invoke stamps
     // phase/currentTarget and fires the event handler IDL attribute
     // (`target.onfoo`) even when ZERO listeners are registered — a target no
@@ -295,6 +349,7 @@ fn invoke<'a>(
         && snapshot
             .iter()
             .any(|e| flag(scope, *e, E_ON_PROP) && !flag(scope, *e, E_REMOVED));
+    let mut found_listener = false;
     // Fallback for event handler IDL attributes (`target.onfoo` or inline
     // HTML attributes) that were not registered via `sync_on_handler_listener`.
     if !capture_pass && !has_synced_on_prop && !ev.truthy(scope, S_IMMEDIATE) {
@@ -306,6 +361,7 @@ fn invoke<'a>(
                 .call(scope, h_obj.into(), &[target.into(), evv])
                 .and_then(|v| Local::<v8::Function>::try_from(v).ok())
             {
+                found_listener = true;
                 if crate::webidl::dom::events_handlers::target_is_fully_active(
                     scope,
                     global_for_ty,
@@ -429,6 +485,7 @@ fn invoke<'a>(
         if is_on_prop && legacy_on_handler {
             continue;
         }
+        found_listener = true;
         if !is_on_prop && flag(scope, e, E_ONCE) {
             remove_entry_by(scope, target, ty, e);
         }
@@ -721,6 +778,7 @@ fn invoke<'a>(
             f.call(scope, u.into(), &[]);
         }
     }
+    found_listener
 }
 
 fn remove_entry_by<'a>(
@@ -858,7 +916,14 @@ crate::webidl::core::v8_util::webidl_cb!(pub(super) fn dispatch(scope, args, mut
                 }
             }
         }
+        let rel_in_shadow = {
+            let rk = s(scope, "relatedTarget");
+            evo.get(scope, rk.into())
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .is_some_and(|rt| crate::webidl::dom::event_hooks::is_in_shadow_tree(scope, rt))
+        };
         let has_shadow = orig_target_in_shadow
+            || rel_in_shadow
             || crate::webidl::dom::event_hooks::path_has_shadow_root(scope, &path);
         if !orig_target_in_shadow {
             final_rel_override =
@@ -876,7 +941,19 @@ crate::webidl::core::v8_util::webidl_cb!(pub(super) fn dispatch(scope, args, mut
             if let Some(&last_item) = path.last() {
                 let last_rt =
                     crate::webidl::dom::event_hooks::retarget_for_current(scope, target, last_item);
-                clear_targets = crate::webidl::dom::event_hooks::is_in_shadow_tree(scope, last_rt);
+                let last_rel_shadow = {
+                    let rk = s(scope, "relatedTarget");
+                    evo.get(scope, rk.into())
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                        .is_some_and(|rel| {
+                            let rrel = crate::webidl::dom::event_hooks::retarget_for_current(
+                                scope, rel, last_item,
+                            );
+                            crate::webidl::dom::event_hooks::is_in_shadow_tree(scope, rrel)
+                        })
+                };
+                clear_targets = crate::webidl::dom::event_hooks::is_in_shadow_tree(scope, last_rt)
+                    || last_rel_shadow;
             }
         }
         // the path is the event's composedPath() for the duration of the dispatch

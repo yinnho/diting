@@ -588,6 +588,9 @@ fn collect_computed_style_entries(
         inv_z,
         pseudo_kind,
     );
+    if pseudo_kind == 0 && (dom.is_modal_dialog(nid) || dom.is_popover_open(nid)) {
+        out.push(("overlay".to_string(), "auto".to_string()));
+    }
     if pseudo_kind == 0 && has_zoom {
         out.push(("_zoom_accum".to_string(), z.to_string()));
     }
@@ -854,6 +857,13 @@ fn resolve_single_prop_from_style(
         };
     }
     if pseudo_kind == 0 {
+        if prop == "overlay" {
+            return if dom.is_modal_dialog(nid) || dom.is_popover_open(nid) {
+                "auto".to_string()
+            } else {
+                "none".to_string()
+            };
+        }
         if prop == "transform-origin" {
             if let Some(lr) = &layout_refs {
                 if let Some(origin_box) = lr

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::net::TcpListener as StdTcpListener;
 use std::os::unix::process::CommandExt;
@@ -14,7 +14,7 @@ use diting_wpt_runner::{
     WptCaseRequest, WptCaseRun, WptFixtureServer, WptManifestAction, WptPageReport,
     WptReportRunInfo, WptRunCategory, WptSuiteReport, WptWaitUntil,
     bridge::{
-        WPT_BRIDGE_BINDING_NAME, cdp_cookie_to_webdriver, extract_attached_popup_session,
+        WPT_BRIDGE_BINDING_NAME, cdp_cookie_to_webdriver, extract_attached_popup_target_session,
         extract_bridge_binding_payload,
     },
     build_wptreport, case_request, collect_wpt_report_snapshot_expression,
@@ -203,7 +203,9 @@ struct DitingWorker {
     cases_run_since_spawn: usize,
     recycle_every: usize,
     pending_bridge_calls: VecDeque<(Option<String>, String)>,
-    pending_popup_sessions: VecDeque<String>,
+    pending_popup_sessions: VecDeque<(String, String)>,
+    attached_targets: HashSet<String>,
+    handled_bridge_calls: HashSet<(String, u64)>,
 }
 
 impl DitingWorker {
@@ -217,6 +219,8 @@ impl DitingWorker {
             recycle_every,
             pending_bridge_calls: VecDeque::new(),
             pending_popup_sessions: VecDeque::new(),
+            attached_targets: HashSet::new(),
+            handled_bridge_calls: HashSet::new(),
         }
     }
 
@@ -224,6 +228,8 @@ impl DitingWorker {
         self.ws = None;
         self.pending_bridge_calls.clear();
         self.pending_popup_sessions.clear();
+        self.attached_targets.clear();
+        self.handled_bridge_calls.clear();
         if let Some(mut child) = self.child.take() {
             let pid = child.id() as i32;
             if pid > 0 {
@@ -342,8 +348,8 @@ impl DitingWorker {
                 if let Some(item) = extract_bridge_binding_payload(&val) {
                     pending_bridge.push_back(item);
                 }
-                if let Some(popup_sid) = extract_attached_popup_session(&val) {
-                    pending_popups.push_back(popup_sid);
+                if let Some(popup) = extract_attached_popup_target_session(&val) {
+                    pending_popups.push_back(popup);
                 }
             }
         };
@@ -371,8 +377,8 @@ impl DitingWorker {
                             self.pending_bridge_calls.push_back(item);
                             woke = true;
                         }
-                        if let Some(popup_sid) = extract_attached_popup_session(&val) {
-                            self.pending_popup_sessions.push_back(popup_sid);
+                        if let Some(popup) = extract_attached_popup_target_session(&val) {
+                            self.pending_popup_sessions.push_back(popup);
                             woke = true;
                         }
                         if woke {
@@ -388,8 +394,19 @@ impl DitingWorker {
 
     async fn process_bridge_calls(&mut self, session_id: &str) {
         let call_timeout = Duration::from_secs(5);
-        while let Some(popup_sid) = self.pending_popup_sessions.pop_front() {
+        while let Some((popup_tid, popup_sid)) = self.pending_popup_sessions.pop_front() {
             if popup_sid == session_id {
+                continue;
+            }
+            if !popup_tid.is_empty() && !self.attached_targets.insert(popup_tid) {
+                let _ = self
+                    .cdp_call(
+                        "Runtime.runIfWaitingForDebugger",
+                        json!({}),
+                        Some(&popup_sid),
+                        call_timeout,
+                    )
+                    .await;
                 continue;
             }
             let _ = self
@@ -428,6 +445,12 @@ impl DitingWorker {
             let Some(req_id) = req.get("id").and_then(Value::as_u64) else {
                 continue;
             };
+            if !self
+                .handled_bridge_calls
+                .insert((active_sid.to_string(), req_id))
+            {
+                continue;
+            }
             let cmd = req.get("cmd").and_then(Value::as_str).unwrap_or("");
             let outcome: Result<Value> = match cmd {
                 "delete_all_cookies" => self
@@ -515,10 +538,23 @@ impl DitingWorker {
                 "dispatch_mouse_down" => {
                     let x = req.get("x").and_then(Value::as_f64).unwrap_or(0.0);
                     let y = req.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+                    let btn_num = req.get("button").and_then(Value::as_i64).unwrap_or(0);
+                    let button = match btn_num {
+                        1 => "middle",
+                        2 => "right",
+                        _ => "left",
+                    };
+                    let buttons = match btn_num {
+                        1 => 4,
+                        2 => 2,
+                        _ => 1,
+                    };
+                    let click_count = req.get("clickCount").and_then(Value::as_i64).unwrap_or(1);
+                    let modifiers = req.get("modifiers").and_then(Value::as_i64).unwrap_or(0);
                     let _ = self
                         .cdp_call(
                             "Input.dispatchMouseEvent",
-                            json!({ "type": "mouseMoved", "x": x, "y": y }),
+                            json!({ "type": "mouseMoved", "x": x, "y": y, "modifiers": modifiers }),
                             Some(active_sid),
                             call_timeout,
                         )
@@ -529,9 +565,10 @@ impl DitingWorker {
                             "type": "mousePressed",
                             "x": x,
                             "y": y,
-                            "button": "left",
-                            "buttons": 1,
-                            "clickCount": 1
+                            "button": button,
+                            "buttons": buttons,
+                            "clickCount": click_count,
+                            "modifiers": modifiers
                         }),
                         Some(active_sid),
                         call_timeout,
@@ -542,15 +579,24 @@ impl DitingWorker {
                 "dispatch_mouse_up" => {
                     let x = req.get("x").and_then(Value::as_f64).unwrap_or(0.0);
                     let y = req.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+                    let btn_num = req.get("button").and_then(Value::as_i64).unwrap_or(0);
+                    let button = match btn_num {
+                        1 => "middle",
+                        2 => "right",
+                        _ => "left",
+                    };
+                    let click_count = req.get("clickCount").and_then(Value::as_i64).unwrap_or(1);
+                    let modifiers = req.get("modifiers").and_then(Value::as_i64).unwrap_or(0);
                     self.cdp_call(
                         "Input.dispatchMouseEvent",
                         json!({
                             "type": "mouseReleased",
                             "x": x,
                             "y": y,
-                            "button": "left",
+                            "button": button,
                             "buttons": 0,
-                            "clickCount": 1
+                            "clickCount": click_count,
+                            "modifiers": modifiers
                         }),
                         Some(active_sid),
                         call_timeout,
@@ -562,13 +608,40 @@ impl DitingWorker {
                     let x = req.get("x").and_then(Value::as_f64).unwrap_or(0.0);
                     let y = req.get("y").and_then(Value::as_f64).unwrap_or(0.0);
                     let buttons = req.get("buttons").and_then(Value::as_i64).unwrap_or(0);
+                    let modifiers = req.get("modifiers").and_then(Value::as_i64).unwrap_or(0);
                     self.cdp_call(
                         "Input.dispatchMouseEvent",
                         json!({
                             "type": "mouseMoved",
                             "x": x,
                             "y": y,
-                            "buttons": buttons
+                            "buttons": buttons,
+                            "modifiers": modifiers
+                        }),
+                        Some(active_sid),
+                        call_timeout,
+                    )
+                    .await
+                    .map(|_| Value::Bool(true))
+                }
+                "dispatch_touch" => {
+                    let kind = req
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("touchStart");
+                    let x = req.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+                    let y = req.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+                    let id = req.get("id").and_then(Value::as_i64).unwrap_or(1);
+                    let points = if kind == "touchEnd" || kind == "touchCancel" {
+                        json!([])
+                    } else {
+                        json!([{ "x": x, "y": y, "id": id }])
+                    };
+                    self.cdp_call(
+                        "Input.dispatchTouchEvent",
+                        json!({
+                            "type": kind,
+                            "touchPoints": points
                         }),
                         Some(active_sid),
                         call_timeout,
@@ -884,6 +957,9 @@ impl DitingWorker {
 
         self.pending_bridge_calls.clear();
         self.pending_popup_sessions.clear();
+        self.attached_targets.clear();
+        self.attached_targets.insert(target_id.clone());
+        self.handled_bridge_calls.clear();
         let _ = self
             .cdp_call(
                 "Target.setAutoAttach",

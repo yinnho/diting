@@ -822,9 +822,9 @@ pub(crate) fn css_decl_pull(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8
     let last_v = raw.get_private(scope, pk_last);
     if let Some((nid, _)) = crate::dom_wrapper::dom_node_nid_and_brand(scope, owner) {
         if nid >= 0 {
-            if let Some(attr_opt) =
-                crate::dom_direct::with_dom_tree_ref(scope, |h| h.get_attribute(nid, "style"))
-            {
+            if let Some(attr_opt) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+                h.get_attribute_ns(nid, "", "style")
+            }) {
                 let unchanged = match (&attr_opt, last_v) {
                     (None, None) => true,
                     (None, Some(lv)) => lv.is_null_or_undefined(),
@@ -852,8 +852,11 @@ pub(crate) fn css_decl_pull(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8
             }
         }
     }
+    let nl = v8::null(scope);
     let sk = v8_str(scope, "style");
-    let Some(attr) = call_method(scope, owner, "getAttribute", &[sk.into()]) else {
+    let Some(attr) = call_method(scope, owner, "getAttributeNS", &[nl.into(), sk.into()])
+        .or_else(|| call_method(scope, owner, "getAttribute", &[sk.into()]))
+    else {
         return;
     };
     if let Some(last) = last_v {
@@ -1060,7 +1063,7 @@ fn set_property_core(
         if let Some(owner) = decl_owner_obj(scope, raw) {
             let global = scope.get_current_context().global(scope);
             crate::webidl::anim::anim_transition::ensure_before_change_snapshot(
-                scope, global, owner,
+                scope, global, owner, false,
             );
         }
     }
@@ -1357,7 +1360,7 @@ webidl_cb!(fn cb_css_decl_csstext_set(scope, global, args) -> Option<()> {
     if text.to_ascii_lowercase().contains("transition") {
         if let Some(owner) = decl_owner_obj(scope, raw) {
             crate::webidl::anim::anim_transition::ensure_before_change_snapshot(
-                scope, global, owner,
+                scope, global, owner, false,
             );
         }
     }

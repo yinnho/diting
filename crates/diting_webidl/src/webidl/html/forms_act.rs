@@ -774,7 +774,7 @@ webidl_cb!(fn cb_post_click_activation(scope, global, args, mut rv) {
     // HTML §4.10.4: walk from target up to nearest <label>; if any element
     // on the path (including target, excluding the <label> itself) is interactive
     // content, do not activate the <label>'s control.
-    const INTERACTIVE_SEL: &str = "a[href],audio[controls],button,details,embed,iframe,img[usemap],input:not([type=hidden]),label,select,textarea,video[controls]";
+    const INTERACTIVE_SEL: &str = "a[href],area[href],audio[controls],button,details,embed,iframe,img[usemap],input:not([type=hidden]),label,select,textarea,video[controls]";
     let inter_sel_v = v8_str(scope, INTERACTIVE_SEL);
     let label_host = if tag == "LABEL" {
         Some(el)

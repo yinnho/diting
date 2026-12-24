@@ -848,6 +848,7 @@ fn collect_flow_texts<'s>(
             return;
         }
         if editable_only && !prop_bool(scope, node, "isContentEditable") {
+            *line_seq += 1;
             return;
         }
         if super::selection_text::sel_is_block(scope, node)
@@ -1001,13 +1002,25 @@ pub(crate) fn sel_modify_impl<'s>(
                 return;
             }
             if let Some(idx) = cur_idx_opt {
+                let FlowEntry::Text(_, cur_blk, cur_line) = entries[idx];
                 if forward && idx + 1 < entries.len() {
-                    let FlowEntry::Text(nxt, _, _) = entries[idx + 1];
-                    apply_target(scope, nxt, 0);
+                    let FlowEntry::Text(nxt, nblk, nline) = entries[idx + 1];
+                    let nlen = rng_node_length(scope, nxt);
+                    let off = if nblk == cur_blk && nline == cur_line && nlen > 0 {
+                        1
+                    } else {
+                        0
+                    };
+                    apply_target(scope, nxt, off);
                 } else if !forward && idx > 0 {
-                    let FlowEntry::Text(prev, _, _) = entries[idx - 1];
+                    let FlowEntry::Text(prev, pblk, pline) = entries[idx - 1];
                     let plen = rng_node_length(scope, prev);
-                    apply_target(scope, prev, plen);
+                    let off = if pblk == cur_blk && pline == cur_line && plen > 0 {
+                        plen - 1
+                    } else {
+                        plen
+                    };
+                    apply_target(scope, prev, off);
                 }
             }
         }

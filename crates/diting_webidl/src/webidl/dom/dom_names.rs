@@ -14,14 +14,18 @@ fn is_ascii_ws(c: char) -> bool {
     matches!(c, '\t' | '\n' | '\x0C' | '\r' | ' ')
 }
 
-/// Modern WHATWG DOM valid element local name.
+/// Modern WHATWG DOM valid element local name (DOM PR #1079).
 pub(crate) fn is_valid_element_name(name: &str) -> bool {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
         return false;
     };
-    if first.is_ascii_alphabetic() || first == ':' || first == '_' || (first as u32) >= 0x80 {
+    if first.is_ascii_alphabetic() {
         chars.all(|c| !is_ascii_ws(c) && !matches!(c, '\0' | '/' | '>'))
+    } else if first == ':' || first == '_' || (first as u32) >= 0x80 {
+        chars.all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':' | '_') || (c as u32) >= 0x80
+        })
     } else {
         false
     }
@@ -30,7 +34,7 @@ pub(crate) fn is_valid_element_name(name: &str) -> bool {
 fn is_valid_prefix(p: &str) -> bool {
     !p.is_empty()
         && p.chars()
-            .all(|c| !is_ascii_ws(c) && !matches!(c, '\0' | '/' | '>'))
+            .all(|c| !is_ascii_ws(c) && !matches!(c, '\0' | '/' | '>' | ':'))
 }
 
 fn throw_dom_opt(
@@ -110,17 +114,9 @@ pub(crate) fn validate_and_extract_attr(
     qn: &str,
 ) -> Option<(Option<String>, Option<String>, String)> {
     let ns = ns.filter(|s| !s.is_empty());
-    if !is_valid_attribute_name(qn) {
-        throw_dom_exception(
-            scope,
-            &format!("The qualified name provided ('{qn}') contains an invalid character."),
-            "InvalidCharacterError",
-        );
-        return None;
-    }
     let (prefix, local_name) = match qn.split_once(':') {
         Some((p, l)) => {
-            if p.is_empty() || l.is_empty() {
+            if !is_valid_prefix(p) || !is_valid_attribute_name(l) {
                 throw_dom_exception(
                     scope,
                     &format!("The qualified name provided ('{qn}') contains an invalid character."),
@@ -130,7 +126,17 @@ pub(crate) fn validate_and_extract_attr(
             }
             (Some(p.to_string()), l.to_string())
         }
-        None => (None, qn.to_string()),
+        None => {
+            if !is_valid_attribute_name(qn) {
+                throw_dom_exception(
+                    scope,
+                    &format!("The qualified name provided ('{qn}') contains an invalid character."),
+                    "InvalidCharacterError",
+                );
+                return None;
+            }
+            (None, qn.to_string())
+        }
     };
     validate_namespace_combo(scope, None, ns.as_deref(), prefix.as_deref(), qn)?;
     Some((ns, prefix, local_name))

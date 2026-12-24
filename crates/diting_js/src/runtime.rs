@@ -119,6 +119,7 @@ mod native_drag;
 mod native_input_ops;
 mod native_interact;
 mod native_keyboard;
+mod native_keyboard_edit;
 mod native_mouse;
 mod native_mouse_ev;
 mod native_touch_wheel;

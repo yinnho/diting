@@ -430,7 +430,6 @@ pub(crate) fn install_tail_transports(scope: &mut v8::PinScope<'_, '_>, global: 
         ("RTCSctpTransport", "maxChannels", false),
         ("WebTransport", "protocol", true),
         ("ViewTransition", "transitionRoot", false),
-        ("ToggleEvent", "source", false),
     ] {
         if let Some(p) = proto_of(scope, global, cn) {
             install_ro_const(scope, global, p, name, if is_empty { empty } else { nv });

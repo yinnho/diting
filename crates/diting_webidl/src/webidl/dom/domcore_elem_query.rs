@@ -371,10 +371,17 @@ webidl_cb!(pub(crate) fn cb_el_query_selector(scope, args, mut rv) {
     } else {
         "Element"
     };
-    if !crate::webidl::finalize::finalize_ladders::check_min_args(scope, args.length(), 1, iface, "querySelector") {
+    let this = args.this();
+    if args.length() < 1 {
+        throw_type_in_node_realm(
+            scope,
+            this,
+            &format!(
+                "Failed to execute 'querySelector' on '{iface}': 1 argument required, but only 0 present."
+            ),
+        );
         return;
     }
-    let this = args.this();
     if !check_parent_node_receiver(scope, this) {
         return;
     }
@@ -389,11 +396,17 @@ webidl_cb!(pub(crate) fn cb_el_query_selector_all(scope, args, mut rv) {
     } else {
         "Element"
     };
-    if !crate::webidl::finalize::finalize_ladders::check_min_args(scope, args.length(), 1, iface, "querySelectorAll")
-    {
+    let this = args.this();
+    if args.length() < 1 {
+        throw_type_in_node_realm(
+            scope,
+            this,
+            &format!(
+                "Failed to execute 'querySelectorAll' on '{iface}': 1 argument required, but only 0 present."
+            ),
+        );
         return;
     }
-    let this = args.this();
     if !check_parent_node_receiver(scope, this) {
         return;
     }
@@ -499,21 +512,7 @@ pub(crate) fn el_matches_entry(
     rv: &mut ReturnValue<'_, v8::Value>,
     mth: &str,
 ) {
-    if mth == "matches"
-        && !crate::webidl::finalize::finalize_ladders::check_min_args(
-            scope,
-            args.length(),
-            1,
-            "Element",
-            "matches",
-        )
-    {
-        return;
-    }
     let this = args.this();
-    if !check_elem_receiver(scope, this) {
-        return;
-    }
     if args.length() < 1 {
         throw_type_in_node_realm(
             scope,
@@ -522,6 +521,9 @@ pub(crate) fn el_matches_entry(
                 "Failed to execute '{mth}' on 'Element': 1 argument required, but only 0 present."
             ),
         );
+        return;
+    }
+    if !check_elem_receiver(scope, this) {
         return;
     }
     let s_arg = args.get(0);

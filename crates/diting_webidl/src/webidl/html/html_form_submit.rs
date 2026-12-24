@@ -351,7 +351,7 @@ pub(crate) fn navigate_form_submit(
                         v8::undefined(scope).into()
                     }
                 } else {
-                    v8::undefined(scope).into()
+                    v8_str(scope, "").into()
                 };
                 super::html_dialog::dialog_close_from_form(scope, global, dialog, ret_val);
             }

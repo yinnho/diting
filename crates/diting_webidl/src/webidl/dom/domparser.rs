@@ -620,7 +620,10 @@ webidl_cb!(fn cb_dp_doc_method(scope, global, args, mut rv) -> Option<()> {
         // 14: createRange
         14 => {
             if let Some(rc) = prop_fn(scope, global, "Range") {
-                rv_opt(&mut rv, rc.new_instance(scope, &[]));
+                if let Some(r) = rc.new_instance(scope, &[]) {
+                    super::range::latch_range_realm_from_doc(scope, global, r, args.this().into());
+                    rv.set(r.into());
+                }
             }
         }
         // 15: createCDATASection
@@ -1303,6 +1306,9 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
         b"diting#g:ceBind",
         &[doc_node.into(), nv.into()],
     );
+    if !is_xml {
+        super::dom_shims_events::on_details_inserted_subtree(scope, global, root, true);
+    }
 
     // LegacyUnforgeable `location` (enumerable: true, configurable: false)
     {

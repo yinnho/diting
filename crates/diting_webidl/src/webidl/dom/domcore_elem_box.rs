@@ -719,6 +719,11 @@ webidl_cb!(fn cb_el_gbcr(scope, args, mut rv) {
     }
     let global = scope.get_current_context().global(scope);
     crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:clickTarget", this.into());
+    if crate::webidl::anim::anim_transition::has_any_anim_or_transition_source(scope, global) {
+        crate::webidl::anim::anim_transition::ensure_before_change_snapshot(
+            scope, global, this, true,
+        );
+    }
 
     // 1. Fabricated iframe documents measure in the iframe's own viewport.
     let nid_opt = nid_i32(scope, this);

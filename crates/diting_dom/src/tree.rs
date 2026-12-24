@@ -271,9 +271,13 @@ impl Node {
 
     pub fn set_attribute_ns(&mut self, ns: &str, qualified: &str, value: String) {
         if let NodeData::Element { attrs, .. } = &mut self.data {
-            let (prefix, local) = match qualified.split_once(':') {
-                Some((p, l)) => (Some(diting_html5ever::Prefix::from(p)), l),
-                None => (None, qualified),
+            let (prefix, local) = if ns.is_empty() {
+                (None, qualified)
+            } else {
+                match qualified.split_once(':') {
+                    Some((p, l)) => (Some(diting_html5ever::Prefix::from(p)), l),
+                    None => (None, qualified),
+                }
             };
             if let Some(attr) = attrs
                 .iter_mut()
@@ -281,6 +285,35 @@ impl Node {
             {
                 // WHATWG DOM: replacing an existing attribute by (ns, localName)
                 // preserves its original prefix.
+                attr.value = value;
+            } else {
+                attrs.push(Attribute {
+                    name: QualName::new(prefix, Namespace::from(ns), LocalName::from(local)),
+                    value,
+                });
+            }
+        }
+    }
+
+    /// WHATWG DOM `set an attribute` (`setAttributeNode` / `setAttributeNodeNS`):
+    /// replaces an existing attribute matching `(ns, localName)` in place WITH
+    /// the replacement `Attr`'s prefix and value, leaving other attributes that
+    /// shared the previous qualified name untouched.
+    pub fn replace_attribute_node_ns(&mut self, ns: &str, qualified: &str, value: String) {
+        if let NodeData::Element { attrs, .. } = &mut self.data {
+            let (prefix, local) = if ns.is_empty() {
+                (None, qualified)
+            } else {
+                match qualified.split_once(':') {
+                    Some((p, l)) => (Some(diting_html5ever::Prefix::from(p)), l),
+                    None => (None, qualified),
+                }
+            };
+            if let Some(attr) = attrs
+                .iter_mut()
+                .find(|a| a.name.ns.as_str() == ns && a.name.local.as_str() == local)
+            {
+                attr.name = QualName::new(prefix, Namespace::from(ns), LocalName::from(local));
                 attr.value = value;
             } else {
                 attrs.push(Attribute {
@@ -1098,7 +1131,7 @@ impl DomReadView<'_> {
         }
         let root = root?;
         let host = self.0.shadow_roots.get(&root)?.host;
-        let name = slot_node.get_attribute("name").unwrap_or("");
+        let name = slot_node.get_attribute_ns("", "name").unwrap_or("");
 
         let mut stack = Vec::new();
         if let Some(first) = self.get(root).and_then(|n| n.first_child) {

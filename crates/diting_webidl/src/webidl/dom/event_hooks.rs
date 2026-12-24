@@ -945,12 +945,23 @@ webidl_cb!(fn cb_eh_registered(scope, args) -> Option<()> {
     let ts = v8_str(scope, &ty_str);
     let _ = set.add(scope, ts.into());
     let arr = read_arr(scope, global, slot)?;
-    if ty_val.is_string() && ty_str.starts_with("animation") {
-        let is_node =
-            idx_obj(scope, arr, 0).is_some_and(|nc| is_instance_of_ctor(scope, target.into(), nc));
-        if is_node
-            && call_global(scope, global, "_nodeInDocument", &[target.into()])
-                .is_some_and(|v| v.boolean_value(scope))
+    let is_anim_ev = ty_val.is_string()
+        && (ty_str.starts_with("animation")
+            || matches!(
+                ty_str.as_str(),
+                "webkitAnimationStart" | "webkitAnimationIteration" | "webkitAnimationEnd"
+            ));
+    if is_anim_ev {
+        let is_win_or_doc = target.strict_equals(global.into())
+            || prop_obj(scope, global, "document")
+                .is_some_and(|d| target.strict_equals(d.into()));
+        let is_node = !is_win_or_doc
+            && idx_obj(scope, arr, 0)
+                .is_some_and(|nc| is_instance_of_ctor(scope, target.into(), nc));
+        if is_win_or_doc
+            || (is_node
+                && call_global(scope, global, "_nodeInDocument", &[target.into()])
+                    .is_some_and(|v| v.boolean_value(scope)))
         {
             let root = prop_obj(scope, global, "document")
                 .and_then(|d| get_prop(scope, d, "body"))

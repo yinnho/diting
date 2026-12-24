@@ -221,6 +221,9 @@ pub(crate) fn dispatch_animation_event(
     set_prop_str(tc, init, "pseudoElement", "");
     let tv = v8_str(tc, ev_type);
     if let Some(ev) = ctor.new_instance(tc, &[tv.into(), init.into()]) {
+        if let Some(st) = crate::native::event::state_of(tc, ev) {
+            st.set_index(tc, crate::native::event::S_TRUSTED, t.into());
+        }
         let _ = call_method(tc, el, "dispatchEvent", &[ev.into()]);
     }
 }
@@ -1160,28 +1163,43 @@ pub(crate) fn sync_live_css_animations_on_frame(
     let Some(state) = priv_get_arr(scope, global, b"diting#g:anim_state") else {
         return false;
     };
-    let Some(tracked) = st_map(scope, state, ST_ANIM_TRACKED) else {
-        return false;
-    };
-    if tracked.size() == 0 {
+    let tracked = st_map(scope, state, ST_ANIM_TRACKED);
+    let trans_tracked = st_map(scope, state, ST_TRANS_TRACKED);
+    let anim_n = tracked.as_ref().map_or(0, |m| m.size());
+    let trans_n = trans_tracked.as_ref().map_or(0, |m| m.size());
+    if anim_n == 0 && trans_n == 0 {
         set_live_css_time_and_bump(scope, global, None);
         return false;
     }
     let now_wall = date_now(scope, global);
-    let flat = tracked.as_array(scope);
-    let pairs = flat.length() / 2;
     let mut best_elapsed: Option<f64> = None;
-    for i in 0..pairs {
-        let Some(entry) = idx_obj(scope, flat, i * 2 + 1) else {
-            continue;
-        };
-        if prop_bool(scope, entry, "paused") {
-            continue;
+    if let Some(tracked) = tracked {
+        let flat = tracked.as_array(scope);
+        let pairs = flat.length() / 2;
+        for i in 0..pairs {
+            let Some(entry) = idx_obj(scope, flat, i * 2 + 1) else {
+                continue;
+            };
+            if prop_bool(scope, entry, "paused") {
+                continue;
+            }
+            let sw = prop_f64(scope, entry, "startWall").unwrap_or(now_wall);
+            let se = prop_f64(scope, entry, "startElapsed").unwrap_or(0.0);
+            let el_t = ((now_wall - sw) / 1000.0 + se).max(0.0);
+            best_elapsed = Some(best_elapsed.map_or(el_t, |cur| cur.max(el_t)));
         }
-        let sw = prop_f64(scope, entry, "startWall").unwrap_or(now_wall);
-        let se = prop_f64(scope, entry, "startElapsed").unwrap_or(0.0);
-        let el_t = ((now_wall - sw) / 1000.0 + se).max(0.0);
-        best_elapsed = Some(best_elapsed.map_or(el_t, |cur| cur.max(el_t)));
+    }
+    if best_elapsed.is_none() && trans_n > 0 {
+        // Keep the live CSS timeline running at the current page timeline
+        // timestamp while CSS transitions are active so layout queries
+        // (`getBoundingClientRect` / `getComputedStyle`) sample interpolated values.
+        let perf_now = prop_obj(scope, global, "performance")
+            .and_then(|p| call_method(scope, p, "now", &[]))
+            .and_then(|v| v.number_value(scope))
+            .filter(|n| n.is_finite())
+            .map(|ms| (ms / 1000.0).max(0.0))
+            .unwrap_or(0.0);
+        best_elapsed = Some(perf_now);
     }
     if let Some(t) = best_elapsed {
         set_live_css_time_and_bump(scope, global, Some(t));
@@ -1189,7 +1207,7 @@ pub(crate) fn sync_live_css_animations_on_frame(
             crate::webidl::dom::intersection_api::schedule_intersection_recheck(scope, global);
             return true;
         }
-        false
+        trans_n > 0
     } else {
         false
     }

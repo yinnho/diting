@@ -327,7 +327,7 @@ pub(super) fn hit_target<'s>(
     el.map(|e| (e, cx, cy))
 }
 
-fn is_focusable_el(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
+pub(super) fn is_focusable_el(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
     let nt = get_prop(scope, el, "nodeType")
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
@@ -786,6 +786,30 @@ fn hover_move(
     }
 }
 
+fn is_disabled_form_ctrl(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+) -> bool {
+    get_fn(scope, global, "_isFormControlDisabled")
+        .and_then(|f| f.call(scope, global.into(), &[el.into()]))
+        .is_some_and(|v| v.boolean_value(scope))
+}
+
+fn retarget_if_inert<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'s, v8::Object>,
+) -> Local<'s, v8::Object> {
+    if let Some(rep) =
+        diting_webidl::global_priv_call(scope, global, b"diting#g:hitInertTarget", &[el.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    {
+        return rep;
+    }
+    el
+}
+
 fn press_active(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -912,15 +936,26 @@ impl JsRuntime {
                         })
                         .or_else(|| doc.and_then(|d| get_obj(tc, d, "activeElement")))
                         .or_else(|| doc.and_then(|d| get_obj(tc, d, "body")));
-                    let Some(target) = target else {
+                    let Some(raw_target) = target else {
                         return;
                     };
+                    let target = retarget_if_inert(tc, global, raw_target);
+                    let target_is_doc =
+                        get_prop(tc, target, "nodeType").and_then(|v| v.int32_value(tc)) == Some(9);
                     let (ex, ey) = hit.map(|(_, hx, hy)| (hx, hy)).unwrap_or((ev.x, ev.y));
                     let screen = compute_screen_xy(tc, global, ev.x, ev.y);
                     let movement = track_movement_xy(tc, global, ev.x, ev.y, false);
                     let coords = MouseEventCoords::new(ex, ey, screen, movement);
-                    hover_move(tc, global, hit.map(|(e, _, _)| e), ev.x, ev.y);
-                    press_active(tc, global, Some(target));
+                    hover_move(
+                        tc,
+                        global,
+                        if target_is_doc { None } else { Some(target) },
+                        ev.x,
+                        ev.y,
+                    );
+                    if !target_is_doc {
+                        press_active(tc, global, Some(target));
+                    }
                     diting_webidl::global_priv_set(
                         tc,
                         global,
@@ -954,7 +989,17 @@ impl JsRuntime {
                             None,
                         )
                         .is_some_and(|pd| dispatch_native_event(s, global, target, pd));
-                        if pd_ok {
+                        if ev.button_code == 0 {
+                            let xv = v8::Number::new(s, ev.x);
+                            let yv = v8::Number::new(s, ev.y);
+                            let _ = diting_webidl::global_priv_call(
+                                s,
+                                global,
+                                b"diting#g:lightDismissDown",
+                                &[target.into(), xv.into(), yv.into()],
+                            );
+                        }
+                        if pd_ok && !is_disabled_form_ctrl(s, global, target) {
                             let md_ok = build_pointer_or_mouse_ev(
                                 s,
                                 global,
@@ -973,9 +1018,19 @@ impl JsRuntime {
                             )
                             .is_some_and(|m| dispatch_native_event(s, global, target, m));
                             if md_ok {
-                                focus_text_entry_or_iframe(s, global, target);
-                                if ev.button_code == 0 {
-                                    range_mouse_down(s, global, target, ex);
+                                if target_is_doc {
+                                    if let Some(ae) = get_obj(s, target, "activeElement") {
+                                        let ae_ln =
+                                            get_str_opt(s, ae, "localName").unwrap_or_default();
+                                        if ae_ln != "body" && ae_ln != "html" {
+                                            let _ = call_method(s, ae, "blur", &[]);
+                                        }
+                                    }
+                                } else {
+                                    focus_text_entry_or_iframe(s, global, target);
+                                    if ev.button_code == 0 {
+                                        range_mouse_down(s, global, target, ex);
+                                    }
                                 }
                             }
                         }
@@ -1065,14 +1120,50 @@ impl JsRuntime {
                     let target = hit
                         .map(|(e, _, _)| e)
                         .or_else(|| doc.and_then(|d| get_obj(tc, d, "body")));
-                    let Some(target) = target else {
+                    let Some(raw_target) = target else {
                         return;
                     };
+                    let target = if cap.is_some() {
+                        raw_target
+                    } else {
+                        retarget_if_inert(tc, global, raw_target)
+                    };
+                    let target_is_doc =
+                        get_prop(tc, target, "nodeType").and_then(|v| v.int32_value(tc)) == Some(9);
                     let (ex, ey) = hit.map(|(_, hx, hy)| (hx, hy)).unwrap_or((ev.x, ev.y));
                     let screen = compute_screen_xy(tc, global, ev.x, ev.y);
                     let movement = track_movement_xy(tc, global, ev.x, ev.y, true);
                     let coords = MouseEventCoords::new(ex, ey, screen, movement);
-                    hover_move(tc, global, hit.map(|(e, _, _)| e), ev.x, ev.y);
+                    hover_move(
+                        tc,
+                        global,
+                        if target_is_doc { None } else { Some(target) },
+                        ev.x,
+                        ev.y,
+                    );
+                    if target_is_doc {
+                        let fsc = frame_scope_of(tc, global, target);
+                        in_frame_scope(tc, global, fsc, |s, win| {
+                            if let Some(mo) = build_pointer_or_mouse_ev(
+                                s,
+                                global,
+                                false,
+                                "mouseover",
+                                true,
+                                true,
+                                true,
+                                win,
+                                coords,
+                                0,
+                                ev.buttons,
+                                0,
+                                ev.modifiers,
+                                None,
+                            ) {
+                                let _ = dispatch_native_event(s, global, target, mo);
+                            }
+                        });
+                    }
                     let fsc = frame_scope_of(tc, global, target);
                     in_frame_scope(tc, global, fsc, |s, win| {
                         if let Some(pm) = build_pointer_or_mouse_ev(
@@ -1170,9 +1261,16 @@ impl JsRuntime {
                         })
                         .or_else(|| doc.and_then(|d| get_obj(tc, d, "activeElement")))
                         .or_else(|| doc.and_then(|d| get_obj(tc, d, "body")));
-                    let Some(target) = target else {
+                    let Some(raw_target) = target else {
                         return;
                     };
+                    let target = if cap.is_some() {
+                        raw_target
+                    } else {
+                        retarget_if_inert(tc, global, raw_target)
+                    };
+                    let target_is_doc =
+                        get_prop(tc, target, "nodeType").and_then(|v| v.int32_value(tc)) == Some(9);
                     let (ex, ey) = hit.map(|(_, hx, hy)| (hx, hy)).unwrap_or((ev.x, ev.y));
                     let screen = compute_screen_xy(tc, global, ev.x, ev.y);
                     let movement = track_movement_xy(tc, global, ev.x, ev.y, false);
@@ -1183,7 +1281,13 @@ impl JsRuntime {
                     if down.is_some_and(|d| get_bool(tc, d, "scrollbar")) {
                         return;
                     }
-                    hover_move(tc, global, hit.map(|(e, _, _)| e), ev.x, ev.y);
+                    hover_move(
+                        tc,
+                        global,
+                        if target_is_doc { None } else { Some(target) },
+                        ev.x,
+                        ev.y,
+                    );
                     press_active(tc, global, None);
                     let fsc = frame_scope_of(tc, global, target);
                     in_frame_scope(tc, global, fsc, |s, win| {
@@ -1205,23 +1309,36 @@ impl JsRuntime {
                         ) {
                             let _ = dispatch_native_event(s, global, target, pu);
                         }
-                        if let Some(mu) = build_pointer_or_mouse_ev(
-                            s,
-                            global,
-                            false,
-                            "mouseup",
-                            true,
-                            true,
-                            false,
-                            win,
-                            coords,
-                            ev.button_code,
-                            0,
-                            ev.click_count,
-                            ev.modifiers,
-                            None,
-                        ) {
-                            let _ = dispatch_native_event(s, global, target, mu);
+                        if ev.button_code == 0 {
+                            let xv = v8::Number::new(s, ev.x);
+                            let yv = v8::Number::new(s, ev.y);
+                            let hc = v8::Boolean::new(s, cap.is_some());
+                            let _ = diting_webidl::global_priv_call(
+                                s,
+                                global,
+                                b"diting#g:lightDismissUp",
+                                &[target.into(), xv.into(), yv.into(), hc.into()],
+                            );
+                        }
+                        if !is_disabled_form_ctrl(s, global, target) {
+                            if let Some(mu) = build_pointer_or_mouse_ev(
+                                s,
+                                global,
+                                false,
+                                "mouseup",
+                                true,
+                                true,
+                                false,
+                                win,
+                                coords,
+                                ev.button_code,
+                                0,
+                                ev.click_count,
+                                ev.modifiers,
+                                None,
+                            ) {
+                                let _ = dispatch_native_event(s, global, target, mu);
+                            }
                         }
                         let rd = get_obj(s, global, "__diting_range_down");
                         let nv = v8::null(s);
@@ -1268,6 +1385,9 @@ impl JsRuntime {
                         let Some(click_target) = click_target else {
                             return;
                         };
+                        if is_disabled_form_ctrl(s, global, click_target) {
+                            return;
+                        }
                         if ev.button_code != 0 {
                             if let Some(aux) = build_pointer_or_mouse_ev(
                                 s,

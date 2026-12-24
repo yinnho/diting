@@ -23,16 +23,32 @@ pub fn extract_bridge_binding_payload(val: &Value) -> Option<(Option<String>, St
     Some((sid, payload))
 }
 
-pub fn extract_attached_popup_session(val: &Value) -> Option<String> {
+pub fn extract_attached_popup_target_session(val: &Value) -> Option<(String, String)> {
     if val.get("method").and_then(Value::as_str) != Some("Target.attachedToTarget") {
         return None;
     }
-    if val.pointer("/params/targetInfo/type").and_then(Value::as_str) != Some("page") {
+    if val
+        .pointer("/params/targetInfo/type")
+        .and_then(Value::as_str)
+        != Some("page")
+    {
         return None;
     }
-    val.pointer("/params/sessionId")
+    let tid = val
+        .pointer("/params/targetInfo/targetId")
         .and_then(Value::as_str)
-        .map(str::to_string)
+        .unwrap_or("")
+        .to_string();
+    let sid = val
+        .pointer("/params/sessionId")
+        .and_then(Value::as_str)
+        .map(str::to_string)?;
+    Some((tid, sid))
+}
+
+#[allow(dead_code)]
+pub fn extract_attached_popup_session(val: &Value) -> Option<String> {
+    extract_attached_popup_target_session(val).map(|(_, sid)| sid)
 }
 
 pub fn cdp_cookie_to_webdriver(cookie: &Value) -> Value {
@@ -147,7 +163,10 @@ mod tests {
         });
         assert_eq!(
             extract_bridge_binding_payload(&matched),
-            Some((None, "{\"id\":1,\"cmd\":\"delete_all_cookies\"}".to_string()))
+            Some((
+                None,
+                "{\"id\":1,\"cmd\":\"delete_all_cookies\"}".to_string()
+            ))
         );
 
         let other = json!({

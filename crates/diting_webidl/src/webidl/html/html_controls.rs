@@ -5,7 +5,9 @@ pub(crate) use super::html_controls_label::compute_ctrl_labels;
 use super::html_controls_label::{
     cb_ctrl_labels, cb_ctrl_len_acc, cb_label_form, parse_leading_pos_int, step_by,
 };
-use super::html_controls_sel::{cb_option_factory, cb_select_opt_acc, cb_text_sel_acc};
+use super::html_controls_sel::{
+    cb_option_factory, cb_queue_text_selchange, cb_select_opt_acc, cb_text_sel_acc,
+};
 use crate::webidl::core::convert::{throw_dom_exception, throw_type_error};
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{priv_call, priv_get};
@@ -74,8 +76,9 @@ pub(crate) fn input_type(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Obj
     if ln != "input" {
         return String::new();
     }
+    let nl: Local<v8::Value> = v8::null(scope).into();
     let tk = v8_str(scope, "type");
-    call_method(scope, el, "getAttribute", &[tk.into()])
+    call_method(scope, el, "getAttributeNS", &[nl, tk.into()])
         .filter(|v| v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
         .unwrap_or_else(|| "text".to_string())
@@ -118,8 +121,9 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) -> Option<()> {
 
     match op {
         0 => {
+            let nl: Local<v8::Value> = v8::null(scope).into();
             let tk = v8_str(scope, "type");
-            let raw = call_method(scope, this, "getAttribute", &[tk.into()])
+            let raw = call_method(scope, this, "getAttributeNS", &[nl, tk.into()])
                 .filter(|v| v.boolean_value(scope))
                 .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
                 .unwrap_or_else(|| "text".to_string());
@@ -1052,5 +1056,19 @@ pub fn install_html_controls(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     }
     if let Some(mf) = make_native_fn(scope, cb_mark_user_edit, "markUserEdit", 2, None) {
         crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:markUserEdit", mf.into());
+    }
+    if let Some(qf) = make_native_fn(
+        scope,
+        cb_queue_text_selchange,
+        "queueTextSelChange",
+        1,
+        None,
+    ) {
+        crate::webidl::core::v8_util::priv_set(
+            scope,
+            global,
+            b"diting#g:queueTextSelChange",
+            qf.into(),
+        );
     }
 }

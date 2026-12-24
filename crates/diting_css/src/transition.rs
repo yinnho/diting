@@ -246,6 +246,7 @@ pub enum TransitionValue {
     Opacity(f32),
     Color([f32; 4]),
     Transform(Option<Transform2D>),
+    LengthPx(f32),
 }
 
 impl TransitionValue {
@@ -263,6 +264,9 @@ impl TransitionValue {
             }
             (TransitionValue::Transform(x), TransitionValue::Transform(y)) => {
                 lerp_transform(x, y, p).map(|t| TransitionValue::Transform(Some(t)))
+            }
+            (TransitionValue::LengthPx(x), TransitionValue::LengthPx(y)) => {
+                Some(TransitionValue::LengthPx(x + (y - x) * p))
             }
             _ => None,
         }
@@ -330,6 +334,12 @@ pub fn sample_css_transitions(
             ("transform", TransitionValue::Transform(m)) => {
                 cs.transform = m;
             }
+            ("left", TransitionValue::LengthPx(px)) => cs.left = Some(Length::Px(px)),
+            ("top", TransitionValue::LengthPx(px)) => cs.top = Some(Length::Px(px)),
+            ("right", TransitionValue::LengthPx(px)) => cs.right = Some(Length::Px(px)),
+            ("bottom", TransitionValue::LengthPx(px)) => cs.bottom = Some(Length::Px(px)),
+            ("width", TransitionValue::LengthPx(px)) => cs.width = Some(Length::Px(px)),
+            ("height", TransitionValue::LengthPx(px)) => cs.height = Some(Length::Px(px)),
             _ => {}
         }
     }

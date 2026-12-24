@@ -159,7 +159,7 @@ fn dom_read_tag_and_attr(
                 return None;
             }
             let tag = (*name.local).to_ascii_lowercase();
-            let val = n.get_attribute(attr).map(str::to_string);
+            let val = n.get_attribute_ns("", attr).map(str::to_string);
             Some((tag, val))
         })?
     })?

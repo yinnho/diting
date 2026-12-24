@@ -10,6 +10,11 @@ use std::time::Duration;
 use v8::Local;
 
 use super::native_interact::{dispatch_native_event, mark_trusted};
+use super::native_keyboard_edit::{
+    dispatch_synthetic_activation_click, handle_contenteditable_caret_key,
+    handle_contenteditable_delete, handle_text_control_caret_key, is_enter_activatable,
+    is_space_activatable,
+};
 use super::native_mouse::{get_input_natives, get_native_ctor};
 use super::subresource_boot::{
     call_method, el_get_attr, get_bool, get_fn, get_obj, get_prop, get_str_opt, s_val, set_prop,
@@ -574,6 +579,12 @@ fn run_text_insert(
             set_control_val_native(scope, global, el, &next0);
             mark_user_edit(scope, global, el, &next0);
             set_sel_caret(scope, el, s0 + 1);
+            let _ = diting_webidl::global_priv_call(
+                scope,
+                global,
+                b"diting#g:queueTextSelChange",
+                &[el.into()],
+            );
         } else {
             v8::tc_scope!(let tc, scope);
             let cmd = s_val(tc, "insertParagraph");
@@ -740,6 +751,12 @@ fn run_text_insert(
             s + ins_u16.len()
         };
         set_sel_caret(scope, edit_el, caret);
+        let _ = diting_webidl::global_priv_call(
+            scope,
+            global,
+            b"diting#g:queueTextSelChange",
+            &[edit_el.into()],
+        );
         if edit_el.same_value(el.into())
             && !get_obj(scope, edit_doc, "activeElement")
                 .is_some_and(|ae| ae.same_value(edit_el.into()))
@@ -921,10 +938,13 @@ fn do_delete(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>, fo
         return;
     };
     let tag = get_str_opt(scope, el, "tagName").unwrap_or_default();
-    if (tag != "INPUT" && tag != "TEXTAREA")
-        || get_bool(scope, el, "readOnly")
-        || get_bool(scope, el, "disabled")
-    {
+    if tag != "INPUT" && tag != "TEXTAREA" {
+        if get_bool(scope, el, "isContentEditable") {
+            let _ = handle_contenteditable_delete(scope, global, ctx.win, el, forward);
+        }
+        return;
+    }
+    if get_bool(scope, el, "readOnly") || get_bool(scope, el, "disabled") {
         return;
     }
     let cur = get_utf16_val(scope, el);
@@ -932,9 +952,21 @@ fn do_delete(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>, fo
     if !forward {
         if s == e && s > 0 {
             s -= 1;
+            if s > 0
+                && (0xDC00..=0xDFFF).contains(&cur[s])
+                && (0xD800..=0xDBFF).contains(&cur[s - 1])
+            {
+                s -= 1;
+            }
         }
     } else if s == e && e < cur.len() {
         e += 1;
+        if e < cur.len()
+            && (0xD800..=0xDBFF).contains(&cur[e - 1])
+            && (0xDC00..=0xDFFF).contains(&cur[e])
+        {
+            e += 1;
+        }
     }
     if s == e {
         return;
@@ -961,6 +993,12 @@ fn do_delete(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>, fo
     set_control_val_native(scope, global, el, &next);
     mark_user_edit(scope, global, el, &next);
     set_sel_caret(scope, el, s);
+    let _ = diting_webidl::global_priv_call(
+        scope,
+        global,
+        b"diting#g:queueTextSelChange",
+        &[el.into()],
+    );
     if let Some(in_ev) = make_input_event(scope, ctx.win, global, "input", input_type, None, false)
     {
         dispatch_native(scope, global, el, in_ev);
@@ -1067,57 +1105,16 @@ fn handle_scroll_or_caret_key(
     };
     let tag = get_str_opt(scope, active, "localName").unwrap_or_default();
     if tag == "input" || tag == "textarea" {
-        if key == " " {
-            return;
-        }
-        let val = get_str_opt(scope, active, "value").unwrap_or_default();
-        let vlen = val.encode_utf16().count() as i64;
-        let cur_pos = get_prop(scope, active, "selectionEnd")
-            .and_then(|v| v.int32_value(scope))
-            .map(i64::from)
-            .unwrap_or(0)
-            .clamp(0, vlen);
-        let next_pos = match key {
-            "ArrowRight" => (cur_pos + 1).min(vlen),
-            "ArrowLeft" => (cur_pos - 1).max(0),
-            "Home" => 0,
-            "End" => vlen,
-            "ArrowDown" | "PageDown" => vlen,
-            "ArrowUp" | "PageUp" => 0,
-            _ => cur_pos,
-        };
-        let pv = v8::Integer::new(scope, next_pos as i32);
-        let _ = call_method(scope, active, "setSelectionRange", &[pv.into(), pv.into()]);
-        let cw = num_p(scope, active, "clientWidth");
-        let sw = num_p(scope, active, "scrollWidth");
-        let max_x = (sw - cw).max(0.0);
-        let char_w = if vlen > 0 && sw > 0.0 {
-            (sw / vlen as f64).max(8.0)
-        } else {
-            8.0
-        };
-        let caret_x = next_pos as f64 * char_w;
-        let sl = num_p(scope, active, "scrollLeft");
-        let want_sl = if caret_x > sl + cw {
-            Some((caret_x - cw + char_w).min(if max_x > 0.0 { max_x } else { caret_x }))
-        } else if caret_x < sl {
-            Some(caret_x.max(0.0))
-        } else {
-            None
-        };
-        if let Some(nsl) = want_sl {
-            if (nsl - sl).abs() > 0.5 {
-                let nsl_v = v8::Number::new(scope, nsl);
-                set_prop(scope, active, "scrollLeft", nsl_v.into());
-                // Ensure scroll event fires even when mock layout didn't mark overflow.
-                if num_p(scope, active, "scrollLeft") == sl {
-                    dispatch_scroll_only_ev(scope, global, active, false, "scroll");
-                }
-            }
-        }
+        handle_text_control_caret_key(scope, global, active, key, modifiers);
+        return;
+    }
+    if key == " " && is_space_activatable(scope, active) {
         return;
     }
     if get_bool(scope, active, "isContentEditable") {
+        if key != " " {
+            handle_contenteditable_caret_key(scope, global, ctx.win, key, modifiers);
+        }
         return;
     }
     // Interrupt any active smooth scroll on ancestor scrollers and viewport root.
@@ -1319,7 +1316,7 @@ impl JsRuntime {
 
             match ev.kind {
                 NativeKeyKind::KeyUp => {
-                    dispatch_key_ev(
+                    let up_ok = dispatch_key_ev(
                         tc,
                         global,
                         "keyup",
@@ -1331,6 +1328,13 @@ impl JsRuntime {
                         ev.vk,
                     );
                     flush_key_scrollend_on_keyup(tc, global, key);
+                    if up_ok && key == " " && (ev.modifiers & 0b0111) == 0 {
+                        if let Some(el) = resolve_active(tc, global).and_then(|c| c.el) {
+                            if is_space_activatable(tc, el) && !is_text_control(tc, el) {
+                                dispatch_synthetic_activation_click(tc, global, el);
+                            }
+                        }
+                    }
                 }
                 NativeKeyKind::RawKeyDown => {
                     if dispatch_key_ev(
@@ -1356,6 +1360,13 @@ impl JsRuntime {
                             || has_cmd("deleteForward")
                         {
                             do_delete(tc, global, true);
+                        } else if key == "Escape" && ev.modifiers & 0b1111 == 0 {
+                            let _ = diting_webidl::global_priv_call(
+                                tc,
+                                global,
+                                b"diting#g:handleCloseRequest",
+                                &[],
+                            );
                         } else {
                             handle_scroll_or_caret_key(tc, global, key, ev.modifiers);
                         }
@@ -1385,6 +1396,13 @@ impl JsRuntime {
                             || has_cmd("deleteForward")
                         {
                             do_delete(tc, global, true);
+                        } else if key == "Escape" && ev.modifiers & 0b1111 == 0 {
+                            let _ = diting_webidl::global_priv_call(
+                                tc,
+                                global,
+                                b"diting#g:handleCloseRequest",
+                                &[],
+                            );
                         } else if is_enter {
                             if dispatch_key_ev(
                                 tc,
@@ -1397,8 +1415,17 @@ impl JsRuntime {
                                 press_code,
                                 press_code,
                             ) {
-                                run_text_insert(tc, global, "\n", false, true);
-                                do_submit_form(tc, global);
+                                if let Some(el) = resolve_active(tc, global).and_then(|c| c.el) {
+                                    if is_enter_activatable(tc, el) {
+                                        dispatch_synthetic_activation_click(tc, global, el);
+                                    } else {
+                                        run_text_insert(tc, global, "\n", false, true);
+                                        do_submit_form(tc, global);
+                                    }
+                                } else {
+                                    run_text_insert(tc, global, "\n", false, true);
+                                    do_submit_form(tc, global);
+                                }
                             }
                         } else if !ev.text.is_empty()
                             && dispatch_key_ev(

@@ -19,7 +19,7 @@ use crate::webidl::finalize::finalize_window::{
 };
 use crate::webidl::storage::idb_keys::inherit_iface;
 use crate::webidl::svg::svg_values::{
-    el_get_attr, el_has_attr, el_rm_attr, el_set_attr, svg_dacc, svg_throw_type,
+    el_get_attr, el_get_attr_ns, el_has_attr, el_rm_attr, el_set_attr, svg_dacc, svg_throw_type,
 };
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -582,7 +582,7 @@ webidl_cb!(pub(crate) fn cb_resolved_href_get(scope, args, mut rv) {
 
 webidl_cb!(pub(crate) fn cb_resolved_src_get(scope, args, mut rv) {
     let this = args.this();
-    let Some(raw) = el_get_attr(scope, this, "src") else {
+    let Some(raw) = el_get_attr_ns(scope, this, "", "src") else {
         rv.set(v8_str(scope, "").into());
         return;
     };

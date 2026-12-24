@@ -598,9 +598,23 @@ fn details_get_attr(
 }
 
 fn details_has_open(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>) -> bool {
-    let hk = istr(scope, b"hasAttribute");
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el).filter(|&n| n >= 0) {
+        if let Some(has) =
+            crate::dom_direct::with_dom_tree_ref(scope, |h| h.has_attribute_ns(nid, "", "open"))
+        {
+            return has;
+        }
+    }
+    let hk = istr(scope, b"hasAttributeNS");
     let ok = istr(scope, b"open");
-    el.get(scope, hk.into())
+    let nl = v8::null(scope);
+    if let Some(f) = el.get(scope, hk.into()).and_then(as_fn) {
+        if let Some(v) = f.call(scope, el.into(), &[nl.into(), ok.into()]) {
+            return v.boolean_value(scope);
+        }
+    }
+    let hk2 = istr(scope, b"hasAttribute");
+    el.get(scope, hk2.into())
         .and_then(as_fn)
         .and_then(|f| f.call(scope, el.into(), &[ok.into()]))
         .is_some_and(|v| v.boolean_value(scope))
@@ -717,6 +731,8 @@ pub(crate) fn on_details_attr_changed(
         if had_open_before == is_open_after {
             return;
         }
+        let bt = v8::Boolean::new(scope, true);
+        priv_set(scope, el, b"diting#s:details_js_touched", bt.into());
         let rs_loading = {
             let rsk = istr(scope, b"__documentReadyState__");
             global
@@ -743,45 +759,56 @@ pub(crate) fn on_details_inserted_subtree(
     node: Local<v8::Object>,
     from_inner_html: bool,
 ) {
+    on_details_inserted_batch(scope, global, &[node], from_inner_html);
+}
+
+pub(crate) fn on_details_inserted_batch(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<v8::Object>,
+    nodes: &[Local<v8::Object>],
+    from_inner_html: bool,
+) {
     let ntk = istr(scope, b"nodeType");
-    let nt = node
-        .get(scope, ntk.into())
-        .and_then(|v| v.int32_value(scope))
-        .unwrap_or(0);
-    if nt != 1 && nt != 11 {
-        return;
-    }
-    let self_is_open_details = !from_inner_html
-        && nt == 1
-        && details_is_html_details(scope, node)
-        && details_has_open(scope, node);
     let fek = istr(scope, b"firstElementChild");
-    let has_elem_kids = node.get(scope, fek.into()).is_some_and(|v| v.is_object());
-    if !self_is_open_details && !has_elem_kids {
-        return;
-    }
+    let qak = istr(scope, b"querySelectorAll");
+    let sel = istr(scope, b"details[open]");
+    let lk = istr(scope, b"length");
     let mut inserted_open: Vec<Local<v8::Object>> = Vec::new();
-    if self_is_open_details {
-        inserted_open.push(node);
-    }
-    if has_elem_kids {
-        let qak = istr(scope, b"querySelectorAll");
-        let sel = istr(scope, b"details[open]");
-        if let Some(list) = node
-            .get(scope, qak.into())
-            .and_then(as_fn)
-            .and_then(|f| f.call(scope, node.into(), &[sel.into()]))
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            let lk = istr(scope, b"length");
-            let len = list
-                .get(scope, lk.into())
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
-            for i in 0..len {
-                if let Some(el) = idx_obj(scope, list, i) {
-                    if details_is_html_details(scope, el) {
-                        inserted_open.push(el);
+    for &node in nodes {
+        let nt = node
+            .get(scope, ntk.into())
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0);
+        if nt != 1 && nt != 11 {
+            continue;
+        }
+        let self_is_open_details = !from_inner_html
+            && nt == 1
+            && details_is_html_details(scope, node)
+            && details_has_open(scope, node);
+        let has_elem_kids = node.get(scope, fek.into()).is_some_and(|v| v.is_object());
+        if !self_is_open_details && !has_elem_kids {
+            continue;
+        }
+        if self_is_open_details {
+            inserted_open.push(node);
+        }
+        if has_elem_kids {
+            if let Some(list) = node
+                .get(scope, qak.into())
+                .and_then(as_fn)
+                .and_then(|f| f.call(scope, node.into(), &[sel.into()]))
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let len = list
+                    .get(scope, lk.into())
+                    .and_then(|v| v.uint32_value(scope))
+                    .unwrap_or(0);
+                for i in 0..len {
+                    if let Some(el) = idx_obj(scope, list, i) {
+                        if details_is_html_details(scope, el) {
+                            inserted_open.push(el);
+                        }
                     }
                 }
             }
@@ -821,15 +848,7 @@ pub(crate) fn on_details_inserted_subtree(
 }
 
 webidl_cb!(fn cb_details_open_get(scope, args, mut rv) {
-    let this = args.this();
-    let hk = istr(scope, b"hasAttribute");
-    let ok = istr(scope, b"open");
-    let v = this
-        .get(scope, hk.into())
-        .and_then(as_fn)
-        .and_then(|f| f.call(scope, this.into(), &[ok.into()]))
-        .unwrap_or_else(|| v8::Boolean::new(scope, false).into());
-    rv.set(v);
+    rv.set_bool(details_has_open(scope, args.this()));
 });
 
 webidl_cb!(fn cb_details_open_set(scope, args) {
@@ -879,7 +898,10 @@ webidl_cb!(fn cb_summary_activation(scope, args, mut rv) {
     let ntk = istr(scope, b"nodeType");
     let mk = istr(scope, b"matches");
     let pk = istr(scope, b"parentNode");
-    let inter = istr(scope, b"a[href],button,input,select,textarea,label,summary");
+    let inter = istr(
+        scope,
+        b"a[href],area[href],audio[controls],button,details,embed,iframe,img[usemap],input:not([type=hidden i]),label,select,textarea,video[controls],summary,[tabindex]",
+    );
     let mut cur = args.get(0);
     let mut summary: Option<Local<v8::Object>> = None;
     while let Ok(node) = Local::<v8::Object>::try_from(cur) {
@@ -1041,6 +1063,11 @@ pub(crate) fn run_details_parser_init(scope: &mut v8::PinScope<'_, '_>, global: 
             if let Some(rf) = el.get(tc, rak.into()).and_then(as_fn) {
                 let _ = rf.call(tc, el.into(), &[ok.into()]);
             }
+            continue;
+        }
+        if priv_get(tc, el, b"diting#s:details_js_touched").is_some_and(|v| v.boolean_value(tc))
+            || priv_get(tc, el, PRIV_DETAILS_TOGGLE).is_some()
+        {
             continue;
         }
         details_notify(tc, global, el, false);

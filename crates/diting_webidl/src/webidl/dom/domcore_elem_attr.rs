@@ -157,16 +157,16 @@ fn get_element_attr_impl<'s>(
         },
     };
     let Some((val_opt, is_nonce, host_conn)) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
-        let val = h.get_attribute(nid, &n_rust).or_else(|| {
-            if n_rust.bytes().any(|b| b.is_ascii_uppercase())
-                && (is_html_brand || h.wrap_meta(nid).is_html_ns)
-            {
-                let lower = n_rust.to_ascii_lowercase();
-                h.get_attribute(nid, &lower)
-            } else {
-                None
-            }
-        });
+        let is_html_lookup = is_html_brand || h.wrap_meta(nid).is_html_ns;
+        let val = if is_html_lookup && n_rust.bytes().any(|b| b.is_ascii_uppercase()) {
+            // DOM §4.9: on an HTML element in an HTML document, ASCII-lowercase
+            // the attribute name before lookup so uppercase `getAttribute("FOO")`
+            // does not match a namespaced uppercase `"FOO"` attribute.
+            let lower = n_rust.to_ascii_lowercase();
+            h.get_attribute(nid, &lower)
+        } else {
+            h.get_attribute(nid, &n_rust)
+        };
         let is_nonce = val.is_some() && n_rust.eq_ignore_ascii_case("nonce");
         let host_conn = is_nonce && h.is_connected(nid);
         (val, is_nonce, host_conn)
@@ -220,7 +220,7 @@ webidl_cb!(pub(crate) fn cb_el_get_attr(scope, args, mut rv) {
 });
 
 #[inline]
-fn handle_dom_attr_write(
+pub(crate) fn handle_dom_attr_write(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
@@ -383,7 +383,7 @@ fn normalized_input_type(
             return None;
         }
         let raw = h
-            .get_attribute(nid, "type")
+            .get_attribute_ns(nid, "", "type")
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_else(|| "text".to_string());
         Some(normalize_input_type_str(raw))
@@ -424,6 +424,14 @@ fn set_element_attr_impl(
         return;
     };
     let n_s = n_str.as_ref();
+    if !super::dom_names::is_valid_attribute_name(n_s) {
+        crate::webidl::core::convert::throw_dom_exception(
+            scope,
+            &format!("Failed to execute 'setAttribute' on 'Element': '{n_s}' is not a valid attribute name."),
+            "InvalidCharacterError",
+        );
+        return;
+    }
     if !is_special_set_attr(n_s) {
         let val_s = match Local::<v8::String>::try_from(val_arg) {
             Ok(s) => s,
@@ -528,9 +536,7 @@ fn set_element_attr_impl(
     let details_had_open = n_s == "open"
         && nid_opt
             .and_then(|nid| {
-                crate::dom_direct::with_dom_tree_ref(scope, |h| {
-                    h.get_attribute(nid, "open").is_some()
-                })
+                crate::dom_direct::with_dom_tree_ref(scope, |h| h.has_attribute_ns(nid, "", "open"))
             })
             .unwrap_or(false);
     let Some(w) = nid_opt.and_then(|nid| {
@@ -800,8 +806,15 @@ unsafe extern "C" fn fast_el_set_attr(
         // SAFETY: `name` and `options` are non-null and valid for the duration of the call.
         let (bytes, opts) = unsafe { ((&*name).as_bytes(), &*options) };
         if let Ok(n_s) = std::str::from_utf8(bytes) {
-            if n_s.is_ascii()
-                && !n_s.bytes().any(|b| b.is_ascii_uppercase())
+            if !n_s.is_empty()
+                && n_s.is_ascii()
+                && !n_s.bytes().any(|b| {
+                    b.is_ascii_uppercase()
+                        || matches!(
+                            b,
+                            b'\t' | b'\n' | 0x0C | b'\r' | b' ' | 0 | b'/' | b'=' | b'>'
+                        )
+                })
                 && !is_special_set_attr(n_s)
             {
                 if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(recv) {
@@ -921,7 +934,7 @@ webidl_cb!(pub(crate) fn cb_el_set_attr_ns(scope, args) -> Option<()> {
         let mut v_buf = [MaybeUninit::<u8>::uninit(); 256];
         let v_rust = v_s.to_rust_cow_lossy(scope, &mut v_buf);
         crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
-            c.set_attribute(dom, h, nid, &qn_rust, &v_rust, ns_str)
+            c.set_attribute_ns_strict(dom, h, nid, &qn_rust, &v_rust, ns_str, false)
         })
     })?;
     if w.has_reactions() {
@@ -929,10 +942,11 @@ webidl_cb!(pub(crate) fn cb_el_set_attr_ns(scope, args) -> Option<()> {
     }
     let is_conn = w.conn;
     let ln = qn_rust.to_ascii_lowercase();
-    if ns_arg.is_null_or_undefined() && ln.starts_with("on") {
+    if norm_ns.is_none() && ln.starts_with("on") {
         super::domcore_elem_query::invalidate_inline_handler(scope, global, this, &ln, true);
     }
-    if (ln == "class" || ln == "style")
+    if norm_ns.is_none()
+        && (ln == "class" || ln == "style")
         && is_conn
         && crate::webidl::anim::anim_transition::has_any_anim_or_transition_source(scope, global)
     {
@@ -1040,9 +1054,7 @@ pub(crate) fn remove_element_attr_native(
     let details_had_open = n_s == "open"
         && nid_opt
             .and_then(|nid| {
-                crate::dom_direct::with_dom_tree_ref(scope, |h| {
-                    h.get_attribute(nid, "open").is_some()
-                })
+                crate::dom_direct::with_dom_tree_ref(scope, |h| h.has_attribute_ns(nid, "", "open"))
             })
             .unwrap_or(false);
     let had_on_attr = n_s.starts_with("on")
@@ -1151,7 +1163,8 @@ webidl_cb!(pub(crate) fn cb_el_rm_attr_ns(scope, args) -> Option<()> {
         handle_dom_attr_write(scope, global, this, &w, false);
     }
     let is_conn = w.conn;
-    if ns_arg.is_null_or_undefined() && ln.starts_with("on") {
+    let is_null_ns = ns_arg.is_null_or_undefined() || ns_s.length() == 0;
+    if is_null_ns && ln.starts_with("on") {
         super::domcore_elem_query::invalidate_inline_handler(
             scope,
             global,
@@ -1160,7 +1173,8 @@ webidl_cb!(pub(crate) fn cb_el_rm_attr_ns(scope, args) -> Option<()> {
             had_on_attr,
         );
     }
-    if (ln == "class" || ln == "style")
+    if is_null_ns
+        && (ln == "class" || ln == "style")
         && is_conn
         && crate::webidl::anim::anim_transition::has_any_anim_or_transition_source(scope, global)
     {
@@ -1202,16 +1216,12 @@ webidl_cb!(pub(crate) fn cb_el_has_attr(scope, args, mut rv) {
         _ => nid_i32(scope, this).filter(|&n| n >= 0).map(|n| (n, false)),
     } {
         if let Some(has) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
-            if h.has_attribute(nid, &n_rust) {
-                return true;
-            }
-            if n_rust.bytes().any(|b| b.is_ascii_uppercase())
-                && (is_html_brand || h.wrap_meta(nid).is_html_ns)
-            {
+            let is_html_lookup = is_html_brand || h.wrap_meta(nid).is_html_ns;
+            if is_html_lookup && n_rust.bytes().any(|b| b.is_ascii_uppercase()) {
                 let lower = n_rust.to_ascii_lowercase();
                 return h.has_attribute(nid, &lower);
             }
-            false
+            h.has_attribute(nid, &n_rust)
         }) {
             rv.set_bool(has);
             return;

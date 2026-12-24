@@ -188,6 +188,29 @@ pub(super) fn focus_text_entry(scope: &mut v8::PinScope<'_, '_>, target: Local<'
     v8::tc_scope!(let tc, scope);
     let ln = get_str_opt(tc, target, "localName").unwrap_or_default();
     if ln != "input" && ln != "textarea" {
+        let global = tc.get_current_context().global(tc);
+        if super::native_keyboard_edit::focus_and_place_caret_in_editable(tc, global, target) {
+            if tc.has_caught() {
+                tc.reset();
+            }
+            return;
+        }
+        // Clicking a non-text-entry element (e.g. body or modal dialog backdrop)
+        // clears focus from any previously focused control without applying a
+        // button focus-ring heuristic.
+        if let Some(doc) =
+            get_obj(tc, target, "ownerDocument").or_else(|| get_obj(tc, global, "document"))
+        {
+            if let Some(ae) = get_obj(tc, doc, "activeElement") {
+                let ae_ln = get_str_opt(tc, ae, "localName").unwrap_or_default();
+                if ae_ln != "body" && ae_ln != "html" && !ae.same_value(target.into()) {
+                    let _ = call_method(tc, ae, "blur", &[]);
+                }
+            }
+        }
+        if tc.has_caught() {
+            tc.reset();
+        }
         return;
     }
     if ln == "input" {

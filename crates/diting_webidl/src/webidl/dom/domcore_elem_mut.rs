@@ -201,6 +201,36 @@ webidl_cb!(pub(crate) fn cb_el_prepend(scope, global, args) -> Option<()> {
 webidl_cb!(pub(crate) fn cb_el_replace_children(scope, global, args) -> Option<()> {
     let conv = convert_nodes(scope, global, &args)?;
     let this = args.this();
+    let this_is_elem = prop_i32(scope, this, "nodeType") == Some(1);
+    // DOM §4.2.5 replaceChildren: validate pre-insertion of the converted
+    // nodes/fragment BEFORE removing any existing children.
+    let single_or_frag: Option<Local<v8::Object>> = if conv.is_empty() {
+        None
+    } else if conv.len() == 1 {
+        Some(conv[0])
+    } else {
+        let doc = prop_obj(scope, this, "ownerDocument")
+            .or_else(|| prop_obj(scope, global, "document"))?;
+        let frag = call_method(scope, doc, "createDocumentFragment", &[]).and_then(as_obj)?;
+        for n in &conv {
+            call_method(scope, frag, "appendChild", &[(*n).into()])?;
+        }
+        Some(frag)
+    };
+    if let Some(candidate) = single_or_frag {
+        if !super::domcore_node_tree::check_pre_insert_valid(
+            scope,
+            global,
+            this,
+            candidate,
+            None,
+            this_is_elem,
+            false,
+            "replaceChildren",
+        ) {
+            return None;
+        }
+    }
     if !prop_bool(scope, global, "__moCount") {
         let mut prev: Option<Local<v8::Value>> = None;
         let mut steps = 0usize;
@@ -214,10 +244,28 @@ webidl_cb!(pub(crate) fn cb_el_replace_children(scope, global, args) -> Option<(
             steps += 1;
             call_method(scope, this, "removeChild", &[c])?;
         }
-        for n in conv {
-            call_method(scope, this, "appendChild", &[n.into()])?;
+        if let Some(candidate) = single_or_frag {
+            call_method(scope, this, "appendChild", &[candidate.into()])?;
         }
         return None;
+    }
+    // Flatten `DocumentFragment` children for the single atomic `childList`
+    // MutationObserver record while emitting removal records for any nodes
+    // reparented out of OTHER parents.
+    let mut flat_added: Vec<Local<v8::Object>> = Vec::new();
+    if let Some(candidate) = single_or_frag {
+        if prop_i32(scope, candidate, "nodeType") == Some(11) {
+            if let Some(cn) = prop_obj(scope, candidate, "childNodes") {
+                let clen = prop_u32(scope, cn, "length").unwrap_or(0).min(100_000);
+                for i in 0..clen {
+                    if let Some(k) = idx_obj(scope, cn, i) {
+                        flat_added.push(k);
+                    }
+                }
+            }
+        } else {
+            flat_added.push(candidate);
+        }
     }
     let old_nids = v8::Array::new(scope, 0);
     if let Some(cn) = prop_obj(scope, this, "childNodes") {
@@ -235,6 +283,14 @@ webidl_cb!(pub(crate) fn cb_el_replace_children(scope, global, args) -> Option<(
             }
         }
     }
+    // Emit normal removal from any OTHER parent (outside `this`) before replacing.
+    for n in &flat_added {
+        if let Some(op) = prop_obj(scope, *n, "parentNode") {
+            if !op.strict_equals(this.into()) && prop_i32(scope, op, "nodeType") != Some(11) {
+                call_method(scope, op, "removeChild", &[(*n).into()])?;
+            }
+        }
+    }
     let bt = v8::Boolean::new(scope, true);
     let mut prev: Option<Local<v8::Value>> = None;
     let mut steps = 0usize;
@@ -248,30 +304,32 @@ webidl_cb!(pub(crate) fn cb_el_replace_children(scope, global, args) -> Option<(
         steps += 1;
         call_method(scope, this, "removeChild", &[c, bt.into()])?;
     }
-    let added = v8::Array::new(scope, conv.len() as i32);
-    for (i, n) in conv.iter().enumerate() {
+    let added = v8::Array::new(scope, flat_added.len() as i32);
+    for (i, n) in flat_added.iter().enumerate() {
         let nv = nid_val(scope, *n);
         added.set_index(scope, i as u32, nv);
         call_method(scope, this, "appendChild", &[(*n).into(), bt.into()])?;
     }
-    let nl: Local<v8::Value> = v8::null(scope).into();
-    let cl = v8_str(scope, "childList");
-    let pnid = nid_val(scope, this);
-    let _ = call_global(
-        scope,
-        global,
-        "__notifyMutation",
-        &[
-            cl.into(),
-            pnid,
-            added.into(),
-            old_nids.into(),
-            nl,
-            nl,
-            nl,
-            nl,
-        ],
-    );
+    if added.length() > 0 || old_nids.length() > 0 {
+        let nl: Local<v8::Value> = v8::null(scope).into();
+        let cl = v8_str(scope, "childList");
+        let pnid = nid_val(scope, this);
+        let _ = call_global(
+            scope,
+            global,
+            "__notifyMutation",
+            &[
+                cl.into(),
+                pnid,
+                added.into(),
+                old_nids.into(),
+                nl,
+                nl,
+                nl,
+                nl,
+            ],
+        );
+    }
 });
 
 // mode: 0 = before, 1 = after, 2 = replaceWith
