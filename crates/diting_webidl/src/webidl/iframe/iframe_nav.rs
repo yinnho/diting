@@ -53,6 +53,9 @@ pub(crate) fn page_origin(
     global: Local<'_, v8::Object>,
     fallback: &str,
 ) -> String {
+    if prop_str(scope, global, "origin").as_deref() == Some("null") {
+        return "null".to_string();
+    }
     if get_prop(scope, global, "document").is_none_or(|v| v.is_null_or_undefined()) {
         if let Some(orig) =
             crate::webidl::core::v8_util::priv_get(scope, global, b"diting#workerOrigin")
@@ -316,6 +319,7 @@ fn window_origin_depth(
             if depth < 16 {
                 let parent_w = target_w
                     .and_then(|tw| prop_obj(scope, tw, "_parentWin"))
+                    .or_else(|| fe.and_then(|el| prop_obj(scope, el, "_parentWin")))
                     .or_else(|| {
                         fe.and_then(|el| parent_frame_el(scope, el))
                             .and_then(|pfe| prop_obj(scope, pfe, "_iframeWin"))

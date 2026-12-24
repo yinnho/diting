@@ -578,6 +578,8 @@ webidl_cb!(fn cb_prune_removed_frames(scope, args) -> Option<()> {
                 crate::webidl::perf::dom_ua::revoke_blobs_for_window(scope, global, old_win);
                 crate::webidl::perf::navigator_subs::release_locks_for_window(scope, global, old_win);
                 crate::webidl::streams::websocket::close_iframe_owned_websockets(scope, old_win);
+                super::iframe_context::snapshot_user_props_before_dispose(scope, old_win);
+                crate::webidl::core::v8_util::set_prop_bool(scope, old_win, "closed", true);
                 super::iframe_context::dispose_for_win_safe(scope, old_win);
             }
             crate::webidl::html::htmlelem_core::def_own_hidden(scope, f, "_iframeLoadUrl", nv.into());

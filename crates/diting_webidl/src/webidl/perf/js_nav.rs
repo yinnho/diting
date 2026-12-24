@@ -158,6 +158,7 @@ fn eval_in_current_window(
     }
     if let Some(html) = str_res {
         if let Some(doc) = prop_obj(scope, global, "document") {
+            crate::webidl::dom::webmcp_api::on_iframe_doc_replaced(scope, global, doc);
             crate::webidl::security::trusted_types::with_skip_attr_tt_check(|| {
                 v8::tc_scope!(let tc, scope);
                 let _ = call_method(tc, doc, "open", &[]);
@@ -306,6 +307,7 @@ fn eval_in_iframe(
         if let Some(d) = prop_obj(scope, iframe_el, "_iframeDoc")
             .or_else(|| prop_obj(scope, iframe_el, "contentDocument"))
         {
+            crate::webidl::dom::webmcp_api::on_iframe_doc_replaced(scope, global, d);
             stamp_inherited_csp(scope, global, d);
             v8::tc_scope!(let tc, scope);
             crate::webidl::security::trusted_types::with_skip_attr_tt_check(|| {

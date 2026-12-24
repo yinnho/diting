@@ -183,12 +183,36 @@ pub(crate) fn is_same_origin_frame(
             .map(|pw| window_origin(scope, global, Some(pw), ""))
             .unwrap_or_else(|| host_origin.clone());
         if caller_origin == "null" {
+            let copied_from_inc = inc.is_some_and(|w| {
+                let mut cur = parent_win;
+                for _ in 0..8 {
+                    let Some(pw) = cur else {
+                        break;
+                    };
+                    if w.strict_equals(pw.into()) {
+                        return true;
+                    }
+                    let Some(pfe) = frame_el_of_win(scope, pw) else {
+                        break;
+                    };
+                    if is_sandboxed_opaque(scope, pfe) {
+                        break;
+                    }
+                    cur = if prop_bool(scope, pfe, "_isAuxPopup") {
+                        prop_obj(scope, pfe, "_parentWin")
+                    } else {
+                        parent_frame_el(scope, pfe)
+                            .and_then(|gfe| prop_obj(scope, gfe, "_iframeWin"))
+                    };
+                }
+                false
+            });
             return inherited_origin == "null"
                 && (caller_is_host_realm
+                    || copied_from_inc
                     || inc.is_some_and(|w| {
-                        parent_win.is_some_and(|pw| w.strict_equals(pw.into()))
-                            || prop_obj(scope, w, "frameElement")
-                                .is_some_and(|fe| !is_sandboxed_opaque(scope, fe))
+                        prop_obj(scope, w, "frameElement")
+                            .is_some_and(|fe| !is_sandboxed_opaque(scope, fe))
                     }));
         }
         if !caller_origin.is_empty()

@@ -1789,7 +1789,7 @@ P MessageEvent :: constructor,data,initMessageEvent,lastEventId,origin,ports,sou
 P MessagePort :: close,constructor,onmessage,onmessageerror,postMessage,start
 P MimeType :: constructor,description,enabledPlugin,suffixes,type
 P MimeTypeArray :: constructor,item,length,namedItem
-P ModelContext :: constructor,executeTool,getTools,ontoolactivated,ontoolcancel,ontoolchange,registerTool,waitForToolsUntil
+P ModelContext :: constructor,executeTool,getTools,ontoolactivated,ontoolcancel,ontoolchange,registerTool,resumeTool,waitForToolsUntil
 P MouseEvent :: altKey,button,buttons,clientX,clientY,constructor,ctrlKey,fromElement,getModifierState,initMouseEvent,layerX,layerY,metaKey,movementX,movementY,offsetX,offsetY,pageX,pageY,relatedTarget,screenX,screenY,shiftKey,toElement,x,y
 P MutationObserver :: constructor,disconnect,observe,takeRecords
 P MutationRecord :: addedNodes,attributeName,attributeNamespace,constructor,nextSibling,oldValue,previousSibling,removedNodes,target,type

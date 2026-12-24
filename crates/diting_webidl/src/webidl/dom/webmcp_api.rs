@@ -12,6 +12,11 @@
 mod core_d2;
 #[path = "webmcp_forms.rs"]
 mod forms_d2;
+#[path = "webmcp_origin.rs"]
+mod origin_d2;
+use origin_d2::{
+    active, frame_el_of, frame_id_of, origin_of, policy_ok, same_origin_docs, same_tree, top_of,
+};
 
 use super::domcore_node::{nid_val, ops_obj};
 use super::event_hooks::is_instance_of_ctor;
@@ -50,6 +55,8 @@ const PRIV_MC_STATE: &str = "diting:webmcp_mc_state";
 const PRIV_DOC_MC: &str = "diting:webmcp_doc_mc";
 const PRIV_TOOL_DATA: &str = "diting:webmcp_tool_data";
 const PRIV_SUBMIT_EX: &str = "diting:webmcp_submit_ex";
+const PRIV_SUBMIT_UNRELATED: &str = "diting:webmcp_submit_unrelated";
+const PRIV_OPAQUE_ORIGIN_ID: &str = "diting:webmcp_opaque_origin_id";
 
 const CTOR_MC: u32 = 0;
 const CTOR_TOOL: u32 = 1;
@@ -137,6 +144,7 @@ crate::webidl::core::v8_util::ext_refs!(=>
     core_d2::cb_mc_register_tool,
     core_d2::cb_mc_get_tools,
     core_d2::cb_mc_execute_tool,
+    core_d2::cb_mc_resume_tool,
     core_d2::cb_reg_early_abort,
     core_d2::cb_reg_microtask,
     core_d2::cb_reg_abort_unregister,
@@ -453,6 +461,33 @@ fn set_tool_active(s: &mut Scope<'_, '_>, g: Obj<'_>, el: Obj<'_>, submit: bool,
     crate::webidl::core::bootstrap::bump_mutation_epoch(s, g);
 }
 
+fn target_incumbent_for_state<'s>(s: &mut Scope<'s, '_>, g: Obj<'_>, st: Arr<'_>) -> Val<'s> {
+    if let Some(w) = idx_obj(s, st, ST_WIN) {
+        if !w.strict_equals(g.into()) {
+            return w.into();
+        }
+    }
+    v8::undefined(s).into()
+}
+
+fn settle_promise_in_realm(
+    s: &mut Scope<'_, '_>,
+    g: Obj<'_>,
+    st: Arr<'_>,
+    resolver: Local<'_, v8::PromiseResolver>,
+    resolve: bool,
+    val: Val<'_>,
+) {
+    let inc = target_incumbent_for_state(s, g, st);
+    let saved = crate::webidl::iframe::iframe_nav::swap_incumbent_window(s, g, inc);
+    let _ = if resolve {
+        resolver.resolve(s, val)
+    } else {
+        resolver.reject(s, val)
+    };
+    crate::webidl::iframe::iframe_nav::restore_incumbent_window(s, g, saved);
+}
+
 fn fire_event(
     s: &mut Scope<'_, '_>,
     g: Obj<'_>,
@@ -482,214 +517,16 @@ fn fire_event(
             get_proto(s, g, "EventTarget").and_then(|(_, p)| prop_fn(s, p, "dispatchEvent"))
         });
     if let Some(df) = dispatch {
+        let inc = target_incumbent_for_state(s, g, st);
+        let saved = crate::webidl::iframe::iframe_nav::swap_incumbent_window(s, g, inc);
         let _ = df.call(s, mc.into(), &[ev.into()]);
+        crate::webidl::iframe::iframe_nav::restore_incumbent_window(s, g, saved);
     }
 }
 
 // ============================================================================
-// Frame, origin, Permissions-Policy, liveness, and DOM form-query helpers
+// DOM form-query helpers (frame/origin/policy/liveness live in `webmcp_origin.rs`)
 // ============================================================================
-
-fn frame_el_of<'s>(s: &mut Scope<'s, '_>, doc: Obj<'_>) -> Option<Obj<'s>> {
-    v8::tc_scope!(let tc, s);
-    let res = prop_obj(tc, doc, "_iframeEl").or_else(|| {
-        let w = prop_obj(tc, doc, "defaultView")?;
-        crate::webidl::iframe::iframe_nav::frame_el_of_win(tc, w)
-    });
-    if tc.has_caught() {
-        tc.reset();
-        return None;
-    }
-    res
-}
-
-fn window_origin_str(
-    s: &mut Scope<'_, '_>,
-    g: Obj<'_>,
-    doc_opt: Option<Obj<'_>>,
-) -> Option<String> {
-    v8::tc_scope!(let tc, s);
-    let g_loc = Local::new(tc, g);
-    let w = doc_opt
-        .and_then(|d| frame_el_of(tc, d))
-        .and_then(|f| prop_obj(tc, f, "_iframeWin"))
-        .or_else(|| doc_opt.and_then(|d| prop_obj(tc, d, "defaultView")))
-        .unwrap_or(g_loc);
-    let out = get_prop(tc, w, "origin")
-        .and_then(|v| v.to_string(tc))
-        .map(|st| st.to_rust_string_lossy(tc));
-    if tc.has_caught() {
-        tc.reset();
-        return None;
-    }
-    out
-}
-
-fn origin_of_opt(s: &mut Scope<'_, '_>, g: Obj<'_>, doc_opt: Option<Obj<'_>>) -> String {
-    if window_origin_str(s, g, doc_opt).as_deref() == Some("null") {
-        return "null".to_string();
-    }
-    if let Some(doc) = doc_opt {
-        v8::tc_scope!(let tc, s);
-        let url_orig = get_prop(tc, doc, "URL")
-            .and_then(|v| v.to_string(tc))
-            .map(|st| st.to_rust_string_lossy(tc))
-            .filter(|u| {
-                (u.len() >= 5 && u.as_bytes()[..5].eq_ignore_ascii_case(b"http:"))
-                    || (u.len() >= 6 && u.as_bytes()[..6].eq_ignore_ascii_case(b"https:"))
-            })
-            .and_then(|u| url::Url::parse(&u).ok())
-            .map(|p| p.origin().ascii_serialization());
-        if tc.has_caught() {
-            tc.reset();
-        } else if let Some(o) = url_orig {
-            return o;
-        }
-    }
-    window_origin_str(s, g, doc_opt).unwrap_or_else(|| "null".to_string())
-}
-
-fn origin_of(s: &mut Scope<'_, '_>, g: Obj<'_>, doc: Obj<'_>) -> String {
-    origin_of_opt(s, g, Some(doc))
-}
-
-fn policy_ok_inner(s: &mut Scope<'_, '_>, g: Obj<'_>, doc: Obj<'_>, depth: u8) -> bool {
-    let Some(fe) = frame_el_of(s, doc) else {
-        return true;
-    };
-    let parent = prop_obj(s, fe, "ownerDocument");
-    if !policy_ok_depth(s, g, parent, depth + 1) {
-        return false;
-    }
-    let me = origin_of(s, g, doc);
-    let allow = get_attr(s, fe, "allow").unwrap_or_default();
-    for part in allow.split(';') {
-        let tokens: Vec<&str> = part.split_whitespace().collect();
-        if tokens.first().copied() != Some("tools") {
-            continue;
-        }
-        if tokens.len() == 1 {
-            return true;
-        }
-        return tokens[1..].iter().any(|&tok| {
-            tok == "*"
-                || tok == "'src'"
-                || (tok == "'self'" && origin_of_opt(s, g, parent) == me)
-                || tok.strip_suffix('/').unwrap_or(tok) == me
-        });
-    }
-    origin_of_opt(s, g, parent) == me
-}
-
-fn policy_ok_depth(s: &mut Scope<'_, '_>, g: Obj<'_>, doc_opt: Option<Obj<'_>>, depth: u8) -> bool {
-    if depth > 32 {
-        return false;
-    }
-    let Some(doc) = doc_opt else {
-        return true;
-    };
-    v8::tc_scope!(let tc, s);
-    let res = policy_ok_inner(tc, g, doc, depth);
-    if tc.has_caught() {
-        tc.reset();
-        return false;
-    }
-    res
-}
-
-fn policy_ok(s: &mut Scope<'_, '_>, g: Obj<'_>, doc: Obj<'_>) -> bool {
-    policy_ok_depth(s, g, Some(doc), 0)
-}
-
-fn top_of_inner<'s>(s: &mut Scope<'s, '_>, g: Obj<'_>, doc: Obj<'_>) -> Option<Obj<'s>> {
-    let g_loc = Local::new(s, g);
-    if let Some(fe) = frame_el_of(s, doc) {
-        let mut cur = prop_obj(s, fe, "ownerDocument");
-        for _ in 0..64 {
-            let c = cur?;
-            if let Some(pfe) = frame_el_of(s, c) {
-                cur = prop_obj(s, pfe, "ownerDocument");
-            } else {
-                let dv = prop_obj(s, c, "defaultView").unwrap_or(g_loc);
-                return prop_obj(s, dv, "top")
-                    .or_else(|| prop_obj(s, c, "defaultView"))
-                    .or(Some(g_loc));
-            }
-        }
-    }
-    let dv = prop_obj(s, doc, "defaultView").unwrap_or(g_loc);
-    prop_obj(s, dv, "top")
-}
-
-fn top_of<'s>(s: &mut Scope<'s, '_>, g: Obj<'_>, doc: Obj<'_>) -> Option<Obj<'s>> {
-    v8::tc_scope!(let tc, s);
-    let res = top_of_inner(tc, g, doc);
-    if tc.has_caught() {
-        tc.reset();
-        return None;
-    }
-    res
-}
-
-fn active(s: &mut Scope<'_, '_>, doc: Obj<'_>) -> bool {
-    v8::tc_scope!(let tc, s);
-    let res = if state_of_doc(tc, doc).is_some_and(|st| flag_has(tc, st, ST_FLAGS, FLAG_UNLOADED)) {
-        false
-    } else if let Some(fe) = frame_el_of(tc, doc) {
-        !get_prop(tc, fe, "isConnected").is_some_and(|v| v.is_false())
-            && !get_prop(tc, fe, "_iframeDoc")
-                .is_some_and(|id| id.boolean_value(tc) && !id.strict_equals(doc.into()))
-    } else {
-        prop_obj(tc, doc, "defaultView").is_some_and(|w| !prop_bool(tc, w, "closed"))
-    };
-    if tc.has_caught() {
-        tc.reset();
-        return false;
-    }
-    res
-}
-
-fn same_tree(s: &mut Scope<'_, '_>, g: Obj<'_>, a: Obj<'_>, b: Obj<'_>) -> bool {
-    let (Some(ta), Some(tb)) = (top_of(s, g, a), top_of(s, g, b)) else {
-        return false;
-    };
-    ta.strict_equals(tb.into())
-}
-
-fn frame_id_inner(s: &mut Scope<'_, '_>, g: Obj<'_>, doc: Obj<'_>) -> Option<String> {
-    let Some(w) = prop_obj(s, doc, "defaultView") else {
-        return Some(String::new());
-    };
-    if get_prop(s, w, "top").is_some_and(|t| t.strict_equals(w.into())) {
-        return Some(String::new());
-    }
-    let list_fn = crate::webidl::core::v8_util::priv_get_fn(s, g, b"diting#g:listFrames")?;
-    let find_fn = crate::webidl::core::v8_util::priv_get_fn(s, g, b"diting#g:findIframeById")?;
-    let list = as_arr(list_fn.call(s, g.into(), &[])?)?;
-    for i in 0..list.length() {
-        let Some(fid_v) = idx_obj(s, list, i).and_then(|f| get_prop(s, f, "frameId")) else {
-            continue;
-        };
-        let Some(el) = find_fn.call(s, g.into(), &[fid_v]).and_then(as_obj) else {
-            continue;
-        };
-        let ew = prop_obj(s, el, "_iframeWin").or_else(|| prop_obj(s, el, "contentWindow"));
-        if ew.is_some_and(|x| x.strict_equals(w.into())) {
-            return Some(fid_v.to_rust_string_lossy(s));
-        }
-    }
-    None
-}
-
-fn frame_id_of(s: &mut Scope<'_, '_>, g: Obj<'_>, doc: Obj<'_>) -> Option<String> {
-    v8::tc_scope!(let tc, s);
-    let res = frame_id_inner(tc, g, doc);
-    if tc.has_caught() {
-        tc.reset();
-        return None;
-    }
-    res
-}
 
 #[inline]
 fn is_js_ws(c: char) -> bool {
@@ -1107,6 +944,28 @@ webidl_cb!(fn cb_submit_event_respond_with(scope, global, args) {
         return;
     }
     let Some(ex) = get_submit_ex(scope, this) else {
+        if let Some(raw_ev) = unwrap_platform_proxy(scope, this) {
+            if let Some(used_v) = get_priv_val(scope, raw_ev, PRIV_SUBMIT_UNRELATED) {
+                let bad_state = if prop_i32(scope, this, "eventPhase") == Some(0) {
+                    Some("the event is no longer being dispatched.")
+                } else if !prop_bool(scope, this, "defaultPrevented") {
+                    Some("preventDefault() must be called first.")
+                } else if used_v.is_true() {
+                    Some("respondWith() was already called.")
+                } else {
+                    None
+                };
+                if let Some(reason) = bad_state {
+                    fail_dex::<()>(scope, global, &format!("{WHAT}: {reason}"), "InvalidStateError", None);
+                    return;
+                }
+                set_priv_bool(scope, raw_ev, PRIV_SUBMIT_UNRELATED, true);
+                if let Some(prom) = promise_resolve_val(scope, args.get(0)) {
+                    attach_noop_catch(scope, prom.into());
+                }
+                return;
+            }
+        }
         let msg = format!("{WHAT}: the submission was not invoked by an agent.");
         fail_dex::<()>(scope, global, &msg, "InvalidStateError", None);
         return;
@@ -1219,6 +1078,7 @@ pub fn install_webmcp(scope: &mut Scope<'_, '_>, global: Obj<'_>) {
         ("waitForToolsUntil", 1, core_d2::cb_mc_wait_for_tools_until),
         ("getTools", 0, core_d2::cb_mc_get_tools),
         ("executeTool", 1, core_d2::cb_mc_execute_tool),
+        ("resumeTool", 2, core_d2::cb_mc_resume_tool),
     ] {
         define_method_on(scope, proto, name, len, cb, None);
     }
@@ -1365,6 +1225,33 @@ pub(crate) fn on_iframe_doc_unload(
 ) {
     v8::tc_scope!(let tc, scope);
     core_d2::on_unload_doc(tc, global, doc, is_detach);
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
+
+/// Notifies WebMCP that a `javascript:` URL replaced `doc`'s content in place,
+/// unloading the previous document's tools and resetting its cached `ModelContext`
+/// so the replacement document starts with a clean registry.
+pub(crate) fn on_iframe_doc_replaced(scope: &mut Scope<'_, '_>, global: Obj<'_>, doc: Obj<'_>) {
+    v8::tc_scope!(let tc, scope);
+    core_d2::on_unload_doc(tc, global, doc, false);
+    if let Some(raw) = unwrap_platform_proxy(tc, doc) {
+        let pk = crate::webidl::core::v8_util::priv_key(tc, PRIV_DOC_MC);
+        let _ = raw.delete_private(tc, pk);
+    }
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
+
+/// Attaches declarative WebMCP form observation to a newly loaded iframe
+/// document BEFORE its `load` event fires on the frame element, preventing
+/// microtask checkpoints between `iframe.onload` and observer setup from
+/// missing dynamically appended `<form toolname>` elements.
+pub(crate) fn on_iframe_doc_ready(scope: &mut Scope<'_, '_>, global: Obj<'_>, el: Obj<'_>) {
+    v8::tc_scope!(let tc, scope);
+    forms_d2::on_iframe_doc_ready(tc, global, el);
     if tc.has_caught() {
         tc.reset();
     }

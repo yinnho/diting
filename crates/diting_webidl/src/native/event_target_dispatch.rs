@@ -459,6 +459,12 @@ fn invoke<'a>(
                     .and_then(|co| handler_incumbent(scope, co, target))
             });
         let global = scope.get_current_context().global(scope);
+        let cb_obj_opt = Local::<v8::Object>::try_from(cb).ok();
+        let cb_realm_ctx = cb_obj_opt
+            .and_then(|cbo| {
+                crate::webidl::iframe::iframe_context::object_realm_context(scope, global, cbo)
+            })
+            .filter(|c| *c != scope.get_current_context());
         let ik = s(scope, "diting#g:incumbentWindow");
         let ipk = v8::Private::for_api(scope, Some(ik));
         let prev_inc = inc_override.map(|inc| {
@@ -470,15 +476,9 @@ fn invoke<'a>(
             scope.set_continuation_preserved_embedder_data(inc);
             (prev_prop, prev_cont)
         });
-        let cb_obj_opt = Local::<v8::Object>::try_from(cb).ok();
         let saved_ev = cb_obj_opt.and_then(|cbo| {
             push_cb_win_event(scope, global, has_win_event, hide_win_event, cbo, ev.obj)
         });
-        let cb_realm_ctx = cb_obj_opt
-            .and_then(|cbo| {
-                crate::webidl::iframe::iframe_context::object_realm_context(scope, global, cbo)
-            })
-            .filter(|c| *c != scope.get_current_context());
         let mut missing_handle_event_ctx: Option<v8::Global<v8::Context>> = None;
         let mut cross_realm_exc: Option<v8::Global<v8::Value>> = None;
         if let Some(ctx) = cb_realm_ctx {
@@ -696,7 +696,20 @@ fn invoke<'a>(
             && v8::StackTrace::current_stack_trace(scope, 1)
                 .is_none_or(|st| st.get_frame_count() == 0)
         {
+            // HTML §8.1.4.4 "clean up after running script": microtask
+            // checkpoints execute with an empty JS stack, so clear any outer
+            // Rust helper's `diting#g:incumbentWindow` / CPED (such as
+            // `cb_post_msg_microtask`) while draining microtasks.
+            let prev_mt_prop = global
+                .get_private(scope, ipk)
+                .unwrap_or_else(|| v8::undefined(scope).into());
+            let prev_mt_cont = scope.get_continuation_preserved_embedder_data();
+            let u: Local<v8::Value> = v8::undefined(scope).into();
+            global.set_private(scope, ipk, u);
+            scope.set_continuation_preserved_embedder_data(u);
             diting_runtime::vm::perform_current_microtask_checkpoint(scope);
+            global.set_private(scope, ipk, prev_mt_prop);
+            scope.set_continuation_preserved_embedder_data(prev_mt_cont);
         }
         if ev.truthy(scope, S_IMMEDIATE) {
             break;

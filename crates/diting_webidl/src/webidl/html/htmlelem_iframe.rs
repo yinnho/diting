@@ -14,59 +14,15 @@ use v8::{FunctionCallbackArguments, Local, ReturnValue};
 
 use super::htmlelem_core::{cb_resolved_src_get, def_own_hidden, html_interface_impl};
 use super::htmlelem_form_iframe::resolve_url_against;
+pub(crate) use super::htmlelem_sub::populate_iframe_doc_xml;
 use super::htmlelem_sub::{
-    decode_iframe_bytes_with_charset, is_plain_text_ct, wrap_text_plain_as_html,
+    decode_iframe_bytes_with_charset, iframe_ancestor_origins, is_plain_text_ct, page_origin_str,
+    wrap_text_plain_as_html,
 };
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 use crate::webidl::svg::svg_values::{
     check_svg_iface, el_get_attr, el_has_attr, el_rm_attr, svg_dacc,
 };
-
-pub(crate) fn populate_iframe_doc_xml(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    this: Local<'_, v8::Object>,
-    xml: &str,
-    ct: &str,
-) -> bool {
-    let Some(Ok(res)) =
-        crate::dom_core::with_dom_core_and_tree(scope, |c, dom| c.parse_detached_xml(dom, xml))
-    else {
-        return false;
-    };
-    let root_nid_v: Local<v8::Value> = v8::Integer::new(scope, res.root_id).into();
-    let Some(root) = as_obj(crate::webidl::dom::domcore_node::wrap_elem(
-        scope, global, root_nid_v,
-    )) else {
-        return false;
-    };
-    if let Some(old_root) = prop_obj(scope, this, "_root") {
-        crate::dom_wrapper::set_iframe_doc_root_flag(scope, old_root, false);
-    }
-    let null_v: Local<v8::Value> = v8::null(scope).into();
-    set_prop(scope, this, "_doctype", null_v);
-    crate::dom_wrapper::set_iframe_doc_root_flag(scope, root, true);
-    set_prop(scope, root, "_ownerDoc", this.into());
-    crate::webidl::dom::domcore_node::raise_foreign_doc_state(
-        scope,
-        global,
-        crate::webidl::dom::domcore_node::FOREIGN_DOC_DETACHED,
-    );
-    set_prop(scope, this, "_root", root.into());
-    crate::webidl::core::v8_util::owner_doc_set(scope, global, root.into(), this.into());
-    if ct == "application/xhtml+xml" {
-        let hs = v8_str(scope, "head");
-        let bs = v8_str(scope, "body, frameset");
-        let head = call_method(scope, root, "querySelector", &[hs.into()]).unwrap_or(null_v);
-        let body = call_method(scope, root, "querySelector", &[bs.into()]).unwrap_or(null_v);
-        set_prop(scope, this, "_head", head);
-        set_prop(scope, this, "_body", body);
-    } else {
-        set_prop(scope, this, "_head", null_v);
-        set_prop(scope, this, "_body", null_v);
-    }
-    true
-}
 
 fn in_iframe_doc(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
     let mut cur: Option<Local<v8::Value>> = Some(el.into());
@@ -213,6 +169,7 @@ pub(super) fn finish_empty_iframe_load(
     el: Local<'_, v8::Object>,
     fin_url: &str,
 ) {
+    let had_prev_doc = prop_obj(scope, el, "_iframeDoc").is_some();
     build_iframe_doc_win(
         scope,
         global,
@@ -221,6 +178,12 @@ pub(super) fn finish_empty_iframe_load(
         fin_url,
         false,
     );
+    if !had_prev_doc && fin_url.eq_ignore_ascii_case("about:blank") {
+        if let Some(idoc) = prop_obj(scope, el, "_iframeDoc") {
+            let tr = v8::Boolean::new(scope, true);
+            def_own_hidden(scope, idoc, "_isInitialAboutBlank", tr.into());
+        }
+    }
     let pwin = get_prop(scope, el, "_parentWin").unwrap_or_else(|| v8::undefined(scope).into());
     let _ = call_global(scope, global, "_registerIframe", &[el.into(), pwin]);
     if fin_url != "data:text/html," {
@@ -236,62 +199,21 @@ pub(super) fn finish_empty_iframe_load(
             &[nav_s.into(), el.into()],
         );
     }
+    crate::webidl::dom::webmcp_api::on_iframe_doc_ready(scope, global, el);
     if let Some(ev_ctor) = prop_fn(scope, global, "Event") {
         let lv = v8_str(scope, "load");
         if let Some(ev) = ev_ctor.new_instance(scope, &[lv.into()]) {
+            let owner_win = crate::webidl::iframe::iframe_origin::parent_frame_el(scope, el)
+                .and_then(|pfe| prop_obj(scope, pfe, "_iframeWin"));
+            let next_inc: Local<v8::Value> = owner_win
+                .map(Local::<v8::Value>::from)
+                .unwrap_or_else(|| v8::undefined(scope).into());
+            let saved =
+                crate::webidl::iframe::iframe_nav::swap_incumbent_window(scope, global, next_inc);
             let _ = call_method(scope, el, "dispatchEvent", &[ev.into()]);
+            crate::webidl::iframe::iframe_nav::restore_incumbent_window(scope, global, saved);
         }
     }
-}
-
-fn page_origin_str(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> String {
-    v8::tc_scope!(let tc, scope);
-    let raw = crate::document::document_url(tc)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "about:blank".to_string());
-    let Some(url_ctor) = prop_fn(tc, global, "URL") else {
-        return String::new();
-    };
-    let uv = v8_str(tc, &raw);
-    url_ctor
-        .new_instance(tc, &[uv.into()])
-        .and_then(|uo| get_prop(tc, uo, "origin"))
-        .and_then(|v| v.to_string(tc))
-        .map(|s| s.to_rust_string_lossy(tc))
-        .unwrap_or_default()
-}
-
-fn iframe_ancestor_origins<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    el: Local<'_, v8::Object>,
-) -> Local<'s, v8::Array> {
-    let mut origins: Vec<String> = Vec::new();
-    let mut cur_win = prop_obj(scope, el, "_parentWin");
-    for _ in 0..32 {
-        let Some(w) = cur_win else {
-            break;
-        };
-        if w.strict_equals(global.into()) {
-            origins.push(page_origin_str(scope, global));
-            break;
-        }
-        let orig = crate::webidl::iframe::iframe_nav::window_origin(scope, global, Some(w), "");
-        origins.push(orig);
-        let next_win = crate::webidl::iframe::iframe_nav::frame_el_of_win(scope, w)
-            .and_then(|fe| get_prop(scope, fe, "_parentWin"))
-            .and_then(as_obj);
-        cur_win = next_win;
-    }
-    if origins.is_empty() {
-        origins.push(page_origin_str(scope, global));
-    }
-    let arr = v8::Array::new(scope, origins.len() as i32);
-    for (idx, orig) in origins.iter().enumerate() {
-        let ov = v8_str(scope, orig);
-        arr.set_index(scope, idx as u32, ov.into());
-    }
-    arr
 }
 
 fn has_non_fetch_iframe_scheme(url: &str) -> bool {
@@ -483,7 +405,14 @@ pub(crate) fn load_iframe_request_impl(
         } else {
             trimmed_url
         };
+        // HTML §7.4.2.2: navigating an existing non-initial document to
+        // `about:blank` commits asynchronously (keeping it fully active across
+        // synchronous script blocks), whereas navigating an initial
+        // `about:blank` document to `about:blank` replaces it synchronously.
+        let cur_is_initial_blank = prop_obj(scope, el, "_iframeDoc")
+            .is_some_and(|d| prop_bool(scope, d, "_isInitialAboutBlank"));
         if force
+            && !cur_is_initial_blank
             && prop_obj(scope, el, "_iframeWin").is_some()
             && super::htmlelem_sub::schedule_async_empty_iframe_load(
                 scope, global, el, seq, blank_url,
@@ -1312,6 +1241,12 @@ fn ensure_lazy_iframe_pair(
         true,
     );
     let low = lazy_url.to_ascii_lowercase();
+    if low == "about:blank" {
+        if let Some(idoc) = prop_obj(scope, this, "_iframeDoc") {
+            let tr = v8::Boolean::new(scope, true);
+            def_own_hidden(scope, idoc, "_isInitialAboutBlank", tr.into());
+        }
+    }
     if low == "about:blank"
         || low == "about:srcdoc"
         || low.starts_with("blob:")

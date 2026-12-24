@@ -863,6 +863,131 @@ pub(crate) fn construct_function_in_child<'s>(
     res
 }
 
+/// Copy user-defined own properties from `win`'s child `v8::Context` global
+/// onto `win` before disposing the child context on iframe detachment so
+/// parent references to the detached `WindowProxy` can still read expando
+/// properties without keeping the disposed `v8::Context` alive.
+pub(crate) fn snapshot_user_props_before_dispose(
+    scope: &mut v8::PinScope<'_, '_>,
+    win: Local<'_, v8::Object>,
+) {
+    let win = unwrap_iframe_win(scope, Local::new(scope, win));
+    let Some(child_ctx) = existing_child_context_for_win(scope, win) else {
+        return;
+    };
+    let child_g = child_ctx.global(scope);
+    let Some(names) = child_g.get_own_property_names(scope, Default::default()) else {
+        return;
+    };
+    let n = names.length().min(256);
+    for i in 0..n {
+        let Some(k) = names.get_index(scope, i) else {
+            continue;
+        };
+        let Ok(ks) = Local::<v8::String>::try_from(k) else {
+            continue;
+        };
+        let name = ks.to_rust_string_lossy(scope);
+        if name.starts_with('_')
+            || matches!(
+                name.as_str(),
+                "window"
+                    | "self"
+                    | "globalThis"
+                    | "document"
+                    | "location"
+                    | "top"
+                    | "parent"
+                    | "frames"
+                    | "frameElement"
+                    | "opener"
+                    | "closed"
+                    | "length"
+                    | "name"
+                    | "navigator"
+                    | "history"
+                    | "performance"
+                    | "screen"
+                    | "console"
+                    | "addEventListener"
+                    | "removeEventListener"
+                    | "dispatchEvent"
+                    | "when"
+                    | "Object"
+                    | "Array"
+                    | "Function"
+                    | "String"
+                    | "Number"
+                    | "Boolean"
+                    | "Symbol"
+                    | "BigInt"
+                    | "Math"
+                    | "Date"
+                    | "RegExp"
+                    | "Error"
+                    | "TypeError"
+                    | "RangeError"
+                    | "SyntaxError"
+                    | "ReferenceError"
+                    | "URIError"
+                    | "EvalError"
+                    | "Promise"
+                    | "Proxy"
+                    | "Reflect"
+                    | "Map"
+                    | "Set"
+                    | "WeakMap"
+                    | "WeakSet"
+                    | "JSON"
+                    | "Intl"
+                    | "ArrayBuffer"
+                    | "SharedArrayBuffer"
+                    | "DataView"
+                    | "Uint8Array"
+                    | "Int8Array"
+                    | "Uint16Array"
+                    | "Int16Array"
+                    | "Uint32Array"
+                    | "Int32Array"
+                    | "Float32Array"
+                    | "Float64Array"
+                    | "Uint8ClampedArray"
+                    | "BigInt64Array"
+                    | "BigUint64Array"
+                    | "eval"
+                    | "isFinite"
+                    | "isNaN"
+                    | "parseFloat"
+                    | "parseInt"
+                    | "decodeURI"
+                    | "decodeURIComponent"
+                    | "encodeURI"
+                    | "encodeURIComponent"
+                    | "escape"
+                    | "unescape"
+                    | "undefined"
+                    | "NaN"
+                    | "Infinity"
+                    | "global"
+            )
+        {
+            continue;
+        }
+        if win.has_own_property(scope, ks.into()) == Some(true) {
+            continue;
+        }
+        v8::tc_scope!(let tc, scope);
+        if let Some(val) = child_g.get(tc, ks.into()) {
+            if !tc.has_caught() {
+                let _ = win.set(tc, ks.into(), val);
+            }
+        }
+        if tc.has_caught() {
+            tc.reset();
+        }
+    }
+}
+
 /// Deterministically clear all V8 slots and dispose the child `v8::Context`
 /// owned by `_IframeWindow` `win` and any nested child iframes (called on
 /// navigation replacement and iframe detachment).

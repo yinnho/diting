@@ -156,12 +156,16 @@ fn wrap_fn_for_xo_child<'s>(
     if let Some(orig_proto) = prop_obj(cscope, orig.into(), "prototype") {
         if let Some(proto_proxy) = build_xo_obj_proxy(cscope, orig_proto, &[]) {
             let pk = v8_str(cscope, "prototype");
-            let _ = wrapper.define_own_property(
-                cscope,
-                pk.into(),
-                proto_proxy.into(),
-                PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
-            );
+            // Fresh JS functions already have a non-configurable (`DONT_DELETE`)
+            // writable `.prototype` slot; assign first and then freeze
+            // writability while preserving `configurable: false` so V8 accepts
+            // the descriptor update.
+            let _ = wrapper.set(cscope, pk.into(), proto_proxy.into());
+            let mut pdesc =
+                v8::PropertyDescriptor::new_from_value_writable(proto_proxy.into(), false);
+            pdesc.set_enumerable(false);
+            pdesc.set_configurable(false);
+            let _ = wrapper.define_property(cscope, pk.into(), &pdesc);
         }
     }
     if let Some(names) = orig.get_own_property_names(cscope, Default::default()) {
@@ -677,6 +681,69 @@ fn build_xo_obj_proxy<'s>(
             if bk.has_own_property(sc, key_name) != Some(true) {
                 rv.set_undefined();
                 return;
+            }
+            // Preserve accessor descriptors (e.g. `Tool.prototype` getters)
+            // without invoking getters against `bk` (which would throw
+            // `Illegal invocation`), wrapping `get`/`set` via `cb_xo_fn_forward`
+            // so caller's `this` is preserved.
+            if let Some(oc) = prop_obj(sc, sc.get_current_context().global(sc), "Object") {
+                if let Some(raw_desc) = crate::webidl::core::value_families::call_method(
+                    sc,
+                    oc,
+                    "getOwnPropertyDescriptor",
+                    &[bk.into(), prop],
+                )
+                .and_then(as_obj)
+                {
+                    let vk = v8_str(sc, "value");
+                    let has_val = raw_desc.has_own_property(sc, vk.into()) == Some(true);
+                    let get_v = crate::webidl::fetch::blob_form::get_prop(sc, raw_desc, "get");
+                    let set_v = crate::webidl::fetch::blob_form::get_prop(sc, raw_desc, "set");
+                    if !has_val
+                        && (get_v.is_some_and(|v| !v.is_undefined())
+                            || set_v.is_some_and(|v| !v.is_undefined()))
+                    {
+                        let desc = v8::Object::new(sc);
+                        let tr = v8::Boolean::new(sc, true);
+                        let enum_b =
+                            crate::webidl::fetch::blob_form::get_prop(sc, raw_desc, "enumerable")
+                                .is_none_or(|v| v.boolean_value(sc));
+                        crate::webidl::fetch::blob_form::set_prop(
+                            sc,
+                            desc,
+                            "configurable",
+                            tr.into(),
+                        );
+                        crate::webidl::fetch::blob_form::set_prop(
+                            sc,
+                            desc,
+                            "enumerable",
+                            v8::Boolean::new(sc, enum_b).into(),
+                        );
+                        fn wrap_xo_acc<'s>(
+                            sc2: &mut v8::PinScope<'s, '_>,
+                            fv: Option<Local<'s, v8::Value>>,
+                            arity: i32,
+                        ) -> Local<'s, v8::Value> {
+                            if let Some(f) = fv.and_then(as_fn) {
+                                v8::Function::builder(cb_xo_fn_forward)
+                                    .data(f.into())
+                                    .length(arity)
+                                    .build(sc2)
+                                    .map(Into::into)
+                                    .unwrap_or_else(|| v8::undefined(sc2).into())
+                            } else {
+                                v8::undefined(sc2).into()
+                            }
+                        }
+                        let wg = wrap_xo_acc(sc, get_v, 0);
+                        let ws = wrap_xo_acc(sc, set_v, 1);
+                        crate::webidl::fetch::blob_form::set_prop(sc, desc, "get", wg);
+                        crate::webidl::fetch::blob_form::set_prop(sc, desc, "set", ws);
+                        rv.set(desc.into());
+                        return;
+                    }
+                }
             }
             let desc = v8::Object::new(sc);
             let tr = v8::Boolean::new(sc, true);

@@ -18,18 +18,19 @@ use super::core_d2::{emit_single_tool, for_doc, peers, visible, OriginFilter};
 use super::{
     active, add_ev_once, coerce_bool, coerce_list, coerce_str, collect_objs, compile_pattern,
     control_val, controls_of, describe_of, dex, eligible, fail_dex, fire_event, flag_has, flag_set,
-    get_attr, get_attr_v8, has_attr, is_dom_exception_for_realm, label_text, later, local_name_of,
-    mk_cb, norm_ws, parse_num_attr, qsa_objs, rm_ev_tc, schedule_microtask, set_tool_active,
-    submitter_of, top_of, type_of, Arr, Obj, Scope, Val, EX_FLAGS, EX_FLAG_CLOSED,
-    EX_FLAG_RESPONDED, EX_RESPOND, FLAG_ELIGIBLE, MAX_TOOLS_PER_DOC, MAX_TOOL_META_BYTES,
-    PRIV_SUBMIT_EX, REC_CDP_SENT, REC_FORM, REC_NAME, REC_SIG, ST_DECLARED, ST_DOC, ST_FLAGS,
-    ST_PENDING, ST_TOOLS, WHAT_EXECUTE,
+    get_attr, get_attr_v8, get_realm, has_attr, is_dom_exception_for_realm, label_text, later,
+    local_name_of, mk_cb, norm_ws, parse_num_attr, qsa_objs, rm_ev_tc, schedule_microtask,
+    set_tool_active, settle_promise_in_realm, state_of_doc, submitter_of, top_of, type_of, Arr,
+    Obj, Scope, Val, EX_FLAGS, EX_FLAG_CLOSED, EX_FLAG_RESPONDED, EX_RESPOND, FLAG_ELIGIBLE,
+    MAX_TOOLS_PER_DOC, MAX_TOOL_META_BYTES, PRIV_SUBMIT_EX, PRIV_SUBMIT_UNRELATED, REALM_LIVE,
+    REC_CDP_SENT, REC_FORM, REC_NAME, REC_SIG, ST_DECLARED, ST_DOC, ST_FLAGS, ST_PENDING, ST_TOOLS,
+    WHAT_EXECUTE,
 };
 use crate::webidl::core::dispatch::unwrap_platform_proxy;
 use crate::webidl::core::v8_util::{
-    as_arr, as_obj, as_str, get_priv_val, idx_arr, idx_fn, idx_map, idx_obj, idx_str_lossy, istr,
-    parse_js_float_prefix, prop_bool, prop_fn, prop_obj, prop_str_lossy, set_priv_val,
-    set_prop_bool, set_prop_f64, set_prop_str, webidl_cb,
+    as_arr, as_obj, as_str, get_priv_val, idx_arr, idx_fn, idx_map, idx_obj, idx_set,
+    idx_str_lossy, istr, parse_js_float_prefix, prop_bool, prop_fn, prop_obj, prop_str_lossy,
+    set_priv_bool, set_priv_val, set_prop_bool, set_prop_f64, set_prop_str, webidl_cb,
 };
 use crate::webidl::crypto::crypto_keys::as_resolver;
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
@@ -612,11 +613,36 @@ fn attach_frame_doc(s: &mut Scope<'_, '_>, g: Obj<'_>, st: Arr<'_>, el: Obj<'_>)
     v8::tc_scope!(let tc, s);
     if let (Some(d), Some(st_doc)) = (prop_obj(tc, el, "_iframeDoc"), idx_obj(tc, st, ST_DOC)) {
         if !d.strict_equals(st_doc.into()) {
+            let had = state_of_doc(tc, d).is_some();
             let _ = for_doc(tc, g, d);
+            if !had {
+                if let Some(child_st) = state_of_doc(tc, d) {
+                    reconcile(tc, g, child_st, true);
+                }
+            }
         }
     }
     if tc.has_caught() {
         tc.reset();
+    }
+}
+
+pub(super) fn on_iframe_doc_ready(s: &mut Scope<'_, '_>, g: Obj<'_>, el: Obj<'_>) {
+    let Some(live) = get_realm(s, g).and_then(|r| idx_set(s, r, REALM_LIVE)) else {
+        return;
+    };
+    if live.size() == 0 {
+        return;
+    }
+    let Some(d) = prop_obj(s, el, "_iframeDoc") else {
+        return;
+    };
+    let had = state_of_doc(s, d).is_some();
+    let _ = for_doc(s, g, d);
+    if !had {
+        if let Some(child_st) = state_of_doc(s, d) {
+            reconcile(s, g, child_st, true);
+        }
     }
 }
 
@@ -1091,11 +1117,15 @@ fn ex_settle(s: &mut Scope<'_, '_>, g: Obj<'_>, ex: Arr<'_>, resolve: bool, val:
     if let Some(res) =
         crate::webidl::core::v8_util::own_index(s, ex, EX_RESOLVER).and_then(as_resolver)
     {
-        let _ = if resolve {
-            res.resolve(s, val)
+        if let Some(st) = idx_arr(s, ex, EX_ST) {
+            settle_promise_in_realm(s, g, st, res, resolve, val);
         } else {
-            res.reject(s, val)
-        };
+            let _ = if resolve {
+                res.resolve(s, val)
+            } else {
+                res.reject(s, val)
+            };
+        }
     }
 }
 
@@ -1230,6 +1260,11 @@ webidl_cb!(pub(super) fn cb_decl_submit_cap(scope, args) -> Option<()> {
         get_prop(scope, ev, "submitter").is_some_and(|s| s.strict_equals(b.into()))
     });
     if !(flag_has(scope, ex, EX_FLAGS, EX_FLAG_DRIVING) || btn_ok) {
+        if !flag_has(scope, ex, EX_FLAGS, EX_FLAG_SETTLED) {
+            if let Some(raw_ev) = unwrap_platform_proxy(scope, ev) {
+                set_priv_bool(scope, raw_ev, PRIV_SUBMIT_UNRELATED, false);
+            }
+        }
         return None;
     }
     ex.set_index(scope, EX_EV, ev.into());

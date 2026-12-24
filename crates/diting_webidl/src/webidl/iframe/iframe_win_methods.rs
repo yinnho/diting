@@ -281,6 +281,14 @@ webidl_cb!(pub(super) fn cb_iframe_win_method(scope, global, args, mut rv) {
             if !prop_bool(scope, this, "closed") {
                 dispatch_win_unload_events(scope, global, this);
             }
+            if let Some(doc) = prop_obj(scope, this, "document")
+                .or_else(|| {
+                    super::iframe_nav::frame_el_of_win(scope, this)
+                        .and_then(|fe| prop_obj(scope, fe, "_iframeDoc"))
+                })
+            {
+                crate::webidl::dom::webmcp_api::on_iframe_doc_unload(scope, global, doc, true);
+            }
             set_prop_bool(scope, this, "closed", true);
             if let Some(cdp_h) = super::iframe_nav::frame_el_of_win(scope, this)
                 .and_then(|fe| prop_obj(scope, fe, "_cdpPopupHandle"))

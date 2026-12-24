@@ -636,6 +636,7 @@ pub(super) fn finish_srcdoc_load(
         v8::tc_scope!(let tc, scope);
         let _ = priv_call(tc, global, b"diting#g:frameEvent", &[nk.into(), el.into()]);
     }
+    crate::webidl::dom::webmcp_api::on_iframe_doc_ready(scope, global, el);
     if let Some(ev_ctor) = ev_ctor {
         let owner_win = super::iframe_origin::parent_frame_el(scope, el)
             .and_then(|pfe| prop_obj(scope, pfe, "_iframeWin"));
@@ -648,7 +649,10 @@ pub(super) fn finish_srcdoc_load(
             }
             super::iframe_nav::restore_incumbent_window(scope, global, saved);
         } else {
+            let undef: Local<v8::Value> = v8::undefined(scope).into();
+            let saved = super::iframe_nav::swap_incumbent_window(scope, global, undef);
             dispatch_frame_event(scope, ev_ctor, el, "load", false);
+            super::iframe_nav::restore_incumbent_window(scope, global, saved);
         }
     }
 }

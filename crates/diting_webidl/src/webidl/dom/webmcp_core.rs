@@ -19,14 +19,14 @@ use super::{
     active, add_ev_once, attach_noop_catch, ctors_arr, dex, emit_cdp_event, fail_dex, fail_range,
     fail_type, fire_event, flag_has, flag_set, forms_d2, frame_el_of, frame_id_of,
     get_or_init_realm, get_realm, is_dom_exception_for_realm, later, mk_cb, need_mc_state,
-    origin_of, p_resolve_noop, policy_ok, promise_resolve_val, rm_ev_tc, same_tree,
-    schedule_microtask, state_of_doc, tool_data_of, win_of_doc, Arr, Obj, Scope, Val,
-    CTOR_ABORT_CTRL, CTOR_ABORT_SIG, CTOR_ET, CTOR_MC, CTOR_TOOL, FLAG_DETACHED, FLAG_UNLOADED,
-    MAX_TOOLS_PER_DOC, MAX_TOOL_META_BYTES, PRIV_DOC_MC, PRIV_MC_STATE, PRIV_TOOL_DATA,
-    REALM_CDP_INV, REALM_CDP_LAST, REALM_CDP_SEQ, REALM_LIVE, REC_ANNOTATIONS, REC_CDP_SENT,
-    REC_DESCRIPTION, REC_EXECUTE, REC_EXPOSED, REC_IS_DECL, REC_NAME, REC_OUTPUT_SCHEMA,
-    REC_SCHEMA, REC_STATE, REC_TITLE, ST_DOC, ST_FLAGS, ST_INCOMING, ST_MC, ST_OUTGOING, ST_TOOLS,
-    TD_ORIGIN, TD_OWNER, TD_REC, WHAT_EXECUTE,
+    origin_of, p_resolve_noop, policy_ok, promise_resolve_val, rm_ev_tc, same_origin_docs,
+    same_tree, schedule_microtask, settle_promise_in_realm, state_of_doc, tool_data_of, win_of_doc,
+    Arr, Obj, Scope, Val, CTOR_ABORT_CTRL, CTOR_ABORT_SIG, CTOR_ET, CTOR_MC, CTOR_TOOL,
+    FLAG_DETACHED, FLAG_UNLOADED, MAX_TOOLS_PER_DOC, MAX_TOOL_META_BYTES, PRIV_DOC_MC,
+    PRIV_MC_STATE, PRIV_TOOL_DATA, REALM_CDP_INV, REALM_CDP_LAST, REALM_CDP_SEQ, REALM_LIVE,
+    REC_ANNOTATIONS, REC_CDP_SENT, REC_DESCRIPTION, REC_EXECUTE, REC_EXPOSED, REC_IS_DECL,
+    REC_NAME, REC_OUTPUT_SCHEMA, REC_SCHEMA, REC_STATE, REC_TITLE, ST_DOC, ST_FLAGS, ST_INCOMING,
+    ST_MC, ST_OUTGOING, ST_TOOLS, TD_ORIGIN, TD_OWNER, TD_REC, WHAT_EXECUTE,
 };
 use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::core::dispatch::unwrap_platform_proxy;
@@ -173,9 +173,12 @@ pub(super) fn visible(
     let (Some(odoc), Some(cdoc)) = (idx_obj(s, owner, ST_DOC), idx_obj(s, caller, ST_DOC)) else {
         return false;
     };
-    let (to, caller_orig) = (origin_of(s, g, odoc), origin_of(s, g, cdoc));
-    if to == caller_orig {
+    if same_origin_docs(s, g, odoc, cdoc) {
         return true;
+    }
+    let (to, caller_orig) = (origin_of(s, g, odoc), origin_of(s, g, cdoc));
+    if to == "null" || caller_orig == "null" {
+        return false;
     }
     match from {
         OriginFilter::All => {}
@@ -287,6 +290,15 @@ pub(super) fn win_face_of<'s>(s: &mut Scope<'s, '_>, g: Obj<'_>, o: Arr<'_>) -> 
         return g_loc.into();
     };
     let fe = frame_el_of(s, doc);
+    if let Some(fe_obj) = fe {
+        if prop_bool(s, fe_obj, "_isAuxPopup") {
+            if let Some(ret) =
+                prop_obj(s, fe_obj, "_auxPopupReturn").or_else(|| prop_obj(s, fe_obj, "_iframeWin"))
+            {
+                return ret.into();
+            }
+        }
+    }
     let mut w: Val = prop_obj(s, doc, "defaultView").unwrap_or(g_loc).into();
     if let (Some(fe_obj), Some(face_fn)) = (fe, priv_get_fn(s, g, b"diting#g:frameWindowFace")) {
         v8::tc_scope!(let tc, s);
@@ -463,6 +475,7 @@ fn stringify_checked<'s>(
         }
         res
     };
+    let out = out.filter(|st| !(st.length() == 9 && st.to_rust_string_lossy(s) == "undefined"));
     out.or_else(|| fail_type(s, unserializable_msg))
 }
 
@@ -715,7 +728,7 @@ webidl_cb!(pub(super) fn cb_reg_microtask(scope, global, args) -> Option<()> {
     };
     if let Some((ename, tail)) = err_opt {
         let exc = dex(scope, global, &format!("{WHAT_REGISTER}: {tail}"), ename, Some(st));
-        let _ = resolver.reject(scope, exc);
+        settle_promise_in_realm(scope, global, st, resolver, false, exc);
         return None;
     }
     let _ = tools.set(scope, name_v, rec.into());
@@ -727,7 +740,7 @@ webidl_cb!(pub(super) fn cb_reg_microtask(scope, global, args) -> Option<()> {
     }
     notify(scope, global, st, rec, false);
     let u: Val = v8::undefined(scope).into();
-    let _ = resolver.resolve(scope, u);
+    settle_promise_in_realm(scope, global, st, resolver, true, u);
 });
 
 webidl_cb!(pub(super) fn cb_reg_abort_unregister(scope, global, args) -> Option<()> {
@@ -881,11 +894,15 @@ fn inv_done(
     if let Some(res) =
         crate::webidl::core::v8_util::own_index(s, inv, INV_RESOLVER).and_then(as_resolver)
     {
-        let _ = if resolve {
-            res.resolve(s, val)
+        if let Some(st) = idx_arr(s, inv, INV_ST) {
+            settle_promise_in_realm(s, g, st, res, resolve, val);
         } else {
-            res.reject(s, val)
-        };
+            let _ = if resolve {
+                res.resolve(s, val)
+            } else {
+                res.reject(s, val)
+            };
+        }
     }
 }
 
@@ -907,7 +924,11 @@ fn inv_cancel_now(s: &mut Scope<'_, '_>, g: Obj<'_>, inv: Arr<'_>, reason: Val<'
     if let Some(res) =
         crate::webidl::core::v8_util::own_index(s, inv, INV_RESOLVER).and_then(as_resolver)
     {
-        let _ = res.reject(s, reason);
+        if let Some(st) = idx_arr(s, inv, INV_ST) {
+            settle_promise_in_realm(s, g, st, res, false, reason);
+        } else {
+            let _ = res.reject(s, reason);
+        }
     }
     later(s, g, cb_inv_cancel_later, Some(inv.into()));
 }
@@ -1002,8 +1023,13 @@ fn execute_tool_inner<'s>(
     }
     let tst_doc = idx_obj(s, tst, ST_DOC)?;
     let frame_detached = flag_has(s, tst, ST_FLAGS, FLAG_DETACHED)
-        || frame_el_of(s, tst_doc)
-            .is_some_and(|fe| get_prop(s, fe, "isConnected").is_some_and(|v| v.is_false()));
+        || frame_el_of(s, tst_doc).is_some_and(|fe| {
+            if prop_bool(s, fe, "_isAuxPopup") {
+                prop_obj(s, fe, "_iframeWin").is_some_and(|w| prop_bool(s, w, "closed"))
+            } else {
+                get_prop(s, fe, "isConnected").is_some_and(|v| v.is_false())
+            }
+        });
     if frame_detached {
         return fail_exec(
             s,
@@ -1027,8 +1053,8 @@ fn execute_tool_inner<'s>(
         let tuple_origin = url::Url::parse(&origin_str)
             .ok()
             .is_some_and(|u| u.origin().ascii_serialization() != "null");
-        let ok = tuple_origin
-            && origin_of(s, g, tst_doc) == origin_str
+        let same_orig = same_origin_docs(s, g, st_doc, tst_doc);
+        let ok = (same_orig || (tuple_origin && origin_of(s, g, tst_doc) == origin_str))
             && visible(s, g, rec, st, OriginFilter::All);
         if !ok {
             return fail_exec(s, g, "OperationError", "no such tool.", st);
@@ -1347,6 +1373,45 @@ pub(super) fn cdp_cancel(s: &mut Scope<'_, '_>, g: Obj<'_>, inv_id: Val<'_>) -> 
     inv_cancel_now(s, g, inv, reason);
     true
 }
+
+fn resume_tool_inner<'s>(
+    s: &mut Scope<'s, '_>,
+    g: Obj<'_>,
+    this: Val<'_>,
+    argc: i32,
+    token_val: Val<'_>,
+    cb_val: Val<'_>,
+) -> Option<Val<'s>> {
+    const WHAT_RESUME: &str = "Failed to execute 'resumeTool' on 'ModelContext'";
+    let st = need_mc_state(s, this)?;
+    if !check_policy(s, g, st, WHAT_RESUME) {
+        return None;
+    }
+    if !idx_obj(s, st, ST_DOC).is_some_and(|d| active(s, d)) {
+        let msg = format!("{WHAT_RESUME}: the document is not fully active.");
+        return fail_dex(s, g, &msg, "InvalidStateError", Some(st));
+    }
+    if argc < 2 {
+        return fail_type(
+            s,
+            &format!("{WHAT_RESUME}: 2 arguments required, but only {argc} present."),
+        );
+    }
+    let _token = token_val.to_string(s)?;
+    if !cb_val.is_function() {
+        return fail_type(
+            s,
+            &format!("{WHAT_RESUME}: parameter 2 is not of type 'Function'."),
+        );
+    }
+    let msg = format!("{WHAT_RESUME}: no suspended tool invocation matches the given token.");
+    fail_dex(s, g, &msg, "NotFoundError", Some(st))
+}
+
+webidl_cb!(pub(super) fn cb_mc_resume_tool(scope, global, args, mut rv) {
+    let (this, argc, a0, a1) = (args.this().into(), args.length(), args.get(0), args.get(1));
+    promise_cb!(scope, rv, tc => resume_tool_inner(tc, global, this, argc, a0, a1));
+});
 
 pub(super) fn on_unload_doc(s: &mut Scope<'_, '_>, g: Obj<'_>, doc: Obj<'_>, is_detach: bool) {
     let Some(st) = state_of_doc(s, doc) else {

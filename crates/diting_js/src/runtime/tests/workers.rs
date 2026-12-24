@@ -1924,3 +1924,79 @@ async fn test_sw_unhandled_fetch_preserves_post_formdata_body() {
         })
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_webmcp_p03_schema_popup_and_initial_blank_replacement() {
+    let mut rt =
+        setup_runtime(r#"<!DOCTYPE html><html><body><iframe id="lazy"></iframe></body></html>"#);
+    rt.set_url("https://example.test/");
+    let out = rt
+        .evaluate_remote(
+            r#"(async () => {
+                const mc = document.modelContext;
+
+                // 1. Bare `{ toJSON: () => undefined }` must be rejected.
+                let undefSchemaErr = null;
+                try {
+                    await mc.registerTool({
+                        name: 'undef_schema',
+                        description: 'bad schema',
+                        inputSchema: { toJSON: () => undefined },
+                        execute: () => 'ok',
+                    });
+                } catch (e) { undefSchemaErr = e && e.name; }
+
+                // 2. Initial about:blank replacement replaces contentDocument synchronously
+                //    and clears tools registered on the initial document.
+                const iframe = document.getElementById('lazy');
+                const initDoc = iframe.contentDocument;
+                await initDoc.modelContext.registerTool({
+                    name: 'init_tool',
+                    description: 'initial blank tool',
+                    execute: () => 'init',
+                });
+                const beforeNames = (await mc.getTools()).map(t => t.name);
+                iframe.src = 'about:blank';
+                const newDoc = iframe.contentDocument;
+                const replaced = newDoc !== initDoc && newDoc.URL === 'about:blank';
+                const afterReplaceNames = (await mc.getTools()).map(t => t.name);
+
+                // 3. `javascript:` URL navigation replaces document and clears prior tools.
+                await newDoc.modelContext.registerTool({
+                    name: 'before_js_nav',
+                    description: 'tool before javascript: replacement',
+                    execute: () => 'old',
+                });
+                const beforeJsNames = (await mc.getTools()).map(t => t.name);
+                iframe.src = "javascript:'<html><body>replaced</body></html>'";
+                await new Promise(r => setTimeout(r, 30));
+                const afterJsNames = (await mc.getTools()).map(t => t.name);
+
+                return {
+                    undefSchemaErr,
+                    beforeNames,
+                    replaced,
+                    afterReplaceNames,
+                    beforeJsNames,
+                    afterJsNames,
+                    hasResumeTool: typeof mc.resumeTool === 'function',
+                };
+            })()"#,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.value.unwrap(),
+        serde_json::json!({
+            "undefSchemaErr": "TypeError",
+            "beforeNames": ["init_tool"],
+            "replaced": true,
+            "afterReplaceNames": [],
+            "beforeJsNames": ["before_js_nav"],
+            "afterJsNames": [],
+            "hasResumeTool": true,
+        })
+    );
+}

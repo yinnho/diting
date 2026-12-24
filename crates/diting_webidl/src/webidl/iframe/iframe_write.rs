@@ -204,6 +204,8 @@ pub(crate) fn iframe_doc_open_init(
     set_prop(scope, doc, "_doctype", nl.into());
     set_prop_str(scope, doc, "_compatMode", "BackCompat");
     set_prop_str(scope, doc, "_readyState", "loading");
+    // HTML §8.4.4 step 12: `document.open()` clears `is initial about:blank`.
+    set_prop_bool(scope, doc, "_isInitialAboutBlank", false);
     set_prop_bool(scope, doc, "_writeOpen", true);
     set_prop_bool(scope, doc, "_writeClosed", false);
     set_prop_bool(scope, doc, "_writeBlocking", false);
