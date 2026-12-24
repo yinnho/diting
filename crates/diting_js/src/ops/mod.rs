@@ -37,6 +37,8 @@ mod band;
 mod canvas;
 mod compression;
 mod css;
+#[cfg(feature = "screenshot")]
+mod cssom_grid_cb;
 mod curve448;
 mod ecdsa;
 pub(crate) mod ed25519;

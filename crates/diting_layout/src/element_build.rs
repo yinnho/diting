@@ -34,7 +34,7 @@ use crate::text_run::{
     is_alignment_promote, leaf_descent, pin_leaf_widths, run_wrapper_style,
     stretch_block_children_in_aligned_parent, ws_rank, TextLeaf,
 };
-use crate::text_src::{self, trim_run_edge_whitespace};
+use crate::text_src::{self, collapse_run_whitespace, trim_run_edge_whitespace};
 
 const MAX_BUILD_DEPTH: usize = 128;
 
@@ -231,7 +231,18 @@ pub(crate) fn flush_run_into(
     let mut segs = std::mem::take(run);
     let pending = text_src::drain_pending(run_frame);
     let mut pending_it = pending.iter().copied();
-    if segs.iter().all(|s| matches!(s, RunSeg::Text(..))) {
+    let is_inline_owner = matches!(
+        owner,
+        RunOwner::Element { style, .. } if style.display == Some(CssDisplay::Inline)
+    );
+    let all_text = segs.iter().all(|s| matches!(s, RunSeg::Text(..)));
+    let inline_edge_ws = is_inline_owner
+        && all_text
+        && !segs.iter().any(|s| matches!(s, RunSeg::Text(.., w, _, _) if w.preserves_spaces() || w.preserves_newlines() || w.no_soft_wrap()))
+        && segs.iter().any(|s| matches!(s, RunSeg::Text(t, ..) if !t.trim().is_empty()))
+        && (segs.first().is_some_and(|s| matches!(s, RunSeg::Text(t, ..) if t.starts_with(char::is_whitespace)))
+            || segs.last().is_some_and(|s| matches!(s, RunSeg::Text(t, ..) if t.ends_with(char::is_whitespace))));
+    if all_text && !inline_edge_ws {
         let (
             seg_lens,
             text,
@@ -418,6 +429,22 @@ pub(crate) fn flush_run_into(
         RunSeg::Text(.., w, _, _) if ws_rank(*w) > ws_rank(acc) => *w,
         _ => acc,
     });
+    if ws.preserves_newlines()
+        && segs
+            .iter()
+            .any(|s| matches!(s, RunSeg::Text(t, ..) if t.contains('\n') || t.contains('\r')))
+    {
+        crate::pre_run::flush_pre_multiline_run(
+            segs,
+            pending_it,
+            ws,
+            fonts,
+            direct,
+            taffy_tree,
+            run_wrappers,
+        );
+        return;
+    }
     let mut leaves: Vec<diting_taffy::tree::NodeId> = Vec::new();
     for seg in segs {
         match seg {
@@ -452,7 +479,10 @@ pub(crate) fn flush_run_into(
             RunSeg::Nodes(nodes) => leaves.extend(nodes),
         }
     }
-    trim_run_edge_whitespace(taffy_tree, &mut leaves);
+    collapse_run_whitespace(taffy_tree, &mut leaves);
+    if !is_inline_owner {
+        trim_run_edge_whitespace(taffy_tree, &mut leaves);
+    }
     if !leaves.is_empty() {
         if ws.no_soft_wrap() {
             pin_leaf_widths(taffy_tree, &leaves);
@@ -920,14 +950,20 @@ pub(crate) fn build_flow_children(
                         sub_children,
                         enclosing_nowrap,
                     );
-                    if owner_id.is_none() {
-                        run.push(RunSeg::Nodes(sub_children.clone()));
-                        if !sub_children.is_empty() {
-                            flattened.insert(child, sub_children);
+                    let inflow_flat: Vec<_> = sub_children
+                        .iter()
+                        .copied()
+                        .filter(|&n| {
+                            !taffy_tree.style(n).is_ok_and(|s| {
+                                s.position == diting_taffy::style::Position::Absolute
+                            })
+                        })
+                        .collect();
+                    if owner_id.is_none() || !sub_children.is_empty() {
+                        run.push(RunSeg::Nodes(sub_children));
+                        if !inflow_flat.is_empty() {
+                            flattened.insert(child, inflow_flat);
                         }
-                    } else if !sub_children.is_empty() {
-                        run.push(RunSeg::Nodes(sub_children.clone()));
-                        flattened.insert(child, sub_children);
                     } else if let Ok(anchor) = taffy_tree.new_leaf(diting_taffy::prelude::Style {
                         size: diting_taffy::prelude::Size {
                             width: diting_taffy::prelude::length(0.0),

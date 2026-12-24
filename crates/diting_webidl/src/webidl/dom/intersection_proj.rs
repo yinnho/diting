@@ -755,13 +755,21 @@ pub(crate) fn enclosing_frame_el<'s>(
         .filter(|v| v.is_object() && !v.is_null())
         .and_then(as_obj)
     {
+        if prop_bool(scope, fe, "_isAuxPopup") {
+            return None;
+        }
         return Some(fe);
     }
     v8::tc_scope!(let tc, scope);
-    prop_obj(tc, doc, "defaultView")
+    let fe = prop_obj(tc, doc, "defaultView")
         .and_then(|w| get_prop(tc, w, "frameElement"))
         .filter(|v| v.is_object() && !v.is_null())
-        .and_then(as_obj)
+        .and_then(as_obj);
+    if tc.has_caught() {
+        crate::webidl::core::v8_util::tc_reset_safe!(tc);
+        return None;
+    }
+    fe.filter(|el| !prop_bool(tc, *el, "_isAuxPopup"))
 }
 
 pub(crate) fn doc_of_node<'s>(
@@ -1194,8 +1202,8 @@ pub(crate) fn evaluate_iframe_chain_projection(
     let iw = if overlaps { (ix1 - ix0).max(0.0) } else { 0.0 };
     let ih = if overlaps { (iy1 - iy0).max(0.0) } else { 0.0 };
     let area = rw * rh;
-    let eps_x = (rw * 1e-4).min(0.05);
-    let eps_y = (rh * 1e-4).min(0.05);
+    let eps_x = (rw * 2.5e-4).min(0.25);
+    let eps_y = (rh * 2.5e-4).min(0.25);
     let ratio = if !overlaps {
         0.0
     } else if area <= 0.0

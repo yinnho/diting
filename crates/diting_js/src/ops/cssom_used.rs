@@ -219,6 +219,40 @@ pub(crate) fn content_block_for(
 pub(crate) struct PlacedBox {
     pub border: [f32; 4],
     pub cb: [f32; 4],
+    /// When the containing block's horizontal start edge is physical right
+    /// (`horizontal-tb` + `rtl`, or `vertical-rl` / `sideways-rl`), distance
+    /// from the CB's right padding edge to the element's static position.
+    pub static_from_right: Option<f32>,
+    /// When the containing block's vertical start edge is physical bottom
+    /// (`vertical-*` + `rtl`, or `sideways-lr` + `ltr`), distance from the
+    /// CB's bottom padding edge to the element's static position.
+    pub static_from_bottom: Option<f32>,
+    /// True when the containing block is an explicit grid area (auto static
+    /// positions start at the grid area's start edge).
+    pub is_grid_area: bool,
+}
+
+#[cfg(feature = "screenshot")]
+impl PlacedBox {
+    pub(crate) fn scale(&self, inv_z: f32) -> Self {
+        Self {
+            border: [
+                self.border[0] * inv_z,
+                self.border[1] * inv_z,
+                self.border[2] * inv_z,
+                self.border[3] * inv_z,
+            ],
+            cb: [
+                self.cb[0] * inv_z,
+                self.cb[1] * inv_z,
+                self.cb[2] * inv_z,
+                self.cb[3] * inv_z,
+            ],
+            static_from_right: self.static_from_right.map(|v| v * inv_z),
+            static_from_bottom: self.static_from_bottom.map(|v| v * inv_z),
+            is_grid_area: self.is_grid_area,
+        }
+    }
 }
 
 /// Used `transform-origin` and the four insets. `transform_origin` is `Some`
@@ -397,40 +431,90 @@ fn inset_sides(
             let margin = |l: &Option<diting_css::Length>| {
                 l.as_ref().map(|v| len_against(v, cb_w)).unwrap_or(0.0)
             };
-            let specified = |l: &Option<diting_css::Length>, basis: f32, fallback: f32| match l {
-                None | Some(diting_css::Length::Auto) => fallback,
-                Some(v) => len_against(v, basis),
+            let ml = margin(&s.margin.left);
+            let mr = margin(&s.margin.right);
+            let mt = margin(&s.margin.top);
+            let mb = margin(&s.margin.bottom);
+            let resolve_axis = |start_l: &Option<diting_css::Length>,
+                                end_l: &Option<diting_css::Length>,
+                                basis: f32,
+                                m_start: f32,
+                                m_end: f32,
+                                box_pos: f32,
+                                box_size: f32,
+                                cb_pos: f32,
+                                static_from_end: Option<f32>|
+             -> (f32, f32) {
+                let s_auto = matches!(start_l, None | Some(diting_css::Length::Auto));
+                let e_auto = matches!(end_l, None | Some(diting_css::Length::Auto));
+                match (s_auto, e_auto) {
+                    (false, false) => (
+                        len_against(start_l.as_ref().unwrap(), basis),
+                        len_against(end_l.as_ref().unwrap(), basis),
+                    ),
+                    (false, true) => {
+                        let s_val = len_against(start_l.as_ref().unwrap(), basis);
+                        (s_val, basis - s_val - m_start - box_size - m_end)
+                    }
+                    (true, false) => {
+                        let e_val = len_against(end_l.as_ref().unwrap(), basis);
+                        (basis - e_val - m_start - box_size - m_end, e_val)
+                    }
+                    (true, true) => {
+                        if let Some(sfe) = static_from_end {
+                            (basis - sfe - m_start - box_size - m_end, sfe)
+                        } else if p.is_grid_area {
+                            (0.0, basis - m_start - box_size - m_end)
+                        } else {
+                            (
+                                box_pos - m_start - cb_pos,
+                                cb_pos + basis - (box_pos + box_size) - m_end,
+                            )
+                        }
+                    }
+                }
             };
-            let left_fallback = p.border[0] - margin(&s.margin.left) - p.cb[0];
-            let top_fallback = p.border[1] - margin(&s.margin.top) - p.cb[1];
-            let right_fallback =
-                p.cb[0] + p.cb[2] - (p.border[0] + p.border[2]) - margin(&s.margin.right);
-            let bottom_fallback =
-                p.cb[1] + p.cb[3] - (p.border[1] + p.border[3]) - margin(&s.margin.bottom);
+            let (left_val, right_val) = resolve_axis(
+                &s.left,
+                &s.right,
+                cb_w,
+                ml,
+                mr,
+                p.border[0],
+                p.border[2],
+                p.cb[0],
+                p.static_from_right,
+            );
+            let (top_val, bottom_val) = resolve_axis(
+                &s.top,
+                &s.bottom,
+                cb_h,
+                mt,
+                mb,
+                p.border[1],
+                p.border[3],
+                p.cb[1],
+                p.static_from_bottom,
+            );
             (
-                px_spell(specified(&s.left, cb_w, left_fallback)),
-                px_spell(specified(&s.top, cb_h, top_fallback)),
-                px_spell(specified(&s.right, cb_w, right_fallback)),
-                px_spell(specified(&s.bottom, cb_h, bottom_fallback)),
+                px_spell(left_val),
+                px_spell(top_val),
+                px_spell(right_val),
+                px_spell(bottom_val),
             )
         }
     }
 }
 
-/// Padding box of the containing block for an absolute or fixed element.
-/// `None` for every other position (those insets do not use the box).
 #[cfg(feature = "screenshot")]
-pub(crate) fn cb_pad_box(
+fn find_cb_node_and_box(
     dom: &DomTree,
     rects: &std::collections::HashMap<NodeId, [f32; 4]>,
     styles: &std::collections::HashMap<NodeId, diting_css::ComputedStyle>,
     nid: NodeId,
     viewport: (f32, f32),
-) -> Option<[f32; 4]> {
-    use diting_css::PositionMode;
-    // The initial containing block is the viewport, not the html content
-    // box — html's height shrinks to its content, and Chrome's abs/fixed
-    // bottom is measured against the viewport.
+) -> Option<(Option<NodeId>, [f32; 4], bool)> {
+    use diting_css::{Display, PositionMode};
     let icb = [0.0, 0.0, viewport.0, viewport.1];
     let own = styles.get(&nid)?;
     let pad_of = |p: NodeId, st: &diting_css::ComputedStyle| -> Option<[f32; 4]> {
@@ -452,21 +536,22 @@ pub(crate) fn cb_pad_box(
             rect[3] - bt - bb,
         ])
     };
-    match own.position {
+    let cb_node = match own.position {
         Some(PositionMode::Fixed) => {
             let mut cur = dom.with_node(nid, |n| n.parent).flatten();
+            let mut found = None;
             while let Some(p) = cur {
-                if let Some(st) = styles.get(&p) {
-                    if is_fixed_cb_ancestor(st) {
-                        return pad_of(p, st);
-                    }
+                if styles.get(&p).is_some_and(is_fixed_cb_ancestor) {
+                    found = Some(p);
+                    break;
                 }
                 cur = dom.with_node(p, |n| n.parent).flatten();
             }
-            Some(icb)
+            found
         }
         Some(PositionMode::Absolute) => {
             let mut cur = dom.with_node(nid, |n| n.parent).flatten();
+            let mut found = None;
             while let Some(p) = cur {
                 if let Some(st) = styles.get(&p) {
                     if is_fixed_cb_ancestor(st)
@@ -478,15 +563,99 @@ pub(crate) fn cb_pad_box(
                                 | Some(PositionMode::Sticky)
                         )
                     {
-                        return pad_of(p, st);
+                        found = Some(p);
+                        break;
                     }
                 }
                 cur = dom.with_node(p, |n| n.parent).flatten();
             }
-            Some(icb)
+            found
         }
-        _ => None,
+        _ => return None,
+    };
+    let Some(p) = cb_node else {
+        return Some((None, icb, false));
+    };
+    let st = styles.get(&p)?;
+    let pad = pad_of(p, st)?;
+    if st.display == Some(Display::Grid)
+        && dom.with_node(nid, |n| n.parent).flatten() == Some(p)
+        && (own.grid_column_start.is_some()
+            || own.grid_column_end.is_some()
+            || own.grid_row_start.is_some()
+            || own.grid_row_end.is_some())
+    {
+        return Some((
+            Some(p),
+            super::cssom_grid_cb::resolve_grid_area_cb(st, own, pad),
+            true,
+        ));
     }
+    Some((Some(p), pad, false))
+}
+
+#[cfg(feature = "screenshot")]
+pub(crate) fn placed_box_for(
+    dom: &DomTree,
+    rects: &std::collections::HashMap<NodeId, [f32; 4]>,
+    styles: &std::collections::HashMap<NodeId, diting_css::ComputedStyle>,
+    local_geom: &LocalGeomMap,
+    nid: NodeId,
+    viewport: (f32, f32),
+) -> Option<PlacedBox> {
+    let border = local_geom.get(&nid).map(|(b, _)| *b)?;
+    let (cb_node, cb, is_grid_area) = find_cb_node_and_box(dom, rects, styles, nid, viewport)?;
+    let (mut static_from_right, mut static_from_bottom) = (None, None);
+    if let Some(cb_id) = cb_node {
+        if let Some(cb_st) = styles.get(&cb_id) {
+            let (x_rev, y_rev) = super::cssom_grid_cb::cb_writing_starts_reversed(cb_st);
+            if is_grid_area {
+                if x_rev {
+                    static_from_right = Some(0.0);
+                }
+                if y_rev {
+                    static_from_bottom = Some(0.0);
+                }
+            } else if (x_rev || y_rev) && cb_st.display != Some(diting_css::Display::Inline) {
+                let mut sum_r = used_px(&cb_st.padding.right);
+                let mut sum_b = used_px(&cb_st.padding.bottom);
+                let mut cur = dom.with_node(nid, |n| n.parent).flatten();
+                while let Some(a) = cur {
+                    if a == cb_id {
+                        break;
+                    }
+                    if let Some(ast) = styles.get(&a) {
+                        let br = if ast.border_style.is_some() {
+                            used_px(&ast.border_width.right)
+                        } else {
+                            0.0
+                        };
+                        let bb = if ast.border_style.is_some() {
+                            used_px(&ast.border_width.bottom)
+                        } else {
+                            0.0
+                        };
+                        sum_r += used_px(&ast.margin.right) + br + used_px(&ast.padding.right);
+                        sum_b += used_px(&ast.margin.bottom) + bb + used_px(&ast.padding.bottom);
+                    }
+                    cur = dom.with_node(a, |n| n.parent).flatten();
+                }
+                if x_rev {
+                    static_from_right = Some(sum_r);
+                }
+                if y_rev {
+                    static_from_bottom = Some(sum_b);
+                }
+            }
+        }
+    }
+    Some(PlacedBox {
+        border,
+        cb,
+        static_from_right,
+        static_from_bottom,
+        is_grid_area,
+    })
 }
 
 /// Px value of a border side (borders cannot be percentages; keywords are
@@ -541,6 +710,45 @@ pub(crate) struct ResolvedExtras {
 }
 
 #[cfg(feature = "screenshot")]
+fn is_unrendered_option(
+    dom: &DomTree,
+    nid: NodeId,
+    styles: &std::collections::HashMap<NodeId, diting_css::ComputedStyle>,
+) -> bool {
+    let is_opt = dom
+        .with_node(nid, |n| {
+            n.as_element()
+                .is_some_and(|e| e.local.as_str().eq_ignore_ascii_case("option"))
+        })
+        .unwrap_or(false);
+    if !is_opt {
+        return false;
+    }
+    let mut cur = dom.with_node(nid, |n| n.parent).flatten();
+    for _ in 0..8 {
+        let Some(p) = cur else {
+            break;
+        };
+        let sel_check = dom.with_node(p, |n| {
+            let e = n.as_element()?;
+            if !e.local.as_str().eq_ignore_ascii_case("select") {
+                return None;
+            }
+            let is_listbox = n.get_attribute("multiple").is_some()
+                || n.get_attribute("size")
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .is_some_and(|sz| sz > 1);
+            Some(!is_listbox)
+        });
+        if let Some(Some(is_dropdown)) = sel_check {
+            return is_dropdown && styles.get(&p).is_some();
+        }
+        cur = dom.with_node(p, |n| n.parent).flatten();
+    }
+    false
+}
+
+#[cfg(feature = "screenshot")]
 pub(crate) fn compute_style_only_extras(
     dom: &DomTree,
     styles: &std::collections::HashMap<NodeId, diting_css::ComputedStyle>,
@@ -555,7 +763,9 @@ pub(crate) fn compute_style_only_extras(
             auto_margins: [None; 4],
         };
     }
-    let mut has_box = s.display != Some(Display::None) && !s.display_contents;
+    let mut has_box = s.display != Some(Display::None)
+        && !s.display_contents
+        && !is_unrendered_option(dom, nid, styles);
     if has_box {
         let mut cur = dom.with_node(nid, |n| n.parent).flatten();
         while let Some(p) = cur {
@@ -600,7 +810,9 @@ pub(crate) fn compute_resolved_extras(
             auto_margins: [None; 4],
         };
     }
-    let mut has_box = s.display != Some(Display::None) && !s.display_contents;
+    let mut has_box = s.display != Some(Display::None)
+        && !s.display_contents
+        && !is_unrendered_option(dom, nid, styles);
     if has_box {
         let mut cur = dom.with_node(nid, |n| n.parent).flatten();
         while let Some(p) = cur {
@@ -804,6 +1016,68 @@ pub(crate) fn compute_resolved_extras(
 /// Apply resolved `min-width/min-height: auto`, used `auto` margins, and
 /// computed `width`/`height` for boxless or non-replaced inline elements.
 #[cfg(feature = "screenshot")]
+pub(crate) fn host_content_box_for_pseudo(
+    dom: &DomTree,
+    rects: &std::collections::HashMap<NodeId, [f32; 4]>,
+    styles: &std::collections::HashMap<NodeId, diting_css::ComputedStyle>,
+    nid: NodeId,
+) -> Option<(f32, f32)> {
+    let mut cur = Some(nid);
+    for _ in 0..32 {
+        let id = cur?;
+        let st = styles.get(&id)?;
+        if st.display == Some(diting_css::Display::None) {
+            return None;
+        }
+        if st.display_contents {
+            cur = dom.with_node(id, |n| n.parent).flatten();
+            continue;
+        }
+        let rect = rects.get(&id)?;
+        let (bl, br, bt, bb) = if st.border_style.is_some() {
+            (
+                used_px(&st.border_width.left),
+                used_px(&st.border_width.right),
+                used_px(&st.border_width.top),
+                used_px(&st.border_width.bottom),
+            )
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        };
+        let cb_w = (rect[2] - bl - br).max(0.0);
+        let pl = st
+            .padding
+            .left
+            .as_ref()
+            .map(|v| len_against(v, cb_w))
+            .unwrap_or(0.0);
+        let pr = st
+            .padding
+            .right
+            .as_ref()
+            .map(|v| len_against(v, cb_w))
+            .unwrap_or(0.0);
+        let pt = st
+            .padding
+            .top
+            .as_ref()
+            .map(|v| len_against(v, cb_w))
+            .unwrap_or(0.0);
+        let pb = st
+            .padding
+            .bottom
+            .as_ref()
+            .map(|v| len_against(v, cb_w))
+            .unwrap_or(0.0);
+        return Some((
+            (rect[2] - bl - br - pl - pr).max(0.0),
+            (rect[3] - bt - bb - pt - pb).max(0.0),
+        ));
+    }
+    None
+}
+
+#[cfg(feature = "screenshot")]
 pub(crate) fn apply_resolved_extras_for_pseudo(
     out: &mut Vec<(String, String)>,
     target: &diting_css::ComputedStyle,
@@ -811,14 +1085,16 @@ pub(crate) fn apply_resolved_extras_for_pseudo(
     extras: &ResolvedExtras,
     inv_z: f32,
     pseudo_kind: u8,
+    pseudo_host_cb_uz: Option<(f32, f32)>,
 ) {
     if pseudo_kind == 0 {
         apply_resolved_extras(out, target, tag, extras, inv_z);
-    } else if matches!(pseudo_kind, 1 | 2) {
-        if let Some(w) = spell_pseudo_dim(target, "width") {
+    } else {
+        if let Some(w) = spell_pseudo_dim_with_cb(target, "width", pseudo_kind, pseudo_host_cb_uz) {
             out.push(("width".to_string(), w));
         }
-        if let Some(h) = spell_pseudo_dim(target, "height") {
+        if let Some(h) = spell_pseudo_dim_with_cb(target, "height", pseudo_kind, pseudo_host_cb_uz)
+        {
             out.push(("height".to_string(), h));
         }
     }
@@ -890,13 +1166,35 @@ pub(crate) fn apply_resolved_extras(
 }
 
 #[cfg(feature = "screenshot")]
-pub(crate) fn spell_pseudo_dim(target: &diting_css::ComputedStyle, prop: &str) -> Option<String> {
-    use diting_css::Length;
+pub(crate) fn spell_pseudo_dim_with_cb(
+    target: &diting_css::ComputedStyle,
+    prop: &str,
+    pseudo_kind: u8,
+    host_cb_uz: Option<(f32, f32)>,
+) -> Option<String> {
+    use diting_css::{Display, Length};
     let (l, expr) = match prop {
         "width" => (&target.width, &target.width_expr),
         "height" => (&target.height, &None),
         _ => return None,
     };
+    let generates_non_inline_box = matches!(pseudo_kind, 1 | 2)
+        && target.content.is_some()
+        && !target.display_contents
+        && target.display != Some(Display::None)
+        && target.display != Some(Display::Inline);
+    if generates_non_inline_box {
+        if let Some((cb_w, cb_h)) = host_cb_uz {
+            let basis = if prop == "width" { cb_w } else { cb_h };
+            match l {
+                Some(Length::Percent(p)) => return Some(px_spell(*p / 100.0 * basis)),
+                Some(Length::Calc { percent, px }) => {
+                    return Some(px_spell(*percent / 100.0 * basis + *px));
+                }
+                _ => {}
+            }
+        }
+    }
     if let Some(e) = expr.as_deref() {
         return Some(e.to_string());
     }
@@ -932,10 +1230,13 @@ pub(crate) fn resolve_single_extra_prop(
 ) -> Option<String> {
     use diting_css::{Display, Length, PositionMode};
     if pseudo_kind != 0 {
-        if matches!(pseudo_kind, 1 | 2) {
-            return spell_pseudo_dim(target, prop);
-        }
-        return None;
+        let host_cb_uz = match (rects, styles) {
+            (Some(r), Some(st)) if matches!(pseudo_kind, 1 | 2) => {
+                host_content_box_for_pseudo(dom, r, st, nid).map(|(w, h)| (w * inv_z, h * inv_z))
+            }
+            _ => None,
+        };
+        return spell_pseudo_dim_with_cb(target, prop, pseudo_kind, host_cb_uz);
     }
     let extras = match (rects, styles, local_geom) {
         (Some(r), Some(st), Some(lg)) => {
@@ -943,13 +1244,7 @@ pub(crate) fn resolve_single_extra_prop(
                 s.position,
                 Some(PositionMode::Absolute | PositionMode::Fixed)
             ) {
-                match (
-                    lg.get(&nid).map(|(b, _)| *b),
-                    cb_pad_box(dom, r, st, nid, vp),
-                ) {
-                    (Some(border), Some(cb)) => Some(PlacedBox { border, cb }),
-                    _ => None,
-                }
+                placed_box_for(dom, r, st, lg, nid, vp)
             } else {
                 None
             };

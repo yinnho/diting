@@ -456,8 +456,12 @@ pub(crate) fn split_bg_position_xy(trimmed: &str) -> Option<(String, String)> {
             }
             _ => return None,
         };
-        xs.push(x);
-        ys.push(y);
+        xs.push(super::css_decl::serialize::canonicalize_css_numeric_tokens(
+            &x,
+        ));
+        ys.push(super::css_decl::serialize::canonicalize_css_numeric_tokens(
+            &y,
+        ));
     }
     (!xs.is_empty()).then(|| (xs.join(", "), ys.join(", ")))
 }
@@ -473,7 +477,13 @@ fn canonicalize_bg_position(trimmed: &str) -> Option<String> {
     let layers: Vec<String> = xs
         .split(',')
         .zip(ys.split(','))
-        .map(|(x, y)| format!("{} {}", x.trim(), y.trim()))
+        .map(|(x, y)| {
+            format!(
+                "{} {}",
+                super::css_decl::serialize::canonicalize_css_numeric_tokens(x.trim()),
+                super::css_decl::serialize::canonicalize_css_numeric_tokens(y.trim())
+            )
+        })
         .collect();
     Some(layers.join(", "))
 }
@@ -532,15 +542,21 @@ pub(crate) fn canonicalize_css_decl_value(prop: &str, raw: &str) -> Option<Strin
         | "border-right-color"
         | "border-bottom-color"
         | "border-left-color"
-        | "outline-color"
         | "text-decoration-color"
         | "caret-color"
         | "accent-color"
         | "column-rule-color" => super::css_decl::helpers::canonicalize_specified_color(trimmed),
+        "outline-color" => {
+            if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("invert") {
+                Some(trimmed.to_ascii_lowercase())
+            } else {
+                super::css_decl::helpers::canonicalize_specified_color(trimmed)
+            }
+        }
         "font" => Some(super::css_decl::helpers::canonicalize_font_shorthand(
             trimmed,
         )),
-        "src" | "background-image" => {
+        "src" | "background-image" | "list-style-image" => {
             if is_css_wide_keyword(trimmed) {
                 return Some(trimmed.to_ascii_lowercase());
             }
@@ -552,6 +568,9 @@ pub(crate) fn canonicalize_css_decl_value(prop: &str, raw: &str) -> Option<Strin
                 &with_urls,
             ))
         }
+        "content" => Some(super::css_decl::serialize::canonicalize_content_value(
+            trimmed,
+        )),
         "flex-basis" => {
             if is_css_wide_keyword(trimmed) {
                 return Some(trimmed.to_ascii_lowercase());
@@ -690,9 +709,10 @@ pub(crate) fn canonicalize_css_decl_value(prop: &str, raw: &str) -> Option<Strin
             let n = parse_css_integer(trimmed)?;
             Some(n.to_string())
         }
-        _ => Some(super::css_decl::helpers::canonicalize_math_fn_commas(
-            trimmed,
-        )),
+        _ => {
+            let norm = super::css_decl::serialize::canonicalize_css_numeric_tokens(trimmed);
+            Some(super::css_decl::helpers::canonicalize_math_fn_commas(&norm))
+        }
     }
 }
 
@@ -928,7 +948,8 @@ pub(crate) fn expand_box_shorthand(
             super::css_decl::helpers::canonicalize_specified_color(t)
                 .unwrap_or_else(|| t.to_string())
         } else {
-            super::css_decl::helpers::canonicalize_math_fn_commas(t)
+            let norm = super::css_decl::serialize::canonicalize_css_numeric_tokens(t);
+            super::css_decl::helpers::canonicalize_math_fn_commas(&norm)
         }
     };
     if longhands.len() == 2 {

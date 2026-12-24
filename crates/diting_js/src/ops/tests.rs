@@ -155,6 +155,9 @@ fn absolute_specified_insets_stay_used_insets() {
     let placed = super::cssom_value::PlacedBox {
         border: [110.0, 240.0, 50.0, 30.0],
         cb: [10.0, 40.0, 500.0, 400.0],
+        static_from_right: None,
+        static_from_bottom: None,
+        is_grid_area: false,
     };
     let used = super::cssom_value::used_geometry(
         &s,

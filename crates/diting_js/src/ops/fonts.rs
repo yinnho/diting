@@ -640,11 +640,12 @@ fn subtree_has_non_empty_text(dom: &DomTree, root: NodeId) -> bool {
                 }
                 if let Some(el) = n.as_element() {
                     let tag = el.local.as_str();
-                    if tag.eq_ignore_ascii_case("style")
-                        || tag.eq_ignore_ascii_case("script")
-                        || tag.eq_ignore_ascii_case("head")
-                        || tag.eq_ignore_ascii_case("template")
-                        || tag.eq_ignore_ascii_case("noscript")
+                    if tag.eq_ignore_ascii_case("input") || tag.eq_ignore_ascii_case("textarea") {
+                        return Some(true);
+                    }
+                    if ["style", "script", "head", "template", "noscript"]
+                        .iter()
+                        .any(|t| tag.eq_ignore_ascii_case(t))
                     {
                         return Some(false);
                     }

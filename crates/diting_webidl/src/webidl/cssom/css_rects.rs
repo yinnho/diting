@@ -179,7 +179,10 @@ pub fn install_css_register(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
 // 2. client_rects.js
 // ============================================================================
 
-fn get_scroll_xy(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> (f64, f64) {
+pub(crate) fn get_scroll_xy(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> (f64, f64) {
     let nid = prop_obj(scope, global, "document")
         .and_then(|d| get_prop(scope, d, "documentElement"))
         .and_then(as_obj)
@@ -228,7 +231,7 @@ fn make_rect<'s>(
     o.into()
 }
 
-fn ask_rects(
+pub(crate) fn ask_rects(
     scope: &mut v8::PinScope<'_, '_>,
     is_text: bool,
     nid: i32,
@@ -273,6 +276,124 @@ fn make_rect_list_from_val<'s>(
     priv_call(scope, global, b"diting#g:mkRectList", &[val]).unwrap_or(val)
 }
 
+fn parse_css_px_opt(s: &str) -> Option<f64> {
+    s.trim()
+        .strip_suffix("px")
+        .and_then(|n| n.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+}
+
+fn try_multicol_client_rects<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    base_rect: [f64; 4],
+) -> Option<Vec<Local<'s, v8::Value>>> {
+    let [ex, ey, ew, eh] = base_rect;
+    if ew <= 0.0 || eh <= 0.0 {
+        return None;
+    }
+    let mut cur = prop_obj(scope, el, "parentElement");
+    let mut mc: Option<(Local<v8::Object>, usize, f64, bool)> = None;
+    for _ in 0..32 {
+        let Some(p) = cur else {
+            break;
+        };
+        if let Some(cs) =
+            call_global(scope, global, "getComputedStyle", &[p.into()]).and_then(as_obj)
+        {
+            let cc_s = prop_to_str(scope, cs, "columnCount").unwrap_or_default();
+            if let Ok(cols) = cc_s.trim().parse::<usize>() {
+                if cols >= 2 {
+                    let gap =
+                        parse_css_px_opt(&prop_to_str(scope, cs, "columnGap").unwrap_or_default())
+                            .unwrap_or(16.0)
+                            .max(0.0);
+                    let wm = prop_to_str(scope, cs, "writingMode").unwrap_or_default();
+                    let vertical = wm.starts_with("vertical") || wm.starts_with("sideways");
+                    mc = Some((p, cols.min(64), gap, vertical));
+                    break;
+                }
+            }
+        }
+        cur = prop_obj(scope, p, "parentElement");
+    }
+    let (mc_el, cols, gap, vertical) = mc?;
+    let mc_cs = call_global(scope, global, "getComputedStyle", &[mc_el.into()]).and_then(as_obj)?;
+    let mc_bcr = call_method(scope, mc_el, "getBoundingClientRect", &[]).and_then(as_obj)?;
+    let bl = parse_css_px_opt(&prop_to_str(scope, mc_cs, "borderLeftWidth").unwrap_or_default())
+        .unwrap_or(0.0);
+    let br = parse_css_px_opt(&prop_to_str(scope, mc_cs, "borderRightWidth").unwrap_or_default())
+        .unwrap_or(0.0);
+    let bt = parse_css_px_opt(&prop_to_str(scope, mc_cs, "borderTopWidth").unwrap_or_default())
+        .unwrap_or(0.0);
+    let bb = parse_css_px_opt(&prop_to_str(scope, mc_cs, "borderBottomWidth").unwrap_or_default())
+        .unwrap_or(0.0);
+    let pl = parse_css_px_opt(&prop_to_str(scope, mc_cs, "paddingLeft").unwrap_or_default())
+        .unwrap_or(0.0);
+    let pr = parse_css_px_opt(&prop_to_str(scope, mc_cs, "paddingRight").unwrap_or_default())
+        .unwrap_or(0.0);
+    let pt = parse_css_px_opt(&prop_to_str(scope, mc_cs, "paddingTop").unwrap_or_default())
+        .unwrap_or(0.0);
+    let pb = parse_css_px_opt(&prop_to_str(scope, mc_cs, "paddingBottom").unwrap_or_default())
+        .unwrap_or(0.0);
+    let mc_x = prop_f64(scope, mc_bcr, "left").unwrap_or(0.0) + bl + pl;
+    let mc_y = prop_f64(scope, mc_bcr, "top").unwrap_or(0.0) + bt + pt;
+    let mc_cw = (prop_f64(scope, mc_bcr, "width").unwrap_or(0.0) - bl - br - pl - pr).max(0.0);
+    let mc_ch = (prop_f64(scope, mc_bcr, "height").unwrap_or(0.0) - bt - bb - pt - pb).max(0.0);
+    if mc_cw <= 0.0 || mc_ch <= 0.0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    if !vertical {
+        let col_w = ((mc_cw - gap * ((cols - 1) as f64)) / (cols as f64)).max(0.0);
+        let col_step = col_w + gap;
+        let col_h = mc_ch;
+        let start = ey - mc_y;
+        let end = start + eh;
+        if end <= col_h + 0.5 && start >= -0.5 && ew <= col_w + 0.5 {
+            return None;
+        }
+        let frag_w = ew.min(col_w);
+        for k in 0..cols {
+            let s0 = (k as f64) * col_h;
+            let s1 = if k + 1 == cols {
+                end.max(s0 + col_h)
+            } else {
+                ((k + 1) as f64) * col_h
+            };
+            let lo = start.max(s0);
+            let hi = end.min(s1);
+            if hi > lo + 0.01 {
+                let fx = mc_x
+                    + (k as f64) * col_step
+                    + (ex - mc_x).clamp(0.0, (col_w - frag_w).max(0.0));
+                let fy = mc_y + (lo - s0);
+                out.push(make_rect(scope, global, fx, fy, frag_w, hi - lo));
+            }
+        }
+    } else {
+        // Vertical writing mode: columns stack vertically along the container's height.
+        let col_h = ((mc_ch - gap * ((cols - 1) as f64)) / (cols as f64)).max(0.0);
+        let col_step = col_h + gap;
+        let start = ey - mc_y;
+        let end = start + eh;
+        if end <= col_h + 0.5 || start >= col_h - 0.5 {
+            return None;
+        }
+        for k in 0..cols {
+            let s0 = (k as f64) * col_step;
+            let s1 = s0 + col_h;
+            let lo = start.max(s0);
+            let hi = end.min(s1);
+            if hi > lo + 0.01 {
+                out.push(make_rect(scope, global, ex, mc_y + lo, ew, hi - lo));
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 webidl_cb!(fn cb_el_get_client_rects(scope, global, args, mut rv) {
     let this = args.this();
     if !crate::dom_wrapper::dom_node_nid_and_brand(scope, this)
@@ -298,7 +419,7 @@ webidl_cb!(fn cb_el_get_client_rects(scope, global, args, mut rv) {
             if let Some(cs_v) = call_global(scope, global, "getComputedStyle", &[p.into()]) {
                 if let Some(cs) = as_obj(cs_v) {
                     let disp = prop_to_str(scope, cs, "display").unwrap_or_default();
-                    if disp == "none" {
+                    if disp == "none" || (steps == 1 && disp == "contents") {
                         rv.set(make_rect_list(scope, global, &[]));
                         return;
                     }
@@ -319,6 +440,22 @@ webidl_cb!(fn cb_el_get_client_rects(scope, global, args, mut rv) {
         }
         if let Some(orig) = orig_fn {
             if let Some(res) = orig.call(scope, this.into(), &[]) {
+                if let Some(res_obj) = as_obj(res) {
+                    if prop_u32(scope, res_obj, "length").unwrap_or(0) == 1 {
+                        if let Some(r0) = res_obj.get_index(scope, 0).and_then(as_obj) {
+                            let base = [
+                                prop_f64(scope, r0, "left").unwrap_or(0.0),
+                                prop_f64(scope, r0, "top").unwrap_or(0.0),
+                                prop_f64(scope, r0, "width").unwrap_or(0.0),
+                                prop_f64(scope, r0, "height").unwrap_or(0.0),
+                            ];
+                            if let Some(frags) = try_multicol_client_rects(scope, global, this, base) {
+                                rv.set(make_rect_list(scope, global, &frags));
+                                return;
+                            }
+                        }
+                    }
+                }
                 rv.set(make_rect_list_from_val(scope, global, res));
                 return;
             }

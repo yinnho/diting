@@ -617,10 +617,20 @@ pub(crate) fn normalize_pseudo_elt(
             rest
         };
         let arg = inner.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c'));
-        if fn_name == "highlight" {
+        if matches!(
+            fn_name.as_str(),
+            "highlight"
+                | "view-transition-group"
+                | "view-transition-image-pair"
+                | "view-transition-old"
+                | "view-transition-new"
+        ) {
             if let Some(id) = unescape_pseudo_ident(arg) {
-                return Ok(Some(format!("::highlight({id})")));
+                return Ok(Some(format!("::{fn_name}({id})")));
             }
+        }
+        if fn_name == "picker" && rest.ends_with(')') && arg.eq_ignore_ascii_case("select") {
+            return Ok(Some("::picker(select)".to_string()));
         }
         return Ok(Some(INVALID_PSEUDO_SENTINEL.to_string()));
     }

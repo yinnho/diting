@@ -588,8 +588,8 @@ pub(crate) fn evaluate_target_intersection(
     let iw = if overlaps { (ix1 - ix0).max(0.0) } else { 0.0 };
     let ih = if overlaps { (iy1 - iy0).max(0.0) } else { 0.0 };
     let area = rw * rh;
-    let eps_x = (rw * 1e-4).min(0.05);
-    let eps_y = (rh * 1e-4).min(0.05);
+    let eps_x = (rw * 2.5e-4).min(0.25);
+    let eps_y = (rh * 2.5e-4).min(0.25);
     let ratio = if !overlaps {
         0.0
     } else if area <= 0.0

@@ -91,21 +91,21 @@ fn style_needs_cb_inline(s: &diting_css::ComputedStyle) -> bool {
 
 #[cfg(all(test, feature = "screenshot"))]
 fn parse_pseudo_and_vp(arg2: &str) -> (u8, Option<&str>) {
-    let (pseudo_kind, vp_override, _) = parse_pseudo_vp_and_mode(arg2);
+    let (pseudo_kind, _, vp_override, _) = parse_pseudo_vp_and_mode(arg2);
     (pseudo_kind, vp_override)
 }
 
 #[cfg(feature = "screenshot")]
-fn parse_pseudo_vp_and_mode(arg2: &str) -> (u8, Option<&str>, bool) {
+fn parse_pseudo_vp_and_mode(arg2: &str) -> (u8, &str, Option<&str>, bool) {
     let (rest, style_only) = match arg2.strip_suffix("|style_only") {
         Some(r) => (r, true),
         None => (arg2, false),
     };
     let (pseudo_raw, vp_override) = match rest.split_once("|vp=") {
-        Some((p, vp)) => (p, Some(vp)),
-        None => (rest, None),
+        Some((p, vp)) => (p.trim(), Some(vp)),
+        None => (rest.trim(), None),
     };
-    let pseudo_kind = match pseudo_raw.trim().to_ascii_lowercase().as_str() {
+    let pseudo_kind = match pseudo_raw.to_ascii_lowercase().as_str() {
         "" => 0u8,
         "::before" | ":before" => 1,
         "::after" | ":after" => 2,
@@ -113,7 +113,7 @@ fn parse_pseudo_vp_and_mode(arg2: &str) -> (u8, Option<&str>, bool) {
         "::first-line" | ":first-line" => 5,
         _ => 3,
     };
-    (pseudo_kind, vp_override, style_only)
+    (pseudo_kind, pseudo_raw, vp_override, style_only)
 }
 
 #[cfg(feature = "screenshot")]
@@ -310,6 +310,7 @@ struct LayoutInputs {
     placed: Option<cssom_value::PlacedBox>,
     sticky_port: (f32, f32),
     extras: cssom_value::ResolvedExtras,
+    pseudo_host_cb: Option<(f32, f32)>,
 }
 
 #[cfg(feature = "screenshot")]
@@ -359,13 +360,7 @@ fn compute_layout_inputs(
             s.position,
             Some(PositionMode::Absolute | PositionMode::Fixed)
         ) {
-        match (
-            local_geom.get(&nid).map(|(b, _)| *b),
-            cssom_value::cb_pad_box(dom, rects, styles, nid, vp),
-        ) {
-            (Some(border), Some(cb_box)) => Some(cssom_value::PlacedBox { border, cb: cb_box }),
-            _ => None,
-        }
+        cssom_value::placed_box_for(dom, rects, styles, local_geom, nid, vp)
     } else {
         None
     };
@@ -379,6 +374,11 @@ fn compute_layout_inputs(
         pseudo_kind,
         placed.as_ref(),
     );
+    let pseudo_host_cb = if matches!(pseudo_kind, 1 | 2) {
+        super::cssom_used::host_content_box_for_pseudo(dom, rects, styles, nid)
+    } else {
+        None
+    };
     LayoutInputs {
         cb,
         cb_block,
@@ -386,6 +386,7 @@ fn compute_layout_inputs(
         placed,
         sticky_port,
         extras,
+        pseudo_host_cb,
     }
 }
 
@@ -455,6 +456,7 @@ fn select_target_style<'a>(
     nid: NodeId,
     s: &'a diting_css::ComputedStyle,
     pseudo_kind: u8,
+    pseudo_raw: &str,
     viewport: (f32, f32),
 ) -> (Cow<'a, diting_css::ComputedStyle>, f32, bool, f32) {
     let z = if s.zoom_accum.is_finite() && s.zoom_accum > 0.0 {
@@ -468,22 +470,45 @@ fn select_target_style<'a>(
         0 => Cow::Borrowed(s),
         1 => match s.pseudos.as_ref().and_then(|p| p.before.as_ref()) {
             Some(ps) => Cow::Borrowed(ps),
-            None => Cow::Owned(diting_css::ComputedStyle::default()),
+            None => {
+                let mut ps = super::first_pseudo::resolve_first_pseudo_style(
+                    gs, dom, nid, s, "::before", viewport,
+                );
+                super::first_pseudo::blockify_if_flex_or_grid_host(s, &mut ps);
+                Cow::Owned(ps)
+            }
         },
         2 => match s.pseudos.as_ref().and_then(|p| p.after.as_ref()) {
             Some(ps) => Cow::Borrowed(ps),
-            None => Cow::Owned(diting_css::ComputedStyle::default()),
+            None => {
+                let mut ps = super::first_pseudo::resolve_first_pseudo_style(
+                    gs, dom, nid, s, "::after", viewport,
+                );
+                super::first_pseudo::blockify_if_flex_or_grid_host(s, &mut ps);
+                Cow::Owned(ps)
+            }
         },
-        4 | 5 => Cow::Owned(super::first_pseudo::resolve_first_pseudo_style(
-            gs,
-            dom,
-            nid,
-            s,
-            pseudo_kind,
-            viewport,
+        3..=5 => Cow::Owned(super::first_pseudo::resolve_first_pseudo_style(
+            gs, dom, nid, s, pseudo_raw, viewport,
         )),
         _ => Cow::Owned(diting_css::ComputedStyle::default()),
     };
+    if matches!(pseudo_kind, 1 | 2) {
+        let needs_blockify = (matches!(
+            s.display,
+            Some(diting_css::Display::Flex | diting_css::Display::Grid)
+        ) || s.display_inline_flex
+            || s.display_inline_grid)
+            && !target.display_contents
+            && target.display != Some(diting_css::Display::None)
+            && matches!(
+                target.display,
+                None | Some(diting_css::Display::Inline | diting_css::Display::InlineBlock)
+            );
+        if needs_blockify {
+            super::first_pseudo::blockify_if_flex_or_grid_host(s, target.to_mut());
+        }
+    }
     if has_zoom {
         diting_css::scale_computed_px(target.to_mut(), inv_z);
     }
@@ -499,30 +524,19 @@ fn collect_computed_style_entries(
     s: &diting_css::ComputedStyle,
     cssom_tag: Option<&'static str>,
     pseudo_kind: u8,
+    pseudo_raw: &str,
     is_iframe_node: bool,
     _epoch: u64,
     viewport: (f32, f32),
     inputs: LayoutInputs,
 ) -> Vec<(String, String)> {
-    let (target, z, has_zoom, inv_z) = select_target_style(gs, dom, nid, s, pseudo_kind, viewport);
+    let (target, z, has_zoom, inv_z) =
+        select_target_style(gs, dom, nid, s, pseudo_kind, pseudo_raw, viewport);
     let tag = if pseudo_kind == 0 { cssom_tag } else { None };
     let cb_uz = inputs.cb.map(|v| v * inv_z);
     let cb_block_uz = inputs.cb_block.map(|v| v * inv_z);
     let origin_box_uz = inputs.origin_box.map(|(w, h)| (w * inv_z, h * inv_z));
-    let placed_uz = inputs.placed.map(|p| cssom_value::PlacedBox {
-        border: [
-            p.border[0] * inv_z,
-            p.border[1] * inv_z,
-            p.border[2] * inv_z,
-            p.border[3] * inv_z,
-        ],
-        cb: [
-            p.cb[0] * inv_z,
-            p.cb[1] * inv_z,
-            p.cb[2] * inv_z,
-            p.cb[3] * inv_z,
-        ],
-    });
+    let placed_uz = inputs.placed.map(|p| p.scale(inv_z));
     let sticky_port_uz = (inputs.sticky_port.0 * inv_z, inputs.sticky_port.1 * inv_z);
 
     let used = (pseudo_kind == 0).then(|| {
@@ -580,6 +594,7 @@ fn collect_computed_style_entries(
         }
     }
 
+    let pseudo_host_cb_uz = inputs.pseudo_host_cb.map(|(w, h)| (w * inv_z, h * inv_z));
     cssom_value::apply_resolved_extras_for_pseudo(
         &mut out,
         &target,
@@ -587,6 +602,7 @@ fn collect_computed_style_entries(
         &inputs.extras,
         inv_z,
         pseudo_kind,
+        pseudo_host_cb_uz,
     );
     if pseudo_kind == 0 && (dom.is_modal_dialog(nid) || dom.is_popover_open(nid)) {
         out.push(("overlay".to_string(), "auto".to_string()));
@@ -674,7 +690,7 @@ pub(super) fn computed_style_snapshot_entries(
     nid: NodeId,
     arg2: &str,
 ) -> Option<Vec<(String, String)>> {
-    let (pseudo_kind, vp_override, style_only) = parse_pseudo_vp_and_mode(arg2);
+    let (pseudo_kind, pseudo_raw, vp_override, style_only) = parse_pseudo_vp_and_mode(arg2);
     let cssom_tag = if pseudo_kind == 0 {
         cssom_ua_tag(dom, nid)
     } else {
@@ -706,6 +722,7 @@ pub(super) fn computed_style_snapshot_entries(
             s,
             cssom_tag,
             pseudo_kind,
+            pseudo_raw,
             true,
             epoch,
             (vw, vh),
@@ -714,7 +731,8 @@ pub(super) fn computed_style_snapshot_entries(
     }
 
     let vp = gs.viewport;
-    ensure_computed_style_caches(gs, dom, nid, epoch, style_only);
+    let effective_style_only = style_only && !matches!(pseudo_kind, 1 | 2);
+    ensure_computed_style_caches(gs, dom, nid, epoch, effective_style_only);
     if gs.layout_policy.uses_real_layout() {
         let guard = gs.layout_cache.borrow();
         if let Some((e, r)) = guard.as_ref() {
@@ -738,6 +756,7 @@ pub(super) fn computed_style_snapshot_entries(
                         s,
                         cssom_tag,
                         pseudo_kind,
+                        pseudo_raw,
                         false,
                         epoch,
                         vp,
@@ -761,6 +780,7 @@ pub(super) fn computed_style_snapshot_entries(
                     placed: None,
                     sticky_port: vp,
                     extras,
+                    pseudo_host_cb: None,
                 };
                 return Some(collect_computed_style_entries(
                     gs,
@@ -769,6 +789,7 @@ pub(super) fn computed_style_snapshot_entries(
                     s,
                     cssom_tag,
                     pseudo_kind,
+                    pseudo_raw,
                     false,
                     epoch,
                     vp,
@@ -798,10 +819,11 @@ fn computed_style_snapshot_json(gs: &JsState, dom: &DomTree, nid: NodeId, arg2: 
 /// Parse `computed_style_prop` `arg2`:
 /// `"<prop>[|<pseudo>][|vp=<w>,<h>][|style_only]"`.
 #[cfg(feature = "screenshot")]
-fn parse_prop_arg2(arg2: &str) -> (&str, u8, Option<&str>, bool) {
+fn parse_prop_arg2(arg2: &str) -> (&str, u8, &str, Option<&str>, bool) {
     let mut parts = arg2.split('|');
     let prop = parts.next().unwrap_or("").trim();
     let mut pseudo_kind = 0u8;
+    let mut pseudo_raw = "";
     let mut vp_override = None;
     let mut style_only = false;
     for part in parts {
@@ -814,6 +836,7 @@ fn parse_prop_arg2(arg2: &str) -> (&str, u8, Option<&str>, bool) {
         } else if let Some(vp) = p.strip_prefix("vp=") {
             vp_override = Some(vp);
         } else {
+            pseudo_raw = p;
             pseudo_kind = match p.to_ascii_lowercase().as_str() {
                 "::before" | ":before" => 1,
                 "::after" | ":after" => 2,
@@ -823,7 +846,7 @@ fn parse_prop_arg2(arg2: &str) -> (&str, u8, Option<&str>, bool) {
             };
         }
     }
-    (prop, pseudo_kind, vp_override, style_only)
+    (prop, pseudo_kind, pseudo_raw, vp_override, style_only)
 }
 
 #[cfg(feature = "screenshot")]
@@ -842,13 +865,15 @@ fn resolve_single_prop_from_style(
     prop: &str,
     s: &diting_css::ComputedStyle,
     pseudo_kind: u8,
+    pseudo_raw: &str,
     _epoch: u64,
     vp: (f32, f32),
     layout_refs: Option<LayoutRefs<'_>>,
     style_map: Option<&HashMap<NodeId, diting_css::ComputedStyle>>,
 ) -> String {
     use diting_css::PositionMode;
-    let (target, z, has_zoom, inv_z) = select_target_style(gs, dom, nid, s, pseudo_kind, vp);
+    let (target, z, has_zoom, inv_z) =
+        select_target_style(gs, dom, nid, s, pseudo_kind, pseudo_raw, vp);
     if prop == "_zoom_accum" {
         return if pseudo_kind == 0 && has_zoom {
             z.to_string()
@@ -907,26 +932,15 @@ fn resolve_single_prop_from_style(
                         (None, None, None, (sp.0 * inv_z, sp.1 * inv_z))
                     }
                     Some(PositionMode::Absolute | PositionMode::Fixed) => {
-                        let placed = match (
-                            lr.local_geom.get(&nid).map(|(b, _)| *b),
-                            cssom_value::cb_pad_box(dom, lr.rects, lr.styles, nid, vp),
-                        ) {
-                            (Some(border), Some(cb_box)) => Some(cssom_value::PlacedBox {
-                                border: [
-                                    border[0] * inv_z,
-                                    border[1] * inv_z,
-                                    border[2] * inv_z,
-                                    border[3] * inv_z,
-                                ],
-                                cb: [
-                                    cb_box[0] * inv_z,
-                                    cb_box[1] * inv_z,
-                                    cb_box[2] * inv_z,
-                                    cb_box[3] * inv_z,
-                                ],
-                            }),
-                            _ => None,
-                        };
+                        let placed = cssom_value::placed_box_for(
+                            dom,
+                            lr.rects,
+                            lr.styles,
+                            lr.local_geom,
+                            nid,
+                            vp,
+                        )
+                        .map(|p| p.scale(inv_z));
                         (None, None, placed, (vp.0 * inv_z, vp.1 * inv_z))
                     }
                     _ => (None, None, None, (vp.0 * inv_z, vp.1 * inv_z)),
@@ -1054,7 +1068,7 @@ pub(super) fn computed_style_prop_str(
     nid: NodeId,
     arg2: &str,
 ) -> String {
-    let (prop_raw, pseudo_kind, vp_override, style_only) = parse_prop_arg2(arg2);
+    let (prop_raw, pseudo_kind, pseudo_raw, vp_override, style_only) = parse_prop_arg2(arg2);
     if prop_raw.is_empty() {
         return String::new();
     }
@@ -1084,6 +1098,7 @@ pub(super) fn computed_style_prop_str(
             &prop,
             s,
             pseudo_kind,
+            pseudo_raw,
             epoch,
             (vw, vh),
             Some(LayoutRefs {
@@ -1096,7 +1111,9 @@ pub(super) fn computed_style_prop_str(
     }
 
     let vp = gs.viewport;
-    ensure_computed_style_caches(gs, dom, nid, epoch, style_only);
+    let effective_style_only = style_only
+        && !(matches!(pseudo_kind, 1 | 2) && matches!(prop.as_ref(), "width" | "height"));
+    ensure_computed_style_caches(gs, dom, nid, epoch, effective_style_only);
     if gs.layout_policy.uses_real_layout() {
         let guard = gs.layout_cache.borrow();
         if let Some((e, r)) = guard.as_ref() {
@@ -1110,6 +1127,7 @@ pub(super) fn computed_style_prop_str(
                         &prop,
                         s,
                         pseudo_kind,
+                        pseudo_raw,
                         epoch,
                         vp,
                         Some(LayoutRefs {
@@ -1135,6 +1153,7 @@ pub(super) fn computed_style_prop_str(
                     &prop,
                     s,
                     pseudo_kind,
+                    pseudo_raw,
                     epoch,
                     vp,
                     None,

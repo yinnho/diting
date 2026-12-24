@@ -1,12 +1,14 @@
-//! On-demand `::first-letter` and `::first-line` pseudo-element style cascade
-//! for `getComputedStyle(el, '::first-letter' | '::first-line')`.
+//! On-demand pseudo-element style cascade (`::first-letter`, `::first-line`,
+//! `::highlight(...)`, `::picker(select)`, `::checkmark`, `::picker-icon`,
+//! `::backdrop`, `::file-selector-button`, `::marker`, `::placeholder`, etc.,
+//! plus fallback for nonexistent/`display: none` `::before` and `::after`).
 //!
 //! Computes the pseudo-element's cascaded `ComputedStyle` (including custom
 //! properties and `var()` substitution inheriting from the originating element)
 //! without generating extra layout boxes.
 
 #[cfg(feature = "screenshot")]
-use diting_css::{cascade_element, ComputedStyle, ParsedRule};
+use diting_css::{cascade_element, ComputedStyle, Display, ParsedRule};
 #[cfg(feature = "screenshot")]
 use diting_dom::{DomTree, NodeId};
 
@@ -14,18 +16,72 @@ use diting_dom::{DomTree, NodeId};
 use super::JsState;
 
 #[cfg(feature = "screenshot")]
-fn strip_first_pseudo(sel: &str, pseudo_kind: u8) -> Option<&str> {
+fn strip_named_pseudo<'a>(sel: &'a str, pseudo_raw: &str) -> Option<&'a str> {
     let t = sel.trim();
-    let suffixes: &[&str] = match pseudo_kind {
-        4 => &["::first-letter", ":first-letter"],
-        5 => &["::first-line", ":first-line"],
-        _ => return None,
+    let p_trim = pseudo_raw.trim();
+    if p_trim.is_empty() {
+        return None;
+    }
+    let p_low = p_trim.to_ascii_lowercase();
+    // Functional pseudos whose argument is a case-sensitive custom-ident
+    // (`::highlight(<ident>)`, `::view-transition-{group,image-pair,old,new}(<ident>)`).
+    for fn_prefix in [
+        "::highlight",
+        "::view-transition-group",
+        "::view-transition-image-pair",
+        "::view-transition-old",
+        "::view-transition-new",
+    ] {
+        if p_low.starts_with(fn_prefix)
+            && p_trim.as_bytes().get(fn_prefix.len()) == Some(&b'(')
+            && p_trim.ends_with(')')
+        {
+            let want_id = p_trim[fn_prefix.len() + 1..p_trim.len() - 1].trim();
+            let lp = t.rfind('(')?;
+            if !t.ends_with(')') || lp < fn_prefix.len() {
+                return None;
+            }
+            let fn_start = lp - fn_prefix.len();
+            if !t[fn_start..lp].eq_ignore_ascii_case(fn_prefix) {
+                return None;
+            }
+            let got_id = t[lp + 1..t.len() - 1].trim();
+            if got_id != want_id {
+                return None;
+            }
+            let base = t[..fn_start].trim();
+            return Some(if base.is_empty() { "*" } else { base });
+        }
+    }
+    // Single-colon legacy syntax allowed for ::before, ::after, ::first-letter, ::first-line.
+    let single_colon = match p_low.as_str() {
+        "::before" | ":before" => Some(":before"),
+        "::after" | ":after" => Some(":after"),
+        "::first-letter" | ":first-letter" => Some(":first-letter"),
+        "::first-line" | ":first-line" => Some(":first-line"),
+        _ => None,
     };
-    for &suf in suffixes {
+    let double_colon = if p_low.starts_with("::") {
+        p_low.as_str()
+    } else {
+        match p_low.strip_prefix(':')? {
+            "before" => "::before",
+            "after" => "::after",
+            "first-letter" => "::first-letter",
+            "first-line" => "::first-line",
+            _ => return None,
+        }
+    };
+    for suf in [Some(double_colon), single_colon].into_iter().flatten() {
         if t.len() >= suf.len()
             && t.as_bytes()[t.len() - suf.len()..].eq_ignore_ascii_case(suf.as_bytes())
         {
-            let base = t[..t.len() - suf.len()].trim();
+            // Avoid matching `:before` inside `::before` as a single colon leaving trailing `:`.
+            let before_suf = &t[..t.len() - suf.len()];
+            if !suf.starts_with("::") && before_suf.ends_with(':') {
+                continue;
+            }
+            let base = before_suf.trim();
             return Some(if base.is_empty() { "*" } else { base });
         }
     }
@@ -34,28 +90,73 @@ fn strip_first_pseudo(sel: &str, pseudo_kind: u8) -> Option<&str> {
 
 #[cfg(all(test, feature = "screenshot"))]
 mod tests {
-    use super::strip_first_pseudo;
+    use super::strip_named_pseudo;
 
     #[test]
     fn strip_first_pseudo_handles_multibyte_utf8_selectors_without_panicking() {
-        assert_eq!(strip_first_pseudo(".a中中中中中", 4), None);
-        assert_eq!(strip_first_pseudo(".a中中中中中", 5), None);
-        assert_eq!(strip_first_pseudo(".标题::first-letter", 4), Some(".标题"));
-        assert_eq!(strip_first_pseudo(" .段落:FIRST-LINE ", 5), Some(".段落"));
-        assert_eq!(strip_first_pseudo("::first-letter", 4), Some("*"));
+        assert_eq!(strip_named_pseudo(".a中中中中中", "::first-letter"), None);
+        assert_eq!(strip_named_pseudo(".a中中中中中", "::first-line"), None);
+        assert_eq!(
+            strip_named_pseudo(".标题::first-letter", "::first-letter"),
+            Some(".标题")
+        );
+        assert_eq!(
+            strip_named_pseudo(" .段落:FIRST-LINE ", "::first-line"),
+            Some(".段落")
+        );
+        assert_eq!(
+            strip_named_pseudo("::first-letter", "::first-letter"),
+            Some("*")
+        );
+        assert_eq!(
+            strip_named_pseudo("#x::highlight(name)", "::highlight(name)"),
+            Some("#x")
+        );
+        assert_eq!(
+            strip_named_pseudo("#x::highlight(NAME)", "::highlight(name)"),
+            None
+        );
+        assert_eq!(
+            strip_named_pseudo("#s::picker(select)", "::picker(select)"),
+            Some("#s")
+        );
     }
 }
 
-/// Cascade `::first-letter` (`pseudo_kind == 4`) or `::first-line`
-/// (`pseudo_kind == 5`) on-demand from cached document stylesheet rules,
-/// inheriting from `host_style` (including its resolved custom properties).
+#[cfg(feature = "screenshot")]
+pub(super) fn blockify_if_flex_or_grid_host(
+    host_style: &ComputedStyle,
+    pseudo_style: &mut ComputedStyle,
+) {
+    let host_blockifies = matches!(host_style.display, Some(Display::Flex | Display::Grid))
+        || host_style.display_inline_flex
+        || host_style.display_inline_grid;
+    if !host_blockifies
+        || pseudo_style.display == Some(Display::None)
+        || pseudo_style.display_contents
+    {
+        return;
+    }
+    if matches!(
+        pseudo_style.display,
+        None | Some(Display::Inline | Display::InlineBlock)
+    ) && !pseudo_style.display_inline_flex
+        && !pseudo_style.display_inline_grid
+        && !pseudo_style.display_inline_table
+    {
+        pseudo_style.display = Some(Display::Block);
+    }
+}
+
+/// Cascade any named pseudo-element on-demand from cached document stylesheet
+/// rules, inheriting from `host_style` (including its resolved custom properties).
 #[cfg(feature = "screenshot")]
 pub(super) fn resolve_first_pseudo_style(
     gs: &JsState,
     dom: &DomTree,
     nid: NodeId,
     host_style: &ComputedStyle,
-    pseudo_kind: u8,
+    pseudo_raw: &str,
     viewport: (f32, f32),
 ) -> ComputedStyle {
     let guard = gs.sheet_parse_cache.borrow();
@@ -76,7 +177,7 @@ pub(super) fn resolve_first_pseudo_style(
     for rule in rules {
         let mut best_spec: Option<u32> = None;
         for part in diting_css::split_top_level_commas(&rule.selector) {
-            let Some(base_sel) = strip_first_pseudo(&part, pseudo_kind) else {
+            let Some(base_sel) = strip_named_pseudo(&part, pseudo_raw) else {
                 continue;
             };
             if dom.matches_selector(nid, base_sel).unwrap_or(false) {

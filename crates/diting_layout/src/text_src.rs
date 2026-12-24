@@ -180,6 +180,43 @@ pub(crate) fn seg_ranges(nodes: &[NodeId], lens: &[u32]) -> Vec<(NodeId, i32, u3
 use super::flow_tree::FlowTree as TaffyTree;
 use super::text_run::TextLeaf;
 
+/// CSS Text §4.1.1: collapse consecutive collapsible whitespace word leaves
+/// across inline element boundaries (ignoring out-of-flow absolute children),
+/// retaining only the first space of each run so inline boxes own the right
+/// leading/trailing collapsed space.
+pub(crate) fn collapse_run_whitespace(
+    taffy_tree: &mut TaffyTree<TextLeaf>,
+    leaves: &mut Vec<diting_taffy::tree::NodeId>,
+) {
+    let mut prev_was_ws = false;
+    let mut kept = Vec::with_capacity(leaves.len());
+    for node in leaves.drain(..) {
+        let is_abs = taffy_tree
+            .style(node)
+            .is_ok_and(|s| s.position == diting_taffy::style::Position::Absolute);
+        if is_abs {
+            kept.push(node);
+            continue;
+        }
+        let is_ws = matches!(
+            taffy_tree.get_node_context(node),
+            Some(TextLeaf::Word { text, .. }) if text.trim().is_empty()
+        );
+        if is_ws {
+            if prev_was_ws {
+                let _ = taffy_tree.remove(node);
+            } else {
+                prev_was_ws = true;
+                kept.push(node);
+            }
+        } else {
+            prev_was_ws = false;
+            kept.push(node);
+        }
+    }
+    *leaves = kept;
+}
+
 /// CSS §16.6.1: collapsible whitespace at the edges of an inline formatting
 /// context contributes no width. The pure-text path already trims edges
 /// (measure_text_leaf); the mixed-run path used to keep whitespace-only word
@@ -197,16 +234,34 @@ pub(crate) fn trim_run_edge_whitespace(
             Some(TextLeaf::Word { text, .. }) if text.trim().is_empty()
         )
     };
-    while leaves
-        .first()
-        .copied()
-        .is_some_and(|n| is_ws(taffy_tree, n))
-    {
-        let _ = taffy_tree.remove(leaves.remove(0));
+    let is_abs = |tree: &TaffyTree<TextLeaf>, node: diting_taffy::tree::NodeId| {
+        tree.style(node)
+            .is_ok_and(|s| s.position == diting_taffy::style::Position::Absolute)
+    };
+    let mut i = 0;
+    while i < leaves.len() {
+        let n = leaves[i];
+        if is_abs(taffy_tree, n) {
+            i += 1;
+            continue;
+        }
+        if is_ws(taffy_tree, n) {
+            let _ = taffy_tree.remove(leaves.remove(i));
+        } else {
+            break;
+        }
     }
-    while leaves.last().copied().is_some_and(|n| is_ws(taffy_tree, n)) {
-        if let Some(n) = leaves.pop() {
-            let _ = taffy_tree.remove(n);
+    let mut j = leaves.len();
+    while j > 0 {
+        j -= 1;
+        let n = leaves[j];
+        if is_abs(taffy_tree, n) {
+            continue;
+        }
+        if is_ws(taffy_tree, n) {
+            let _ = taffy_tree.remove(leaves.remove(j));
+        } else {
+            break;
         }
     }
 }

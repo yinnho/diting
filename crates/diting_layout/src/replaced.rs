@@ -33,6 +33,7 @@ pub(crate) fn is_replaced_tag(tag: &str) -> bool {
         tag,
         "img"
             | "video"
+            | "audio"
             | "iframe"
             | "canvas"
             | "object"
@@ -488,6 +489,16 @@ pub(crate) fn build_replaced_leaf(
             (w, h, false)
         }
         "canvas" => (aw.unwrap_or(300.0), ah.unwrap_or(150.0), true),
+        "audio" => {
+            let has_controls = tree
+                .with_node(id, |n| n.get_attribute("controls").is_some())
+                .unwrap_or(false);
+            if has_controls {
+                (aw.unwrap_or(300.0), ah.unwrap_or(54.0), false)
+            } else {
+                (0.0, 0.0, false)
+            }
+        }
         "video" | "iframe" | "embed" | "object" => {
             (aw.unwrap_or(300.0), ah.unwrap_or(150.0), false)
         }

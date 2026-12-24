@@ -46,8 +46,8 @@ fn doc_body<'s>(
 }
 
 use crate::webidl::core::v8_util::{
-    as_fn, as_obj, idx_arr, idx_obj, istr, priv_get, priv_get_arr, priv_set, reflect_call,
-    webidl_cb,
+    as_fn, as_obj, idx_arr, idx_obj, istr, priv_get, priv_get_arr, priv_set, prop_f64,
+    reflect_call, webidl_cb,
 };
 
 const PRIV_DOCMISC_STATE: &[u8] = b"diting#s:docmisc";
@@ -369,27 +369,75 @@ webidl_cb!(fn cb_dm_caret_slot_get(scope, args, mut rv) {
     rv_opt(&mut rv, pair.get_index(scope, idx));
 });
 
+fn mk_dom_rect<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+) -> Option<Local<'s, v8::Value>> {
+    let dk = istr(scope, b"DOMRect");
+    let ctor = global.get(scope, dk.into()).and_then(as_fn)?;
+    let xv: Local<v8::Value> = v8::Number::new(scope, x).into();
+    let yv: Local<v8::Value> = v8::Number::new(scope, y).into();
+    let wv: Local<v8::Value> = v8::Number::new(scope, w).into();
+    let hv: Local<v8::Value> = v8::Number::new(scope, h).into();
+    ctor.new_instance(scope, &[xv, yv, wv, hv])
+        .map(Local::<v8::Value>::from)
+}
+
 webidl_cb!(fn cb_dm_caret_rect(scope, args, mut rv) {
     let Some(pair) = priv_get(scope, args.this(), PRIV_CARET_POS).and_then(crate::webidl::core::v8_util::as_arr) else {
         illegal_invocation(scope);
         return;
     };
+    let global = scope.get_current_context().global(scope);
     let node = idx_obj(scope, pair, 0);
-    let el = node.and_then(|n| {
+    let offset = pair
+        .get_index(scope, 1)
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    if let Some(n) = node {
         let ntk = istr(scope, b"nodeType");
-        if n.get(scope, ntk.into()).and_then(|v| v.int32_value(scope)) == Some(1) {
+        let nt = n.get(scope, ntk.into()).and_then(|v| v.int32_value(scope)).unwrap_or(0);
+        if nt == 3 || nt == 4 {
+            if let Some(nid_i) = crate::dom_wrapper::dom_node_nid(scope, n) {
+                if let Some(rects) =
+                    crate::webidl::cssom::css_rects::ask_rects(scope, true, nid_i, offset, offset)
+                {
+                    if let Some(r0) = rects.first() {
+                        let fixed = crate::webidl::dom::domcore_elem_box::is_node_viewport_fixed(
+                            scope, global, nid_i,
+                        );
+                        let (sx, sy) = if fixed {
+                            (0.0, 0.0)
+                        } else {
+                            crate::webidl::cssom::css_rects::get_scroll_xy(scope, global)
+                        };
+                        if let Some(out) =
+                            mk_dom_rect(scope, global, r0[0] - sx, r0[1] - sy, 0.0, r0[3])
+                        {
+                            rv.set(out);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        let el = if nt == 1 {
             Some(n)
         } else {
             let pek = istr(scope, b"parentElement");
             n.get(scope, pek.into()).and_then(as_obj)
-        }
-    });
-    if let Some(e) = el {
-        if let Some(rect) = call_method(scope, e, "getBoundingClientRect", &[]) {
-            let global = scope.get_current_context().global(scope);
-            let dk = istr(scope, b"DOMRect");
-            if let Some(dr) = global.get(scope, dk.into()).and_then(as_obj) {
-                if let Some(out) = call_method(scope, dr, "fromRect", &[rect]) {
+        };
+        if let Some(e) = el {
+            if let Some(rect) = call_method(scope, e, "getBoundingClientRect", &[]).and_then(as_obj)
+            {
+                let x = prop_f64(scope, rect, "x").unwrap_or(0.0);
+                let y = prop_f64(scope, rect, "y").unwrap_or(0.0);
+                let h = prop_f64(scope, rect, "height").unwrap_or(0.0);
+                if let Some(out) = mk_dom_rect(scope, global, x, y, 0.0, h) {
                     rv.set(out);
                     return;
                 }
@@ -398,6 +446,463 @@ webidl_cb!(fn cb_dm_caret_rect(scope, args, mut rv) {
     }
     rv.set_null();
 });
+
+fn caret_bcr(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> Option<[f64; 4]> {
+    let r = call_method(scope, el, "getBoundingClientRect", &[]).and_then(as_obj)?;
+    let x = prop_f64(scope, r, "left")?;
+    let y = prop_f64(scope, r, "top")?;
+    let w = prop_f64(scope, r, "width")?;
+    let h = prop_f64(scope, r, "height")?;
+    Some([x, y, w, h])
+}
+
+fn caret_tag_lower(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> String {
+    let k = istr(scope, b"localName");
+    el.get(scope, k.into())
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn caret_child_index(
+    scope: &mut v8::PinScope<'_, '_>,
+    parent: Local<'_, v8::Object>,
+    child: Local<'_, v8::Object>,
+) -> i32 {
+    let ck = istr(scope, b"childNodes");
+    let Some(cn) = parent.get(scope, ck.into()).and_then(as_obj) else {
+        return 0;
+    };
+    let lk = istr(scope, b"length");
+    let len = cn
+        .get(scope, lk.into())
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0)
+        .min(4096);
+    for i in 0..len {
+        if cn
+            .get_index(scope, i)
+            .is_some_and(|v| v.strict_equals(child.into()))
+        {
+            return i as i32;
+        }
+    }
+    0
+}
+
+fn caret_cs_px(
+    scope: &mut v8::PinScope<'_, '_>,
+    cs: Local<'_, v8::Object>,
+    prop: &[u8],
+) -> Option<f64> {
+    let k = istr(scope, prop);
+    let s = cs
+        .get(scope, k.into())
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))?;
+    s.trim().strip_suffix("px")?.trim().parse::<f64>().ok()
+}
+
+fn caret_textarea_offset(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    x: f64,
+    y: f64,
+) -> i32 {
+    let vk = istr(scope, b"value");
+    let val = el
+        .get(scope, vk.into())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let total_u16 = val.encode_utf16().count() as i32;
+    if total_u16 == 0 {
+        return 0;
+    }
+    let Some([bx, by, _, _]) = caret_bcr(scope, el) else {
+        return 0;
+    };
+    let gcs_k = istr(scope, b"getComputedStyle");
+    let cs = global
+        .get(scope, gcs_k.into())
+        .and_then(as_fn)
+        .and_then(|f| f.call(scope, global.into(), &[el.into()]))
+        .and_then(as_obj);
+    let (bl, pl, bt, pt, fs, lh, is_ahem) = if let Some(cs) = cs {
+        let bl = caret_cs_px(scope, cs, b"borderLeftWidth").unwrap_or(0.0);
+        let pl = caret_cs_px(scope, cs, b"paddingLeft").unwrap_or(0.0);
+        let bt = caret_cs_px(scope, cs, b"borderTopWidth").unwrap_or(0.0);
+        let pt = caret_cs_px(scope, cs, b"paddingTop").unwrap_or(0.0);
+        let fs = caret_cs_px(scope, cs, b"fontSize").unwrap_or(16.0).max(1.0);
+        let lh = caret_cs_px(scope, cs, b"lineHeight")
+            .unwrap_or(fs * 1.2)
+            .max(1.0);
+        let ff_k = istr(scope, b"fontFamily");
+        let is_ahem = cs
+            .get(scope, ff_k.into())
+            .map(|v| {
+                v.to_rust_string_lossy(scope)
+                    .to_ascii_lowercase()
+                    .contains("ahem")
+            })
+            .unwrap_or(false);
+        (bl, pl, bt, pt, fs, lh, is_ahem)
+    } else {
+        (0.0, 0.0, 0.0, 0.0, 16.0, 19.2, false)
+    };
+    let sl = prop_f64(scope, el, "scrollLeft").unwrap_or(0.0);
+    let st = prop_f64(scope, el, "scrollTop").unwrap_or(0.0);
+    let cx = x - (bx + bl + pl) + sl;
+    let cy = y - (by + bt + pt) + st;
+    if cy < 0.0 {
+        return 0;
+    }
+    let lines: Vec<&str> = val.split('\n').collect();
+    let line_idx = (cy / lh).floor() as usize;
+    if line_idx >= lines.len() {
+        return total_u16;
+    }
+    let mut line_start_u16 = 0usize;
+    for l in &lines[..line_idx] {
+        line_start_u16 += l.encode_utf16().count() + 1;
+    }
+    let line = lines[line_idx];
+    if cx <= 0.0 {
+        return line_start_u16 as i32;
+    }
+    let mut cur_x = 0.0f64;
+    let mut cur_u16 = line_start_u16;
+    for ch in line.chars() {
+        let cw = if is_ahem || ch as u32 >= 0x2E80 {
+            fs
+        } else {
+            fs * 0.6
+        };
+        if cx < cur_x + cw * 0.5 {
+            return cur_u16 as i32;
+        }
+        cur_x += cw;
+        cur_u16 += ch.len_utf16();
+    }
+    cur_u16 as i32
+}
+
+fn parse_svg_num_list(raw: &str) -> Vec<f64> {
+    raw.split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.strip_suffix("px").unwrap_or(s).parse::<f64>().ok())
+        .filter(|n| n.is_finite())
+        .collect()
+}
+
+fn try_caret_svg_text<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    hit_el: Local<'_, v8::Object>,
+    x: f64,
+    y: f64,
+) -> Option<(Local<'s, v8::Value>, i32)> {
+    // Walk up to find enclosing `<svg>` element.
+    let mut svg_el = None;
+    let mut cur = Some(Local::new(scope, hit_el));
+    for _ in 0..32 {
+        let Some(e) = cur else { break };
+        if caret_tag_lower(scope, e) == "svg" {
+            svg_el = Some(e);
+            break;
+        }
+        let pk = istr(scope, b"parentElement");
+        cur = e.get(scope, pk.into()).and_then(as_obj);
+    }
+    let svg = svg_el?;
+    let [sx, sy, sw, sh] = caret_bcr(scope, svg)?;
+    if sw <= 0.0 || sh <= 0.0 {
+        return None;
+    }
+    let vbk = istr(scope, b"viewBox");
+    let vb_nums = call_method(scope, svg, "getAttribute", &[vbk.into()])
+        .filter(|v| v.is_string())
+        .map(|v| parse_svg_num_list(&v.to_rust_string_lossy(scope)))
+        .unwrap_or_default();
+    let (vx, vy, vw, vh) = if vb_nums.len() == 4 && vb_nums[2] > 0.0 && vb_nums[3] > 0.0 {
+        (vb_nums[0], vb_nums[1], vb_nums[2], vb_nums[3])
+    } else {
+        (0.0, 0.0, sw, sh)
+    };
+    let scale = (sw / vw).min(sh / vh);
+    if scale <= 0.0 {
+        return None;
+    }
+    let ox = sx + (sw - vw * scale) * 0.5 - vx * scale;
+    let oy = sy + (sh - vh * scale) * 0.5 - vy * scale;
+    let ux = (x - ox) / scale;
+    let uy = (y - oy) / scale;
+
+    let hit_tag = caret_tag_lower(scope, hit_el);
+    let mut text_els: Vec<Local<v8::Object>> = Vec::new();
+    if hit_tag == "text" || hit_tag == "tspan" {
+        text_els.push(Local::new(scope, hit_el));
+    } else {
+        let qk = istr(scope, b"text");
+        if let Some(list) =
+            call_method(scope, svg, "querySelectorAll", &[qk.into()]).and_then(as_obj)
+        {
+            let lk = istr(scope, b"length");
+            let len = list
+                .get(scope, lk.into())
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0)
+                .min(64);
+            for i in 0..len {
+                if let Some(te) = list.get_index(scope, i).and_then(as_obj) {
+                    text_els.push(te);
+                }
+            }
+        }
+    }
+    let gcs_k = istr(scope, b"getComputedStyle");
+    let gcs_fn = global.get(scope, gcs_k.into()).and_then(as_fn);
+    let xk = istr(scope, b"x");
+    let yk = istr(scope, b"y");
+    let fsk = istr(scope, b"font-size");
+    for te in text_els {
+        let xs = call_method(scope, te, "getAttribute", &[xk.into()])
+            .filter(|v| v.is_string())
+            .map(|v| parse_svg_num_list(&v.to_rust_string_lossy(scope)))
+            .unwrap_or_default();
+        let ys = call_method(scope, te, "getAttribute", &[yk.into()])
+            .filter(|v| v.is_string())
+            .map(|v| parse_svg_num_list(&v.to_rust_string_lossy(scope)))
+            .unwrap_or_default();
+        let cs = gcs_fn
+            .and_then(|f| f.call(scope, global.into(), &[te.into()]))
+            .and_then(as_obj);
+        let fs = cs
+            .and_then(|c| caret_cs_px(scope, c, b"fontSize"))
+            .or_else(|| {
+                call_method(scope, te, "getAttribute", &[fsk.into()])
+                    .filter(|v| v.is_string())
+                    .and_then(|v| {
+                        parse_svg_num_list(&v.to_rust_string_lossy(scope))
+                            .into_iter()
+                            .next()
+                    })
+            })
+            .unwrap_or(16.0)
+            .max(1.0);
+        let is_ahem = cs.is_some_and(|c| {
+            let ffk = istr(scope, b"fontFamily");
+            c.get(scope, ffk.into())
+                .map(|v| {
+                    v.to_rust_string_lossy(scope)
+                        .to_ascii_lowercase()
+                        .contains("ahem")
+                })
+                .unwrap_or(false)
+        });
+        let adv = if is_ahem { fs } else { fs * 0.6 };
+        let ck = istr(scope, b"childNodes");
+        let Some(cn) = te.get(scope, ck.into()).and_then(as_obj) else {
+            continue;
+        };
+        let lk = istr(scope, b"length");
+        let clen = cn
+            .get(scope, lk.into())
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0)
+            .min(64);
+        let mut gx = xs.first().copied().unwrap_or(0.0);
+        let mut gy = ys.first().copied().unwrap_or(0.0);
+        let mut glyph_idx = 0usize;
+        for ci in 0..clen {
+            let Some(ch_node) = cn.get_index(scope, ci).and_then(as_obj) else {
+                continue;
+            };
+            let ntk = istr(scope, b"nodeType");
+            if ch_node
+                .get(scope, ntk.into())
+                .and_then(|v| v.int32_value(scope))
+                != Some(3)
+            {
+                continue;
+            }
+            let dk = istr(scope, b"data");
+            let data = ch_node
+                .get(scope, dk.into())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let mut u16_off = 0usize;
+            for ch in data.chars() {
+                if let Some(&nx) = xs.get(glyph_idx) {
+                    gx = nx;
+                }
+                if let Some(&ny) = ys.get(glyph_idx) {
+                    gy = ny;
+                }
+                let y0 = gy - fs * 0.85;
+                let y1 = gy + fs * 0.25;
+                if ux >= gx - 0.5 && ux <= gx + adv + 0.5 && uy >= y0 && uy <= y1 {
+                    let off = if ux < gx + adv * 0.5 {
+                        u16_off
+                    } else {
+                        u16_off + ch.len_utf16()
+                    };
+                    return Some((ch_node.into(), off as i32));
+                }
+                gx += adv;
+                glyph_idx += 1;
+                u16_off += ch.len_utf16();
+            }
+        }
+    }
+    None
+}
+
+fn rect_point_dist_sq(r: [f64; 4], x: f64, y: f64) -> f64 {
+    let dx = if x < r[0] {
+        r[0] - x
+    } else if x > r[0] + r[2] {
+        x - (r[0] + r[2])
+    } else {
+        0.0
+    };
+    let dy = if y < r[1] {
+        r[1] - y
+    } else if y > r[1] + r[3] {
+        y - (r[1] + r[3])
+    } else {
+        0.0
+    };
+    dx * dx + dy * dy
+}
+
+fn caret_text_node_offset(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    txt_node: Local<'_, v8::Object>,
+    x: f64,
+    y: f64,
+) -> Option<(i32, f64)> {
+    let nid_i = crate::dom_wrapper::dom_node_nid(scope, txt_node)?;
+    let dk = istr(scope, b"data");
+    let data = txt_node
+        .get(scope, dk.into())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    if data.is_empty() {
+        return None;
+    }
+    let fixed = crate::webidl::dom::domcore_elem_box::is_node_viewport_fixed(scope, global, nid_i);
+    let (sx, sy) = if fixed {
+        (0.0, 0.0)
+    } else {
+        crate::webidl::cssom::css_rects::get_scroll_xy(scope, global)
+    };
+    let full_rects = crate::webidl::cssom::css_rects::ask_rects(scope, true, nid_i, 0, u32::MAX)?;
+    if full_rects.is_empty() {
+        return None;
+    }
+    let mut best_dist = f64::INFINITY;
+    for r in &full_rects {
+        let cr = [r[0] - sx, r[1] - sy, r[2], r[3]];
+        best_dist = best_dist.min(rect_point_dist_sq(cr, x, y));
+    }
+    let nchars = data.chars().count();
+    let mut best_off = 0i32;
+    let mut best_char_dist = f64::INFINITY;
+    let mut u16_off = 0i32;
+    for (ci, ch) in data.chars().enumerate().take(4096) {
+        if let Some(crs) =
+            crate::webidl::cssom::css_rects::ask_rects(scope, true, nid_i, ci as u32, ci as u32 + 1)
+        {
+            if let Some(r0) = crs.first() {
+                let cr = [r0[0] - sx, r0[1] - sy, r0[2], r0[3]];
+                let d = rect_point_dist_sq(cr, x, y);
+                if d < best_char_dist {
+                    best_char_dist = d;
+                    best_off = if x < cr[0] + cr[2] * 0.5 {
+                        u16_off
+                    } else {
+                        u16_off + ch.len_utf16() as i32
+                    };
+                    if d == 0.0 {
+                        return Some((best_off, 0.0));
+                    }
+                }
+            }
+        }
+        u16_off += ch.len_utf16() as i32;
+    }
+    if best_char_dist.is_finite() {
+        Some((best_off, best_char_dist.min(best_dist)))
+    } else {
+        Some((nchars as i32, best_dist))
+    }
+}
+
+fn resolve_caret_in_element<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'s, v8::Object>,
+    x: f64,
+    y: f64,
+    depth: usize,
+) -> (Local<'s, v8::Value>, i32) {
+    if depth >= 32 {
+        return (el.into(), 0);
+    }
+    let ck = istr(scope, b"childNodes");
+    let Some(cn) = el.get(scope, ck.into()).and_then(as_obj) else {
+        return (el.into(), 0);
+    };
+    let lk = istr(scope, b"length");
+    let len = cn
+        .get(scope, lk.into())
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0)
+        .min(512);
+    let ntk = istr(scope, b"nodeType");
+    let mut best_child: Option<(Local<v8::Object>, f64)> = None;
+    let mut best_text: Option<(Local<v8::Value>, i32, f64)> = None;
+    for i in 0..len {
+        let Some(child) = cn.get_index(scope, i).and_then(as_obj) else {
+            continue;
+        };
+        let nt = child
+            .get(scope, ntk.into())
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0);
+        if nt == 3 {
+            if let Some((off, dist)) = caret_text_node_offset(scope, global, child, x, y) {
+                if dist == 0.0 {
+                    return (child.into(), off);
+                }
+                if best_text.as_ref().is_none_or(|t| dist < t.2) {
+                    best_text = Some((child.into(), off, dist));
+                }
+            }
+        } else if nt == 1 {
+            if let Some(r) = caret_bcr(scope, child) {
+                if r[2] > 0.0 || r[3] > 0.0 {
+                    let dist = rect_point_dist_sq(r, x, y);
+                    if best_child.as_ref().is_none_or(|c| dist < c.1) {
+                        best_child = Some((child, dist));
+                    }
+                }
+            }
+        }
+    }
+    if let Some((child_el, cdist)) = best_child {
+        if best_text.as_ref().is_none_or(|t| cdist <= t.2) {
+            let sub = resolve_caret_in_element(scope, global, child_el, x, y, depth + 1);
+            return sub;
+        }
+    }
+    if let Some((tn, off, _)) = best_text {
+        return (tn, off);
+    }
+    (el.into(), 0)
+}
 
 webidl_cb!(fn cb_dm_caret_from_point(scope, args, mut rv) -> Option<()> {
     if !check_doc(scope, args.this()) {
@@ -409,24 +914,95 @@ webidl_cb!(fn cb_dm_caret_from_point(scope, args, mut rv) -> Option<()> {
     }
     let x = args.get(0).number_value(scope)?;
     let y = args.get(1).number_value(scope)?;
-    let global = scope.get_current_context().global(scope);
-    let dk = istr(scope, b"document");
-    let Some(doc) = global.get(scope, dk.into()).and_then(as_obj) else {
+    if !x.is_finite() || !y.is_finite() {
+        fail(scope, "The provided double value is non-finite.", Some(PRE));
+        return None;
+    }
+    let doc = args.this();
+    let dvk = istr(scope, b"defaultView");
+    let Some(win) = doc.get(scope, dvk.into()).and_then(as_obj) else {
         rv.set_null();
         return None;
     };
-    let xv: Local<v8::Value> = v8::Number::new(scope, x).into();
-    let yv: Local<v8::Value> = v8::Number::new(scope, y).into();
-    let el = call_method(scope, doc, "elementFromPoint", &[xv, yv])?;
-    if el.is_null_or_undefined() {
+    let vw = prop_f64(scope, win, "innerWidth")
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .unwrap_or(0.0);
+    let vh = prop_f64(scope, win, "innerHeight")
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .unwrap_or(0.0);
+    if x < 0.0 || y < 0.0 || (vw > 0.0 && x >= vw) || (vh > 0.0 && y >= vh) {
         rv.set_null();
         return None;
     }
+    let global = scope.get_current_context().global(scope);
+    let xv: Local<v8::Value> = v8::Number::new(scope, x).into();
+    let yv: Local<v8::Value> = v8::Number::new(scope, y).into();
+    let el_v = call_method(scope, doc, "elementFromPoint", &[xv, yv])?;
+    let Some(mut el) = as_obj(el_v) else {
+        rv.set_null();
+        return None;
+    };
+    // Pierce shadow roots listed in optional `options.shadowRoots`.
+    if args.length() >= 3 {
+        if let Some(opts) = as_obj(args.get(2)) {
+            let srk = istr(scope, b"shadowRoots");
+            if let Some(roots) = opts.get(scope, srk.into()).and_then(as_obj) {
+                let lk = istr(scope, b"length");
+                let rlen = roots
+                    .get(scope, lk.into())
+                    .and_then(|v| v.uint32_value(scope))
+                    .unwrap_or(0)
+                    .min(64);
+                let sr_prop = istr(scope, b"shadowRoot");
+                for _ in 0..16 {
+                    let Some(sr) = el.get(scope, sr_prop.into()).and_then(as_obj) else {
+                        break;
+                    };
+                    let allowed = (0..rlen).any(|i| {
+                        roots
+                            .get_index(scope, i)
+                            .is_some_and(|v| v.strict_equals(sr.into()))
+                    });
+                    if !allowed {
+                        break;
+                    }
+                    let Some(inner) =
+                        call_method(scope, sr, "elementFromPoint", &[xv, yv]).and_then(as_obj)
+                    else {
+                        break;
+                    };
+                    if inner.strict_equals(el.into()) {
+                        break;
+                    }
+                    el = inner;
+                }
+            }
+        }
+    }
+
+    let tag = caret_tag_lower(scope, el);
+    let (off_node, off_idx): (Local<v8::Value>, i32) = if tag == "audio" || tag == "video" {
+        let pnk = istr(scope, b"parentNode");
+        if let Some(parent) = el.get(scope, pnk.into()).and_then(as_obj) {
+            let idx = caret_child_index(scope, parent, el);
+            (parent.into(), idx)
+        } else {
+            (el.into(), 0)
+        }
+    } else if tag == "textarea" || tag == "input" {
+        let off = caret_textarea_offset(scope, global, el, x, y);
+        (el.into(), off)
+    } else if let Some(svg_res) = try_caret_svg_text(scope, global, el, x, y) {
+        svg_res
+    } else {
+        resolve_caret_in_element(scope, global, el, x, y, 0)
+    };
+
     let cp = dm_state(scope).and_then(|st| idx_obj(scope, st, 2))?;
     if let Some(c) = object_create(scope, cp) {
         let pair = v8::Array::new(scope, 2);
-        pair.set_index(scope, 0, el);
-        pair.set_index(scope, 1, v8::Integer::new(scope, 0).into());
+        pair.set_index(scope, 0, off_node);
+        pair.set_index(scope, 1, v8::Integer::new(scope, off_idx).into());
         priv_set(scope, c, PRIV_CARET_POS, pair.into());
         rv.set(c.into());
     }

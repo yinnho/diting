@@ -1018,6 +1018,7 @@ pub(crate) fn iframe_match_media<'s>(
     let Some(mql) = as_obj(mql_v) else {
         return Some(mql_v);
     };
+    crate::webidl::core::v8_util::priv_set(scope, mql, b"diting#mql:ownerWin", win.into());
     let cfg = v8::Array::new(scope, 2);
     cfg.set_index(scope, 0, win.into());
     cfg.set_index(scope, 1, query_arg);

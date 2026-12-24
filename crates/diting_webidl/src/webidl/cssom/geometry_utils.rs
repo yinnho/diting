@@ -564,53 +564,68 @@ fn node_viewport_quads(
     let clamp_inner = matches!(css_box, CssBox::Padding | CssBox::Content);
     let frame_m = iframe_content_transform(scope, global, node);
 
-    // Inline multi-fragment fallback via getClientRects() when > 1 rect.
+    // Multi-fragment fallback via getClientRects() when > 1 rect (inline
+    // line wraps and block multicol fragments).
     // CSS Break 3 §5.4: `box-decoration-break: slice` (initial) applies the
-    // inline-start box edge only to the first fragment and inline-end only to
-    // the last fragment.
-    if display == "inline" {
-        if let Some(rects) = call_method(scope, node, "getClientRects", &[]).and_then(as_obj) {
-            let len = prop_u32(scope, rects, "length").unwrap_or(0);
-            if len > 1 {
-                let is_clone = cs
-                    .map(|c| cs_str(scope, c, "boxDecorationBreak") == "clone")
-                    .unwrap_or(false);
-                let mut quads = Vec::with_capacity(len as usize);
-                for i in 0..len {
-                    if let Some(r) = idx_obj(scope, rects, i) {
-                        let (rx, ry, rw, rh) = rect_nums(scope, r);
-                        let l_dx = if is_clone || i == 0 { dx0 } else { 0.0 };
-                        let r_dx = if is_clone || i + 1 == len { dx1 } else { 0.0 };
-                        let x0 = rx + l_dx;
-                        let y0 = ry + dy0;
-                        let x1 = if clamp_inner {
-                            (rx + rw - r_dx).max(x0)
-                        } else {
-                            rx + rw - r_dx
-                        };
-                        let y1 = if clamp_inner {
-                            (ry + rh - dy1).max(y0)
-                        } else {
-                            ry + rh - dy1
-                        };
-                        quads.push([
-                            frame_m.apply(x0, y0),
-                            frame_m.apply(x1, y0),
-                            frame_m.apply(x1, y1),
-                            frame_m.apply(x0, y1),
-                        ]);
-                    }
+    // start box edge only to the first fragment and end edge only to the last
+    // fragment (inline axis for inlines, block axis for fragmented blocks).
+    if let Some(rects) = call_method(scope, node, "getClientRects", &[]).and_then(as_obj) {
+        let len = prop_u32(scope, rects, "length").unwrap_or(0);
+        if len > 1 {
+            let is_inline = display == "inline";
+            let is_clone = cs
+                .map(|c| cs_str(scope, c, "boxDecorationBreak") == "clone")
+                .unwrap_or(false);
+            let mut quads = Vec::with_capacity(len as usize);
+            for i in 0..len {
+                if let Some(r) = idx_obj(scope, rects, i) {
+                    let (rx, ry, rw, rh) = rect_nums(scope, r);
+                    let (l_dx, r_dx, t_dy, b_dy) = if is_clone {
+                        (dx0, dx1, dy0, dy1)
+                    } else if is_inline {
+                        (
+                            if i == 0 { dx0 } else { 0.0 },
+                            if i + 1 == len { dx1 } else { 0.0 },
+                            dy0,
+                            dy1,
+                        )
+                    } else {
+                        (
+                            dx0,
+                            dx1,
+                            if i == 0 { dy0 } else { 0.0 },
+                            if i + 1 == len { dy1 } else { 0.0 },
+                        )
+                    };
+                    let x0 = rx + l_dx;
+                    let y0 = ry + t_dy;
+                    let x1 = if clamp_inner {
+                        (rx + rw - r_dx).max(x0)
+                    } else {
+                        rx + rw - r_dx
+                    };
+                    let y1 = if clamp_inner {
+                        (ry + rh - b_dy).max(y0)
+                    } else {
+                        ry + rh - b_dy
+                    };
+                    quads.push([
+                        frame_m.apply(x0, y0),
+                        frame_m.apply(x1, y0),
+                        frame_m.apply(x1, y1),
+                        frame_m.apply(x0, y1),
+                    ]);
                 }
-                let m = quads
-                    .first()
-                    .map(|q| Affine2D {
-                        tx: q[0].0,
-                        ty: q[0].1,
-                        ..frame_m
-                    })
-                    .unwrap_or(frame_m);
-                return (quads, m);
             }
+            let m = quads
+                .first()
+                .map(|q| Affine2D {
+                    tx: q[0].0,
+                    ty: q[0].1,
+                    ..frame_m
+                })
+                .unwrap_or(frame_m);
+            return (quads, m);
         }
     }
 

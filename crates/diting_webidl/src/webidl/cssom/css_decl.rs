@@ -7,7 +7,7 @@
 //! and CSSOM serialization.
 
 pub(crate) mod helpers;
-mod serialize;
+pub(crate) mod serialize;
 
 use crate::webidl::core::v8_helpers::rv_str;
 use serialize::{join_bg_pos_layers, serialize_css_props};

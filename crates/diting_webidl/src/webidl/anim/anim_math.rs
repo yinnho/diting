@@ -582,8 +582,12 @@ fn kf_composite_enum(
     if !matches!(s.as_str(), "replace" | "add" | "accumulate" | "auto") {
         fail(
             scope,
-            &format!("The provided value '{s}' is not a valid enum value of type CompositeOperationOrAuto."),
-            Some(&format!("{pre}: Failed to read the 'composite' property from '{dict}'")),
+            &format!(
+                "The provided value '{s}' is not a valid enum value of type CompositeOperationOrAuto."
+            ),
+            Some(&format!(
+                "{pre}: Failed to read the 'composite' property from '{dict}'"
+            )),
         );
         return None;
     }
@@ -662,12 +666,75 @@ fn own_enum_keys(scope: &mut v8::PinScope<'_, '_>, obj: Local<v8::Object>) -> Ve
         .collect()
 }
 
+fn resolve_keyframe_urls(
+    scope: &mut v8::PinScope<'_, '_>,
+    prop: &str,
+    raw: String,
+    base_uri: &mut Option<String>,
+) -> String {
+    if prop.starts_with("--")
+        || !raw
+            .as_bytes()
+            .windows(4)
+            .any(|w| w.eq_ignore_ascii_case(b"url("))
+    {
+        return raw;
+    }
+    let base_str = base_uri.get_or_insert_with(|| {
+        let global = scope.get_current_context().global(scope);
+        let dk = istr(scope, b"document");
+        let bk = istr(scope, b"baseURI");
+        global
+            .get(scope, dk.into())
+            .and_then(as_obj)
+            .and_then(|d| d.get(scope, bk.into()))
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default()
+    });
+    let Ok(base) = url::Url::parse(base_str) else {
+        return raw;
+    };
+    let mut out = String::with_capacity(raw.len() + 32);
+    let mut rest = raw.as_str();
+    while let Some(pos) = rest.to_ascii_lowercase().find("url(") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 4..];
+        let Some(close) = after.find(')') else {
+            out.push_str(&rest[pos..]);
+            return out;
+        };
+        let inner = after[..close].trim();
+        let unquoted = if (inner.starts_with('"') && inner.ends_with('"') && inner.len() >= 2)
+            || (inner.starts_with('\'') && inner.ends_with('\'') && inner.len() >= 2)
+        {
+            &inner[1..inner.len() - 1]
+        } else {
+            inner
+        };
+        let resolved = if unquoted.is_empty() || unquoted.starts_with('#') {
+            unquoted.to_string()
+        } else if let Ok(abs) = base.join(unquoted) {
+            abs.to_string()
+        } else {
+            unquoted.to_string()
+        };
+        out.push_str("url(\"");
+        out.push_str(&resolved.replace('"', "\\\""));
+        out.push_str("\")");
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 pub(crate) fn parse_keyframes<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     v: Local<'_, v8::Value>,
     pre: &str,
     param: usize,
 ) -> Option<Local<'s, v8::Array>> {
+    let mut base_uri_cache: Option<String> = None;
     if v.is_null_or_undefined() {
         return Some(v8::Array::new(scope, 0));
     }
@@ -738,6 +805,7 @@ pub(crate) fn parse_keyframes<'s>(
                 let ks = v8::String::new(scope, &k).unwrap();
                 let rv = io.get(scope, ks.into())?;
                 let vs = dom_string(scope, rv, pre)?;
+                let vs = resolve_keyframe_urls(scope, &k, vs, &mut base_uri_cache);
                 e.props.push((k, vs));
             }
             out.push(e);
@@ -921,6 +989,7 @@ pub(crate) fn parse_keyframes<'s>(
                 .map(|s| s.to_rust_string_lossy(scope))
                 .unwrap_or_else(|| comp.to_string());
             let vs = dom_string(scope, val, pre)?;
+            let vs = resolve_keyframe_urls(scope, &k, vs, &mut base_uri_cache);
             if let Some((_, existing)) = entries.iter_mut().find(|(ekey, _)| ekey == &key) {
                 if let Some((_, pv)) = existing.props.iter_mut().find(|(pk, _)| pk == &k) {
                     *pv = vs;

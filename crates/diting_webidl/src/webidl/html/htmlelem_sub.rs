@@ -358,13 +358,21 @@ pub(crate) fn install_htmlelem_core(
         None,
     );
 
+    let name_arr = v8::Array::new(scope, 1);
+    let name_s = v8_str(scope, "name");
+    name_arr.set_index(scope, 0, name_s.into());
     let href_slot = {
         let hs = v8_str(scope, "href");
         alloc_patch_slot(scope, global, hs.into())
     };
-    if let Some((_, a_proto)) =
-        mint_and_bind(scope, global, "HTMLAnchorElement", &["a"], None, None)
-    {
+    if let Some((_, a_proto)) = mint_and_bind(
+        scope,
+        global,
+        "HTMLAnchorElement",
+        &["a"],
+        Some(name_arr),
+        None,
+    ) {
         svg_dacc(
             scope,
             a_proto,
@@ -391,9 +399,6 @@ pub(crate) fn install_htmlelem_core(
         }
     }
 
-    let name_arr = v8::Array::new(scope, 1);
-    let name_s = v8_str(scope, "name");
-    name_arr.set_index(scope, 0, name_s.into());
     if let Some((_, img_proto)) = mint_and_bind(
         scope,
         global,

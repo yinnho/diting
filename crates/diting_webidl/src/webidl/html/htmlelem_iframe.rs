@@ -1307,6 +1307,21 @@ webidl_cb!(pub(crate) fn cb_iframe_content_win_get(scope, global, args, mut rv) 
         "HTMLIFrameElement".to_string()
     };
     let this = check_svg_iface(scope, global, args.this().into(), &iface_name)?;
+    if prop_bool(scope, this, "_isAuxPopup") {
+        if prop_obj(scope, this, "_iframeWin").is_some_and(|w| prop_bool(scope, w, "closed")) {
+            rv.set_null();
+            return None;
+        }
+        if let Some(ret) = get_prop(scope, this, "_auxPopupReturn")
+            .filter(|v| !v.is_null_or_undefined())
+            .or_else(|| get_prop(scope, this, "_iframeWin"))
+        {
+            rv.set(ret);
+        } else {
+            rv.set_null();
+        }
+        return None;
+    }
     if (!prop_bool(scope, this, "isConnected") && !in_iframe_doc(scope, this))
         || !iframe_owner_doc_has_browsing_context(scope, this)
         || prop_bool(scope, this, "_ditingIframePending")

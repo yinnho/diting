@@ -121,7 +121,7 @@ pub(crate) fn run_typed(
     } else {
         let inline = styles
             .get(&nid)
-            .is_some_and(|s| s.display == Some(diting_css::Display::Inline));
+            .is_some_and(|s| s.display == Some(diting_css::Display::Inline) && !s.display_contents);
         if !inline {
             return None;
         }

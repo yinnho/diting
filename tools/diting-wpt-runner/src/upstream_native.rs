@@ -40,6 +40,9 @@ const UPSTREAM_GENERATE_TESTS_SHIM: &str = r#"
 
 const UPSTREAM_TESTHARNESSREPORT_JS: &str = r#"(function (global) {
   "use strict";
+  if (typeof global.setup === "function") {
+    global.setup({ output: false });
+  }
   if (typeof global.generate_tests !== "function" && typeof global.test === "function") {
     global.generate_tests = function generate_tests(func, args, properties) {
       const isArray = Array.isArray(properties);

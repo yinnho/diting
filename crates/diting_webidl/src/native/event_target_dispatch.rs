@@ -591,7 +591,10 @@ fn invoke_for_type<'a>(
                     }
                     None => {
                         if !tc.has_caught() {
-                            let m = s(tc, "Failed to execute 'handleEvent' on 'EventListener': The provided callback is not callable.");
+                            let m = s(
+                                tc,
+                                "Failed to execute 'handleEvent' on 'EventListener': The provided callback is not callable.",
+                            );
                             let ex = v8::Exception::type_error(tc, m);
                             tc.throw_exception(ex);
                         }
@@ -666,8 +669,38 @@ fn invoke_for_type<'a>(
                             {
                                 missing_handle_event_ctx = Some(v8::Global::new(tc, octx));
                             } else {
-                                let m = s(tc, "Failed to execute 'handleEvent' on 'EventListener': The provided callback is not callable.");
-                                let ex = v8::Exception::type_error(tc, m);
+                                let m = s(
+                                    tc,
+                                    "Failed to execute 'handleEvent' on 'EventListener': The provided callback is not callable.",
+                                );
+                                let target_win_te = crate::webidl::core::v8_util::priv_get(
+                                    tc,
+                                    target,
+                                    b"diting#mql:ownerWin",
+                                )
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                                .and_then(|w| {
+                                    let raw_w =
+                                        crate::webidl::iframe::iframe_context::unwrap_iframe_win(
+                                            tc, w,
+                                        );
+                                    let g = crate::webidl::iframe::iframe_context::existing_child_global_for_win(
+                                        tc, raw_w,
+                                    )
+                                    .or_else(|| {
+                                        crate::webidl::iframe::iframe_context::child_global_for_win(
+                                            tc, global, raw_w,
+                                        )
+                                    })
+                                    .unwrap_or(w);
+                                    let tk = s(tc, "TypeError");
+                                    g.get(tc, tk.into())
+                                        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                                })
+                                .and_then(|te| te.new_instance(tc, &[m.into()]))
+                                .map(Local::<v8::Value>::from);
+                                let ex = target_win_te
+                                    .unwrap_or_else(|| v8::Exception::type_error(tc, m));
                                 tc.throw_exception(ex);
                             }
                         }
@@ -711,7 +744,10 @@ fn invoke_for_type<'a>(
                 v8::scope!(let hs, scope);
                 let octx_l = Local::new(hs, &octx_g);
                 let cs = &mut v8::ContextScope::new(hs, octx_l);
-                let m = s(cs, "Failed to execute 'handleEvent' on 'EventListener': The provided callback is not callable.");
+                let m = s(
+                    cs,
+                    "Failed to execute 'handleEvent' on 'EventListener': The provided callback is not callable.",
+                );
                 let ex = v8::Exception::type_error(cs, m);
                 v8::Global::new(cs, ex)
             };

@@ -18,6 +18,9 @@ from pathlib import Path
 
 TESTHARNESSREPORT_JS = b"""(function (global) {
   "use strict";
+  if (typeof global.setup === "function") {
+    global.setup({ output: false });
+  }
 
   if (typeof global.generate_tests !== "function" && typeof global.test === "function") {
     global.generate_tests = function generate_tests(func, args, properties) {

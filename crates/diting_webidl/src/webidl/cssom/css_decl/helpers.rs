@@ -424,6 +424,7 @@ pub(crate) fn is_known_css_property(prop: &str, rule_kind: Option<&str>) -> bool
             | "backface-visibility"
             | "background"
             | "baseline-shift"
+            | "baseline-source"
             | "bleed"
             | "block-size"
             | "border"

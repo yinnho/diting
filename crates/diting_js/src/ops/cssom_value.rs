@@ -4,8 +4,9 @@
 use super::cssom_used::side_css;
 #[cfg(feature = "screenshot")]
 pub(crate) use super::cssom_used::{
-    apply_resolved_extras_for_pseudo, cb_inline_for, cb_pad_box, compute_resolved_extras,
-    compute_style_only_extras, content_block_for, used_geometry, PlacedBox, ResolvedExtras,
+    apply_resolved_extras_for_pseudo, cb_inline_for, compute_resolved_extras,
+    compute_style_only_extras, content_block_for, placed_box_for, used_geometry, PlacedBox,
+    ResolvedExtras,
 };
 
 /// CSSOM §2.1 "serialize a string": wrap in `"..."`, escape `"` / `\`, replace

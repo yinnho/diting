@@ -803,7 +803,7 @@ fn area_ident(tok: &str) -> Option<String> {
     Some(name)
 }
 
-fn parse_grid_line(part: &str) -> Option<String> {
+pub(crate) fn parse_grid_line(part: &str) -> Option<String> {
     let toks: Vec<&str> = part.split_whitespace().collect();
     match toks.as_slice() {
         ["auto"] => Some("auto".to_string()),

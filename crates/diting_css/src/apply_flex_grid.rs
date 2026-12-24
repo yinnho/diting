@@ -4,6 +4,7 @@
 
 use crate::computed::ComputedStyle;
 use crate::geom::{FontCtx, Length};
+use crate::grid_areas::parse_grid_line;
 use crate::len_parse::{
     css_len, grid_areas_css, parse_grid_area, parse_grid_areas_template, parse_grid_auto_flow,
     parse_grid_template_areas, parse_grid_tracks, parse_num_f32, specified_auto_tracks,
@@ -707,6 +708,63 @@ pub(crate) fn apply_flex_grid(
             }
             None => false,
         },
+        "grid-row-start" => match parse_grid_line(v.trim()) {
+            Some(l) => {
+                style.grid_row_start = (l != "auto").then_some(l);
+                true
+            }
+            None => false,
+        },
+        "grid-row-end" => match parse_grid_line(v.trim()) {
+            Some(l) => {
+                style.grid_row_end = (l != "auto").then_some(l);
+                true
+            }
+            None => false,
+        },
+        "grid-column-start" => match parse_grid_line(v.trim()) {
+            Some(l) => {
+                style.grid_column_start = (l != "auto").then_some(l);
+                true
+            }
+            None => false,
+        },
+        "grid-column-end" => match parse_grid_line(v.trim()) {
+            Some(l) => {
+                style.grid_column_end = (l != "auto").then_some(l);
+                true
+            }
+            None => false,
+        },
+        "grid-row" | "grid-column" => {
+            let parts: Vec<&str> = v.split('/').map(str::trim).collect();
+            if parts.is_empty() || parts.len() > 2 || parts.iter().any(|p| p.is_empty()) {
+                false
+            } else if let Some(s) = parse_grid_line(parts[0]) {
+                let end_opt = if parts.len() == 2 {
+                    parse_grid_line(parts[1]).map(|e| (e != "auto").then_some(e))
+                } else {
+                    let is_bare_ident =
+                        s != "auto" && !s.contains(' ') && s.parse::<i32>().is_err();
+                    Some(if is_bare_ident { Some(s.clone()) } else { None })
+                };
+                if let Some(e) = end_opt {
+                    let s_opt = (s != "auto").then_some(s);
+                    if name == "grid-row" {
+                        style.grid_row_start = s_opt;
+                        style.grid_row_end = e;
+                    } else {
+                        style.grid_column_start = s_opt;
+                        style.grid_column_end = e;
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
         // `<name>` fills all four lines. Up to four grid lines are
         // `row-start / column-start / row-end / column-end`.
         "grid-area" => match parse_grid_area(v) {

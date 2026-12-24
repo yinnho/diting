@@ -842,10 +842,20 @@ webidl_cb!(pub(crate) fn cb_media_list_op(scope, args, mut rv) -> Option<()> {
     let packed = args.data().int32_value(scope).unwrap_or(0);
     let op = unpack_op(packed);
     let pk_ml = css_priv(scope, PRIV_MEDIALIST_ITEMS);
-    let items = args.this().get_private(scope, pk_ml).and_then(as_arr)?;
+    let Some(items) = args.this().get_private(scope, pk_ml).and_then(as_arr) else {
+        crate::webidl::core::convert::illegal_invocation(scope);
+        return None;
+    };
     match op {
         0 => rv.set(v8::Integer::new_from_unsigned(scope, items.length()).into()),
         1 => {
+            if args.length() < 1 {
+                throw_type_error(
+                    scope,
+                    "Failed to execute 'item' on 'MediaList': 1 argument required, but only 0 present.",
+                );
+                return None;
+            }
             let idx = args.get(0).uint32_value(scope).unwrap_or(u32::MAX);
             if idx < items.length() {
                 if let Some(v) = items.get_index(scope, idx) {

@@ -8,7 +8,7 @@ use crate::webidl::core::convert::{fail, illegal_invocation};
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
     as_arr, as_fn, as_map, as_obj, as_set, idx_arr, idx_bool, idx_f64, idx_obj, idx_str, istr,
-    priv_get_arr, webidl_cb,
+    priv_get_arr, prop_obj, webidl_cb,
 };
 use crate::webidl::core::value_families::{
     build_iface, call_method, define_method_on, is_instance_of_global, object_create,
@@ -216,10 +216,11 @@ fn fire_observer(
             outcome.saw_iframe = true;
         }
         if !tg.active && prev_key.is_none() {
-            // W3C IO §3.2.8 & issue #457: skip initial notification when the
-            // target is disconnected or uses the implicit root in an inactive
-            // document; an explicit root observing a connected target in a
-            // different document still emits a non-intersecting entry.
+            // W3C IO §3.2.8 & issue #456/#457: skip initial notification when the
+            // target is disconnected in the same document or in an inactive/frameless
+            // document (defaultView === null, e.g. createHTMLDocument). A detached
+            // target in a separate active browsing context (e.g. window.open() popup)
+            // still emits an initial non-intersecting entry per Chrome / WPT.
             let conn_k = istr(scope, b"isConnected");
             let is_conn = to
                 .get(scope, conn_k.into())
@@ -228,7 +229,17 @@ fn fire_observer(
                 root_ctx.root_kind,
                 super::intersection_root::RootKind::Implicit
             );
-            if !is_explicit_root || !is_conn {
+            let target_doc = super::intersection_proj::doc_of_node(scope, to);
+            let target_has_active_view = target_doc
+                .and_then(|d| prop_obj(scope, d, "defaultView"))
+                .is_some();
+            let top_doc = prop_obj(scope, global, "document");
+            let in_other_active_doc = target_has_active_view
+                && target_doc
+                    .zip(top_doc)
+                    .is_some_and(|(td, topd)| !td.strict_equals(topd.into()));
+            if (!is_conn && !in_other_active_doc) || (!is_explicit_root && !target_has_active_view)
+            {
                 continue;
             }
         }
