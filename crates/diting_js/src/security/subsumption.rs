@@ -864,9 +864,23 @@ pub fn check_iframe_csp_json(payload_json: &str) -> String {
         .and_then(|x| x.as_array())
         .map(|a| a.iter().filter_map(|s| s.as_str()).collect())
         .unwrap_or_default();
-    if csp_hdr.trim().is_empty() && csp_ro_hdr.trim().is_empty() && meta_policies.is_empty() {
+    let inherited_meta_policies: Vec<&str> = v
+        .get("inheritedMetaPolicies")
+        .and_then(|x| x.as_array())
+        .map(|a| a.iter().filter_map(|s| s.as_str()).collect())
+        .unwrap_or_default();
+    if csp_hdr.trim().is_empty()
+        && csp_ro_hdr.trim().is_empty()
+        && meta_policies.is_empty()
+        && inherited_meta_policies.is_empty()
+    {
         return String::new();
     }
+
+    let doc_url_s = v.get("docUrl").and_then(|x| x.as_str()).unwrap_or("");
+    let own_doc_url_s = v.get("ownDocUrl").and_then(|x| x.as_str()).unwrap_or("");
+    let own_is_opaque_data =
+        own_doc_url_s.len() >= 5 && own_doc_url_s.as_bytes()[..5].eq_ignore_ascii_case(b"data:");
 
     let mut list = super::CspPolicyList::default();
     if !csp_hdr.trim().is_empty() {
@@ -875,17 +889,31 @@ pub fn check_iframe_csp_json(payload_json: &str) -> String {
     if !csp_ro_hdr.trim().is_empty() {
         list.add_report_only_header_value(csp_ro_hdr);
     }
-    for mp in meta_policies {
+    for mp in &inherited_meta_policies {
         if !mp.trim().is_empty() {
             list.add_meta_content(mp);
         }
     }
-    if list.is_empty() {
+    let mut own_list = super::CspPolicyList::default();
+    for mp in &meta_policies {
+        if !mp.trim().is_empty() {
+            if own_is_opaque_data {
+                own_list.add_meta_content(mp);
+            } else {
+                list.add_meta_content(mp);
+            }
+        }
+    }
+    if list.is_empty() && own_list.is_empty() {
         return String::new();
     }
 
-    let doc_url_s = v.get("docUrl").and_then(|x| x.as_str()).unwrap_or("");
     let doc_url = Url::parse(doc_url_s).ok();
+    let own_doc_url = if own_is_opaque_data {
+        Url::parse(own_doc_url_s).ok()
+    } else {
+        None
+    };
     let kind = v.get("kind").and_then(|x| x.as_str()).unwrap_or("script");
     if kind == "sandbox-check" {
         let blocks = csp_hdr.split(',').any(|pol| {
@@ -913,75 +941,108 @@ pub fn check_iframe_csp_json(payload_json: &str) -> String {
     let line_num = v.get("lineNumber").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
     let col_num = v.get("columnNumber").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
 
-    let ctx = super::ViolationCtx {
-        doc_url: doc_url.as_ref(),
-        doc_uri: doc_url_s,
-        referrer: "",
-        source_file,
-        line: line_num,
-        col: col_num,
-    };
     let mut url_hash_str = String::new();
     let mut extra_tt_flags: Option<(bool, bool)> = None;
 
-    let allowed = if kind == "tt-policy" {
-        let pname = v.get("policyName").and_then(|x| x.as_str()).unwrap_or("");
-        let is_dup = v
-            .get("isDuplicate")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(false);
-        list.check_tt_policy_create(ctx, pname, is_dup)
-    } else if kind == "tt-sink" {
-        let (enf, ro) = list.tt_sink_flags();
-        extra_tt_flags = Some((enf, ro));
-        let record = v
-            .get("recordViolation")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(false);
-        if record && (enf || ro) {
-            let sink_name = v.get("sinkName").and_then(|x| x.as_str()).unwrap_or("");
-            let sample = v.get("sample").and_then(|x| x.as_str()).unwrap_or("");
-            list.record_tt_sink_violation(ctx, sink_name, sample)
-        } else {
-            !enf
+    let eval_one = |pl: &mut super::CspPolicyList,
+                    du: Option<&Url>,
+                    du_s: &str,
+                    url_hash_out: &mut String,
+                    tt_flags_out: &mut Option<(bool, bool)>|
+     -> bool {
+        if pl.is_empty() {
+            return true;
         }
-    } else if kind == "eval" {
-        let is_ts = v
-            .get("isTrustedScript")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(false);
-        list.check_eval_and_record(ctx, false, is_ts, inline_code)
-    } else if is_inline {
-        list.check_inline_and_record(ctx, kind, inline_code, nonce)
-    } else if let Ok(target) = Url::parse(target_url_s) {
-        if matches!(kind, "script" | "script-dynamic" | "script-elem" | "worker") {
-            if !raw_src.is_empty() || !integrity_s.is_empty() {
-                list.record_script_meta(
-                    target.as_str().to_string(),
-                    integrity_s.to_string(),
-                    raw_src.to_string(),
-                );
-            }
-            let hash_input = if !raw_src.is_empty() {
-                raw_src
+        let ctx = super::ViolationCtx {
+            doc_url: du,
+            doc_uri: du_s,
+            referrer: "",
+            source_file,
+            line: line_num,
+            col: col_num,
+        };
+        if kind == "tt-policy" {
+            let pname = v.get("policyName").and_then(|x| x.as_str()).unwrap_or("");
+            let is_dup = v
+                .get("isDuplicate")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            pl.check_tt_policy_create(ctx, pname, is_dup)
+        } else if kind == "tt-sink" {
+            let (enf, ro) = pl.tt_sink_flags();
+            let (prev_enf, prev_ro) = tt_flags_out.unwrap_or((false, false));
+            *tt_flags_out = Some((prev_enf || enf, prev_ro || ro));
+            let record = v
+                .get("recordViolation")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            if record && (enf || ro) {
+                let sink_name = v.get("sinkName").and_then(|x| x.as_str()).unwrap_or("");
+                let sample = v.get("sample").and_then(|x| x.as_str()).unwrap_or("");
+                pl.record_tt_sink_violation(ctx, sink_name, sample)
             } else {
-                target_url_s
-            };
-            let hash_no_frag = hash_input.split('#').next().unwrap_or(hash_input);
-            if matches!(target.scheme(), "http" | "https") && !hash_no_frag.is_empty() {
-                url_hash_str = format!(
-                    "url-sha256-{}",
-                    STANDARD.encode(HashAlgo::Sha256.digest(hash_no_frag.as_bytes()))
-                );
+                !enf
             }
+        } else if kind == "wasm-eval" {
+            pl.check_eval_and_record(ctx, true, false, "")
+        } else if kind == "eval" {
+            let is_ts = v
+                .get("isTrustedScript")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            pl.check_eval_and_record(ctx, false, is_ts, inline_code)
+        } else if is_inline {
+            pl.check_inline_and_record(ctx, kind, inline_code, nonce)
+        } else if let Ok(target) = Url::parse(target_url_s) {
+            if matches!(kind, "script" | "script-dynamic" | "script-elem" | "worker") {
+                if !raw_src.is_empty() || !integrity_s.is_empty() {
+                    pl.record_script_meta(
+                        target.as_str().to_string(),
+                        integrity_s.to_string(),
+                        raw_src.to_string(),
+                    );
+                }
+                let hash_input = if !raw_src.is_empty() {
+                    raw_src
+                } else {
+                    target_url_s
+                };
+                let hash_no_frag = hash_input.split('#').next().unwrap_or(hash_input);
+                if url_hash_out.is_empty()
+                    && matches!(target.scheme(), "http" | "https")
+                    && !hash_no_frag.is_empty()
+                {
+                    *url_hash_out = format!(
+                        "url-sha256-{}",
+                        STANDARD.encode(HashAlgo::Sha256.digest(hash_no_frag.as_bytes()))
+                    );
+                }
+            }
+            pl.check_url_and_record(ctx, kind, &target, nonce, false)
+        } else {
+            true
         }
-        list.check_url_and_record(ctx, kind, &target, nonce, false)
-    } else {
-        true
     };
 
-    let violations: Vec<serde_json::Value> = list
-        .take_violations()
+    let allowed_main = eval_one(
+        &mut list,
+        doc_url.as_ref(),
+        doc_url_s,
+        &mut url_hash_str,
+        &mut extra_tt_flags,
+    );
+    let allowed_own = eval_one(
+        &mut own_list,
+        own_doc_url.as_ref(),
+        own_doc_url_s,
+        &mut url_hash_str,
+        &mut extra_tt_flags,
+    );
+    let allowed = allowed_main && allowed_own;
+
+    let mut raw_viols = list.take_violations();
+    raw_viols.extend(own_list.take_violations());
+    let violations: Vec<serde_json::Value> = raw_viols
         .into_iter()
         .map(|qv| {
             serde_json::json!({

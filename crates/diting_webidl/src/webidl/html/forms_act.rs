@@ -1067,6 +1067,15 @@ webidl_cb!(fn cb_post_click_activation(scope, global, args, mut rv) {
                                 }
                             }
                         } else {
+                            let ini_win = prop_obj(scope, a, "ownerDocument")
+                                .and_then(|d| prop_obj(scope, d, "defaultView"))
+                                .unwrap_or_else(|| Local::new(scope, global));
+                            crate::webidl::html::htmlelem_core::def_own_hidden(
+                                scope,
+                                iframe_el,
+                                "_ditingNavInitiatorWin",
+                                ini_win.into(),
+                            );
                             let res_v = v8_str(scope, &resolved);
                             let tr = v8::Boolean::new(scope, true);
                             let _ = priv_call(

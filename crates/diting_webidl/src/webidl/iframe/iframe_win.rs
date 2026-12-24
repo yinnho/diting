@@ -10,7 +10,7 @@ use super::iframe_win_native::{
 use crate::webidl::core::v8_helpers::{def_hidden_fn, rv_opt};
 use crate::webidl::core::v8_util::{
     as_arr, as_fn, as_obj, idx_fn, idx_i32, idx_obj, priv_get_arr, priv_get_obj, priv_set,
-    prop_arr, prop_fn, prop_obj, set_prop_bool, set_prop_i32, set_prop_str, webidl_cb,
+    prop_arr, prop_bool, prop_fn, prop_obj, set_prop_bool, set_prop_i32, set_prop_str, webidl_cb,
 };
 use crate::webidl::core::value_families::{build_iface, call_method, seal_iface};
 use crate::webidl::dom::dom_shims_core::install_hidden_val;
@@ -336,21 +336,45 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
         let po = super::iframe_nav::window_origin(scope, global, Some(raw_parent_win), "");
         !this_origin.is_empty() && this_origin != "null" && this_origin == po
     };
-    let top_val: Local<v8::Value> = if same_origin_with_top {
+    let parent_el_opt = super::iframe_nav::frame_el_of_win(scope, raw_parent_win);
+    let parent_is_aux_tree = !parent_is_top
+        && (prop_bool(scope, raw_parent_win, "__ditingAuxPopup")
+            || parent_el_opt.is_some_and(|pe| prop_bool(scope, pe, "_isAuxPopup"))
+            || prop_obj(scope, raw_parent_win, "top")
+                .is_some_and(|t| prop_bool(scope, t, "__ditingAuxPopup")));
+    let parent_face_opt = (!parent_is_top)
+        .then(|| {
+            parent_el_opt
+                .and_then(|pe| super::iframe_proxy::frame_window_face_for(scope, global, pe))
+        })
+        .flatten();
+    let parent_val: Local<v8::Value> = if parent_is_top {
+        if same_origin_with_top {
+            global.into()
+        } else {
+            super::iframe_proxy::top_xo_window_proxy(scope, global)
+                .unwrap_or_else(|| global.into())
+        }
+    } else if same_origin_with_parent {
+        parent_face_opt.unwrap_or_else(|| raw_parent_win.into())
+    } else {
+        super::iframe_proxy::ensure_xo_window_proxy(scope, global, parent_el_opt, raw_parent_win)
+            .unwrap_or_else(|| raw_parent_win.into())
+    };
+    let top_val: Local<v8::Value> = if parent_is_aux_tree {
+        if prop_bool(scope, raw_parent_win, "__ditingAuxPopup")
+            || parent_el_opt.is_some_and(|pe| prop_bool(scope, pe, "_isAuxPopup"))
+        {
+            parent_val
+        } else {
+            get_prop(scope, raw_parent_win, "top").unwrap_or(parent_val)
+        }
+    } else if same_origin_with_top {
         global.into()
     } else {
         super::iframe_proxy::top_xo_window_proxy(scope, global).unwrap_or_else(|| global.into())
     };
     set_prop(scope, this, "top", top_val);
-    let parent_val: Local<v8::Value> = if parent_is_top {
-        top_val
-    } else if same_origin_with_parent {
-        raw_parent_win.into()
-    } else {
-        let parent_el = super::iframe_nav::frame_el_of_win(scope, raw_parent_win);
-        super::iframe_proxy::ensure_xo_window_proxy(scope, global, parent_el, raw_parent_win)
-            .unwrap_or_else(|| raw_parent_win.into())
-    };
     set_prop(scope, this, "parent", parent_val);
     set_prop(scope, this, "window", this.into());
     set_prop(scope, this, "frames", this.into());

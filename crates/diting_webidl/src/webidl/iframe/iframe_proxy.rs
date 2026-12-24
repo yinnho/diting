@@ -431,6 +431,14 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
                 }
             }
             1 => {
+                if prop_str.as_deref() == Some("location") {
+                    if let Some(loc) = prop_obj(scope, cur_win, "location") {
+                        let hk = crate::webidl::fetch::blob_form::v8_str(scope, "href");
+                        let ok = loc.set(scope, hk.into(), args.get(2)).unwrap_or(false);
+                        rv.set_bool(ok);
+                        return None;
+                    }
+                }
                 let ok = t.set(scope, prop, args.get(2)).unwrap_or(false);
                 rv.set_bool(ok);
             }
@@ -657,6 +665,24 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
                                             .or_else(|| get_prop(scope, fe, "contentWindow"))
                                     });
                                 if let Some(cw) = child_w {
+                                    if let (Some(cw_obj), Some(inc)) = (
+                                        as_obj(cw),
+                                        super::iframe_nav::active_incumbent_window(scope, global),
+                                    ) {
+                                        let target_win = unwrap_window_proxy_el(scope, global, cw_obj)
+                                            .and_then(|fe| prop_obj(scope, fe, "_iframeWin"))
+                                            .unwrap_or(cw_obj);
+                                        if target_win.strict_equals(inc.into()) {
+                                            if let Some(cg) =
+                                                super::iframe_context::existing_child_global_for_win(
+                                                    scope, inc,
+                                                )
+                                            {
+                                                rv.set(cg.into());
+                                                return None;
+                                            }
+                                        }
+                                    }
                                     rv.set(cw);
                                     return None;
                                 }

@@ -22,13 +22,14 @@ use crate::webidl::finalize::finalize_window::{
     alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
 };
 use crate::webidl::worker::worker_core::call_method;
-pub use extra::parse_reporting_endpoints;
 pub(crate) use extra::{
-    append_iframe_meta_csp, check_iframe_script_attr_csp, check_iframe_subresource_csp,
-    check_iframe_timer_csp, check_object_or_embed_fetch_response, check_shadow_style_el_csp,
-    consume_prechecked_img_csp, copy_cloned_cssom_descendants, init_iframe_csp_for_el,
+    append_iframe_meta_csp, capture_blob_csp_for_url, check_iframe_script_attr_csp,
+    check_iframe_subresource_csp, check_iframe_timer_csp, check_iframe_wasm_eval_csp,
+    check_object_or_embed_fetch_response, check_shadow_style_el_csp, consume_prechecked_img_csp,
+    copy_cloned_cssom_descendants, init_iframe_csp_for_el,
     is_same_doc_fragment_nav as is_same_doc_fragment_nav_pub, scan_shadow_root_csp,
 };
+pub use extra::{lookup_blob_csp_snapshot, parse_reporting_endpoints, BlobCspSnapshot};
 use v8::{Local, Name, PropertyAttribute};
 
 const PRIV_CSP_BODY: &str = "diting:csp_report_body";

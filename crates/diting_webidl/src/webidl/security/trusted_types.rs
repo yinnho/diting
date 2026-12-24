@@ -1139,10 +1139,12 @@ fn evaluate_iframe_codegen<'s>(
     if !is_ts_source {
         let csp_s = prop_str(scope, iframe_csp, "csp").unwrap_or_default();
         let csp_ro_s = prop_str(scope, iframe_csp, "cspRo").unwrap_or_default();
-        let has_meta = prop_obj(scope, iframe_csp, "metaPolicies")
-            .and_then(|m| get_prop(scope, m, "length"))
-            .and_then(|v| v.uint32_value(scope))
-            .is_some_and(|n| n > 0);
+        let has_meta = ["metaPolicies", "inheritedMetaPolicies"].iter().any(|k| {
+            prop_obj(scope, iframe_csp, k)
+                .and_then(|m| get_prop(scope, m, "length"))
+                .and_then(|v| v.uint32_value(scope))
+                .is_some_and(|n| n > 0)
+        });
         if csp_s.is_empty() && csp_ro_s.is_empty() && !has_meta {
             return allow_as_is();
         }

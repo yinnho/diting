@@ -26,13 +26,13 @@ use crate::webidl::svg::svg_values::svg_throw_type;
 use super::popup_opener::{
     cb_install_popup_opener, cb_popup_opener_ls_get, cb_popup_opener_noop, cb_popup_opener_postmsg,
     cb_popup_opener_ss_get, cb_popup_opener_ss_len, cb_popup_opener_ss_method,
-    cb_seed_popup_session,
+    cb_seed_popup_expandos, cb_seed_popup_session,
 };
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_install_popup_opener, cb_popup_opener_ls_get, cb_popup_opener_noop,
     cb_popup_opener_postmsg, cb_popup_opener_ss_get, cb_popup_opener_ss_len,
-    cb_popup_opener_ss_method, cb_seed_popup_session,
+    cb_popup_opener_ss_method, cb_seed_popup_expandos, cb_seed_popup_session,
     cb_scrollbar_hit, cb_iframe_host_geom, cb_is_scroll_container, cb_emit_cdp_event,
     cb_emit_cdp_event_cap, cb_mint_cdp_emitter, cb_emit_cdp_json_cap, cb_mint_cdp_json_emitter,
     cb_popup_wire_encode_cap, cb_popup_wire_decode_cap, cb_mint_popup_wire,
@@ -1067,6 +1067,15 @@ pub fn install_bootstrap(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
         None,
     ) {
         cdp_ns_set(scope, global, "seedPopupSessionStorage", ps.into());
+    }
+    if let Some(pe) = make_native_fn(
+        scope,
+        cb_seed_popup_expandos,
+        "seedPopupWindowExpandos",
+        2,
+        None,
+    ) {
+        cdp_ns_set(scope, global, "seedPopupWindowExpandos", pe.into());
     }
 
     // __def, __hideOwn, __accPrivs, __acc, __accRo, _domDeferred, __ditingReorderProto

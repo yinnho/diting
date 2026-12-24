@@ -18,6 +18,7 @@ pub(super) async fn open_popup_target(
     background: bool,
     opener_origin: String,
     session_snapshot: Vec<(String, String)>,
+    window_expandos: Vec<(String, String)>,
     post_method: Option<String>,
     post_body: Option<String>,
     initiator_url: Option<String>,
@@ -134,6 +135,23 @@ pub(super) async fn open_popup_target(
             op: crate::session::PageOp::AddInitScript {
                 identifier: "__diting_popup_session_seed".to_string(),
                 source: seed_src,
+                run_immediately: false,
+            },
+            reply,
+        })
+        .await;
+    }
+
+    if !noopener && !opener_origin.is_empty() && !window_expandos.is_empty() {
+        let orig_lit = serde_json::to_string(&opener_origin).unwrap_or_else(|_| "\"\"".into());
+        let entries_lit = serde_json::to_string(&window_expandos).unwrap_or_else(|_| "[]".into());
+        let exp_src = format!(
+            "globalThis.__diting_cdp && typeof globalThis.__diting_cdp.seedPopupWindowExpandos === 'function' && globalThis.__diting_cdp.seedPopupWindowExpandos({orig_lit}, {entries_lit});"
+        );
+        let _ = send_command(&engine, |reply| SessionCommand::Page {
+            op: crate::session::PageOp::AddInitScript {
+                identifier: "__diting_popup_expandos_seed".to_string(),
+                source: exp_src,
                 run_immediately: false,
             },
             reply,

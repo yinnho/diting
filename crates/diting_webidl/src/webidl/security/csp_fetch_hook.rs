@@ -588,7 +588,8 @@ webidl_cb!(fn cb_op_fetch_url_wrap(scope, global, args, mut rv) {
         if let Some(ic) = iframe_csp {
             let has_ic = !truthy_str(scope, ic, "csp").is_empty()
                 || !truthy_str(scope, ic, "cspRo").is_empty()
-                || prop_arr(scope, ic, "metaPolicies").is_some_and(|a| a.length() > 0);
+                || prop_arr(scope, ic, "metaPolicies").is_some_and(|a| a.length() > 0)
+                || prop_arr(scope, ic, "inheritedMetaPolicies").is_some_and(|a| a.length() > 0);
             if has_ic {
                 let raw_src = {
                     let r = truthy_str(scope, em, "rawSrc");
@@ -945,12 +946,17 @@ pub(super) fn eval_iframe_csp_action<'s>(
     let Some(ic) = iframe_csp_opt else {
         return empty_res(scope, false);
     };
-    let (csp, csp_ro, meta_arr) = (
+    let (csp, csp_ro, meta_arr, inh_meta_arr) = (
         truthy_str(scope, ic, "csp"),
         truthy_str(scope, ic, "cspRo"),
         prop_arr(scope, ic, "metaPolicies"),
+        prop_arr(scope, ic, "inheritedMetaPolicies"),
     );
-    if csp.is_empty() && csp_ro.is_empty() && !meta_arr.is_some_and(|a| a.length() > 0) {
+    if csp.is_empty()
+        && csp_ro.is_empty()
+        && !meta_arr.is_some_and(|a| a.length() > 0)
+        && !inh_meta_arr.is_some_and(|a| a.length() > 0)
+    {
         return empty_res(scope, false);
     }
     let doc_url = [
@@ -965,6 +971,7 @@ pub(super) fn eval_iframe_csp_action<'s>(
     .into_iter()
     .find(|s| !s.is_empty())
     .unwrap_or_default();
+    let own_doc_url = truthy_str(scope, ic, "ownDocUrl");
 
     let req = v8::Object::new(scope);
     set_prop_str(scope, req, "csp", &csp);
@@ -973,7 +980,13 @@ pub(super) fn eval_iframe_csp_action<'s>(
         .map(Into::into)
         .unwrap_or_else(|| v8::Array::new(scope, 0).into());
     set_prop(scope, req, "metaPolicies", mp_val);
+    if let Some(im) = inh_meta_arr.filter(|a| a.length() > 0) {
+        set_prop(scope, req, "inheritedMetaPolicies", im.into());
+    }
     set_prop_str(scope, req, "docUrl", &doc_url);
+    if !own_doc_url.is_empty() {
+        set_prop_str(scope, req, "ownDocUrl", &own_doc_url);
+    }
     if payload.is_object() && !payload.is_null() {
         if let Some(oc) = prop_obj(scope, global, "Object") {
             let _ = call_method(scope, oc, "assign", &[req.into(), payload]);

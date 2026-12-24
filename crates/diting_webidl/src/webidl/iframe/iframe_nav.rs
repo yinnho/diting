@@ -101,6 +101,55 @@ pub(crate) fn active_incumbent_window<'s>(
         .and_then(as_obj)
 }
 
+/// Resolve the calling script's window for navigation initiator CSP inheritance
+/// (HTML §8.1.7.3): inspects the top JS stack frame's script URL first so a
+/// helper defined in the parent window (`parent.navigate_test_iframe()`) maps
+/// to the parent window even when invoked from a child iframe.
+pub(crate) fn resolve_script_caller_window<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Local<'s, v8::Object> {
+    let top_script = v8::StackTrace::current_stack_trace(scope, 4)
+        .and_then(|st| {
+            (st.get_frame_count() > 0)
+                .then(|| st.get_frame(scope, 0))
+                .flatten()
+        })
+        .and_then(|f| f.get_script_name(scope))
+        .map(|s| s.to_rust_string_lossy(scope))
+        .filter(|s| !s.is_empty() && !s.starts_with('<'));
+    if let Some(sname) = top_script {
+        let s_base = sname.split('#').next().unwrap_or(&sname);
+        let top_href = prop_obj(scope, global, "location")
+            .and_then(|l| get_prop(scope, l, "href"))
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        if !top_href.is_empty() && top_href.split('#').next().unwrap_or(&top_href) == s_base {
+            return Local::new(scope, global);
+        }
+        if let Some(doc) = prop_obj(scope, global, "document") {
+            let sel = v8_str(scope, "iframe,frame");
+            if let Some(list) =
+                call_method(scope, doc, "querySelectorAll", &[sel.into()]).and_then(as_obj)
+            {
+                let len = prop_u32(scope, list, "length").unwrap_or(0);
+                for i in 0..len {
+                    if let Some(fe) = idx_obj(scope, list, i) {
+                        if let Some(iw) = prop_obj(scope, fe, "_iframeWin") {
+                            let iu = prop_str(scope, iw, "_url").unwrap_or_default();
+                            if !iu.is_empty() && iu.split('#').next().unwrap_or(&iu) == s_base {
+                                return iw;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    active_incumbent_window(scope, global).unwrap_or_else(|| Local::new(scope, global))
+}
+
 pub(crate) fn swap_incumbent_window<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -510,6 +559,13 @@ pub(crate) fn frame_loc_navigate(
             // Resource Timing §4.5: child-initiated self-navigations must NOT
             // mutate the container's `src` attribute nor emit a parent RT entry.
             set_prop_bool(scope, el, "_ditingSuppressNextRt", true);
+            let ini_win = resolve_script_caller_window(scope, global);
+            crate::webidl::html::htmlelem_core::def_own_hidden(
+                scope,
+                el,
+                "_ditingNavInitiatorWin",
+                ini_win.into(),
+            );
             let nv = v8_str(scope, &next);
             let tr = v8::Boolean::new(scope, true);
             let _ = priv_call(
@@ -822,6 +878,92 @@ fn hist_sync_url(scope: &mut v8::PinScope<'_, '_>, win: Local<'_, v8::Object>, u
     }
 }
 
+/// HTML §7.4.2.2 same-document fragment navigation for `iframe.src = cur + "#hash"`:
+/// keeps the existing Window/Document intact, pushes a same-document history entry,
+/// and dispatches `popstate` + `hashchange` on the iframe window.
+pub(crate) fn try_iframe_same_doc_hash_nav(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    cur_u: &str,
+    full_url: &str,
+) -> bool {
+    if cur_u.is_empty()
+        || cur_u == full_url
+        || !full_url.contains('#')
+        || prop_bool(scope, el, "_iframeBlocked")
+    {
+        return false;
+    }
+    let cur_base = cur_u.split('#').next().unwrap_or("");
+    let next_base = full_url.split('#').next().unwrap_or("");
+    if cur_base.is_empty() || cur_base != next_base {
+        return false;
+    }
+    let Some(win) = prop_obj(scope, el, "_iframeWin") else {
+        return false;
+    };
+    let fu_v = v8_str(scope, full_url);
+    crate::webidl::html::htmlelem_core::def_own_hidden(scope, el, "_iframeLoadUrl", fu_v.into());
+    hist_sync_url(scope, win, full_url);
+    if let Some(hist) = prop_obj(scope, win, "history") {
+        if let Some(hst) = frame_hist_state(scope, hist) {
+            if let Some(stack) = prop_arr(scope, hst, "stack") {
+                let idx = prop_u32(scope, hst, "idx").unwrap_or(0);
+                let cur_doc_id = idx_obj(scope, stack, idx)
+                    .and_then(|e| prop_i32(scope, e, "docId"))
+                    .unwrap_or(1);
+                let entry = v8::Object::new(scope);
+                let nl = v8::null(scope);
+                set_prop(scope, entry, "state", nl.into());
+                set_prop(scope, entry, "url", fu_v.into());
+                set_prop_i32(scope, entry, "docId", cur_doc_id);
+                let new_len = v8::Integer::new_from_unsigned(scope, idx + 1);
+                set_prop(scope, stack.into(), "length", new_len.into());
+                let _ = call_method(scope, stack.into(), "push", &[entry.into()]);
+                let next_idx =
+                    v8::Integer::new_from_unsigned(scope, stack.length().saturating_sub(1));
+                set_prop(scope, hst, "idx", next_idx.into());
+            }
+        }
+    }
+    if let Some(idoc) = prop_obj(scope, win, "document") {
+        crate::webidl::window::window_shims::loc_scroll_to_fragment_on(
+            scope, global, idoc, full_url, true,
+        );
+    }
+    let win_et = super::iframe_proxy::event_target_for_iframe_win(scope, global, win);
+    let saved_inc = swap_incumbent_window(scope, global, win.into());
+    {
+        v8::tc_scope!(let tc, scope);
+        if let Some(ps_ctor) = prop_fn(tc, global, "PopStateEvent") {
+            let ty = v8_str(tc, "popstate");
+            let init = v8::Object::new(tc);
+            let nl = v8::null(tc);
+            set_prop(tc, init, "state", nl.into());
+            if let Some(ev) = ps_ctor.new_instance(tc, &[ty.into(), init.into()]) {
+                let _ = call_method(tc, win_et, "dispatchEvent", &[ev.into()]);
+            }
+        }
+        if let Some(hc_ctor) = prop_fn(tc, global, "HashChangeEvent") {
+            let ty = v8_str(tc, "hashchange");
+            let init = v8::Object::new(tc);
+            let ou = v8_str(tc, cur_u);
+            let nu = v8_str(tc, full_url);
+            set_prop(tc, init, "oldURL", ou.into());
+            set_prop(tc, init, "newURL", nu.into());
+            if let Some(ev) = hc_ctor.new_instance(tc, &[ty.into(), init.into()]) {
+                let _ = call_method(tc, win_et, "dispatchEvent", &[ev.into()]);
+            }
+        }
+        if tc.has_caught() {
+            tc.reset();
+        }
+    }
+    restore_incumbent_window(scope, global, saved_inc);
+    true
+}
+
 pub(crate) fn exec_frame_hist_method<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
@@ -1065,8 +1207,16 @@ webidl_cb!(fn cb_frame_hist_method(scope, global, args) -> Option<()> {
             .map(|v| v.to_rust_string_lossy(scope));
         let saved_csp = idx_obj(scope, cfg, 5);
         set_prop_bool(scope, fe, "_ditingHistTraversing", true);
-        if let Some(sc) = saved_csp {
-            set_prop(scope, fe, "_ditingRestoredIframeCsp", sc.into());
+        let is_local_target = saved_srcdoc.is_some()
+            || target_url.is_empty()
+            || target_url == "about:blank"
+            || target_url == "about:srcdoc"
+            || target_url.starts_with("blob:")
+            || target_url.starts_with("data:");
+        if is_local_target {
+            if let Some(sc) = saved_csp {
+                set_prop(scope, fe, "_ditingRestoredIframeCsp", sc.into());
+            }
         }
         if let Some(sd) = saved_srcdoc {
             let cur_seq = get_prop(scope, fe, "_iframeLoadSeq")
@@ -1102,6 +1252,14 @@ webidl_cb!(fn cb_frame_hist_method(scope, global, args) -> Option<()> {
             let _ = call_global(scope, global, "_runSrcdocScripts", &[fe.into(), seq_v.into()]);
         } else {
             set_prop_bool(scope, fe, "_ditingSuppressNextRt", true);
+            if !is_local_target {
+                crate::webidl::security::csp_report::record_pending_iframe_csp(
+                    scope,
+                    global,
+                    fe,
+                    &target_url,
+                );
+            }
             crate::webidl::html::htmlelem_iframe::load_iframe_src_impl(
                 scope,
                 global,

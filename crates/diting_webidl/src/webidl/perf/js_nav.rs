@@ -56,7 +56,12 @@ pub(crate) fn is_js_url(raw: &str) -> bool {
 }
 
 fn is_connected(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
+    if prop_bool(scope, el, "_isAuxPopup") {
+        return !prop_obj(scope, el, "_cdpPopupHandle")
+            .is_some_and(|h| prop_bool(scope, h, "closed"));
+    }
     prop_bool(scope, el, "isConnected")
+        || crate::webidl::html::htmlelem_form_iframe::in_iframe_doc(scope, el)
 }
 
 pub(crate) fn queue_js_nav(
@@ -287,16 +292,25 @@ fn eval_in_iframe(
         .or_else(|| prop_obj(scope, iframe_el, "contentWindow"));
     let cdoc = prop_obj(scope, iframe_el, "_iframeDoc")
         .or_else(|| prop_obj(scope, iframe_el, "contentDocument"));
-    // Stamp inherited CSP onto the iframe window & document BEFORE executing
-    // `javascript:` code or writing its return HTML so nested `eval`/`Function`,
-    // WebAssembly, Trusted Types, and injected `<script>`s are all enforced.
-    if let Some(d) = cdoc {
-        stamp_inherited_csp(scope, global, d);
+    // Preserve the target document's own Policy Container when already set
+    // (HTML §7.4.2 / CSP3: evaluating a `javascript:` URL keeps the target's
+    // own CSP across string-result document replacement). Only seed inherited
+    // CSP if the target has none yet.
+    let existing_csp = cdoc
+        .and_then(|d| prop_obj(scope, d, "__diting_iframeCsp"))
+        .or_else(|| cwin.and_then(|w| prop_obj(scope, w, "__diting_iframeCsp")));
+    if existing_csp.is_none() {
+        if let Some(d) = cdoc {
+            stamp_inherited_csp(scope, global, d);
+        }
+        if let Some(cw) = cwin {
+            stamp_inherited_csp(scope, global, cw);
+        }
+        crate::webidl::security::csp_report::init_iframe_csp_for_el(scope, global, iframe_el);
     }
-    if let Some(cw) = cwin {
-        stamp_inherited_csp(scope, global, cw);
-    }
-    crate::webidl::security::csp_report::init_iframe_csp_for_el(scope, global, iframe_el);
+    let preserved_csp = prop_obj(scope, iframe_el, "_iframeDoc")
+        .and_then(|d| prop_obj(scope, d, "__diting_iframeCsp"))
+        .or(existing_csp);
     let str_res = if let Some(cw) = cwin {
         v8::tc_scope!(let tc, scope);
         let res = crate::webidl::iframe::iframe_proxy::exec_script_in_iframe_window(
@@ -317,20 +331,36 @@ fn eval_in_iframe(
             .or_else(|| prop_obj(scope, iframe_el, "contentDocument"))
         {
             crate::webidl::dom::webmcp_api::on_iframe_doc_replaced(scope, global, d);
-            stamp_inherited_csp(scope, global, d);
+            if preserved_csp.is_none() {
+                stamp_inherited_csp(scope, global, d);
+            }
             v8::tc_scope!(let tc, scope);
             crate::webidl::security::trusted_types::with_skip_attr_tt_check(|| {
                 let _ = call_method(tc, d, "open", &[]);
+                if let Some(pc) = preserved_csp {
+                    set_prop(tc, d, "__diting_iframeCsp", pc.into());
+                    if let Some(cw) = cwin {
+                        set_prop(tc, cw, "__diting_iframeCsp", pc.into());
+                    }
+                }
                 let hv = v8_str(tc, &html);
                 let _ = call_method(tc, d, "write", &[hv.into()]);
                 let _ = call_method(tc, d, "close", &[]);
             });
             crate::webidl::core::v8_util::tc_reset_safe!(tc);
-            stamp_inherited_csp(tc, global, d);
+            if let Some(pc) = preserved_csp {
+                set_prop(tc, d, "__diting_iframeCsp", pc.into());
+            } else {
+                stamp_inherited_csp(tc, global, d);
+            }
         }
     }
     if let Some(cw) = cwin {
-        stamp_inherited_csp(scope, global, cw);
+        if let Some(pc) = preserved_csp {
+            set_prop(scope, cw, "__diting_iframeCsp", pc.into());
+        } else {
+            stamp_inherited_csp(scope, global, cw);
+        }
     }
     if !is_aux && is_connected(scope, iframe_el) {
         if let Some(ev_ctor) = prop_fn(scope, global, "Event") {
@@ -583,6 +613,52 @@ webidl_cb!(fn cb_js_nav_microtask(scope, global, args) -> Option<()> {
         }
     }
 
+    // 2b. Target browsing context's own CSP `"navigation"` check when the
+    // initiator differs from the target (e.g., parent navigating child iframe
+    // or opened popup to a `javascript:` URL).
+    if target_kind == TARGET_IFRAME {
+        if let Some(el) = target_obj {
+            let tgt_doc = prop_obj(scope, el, "_iframeDoc");
+            let tgt_win = prop_obj(scope, el, "_iframeWin");
+            let same_as_initiator = inc_win
+                .zip(tgt_win)
+                .is_some_and(|(iw, tw)| iw.strict_equals(tw.into()));
+            if !same_as_initiator {
+                if let Some(tgt_csp) = tgt_doc
+                    .and_then(|d| prop_obj(scope, d, "__diting_iframeCsp"))
+                    .or_else(|| tgt_win.and_then(|w| prop_obj(scope, w, "__diting_iframeCsp")))
+                {
+                    let doc_obj = tgt_doc.or(tgt_win).unwrap_or(el);
+                    let win_obj = tgt_win.unwrap_or(doc_obj);
+                    let full_sample = format!("javascript:{final_body}");
+                    let nav_opts = v8::Object::new(scope);
+                    let nk = v8_str(scope, "navigation");
+                    let tv = v8::Boolean::new(scope, true);
+                    let ic = v8_str(scope, &full_sample);
+                    let sf = v8_str(scope, &file);
+                    let ln = v8::Integer::new_from_unsigned(scope, line);
+                    let cn = v8::Integer::new_from_unsigned(scope, col);
+                    set_prop(scope, nav_opts, "kind", nk.into());
+                    set_prop(scope, nav_opts, "isInline", tv.into());
+                    set_prop(scope, nav_opts, "inlineCode", ic.into());
+                    set_prop(scope, nav_opts, "sourceFile", sf.into());
+                    set_prop(scope, nav_opts, "lineNumber", ln.into());
+                    set_prop(scope, nav_opts, "columnNumber", cn.into());
+                    if let Some(nav_res) = eval_iframe_csp_action(
+                        scope, global, tgt_csp, doc_obj, win_obj, doc_obj, nav_opts,
+                    ) {
+                        queue_iframe_csp_violations(
+                            scope, global, doc_obj, win_obj, doc_obj, nav_res,
+                        );
+                        if prop_bool(scope, nav_res, "blocked") {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 3. Evaluate decoded script body in target browsing context.
     match target_kind {
         TARGET_BLANK_OPENER => {
@@ -661,6 +737,24 @@ fn resolve_named_iframe<'s>(
             .unwrap_or_default();
         if fnm == name {
             return Some(f);
+        }
+    }
+    if let Some(np_map) =
+        crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:namedPopups")
+            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+    {
+        let nk = v8_str(scope, name);
+        if let Some(np) = np_map.get(scope, nk.into()).and_then(as_obj) {
+            if !prop_bool(scope, np, "closed") {
+                if let Some(aux) = prop_obj(scope, np, "_ditingAuxEl") {
+                    return Some(aux);
+                }
+                if let Some(aux) =
+                    crate::webidl::iframe::iframe_proxy::unwrap_window_proxy_el(scope, global, np)
+                {
+                    return Some(aux);
+                }
+            }
         }
     }
     None

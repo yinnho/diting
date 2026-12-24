@@ -4,8 +4,8 @@
 
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, idx_arr, idx_bool, idx_i32, idx_obj, idx_str_lossy, idx_u32, priv_call,
-    priv_get, priv_set, prop_bool, prop_fn, prop_obj, prop_str, prop_u32, set_prop_bool,
-    set_prop_str,
+    priv_get, priv_set, prop_arr, prop_bool, prop_fn, prop_i32, prop_obj, prop_str, prop_u32,
+    set_prop_bool, set_prop_str,
 };
 use v8::{self, Local};
 
@@ -96,6 +96,20 @@ fn dispatch_frame_event(
     if let Some(ev) = ev_ctor.new_instance(tc, &[ty.into(), init.into()]) {
         let _ = call_method(tc, target, "dispatchEvent", &[ev.into()]);
     }
+}
+
+pub(crate) fn synthesize_image_doc_html(ct_essence: &str, fin_url: &str) -> Option<String> {
+    if !ct_essence.starts_with("image/") || ct_essence.eq_ignore_ascii_case("image/svg+xml") {
+        return None;
+    }
+    let esc = fin_url
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    Some(format!(
+        "<!doctype html><html><head></head><body><img src=\"{esc}\" data-diting-img-doc=\"1\"></body></html>"
+    ))
 }
 
 pub(crate) enum IframeFetchDisposition {
@@ -482,13 +496,18 @@ pub(crate) fn boot_iframe_parser_images_in_with_barrier(
         return 0;
     };
     let lk = v8_str(tc, "loading");
+    let img_doc_k = v8_str(tc, "data-diting-img-doc");
     let len = prop_u32(tc, list, "length").unwrap_or(0);
     let mut booted = 0i32;
     for i in 0..len {
         let Some(img) = idx_obj(tc, list, i) else {
             continue;
         };
-        if prop_bool(tc, img, "_ditingIframeImgBooted") || prop_bool(tc, img, "_ditingRtBooted") {
+        if prop_bool(tc, img, "_ditingIframeImgBooted")
+            || prop_bool(tc, img, "_ditingRtBooted")
+            || call_method(tc, img, "hasAttribute", &[img_doc_k.into()])
+                .is_some_and(|v| v.boolean_value(tc))
+        {
             continue;
         }
         let is_lazy = call_method(tc, img, "getAttribute", &[lk.into()])
@@ -703,6 +722,16 @@ pub(super) fn finish_srcdoc_dcl(
     let doc = prop_obj(scope, el, "_iframeDoc");
     let win = prop_obj(scope, el, "_iframeWin");
     if let (Some(doc), Some(win), Some(ev_ctor)) = (doc, win, ev_ctor) {
+        if let Some(def_frames) = prop_arr(scope, doc, "_ditingDeferredNestedFrames") {
+            let slot = prop_i32(scope, doc, "_ditingDeferredNestedSlot").unwrap_or(-1);
+            let undef: Local<v8::Value> = v8::undefined(scope).into();
+            set_prop(scope, doc, "_ditingDeferredNestedFrames", undef);
+            for i in 0..def_frames.length() {
+                if let Some(nf) = idx_obj(scope, def_frames, i) {
+                    super::iframe_registry::attach_frame_to(scope, global, slot, nf, win);
+                }
+            }
+        }
         let saved_inc = super::iframe_nav::swap_incumbent_window(scope, global, win.into());
         set_prop_str(scope, doc, "_readyState", "interactive");
         if let Some(wperf) = prop_obj(scope, win, "performance") {

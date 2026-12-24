@@ -704,11 +704,13 @@ pub(crate) fn op_fetch_url_body(
         });
         custom_headers.retain(|k, _| !is_internal_diting_header(k));
         let parsed_creds = FetchCredentials::parse(&credentials);
-        let csp_policy = csp_kind.as_ref().map(|_| {
+        let (csp_policy, upgrade_insecure_requests) = {
             let shared = state.borrow().borrow::<SharedState>().clone();
-            let policy = shared.borrow().csp.borrow().clone();
-            policy
-        });
+            let csp_ref = shared.borrow().csp.borrow().clone();
+            let uir = csp_ref.upgrades_insecure_requests();
+            let pol = csp_kind.as_ref().map(|_| csp_ref);
+            (pol, uir)
+        };
         let bg_allow_stream = xhr_timeout_ms.is_none() && !is_keepalive && allow_stream;
         let bg_force_stream = xhr_timeout_ms.is_none() && !is_keepalive && force_stream;
         let bg_deps = FetchWalkDeps {
@@ -755,6 +757,7 @@ pub(crate) fn op_fetch_url_body(
             csp_nonce,
             csp_blocked_url: None,
             skip_doc_csp,
+            upgrade_insecure_requests,
             site_chain: site_chain.clone(),
             initiator_url: initiator_url.clone(),
         };
@@ -900,11 +903,13 @@ pub(crate) fn op_fetch_url_body(
             }
         }
 
-        let csp_policy = csp_kind.as_ref().map(|_| {
+        let (csp_policy, upgrade_insecure_requests) = {
             let shared = state.borrow().borrow::<SharedState>().clone();
-            let policy = shared.borrow().csp.borrow().clone();
-            policy
-        });
+            let csp_ref = shared.borrow().csp.borrow().clone();
+            let uir = csp_ref.upgrades_insecure_requests();
+            let pol = csp_kind.as_ref().map(|_| csp_ref);
+            (pol, uir)
+        };
         let mut deps = FetchWalkDeps {
             url,
             method,
@@ -952,6 +957,7 @@ pub(crate) fn op_fetch_url_body(
             csp_nonce,
             csp_blocked_url: None,
             skip_doc_csp,
+            upgrade_insecure_requests,
             site_chain,
             initiator_url,
         };
@@ -1424,6 +1430,12 @@ pub(super) fn op_fetch_url_sync(
         csp_nonce: None,
         csp_blocked_url: None,
         skip_doc_csp: false,
+        upgrade_insecure_requests: state
+            .borrow::<SharedState>()
+            .borrow()
+            .csp
+            .borrow()
+            .upgrades_insecure_requests(),
         site_chain,
         initiator_url,
     };

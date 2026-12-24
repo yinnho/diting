@@ -723,7 +723,68 @@ pub(crate) fn iframe_doc_close_finish(
         }
     }
     super::iframe_runner::boot_iframe_parser_images(scope, global, doc);
+    boot_iframe_written_nested_frames(scope, global, doc);
     set_prop_str(scope, doc, "_readyState", "complete");
+}
+
+fn boot_iframe_written_nested_frames(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+) {
+    let Some(root) = prop_obj(scope, doc, "_root") else {
+        return;
+    };
+    let Some(win) = prop_obj(scope, doc, "_win").or_else(|| {
+        prop_obj(scope, doc, "_iframeEl").and_then(|el| prop_obj(scope, el, "_iframeWin"))
+    }) else {
+        return;
+    };
+    v8::tc_scope!(let tc, scope);
+    let sel = v8_str(tc, "iframe,frame");
+    let Some(list) = call_method(tc, root, "querySelectorAll", &[sel.into()]).and_then(as_obj)
+    else {
+        if tc.has_caught() {
+            tc.reset();
+        }
+        return;
+    };
+    let len = crate::webidl::core::v8_util::prop_u32(tc, list, "length").unwrap_or(0);
+    let sk_srcdoc = v8_str(tc, "srcdoc");
+    let sk_src = v8_str(tc, "src");
+    for i in 0..len {
+        let Some(nf) = idx_obj(tc, list, i) else {
+            continue;
+        };
+        if prop_bool(tc, nf, "_iframeRegistered") {
+            continue;
+        }
+        crate::webidl::core::v8_util::owner_doc_set(tc, global, nf.into(), doc.into());
+        let _ = call_global(tc, global, "_registerIframe", &[nf.into(), win.into()]);
+        if call_method(tc, nf, "hasAttribute", &[sk_srcdoc.into()])
+            .is_some_and(|v| v.boolean_value(tc))
+        {
+            let sd_u = v8_str(tc, "about:srcdoc");
+            let _ = crate::webidl::core::v8_util::priv_call(
+                tc,
+                global,
+                b"diting#g:loadIframeSrc",
+                &[nf.into(), sd_u.into()],
+            );
+        } else if let Some(src_v) = call_method(tc, nf, "getAttribute", &[sk_src.into()])
+            .filter(|v| v.is_string() && v.boolean_value(tc))
+        {
+            let _ = crate::webidl::core::v8_util::priv_call(
+                tc,
+                global,
+                b"diting#g:loadIframeSrc",
+                &[nf.into(), src_v],
+            );
+        }
+    }
+    if tc.has_caught() {
+        tc.reset();
+    }
 }
 
 webidl_cb!(fn cb_iframe_write_script_done(scope, global, args) -> Option<()> {

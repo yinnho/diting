@@ -97,20 +97,15 @@ webidl_cb!(pub(super) fn cb_iframe_win_method(scope, global, args, mut rv) {
             };
             let (clone_res, clone_err) = {
                 v8::tc_scope!(let tc, scope);
-                let out = if !transfer_arg.is_undefined() {
-                    crate::worker_wire::clone_in_realm_with_options(
-                        tc,
-                        global,
-                        data,
-                        Some(transfer_arg),
-                        true,
-                        Some(this),
-                    )
-                    .map(|(v, p, _)| (v, p))
-                } else {
-                    crate::webidl::worker::clone_worker::structured_clone_value(tc, global, data)
-                        .map(|cloned| (cloned, v8::Array::new(tc, 0)))
-                };
+                let tx_opt = (!transfer_arg.is_undefined()).then_some(transfer_arg);
+                let out = crate::worker_wire::clone_in_realm_with_options(
+                    tc,
+                    global,
+                    data,
+                    tx_opt,
+                    true,
+                    Some(this),
+                );
                 if tc.has_caught() {
                     if tc.has_terminated() || tc.is_execution_terminating() {
                         (None, None)
@@ -127,7 +122,7 @@ webidl_cb!(pub(super) fn cb_iframe_win_method(scope, global, args, mut rv) {
                 rethrow_realm_exc(scope, ex);
                 return;
             }
-            let Some((cloned_data, ports_arr)) = clone_res else {
+            let Some((cloned_data, ports_arr, has_wasm)) = clone_res else {
                 return;
             };
             if !is_iframe_win_live(scope, this) {
@@ -156,6 +151,10 @@ webidl_cb!(pub(super) fn cb_iframe_win_method(scope, global, args, mut rv) {
                     }
                 }
             }
+            let wasm_blocked = has_wasm
+                && !crate::webidl::security::csp_report::check_iframe_wasm_eval_csp(
+                    scope, global, this,
+                );
             if let Some(me_ctor) = prop_fn(scope, global, "MessageEvent") {
                 let init = v8::Object::new(scope);
                 let os = v8_str(scope, &sender_origin);
@@ -165,14 +164,21 @@ webidl_cb!(pub(super) fn cb_iframe_win_method(scope, global, args, mut rv) {
                     sender_win,
                     Some(this),
                 );
-                if cloned_data.is_undefined() {
-                    set_prop_bool(scope, init, "__rawUndefinedData", true);
-                }
-                set_prop(scope, init, "data", cloned_data);
+                let ev_type = if wasm_blocked {
+                    let nl = v8::null(scope);
+                    set_prop(scope, init, "data", nl.into());
+                    "messageerror"
+                } else {
+                    if cloned_data.is_undefined() {
+                        set_prop_bool(scope, init, "__rawUndefinedData", true);
+                    }
+                    set_prop(scope, init, "data", cloned_data);
+                    "message"
+                };
                 set_prop(scope, init, "origin", os.into());
                 set_prop(scope, init, "source", src_proxy);
                 set_prop(scope, init, "ports", ports_arr.into());
-                let mt = v8_str(scope, "message");
+                let mt = v8_str(scope, ev_type);
                 if let Some(ev) = me_ctor.new_instance(scope, &[mt.into(), init.into()]) {
                     if let Some(st) = crate::native::event::state_of(scope, ev) {
                         let tv = v8::Boolean::new(scope, true);
@@ -398,20 +404,13 @@ webidl_cb!(pub(super) fn cb_iframe_win_method(scope, global, args, mut rv) {
             let base_url = super::iframe_nav::window_base_url(scope, global, Some(this));
             let trimmed = raw_url.trim();
             let low = trimmed.to_ascii_lowercase();
+            let is_js = crate::webidl::perf::js_nav::is_js_url(trimmed);
             let is_local = trimmed.is_empty()
                 || low == "about:blank"
                 || low.starts_with("blob:")
                 || low.starts_with("data:");
-            if is_local {
-                if let Some(res) = crate::webidl::perf::perf_popup::open_local_iframe_popup(
-                    scope, global, this, trimmed, &target, &features, &base_url,
-                ) {
-                    rv.set(res);
-                    return;
-                }
-            }
-            let resolved = if trimmed.is_empty() {
-                String::new()
+            let resolved = if trimmed.is_empty() || is_js || is_local {
+                trimmed.to_string()
             } else {
                 url::Url::parse(&base_url)
                     .ok()
@@ -420,6 +419,80 @@ webidl_cb!(pub(super) fn cb_iframe_win_method(scope, global, args, mut rv) {
                     .map(|u| u.to_string())
                     .unwrap_or_else(|| trimmed.to_string())
             };
+            if target == "_self" && is_js {
+                if let Some(self_fe) = super::iframe_nav::frame_el_of_win(scope, this) {
+                    let saved = super::iframe_nav::swap_incumbent_window(scope, global, this.into());
+                    crate::webidl::perf::js_nav::schedule_js_url_nav_iframe(
+                        scope, global, self_fe, trimmed,
+                    );
+                    super::iframe_nav::restore_incumbent_window(scope, global, saved);
+                    rv.set(this.into());
+                    return;
+                }
+            }
+            if !target.is_empty()
+                && !matches!(target.as_str(), "_blank" | "_self" | "_parent" | "_top")
+            {
+                if let Some(doc) = prop_obj(scope, global, "document") {
+                    let sel = v8_str(scope, "iframe,frame");
+                    if let Some(list) =
+                        call_method(scope, doc, "querySelectorAll", &[sel.into()]).and_then(as_obj)
+                    {
+                        let len = get_prop(scope, list, "length")
+                            .and_then(|v| v.uint32_value(scope))
+                            .unwrap_or(0);
+                        let nk = v8_str(scope, "name");
+                        for i in 0..len {
+                            let Some(fe) = list.get_index(scope, i).and_then(as_obj) else {
+                                continue;
+                            };
+                            let fnm = call_method(scope, fe, "getAttribute", &[nk.into()])
+                                .filter(|v| v.is_string())
+                                .map(|v| v.to_rust_string_lossy(scope))
+                                .unwrap_or_default();
+                            if fnm == target {
+                                if is_js {
+                                    let saved = super::iframe_nav::swap_incumbent_window(
+                                        scope,
+                                        global,
+                                        this.into(),
+                                    );
+                                    crate::webidl::perf::js_nav::schedule_js_url_nav_iframe(
+                                        scope, global, fe, trimmed,
+                                    );
+                                    super::iframe_nav::restore_incumbent_window(
+                                        scope, global, saved,
+                                    );
+                                } else if !trimmed.is_empty() {
+                                    crate::webidl::html::htmlelem_core::def_own_hidden(
+                                        scope,
+                                        fe,
+                                        "_ditingNavInitiatorWin",
+                                        this.into(),
+                                    );
+                                    crate::webidl::html::htmlelem_iframe::load_iframe_src_impl(
+                                        scope, global, fe, &resolved, true,
+                                    );
+                                }
+                                let face = super::iframe_proxy::frame_window_face_for(
+                                    scope, global, fe,
+                                )
+                                .unwrap_or_else(|| v8::null(scope).into());
+                                rv.set(face);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            if is_local {
+                if let Some(res) = crate::webidl::perf::perf_popup::open_local_iframe_popup(
+                    scope, global, this, trimmed, &target, &features, &base_url,
+                ) {
+                    rv.set(res);
+                    return;
+                }
+            }
             let uv = v8_str(scope, &resolved);
             let tv = v8_str(scope, &target);
             let fv = args.get(2);

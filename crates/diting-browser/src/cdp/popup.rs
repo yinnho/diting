@@ -60,12 +60,14 @@ globalThis.__diting_deliverPopupMsg = function(payloadJson, senderOrigin, target
         return;
       }
       if (decoded && decoded.ok === true) {
-        var mev = new MessageEvent('message', {
+        var minit = {
           data: decoded.data,
           origin: senderOrigin || '',
           source: src,
           ports: decoded.ports || []
-        });
+        };
+        if (decoded.data === undefined) minit.__rawUndefinedData = true;
+        var mev = new MessageEvent('message', minit);
         _wireDec(mev);
         window.dispatchEvent(mev);
         return;
@@ -120,6 +122,18 @@ window.open = function open(url, target, features) {
       }
       return existing;
     }
+    if (typeof document !== 'undefined' && document && typeof document.querySelectorAll === 'function') {
+      var namedFrames = document.querySelectorAll('iframe, frame');
+      for (var nfi = 0; nfi < namedFrames.length; nfi++) {
+        var nf = namedFrames[nfi];
+        if (nf && nf.getAttribute && nf.getAttribute('name') === tgt) {
+          if (url !== undefined && url !== null && String(url) !== '') {
+            nf.src = resolved;
+          }
+          return nf.contentWindow || null;
+        }
+      }
+    }
   }
   var pid = 'popup_' + (++_seq);
   var curUrl = resolved;
@@ -132,6 +146,11 @@ window.open = function open(url, target, features) {
   var _loc = {
     get href() { return curUrl; },
     set href(v) {
+      var raw = String(v);
+      if (/^\s*javascript:/i.test(raw.replace(/[\t\n\r]/g, '')) && typeof handle.__ditingJsNav === 'function') {
+        handle.__ditingJsNav(raw);
+        return;
+      }
       curUrl = _resolve(v);
       _send('__diting_popup_nav', { popupId: pid, url: curUrl });
     },
@@ -273,7 +292,7 @@ window.open = function open(url, target, features) {
   });
   var _isLocalInIsolate = /^(?:blob|data):/i.test(resolved);
   if (!_isLocalInIsolate) {
-    _send('__diting_window_open', {
+    var _openPayload = {
       popupId: pid,
       url: resolved,
       target: tgt,
@@ -282,7 +301,35 @@ window.open = function open(url, target, features) {
       background: false,
       openerOrigin: openerOrigin,
       sessionSnapshot: sessionSnapshot
-    });
+    };
+    if (!noopener && typeof queueMicrotask === 'function') {
+      var _initKeys = Object.create(null);
+      try {
+        var _kn = Object.getOwnPropertyNames(handle);
+        for (var _ki = 0; _ki < _kn.length; _ki++) _initKeys[_kn[_ki]] = true;
+      } catch (e) {}
+      queueMicrotask(function() {
+        if (handle.__ditingSkipCdpOpen) return;
+        var expandos = [];
+        try {
+          var curKeys = Object.keys(handle);
+          for (var ci = 0; ci < curKeys.length && expandos.length < 64; ci++) {
+            var ek = curKeys[ci];
+            if (_initKeys[ek] || ek.indexOf('__diting') === 0 || ek === 'performance' || ek === 'stop' || ek === 'Array' || ek === 'onload' || ek === 'eval' || ek === 'setTimeout' || ek === 'setInterval' || ek === 'clearTimeout' || ek === 'clearInterval' || ek === 'SharedWorker' || ek === 'Worker' || ek === 'BroadcastChannel' || ek === 'MessageChannel' || ek === 'top' || ek === 'self' || ek === 'window' || ek === 'parent' || ek === 'origin' || ek === 'document' || ek === 'close' || ek === 'addEventListener' || ek === 'removeEventListener' || ek === 'dispatchEvent') continue;
+            var ev = handle[ek];
+            if (typeof ev === 'function' || typeof ev === 'symbol') continue;
+            try {
+              var s = JSON.stringify(ev);
+              if (typeof s === 'string' && s.length <= 65536) expandos.push([ek, s]);
+            } catch (e) {}
+          }
+        } catch (e) {}
+        if (expandos.length > 0) _openPayload.windowExpandos = expandos;
+        _send('__diting_window_open', _openPayload);
+      });
+    } else {
+      _send('__diting_window_open', _openPayload);
+    }
   }
   return noopener ? null : handle;
 };
@@ -294,6 +341,11 @@ globalThis.__diting_openFormPostPopup = function(url, target, postMethod, postBo
   var _loc = {
     get href() { return curUrl; },
     set href(v) {
+      var raw = String(v);
+      if (/^\s*javascript:/i.test(raw.replace(/[\t\n\r]/g, '')) && typeof handle.__ditingJsNav === 'function') {
+        handle.__ditingJsNav(raw);
+        return;
+      }
       curUrl = _resolve(v);
       _send('__diting_popup_nav', { popupId: pid, url: curUrl });
     },
@@ -734,6 +786,24 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
                         .collect()
                 })
                 .unwrap_or_default();
+            let window_expandos: Vec<(String, String)> = params
+                .get("windowExpandos")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .take(64)
+                        .filter_map(|item| {
+                            let pair = item.as_array()?;
+                            let k = pair.first()?.as_str()?;
+                            let v = pair.get(1)?.as_str()?;
+                            if k.len() > 256 || v.len() > MAX_SESSION_SNAPSHOT_FIELD_BYTES {
+                                return None;
+                            }
+                            Some((k.to_string(), v.to_string()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             let post_method = params
                 .get("postMethod")
                 .and_then(Value::as_str)
@@ -759,12 +829,28 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
                     background,
                     opener_origin,
                     session_snapshot,
+                    window_expandos,
                     post_method,
                     post_body,
                     initiator_url,
                 )
                 .await;
             });
+            true
+        }
+        "__diting_popup_expandos_seeded" => {
+            let engine = hub.pages.get(target_id).map(|p| p.engine_session.clone());
+            if let Some(engine) = engine {
+                tokio::spawn(async move {
+                    let _ = send_command(&engine, |reply| SessionCommand::Page {
+                        op: crate::session::PageOp::RemoveInitScript {
+                            identifier: "__diting_popup_expandos_seed".to_string(),
+                        },
+                        reply,
+                    })
+                    .await;
+                });
+            }
             true
         }
         "__diting_popup_session_seeded" => {

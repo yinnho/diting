@@ -90,12 +90,30 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
                     doc_url
                 }
             });
+        let raw_scripts: Local<v8::Value> = prop_obj(scope, doc, "_root")
+            .and_then(|r| {
+                let sel = v8_str(scope, "script");
+                call_method(scope, r, "querySelectorAll", &[sel.into()])
+            })
+            .unwrap_or_else(|| v8::Array::new(scope, 0).into());
+        let ordered = isc::order_iframe_scripts(scope, raw_scripts);
+        let first_blocking_script = (0..ordered.length()).find_map(|si| {
+            let so = idx_obj(scope, ordered, si)?;
+            let dk = v8_str(scope, "defer");
+            let ak = v8_str(scope, "async");
+            let is_deferred = call_method(scope, so, "hasAttribute", &[dk.into()])
+                .is_some_and(|v| v.boolean_value(scope))
+                || call_method(scope, so, "hasAttribute", &[ak.into()])
+                    .is_some_and(|v| v.boolean_value(scope));
+            (!is_deferred).then_some(so)
+        });
         if let Some(root) = prop_obj(scope, doc, "_root") {
             v8::tc_scope!(let tc, scope);
             let mut roots_to_scan = vec![root];
             let mut r_idx = 0usize;
             let frame_sel = v8_str(tc, "iframe, frame");
             let all_sel = v8_str(tc, "*");
+            let deferred_frames = v8::Array::new(tc, 0);
             while r_idx < roots_to_scan.len() && roots_to_scan.len() <= 64 {
                 let cur_root = roots_to_scan[r_idx];
                 r_idx += 1;
@@ -106,7 +124,17 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
                     let nlen = prop_u32(tc, nested, "length").unwrap_or(0);
                     for i in 0..nlen {
                         if let Some(nf) = idx_obj(tc, nested, i) {
-                            attach_frame_to(tc, global, slot, nf, win);
+                            let after_script = first_blocking_script.is_some_and(|fs| {
+                                call_method(tc, fs, "compareDocumentPosition", &[nf.into()])
+                                    .and_then(|v| v.int32_value(tc))
+                                    .is_some_and(|mask| (mask & 4) != 0)
+                            });
+                            if after_script {
+                                let dlen = deferred_frames.length();
+                                deferred_frames.set_index(tc, dlen, nf.into());
+                            } else {
+                                attach_frame_to(tc, global, slot, nf, win);
+                            }
                         }
                     }
                 }
@@ -132,14 +160,21 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
                     }
                 }
             }
+            if deferred_frames.length() > 0 {
+                crate::webidl::fetch::blob_form::set_prop(
+                    tc,
+                    doc,
+                    "_ditingDeferredNestedFrames",
+                    deferred_frames.into(),
+                );
+                crate::webidl::core::v8_util::set_prop_i32(
+                    tc,
+                    doc,
+                    "_ditingDeferredNestedSlot",
+                    slot,
+                );
+            }
         }
-        let raw_scripts: Local<v8::Value> = prop_obj(scope, doc, "_root")
-            .and_then(|r| {
-                let sel = v8_str(scope, "script");
-                call_method(scope, r, "querySelectorAll", &[sel.into()])
-            })
-            .unwrap_or_else(|| v8::Array::new(scope, 0).into());
-        let ordered = isc::order_iframe_scripts(scope, raw_scripts);
         for si in 0..ordered.length() {
             if let Some(so) = idx_obj(scope, ordered, si) {
                 isc::stamp_script_prep_doc(scope, global, so, Some(doc));

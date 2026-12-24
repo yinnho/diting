@@ -656,6 +656,7 @@ webidl_cb!(fn cb_create_object_url(scope, global, args, mut rv) {
         &caller_part,
         &owner_id,
     );
+    crate::webidl::security::csp_report::capture_blob_csp_for_url(scope, global, &id_rust);
 
     rv.set(id.into());
 });

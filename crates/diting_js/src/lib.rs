@@ -20,7 +20,8 @@ pub use diting_runtime::vm::LifecycleTarget;
 pub use diting_runtime::{whatwg_url_origin, whatwg_url_origin_str, ModuleId};
 pub use diting_webidl::worker_bridge::SharedOriginContext;
 pub use diting_webidl::{
-    parse_meta_refresh_seconds, tao_header_allows, Document, NavActivation, NavigationNetworkTiming,
+    lookup_blob_csp_snapshot, parse_meta_refresh_seconds, tao_header_allows, BlobCspSnapshot,
+    Document, NavActivation, NavigationNetworkTiming,
 };
 pub use import_map::ImportMap;
 pub use layout_policy::LayoutPolicy;

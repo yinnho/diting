@@ -555,6 +555,41 @@ pub(crate) fn navigate_form_submit(
     if !check_form_action_csp(scope, global, &target_url) {
         return;
     }
+    let form_owner_win = doc_obj
+        .and_then(|d| prop_obj(scope, d, "defaultView"))
+        .unwrap_or_else(|| Local::new(scope, global));
+    if crate::webidl::perf::js_nav::is_js_url(&target_url) {
+        let (tkind, tobj) = if let Some(fe) = iframe_target {
+            (crate::webidl::perf::js_nav::TARGET_IFRAME, Some(fe))
+        } else if popup_target.is_some() {
+            (crate::webidl::perf::js_nav::TARGET_BLANK_OPENER, None)
+        } else {
+            (crate::webidl::perf::js_nav::TARGET_SELF, None)
+        };
+        let saved = crate::webidl::iframe::iframe_nav::swap_incumbent_window(
+            scope,
+            global,
+            form_owner_win.into(),
+        );
+        crate::webidl::perf::js_nav::queue_js_nav(
+            scope,
+            global,
+            &target_url,
+            tkind,
+            tobj,
+            Some(el),
+        );
+        crate::webidl::iframe::iframe_nav::restore_incumbent_window(scope, global, saved);
+        return;
+    }
+    if let Some(fe) = iframe_target {
+        crate::webidl::html::htmlelem_core::def_own_hidden(
+            scope,
+            fe,
+            "_ditingNavInitiatorWin",
+            form_owner_win.into(),
+        );
+    }
     let form_seq = next_form_planned_nav_seq(scope, el);
     let nav_seq = if let Some(fe) = iframe_target {
         next_planned_nav_seq(scope, fe)

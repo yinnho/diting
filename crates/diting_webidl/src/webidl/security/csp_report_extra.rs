@@ -18,9 +18,10 @@ pub(crate) use fetch_hook::{
     record_pending_iframe_csp, record_pending_img_meta,
 };
 pub(crate) use iframe_csp::{
-    append_iframe_meta_csp, check_iframe_subresource_csp, check_iframe_timer_csp,
-    init_iframe_csp_for_el,
+    append_iframe_meta_csp, capture_blob_csp_for_url, check_iframe_subresource_csp,
+    check_iframe_timer_csp, check_iframe_wasm_eval_csp, init_iframe_csp_for_el,
 };
+pub use iframe_csp::{lookup_blob_csp_snapshot, BlobCspSnapshot};
 
 use super::{
     cb_report_to_json, check_element_csp, get_priv, mk_runtime_fn, push_typed_report_to_observers,
@@ -706,14 +707,6 @@ webidl_cb!(fn cb_csp_iframe_src_set(scope, args) -> Option<()> {
     let global = scope.get_current_context().global(scope);
     if v.boolean_value(scope) {
         ensure_ops_fetch_hooked(scope, global);
-        let is_conn =
-            prop_bool(scope, this, "isConnected") || is_iframe_connected_or_nested(scope, this);
-        if is_conn {
-            if let Some(vs_js) = v.to_string(scope) {
-                let vs = vs_js.to_rust_string_lossy(scope);
-                record_pending_iframe_csp(scope, global, this, vs.trim());
-            }
-        }
     }
     let _ = orig_set.call(scope, this.into(), &[v]);
 });

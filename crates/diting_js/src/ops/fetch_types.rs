@@ -578,6 +578,7 @@ pub(crate) struct FetchWalkDeps {
     pub(crate) csp_nonce: Option<String>,
     pub(crate) csp_blocked_url: Option<String>,
     pub(crate) skip_doc_csp: bool,
+    pub(crate) upgrade_insecure_requests: bool,
     pub(crate) site_chain: Vec<String>,
     pub(crate) initiator_url: Option<String>,
 }

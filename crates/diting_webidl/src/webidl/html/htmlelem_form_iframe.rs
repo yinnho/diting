@@ -38,6 +38,23 @@ crate::webidl::core::v8_util::ext_refs!(=>
 pub(crate) const EXTRA_REFS: &[crate::webidl::finalize::finalize_window::RawCb] =
     extra::EXTERNAL_REFS;
 
+pub(crate) fn in_iframe_doc(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
+    let mut cur: Option<Local<v8::Value>> = Some(el.into());
+    for _ in 0..512 {
+        let Some(cv) = cur.filter(|v| !v.is_null_or_undefined()) else {
+            return false;
+        };
+        let Some(co) = crate::webidl::core::v8_util::as_obj(cv) else {
+            return false;
+        };
+        if crate::webidl::core::v8_util::prop_bool(scope, co, "_isIframeDocRoot") {
+            return true;
+        }
+        cur = get_prop(scope, co, "parentNode");
+    }
+    false
+}
+
 pub(crate) fn collect_form_associated_controls<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,

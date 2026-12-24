@@ -55,7 +55,13 @@ pub(crate) use super::fetch_types::{FetchOpResponse, FetchWalkDeps};
 pub(crate) async fn fetch_url_walk(
     deps: &mut FetchWalkDeps,
 ) -> Result<FetchWalkOutcome, deno_error::JsErrorBox> {
-    let url = deps.url.clone();
+    let mut url = deps.url.clone();
+    if deps.upgrade_insecure_requests
+        && url.len() >= 7
+        && url.as_bytes()[..7].eq_ignore_ascii_case(b"http://")
+    {
+        url = format!("https://{}", &url[7..]);
+    }
     let method = deps.method.clone();
     let mode = deps.mode.clone();
     let redirect_mode = if deps.redirect_mode.is_empty() {
@@ -860,10 +866,11 @@ pub(crate) async fn fetch_url_walk(
             Ok(b) => b,
             Err(_) => break hop_outcome,
         };
-        let next_url = match base.join(&location) {
+        let mut next_url = match base.join(&location) {
             Ok(u) => u,
             Err(_) => break hop_outcome,
         };
+        let raw_next_url = next_url.to_string();
 
         // Re-validate every redirect target against the SSRF policy.
         if let Err(reason) = validate_fetch_url_with_private(&next_url, allow_private_network) {
@@ -908,6 +915,12 @@ pub(crate) async fn fetch_url_walk(
                     false,
                 ));
             }
+        }
+        // W3C Upgrade Insecure Requests §4.1: upgrade `http:` redirect targets
+        // AFTER CSP evaluation (so Report-Only `*-src https:` still sees the
+        // pre-upgrade hop) and BEFORE Mixed Content blocking.
+        if deps.upgrade_insecure_requests && next_url.scheme().eq_ignore_ascii_case("http") {
+            let _ = next_url.set_scheme("https");
         }
         // W3C Mixed Content §4.1: block redirects from HTTPS origins to insecure HTTP URLs.
         if mode != "navigate"
@@ -1019,7 +1032,7 @@ pub(crate) async fn fetch_url_walk(
             }
         }
 
-        redirect_chain.push(next_url.to_string());
+        redirect_chain.push(raw_next_url);
         redirect_hops.push(diting_net::RedirectHop {
             url: next_url.to_string(),
             status: status_code,

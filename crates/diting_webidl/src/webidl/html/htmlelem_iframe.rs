@@ -24,22 +24,7 @@ use crate::webidl::svg::svg_values::{
     check_svg_iface, el_get_attr, el_has_attr, el_rm_attr, svg_dacc,
 };
 
-fn in_iframe_doc(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
-    let mut cur: Option<Local<v8::Value>> = Some(el.into());
-    for _ in 0..512 {
-        let Some(cv) = cur.filter(|v| !v.is_null_or_undefined()) else {
-            return false;
-        };
-        let Some(co) = as_obj(cv) else {
-            return false;
-        };
-        if prop_bool(scope, co, "_isIframeDocRoot") {
-            return true;
-        }
-        cur = get_prop(scope, co, "parentNode");
-    }
-    false
-}
+use super::htmlelem_form_iframe::in_iframe_doc;
 
 pub(crate) fn build_iframe_doc_win(
     scope: &mut v8::PinScope<'_, '_>,
@@ -380,6 +365,13 @@ pub(crate) fn load_iframe_request_impl(
     if !force && cur_u == full_url && cur_seq > 0.0 {
         return;
     }
+    if is_get
+        && crate::webidl::iframe::iframe_nav::try_iframe_same_doc_hash_nav(
+            scope, global, el, &cur_u, &full_url,
+        )
+    {
+        return;
+    }
     let seq = cur_seq + 1.0;
     let seq_num = v8::Number::new(scope, seq);
     let fu_s = v8_str(scope, &full_url);
@@ -433,11 +425,10 @@ pub(crate) fn load_iframe_request_impl(
         crate::webidl::perf::js_nav::schedule_js_url_nav_iframe(scope, global, el, trimmed_url);
         return;
     }
-    if is_get
-        && trimmed_url
-            .as_bytes()
-            .get(..5)
-            .is_some_and(|b| b.eq_ignore_ascii_case(b"data:"))
+    if trimmed_url
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"data:"))
     {
         let decoded: Option<(String, Option<String>)> =
             match super::script_prep::decode_data_url_bytes_rust(trimmed_url) {
@@ -846,6 +837,7 @@ webidl_cb!(pub(crate) fn cb_iframe_fetch_start(scope, args, mut rv) -> Option<()
         let nl = v8::null(scope);
         def_own_hidden(scope, el, "_ditingPendingSwEntry", nl.into());
     }
+    crate::webidl::security::csp_report::ensure_ops_fetch_hooked(scope, global);
     let ops = prop_obj(scope, global, "_OPS")?;
     let hdr_s = ctx
         .get_index(scope, 5)
@@ -1079,12 +1071,16 @@ webidl_cb!(pub(crate) fn cb_iframe_fetch_ok(scope, global, args) -> Option<()> {
                 .unwrap_or_default();
             (raw, "UTF-8".to_string(), is_plain_text_ct(&ct))
         };
+        let ct_essence = ct.split(';').next().unwrap_or("").trim();
         let html = if wrap_plain {
             wrap_text_plain_as_html(&decoded_body)
+        } else if let Some(img_doc) =
+            crate::webidl::iframe::iframe_runner::synthesize_image_doc_html(ct_essence, &fin_url)
+        {
+            img_doc
         } else {
             decoded_body
         };
-        let ct_essence = ct.split(';').next().unwrap_or("").trim();
         build_iframe_doc_win_ct(scope, global, el, &html, &fin_url, false, ct_essence);
         if let Some(iwin) = prop_obj(scope, el, "_iframeWin") {
             let sw_entry = get_prop(scope, el, "_ditingPendingSwEntry")
@@ -1225,15 +1221,28 @@ webidl_cb!(pub(crate) fn cb_load_iframe_src_fn(scope, args) -> Option<()> {
 });
 
 webidl_cb!(pub(crate) fn cb_iframe_src_set(scope, args) -> Option<()> {
-    let this = args.this();
-    let v = args.get(0);
-    let sk = v8_str(scope, "src");
-    let global = scope.get_current_context().global(scope);
+    let (this, v) = (args.this(), args.get(0));
+    let (sk, global) = (v8_str(scope, "src"), scope.get_current_context().global(scope));
+    let prev_url = prop_str(scope, this, "_iframeLoadUrl");
+    let prev_seq = prop_f64(scope, this, "_iframeLoadSeq").unwrap_or(0.0);
     crate::webidl::dom::domcore_elem::set_element_attr_native(scope, global, this, sk.into(), v);
-    if v.boolean_value(scope) {
+    if v.boolean_value(scope)
+        && (prop_bool(scope, this, "isConnected") || in_iframe_doc(scope, this))
+        && !prop_bool(scope, this, "_iframeBlocked")
+        && prop_str(scope, this, "_iframeLoadUrl") == prev_url
+        && prop_f64(scope, this, "_iframeLoadSeq").unwrap_or(0.0) == prev_seq
+    {
         let vs_js = v.to_string(scope)?;
-        let vs = vs_js.to_rust_string_lossy(scope);
-        if prop_bool(scope, this, "isConnected") || in_iframe_doc(scope, this) {
+        let tr = v8::Boolean::new(scope, true);
+        if priv_call(
+            scope,
+            global,
+            b"diting#g:loadIframeSrc",
+            &[this.into(), vs_js.into(), tr.into()],
+        )
+        .is_none()
+        {
+            let vs = vs_js.to_rust_string_lossy(scope);
             load_iframe_src_impl(scope, global, this, &vs, true);
         }
     }

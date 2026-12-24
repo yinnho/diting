@@ -1084,7 +1084,11 @@ fn doc_html_flags(
     is_main: bool,
 ) -> (bool, bool) {
     let ct = doc_content_type_str(scope, global, doc);
-    let code: i8 = if ct == "text/html" {
+    let is_raster_img_doc = ct
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("image/"))
+        && !ct.to_ascii_lowercase().contains("svg");
+    let code: i8 = if ct == "text/html" || is_raster_img_doc {
         0
     } else if ct == "application/xhtml+xml" {
         1

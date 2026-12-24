@@ -90,6 +90,34 @@ impl Page {
                 from_cache: false,
                 via_proxy: false,
             })
+        } else if url.scheme() == "blob" {
+            let entry = self
+                .context
+                .origin_ctx
+                .blobs
+                .get(url.as_str())
+                .ok_or_else(|| diting_net::NetError::Transport {
+                    kind: diting_net::NetFailure::Aborted,
+                    message: "net::ERR_FILE_NOT_FOUND".to_string(),
+                })?;
+            let ct = if entry.mime.trim().is_empty() {
+                "text/html".to_string()
+            } else {
+                entry.mime.clone()
+            };
+            let mut headers = std::collections::HashMap::new();
+            headers.insert("content-type".to_string(), ct);
+            Ok(diting_net::Response {
+                url: url.clone(),
+                status: 200,
+                headers,
+                body: entry.bytes.to_vec(),
+                redirected_from: Vec::new(),
+                redirect_hops: Vec::new(),
+                request_headers: std::collections::HashMap::new(),
+                from_cache: false,
+                via_proxy: false,
+            })
         } else if let Some(boundary) = method.strip_prefix("POST_MULTIPART:") {
             if boundary.is_empty()
                 || boundary
@@ -1195,7 +1223,7 @@ impl Page {
             .unwrap_or_default();
         draft.set_title(&title);
 
-        let doc_csp = if self.bypass_csp {
+        let mut doc_csp = if self.bypass_csp {
             diting_js::security::CspPolicyList::default()
         } else {
             super::scripts_security::extract_document_csp(&response.headers, &dom)
@@ -1209,9 +1237,38 @@ impl Page {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        let doc_csp_ro = join_hdr("content-security-policy-report-only");
-        let doc_rep_ep = join_hdr("reporting-endpoints");
-        let doc_rep_to = join_hdr("report-to");
+        let mut doc_csp_ro = join_hdr("content-security-policy-report-only");
+        let mut doc_rep_ep = join_hdr("reporting-endpoints");
+        let mut doc_rep_to = join_hdr("report-to");
+        if !self.bypass_csp && response.url.scheme() == "blob" {
+            if let Some(snap) = diting_js::lookup_blob_csp_snapshot(response.url.as_str()) {
+                if !snap.csp.trim().is_empty() {
+                    doc_csp.add_header_value(&snap.csp);
+                }
+                if !snap.csp_ro.trim().is_empty() {
+                    doc_csp.add_report_only_header_value(&snap.csp_ro);
+                    if !doc_csp_ro.is_empty() {
+                        doc_csp_ro.push_str(", ");
+                    }
+                    doc_csp_ro.push_str(snap.csp_ro.trim());
+                }
+                for mp in snap
+                    .inherited_meta_policies
+                    .iter()
+                    .chain(snap.meta_policies.iter())
+                {
+                    if !mp.trim().is_empty() {
+                        doc_csp.add_meta_content(mp);
+                    }
+                }
+                if doc_rep_ep.is_empty() && !snap.ep.is_empty() {
+                    doc_rep_ep = snap.ep;
+                }
+                if doc_rep_to.is_empty() && !snap.rt.is_empty() {
+                    doc_rep_to = snap.rt;
+                }
+            }
+        }
         let sandboxed_origin = super::scripts_security::header_sandboxes_origin(&response.headers);
         let cross_origin_isolated =
             super::scripts_security::header_cross_origin_isolated(&response.headers, &response.url);

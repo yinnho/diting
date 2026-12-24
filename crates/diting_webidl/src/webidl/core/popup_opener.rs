@@ -12,6 +12,31 @@ use crate::webidl::finalize::finalize_window::make_native_fn;
 use v8::{Local, PropertyAttribute, PropertyDescriptor};
 
 const PRIV_POPUP_SESSION_SEEDED: &[u8] = b"diting#popupSessionSeeded";
+const PRIV_POPUP_EXPANDOS_SEEDED: &[u8] = b"diting#popupExpandosSeeded";
+
+fn doc_csp_has_opaque_sandbox(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> bool {
+    let Some(ops) = prop_obj(scope, global, "_OPS") else {
+        return false;
+    };
+    let Some(ser) = call_method(scope, ops, "op_csp_get_serialized", &[]).and_then(as_obj) else {
+        return false;
+    };
+    let csp = prop_str(scope, ser, "csp").unwrap_or_default();
+    if csp.is_empty() {
+        return false;
+    }
+    csp.split(',').any(|pol| {
+        pol.split(';').any(|dir| {
+            let mut toks = dir.split_ascii_whitespace();
+            toks.next()
+                .is_some_and(|n| n.eq_ignore_ascii_case("sandbox"))
+                && !toks.any(|t| t.eq_ignore_ascii_case("allow-same-origin"))
+        })
+    })
+}
 
 fn current_location_origin(
     scope: &mut v8::PinScope<'_, '_>,
@@ -324,5 +349,51 @@ webidl_cb!(pub(super) fn cb_seed_popup_session(scope, global, args) {
         scope,
         global,
         "\0__diting_cdp_ev__:{\"method\":\"__diting_popup_session_seeded\",\"params\":{}}",
+    );
+});
+
+// `__diting_cdp.seedPopupWindowExpandos(openerOrigin, entries)`:
+// propagates opener-assigned properties from the initial `about:blank` popup
+// handle onto the committed popup `window` ONLY when same-origin and NOT
+// opaque-origin sandboxed (HTML §7.4.2.3 Window reuse on initial navigation).
+webidl_cb!(pub(super) fn cb_seed_popup_expandos(scope, global, args) {
+    if !diting_runtime::vm::is_cdp_bridge_privileged() {
+        crate::webidl::core::convert::throw_type_error(scope, "Illegal invocation");
+        return;
+    }
+    let opener_origin = if args.get(0).is_string() {
+        args.get(0).to_rust_string_lossy(scope)
+    } else {
+        String::new()
+    };
+    if priv_get_bool(scope, global, PRIV_POPUP_EXPANDOS_SEEDED) {
+        return;
+    }
+    priv_set_bool(scope, global, PRIV_POPUP_EXPANDOS_SEEDED, true);
+    if !opener_origin.is_empty()
+        && current_location_origin(scope, global) == opener_origin
+        && !doc_csp_has_opaque_sandbox(scope, global)
+    {
+        if let Some(entries) = as_arr(args.get(1)) {
+            v8::tc_scope!(let tc, scope);
+            for i in 0..entries.length() {
+                if let Some(pair) = idx_arr(tc, entries, i) {
+                    if let (Some(k), Some(v_raw)) = (pair.get_index(tc, 0), pair.get_index(tc, 1)) {
+                        if let Some(vs) = v_raw.to_string(tc) {
+                            if let Some(val) = v8::json::parse(tc, vs) {
+                                let _ = global.set(tc, k, val);
+                            }
+                            tc_reset_safe!(tc);
+                        }
+                    }
+                }
+            }
+            tc_reset_safe!(tc);
+        }
+    }
+    super::bootstrap::emit_cdp_raw_str(
+        scope,
+        global,
+        "\0__diting_cdp_ev__:{\"method\":\"__diting_popup_expandos_seeded\",\"params\":{}}",
     );
 });
