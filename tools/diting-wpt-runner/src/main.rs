@@ -2,28 +2,29 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write;
 use std::net::TcpListener as StdTcpListener;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
 use diting_wpt_runner::{
     WPT_REPORT_COMPLETE_EXPRESSION, WptActualStatus, WptCasePlan, WptCasePlanAction,
-    WptCaseRequest, WptCaseRun, WptFixtureServer, WptManifestAction, WptPageReport, WptRunCategory,
-    WptSuiteReport, WptWaitUntil,
+    WptCaseRequest, WptCaseRun, WptFixtureServer, WptManifestAction, WptPageReport,
+    WptReportRunInfo, WptRunCategory, WptSuiteReport, WptWaitUntil,
     bridge::{
         WPT_BRIDGE_BINDING_NAME, cdp_cookie_to_webdriver, extract_attached_popup_session,
         extract_bridge_binding_payload,
     },
-    case_request, collect_wpt_report_snapshot_expression, completed_case_plan_from_report,
-    decode_page_report_value, load_all_case_plans_including_excluded, load_selected_case_plans,
-    prepare_case_plan,
+    build_wptreport, case_request, collect_wpt_report_snapshot_expression,
+    completed_case_plan_from_report, decode_page_report_value, host_wpt_os,
+    load_all_case_plans_including_excluded, load_selected_case_plans, prepare_case_plan,
     upstream::{
         UpstreamDiscoveryOptions, UpstreamServerHandle, discover_upstream_wpt_cases_with_stats,
     },
     upstream_filter::UpstreamDiscoveryStats,
+    write_wptreport,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -47,6 +48,7 @@ struct CliArgs {
     max_per_suite: Option<usize>,
     include_tentative: bool,
     native_server: bool,
+    wptreport_path: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<CliArgs> {
@@ -67,6 +69,7 @@ fn parse_args() -> Result<CliArgs> {
     let mut max_per_suite: Option<usize> = None;
     let mut include_tentative = false;
     let mut native_server = false;
+    let mut wptreport_path: Option<PathBuf> = None;
 
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -154,6 +157,19 @@ fn parse_args() -> Result<CliArgs> {
                     .ok_or_else(|| anyhow!("--hard-timeout-cap-ms needs integer"))?
                     .parse()?;
             }
+            "--wptreport" | "--log-wptreport" => {
+                wptreport_path = Some(PathBuf::from(
+                    it.next()
+                        .ok_or_else(|| anyhow!("--wptreport needs file path"))?,
+                ));
+            }
+            other if other.starts_with("--wptreport=") || other.starts_with("--log-wptreport=") => {
+                let (_, path) = other.split_once('=').unwrap_or(("", ""));
+                if path.trim().is_empty() {
+                    anyhow::bail!("{other} needs non-empty path");
+                }
+                wptreport_path = Some(PathBuf::from(path));
+            }
             other => anyhow::bail!("unknown argument: {other}"),
         }
     }
@@ -170,6 +186,7 @@ fn parse_args() -> Result<CliArgs> {
         max_per_suite,
         include_tentative,
         native_server,
+        wptreport_path,
     })
 }
 
@@ -580,7 +597,11 @@ impl DitingWorker {
                     .map(|_| Value::Bool(true))
                 }
                 "dispatch_key_down" | "dispatch_key_up" => {
-                    let kind = if cmd == "dispatch_key_down" { "rawKeyDown" } else { "keyUp" };
+                    let kind = if cmd == "dispatch_key_down" {
+                        "rawKeyDown"
+                    } else {
+                        "keyUp"
+                    };
                     let key = req.get("key").and_then(Value::as_str).unwrap_or("");
                     let code = req.get("code").and_then(Value::as_str).unwrap_or("");
                     let vk = req.get("keyCode").and_then(Value::as_i64).unwrap_or(0);
@@ -745,9 +766,12 @@ impl DitingWorker {
         request: WptCaseRequest,
         hard_cap_ms: u64,
     ) -> WptCaseRun {
+        let case_started = Instant::now();
         if let Err(err) = self.ensure_started().await {
             self.kill_child();
-            return failed_harness_run(plan, format!("worker startup failed: {err:#}"));
+            let mut run = failed_harness_run(plan, format!("worker startup failed: {err:#}"));
+            run.duration_ms = case_started.elapsed().as_millis() as u64;
+            return run;
         }
         self.cases_run_since_spawn += 1;
 
@@ -756,22 +780,25 @@ impl DitingWorker {
         let mut capped_req = request;
         capped_req.timeout = poll_slice;
         let case_cap = Duration::from_millis(eff_cap_ms.saturating_mul(3) + 4_000);
-        match tokio::time::timeout(case_cap, self.run_one_case_inner(plan.clone(), capped_req))
-            .await
-        {
-            Ok(Ok(run)) => run,
-            Ok(Err(err)) => {
-                self.kill_child();
-                failed_harness_run(plan, format!("{err:#}"))
-            }
-            Err(_) => {
-                self.kill_child();
-                failed_harness_run(
-                    plan,
-                    format!("case exceeded hard cap of {}ms", case_cap.as_millis()),
-                )
-            }
-        }
+        let mut run =
+            match tokio::time::timeout(case_cap, self.run_one_case_inner(plan.clone(), capped_req))
+                .await
+            {
+                Ok(Ok(run)) => run,
+                Ok(Err(err)) => {
+                    self.kill_child();
+                    failed_harness_run(plan, format!("{err:#}"))
+                }
+                Err(_) => {
+                    self.kill_child();
+                    failed_harness_run(
+                        plan,
+                        format!("case exceeded hard cap of {}ms", case_cap.as_millis()),
+                    )
+                }
+            };
+        run.duration_ms = case_started.elapsed().as_millis() as u64;
+        run
     }
 
     async fn run_one_case_inner(
@@ -1242,6 +1269,18 @@ fn progress_key(report: &WptPageReport) -> (bool, String, usize) {
 }
 
 fn failed_harness_run(plan: WptCasePlan, message: String) -> WptCaseRun {
+    let lower = message.to_ascii_lowercase();
+    let harness_status = if lower.contains("timed out") || lower.contains("hard cap") {
+        "TIMEOUT".to_owned()
+    } else if lower.contains("exited")
+        || lower.contains("crashed")
+        || lower.contains("broken pipe")
+        || lower.contains("connection reset")
+    {
+        "CRASH".to_owned()
+    } else {
+        "ERROR".to_owned()
+    };
     WptCaseRun {
         id: plan.test.id,
         upstream: plan.test.upstream,
@@ -1253,8 +1292,56 @@ fn failed_harness_run(plan: WptCasePlan, message: String) -> WptCaseRun {
         actual: WptActualStatus::Fail,
         subtests_passed: 0,
         subtests_total: 0,
+        harness_status,
+        harness_message: Some(message.clone()),
+        duration_ms: 0,
+        subtests: Vec::new(),
         failures: vec![message],
     }
+}
+
+fn unix_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn detect_browser_version(binary: &Path) -> String {
+    Command::new(binary)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .and_then(|s| s.split_whitespace().last().map(str::to_owned))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+fn detect_wpt_revision(upstream_dir: Option<&Path>, runs: &[WptCaseRun]) -> String {
+    if let Some(dir) = upstream_dir
+        && let Ok(out) = Command::new("git")
+            .args(["-C", &dir.to_string_lossy(), "rev-parse", "HEAD"])
+            .output()
+        && out.status.success()
+        && let Ok(sha) = String::from_utf8(out.stdout)
+    {
+        let trimmed = sha.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    runs.iter()
+        .find_map(|r| {
+            let c = r.upstream_commit.trim();
+            if c.is_empty() {
+                None
+            } else {
+                Some(c.to_owned())
+            }
+        })
+        .unwrap_or_else(|| "unknown".to_owned())
 }
 
 async fn probe_ws_url(port: u16) -> Result<String> {
@@ -1366,7 +1453,7 @@ async fn main() -> Result<()> {
             let mut q = Vec::new();
             for (index, plan) in plans.into_iter().enumerate() {
                 match prepare_case_plan(plan)? {
-                    WptCasePlanAction::Skip(run) => runs[index] = Some(run),
+                    WptCasePlanAction::Skip(run) => runs[index] = Some(*run),
                     WptCasePlanAction::Execute(plan) => {
                         let req = case_request(&server, &plan.test)?;
                         q.push((index, *plan, req));
@@ -1409,6 +1496,7 @@ async fn main() -> Result<()> {
         );
     }
 
+    let time_start_ms = unix_epoch_ms();
     let started = Instant::now();
     let cursor = Arc::new(AtomicUsize::new(0));
     let done_count = Arc::new(AtomicUsize::new(0));
@@ -1478,6 +1566,7 @@ async fn main() -> Result<()> {
     active_server.shutdown().await;
 
     let elapsed_secs = started.elapsed().as_secs_f64();
+    let time_end_ms = unix_epoch_ms();
     let completed_runs: Vec<WptCaseRun> = results_mutex
         .lock()
         .await
@@ -1487,6 +1576,28 @@ async fn main() -> Result<()> {
 
     let report = WptSuiteReport::new(completed_runs);
     report.write_reports_to_dir(&args.out_dir)?;
+
+    let wptreport_doc = build_wptreport(
+        &report,
+        WptReportRunInfo {
+            product: "diting".to_owned(),
+            browser_version: detect_browser_version(&args.binary),
+            revision: detect_wpt_revision(args.upstream_wpt_dir.as_deref(), report.runs()),
+            os: host_wpt_os().to_owned(),
+            processor: std::env::consts::ARCH.to_owned(),
+            bits: usize::BITS,
+            debug: false,
+        },
+        time_start_ms,
+        time_end_ms,
+    );
+    let default_wptreport = args.out_dir.join("wptreport.json");
+    write_wptreport(&default_wptreport, &wptreport_doc)?;
+    if let Some(custom_path) = &args.wptreport_path
+        && custom_path != &default_wptreport
+    {
+        write_wptreport(custom_path, &wptreport_doc)?;
+    }
 
     let summary = report.summary();
     let mut raw_pass = 0usize;

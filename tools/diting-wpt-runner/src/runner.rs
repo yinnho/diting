@@ -4,7 +4,7 @@ use crate::manifest::{
     ExpectedStatus, WptExpectation, WptManifestAction, WptManifestDragDirectory, WptManifestTest,
     load_expected, load_manifest_case, load_selected_manifest,
 };
-use crate::report::{WptActualStatus, WptCaseRun, WptPageReport};
+use crate::report::{WptActualStatus, WptCaseRun, WptPageReport, WptSubtest};
 use crate::server::WptFixtureServer;
 use anyhow::{Context, Result, anyhow};
 use std::collections::BTreeMap;
@@ -41,7 +41,7 @@ pub struct WptCaseRequest {
 
 #[derive(Debug, Clone)]
 pub enum WptCasePlanAction {
-    Skip(WptCaseRun),
+    Skip(Box<WptCaseRun>),
     Execute(Box<WptCasePlan>),
 }
 
@@ -306,10 +306,10 @@ pub fn load_case_plan(case_id: &str) -> Result<Option<WptCasePlan>> {
 
 pub fn prepare_case_plan(plan: WptCasePlan) -> Result<WptCasePlanAction> {
     if plan.expected.status == ExpectedStatus::Skip {
-        return Ok(WptCasePlanAction::Skip(skipped_case_run(
+        return Ok(WptCasePlanAction::Skip(Box::new(skipped_case_run(
             plan.test,
             plan.expected,
-        )));
+        ))));
     }
 
     validate_supported_manifest_entry(&plan.test)?;
@@ -338,9 +338,14 @@ fn skipped_case_run(test: WptManifestTest, expected: WptExpectation) -> WptCaseR
         subtests_passed: 0,
         subtests_total: 0,
         failures: Vec::new(),
+        harness_status: "SKIP".to_owned(),
+        harness_message: None,
+        duration_ms: 0,
+        subtests: Vec::new(),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn completed_case_run(
     test: WptManifestTest,
     expected: WptExpectation,
@@ -348,6 +353,9 @@ fn completed_case_run(
     subtests_passed: usize,
     subtests_total: usize,
     failures: Vec<String>,
+    harness_status: String,
+    harness_message: Option<String>,
+    subtests: Vec<WptSubtest>,
 ) -> WptCaseRun {
     WptCaseRun {
         id: test.id,
@@ -361,6 +369,10 @@ fn completed_case_run(
         subtests_passed,
         subtests_total,
         failures,
+        harness_status,
+        harness_message,
+        duration_ms: 0,
+        subtests,
     }
 }
 
@@ -392,6 +404,18 @@ fn completed_case_run_from_report(
         .filter(|t| t.status == "PASS")
         .count();
     let evaluation = evaluate_case_report(page_report, script_failures);
+    let harness_status = if page_report.complete {
+        page_report.status.status.clone()
+    } else if page_report.status.status == "PENDING" {
+        "TIMEOUT".to_owned()
+    } else {
+        page_report.status.status.clone()
+    };
+    let harness_message = if page_report.status.message.trim().is_empty() {
+        None
+    } else {
+        Some(page_report.status.message.clone())
+    };
     completed_case_run(
         test,
         expected,
@@ -399,6 +423,9 @@ fn completed_case_run_from_report(
         subtests_passed,
         subtests_total,
         evaluation.failures,
+        harness_status,
+        harness_message,
+        page_report.tests.clone(),
     )
 }
 

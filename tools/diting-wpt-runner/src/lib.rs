@@ -14,6 +14,7 @@ pub mod server;
 pub mod upstream;
 pub mod upstream_filter;
 mod upstream_native;
+pub mod wptreport;
 
 pub fn resolve_wpt_fixture_root() -> &'static Path {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
@@ -73,3 +74,7 @@ pub use runner::{
     load_selected_case_plans, prepare_case_plan,
 };
 pub use server::WptFixtureServer;
+pub use wptreport::{
+    WptReportDocument, WptReportResult, WptReportRunInfo, WptReportSubtest, build_wptreport,
+    host_wpt_os, write_wptreport,
+};

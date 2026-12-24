@@ -79,12 +79,13 @@ cargo build --release --manifest-path tools/diting-wpt-runner/Cargo.toml
 # 2. Sparse-checkout unmodified official upstream WPT suites
 ./tools/diting-wpt-runner/checkout_upstream_wpt.sh /tmp/wpt_upstream
 
-# 3. Execute against official Python wptserve
+# 3. Execute against official Python wptserve (also emits standard wpt.fyi wptreport.json)
 DITING_NO_PLUGINS=1 tools/diting-wpt-runner/target/release/diting-wpt-runner \
   --binary ./target/release/diting \
   --upstream-wpt /tmp/wpt_upstream \
   --jobs 8 --recycle-every 80 \
+  --wptreport /tmp/wpt_tier_a_report/wptreport.json \
   --out /tmp/wpt_tier_a_report
 ```
 
-Interactive HTML version: [`web/wpt.html`](../../web/wpt.html).
+Every run writes both `<out>/summary.json` and a standard `wpt.fyi` / `wptrunner`-compatible `<out>/wptreport.json` (`run_info`, `time_start`, `time_end`, and per-test `status`/`duration`/`subtests[]`). Interactive HTML version: [`web/wpt.html`](../../web/wpt.html).

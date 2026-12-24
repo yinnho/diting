@@ -87,7 +87,7 @@ impl Default for WptOverallStatus {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct WptSubtest {
     #[serde(default)]
     pub name: String,
@@ -233,6 +233,10 @@ pub struct WptCaseRun {
     pub subtests_passed: usize,
     pub subtests_total: usize,
     pub failures: Vec<String>,
+    pub harness_status: String,
+    pub harness_message: Option<String>,
+    pub duration_ms: u64,
+    pub subtests: Vec<WptSubtest>,
 }
 
 impl WptCaseRun {
