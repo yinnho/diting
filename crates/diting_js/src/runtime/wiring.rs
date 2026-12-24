@@ -286,6 +286,14 @@ impl JsRuntime {
             .add_meta_content(content);
     }
 
+    pub fn add_meta_csp_for_nid(&self, nid: u32, content: &str) {
+        self.state
+            .borrow()
+            .csp
+            .borrow_mut()
+            .add_meta_content_for_nid(nid, content);
+    }
+
     pub fn set_csp_report_only_headers(
         &self,
         csp_report_only: String,

@@ -630,7 +630,7 @@ pub(crate) fn navigate_form_submit(
         let b64_str = base64_encode(&body);
         if let Some(fe) = iframe_target {
             let hdrs = format!(
-                "{{\"Content-Type\":\"multipart/form-data; boundary={boundary}\",\"__diting_body_b64\":\"1\"}}"
+                "{{\"Content-Type\":\"multipart/form-data; boundary={boundary}\",\"__diting_body_b64\":\"1\",\"__diting_csp_kind\":\"form-action\"}}"
             );
             schedule_planned_form_nav(
                 scope,
@@ -737,7 +737,7 @@ pub(crate) fn navigate_form_submit(
                 form_seq,
                 &target_url,
                 "POST",
-                "{\"Content-Type\":\"text/plain\",\"__diting_body_b64\":\"1\"}",
+                "{\"Content-Type\":\"text/plain\",\"__diting_body_b64\":\"1\",\"__diting_csp_kind\":\"form-action\"}",
                 &b64_str,
             );
             return;
@@ -798,7 +798,7 @@ pub(crate) fn navigate_form_submit(
                 form_seq,
                 &target_url,
                 "POST",
-                "{\"Content-Type\":\"application/x-www-form-urlencoded\"}",
+                "{\"Content-Type\":\"application/x-www-form-urlencoded\",\"__diting_csp_kind\":\"form-action\"}",
                 &encoded,
             );
             return;
@@ -895,7 +895,16 @@ pub(crate) fn navigate_form_submit(
                 full
             };
             schedule_planned_form_nav(
-                scope, global, el, fe, nav_seq, form_seq, &fe_url, "GET", "{}", "",
+                scope,
+                global,
+                el,
+                fe,
+                nav_seq,
+                form_seq,
+                &fe_url,
+                "GET",
+                "{\"__diting_csp_kind\":\"form-action\"}",
+                "",
             );
             return;
         }

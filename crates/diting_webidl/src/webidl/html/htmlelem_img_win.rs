@@ -1016,8 +1016,12 @@ webidl_cb!(pub(crate) fn cb_image_ctor(scope, args, mut rv) -> Option<()> {
         return None;
     }
     let global = scope.get_current_context().global(scope);
-    let doc = crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global)
-        .and_then(|w| prop_obj(scope, w, "document"))
+    let bound_doc = as_obj(args.data()).and_then(|w| prop_obj(scope, w, "document"));
+    let doc = bound_doc
+        .or_else(|| {
+            crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global)
+                .and_then(|w| prop_obj(scope, w, "document"))
+        })
         .or_else(|| prop_obj(scope, global, "document"))?;
     let tag = v8_str(scope, "img");
     let img = call_method(scope, doc, "createElement", &[tag.into()]).and_then(as_obj)?;
@@ -1046,8 +1050,12 @@ webidl_cb!(pub(crate) fn cb_audio_ctor(scope, args, mut rv) -> Option<()> {
         return None;
     }
     let global = scope.get_current_context().global(scope);
-    let doc = crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global)
-        .and_then(|w| prop_obj(scope, w, "document"))
+    let bound_doc = as_obj(args.data()).and_then(|w| prop_obj(scope, w, "document"));
+    let doc = bound_doc
+        .or_else(|| {
+            crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global)
+                .and_then(|w| prop_obj(scope, w, "document"))
+        })
         .or_else(|| prop_obj(scope, global, "document"))?;
     let tag = v8_str(scope, "audio");
     let aud = call_method(scope, doc, "createElement", &[tag.into()]).and_then(as_obj)?;

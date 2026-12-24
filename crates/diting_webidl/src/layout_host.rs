@@ -417,8 +417,8 @@ pub trait LayoutStyleHost {
     // --- Web fonts (`FontFace` / `FontFaceSet`) ---
     fn font_validate(&self, id: u64, payload: &str) -> bool;
     fn font_sync(&self, doc_nid: u32, faces: Vec<DomSyncedFontFace>);
-    fn font_css_rules(&self, doc_nid: u32) -> Vec<DomFontCssRule>;
-    fn font_used_families(&self, _doc_nid: u32) -> Vec<String> {
+    fn font_css_rules(&self, doc_nid: u32, base_url_hint: &str) -> Vec<DomFontCssRule>;
+    fn font_used_families(&self, _doc_nid: u32, _base_url_hint: &str) -> Vec<String> {
         Vec::new()
     }
     /// Collect matched CSS image / external SVG resource URLs from sheets in `doc_nid`:

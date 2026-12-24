@@ -344,6 +344,12 @@ fn cb_subres_start_inner(
     let hdr_obj = v8::Object::new(scope);
     set_prop(scope, hdr_obj, "__diting_resource_type", rt_v);
     set_prop(scope, hdr_obj, "Sec-Fetch-Dest", dest_v);
+    if let Some(ck_v) = ctx
+        .get_index(scope, 4)
+        .filter(|v| v.is_string() && v.boolean_value(scope))
+    {
+        set_prop(scope, hdr_obj, "__diting_csp_kind", ck_v);
+    }
     let get_v = s_val(scope, "GET");
     let empty_v = s_val(scope, "");
     let ref_v = s_val(scope, "\0about:client");

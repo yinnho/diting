@@ -872,7 +872,7 @@ webidl_cb!(pub(super) fn cb_post_msg_microtask(scope, global, args, mut rv) -> O
     }
 });
 
-pub(super) fn wrap_iframe_timer_cb<'s>(
+pub(crate) fn wrap_iframe_timer_cb<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     win: Local<'_, v8::Object>,
     cb: Local<'s, v8::Value>,

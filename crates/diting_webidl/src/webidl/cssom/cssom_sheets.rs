@@ -681,9 +681,26 @@ webidl_cb!(fn cb_element_sheet(scope, global, args, mut rv) {
         };
         let abs_opt: Option<String> = {
             v8::tc_scope!(let tc, scope);
-            let base = prop_obj(tc, global, "document")
-                .and_then(|d| get_prop(tc, d, "baseURI"))
-                .filter(|v| !v.is_null_or_undefined() && v.boolean_value(tc))
+            let owner_doc = crate::webidl::core::v8_util::owner_doc_get(tc, el.into())
+                .and_then(as_obj)
+                .or_else(|| prop_obj(tc, el, "ownerDocument"));
+            let base = owner_doc
+                .and_then(|od| {
+                    if prop_obj(tc, od, "_iframeEl").is_some() {
+                        let u = crate::webidl::iframe::iframe_scripts::iframe_doc_base_url(
+                            tc, global, od,
+                        );
+                        (!u.is_empty()).then(|| v8_str(tc, &u).into())
+                    } else {
+                        get_prop(tc, od, "baseURI")
+                            .filter(|v| !v.is_null_or_undefined() && v.boolean_value(tc))
+                    }
+                })
+                .or_else(|| {
+                    prop_obj(tc, global, "document")
+                        .and_then(|d| get_prop(tc, d, "baseURI"))
+                        .filter(|v| !v.is_null_or_undefined() && v.boolean_value(tc))
+                })
                 .or_else(|| prop_obj(tc, global, "location").and_then(|l| get_prop(tc, l, "href")))
                 .unwrap_or_else(|| v8_str(tc, "about:blank").into());
             let url_ctor = prop_fn(tc, global, "URL");

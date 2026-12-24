@@ -1009,6 +1009,7 @@ fn run_dedicated_worker_thread(
             );
 
             let effective_url = top_script.effective_url.clone();
+            state_rc.borrow().document.set_url(&effective_url);
             let (resp_csp, resp_csp_ro, resp_ep, resp_rt) =
                 crate::worker_telemetry::resolve_effective_worker_csp(
                     &effective_url,
@@ -1145,6 +1146,9 @@ fn run_dedicated_worker_thread(
                 let compiled_ok = runtime.with_scope(|scope| {
                     eval_dedicated_classic_top_level(scope, &top_script.code, &effective_url)
                 });
+                if state_rc.borrow().csp.borrow().has_pending_violations() {
+                    runtime.with_scope(flush_worker_csp_violations);
+                }
                 active_js.store(false, Ordering::SeqCst);
                 if cdp_terminated.swap(false, Ordering::SeqCst) {
                     runtime.revive();

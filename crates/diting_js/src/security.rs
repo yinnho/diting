@@ -586,6 +586,7 @@ pub struct CspPolicy {
     trusted_types: Option<TrustedTypesDirective>,
     requires_tt_script: bool,
     upgrade_insecure_requests: bool,
+    block_all_mixed_content: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -629,6 +630,7 @@ impl CspPolicy {
         let mut trusted_types = None;
         let mut requires_tt_script = false;
         let mut upgrade_insecure_requests = false;
+        let mut block_all_mixed_content = false;
         for raw_dir in serialized.split(';') {
             let trimmed = raw_dir.trim();
             if trimmed.is_empty() {
@@ -678,6 +680,11 @@ impl CspPolicy {
                 directives.insert(name, Vec::new());
                 continue;
             }
+            if name == "block-all-mixed-content" {
+                block_all_mixed_content = true;
+                directives.insert(name, Vec::new());
+                continue;
+            }
             if name == "trusted-types" {
                 let mut tt = TrustedTypesDirective::default();
                 for tok in raw_val.split_ascii_whitespace() {
@@ -724,6 +731,7 @@ impl CspPolicy {
             trusted_types,
             requires_tt_script,
             upgrade_insecure_requests,
+            block_all_mixed_content,
         })
     }
 
@@ -828,7 +836,7 @@ fn url_directive_chain(
             &["worker-src", "child-src", "script-src", "default-src"],
             ExternalKind::Worker,
         ),
-        "img" => ("img-src", &["img-src", "default-src"], ExternalKind::Other),
+        "img" | "image" => ("img-src", &["img-src", "default-src"], ExternalKind::Other),
         "media" => (
             "media-src",
             &["media-src", "default-src"],
@@ -902,6 +910,8 @@ pub struct CspPolicyList {
     script_meta_hints: HashMap<String, (String, String)>,
     /// Parser-inserted `<script src=... integrity=...>` hints collected before `doc_url`.
     parser_script_hints: Vec<(String, String)>,
+    /// `<meta http-equiv="Content-Security-Policy">` DOM NodeIds already applied.
+    applied_meta_nids: std::collections::HashSet<u32>,
     has_header_policy: bool,
 }
 
@@ -1055,6 +1065,12 @@ impl CspPolicyList {
             }
         }
     }
+    pub fn add_meta_content_for_nid(&mut self, nid: u32, content: &str) {
+        if nid != 0 && !self.applied_meta_nids.insert(nid) {
+            return;
+        }
+        self.add_meta_content(content);
+    }
     pub fn push_violation(&mut self, v: QueuedCspViolation) {
         if self.pending_violations.len() < MAX_QUEUED_VIOLATIONS {
             self.pending_violations.push(v);
@@ -1181,7 +1197,7 @@ impl CspPolicyList {
             .filter(|s| !s.is_empty())
             .or_else(|| Some(target_url.as_str()));
         let before = self.pending_violations.len();
-        let allowed = self.eval_all_policies(ctx, eff_name, |p| {
+        let mut allowed = self.eval_all_policies(ctx, eff_name, |p| {
             let srcs = p.effective(chain)?;
             (!directive_allows_external(
                 srcs,
@@ -1195,6 +1211,19 @@ impl CspPolicyList {
             ))
             .then(|| (blocked_uri.clone(), String::new()))
         });
+        let is_mixed_http = ctx
+            .doc_url
+            .is_some_and(|du| du.scheme().eq_ignore_ascii_case("https"))
+            && matches!(target_url.scheme(), "http" | "ws");
+        if is_mixed_http {
+            let mixed_ok = self.eval_all_policies(ctx, "block-all-mixed-content", |p| {
+                p.block_all_mixed_content
+                    .then(|| (blocked_uri.clone(), String::new()))
+            });
+            if !mixed_ok {
+                allowed = false;
+            }
+        }
         if ext_kind != ExternalKind::Other && matches!(target_url.scheme(), "http" | "https") {
             let hash_no_frag = target_url
                 .as_str()
@@ -1368,43 +1397,6 @@ impl CspPolicyList {
             self.created_tt_policies.push(policy_name.to_string());
         }
         allowed
-    }
-
-    pub fn allows_url_kind(
-        &self,
-        kind: &str,
-        doc_url: Option<&Url>,
-        target_url: &Url,
-        nonce: Option<&str>,
-    ) -> bool {
-        let Some((_, chain, ext_kind)) = url_directive_chain(kind) else {
-            return true;
-        };
-        let script_hint = (ext_kind != ExternalKind::Other)
-            .then(|| self.lookup_script_hint(doc_url, target_url))
-            .flatten();
-        let integ_opt = script_hint
-            .as_ref()
-            .map(|(i, _)| i.as_str())
-            .filter(|s| !s.is_empty());
-        let raw_src_opt = script_hint
-            .as_ref()
-            .map(|(_, r)| r.as_str())
-            .filter(|s| !s.is_empty())
-            .or_else(|| Some(target_url.as_str()));
-        self.policies.iter().all(|p| match p.effective(chain) {
-            Some(srcs) => directive_allows_external(
-                srcs,
-                doc_url,
-                target_url,
-                nonce,
-                integ_opt,
-                raw_src_opt,
-                ext_kind,
-                false,
-            ),
-            None => true,
-        })
     }
 
     pub fn allows_external_script(&self, doc: Option<&Url>, u: &Url, nonce: Option<&str>) -> bool {

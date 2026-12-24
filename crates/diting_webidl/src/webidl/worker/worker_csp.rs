@@ -410,6 +410,7 @@ fn dispatch_spv(
     set_prop(scope, fields, "lineNumber", lnv.into());
     set_prop(scope, fields, "columnNumber", cnv.into());
     set_prop(scope, fields, "sample", smpv.into());
+    crate::webidl::security::csp_report::push_csp_report_to_observers(scope, global, fields);
 
     let ev_opt = {
         v8::tc_scope!(let tc, scope);

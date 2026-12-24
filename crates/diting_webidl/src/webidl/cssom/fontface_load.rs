@@ -323,6 +323,51 @@ fn call_op_fetch_font<'s>(
     Local::<v8::Promise>::try_from(pr).ok()
 }
 
+fn font_owner_doc<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    st: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    get_prop(scope, st, "owners")
+        .and_then(as_set)
+        .and_then(|set| {
+            let arr = set.as_array(scope);
+            (arr.length() > 0).then(|| idx_obj(scope, arr, 0)).flatten()
+        })
+        .and_then(|ffs_st| prop_obj(scope, ffs_st, "doc"))
+        .or_else(|| prop_obj(scope, global, "document"))
+}
+
+pub(super) fn check_font_face_csp(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    st: Local<'_, v8::Object>,
+    font_url: &str,
+) -> bool {
+    if let Some(doc) = font_owner_doc(scope, global, st) {
+        if prop_obj(scope, doc, "_iframeEl").is_some() {
+            return crate::webidl::security::csp_report::check_iframe_subresource_csp(
+                scope, global, doc, None, "font", font_url,
+            );
+        }
+    }
+    let Some(ops) = prop_obj(scope, global, "_OPS") else {
+        return true;
+    };
+    let kv = v8_str(scope, "font");
+    let uv = v8_str(scope, font_url);
+    let ev = v8_str(scope, "");
+    let allowed = call_method(
+        scope,
+        ops,
+        "op_csp_allows_url",
+        &[kv.into(), uv.into(), ev.into()],
+    )
+    .is_none_or(|v| v.boolean_value(scope));
+    crate::webidl::security::csp_report::flush_csp_violations_with_target(scope, global, None);
+    allowed
+}
+
 fn start_fallback_fetch(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -362,16 +407,16 @@ fn start_fallback_fetch(
                     .map(|v| v.to_rust_string_lossy(scope))
                     .unwrap_or_default()
             });
+        let is_iframe_font = idx_obj(scope, ast, AST_ST)
+            .and_then(|st| font_owner_doc(scope, global, st))
+            .is_some_and(|d| prop_obj(scope, d, "_iframeEl").is_some());
+        let hdr_json = if is_iframe_font {
+            r#"{"__diting_resource_type":"Font","__diting_skip_doc_csp":"1"}"#
+        } else {
+            r#"{"__diting_resource_type":"Font","__diting_csp_kind":"font"}"#
+        };
         if let (Some(pr), Some(ok_cb), Some(err_cb)) = (
-            call_op_fetch_font(
-                scope,
-                global,
-                resolved,
-                "GET",
-                r#"{"__diting_resource_type":"Font"}"#,
-                "",
-                &origin,
-            ),
+            call_op_fetch_font(scope, global, resolved, "GET", hdr_json, "", &origin),
             mk_step_cb(scope, ast, 4),
             mk_step_cb(scope, ast, 8),
         ) {
@@ -428,6 +473,9 @@ fn advance_source_loop(
             continue;
         }
         if raw.starts_with("data:") {
+            if !check_font_face_csp(scope, global, st, &raw) {
+                continue;
+            }
             if call_font_validate(scope, global, face_id, &raw) {
                 finish_loaded(scope, global, face, st);
                 return;
@@ -472,6 +520,9 @@ fn advance_source_loop(
         let Some(resolved) = resolved else {
             continue;
         };
+        if !check_font_face_csp(scope, global, st, &resolved) {
+            continue;
+        }
 
         let idx_v = v8::Integer::new_from_unsigned(scope, i);
         let res_v = v8_str(scope, &resolved);

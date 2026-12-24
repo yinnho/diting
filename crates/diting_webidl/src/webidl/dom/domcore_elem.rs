@@ -526,6 +526,19 @@ pub(crate) fn set_element_html_native_with_cmd(
         .is_some_and(|v| v.boolean_value(scope));
     let bf = v8::Boolean::new(scope, false);
     let bt = v8::Boolean::new(scope, true);
+    let has_browsing_ctx = crate::webidl::core::v8_util::owner_doc_get(scope, this.into())
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .or_else(|| {
+            get_prop(scope, this, "ownerDocument")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        })
+        .is_some_and(|od| {
+            crate::webidl::core::v8_util::priv_has(scope, od, b"diting#iframeEl")
+                || get_prop(scope, global, "document").is_some_and(|d| od.strict_equals(d))
+        });
+    if has_browsing_ctx && html_rust.to_ascii_lowercase().contains("<img") {
+        crate::webidl::iframe::iframe_runner::boot_iframe_parser_images_in(scope, global, this);
+    }
     if !in_doc {
         if let Some(sc) = scan_ok {
             if get_prop(scope, sc, "f")
@@ -555,16 +568,6 @@ pub(crate) fn set_element_html_native_with_cmd(
                     &[this.into(), bt.into(), y_arg],
                 );
             }
-        }
-        if crate::webidl::core::v8_util::owner_doc_get(scope, this.into())
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .or_else(|| {
-                get_prop(scope, this, "ownerDocument")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            })
-            .is_some_and(|od| get_prop(scope, od, "_iframeEl").is_some_and(|v| v.is_object()))
-        {
-            crate::webidl::iframe::iframe_runner::boot_iframe_parser_images_in(scope, global, this);
         }
         let _ = call_global(
             scope,

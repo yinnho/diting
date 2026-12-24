@@ -149,11 +149,10 @@ pub(super) fn global_eval_code_opts(
                 code_str,
                 Some(&origin),
             ) {
-                crate::document::register_script_id_options(
-                    tc,
-                    compiled.script_id(),
-                    host_opts.clone(),
-                );
+                let sid = compiled.script_id();
+                crate::document::register_script_id_options(tc, sid, host_opts.clone());
+                let src_s = code_str.to_rust_string_lossy(tc);
+                crate::document::register_script_source(tc, sid, &src_s);
                 let saved_cped = host_opts.enter_cped(tc);
                 let _ = compiled.run(tc);
                 if let Some(prev) = saved_cped {

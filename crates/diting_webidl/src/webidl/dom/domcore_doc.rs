@@ -265,6 +265,83 @@ fn strip_and_collapse_ascii_ws(s: &str) -> String {
     out
 }
 
+pub(crate) fn iframe_doc_title_get<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+) -> Local<'s, v8::Value> {
+    let Some(root) =
+        get_prop(scope, doc, "_root").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return v8_str(scope, "").into();
+    };
+    let (ns, ln) = elem_ns_and_local(scope, root);
+    let tel_opt = if ns.as_deref() == Some(SVG_NS) && ln == "svg" {
+        find_direct_child_elem(scope, global, root, SVG_NS, &["title"])
+    } else if ns.as_deref() == Some(HTML_NS) {
+        let sel = v8_str(scope, "title");
+        call_method(scope, root, "querySelector", &[sel.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    } else {
+        None
+    };
+    let raw = tel_opt
+        .and_then(|el| get_prop(scope, el, "textContent"))
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    v8_str(scope, &strip_and_collapse_ascii_ws(&raw)).into()
+}
+
+pub(crate) fn iframe_doc_title_set(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+    val: Local<'_, v8::Value>,
+) {
+    let Some(vs) = val.to_string(scope) else {
+        return;
+    };
+    set_prop(scope, doc, "_title", vs.into());
+    let Some(root) =
+        get_prop(scope, doc, "_root").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    else {
+        return;
+    };
+    let (ns, ln) = elem_ns_and_local(scope, root);
+    let tk = v8_str(scope, "title");
+    if ns.as_deref() == Some(SVG_NS) && ln == "svg" {
+        let tel_opt =
+            find_direct_child_elem(scope, global, root, SVG_NS, &["title"]).or_else(|| {
+                let ns_v = v8_str(scope, SVG_NS);
+                let el = call_method(scope, doc, "createElementNS", &[ns_v.into(), tk.into()])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+                let first =
+                    get_prop(scope, root, "firstChild").unwrap_or_else(|| v8::null(scope).into());
+                let _ = call_method(scope, root, "insertBefore", &[el.into(), first]);
+                Some(el)
+            });
+        if let Some(tel) = tel_opt {
+            set_prop(scope, tel, "textContent", vs.into());
+        }
+    } else if ns.as_deref() == Some(HTML_NS) {
+        let tel_opt = call_method(scope, root, "querySelector", &[tk.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .or_else(|| {
+                let head = get_prop(scope, doc, "head")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+                let ns_v = v8_str(scope, HTML_NS);
+                let el = call_method(scope, doc, "createElementNS", &[ns_v.into(), tk.into()])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+                let _ = call_method(scope, head, "appendChild", &[el.into()]);
+                Some(el)
+            });
+        if let Some(tel) = tel_opt {
+            set_prop(scope, tel, "textContent", vs.into());
+        }
+    }
+}
+
 fn child_text_nodes_data(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,

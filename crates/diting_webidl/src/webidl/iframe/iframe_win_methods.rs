@@ -200,6 +200,18 @@ webidl_cb!(pub(super) fn cb_iframe_win_method(scope, global, args, mut rv) {
         }
         1 | 3 => {
             let fn_name = if op == 1 { "setTimeout" } else { "setInterval" };
+            let target_win = super::iframe_context::unwrap_iframe_win(scope, this);
+            if target_win.strict_equals(global.into())
+                || super::iframe_nav::frame_el_of_win(scope, target_win).is_none()
+            {
+                let argc = args.length().max(0) as usize;
+                let mut fargs = Vec::with_capacity(argc);
+                for i in 0..argc {
+                    fargs.push(args.get(i as i32));
+                }
+                rv_opt(&mut rv, call_global(scope, global, fn_name, &fargs));
+                return;
+            }
             let sink_name = if op == 1 {
                 "Window setTimeout"
             } else {
@@ -210,7 +222,7 @@ webidl_cb!(pub(super) fn cb_iframe_win_method(scope, global, args, mut rv) {
                 raw_cb
             } else {
                 match crate::webidl::security::csp_report::check_iframe_timer_csp(
-                    scope, global, this, raw_cb, sink_name,
+                    scope, global, target_win, raw_cb, sink_name,
                 ) {
                     Some(v) => v,
                     None => {
@@ -219,7 +231,7 @@ webidl_cb!(pub(super) fn cb_iframe_win_method(scope, global, args, mut rv) {
                     }
                 }
             };
-            let Some(wrapped) = wrap_iframe_timer_cb(scope, this, checked_cb, true) else {
+            let Some(wrapped) = wrap_iframe_timer_cb(scope, target_win, checked_cb, true) else {
                 return;
             };
             let argc = args.length().max(1) as usize;

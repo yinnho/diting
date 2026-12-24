@@ -502,6 +502,31 @@ fn queue_one_style_import(
             .unwrap_or_default()
     };
     let abs_v = v8_str(scope, abs);
+    let owner_doc_imp = crate::webidl::core::v8_util::owner_doc_get(scope, el.into())
+        .and_then(as_obj)
+        .or_else(|| prop_obj(scope, el, "ownerDocument"));
+    let imp_allowed = if let Some(od) =
+        owner_doc_imp.filter(|d| prop_obj(scope, *d, "_iframeEl").is_some())
+    {
+        crate::webidl::security::csp_report::check_iframe_subresource_csp(
+            scope, global, od, None, "style", abs,
+        )
+    } else {
+        let kv = v8_str(scope, "style");
+        let ev = v8_str(scope, "");
+        let ok = call_method(
+            scope,
+            ops,
+            "op_csp_allows_url",
+            &[kv.into(), abs_v.into(), ev.into()],
+        )
+        .is_none_or(|v| v.boolean_value(scope));
+        crate::webidl::security::csp_report::flush_csp_violations_with_target(scope, global, None);
+        ok
+    };
+    if !imp_allowed {
+        return;
+    }
     let get_v = v8_str(scope, "GET");
     let hdr_v = v8_str(scope, "{}");
     let emp_v = v8_str(scope, "");
@@ -1166,6 +1191,7 @@ pub(crate) fn boot_doc_css_resources(
     if let Some(cb) = on_done {
         crate::webidl::fetch::blob_form::set_prop(scope, state, "onDone", cb.into());
     }
+    let is_iframe_doc = prop_obj(scope, doc, "_iframeEl").is_some();
     for (abs, is_cors, origin_clean) in items {
         let key_s = format!("{abs}\0{}", u8::from(is_cors));
         let kv = v8_str(scope, &key_s);
@@ -1173,6 +1199,29 @@ pub(crate) fn boot_doc_css_resources(
             continue;
         }
         let _ = seen.add(scope, kv.into());
+        let csp_ok = if is_iframe_doc {
+            crate::webidl::security::csp_report::check_iframe_subresource_csp(
+                scope, global, doc, None, "img", &abs,
+            )
+        } else {
+            let ck = v8_str(scope, "img");
+            let cu = v8_str(scope, &abs);
+            let ce = v8_str(scope, "");
+            let ok = call_method(
+                scope,
+                ops,
+                "op_csp_allows_url",
+                &[ck.into(), cu.into(), ce.into()],
+            )
+            .is_none_or(|v| v.boolean_value(scope));
+            crate::webidl::security::csp_report::flush_csp_violations_with_target(
+                scope, global, None,
+            );
+            ok
+        };
+        if !csp_ok {
+            continue;
+        }
         let t0 = tp
             .or_else(|| prop_obj(scope, global, "performance"))
             .and_then(|p| call_method(scope, p, "now", &[]))
@@ -1242,6 +1291,30 @@ pub(crate) fn boot_doc_css_resources(
     }
     crate::webidl::core::v8_util::prop_i32(scope, state, "pending").unwrap_or(0) > 0
 }
+
+pub(crate) fn schedule_doc_css_resources_microtask(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+) {
+    if crate::webidl::core::v8_util::prop_bool(scope, doc, "_ditingCssResQueued") {
+        return;
+    }
+    crate::webidl::core::v8_util::set_prop_bool(scope, doc, "_ditingCssResQueued", true);
+    if let Some(cb) = v8::Function::builder_raw(cb_doc_css_res_microtask)
+        .data(doc.into())
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope)
+    {
+        let _ = call_global(scope, global, "queueMicrotask", &[cb.into()]);
+    }
+}
+
+webidl_cb!(fn cb_doc_css_res_microtask(scope, global, args) -> Option<()> {
+    let doc = as_obj(args.data())?;
+    crate::webidl::core::v8_util::set_prop_bool(scope, doc, "_ditingCssResQueued", false);
+    let _ = boot_doc_css_resources(scope, global, doc, None);
+});
 
 pub(super) fn boot_doc_css_resources_for_link(
     scope: &mut v8::PinScope<'_, '_>,

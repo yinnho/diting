@@ -843,6 +843,30 @@ webidl_cb!(fn cb_el_insert_adj_html(scope, args) -> Option<()> {
             }
         }
     }
+    if html_s.to_ascii_lowercase().contains("<img") {
+        let has_browsing_ctx = crate::webidl::core::v8_util::owner_doc_get(scope, this.into())
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .or_else(|| {
+                get_prop(scope, this, "ownerDocument")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            })
+            .is_some_and(|od| {
+                crate::webidl::core::v8_util::priv_has(scope, od, b"diting#iframeEl")
+                    || get_prop(scope, global, "document").is_some_and(|d| od.strict_equals(d))
+            });
+        if has_browsing_ctx {
+            let scan_root = if needs_parent {
+                get_prop(scope, this, "parentNode")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .unwrap_or(this)
+            } else {
+                this
+            };
+            crate::webidl::iframe::iframe_runner::boot_iframe_parser_images_in(
+                scope, global, scan_root,
+            );
+        }
+    }
 });
 
 webidl_cb!(fn cb_el_insert_adj_elem(scope, args, mut rv) -> Option<()> {
@@ -1027,16 +1051,21 @@ webidl_cb!(pub(crate) fn cb_resolve_inline_handler(scope, args, mut rv) {
             rv.set_null();
             return;
         }
-    } else if let Some(csp_fn) =
-        crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:checkElementCsp")
-            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
+    } else if let Some(csp_fn) = crate::webidl::core::v8_util::priv_get_fn(
+        scope,
+        global,
+        b"diting#g:checkElementCsp",
+    ) {
+        let prev_tgt = crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:nextSpvTarget")
+            .unwrap_or_else(|| v8::undefined(scope).into());
+        crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:nextSpvTarget", el.into());
         let kind_v = v8_str(scope, "script-attr");
         let emp_v = v8_str(scope, "");
-        if csp_fn
+        let allowed = csp_fn
             .call(scope, global.into(), &[kind_v.into(), emp_v.into(), src_v])
-            .is_some_and(|v| !v.boolean_value(scope))
-        {
+            .is_none_or(|v| v.boolean_value(scope));
+        crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:nextSpvTarget", prev_tgt);
+        if !allowed {
             rv.set_null();
             return;
         }

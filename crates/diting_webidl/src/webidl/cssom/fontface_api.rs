@@ -475,6 +475,9 @@ webidl_cb!(fn cb_ff_load(scope, args, mut rv) {
                     }
                 } else if kind == "url" {
                     if raw.starts_with("data:") {
+                        if !super::fontface_load::check_font_face_csp(scope, global, st, &raw) {
+                            continue;
+                        }
                         if call_font_validate(scope, global, face_id, &raw) {
                             let _ = st.set(scope, sk.into(), istr(scope, b"loaded").into());
                             call_sync_owners(scope, st);

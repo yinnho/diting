@@ -25,8 +25,9 @@ use crate::webidl::worker::worker_core::call_method;
 pub use extra::parse_reporting_endpoints;
 pub(crate) use extra::{
     append_iframe_meta_csp, check_iframe_script_attr_csp, check_iframe_subresource_csp,
-    check_iframe_timer_csp, check_object_or_embed_fetch_response, consume_prechecked_img_csp,
-    init_iframe_csp_for_el, is_same_doc_fragment_nav as is_same_doc_fragment_nav_pub,
+    check_iframe_timer_csp, check_object_or_embed_fetch_response, check_shadow_style_el_csp,
+    consume_prechecked_img_csp, copy_cloned_cssom_descendants, init_iframe_csp_for_el,
+    is_same_doc_fragment_nav as is_same_doc_fragment_nav_pub, scan_shadow_root_csp,
 };
 use v8::{Local, Name, PropertyAttribute};
 
@@ -685,7 +686,14 @@ fn flush_csp_violations_inner(
         pair.set_index(tc, 0, v.into());
         pair.set_index(tc, 1, spv_target.into());
         if let Some(cb) = mk_runtime_fn(tc, cb_spv_dispatch_microtask, pair.into(), 0) {
-            let _ = call_global(tc, global, "queueMicrotask", &[cb.into()]);
+            let spv_tgt_l = Local::new(tc, spv_target);
+            let use_task = crate::webidl::dom::event_hooks::is_in_shadow_tree(tc, spv_tgt_l)
+                && get_prop(tc, global, "_runAsMacrotask").is_some_and(|f| f.is_function());
+            if use_task {
+                let _ = call_global(tc, global, "_runAsMacrotask", &[cb.into()]);
+            } else {
+                let _ = call_global(tc, global, "queueMicrotask", &[cb.into()]);
+            }
         }
         deliver_network_reports(tc, global, v);
     }
@@ -1060,6 +1068,10 @@ webidl_cb!(fn cb_spv_dispatch_microtask(scope, global, args) -> Option<()> {
             let fk = v8_str(tc, f);
             let _ = ev.define_own_property(tc, fk.into(), sv.into(), PropertyAttribute::READ_ONLY);
         }
+        if let Some(st) = crate::native::event::state_of(tc, ev) {
+            let tr = v8::Boolean::new(tc, true);
+            st.set_index(tc, crate::native::event::S_TRUSTED, tr.into());
+        }
         let target = extra::resolve_connected_spv_target(tc, global, explicit_target);
         let _ = call_method(tc, target, "dispatchEvent", &[ev.into()]);
     }
@@ -1246,6 +1258,8 @@ fn build_iface_pair<'s>(
 }
 
 fn install_reporting_interfaces(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+    let tv = v8::Boolean::new(scope, true);
+    priv_set(scope, global, b"diting#g:reportingInstalled", tv.into());
     let Some(h) = obj_helpers(scope, global) else {
         return;
     };
@@ -1328,7 +1342,7 @@ pub(crate) fn install_reporting_interfaces_if_missing(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) {
-    if !get_prop(scope, global, "ReportingObserver").is_some_and(|v| v.is_function()) {
+    if !crate::webidl::core::v8_util::priv_has(scope, global, b"diting#g:reportingInstalled") {
         install_reporting_interfaces(scope, global);
     }
 }

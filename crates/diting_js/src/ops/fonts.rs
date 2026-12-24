@@ -369,6 +369,7 @@ fn collect_doc_sheets<'a>(
     gs: &JsState,
     dom: &DomTree,
     doc_nid: u32,
+    base_url_hint: &str,
     ext: &'a HashMap<String, String>,
 ) -> Vec<(String, String, Cow<'a, str>, bool)> {
     let mut out = Vec::new();
@@ -456,7 +457,12 @@ fn collect_doc_sheets<'a>(
         }
     } else {
         // Pre-order walk of iframe subtree preserving document order.
-        let base_parsed = Url::parse(&doc_url).ok();
+        let eff_url = if !base_url_hint.is_empty() {
+            base_url_hint
+        } else {
+            &doc_url
+        };
+        let base_parsed = Url::parse(eff_url).ok();
         let root = NodeId(doc_nid);
         let mut stack: Vec<NodeId> = dom.children(root).into_iter().rev().collect();
         while let Some(cur) = stack.pop() {
@@ -484,7 +490,7 @@ fn collect_doc_sheets<'a>(
                 let body = dom.text_content(cur);
                 out.push((
                     format!("style:{}", cur.raw()),
-                    doc_url.clone(),
+                    eff_url.to_string(),
                     Cow::Owned(body),
                     true,
                 ));
@@ -567,9 +573,10 @@ pub(crate) fn collect_css_font_face_rules_typed(
     gs: &JsState,
     dom: &DomTree,
     doc_nid: u32,
+    base_url_hint: &str,
 ) -> Vec<diting_webidl::layout_host::DomFontCssRule> {
     let ext = gs.ext_sheets.borrow();
-    let sheets = collect_doc_sheets(gs, dom, doc_nid, &ext);
+    let sheets = collect_doc_sheets(gs, dom, doc_nid, base_url_hint, &ext);
     let mut reg = gs.web_fonts.borrow_mut();
     let mut out = Vec::new();
     for (sheet_id, base_url, css_text, origin_clean) in sheets {
@@ -620,6 +627,7 @@ pub(crate) fn collect_css_font_face_rules_typed(
     _gs: &JsState,
     _dom: &DomTree,
     _doc_nid: u32,
+    _base_url_hint: &str,
 ) -> Vec<diting_webidl::layout_host::DomFontCssRule> {
     Vec::new()
 }
@@ -779,8 +787,13 @@ fn strip_font_face_blocks<'a>(css: &'a str) -> Cow<'a, str> {
 /// Return lowercased `@font-face` family names that are actually referenced by
 /// connected text-bearing elements in `doc_nid` (CSS Fonts 4 §4.4 demand-loading).
 #[cfg(feature = "screenshot")]
-pub(crate) fn collect_used_font_families(gs: &JsState, dom: &DomTree, doc_nid: u32) -> Vec<String> {
-    let rules = collect_css_font_face_rules_typed(gs, dom, doc_nid);
+pub(crate) fn collect_used_font_families(
+    gs: &JsState,
+    dom: &DomTree,
+    doc_nid: u32,
+    base_url_hint: &str,
+) -> Vec<String> {
+    let rules = collect_css_font_face_rules_typed(gs, dom, doc_nid, base_url_hint);
     if rules.is_empty() {
         return Vec::new();
     }
@@ -853,7 +866,7 @@ pub(crate) fn collect_used_font_families(gs: &JsState, dom: &DomTree, doc_nid: u
     //    selector matches at least one connected text-bearing element.
     if used.len() < declared.len() {
         let ext = gs.ext_sheets.borrow();
-        let sheets = collect_doc_sheets(gs, dom, doc_nid, &ext);
+        let sheets = collect_doc_sheets(gs, dom, doc_nid, base_url_hint, &ext);
         for (_, _, css_text, _) in sheets {
             if !contains_font_keyword_ci(&css_text) {
                 continue;
@@ -903,6 +916,7 @@ pub(crate) fn collect_used_font_families(
     _gs: &JsState,
     _dom: &DomTree,
     _doc_nid: u32,
+    _base_url_hint: &str,
 ) -> Vec<String> {
     Vec::new()
 }
@@ -975,7 +989,7 @@ pub(crate) fn collect_css_demand_resources(
         NodeId(doc_nid)
     };
     let ext = gs.ext_sheets.borrow();
-    let sheets = collect_doc_sheets(gs, dom, doc_nid, &ext);
+    let sheets = collect_doc_sheets(gs, dom, doc_nid, "", &ext);
     let mut out: Vec<(String, bool, bool)> = Vec::new();
     let mut seen: HashMap<(String, bool), usize> = HashMap::new();
     for (_, base_url, css_text, origin_clean) in sheets {
@@ -1149,7 +1163,7 @@ pub(crate) fn collect_css_demand_resources(
 
 #[cfg(all(test, feature = "screenshot"))]
 fn collect_css_font_face_rules_json(gs: &JsState, dom: &DomTree, doc_nid: u32) -> String {
-    let rules = collect_css_font_face_rules_typed(gs, dom, doc_nid);
+    let rules = collect_css_font_face_rules_typed(gs, dom, doc_nid, "");
     let out: Vec<serde_json::Value> = rules
         .into_iter()
         .map(|r| {
@@ -1242,7 +1256,7 @@ pub(crate) fn active_faces_for_layout_keyed(
     }
 
     let ext = gs.ext_sheets.borrow();
-    let sheets = collect_doc_sheets(gs, dom, doc_nid, &ext);
+    let sheets = collect_doc_sheets(gs, dom, doc_nid, "", &ext);
     let mut reg = gs.web_fonts.borrow_mut();
 
     let mut sheet_hashes: Vec<(u64, u64)> = Vec::with_capacity(sheets.len());

@@ -169,6 +169,36 @@ pub(crate) fn extract_iframe_resp_headers(
     (ct, cd, csp, xfo)
 }
 
+pub(crate) fn extract_iframe_reporting_headers(
+    scope: &mut v8::PinScope<'_, '_>,
+    parsed: Option<Local<'_, v8::Object>>,
+) -> (String, String) {
+    let mut rep_ep = String::new();
+    let mut rep_to = String::new();
+    if let Some(hdrs) = parsed.and_then(|p| prop_obj(scope, p, "headers")) {
+        if let Some(names) = hdrs.get_own_property_names(scope, Default::default()) {
+            for i in 0..names.length() {
+                let Some(k) = names.get_index(scope, i) else {
+                    continue;
+                };
+                let ks = k.to_rust_string_lossy(scope);
+                if ks.eq_ignore_ascii_case("reporting-endpoints") {
+                    rep_ep = hdrs
+                        .get(scope, k)
+                        .map(|v| v.to_rust_string_lossy(scope))
+                        .unwrap_or_default();
+                } else if ks.eq_ignore_ascii_case("report-to") {
+                    rep_to = hdrs
+                        .get(scope, k)
+                        .map(|v| v.to_rust_string_lossy(scope))
+                        .unwrap_or_default();
+                }
+            }
+        }
+    }
+    (rep_ep, rep_to)
+}
+
 #[allow(clippy::too_many_arguments)] // Iframe fetch ResourceTiming/Content-Disposition handler taking V8 and fetch fields
 pub(crate) fn handle_iframe_fetch_rt_and_disposition(
     scope: &mut v8::PinScope<'_, '_>,
@@ -472,6 +502,7 @@ pub(crate) fn boot_iframe_parser_images_in_with_barrier(
             continue;
         }
         set_prop_bool(tc, img, "_ditingIframeImgBooted", true);
+        set_prop_bool(tc, img, "_ditingRtBooted", true);
         if let Some(cb) = barrier_cb {
             crate::webidl::html::htmlelem_img_win::set_img_barrier_cb(tc, img, cb);
             booted += 1;

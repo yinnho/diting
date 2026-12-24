@@ -973,12 +973,13 @@ pub(crate) fn op_fetch_url_body(
                             &doc_url_s,
                             &doc_ref_s,
                         );
-                        let _ = gs.csp.borrow_mut().check_url_and_record(
+                        let orig_u = url::Url::parse(&deps.url).ok();
+                        let _ = gs.csp.borrow_mut().check_url_redirect_with_orig(
                             ctx,
                             kind,
                             &target_u,
+                            orig_u.as_ref(),
                             deps.csp_nonce.as_deref(),
-                            true,
                         );
                     }
                 }
@@ -1021,12 +1022,13 @@ pub(crate) fn op_fetch_url_body(
                 let doc_u = url::Url::parse(&doc_url_s).ok();
                 let ctx =
                     crate::security::ViolationCtx::simple(doc_u.as_ref(), &doc_url_s, &doc_ref_s);
-                let _ = gs.csp.borrow_mut().check_url_and_record(
+                let orig_u = url::Url::parse(&deps.url).ok();
+                let _ = gs.csp.borrow_mut().check_url_redirect_with_orig(
                     ctx,
                     kind,
                     &target_u,
+                    orig_u.as_ref(),
                     deps.csp_nonce.as_deref(),
-                    true,
                 );
             }
         }

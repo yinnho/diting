@@ -161,15 +161,15 @@ impl LayoutStyleHost for JsLayoutStyleHost {
         super::fonts::font_sync_impl(&self.shared.borrow(), doc_nid, faces);
     }
 
-    fn font_css_rules(&self, doc_nid: u32) -> Vec<DomFontCssRule> {
+    fn font_css_rules(&self, doc_nid: u32, base_url_hint: &str) -> Vec<DomFontCssRule> {
         self.with_dom_or(Vec::new(), |gs, dom| {
-            super::fonts::collect_css_font_face_rules_typed(gs, dom, doc_nid)
+            super::fonts::collect_css_font_face_rules_typed(gs, dom, doc_nid, base_url_hint)
         })
     }
 
-    fn font_used_families(&self, doc_nid: u32) -> Vec<String> {
+    fn font_used_families(&self, doc_nid: u32, base_url_hint: &str) -> Vec<String> {
         self.with_dom_or(Vec::new(), |gs, dom| {
-            super::fonts::collect_used_font_families(gs, dom, doc_nid)
+            super::fonts::collect_used_font_families(gs, dom, doc_nid, base_url_hint)
         })
     }
 

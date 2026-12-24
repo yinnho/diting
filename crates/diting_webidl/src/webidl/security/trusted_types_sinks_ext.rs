@@ -138,7 +138,9 @@ pub(super) fn scan_head_meta_csp(
         let _ = m.set_private(scope, applied_pk, tv.into());
         if !content.trim().is_empty() {
             let cv = v8_str(scope, &content);
-            let _ = call_method(scope, ops, "op_csp_add_meta", &[cv.into()]);
+            let nid = crate::dom_wrapper::dom_node_nid(scope, m).unwrap_or(0) as u32;
+            let nv = v8::Integer::new_from_unsigned(scope, nid);
+            let _ = call_method(scope, ops, "op_csp_add_meta", &[cv.into(), nv.into()]);
         }
     }
 }

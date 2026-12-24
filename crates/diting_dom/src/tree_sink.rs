@@ -278,6 +278,10 @@ impl TreeSink for DomTree {
         self.set_quirks(mode == QuirksMode::Quirks);
     }
 
+    fn mark_script_already_started(&self, node: &NodeId) {
+        DomTree::mark_script_already_started(self, *node);
+    }
+
     fn is_mathml_annotation_xml_integration_point(&self, target: &NodeId) -> bool {
         self.with_node(*target, |n| match &n.data {
             NodeData::Element {
@@ -371,6 +375,7 @@ pub fn parse_fragment_with_options(
     use diting_html5ever::{parse_fragment, ParseOpts};
 
     let tree = DomTree::new();
+    tree.set_fragment_parse(true);
     tree.set_scripting_enabled(scripting_enabled);
     let opts = ParseOpts {
         tokenizer: TokenizerOpts {

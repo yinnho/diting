@@ -188,6 +188,7 @@ pub struct ScriptCtxRegistry {
     by_referrer: HashMap<String, ActiveScriptMeta>,
     by_referrer_opts: HashMap<String, diting_runtime::modules::ScriptHostOptions>,
     by_script_id: HashMap<i32, diting_runtime::modules::ScriptHostOptions>,
+    script_sources: HashMap<i32, String>,
     doc_base_override: Option<String>,
     render_blocking_urls: std::collections::HashSet<String>,
 }
@@ -284,6 +285,22 @@ impl ScriptCtxRegistry {
 
     pub fn take_render_blocking_url(&mut self, url: &str) -> bool {
         self.render_blocking_urls.remove(url)
+    }
+
+    pub fn register_script_source(&mut self, script_id: i32, source: &str) {
+        if script_id > 0 && source.len() <= 65_536 && self.script_sources.len() < 512 {
+            self.script_sources.insert(script_id, source.to_string());
+        }
+    }
+
+    pub fn lookup_script_source_line(&self, script_id: i32, line_1based: u32) -> Option<String> {
+        if line_1based == 0 {
+            return None;
+        }
+        let src = self.script_sources.get(&script_id)?;
+        src.split('\n')
+            .nth((line_1based - 1) as usize)
+            .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
     }
 
     pub fn register_script_id_opts(
@@ -577,6 +594,29 @@ pub(crate) fn mark_script_render_blocking(scope: &v8::PinScope<'_, '_>, url: &st
             .borrow_mut()
             .mark_render_blocking_url(url)
     });
+}
+
+pub fn register_script_source(scope: &v8::PinScope<'_, '_>, script_id: i32, source: &str) {
+    let _ = with_realm(scope, |st| {
+        st.script_ctx
+            .borrow()
+            .borrow_mut()
+            .register_script_source(script_id, source)
+    });
+}
+
+pub(crate) fn lookup_script_source_line(
+    scope: &v8::PinScope<'_, '_>,
+    script_id: i32,
+    line_1based: u32,
+) -> Option<String> {
+    with_realm(scope, |st| {
+        st.script_ctx
+            .borrow()
+            .borrow()
+            .lookup_script_source_line(script_id, line_1based)
+    })
+    .flatten()
 }
 
 pub fn register_script_id_options(

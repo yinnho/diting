@@ -119,7 +119,7 @@ pub(super) fn extract_document_csp(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                csp.add_meta_content(content);
+                csp.add_meta_content_for_nid(nid.raw(), content);
             }
         }
     }
@@ -127,13 +127,10 @@ pub(super) fn extract_document_csp(
 }
 
 /// Collect `<head>` `<meta http-equiv="Content-Security-Policy">` directives
-/// appearing after the first `<script>` in `<head>`, along with a document-order
-/// position map for every `<script>` element so `execute_scripts` can apply them
-/// at exact parser encounter order.
-pub(super) fn collect_deferred_meta_csp(
-    dom: &DomTree,
-) -> (std::collections::HashMap<u32, usize>, Vec<(usize, String)>) {
-    let mut script_pos = std::collections::HashMap::new();
+/// appearing after the first `<script>` in `<head>` with script doc-order positions.
+pub(super) type DeferredMetaCsp = Vec<(usize, u32, String)>;
+pub(super) fn collect_deferred_meta_csp(dom: &DomTree) -> (HashMap<u32, usize>, DeferredMetaCsp) {
+    let mut script_pos = HashMap::new();
     let mut deferred = Vec::new();
     let head_id = dom.query_selector("head").ok().flatten();
     let mut in_head_after_script = false;
@@ -168,7 +165,7 @@ pub(super) fn collect_deferred_meta_csp(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                deferred.push((pos, content.to_string()));
+                deferred.push((pos, nid.raw(), content.to_string()));
             }
         }
     }
@@ -177,13 +174,13 @@ pub(super) fn collect_deferred_meta_csp(
 
 pub(super) fn flush_deferred_meta_csp(
     js: Option<&diting_js::runtime::JsRuntime>,
-    deferred: &[(usize, String)],
+    deferred: &[(usize, u32, String)],
     cursor: &mut usize,
     up_to_pos: usize,
 ) {
     while *cursor < deferred.len() && deferred[*cursor].0 < up_to_pos {
         if let Some(js) = js {
-            js.add_meta_csp(&deferred[*cursor].1);
+            js.add_meta_csp_for_nid(deferred[*cursor].1, &deferred[*cursor].2);
         }
         *cursor += 1;
     }

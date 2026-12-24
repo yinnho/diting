@@ -1006,6 +1006,71 @@ pub fn strip_url_for_report(url: &Url) -> String {
 }
 
 impl super::CspPolicyList {
+    pub fn allows_url_kind(
+        &self,
+        kind: &str,
+        doc_url: Option<&Url>,
+        target_url: &Url,
+        nonce: Option<&str>,
+    ) -> bool {
+        self.allows_url_kind_ex(kind, doc_url, target_url, nonce, false)
+    }
+
+    pub fn allows_url_kind_redirect(
+        &self,
+        kind: &str,
+        doc_url: Option<&Url>,
+        target_url: &Url,
+        nonce: Option<&str>,
+    ) -> bool {
+        self.allows_url_kind_ex(kind, doc_url, target_url, nonce, true)
+    }
+
+    fn allows_url_kind_ex(
+        &self,
+        kind: &str,
+        doc_url: Option<&Url>,
+        target_url: &Url,
+        nonce: Option<&str>,
+        is_redirect: bool,
+    ) -> bool {
+        let Some((_, chain, ext_kind)) = super::url_directive_chain(kind) else {
+            return true;
+        };
+        let is_mixed_http = doc_url.is_some_and(|du| du.scheme().eq_ignore_ascii_case("https"))
+            && matches!(target_url.scheme(), "http" | "ws");
+        let script_hint = (ext_kind != super::ExternalKind::Other)
+            .then(|| self.lookup_script_hint(doc_url, target_url))
+            .flatten();
+        let integ_opt = script_hint
+            .as_ref()
+            .map(|(i, _)| i.as_str())
+            .filter(|s| !s.is_empty());
+        let raw_src_opt = script_hint
+            .as_ref()
+            .map(|(_, r)| r.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| Some(target_url.as_str()));
+        self.policies.iter().all(|p| {
+            if is_mixed_http && p.block_all_mixed_content {
+                return false;
+            }
+            match p.effective(chain) {
+                Some(srcs) => super::directive_allows_external(
+                    srcs,
+                    doc_url,
+                    target_url,
+                    nonce,
+                    integ_opt,
+                    raw_src_opt,
+                    ext_kind,
+                    is_redirect,
+                ),
+                None => true,
+            }
+        })
+    }
+
     /// Redirect-time CSP check that evaluates `target_url` with `is_redirect = true`
     /// while reporting the pre-redirect `orig_url` as `blockedURI` (CSP3 §4.2.1.1)
     /// for non-frame subresources.
@@ -1019,10 +1084,10 @@ impl super::CspPolicyList {
     ) -> bool {
         let before = self.pending_violations.len();
         let allowed = self.check_url_and_record(ctx, kind, target_url, nonce, true);
-        if kind != "frame" {
-            if let Some(orig) = orig_url {
-                let stripped = strip_url_for_report(orig);
-                for v in self.pending_violations.iter_mut().skip(before) {
+        if let Some(orig) = orig_url {
+            let stripped = strip_url_for_report(orig);
+            for v in self.pending_violations.iter_mut().skip(before) {
+                if kind != "frame" || v.effective_directive == "block-all-mixed-content" {
                     v.blocked_uri = stripped.clone();
                 }
             }

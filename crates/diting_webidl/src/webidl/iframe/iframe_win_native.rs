@@ -663,6 +663,43 @@ pub(crate) fn install_iframe_globals_native(
     install_child_subproto_ctor(scope, host_global, win, obj_ctor, "MessageEvent", 1);
     install_child_subproto_ctor(scope, host_global, win, obj_ctor, "Blob", 0);
 
+    // 2d. Per-iframe `Image` and `Audio` constructors bound to `win` so
+    // `new Image()` / `new Audio()` inside async/microtask continuations
+    // still create elements owned by this iframe's document & CSP.
+    for (ctor_name, proto_ctor, cb) in [
+        (
+            "Image",
+            "HTMLImageElement",
+            crate::webidl::html::htmlelem_img_win::cb_image_ctor as v8::FunctionCallback,
+        ),
+        (
+            "Audio",
+            "HTMLAudioElement",
+            crate::webidl::html::htmlelem_img_win::cb_audio_ctor as v8::FunctionCallback,
+        ),
+    ] {
+        if let Some(c) = v8::Function::builder_raw(cb)
+            .data(win.into())
+            .length(0)
+            .build(scope)
+        {
+            let nm = v8_str(scope, ctor_name);
+            c.set_name(nm);
+            if let Some(p) = prop_obj(scope, host_global, proto_ctor)
+                .and_then(|pc| get_prop(scope, pc, "prototype"))
+            {
+                let co: Local<v8::Object> = c.into();
+                set_prop(scope, co, "prototype", p);
+            }
+            v8::tc_scope!(let tc, scope);
+            let k = v8_str(tc, ctor_name);
+            let _ = win.define_own_property(tc, k.into(), c.into(), PropertyAttribute::DONT_ENUM);
+            if tc.has_caught() {
+                tc.reset();
+            }
+        }
+    }
+
     // 3. Copy & wrap snapshot frame globals
     for i in 0..fg.length() {
         let Some(entry) = idx_arr(scope, fg, i) else {

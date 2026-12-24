@@ -534,6 +534,12 @@ fn set_sr_html_and_notify(
         }
     }
     super::dom_shims_events::on_details_inserted_subtree(scope, global, this, true);
+    let _ = crate::webidl::core::v8_util::priv_call(
+        scope,
+        global,
+        b"diting#g:scanInsertedSubtreeForCsp",
+        &[this.into()],
+    );
 }
 
 webidl_cb!(fn cb_sr_inner_html_set(scope, args) {

@@ -864,6 +864,16 @@ webidl_cb!(pub(crate) fn cb_iframe_fetch_start(scope, args, mut rv) -> Option<()
     {
         set_prop(scope, hdr_obj, "__diting_initiator_url", iu_v);
     }
+    if crate::webidl::iframe::iframe_origin::parent_frame_el(scope, el).is_some() {
+        crate::webidl::core::v8_util::set_prop_str(scope, hdr_obj, "__diting_skip_doc_csp", "1");
+    } else if get_prop(scope, hdr_obj, "__diting_csp_kind").is_none_or(|v| !v.is_string()) {
+        let kind = if matches!(dest, "object" | "embed") {
+            "object"
+        } else {
+            "frame"
+        };
+        crate::webidl::core::v8_util::set_prop_str(scope, hdr_obj, "__diting_csp_kind", kind);
+    }
     let body_v = ctx
         .get_index(scope, 6)
         .unwrap_or_else(|| v8_str(scope, "").into());
@@ -966,10 +976,32 @@ webidl_cb!(pub(crate) fn cb_iframe_fetch_ok(scope, global, args) -> Option<()> {
     }
 
     if (200..=399).contains(&status) {
+        let (rep_ep, rep_to) =
+            crate::webidl::iframe::iframe_runner::extract_iframe_reporting_headers(scope, parsed);
         if !csp_hdr.is_empty() || !xfo_hdr.is_empty() {
             let anc_arr = iframe_ancestor_origins(scope, global, el);
             let allowed = prop_obj(scope, global, "_OPS")
                 .and_then(|ops| {
+                    if !rep_ep.is_empty() || !rep_to.is_empty() {
+                        let u_v = v8_str(scope, &fin_url);
+                        let emp_v = v8_str(scope, "");
+                        let ep_v = v8_str(scope, &rep_ep);
+                        let rt_v = v8_str(scope, &rep_to);
+                        let st_v = v8::Integer::new(scope, status);
+                        let _ = call_method(
+                            scope,
+                            ops,
+                            "op_csp_report_frame_ancestors",
+                            &[
+                                u_v.into(),
+                                emp_v.into(),
+                                ep_v.into(),
+                                rt_v.into(),
+                                st_v.into(),
+                                anc_arr.into(),
+                            ],
+                        );
+                    }
                     let c_v = v8_str(scope, &csp_hdr);
                     let x_v = v8_str(scope, &xfo_hdr);
                     let u_v = v8_str(scope, &fin_url);
@@ -1075,6 +1107,28 @@ webidl_cb!(pub(crate) fn cb_iframe_fetch_ok(scope, global, args) -> Option<()> {
                 let ctv = v8_str(scope, ct_essence);
                 crate::webidl::iframe::iframe_doc::def_own_val(scope, global, idoc, "contentType", ctv.into());
                 set_prop(scope, idoc, "_contentType", ctv.into());
+            }
+            let init_ref = ctx
+                .get_index(scope, 9)
+                .filter(|v| v.is_string() && v.boolean_value(scope))
+                .map(|v| v.to_rust_string_lossy(scope))
+                .or_else(|| {
+                    prop_obj(scope, el, "ownerDocument")
+                        .and_then(|d| get_prop(scope, d, "URL"))
+                        .filter(|v| v.is_string() && v.boolean_value(scope))
+                        .map(|v| v.to_rust_string_lossy(scope))
+                })
+                .or_else(|| {
+                    prop_obj(scope, global, "document")
+                        .and_then(|d| get_prop(scope, d, "URL"))
+                        .filter(|v| v.is_string() && v.boolean_value(scope))
+                        .map(|v| v.to_rust_string_lossy(scope))
+                })
+                .unwrap_or_default();
+            if !init_ref.is_empty() && !init_ref.starts_with("about:") {
+                let clean_ref = init_ref.split('#').next().unwrap_or(&init_ref);
+                let rv_s = v8_str(scope, clean_ref);
+                set_prop(scope, idoc, "_referrer", rv_s.into());
             }
         }
         let pwin = get_prop(scope, el, "_parentWin").unwrap_or_else(|| v8::undefined(scope).into());

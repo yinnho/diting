@@ -808,7 +808,10 @@ pub(crate) fn apply_font_image(
                 } else if t.to_ascii_lowercase().contains("gradient(")
                     || t.to_ascii_lowercase().starts_with("url(")
                 {
-                    style.background_image = Some(t.into());
+                    let base = crate::unit_cycles::effective_base_url();
+                    let resolved =
+                        crate::props_compute::resolve_urls_in_image_list(t, base.as_deref());
+                    style.background_image = Some(resolved.as_ref().into());
                     applied = true;
                 } else if matches!(
                     t.to_ascii_lowercase().as_str(),

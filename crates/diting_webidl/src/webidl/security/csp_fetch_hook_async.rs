@@ -613,15 +613,27 @@ webidl_cb!(pub(super) fn cb_fetch_post_resp(scope, global, args, mut rv) {
     let script_needs_opaque_sri = is_script_dest
         && !integrity.is_empty()
         && elem_meta.is_some_and(|em| !prop_bool(scope, em, "hasCors"));
+    let is_csp_blocked = prop_bool(scope, parsed, "blocked")
+        && truthy_str(scope, parsed, "error").contains("Content-Security-Policy");
     let needs_inspect = verify_manual_cors
         || mode_str == "navigate"
         || integrity_has_ed25519
         || script_needs_opaque_sri
         || (is_script_dest && doc_has_report_hash)
         || has_digest_or_sig
-        || (has_redirect && doc_has_csp);
+        || ((has_redirect || is_csp_blocked) && doc_has_csp);
     if !needs_inspect {
         rv.set(raw);
+        return;
+    }
+
+    if is_csp_blocked {
+        crate::webidl::security::csp_report::flush_csp_violations(scope, global);
+        if mode_str == "navigate" {
+            rv_opt(&mut rv, blocked_frame_json(scope, global));
+        } else {
+            rv.set(raw);
+        }
         return;
     }
 
@@ -630,14 +642,18 @@ webidl_cb!(pub(super) fn cb_fetch_post_resp(scope, global, args, mut rv) {
         .into_iter()
         .find(|s| !s.is_empty())
         .unwrap_or_default();
+    let mut hdr_parts = hdr_str.split('\0');
+    let hdr_ct = hdr_parts.next().unwrap_or("");
+    let hdr_csp_kind = hdr_parts.next().unwrap_or("");
+    let hdr_dest = hdr_parts.next().unwrap_or("");
     let is_window_realm =
         get_prop(scope, global, "document").is_some_and(|v| v.is_object() && !v.is_null());
     if is_window_realm
         && !skip_doc_csp
         && prop_bool(scope, parsed, "redirected")
         && doc_has_csp
-        && !hdr_str.contains("application/csp-report")
-        && !hdr_str.contains("application/reports+json")
+        && !hdr_ct.contains("application/csp-report")
+        && !hdr_ct.contains("application/reports+json")
         && prop_fn(scope, ops, "op_csp_check_element").is_some()
     {
         let mut hops: Vec<String> = Vec::new();
@@ -662,23 +678,28 @@ webidl_cb!(pub(super) fn cb_fetch_post_resp(scope, global, args, mut rv) {
             hops.push(fin_redir_url.clone());
         }
         let em_dest = elem_meta.map(|em| truthy_str(scope, em, "dest")).unwrap_or_default();
-        let redir_kind = if mode_str == "navigate" {
-            "frame:redirect"
-        } else if em_dest == "img" {
+        let redir_kind = if hdr_csp_kind == "form-action" {
+            "form-action:redirect"
+        } else if hdr_csp_kind == "object" {
+            "object:redirect"
+        } else if hdr_csp_kind == "media"
+            || hdr_dest.eq_ignore_ascii_case("video")
+            || hdr_dest.eq_ignore_ascii_case("audio")
+        {
+            "media:redirect"
+        } else if hdr_csp_kind == "img" || hdr_dest.eq_ignore_ascii_case("image") || em_dest == "img" {
             "img:redirect"
-        } else if em_dest == "style" {
+        } else if mode_str == "navigate" {
+            "frame:redirect"
+        } else if em_dest == "style" || hdr_csp_kind == "style" {
             "style:redirect"
-        } else if em_dest == "script" || is_script_dest {
+        } else if em_dest == "script" || is_script_dest || hdr_csp_kind == "script" {
             "script:redirect"
         } else {
             "connect:redirect"
         };
         if !hops.is_empty() {
-            let extra_s = if redir_kind == "frame:redirect" {
-                String::new()
-            } else {
-                format!("__orig_url__{url_str}")
-            };
+            let extra_s = format!("__orig_url__{url_str}");
             let ok_redir = hops
                 .iter()
                 .filter(|h| !h.is_empty())

@@ -41,6 +41,9 @@ impl DomTree {
         if let Some(hn) = self.hidden_nonce(source_node_id) {
             self.set_hidden_nonce(cloned_root, hn);
         }
+        if self.is_eof_unclosed_script(source_node_id) {
+            self.mark_eof_unclosed_script(cloned_root);
+        }
         let mut visited: HashSet<NodeId> = HashSet::new();
         visited.insert(source_node_id);
         let mut stack = Vec::new();
@@ -61,6 +64,9 @@ impl DomTree {
             }
             if let Some(hn) = self.hidden_nonce(source_node) {
                 self.set_hidden_nonce(cloned_node, hn);
+            }
+            if self.is_eof_unclosed_script(source_node) {
+                self.mark_eof_unclosed_script(cloned_node);
             }
             self.append_child(dest_parent, cloned_node);
             self.prepare_cloned_children(source_node, src_contents, cloned_node, true, &mut stack);
@@ -154,12 +160,13 @@ impl DomTree {
             if !visited.insert(src_id) {
                 continue;
             }
-            let (mut node_data, is_cdata) = {
+            let (mut node_data, is_cdata, is_eof_unclosed) = {
                 let source_inner = source.inner.borrow();
                 match source_inner.nodes.get(src_id.index()) {
                     Some(Some(node)) => (
                         node.data.clone(),
                         source_inner.cdata_nodes.contains(&src_id),
+                        source_inner.eof_unclosed_scripts.contains(&src_id),
                     ),
                     _ => continue,
                 }
@@ -169,6 +176,9 @@ impl DomTree {
             let new_id = self.new_node(node_data);
             if is_cdata {
                 self.mark_cdata(new_id);
+            }
+            if is_eof_unclosed {
+                self.mark_eof_unclosed_script(new_id);
             }
             if let Some(parent) = dest_parent {
                 self.append_child(parent, new_id);

@@ -15,7 +15,7 @@ use crate::webidl::core::convert::{
 use crate::webidl::core::v8_helpers::{rv_opt, set_istr};
 use crate::webidl::core::v8_util::{
     as_arr, as_fn, as_map, as_obj, as_set, idx_arr, idx_i32, idx_obj, istr, priv_get, priv_get_obj,
-    priv_get_val_obj, priv_has_val, priv_set, webidl_cb,
+    priv_get_val_obj, priv_has_val, priv_set, prop_obj, webidl_cb,
 };
 use crate::webidl::core::value_families::{
     build_sub_iface, call_method, define_method_on, object_create, require_args, seal_iface,
@@ -51,14 +51,28 @@ fn doc_nid_of_ffs(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Object>) -
     let Some(doc) = st.get(scope, dk.into()).and_then(as_obj) else {
         return 0;
     };
-    let rk = istr(scope, b"_root");
-    let Some(root) = doc.get(scope, rk.into()).and_then(as_obj) else {
+    let Some(root) = prop_obj(scope, doc, "_root") else {
         return 0;
     };
     crate::dom_wrapper::dom_node_nid(scope, root)
         .filter(|&n| n > 0)
         .map(|n| n as u32)
         .unwrap_or(0)
+}
+
+fn doc_base_url_of_ffs(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    st: Local<'_, v8::Object>,
+) -> String {
+    let dk = istr(scope, b"doc");
+    let Some(doc) = st.get(scope, dk.into()).and_then(as_obj) else {
+        return String::new();
+    };
+    if prop_obj(scope, doc, "_iframeEl").is_some() {
+        return crate::webidl::iframe::iframe_scripts::iframe_doc_base_url(scope, global, doc);
+    }
+    String::new()
 }
 
 fn is_font_face(scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Value>) -> bool {
@@ -76,9 +90,10 @@ fn refresh_css_faces(
         return;
     };
     let doc_nid = doc_nid_of_ffs(scope, ffs_st);
+    let base_hint = doc_base_url_of_ffs(scope, global, ffs_st);
 
     let Some(rules) =
-        crate::layout_host::with_layout_host_ref(scope, |h| h.font_css_rules(doc_nid))
+        crate::layout_host::with_layout_host_ref(scope, |h| h.font_css_rules(doc_nid, &base_hint))
     else {
         return;
     };
@@ -415,8 +430,11 @@ pub(crate) fn demand_load_used_css_fonts(
         return;
     }
     let doc_nid = doc_nid_of_ffs(scope, ffs_st);
-    let used = crate::layout_host::with_layout_host_ref(scope, |h| h.font_used_families(doc_nid))
-        .unwrap_or_default();
+    let base_hint = doc_base_url_of_ffs(scope, global, ffs_st);
+    let used = crate::layout_host::with_layout_host_ref(scope, |h| {
+        h.font_used_families(doc_nid, &base_hint)
+    })
+    .unwrap_or_default();
     if !used.is_empty() {
         let used_set: std::collections::HashSet<String> = used.into_iter().collect();
         let fk = istr(scope, b"family");

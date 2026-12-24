@@ -485,11 +485,13 @@ impl super::JsRuntime {
                         src_v,
                         Some(&origin),
                     ) {
+                        let sid = compiled.script_id();
                         diting_webidl::document::register_script_id_options(
                             tc,
-                            compiled.script_id(),
+                            sid,
                             host_opts.clone(),
                         );
+                        diting_webidl::document::register_script_source(tc, sid, source);
                         let saved_cped = host_opts.enter_cped(tc);
                         let _ = compiled.run(tc);
                         if let Some(prev) = saved_cped {

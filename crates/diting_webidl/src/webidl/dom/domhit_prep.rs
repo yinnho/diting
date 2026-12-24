@@ -379,11 +379,15 @@ fn prepare_stylesheet_link(
     let is_manifest = !initial_parse
         && !from_attr_mutation
         && rel_attr.split_ascii_whitespace().any(|t| t == "manifest");
+    let is_icon = !initial_parse
+        && !from_attr_mutation
+        && rel_attr.split_ascii_whitespace().any(|t| t == "icon");
     if kind != "sheet"
         && kind != "preload"
         && kind != "modulepreload"
         && !is_prefetch
         && !is_manifest
+        && !is_icon
     {
         let _ = bump_link_load_gen(scope, link);
         set_prop_bool(scope, link, "_ditingLinkPending", false);
@@ -422,20 +426,29 @@ fn prepare_stylesheet_link(
         .unwrap_or_default();
     let integrity_s = prop_str(scope, prep, "integrity").unwrap_or_default();
 
-    let base = get_prop(scope, link, "baseURI")
-        .filter(|v| v.is_string() && v.boolean_value(scope))
-        .or_else(|| {
-            prop_obj(scope, global, "document")
-                .and_then(|d| get_prop(scope, d, "baseURI"))
-                .filter(|v| v.boolean_value(scope))
-        })
-        .or_else(|| {
-            prop_obj(scope, global, "location")
-                .and_then(|l| get_prop(scope, l, "href"))
-                .filter(|v| v.boolean_value(scope))
-        })
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_else(|| "http://localhost/".to_string());
+    let owner_doc_opt = crate::webidl::core::v8_util::owner_doc_get(scope, link.into())
+        .and_then(as_obj)
+        .or_else(|| prop_obj(scope, link, "ownerDocument"));
+    let iframe_base = owner_doc_opt
+        .filter(|d| prop_obj(scope, *d, "_iframeEl").is_some())
+        .map(|d| crate::webidl::iframe::iframe_scripts::iframe_doc_base_url(scope, global, d))
+        .filter(|s| !s.is_empty());
+    let base = iframe_base.unwrap_or_else(|| {
+        get_prop(scope, link, "baseURI")
+            .filter(|v| v.is_string() && v.boolean_value(scope))
+            .or_else(|| {
+                prop_obj(scope, global, "document")
+                    .and_then(|d| get_prop(scope, d, "baseURI"))
+                    .filter(|v| v.boolean_value(scope))
+            })
+            .or_else(|| {
+                prop_obj(scope, global, "location")
+                    .and_then(|l| get_prop(scope, l, "href"))
+                    .filter(|v| v.boolean_value(scope))
+            })
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_else(|| "http://localhost/".to_string())
+    });
 
     let Some(url_ctor) = prop_fn(scope, global, "URL") else {
         return;
@@ -455,25 +468,46 @@ fn prepare_stylesheet_link(
     let load_gen = bump_link_load_gen(scope, link);
     set_prop_bool(scope, link, "_ditingIframeSheetBooted", true);
 
-    if let Some(bodies) = call_global(scope, global, "_extSheetBodies", &[]).and_then(as_obj) {
-        let ak = v8_str(scope, &abs);
-        if bodies
-            .get(scope, ak.into())
-            .is_some_and(|v| !v.is_null_or_undefined())
-        {
-            schedule_link_event(scope, global, link, "load", Some(load_gen));
-            return;
-        }
-        let rk = v8_str(scope, &format!("\u{0}rejected_sheet:{abs}"));
-        if bodies
-            .get(scope, rk.into())
-            .is_some_and(|v| !v.is_null_or_undefined())
-        {
-            schedule_link_event(scope, global, link, "error", Some(load_gen));
-            return;
+    if !is_icon {
+        if let Some(bodies) = call_global(scope, global, "_extSheetBodies", &[]).and_then(as_obj) {
+            let ak = v8_str(scope, &abs);
+            if let Some(cached_body) = bodies
+                .get(scope, ak.into())
+                .filter(|v| !v.is_null_or_undefined())
+            {
+                if is_sheet {
+                    let bs = cached_body.to_rust_string_lossy(scope);
+                    if bs.to_ascii_lowercase().contains("@font-face") {
+                        if let Some(owner_doc) =
+                            owner_doc_opt.or_else(|| prop_obj(scope, global, "document"))
+                        {
+                            let is_uninit_iframe = prop_obj(scope, owner_doc, "_iframeEl")
+                                .is_some()
+                                && prop_obj(scope, owner_doc, "__diting_iframeCsp").is_none();
+                            if !is_uninit_iframe {
+                                crate::webidl::cssom::fontfaceset_api::trigger_demand_font_loads_for_doc(
+                                    scope, global, owner_doc,
+                                );
+                            }
+                        }
+                    }
+                }
+                schedule_link_event(scope, global, link, "load", Some(load_gen));
+                return;
+            }
+            let rk = v8_str(scope, &format!("\u{0}rejected_sheet:{abs}"));
+            if bodies
+                .get(scope, rk.into())
+                .is_some_and(|v| !v.is_null_or_undefined())
+            {
+                schedule_link_event(scope, global, link, "error", Some(load_gen));
+                return;
+            }
         }
     }
-    let csp_kind = if cache_as_sheet {
+    let csp_kind = if is_icon {
+        Some("img")
+    } else if cache_as_sheet {
         Some("style")
     } else if cache_as_script || is_modulepreload {
         Some("script-elem")
@@ -498,6 +532,16 @@ fn prepare_stylesheet_link(
         )
         .is_some_and(|v| !v.boolean_value(scope));
         flush_csp_violations(scope, global);
+        if is_icon {
+            schedule_link_event(
+                scope,
+                global,
+                link,
+                if url_blocked { "error" } else { "load" },
+                Some(load_gen),
+            );
+            return;
+        }
         if url_blocked {
             schedule_link_event(scope, global, link, "error", Some(load_gen));
             return;

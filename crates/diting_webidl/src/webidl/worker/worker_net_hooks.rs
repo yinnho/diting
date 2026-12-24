@@ -248,7 +248,16 @@ webidl_cb!(fn cb_worker_fetch(scope, global, args, mut rv) -> Option<()> {
     } else {
         String::new()
     };
-    if !target_url_str.is_empty() && !check_surf_worker_csp(scope, surf, "connect", &target_url_str)
+    let skip_worker_csp = as_obj(init).is_some_and(|io| {
+        crate::webidl::core::v8_util::get_priv_bool(
+            scope,
+            io,
+            crate::webidl::core::v8_util::PRIV_FETCH_SKIP_DOC_CSP,
+        )
+    });
+    if !skip_worker_csp
+        && !target_url_str.is_empty()
+        && !check_surf_worker_csp(scope, surf, "connect", &target_url_str)
     {
         let m = v8_str(
             scope,

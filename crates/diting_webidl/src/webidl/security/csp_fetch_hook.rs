@@ -780,7 +780,10 @@ webidl_cb!(fn cb_op_fetch_url_wrap(scope, global, args, mut rv) {
 
     let skip_doc_csp = !get_header_ci(scope, global, hdr_obj, "__diting_skip_doc_csp").is_empty();
     let hdr_ct_s = get_header_ci(scope, global, hdr_obj, "content-type");
-    let hdr_ct_v8 = v8_str(scope, &hdr_ct_s);
+    let hdr_csp_k = get_header_ci(scope, global, hdr_obj, "__diting_csp_kind");
+    let hdr_dest = get_header_ci(scope, global, hdr_obj, "sec-fetch-dest");
+    let hdr_meta = format!("{hdr_ct_s}\0{hdr_csp_k}\0{hdr_dest}");
+    let hdr_ct_v8 = v8_str(scope, &hdr_meta);
     let Some(p_val) = orig_fetch.call(
         scope,
         ops.into(),
@@ -858,6 +861,23 @@ pub(crate) fn check_iframe_script_attr_csp(
                 set_prop_str(scope, payload, "kind", "script-attr");
                 set_prop_bool(scope, payload, "isInline", true);
                 set_prop_str(scope, payload, "inlineCode", code);
+                let (sf, ln, cn) =
+                    crate::webidl::security::trusted_types::capture_js_callsite(scope);
+                if !sf.is_empty() || ln > 0 {
+                    set_prop_str(scope, payload, "sourceFile", &sf);
+                    set_prop(
+                        scope,
+                        payload,
+                        "lineNumber",
+                        v8::Integer::new_from_unsigned(scope, ln).into(),
+                    );
+                    set_prop(
+                        scope,
+                        payload,
+                        "columnNumber",
+                        v8::Integer::new_from_unsigned(scope, cn).into(),
+                    );
+                }
                 let chk = eval_iframe_csp_action(
                     scope,
                     global,

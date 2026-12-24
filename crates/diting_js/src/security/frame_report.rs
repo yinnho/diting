@@ -109,7 +109,7 @@ pub(crate) fn build_frame_ancestors_report_posts(
                 "original-policy": v.original_policy,
                 "disposition": disposition,
                 "blocked-uri": doc_uri,
-                "status-code": status_code,
+                "status-code": 0,
                 "script-sample": "",
             }
         })

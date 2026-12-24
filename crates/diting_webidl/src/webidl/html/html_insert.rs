@@ -444,6 +444,20 @@ pub(crate) fn run_inserted_scripts_async(
         }
     }
     for s in scripts {
+        if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, s) {
+            let eof_unclosed = crate::dom_core::with_dom_core_and_tree(scope, |_, dom| {
+                dom.is_eof_unclosed_script(diting_dom::NodeId::new(nid as u32))
+            })
+            .unwrap_or(false);
+            if eof_unclosed {
+                continue;
+            }
+            let _ = crate::dom_core::with_dom_core_ref(scope, |c| {
+                c.already_started_scripts
+                    .borrow_mut()
+                    .remove(&diting_dom::NodeId::new(nid as u32));
+            });
+        }
         set_prop(scope, s, "async", tr.into());
         set_prop(
             scope,
@@ -451,13 +465,6 @@ pub(crate) fn run_inserted_scripts_async(
             "_ditingScriptStarted",
             v8::Boolean::new(scope, false).into(),
         );
-        if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, s) {
-            let _ = crate::dom_core::with_dom_core_ref(scope, |c| {
-                c.already_started_scripts
-                    .borrow_mut()
-                    .remove(&diting_dom::NodeId::new(nid as u32));
-            });
-        }
         if prop_bool(scope, s, "isConnected") {
             let _ = call_global(scope, global, "__prepareInsertedScript", &[s.into()]);
         }

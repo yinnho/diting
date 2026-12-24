@@ -373,13 +373,24 @@ pub(crate) fn upgrade_element(
         return;
     }
 
+    let mut deferred_nonce_hide: Option<String> = None;
     if let Ok(nid_i) = i32::try_from(nid) {
-        let attrs =
-            crate::dom_core::with_dom_core_and_tree(tc, |c, dom| c.ce_upgrade_attrs(dom, nid_i))
-                .unwrap_or_default();
+        let (attrs, pending_nonce) = crate::dom_core::with_dom_core_and_tree(tc, |c, dom| {
+            (
+                c.ce_upgrade_attrs(dom, nid_i),
+                dom.take_ce_pending_nonce_hide(diting_dom::NodeId::new(nid_i as u32)),
+            )
+        })
+        .unwrap_or_default();
         if !attrs.is_empty() && priv_get_fn(tc, global, b"diting#g:ceAttrInvoke").is_some() {
             let nl: Local<v8::Value> = v8::null(tc).into();
-            for (local, val, ns) in attrs {
+            for (local, mut val, ns) in attrs {
+                if local == "nonce" && ns.is_none() && val.is_empty() {
+                    if let Some(ref orig) = pending_nonce {
+                        val = orig.clone();
+                        deferred_nonce_hide = Some(orig.clone());
+                    }
+                }
                 let a0: Local<v8::Value> = v8_str(tc, &local).into();
                 let a2: Local<v8::Value> = v8_str(tc, &val).into();
                 let a3: Local<v8::Value> =
@@ -405,6 +416,18 @@ pub(crate) fn upgrade_element(
             if cb_tc.has_caught() {
                 cb_tc.reset();
             }
+        }
+        if let Some(orig) = deferred_nonce_hide {
+            let nl: Local<v8::Value> = v8::null(tc).into();
+            let a0: Local<v8::Value> = v8_str(tc, "nonce").into();
+            let a1: Local<v8::Value> = v8_str(tc, &orig).into();
+            let a2: Local<v8::Value> = v8_str(tc, "").into();
+            let _ = priv_call(
+                tc,
+                global,
+                b"diting#g:ceAttrInvoke",
+                &[el.into(), a0, a1, a2, nl],
+            );
         }
     } else {
         ce_set_upgraded(tc, global, slot, el, Some(reg));

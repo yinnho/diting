@@ -106,13 +106,13 @@ fn split_callsite_prefix(raw: &str) -> (&str, u32, u32, &str) {
 }
 
 #[diting_op]
-pub(super) fn op_csp_add_meta(state: &OpState, #[string] content: String) {
+pub(super) fn op_csp_add_meta(state: &OpState, #[string] content: String, nid: u32) {
     if content.trim().is_empty() || content.len() > MAX_CSP_META_BYTES {
         return;
     }
     let shared = state.borrow::<SharedState>().clone();
     let gs = shared.borrow();
-    gs.csp.borrow_mut().add_meta_content(&content);
+    gs.csp.borrow_mut().add_meta_content_for_nid(nid, &content);
 }
 
 #[diting_op]

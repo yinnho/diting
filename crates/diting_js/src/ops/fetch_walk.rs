@@ -879,6 +879,36 @@ pub(crate) async fn fetch_url_walk(
                 false,
             ));
         }
+        // Pre-hop CSP redirect check (Fetch §4.4 / CSP3 §4.1.2): runs BEFORE
+        // mixed-content blocking and before sending the redirected request so
+        // CSP reports are generated and blocked targets are never hit.
+        if let (Some(csp), Some(kind)) = (deps.csp_policy.as_ref(), deps.csp_kind.as_deref()) {
+            let doc_u = url::Url::parse(&document_url).ok();
+            if !csp.is_empty()
+                && !csp.allows_url_kind_redirect(
+                    kind,
+                    doc_u.as_ref(),
+                    &next_url,
+                    deps.csp_nonce.as_deref(),
+                )
+            {
+                deps.csp_blocked_url = Some(next_url.to_string());
+                let error = format!(
+                    "Blocked redirected request to '{}' by Content-Security-Policy",
+                    next_url
+                );
+                return Ok(deps.blocked_outcome(
+                    current_method.as_str(),
+                    error,
+                    diting_net::NetFailure::Other,
+                    next_url.as_str(),
+                    next_url.as_str(),
+                    &redirect_hops,
+                    &redirect_chain,
+                    false,
+                ));
+            }
+        }
         // W3C Mixed Content §4.1: block redirects from HTTPS origins to insecure HTTP URLs.
         if mode != "navigate"
             && !deps.skip_doc_csp
@@ -898,31 +928,6 @@ pub(crate) async fn fetch_url_walk(
                 &redirect_chain,
                 false,
             ));
-        }
-
-        // Pre-hop CSP redirect check (CSP3 §4.1.2): abort before sending the
-        // cross-origin redirected request so the target server is never hit.
-        if let (Some(csp), Some(kind)) = (deps.csp_policy.as_ref(), deps.csp_kind.as_deref()) {
-            let doc_u = url::Url::parse(&document_url).ok();
-            if !csp.is_empty()
-                && !csp.allows_url_kind(kind, doc_u.as_ref(), &next_url, deps.csp_nonce.as_deref())
-            {
-                deps.csp_blocked_url = Some(next_url.to_string());
-                let error = format!(
-                    "Blocked redirected request to '{}' by Content-Security-Policy",
-                    next_url
-                );
-                return Ok(deps.blocked_outcome(
-                    current_method.as_str(),
-                    error,
-                    diting_net::NetFailure::Other,
-                    next_url.as_str(),
-                    next_url.as_str(),
-                    &redirect_hops,
-                    &redirect_chain,
-                    false,
-                ));
-            }
         }
 
         let (hop_resp_headers, hop_req_headers, hop_allowed_origin, hop_allow_credentials) =

@@ -788,41 +788,69 @@ webidl_cb!(fn cb_tb_timer_api(scope, global, args, mut rv) -> Option<()> {
                     (false, true) => "WorkerGlobalScope setTimeout",
                     (false, false) => "WorkerGlobalScope setInterval",
                 };
-                let (s, was_trusted) = crate::webidl::security::trusted_types::get_trusted_type_compliant_string(
-                        scope, global, 1, fn_arg, sink,
-                    )?;
-                let code_s = s.to_rust_string_lossy(scope);
-                if !crate::webidl::security::csp_report::check_eval_csp(scope, global, false, was_trusted, &code_s)
-                {
-                    rv.set_int32(0);
-                    return None;
+                let this_win = crate::webidl::iframe::iframe_context::unwrap_iframe_win(
+                    scope,
+                    args.this(),
+                );
+                let is_iframe_this = !this_win.strict_equals(global.into())
+                    && crate::webidl::iframe::iframe_nav::frame_el_of_win(scope, this_win)
+                        .is_some();
+                if is_iframe_this {
+                    let Some(checked) =
+                        crate::webidl::security::csp_report::check_iframe_timer_csp(
+                            scope, global, this_win, fn_arg, sink,
+                        )
+                    else {
+                        rv.set_int32(0);
+                        return None;
+                    };
+                    crate::webidl::iframe::iframe_win::wrap_iframe_timer_cb(
+                        scope, this_win, checked, true,
+                    )
+                    .and_then(as_fn)
+                } else {
+                    let (s, was_trusted) =
+                        crate::webidl::security::trusted_types::get_trusted_type_compliant_string(
+                            scope, global, 1, fn_arg, sink,
+                        )?;
+                    let code_s = s.to_rust_string_lossy(scope);
+                    if !crate::webidl::security::csp_report::check_eval_csp(
+                        scope,
+                        global,
+                        false,
+                        was_trusted,
+                        &code_s,
+                    ) {
+                        rv.set_int32(0);
+                        return None;
+                    }
+                    let captured = crate::document::capture_active_script_options(scope);
+                    let doc_base_fallback = prop_obj(scope, global, "document")
+                        .and_then(|d| get_prop(scope, d, "baseURI"))
+                        .filter(|v| v.is_string())
+                        .map(|v| v.to_rust_string_lossy(scope))
+                        .unwrap_or_default();
+                    let opts = captured.unwrap_or_else(|| diting_runtime::modules::ScriptHostOptions {
+                        base_url: doc_base_fallback,
+                        credentials: "same-origin".to_string(),
+                        ..Default::default()
+                    });
+                    let pair = v8::Array::new(scope, 6);
+                    pair.set_index(scope, 0, s.into());
+                    let bu_v = v8_str(scope, &opts.base_url);
+                    let nc_v = v8_str(scope, &opts.nonce);
+                    let cr_v = v8_str(scope, &opts.credentials);
+                    let rp_v = v8_str(scope, &opts.referrer_policy);
+                    let op_v = v8::Boolean::new(scope, opts.opaque_base);
+                    pair.set_index(scope, 1, bu_v.into());
+                    pair.set_index(scope, 2, nc_v.into());
+                    pair.set_index(scope, 3, cr_v.into());
+                    pair.set_index(scope, 4, rp_v.into());
+                    pair.set_index(scope, 5, op_v.into());
+                    make_native_fn(scope, cb_tb_str_eval, "", 0, Some(pair.into())).inspect(|f| {
+                        set_prop_bool(scope, (*f).into(), "_isTimerStrEval", true);
+                    })
                 }
-                let captured = crate::document::capture_active_script_options(scope);
-                let doc_base_fallback = prop_obj(scope, global, "document")
-                    .and_then(|d| get_prop(scope, d, "baseURI"))
-                    .filter(|v| v.is_string())
-                    .map(|v| v.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
-                let opts = captured.unwrap_or_else(|| diting_runtime::modules::ScriptHostOptions {
-                    base_url: doc_base_fallback,
-                    credentials: "same-origin".to_string(),
-                    ..Default::default()
-                });
-                let pair = v8::Array::new(scope, 6);
-                pair.set_index(scope, 0, s.into());
-                let bu_v = v8_str(scope, &opts.base_url);
-                let nc_v = v8_str(scope, &opts.nonce);
-                let cr_v = v8_str(scope, &opts.credentials);
-                let rp_v = v8_str(scope, &opts.referrer_policy);
-                let op_v = v8::Boolean::new(scope, opts.opaque_base);
-                pair.set_index(scope, 1, bu_v.into());
-                pair.set_index(scope, 2, nc_v.into());
-                pair.set_index(scope, 3, cr_v.into());
-                pair.set_index(scope, 4, rp_v.into());
-                pair.set_index(scope, 5, op_v.into());
-                make_native_fn(scope, cb_tb_str_eval, "", 0, Some(pair.into())).inspect(|f| {
-                    set_prop_bool(scope, (*f).into(), "_isTimerStrEval", true);
-                })
             };
             let delay = if args.get(1).is_undefined() {
                 0.0

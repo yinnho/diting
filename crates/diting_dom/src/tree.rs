@@ -426,6 +426,18 @@ pub(crate) struct DomTreeInner {
     /// HTML §2.6.9 hidden cryptographic nonces (`[[CryptographicNonce]]`) stored
     /// when header-delivered CSP clears the DOM `nonce` content attribute to `""`.
     pub(crate) hidden_nonces: HashMap<NodeId, String>,
+    /// Original `nonce` values hidden before custom-element upgrade so
+    /// `customElements.define()` replays HTML §2.6.9 reactions in order:
+    /// `attributeChanged(null, orig)` -> `connected` -> `attributeChanged(orig, "")`.
+    pub(crate) ce_pending_nonce_hide: HashMap<NodeId, String>,
+    /// True while parsing an HTML fragment via `parse_fragment*`.
+    pub(crate) is_fragment_parse: bool,
+    /// Scripts marked once by `TreeSink::mark_script_already_started` during parse.
+    pub(crate) parser_script_started: HashSet<NodeId>,
+    /// Scripts left unclosed at parser EOF (HTML §13.2.6.4.8): must remain
+    /// permanently `already started` even under `createContextualFragment` or
+    /// `setHTMLUnsafe({ runScripts: true })`.
+    pub(crate) eof_unclosed_scripts: HashSet<NodeId>,
     /// Custom/form elements currently marked invalid (`setValidity`), for `:valid`/`:invalid`.
     pub(crate) custom_invalid_elements: HashSet<NodeId>,
     /// Per-node element-scroller offsets (scrollTop/scrollLeft mirrors,
@@ -568,6 +580,10 @@ impl DomTree {
                 parser_form_by_form: HashMap::new(),
                 parser_reparent_depth: 0,
                 hidden_nonces: HashMap::new(),
+                ce_pending_nonce_hide: HashMap::new(),
+                is_fragment_parse: false,
+                parser_script_started: HashSet::new(),
+                eof_unclosed_scripts: HashSet::new(),
                 custom_invalid_elements: HashSet::new(),
                 scroll_offsets: HashMap::new(),
                 backend_next: 1,
@@ -697,13 +713,51 @@ impl DomTree {
     /// selectors (`[nonce=abc]`), `getAttribute('nonce')`, and `cloneNode()` observe
     /// the emptied attribute while `.nonce` / CSP checks retain the original nonce.
     pub fn hide_nonce_if_present(&self, id: NodeId) {
-        let raw = self
-            .with_node(id, |n| n.get_attribute("nonce").map(str::to_string))
+        let info = self
+            .with_node(id, |n| {
+                let is_ce = n
+                    .as_element()
+                    .is_some_and(|e| e.local.as_str().contains('-'));
+                n.get_attribute("nonce").map(|v| (v.to_string(), is_ce))
+            })
             .flatten();
-        if let Some(val) = raw.filter(|s| !s.is_empty()) {
-            self.inner.borrow_mut().hidden_nonces.insert(id, val);
+        if let Some((val, is_ce)) = info.filter(|(s, _)| !s.is_empty()) {
+            {
+                let mut inner = self.inner.borrow_mut();
+                if is_ce {
+                    inner.ce_pending_nonce_hide.insert(id, val.clone());
+                }
+                inner.hidden_nonces.insert(id, val);
+            }
             let _ = self.set_attribute_fast(id, "nonce", "", false, false);
         }
+    }
+
+    pub fn take_ce_pending_nonce_hide(&self, id: NodeId) -> Option<String> {
+        self.inner.borrow_mut().ce_pending_nonce_hide.remove(&id)
+    }
+
+    pub fn set_fragment_parse(&self, is_fragment: bool) {
+        self.inner.borrow_mut().is_fragment_parse = is_fragment;
+    }
+
+    pub fn mark_script_already_started(&self, id: NodeId) {
+        let mut inner = self.inner.borrow_mut();
+        if inner.is_fragment_parse {
+            if !inner.parser_script_started.insert(id) {
+                inner.eof_unclosed_scripts.insert(id);
+            }
+        } else {
+            inner.eof_unclosed_scripts.insert(id);
+        }
+    }
+
+    pub fn is_eof_unclosed_script(&self, id: NodeId) -> bool {
+        self.inner.borrow().eof_unclosed_scripts.contains(&id)
+    }
+
+    pub fn mark_eof_unclosed_script(&self, id: NodeId) {
+        self.inner.borrow_mut().eof_unclosed_scripts.insert(id);
     }
 
     // Document generation stamp: bumps on every allocation/free — and on

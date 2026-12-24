@@ -560,7 +560,7 @@ impl Page {
         parser_idx: &HashMap<u32, usize>,
         non_exec_script_nids: &[u32],
         script_doc_pos: &HashMap<u32, usize>,
-        deferred_meta_csp: &[(usize, String)],
+        deferred_meta_csp: &[(usize, u32, String)],
         script_deadline_ms: u64,
         lifecycle_close_reserve_ms: u64,
         nav_deadline: tokio::time::Instant,

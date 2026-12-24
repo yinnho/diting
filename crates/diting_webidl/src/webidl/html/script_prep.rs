@@ -901,12 +901,17 @@ webidl_cb!(fn cb_sp_async_step(scope, args) -> Option<()> {
                             || url::Url::parse(eff_url)
                                 .ok()
                                 .is_some_and(|u| u.origin().ascii_serialization() != page_origin))));
+            let script_url = if muted_errors {
+                full_url.split('#').next().unwrap_or(&full_url)
+            } else {
+                eff_url
+            };
             handle_script_body(
                 scope,
                 global,
                 slot,
                 script,
-                eff_url,
+                script_url,
                 inorder,
                 body,
                 &nonce_s,
@@ -1242,6 +1247,10 @@ webidl_cb!(fn cb_prepare_inserted_script(scope, args) -> Option<()> {
         let Some(full_url) =
             crate::webidl::iframe::iframe_scripts::script_resolve_url_safe(scope, global, &base_href, &src_s)
         else {
+            if store_written_defer_result(scope, global, script, None, &src_s, &nonce_s, false, true)
+            {
+                return None;
+            }
             if inorder {
                 let em = v8_str(scope, "Invalid script URL");
                 let err = v8::Exception::type_error(scope, em);
@@ -1274,6 +1283,11 @@ webidl_cb!(fn cb_prepare_inserted_script(scope, args) -> Option<()> {
             .is_none_or(|v| v.boolean_value(scope));
             crate::webidl::security::csp_report::flush_csp_violations(scope, global);
             if !csp_ok {
+                if store_written_defer_result(
+                    scope, global, script, None, &full_url, &nonce_s, false, true,
+                ) {
+                    return None;
+                }
                 if inorder {
                     let em = v8_str(scope, "Blocked by Content-Security-Policy");
                     let err = v8::Exception::error(scope, em);

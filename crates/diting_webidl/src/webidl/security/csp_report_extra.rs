@@ -257,6 +257,190 @@ pub(super) fn resolve_connected_spv_target<'s>(
     connected.or(doc_opt).unwrap_or(global)
 }
 
+pub(crate) fn check_shadow_style_el_csp(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    ops: Local<'_, v8::Object>,
+    st: Local<'_, v8::Object>,
+) {
+    if prop_bool(scope, st, "_ditingStyleCspChecked") || !prop_bool(scope, st, "isConnected") {
+        return;
+    }
+    let in_shadow = crate::dom_wrapper::dom_node_nid(scope, st)
+        .and_then(|nid| {
+            crate::dom_core::with_dom_core_and_tree(scope, |_, dom| {
+                dom.containing_shadow_root(diting_dom::NodeId::new(nid as u32))
+                    .is_some()
+            })
+        })
+        .unwrap_or(false);
+    if !in_shadow {
+        return;
+    }
+    set_prop_bool(scope, st, "_ditingStyleCspChecked", true);
+    let txt = get_prop(scope, st, "textContent")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let nonce = get_prop(scope, st, "nonce")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let (file, line, col) = crate::webidl::security::trusted_types::capture_js_callsite(scope);
+    let sample = if file.is_empty() && line == 0 && col == 0 {
+        txt
+    } else {
+        format!("\0{file}\0{line}\0{col}\0{txt}")
+    };
+    let (ks, nv, sv) = (
+        v8_str(scope, "style"),
+        v8_str(scope, &nonce),
+        v8_str(scope, &sample),
+    );
+    let ok = call_method(
+        scope,
+        ops,
+        "op_csp_allows_inline",
+        &[ks.into(), nv.into(), sv.into()],
+    )
+    .is_none_or(|v| v.boolean_value(scope));
+    if !ok {
+        set_prop_bool(scope, st, "_ditingCspBlockedStyle", true);
+    }
+    super::flush_csp_violations_with_target(scope, global, Some(st));
+}
+
+pub(crate) fn scan_shadow_root_csp(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    ops: Local<'_, v8::Object>,
+    sr: Local<'_, v8::Object>,
+    checked_handlers: Option<Local<'_, v8::Map>>,
+) {
+    let Some(host) = prop_obj(scope, sr, "host") else {
+        return;
+    };
+    if !prop_bool(scope, host, "isConnected") {
+        return;
+    }
+    let st_sel = v8_str(scope, "style");
+    if let Some(list) =
+        call_method(scope, sr, "querySelectorAll", &[st_sel.into()]).and_then(as_obj)
+    {
+        let len = get_prop(scope, list, "length")
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0);
+        for i in 0..len {
+            if let Some(el) = list.get_index(scope, i).and_then(as_obj) {
+                check_shadow_style_el_csp(scope, global, ops, el);
+            }
+        }
+    }
+    let all_sel = v8_str(scope, "*");
+    if let Some(list) =
+        call_method(scope, sr, "querySelectorAll", &[all_sel.into()]).and_then(as_obj)
+    {
+        let len = get_prop(scope, list, "length")
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0);
+        for i in 0..len {
+            let Some(el) = list.get_index(scope, i).and_then(as_obj) else {
+                continue;
+            };
+            if prop_bool(scope, el, "_ditingMarkupHandlerChecked") {
+                continue;
+            }
+            let Some(attrs) = prop_obj(scope, el, "attributes") else {
+                continue;
+            };
+            let alen = get_prop(scope, attrs, "length")
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0);
+            for j in 0..alen {
+                let Some(attr) = attrs.get_index(scope, j).and_then(as_obj) else {
+                    continue;
+                };
+                let an = get_prop(scope, attr, "name")
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
+                    .unwrap_or_default();
+                let an_v = v8_str(scope, &an);
+                if an.len() > 2 && an.starts_with("on") && el.has(scope, an_v.into()) == Some(true)
+                {
+                    set_prop_bool(scope, el, "_ditingMarkupHandlerChecked", true);
+                    let av = get_prop(scope, attr, "value")
+                        .filter(|v| v.is_string())
+                        .map(|v| v.to_rust_string_lossy(scope))
+                        .unwrap_or_default();
+                    let framed =
+                        crate::webidl::security::trusted_types::format_callsite_sample(scope, &av);
+                    let ok = super::check_element_csp_target(
+                        scope,
+                        global,
+                        "script-attr",
+                        "",
+                        &framed,
+                        Some(el),
+                    );
+                    if !ok {
+                        if let Some(m) = checked_handlers {
+                            let av_k = v8_str(scope, &av);
+                            let fv = v8::Boolean::new(scope, false);
+                            let _ = m.set(scope, av_k.into(), fv.into());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn copy_cloned_cssom_descendants(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    orig: Local<'_, v8::Object>,
+    cloned: Local<'_, v8::Object>,
+) {
+    let sel = v8_str(scope, "[style]");
+    let (Some(o_list), Some(c_list)) = (
+        call_method(scope, orig, "querySelectorAll", &[sel.into()]).and_then(as_obj),
+        call_method(scope, cloned, "querySelectorAll", &[sel.into()]).and_then(as_obj),
+    ) else {
+        return;
+    };
+    let olen = get_prop(scope, o_list, "length")
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    let clen = get_prop(scope, c_list, "length")
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    let n = olen.min(clen);
+    let ps = priv_get_obj(scope, global, b"diting#g:parserStyledNids");
+    let doc = prop_obj(scope, global, "document");
+    for i in 0..n {
+        let (Some(oe), Some(ce)) = (
+            o_list.get_index(scope, i).and_then(as_obj),
+            c_list.get_index(scope, i).and_then(as_obj),
+        ) else {
+            continue;
+        };
+        let mark = prop_bool(scope, oe, "_ditingStyleAttrChecked")
+            || prop_bool(scope, oe, "_ditingClonedCssom")
+            || (doc.is_some_and(|d| {
+                get_prop(scope, oe, "ownerDocument").is_some_and(|od| od.strict_equals(d.into()))
+            }) && ps.is_some_and(|s| {
+                crate::dom_wrapper::dom_node_nid(scope, oe).is_some_and(|nid| {
+                    let nv: Local<v8::Value> = v8::Integer::new(scope, nid).into();
+                    !call_method(scope, s, "has", &[nv]).is_some_and(|v| v.boolean_value(scope))
+                })
+            }));
+        if mark {
+            set_prop_bool(scope, ce, "_ditingClonedCssom", true);
+            set_prop_bool(scope, ce, "_ditingStyleAttrChecked", true);
+        }
+    }
+}
+
 pub(crate) fn is_same_doc_fragment_nav(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,

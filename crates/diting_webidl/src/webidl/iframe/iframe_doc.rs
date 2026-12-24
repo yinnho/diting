@@ -369,10 +369,12 @@ webidl_cb!(fn cb_iframe_doc_acc(scope, global, args, mut rv) {
             rv_opt(&mut rv, get_prop(scope, this, "_body"));
         }
         4 => {
-            rv_opt(&mut rv, get_prop(scope, this, "_title"));
+            rv.set(crate::webidl::dom::domcore_doc::iframe_doc_title_get(
+                scope, global, this,
+            ));
         }
         5 => {
-            set_prop(scope, this, "_title", args.get(0));
+            crate::webidl::dom::domcore_doc::iframe_doc_title_set(scope, global, this, args.get(0));
         }
         6 | 7 => {
             rv_opt(&mut rv, get_prop(scope, this, "_url"));
@@ -615,6 +617,12 @@ webidl_cb!(fn cb_iframe_doc_acc(scope, global, args, mut rv) {
                 }
             }
             rv.set(v8_str(scope, &out).into());
+        }
+        28 => {
+            let r = get_prop(scope, this, "_referrer")
+                .filter(|v| v.is_string())
+                .unwrap_or_else(|| v8_str(scope, "").into());
+            rv.set(r);
         }
         25 => {
             if let Some(ov) = get_prop(scope, this, "_domainOverride").filter(|v| !v.is_undefined())
@@ -1366,7 +1374,7 @@ pub(crate) fn install_iframe_doc_and_xo<'s>(
 
     let obj_ctor = prop_obj(scope, global, "Object");
     if let Some(oc) = obj_ctor {
-        let accs: [(&str, i32, Option<i32>); 24] = [
+        let accs: [(&str, i32, Option<i32>); 25] = [
             ("documentElement", 0, None),
             ("parentNode", 1, None),
             ("head", 2, None),
@@ -1374,6 +1382,7 @@ pub(crate) fn install_iframe_doc_and_xo<'s>(
             ("title", 4, Some(5)),
             ("URL", 6, None),
             ("documentURI", 7, None),
+            ("referrer", 28, None),
             ("baseURI", 17, None),
             ("domain", 25, Some(26)),
             ("currentScript", 18, None),

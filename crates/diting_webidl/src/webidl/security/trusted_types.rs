@@ -335,9 +335,76 @@ pub(crate) fn capture_js_callsite(scope: &mut v8::PinScope<'_, '_>) -> (String, 
         if script.is_empty() {
             continue;
         }
-        return (script, line as u32, (frame.get_column() as u32).max(1));
+        let raw_col = (frame.get_column() as u32).max(1);
+        let adj_col =
+            adjust_setter_callsite_col(scope, frame.get_script_id() as i32, line as u32, raw_col);
+        return (script, line as u32, adj_col);
     }
     (String::new(), 0, 0)
+}
+
+fn adjust_setter_callsite_col(
+    scope: &v8::PinScope<'_, '_>,
+    script_id: i32,
+    line_1based: u32,
+    col_1based: u32,
+) -> u32 {
+    let Some(line) = crate::document::lookup_script_source_line(scope, script_id, line_1based)
+    else {
+        return col_1based;
+    };
+    let units: Vec<u16> = line.encode_utf16().collect();
+    let idx = (col_1based.saturating_sub(1)) as usize;
+    if idx >= units.len() || units[idx] != u16::from(b'=') {
+        return col_1based;
+    }
+    let next = units.get(idx + 1).copied();
+    if matches!(next, Some(c) if c == u16::from(b'=') || c == u16::from(b'>')) {
+        return col_1based;
+    }
+    let prev = idx.checked_sub(1).and_then(|p| units.get(p).copied());
+    if matches!(
+        prev,
+        Some(c) if c == u16::from(b'=') || c == u16::from(b'!') || c == u16::from(b'<') || c == u16::from(b'>')
+    ) {
+        return col_1based;
+    }
+    let mut pos = idx;
+    while pos > 0 && matches!(units[pos - 1], 0x20 | 0x09) {
+        pos -= 1;
+    }
+    let lhs_end = pos;
+    let mut bracket_depth: usize = 0;
+    while pos > 0 {
+        let ch = units[pos - 1];
+        if bracket_depth > 0 {
+            if ch == u16::from(b']') {
+                bracket_depth += 1;
+            } else if ch == u16::from(b'[') {
+                bracket_depth -= 1;
+            }
+            pos -= 1;
+            continue;
+        }
+        if ch == u16::from(b']') {
+            bracket_depth += 1;
+            pos -= 1;
+            continue;
+        }
+        let is_lhs = ch > 127
+            || (ch as u8).is_ascii_alphanumeric()
+            || matches!(ch as u8, b'_' | b'$' | b'.' | b'?');
+        if is_lhs {
+            pos -= 1;
+        } else {
+            break;
+        }
+    }
+    if pos < lhs_end {
+        (pos as u32) + 1
+    } else {
+        col_1based
+    }
 }
 
 pub(crate) fn format_callsite_sample(scope: &mut v8::PinScope<'_, '_>, sample: &str) -> String {

@@ -631,6 +631,10 @@ pub(crate) fn continue_network_fetch<'s>(
         crate::webidl::core::v8_util::PRIV_FETCH_SKIP_DOC_CSP,
     ) {
         set_prop_str(scope, hdr_obj, "__diting_skip_doc_csp", "1");
+    } else if !prop_bool(scope, init, "__diting_sw_only")
+        && !has_header_ci(scope, hdr_obj, "__diting_csp_kind")
+    {
+        set_prop_str(scope, hdr_obj, "__diting_csp_kind", "connect");
     }
 
     let op_call = call_method(
@@ -1035,9 +1039,7 @@ webidl_cb!(fn cb_fetch_entry(scope, args, mut rv) -> Option<()> {
                 &[kind_v.into(), url_v.into(), emp_v.into()],
             )
             .is_some_and(|v| !v.boolean_value(scope));
-            if let Some(flush) = crate::webidl::core::v8_util::priv_get_fn(scope, global, b"diting#g:flushCspViolations") {
-                let _ = flush.call(scope, global.into(), &[]);
-            }
+            crate::webidl::security::csp_report::flush_csp_violations(scope, global);
             if csp_denied {
                 reject_type_err(
                     scope,

@@ -396,8 +396,13 @@ webidl_cb!(fn cb_set_attribute_wrap(scope, global, args, mut rv) -> Option<()> {
     let this = args.this();
     let fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
     if is_style && CSSOM_STYLE_DEPTH.with(|c| c.get() > 0) {
+        set_prop_bool(scope, this, "_ditingStyleAttrChecked", true);
+        set_prop_bool(scope, this, "_ditingClonedCssom", true);
         rv_opt(&mut rv, orig_sa.call(scope, this.into(), &fwd));
         return None;
+    }
+    if is_style {
+        set_prop_bool(scope, this, "_ditingClonedCssom", false);
     }
     let is_handler = low.len() > 2 && low.starts_with("on") && {
         let lk = v8_str(scope, &low);
@@ -413,8 +418,25 @@ webidl_cb!(fn cb_set_attribute_wrap(scope, global, args, mut rv) -> Option<()> {
     priv_set(scope, global, b"diting#g:nextSpvTarget", this.into());
 
     if is_handler {
-        if let Some(ops) = idx_obj(scope, state, IDX_OPS) {
-            if has_doc_csp(scope, ops) && !is_foreign_owner_doc(scope, global, this) {
+        if is_foreign_owner_doc(scope, global, this) {
+            if let Some(od) = crate::webidl::core::v8_util::owner_doc_get(scope, this.into())
+                .and_then(as_obj)
+                .or_else(|| prop_obj(scope, this, "ownerDocument"))
+                .filter(|d| prop_obj(scope, *d, "_iframeEl").is_some())
+            {
+                if let Some(val_v8) = args.get(1).to_string(scope) {
+                    let val_s = val_v8.to_rust_string_lossy(scope);
+                    let _ = crate::webidl::security::csp_report::check_iframe_script_attr_csp(
+                        scope,
+                        global,
+                        od,
+                        Some(this),
+                        &val_s,
+                    );
+                }
+            }
+        } else if let Some(ops) = idx_obj(scope, state, IDX_OPS) {
+            if has_doc_csp(scope, ops) {
                 let Some(val_v8) = args.get(1).to_string(scope) else {
                     priv_set(scope, global, b"diting#g:nextSpvTarget", prev_tgt);
                     return None;
@@ -748,7 +770,7 @@ fn check_object_or_embed_el(
     let req = SimpleFetchReq {
         url: &abs_url,
         method: "GET",
-        hdrs: "{}",
+        hdrs: "{\"__diting_csp_kind\":\"object\"}",
         mode: "no-cors",
     };
     let Some(p) = call_orig_fetch_simple(scope, global, orig_op, &req, emp.into())
@@ -800,6 +822,10 @@ fn scan_inserted_subtree_for_csp(
         let tag = elem_tag_lower(scope, node);
         if tag == "object" || tag == "embed" {
             check_object_or_embed_el(scope, global, ops, node);
+        } else if tag == "style" {
+            crate::webidl::security::csp_report::check_shadow_style_el_csp(
+                scope, global, ops, node,
+            );
         }
     }
     if prop_fn(scope, node, "querySelectorAll").is_some() {
@@ -810,6 +836,12 @@ fn scan_inserted_subtree_for_csp(
         }
         for el in qsa_objs(scope, node, "object, embed") {
             check_object_or_embed_el(scope, global, ops, el);
+        }
+        if nt == 11 && prop_obj(scope, node, "host").is_some() {
+            let checked_m = idx_map(scope, state, IDX_CHECKED_HANDLER_SAMPLES);
+            crate::webidl::security::csp_report::scan_shadow_root_csp(
+                scope, global, ops, node, checked_m,
+            );
         }
     }
 }
@@ -839,6 +871,9 @@ webidl_cb!(fn cb_clone_node_wrap(scope, global, args, mut rv) -> Option<()> {
             if mark {
                 set_prop_bool(tc, cloned, "_ditingClonedCssom", true);
                 set_prop_bool(tc, cloned, "_ditingStyleAttrChecked", true);
+            }
+            if args.get(0).boolean_value(tc) {
+                crate::webidl::security::csp_report::copy_cloned_cssom_descendants(tc, global, this, cloned);
             }
         }
         crate::webidl::core::v8_util::tc_reset_safe!(tc);
@@ -951,6 +986,7 @@ fn sweep_parser_csp(
             check_style_attr_on_el(tc, global, state, el, true);
         }
     }
+    let _ = crate::webidl::dom::domhit_subres::boot_doc_css_resources(tc, global, doc, None);
 
     let checked_urls = idx_set(tc, state, IDX_CHECKED_STYLE_URLS);
     let base = doc_base_or_loc_href(tc, global);

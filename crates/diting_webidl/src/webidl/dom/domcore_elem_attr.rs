@@ -296,6 +296,25 @@ pub(crate) fn finish_class_name_write(
         let _ = call_global(scope, global, "_scheduleAnimationCheck", &[this.into()]);
         let _ = call_global(scope, global, "_scheduleTransitionCheck", &[this.into()]);
     }
+    if w.conn {
+        if let Some(doc) = crate::webidl::core::v8_util::owner_doc_get(scope, this.into())
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            .or_else(|| {
+                get_prop(scope, global, "document")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            })
+        {
+            let has_csp = crate::webidl::core::v8_util::prop_obj(scope, doc, "_iframeEl").is_some()
+                || get_prop(scope, global, "_OPS")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .is_some_and(|ops| {
+                        crate::webidl::security::csp_report::doc_has_csp_fast(scope, ops)
+                    });
+            if has_csp {
+                super::domhit_subres::schedule_doc_css_resources_microtask(scope, global, doc);
+            }
+        }
+    }
 }
 
 #[inline]

@@ -599,9 +599,17 @@ pub(crate) fn set_inner_html_impl(
         };
         let import_root = fragment.fragment_root();
         dom.import_children_from(target, &fragment, import_root);
-        if !is_contextual {
-            for child in dom.children(target) {
+        for child in dom.children(target) {
+            if !is_contextual {
                 mark_script_subtree_started(core, dom, child);
+            } else {
+                let eof_scripts: Vec<NodeId> = script_nodes_including_template_contents(dom, child)
+                    .into_iter()
+                    .filter(|&id| dom.is_eof_unclosed_script(id))
+                    .collect();
+                core.already_started_scripts
+                    .borrow_mut()
+                    .extend(eof_scripts);
             }
         }
     }

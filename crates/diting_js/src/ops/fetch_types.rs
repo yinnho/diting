@@ -211,10 +211,12 @@ impl FetchOpResponse {
         error: String,
         redirect_chain: Vec<String>,
     ) -> Self {
+        let redirected = !redirect_chain.is_empty();
         Self {
             status: 0,
             body: Some(String::new()),
             url: url.into(),
+            redirected: Some(redirected),
             blocked: true,
             error: Some(error),
             redirect_chain: Some(redirect_chain),
