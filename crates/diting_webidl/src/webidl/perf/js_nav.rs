@@ -106,6 +106,15 @@ pub(crate) fn schedule_js_url_nav_current(
     queue_js_nav(scope, global, raw_url, TARGET_SELF, None, None);
 }
 
+pub(crate) fn schedule_js_url_nav_iframe(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    raw_url: &str,
+) {
+    queue_js_nav(scope, global, raw_url, TARGET_IFRAME, Some(el), Some(el));
+}
+
 fn stamp_inherited_csp(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,

@@ -335,7 +335,22 @@ impl ModuleMap {
 
         let (sender, receiver) = oneshot();
 
-        let Some(value) = module.evaluate(tc) else {
+        let mod_name = self.get_name_by_id(id).unwrap_or_default();
+        let clean_mod_url = super::map::strip_inline_module_marker(&url);
+        let eval_host_opts = self
+            .loader()
+            .host_options_for_module(&mod_name, clean_mod_url)
+            .unwrap_or_else(|| super::ScriptHostOptions {
+                base_url: clean_mod_url.to_string(),
+                credentials: "same-origin".to_string(),
+                ..Default::default()
+            });
+        let saved_cped = eval_host_opts.enter_cped(tc);
+        let eval_res = module.evaluate(tc);
+        if let Some(prev) = saved_cped {
+            tc.set_continuation_preserved_embedder_data(prev);
+        }
+        let Some(value) = eval_res else {
             if tc.has_terminated() || tc.is_execution_terminating() {
                 // Sender drops un-sent → receiver resolves Terminated.
             } else {
@@ -405,6 +420,7 @@ impl ModuleMap {
                         v8::PromiseState::Fulfilled => sender.send(Ok(())),
                         v8::PromiseState::Rejected => {
                             let result = promise.result(tc);
+                            report_module_uncaught_error(tc, result, &state.url);
                             let msg = value_to_message(tc, result);
                             sender.send(Err(ModuleEvalError::Threw(msg)));
                         }

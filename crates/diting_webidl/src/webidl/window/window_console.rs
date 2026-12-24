@@ -393,6 +393,11 @@ webidl_cb!(fn cb_report_uncaught(scope, global, args) {
     };
     let line_i32 = args.get(2).int32_value(tc).unwrap_or(0);
     let err_arg = args.get(3);
+    let col_i32 = if args.length() >= 5 {
+        args.get(4).int32_value(tc).unwrap_or(0)
+    } else {
+        0
+    };
     let label = if message.starts_with("Uncaught ") {
         message.clone()
     } else {
@@ -434,11 +439,11 @@ webidl_cb!(fn cb_report_uncaught(scope, global, args) {
             let m_v = v8_str(tc2, &message);
             let s_v = v8_str(tc2, &source);
             let l_v = v8::Integer::new(tc2, line_i32);
-            let c_v = v8::Integer::new(tc2, 0);
-            let e_v: Local<'_, v8::Value> = if err_arg.boolean_value(tc2) {
-                err_arg
-            } else {
+            let c_v = v8::Integer::new(tc2, col_i32);
+            let e_v: Local<'_, v8::Value> = if err_arg.is_undefined() {
                 v8::null(tc2).into()
+            } else {
+                err_arg
             };
             let u = v8::undefined(tc2);
             let _ = oe_fn.call(
@@ -462,14 +467,16 @@ webidl_cb!(fn cb_report_uncaught(scope, global, args) {
                 let m_v = v8_str(tc2, &message);
                 let s_v = v8_str(tc2, &source);
                 let l_v = v8::Integer::new(tc2, line_i32);
-                let e_v: Local<'_, v8::Value> = if err_arg.boolean_value(tc2) {
-                    err_arg
-                } else {
+                let c_v = v8::Integer::new(tc2, col_i32);
+                let e_v: Local<'_, v8::Value> = if err_arg.is_undefined() {
                     v8::null(tc2).into()
+                } else {
+                    err_arg
                 };
                 set_prop(tc2, init, "message", m_v.into());
                 set_prop(tc2, init, "filename", s_v.into());
                 set_prop(tc2, init, "lineno", l_v.into());
+                set_prop(tc2, init, "colno", c_v.into());
                 set_prop(tc2, init, "error", e_v);
                 if let Some(ev) = ee_ctor.new_instance(tc2, &[ev_name.into(), init.into()]) {
                     let _ = call_method(tc2, global, "dispatchEvent", &[ev.into()]);
@@ -511,7 +518,7 @@ webidl_cb!(fn cb_report_uncaught(scope, global, args) {
         let eid = v8::Integer::new(tc2, 1);
         let txt = v8_str(tc2, &format!("Uncaught {message}"));
         let ln = v8::Integer::new(tc2, line_i32);
-        let col = v8::Integer::new(tc2, 0);
+        let col = v8::Integer::new(tc2, col_i32);
         let url_v = v8_str(tc2, &source);
         set_prop(tc2, details, "exceptionId", eid.into());
         set_prop(tc2, details, "text", txt.into());
@@ -556,11 +563,14 @@ webidl_cb!(fn cb_report_uncaught(scope, global, args) {
     if tc.has_caught() {
         tc.reset();
     }
+    if !tc.is_execution_terminating() {
+        diting_runtime::vm::perform_current_microtask_checkpoint(tc);
+    }
 });
 
-fn parse_first_stack_frame(stack: &str) -> Option<(String, i32)> {
+fn parse_first_stack_frame(stack: &str) -> Option<(String, i32, i32)> {
     for frame in stack.split('\n').skip(1) {
-        // Match /([^\s()]+):(\d+):\d+/
+        // Match /([^\s()]+):(\d+):(\d+)/
         let bytes = frame.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
@@ -588,7 +598,8 @@ fn parse_first_stack_frame(stack: &str) -> Option<(String, i32)> {
                             && line_part.bytes().all(|b| b.is_ascii_digit())
                         {
                             let line = line_part.parse::<i32>().unwrap_or(0);
-                            return Some((url_part.to_string(), line));
+                            let col = col_part.parse::<i32>().unwrap_or(0);
+                            return Some((url_part.to_string(), line, col));
                         }
                     }
                 }
@@ -601,6 +612,16 @@ fn parse_first_stack_frame(stack: &str) -> Option<(String, i32)> {
 webidl_cb!(fn cb_report_uncaught_error(scope, global, args) {
     let err = args.get(0);
     let src_arg = args.get(1);
+    let line_arg = if args.length() >= 3 {
+        args.get(2).int32_value(scope).unwrap_or(0)
+    } else {
+        0
+    };
+    let col_arg = if args.length() >= 4 {
+        args.get(3).int32_value(scope).unwrap_or(0)
+    } else {
+        0
+    };
 
     let err_obj = as_obj(err);
     let err_msg = err_obj
@@ -632,28 +653,37 @@ webidl_cb!(fn cb_report_uncaught_error(scope, global, args) {
     } else {
         String::new()
     };
-    let mut line: i32 = 0;
-    if source.is_empty() {
+    let mut line: i32 = line_arg;
+    let mut col: i32 = col_arg;
+    if source.is_empty() || line == 0 || col == 0 {
         if let Some(stack) = err_obj
             .and_then(|o| get_prop(scope, o, "stack"))
             .filter(|v| v.boolean_value(scope))
             .and_then(|v| v.to_string(scope))
             .map(|s| s.to_rust_string_lossy(scope))
         {
-            if let Some((u, l)) = parse_first_stack_frame(&stack) {
-                source = u;
-                line = l;
+            if let Some((u, l, c)) = parse_first_stack_frame(&stack) {
+                if source.is_empty() {
+                    source = u;
+                }
+                if line == 0 {
+                    line = l;
+                }
+                if col == 0 {
+                    col = c;
+                }
             }
         }
     }
     let m_v = v8_str(scope, &message);
     let s_v = v8_str(scope, &source);
     let l_v = v8::Integer::new(scope, line);
+    let c_v = v8::Integer::new(scope, col);
     let _ = priv_call(
         scope,
         global,
         b"diting#g:reportUncaught",
-        &[m_v.into(), s_v.into(), l_v.into(), err],
+        &[m_v.into(), s_v.into(), l_v.into(), err, c_v.into()],
     );
 });
 

@@ -694,6 +694,7 @@ pub(crate) fn iframe_doc_base_url(
 /// Synchronously execute inline `<script>` elements produced by `doc.close()`
 /// (including nested `document.write()` calls) and delegate any remaining
 /// external/module scripts via `_runSrcdocScripts`.
+#[allow(dead_code)]
 pub(crate) fn run_iframe_close_scripts(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,

@@ -69,20 +69,16 @@ type ModuleWaiter = tokio::sync::oneshot::Sender<Result<CachedModuleEntry, Strin
 
 #[derive(Default)]
 struct ModuleCache {
-    /// Completed and validated module responses keyed by `(requested_url, module_type)`
-    /// for the current document (seeded by `<link rel="modulepreload">` /
-    /// `<script type=module>` prefetch for JavaScript and populated ONLY after
-    /// `validate_and_synthesize_module_source` succeeds so failed MIME/parse
-    /// responses never poison subsequent retries or other module types).
     ready: HashMap<ModuleCacheKey, CachedModuleEntry>,
     ready_bytes: usize,
-    /// In-flight speculative transitive module prefetches handed off from
-    /// `PreloadedModuleGraph` without aborting their active HTTP/2 streams.
     preloaded: HashMap<String, PreloadedModuleHandle>,
-    /// Singleflight waiters subscribed to an in-flight network fetch for the
-    /// same `(URL, module_type)` so concurrent dynamic `import()` graphs share
-    /// one HTTP request without cross-type interference.
     inflight: HashMap<ModuleCacheKey, Vec<ModuleWaiter>>,
+    /// Per-module effective `Referrer-Policy` (HTTP response header or `<script referrerpolicy>`).
+    referrer_policies: HashMap<String, String>,
+    /// Per-resolved dynamic import credentials override (`"include"` / `"same-origin"`).
+    import_credentials: HashMap<String, String>,
+    /// Per-resolved dynamic import referrer-policy override.
+    import_referrer_policies: HashMap<String, String>,
 }
 
 impl ModuleCache {
@@ -240,6 +236,14 @@ impl DitingModuleLoader {
 
     pub(crate) fn set_referrer_policy(&self, policy: &str) {
         *self.referrer_policy.borrow_mut() = policy.to_string();
+    }
+    pub(crate) fn set_module_referrer_policy(&self, url: &str, policy: &str) {
+        if !url.is_empty() && !policy.is_empty() {
+            self.cache
+                .borrow_mut()
+                .referrer_policies
+                .insert(url.to_string(), policy.to_string());
+        }
     }
 
     pub(crate) fn set_worker_module_config(&self, cfg: WorkerModuleConfig) {
@@ -779,6 +783,134 @@ impl ModuleLoader for DitingModuleLoader {
         Ok(resolved)
     }
 
+    fn allow_css_modules(&self) -> bool {
+        self.worker_cfg.borrow().is_none()
+    }
+
+    fn resolve_with_options(
+        &self,
+        specifier: &str,
+        referrer: &str,
+        options: Option<&diting_runtime::modules::ScriptHostOptions>,
+    ) -> Result<ModuleSpecifier, ModuleLoaderError> {
+        let eff_base = self.effective_base_url();
+        if referrer == "." {
+            return self.resolve(specifier, referrer);
+        }
+        let Some(opts) = options else {
+            return self.resolve(specifier, referrer);
+        };
+        let resolved = if opts.opaque_base {
+            ModuleSpecifier::parse(specifier).map_err(|_| {
+                io_err(format!(
+                    "Failed to resolve relative module specifier \"{specifier}\" against null base URL."
+                ))
+            })?
+        } else {
+            let base_str = if !opts.base_url.is_empty() {
+                opts.base_url.clone()
+            } else {
+                self.script_ctx
+                    .borrow()
+                    .borrow()
+                    .resolve_referrer(referrer, &eff_base)
+                    .0
+            };
+            let base = ModuleSpecifier::parse(&base_str)
+                .map_err(|e| io_err(format!("Invalid module referrer {}: {}", base_str, e)))?;
+            self.import_map
+                .try_borrow_mut()
+                .map_err(|_| io_err("Import map is already borrowed".to_string()))?
+                .resolve(specifier, &base)
+                .map_err(io_err)?
+        };
+        if resolved.scheme() == "blob" {
+            self.snapshot_blob_url(resolved.as_str(), &eff_base);
+        }
+        let active_nonce = (!opts.nonce.is_empty()).then(|| opts.nonce.clone());
+        self.record_import_nonce(resolved.as_str(), active_nonce.clone());
+        if let Some(n) = active_nonce {
+            self.script_ctx
+                .borrow()
+                .borrow_mut()
+                .record_nonce_if_absent(resolved.as_str(), n);
+        }
+        if !opts.credentials.is_empty() || !opts.referrer_policy.is_empty() {
+            let mut cache = self.cache.borrow_mut();
+            if !opts.credentials.is_empty() {
+                cache
+                    .import_credentials
+                    .insert(resolved.as_str().to_string(), opts.credentials.clone());
+            }
+            if !opts.referrer_policy.is_empty() {
+                cache
+                    .import_referrer_policies
+                    .insert(resolved.as_str().to_string(), opts.referrer_policy.clone());
+            }
+        }
+        Ok(resolved)
+    }
+
+    fn host_options_for_module(
+        &self,
+        name: &str,
+        base_url: &str,
+    ) -> Option<diting_runtime::modules::ScriptHostOptions> {
+        let mut opts = self
+            .script_ctx
+            .borrow()
+            .borrow()
+            .options_for_referrer(name)
+            .or_else(|| {
+                self.script_ctx
+                    .borrow()
+                    .borrow()
+                    .options_for_referrer(base_url)
+            })
+            .unwrap_or_else(|| diting_runtime::modules::ScriptHostOptions {
+                base_url: base_url.to_string(),
+                credentials: "same-origin".to_string(),
+                ..Default::default()
+            });
+        if opts.base_url.is_empty() {
+            opts.base_url = base_url.to_string();
+        }
+        if opts.referrer_policy.is_empty() {
+            let cache = self.cache.borrow();
+            if let Some(rp) = cache
+                .referrer_policies
+                .get(name)
+                .or_else(|| cache.referrer_policies.get(base_url))
+            {
+                opts.referrer_policy = rp.clone();
+            }
+        }
+        Some(opts)
+    }
+
+    fn on_module_compiled(
+        &self,
+        script_id: i32,
+        _name: &str,
+        _base_url: &str,
+        opts: &diting_runtime::modules::ScriptHostOptions,
+    ) {
+        self.script_ctx
+            .borrow()
+            .borrow_mut()
+            .register_script_id_opts(script_id, opts.clone());
+    }
+
+    fn options_for_script_ids(
+        &self,
+        ids: &[i32],
+    ) -> Option<diting_runtime::modules::ScriptHostOptions> {
+        self.script_ctx
+            .borrow()
+            .borrow()
+            .options_for_script_ids(ids)
+    }
+
     fn load(
         &self,
         module_specifier: &ModuleSpecifier,
@@ -1036,7 +1168,24 @@ impl ModuleLoader for DitingModuleLoader {
             .unwrap_or_else(|| doc_base.clone());
         let cache_rc = self.cache.clone();
         let worker_csp_rc = self.csp.borrow().clone();
-        let doc_ref_policy = self.referrer_policy.borrow().clone();
+        let (doc_ref_policy, fetch_creds) = {
+            let mut cache = cache_rc.borrow_mut();
+            let creds = cache
+                .import_credentials
+                .remove(&url)
+                .unwrap_or_else(|| "same-origin".to_string());
+            let rp = cache
+                .import_referrer_policies
+                .remove(&url)
+                .or_else(|| {
+                    maybe_referrer
+                        .and_then(|r| cache.referrer_policies.get(r))
+                        .cloned()
+                })
+                .or_else(|| cache.referrer_policies.get(&http_referrer).cloned())
+                .unwrap_or_else(|| self.referrer_policy.borrow().clone());
+            (rp, creds)
+        };
         let fetch_sem = self.fetch_sem.clone();
         let guard = InflightGuard {
             cache: cache_rc.clone(),
@@ -1185,11 +1334,12 @@ impl ModuleLoader for DitingModuleLoader {
                         )
                         .await
                     } else {
-                        fetch_module_code(
+                        match fetch_module_code(
                             &url,
                             &doc_base,
                             &http_referrer,
                             &doc_ref_policy,
+                            &fetch_creds,
                             proxy_url.as_deref(),
                             http_client,
                             module_type,
@@ -1200,6 +1350,20 @@ impl ModuleLoader for DitingModuleLoader {
                             is_render_blocking,
                         )
                         .await
+                        {
+                            Ok((entry, resp_rp)) => {
+                                let child_rp = resp_rp.or_else(|| {
+                                    (!doc_ref_policy.is_empty()).then(|| doc_ref_policy.clone())
+                                });
+                                if let Some(rp) = child_rp {
+                                    let mut cache = cache_rc.borrow_mut();
+                                    cache.referrer_policies.insert(url.clone(), rp.clone());
+                                    cache.referrer_policies.insert(entry.final_url.clone(), rp);
+                                }
+                                Ok(entry)
+                            }
+                            Err(e) => Err(e),
+                        }
                     }
                 }
             };

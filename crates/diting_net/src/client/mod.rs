@@ -168,6 +168,7 @@ pub(crate) fn tuned_builder(builder: diting_wire::ClientBuilder) -> diting_wire:
         .http1_options(
             diting_wire::http1::Http1Options::builder()
                 .allow_obsolete_multiline_headers_in_responses(true)
+                .ignore_invalid_headers_in_responses(true)
                 .build(),
         )
         .read_timeout(Duration::from_secs(30))

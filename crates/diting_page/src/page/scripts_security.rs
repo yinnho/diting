@@ -11,53 +11,10 @@ use diting_js::security::{
 };
 use url::Url;
 
+pub(super) use super::scripts::helpers::{
+    env_init_script_source, module_eval_budget_ms, resolve_module_specifier,
+};
 use super::Page;
-
-/// Module evaluation budget (ms): the timeout driving a module's load + eval
-/// to completion during the script phase. Default 10s;
-/// `DITING_MODULE_EVAL_TIMEOUT_MS` raises it for slow module graphs
-/// (dev-server HMR clients — obscura#531).
-pub(super) fn module_eval_budget_ms() -> u64 {
-    module_eval_budget_from(
-        std::env::var("DITING_MODULE_EVAL_TIMEOUT_MS")
-            .ok()
-            .as_deref(),
-    )
-}
-
-pub(super) fn module_eval_budget_from(raw: Option<&str>) -> u64 {
-    raw.and_then(|s| s.parse::<u64>().ok())
-        .map(|ms| ms.min(3_600_000))
-        .unwrap_or(10_000)
-}
-
-pub(super) fn resolve_module_specifier(src: &str, base_url: &str) -> String {
-    if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("data:") {
-        src.to_string()
-    } else {
-        Url::parse(base_url)
-            .ok()
-            .and_then(|base| base.join(src).ok())
-            .map(|u| u.to_string())
-            .unwrap_or_else(|| src.to_string())
-    }
-}
-
-/// Engine-side init hook: `DITING_INIT_SCRIPT=<path>` runs its file
-/// contents before any page script on every navigation (same slot as CDP
-/// preloads).
-pub(super) fn env_init_script_source() -> Option<String> {
-    env_init_script_from(std::env::var("DITING_INIT_SCRIPT").ok().as_deref())
-}
-
-pub(super) fn env_init_script_from(path: Option<&str>) -> Option<String> {
-    let source = path.and_then(|p| std::fs::read_to_string(p).ok())?;
-    if source.trim().is_empty() {
-        None
-    } else {
-        Some(source)
-    }
-}
 
 /// Build the initial [`CspPolicyList`] for a committed document from HTTP
 /// `Content-Security-Policy` headers and `<head>` `<meta http-equiv="Content-Security-Policy">`
@@ -467,6 +424,7 @@ pub(super) struct PrefetchedModule {
     pub(super) raw_bytes: Vec<u8>,
     pub(super) final_url: String,
     pub(super) content_type: String,
+    pub(super) resp_referrer_policy: Option<String>,
 }
 
 pub(super) struct ModuleFetchTask {
@@ -475,6 +433,7 @@ pub(super) struct ModuleFetchTask {
     pub(super) preloaded: Option<super::preload::PreloadedScript>,
     pub(super) blocking: bool,
     pub(super) nonce: Option<String>,
+    pub(super) referrer_policy: String,
 }
 
 /// Download external ES module scripts and preload hints together with the
@@ -538,6 +497,7 @@ pub(super) async fn fetch_module_sources_wave(
         let resource_type = task.resource_type;
         let preloaded = task.preloaded;
         let nonce = task.nonce;
+        let task_rp = task.referrer_policy;
         let fut = async move {
             if let Some(handle) = preloaded {
                 match handle.finish().await {
@@ -562,11 +522,15 @@ pub(super) async fn fetch_module_sources_wave(
                         } else {
                             let code = diting_net::decode_non_html(&resp.body, resp.content_type());
                             let content_type = resp.content_type().unwrap_or("").to_string();
+                            let resp_referrer_policy = resp
+                                .header("referrer-policy")
+                                .and_then(diting_js::ops::last_valid_referrer_token);
                             Ok(PrefetchedModule {
                                 code,
                                 raw_bytes: resp.body,
                                 final_url: resp.url.to_string(),
                                 content_type,
+                                resp_referrer_policy,
                             })
                         };
                         return (url, result);
@@ -582,10 +546,12 @@ pub(super) async fn fetch_module_sources_wave(
             }
             let result = match Url::parse(&url) {
                 Ok(spec) => match transport
-                    .fetch_with_initiator(
+                    .fetch_with_referrer_policy(
                         &spec,
                         resource_type,
                         referrer.as_deref(),
+                        &task_rp,
+                        doc_url_task.as_ref(),
                         doc_url_task.as_ref().map(Url::as_str),
                         false,
                     )
@@ -609,11 +575,15 @@ pub(super) async fn fetch_module_sources_wave(
                         } else {
                             let code = diting_net::decode_non_html(&resp.body, resp.content_type());
                             let content_type = resp.content_type().unwrap_or("").to_string();
+                            let resp_referrer_policy = resp
+                                .header("referrer-policy")
+                                .and_then(diting_js::ops::last_valid_referrer_token);
                             Ok(PrefetchedModule {
                                 code,
                                 raw_bytes: resp.body,
                                 final_url: resp.url.to_string(),
                                 content_type,
+                                resp_referrer_policy,
                             })
                         }
                     }
@@ -875,10 +845,12 @@ pub(super) struct ClassicScriptSecurity<'a> {
     pub(super) nonce: Option<&'a str>,
     pub(super) integrity: Option<&'a str>,
     pub(super) crossorigin: Option<&'a str>,
+    pub(super) referrer_policy: Option<&'a str>,
+    pub(super) base_url: &'a str,
 }
 
 impl Page {
-    fn document_raw_html(&self) -> Option<String> {
+    pub(super) fn document_raw_html(&self) -> Option<String> {
         let req_id = self
             .network_events
             .iter()
@@ -975,10 +947,15 @@ impl Page {
         js.init_parser_style_positions(&positions, &styled_nids);
     }
 
-    pub(super) fn fire_parser_script_event(&mut self, nid: u32, event_name: &str) {
+    pub(super) fn fire_parser_script_event(
+        &mut self,
+        nid: u32,
+        event_name: &str,
+        with_anchor: bool,
+    ) {
         if let Some(js) = &mut self.js {
             let flush = js.has_csp_violations();
-            js.fire_parser_script_event(nid, event_name, flush);
+            js.fire_parser_script_event(nid, event_name, flush, with_anchor);
         }
     }
 
@@ -1027,7 +1004,7 @@ impl Page {
                 })
                 .unwrap_or(false);
             if empty_src_attr {
-                self.fire_parser_script_event(nid, "error");
+                self.fire_parser_script_event(nid, "error", ceiling > 0);
                 return;
             }
             if let Some((url, mut code, mut resp)) = fetched.remove(&idx) {
@@ -1134,7 +1111,7 @@ impl Page {
                         url,
                         resp.status
                     );
-                    self.fire_parser_script_event(nid, "error");
+                    self.fire_parser_script_event(nid, "error", ceiling > 0);
                     return;
                 }
                 if sec.nonce.is_some() && self.js.as_ref().is_some_and(|js| js.has_csp()) {
@@ -1180,7 +1157,7 @@ impl Page {
                                 url,
                                 nid
                             );
-                            self.fire_parser_script_event(nid, "error");
+                            self.fire_parser_script_event(nid, "error", ceiling > 0);
                             return;
                         }
                     }
@@ -1199,7 +1176,7 @@ impl Page {
                             url,
                             resp.url
                         );
-                        self.fire_parser_script_event(nid, "error");
+                        self.fire_parser_script_event(nid, "error", ceiling > 0);
                         return;
                     }
                 }
@@ -1210,17 +1187,46 @@ impl Page {
                     sec.integrity,
                 ) {
                     tracing::warn!("Blocked external script {} ({})", url, reason);
-                    self.fire_parser_script_event(nid, "error");
+                    self.fire_parser_script_event(nid, "error", ceiling > 0);
                     return;
                 }
+                let muted = super::scripts::helpers::classic_script_muted_errors(
+                    self.url.as_ref(),
+                    &url,
+                    &resp,
+                    sec.crossorigin,
+                );
+                let host_opts = diting_js::ScriptHostOptions {
+                    base_url: if muted {
+                        String::new()
+                    } else {
+                        sec.base_url.to_string()
+                    },
+                    nonce: sec.nonce.unwrap_or("").to_string(),
+                    credentials: diting_js::ScriptHostOptions::credentials_from_crossorigin(
+                        sec.crossorigin,
+                    ),
+                    referrer_policy: sec.referrer_policy.unwrap_or("").to_string(),
+                    opaque_base: muted,
+                };
                 if let Some(js) = &mut self.js {
                     js.set_current_script(nid);
                     js.set_global_i32("__parserScriptCeiling", ceiling as i32);
+                    if ceiling <= 0 {
+                        js.bump_ignore_destructive_writes(1);
+                    }
                     let script_t0 = std::time::Instant::now();
-                    if let Err(e) = js.execute_script_guarded(&url, &code) {
+                    if let Err(e) = js.execute_classic_script_and_report(
+                        sec.base_url,
+                        &url,
+                        &code,
+                        muted,
+                        &host_opts,
+                    ) {
                         tracing::warn!("Script error ({}): {}", url, e);
-                        let msg = e.strip_prefix("JS error: ").unwrap_or(&e);
-                        js.report_uncaught_error(msg, url.as_str());
+                    }
+                    if ceiling <= 0 {
+                        js.bump_ignore_destructive_writes(-1);
                     }
                     let exec_ms = script_t0.elapsed().as_millis();
                     if exec_ms >= 100 {
@@ -1231,9 +1237,9 @@ impl Page {
                     js.set_current_script(0);
                     js.perform_post_script_microtasks(nid);
                 }
-                self.fire_parser_script_event(nid, "load");
+                self.fire_parser_script_event(nid, "load", ceiling > 0);
             } else {
-                self.fire_parser_script_event(nid, "error");
+                self.fire_parser_script_event(nid, "error", ceiling > 0);
             }
         } else if !inline_code.is_empty() {
             let doc_url = self.url_string();
@@ -1308,37 +1314,38 @@ impl Page {
                 js.set_current_script(nid);
                 js.set_global_i32("__parserScriptCeiling", ceiling as i32);
                 let inline_t0 = std::time::Instant::now();
-                let exec_source: std::borrow::Cow<'_, str> = if html_line > 1
-                    || (html_line == 1
-                        && html_col > 1
-                        && !inline_code.starts_with('\n')
-                        && !inline_code.starts_with('\r'))
-                {
-                    let mut buf = String::with_capacity(
-                        inline_code.len() + html_line as usize + html_col as usize,
-                    );
-                    for _ in 1..html_line {
-                        buf.push('\n');
-                    }
-                    if !inline_code.starts_with('\n') && !inline_code.starts_with('\r') {
-                        for _ in 1..html_col {
-                            buf.push(' ');
-                        }
-                    }
-                    buf.push_str(inline_code);
-                    std::borrow::Cow::Owned(buf)
-                } else {
-                    std::borrow::Cow::Borrowed(inline_code)
-                };
+                let exec_source = super::scripts::helpers::pad_inline_script_lines(
+                    inline_code,
+                    html_line,
+                    html_col,
+                );
                 let eff_nonce_s = eff_nonce.unwrap_or("");
                 let script_name_buf = format!("{doc_url}#inline-{nid}");
-                js.push_script_ctx(&doc_url, eff_nonce_s);
-                js.register_script_ctx(&script_name_buf, &doc_url, eff_nonce_s);
-                let exec_name = script_name_buf.as_str();
-                if let Err(e) = js.execute_script_guarded(exec_name, &exec_source) {
+                let ctx_base = if sec.base_url.is_empty() {
+                    doc_url.as_str()
+                } else {
+                    sec.base_url
+                };
+                let host_opts = diting_js::ScriptHostOptions {
+                    base_url: ctx_base.to_string(),
+                    nonce: eff_nonce_s.to_string(),
+                    credentials: diting_js::ScriptHostOptions::credentials_from_crossorigin(
+                        sec.crossorigin,
+                    ),
+                    referrer_policy: sec.referrer_policy.unwrap_or("").to_string(),
+                    opaque_base: false,
+                };
+                js.push_script_ctx(ctx_base, eff_nonce_s);
+                js.register_script_ctx(&script_name_buf, ctx_base, eff_nonce_s);
+                js.register_script_referrer_opts(&script_name_buf, host_opts.clone());
+                if let Err(e) = js.execute_classic_script_and_report(
+                    script_name_buf.as_str(),
+                    doc_url.as_str(),
+                    &exec_source,
+                    false,
+                    &host_opts,
+                ) {
                     tracing::warn!("Inline script error: {}", e);
-                    let msg = e.strip_prefix("JS error: ").unwrap_or(&e);
-                    js.report_uncaught_error(msg, doc_url.as_str());
                 }
                 js.pop_script_ctx();
                 let inline_ms = inline_t0.elapsed().as_millis();

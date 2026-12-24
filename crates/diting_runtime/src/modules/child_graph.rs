@@ -22,6 +22,7 @@ pub struct ChildModEntry {
     pub url: String,
     pub requests: Vec<ChildModuleRequest>,
     pub synthetic_value: Option<v8::Global<v8::Value>>,
+    pub script_id: Option<i32>,
 }
 
 pub enum ChildCompileError {
@@ -149,6 +150,30 @@ impl ChildModuleGraph {
         allow_css_attr: bool,
         cache_by_url: bool,
     ) -> Result<(usize, Vec<ChildModuleRequest>), ChildCompileError> {
+        self.compile_js_module_with_options(
+            scope,
+            req_url,
+            final_url,
+            code,
+            allow_css_attr,
+            cache_by_url,
+            None,
+        )
+    }
+
+    /// Compile a JS ES module with optional per-script [`super::ScriptHostOptions`]
+    /// embedded in `ScriptOrigin::host_defined_options`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_js_module_with_options(
+        &mut self,
+        scope: &mut v8::PinScope<'_, '_>,
+        req_url: &str,
+        final_url: &str,
+        code: &str,
+        allow_css_attr: bool,
+        cache_by_url: bool,
+        host_opts: Option<&super::ScriptHostOptions>,
+    ) -> Result<(usize, Vec<ChildModuleRequest>), ChildCompileError> {
         if cache_by_url {
             if let Some(&idx) = self
                 .by_key
@@ -165,6 +190,7 @@ impl ChildModuleGraph {
 
         let name_s = v8_str(scope, final_url);
         let code_s = v8_str(scope, code);
+        let host_opts_v8 = host_opts.map(|o| o.to_v8(scope));
         let origin = v8::ScriptOrigin::new(
             scope,
             name_s.into(),
@@ -176,9 +202,9 @@ impl ChildModuleGraph {
             false,
             false,
             true,
-            None,
+            host_opts_v8,
         );
-        let (mod_g, requests) = {
+        let (mod_g, script_id, requests) = {
             v8::tc_scope!(let tc, scope);
             let mut source = v8::script_compiler::Source::new(code_s, Some(&origin));
             let maybe_mod = v8::script_compiler::compile_module(tc, &mut source);
@@ -195,6 +221,7 @@ impl ChildModuleGraph {
                 });
             }
             let module = maybe_mod.unwrap();
+            let sid = module.script_id();
             let reqs_fixed = module.get_module_requests();
             let mut reqs = Vec::with_capacity(reqs_fixed.length());
             for i in 0..reqs_fixed.length() {
@@ -230,7 +257,7 @@ impl ChildModuleGraph {
                 };
                 reqs.push((spec, req_type, resolved));
             }
-            (v8::Global::new(tc, module), reqs)
+            (v8::Global::new(tc, module), sid, reqs)
         };
 
         let idx = self.modules.len();
@@ -239,6 +266,7 @@ impl ChildModuleGraph {
             url: final_url.to_string(),
             requests: requests.clone(),
             synthetic_value: None,
+            script_id,
         });
         if cache_by_url {
             self.by_key.insert(
@@ -282,6 +310,7 @@ impl ChildModuleGraph {
             url: final_url.to_string(),
             requests: Vec::new(),
             synthetic_value: Some(val_g),
+            script_id: None,
         });
         self.by_key.insert((final_url.to_string(), mod_type), idx);
         self.by_key.insert((req_url.to_string(), mod_type), idx);

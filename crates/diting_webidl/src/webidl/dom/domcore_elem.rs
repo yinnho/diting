@@ -637,12 +637,36 @@ webidl_cb!(fn cb_el_inner_html_set(scope, args) -> Option<()> {
     set_element_inner_html_native(scope, global, args.this(), html_s);
 });
 
+fn owner_doc_is_xml(scope: &mut v8::PinScope<'_, '_>, node: Local<'_, v8::Object>) -> bool {
+    let Some(doc) =
+        get_prop(scope, node, "ownerDocument").and_then(crate::webidl::core::v8_util::as_obj)
+    else {
+        return false;
+    };
+    let ct = get_prop(scope, doc, "_contentType")
+        .filter(|v| v.is_string())
+        .or_else(|| get_prop(scope, doc, "contentType").filter(|v| v.is_string()))
+        .map(|v| v.to_rust_string_lossy(scope));
+    match ct.as_deref() {
+        Some(s) if !s.is_empty() => !s.eq_ignore_ascii_case("text/html"),
+        _ => false,
+    }
+}
+
 webidl_cb!(fn cb_el_outer_html_get(scope, args, mut rv) {
     let Some(nid_i) = nid_i32(scope, args.this()) else {
         crate::webidl::core::convert::illegal_invocation(scope);
         return;
     };
-    let s = crate::dom_direct::with_dom_tree_ref(scope, |h| h.outer_html(nid_i)).unwrap_or_default();
+    let use_xml = owner_doc_is_xml(scope, args.this());
+    let s = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+        if use_xml {
+            h.serialize_xml(nid_i).unwrap_or_default()
+        } else {
+            h.outer_html(nid_i)
+        }
+    })
+    .unwrap_or_default();
     rv.set(v8_str(scope, &s).into());
 });
 

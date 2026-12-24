@@ -36,153 +36,26 @@ crate::webidl::core::v8_util::ext_refs!(=>
 const MAX_SW_SCRIPT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SW_REGISTRATIONS: usize = 64;
 
-#[derive(Default, Clone)]
-pub(crate) struct SwRespHeaders {
-    pub(crate) csp: String,
-    pub(crate) csp_ro: String,
-    pub(crate) reporting_endpoints: String,
-    pub(crate) report_to: String,
-    pub(crate) referrer_policy: String,
-}
+pub(crate) use super::service_worker_boot::{decode_sw_resp_headers, SwRespHeaders};
+use super::service_worker_boot::{encode_sw_resp_headers_json, extract_sw_resp_headers};
 
-impl SwRespHeaders {
-    fn is_empty(&self) -> bool {
-        self.csp.is_empty()
-            && self.csp_ro.is_empty()
-            && self.reporting_endpoints.is_empty()
-            && self.report_to.is_empty()
-            && self.referrer_policy.is_empty()
-    }
-}
-
-pub(crate) fn decode_sw_resp_headers(
-    scope: &mut v8::PinScope<'_, '_>,
-    tup: Local<'_, v8::Array>,
-) -> Option<SwRespHeaders> {
-    let arr = idx_arr(scope, tup, 3)?;
-    let hdrs = SwRespHeaders {
-        csp: idx_str_lossy(scope, arr, 0).unwrap_or_default(),
-        csp_ro: idx_str_lossy(scope, arr, 1).unwrap_or_default(),
-        reporting_endpoints: idx_str_lossy(scope, arr, 2).unwrap_or_default(),
-        report_to: idx_str_lossy(scope, arr, 3).unwrap_or_default(),
-        referrer_policy: idx_str_lossy(scope, arr, 4).unwrap_or_default(),
-    };
-    (!hdrs.is_empty()).then_some(hdrs)
-}
-
-fn encode_sw_resp_headers_json<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    hdrs: Option<&SwRespHeaders>,
-) -> Local<'s, v8::String> {
-    let Some(h) = hdrs.filter(|h| !h.is_empty()) else {
-        return v8_str(scope, "");
-    };
-    let arr = v8::Array::new(scope, 5);
-    for (i, s) in [
-        h.csp.as_str(),
-        h.csp_ro.as_str(),
-        h.reporting_endpoints.as_str(),
-        h.report_to.as_str(),
-        h.referrer_policy.as_str(),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let sv = v8_str(scope, s);
-        arr.set_index(scope, i as u32, sv.into());
-    }
-    v8::json::stringify(scope, arr.into()).unwrap_or_else(|| v8_str(scope, ""))
-}
-
-fn read_resp_hdr(
-    scope: &mut v8::PinScope<'_, '_>,
-    headers: Local<'_, v8::Object>,
-    name: &str,
-) -> String {
-    let Some(get_fn) = prop_fn(scope, headers, "get") else {
-        return String::new();
-    };
-    let k = v8_str(scope, name);
-    get_fn
-        .call(scope, headers.into(), &[k.into()])
-        .filter(|v| !v.is_null_or_undefined())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default()
-}
-
-fn extract_sw_resp_headers(
-    scope: &mut v8::PinScope<'_, '_>,
-    resp: Local<'_, v8::Object>,
-) -> SwRespHeaders {
-    let Some(hdrs) = prop_obj(scope, resp, "headers") else {
-        return SwRespHeaders::default();
-    };
-    SwRespHeaders {
-        csp: read_resp_hdr(scope, hdrs, "content-security-policy"),
-        csp_ro: read_resp_hdr(scope, hdrs, "content-security-policy-report-only"),
-        reporting_endpoints: read_resp_hdr(scope, hdrs, "reporting-endpoints"),
-        report_to: read_resp_hdr(scope, hdrs, "report-to"),
-        referrer_policy: read_resp_hdr(scope, hdrs, "referrer-policy"),
-    }
-}
-
-fn finish_sw_register<'s>(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finalize_sw_registration<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
     scope_str: &str,
     script_url: &str,
     code: &str,
+    entry: Local<'s, v8::Array>,
+    old_sw: Option<Local<'s, v8::Value>>,
     resp_hdrs: Option<&SwRespHeaders>,
+    store_host: bool,
 ) -> Option<Local<'s, v8::Value>> {
     let st = ensure_sw_state(scope, global);
     if let Some(inf) = idx_set(scope, st, ST_INFLIGHT) {
         let sv = v8_str(scope, scope_str);
         let _ = inf.delete(scope, sv.into());
     }
-    let existing_entry = idx_map(scope, st, ST_REGS)
-        .and_then(|regs| {
-            let sv = v8_str(scope, scope_str);
-            regs.get(scope, sv.into())
-        })
-        .and_then(as_arr)
-        .filter(|e| !idx_bool(scope, *e, RE_UNREGISTERED));
-    if code.len() > MAX_SW_SCRIPT_BYTES {
-        settle_ready_waiters_if_possible(scope, global, st);
-        throw_type_error(
-            scope,
-            "Failed to register a ServiceWorker: script exceeds maximum size limit.",
-        );
-        return None;
-    }
-    if existing_entry.is_none() {
-        let reg_count = idx_map(scope, st, ST_REGS).map(|m| m.size()).unwrap_or(0);
-        if reg_count >= MAX_SW_REGISTRATIONS {
-            settle_ready_waiters_if_possible(scope, global, st);
-            throw_type_error(
-                scope,
-                "Failed to register a ServiceWorker: registration quota exceeded.",
-            );
-            return None;
-        }
-    }
-    let reuse_reg = existing_entry.and_then(|e| idx_obj(scope, e, RE_REG_OBJ));
-    let old_sw = existing_entry.and_then(|e| e.get_index(scope, RE_SW_OBJ));
-    let entry = match create_reg_and_sw_objects(
-        scope, global, scope_str, script_url, code, false, reuse_reg, resp_hdrs,
-    ) {
-        Ok(e) => e,
-        Err(ex) => {
-            settle_ready_waiters_if_possible(scope, global, st);
-            throw_type_error(
-                scope,
-                &format!(
-                    "Failed to register a ServiceWorker for scope ('{scope_str}') with script ('{script_url}'): ServiceWorker script evaluation failed."
-                ),
-            );
-            let _ = ex;
-            return None;
-        }
-    };
     if let Some(osw) = old_sw {
         entry.set_index(scope, 9, osw);
     }
@@ -190,7 +63,7 @@ fn finish_sw_register<'s>(
         let sv = v8_str(scope, scope_str);
         let _ = regs.set(scope, sv.into(), entry.into());
     }
-    if !code.is_empty() {
+    if store_host && !code.is_empty() {
         if let Some(ops) = ops_obj(scope, global) {
             let sc_v = v8_str(scope, scope_str);
             let su_v = v8_str(scope, script_url);
@@ -214,6 +87,89 @@ fn finish_sw_register<'s>(
         );
     }
     entry.get_index(scope, RE_REG_OBJ)
+}
+
+#[cfg(test)]
+fn finish_sw_register<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    scope_str: &str,
+    script_url: &str,
+    code: &str,
+    resp_hdrs: Option<&SwRespHeaders>,
+) -> Option<Local<'s, v8::Value>> {
+    finish_sw_register_with_type(scope, global, scope_str, script_url, code, resp_hdrs, false)
+}
+
+fn finish_sw_register_with_type<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    scope_str: &str,
+    script_url: &str,
+    code: &str,
+    resp_hdrs: Option<&SwRespHeaders>,
+    is_module: bool,
+) -> Option<Local<'s, v8::Value>> {
+    let st = ensure_sw_state(scope, global);
+    let existing_entry = idx_map(scope, st, ST_REGS)
+        .and_then(|regs| {
+            let sv = v8_str(scope, scope_str);
+            regs.get(scope, sv.into())
+        })
+        .and_then(as_arr)
+        .filter(|e| !idx_bool(scope, *e, RE_UNREGISTERED));
+    if code.len() > MAX_SW_SCRIPT_BYTES {
+        clear_inflight_register(scope, global, scope_str);
+        throw_type_error(
+            scope,
+            "Failed to register a ServiceWorker: script exceeds maximum size limit.",
+        );
+        return None;
+    }
+    if existing_entry.is_none() {
+        let reg_count = idx_map(scope, st, ST_REGS).map(|m| m.size()).unwrap_or(0);
+        if reg_count >= MAX_SW_REGISTRATIONS {
+            clear_inflight_register(scope, global, scope_str);
+            throw_type_error(
+                scope,
+                "Failed to register a ServiceWorker: registration quota exceeded.",
+            );
+            return None;
+        }
+    }
+    let reuse_reg = existing_entry.and_then(|e| idx_obj(scope, e, RE_REG_OBJ));
+    let old_sw = existing_entry.and_then(|e| e.get_index(scope, RE_SW_OBJ));
+    if is_module {
+        let entry = super::service_worker::build_reg_and_sw_entry(
+            scope, global, scope_str, script_url, code, false, reuse_reg,
+        );
+        return super::service_worker_boot::boot_service_worker_module(
+            scope, global, entry, scope_str, script_url, code, old_sw, resp_hdrs,
+        );
+    }
+    if let Some(inf) = idx_set(scope, st, ST_INFLIGHT) {
+        let sv = v8_str(scope, scope_str);
+        let _ = inf.delete(scope, sv.into());
+    }
+    let entry = match create_reg_and_sw_objects(
+        scope, global, scope_str, script_url, code, false, reuse_reg, resp_hdrs,
+    ) {
+        Ok(e) => e,
+        Err(ex) => {
+            settle_ready_waiters_if_possible(scope, global, st);
+            throw_type_error(
+                scope,
+                &format!(
+                    "Failed to register a ServiceWorker for scope ('{scope_str}') with script ('{script_url}'): ServiceWorker script evaluation failed."
+                ),
+            );
+            let _ = ex;
+            return None;
+        }
+    };
+    finalize_sw_registration(
+        scope, global, scope_str, script_url, code, entry, old_sw, resp_hdrs, true,
+    )
 }
 
 webidl_cb!(fn cb_sw_install_task(scope, global, args) -> Option<()> {
@@ -320,10 +276,19 @@ webidl_cb!(fn cb_sw_body_ok(scope, global, args, mut rv) -> Option<()> {
         report_to: idx_str_lossy(scope, ctx, 5).unwrap_or_default(),
         referrer_policy: idx_str_lossy(scope, ctx, 6).unwrap_or_default(),
     };
+    let is_module = idx_bool(scope, ctx, 7);
     let code = args.get(0).to_rust_string_lossy(scope);
     rv_opt(
         &mut rv,
-        finish_sw_register(scope, global, &scope_str, &su_href, &code, Some(&hdrs)),
+        finish_sw_register_with_type(
+            scope,
+            global,
+            &scope_str,
+            &su_href,
+            &code,
+            Some(&hdrs),
+            is_module,
+        ),
     );
 });
 
@@ -343,13 +308,14 @@ webidl_cb!(fn cb_sw_body_err(scope, global, args) -> Option<()> {
 pub(crate) fn complete_sw_register_from_response<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
-    _ctx: Local<'s, v8::Array>,
+    ctx: Local<'s, v8::Array>,
     scope_str: &str,
     su_href: &str,
     resp: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Value>> {
+    let is_module = idx_bool(scope, ctx, 2);
     let hdrs = extract_sw_resp_headers(scope, resp);
-    let body_ctx = v8::Array::new(scope, 7);
+    let body_ctx = v8::Array::new(scope, 8);
     let v0 = v8_str(scope, scope_str);
     let v1 = v8_str(scope, su_href);
     let v2 = v8_str(scope, &hdrs.csp);
@@ -357,6 +323,7 @@ pub(crate) fn complete_sw_register_from_response<'s>(
     let v4 = v8_str(scope, &hdrs.reporting_endpoints);
     let v5 = v8_str(scope, &hdrs.report_to);
     let v6 = v8_str(scope, &hdrs.referrer_policy);
+    let v7 = v8::Boolean::new(scope, is_module);
     body_ctx.set_index(scope, 0, v0.into());
     body_ctx.set_index(scope, 1, v1.into());
     body_ctx.set_index(scope, 2, v2.into());
@@ -364,6 +331,7 @@ pub(crate) fn complete_sw_register_from_response<'s>(
     body_ctx.set_index(scope, 4, v4.into());
     body_ctx.set_index(scope, 5, v5.into());
     body_ctx.set_index(scope, 6, v6.into());
+    body_ctx.set_index(scope, 7, v7.into());
     if let Some(text_fn) = prop_fn(scope, resp, "text") {
         if let Some(tp) = text_fn.call(scope, resp.into(), &[]).and_then(as_obj) {
             if let (Some(on_ok), Some(on_err)) = (
@@ -374,7 +342,15 @@ pub(crate) fn complete_sw_register_from_response<'s>(
             }
         }
     }
-    finish_sw_register(scope, global, scope_str, su_href, "", Some(&hdrs))
+    finish_sw_register_with_type(
+        scope,
+        global,
+        scope_str,
+        su_href,
+        "",
+        Some(&hdrs),
+        is_module,
+    )
 }
 
 webidl_cb!(fn cb_sw_respond_with(scope, global, args) -> Option<()> {

@@ -919,6 +919,19 @@ pub(crate) fn exec_script_in_iframe_window<'s>(
     super::iframe_context::exec_script_in_child(scope, global, w, code_str, script_url)
 }
 
+pub(crate) fn exec_script_in_iframe_window_with_options<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    w: Local<'_, v8::Object>,
+    code_str: &str,
+    script_url: Option<&str>,
+    host_opts: Option<&diting_runtime::modules::ScriptHostOptions>,
+) -> Option<Local<'s, v8::Value>> {
+    super::iframe_context::exec_script_in_child_with_options(
+        scope, global, w, code_str, script_url, host_opts,
+    )
+}
+
 pub(crate) fn is_iframe_win_live(
     scope: &mut v8::PinScope<'_, '_>,
     win: Local<'_, v8::Object>,

@@ -254,6 +254,15 @@ pub(crate) fn set_character_data_raw(
         {
             let _ = call_global(scope, global, "__moArm", &[]);
         }
+        if crate::webidl::core::v8_util::prop_i32(scope, this, "nodeType") == Some(3) {
+            if let Some(parent) =
+                get_prop(scope, this, "parentNode").and_then(crate::webidl::core::v8_util::as_obj)
+            {
+                if super::domcore_node::is_script_elem_fast(scope, global, parent) {
+                    super::domcore_node::notify_element_children_changed(scope, global, parent);
+                }
+            }
+        }
     }
 }
 
@@ -306,6 +315,15 @@ pub(crate) fn replace_character_data_impl(
             actual_count as u32,
             ins_len as u32,
         );
+        if crate::webidl::core::v8_util::prop_i32(scope, this, "nodeType") == Some(3) {
+            if let Some(parent) =
+                get_prop(scope, this, "parentNode").and_then(crate::webidl::core::v8_util::as_obj)
+            {
+                if super::domcore_node::is_script_elem_fast(scope, global, parent) {
+                    super::domcore_node::notify_element_children_changed(scope, global, parent);
+                }
+            }
+        }
     }
 }
 

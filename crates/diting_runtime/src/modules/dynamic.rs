@@ -60,13 +60,19 @@ pub fn import_module_dynamically<'s, 'i>(
 
 fn import_module_dynamically_inner<'s, 'i>(
     scope: &mut v8::PinScope<'s, 'i>,
-    _host_defined_options: v8::Local<'s, v8::Data>,
+    host_defined_options: v8::Local<'s, v8::Data>,
     resource_name: v8::Local<'s, v8::Value>,
     specifier: v8::Local<'s, v8::String>,
     import_attributes: v8::Local<'s, v8::FixedArray>,
 ) -> Option<v8::Local<'s, v8::Promise>> {
     if let Some(hook) = crate::hooks::runtime_hooks().and_then(|h| h.try_worker_dynamic_import) {
-        if let Some(p) = hook(scope, resource_name, specifier, import_attributes) {
+        if let Some(p) = hook(
+            scope,
+            host_defined_options,
+            resource_name,
+            specifier,
+            import_attributes,
+        ) {
             return Some(p);
         }
     }
@@ -82,12 +88,56 @@ fn import_module_dynamically_inner<'s, 'i>(
     let specifier_str = specifier.to_rust_string_lossy(scope);
     let referrer = resource_name.to_rust_string_lossy(scope);
 
+    // Resolve active script options per WHATWG HTML §8.1.5 / §8.1.6.5:
+    // 1. `<inline-handler>` (element event handler attributes) never inherits
+    //    the calling script's base URL or nonce.
+    // 2. V8 `host_defined_options` (covers direct scripts, modules, direct eval,
+    //    `new Function`, and `setTimeout(string)`).
+    // 3. When V8 passes empty options & anonymous/undefined resource name, check
+    //    live JS stack `script_id`s (indirect eval) and then CPED string
+    //    (`Promise.resolve(str).then(eval)` / `.then(Function)`).
+    let host_opts = if referrer == "<inline-handler>" {
+        None
+    } else {
+        super::ScriptHostOptions::from_v8(scope, host_defined_options).or_else(|| {
+            if !referrer.is_empty() && referrer != "undefined" && referrer != "<anonymous>" {
+                return None;
+            }
+            if let Some(trace) = v8::StackTrace::current_stack_trace(scope, 16) {
+                let count = trace.get_frame_count();
+                let mut ids = Vec::with_capacity(count);
+                for i in 0..count {
+                    if let Some(frame) = trace.get_frame(scope, i) {
+                        if let Some(name) = frame.get_script_name(scope) {
+                            let ns = name.to_rust_string_lossy(scope);
+                            if ns == "<inline-handler>" {
+                                return None;
+                            }
+                        }
+                        let sid = frame.get_script_id() as i32;
+                        if sid > 0 {
+                            ids.push(sid);
+                        }
+                    }
+                }
+                if !ids.is_empty() {
+                    if let Some(found) = map.loader().options_for_script_ids(&ids) {
+                        return Some(found);
+                    }
+                }
+            }
+            super::ScriptHostOptions::from_cped_v8(scope)
+        })
+    };
+
     let resolver = v8::PromiseResolver::new(scope)?;
     let promise = resolver.get_promise(scope);
 
     // Resolve specifier BEFORE parsing import attributes so error order is
     // specifier -> attribute key -> type attribute value.
-    let resolved = map.loader().resolve(&specifier_str, &referrer);
+    let resolved = map
+        .loader()
+        .resolve_with_options(&specifier_str, &referrer, host_opts.as_ref());
     let resolved_spec = match resolved {
         Ok(spec) => spec,
         Err(e) => {
@@ -100,7 +150,8 @@ fn import_module_dynamically_inner<'s, 'i>(
         }
     };
 
-    let module_type = match parse_import_attributes(scope, import_attributes, false, true) {
+    let allow_css = map.loader().allow_css_modules();
+    let module_type = match parse_import_attributes(scope, import_attributes, false, allow_css) {
         Ok(t) => t,
         Err(e) => {
             if let Some(msg) = safe_module_v8_str(scope, e.message()) {
@@ -170,10 +221,15 @@ fn import_module_dynamically_inner<'s, 'i>(
         return Some(promise);
     }
 
+    let load_referrer = host_opts
+        .as_ref()
+        .filter(|o| !o.opaque_base && !o.base_url.is_empty())
+        .map(|o| o.base_url.as_str())
+        .unwrap_or(&referrer);
     let load = RecursiveLoad::new_dynamic(
         map.clone(),
         &specifier_str,
-        &referrer,
+        load_referrer,
         Ok(resolved_spec),
         module_type,
     );

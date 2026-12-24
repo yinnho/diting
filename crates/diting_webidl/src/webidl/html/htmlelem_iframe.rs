@@ -207,7 +207,7 @@ pub(crate) fn build_iframe_doc_win_ct(
     let _ = use_def_hidden;
 }
 
-fn finish_empty_iframe_load(
+pub(super) fn finish_empty_iframe_load(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
@@ -483,7 +483,24 @@ pub(crate) fn load_iframe_request_impl(
         } else {
             trimmed_url
         };
+        if force
+            && prop_obj(scope, el, "_iframeWin").is_some()
+            && super::htmlelem_sub::schedule_async_empty_iframe_load(
+                scope, global, el, seq, blank_url,
+            )
+        {
+            return;
+        }
         finish_empty_iframe_load(scope, global, el, blank_url);
+        return;
+    }
+    if is_get
+        && trimmed_url
+            .as_bytes()
+            .get(..11)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"javascript:"))
+    {
+        crate::webidl::perf::js_nav::schedule_js_url_nav_iframe(scope, global, el, trimmed_url);
         return;
     }
     if is_get

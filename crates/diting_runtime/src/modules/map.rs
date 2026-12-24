@@ -431,7 +431,18 @@ impl ModuleMap {
             )));
         };
         // is_module = true: the origin is what makes script_compiler treat
-        // this as ESM (imports legal, strict mode implied).
+        // this as ESM (imports legal, strict mode implied). Attach host-defined
+        // options so closures / eval / Function inside the module inherit its
+        // base URL, CSP nonce, credentials mode, and referrer policy.
+        let host_opts = self
+            .loader
+            .host_options_for_module(name, clean_base)
+            .unwrap_or_else(|| super::ScriptHostOptions {
+                base_url: clean_base.to_string(),
+                credentials: "same-origin".to_string(),
+                ..Default::default()
+            });
+        let host_opts_v8 = host_opts.to_v8(scope);
         let origin = v8::ScriptOrigin::new(
             scope,
             name_str.into(),
@@ -443,7 +454,7 @@ impl ModuleMap {
             false,
             false,
             true,
-            None,
+            Some(host_opts_v8),
         );
 
         let register_parse_err =
@@ -483,6 +494,10 @@ impl ModuleMap {
                 "V8 failed to compile module without an exception",
             )));
         };
+        if let Some(sid) = module.script_id() {
+            self.loader
+                .on_module_compiled(sid, name, clean_base, &host_opts);
+        }
 
         let requests_fixed = module.get_module_requests();
         // Pass 1 (HostGetSupportedImportAttributes): reject unsupported
@@ -535,7 +550,7 @@ impl ModuleMap {
                 tc,
                 module_request.get_import_attributes(),
                 true,
-                true,
+                self.loader.allow_css_modules(),
             ) {
                 Ok(t) => t,
                 Err(e) => {
@@ -666,7 +681,10 @@ impl ModuleMap {
 
             let referrer_global = v8::Global::new(scope, referrer);
             let specifier_str = specifier.to_rust_string_lossy(scope);
-            let req_type = parse_import_attributes(scope, import_attributes, true, true)
+            let allow_css = module_map
+                .as_ref()
+                .is_none_or(|m| m.loader.allow_css_modules());
+            let req_type = parse_import_attributes(scope, import_attributes, true, allow_css)
                 .unwrap_or(RequestedModuleType::JavaScript);
 
             let referrer_name = module_map

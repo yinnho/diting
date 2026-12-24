@@ -4,9 +4,19 @@
 //! `createAttribute`/`createAttributeNS`.
 
 use crate::webidl::core::v8_util::{
-    as_arr, as_obj, priv_call, prop_bool, prop_f64, prop_fn, prop_i32, prop_obj, prop_str,
-    set_prop_str, webidl_cb,
+    as_arr, as_obj, priv_call, priv_get, priv_get_i32, priv_set, priv_set_i32, prop_bool, prop_f64,
+    prop_fn, prop_i32, prop_obj, prop_str, set_prop_str, webidl_cb,
 };
+
+fn priv_get_str(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    key: &[u8],
+) -> Option<String> {
+    priv_get(scope, obj, key)
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+}
 use v8::{FunctionCallbackArguments, Local, Name};
 
 use super::domcore_node::{nid_val, wrap_node};
@@ -86,37 +96,177 @@ fn node_allowed_in_head(scope: &mut v8::PinScope<'_, '_>, node: Local<v8::Object
     }
 }
 
-webidl_cb!(fn cb_doc_write(scope, global, args) -> Option<()> {
-    let html = join_write_args(scope, global, &args, "Document write")?;
-    if html.is_empty() {
-        return None;
-    }
-    let this = args.this();
-    let body = prop_obj(scope, this, "body")?;
-    let cur_script = {
-        let cs = crate::document::current_script_nid(scope);
-        if cs != 0 {
-            cs
-        } else {
-            crate::webidl::core::v8_util::priv_get_i32(scope, global, b"diting#g:parserWriteAnchor")
-                .unwrap_or(0)
+fn mark_detached_doc_scripts_started(
+    scope: &mut v8::PinScope<'_, '_>,
+    node: Local<'_, v8::Object>,
+) {
+    let mut scripts: Vec<Local<v8::Object>> = Vec::new();
+    if prop_str(scope, node, "tagName").is_some_and(|t| t.eq_ignore_ascii_case("script")) {
+        scripts.push(node);
+    } else if get_prop(scope, node, "querySelectorAll").is_some_and(|v| v.is_function()) {
+        let sel = v8_str(scope, "script");
+        if let Some(found) =
+            call_method(scope, node, "querySelectorAll", &[sel.into()]).and_then(as_obj)
+        {
+            let flen = get_prop(scope, found, "length")
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0);
+            for i in 0..flen {
+                if let Some(s) = found.get_index(scope, i).and_then(as_obj) {
+                    scripts.push(s);
+                }
+            }
         }
+    }
+    for s in scripts {
+        let tv = v8::Boolean::new(scope, true);
+        def_own_hidden(scope, s, "_ditingScriptStarted", tv.into());
+        if let Some(nid_i) = super::domcore_node::nid_i32(scope, s) {
+            let _ = crate::dom_core::with_dom_core_and_tree(scope, |c, dom| {
+                c.mark_script_started(dom, nid_i)
+            });
+        }
+    }
+}
+
+/// HTML §8.4.3 `document.write()` targeting a detached document without a
+/// browsing context (`createHTMLDocument()`): inserts markup into that
+/// document's `<head>`/`<body>` and marks all parsed `<script>` elements as
+/// already started so moving them into an active document never executes them.
+fn write_to_detached_doc(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+    html: &str,
+) {
+    if !prop_bool(scope, doc, "_writeStreamOpen") {
+        let _ = call_method(scope, doc, "open", &[]);
+    }
+    let (Some(head), Some(body)) = (prop_obj(scope, doc, "head"), prop_obj(scope, doc, "body"))
+    else {
+        return;
     };
-    if cur_script == 0
-        && !prop_bool(scope, this, "_writeStreamOpen")
-        && call_method(scope, this, "open", &[]).is_none()
+    let t_div = v8_str(scope, "div");
+    let Some(tmp) = call_method(scope, doc, "createElement", &[t_div.into()]).and_then(as_obj)
+    else {
+        return;
+    };
+    let hs = v8_str(scope, html);
+    super::domcore_elem::set_element_inner_html_native(scope, global, tmp, hs);
+    let mut body_has_children =
+        get_prop(scope, body, "firstChild").is_some_and(|v| !v.is_null_or_undefined());
+    let mut guard = 0;
+    while guard < 1024 {
+        guard += 1;
+        let Some(child) = get_prop(scope, tmp, "firstChild").filter(|v| !v.is_null_or_undefined())
+        else {
+            break;
+        };
+        let to_head =
+            !body_has_children && as_obj(child).is_some_and(|co| node_allowed_in_head(scope, co));
+        if !to_head {
+            body_has_children = true;
+        }
+        if let Some(co) = as_obj(child) {
+            mark_detached_doc_scripts_started(scope, co);
+        }
+        let target = if to_head { head } else { body };
+        let _ = call_method(scope, target, "appendChild", &[child]);
+    }
+}
+
+/// Find the byte offset immediately after the first complete `<script>...</script>`
+/// tag in `html` when `html` has trailing content after it or starts a blocking
+/// external script, so `DocumentWriteStream` pauses right after a blocking
+/// external `</script>` instead of parsing trailing markup/scripts prematurely.
+fn find_first_script_split(html: &str) -> Option<usize> {
+    use crate::webidl::iframe::iframe_write::{
+        is_blocking_external_script_open_tag, split_at_next_complete_script, ScriptSplit,
+    };
+    match split_at_next_complete_script(html) {
+        ScriptSplit::Complete {
+            before,
+            open_tag,
+            script_elem,
+            after,
+        } => {
+            let end = before.len() + script_elem.len();
+            if is_blocking_external_script_open_tag(open_tag) || !after.is_empty() {
+                if after.is_empty() {
+                    None
+                } else {
+                    Some(end)
+                }
+            } else {
+                None
+            }
+        }
+        ScriptSplit::Unclosed { .. } | ScriptSplit::None(_) => None,
+    }
+}
+
+/// Called right before executing a fetched parser-inserted external script.
+/// If it is the active write-blocking script, clears the block and returns any
+/// buffered trailing `document.write()` HTML to resume after its `load`/`error`.
+pub(crate) fn on_write_blocking_script_begin_exec(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    script_nid: i32,
+) -> Option<String> {
+    if script_nid <= 0
+        || priv_get_i32(scope, global, b"diting#g:writeBlockingScript") != Some(script_nid)
     {
         return None;
     }
-    let placements = with_layout_host_ref(scope, |h| h.document_write(Some(&html))).unwrap_or_default();
+    priv_set_i32(scope, global, b"diting#g:writeBlockingScript", 0);
+    let tail = priv_get_str(scope, global, b"diting#g:writePendingHtml").unwrap_or_default();
+    let empty = v8_str(scope, "");
+    priv_set(scope, global, b"diting#g:writePendingHtml", empty.into());
+    Some(tail)
+}
+
+/// Called immediately after a write-blocking external script finishes executing
+/// and its `load`/`error` event has been dispatched.
+pub(crate) fn on_write_blocking_script_after_event(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    script_nid: i32,
+    outer_tail: String,
+) {
+    if outer_tail.is_empty() {
+        return;
+    }
+    if priv_get_i32(scope, global, b"diting#g:writeBlockingScript").unwrap_or(0) != 0 {
+        let cur = priv_get_str(scope, global, b"diting#g:writePendingHtml").unwrap_or_default();
+        let next = v8_str(scope, &format!("{cur}{outer_tail}"));
+        priv_set(scope, global, b"diting#g:writePendingHtml", next.into());
+        return;
+    }
+    let Some(main_doc) = prop_obj(scope, global, "document") else {
+        return;
+    };
+    let prev_anchor = priv_get_i32(scope, global, b"diting#g:parserWriteAnchor").unwrap_or(0);
+    priv_set_i32(scope, global, b"diting#g:parserWriteAnchor", script_nid);
+    write_main_doc_html(scope, global, main_doc, &outer_tail);
+    priv_set_i32(scope, global, b"diting#g:parserWriteAnchor", prev_anchor);
+}
+
+fn write_main_doc_html_chunk(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    body: Local<'_, v8::Object>,
+    html: &str,
+) {
+    let placements =
+        with_layout_host_ref(scope, |h| h.document_write(Some(html))).unwrap_or_default();
 
     let script_nid_i = {
         let cs = crate::document::current_script_nid(scope);
         if cs != 0 {
             cs
         } else {
-            crate::webidl::core::v8_util::priv_get_i32(scope, global, b"diting#g:parserWriteAnchor")
-                .unwrap_or(0)
+            priv_get_i32(scope, global, b"diting#g:parserWriteAnchor").unwrap_or(0)
         }
     };
     let script_nid = script_nid_i as f64;
@@ -158,9 +308,6 @@ webidl_cb!(fn cb_doc_write(scope, global, args) -> Option<()> {
             continue;
         }
         if flags == 2 {
-            // Open parser `<script>` from an earlier `document.write()` just closed (`</script>`):
-            // stamp its parser-only `[[ScriptText]]`, clear force-async so external scripts
-            // execute in parser insertion order, clear pending flag, and run prepare-a-script.
             let f_v = v8::Boolean::new(scope, false);
             let t_v = v8::Boolean::new(scope, true);
             def_own_hidden(scope, node_o, "_ditingWriteScriptPending", f_v.into());
@@ -223,9 +370,6 @@ webidl_cb!(fn cb_doc_write(scope, global, args) -> Option<()> {
                 inserted_after = true;
                 let body_nid = nid_val(scope, body).number_value(scope).unwrap_or(0.0);
                 if is_head_element(scope, ap) && !node_allowed_in_head(scope, node_o) {
-                    // HTML5 §13.2.6.4.4 / §13.2.6.4.6: non-metadata markup written by
-                    // a `<script>` in `<head>` implicitly closes `<head>` and enters
-                    // the start of `<body>` (in call order, ahead of body markup).
                     let head_body_ref = get_prop(scope, this, "_writeHeadBodyAnchorNid")
                         .filter(|v| v.boolean_value(scope))
                         .and_then(|v| v.number_value(scope))
@@ -281,6 +425,78 @@ webidl_cb!(fn cb_doc_write(scope, global, args) -> Option<()> {
             def_own_hidden(scope, this, "_writeAnchorNid", an);
         }
     }
+}
+
+pub(crate) fn write_main_doc_html(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    html: &str,
+) {
+    let Some(body) = prop_obj(scope, this, "body") else {
+        return;
+    };
+    let mut rem = html;
+    let mut steps = 0usize;
+    while !rem.is_empty() && steps < 512 {
+        steps += 1;
+        if priv_get_i32(scope, global, b"diting#g:writeBlockingScript").unwrap_or(0) != 0 {
+            let prev =
+                priv_get_str(scope, global, b"diting#g:writePendingHtml").unwrap_or_default();
+            let next = v8_str(scope, &format!("{prev}{rem}"));
+            priv_set(scope, global, b"diting#g:writePendingHtml", next.into());
+            return;
+        }
+        if let Some(cut) = find_first_script_split(rem) {
+            let (prefix, rest) = rem.split_at(cut);
+            write_main_doc_html_chunk(scope, global, this, body, prefix);
+            if priv_get_i32(scope, global, b"diting#g:writeBlockingScript").unwrap_or(0) != 0 {
+                let cur =
+                    priv_get_str(scope, global, b"diting#g:writePendingHtml").unwrap_or_default();
+                let next = v8_str(scope, &format!("{cur}{rest}"));
+                priv_set(scope, global, b"diting#g:writePendingHtml", next.into());
+                return;
+            }
+            rem = rest;
+        } else {
+            write_main_doc_html_chunk(scope, global, this, body, rem);
+            return;
+        }
+    }
+}
+
+webidl_cb!(fn cb_doc_write(scope, global, args) -> Option<()> {
+    let html = join_write_args(scope, global, &args, "Document write")?;
+    if html.is_empty() {
+        return None;
+    }
+    let this = args.this();
+    let is_main_doc =
+        prop_obj(scope, global, "document").is_some_and(|d| d.strict_equals(this.into()));
+    if !is_main_doc {
+        write_to_detached_doc(scope, global, this, &html);
+        return None;
+    }
+    let _body = prop_obj(scope, this, "body")?;
+    let idw = priv_get_i32(scope, global, b"diting#g:ignoreDestructiveWrites").unwrap_or(0);
+    if idw > 0 && !prop_bool(scope, this, "_writeStreamOpen") {
+        return None;
+    }
+    let cur_script = {
+        let cs = crate::document::current_script_nid(scope);
+        if cs != 0 {
+            cs
+        } else {
+            priv_get_i32(scope, global, b"diting#g:parserWriteAnchor").unwrap_or(0)
+        }
+    };
+    if cur_script == 0
+        && !prop_bool(scope, this, "_writeStreamOpen")
+        && call_method(scope, this, "open", &[]).is_none()
+    {
+        return None;
+    }
+    write_main_doc_html(scope, global, this, &html);
 });
 
 webidl_cb!(fn cb_doc_writeln(scope, global, args) {
@@ -327,6 +543,8 @@ webidl_cb!(fn cb_doc_open(scope, args, mut rv) -> Option<()> {
     def_own_hidden(scope, this, "_writeAnchorNid", z.into());
     def_own_hidden(scope, this, "_writeHeadBodyAnchorNid", z.into());
     def_own_hidden(scope, this, "_writeStreamOpen", bt.into());
+    priv_set_i32(scope, global, b"diting#g:writeBlockingScript", 0);
+    priv_set(scope, global, b"diting#g:writePendingHtml", emp.into());
     rv.set(this.into());
 });
 

@@ -28,4 +28,5 @@ pub(crate) mod htmlreflect_impl;
 pub(crate) mod reflect;
 pub(crate) mod reflect_elem_specs;
 pub(crate) mod script_prep;
+pub(crate) mod script_prep_eval;
 pub(crate) mod transfer_usp;

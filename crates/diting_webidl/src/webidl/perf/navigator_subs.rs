@@ -353,7 +353,27 @@ pub(crate) fn sw_register_with_base<'s>(
         return promise_reject(scope, global, err);
     };
     let mut scope_str = dir_scope(&su_href);
+    let mut is_module = false;
     if let Some(opts) = as_obj(opts_arg) {
+        if let Some(ty_v) = get_prop(scope, opts, "type").filter(|v| !v.is_undefined()) {
+            let ty_s = ty_v
+                .to_string(scope)
+                .map(|s| s.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            match ty_s.as_str() {
+                "classic" => is_module = false,
+                "module" => is_module = true,
+                other => {
+                    let err = new_type_error(
+                        scope,
+                        &format!(
+                            "Failed to register a ServiceWorker: The provided value '{other}' is not a valid enum value of type WorkerType."
+                        ),
+                    );
+                    return promise_reject(scope, global, err);
+                }
+            }
+        }
         if let Some(sc_v) = get_prop(scope, opts, "scope") {
             if sc_v.boolean_value(scope) {
                 let parsed = {
@@ -379,11 +399,13 @@ pub(crate) fn sw_register_with_base<'s>(
         );
         return promise_reject(scope, global, err);
     }
-    let ctx = v8::Array::new(scope, 2);
+    let ctx = v8::Array::new(scope, 3);
     let sc_v = v8_str(scope, &scope_str);
     let hu_v = v8_str(scope, &su_href);
+    let mod_v = v8::Boolean::new(scope, is_module);
     ctx.set_index(scope, 0, sc_v.into());
     ctx.set_index(scope, 1, hu_v.into());
+    ctx.set_index(scope, 2, mod_v.into());
     crate::webidl::worker::service_worker::note_inflight_register(scope, global, &scope_str);
     let sw_init = v8::Object::new(scope);
     crate::webidl::core::v8_util::set_priv_bool(

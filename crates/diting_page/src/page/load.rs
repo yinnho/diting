@@ -60,6 +60,37 @@ impl SubresourceTransport {
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn fetch_with_referrer_policy(
+        &self,
+        parsed: &Url,
+        resource_type: ResourceType,
+        raw_referrer: Option<&str>,
+        referrer_policy: &str,
+        doc_url: Option<&Url>,
+        initiator: Option<&str>,
+        fire_observers: bool,
+    ) -> Result<Response, NetError> {
+        let base_doc = doc_url.unwrap_or(parsed);
+        let ref_init = raw_referrer.unwrap_or("about:client");
+        let computed = diting_js::ops::fetch_referer(referrer_policy, ref_init, base_doc, parsed);
+        let mut hdrs = std::collections::HashMap::new();
+        if !computed.is_empty() {
+            hdrs.insert("referer".to_string(), computed);
+        }
+        let extra = (!hdrs.is_empty()).then_some(hdrs);
+        self.client
+            .fetch_with_headers_and_initiator(
+                parsed,
+                extra.as_ref(),
+                fire_observers.then_some(self.callbacks.as_ref()),
+                resource_type,
+                None,
+                initiator,
+            )
+            .await
+    }
+
     pub(super) async fn notify_observers(
         &self,
         parsed: &Url,

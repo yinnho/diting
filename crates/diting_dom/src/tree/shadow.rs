@@ -319,7 +319,16 @@ impl DomTree {
             .nodes
             .get(node.index())
             .and_then(|entry| entry.as_ref())
-            .is_some_and(|entry| entry.first_child.is_some())
+            .is_some_and(|entry| {
+                entry.first_child.is_some()
+                    || matches!(
+                        entry.data,
+                        NodeData::Element {
+                            template_contents: Some(_),
+                            ..
+                        }
+                    )
+            })
             || inner.shadow_roots_by_host.contains_key(&node);
         if !node_can_be_ancestor {
             return false;
@@ -332,12 +341,7 @@ impl DomTree {
             if cur == node {
                 return true;
             }
-            current = inner
-                .nodes
-                .get(cur.index())
-                .and_then(|entry| entry.as_ref())
-                .and_then(|entry| entry.parent)
-                .or_else(|| inner.shadow_roots.get(&cur).map(|root| root.host));
+            current = Self::host_including_parent(&inner, cur);
         }
         true
     }
@@ -385,5 +389,26 @@ impl DomTree {
         // A valid host-including chain cannot be longer than the arena. Refuse
         // mutation if pre-existing corruption ever violates that invariant.
         true
+    }
+}
+
+#[cfg(test)]
+mod template_hierarchy_tests {
+    #[test]
+    fn template_host_including_ancestor_crosses_nested_templates() {
+        let tree = crate::parse_html(
+            r#"<template id="outer"><template id="inner"><div id="d"></div></template></template>"#,
+        );
+        let outer = tree.get_element_by_id("outer").expect("outer");
+        let outer_content = tree.template_contents(outer).expect("outer content");
+        let inner = tree.children(outer_content)[0];
+        let inner_content = tree.template_contents(inner).expect("inner content");
+        let div = tree.children(inner_content)[0];
+
+        assert!(tree.read_view().has_template_hosts());
+        assert!(tree.is_host_including_inclusive_ancestor(inner_content, outer));
+        assert!(tree.is_host_including_inclusive_ancestor(div, outer));
+        assert!(tree.is_host_including_inclusive_ancestor(div, inner));
+        assert!(!tree.is_host_including_inclusive_ancestor(outer, div));
     }
 }

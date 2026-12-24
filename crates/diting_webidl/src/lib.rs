@@ -174,6 +174,9 @@ pub fn get_iframe_el<'s>(
 }
 
 pub use webidl::dom::domsmall_api::parse_xml_stylesheet_pseudo_attrs;
+pub use webidl::html::script_prep::{
+    flush_written_defer_scripts, has_pending_written_defer_scripts,
+};
 pub use webidl::iframe::iframe_runner::parse_meta_refresh_seconds;
 pub use webidl::perf::perf_rt::tao_header_allows;
 
@@ -185,24 +188,30 @@ pub use webidl::perf::perf_rt::tao_header_allows;
 /// WebIDL-enabled V8 snapshot.
 fn try_child_dynamic_import<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    host_defined_options: v8::Local<'s, v8::Data>,
     resource_name: v8::Local<'s, v8::Value>,
     specifier: v8::Local<'s, v8::String>,
     import_attributes: v8::Local<'s, v8::FixedArray>,
 ) -> Option<v8::Local<'s, v8::Promise>> {
-    webidl::worker::worker_module_v8::try_worker_dynamic_import(
-        scope,
-        resource_name,
-        specifier,
-        import_attributes,
-    )
-    .or_else(|| {
-        webidl::iframe::iframe_module::try_iframe_dynamic_import(
-            scope,
-            resource_name,
-            specifier,
-            import_attributes,
-        )
-    })
+    webidl::worker::service_worker_boot::try_sw_dynamic_import(scope)
+        .or_else(|| {
+            webidl::worker::worker_module_v8::try_worker_dynamic_import(
+                scope,
+                host_defined_options,
+                resource_name,
+                specifier,
+                import_attributes,
+            )
+        })
+        .or_else(|| {
+            webidl::iframe::iframe_module::try_iframe_dynamic_import(
+                scope,
+                host_defined_options,
+                resource_name,
+                specifier,
+                import_attributes,
+            )
+        })
 }
 
 fn try_init_child_import_meta(

@@ -677,7 +677,12 @@ fn prepare_stylesheet_link(
         let po_v = v8_str(scope, &page_origin);
         let nc_v = v8_str(scope, mode_str);
         let so_v = v8_str(scope, cred_str);
-        let rf_v = v8_str(scope, "\u{0000}about:client");
+        let rp_tok = get_prop(scope, link, "referrerPolicy")
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope).trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let rf_s = format!("{rp_tok}\u{0000}about:client");
+        let rf_v = v8_str(scope, &rf_s);
 
         v8::tc_scope!(let tc, scope);
         let r = call_method(
@@ -1100,7 +1105,31 @@ webidl_cb!(fn cb_fire_parser_script_event(scope, global, args) -> Option<()> {
     let nv = v8::Number::new(scope, nid);
     let el = crate::webidl::dom::dom_wrap_sel::wrap_el_val_fast(scope, global, nv.into())?;
     let ev_type = args.get(1).to_rust_string_lossy(scope);
+    let with_anchor = args.length() >= 3 && args.get(2).boolean_value(scope);
+    let prev_anchor = if with_anchor {
+        let prev = crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:parserWriteAnchor");
+        let iv = v8::Integer::new(scope, nid as i32);
+        crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:parserWriteAnchor", iv.into());
+        Some(prev)
+    } else {
+        None
+    };
     fire_link_event(scope, global, el, &ev_type);
+    if let Some(prev) = prev_anchor {
+        match prev {
+            Some(v) => crate::webidl::core::v8_util::priv_set(
+                scope,
+                global,
+                b"diting#g:parserWriteAnchor",
+                v,
+            ),
+            None => crate::webidl::core::v8_util::priv_delete(
+                scope,
+                global,
+                b"diting#g:parserWriteAnchor",
+            ),
+        }
+    }
 });
 
 pub fn install_insertion_prep(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {

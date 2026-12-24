@@ -90,7 +90,7 @@ impl JsRuntime {
             }
         };
 
-        self.drive_module_eval(module_id, budget_ms, &format!("Module {}", url))
+        self.drive_module_eval(module_id, budget_ms, &format!("Module {}", url), None)
             .await
     }
 
@@ -109,8 +109,13 @@ impl JsRuntime {
         module_id: ModuleId,
         budget_ms: u64,
         what: &str,
+        onload_nid: Option<u32>,
     ) -> Result<(), String> {
         if let Some(Ok(())) = self.module_evaluations.get(&module_id) {
+            if let Some(nid) = onload_nid {
+                let flush = self.has_csp_violations();
+                self.fire_parser_script_event(nid, "load", flush, false);
+            }
             return Ok(());
         }
 
@@ -164,6 +169,15 @@ impl JsRuntime {
                 std::task::Poll::Pending => None,
             }
         };
+
+        // HTML §8.1.6.5 ("execute a script element"): for an external module
+        // script, fire `load` right after the synchronous portion of module
+        // evaluation and its microtask checkpoint complete, WITHOUT waiting
+        // for a top-level `await` promise to settle.
+        if let Some(nid) = onload_nid {
+            let flush = self.has_csp_violations();
+            self.fire_parser_script_event(nid, "load", flush, false);
+        }
 
         // The event-loop arm is polled first (biased): a ready loop error
         // must surface instead of being discarded while awaiting the result.
@@ -255,7 +269,22 @@ impl JsRuntime {
         budget_ms: u64,
         what: &str,
     ) -> Result<(), String> {
-        self.drive_module_eval(module_id, budget_ms, what).await
+        self.drive_module_eval(module_id, budget_ms, what, None)
+            .await
+    }
+
+    /// Evaluate a loaded module script and dispatch `load` on `script_nid`
+    /// right after the synchronous evaluation turn + microtask checkpoint
+    /// (before awaiting any top-level `await`).
+    pub async fn evaluate_loaded_module_for_script(
+        &mut self,
+        module_id: ModuleId,
+        budget_ms: u64,
+        what: &str,
+        script_nid: Option<u32>,
+    ) -> Result<(), String> {
+        self.drive_module_eval(module_id, budget_ms, what, script_nid)
+            .await
     }
 
     pub async fn load_inline_module(
@@ -286,7 +315,7 @@ impl JsRuntime {
         // Same completion-not-idle semantics as load_module (upstream #374):
         // an inline preamble module that installs a timer must not burn the
         // whole budget waiting for an idle that never comes.
-        self.drive_module_eval(module_id, budget_ms, "Inline module")
+        self.drive_module_eval(module_id, budget_ms, "Inline module", None)
             .await
     }
 }

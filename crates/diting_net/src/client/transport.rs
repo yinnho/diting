@@ -964,7 +964,18 @@ impl HttpClient {
                         continue;
                     }
                     let kind = crate::classify_transport(&e);
-                    if crate::host_gate::breaker_enabled() && !ssrf::is_ssrf_error(&e) {
+                    let trips_host_gate = matches!(
+                        kind,
+                        crate::NetFailure::ConnectionRefused
+                            | crate::NetFailure::ConnectionReset
+                            | crate::NetFailure::TimedOut
+                            | crate::NetFailure::NameNotResolved
+                            | crate::NetFailure::EmptyResponse
+                    );
+                    if trips_host_gate
+                        && crate::host_gate::breaker_enabled()
+                        && !ssrf::is_ssrf_error(&e)
+                    {
                         let key = crate::host_gate::gate_key(&current_url);
                         let closed = self
                             .host_gate

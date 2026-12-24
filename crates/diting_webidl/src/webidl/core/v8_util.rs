@@ -1149,6 +1149,12 @@ pub(crate) fn owner_doc_set(
     doc: Local<'_, v8::Value>,
 ) {
     priv_set_val(scope, node, PRIV_OWNER_DOC, doc);
+    if let Some(node_obj) = as_obj(node) {
+        let k_od: Local<v8::Name> = istr(scope, b"_ownerDoc").into();
+        if node_obj.has_own_property(scope, k_od) == Some(true) {
+            let _ = node_obj.set(scope, k_od.into(), doc);
+        }
+    }
     if let Some(doc_obj) = as_obj(doc) {
         let k_doc = istr(scope, b"document");
         let is_main = global

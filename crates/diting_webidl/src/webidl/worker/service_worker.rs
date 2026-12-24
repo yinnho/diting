@@ -1035,7 +1035,7 @@ pub(crate) fn make_extendable_event<'s>(
 }
 
 #[allow(clippy::too_many_arguments)] // ServiceWorkerRegistration + ServiceWorker factory forwarding V8 scope and metadata
-pub(crate) fn create_reg_and_sw_objects<'s>(
+pub(crate) fn build_reg_and_sw_entry<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
     scope_str: &str,
@@ -1043,8 +1043,7 @@ pub(crate) fn create_reg_and_sw_objects<'s>(
     code: &str,
     already_active: bool,
     reuse_reg: Option<Local<'s, v8::Object>>,
-    resp_hdrs: Option<&super::service_worker_fetch::SwRespHeaders>,
-) -> Result<Local<'s, v8::Array>, Local<'s, v8::Value>> {
+) -> Local<'s, v8::Array> {
     let entry = v8::Array::new(scope, 10);
     let sc_v = v8_str(scope, scope_str);
     let su_v = v8_str(scope, script_url);
@@ -1121,7 +1120,29 @@ pub(crate) fn create_reg_and_sw_objects<'s>(
     def_own_val(scope, reg_obj, "update", f_upd.into(), true);
     def_own_val(scope, reg_obj, "unregister", f_unr.into(), true);
     def_own_val(scope, sw_obj, "postMessage", f_pm.into(), true);
+    entry
+}
 
+#[allow(clippy::too_many_arguments)] // ServiceWorkerRegistration + ServiceWorker factory forwarding V8 scope and metadata
+pub(crate) fn create_reg_and_sw_objects<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    scope_str: &str,
+    script_url: &str,
+    code: &str,
+    already_active: bool,
+    reuse_reg: Option<Local<'s, v8::Object>>,
+    resp_hdrs: Option<&super::service_worker_fetch::SwRespHeaders>,
+) -> Result<Local<'s, v8::Array>, Local<'s, v8::Value>> {
+    let entry = build_reg_and_sw_entry(
+        scope,
+        global,
+        scope_str,
+        script_url,
+        code,
+        already_active,
+        reuse_reg,
+    );
     boot_service_worker(scope, global, entry, code, resp_hdrs)?;
     Ok(entry)
 }

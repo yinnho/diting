@@ -558,6 +558,17 @@ webidl_cb!(pub(crate) fn cb_threaded_import_scripts(scope, args) -> Option<()> {
 
         let code_v8 = v8_str(scope, &code_src);
         let res_name = v8_str(scope, &final_url);
+        let host_opts = diting_runtime::modules::ScriptHostOptions {
+            base_url: if muted_errors {
+                String::new()
+            } else {
+                final_url.clone()
+            },
+            credentials: "same-origin".to_string(),
+            opaque_base: muted_errors,
+            ..Default::default()
+        };
+        let host_opts_v8 = host_opts.to_v8(scope);
         let origin = v8::ScriptOrigin::new(
             scope,
             res_name.into(),
@@ -569,7 +580,7 @@ webidl_cb!(pub(crate) fn cb_threaded_import_scripts(scope, args) -> Option<()> {
             false,
             false,
             false,
-            None,
+            Some(host_opts_v8),
         );
         let (muted_failed, err_to_throw): (bool, Option<Local<v8::Value>>) = {
             v8::tc_scope!(let tc, scope);
@@ -724,6 +735,9 @@ pub fn report_dedicated_worker_exception(
     }
 
     let _ = global.set_private(scope, in_err_pk, fv.into());
+    if !scope.is_execution_terminating() {
+        diting_runtime::vm::perform_current_microtask_checkpoint(scope);
+    }
     if !handled {
         let _ = with_worker_self_bridge(scope, |b| {
             b.send_outbound(WorkerOutboundEvent::RuntimeError {

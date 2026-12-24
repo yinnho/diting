@@ -691,6 +691,17 @@ pub(crate) fn exec_script_in_child<'s>(
     code_str: &str,
     script_url: Option<&str>,
 ) -> Option<Local<'s, v8::Value>> {
+    exec_script_in_child_with_options(scope, parent_global, win, code_str, script_url, None)
+}
+
+pub(crate) fn exec_script_in_child_with_options<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    parent_global: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+    code_str: &str,
+    script_url: Option<&str>,
+    host_opts: Option<&diting_runtime::modules::ScriptHostOptions>,
+) -> Option<Local<'s, v8::Value>> {
     if code_str.trim().is_empty() {
         return None;
     }
@@ -703,7 +714,20 @@ pub(crate) fn exec_script_in_child<'s>(
                 .map(|v| v.to_rust_string_lossy(scope))
                 .filter(|s| !s.is_empty())
         })
+        .or_else(|| {
+            host_opts
+                .filter(|o| !o.opaque_base && !o.base_url.is_empty())
+                .map(|o| o.base_url.clone())
+        })
         .unwrap_or_default();
+    let eff_opts =
+        host_opts
+            .cloned()
+            .unwrap_or_else(|| diting_runtime::modules::ScriptHostOptions {
+                base_url: origin_str.clone(),
+                credentials: "same-origin".to_string(),
+                ..Default::default()
+            });
     let win = unwrap_iframe_win(scope, Local::new(scope, win));
     let top_global = top_global_for_child_global(scope, parent_global)
         .unwrap_or_else(|| Local::new(scope, parent_global));
@@ -716,27 +740,26 @@ pub(crate) fn exec_script_in_child<'s>(
         v8::tc_scope!(let tc, cscope);
         let r = (|| {
             let src = v8::String::new(tc, code_str)?;
-            let script = if !origin_str.is_empty() {
-                let name = v8_str(tc, &origin_str);
-                let origin = v8::ScriptOrigin::new(
-                    tc,
-                    name.into(),
-                    0,
-                    0,
-                    false,
-                    -1,
-                    None,
-                    false,
-                    false,
-                    false,
-                    None,
-                );
-                v8::Script::compile(tc, src, Some(&origin))?
-            } else {
-                v8::Script::compile(tc, src, None)?
-            };
+            let name = v8_str(tc, &origin_str);
+            let opts_v8 = eff_opts.to_v8(tc);
+            let origin = v8::ScriptOrigin::new(
+                tc,
+                name.into(),
+                0,
+                0,
+                !eff_opts.opaque_base,
+                -1,
+                None,
+                false,
+                false,
+                false,
+                Some(opts_v8),
+            );
+            let script = v8::Script::compile(tc, src, Some(&origin))?;
+            let sid = script.script_id();
+            crate::document::register_script_id_options(tc, sid, eff_opts.clone());
             if is_xo {
-                crate::realm_state::record_xo_child_script_id(tc, script.script_id());
+                crate::realm_state::record_xo_child_script_id(tc, sid);
             }
             script.run(tc)
         })();

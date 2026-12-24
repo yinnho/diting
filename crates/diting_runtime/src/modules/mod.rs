@@ -286,6 +286,49 @@ pub trait ModuleLoader {
     fn load(&self, specifier: &ModuleSpecifier, maybe_referrer: Option<&str>)
         -> ModuleLoadResponse;
 
+    /// Whether `with { type: "css" }` module imports are allowed in this realm.
+    /// HTML §8.1.6.5 forbids CSS module scripts in Worker/ServiceWorker contexts.
+    fn allow_css_modules(&self) -> bool {
+        true
+    }
+
+    /// Resolve `specifier` with per-script [`ScriptHostOptions`] attached via
+    /// V8 `ScriptOrigin::host_defined_options`, stack inspection, or CPED.
+    fn resolve_with_options(
+        &self,
+        specifier: &str,
+        referrer: &str,
+        options: Option<&ScriptHostOptions>,
+    ) -> Result<ModuleSpecifier, ModuleLoaderError> {
+        let _ = options;
+        self.resolve(specifier, referrer)
+    }
+
+    /// Look up [`ScriptHostOptions`] to embed in a compiled module's
+    /// `ScriptOrigin::host_defined_options`.
+    fn host_options_for_module(&self, _name: &str, _base_url: &str) -> Option<ScriptHostOptions> {
+        None
+    }
+
+    /// Record a freshly compiled V8 module's `script_id` alongside its
+    /// [`ScriptHostOptions`] so `setTimeout(string)` and indirect `eval` can
+    /// recover the active script's base URL, nonce, credentials, and referrer
+    /// policy via `v8::StackTrace`.
+    fn on_module_compiled(
+        &self,
+        _script_id: i32,
+        _name: &str,
+        _base_url: &str,
+        _opts: &ScriptHostOptions,
+    ) {
+    }
+
+    /// Look up active [`ScriptHostOptions`] for a list of V8 `script_id`s
+    /// walked from the top of the current JS call stack.
+    fn options_for_script_ids(&self, _ids: &[i32]) -> Option<ScriptHostOptions> {
+        None
+    }
+
     /// Fetch a resolved module's source for a specific [`RequestedModuleType`].
     /// Default implementation accepts JavaScript and rejects non-JS attributes
     /// unless overridden by an embedder supporting JSON/CSS module scripts.
@@ -365,6 +408,7 @@ pub fn resolve_import(specifier: &str, base: &str) -> Result<ModuleSpecifier, ur
 pub mod child_graph;
 pub(crate) mod dynamic;
 pub(crate) mod eval;
+pub mod host_options;
 pub mod import_map;
 pub(crate) mod load;
 pub(crate) mod map;
@@ -375,5 +419,6 @@ pub use child_graph::{
 };
 pub use dynamic::import_module_dynamically;
 pub use eval::ModuleEvalError;
+pub use host_options::ScriptHostOptions;
 pub use import_map::ImportMap;
 pub use map::{parse_import_attributes, ImportAttrError, ModuleMap};

@@ -125,6 +125,76 @@ pub(crate) fn dispose_for_owner(scope: &mut v8::PinScope<'_, '_>, owner: Local<'
     }
 }
 
+/// Remove any `WorkerModuleRealm` whose `v8::Context` matches `target_ctx`
+/// (used when disposing a module ServiceWorker context).
+pub(crate) fn dispose_for_context(
+    scope: &mut v8::PinScope<'_, '_>,
+    target_ctx: &v8::Global<v8::Context>,
+) {
+    let Some(reg) = registry_from_scope(scope) else {
+        return;
+    };
+    let target_local = Local::new(scope, target_ctx);
+    let mut borrow = reg.borrow_mut();
+    let matching_ids: Vec<u64> = borrow
+        .realms
+        .iter()
+        .filter_map(|(&id, realm)| {
+            (Local::new(scope, &realm.context) == target_local).then_some(id)
+        })
+        .collect();
+    for id in &matching_ids {
+        borrow.realms.remove(id);
+    }
+    if !matching_ids.is_empty() {
+        borrow
+            .by_global
+            .retain(|_, rid| !matching_ids.contains(rid));
+    }
+}
+
+/// Register an already-created child worker `v8::Context` (e.g. a `{ type: "module" }`
+/// ServiceWorker) into the `WorkerModuleRegistry` so `import.meta`, module resolution,
+/// JSON/Text synthetic modules, and recursive static graph loading all work natively.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn register_external_module_realm<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    wctx_g: v8::Global<v8::Context>,
+    wg_g: v8::Global<v8::Object>,
+    owner: Local<'s, v8::Object>,
+    root_url: &str,
+    credentials: &str,
+    referrer_policy: &str,
+) -> (WorkerModuleSlot, u64) {
+    let reg = ensure_registry(scope);
+    let main_ctx = scope.get_current_context();
+    let realm_id = {
+        let mut borrow = reg.borrow_mut();
+        borrow.next_id += 1;
+        let id = borrow.next_id;
+        borrow.by_global.insert(wg_g, id);
+        borrow.realms.insert(
+            id,
+            WorkerModuleRealm {
+                context: wctx_g,
+                main_context: v8::Global::new(scope, main_ctx),
+                main_global: v8::Global::new(scope, global),
+                owner: v8::Global::new(scope, owner),
+                root_url: root_url.to_string(),
+                credentials: credentials.to_string(),
+                referrer_policy: referrer_policy.to_string(),
+                graph: ChildModuleGraph::default(),
+                in_flight: HashMap::new(),
+                pending_resolvers: HashMap::new(),
+                next_resolver_id: 0,
+            },
+        );
+        id
+    };
+    (reg, realm_id)
+}
+
 pub(crate) type WorkerModuleSlot = Rc<RefCell<WorkerModuleRegistry>>;
 
 fn ensure_registry(scope: &mut v8::PinScope<'_, '_>) -> WorkerModuleSlot {
@@ -314,6 +384,7 @@ pub(crate) fn try_init_worker_import_meta(
     if let Some(res_fn) = v8::Function::builder(worker_import_meta_resolve_cb)
         .data(url_v.into())
         .length(1)
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
         .build(scope)
     {
         let rk = v8_str(scope, "resolve");
@@ -327,6 +398,7 @@ pub(crate) fn try_init_worker_import_meta(
 /// Returns `Some(promise)` if the current V8 context is a worker module realm.
 pub(crate) fn try_worker_dynamic_import<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    host_defined_options: Local<'s, v8::Data>,
     resource_name: Local<'s, v8::Value>,
     specifier: Local<'s, v8::String>,
     import_attributes: Local<'s, v8::FixedArray>,
@@ -337,10 +409,12 @@ pub(crate) fn try_worker_dynamic_import<'s>(
     let promise = resolver.get_promise(scope);
 
     let spec_s = specifier.to_rust_string_lossy(scope);
+    let host_opts =
+        diting_runtime::modules::ScriptHostOptions::from_v8(scope, host_defined_options);
     let res_name_s = resource_name
         .is_string()
         .then(|| resource_name.to_rust_string_lossy(scope))
-        .filter(|s| !s.is_empty() && s != "<anonymous>" && s != "undefined");
+        .filter(|s| !s.is_empty() && !s.starts_with('<') && s != "undefined");
 
     let (resolved_res, main_ctx_g, main_global_g, owner_g) = {
         let borrow = reg.borrow();
@@ -349,8 +423,21 @@ pub(crate) fn try_worker_dynamic_import<'s>(
             let _ = resolver.reject(scope, v8::Exception::type_error(scope, msg));
             return Some(promise);
         };
-        let referrer = res_name_s.unwrap_or_else(|| realm.root_url.clone());
-        let resolved_res = resolve_module_specifier_str(&spec_s, &referrer);
+        let resolved_res = if host_opts.as_ref().is_some_and(|o| o.opaque_base) {
+            url::Url::parse(&spec_s)
+                .map(|u| u.to_string())
+                .map_err(|_| {
+                    format!("Failed to resolve relative module specifier \"{spec_s}\" against null base URL.")
+                })
+        } else {
+            let referrer = host_opts
+                .as_ref()
+                .filter(|o| !o.base_url.is_empty())
+                .map(|o| o.base_url.clone())
+                .or(res_name_s)
+                .unwrap_or_else(|| realm.root_url.clone());
+            resolve_module_specifier_str(&spec_s, &referrer)
+        };
         (
             resolved_res,
             realm.main_context.clone(),

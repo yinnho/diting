@@ -2644,10 +2644,15 @@ async fn round37_template_cycle_css_ownkeys_formdata_sparse_and_canvas_ops() {
     let result = rt
         .call_function_on_remote(
             r#"() => {
-                // 1. <template> host-including cycle must not hang/OOM cloneNode(true).
+                // 1. <template> host-including cycle must throw HierarchyRequestError and never hang/OOM cloneNode(true).
                 const t = document.createElement('template');
                 t.content.appendChild(document.createElement('span'));
-                t.content.appendChild(t);
+                let tplCycleThrew = false;
+                try {
+                    t.content.appendChild(t);
+                } catch (e) {
+                    tplCycleThrew = e && e.name === 'HierarchyRequestError';
+                }
                 const tc = t.cloneNode(true);
                 const tplCloneChildren = tc.content.childNodes.length;
 
@@ -2691,6 +2696,7 @@ async fn round37_template_cycle_css_ownkeys_formdata_sparse_and_canvas_ops() {
                 }
 
                 return JSON.stringify({
+                    tplCycleThrew,
                     tplCloneChildren,
                     ownKeysCapped: ownKeysLen > 0 && ownKeysLen <= 70000,
                     fdNoInternalD,
@@ -2710,6 +2716,7 @@ async fn round37_template_cycle_css_ownkeys_formdata_sparse_and_canvas_ops() {
         .unwrap();
     let v: serde_json::Value =
         serde_json::from_str(result.value.unwrap().as_str().unwrap()).unwrap();
+    assert_eq!(v["tplCycleThrew"], true, "{v}");
     assert_eq!(v["tplCloneChildren"], 1, "{v}");
     assert_eq!(v["ownKeysCapped"], true, "{v}");
     assert_eq!(v["fdNoInternalD"], true, "{v}");

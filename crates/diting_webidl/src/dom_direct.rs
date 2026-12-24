@@ -185,7 +185,7 @@ impl<'a> DirectDom<'a> {
         };
         let is_ancestor = if p == n {
             true
-        } else if !view.has_shadow_roots() {
+        } else if !view.has_shadow_roots() && !view.has_template_hosts() {
             let cap = view.node_slot_count();
             let mut cur = view.get(p).and_then(|pn| pn.parent);
             let mut steps = 0usize;

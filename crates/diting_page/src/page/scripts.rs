@@ -12,10 +12,10 @@ use url::Url;
 
 use super::load::subresource_allowed;
 use super::preload::ClassicFetchTask;
-#[cfg(test)]
-pub(super) use super::scripts_security::{env_init_script_from, module_eval_budget_from};
 use super::scripts_security::{env_init_script_source, ClassicScriptSecurity};
 use super::Page;
+#[cfg(test)]
+pub(super) use helpers::{env_init_script_from, module_eval_budget_from};
 
 const ASYNC_ONLY_GRACE: tokio::time::Duration = tokio::time::Duration::from_millis(400);
 
@@ -59,6 +59,7 @@ struct ScriptInfo {
     integrity: Option<String>,
     crossorigin: Option<String>,
     charset: Option<String>,
+    referrer_policy: Option<String>,
     in_head: bool,
     blocking_render: bool,
 }
@@ -214,17 +215,12 @@ impl Page {
                     }
                     if !allowed {
                         tracing::info!("Blocked external script by CSP: {}", full_url);
-                        self.fire_parser_script_event(script.nid, "error");
+                        self.fire_parser_script_event(script.nid, "error", ceiling > 0);
                         return;
                     }
                 }
             }
         }
-        let sec = ClassicScriptSecurity {
-            nonce: script.nonce.as_deref(),
-            integrity: script.integrity.as_deref(),
-            crossorigin: script.crossorigin.as_deref(),
-        };
         let (cb, cr) = if is_ext {
             fetched
                 .get(&idx)
@@ -232,6 +228,13 @@ impl Page {
                 .unwrap_or_else(|| (script.base_url.clone(), None))
         } else {
             (script.base_url.clone(), None)
+        };
+        let sec = ClassicScriptSecurity {
+            nonce: script.nonce.as_deref(),
+            integrity: script.integrity.as_deref(),
+            crossorigin: script.crossorigin.as_deref(),
+            referrer_policy: script.referrer_policy.as_deref(),
+            base_url: &cb,
         };
         self.set_script_ctx(1, &cb, sec.nonce, cr.as_deref());
         self.run_classic_script_item(
@@ -299,12 +302,24 @@ impl Page {
                 for sid in script_ids {
                     if let Some(node) = dom.get_node(sid) {
                         let src = super::load::script_external_url(&node);
-                        let classified = diting_js::module_loader::classify_script_attributes(
-                            node.get_attribute("type"),
-                            node.get_attribute("language"),
-                            node.get_attribute("for"),
-                            node.get_attribute("event"),
-                        );
+                        let is_svg_script = node
+                            .as_element()
+                            .is_some_and(|e| e.ns.as_str() == "http://www.w3.org/2000/svg");
+                        let classified = if is_svg_script {
+                            diting_js::module_loader::classify_script_attributes(
+                                node.get_attribute("type"),
+                                None,
+                                None,
+                                None,
+                            )
+                        } else {
+                            diting_js::module_loader::classify_script_attributes(
+                                node.get_attribute("type"),
+                                node.get_attribute("language"),
+                                node.get_attribute("for"),
+                                node.get_attribute("event"),
+                            )
+                        };
                         let is_defer = node.get_attribute("defer").is_some();
                         let is_async = node.get_attribute("async").is_some();
                         let kind = match classified {
@@ -366,6 +381,9 @@ impl Page {
                                 integrity: node.get_attribute("integrity").map(str::to_string),
                                 crossorigin: node.get_attribute("crossorigin").map(str::to_string),
                                 charset: node.get_attribute("charset").map(str::to_string),
+                                referrer_policy: node
+                                    .get_attribute("referrerpolicy")
+                                    .and_then(diting_js::ops::last_valid_referrer_token),
                                 in_head,
                                 blocking_render,
                             });
@@ -534,7 +552,7 @@ impl Page {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_sync_classic_scripts(
+    async fn run_sync_classic_scripts(
         &mut self,
         sync_classic_indices: &[usize],
         all_to_execute: &[ScriptInfo],
@@ -642,6 +660,51 @@ impl Page {
                 intercept_ids,
                 sweep_ctx,
             );
+            // HTML §13.2.6.4.7: if this script's `document.write()` emitted a
+            // parser-blocking external `<script src>`, pause parser progression
+            // until it fetches, executes, and drains any buffered written tail
+            // before advancing to the next parser `<script>`.
+            if self
+                .js
+                .as_mut()
+                .is_some_and(|js| js.has_pending_write_blocking_script())
+            {
+                if let (Some(js), Some(wd)) = (self.js.as_mut(), exec_wd.take()) {
+                    js.disarm_watchdog(wd);
+                }
+                while tokio::time::Instant::now() < exec_deadline {
+                    let still_blocking = self
+                        .js
+                        .as_mut()
+                        .is_some_and(|js| js.has_pending_write_blocking_script());
+                    if !still_blocking {
+                        break;
+                    }
+                    let rem_ms = exec_deadline
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .as_millis()
+                        .min(50) as u64;
+                    if rem_ms == 0 {
+                        break;
+                    }
+                    if let Some(js) = self.js.as_mut() {
+                        let idle = js.run_event_loop_until_idle(rem_ms).await;
+                        if idle && js.has_pending_write_blocking_script() {
+                            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                let rem_ms = exec_deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .as_millis() as u64;
+                if rem_ms > 0 {
+                    exec_wd = self.js.as_mut().map(|js| {
+                        js.arm_watchdog(std::time::Duration::from_millis(rem_ms + wd_grace_ms))
+                    });
+                }
+            }
         }
         super::scripts_security::flush_deferred_meta_csp(
             self.js.as_ref(),
@@ -954,12 +1017,20 @@ impl Page {
             &mut sweep_ctx,
             has_frames,
             has_shadow,
-        );
+        )
+        .await;
 
+        let doc_ref_policy = self
+            .js
+            .as_ref()
+            .map(|js| js.sync_document_referrer_policy())
+            .unwrap_or_default();
         let prepared_mods = self
             .prepare_and_load_module_graphs(
                 &module_scripts,
                 &async_module_specs,
+                &doc_ref_policy,
+                &mut sweep_ctx,
                 script_deadline_ms,
                 lifecycle_close_reserve_ms,
                 fetch_backstop,

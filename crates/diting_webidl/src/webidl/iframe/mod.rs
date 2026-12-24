@@ -15,4 +15,5 @@ pub(crate) mod iframe_scripts;
 pub(crate) mod iframe_win;
 pub(crate) mod iframe_win_methods;
 pub(crate) mod iframe_win_native;
+pub(crate) mod iframe_write;
 pub(crate) mod iframe_xo_isolation;

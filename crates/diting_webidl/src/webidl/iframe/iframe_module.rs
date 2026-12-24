@@ -38,7 +38,6 @@ pub(crate) struct IframeModuleRealm {
     pub(crate) win: v8::Global<v8::Object>,
     pub(crate) slot: i32,
     pub(crate) base_url: String,
-    pub(crate) cred_inc: bool,
     pub(crate) graph: ChildModuleGraph,
     pub(crate) in_flight: HashMap<(String, RequestedModuleType), v8::Global<v8::Promise>>,
     pub(crate) pending_resolvers: HashMap<u64, v8::Global<v8::PromiseResolver>>,
@@ -109,7 +108,6 @@ fn ensure_iframe_mod_realm(
     win: Local<'_, v8::Object>,
     slot: i32,
     base_url: &str,
-    cred_inc: bool,
 ) -> Option<(IframeContextSlot, u32)> {
     let child_ctx = ensure_child_context_for_win(scope, global, win)?;
     let ctx_id = ctx_id_of_win(scope, win)?;
@@ -121,7 +119,6 @@ fn ensure_iframe_mod_realm(
         if !base_url.is_empty() {
             realm.base_url = base_url.to_string();
         }
-        realm.cred_inc = cred_inc;
     } else {
         borrow.modules.insert(
             ctx_id,
@@ -134,7 +131,6 @@ fn ensure_iframe_mod_realm(
                 win: v8::Global::new(scope, win),
                 slot,
                 base_url: base_url.to_string(),
-                cred_inc,
                 graph: ChildModuleGraph::with_import_map(),
                 in_flight: HashMap::new(),
                 pending_resolvers: HashMap::new(),
@@ -162,8 +158,7 @@ pub(crate) fn register_iframe_import_map(
     let Some(win) = prop_obj(scope, el, "_iframeWin") else {
         return;
     };
-    let Some((reg, ctx_id)) =
-        ensure_iframe_mod_realm(scope, global, el, doc, win, -1, base_url, false)
+    let Some((reg, ctx_id)) = ensure_iframe_mod_realm(scope, global, el, doc, win, -1, base_url)
     else {
         return;
     };
@@ -313,6 +308,7 @@ pub(crate) fn try_init_iframe_import_meta(
     if let Some(res_fn) = v8::Function::builder(iframe_import_meta_resolve_cb)
         .data(data.into())
         .length(1)
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
         .build(scope)
     {
         let rk = v8_str(scope, "resolve");
@@ -325,6 +321,7 @@ pub(crate) fn try_init_iframe_import_meta(
 /// Hook called from `diting_runtime::modules::dynamic::import_module_dynamically`.
 pub(crate) fn try_iframe_dynamic_import<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    host_defined_options: Local<'s, v8::Data>,
     resource_name: Local<'s, v8::Value>,
     specifier: Local<'s, v8::String>,
     import_attributes: Local<'s, v8::FixedArray>,
@@ -336,10 +333,31 @@ pub(crate) fn try_iframe_dynamic_import<'s>(
     let promise = resolver.get_promise(scope);
 
     let spec_s = specifier.to_rust_string_lossy(scope);
-    let res_name_s = resource_name
-        .is_string()
-        .then(|| resource_name.to_rust_string_lossy(scope))
-        .filter(|s| !s.is_empty() && s != "<anonymous>" && s != "undefined");
+    let raw_res_name = if resource_name.is_string() {
+        resource_name.to_rust_string_lossy(scope)
+    } else {
+        String::new()
+    };
+    let is_inline_handler = raw_res_name == "<inline-handler>";
+    let res_name_s =
+        (!raw_res_name.is_empty() && !raw_res_name.starts_with('<') && raw_res_name != "undefined")
+            .then_some(raw_res_name);
+    let host_opts = if is_inline_handler {
+        None
+    } else {
+        diting_runtime::modules::ScriptHostOptions::from_v8(scope, host_defined_options).or_else(
+            || {
+                if res_name_s.is_none() {
+                    crate::document::capture_active_script_options(scope)
+                } else {
+                    None
+                }
+            },
+        )
+    };
+    let cred_inc = host_opts
+        .as_ref()
+        .is_some_and(|o| o.credentials.eq_ignore_ascii_case("include"));
 
     // Lazily initialize the iframe's module realm if a classic iframe script
     // calls dynamic `import()` before any `<script type="module">` has run.
@@ -376,7 +394,6 @@ pub(crate) fn try_iframe_dynamic_import<'s>(
                         win: v8::Global::new(scope, win),
                         slot: -1,
                         base_url,
-                        cred_inc: false,
                         graph: ChildModuleGraph::with_import_map(),
                         in_flight: HashMap::new(),
                         pending_resolvers: HashMap::new(),
@@ -393,8 +410,21 @@ pub(crate) fn try_iframe_dynamic_import<'s>(
             let _ = resolver.reject(scope, v8::Exception::type_error(scope, msg));
             return Some(promise);
         };
-        let referrer = res_name_s.unwrap_or_else(|| realm.base_url.clone());
-        let resolved_res = realm.graph.resolve_specifier(&spec_s, &referrer);
+        let resolved_res = if host_opts.as_ref().is_some_and(|o| o.opaque_base) {
+            url::Url::parse(&spec_s)
+                .map(|u| u.to_string())
+                .map_err(|_| {
+                    format!("Failed to resolve relative module specifier \"{spec_s}\" against null base URL.")
+                })
+        } else {
+            let referrer = host_opts
+                .as_ref()
+                .filter(|o| !o.base_url.is_empty())
+                .map(|o| o.base_url.clone())
+                .or(res_name_s)
+                .unwrap_or_else(|| realm.base_url.clone());
+            realm.graph.resolve_specifier(&spec_s, &referrer)
+        };
         (
             resolved_res,
             realm.main_context.clone(),
@@ -462,8 +492,15 @@ pub(crate) fn try_iframe_dynamic_import<'s>(
         let main_ctx = Local::new(hs, main_ctx_g);
         let mscope = &mut v8::ContextScope::new(hs, main_ctx);
         let main_global = Local::new(mscope, main_global_g);
-        let graph_p =
-            ensure_iframe_module_graph(mscope, main_global, &reg, ctx_id, &resolved_url, mod_type);
+        let graph_p = ensure_iframe_module_graph(
+            mscope,
+            main_global,
+            &reg,
+            ctx_id,
+            &resolved_url,
+            mod_type,
+            cred_inc,
+        );
         if let Some(po) = graph_p.and_then(as_obj) {
             let dctx = v8::Array::new(mscope, 4);
             let id_n = v8::Number::new(mscope, ctx_id as f64);
@@ -492,6 +529,7 @@ fn compile_and_register_iframe_module(
     mod_type: RequestedModuleType,
     code: &str,
     cache_by_url: bool,
+    cred_inc: bool,
 ) -> Result<(usize, Vec<ChildModuleRequest>), v8::Global<v8::Value>> {
     let (child_ctx_g, main_global_g) = {
         let borrow = reg.borrow();
@@ -577,19 +615,47 @@ fn compile_and_register_iframe_module(
         return Ok((idx, Vec::new()));
     }
 
-    let mut borrow = reg.borrow_mut();
-    let Some(realm) = borrow.modules.get_mut(&ctx_id) else {
-        let m = v8_str(cscope, "Iframe realm closed");
-        return Err(v8::Global::new(
-            cscope,
-            v8::Exception::type_error(cscope, m),
-        ));
+    let mod_host_opts = diting_runtime::modules::ScriptHostOptions {
+        base_url: final_url.to_string(),
+        credentials: if cred_inc {
+            "include".to_string()
+        } else {
+            "same-origin".to_string()
+        },
+        ..Default::default()
     };
-    match realm
-        .graph
-        .compile_js_module(cscope, req_url, final_url, code, true, cache_by_url)
-    {
-        Ok(res) => Ok(res),
+    let compile_res = {
+        let mut borrow = reg.borrow_mut();
+        let Some(realm) = borrow.modules.get_mut(&ctx_id) else {
+            let m = v8_str(cscope, "Iframe realm closed");
+            return Err(v8::Global::new(
+                cscope,
+                v8::Exception::type_error(cscope, m),
+            ));
+        };
+        realm.graph.compile_js_module_with_options(
+            cscope,
+            req_url,
+            final_url,
+            code,
+            true,
+            cache_by_url,
+            Some(&mod_host_opts),
+        )
+    };
+    match compile_res {
+        Ok((idx, reqs)) => {
+            let sid = reg
+                .borrow()
+                .modules
+                .get(&ctx_id)
+                .and_then(|r| r.graph.modules.get(idx))
+                .and_then(|e| e.script_id);
+            if let Some(sid) = sid {
+                crate::document::register_script_id_options(cscope, sid, mod_host_opts);
+            }
+            Ok((idx, reqs))
+        }
         Err(ChildCompileError::Syntax { exception, .. })
         | Err(ChildCompileError::ResolveOrAttr { exception }) => Err(exception),
     }
@@ -601,6 +667,7 @@ fn load_iframe_children_promise<'s>(
     reg: &IframeContextSlot,
     ctx_id: u32,
     requests: &[(String, RequestedModuleType, String)],
+    cred_inc: bool,
 ) -> Option<Local<'s, v8::Value>> {
     if requests.is_empty() {
         let u = v8::undefined(scope);
@@ -609,7 +676,8 @@ fn load_iframe_children_promise<'s>(
     }
     let arr = v8::Array::new(scope, requests.len() as i32);
     for (i, (_, dep_type, dep_url)) in requests.iter().enumerate() {
-        let dp = ensure_iframe_module_graph(scope, global, reg, ctx_id, dep_url, *dep_type)?;
+        let dp =
+            ensure_iframe_module_graph(scope, global, reg, ctx_id, dep_url, *dep_type, cred_inc)?;
         arr.set_index(scope, i as u32, dp);
     }
     let pc = prop_obj(scope, global, "Promise")?;
@@ -632,8 +700,9 @@ fn ensure_iframe_module_graph<'s>(
     ctx_id: u32,
     req_url: &str,
     mod_type: RequestedModuleType,
+    cred_inc: bool,
 ) -> Option<Local<'s, v8::Value>> {
-    let (loaded, in_flight, slot, base_url, cred_inc) = {
+    let (loaded, in_flight, slot, base_url) = {
         let borrow = reg.borrow();
         let realm = borrow.modules.get(&ctx_id)?;
         (
@@ -644,7 +713,6 @@ fn ensure_iframe_module_graph<'s>(
                 .cloned(),
             realm.slot,
             realm.base_url.clone(),
-            realm.cred_inc,
         )
     };
     if loaded {
@@ -690,9 +758,11 @@ fn ensure_iframe_module_graph<'s>(
         }
         let code = decode_utf8_bom_only(&parsed.bytes);
         return match compile_and_register_iframe_module(
-            scope, reg, ctx_id, req_url, req_url, mod_type, &code, true,
+            scope, reg, ctx_id, req_url, req_url, mod_type, &code, true, cred_inc,
         ) {
-            Ok((_, reqs)) => load_iframe_children_promise(scope, global, reg, ctx_id, &reqs),
+            Ok((_, reqs)) => {
+                load_iframe_children_promise(scope, global, reg, ctx_id, &reqs, cred_inc)
+            }
             Err(ex_g) => {
                 let ex = Local::new(scope, ex_g);
                 iframe_promise_reject(scope, global, ex)
@@ -736,9 +806,11 @@ fn ensure_iframe_module_graph<'s>(
             );
         }
         return match compile_and_register_iframe_module(
-            scope, reg, ctx_id, req_url, req_url, mod_type, &code, true,
+            scope, reg, ctx_id, req_url, req_url, mod_type, &code, true, cred_inc,
         ) {
-            Ok((_, reqs)) => load_iframe_children_promise(scope, global, reg, ctx_id, &reqs),
+            Ok((_, reqs)) => {
+                load_iframe_children_promise(scope, global, reg, ctx_id, &reqs, cred_inc)
+            }
             Err(ex_g) => {
                 let ex = Local::new(scope, ex_g);
                 iframe_promise_reject(scope, global, ex)
@@ -792,12 +864,14 @@ fn ensure_iframe_module_graph<'s>(
         );
     };
 
-    let fbox = v8::Array::new(scope, 3);
+    let fbox = v8::Array::new(scope, 4);
     let id_n = v8::Number::new(scope, ctx_id as f64);
     let mt_v = v8::Integer::new(scope, mod_type.to_code());
+    let ci_v = v8::Boolean::new(scope, cred_inc);
     fbox.set_index(scope, 0, id_n.into());
     fbox.set_index(scope, 1, abs_v.into());
     fbox.set_index(scope, 2, mt_v.into());
+    fbox.set_index(scope, 3, ci_v.into());
     let f_ok = mk_step_fn(scope, cb_iframe_mod_step, "", 1, 1, fbox.into());
     let f_er = mk_step_fn(scope, cb_iframe_mod_step, "", 1, 2, fbox.into());
     let p = call_method(scope, fetch_p, "then", &[f_ok.into(), f_er.into()])?;
@@ -832,8 +906,7 @@ pub(crate) fn eval_module_in_frame<'s>(
     if !is_seq_live(scope, el, seq) || super::iframe_nav::is_sandboxed_no_scripts(scope, el) {
         return None;
     }
-    let (reg, ctx_id) =
-        ensure_iframe_mod_realm(scope, global, el, doc, win, slot, module_url, cred_inc)?;
+    let (reg, ctx_id) = ensure_iframe_mod_realm(scope, global, el, doc, win, slot, module_url)?;
 
     if let Some(ck) = cache_key {
         let existing = {
@@ -869,6 +942,7 @@ pub(crate) fn eval_module_in_frame<'s>(
         RequestedModuleType::JavaScript,
         code,
         cache_key.is_some(),
+        cred_inc,
     ) {
         Ok(res) => res,
         Err(ex_g) => {
@@ -877,8 +951,8 @@ pub(crate) fn eval_module_in_frame<'s>(
         }
     };
 
-    let deps_p =
-        load_iframe_children_promise(scope, global, &reg, ctx_id, &root_reqs).and_then(as_obj)?;
+    let deps_p = load_iframe_children_promise(scope, global, &reg, ctx_id, &root_reqs, cred_inc)
+        .and_then(as_obj)?;
 
     let ectx = v8::Array::new(scope, 3);
     let id_n = v8::Number::new(scope, ctx_id as f64);
@@ -965,6 +1039,9 @@ webidl_cb!(
                 let mod_type = idx_i32(scope, fbox, 2)
                     .map(RequestedModuleType::from_code)
                     .unwrap_or(RequestedModuleType::JavaScript);
+                let cred_inc = fbox
+                    .get_index(scope, 3)
+                    .is_some_and(|v| v.boolean_value(scope));
                 if let Some(realm) = reg.borrow_mut().modules.get_mut(&ctx_id) {
                     realm.in_flight.remove(&(req_url.clone(), mod_type));
                 }
@@ -1005,12 +1082,14 @@ webidl_cb!(
                     return;
                 }
                 match compile_and_register_iframe_module(
-                    scope, &reg, ctx_id, &req_url, &eff_u, mod_type, &body, true,
+                    scope, &reg, ctx_id, &req_url, &eff_u, mod_type, &body, true, cred_inc,
                 ) {
                     Ok((_, reqs)) => {
                         rv_opt(
                             &mut rv,
-                            load_iframe_children_promise(scope, global, &reg, ctx_id, &reqs),
+                            load_iframe_children_promise(
+                                scope, global, &reg, ctx_id, &reqs, cred_inc,
+                            ),
                         );
                     }
                     Err(ex_g) => {

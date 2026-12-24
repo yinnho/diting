@@ -186,6 +186,8 @@ pub struct ActiveScriptMeta {
 pub struct ScriptCtxRegistry {
     stack: Vec<ActiveScriptMeta>,
     by_referrer: HashMap<String, ActiveScriptMeta>,
+    by_referrer_opts: HashMap<String, diting_runtime::modules::ScriptHostOptions>,
+    by_script_id: HashMap<i32, diting_runtime::modules::ScriptHostOptions>,
     doc_base_override: Option<String>,
     render_blocking_urls: std::collections::HashSet<String>,
 }
@@ -282,6 +284,56 @@ impl ScriptCtxRegistry {
 
     pub fn take_render_blocking_url(&mut self, url: &str) -> bool {
         self.render_blocking_urls.remove(url)
+    }
+
+    pub fn register_script_id_opts(
+        &mut self,
+        script_id: i32,
+        opts: diting_runtime::modules::ScriptHostOptions,
+    ) {
+        if script_id > 0 && self.by_script_id.len() < 4096 {
+            self.by_script_id.insert(script_id, opts);
+        }
+    }
+
+    pub fn register_referrer_opts(
+        &mut self,
+        referrer: &str,
+        opts: diting_runtime::modules::ScriptHostOptions,
+    ) {
+        if !referrer.is_empty() && self.by_referrer_opts.len() < 4096 {
+            self.by_referrer_opts.insert(referrer.to_string(), opts);
+        }
+    }
+
+    pub fn options_for_script_ids(
+        &self,
+        ids: &[i32],
+    ) -> Option<diting_runtime::modules::ScriptHostOptions> {
+        for &id in ids {
+            if let Some(opts) = self.by_script_id.get(&id) {
+                return Some(opts.clone());
+            }
+        }
+        None
+    }
+
+    pub fn options_for_referrer(
+        &self,
+        referrer: &str,
+    ) -> Option<diting_runtime::modules::ScriptHostOptions> {
+        if let Some(opts) = self.by_referrer_opts.get(referrer) {
+            return Some(opts.clone());
+        }
+        self.by_referrer
+            .get(referrer)
+            .map(|m| diting_runtime::modules::ScriptHostOptions {
+                base_url: m.base_url.clone(),
+                nonce: m.nonce.clone().unwrap_or_default(),
+                credentials: "same-origin".to_string(),
+                referrer_policy: String::new(),
+                opaque_base: false,
+            })
     }
 }
 
@@ -525,4 +577,95 @@ pub(crate) fn mark_script_render_blocking(scope: &v8::PinScope<'_, '_>, url: &st
             .borrow_mut()
             .mark_render_blocking_url(url)
     });
+}
+
+pub fn register_script_id_options(
+    scope: &v8::PinScope<'_, '_>,
+    script_id: i32,
+    opts: diting_runtime::modules::ScriptHostOptions,
+) {
+    let _ = with_realm(scope, |st| {
+        st.script_ctx
+            .borrow()
+            .borrow_mut()
+            .register_script_id_opts(script_id, opts)
+    });
+}
+
+pub fn register_referrer_options(
+    scope: &v8::PinScope<'_, '_>,
+    referrer: &str,
+    opts: diting_runtime::modules::ScriptHostOptions,
+) {
+    let _ = with_realm(scope, |st| {
+        st.script_ctx
+            .borrow()
+            .borrow_mut()
+            .register_referrer_opts(referrer, opts)
+    });
+}
+
+/// Capture the active script's [`diting_runtime::modules::ScriptHostOptions`]
+/// by inspecting the live V8 JS call stack (first matching `script_id` or
+/// `script_name`), falling back to `ScriptCtxRegistry::stack`.
+///
+/// Returns `None` if the top-most script frame is `<inline-handler>` so inline
+/// event handlers never inherit a triggering script's base URL or CSP nonce.
+pub fn capture_active_script_options(
+    scope: &mut v8::PinScope<'_, '_>,
+) -> Option<diting_runtime::modules::ScriptHostOptions> {
+    let mut ids = Vec::new();
+    let mut names = Vec::new();
+    if let Some(trace) = v8::StackTrace::current_stack_trace(scope, 16) {
+        let count = trace.get_frame_count();
+        for i in 0..count {
+            if let Some(frame) = trace.get_frame(scope, i) {
+                if let Some(name) = frame.get_script_name(scope) {
+                    let ns = name.to_rust_string_lossy(scope);
+                    if ns == "<inline-handler>" {
+                        return None;
+                    }
+                    if !ns.is_empty() && !ns.starts_with('<') && ns != "undefined" {
+                        names.push(ns);
+                    }
+                }
+                let sid = frame.get_script_id() as i32;
+                if sid > 0 {
+                    ids.push(sid);
+                }
+            }
+        }
+    }
+    with_realm(scope, |st| {
+        let reg = st.script_ctx.borrow();
+        let reg = reg.borrow();
+        if let Some(opts) = reg.options_for_script_ids(&ids) {
+            return Some(opts);
+        }
+        for name in &names {
+            if let Some(opts) = reg.options_for_referrer(name) {
+                return Some(opts);
+            }
+        }
+        if let Some(top) = reg.stack.last() {
+            return Some(diting_runtime::modules::ScriptHostOptions {
+                base_url: top.base_url.clone(),
+                nonce: top.nonce.clone().unwrap_or_default(),
+                credentials: "same-origin".to_string(),
+                referrer_policy: String::new(),
+                opaque_base: false,
+            });
+        }
+        if let Some(name) = names.first() {
+            return Some(diting_runtime::modules::ScriptHostOptions {
+                base_url: name.clone(),
+                nonce: String::new(),
+                credentials: "same-origin".to_string(),
+                referrer_policy: String::new(),
+                opaque_base: false,
+            });
+        }
+        None
+    })
+    .flatten()
 }

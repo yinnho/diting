@@ -132,10 +132,14 @@ impl JsRuntime {
 
     pub fn attach_document(&self, document: std::rc::Rc<crate::Document>) {
         let doc_url = document.url();
+        let doc_rp = document.referrer_policy();
         diting_webidl::set_document_ref(&self.runtime, document.clone());
         self.state.borrow_mut().document = document;
         if !doc_url.is_empty() {
             self.module_loader.set_base_url(&doc_url);
+        }
+        if !doc_rp.is_empty() {
+            self.module_loader.set_referrer_policy(&doc_rp);
         }
     }
 
@@ -183,6 +187,26 @@ impl JsRuntime {
     pub fn set_referrer_policy(&self, policy: &str) {
         self.state.borrow().document.set_referrer_policy(policy);
         self.module_loader.set_referrer_policy(policy);
+    }
+
+    /// Resolve the document's effective referrer policy (HTTP `Referrer-Policy`
+    /// header or `<meta name="referrer">`), sync it into the module loader, and
+    /// return the validated policy token (empty string = default).
+    pub fn sync_document_referrer_policy(&self) -> String {
+        let gs = self.state.borrow();
+        let rp = match gs.dom.as_ref() {
+            Some(dom) => crate::ops::resolve_referrer_policy_from(&gs, dom),
+            None => gs.document.referrer_policy(),
+        };
+        self.module_loader.set_referrer_policy(&rp);
+        rp
+    }
+
+    /// Record a per-module `Referrer-Policy` (from `<script referrerpolicy>` or
+    /// the module's HTTP `Referrer-Policy` response header) for descendant imports.
+    pub fn set_module_referrer_policy(&self, module_url: &str, policy: &str) {
+        self.module_loader
+            .set_module_referrer_policy(module_url, policy);
     }
 
     pub fn has_header_csp(&self) -> bool {
@@ -410,8 +434,44 @@ impl JsRuntime {
         self.state.borrow().dynamic_script_fetches.get() > 0
     }
 
+    pub fn has_pending_write_blocking_script(&mut self) -> bool {
+        self.runtime.with_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            let Some(k) = v8::String::new_from_one_byte(
+                scope,
+                b"diting#g:writeBlockingScript",
+                v8::NewStringType::Internalized,
+            ) else {
+                return false;
+            };
+            let pk = v8::Private::for_api(scope, Some(k));
+            global
+                .get_private(scope, pk)
+                .and_then(|v| v.int32_value(scope))
+                .is_some_and(|n| n != 0)
+        })
+    }
+
+    pub fn has_pending_written_defer_scripts(&mut self) -> bool {
+        self.runtime.with_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            diting_webidl::has_pending_written_defer_scripts(scope, global)
+        })
+    }
+
+    pub fn flush_written_defer_scripts(&mut self) {
+        self.runtime.with_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            diting_webidl::flush_written_defer_scripts(scope, global);
+        });
+    }
+
     pub fn has_pending_dynamic_imports(&self) -> bool {
         self.runtime.has_pending_dynamic_imports()
+    }
+
+    pub fn has_active_workers(&self) -> bool {
+        self.worker_supervisor.has_active_work()
     }
 
     pub fn has_pending_module_load(&self) -> bool {
@@ -797,6 +857,20 @@ impl JsRuntime {
             .register(url, base_url, nonce);
     }
 
+    /// Register full [`diting_runtime::modules::ScriptHostOptions`] for a
+    /// script or module referrer URL before compilation.
+    pub fn register_script_referrer_opts(
+        &self,
+        referrer: &str,
+        opts: diting_runtime::modules::ScriptHostOptions,
+    ) {
+        self.state
+            .borrow()
+            .script_ctx
+            .borrow_mut()
+            .register_referrer_opts(referrer, opts);
+    }
+
     /// Pop the top script execution context directly in Rust without V8.
     pub fn pop_script_ctx(&self) {
         self.state.borrow().script_ctx.borrow_mut().pop();
@@ -982,8 +1056,16 @@ impl JsRuntime {
     }
 
     /// Dispatch a trusted `load`/`error` event on a parser `<script>` natively
-    /// without compiling JS.
-    pub fn fire_parser_script_event(&mut self, nid: u32, event_name: &str, flush_csp: bool) {
+    /// without compiling JS. When `with_anchor` is true (parser-inserted sync
+    /// scripts), preserves the `document.write()` insertion point during the
+    /// handler per HTML §4.12.1.1.
+    pub fn fire_parser_script_event(
+        &mut self,
+        nid: u32,
+        event_name: &str,
+        flush_csp: bool,
+        with_anchor: bool,
+    ) {
         self.runtime.with_scope(|scope| {
             v8::tc_scope!(let tc, scope);
             let g = tc.get_current_context().global(tc);
@@ -996,12 +1078,31 @@ impl JsRuntime {
             {
                 if let Some(ev_v) = v8::String::new(tc, event_name) {
                     let nv: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(tc, nid).into();
-                    let _ = f.call(tc, g.into(), &[nv, ev_v.into()]);
+                    let av: v8::Local<v8::Value> = v8::Boolean::new(tc, with_anchor).into();
+                    let _ = f.call(tc, g.into(), &[nv, ev_v.into(), av]);
                 }
             }
             if tc.has_caught() {
                 tc.reset();
             }
+        });
+    }
+
+    /// Increment/decrement the document's `ignore-destructive-writes` counter
+    /// (HTML §8.4.3) around non-parser-blocking external script execution.
+    pub fn bump_ignore_destructive_writes(&mut self, delta: i32) {
+        self.runtime.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            let cur = diting_webidl::global_priv_get(scope, g, b"diting#g:ignoreDestructiveWrites")
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(0);
+            let nxt = v8::Integer::new(scope, (cur + delta).max(0));
+            diting_webidl::global_priv_set(
+                scope,
+                g,
+                b"diting#g:ignoreDestructiveWrites",
+                nxt.into(),
+            );
         });
     }
 

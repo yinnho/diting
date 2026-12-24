@@ -181,12 +181,16 @@ pub(super) fn op_script_prepare(state: &OpState, nid: u32) -> ScriptPrepVerdict 
         }
         buf
     };
-    let classified = crate::module_loader::classify_script_attributes(
-        type_attr.as_deref(),
-        lang_attr.as_deref(),
-        for_attr.as_deref(),
-        event_attr.as_deref(),
-    );
+    let classified = if is_svg_script {
+        crate::module_loader::classify_script_attributes(type_attr.as_deref(), None, None, None)
+    } else {
+        crate::module_loader::classify_script_attributes(
+            type_attr.as_deref(),
+            lang_attr.as_deref(),
+            for_attr.as_deref(),
+            event_attr.as_deref(),
+        )
+    };
     let is_importmap = classified == "importmap";
     let is_module = classified == "module";
     let is_classic = classified == "classic";

@@ -8,10 +8,55 @@ use url::Url;
 
 use super::super::load::subresource_allowed;
 use super::super::scripts_security::{
-    module_eval_budget_ms, normalize_newlines, open_tag_has_duplicate_or_unsafe_attr,
-    resolve_module_specifier, scan_raw_html_tags, PrefetchedModule,
+    normalize_newlines, open_tag_has_duplicate_or_unsafe_attr, scan_raw_html_tags, PrefetchedModule,
 };
 use super::super::Page;
+
+/// Module evaluation budget (ms): the timeout driving a module's load + eval
+/// to completion during the script phase. Default 10s;
+/// `DITING_MODULE_EVAL_TIMEOUT_MS` raises it for slow module graphs
+/// (dev-server HMR clients — obscura#531).
+pub(in crate::page) fn module_eval_budget_ms() -> u64 {
+    module_eval_budget_from(
+        std::env::var("DITING_MODULE_EVAL_TIMEOUT_MS")
+            .ok()
+            .as_deref(),
+    )
+}
+
+pub(in crate::page) fn module_eval_budget_from(raw: Option<&str>) -> u64 {
+    raw.and_then(|s| s.parse::<u64>().ok())
+        .map(|ms| ms.min(3_600_000))
+        .unwrap_or(10_000)
+}
+
+pub(in crate::page) fn resolve_module_specifier(src: &str, base_url: &str) -> String {
+    if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("data:") {
+        src.to_string()
+    } else {
+        Url::parse(base_url)
+            .ok()
+            .and_then(|base| base.join(src).ok())
+            .map(|u| u.to_string())
+            .unwrap_or_else(|| src.to_string())
+    }
+}
+
+/// Engine-side init hook: `DITING_INIT_SCRIPT=<path>` runs its file
+/// contents before any page script on every navigation (same slot as CDP
+/// preloads).
+pub(in crate::page) fn env_init_script_source() -> Option<String> {
+    env_init_script_from(std::env::var("DITING_INIT_SCRIPT").ok().as_deref())
+}
+
+pub(in crate::page) fn env_init_script_from(path: Option<&str>) -> Option<String> {
+    let source = path.and_then(|p| std::fs::read_to_string(p).ok())?;
+    if source.trim().is_empty() {
+        None
+    } else {
+        Some(source)
+    }
+}
 
 /// Per-navigation cache shared across classic script execution: avoids cloning
 /// and rescanning the full raw HTML for every inline `<script>` and drives the
@@ -28,6 +73,62 @@ pub(in crate::page) struct ParserClassicSweepCtx {
     pub(in crate::page) done_link_nids: Vec<u32>,
     pub(in crate::page) checked_style_urls: HashSet<String>,
     pub(in crate::page) style_pos_inited: bool,
+}
+
+/// Pad an inline `<script>`'s source with leading newlines/spaces so V8 reports
+/// the script's exact 1-based HTML line and column in `ErrorEvent` / stack frames.
+pub(in crate::page) fn pad_inline_script_lines(
+    code: &str,
+    html_line: u32,
+    html_col: u32,
+) -> std::borrow::Cow<'_, str> {
+    if html_line > 1
+        || (html_line == 1 && html_col > 1 && !code.starts_with('\n') && !code.starts_with('\r'))
+    {
+        let mut buf = String::with_capacity(code.len() + html_line as usize + html_col as usize);
+        for _ in 1..html_line {
+            buf.push('\n');
+        }
+        if !code.starts_with('\n') && !code.starts_with('\r') {
+            for _ in 1..html_col {
+                buf.push(' ');
+            }
+        }
+        buf.push_str(code);
+        std::borrow::Cow::Owned(buf)
+    } else {
+        std::borrow::Cow::Borrowed(code)
+    }
+}
+
+/// HTML §8.1.6.5: a classic `<script>` fetched in `no-cors` mode (no `crossorigin`
+/// attribute) whose request URL, final URL, or any redirect hop is cross-origin
+/// produces an opaque/tainted response and MUST mute uncaught errors (`"Script error."`).
+/// `data:` URLs have response type `"default"` and are never muted.
+pub(in crate::page) fn classic_script_muted_errors(
+    doc_url: Option<&Url>,
+    req_url: &str,
+    resp: &diting_net::Response,
+    crossorigin: Option<&str>,
+) -> bool {
+    if crossorigin.is_some() {
+        return false;
+    }
+    if req_url.trim_start().starts_with("data:") || resp.url.scheme() == "data" {
+        return false;
+    }
+    let Some(doc) = doc_url else {
+        return false;
+    };
+    let doc_orig = doc.origin();
+    let cross = |u: &Url| u.origin() != doc_orig;
+    if cross(&resp.url) {
+        return true;
+    }
+    if Url::parse(req_url).ok().is_some_and(|u| cross(&u)) {
+        return true;
+    }
+    resp.redirected_from.iter().any(cross)
 }
 
 impl ParserClassicSweepCtx {
@@ -329,7 +430,7 @@ impl Page {
     pub(super) fn dispatch_parser_script_event_sync(&mut self, nid: u32, event_name: &str) {
         if let Some(js) = &mut self.js {
             let flush = js.has_csp_violations();
-            js.fire_parser_script_event(nid, event_name, flush);
+            js.fire_parser_script_event(nid, event_name, flush, false);
         }
     }
 

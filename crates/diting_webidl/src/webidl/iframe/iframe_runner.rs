@@ -795,8 +795,8 @@ pub(crate) fn attach_iframe_module_error_handler<'s>(
 }
 
 #[allow(clippy::too_many_arguments)] // Iframe document evaluation takes V8 scope, realm handles, URL, headers, and CSP state
-pub(crate) fn eval_in_frame(
-    scope: &mut v8::PinScope<'_, '_>,
+pub(crate) fn eval_in_frame<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
     doc: Local<'_, v8::Object>,
@@ -805,9 +805,9 @@ pub(crate) fn eval_in_frame(
     current_script: Local<'_, v8::Value>,
     code: &str,
     script_url: Option<&str>,
-) {
+) -> Option<Local<'s, v8::Value>> {
     if !is_seq_live(scope, el, seq) || super::iframe_nav::is_sandboxed_no_scripts(scope, el) {
-        return;
+        return None;
     }
     let prev_cs = get_prop(scope, doc, "_currentScript").unwrap_or_else(|| v8::null(scope).into());
     let prev_wa = get_prop(scope, doc, "_writeAnchor").unwrap_or_else(|| v8::null(scope).into());
@@ -817,9 +817,54 @@ pub(crate) fn eval_in_frame(
     if super::iframe_nav::is_same_origin_with_host(scope, global, el) {
         set_prop(scope, win, "frameElement", el.into());
     }
+    let host_opts = {
+        let base_s = script_url
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| super::iframe_scripts::iframe_doc_base_url(scope, global, doc));
+        let (nonce, credentials, referrer_policy) = if let Some(s_el) = as_obj(current_script) {
+            let nk = v8_str(scope, "nonce");
+            let ck = v8_str(scope, "crossorigin");
+            let rk = v8_str(scope, "referrerpolicy");
+            let n = call_method(scope, s_el, "getAttribute", &[nk.into()])
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            let co = call_method(scope, s_el, "getAttribute", &[ck.into()])
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope));
+            let rp = call_method(scope, s_el, "getAttribute", &[rk.into()])
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            (
+                n,
+                diting_runtime::modules::ScriptHostOptions::credentials_from_crossorigin(
+                    co.as_deref(),
+                ),
+                rp,
+            )
+        } else {
+            (String::new(), "same-origin".to_string(), String::new())
+        };
+        diting_runtime::modules::ScriptHostOptions {
+            base_url: base_s,
+            nonce,
+            credentials,
+            referrer_policy,
+            opaque_base: false,
+        }
+    };
     let caught = {
         v8::tc_scope!(let tc, scope);
-        let _ = super::iframe_win::exec_script_in_iframe_window(tc, global, win, code, script_url);
+        let _ = super::iframe_proxy::exec_script_in_iframe_window_with_options(
+            tc,
+            global,
+            win,
+            code,
+            script_url,
+            Some(&host_opts),
+        );
         if tc.has_caught() {
             let ex = tc.exception();
             tc.reset();
@@ -828,12 +873,14 @@ pub(crate) fn eval_in_frame(
             None
         }
     };
+    let post_wa = get_prop(scope, doc, "_writeAnchor").filter(|v| !v.is_null_or_undefined());
     set_prop(scope, doc, "_currentScript", prev_cs);
     set_prop(scope, doc, "_writeAnchor", prev_wa);
     super::iframe_nav::restore_incumbent_window(scope, global, saved_inc);
     if let Some(e) = caught {
         isc::report_iframe_uncaught_error(scope, global, win, e);
     }
+    post_wa
 }
 
 pub(super) fn run_srcdoc_step(

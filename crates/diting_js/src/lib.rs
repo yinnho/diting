@@ -15,6 +15,7 @@ pub mod xpath_eval;
 
 pub use diting_css::{media_query_applies_with, CssMediaType, MediaOverrides};
 pub use diting_runtime::inspector::{InspectorCommand, NotificationSink};
+pub use diting_runtime::modules::ScriptHostOptions;
 pub use diting_runtime::vm::LifecycleTarget;
 pub use diting_runtime::{whatwg_url_origin, whatwg_url_origin_str, ModuleId};
 pub use diting_webidl::worker_bridge::SharedOriginContext;

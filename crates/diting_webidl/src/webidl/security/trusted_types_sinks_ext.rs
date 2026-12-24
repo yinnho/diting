@@ -681,18 +681,9 @@ webidl_cb!(
 
         let is_main_doc = get_prop(scope, global, "document").is_some_and(|d| this.strict_equals(d));
         if !is_main_doc {
+            let hv = v8_str(scope, &sanitized);
             with_skip_attr_tt_check(|| {
-                if !prop_bool(scope, this, "_writeStreamOpen") {
-                    let _ = call_method(scope, this, "open", &[]);
-                }
-                if !sanitized.is_empty() {
-                    if let Some(body) = prop_obj(scope, this, "body") {
-                        let pos = v8_str(scope, "beforeend");
-                        let hv = v8_str(scope, &sanitized);
-                        let _ =
-                            call_method(scope, body, "insertAdjacentHTML", &[pos.into(), hv.into()]);
-                    }
-                }
+                let _ = orig_write.call(scope, this.into(), &[hv.into()]);
             });
             return;
         }

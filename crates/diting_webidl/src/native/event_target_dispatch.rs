@@ -681,8 +681,18 @@ fn invoke<'a>(
         // HTML §8.1.4.4 "clean up after running script": when the JS execution
         // context stack is empty (host-dispatched event such as script `error`/
         // `load` or timer callback), perform a microtask checkpoint after each
-        // event listener before invoking the next listener.
-        if !scope.is_execution_terminating()
+        // event listener before invoking the next listener — EXCEPT during
+        // `#report-the-error`, where all `error` listeners finish before the
+        // checkpoint runs.
+        let in_error_report =
+            crate::webidl::core::v8_util::priv_get_bool(scope, global, b"diting#g:reporting")
+                || crate::webidl::core::v8_util::priv_get_bool(
+                    scope,
+                    global,
+                    b"diting#in_w_onerror",
+                );
+        if !in_error_report
+            && !scope.is_execution_terminating()
             && v8::StackTrace::current_stack_trace(scope, 1)
                 .is_none_or(|st| st.get_frame_count() == 0)
         {

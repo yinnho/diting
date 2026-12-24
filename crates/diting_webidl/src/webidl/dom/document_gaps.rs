@@ -443,8 +443,12 @@ webidl_cb!(fn cb_dg_body_acc(scope, args, mut rv) {
         );
         return;
     }
-    let tag = prop_str_lossy(scope, vo, "nodeName").unwrap_or_default();
-    if tag != "BODY" && tag != "FRAMESET" {
+    let local = prop_str_lossy(scope, vo, "localName").unwrap_or_default();
+    let ns = prop_str_lossy(scope, vo, "namespaceURI").unwrap_or_default();
+    let is_html_body_or_frameset = (ns.is_empty() || ns == "http://www.w3.org/1999/xhtml")
+        && (local == "body" || local == "frameset");
+    if !is_html_body_or_frameset {
+        let tag = prop_str_lossy(scope, vo, "nodeName").unwrap_or(local);
         let msg = format!(
             "Failed to set the 'body' property on 'Document': The new body element is of type '{tag}'. It must be either a 'BODY' or 'FRAMESET' element."
         );
@@ -456,7 +460,17 @@ webidl_cb!(fn cb_dg_body_acc(scope, args, mut rv) {
         return;
     }
     if let Some(de) = prop_obj(scope, this, "documentElement") {
-        let _ = call_method(scope, de, "replaceChild", &[val, cur]);
+        if cur.is_null_or_undefined() {
+            let _ = call_method(scope, de, "appendChild", &[val]);
+        } else {
+            let _ = call_method(scope, de, "replaceChild", &[val, cur]);
+        }
+    } else {
+        throw_dom_exception(
+            scope,
+            "Failed to set the 'body' property on 'Document': No document element exists.",
+            "HierarchyRequestError",
+        );
     }
 });
 

@@ -426,13 +426,169 @@ impl super::JsRuntime {
                     tc,
                     g,
                     b"diting#g:reportUncaught",
-                    &[mv.into(), sv.into(), z, nl],
+                    &[mv.into(), sv.into(), z, nl, z],
                 );
             }
             if tc.has_caught() {
                 tc.reset();
             }
         });
+    }
+
+    /// Execute a classic `<script>` under the 5s watchdog and report any uncaught
+    /// JS compile/runtime exception directly with its live V8 exception object,
+    /// exact line/column numbers, and HTML §8.1.6.5 `muted errors` suppression.
+    pub fn execute_classic_script_and_report(
+        &mut self,
+        name: &str,
+        report_url: &str,
+        source: &str,
+        muted_errors: bool,
+        host_opts: &diting_runtime::modules::ScriptHostOptions,
+    ) -> Result<(), String> {
+        self.recover_heap_limit();
+        let script_name = if name.is_empty() || name == "<inline>" {
+            "<script>"
+        } else {
+            name
+        };
+        let timeout = std::time::Duration::from_secs(5);
+        let token = self.arm_watchdog(timeout);
+        let mut terminated = false;
+        let mut err_summary: Option<String> = None;
+
+        self.runtime.with_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            let caught = {
+                v8::tc_scope!(let tc, scope);
+                if let (Some(src_v), Some(name_v)) = (
+                    v8::String::new(tc, source),
+                    v8::String::new(tc, script_name),
+                ) {
+                    let opts_v8 = host_opts.to_v8(tc);
+                    let origin = v8::ScriptOrigin::new(
+                        tc,
+                        name_v.into(),
+                        0,
+                        0,
+                        !muted_errors,
+                        -1,
+                        None,
+                        false,
+                        false,
+                        false,
+                        Some(opts_v8),
+                    );
+                    if let Some(compiled) = diting_runtime::vm::code_cache::compile_classic_cached(
+                        tc,
+                        source,
+                        src_v,
+                        Some(&origin),
+                    ) {
+                        diting_webidl::document::register_script_id_options(
+                            tc,
+                            compiled.script_id(),
+                            host_opts.clone(),
+                        );
+                        let saved_cped = host_opts.enter_cped(tc);
+                        let _ = compiled.run(tc);
+                        if let Some(prev) = saved_cped {
+                            tc.set_continuation_preserved_embedder_data(prev);
+                        }
+                    }
+                }
+                if tc.has_terminated() || tc.is_execution_terminating() {
+                    terminated = true;
+                    None
+                } else if tc.has_caught() {
+                    let exc = tc.exception();
+                    let (line, col) = tc
+                        .message()
+                        .map(|m| {
+                            (
+                                m.get_line_number(tc).unwrap_or(0) as i32,
+                                (m.get_start_column() as i32).saturating_add(1),
+                            )
+                        })
+                        .unwrap_or((0, 0));
+                    let summary = exc
+                        .and_then(|e| e.to_string(tc))
+                        .map(|s| s.to_rust_string_lossy(tc))
+                        .unwrap_or_else(|| "uncaught error".to_string());
+                    tc.reset();
+                    Some((exc, line, col, summary))
+                } else {
+                    None
+                }
+            };
+
+            if let Some((exc_opt, line, col, summary)) = caught {
+                err_summary = Some(summary);
+                v8::tc_scope!(let tc, scope);
+                if muted_errors {
+                    if let (Some(mv), Some(sv)) = (
+                        v8::String::new(tc, "Script error."),
+                        v8::String::new(tc, ""),
+                    ) {
+                        let z: v8::Local<v8::Value> = v8::Integer::new(tc, 0).into();
+                        let nl: v8::Local<v8::Value> = v8::null(tc).into();
+                        let _ = diting_webidl::global_priv_call(
+                            tc,
+                            global,
+                            b"diting#g:reportUncaught",
+                            &[mv.into(), sv.into(), z, nl, z],
+                        );
+                    }
+                } else if let Some(exc) = exc_opt {
+                    let u_v: v8::Local<v8::Value> = v8::String::new(tc, report_url)
+                        .unwrap_or_else(|| v8::String::empty(tc))
+                        .into();
+                    let lv: v8::Local<v8::Value> = v8::Integer::new(tc, line).into();
+                    let cv: v8::Local<v8::Value> = v8::Integer::new(tc, col).into();
+                    let _ = diting_webidl::global_priv_call(
+                        tc,
+                        global,
+                        b"diting#g:reportUncaughtError",
+                        &[exc, u_v, lv, cv],
+                    );
+                }
+                if tc.has_caught() && !tc.has_terminated() {
+                    tc.reset();
+                }
+            }
+        });
+
+        let token_fired = token.stop();
+        if self
+            .watchdog_wedge
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            self.runtime.mark_isolate_wedged();
+            if token_fired || terminated {
+                tracing::warn!(
+                    "Script killed after {}s timeout (watchdog wedged)",
+                    timeout.as_secs()
+                );
+                return Ok(());
+            }
+        }
+        let stale_fired = self
+            .stale_termination
+            .swap(false, std::sync::atomic::Ordering::SeqCst);
+        if token_fired || stale_fired || terminated {
+            self.runtime.revive();
+            self.termination_unwound
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            if terminated {
+                tracing::warn!("Script killed after {}s timeout", timeout.as_secs());
+                self.runtime.execute_script("<reset>", "undefined").ok();
+                return Ok(());
+            }
+        }
+        match err_summary {
+            Some(msg) => Err(format!("JS error: {msg}")),
+            None => Ok(()),
+        }
     }
 
     /// Check whether a parser `<script>` was adopted/moved out of its preparation

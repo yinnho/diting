@@ -876,7 +876,7 @@ fn run_dedicated_worker_thread(
             if let Some(ref hc) = state_rc.borrow().http_client {
                 module_loader.set_http_client(hc.clone());
             }
-            if spec.is_module {
+            {
                 let mut creator_csp = crate::security::CspPolicyList::default();
                 if !spec.creator_csp.is_empty() {
                     creator_csp.add_header_value(&spec.creator_csp);
@@ -914,14 +914,19 @@ fn run_dedicated_worker_thread(
                             spec.caller_origin.clone()
                         }
                     });
+                let credentials = if spec.is_module {
+                    spec.credentials.clone()
+                } else {
+                    "same-origin".to_string()
+                };
                 module_loader.set_worker_module_config(WorkerModuleConfig {
-                    initial_graph: true,
+                    initial_graph: spec.is_module,
                     creator_url: spec.parent_href.clone(),
                     creator_referrer: spec.creator_referrer.clone(),
                     creator_origin,
                     creator_csp,
                     report_creator_violations,
-                    credentials: spec.credentials.clone(),
+                    credentials,
                     referrer_policy: top_script.resp_referrer_policy.clone().unwrap_or_default(),
                     creator_referrer_policy: spec.creator_referrer_policy.clone(),
                     worker_url: top_script.effective_url.clone(),
@@ -1104,39 +1109,30 @@ fn run_dedicated_worker_thread(
                             runtime.revive();
                         }
                         if !ctrl.terminated.load(Ordering::SeqCst) {
-                            if let Some(exc_g) = runtime.take_module_evaluation_exception(mod_id) {
-                                runtime.with_scope(|scope| {
-                                    let global = scope.get_current_context().global(scope);
-                                    let exc = v8::Local::new(scope, exc_g);
-                                    report_dedicated_worker_exception(
-                                        scope,
-                                        global,
-                                        exc,
-                                        &effective_url,
-                                    );
-                                });
-                            } else if let Err(err) = mod_outcome {
-                                let err_msg = err.to_string();
-                                runtime.with_scope(|scope| {
-                                    let global = scope.get_current_context().global(scope);
-                                    let ms = v8::String::new(scope, &err_msg).or_else(|| {
-                                        let mut end = err_msg.len().min(4096);
-                                        while end > 0 && !err_msg.is_char_boundary(end) {
-                                            end -= 1;
+                            // `mod_evaluate` already reported any uncaught JS exception
+                            // via `report_module_uncaught_error` (`diting#g:reportUncaughtError`),
+                            // so drain the stored handle without reporting a second time.
+                            let _ = runtime.take_module_evaluation_exception(mod_id);
+                            if let Err(err) = mod_outcome {
+                                if !matches!(
+                                    err,
+                                    diting_runtime::ModuleEvalError::Threw(_)
+                                        | diting_runtime::ModuleEvalError::Terminated
+                                ) {
+                                    let err_msg = err.to_string();
+                                    runtime.with_scope(|scope| {
+                                        let global = scope.get_current_context().global(scope);
+                                        if let Some(ms) = v8::String::new(scope, &err_msg) {
+                                            let e = v8::Exception::error(scope, ms);
+                                            report_dedicated_worker_exception(
+                                                scope,
+                                                global,
+                                                e,
+                                                &effective_url,
+                                            );
                                         }
-                                        v8::String::new(scope, &err_msg[..end])
-                                            .or_else(|| v8::String::new(scope, "Worker error"))
                                     });
-                                    if let Some(ms) = ms {
-                                        let e = v8::Exception::error(scope, ms);
-                                        report_dedicated_worker_exception(
-                                            scope,
-                                            global,
-                                            e,
-                                            &effective_url,
-                                        );
-                                    }
-                                });
+                                }
                             }
                         }
                     }

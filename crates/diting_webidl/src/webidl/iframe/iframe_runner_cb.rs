@@ -19,6 +19,32 @@ use super::iframe_scripts as isc;
 use crate::webidl::dom::dom_wrap_sel::mk_fn;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, v8_str};
 
+/// Detach a trailing ASCII-whitespace-only TextNode immediately following a
+/// parser-blocking `<script>` so trailing bytes after `</script>` are not
+/// prematurely visible in `documentElement.textContent` during the script's
+/// execution / `load` / `error` handlers (`script-{onload,onerror}-insertion-point`).
+fn detach_trailing_ws_after_script<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    script: Local<'_, v8::Object>,
+) -> Option<(Local<'s, v8::Object>, Local<'s, v8::Object>)> {
+    let parent = prop_obj(scope, script, "parentNode")?;
+    let next = prop_obj(scope, script, "nextSibling")?;
+    if prop_i32(scope, next, "nodeType") != Some(3) {
+        return None;
+    }
+    if get_prop(scope, next, "nextSibling").is_some_and(|v| !v.is_null_or_undefined()) {
+        return None;
+    }
+    let txt = get_prop(scope, next, "textContent")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))?;
+    if txt.is_empty() || !txt.bytes().all(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    let _ = call_method(scope, parent, "removeChild", &[next.into()]);
+    Some((parent, next))
+}
+
 webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option<()> {
     // Entry point: _runSrcdocScripts(el, seq) carries Smi slot in data
     if args.data().is_int32() {
@@ -327,18 +353,40 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
                         dispatch_script_event(scope, global, s, "load");
                     }
                 } else {
+                    let trailing_ws = s_el.and_then(|s| detach_trailing_ws_after_script(scope, s));
                     let cs: Local<v8::Value> = match s_el {
                         Some(s) => s.into(),
                         None => v8::null(scope).into(),
                     };
                     let url_opt = (!final_u.is_empty()).then_some(final_u.as_str());
-                    eval_in_frame(scope, global, el, doc, win, seq, cs, &body, url_opt);
+                    let post_wa = eval_in_frame(scope, global, el, doc, win, seq, cs, &body, url_opt);
                     if let Some(s) = s_el {
+                        let prev_wa = get_prop(scope, doc, "_writeAnchor")
+                            .unwrap_or_else(|| v8::null(scope).into());
+                        let load_wa = post_wa.unwrap_or_else(|| s.into());
+                        crate::webidl::fetch::blob_form::set_prop(
+                            scope,
+                            doc,
+                            "_writeAnchor",
+                            load_wa,
+                        );
                         dispatch_script_event(scope, global, s, "load");
+                        crate::webidl::fetch::blob_form::set_prop(scope, doc, "_writeAnchor", prev_wa);
+                    }
+                    if let Some((parent, ws_node)) = trailing_ws {
+                        let _ = call_method(scope, parent, "appendChild", &[ws_node.into()]);
                     }
                 }
             } else if let Some(s) = s_el {
+                let trailing_ws = detach_trailing_ws_after_script(scope, s);
+                let prev_wa = get_prop(scope, doc, "_writeAnchor")
+                    .unwrap_or_else(|| v8::null(scope).into());
+                crate::webidl::fetch::blob_form::set_prop(scope, doc, "_writeAnchor", s.into());
                 dispatch_script_event(scope, global, s, "error");
+                crate::webidl::fetch::blob_form::set_prop(scope, doc, "_writeAnchor", prev_wa);
+                if let Some((parent, ws_node)) = trailing_ws {
+                    let _ = call_method(scope, parent, "appendChild", &[ws_node.into()]);
+                }
             }
         }
         // 4: fetch rejection -> dispatch 'error' on script element
@@ -349,7 +397,29 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
                 if is_seq_live(scope, el, seq)
                     && !isc::is_script_moved_from_prep_doc(scope, global, s_el, None)
                 {
-                    dispatch_script_event(scope, global, s_el, "error");
+                    if let Some(doc) = idx_obj(scope, rctx, 4) {
+                        let trailing_ws = detach_trailing_ws_after_script(scope, s_el);
+                        let prev_wa = get_prop(scope, doc, "_writeAnchor")
+                            .unwrap_or_else(|| v8::null(scope).into());
+                        crate::webidl::fetch::blob_form::set_prop(
+                            scope,
+                            doc,
+                            "_writeAnchor",
+                            s_el.into(),
+                        );
+                        dispatch_script_event(scope, global, s_el, "error");
+                        crate::webidl::fetch::blob_form::set_prop(
+                            scope,
+                            doc,
+                            "_writeAnchor",
+                            prev_wa,
+                        );
+                        if let Some((parent, ws_node)) = trailing_ws {
+                            let _ = call_method(scope, parent, "appendChild", &[ws_node.into()]);
+                        }
+                    } else {
+                        dispatch_script_event(scope, global, s_el, "error");
+                    }
                 }
             }
         }

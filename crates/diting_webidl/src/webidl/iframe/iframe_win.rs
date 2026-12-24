@@ -165,9 +165,7 @@ webidl_cb!(fn cb_iframe_win_vp(scope, global, args, mut rv) -> Option<()> {
     }
 });
 
-pub(crate) use super::iframe_proxy::{
-    eval_code_in_iframe_window, exec_script_in_iframe_window, is_iframe_win_live,
-};
+pub(crate) use super::iframe_proxy::{eval_code_in_iframe_window, is_iframe_win_live};
 
 // data: win
 webidl_cb!(fn cb_iframe_win_eval(scope, global, args, mut rv) -> Option<()> {
@@ -811,10 +809,45 @@ webidl_cb!(pub(super) fn cb_post_msg_microtask(scope, global, args, mut rv) -> O
                         .to_string(tc)
                         .map(|s| s.to_rust_string_lossy(tc))
                         .unwrap_or_default();
+                    let get_s = |s: &mut v8::PinScope<'_, '_>, idx: u32| -> String {
+                        cfg.get_index(s, idx)
+                            .filter(|v| v.is_string())
+                            .map(|v| v.to_rust_string_lossy(s))
+                            .unwrap_or_default()
+                    };
+                    let base_url = get_s(tc, 3);
+                    let nonce = get_s(tc, 4);
+                    let credentials = get_s(tc, 5);
+                    let referrer_policy = get_s(tc, 6);
+                    let opaque_base = cfg
+                        .get_index(tc, 7)
+                        .is_some_and(|v| v.boolean_value(tc));
+                    let host_opts = if !base_url.is_empty()
+                        || !nonce.is_empty()
+                        || !credentials.is_empty()
+                        || !referrer_policy.is_empty()
+                        || opaque_base
+                    {
+                        Some(diting_runtime::modules::ScriptHostOptions {
+                            base_url: base_url.clone(),
+                            nonce,
+                            credentials,
+                            referrer_policy,
+                            opaque_base,
+                        })
+                    } else {
+                        None
+                    };
+                    let url_opt = (!base_url.is_empty() && !opaque_base).then_some(base_url.as_str());
                     rv_opt(
                         &mut rv,
-                        super::iframe_proxy::exec_script_in_iframe_window(
-                            tc, global, target_win, &code_s, None,
+                        super::iframe_proxy::exec_script_in_iframe_window_with_options(
+                            tc,
+                            global,
+                            target_win,
+                            &code_s,
+                            url_opt,
+                            host_opts.as_ref(),
                         ),
                     );
                 }
@@ -849,11 +882,24 @@ pub(super) fn wrap_iframe_timer_cb<'s>(
         } else {
             cb.to_string(scope)?.into()
         };
-        let cfg = v8::Array::new(scope, 3);
+        let captured = crate::document::capture_active_script_options(scope);
+        let cfg = v8::Array::new(scope, 8);
         let k2 = v8::Integer::new(scope, 2);
         cfg.set_index(scope, 0, k2.into());
         cfg.set_index(scope, 1, win.into());
         cfg.set_index(scope, 2, code_v);
+        if let Some(opts) = captured {
+            let bu = v8_str(scope, &opts.base_url);
+            let nc = v8_str(scope, &opts.nonce);
+            let cr = v8_str(scope, &opts.credentials);
+            let rp = v8_str(scope, &opts.referrer_policy);
+            let op = v8::Boolean::new(scope, opts.opaque_base);
+            cfg.set_index(scope, 3, bu.into());
+            cfg.set_index(scope, 4, nc.into());
+            cfg.set_index(scope, 5, cr.into());
+            cfg.set_index(scope, 6, rp.into());
+            cfg.set_index(scope, 7, op.into());
+        }
         return make_native_fn(scope, cb_post_msg_microtask, "", 0, Some(cfg.into())).map(|f| {
             priv_set(scope, f.into(), PRIV_TIMER_REALM_WIN, win.into());
             f.into()

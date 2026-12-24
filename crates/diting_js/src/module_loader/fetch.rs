@@ -66,6 +66,7 @@ pub(super) async fn fetch_module_code(
     referrer: &str,
     http_referrer: &str,
     referrer_policy: &str,
+    credentials: &str,
     proxy_url: Option<&str>,
     http_client: Option<std::sync::Arc<diting_net::HttpClient>>,
     module_type: RequestedModuleType,
@@ -74,7 +75,7 @@ pub(super) async fn fetch_module_code(
     nonce: Option<&str>,
     rt_sink: Option<&std::sync::Arc<std::sync::Mutex<Vec<crate::ops::ResourceTimingRecord>>>>,
     render_blocking: bool,
-) -> Result<CachedModuleEntry, String> {
+) -> Result<(CachedModuleEntry, Option<String>), String> {
     let start_epoch_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64() * 1000.0)
@@ -141,10 +142,13 @@ pub(super) async fn fetch_module_code(
         if let Some(v) = module_accept {
             hdrs.insert("accept".to_string(), v.to_string());
         }
+        if let Some(ref r) = eff_referer {
+            hdrs.insert("referer".to_string(), r.clone());
+        }
         // Per Fetch §4.5, CORS `Origin` and `Sec-Fetch-Site` come from the
-        // document's origin (`initiator_origin`), not from `Referer` (which
-        // may be a CDN parent module URL on the same host as the target chunk,
-        // or omitted by `Referrer-Policy: no-referrer`).
+        // document's origin (`initiator_origin`), not from `Referer`. Passing
+        // `eff_referer` via `hdrs` with `referrer = None` preserves policies
+        // like `unsafe-url` without `transport.rs` re-stripping cross-origin.
         let initiator_url = (!initiator_origin.is_empty())
             .then(|| doc_url.as_ref().map(|u| u.as_str()))
             .flatten();
@@ -152,13 +156,18 @@ pub(super) async fn fetch_module_code(
             hdrs.insert("origin".to_string(), "null".to_string());
         }
         let extra_hdrs = (!hdrs.is_empty()).then_some(hdrs);
+        let res_type = if credentials.eq_ignore_ascii_case("include") {
+            diting_net::ResourceType::CorsScriptCredentials
+        } else {
+            diting_net::ResourceType::ModuleScript
+        };
         let resp = hc
             .fetch_with_headers_and_initiator(
                 &specifier,
                 extra_hdrs.as_ref(),
                 None,
-                diting_net::ResourceType::ModuleScript,
-                eff_referer.as_deref(),
+                res_type,
+                None,
                 initiator_url,
             )
             .await
@@ -306,12 +315,18 @@ pub(super) async fn fetch_module_code(
                 render_blocking,
             );
         }
+        let resp_rp = resp
+            .header("referrer-policy")
+            .and_then(crate::ops::last_valid_referrer_token);
         let code = diting_runtime::modules::decode_utf8_bom_only(&resp.body);
-        return Ok(CachedModuleEntry {
-            code,
-            final_url: resp.url.to_string(),
-            content_type,
-        });
+        return Ok((
+            CachedModuleEntry {
+                code,
+                final_url: resp.url.to_string(),
+                content_type,
+            },
+            resp_rp,
+        ));
     }
 
     tracing::debug!(
@@ -327,8 +342,21 @@ pub(super) async fn fetch_module_code(
         let client = crate::ops::select_vetted_fallback_client(&cur_url, proxy_url).await?;
         let accept_val = module_accept.unwrap_or("application/javascript, text/javascript, */*");
         let mut req = client.get(cur_url.as_str()).header("Accept", accept_val);
-        if !http_referrer.is_empty() {
-            req = req.header("Referer", http_referrer);
+        let hop_ref = {
+            let base_doc = doc_url.as_ref().unwrap_or(&cur_url);
+            crate::ops::fetch_referer(
+                referrer_policy,
+                if http_referrer.is_empty() {
+                    "about:client"
+                } else {
+                    http_referrer
+                },
+                base_doc,
+                &cur_url,
+            )
+        };
+        if !hop_ref.is_empty() {
+            req = req.header("Referer", &hop_ref);
         }
         let cur_origin = cur_url.origin().ascii_serialization();
         if !effective_origin.is_empty()
@@ -504,12 +532,18 @@ pub(super) async fn fetch_module_code(
             render_blocking,
         );
     }
+    let resp_rp = hdr_map
+        .get("referrer-policy")
+        .and_then(|v| crate::ops::last_valid_referrer_token(v));
     let code = diting_runtime::modules::decode_utf8_bom_only(&code_bytes);
-    Ok(CachedModuleEntry {
-        code,
-        final_url,
-        content_type,
-    })
+    Ok((
+        CachedModuleEntry {
+            code,
+            final_url,
+            content_type,
+        },
+        resp_rp,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)] // ResourceTiming record helper taking raw HTTP timing/header fields

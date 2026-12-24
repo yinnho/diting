@@ -369,12 +369,41 @@ impl Page {
             }
         }
 
-        let preload_script_urls = super::preload::collect_preload_script_urls(
-            dom,
-            Some(&response.url),
-            Some(&sheet_base),
-            |u| self.url_blocked(u),
-        );
+        let has_custom_referrer_or_base = response
+            .header("referrer-policy")
+            .and_then(diting_js::ops::last_valid_referrer_token)
+            .is_some()
+            || sheet_base != response.url
+            || dom
+                .query_selector_all("meta[name]")
+                .unwrap_or_default()
+                .into_iter()
+                .any(|nid| {
+                    dom.get_node(nid).is_some_and(|n| {
+                        n.get_attribute("name")
+                            .is_some_and(|v| v.eq_ignore_ascii_case("referrer"))
+                    })
+                })
+            || dom
+                .query_selector_all("script[referrerpolicy],link[referrerpolicy]")
+                .unwrap_or_default()
+                .into_iter()
+                .any(|nid| {
+                    dom.get_node(nid).is_some_and(|n| {
+                        n.get_attribute("referrerpolicy")
+                            .is_some_and(|v| !v.trim().is_empty())
+                    })
+                });
+        let preload_script_urls = if has_custom_referrer_or_base {
+            Vec::new()
+        } else {
+            super::preload::collect_preload_script_urls(
+                dom,
+                Some(&response.url),
+                Some(&sheet_base),
+                |u| self.url_blocked(u),
+            )
+        };
 
         let transport = self.subresource_transport();
         let doc_referrer = Some(response.url.to_string());

@@ -25,7 +25,13 @@ pub(super) enum PlannedMod {
 }
 
 type ModuleSourceMap = HashMap<String, Result<PrefetchedModule, String>>;
-type ModuleNetworkUrl = (String, diting_net::ResourceType, bool, Option<String>);
+type ModuleNetworkUrl = (
+    String,
+    diting_net::ResourceType,
+    bool,
+    Option<String>,
+    String,
+);
 
 pub(super) struct PreparedModuleGraphs {
     pub(super) module_sources: ModuleSourceMap,
@@ -59,6 +65,7 @@ impl Page {
     fn collect_module_network_urls(
         &self,
         module_scripts: &[ScriptInfo],
+        doc_ref_policy: &str,
     ) -> (ModuleSourceMap, Vec<ModuleNetworkUrl>) {
         let mut module_sources: HashMap<String, Result<PrefetchedModule, String>> = HashMap::new();
         // (url, resource_type, blocking) — `blocking` marks entry modules
@@ -72,7 +79,8 @@ impl Page {
         let mut push_mod_url = |full_url: String,
                                 rt: diting_net::ResourceType,
                                 is_blocking: bool,
-                                nonce: Option<String>| {
+                                nonce: Option<String>,
+                                ref_pol: String| {
             if let Some(&idx) = seen_urls.get(&full_url) {
                 network_urls[idx].2 |= is_blocking;
                 if network_urls[idx].3.is_none() && nonce.is_some() {
@@ -81,7 +89,7 @@ impl Page {
             } else {
                 let idx = network_urls.len();
                 seen_urls.insert(full_url.clone(), idx);
-                network_urls.push((full_url, rt, is_blocking, nonce));
+                network_urls.push((full_url, rt, is_blocking, nonce, ref_pol));
             }
         };
         for script in module_scripts {
@@ -130,6 +138,7 @@ impl Page {
                             raw_bytes: body,
                             final_url: full_url,
                             content_type,
+                            resp_referrer_policy: None,
                         }),
                     );
                     continue;
@@ -147,7 +156,12 @@ impl Page {
                             .is_some_and(|u| diting_net::is_same_site(doc_url, &u))
                     })
                 };
-                push_mod_url(full_url, mod_rt, is_blocking, script.nonce.clone());
+                let eff_rp = script
+                    .referrer_policy
+                    .as_deref()
+                    .unwrap_or(doc_ref_policy)
+                    .to_string();
+                push_mod_url(full_url, mod_rt, is_blocking, script.nonce.clone(), eff_rp);
             } else {
                 module_sources.insert(
                     full_url.clone(),
@@ -158,7 +172,12 @@ impl Page {
         if let Some(first_mod) = module_scripts.first() {
             const MAX_MODULEPRELOAD_HINTS: usize = 128;
             let doc_base = first_mod.base_url.clone();
-            let preload_hrefs: Vec<(String, diting_net::ResourceType, Option<String>)> = self
+            let preload_hrefs: Vec<(
+                String,
+                diting_net::ResourceType,
+                Option<String>,
+                Option<String>,
+            )> = self
                 .js
                 .as_ref()
                 .and_then(|js| {
@@ -181,14 +200,17 @@ impl Page {
                                     node.get_attribute("crossorigin"),
                                 );
                                 let nonce = dom.effective_nonce(nid);
-                                (!href.is_empty()).then(|| (href.to_string(), rt, nonce))
+                                let rp = node
+                                    .get_attribute("referrerpolicy")
+                                    .and_then(diting_js::ops::last_valid_referrer_token);
+                                (!href.is_empty()).then(|| (href.to_string(), rt, nonce, rp))
                             })
                             .take(MAX_MODULEPRELOAD_HINTS)
                             .collect()
                     })
                 })
                 .unwrap_or_default();
-            for (href, rt, nonce) in preload_hrefs {
+            for (href, rt, nonce, link_rp) in preload_hrefs {
                 let full_url = resolve_module_specifier(&href, &doc_base);
                 let csp_ok = self.js.as_ref().is_none_or(|js| {
                     Url::parse(&full_url)
@@ -200,49 +222,61 @@ impl Page {
                     && !self.url_blocked(&full_url)
                     && csp_ok
                 {
-                    push_mod_url(full_url, rt, false, nonce);
+                    let eff_rp = link_rp.as_deref().unwrap_or(doc_ref_policy).to_string();
+                    push_mod_url(full_url, rt, false, nonce, eff_rp);
                 }
             }
             let doc_base_url = Url::parse(&doc_base).ok();
             let page_url_opt = self.url.as_ref();
-            let inline_mod_imports: Vec<(String, diting_net::ResourceType)> = self
-                .js
-                .as_ref()
-                .and_then(|js| {
-                    js.with_dom(|dom| {
-                        super::super::preload::collect_inline_module_import_urls(
-                            dom,
-                            page_url_opt,
-                            doc_base_url.as_ref(),
-                            |_| false,
-                        )
+            let inline_has_custom_referrer = !doc_ref_policy.is_empty()
+                || page_url_opt.is_some_and(|pu| pu.as_str() != doc_base)
+                || module_scripts
+                    .iter()
+                    .any(|s| s.src.is_none() && s.referrer_policy.is_some());
+            if !inline_has_custom_referrer {
+                let inline_mod_imports: Vec<(String, diting_net::ResourceType)> = self
+                    .js
+                    .as_ref()
+                    .and_then(|js| {
+                        js.with_dom(|dom| {
+                            super::super::preload::collect_inline_module_import_urls(
+                                dom,
+                                page_url_opt,
+                                doc_base_url.as_ref(),
+                                |_| false,
+                            )
+                        })
                     })
-                })
-                .unwrap_or_default();
-            for (full_url, rt) in inline_mod_imports {
-                let csp_ok = self.js.as_ref().is_none_or(|js| {
-                    Url::parse(&full_url)
-                        .ok()
-                        .is_some_and(|u| js.csp_allows_external_script(&u, None))
-                });
-                if !self.url_blocked(&full_url) && csp_ok {
-                    push_mod_url(full_url, rt, true, None);
+                    .unwrap_or_default();
+                for (full_url, rt) in inline_mod_imports {
+                    let csp_ok = self.js.as_ref().is_none_or(|js| {
+                        Url::parse(&full_url)
+                            .ok()
+                            .is_some_and(|u| js.csp_allows_external_script(&u, None))
+                    });
+                    if !self.url_blocked(&full_url) && csp_ok {
+                        push_mod_url(full_url, rt, true, None, doc_ref_policy.to_string());
+                    }
                 }
             }
         }
         (module_sources, network_urls)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn prepare_and_load_module_graphs(
         &mut self,
         module_scripts: &[ScriptInfo],
         async_module_specs: &[helpers::AsyncModuleSpec],
+        doc_ref_policy: &str,
+        sweep_ctx: &mut helpers::ParserClassicSweepCtx,
         script_deadline_ms: u64,
         lifecycle_close_reserve_ms: u64,
         fetch_backstop: tokio::time::Instant,
         nav_deadline: tokio::time::Instant,
     ) -> PreparedModuleGraphs {
-        let (mut module_sources, network_urls) = self.collect_module_network_urls(module_scripts);
+        let (mut module_sources, network_urls) =
+            self.collect_module_network_urls(module_scripts, doc_ref_policy);
         let referrer = self.url.as_ref().map(|u| u.to_string());
         let mod_fetch_ms = script_deadline_ms.min(rem_before_deadline(
             nav_deadline,
@@ -257,7 +291,7 @@ impl Page {
             .unwrap_or(nav_deadline);
         let mod_fetch_backstop = fetch_backstop.max(mod_script_deadline).min(mod_nav_cap);
         let mut mod_tasks = Vec::with_capacity(network_urls.len());
-        for (url, resource_type, blocking, nonce) in network_urls {
+        for (url, resource_type, blocking, nonce, referrer_policy) in network_urls {
             let preloaded = self.preloaded_scripts.remove(&(url.clone(), resource_type));
             mod_tasks.push(ModuleFetchTask {
                 url,
@@ -265,6 +299,7 @@ impl Page {
                 preloaded,
                 blocking,
                 nonce,
+                referrer_policy,
             });
         }
         // Preserve any remaining `<link rel="modulepreload">` entries (e.g.
@@ -348,6 +383,28 @@ impl Page {
                 };
                 if let Some(entry) = ok_entry {
                     let final_u = entry.final_url.clone();
+                    let resp_rp = entry.resp_referrer_policy.clone();
+                    if let Some(js) = &self.js {
+                        let eff_rp = resp_rp
+                            .as_deref()
+                            .or(ms.referrer_policy.as_deref())
+                            .unwrap_or(doc_ref_policy);
+                        if !eff_rp.is_empty() {
+                            js.set_module_referrer_policy(&full_url, eff_rp);
+                            js.set_module_referrer_policy(&final_u, eff_rp);
+                        }
+                        let mopts = diting_js::ScriptHostOptions {
+                            base_url: final_u.clone(),
+                            nonce: ms.nonce.clone().unwrap_or_default(),
+                            credentials: diting_js::ScriptHostOptions::credentials_from_crossorigin(
+                                ms.crossorigin.as_deref(),
+                            ),
+                            referrer_policy: eff_rp.to_string(),
+                            opaque_base: false,
+                        };
+                        js.register_script_referrer_opts(&full_url, mopts.clone());
+                        js.register_script_referrer_opts(&final_u, mopts);
+                    }
                     let idx = *batch_idx_by_url.entry(full_url.clone()).or_insert_with(|| {
                         let i = batch_roots.len();
                         let inline_code = (final_u == full_url)
@@ -364,6 +421,22 @@ impl Page {
                     planned_by_mod.push(Some((None, PlannedMod::Fail(ms.nid))));
                 }
             } else if !ms.inline.is_empty() {
+                if !sweep_ctx.inline_script_meta_inited {
+                    if !sweep_ctx.raw_html_loaded {
+                        sweep_ctx.raw_html_loaded = true;
+                        sweep_ctx.raw_html = self.document_raw_html();
+                    }
+                    if let Some(js) = &self.js {
+                        js.with_dom(|dom| {
+                            sweep_ctx.ensure_inline_script_meta(dom, || None);
+                        });
+                    }
+                }
+                let (_, html_line, html_col) = sweep_ctx
+                    .inline_script_meta
+                    .get(&ms.nid)
+                    .copied()
+                    .unwrap_or((false, 1, 1));
                 if let Some(js) = self.js.as_mut() {
                     if !js.csp_allows_inline_script(&ms.inline, ms.nonce.as_deref()) {
                         tracing::info!("Blocked inline module script [nid {}] by CSP", ms.nid);
@@ -371,8 +444,26 @@ impl Page {
                         continue;
                     }
                     let spec = js.next_inline_module_specifier(&ms.base_url);
+                    let eff_rp = ms.referrer_policy.as_deref().unwrap_or(doc_ref_policy);
+                    if !eff_rp.is_empty() {
+                        js.set_module_referrer_policy(&spec, eff_rp);
+                    }
+                    js.register_script_referrer_opts(
+                        &spec,
+                        diting_js::ScriptHostOptions {
+                            base_url: ms.base_url.clone(),
+                            nonce: ms.nonce.clone().unwrap_or_default(),
+                            credentials: diting_js::ScriptHostOptions::credentials_from_crossorigin(
+                                ms.crossorigin.as_deref(),
+                            ),
+                            referrer_policy: eff_rp.to_string(),
+                            opaque_base: false,
+                        },
+                    );
+                    let padded = helpers::pad_inline_script_lines(&ms.inline, html_line, html_col)
+                        .into_owned();
                     let idx = batch_roots.len();
-                    batch_roots.push((spec.clone(), Some(ms.inline.clone())));
+                    batch_roots.push((spec.clone(), Some(padded)));
                     self.set_script_ctx(2, &ms.base_url, ms.nonce.as_deref(), Some(&spec));
                     planned_by_mod.push(Some((
                         Some(idx),
@@ -400,6 +491,10 @@ impl Page {
                     let root0_inline = batch_idx_by_url
                         .get(url)
                         .is_some_and(|&idx| idx == 0 && batch_roots[0].1.is_some());
+                    if let Some(ref rp) = entry.resp_referrer_policy {
+                        js.set_module_referrer_policy(url, rp);
+                        js.set_module_referrer_policy(&entry.final_url, rp);
+                    }
                     if !root0_inline {
                         let code = batch_idx_by_url
                             .get(url)
@@ -673,6 +768,35 @@ impl Page {
         )
         .await;
 
+        // Drain any `document.write("<script defer src>")` scripts before DCL.
+        while tokio::time::Instant::now() < post_parse_deadline {
+            let pending = self
+                .js
+                .as_mut()
+                .is_some_and(|js| js.has_pending_written_defer_scripts());
+            if !pending {
+                break;
+            }
+            let rem_ms = post_parse_deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_millis()
+                .min(50) as u64;
+            if rem_ms == 0 {
+                break;
+            }
+            if let Some(js) = self.js.as_mut() {
+                let idle = js.run_event_loop_until_idle(rem_ms).await;
+                if idle && js.has_pending_written_defer_scripts() {
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                }
+            } else {
+                break;
+            }
+        }
+        if let Some(js) = &mut self.js {
+            js.flush_written_defer_scripts();
+        }
+
         if let Some(js) = &mut self.js {
             if !sweep_ctx.done_link_nids.is_empty() {
                 js.finalize_parser_csp_sweep(&sweep_ctx.done_link_nids);
@@ -801,10 +925,11 @@ impl Page {
                             self.set_script_ctx(1, &url, nonce.as_deref(), Some(&url));
                             let res = match self.js.as_mut() {
                                 Some(js) => Some(
-                                    js.evaluate_loaded_module(
+                                    js.evaluate_loaded_module_for_script(
                                         *mid,
                                         budget,
                                         &format!("Module {url}"),
+                                        Some(nid),
                                     )
                                     .await,
                                 ),
@@ -814,10 +939,8 @@ impl Page {
                             if let Some(Ok(())) = res {
                                 let em = HashMap::new();
                                 self.record_network_event(&url, "GET", "Script", 200, &em, &em, 0);
-                                self.dispatch_parser_script_event_sync(nid, "load");
                             } else if let Some(Err(e)) = res {
                                 tracing::warn!("ES module error ({}): {}", url, e);
-                                self.dispatch_parser_script_event_sync(nid, "load");
                             }
                         }
                         (PlannedMod::Ext(url, nid, _), Err(e)) => {
@@ -857,7 +980,8 @@ impl Page {
     async fn finish_document_lifecycle(&mut self, nav_deadline: tokio::time::Instant) {
         let pre_load_ceil = nav_deadline.checked_sub(tokio::time::Duration::from_millis(300));
         if self.pending_parser_media.is_empty() {
-            self.settle_pending_work_until(pre_load_ceil, None).await;
+            self.settle_pending_work_until(pre_load_ceil, None, false)
+                .await;
             if let Some(js) = &mut self.js {
                 js.clear_pending_module_preloads();
                 let load_wd = js.arm_watchdog(std::time::Duration::from_secs(5));
@@ -880,16 +1004,17 @@ impl Page {
             // Load handlers routinely kick off their own async work (e.g.
             // byte-WAF PoW setInterval or analytics fetches). Bound this
             // post-load window tight (400ms dynamic cap) so lazy telemetry
-            // chunks never double-bill navigation time after `load` already fired.
+            // chunks never double-bill navigation time after `load` already fired,
+            // while still allowing active dynamic `import()` graphs to settle.
             let post_load_ceil = nav_deadline.checked_sub(tokio::time::Duration::from_millis(80));
-            self.settle_pending_work_until(post_load_ceil, Some(400))
+            self.settle_pending_work_until(post_load_ceil, Some(400), true)
                 .await;
         } else {
             // CDP deferred-load path (`fetch_parser_media`): DCL already fired
             // and `load` is deferred until parser media finishes asynchronously.
             // Keep pre-return settle brief so trailing analytics/lazy chunks do
             // not stall `Page.navigate` / `DOMContentLoaded` for seconds.
-            self.settle_pending_work_until(pre_load_ceil, Some(200))
+            self.settle_pending_work_until(pre_load_ceil, Some(200), false)
                 .await;
         }
         if let Some(js) = &self.js {

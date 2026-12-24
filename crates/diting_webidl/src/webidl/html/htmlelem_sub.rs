@@ -760,3 +760,69 @@ pub(crate) fn decode_iframe_bytes_with_charset(
     };
     (html, None)
 }
+
+/// HTML §7.4.2: navigating an existing browsing context to `about:blank`
+/// commits asynchronously so the active document remains fully active through
+/// synchronous script execution before navigation completes.
+pub(super) fn schedule_async_empty_iframe_load(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    seq: f64,
+    blank_url: &str,
+) -> bool {
+    use crate::webidl::core::v8_util::{
+        as_arr, idx_f64, idx_obj, idx_str_lossy, priv_get, priv_set, prop_f64,
+    };
+    let pack = v8::Array::new(scope, 3);
+    pack.set_index(scope, 0, el.into());
+    let sv = v8::Number::new(scope, seq);
+    pack.set_index(scope, 1, sv.into());
+    let uv = v8_str(scope, blank_url);
+    pack.set_index(scope, 2, uv.into());
+    let Some(cb) = v8::Function::builder(
+        |sc: &mut v8::PinScope<'_, '_>,
+         args: v8::FunctionCallbackArguments<'_>,
+         rv: v8::ReturnValue<'_>| {
+            diting_runtime::op_reg::guard_v8_fn(sc, args, rv, |sc, args, _rv| {
+                let global = sc.get_current_context().global(sc);
+                let inflight = priv_get(sc, global, b"diting#g:inflightIframes")
+                    .and_then(|v| v.number_value(sc))
+                    .filter(|n| n.is_finite() && *n > 0.0)
+                    .unwrap_or(0.0);
+                let nv: Local<v8::Value> = v8::Number::new(sc, (inflight - 1.0).max(0.0)).into();
+                priv_set(sc, global, b"diting#g:inflightIframes", nv);
+                let Some(arr) = as_arr(args.data()) else {
+                    return;
+                };
+                let Some(el) = idx_obj(sc, arr, 0) else {
+                    return;
+                };
+                let seq = idx_f64(sc, arr, 1).unwrap_or(-1.0);
+                if prop_f64(sc, el, "_iframeLoadSeq").unwrap_or(-2.0) != seq {
+                    return;
+                }
+                let fin_url = idx_str_lossy(sc, arr, 2).unwrap_or_default();
+                super::htmlelem_iframe::finish_empty_iframe_load(sc, global, el, &fin_url);
+            });
+        },
+    )
+    .data(pack.into())
+    .build(scope) else {
+        return false;
+    };
+    let inflight = priv_get(scope, global, b"diting#g:inflightIframes")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite() && *n >= 0.0)
+        .unwrap_or(0.0);
+    let nv: Local<v8::Value> = v8::Number::new(scope, inflight + 1.0).into();
+    priv_set(scope, global, b"diting#g:inflightIframes", nv);
+    let zero = v8::Integer::new(scope, 0);
+    crate::webidl::fetch::blob_form::call_global(
+        scope,
+        global,
+        "setTimeout",
+        &[cb.into(), zero.into()],
+    )
+    .is_some()
+}

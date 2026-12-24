@@ -70,6 +70,7 @@ impl Page {
         &mut self,
         ceiling: Option<tokio::time::Instant>,
         dynamic_cap_ms: Option<u64>,
+        wait_dynamic_imports: bool,
     ) {
         let Some(js) = self.js.as_mut() else { return };
         let env_dynamic_ms = std::env::var("DITING_DYNAMIC_SCRIPT_SETTLE_MS")
@@ -87,10 +88,10 @@ impl Page {
             return;
         }
         let base_ms = dynamic_settle_ms.min(350);
-        let import_settle_ms = if dynamic_cap_ms.is_some() {
-            dynamic_settle_ms
-        } else {
+        let import_settle_ms = if wait_dynamic_imports {
             dynamic_settle_ms.max(5_000)
+        } else {
+            0
         };
         let mut deadline = started + tokio::time::Duration::from_millis(base_ms);
         let mut dynamic_deadline = started + tokio::time::Duration::from_millis(dynamic_settle_ms);
@@ -119,16 +120,18 @@ impl Page {
                 js.clear_pending_module_preloads();
                 saw_pending_import = false;
             }
-            let pending_subwork = js.has_pending_module_load()
-                || js.has_pending_dynamic_scripts()
+            let pending_subwork = js.has_pending_dynamic_scripts()
+                || js.has_active_workers()
                 || js.has_pending_iframe_loads()
                 || js.has_pending_parser_subresources();
             // Dynamic scripts/stylesheets/iframes are bounded by `dynamic_deadline`
             // so slow third-party chunks never burn extra seconds; a live ES
-            // `import()` graph gets up to `import_deadline` on the primary settle
-            // pass (while stalled imports break at `dynamic_settle_ms` below).
+            // `import()` graph gets up to `import_deadline` ONLY when
+            // `wait_dynamic_imports` is enabled (HTML §8.1.6.5: dynamic `import()`
+            // must NOT delay `window.onload`).
             let subwork_keep_waiting = pending_subwork && now < dynamic_deadline;
-            let import_keep_waiting = import_pending && now < import_deadline;
+            let import_keep_waiting =
+                wait_dynamic_imports && import_pending && now < import_deadline;
             if now >= deadline && !subwork_keep_waiting && !import_keep_waiting {
                 break;
             }
@@ -139,7 +142,11 @@ impl Page {
                 break;
             }
             let idle = js.run_event_loop_until_idle(slice_ms).await;
-            if import_pending && idle && self.http_client.active_requests() == 0 {
+            if wait_dynamic_imports
+                && import_pending
+                && idle
+                && self.http_client.active_requests() == 0
+            {
                 let since = *import_stall_since.get_or_insert(now);
                 if now.duration_since(since)
                     >= tokio::time::Duration::from_millis(dynamic_settle_ms)
@@ -150,11 +157,14 @@ impl Page {
                 import_stall_since = None;
             }
             if idle {
-                let subwork_done = !js.has_pending_module_load()
+                let subwork_done = !(wait_dynamic_imports && import_pending)
+                    && !js.has_active_workers()
                     && !js.has_pending_dynamic_scripts()
                     && !js.has_pending_iframe_loads()
                     && !js.has_pending_parser_subresources();
-                if self.http_client.active_requests() == 0 && subwork_done {
+                let net_clear = self.http_client.active_requests() == 0
+                    || (!wait_dynamic_imports && import_pending);
+                if net_clear && subwork_done {
                     idle_count += 1;
                     if idle_count >= 2 {
                         break;
@@ -168,11 +178,14 @@ impl Page {
             } else {
                 idle_count = 0;
                 idle_sleep_ms = 1;
-                let subwork_done = !js.has_pending_module_load()
+                let subwork_done = !(wait_dynamic_imports && import_pending)
+                    && !js.has_active_workers()
                     && !js.has_pending_dynamic_scripts()
                     && !js.has_pending_iframe_loads()
                     && !js.has_pending_parser_subresources();
-                if self.http_client.active_requests() == 0 && subwork_done {
+                let net_clear = self.http_client.active_requests() == 0
+                    || (!wait_dynamic_imports && import_pending);
+                if net_clear && subwork_done {
                     let left = deadline
                         .saturating_duration_since(tokio::time::Instant::now())
                         .as_millis() as u64;

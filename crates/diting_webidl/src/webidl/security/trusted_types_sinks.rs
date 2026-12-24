@@ -316,9 +316,21 @@ webidl_cb!(fn cb_tt_fn_ctor_wrap(scope, args, mut rv) {
         all_trusted = false;
         call_args.push(a);
     }
+    let body_has_import = call_args
+        .last()
+        .and_then(|v| v.to_string(scope))
+        .is_some_and(|s| s.to_rust_string_lossy(scope).contains("import"));
+    let caller_opts = if body_has_import {
+        crate::document::capture_active_script_options(scope)
+            .filter(|o| !o.base_url.is_empty() || o.opaque_base)
+    } else {
+        None
+    };
+    let is_construct = args.is_construct_call();
+    let new_target = is_construct.then(|| args.new_target());
+    let this_v: Local<v8::Value> = args.this().into();
     let mut invoke = |s: &mut v8::PinScope<'_, '_>| {
-        if args.is_construct_call() {
-            let nt = args.new_target();
+        let out = if let Some(nt) = new_target {
             let global = s.get_current_context().global(s);
             let rk = v8_str(s, "Reflect");
             let ck = v8_str(s, "construct");
@@ -328,14 +340,65 @@ webidl_cb!(fn cb_tt_fn_ctor_wrap(scope, args, mut rv) {
                     for (idx, v) in call_args.iter().enumerate() {
                         arr.set_index(s, idx as u32, *v);
                     }
-                    rv_opt(&mut rv, cf.call(s, reflect.into(), &[orig.into(), arr.into(), nt]));
-                    return;
+                    cf.call(s, reflect.into(), &[orig.into(), arr.into(), nt])
+                } else {
+                    orig.new_instance(s, &call_args).map(Into::into)
+                }
+            } else {
+                orig.new_instance(s, &call_args).map(Into::into)
+            }
+        } else {
+            orig.call(s, this_v, &call_args)
+        };
+        // Avoid V8 `CompilationCacheEval` aliasing dynamic `Function` bodies
+        // across scripts with distinct base URLs (crbug.com/990810,
+        // `code-cache-base-url.html`): when the function contains `import` and
+        // was constructed directly (not a subclass), recompile its V8-validated
+        // source with an explicit `ScriptOrigin` carrying `caller_opts`.
+        if let (Some(out_v), Some(opts)) = (out, caller_opts.as_ref()) {
+            let is_plain_target = !is_construct
+                || as_obj(out_v)
+                    .and_then(|o| o.get_prototype(s))
+                    .zip(get_prop(s, orig.into(), "prototype"))
+                    .is_some_and(|(a, b)| a.strict_equals(b));
+            if is_plain_target && out_v.is_function() {
+                if let Some(fn_src) = out_v.to_string(s).map(|v| v.to_rust_string_lossy(s)) {
+                    let wrapped = format!("({fn_src})");
+                    v8::tc_scope!(let tc, s);
+                    if let (Some(code_v), Some(name_v)) = (
+                        v8::String::new(tc, &wrapped),
+                        v8::String::new(tc, &opts.base_url),
+                    ) {
+                        let opts_v8 = opts.to_v8(tc);
+                        let origin = v8::ScriptOrigin::new(
+                            tc,
+                            name_v.into(),
+                            0,
+                            0,
+                            true,
+                            -1,
+                            None,
+                            false,
+                            false,
+                            false,
+                            Some(opts_v8),
+                        );
+                        if let Some(sc) = v8::Script::compile(tc, code_v, Some(&origin)) {
+                            if let Some(rebuilt) = sc.run(tc) {
+                                if !tc.has_caught() && rebuilt.is_function() {
+                                    rv.set(rebuilt);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    if tc.has_caught() {
+                        tc.reset();
+                    }
                 }
             }
-            rv_opt(&mut rv, orig.new_instance(s, &call_args));
-        } else if let Some(v) = orig.call(s, args.this().into(), &call_args) {
-            rv.set(v);
         }
+        rv_opt(&mut rv, out);
     };
     diting_runtime::vm::with_in_function_ctor(scope, |s| {
         if all_trusted {

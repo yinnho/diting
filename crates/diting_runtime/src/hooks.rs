@@ -13,6 +13,7 @@ pub type CodegenFromStringsHook = for<'s> fn(
 pub type WasmCodegenHook = for<'s> fn(&mut v8::PinScope<'s, '_>, v8::Local<'s, v8::String>) -> bool;
 pub type WorkerDynamicImportHook = for<'s, 'i> fn(
     &mut v8::PinScope<'s, 'i>,
+    v8::Local<'s, v8::Data>,
     v8::Local<'s, v8::Value>,
     v8::Local<'s, v8::String>,
     v8::Local<'s, v8::FixedArray>,

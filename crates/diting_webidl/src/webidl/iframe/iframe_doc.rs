@@ -996,8 +996,7 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
                 chunk.push_str(&args.get(i).to_rust_string_lossy(scope));
             }
             if prop_bool(scope, this, "_writeOpen") {
-                let prev = prop_str(scope, this, "_writeBuf").unwrap_or_default();
-                set_prop_str(scope, this, "_writeBuf", &format!("{prev}{chunk}"));
+                super::iframe_write::iframe_doc_write_open(scope, global, this, &chunk);
                 return;
             }
             // Nested document.write() during active script execution inserts
@@ -1143,17 +1142,9 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
                 }
             }
             // HTML §8.4.3: calling `document.write()` with no active insertion point
-            // implicitly performs `document.open()` (clearing existing document content
-            // and opening a fresh write buffer) before writing the chunk.
-            set_prop_bool(scope, this, "_writeOpen", true);
-            set_prop_str(scope, this, "_writeBuf", &chunk);
-            if let Some(body) = prop_obj(scope, this, "_body") {
-                let next = v8_str(scope, &chunk);
-                crate::webidl::dom::domcore_elem::set_element_inner_html_native(
-                    scope, global, body, next,
-                );
-            }
-            super::iframe_runner::boot_iframe_parser_images(scope, global, this);
+            // implicitly performs `document.open()` before incrementally parsing the chunk.
+            super::iframe_write::iframe_doc_open_init(scope, global, this);
+            super::iframe_write::iframe_doc_write_open(scope, global, this, &chunk);
         }
         16 => {
             let mut chunk = String::new();
@@ -1182,25 +1173,11 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
                     );
                 }
             }
-            if let Some(old_root) = prop_obj(scope, this, "_root") {
-                crate::dom_wrapper::set_iframe_doc_root_flag(scope, old_root, false);
-            }
-            let tr = v8::Boolean::new(scope, true);
-            let empty = v8_str(scope, "");
-            set_prop(scope, this, "_writeOpen", tr.into());
-            set_prop(scope, this, "_writeBuf", empty.into());
+            super::iframe_write::iframe_doc_open_init(scope, global, this);
             rv.set(this.into());
         }
         18 => {
-            let was_open = prop_bool(scope, this, "_writeOpen");
-            set_prop_bool(scope, this, "_writeOpen", false);
-            if was_open {
-                let buf = prop_str(scope, this, "_writeBuf").unwrap_or_default();
-                set_prop_str(scope, this, "_writeBuf", "");
-                populate_iframe_doc_html(scope, global, this, &buf);
-                super::iframe_scripts::run_iframe_close_scripts(scope, global, this);
-                super::iframe_runner::boot_iframe_parser_images(scope, global, this);
-            }
+            super::iframe_write::iframe_doc_close_finish(scope, global, this);
         }
         19 | 20 => {
             // appendChild(node) / insertBefore(node, refChild)

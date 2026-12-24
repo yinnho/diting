@@ -1060,6 +1060,10 @@ impl DomReadView<'_> {
         !self.0.shadow_roots_by_host.is_empty()
     }
 
+    pub fn has_template_hosts(&self) -> bool {
+        !self.0.template_hosts_by_contents.is_empty()
+    }
+
     pub fn is_connected(&self, id: NodeId) -> bool {
         DomTree::is_connected_inner(&self.0, id)
     }

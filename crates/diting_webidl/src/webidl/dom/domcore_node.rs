@@ -451,6 +451,14 @@ pub(crate) fn maybe_mark_parser_script_started_before_mutation(
     let Some(nid) = nid_i32(scope, el) else {
         return;
     };
+    if let Some(ne_set) = get_prop(scope, global, "__parserNonExecScripts")
+        .and_then(|v| Local::<v8::Set>::try_from(v).ok())
+    {
+        let nv: Local<v8::Value> = v8::Integer::new(scope, nid).into();
+        if ne_set.has(scope, nv) == Some(true) {
+            return;
+        }
+    }
     if !crate::webidl::iframe::iframe_scripts::is_script_type_executable(scope, el) {
         return;
     }

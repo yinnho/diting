@@ -173,18 +173,29 @@ pub(crate) fn eval_script_in_worker_context<'s>(
         let wscope = &mut v8::ContextScope::new(hs, wctx);
         let src_s = v8_str(wscope, code);
         let url_s = v8_str(wscope, url_str);
+        let host_opts = diting_runtime::modules::ScriptHostOptions {
+            base_url: if !rethrow_on_scope {
+                String::new()
+            } else {
+                url_str.to_string()
+            },
+            credentials: "same-origin".to_string(),
+            opaque_base: !rethrow_on_scope,
+            ..Default::default()
+        };
+        let host_opts_v8 = host_opts.to_v8(wscope);
         let origin = v8::ScriptOrigin::new(
             wscope,
             url_s.into(),
             0,
             0,
-            false,
+            rethrow_on_scope,
             0,
             None,
             false,
             false,
             false,
-            None,
+            Some(host_opts_v8),
         );
         v8::tc_scope!(let tc, wscope);
         let compiled = diting_runtime::vm::with_internal_codegen_allowed(tc, |s| {

@@ -558,16 +558,40 @@ webidl_cb!(fn cb_tb_global_fn(scope, global, args, mut rv) -> Option<()> {
 });
 
 webidl_cb!(fn cb_tb_str_eval(scope, _global, args) {
-    let (src, base_url_opt) = if let Some(pair) = as_arr(args.data()) {
+    let (src, host_opts_opt) = if let Some(pair) = as_arr(args.data()) {
         let Some(sv) = pair.get_index(scope, 0).and_then(|v| v.to_string(scope)) else {
             return;
         };
-        let bu = pair
-            .get_index(scope, 1)
-            .filter(|v| v.is_string())
-            .map(|v| v.to_rust_string_lossy(scope))
-            .filter(|s| !s.is_empty());
-        (sv, bu)
+        let get_s = |scope: &mut v8::PinScope<'_, '_>, idx: u32| -> String {
+            pair.get_index(scope, idx)
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default()
+        };
+        let base_url = get_s(scope, 1);
+        let nonce = get_s(scope, 2);
+        let credentials = get_s(scope, 3);
+        let referrer_policy = get_s(scope, 4);
+        let opaque_base = pair
+            .get_index(scope, 5)
+            .is_some_and(|v| v.boolean_value(scope));
+        let opts = if !base_url.is_empty()
+            || !nonce.is_empty()
+            || !credentials.is_empty()
+            || !referrer_policy.is_empty()
+            || opaque_base
+        {
+            Some(diting_runtime::modules::ScriptHostOptions {
+                base_url,
+                nonce,
+                credentials,
+                referrer_policy,
+                opaque_base,
+            })
+        } else {
+            None
+        };
+        (sv, opts)
     } else {
         let Some(sv) = args.data().to_string(scope) else {
             return;
@@ -579,8 +603,9 @@ webidl_cb!(fn cb_tb_str_eval(scope, _global, args) {
     // outside `with_internal_codegen_allowed` ensures nested `eval()` /
     // `new Function()` / `WebAssembly.compile()` remain fully gated.
     let compiled = diting_runtime::vm::with_internal_codegen_allowed(scope, |s| {
-        if let Some(ref bu) = base_url_opt {
-            let name_s = v8_str(s, bu);
+        if let Some(ref opts) = host_opts_opt {
+            let name_s = v8_str(s, &opts.base_url);
+            let opts_v8 = opts.to_v8(s);
             let origin = v8::ScriptOrigin::new(
                 s,
                 name_s.into(),
@@ -592,7 +617,7 @@ webidl_cb!(fn cb_tb_str_eval(scope, _global, args) {
                 false,
                 false,
                 false,
-                None,
+                Some(opts_v8),
             );
             v8::Script::compile(s, src, Some(&origin))
         } else {
@@ -600,7 +625,18 @@ webidl_cb!(fn cb_tb_str_eval(scope, _global, args) {
         }
     });
     if let Some(script) = compiled {
-        let _ = script.run(scope);
+        if let Some(ref opts) = host_opts_opt {
+            crate::document::register_script_id_options(scope, script.script_id(), opts.clone());
+            crate::document::push_script_ctx(scope, &opts.base_url, &opts.nonce);
+            let saved_cped = opts.enter_cped(scope);
+            let _ = script.run(scope);
+            if let Some(prev) = saved_cped {
+                scope.set_continuation_preserved_embedder_data(prev);
+            }
+            crate::document::pop_script_ctx(scope);
+        } else {
+            let _ = script.run(scope);
+        }
     }
 });
 
@@ -761,26 +797,29 @@ webidl_cb!(fn cb_tb_timer_api(scope, global, args, mut rv) -> Option<()> {
                     rv.set_int32(0);
                     return None;
                 }
-                let pair = v8::Array::new(scope, 2);
-                pair.set_index(scope, 0, s.into());
-                let base_url = crate::realm_state::realm_from_scope(scope)
-                    .and_then(|r| {
-                        r.script_ctx
-                            .borrow()
-                            .borrow()
-                            .active_base_url()
-                            .map(str::to_string)
-                    })
-                    .filter(|u| !u.is_empty())
-                    .or_else(|| {
-                        prop_obj(scope, global, "document")
-                            .and_then(|d| get_prop(scope, d, "baseURI"))
-                            .filter(|v| v.is_string())
-                            .map(|v| v.to_rust_string_lossy(scope))
-                    })
+                let captured = crate::document::capture_active_script_options(scope);
+                let doc_base_fallback = prop_obj(scope, global, "document")
+                    .and_then(|d| get_prop(scope, d, "baseURI"))
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope))
                     .unwrap_or_default();
-                let bu_v = v8_str(scope, &base_url);
+                let opts = captured.unwrap_or_else(|| diting_runtime::modules::ScriptHostOptions {
+                    base_url: doc_base_fallback,
+                    credentials: "same-origin".to_string(),
+                    ..Default::default()
+                });
+                let pair = v8::Array::new(scope, 6);
+                pair.set_index(scope, 0, s.into());
+                let bu_v = v8_str(scope, &opts.base_url);
+                let nc_v = v8_str(scope, &opts.nonce);
+                let cr_v = v8_str(scope, &opts.credentials);
+                let rp_v = v8_str(scope, &opts.referrer_policy);
+                let op_v = v8::Boolean::new(scope, opts.opaque_base);
                 pair.set_index(scope, 1, bu_v.into());
+                pair.set_index(scope, 2, nc_v.into());
+                pair.set_index(scope, 3, cr_v.into());
+                pair.set_index(scope, 4, rp_v.into());
+                pair.set_index(scope, 5, op_v.into());
                 make_native_fn(scope, cb_tb_str_eval, "", 0, Some(pair.into())).inspect(|f| {
                     set_prop_bool(scope, (*f).into(), "_isTimerStrEval", true);
                 })

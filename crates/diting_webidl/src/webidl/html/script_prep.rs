@@ -46,124 +46,12 @@ webidl_cb!(fn cb_decode_data_script_url(scope, args, mut rv) {
     }
 });
 
-fn push_script_ctx(
-    scope: &mut v8::PinScope<'_, '_>,
-    _ops: Local<'_, v8::Object>,
-    base_url: &str,
-    nonce: &str,
-    referrer: Option<&str>,
-) {
-    crate::document::push_script_ctx(scope, base_url, nonce);
-    if let Some(rf) = referrer.filter(|r| !r.is_empty()) {
-        crate::document::register_script_ctx(scope, rf, base_url, nonce);
-    }
-}
-
-fn pop_script_ctx(scope: &mut v8::PinScope<'_, '_>, _ops: Local<'_, v8::Object>) {
-    crate::document::pop_script_ctx(scope);
-}
-
-fn doc_base_url_for_script(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    script: Option<Local<'_, v8::Object>>,
-) -> String {
-    script
-        .and_then(|s| get_prop(scope, s, "baseURI"))
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            prop_obj(scope, global, "document")
-                .and_then(|d| get_prop(scope, d, "baseURI"))
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            prop_obj(scope, global, "location")
-                .and_then(|l| get_prop(scope, l, "href"))
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| "about:blank".to_string())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn global_eval_code(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    ops: Local<'_, v8::Object>,
-    nid: Local<'_, v8::Value>,
-    code: Local<'_, v8::Value>,
-    url: Option<Local<'_, v8::Value>>,
-    nonce: &str,
-) {
-    let prev = call_method(scope, ops, "op_current_script_swap", &[nid])
-        .unwrap_or_else(|| v8::undefined(scope).into());
-    let url_s = url
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .filter(|s| !s.is_empty());
-    let base_s = url_s
-        .clone()
-        .unwrap_or_else(|| doc_base_url_for_script(scope, global, None));
-    let origin_name = url_s.as_deref().unwrap_or(&base_s).to_string();
-    push_script_ctx(scope, ops, &base_s, nonce, Some(&origin_name));
-    let caught = {
-        v8::tc_scope!(let tc, scope);
-        if let Some(code_str) = code.to_string(tc) {
-            let name_v = v8_str(tc, &origin_name);
-            let origin = v8::ScriptOrigin::new(
-                tc,
-                name_v.into(),
-                0,
-                0,
-                false,
-                -1,
-                None,
-                false,
-                false,
-                false,
-                None,
-            );
-            if let Some(compiled) = diting_runtime::vm::code_cache::compile_classic_v8_str_cached(
-                tc,
-                code_str,
-                Some(&origin),
-            ) {
-                let _ = compiled.run(tc);
-            }
-        }
-        if tc.has_caught() {
-            let ex = tc.exception();
-            tc.reset();
-            ex
-        } else {
-            None
-        }
-    };
-    pop_script_ctx(scope, ops);
-    if let Some(e) = caught {
-        if let Some(u) = url {
-            let _ = crate::webidl::core::v8_util::priv_call(
-                scope,
-                global,
-                b"diting#g:reportUncaughtError",
-                &[e, u],
-            );
-        } else {
-            let _ = crate::webidl::core::v8_util::priv_call(
-                scope,
-                global,
-                b"diting#g:reportUncaughtError",
-                &[e],
-            );
-        }
-    }
-    let _ = call_method(scope, ops, "op_current_script_swap", &[prev]);
-}
+use super::script_prep_eval::{
+    dispatch_written_script_event, doc_base_url_for_script, global_eval_code,
+    global_eval_code_opts, is_retryable_http_url, pop_script_ctx, push_script_ctx,
+    store_written_defer_result,
+};
+pub use super::script_prep_eval::{flush_written_defer_scripts, has_pending_written_defer_scripts};
 
 fn dispatch_simple_event(
     scope: &mut v8::PinScope<'_, '_>,
@@ -223,20 +111,41 @@ fn drain_iorder(
         }) {
             continue;
         }
+        let enid_i = enid_n as i32;
+        let outer_tail = crate::webidl::dom::domcore_doc_ops::on_write_blocking_script_begin_exec(
+            scope, global, enid_i,
+        );
+        let is_blocking = outer_tail.is_some();
         let body = get_prop(scope, entry, "body").filter(|v| !v.is_null_or_undefined());
         let failed = prop_bool(scope, entry, "failed");
         let is_mod = prop_bool(scope, entry, "module");
         let nonce_s = prop_str(scope, entry, "nonce").unwrap_or_default();
+        let muted = prop_bool(scope, entry, "muted");
         if !failed && (body.is_some() || is_mod) {
             if let (Some(b), false) = (body, is_mod) {
                 let url = get_prop(scope, entry, "url");
-                global_eval_code(scope, global, ops, enid_v, b, url, &nonce_s);
+                global_eval_code_opts(
+                    scope,
+                    global,
+                    ops,
+                    enid_v,
+                    b,
+                    url,
+                    &nonce_s,
+                    muted,
+                    !is_blocking,
+                );
             }
             if let Some(e) = el {
-                dispatch_simple_event(scope, global, e, "load");
+                dispatch_written_script_event(scope, global, e, "load", enid_i, is_blocking);
             }
         } else if let Some(e) = el {
-            dispatch_simple_event(scope, global, e, "error");
+            dispatch_written_script_event(scope, global, e, "error", enid_i, is_blocking);
+        }
+        if let Some(tail) = outer_tail {
+            crate::webidl::dom::domcore_doc_ops::on_write_blocking_script_after_event(
+                scope, global, enid_i, tail,
+            );
         }
     }
 }
@@ -265,6 +174,9 @@ fn handle_script_error(
     if let Some(cons) = prop_obj(scope, global, "console") {
         let label = v8_str(scope, &format!("Dynamic script fetch error ({full_url}):"));
         let _ = call_method(scope, cons, "error", &[label.into(), msg]);
+    }
+    if store_written_defer_result(scope, global, script, None, full_url, "", false, true) {
+        return;
     }
     if inorder {
         if let Some(map) = sp_state(scope, global, slot)
@@ -298,6 +210,7 @@ fn handle_script_body(
     inorder: bool,
     body: Local<'_, v8::Value>,
     nonce: &str,
+    muted_errors: bool,
 ) {
     let Some(st) = sp_state(scope, global, slot) else {
         return;
@@ -307,12 +220,25 @@ fn handle_script_body(
     };
     let nid = crate::dom_wrapper::dom_node_nid_val(scope, script);
     let uv = v8_str(scope, full_url);
+    if store_written_defer_result(
+        scope,
+        global,
+        script,
+        Some(body),
+        full_url,
+        nonce,
+        muted_errors,
+        false,
+    ) {
+        return;
+    }
     if inorder {
         let entry = v8::Object::new(scope);
         let nv = v8_str(scope, nonce);
         set_prop(scope, entry, "body", body);
         set_prop(scope, entry, "url", uv.into());
         set_prop(scope, entry, "nonce", nv.into());
+        set_prop_bool(scope, entry, "muted", muted_errors);
         let _ = map.set(scope, nid, entry.into());
         drain_iorder(scope, global, slot, nid);
     } else {
@@ -322,7 +248,16 @@ fn handle_script_body(
             return;
         }
         if body.boolean_value(scope) {
-            global_eval_code(scope, global, ops, nid, body, Some(uv.into()), nonce);
+            global_eval_code(
+                scope,
+                global,
+                ops,
+                nid,
+                body,
+                Some(uv.into()),
+                nonce,
+                muted_errors,
+            );
         }
         dispatch_simple_event(scope, global, script, "load");
     }
@@ -380,7 +315,9 @@ fn start_fetch_attempt(
     else {
         return;
     };
-    let _ = call_method(scope, ops, "op_dyn_script_fetch_begin", &[]);
+    if attempt == 0 {
+        let _ = call_method(scope, ops, "op_dyn_script_fetch_begin", &[]);
+    }
     let t0 = prop_obj(scope, global, "performance")
         .and_then(|p| call_method(scope, p, "now", &[]))
         .and_then(|v| v.number_value(scope))
@@ -457,7 +394,11 @@ fn start_fetch_attempt(
         let b = v8_str(scope, "");
         let mode = v8_str(scope, mode_s);
         let cred = v8_str(scope, cred_s);
-        let refp = v8_str(scope, "\0about:client");
+        let rp_tok = prop_str(scope, script, "referrerPolicy")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let refp_s = format!("{rp_tok}\0about:client");
+        let refp = v8_str(scope, &refp_s);
 
         v8::tc_scope!(let tc, scope);
         let res = call_method(
@@ -511,10 +452,10 @@ fn start_fetch_attempt(
             }
         }
         Err(ex) => {
-            let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
-            if attempt == 0 {
+            if attempt == 0 && is_retryable_http_url(&full_url) {
                 schedule_retry(scope, global, fctx);
             } else {
+                let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
                 release_script_rb(scope, global, script);
                 let err_v = ex.unwrap_or_else(|| v8_str(scope, "fetch error").into());
                 handle_script_error(scope, global, slot, script, &full_url, inorder, err_v);
@@ -705,6 +646,7 @@ webidl_cb!(fn cb_sp_async_step(scope, args) -> Option<()> {
                             inorder,
                             bv.into(),
                             &nonce_s,
+                            false,
                         );
                     }
                     Err(msg) => {
@@ -743,7 +685,7 @@ webidl_cb!(fn cb_sp_async_step(scope, args) -> Option<()> {
                     return None;
                 }
                 handle_script_body(
-                    scope, global, slot, script, &full_url, inorder, body_v, &nonce_s,
+                    scope, global, slot, script, &full_url, inorder, body_v, &nonce_s, false,
                 );
             }
         }
@@ -761,12 +703,9 @@ webidl_cb!(fn cb_sp_async_step(scope, args) -> Option<()> {
             };
             let full_url = url_v.to_rust_string_lossy(scope);
             let inorder = idx_bool(scope, fctx, 4);
-            if let Some(ops) = sp_state(scope, global, slot)
+            let ops_opt = sp_state(scope, global, slot)
                 .and_then(|s| s.get_index(scope, 1))
-                .and_then(as_obj)
-            {
-                let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
-            }
+                .and_then(as_obj);
             let parsed_res = {
                 v8::tc_scope!(let tc, scope);
                 let p = crate::webidl::core::v8_util::as_obj_or_parse_json(tc, args.get(0));
@@ -781,12 +720,18 @@ webidl_cb!(fn cb_sp_async_step(scope, args) -> Option<()> {
             let parsed = match parsed_res {
                 Ok(Some(o)) => o,
                 Err(ex) => {
+                    if let Some(ops) = ops_opt {
+                        let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
+                    }
                     release_script_rb(scope, global, script);
                     let ev = ex.unwrap_or_else(|| v8_str(scope, "JSON parse error").into());
                     handle_script_error(scope, global, slot, script, &full_url, inorder, ev);
                     return None;
                 }
                 _ => {
+                    if let Some(ops) = ops_opt {
+                        let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
+                    }
                     release_script_rb(scope, global, script);
                     return None;
                 }
@@ -829,15 +774,23 @@ webidl_cb!(fn cb_sp_async_step(scope, args) -> Option<()> {
                 if is_csp_blocked {
                     crate::webidl::security::csp_report::flush_csp_violations(scope, global);
                 }
-                let retryable = !is_csp_blocked && (status == 0 || (500..=599).contains(&status));
+                let retryable = !is_csp_blocked
+                    && is_retryable_http_url(&full_url)
+                    && (status == 0 || (500..=599).contains(&status));
                 if retryable && attempt == 0 {
                     schedule_retry(scope, global, fctx);
                     return None;
+                }
+                if let Some(ops) = ops_opt {
+                    let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
                 }
                 let mv = v8_str(scope, &msg);
                 let err = v8::Exception::error(scope, mv);
                 handle_script_error(scope, global, slot, script, &full_url, inorder, err);
                 return None;
+            }
+            if let Some(ops) = ops_opt {
+                let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
             }
             // CSP3 post-redirect check: re-validate final URL after redirect.
             let final_url = get_prop(scope, parsed, "final_url")
@@ -935,8 +888,29 @@ webidl_cb!(fn cb_sp_async_step(scope, args) -> Option<()> {
             );
             let eff_url = final_url.as_deref().unwrap_or(&full_url);
             let nonce_s = idx_str(scope, fctx, 7).unwrap_or_default();
+            let co_attr = idx_str_lossy(scope, fctx, 6).unwrap_or_default();
+            let page_origin = idx_str_lossy(scope, fctx, 3).unwrap_or_default();
+            let muted_errors = co_attr.is_empty()
+                && !full_url.starts_with("data:")
+                && !full_url.starts_with("blob:")
+                && (prop_bool(scope, parsed, "corsTainted")
+                    || (!page_origin.is_empty()
+                        && (url::Url::parse(&full_url)
+                            .ok()
+                            .is_some_and(|u| u.origin().ascii_serialization() != page_origin)
+                            || url::Url::parse(eff_url)
+                                .ok()
+                                .is_some_and(|u| u.origin().ascii_serialization() != page_origin))));
             handle_script_body(
-                scope, global, slot, script, eff_url, inorder, body, &nonce_s,
+                scope,
+                global,
+                slot,
+                script,
+                eff_url,
+                inorder,
+                body,
+                &nonce_s,
+                muted_errors,
             );
         }
         // 2: fetch rejected(transport)
@@ -944,21 +918,27 @@ webidl_cb!(fn cb_sp_async_step(scope, args) -> Option<()> {
             let fctx = idx_arr(scope, ctx, 1)?;
             let attempt = idx_i32(scope, ctx, 2).unwrap_or(0);
             let slot = idx_i32(scope, fctx, 0).unwrap_or(-1);
+            let (Some(script), Some(url_v)) = (idx_obj(scope, fctx, 1), fctx.get_index(scope, 2))
+            else {
+                if let Some(ops) = sp_state(scope, global, slot)
+                    .and_then(|s| s.get_index(scope, 1))
+                    .and_then(as_obj)
+                {
+                    let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
+                }
+                return None;
+            };
+            let full_url = url_v.to_rust_string_lossy(scope);
+            if attempt == 0 && is_retryable_http_url(&full_url) {
+                schedule_retry(scope, global, fctx);
+                return None;
+            }
             if let Some(ops) = sp_state(scope, global, slot)
                 .and_then(|s| s.get_index(scope, 1))
                 .and_then(as_obj)
             {
                 let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
             }
-            if attempt == 0 {
-                schedule_retry(scope, global, fctx);
-                return None;
-            }
-            let (Some(script), Some(url_v)) = (idx_obj(scope, fctx, 1), fctx.get_index(scope, 2))
-            else {
-                return None;
-            };
-            let full_url = url_v.to_rust_string_lossy(scope);
             let inorder = idx_bool(scope, fctx, 4);
             let tr = args.get(0);
             let msg = as_obj(tr)
@@ -1217,7 +1197,47 @@ webidl_cb!(fn cb_prepare_inserted_script(scope, args) -> Option<()> {
             .map(|v| v.to_rust_string_lossy(scope))
     });
     if let Some(src_s) = src {
-        let inorder = prop_bool(scope, prep, "inorder");
+        let is_parser_ins = prop_bool(scope, script, "_ditingParserInserted");
+        let k_defer = v8_str(scope, "defer");
+        let k_async = v8_str(scope, "async");
+        let has_defer = call_method(scope, script, "hasAttribute", &[k_defer.into()])
+            .is_some_and(|v| v.boolean_value(scope));
+        let has_async = call_method(scope, script, "hasAttribute", &[k_async.into()])
+            .is_some_and(|v| v.boolean_value(scope));
+        let doc_loading = prop_obj(scope, global, "document")
+            .and_then(|d| prop_str(scope, d, "readyState"))
+            .is_some_and(|rs| rs == "loading");
+        let is_written_defer =
+            is_parser_ins && !is_module && has_defer && !has_async && doc_loading;
+        let is_write_blocking = is_parser_ins && !is_module && !has_defer && !has_async;
+        let inorder = prop_bool(scope, prep, "inorder") && !is_written_defer;
+        if is_written_defer {
+            set_prop_bool(scope, script, "_ditingWrittenDefer", true);
+            let q = match crate::webidl::core::v8_util::priv_get_arr(
+                scope,
+                global,
+                b"diting#g:writtenDeferQueue",
+            ) {
+                Some(a) => a,
+                None => {
+                    let a = v8::Array::new(scope, 0);
+                    crate::webidl::core::v8_util::priv_set(
+                        scope,
+                        global,
+                        b"diting#g:writtenDeferQueue",
+                        a.into(),
+                    );
+                    a
+                }
+            };
+            let entry = v8::Object::new(scope);
+            set_prop(scope, entry, "script", script.into());
+            set_prop(scope, entry, "nid", nid);
+            set_prop_bool(scope, entry, "ready", false);
+            set_prop_bool(scope, entry, "failed", false);
+            let idx = q.length();
+            q.set_index(scope, idx, entry.into());
+        }
         let base_href = doc_base_url_for_script(scope, global, Some(script));
         let Some(full_url) =
             crate::webidl::iframe::iframe_scripts::script_resolve_url_safe(scope, global, &base_href, &src_s)
@@ -1330,6 +1350,16 @@ webidl_cb!(fn cb_prepare_inserted_script(scope, args) -> Option<()> {
         sctx.set_index(scope, 1, fctx.into());
         sctx.set_index(scope, 2, mb.into());
         let run_fn = mk_fn(scope, cb_sp_async_step, "", 0, sctx.into());
+        if is_write_blocking {
+            if let Some(nid_i) = nid.int32_value(scope).filter(|&n| n > 0) {
+                crate::webidl::core::v8_util::priv_set_i32(
+                    scope,
+                    global,
+                    b"diting#g:writeBlockingScript",
+                    nid_i,
+                );
+            }
+        }
         let undef: Local<v8::Value> = v8::undefined(scope).into();
         let _ = run_fn.call(scope, undef, &[]);
     } else if let Some(raw_code) = child_text.filter(|s| !s.is_empty()) {
@@ -1375,7 +1405,7 @@ webidl_cb!(fn cb_prepare_inserted_script(scope, args) -> Option<()> {
             }
             pop_script_ctx(scope, ops);
         } else {
-            global_eval_code(scope, global, ops, nid, code_v, None, &nonce_s);
+            global_eval_code(scope, global, ops, nid, code_v, None, &nonce_s, false);
         }
     }
 });
