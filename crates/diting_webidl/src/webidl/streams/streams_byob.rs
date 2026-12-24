@@ -14,18 +14,17 @@ use v8::{self, FunctionCallbackArguments, Local};
 use super::streams_core::{
     ctrl_close_impl, ctrl_enqueue_impl, ctrl_error_impl, illegal_ctor_throw,
     init_reader_closed_resolver, mk_iter_res, rs_desired_size, rs_finalize_close, rs_from_aux,
-    rs_pull_if_needed, rs_rec, PRIV_RS_AUX,
+    rs_pull_if_needed, rs_rec, rs_rec_priv, PRIV_RS_AUX,
 };
 use super::streams_qs::{
     construct_view, p_reject_native, p_to_promise, transfer_array_buffer,
     view_element_size_and_ctor,
 };
-use super::streams_reader::{cb_rs_reader_closed, reader_cache_closed};
+use super::streams_reader::{cb_rs_reader_closed, reader_cache_closed, settle_pending_read_ok};
 use super::streams_ts::{reject_pending_byob, rs_has_error};
 use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::crypto::crypto_keys::as_resolver;
 use crate::webidl::dom::dom_wrap_sel::{def_acc_data, mk_ctor, mk_fn};
-use crate::webidl::dom::event_hooks::is_instance_of_ctor;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::RawCb;
 
@@ -44,7 +43,7 @@ crate::webidl::core::v8_util::ext_refs!(=>
 // 6: elementSize (u32)
 // 7: viewCtor (Function)
 // 8: resolver (v8::PromiseResolver or null for autoAllocate)
-// 9: readerType (i32: 0 = byob, 1 = autoAllocate for default reader)
+// 9: readerType (i32: 0 = byob, 1 = autoAllocate for default reader, 2 = none/released)
 
 fn byob_req_rec_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
     let k = v8_str(scope, "diting:byob_req_rec");
@@ -146,6 +145,81 @@ fn drain_byte_queue_into(
     copied
 }
 
+fn deliver_detached_pull_into(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    rec: Local<'_, v8::Array>,
+    desc: Local<'_, v8::Array>,
+    clone_bytes: bool,
+) {
+    let bytes_filled = idx_u32(scope, desc, 4).unwrap_or(0) as usize;
+    if bytes_filled == 0 {
+        return;
+    }
+    let Some(ab) = desc
+        .get_index(scope, 0)
+        .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
+    else {
+        return;
+    };
+    let byte_offset = idx_u32(scope, desc, 2).unwrap_or(0) as usize;
+    let u8v = if clone_bytes {
+        // WHATWG Streams ReadableByteStreamControllerEnqueueClonedChunkToQueue:
+        // copy `bytesFilled` bytes into a fresh ArrayBuffer of exact length.
+        let src_bs = ab.get_backing_store();
+        let fresh_ab = v8::ArrayBuffer::new(scope, bytes_filled);
+        let dst_bs = fresh_ab.get_backing_store();
+        for i in 0..bytes_filled {
+            let idx = byte_offset + i;
+            let b = if idx < src_bs.len() {
+                src_bs[idx].get()
+            } else {
+                0
+            };
+            dst_bs[i].set(b);
+        }
+        v8::Uint8Array::new(scope, fresh_ab, 0, bytes_filled)
+    } else {
+        v8::Uint8Array::new(scope, ab, byte_offset, bytes_filled)
+    };
+    let Some(u8v) = u8v else {
+        return;
+    };
+    let chunk: Local<v8::Value> = u8v.into();
+    if idx_arr(scope, rec, 21).is_some_and(|q| q.length() > 0)
+        && try_fill_byob_from_enqueue(scope, global, rec, chunk)
+    {
+        return;
+    }
+    if let Some(pending) = idx_arr(scope, rec, 6) {
+        if pending.length() > 0 {
+            if let Some(w) =
+                crate::webidl::core::v8_util::arr_shift_own(scope, pending).and_then(as_arr)
+            {
+                settle_pending_read_ok(scope, w, chunk, false);
+                return;
+            }
+        }
+    }
+    if let Some(q) = idx_arr(scope, rec, 1) {
+        let len = q.length();
+        q.set_index(scope, len, chunk);
+        if let Some(qs) = idx_arr(scope, rec, 14) {
+            qs.set_index(
+                scope,
+                len,
+                v8::Number::new(scope, bytes_filled as f64).into(),
+            );
+        }
+        let cur_tot = idx_f64(scope, rec, 15).unwrap_or(0.0);
+        rec.set_index(
+            scope,
+            15,
+            v8::Number::new(scope, cur_tot + bytes_filled as f64).into(),
+        );
+    }
+}
+
 fn commit_pull_into_descriptor(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -154,6 +228,12 @@ fn commit_pull_into_descriptor(
     done: bool,
 ) {
     let reader_type = idx_i32(scope, desc, 9).unwrap_or(0);
+    if reader_type == 2 {
+        if !done {
+            deliver_detached_pull_into(scope, global, rec, desc, false);
+        }
+        return;
+    }
     let Some(ab) = desc
         .get_index(scope, 0)
         .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
@@ -256,12 +336,26 @@ pub(crate) fn try_fill_byob_from_enqueue(
             throw_type_error(scope, "Cannot enqueue when BYOB request buffer is detached");
             return true;
         }
-        if idx_i32(scope, first_desc, 9).unwrap_or(0) == 1 {
+        let rtype = idx_i32(scope, first_desc, 9).unwrap_or(0);
+        if rtype == 1 {
             // WHATWG ReadableByteStreamControllerEnqueue: discard autoAllocate descriptor
             // so caller's chunk is delivered directly without copying into the larger buffer.
             invalidate_byob_request(scope, rec);
             let _ = crate::webidl::core::v8_util::arr_shift_own(scope, byob_q);
             return false;
+        }
+        if rtype == 2 {
+            // Released-reader pull-into descriptor: shift it, deliver any previously
+            // filled bytes first, then let subsequent BYOB descriptors or default
+            // reader / queue handle the newly enqueued chunk.
+            invalidate_byob_request(scope, rec);
+            let _ = crate::webidl::core::v8_util::arr_shift_own(scope, byob_q);
+            if idx_u32(scope, first_desc, 4).unwrap_or(0) > 0 {
+                deliver_detached_pull_into(scope, global, rec, first_desc, true);
+            }
+            if byob_q.length() == 0 {
+                return false;
+            }
         }
     }
     let Ok(abv) = Local::<v8::ArrayBufferView>::try_from(chunk) else {
@@ -277,12 +371,22 @@ pub(crate) fn try_fill_byob_from_enqueue(
         let Some(desc) = idx_arr(scope, byob_q, 0) else {
             break;
         };
-        let Some(ab) = desc
+        let Some(orig_ab) = desc
             .get_index(scope, 0)
             .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
         else {
             let _ = crate::webidl::core::v8_util::arr_shift_own(scope, byob_q);
             continue;
+        };
+        let ab = match transfer_array_buffer(scope, orig_ab) {
+            Ok(tab) => {
+                desc.set_index(scope, 0, tab.into());
+                tab
+            }
+            Err(ex) => {
+                scope.throw_exception(ex);
+                return true;
+            }
         };
         let byte_offset = idx_u32(scope, desc, 2).unwrap_or(0) as usize;
         let byte_length = idx_u32(scope, desc, 3).unwrap_or(0) as usize;
@@ -939,11 +1043,14 @@ webidl_cb!(fn cb_byob_req_method(scope, args) -> Option<()> {
             return None;
         }
         let bw = num.trunc() as usize;
-        if desc
+        let Some(orig_ab) = desc
             .get_index(scope, 0)
             .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
-            .is_some_and(|b| b.was_detached())
-        {
+        else {
+            throw_type_error(scope, "BYOB request view buffer is detached");
+            return None;
+        };
+        if orig_ab.was_detached() {
             throw_type_error(scope, "BYOB request view buffer is detached");
             return None;
         }
@@ -962,17 +1069,31 @@ webidl_cb!(fn cb_byob_req_method(scope, args) -> Option<()> {
             scope.throw_exception(err);
             return None;
         }
+        let transferred = match transfer_array_buffer(scope, orig_ab) {
+            Ok(b) => b,
+            Err(ex) => {
+                scope.throw_exception(ex);
+                return None;
+            }
+        };
         invalidate_byob_request(scope, rec);
+        desc.set_index(scope, 0, transferred.into());
         let new_filled = filled + bw;
         desc.set_index(
             scope,
             4,
             v8::Integer::new_from_unsigned(scope, new_filled as u32).into(),
         );
+        let reader_type = idx_i32(scope, desc, 9).unwrap_or(0);
         if is_closed {
             let _ = crate::webidl::core::v8_util::arr_shift_own(scope, byob_q);
-            commit_pull_into_descriptor(scope, global, rec, desc, true);
+            if reader_type != 2 {
+                commit_pull_into_descriptor(scope, global, rec, desc, true);
+            }
             settle_pending_byob_on_close(scope, global, rec);
+        } else if reader_type == 2 {
+            let _ = crate::webidl::core::v8_util::arr_shift_own(scope, byob_q);
+            deliver_detached_pull_into(scope, global, rec, desc, false);
         } else if new_filled >= min_fill {
             let _ = crate::webidl::core::v8_util::arr_shift_own(scope, byob_q);
             commit_pull_into_descriptor(scope, global, rec, desc, false);
@@ -1055,10 +1176,16 @@ webidl_cb!(fn cb_byob_req_method(scope, args) -> Option<()> {
             4,
             v8::Integer::new_from_unsigned(scope, new_filled as u32).into(),
         );
+        let reader_type = idx_i32(scope, desc, 9).unwrap_or(0);
         if is_closed {
             let _ = crate::webidl::core::v8_util::arr_shift_own(scope, byob_q);
-            commit_pull_into_descriptor(scope, global, rec, desc, true);
+            if reader_type != 2 {
+                commit_pull_into_descriptor(scope, global, rec, desc, true);
+            }
             settle_pending_byob_on_close(scope, global, rec);
+        } else if reader_type == 2 {
+            let _ = crate::webidl::core::v8_util::arr_shift_own(scope, byob_q);
+            deliver_detached_pull_into(scope, global, rec, desc, false);
         } else if new_filled >= min_fill {
             let _ = crate::webidl::core::v8_util::arr_shift_own(scope, byob_q);
             commit_pull_into_descriptor(scope, global, rec, desc, false);
@@ -1085,8 +1212,9 @@ webidl_cb!(fn cb_byob_reader_ctor(scope, args, mut rv) -> Option<()> {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let stream_val = args.get(0);
-    let is_rs = prop_obj(scope, global, "ReadableStream")
-        .is_some_and(|c| c.is_function() && is_instance_of_ctor(scope, stream_val, c));
+    let is_rs = as_obj(stream_val)
+        .and_then(|s| rs_rec_priv(scope, s))
+        .is_some();
     if !is_rs {
         throw_type_error(
             scope,
@@ -1122,7 +1250,8 @@ webidl_cb!(fn cb_byob_reader_ctor(scope, args, mut rv) -> Option<()> {
 
 pub(crate) fn install_byob_interfaces<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    host_global: Local<'_, v8::Object>,
+    target_global: Local<'_, v8::Object>,
     slot: i32,
     slot_v: Local<'s, v8::Value>,
     undef: Local<'s, v8::Value>,
@@ -1135,9 +1264,9 @@ pub(crate) fn install_byob_interfaces<'s>(
                     data: Local<'s, v8::Value>| {
         let ctor = mk_ctor(sc, cb, name, len, data);
         let proto = prop_obj(sc, ctor.into(), "prototype").unwrap();
-        super::streams_qs::seal_ctor_proto(sc, global, ctor.into());
-        set_prop(sc, global, name, ctor.into());
-        let _ = call_global(sc, global, "_markNativeProto", &[proto.into()]);
+        super::streams_qs::seal_ctor_proto(sc, target_global, ctor.into());
+        set_prop(sc, target_global, name, ctor.into());
+        let _ = call_global(sc, host_global, "_markNativeProto", &[proto.into()]);
         proto
     };
 

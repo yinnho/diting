@@ -529,11 +529,13 @@ webidl_cb!(fn cb_as_signal_abort_ext(scope, global, args) {
         scan_idx += 1;
     }
 
+    crate::webidl::fetch::abort_sse::run_abort_steps(scope, this);
     if !run_signal_abort_algos(scope, this, reason) {
         return;
     }
     dispatch_trusted_abort_ev(scope, global, this);
     for dep in deps_to_fire {
+        crate::webidl::fetch::abort_sse::run_abort_steps(scope, dep);
         if !run_signal_abort_algos(scope, dep, reason) {
             return;
         }

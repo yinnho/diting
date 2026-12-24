@@ -20,6 +20,7 @@
 mod decode;
 mod encode;
 mod extra;
+pub(crate) mod stream_transfer;
 
 use std::sync::Arc;
 use v8::Local;
@@ -238,6 +239,12 @@ pub enum WireNode {
     /// Cross-Isolate transferred `ReadableStream` backed by an internal
     /// [`CrossThreadPortEndpoint`] in [`WirePayload::stream_ports`].
     TransferredReadableStream(usize),
+    /// Cross-Isolate transferred `WritableStream` backed by an internal
+    /// [`CrossThreadPortEndpoint`] in [`WirePayload::stream_ports`].
+    TransferredWritableStream(usize),
+    /// Cross-Isolate transferred `TransformStream` backed by two internal
+    /// [`CrossThreadPortEndpoint`]s `(readable_port_idx, writable_port_idx)`.
+    TransferredTransformStream(usize, usize),
     /// In-realm opaque object reference (only produced by
     /// [`clone_in_realm_with_transfer_ports`] for same-realm `SharedArrayBuffer`,
     /// SAB-backed views, transferred `ReadableStream`, same-realm `MessagePort`,
@@ -398,7 +405,37 @@ pub(crate) fn clone_in_realm_with_transfer_ports<'s>(
     transfer_or_opts: Option<Local<'s, v8::Value>>,
     allow_seq: bool,
 ) -> Option<(Local<'s, v8::Value>, Local<'s, v8::Array>)> {
-    encode::clone_in_realm_impl(scope, global, value, transfer_or_opts, allow_seq)
+    encode::clone_in_realm_with_options_impl(
+        scope,
+        global,
+        value,
+        transfer_or_opts,
+        allow_seq,
+        None,
+    )
+    .map(|(v, p, _)| (v, p))
+}
+
+/// Same-isolate structured clone that also accepts a destination window
+/// (`target_win`, e.g. for `iframe.contentWindow.postMessage` or
+/// `MessagePort.postMessage`) and reports whether the cloned graph contained
+/// a `WebAssembly.Module` (for cross-site `messageerror` enforcement).
+pub(crate) fn clone_in_realm_with_options<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    value: Local<'s, v8::Value>,
+    transfer_or_opts: Option<Local<'s, v8::Value>>,
+    allow_seq: bool,
+    target_win: Option<Local<'_, v8::Object>>,
+) -> Option<(Local<'s, v8::Value>, Local<'s, v8::Array>, bool)> {
+    encode::clone_in_realm_with_options_impl(
+        scope,
+        global,
+        value,
+        transfer_or_opts,
+        allow_seq,
+        target_win,
+    )
 }
 
 /// Serialize a live JS value into a cycle-safe [`WirePayload`] for IndexedDB

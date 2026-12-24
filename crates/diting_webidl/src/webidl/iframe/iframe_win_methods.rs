@@ -98,13 +98,15 @@ webidl_cb!(pub(super) fn cb_iframe_win_method(scope, global, args, mut rv) {
             let (clone_res, clone_err) = {
                 v8::tc_scope!(let tc, scope);
                 let out = if !transfer_arg.is_undefined() {
-                    crate::webidl::worker::clone_worker::structured_clone_with_transfer_ports(
+                    crate::worker_wire::clone_in_realm_with_options(
                         tc,
                         global,
                         data,
                         Some(transfer_arg),
                         true,
+                        Some(this),
                     )
+                    .map(|(v, p, _)| (v, p))
                 } else {
                     crate::webidl::worker::clone_worker::structured_clone_value(tc, global, data)
                         .map(|cloned| (cloned, v8::Array::new(tc, 0)))

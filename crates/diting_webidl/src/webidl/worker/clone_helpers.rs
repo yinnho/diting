@@ -4,9 +4,9 @@
 //! All structured-clone graph walking lives in [`crate::worker_wire`].
 
 use crate::webidl::core::v8_helpers::rv_opt;
-use crate::webidl::core::v8_util::{as_fn, as_obj, prop_bool, webidl_cb};
+use crate::webidl::core::v8_util::{as_fn, as_obj, webidl_cb};
 use crate::webidl::dom::dom_wrap_sel::mk_fn;
-use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop};
+use crate::webidl::fetch::blob_form::{get_prop, set_prop};
 use v8::{self, Local};
 
 const PRIV_SC_INTRINSICS: &str = "diting:sc_intrinsics";
@@ -107,69 +107,6 @@ pub(crate) fn neuter_offscreen_canvas(
     let z = v8::Integer::new(scope, 0);
     set_prop(scope, src, "width", z.into());
     set_prop(scope, src, "height", z.into());
-}
-
-webidl_cb!(fn cb_transfer_rs_on_read(scope, args) -> Option<()> {
-    let ctrl = as_obj(args.data())?;
-    let r = args.get(0);
-    if let Some(ro) = as_obj(r) {
-        if prop_bool(scope, ro, "done") {
-            let _ = call_method(scope, ctrl, "close", &[]);
-            return None;
-        }
-        let val = get_prop(scope, ro, "value").unwrap_or_else(|| v8::undefined(scope).into());
-        let _ = call_method(scope, ctrl, "enqueue", &[val]);
-    } else {
-        let undef: Local<v8::Value> = v8::undefined(scope).into();
-        let _ = call_method(scope, ctrl, "enqueue", &[undef]);
-    }
-});
-
-webidl_cb!(fn cb_transfer_rs_on_err(scope, args) -> Option<()> {
-    let ctrl = as_obj(args.data())?;
-    let err = args.get(0);
-    let _ = call_method(scope, ctrl, "error", &[err]);
-});
-
-webidl_cb!(fn cb_transfer_rs_pull(scope, args, mut rv) -> Option<()> {
-    let reader = as_obj(args.data())?;
-    let ctrl = args.get(0);
-    let prom = call_method(scope, reader, "read", &[])?;
-    if let Some(po) = as_obj(prom) {
-        let on_ok = mk_fn(scope, cb_transfer_rs_on_read, "", 1, ctrl);
-        let on_err = mk_fn(scope, cb_transfer_rs_on_err, "", 1, ctrl);
-        if let Some(chained) = call_method(scope, po, "then", &[on_ok.into(), on_err.into()]) {
-            rv.set(chained);
-            return None;
-        }
-    }
-    rv.set(prom);
-});
-
-webidl_cb!(fn cb_transfer_rs_cancel(scope, args, mut rv) -> Option<()> {
-    let reader = as_obj(args.data())?;
-    let res = if args.length() > 0 {
-        let reason = args.get(0);
-        call_method(scope, reader, "cancel", &[reason])
-    } else {
-        call_method(scope, reader, "cancel", &[])
-    };
-    rv_opt(&mut rv, res);
-});
-
-pub(crate) fn transfer_readable_stream<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    src: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    let rs_ctor = sc_intrinsic_fn(scope, global, "ReadableStream")?;
-    let reader = call_method(scope, src, "getReader", &[]).and_then(as_obj)?;
-    let source = v8::Object::new(scope);
-    let pull_f = mk_fn(scope, cb_transfer_rs_pull, "pull", 1, reader.into());
-    let cancel_f = mk_fn(scope, cb_transfer_rs_cancel, "cancel", 1, reader.into());
-    set_prop(scope, source, "pull", pull_f.into());
-    set_prop(scope, source, "cancel", cancel_f.into());
-    rs_ctor.new_instance(scope, &[source.into()])
 }
 
 pub(crate) fn structured_clone_value<'s>(

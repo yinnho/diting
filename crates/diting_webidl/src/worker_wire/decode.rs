@@ -404,7 +404,15 @@ fn decode_leaf_node<'s>(
         }
         WireNode::DomException { name, message } => {
             let msg_str = String::from_utf16_lossy(message);
-            new_dom_exception(scope, &msg_str, name)
+            if let Some(ctor) = get_ctor(scope, global, "DOMException") {
+                let mv = v8_str(scope, &msg_str);
+                let nv = v8_str(scope, name);
+                ctor.new_instance(scope, &[mv.into(), nv.into()])
+                    .map(Into::into)
+                    .unwrap_or_else(|| new_dom_exception(scope, &msg_str, name))
+            } else {
+                new_dom_exception(scope, &msg_str, name)
+            }
         }
         WireNode::OpfsHandle { origin, path, kind } => {
             opfs::mint_opfs_handle_value(scope, global, origin, path, kind)?
@@ -412,7 +420,21 @@ fn decode_leaf_node<'s>(
         WireNode::TransferredPort(port_idx) => (*rx_ports.get(*port_idx)?).into(),
         WireNode::TransferredReadableStream(rs_idx) => {
             let rx_p = *rx_stream_ports.get(*rs_idx)?;
-            super::extra::materialize_transferred_readable_stream(scope, global, rx_p)?.into()
+            super::stream_transfer::setup_cross_realm_transform_readable(scope, global, rx_p)?
+                .into()
+        }
+        WireNode::TransferredWritableStream(ws_idx) => {
+            let rx_p = *rx_stream_ports.get(*ws_idx)?;
+            super::stream_transfer::setup_cross_realm_transform_writable(scope, global, rx_p)?
+                .into()
+        }
+        WireNode::TransferredTransformStream(r_idx, w_idx) => {
+            let rx_r = *rx_stream_ports.get(*r_idx)?;
+            let rx_w = *rx_stream_ports.get(*w_idx)?;
+            super::stream_transfer::materialize_transferred_transform_stream(
+                scope, global, rx_r, rx_w,
+            )?
+            .into()
         }
         WireNode::InRealmOpaque(slot_idx) => *opaque.get(*slot_idx)?,
         _ => return None,

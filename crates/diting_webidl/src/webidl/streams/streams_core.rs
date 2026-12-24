@@ -74,6 +74,19 @@ fn streams_slot_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::
     v8::Private::for_api(scope, Some(k))
 }
 
+fn intrinsic_rs_ctor_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = v8_str(scope, "diting:intrinsic_rs_ctor");
+    v8::Private::for_api(scope, Some(k))
+}
+
+pub(crate) fn streams_slot_of(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<i32> {
+    let pk = streams_slot_priv_key(scope);
+    global.get_private(scope, pk)?.int32_value(scope)
+}
+
 pub(crate) fn rs_tee_clone_branch2<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -109,6 +122,58 @@ pub(crate) fn attach_tee_closed_watcher(
     }
 }
 
+/// Capture the constructing incumbent window for a `ReadableStream`,
+/// `WritableStream`, or `TransformStream` so later callbacks (`pull`, `cancel`,
+/// `size`, `write`, `close`, `abort`, `transform`, `flush`) execute with the
+/// constructing incumbent settings object (HTML §8.1.7.1 / Streams callback incumbent).
+/// Returns an `_IframeWindow` if constructed from an iframe, or `top_global`
+/// as an explicit sentinel when constructed from the top-level window.
+pub(crate) fn capture_stream_incumbent<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Local<'s, v8::Value> {
+    let top_g = crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+        .unwrap_or_else(|| Local::new(scope, global));
+    if let Some(inc) = crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, top_g) {
+        return inc.into();
+    }
+    if let Some(win) = crate::webidl::iframe::iframe_context::win_for_child_global(scope, global) {
+        return win.into();
+    }
+    top_g.into()
+}
+
+pub(crate) type SavedStreamIncumbent<'s> = (
+    Local<'s, v8::Object>,
+    (Local<'s, v8::Value>, Local<'s, v8::Value>),
+);
+
+pub(crate) fn swap_stream_incumbent<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    stored: Option<Local<'_, v8::Value>>,
+) -> Option<SavedStreamIncumbent<'s>> {
+    let v = stored.filter(|v| !v.is_null_or_undefined())?;
+    let top_g = crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+        .unwrap_or_else(|| Local::new(scope, global));
+    let next: Local<v8::Value> = if v.strict_equals(top_g.into()) {
+        v8::undefined(scope).into()
+    } else {
+        v
+    };
+    let saved = crate::webidl::iframe::iframe_nav::swap_incumbent_window(scope, top_g, next);
+    Some((top_g, saved))
+}
+
+pub(crate) fn restore_stream_incumbent(
+    scope: &mut v8::PinScope<'_, '_>,
+    saved: Option<SavedStreamIncumbent<'_>>,
+) {
+    if let Some((top_g, prev)) = saved {
+        crate::webidl::iframe::iframe_nav::restore_incumbent_window(scope, top_g, prev);
+    }
+}
+
 fn rs_tee_inner<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -117,7 +182,12 @@ fn rs_tee_inner<'s>(
     rec: Local<'_, v8::Array>,
     clone_branch2: bool,
 ) -> Option<Local<'s, v8::Array>> {
-    let rs_ctor = st_ctor(scope, global, slot, 3)?;
+    let realm_g = idx_obj(scope, rec, 24).unwrap_or_else(|| Local::new(scope, global));
+    let rs_ctor_pk = intrinsic_rs_ctor_priv_key(scope);
+    let rs_ctor = realm_g
+        .get_private(scope, rs_ctor_pk)
+        .and_then(as_fn)
+        .or_else(|| st_ctor(scope, global, slot, 3))?;
     let is_byte = idx_bool(scope, rec, 11);
     let reader = rs_create_reader(scope, global, slot, this, rec, false)?;
     let cbox = super::streams_ts::mk_resolver_box(scope)?;
@@ -216,12 +286,21 @@ use crate::webidl::core::v8_util::{
 
 pub(crate) const PRIV_RS_AUX: &[u8] = b"diting#rs_aux";
 pub(crate) const PRIV_WS_REC: &[u8] = b"diting#ws_rec";
+pub(crate) const PRIV_TS_PAIR: &[u8] = b"diting#ts_pair";
 
 pub(crate) fn ws_stream_rec<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     stream: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
     priv_get(scope, stream, PRIV_WS_REC).and_then(as_arr)
+}
+
+pub(crate) fn ts_pair_of<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    stream: Local<'_, v8::Object>,
+) -> Option<(Local<'s, v8::Object>, Local<'s, v8::Object>)> {
+    let pair = priv_get(scope, stream, PRIV_TS_PAIR).and_then(as_arr)?;
+    Some((idx_obj(scope, pair, 0)?, idx_obj(scope, pair, 1)?))
 }
 
 pub(crate) fn st_ctor<'s>(
@@ -367,13 +446,24 @@ pub(crate) fn ctrl_enqueue_impl<'s>(
         }
     }
     if let Some(q) = idx_arr(scope, rec, 1) {
-        let sfn = idx_fn(scope, rec, 13);
-        let chunk_sz = match compute_chunk_size(scope, sfn, chunk) {
-            Ok(sz) => sz,
-            Err(ex) => {
-                ctrl_error_impl(scope, rec, ex);
-                scope.throw_exception(ex);
-                return;
+        let chunk_sz = if idx_bool(scope, rec, 11) {
+            Local::<v8::ArrayBufferView>::try_from(chunk)
+                .map(|v| v.byte_length() as f64)
+                .unwrap_or(0.0)
+        } else {
+            let sfn = idx_fn(scope, rec, 13);
+            let cur_g = scope.get_current_context().global(scope);
+            let inc_v = rec.get_index(scope, 25);
+            let saved_inc = swap_stream_incumbent(scope, cur_g, inc_v);
+            let sz_res = compute_chunk_size(scope, sfn, chunk);
+            restore_stream_incumbent(scope, saved_inc);
+            match sz_res {
+                Ok(sz) => sz,
+                Err(ex) => {
+                    ctrl_error_impl(scope, rec, ex);
+                    scope.throw_exception(ex);
+                    return;
+                }
             }
         };
         // WHATWG Streams §4.2.5 step 10: after size(chunk), only abort enqueue
@@ -434,21 +524,29 @@ pub(crate) fn rs_pull_if_needed(
     rec.set_index(scope, 5, tv.into());
     rec.set_index(scope, 9, fv.into());
 
-    let (pull_ret, caught) = {
+    let inc_v = rec.get_index(scope, 25);
+    let saved_inc = swap_stream_incumbent(scope, _global, inc_v);
+    let (pull_ret, caught, terminating) = {
         v8::tc_scope!(let tc, scope);
         let ret = if let (Some(src), Some(ctrl)) = (rec.get_index(tc, 0), rec.get_index(tc, 7)) {
             pfn.call(tc, src, &[ctrl])
         } else {
             None
         };
-        if tc.has_caught() {
+        if tc.is_execution_terminating() || !tc.can_continue() {
+            (None, None, true)
+        } else if tc.has_caught() {
             let ex = tc.exception();
             tc.reset();
-            (None, ex)
+            (None, ex, false)
         } else {
-            (ret, None)
+            (ret, None, false)
         }
     };
+    restore_stream_incumbent(scope, saved_inc);
+    if terminating {
+        return;
+    }
     if let Some(e) = caught {
         rec.set_index(scope, 5, fv.into());
         rec.set_index(scope, 9, fv.into());
@@ -496,7 +594,11 @@ webidl_cb!(pub(crate) fn cb_stream_runtime_cb(scope, global, args, mut rv) -> Op
         1 => {
             let rec = idx_arr(scope, ctx, 1)?;
             if let (Some(src), Some(ctrl)) = (idx_obj(scope, rec, 0), rec.get_index(scope, 7)) {
-                rv_opt(&mut rv, call_method(scope, src, "pull", &[ctrl]));
+                let inc_v = rec.get_index(scope, 25);
+                let saved_inc = swap_stream_incumbent(scope, global, inc_v);
+                let res = call_method(scope, src, "pull", &[ctrl]);
+                restore_stream_incumbent(scope, saved_inc);
+                rv_opt(&mut rv, res);
             }
         }
         2 => {
@@ -713,7 +815,7 @@ webidl_cb!(fn cb_rs_ctor(scope, args, mut rv) -> Option<()> {
         let bt = v8::Boolean::new(scope, true);
         crate::webidl::html::htmlelem_core::def_own_hidden(scope, ctrl, "_isByteCtrl", bt.into());
     }
-    let rec = v8::Array::new(scope, 24);
+    let rec = v8::Array::new(scope, 26);
     let q = v8::Array::new(scope, 0);
     let qs = v8::Array::new(scope, 0);
     let fv = v8::Boolean::new(scope, false);
@@ -721,6 +823,7 @@ webidl_cb!(fn cb_rs_ctor(scope, args, mut rv) -> Option<()> {
     let pend = v8::Array::new(scope, 0);
     let pend_byob = v8::Array::new(scope, 0);
     let size_fn: Local<v8::Value> = size_opt.map(Into::into).unwrap_or_else(|| nv.into());
+    let inc_win = capture_stream_incumbent(scope, global);
     rec.set_index(scope, 0, source.into());
     rec.set_index(scope, 1, q.into());
     rec.set_index(scope, 2, fv.into());
@@ -762,6 +865,8 @@ webidl_cb!(fn cb_rs_ctor(scope, args, mut rv) -> Option<()> {
             .unwrap_or_else(|| nv.into()),
     );
     rec.set_index(scope, 23, nv.into());
+    rec.set_index(scope, 24, global.into());
+    rec.set_index(scope, 25, inc_win);
     let pk = rs_rec_priv_key(scope);
     let _ = this.set_private(scope, pk, rec.into());
     priv_set(scope, ctrl, PRIV_RS_AUX, this.into());
@@ -832,8 +937,9 @@ pub(crate) fn rs_create_reader<'s>(
     } else {
         "ReadableStreamDefaultReader"
     };
+    let realm_g = idx_obj(scope, rec, 24).unwrap_or_else(|| Local::new(scope, global));
     if let Some(p) =
-        prop_obj(scope, global, ctor_name).and_then(|c| get_prop(scope, c, "prototype"))
+        prop_obj(scope, realm_g, ctor_name).and_then(|c| get_prop(scope, c, "prototype"))
     {
         reader.set_prototype(scope, p);
     }
@@ -1045,6 +1151,14 @@ webidl_cb!(fn cb_rs_method(scope, args, mut rv) -> Option<()> {
 });
 
 pub fn install_streams(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+    install_streams_on(scope, global, global);
+}
+
+pub(crate) fn install_streams_on(
+    scope: &mut v8::PinScope<'_, '_>,
+    host_global: Local<'_, v8::Object>,
+    target_global: Local<'_, v8::Object>,
+) {
     let state = v8::Array::new(scope, 7);
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     let async_iter_proto = create_rs_async_iter_proto(scope);
@@ -1055,12 +1169,16 @@ pub fn install_streams(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::O
     state.set_index(scope, 4, undef);
     state.set_index(scope, 5, undef);
     state.set_index(scope, 6, async_iter_proto.into());
-    let slot = alloc_patch_slot(scope, global, state.into());
+    let slot = alloc_patch_slot(scope, target_global, state.into());
     let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();
     let slot_pk = streams_slot_priv_key(scope);
-    let _ = global.set_private(scope, slot_pk, slot_v);
+    let _ = target_global.set_private(scope, slot_pk, slot_v);
 
-    if get_prop(scope, global, "ReadableStream").is_none_or(|v| v.is_undefined()) {
+    let rsk = v8_str(scope, "ReadableStream");
+    if !target_global
+        .has_own_property(scope, rsk.into())
+        .unwrap_or(false)
+    {
         let ctor = mk_ctor(scope, cb_rs_ctor, "ReadableStream", 0, slot_v);
         let from_fn = mk_fn(scope, cb_rs_from, "from", 1, slot_v);
         set_prop(scope, ctor.into(), "from", from_fn.into());
@@ -1082,7 +1200,7 @@ pub fn install_streams(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::O
                 values_fn = Some(f);
             }
         }
-        if let (Some(vf), Some(oc)) = (values_fn, prop_obj(scope, global, "Object")) {
+        if let (Some(vf), Some(oc)) = (values_fn, prop_obj(scope, target_global, "Object")) {
             let sym = v8::Symbol::get_async_iterator(scope);
             let desc = v8::Object::new(scope);
             let tv = v8::Boolean::new(scope, true);
@@ -1099,8 +1217,10 @@ pub fn install_streams(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::O
             );
         }
         state.set_index(scope, 3, ctor.into());
-        seal_ctor_proto(scope, global, ctor.into());
-        set_prop(scope, global, "ReadableStream", ctor.into());
+        let rs_ctor_pk = intrinsic_rs_ctor_priv_key(scope);
+        let _ = target_global.set_private(scope, rs_ctor_pk, ctor.into());
+        seal_ctor_proto(scope, target_global, ctor.into());
+        set_prop(scope, target_global, "ReadableStream", ctor.into());
     }
 
     // ReadableStreamDefaultController
@@ -1126,14 +1246,14 @@ pub fn install_streams(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::O
             let f = mk_fn(scope, cb_rs_ctrl_method, name, len, d);
             set_prop(scope, proto, name, f.into());
         }
-        seal_ctor_proto(scope, global, ctor.into());
+        seal_ctor_proto(scope, target_global, ctor.into());
         set_prop(
             scope,
-            global,
+            target_global,
             "ReadableStreamDefaultController",
             ctor.into(),
         );
-        let _ = call_global(scope, global, "_markNativeProto", &[proto.into()]);
+        let _ = call_global(scope, host_global, "_markNativeProto", &[proto.into()]);
     }
 
     // ReadableStreamDefaultReader
@@ -1159,12 +1279,25 @@ pub fn install_streams(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::O
             None,
             Some(slot_v),
         );
-        seal_ctor_proto(scope, global, ctor.into());
-        set_prop(scope, global, "ReadableStreamDefaultReader", ctor.into());
-        let _ = call_global(scope, global, "_markNativeProto", &[proto.into()]);
+        seal_ctor_proto(scope, target_global, ctor.into());
+        set_prop(
+            scope,
+            target_global,
+            "ReadableStreamDefaultReader",
+            ctor.into(),
+        );
+        let _ = call_global(scope, host_global, "_markNativeProto", &[proto.into()]);
     }
 
-    install_byob_interfaces(scope, global, slot, slot_v, undef, cb_rs_reader_method);
-    install_writable_transform(scope, global, slot, slot_v, undef);
-    install_queuing_strategies_on(scope, global, global);
+    install_byob_interfaces(
+        scope,
+        host_global,
+        target_global,
+        slot,
+        slot_v,
+        undef,
+        cb_rs_reader_method,
+    );
+    install_writable_transform(scope, host_global, target_global, slot, slot_v, undef);
+    install_queuing_strategies_on(scope, host_global, target_global);
 }

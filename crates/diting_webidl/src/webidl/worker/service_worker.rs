@@ -634,25 +634,55 @@ webidl_cb!(fn cb_sw_reg_method(scope, global, args, mut rv) -> Option<()> {
         2 | 3 => {
             let msg = args.get(0);
             let tx_opt = (args.length() >= 2 && !args.get(1).is_undefined()).then(|| args.get(1));
-            let (cloned, ports_arr) = super::clone_worker::structured_clone_with_transfer_ports(
-                    scope, global, msg, tx_opt, true,
-                )?;
+            let target_win = if op == 3 {
+                prop_obj(scope, args.this(), "__ditingClientWin")
+            } else {
+                None
+            };
+            let (cloned, ports_arr, _) = crate::worker_wire::clone_in_realm_with_options(
+                scope, global, msg, tx_opt, true, target_win,
+            )?;
             let origin_str = if op == 2 {
-                doc_href_and_origin(scope, global).1
+                let inc_w =
+                    crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global);
+                if inc_w.is_some() {
+                    crate::webidl::iframe::iframe_nav::window_origin(scope, global, inc_w, "null")
+                } else {
+                    doc_href_and_origin(scope, global).1
+                }
             } else {
                 let su = idx_str_lossy(scope, entry, RE_SCRIPT_URL).unwrap_or_default();
                 url_origin(scope, global, &su)
             };
             let origin_v = v8_str(scope, &origin_str);
             let dir_v = v8::Integer::new(scope, if op == 2 { 0 } else { 1 });
-            let tctx = v8::Array::new(scope, 6);
+            let tctx = v8::Array::new(scope, 9);
             tctx.set_index(scope, 0, dir_v.into());
             tctx.set_index(scope, 1, entry.into());
             tctx.set_index(scope, 2, cloned);
             tctx.set_index(scope, 3, ports_arr.into());
             tctx.set_index(scope, 4, origin_v.into());
-            if let Some(target_swc) = prop_obj(scope, args.this(), "__ditingClientSwc") {
-                tctx.set_index(scope, 5, target_swc.into());
+            if op == 3 {
+                if let Some(target_swc) = prop_obj(scope, args.this(), "__ditingClientSwc") {
+                    tctx.set_index(scope, 5, target_swc.into());
+                }
+            } else if let Some(inc_w) =
+                crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global)
+            {
+                let swc = prop_obj(scope, inc_w, "_swContainer").or_else(|| {
+                    prop_obj(scope, inc_w, "navigator")
+                        .and_then(|n| prop_obj(scope, n, "serviceWorker"))
+                });
+                if let Some(c) = swc {
+                    tctx.set_index(scope, 5, c.into());
+                }
+                if let Some(cid) = get_prop(scope, inc_w, "_swClientId").filter(|v| v.is_string()) {
+                    tctx.set_index(scope, 6, cid);
+                }
+                if let Some(href) = get_prop(scope, inc_w, "_url").filter(|v| v.is_string()) {
+                    tctx.set_index(scope, 7, href);
+                }
+                tctx.set_index(scope, 8, inc_w.into());
             }
             if let Some(tfn) = make_native_fn(scope, cb_sw_post_msg_task, "", 0, Some(tctx.into()))
             {
@@ -669,6 +699,7 @@ webidl_cb!(fn cb_sw_reg_method(scope, global, args, mut rv) -> Option<()> {
     }
 });
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn make_sw_client_obj_for<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
@@ -677,6 +708,7 @@ pub(crate) fn make_sw_client_obj_for<'s>(
     doc_href: &str,
     frame_type: &str,
     target_swc: Option<Local<'s, v8::Object>>,
+    target_win: Option<Local<'s, v8::Object>>,
 ) -> Local<'s, v8::Object> {
     let cl = v8::Object::new(scope);
     let id_v = v8_str(scope, client_id);
@@ -693,6 +725,9 @@ pub(crate) fn make_sw_client_obj_for<'s>(
     set_prop(scope, cl, "focused", tr_v.into());
     if let Some(swc) = target_swc {
         def_own_val(scope, cl, "__ditingClientSwc", swc.into(), false);
+    }
+    if let Some(tw) = target_win {
+        def_own_val(scope, cl, "__ditingClientWin", tw.into(), false);
     }
     let f_post = mk_ctx_fn(scope, cb_sw_reg_method, "postMessage", 1, 3, entry.into());
     def_own_val(scope, cl, "postMessage", f_post.into(), true);
@@ -713,6 +748,7 @@ fn make_sw_client_obj<'s>(
         "client-document-1",
         doc_href,
         "top-level",
+        None,
         None,
     )
 }
@@ -737,8 +773,18 @@ webidl_cb!(fn cb_sw_post_msg_task(scope, global, args) -> Option<()> {
         // `ExtendableEvent` (carrying `waitUntil(p)`) plus `data`, `origin`,
         // `lastEventId`, `source` (Client), and `ports`.
         let (ev, _wait_arr) = make_extendable_event(scope, global, "message");
-        let (doc_href, _) = doc_href_and_origin(scope, global);
-        let source_obj = make_sw_client_obj(scope, global, entry, &doc_href);
+        let (top_href, _) = doc_href_and_origin(scope, global);
+        let target_swc = idx_obj(scope, tctx, 5);
+        let target_win = idx_obj(scope, tctx, 8);
+        let source_obj = if target_swc.is_some() {
+            let cid = idx_str_lossy(scope, tctx, 6).unwrap_or_else(|| "client-iframe-1".into());
+            let href = idx_str_lossy(scope, tctx, 7).unwrap_or(top_href);
+            make_sw_client_obj_for(
+                scope, global, entry, &cid, &href, "nested", target_swc, target_win,
+            )
+        } else {
+            make_sw_client_obj(scope, global, entry, &top_href)
+        };
         set_prop(scope, ev, "data", data);
         set_prop(scope, ev, "origin", origin_v);
         set_prop(scope, ev, "lastEventId", empty_id.into());

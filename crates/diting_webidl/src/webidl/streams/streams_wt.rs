@@ -8,7 +8,10 @@ use crate::webidl::core::v8_util::{
 };
 use v8::{self, FunctionCallbackArguments, Local};
 
-use super::streams_core::{cb_stream_runtime_cb, illegal_ctor_throw, ws_stream_rec, PRIV_WS_REC};
+use super::streams_core::{
+    capture_stream_incumbent, cb_stream_runtime_cb, illegal_ctor_throw, restore_stream_incumbent,
+    swap_stream_incumbent, ts_pair_of, ws_stream_rec, PRIV_WS_REC,
+};
 use super::streams_qs::{
     compute_chunk_size, convert_queuing_strategy_idl, extract_high_water_mark, null_proto_obj,
     p_reject_native, p_resolve_then2, p_then2, p_to_promise,
@@ -210,11 +213,23 @@ pub(crate) fn ws_finish_erroring(scope: &mut v8::PinScope<'_, '_>, ws_rec: Local
     if let Some(sink) = idx_obj(scope, ws_rec, 0) {
         let afn = cached_abort.or_else(|| prop_fn(scope, sink, "abort"));
         if let Some(f) = afn {
-            v8::tc_scope!(let tc, scope);
-            ret_v = f.call(tc, sink.into(), &[reason]);
-            if tc.has_caught() {
-                caught_err = tc.exception();
-                tc.reset();
+            let cur_g = scope.get_current_context().global(scope);
+            let inc_v = ws_rec.get_index(scope, 25);
+            let saved_inc = swap_stream_incumbent(scope, cur_g, inc_v);
+            let mut terminating = false;
+            {
+                v8::tc_scope!(let tc, scope);
+                ret_v = f.call(tc, sink.into(), &[reason]);
+                if tc.is_execution_terminating() || !tc.can_continue() {
+                    terminating = true;
+                } else if tc.has_caught() {
+                    caught_err = tc.exception();
+                    tc.reset();
+                }
+            }
+            restore_stream_incumbent(scope, saved_inc);
+            if terminating {
+                return;
             }
         }
     }
@@ -399,15 +414,27 @@ fn ws_advance_queue_if_needed(scope: &mut v8::PinScope<'_, '_>, ws_rec: Local<'_
             let ctrl = ws_rec
                 .get_index(scope, 2)
                 .unwrap_or_else(|| v8::undefined(scope).into());
-            v8::tc_scope!(let tc, scope);
-            ret_v = if is_close {
-                f.call(tc, sink.into(), &[])
-            } else {
-                f.call(tc, sink.into(), &[chunk, ctrl])
-            };
-            if tc.has_caught() {
-                caught_err = tc.exception();
-                tc.reset();
+            let cur_g = scope.get_current_context().global(scope);
+            let inc_v = ws_rec.get_index(scope, 25);
+            let saved_inc = swap_stream_incumbent(scope, cur_g, inc_v);
+            let mut terminating = false;
+            {
+                v8::tc_scope!(let tc, scope);
+                ret_v = if is_close {
+                    f.call(tc, sink.into(), &[])
+                } else {
+                    f.call(tc, sink.into(), &[chunk, ctrl])
+                };
+                if tc.is_execution_terminating() || !tc.can_continue() {
+                    terminating = true;
+                } else if tc.has_caught() {
+                    caught_err = tc.exception();
+                    tc.reset();
+                }
+            }
+            restore_stream_incumbent(scope, saved_inc);
+            if terminating {
+                return;
             }
         }
     }
@@ -491,7 +518,12 @@ fn enqueue_ws_op_inner<'s>(
 
     // Write path: run strategy.size() first, then re-check writer release & stream state.
     let sfn = idx_fn(scope, ws_rec, 7);
-    let chunk_sz = match compute_chunk_size(scope, sfn, chunk) {
+    let cur_g = scope.get_current_context().global(scope);
+    let inc_v = ws_rec.get_index(scope, 25);
+    let saved_inc = swap_stream_incumbent(scope, cur_g, inc_v);
+    let sz_res = compute_chunk_size(scope, sfn, chunk);
+    restore_stream_incumbent(scope, saved_inc);
+    let chunk_sz = match sz_res {
         Ok(sz) => sz,
         Err(e) => {
             ws_start_erroring(scope, ws_rec, e);
@@ -924,7 +956,8 @@ webidl_cb!(pub(crate) fn cb_ws_ctor(scope, args, mut rv) -> Option<()> {
                 && wf.get_script_line_number().is_none()
                 && wf.get_name(scope).to_rust_string_lossy(scope) == "write"
         });
-    let rec = v8::Array::new(scope, 25);
+    let rec = v8::Array::new(scope, 26);
+    let inc_win = capture_stream_incumbent(scope, global);
     let fv = v8::Boolean::new(scope, false);
     let tv = v8::Boolean::new(scope, true);
     let nv = v8::null(scope);
@@ -998,6 +1031,7 @@ webidl_cb!(pub(crate) fn cb_ws_ctor(scope, args, mut rv) -> Option<()> {
         24,
         v8::Boolean::new(scope, is_native_sync_write).into(),
     );
+    rec.set_index(scope, 25, inc_win);
     {
         let pk_s = v8_str(scope, "diting:ws_ctrl_rec");
         let pk = v8::Private::for_api(scope, Some(pk_s));
@@ -1096,13 +1130,24 @@ webidl_cb!(pub(crate) fn cb_ws_method(scope, args, mut rv) {
     }
 });
 
+webidl_cb!(fn cb_ts_child_prop_get(scope, args, mut rv) {
+    let idx = args.data().int32_value(scope).unwrap_or(0);
+    let Some((r, w)) = ts_pair_of(scope, args.this()) else {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    };
+    rv.set(if idx == 0 { r.into() } else { w.into() });
+});
+
 pub(crate) fn install_writable_transform<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    host_global: Local<'_, v8::Object>,
+    target_global: Local<'_, v8::Object>,
     slot: i32,
     slot_v: Local<'s, v8::Value>,
     undef: Local<'s, v8::Value>,
 ) {
+    let is_host = target_global.strict_equals(host_global.into());
     // WritableStreamDefaultController
     {
         let ctor = mk_ctor(
@@ -1118,38 +1163,46 @@ pub(crate) fn install_writable_transform<'s>(
         def_acc_data(scope, proto, "signal", cb_ws_ctrl_signal, None, None);
         set_prop(
             scope,
-            global,
+            target_global,
             "WritableStreamDefaultController",
             ctor.into(),
         );
-        super::streams_qs::seal_ctor_proto(scope, global, ctor.into());
-        let _ = call_global(scope, global, "_markNativeProto", &[proto.into()]);
+        super::streams_qs::seal_ctor_proto(scope, target_global, ctor.into());
+        let _ = call_global(scope, host_global, "_markNativeProto", &[proto.into()]);
     }
 
     // TransformStreamDefaultController prototype members
     {
-        let proto = prop_obj(scope, global, "TransformStreamDefaultController")
-            .and_then(|c| get_prop(scope, c, "prototype"))
-            .and_then(as_obj)
-            .unwrap_or_else(|| {
-                let ctor = mk_ctor(
-                    scope,
-                    cb_ws_ctrl_ctor,
-                    "TransformStreamDefaultController",
-                    0,
-                    undef,
-                );
-                let p = prop_obj(scope, ctor.into(), "prototype").unwrap();
-                super::streams_qs::seal_ctor_proto(scope, global, ctor.into());
-                set_prop(
-                    scope,
-                    global,
-                    "TransformStreamDefaultController",
-                    ctor.into(),
-                );
-                let _ = call_global(scope, global, "_markNativeProto", &[p.into()]);
-                p
-            });
+        let tdck = v8_str(scope, "TransformStreamDefaultController");
+        let has_own = target_global
+            .has_own_property(scope, tdck.into())
+            .unwrap_or(false);
+        let proto = if has_own {
+            prop_obj(scope, target_global, "TransformStreamDefaultController")
+                .and_then(|c| get_prop(scope, c, "prototype"))
+                .and_then(as_obj)
+        } else {
+            None
+        }
+        .unwrap_or_else(|| {
+            let ctor = mk_ctor(
+                scope,
+                cb_ws_ctrl_ctor,
+                "TransformStreamDefaultController",
+                0,
+                undef,
+            );
+            let p = prop_obj(scope, ctor.into(), "prototype").unwrap();
+            super::streams_qs::seal_ctor_proto(scope, target_global, ctor.into());
+            set_prop(
+                scope,
+                target_global,
+                "TransformStreamDefaultController",
+                ctor.into(),
+            );
+            let _ = call_global(scope, host_global, "_markNativeProto", &[p.into()]);
+            p
+        });
         let s8: Local<v8::Value> = v8::Integer::new(scope, 8).into();
         def_acc_data(
             scope,
@@ -1167,7 +1220,11 @@ pub(crate) fn install_writable_transform<'s>(
     }
 
     // WritableStream
-    if get_prop(scope, global, "WritableStream").is_none_or(|v| v.is_undefined()) {
+    let wsk = v8_str(scope, "WritableStream");
+    if !target_global
+        .has_own_property(scope, wsk.into())
+        .unwrap_or(false)
+    {
         let ctor = mk_ctor(scope, cb_ws_ctor, "WritableStream", 0, slot_v);
         let proto = prop_obj(scope, ctor.into(), "prototype").unwrap();
         def_acc_data(scope, proto, "locked", cb_ws_locked, None, Some(slot_v));
@@ -1176,19 +1233,54 @@ pub(crate) fn install_writable_transform<'s>(
             let f = mk_fn(scope, cb_ws_method, name, 0, d);
             set_prop(scope, proto, name, f.into());
         }
-        if let Some(st) = crate::webidl::core::v8_util::read_slot_arr(scope, global, slot) {
+        if let Some(st) = crate::webidl::core::v8_util::read_slot_arr(scope, target_global, slot) {
             st.set_index(scope, 4, ctor.into());
         }
-        super::streams_qs::seal_ctor_proto(scope, global, ctor.into());
-        set_prop(scope, global, "WritableStream", ctor.into());
+        super::streams_qs::seal_ctor_proto(scope, target_global, ctor.into());
+        set_prop(scope, target_global, "WritableStream", ctor.into());
     }
 
     // TransformStream
-    if get_prop(scope, global, "TransformStream").is_none_or(|v| v.is_undefined()) {
+    let tsk = v8_str(scope, "TransformStream");
+    if !target_global
+        .has_own_property(scope, tsk.into())
+        .unwrap_or(false)
+    {
         let ctor = mk_ctor(scope, cb_ts_ctor, "TransformStream", 0, slot_v);
-        super::streams_qs::seal_ctor_proto(scope, global, ctor.into());
-        set_prop(scope, global, "TransformStream", ctor.into());
+        if !is_host {
+            if let Some(proto) = prop_obj(scope, ctor.into(), "prototype") {
+                let d0: Local<v8::Value> = v8::Integer::new(scope, 0).into();
+                let d1: Local<v8::Value> = v8::Integer::new(scope, 1).into();
+                def_acc_data(
+                    scope,
+                    proto,
+                    "readable",
+                    cb_ts_child_prop_get,
+                    None,
+                    Some(d0),
+                );
+                def_acc_data(
+                    scope,
+                    proto,
+                    "writable",
+                    cb_ts_child_prop_get,
+                    None,
+                    Some(d1),
+                );
+                let tag_sym = v8::Symbol::get_to_string_tag(scope);
+                let tag_val = v8_str(scope, "TransformStream");
+                let _ = proto.define_own_property(
+                    scope,
+                    tag_sym.into(),
+                    tag_val.into(),
+                    v8::PropertyAttribute::READ_ONLY | v8::PropertyAttribute::DONT_ENUM,
+                );
+                let _ = call_global(scope, host_global, "_markNativeProto", &[proto.into()]);
+            }
+        }
+        super::streams_qs::seal_ctor_proto(scope, target_global, ctor.into());
+        set_prop(scope, target_global, "TransformStream", ctor.into());
     }
 
-    super::streams_qs::install_ws_writer(scope, global, slot_v);
+    super::streams_qs::install_ws_writer(scope, host_global, target_global, slot_v);
 }

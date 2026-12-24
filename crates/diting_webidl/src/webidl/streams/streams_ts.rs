@@ -4,7 +4,10 @@
 use v8::{self, FunctionCallbackArguments, Local};
 
 use super::streams_byob::invalidate_byob_request;
-use super::streams_core::{cb_stream_runtime_cb, mk_iter_res, st_ctor, ws_stream_rec};
+use super::streams_core::{
+    capture_stream_incumbent, cb_stream_runtime_cb, mk_iter_res, restore_stream_incumbent, st_ctor,
+    swap_stream_incumbent, ws_stream_rec, PRIV_TS_PAIR,
+};
 use super::streams_qs::{
     convert_queuing_strategy_idl, def_data_prop, extract_high_water_mark, null_proto_obj,
     p_reject_native, p_resolve_then2, p_then1, p_then2, p_to_promise, settle_box_err,
@@ -183,6 +186,45 @@ pub(crate) fn reject_pending_byob(
     }
 }
 
+/// WHATWG Streams §4.6.4 / §4.9.14: on `releaseLock()`, reject all pending
+/// BYOB read-into promises, but retain `pendingPullIntos[0]` with
+/// `readerType = "none"` (2) without invalidating `controller.byobRequest`.
+pub(crate) fn release_pending_byob_on_release_lock(
+    scope: &mut v8::PinScope<'_, '_>,
+    rec: Local<'_, v8::Array>,
+    err: Local<'_, v8::Value>,
+) {
+    let Some(byob_q) = idx_arr(scope, rec, 21) else {
+        return;
+    };
+    let len = byob_q.length();
+    if len == 0 {
+        return;
+    }
+    let nv = v8::null(scope);
+    for i in 0..len {
+        if let Some(desc) = idx_arr(scope, byob_q, i) {
+            if let Some(res) =
+                crate::webidl::core::v8_util::own_index(scope, desc, 8).and_then(as_resolver)
+            {
+                if res.get_promise(scope).state() == v8::PromiseState::Pending {
+                    let _ = res.reject(scope, err);
+                }
+            }
+            desc.set_index(scope, 8, nv.into());
+        }
+    }
+    if let Some(first) = idx_arr(scope, byob_q, 0) {
+        first.set_index(scope, 9, v8::Integer::new(scope, 2).into());
+        let kept = v8::Array::new(scope, 1);
+        kept.set_index(scope, 0, first.into());
+        rec.set_index(scope, 21, kept.into());
+    } else {
+        let fresh = v8::Array::new(scope, 0);
+        rec.set_index(scope, 21, fresh.into());
+    }
+}
+
 pub(crate) fn ctrl_error_impl(
     scope: &mut v8::PinScope<'_, '_>,
     rec: Local<'_, v8::Array>,
@@ -279,10 +321,14 @@ pub(crate) fn rs_cancel_impl<'s>(
     if let Some(src) = idx_obj(scope, rec, 0) {
         let cancel_fn = cached_cancel.or_else(|| prop_fn(scope, src, "cancel"));
         if let Some(cfn) = cancel_fn {
+            let inc_v = rec.get_index(scope, 25);
+            let saved_inc = swap_stream_incumbent(scope, _global, inc_v);
             let outcome = {
                 v8::tc_scope!(let tc, scope);
                 let ret = cfn.call(tc, src.into(), &[reason]);
-                if tc.has_caught() {
+                if tc.is_execution_terminating() || !tc.can_continue() {
+                    Ok(None)
+                } else if tc.has_caught() {
                     let ex = tc.exception();
                     tc.reset();
                     Err(ex)
@@ -290,6 +336,10 @@ pub(crate) fn rs_cancel_impl<'s>(
                     Ok(ret)
                 }
             };
+            restore_stream_incumbent(scope, saved_inc);
+            if scope.is_execution_terminating() {
+                return None;
+            }
             match outcome {
                 Err(Some(ex)) => return p_reject_native(scope, ex).map(Into::into),
                 Err(None) => return p_to_promise(scope, None).map(Into::into),
@@ -385,6 +435,8 @@ fn ts_perform_transform<'s>(
     let cached_tf = idx_fn(scope, rc_box, 5);
     let mut tf_ret = None;
     let mut used_identity = false;
+    let inc_v = rc_box.get_index(scope, 9);
+    let saved_inc = swap_stream_incumbent(scope, global, inc_v);
     let caught = {
         v8::tc_scope!(let tc, scope);
         if let Some(tf_fn) = cached_tf {
@@ -411,6 +463,7 @@ fn ts_perform_transform<'s>(
             None
         }
     };
+    restore_stream_incumbent(scope, saved_inc);
     if let Some(e) = caught {
         if let Some(rc) = get_rc(scope) {
             let _ = call_method(scope, rc, "error", &[e]);
@@ -597,6 +650,8 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
             let cached_flush = idx_fn(scope, rc_box, 6);
             ts_clear_algorithms(scope, rc_box);
             let mut fl_ret = None;
+            let inc_v = rc_box.get_index(scope, 9);
+            let saved_inc = swap_stream_incumbent(scope, global, inc_v);
             let caught = {
                 v8::tc_scope!(let tc, scope);
                 if let Some(ffn) = cached_flush {
@@ -613,6 +668,7 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
                     None
                 }
             };
+            restore_stream_incumbent(scope, saved_inc);
             let flush_in: Option<Local<v8::Value>> = if let Some(e) = caught {
                 p_reject_native(scope, e).map(Into::into)
             } else {
@@ -695,6 +751,8 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
             let cached_cancel = idx_fn(scope, rc_box, 7);
             ts_clear_algorithms(scope, rc_box);
             let mut cancel_ret = None;
+            let inc_v = rc_box.get_index(scope, 9);
+            let saved_inc = swap_stream_incumbent(scope, global, inc_v);
             let caught = {
                 v8::tc_scope!(let tc, scope);
                 if let Some(cfn) = cached_cancel {
@@ -711,6 +769,7 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
                     None
                 }
             };
+            restore_stream_incumbent(scope, saved_inc);
             let cancel_in: Option<Local<v8::Value>> = if let Some(e) = caught {
                 p_reject_native(scope, e).map(Into::into)
             } else {
@@ -944,9 +1003,10 @@ webidl_cb!(pub(crate) fn cb_ts_ctor(scope, args, mut rv) {
     let Some(start_box) = mk_resolver_box(scope) else {
         return;
     };
-    let rc_box = v8::Array::new(scope, 9);
+    let rc_box = v8::Array::new(scope, 10);
     let nv = v8::null(scope);
     let slot_v = v8::Integer::new(scope, slot);
+    let inc_win = capture_stream_incumbent(scope, global);
     rc_box.set_index(scope, 0, nv.into());
     rc_box.set_index(scope, 1, nv.into());
     rc_box.set_index(scope, 2, slot_v.into());
@@ -968,6 +1028,7 @@ webidl_cb!(pub(crate) fn cb_ts_ctor(scope, args, mut rv) {
         cancel_fn.map(Into::into).unwrap_or_else(|| nv.into()),
     );
     rc_box.set_index(scope, 8, nv.into());
+    rc_box.set_index(scope, 9, inc_win);
 
     fn mk_cb<'s>(
         sc: &mut v8::PinScope<'s, '_>,
@@ -1092,15 +1153,16 @@ webidl_cb!(pub(crate) fn cb_ts_ctor(scope, args, mut rv) {
         settle_any_box_ok(scope, start_box, None);
     }
     let this = args.this();
-    if let Some(ls) =
-        Some(crate::webidl::core::runtime_shims::ensure_lift_slot(scope, this))
-    {
-        if let Some(r) = readable {
-            set_prop(scope, ls, "readable", r.into());
-        }
-        if let Some(w) = writable {
-            set_prop(scope, ls, "writable", w.into());
-        }
+    let ls = crate::webidl::core::runtime_shims::ensure_lift_slot(scope, this);
+    let pair = v8::Array::new(scope, 2);
+    if let Some(r) = readable {
+        set_prop(scope, ls, "readable", r.into());
+        pair.set_index(scope, 0, r.into());
     }
+    if let Some(w) = writable {
+        set_prop(scope, ls, "writable", w.into());
+        pair.set_index(scope, 1, w.into());
+    }
+    crate::webidl::core::v8_util::priv_set(scope, this, PRIV_TS_PAIR, pair.into());
     rv.set(this.into());
 });

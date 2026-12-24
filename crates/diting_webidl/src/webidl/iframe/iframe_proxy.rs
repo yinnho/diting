@@ -395,6 +395,25 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
                     }
                 }
                 if let Some(v) = t.get(scope, prop) {
+                    if child_g.is_some() && prop_str.as_deref() == Some("eval") {
+                        if let (Some(orig_e), Some(inc_e)) = (
+                            crate::webidl::core::v8_util::priv_get(
+                                scope,
+                                t,
+                                super::iframe_context::PRIV_ORIG_CHILD_EVAL,
+                            ),
+                            crate::webidl::core::v8_util::priv_get(
+                                scope,
+                                t,
+                                super::iframe_context::PRIV_INCUMBENT_CHILD_EVAL,
+                            ),
+                        ) {
+                            if v.strict_equals(orig_e) {
+                                rv.set(inc_e);
+                                return None;
+                            }
+                        }
+                    }
                     if child_g.is_none()
                         && v.is_function()
                         && prop_str

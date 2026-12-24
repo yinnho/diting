@@ -203,7 +203,7 @@ pub(crate) fn install_queuing_strategies_on(
             ctor.into(),
             PropertyAttribute::DONT_ENUM,
         );
-        seal_ctor_proto(scope, host_global, ctor.into());
+        seal_ctor_proto(scope, target_global, ctor.into());
         let _ = call_global(scope, host_global, "_markNativeProto", &[proto.into()]);
     }
 }
@@ -514,23 +514,22 @@ fn tee_pull_step<'s>(
     let mut is_byob_pull = false;
     let rp: Local<v8::Value> = if is_byte {
         let ctrl_idx = if for_branch2 { 2 } else { 1 };
-        let byob_len = idx_obj(scope, ts, ctrl_idx)
+        let byob_view = idx_obj(scope, ts, ctrl_idx)
             .and_then(|c| get_prop(scope, c, "byobRequest"))
             .and_then(as_obj)
             .and_then(|br| get_prop(scope, br, "view"))
             .and_then(|v| Local::<v8::ArrayBufferView>::try_from(v).ok())
-            .map(|v| v.byte_length())
-            .filter(|&n| n > 0);
-        if let Some(vlen) = byob_len {
+            .filter(|v| {
+                v.byte_length() > 0 && v.buffer(scope).is_some_and(|ab| !ab.was_detached())
+            });
+        if let Some(view) = byob_view {
             is_byob_pull = true;
             let byob_reader = tee_ensure_reader_mode(scope, global, ts, true)?;
-            let ab = v8::ArrayBuffer::new(scope, vlen);
-            let fresh_view = v8::Uint8Array::new(scope, ab, 0, vlen)?;
             crate::webidl::fetch::blob_form::call_method(
                 scope,
                 byob_reader,
                 "read",
-                &[fresh_view.into()],
+                &[view.into()],
             )?
         } else {
             let _ = tee_ensure_reader_mode(scope, global, ts, false)?;
@@ -593,49 +592,6 @@ fn clone_uint8_chunk<'s>(
         .unwrap_or(val)
 }
 
-fn deliver_byob_or_enqueue(
-    scope: &mut v8::PinScope<'_, '_>,
-    ctrl: Local<'_, v8::Object>,
-    val: Local<'_, v8::Value>,
-) {
-    use crate::webidl::fetch::blob_form::call_method;
-    if let (Some(br), Ok(src_view)) = (
-        prop_obj(scope, ctrl, "byobRequest"),
-        Local::<v8::ArrayBufferView>::try_from(val),
-    ) {
-        if let Some(dst_view) =
-            get_prop(scope, br, "view").and_then(|v| Local::<v8::ArrayBufferView>::try_from(v).ok())
-        {
-            let n = src_view.byte_length();
-            if n > 0 && dst_view.byte_length() >= n {
-                if let Some(dst_ab) = dst_view.buffer(scope) {
-                    let mut tmp = vec![0u8; n];
-                    src_view.copy_contents(&mut tmp);
-                    let off = dst_view.byte_offset();
-                    let bs = dst_ab.get_backing_store();
-                    for (i, &b) in tmp.iter().enumerate() {
-                        if off + i < bs.len() {
-                            bs[off + i].set(b);
-                        }
-                    }
-                    let nv = v8::Integer::new_from_unsigned(scope, n as u32);
-                    v8::tc_scope!(let tc, scope);
-                    let _ = call_method(tc, br, "respond", &[nv.into()]);
-                    if tc.has_caught() {
-                        tc.reset();
-                    }
-                    return;
-                }
-            }
-        }
-    }
-    v8::tc_scope!(let tc, scope);
-    let _ = call_method(tc, ctrl, "enqueue", &[val]);
-    if tc.has_caught() {
-        tc.reset();
-    }
-}
-
 fn tee_error_branches(
     scope: &mut v8::PinScope<'_, '_>,
     ts: Local<'_, v8::Array>,
@@ -695,6 +651,14 @@ pub(crate) fn handle_tee_runtime_cb<'s>(
             let c1 = idx_obj(scope, ts, 1);
             let c2 = idx_obj(scope, ts, 2);
             if done {
+                let val = res_o
+                    .and_then(|o| get_prop(scope, o, "value"))
+                    .unwrap_or_else(|| v8::undefined(scope).into());
+                let (for_c, for_ctrl, oth_c, oth_ctrl) = if for_b2 {
+                    (canceled2, c2, canceled1, c1)
+                } else {
+                    (canceled1, c1, canceled2, c2)
+                };
                 for (canceled, ctrl_opt) in [(canceled1, c1), (canceled2, c2)] {
                     if !canceled {
                         if let Some(c) = ctrl_opt {
@@ -703,11 +667,49 @@ pub(crate) fn handle_tee_runtime_cb<'s>(
                             if tc.has_caught() {
                                 tc.reset();
                             }
+                        }
+                    }
+                }
+                if is_byob_pull {
+                    if !for_c {
+                        if let Some(c) = for_ctrl {
+                            v8::tc_scope!(let tc, scope);
+                            if let Some(br) = prop_obj(tc, c, "byobRequest") {
+                                if val.is_array_buffer_view() {
+                                    let _ = call_method(tc, br, "respondWithNewView", &[val]);
+                                } else {
+                                    let z = v8::Integer::new(tc, 0);
+                                    let _ = call_method(tc, br, "respond", &[z.into()]);
+                                }
+                                if tc.has_caught() {
+                                    tc.reset();
+                                }
+                            }
+                        }
+                    }
+                    if !oth_c {
+                        if let Some(c) = oth_ctrl {
+                            v8::tc_scope!(let tc, scope);
                             if let Some(br) = prop_obj(tc, c, "byobRequest") {
                                 let z = v8::Integer::new(tc, 0);
                                 let _ = call_method(tc, br, "respond", &[z.into()]);
                                 if tc.has_caught() {
                                     tc.reset();
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (canceled, ctrl_opt) in [(canceled1, c1), (canceled2, c2)] {
+                        if !canceled {
+                            if let Some(c) = ctrl_opt {
+                                v8::tc_scope!(let tc, scope);
+                                if let Some(br) = prop_obj(tc, c, "byobRequest") {
+                                    let z = v8::Integer::new(tc, 0);
+                                    let _ = call_method(tc, br, "respond", &[z.into()]);
+                                    if tc.has_caught() {
+                                        tc.reset();
+                                    }
                                 }
                             }
                         }
@@ -731,14 +733,22 @@ pub(crate) fn handle_tee_runtime_cb<'s>(
                     } else {
                         (canceled1, c1, canceled2, c2)
                     };
-                    let cloned_other = if !oth_c {
+                    let cloned_other = if !for_c && !oth_c {
                         clone_uint8_chunk(scope, val)
                     } else {
                         val
                     };
                     if !for_c {
                         if let Some(c) = for_ctrl {
-                            deliver_byob_or_enqueue(scope, c, val);
+                            v8::tc_scope!(let tc, scope);
+                            if let Some(br) = prop_obj(tc, c, "byobRequest") {
+                                let _ = call_method(tc, br, "respondWithNewView", &[val]);
+                            } else {
+                                let _ = call_method(tc, c, "enqueue", &[val]);
+                            }
+                            if tc.has_caught() {
+                                tc.reset();
+                            }
                         }
                     }
                     if !oth_c {
@@ -1011,10 +1021,15 @@ webidl_cb!(fn cb_ws_writer_member(scope, args, mut rv) {
 
 pub(crate) fn install_ws_writer<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
+    host_global: Local<'_, v8::Object>,
+    target_global: Local<'_, v8::Object>,
     slot_v: Local<'s, v8::Value>,
 ) {
-    if get_prop(scope, global, "WritableStreamDefaultWriter").is_some_and(|v| !v.is_undefined()) {
+    let wk = v8_str(scope, "WritableStreamDefaultWriter");
+    if target_global
+        .has_own_property(scope, wk.into())
+        .unwrap_or(false)
+    {
         return;
     }
     let ctor = mk_ctor(
@@ -1039,14 +1054,14 @@ pub(crate) fn install_ws_writer<'s>(
         let kv: Local<v8::Value> = v8::Integer::new(scope, mk).into();
         def_acc_data(scope, proto, name, cb_ws_writer_member, None, Some(kv));
     }
-    seal_ctor_proto(scope, global, ctor.into());
+    seal_ctor_proto(scope, target_global, ctor.into());
     crate::webidl::fetch::blob_form::set_prop(
         scope,
-        global,
+        target_global,
         "WritableStreamDefaultWriter",
         ctor.into(),
     );
-    let _ = call_global(scope, global, "_markNativeProto", &[proto.into()]);
+    let _ = call_global(scope, host_global, "_markNativeProto", &[proto.into()]);
 }
 
 pub(crate) fn view_element_size_and_ctor<'s>(

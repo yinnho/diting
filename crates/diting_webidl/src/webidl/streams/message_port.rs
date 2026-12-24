@@ -11,7 +11,6 @@ use crate::webidl::dom::dom_wrap_sel::{def_acc_data, mk_ctor, mk_fn};
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::make_native_fn;
 use crate::webidl::window::tail_dom_canvas::alloc_patch_slot;
-use crate::webidl::worker::clone_worker::structured_clone_with_transfer_ports;
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_mp_ctor, cb_mp_on_get, cb_mp_on_set, cb_mp_method, cb_mc_ctor, cb_mp_default_deliver,
@@ -977,13 +976,55 @@ webidl_cb!(fn cb_mp_method(scope, args) -> Option<()> {
                     }
                 }
             }
-            let (cloned, tx_ports) = structured_clone_with_transfer_ports(scope, global, args.get(0), tx_opt, true)?;
+            let top_g =
+                crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+                    .unwrap_or(global);
+            let sender_win = rec
+                .get_index(scope, 10)
+                .filter(|v| v.is_object() && !v.is_null() && !v.strict_equals(top_g.into()))
+                .and_then(as_obj);
+            let receiver_win = other_opt
+                .and_then(|o| mp_rec(scope, global, slot, o))
+                .and_then(|orec| orec.get_index(scope, 10))
+                .filter(|v| v.is_object() && !v.is_null() && !v.strict_equals(top_g.into()))
+                .and_then(as_obj);
+            let same_win = match (sender_win, receiver_win) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.strict_equals(b.into()),
+                _ => false,
+            };
+            let cross_site = if same_win {
+                false
+            } else {
+                let s_orig = crate::webidl::iframe::iframe_nav::window_origin(
+                    scope, top_g, sender_win, "null",
+                );
+                let r_orig = crate::webidl::iframe::iframe_nav::window_origin(
+                    scope,
+                    top_g,
+                    receiver_win,
+                    "null",
+                );
+                !crate::worker_wire::stream_transfer::origins_same_site(&s_orig, &r_orig)
+            };
+            let (cloned, tx_ports, has_wasm) = crate::worker_wire::clone_in_realm_with_options(
+                scope,
+                global,
+                args.get(0),
+                tx_opt,
+                true,
+                receiver_win,
+            )?;
             if doomed || idx_bool(scope, rec, 5) {
                 return None;
             }
             let other = idx_obj(scope, rec, 3)?;
             if let Some(orec) = mp_rec(scope, global, slot, other) {
-                mp_enqueue(scope, global, other, orec, cloned, tx_ports.into());
+                if cross_site && has_wasm {
+                    mp_enqueue_error_on_port(scope, global, other, orec);
+                } else {
+                    mp_enqueue(scope, global, other, orec, cloned, tx_ports.into());
+                }
             }
         }
         // 1: start()
@@ -1038,6 +1079,68 @@ fn new_port_pair_impl<'s>(
     pair.set_index(scope, 0, a.into());
     pair.set_index(scope, 1, b.into());
     Some(pair)
+}
+
+pub(crate) fn stamp_port_owner_win(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    port: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+) {
+    let top_g = crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+        .unwrap_or_else(|| Local::new(scope, global));
+    let Some(slot) = mp_slot_of(scope, top_g) else {
+        return;
+    };
+    let Some(rec) = mp_rec(scope, top_g, slot, port) else {
+        return;
+    };
+    rec.set_index(scope, 10, win.into());
+    let doc_v: Local<v8::Value> = prop_obj(scope, win, "document")
+        .map(Into::into)
+        .unwrap_or_else(|| v8::null(scope).into());
+    rec.set_index(scope, 13, doc_v);
+}
+
+/// Create an internal entangled `(port1, port2)` pair for in-realm stream
+/// transfer, stamping each port's owning window (`win1` / `win2`) so
+/// cross-site `WebAssembly.Module` deserialization errors fire `messageerror`.
+pub(crate) fn create_internal_port_pair<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    win1: Option<Local<'_, v8::Object>>,
+    win2: Option<Local<'_, v8::Object>>,
+) -> Option<(Local<'s, v8::Object>, Local<'s, v8::Object>)> {
+    let top_g = crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+        .unwrap_or_else(|| Local::new(scope, global));
+    let slot = mp_slot_of(scope, top_g)?;
+    let deliver = if get_prop(scope, top_g, "_runAsMacrotask").is_some_and(|v| v.is_function()) {
+        make_native_fn(scope, cb_mp_macrotask_deliver, "", 1, None)?
+    } else {
+        make_native_fn(scope, cb_mp_default_deliver, "", 1, None)?
+    };
+    let pair = new_port_pair_impl(scope, top_g, slot, deliver.into())?;
+    let p1 = idx_obj(scope, pair, 0)?;
+    let p2 = idx_obj(scope, pair, 1)?;
+    let set_owner = |sc: &mut v8::PinScope<'_, '_>,
+                     p: Local<'_, v8::Object>,
+                     w_opt: Option<Local<'_, v8::Object>>| {
+        if let Some(rec) = mp_rec(sc, top_g, slot, p) {
+            if let Some(w) = w_opt {
+                rec.set_index(sc, 10, w.into());
+                let doc_v: Local<v8::Value> = prop_obj(sc, w, "document")
+                    .map(Into::into)
+                    .unwrap_or_else(|| v8::null(sc).into());
+                rec.set_index(sc, 13, doc_v);
+            } else {
+                rec.set_index(sc, 10, v8::undefined(sc).into());
+                rec.set_index(sc, 13, v8::null(sc).into());
+            }
+        }
+    };
+    set_owner(scope, p1, win1);
+    set_owner(scope, p2, win2);
+    Some((p1, p2))
 }
 
 webidl_cb!(fn cb_mp_new_pair(scope, args, mut rv) {

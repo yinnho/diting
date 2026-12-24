@@ -7,7 +7,7 @@
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
     as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_f64, idx_fn, idx_i32, idx_obj, priv_set,
-    prop_bool, prop_obj, webidl_cb,
+    prop_bool, webidl_cb,
 };
 use v8::{self, FunctionCallbackArguments, Local};
 
@@ -15,16 +15,15 @@ use super::streams_byob::{byob_reader_read, maybe_setup_auto_allocate};
 use super::streams_core::{
     cb_stream_runtime_cb, ctrl_close_impl, ctrl_enqueue_impl, ctrl_error_impl, illegal_ctor_throw,
     init_reader_closed_resolver, mk_iter_res, rs_cancel_impl, rs_desired_size, rs_finalize_close,
-    rs_from_aux, rs_pull_if_needed, rs_rec, st_ctor, PRIV_RS_AUX,
+    rs_from_aux, rs_pull_if_needed, rs_rec, rs_rec_priv, st_ctor, PRIV_RS_AUX,
 };
 use super::streams_qs::{
     def_data_prop, null_proto_obj, p_reject_native, p_then1, p_then2, p_to_promise,
 };
-use super::streams_ts::{reject_pending_byob, rs_has_error, settle_any_box_err};
+use super::streams_ts::{release_pending_byob_on_release_lock, rs_has_error, settle_any_box_err};
 use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::crypto::crypto_keys::as_resolver;
 use crate::webidl::dom::dom_wrap_sel::mk_fn;
-use crate::webidl::dom::event_hooks::is_instance_of_ctor;
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -182,8 +181,9 @@ webidl_cb!(pub(crate) fn cb_rs_reader_ctor(scope, args, mut rv) -> Option<()> {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let stream_val = args.get(0);
-    let is_rs = prop_obj(scope, global, "ReadableStream")
-        .is_some_and(|c| c.is_function() && is_instance_of_ctor(scope, stream_val, c));
+    let is_rs = as_obj(stream_val)
+        .and_then(|s| rs_rec_priv(scope, s))
+        .is_some();
     if !is_rs {
         throw_type_error(
             scope,
@@ -415,7 +415,7 @@ pub(crate) fn rs_reader_release_lock(
             }
         }
     }
-    reject_pending_byob(scope, rec, read_err);
+    release_pending_byob_on_release_lock(scope, rec, read_err);
 
     let closed_msg = v8_str(
         scope,

@@ -97,6 +97,44 @@ const PRIV_IFRAME_CHILD_WIN: &[u8] = b"diting#iframeChildWin";
 const PRIV_IFRAME_CHILD_TOP_GLOBAL: &[u8] = b"diting#iframeChildTopGlobal";
 const PRIV_IFRAME_IS_XO_OR_SB: &[u8] = b"diting#iframeIsXoOrSb";
 const PRIV_PROXY_REALM_MAP: &[u8] = b"diting#g:proxyRealmMap";
+pub(crate) const PRIV_ORIG_CHILD_EVAL: &[u8] = b"diting#origChildEval";
+pub(crate) const PRIV_INCUMBENT_CHILD_EVAL: &[u8] = b"diting#incumbentChildEval";
+
+webidl_cb!(fn cb_child_incumbent_eval(scope, args, mut rv) -> Option<()> {
+    let d = crate::webidl::core::v8_util::as_arr(args.data())?;
+    let orig_eval = crate::webidl::core::v8_util::idx_fn(scope, d, 0)?;
+    let top_g = crate::webidl::core::v8_util::idx_obj(scope, d, 1)?;
+    let win = crate::webidl::core::v8_util::idx_obj(scope, d, 2)?;
+    let saved = super::iframe_nav::swap_incumbent_window(scope, top_g, win.into());
+    let argc = args.length().max(0) as usize;
+    let mut fwd = Vec::with_capacity(argc);
+    for i in 0..argc {
+        fwd.push(args.get(i as i32));
+    }
+    let (res, ex, term) = {
+        v8::tc_scope!(let tc, scope);
+        let r = orig_eval.call(tc, args.this().into(), &fwd);
+        let t = tc.has_terminated() || tc.is_execution_terminating();
+        let e = if !t && tc.has_caught() {
+            let x = tc.exception();
+            tc.reset();
+            x
+        } else {
+            None
+        };
+        (r, e, t)
+    };
+    if !term {
+        super::iframe_nav::restore_incumbent_window(scope, top_g, saved);
+        if let Some(e) = ex {
+            scope.throw_exception(e);
+            return None;
+        }
+        if let Some(v) = res {
+            rv.set(v);
+        }
+    }
+});
 
 /// True when `_IframeWindow` `win` belongs to a cross-origin or opaque-sandboxed
 /// iframe that must remain isolated from the parent realm.
@@ -625,6 +663,10 @@ pub(crate) fn ensure_child_context_for_win<'s>(
             top_global,
             child_proxy,
         );
+        // Install child-realm Streams & QueuingStrategy constructors directly
+        // inside `child_ctx` so their `Function.prototype`, `Promise`, `Object`,
+        // and `TypeError` intrinsics belong to this iframe's realm.
+        crate::webidl::streams::streams_core::install_streams_on(cscope, top_global, child_proxy);
         // Snapshot pristine event constructors + `dispatchEvent` + value setters
         // for the child iframe realm so native keyboard/mouse/input synthesis
         // constructs events in the iframe's own realm and ignores author poisoning.
@@ -633,6 +675,25 @@ pub(crate) fn ensure_child_context_for_win<'s>(
             crate::webidl::core::v8_util::priv_get(cscope, child_proxy, b"diting#g:inputNatives")
         {
             crate::webidl::core::v8_util::priv_set(cscope, win, b"diting#g:inputNatives", nat);
+        }
+        // Preserve direct `eval()` on `child_proxy`, while providing an
+        // incumbent-preserving indirect `eval` wrapper for cross-realm
+        // `iframe.contentWindow.eval(...)` calls through `cb_xo_win_trap`.
+        if let Some(orig_eval) = prop_fn(cscope, child_proxy, "eval") {
+            priv_set(cscope, child_proxy, PRIV_ORIG_CHILD_EVAL, orig_eval.into());
+            let ed = v8::Array::new(cscope, 3);
+            ed.set_index(cscope, 0, orig_eval.into());
+            ed.set_index(cscope, 1, top_global.into());
+            ed.set_index(cscope, 2, win.into());
+            if let Some(ef) = crate::webidl::finalize::finalize_window::make_native_fn(
+                cscope,
+                cb_child_incumbent_eval,
+                "eval",
+                1,
+                Some(ed.into()),
+            ) {
+                priv_set(cscope, child_proxy, PRIV_INCUMBENT_CHILD_EVAL, ef.into());
+            }
         }
         // Track `Proxy.revocable` instances created in this child realm so even
         // after `revoke()`, WebIDL callbacks (`EventListener`, `NodeFilter`)

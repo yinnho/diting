@@ -14,7 +14,7 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_fnav_entry_get_state, cb_fnav_async,
 );
 
-// fnav state Array layout (len 8):
+// fnav state Array layout (len 9):
 // 0: win (Object)
 // 1: hst (Object: { win, stack, idx, sr })
 // 2: nav (Object)
@@ -23,6 +23,7 @@ crate::webidl::core::v8_util::ext_refs!(=>
 // 5: oncurrententrychange (Value)
 // 6: activation (Object | null)
 // 7: iframe_el (Object | null)
+// 8: active_ac (AbortController | null for in-flight intercepted navigate)
 
 fn bump_joint_history(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     let cur = priv_get_i32(scope, global, b"diting#g:jointHistDelta").unwrap_or(0);
@@ -365,10 +366,55 @@ webidl_cb!(fn cb_fnav_on_set(scope, args) {
 // 1: traverse macrotask -> [1, st, target_idx, res_c, res_f]
 // 2: popstate + hashchange macrotask -> [2, win, state_v, old_url, new_url]
 // 3: resolve finished microtask -> [3, st, res_f]
+// 4: NavigateEvent.intercept(opts) -> [4, can_intercept, handlers_arr, intercepted_flag]
+// 5: noop -> [5]
+// 6: intercepted finish ok -> [6, st, ac, res_f]
+// 7: intercepted finish err -> [7, st, ac, rej_f]
 webidl_cb!(fn cb_fnav_async(scope, global, args) -> Option<()> {
     let ctx = as_arr(args.data())?;
     let kind = idx_i32(scope, ctx, 0).unwrap_or(-1);
     match kind {
+        4 => {
+            let can_ic = ctx
+                .get_index(scope, 1)
+                .is_some_and(|v| v.boolean_value(scope));
+            if !can_ic {
+                throw_dom_exception(
+                    scope,
+                    "Failed to execute 'intercept' on 'NavigateEvent': Navigation cannot be intercepted.",
+                    "SecurityError",
+                );
+                return None;
+            }
+            if let Some(flag) = idx_arr(scope, ctx, 3) {
+                flag.set_index(scope, 0, v8::Boolean::new(scope, true).into());
+            }
+            if let (Some(opts), Some(handlers)) = (as_obj(args.get(0)), idx_arr(scope, ctx, 2)) {
+                if let Some(h) = get_prop(scope, opts, "handler").filter(|v| v.is_function()) {
+                    let len = handlers.length();
+                    handlers.set_index(scope, len, h);
+                }
+            }
+        }
+        5 => {}
+        6 | 7 => {
+            let st = idx_arr(scope, ctx, 1)?;
+            let ac = ctx.get_index(scope, 2);
+            if let Some(ac_v) = ac {
+                if st.get_index(scope, 8).is_some_and(|cur| cur.strict_equals(ac_v)) {
+                    st.set_index(scope, 8, v8::null(scope).into());
+                }
+            }
+            if let Some(cb) = idx_fn(scope, ctx, 3) {
+                let undef: Local<v8::Value> = v8::undefined(scope).into();
+                if kind == 6 {
+                    let cur = fnav_current_entry(scope, global, st);
+                    let _ = cb.call(scope, undef, &[cur]);
+                } else {
+                    let _ = cb.call(scope, undef, &[args.get(0)]);
+                }
+            }
+        }
         0 => {
             let win = idx_obj(scope, ctx, 1)?;
             let ou = idx_str_lossy(scope, ctx, 2).unwrap_or_default();
@@ -522,7 +568,121 @@ webidl_cb!(fn cb_fnav_method(scope, global, args, mut rv) -> Option<()> {
                 cl
             };
             let (res_obj, res_c, res_f) = fnav_new_result(scope, global)?;
-            if same_doc {
+            let can_intercept = same_doc
+                || (url::Url::parse(&cur_url).ok().map(|a| a.origin().ascii_serialization())
+                    == Some(u.origin().ascii_serialization())
+                    && u.origin().ascii_serialization() != "null");
+
+            // Dispatch cancelable `NavigateEvent` with `signal` & `intercept()`.
+            let mut intercepted = false;
+            let mut prevented = false;
+            let handlers = v8::Array::new(scope, 0);
+            let mut active_ac: Option<Local<v8::Object>> = None;
+            if let (Some(nav_obj), Some(ev_ctor), Some(ac_ctor)) = (
+                idx_obj(scope, st, 2),
+                prop_fn(scope, global, "Event"),
+                prop_fn(scope, global, "AbortController"),
+            ) {
+                // Abort any previously in-flight navigation on this frame.
+                abort_frame_navigation_state(scope, global, st);
+                if let Some(ac) = ac_ctor.new_instance(scope, &[]) {
+                    let ac_signal =
+                        get_prop(scope, ac, "signal").unwrap_or_else(|| v8::undefined(scope).into());
+                    let tv = v8::Boolean::new(scope, true);
+                    let fv = v8::Boolean::new(scope, false);
+                    let ev_init = v8::Object::new(scope);
+                    set_prop(scope, ev_init, "cancelable", tv.into());
+                    let ev_name = v8_str(scope, "navigate");
+                    if let Some(ev) = ev_ctor.new_instance(scope, &[ev_name.into(), ev_init.into()])
+                    {
+                        if let Some(p) = prop_obj(scope, global, "NavigateEvent")
+                            .and_then(|c| get_prop(scope, c, "prototype"))
+                        {
+                            ev.set_prototype(scope, p);
+                        }
+                        let dest = v8::Object::new(scope);
+                        if let Some(p) = prop_obj(scope, global, "NavigationDestination")
+                            .and_then(|c| get_prop(scope, c, "prototype"))
+                        {
+                            dest.set_prototype(scope, p);
+                        }
+                        let hv = v8_str(scope, &u_href);
+                        let sdv = v8::Boolean::new(scope, same_doc);
+                        for (k, v) in [
+                            ("url", hv.into()),
+                            ("sameDocument", sdv.into()),
+                        ] {
+                            let ks = v8_str(scope, k);
+                            let _ = dest.define_own_property(
+                                scope,
+                                ks.into(),
+                                v,
+                                v8::PropertyAttribute::READ_ONLY,
+                            );
+                        }
+                        let ntv = v8_str(scope, nav_type);
+                        let is_hc = crate::webidl::perf::nav_activation::hist_urls_hash_changed(
+                            &cur_url, &u_href,
+                        );
+                        let civ = v8::Boolean::new(scope, can_intercept);
+                        let hcv = v8::Boolean::new(scope, is_hc);
+                        let ic_flag = v8::Array::new(scope, 1);
+                        ic_flag.set_index(scope, 0, fv.into());
+                        let ic_ctx = v8::Array::new(scope, 4);
+                        ic_ctx.set_index(scope, 0, v8::Integer::new(scope, 4).into());
+                        ic_ctx.set_index(scope, 1, v8::Boolean::new(scope, can_intercept).into());
+                        ic_ctx.set_index(scope, 2, handlers.into());
+                        ic_ctx.set_index(scope, 3, ic_flag.into());
+                        let ic_fn = mk_fn(scope, cb_fnav_async, "intercept", 1, ic_ctx.into());
+                        let noop_ctx = v8::Array::new(scope, 1);
+                        noop_ctx.set_index(scope, 0, v8::Integer::new(scope, 5).into());
+                        let noop_fn = mk_fn(scope, cb_fnav_async, "scroll", 0, noop_ctx.into());
+                        for (k, v) in [
+                            ("navigationType", ntv.into()),
+                            ("destination", dest.into()),
+                            ("canIntercept", civ.into()),
+                            ("userInitiated", fv.into()),
+                            ("hashChange", hcv.into()),
+                            ("signal", ac_signal),
+                            ("intercept", ic_fn.into()),
+                            ("scroll", noop_fn.into()),
+                        ] {
+                            let ks = v8_str(scope, k);
+                            let _ = ev.define_own_property(
+                                scope,
+                                ks.into(),
+                                v,
+                                v8::PropertyAttribute::READ_ONLY,
+                            );
+                        }
+                        let _ = priv_call(scope, global, b"diting#g:markTrusted", &[ev.into()]);
+                        let saved_inc =
+                            super::iframe_nav::swap_incumbent_window(scope, global, win.into());
+                        let not_prev = call_method(scope, nav_obj, "dispatchEvent", &[ev.into()])
+                            .is_none_or(|v| v.boolean_value(scope));
+                        super::iframe_nav::restore_incumbent_window(scope, global, saved_inc);
+                        prevented = !not_prev;
+                        intercepted = ic_flag
+                            .get_index(scope, 0)
+                            .is_some_and(|v| v.boolean_value(scope));
+                        if prevented {
+                            let ab_err = crate::webidl::core::convert::new_dom_exception(
+                                scope,
+                                "Navigation was aborted",
+                                "AbortError",
+                            );
+                            let _ = call_method(scope, ac, "abort", &[ab_err]);
+                        } else if intercepted {
+                            active_ac = Some(ac);
+                        }
+                    }
+                }
+            }
+            if prevented {
+                rv.set(res_obj.into());
+                return None;
+            }
+            if same_doc || intercepted {
                 let _ = fnav_ensure_activation(scope, global, st);
                 let from = fnav_current_entry(scope, global, st);
                 let idx = prop_u32(scope, hst, "idx").unwrap_or(0);
@@ -546,39 +706,93 @@ webidl_cb!(fn cb_fnav_method(scope, global, args, mut rv) -> Option<()> {
                 set_prop(scope, win, "_url", uv.into());
                 if let Some(doc) = prop_obj(scope, win, "document") {
                     set_prop(scope, doc, "_url", uv.into());
-                    if crate::webidl::perf::nav_activation::hist_urls_hash_changed(
-                        &cur_url, &u_href,
-                    ) {
+                    if !intercepted
+                        && crate::webidl::perf::nav_activation::hist_urls_hash_changed(
+                            &cur_url, &u_href,
+                        )
+                    {
                         crate::webidl::window::window_shims::loc_scroll_to_fragment_on(
                             scope, global, doc, &u_href, true,
                         );
                     }
                 }
                 fnav_fire_currententrychange(scope, global, st, Some(nav_type), from);
-                fnav_fire_win_popstate(scope, global, win, nl.into());
+                if !intercepted {
+                    fnav_fire_win_popstate(scope, global, win, nl.into());
+                }
                 let cur_e = fnav_current_entry(scope, global, st);
                 let undef: Local<v8::Value> = v8::undefined(scope).into();
                 let _ = res_c.call(scope, undef, &[cur_e]);
-                if let Some(pctor) = prop_obj(scope, global, "Promise") {
-                    if let Some(pr_ok) = call_method(scope, pctor, "resolve", &[]).and_then(as_obj)
-                    {
-                        let fin_ctx = v8::Array::new(scope, 3);
-                        fin_ctx.set_index(scope, 0, v8::Integer::new(scope, 3).into());
-                        fin_ctx.set_index(scope, 1, st.into());
-                        fin_ctx.set_index(scope, 2, res_f.into());
-                        let fin_cb = mk_fn(scope, cb_fnav_async, "", 0, fin_ctx.into());
-                        let _ = call_method(scope, pr_ok, "then", &[fin_cb.into()]);
+                if intercepted {
+                    if let Some(ac) = active_ac {
+                        st.set_index(scope, 8, ac.into());
+                        let proms = v8::Array::new(scope, handlers.length() as i32);
+                        let saved_inc =
+                            super::iframe_nav::swap_incumbent_window(scope, global, win.into());
+                        for i in 0..handlers.length() {
+                            if let Some(hfn) = idx_fn(scope, handlers, i) {
+                                v8::tc_scope!(let tc, scope);
+                                let r = hfn.call(tc, undef, &[]);
+                                if tc.has_caught() {
+                                    let ex = tc.exception().unwrap_or(undef);
+                                    tc.reset();
+                                    if let Some(rp) = crate::webidl::streams::streams_qs::p_reject_native(tc, ex) {
+                                        proms.set_index(tc, i, rp.into());
+                                    }
+                                } else {
+                                    proms.set_index(tc, i, r.unwrap_or(undef));
+                                }
+                            }
+                        }
+                        super::iframe_nav::restore_incumbent_window(scope, global, saved_inc);
+                        if let Some(pctor) = prop_obj(scope, global, "Promise") {
+                            if let Some(all_p) =
+                                call_method(scope, pctor, "all", &[proms.into()]).and_then(as_obj)
+                            {
+                                let ok_ctx = v8::Array::new(scope, 4);
+                                ok_ctx.set_index(scope, 0, v8::Integer::new(scope, 6).into());
+                                ok_ctx.set_index(scope, 1, st.into());
+                                ok_ctx.set_index(scope, 2, ac.into());
+                                ok_ctx.set_index(scope, 3, res_f.into());
+                                let ok_cb = mk_fn(scope, cb_fnav_async, "", 0, ok_ctx.into());
+                                let er_ctx = v8::Array::new(scope, 4);
+                                er_ctx.set_index(scope, 0, v8::Integer::new(scope, 7).into());
+                                er_ctx.set_index(scope, 1, st.into());
+                                er_ctx.set_index(scope, 2, ac.into());
+                                er_ctx.set_index(scope, 3, res_f.into());
+                                let er_cb = mk_fn(scope, cb_fnav_async, "", 1, er_ctx.into());
+                                let _ = call_method(
+                                    scope,
+                                    all_p,
+                                    "then",
+                                    &[ok_cb.into(), er_cb.into()],
+                                );
+                            }
+                        }
                     }
+                } else {
+                    if let Some(pctor) = prop_obj(scope, global, "Promise") {
+                        if let Some(pr_ok) =
+                            call_method(scope, pctor, "resolve", &[]).and_then(as_obj)
+                        {
+                            let fin_ctx = v8::Array::new(scope, 3);
+                            fin_ctx.set_index(scope, 0, v8::Integer::new(scope, 3).into());
+                            fin_ctx.set_index(scope, 1, st.into());
+                            fin_ctx.set_index(scope, 2, res_f.into());
+                            let fin_cb = mk_fn(scope, cb_fnav_async, "", 0, fin_ctx.into());
+                            let _ = call_method(scope, pr_ok, "then", &[fin_cb.into()]);
+                        }
+                    }
+                    let hc_ctx = v8::Array::new(scope, 4);
+                    hc_ctx.set_index(scope, 0, v8::Integer::new(scope, 0).into());
+                    hc_ctx.set_index(scope, 1, win.into());
+                    let cu_v = v8_str(scope, &cur_url);
+                    let uh_v = v8_str(scope, &u_href);
+                    hc_ctx.set_index(scope, 2, cu_v.into());
+                    hc_ctx.set_index(scope, 3, uh_v.into());
+                    let hc_cb = mk_fn(scope, cb_fnav_async, "", 0, hc_ctx.into());
+                    fnav_schedule_macrotask(scope, global, hc_cb);
                 }
-                let hc_ctx = v8::Array::new(scope, 4);
-                hc_ctx.set_index(scope, 0, v8::Integer::new(scope, 0).into());
-                hc_ctx.set_index(scope, 1, win.into());
-                let cu_v = v8_str(scope, &cur_url);
-                let uh_v = v8_str(scope, &u_href);
-                hc_ctx.set_index(scope, 2, cu_v.into());
-                hc_ctx.set_index(scope, 3, uh_v.into());
-                let hc_cb = mk_fn(scope, cb_fnav_async, "", 0, hc_ctx.into());
-                fnav_schedule_macrotask(scope, global, hc_cb);
             } else if let Some(iframe_el) = idx_obj(scope, st, 7) {
                 set_prop_bool(scope, iframe_el, "_ditingSuppressNextRt", true);
                 let uv = v8_str(scope, &u_href);
@@ -710,6 +924,40 @@ webidl_cb!(fn cb_fnav_method(scope, global, args, mut rv) -> Option<()> {
     }
 });
 
+fn abort_frame_navigation_state(
+    scope: &mut v8::PinScope<'_, '_>,
+    _global: Local<'_, v8::Object>,
+    st: Local<'_, v8::Array>,
+) {
+    let Some(ac) = idx_obj(scope, st, 8) else {
+        return;
+    };
+    st.set_index(scope, 8, v8::null(scope).into());
+    v8::tc_scope!(let tc, scope);
+    let err =
+        crate::webidl::core::convert::new_dom_exception(tc, "Navigation was aborted", "AbortError");
+    let _ = call_method(tc, ac, "abort", &[err]);
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
+
+/// Synchronously abort any ongoing intercepted `navigation.navigate()` on an
+/// iframe window (e.g. when `iframe.remove()` detaches the browsing context),
+/// firing its `NavigateEvent.signal` abort algorithms synchronously.
+pub(crate) fn abort_frame_navigation(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+) {
+    let pk_s = v8_str(scope, "diting.frameNavState");
+    let pk = v8::Private::for_api(scope, Some(pk_s));
+    let Some(st) = win.get_private(scope, pk).and_then(as_arr) else {
+        return;
+    };
+    abort_frame_navigation_state(scope, global, st);
+}
+
 pub(crate) fn frame_nav_notify_history_change(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -757,7 +1005,7 @@ pub(crate) fn make_frame_navigation<'s>(
     let Some(hst) = super::iframe_nav::frame_hist_state(scope, hist) else {
         return nav;
     };
-    let st = v8::Array::new(scope, 8);
+    let st = v8::Array::new(scope, 9);
     let nv = v8::null(scope);
     st.set_index(scope, 0, win.into());
     st.set_index(scope, 1, hst.into());
@@ -767,6 +1015,7 @@ pub(crate) fn make_frame_navigation<'s>(
     st.set_index(scope, 5, nv.into());
     st.set_index(scope, 6, nv.into());
     st.set_index(scope, 7, owner_el);
+    st.set_index(scope, 8, nv.into());
 
     let pk_s = v8_str(scope, "diting.frameNavState");
     let pk = v8::Private::for_api(scope, Some(pk_s));

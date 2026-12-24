@@ -8,15 +8,13 @@ use v8::Local;
 use super::{get_ctor, throw_range_err, TypedArrayKind, WireNode, WireVal};
 use crate::webidl::core::convert::{throw_dom_exception, throw_type_error};
 use crate::webidl::core::v8_util::{
-    as_arr, as_obj, idx_obj, priv_get, priv_set, prop_bool, prop_obj, prop_str_lossy, set_prop_str,
-    webidl_cb,
+    as_obj, idx_bool, priv_get, priv_set, prop_bool, prop_str_lossy,
 };
 use crate::webidl::crypto::crypto_keys::{key_material, key_usages_vec, make_key};
-use crate::webidl::dom::dom_wrap_sel::mk_fn;
-use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
+use crate::webidl::fetch::blob_form::{call_method, get_prop, v8_str};
 use crate::webidl::streams::message_port;
-use crate::webidl::worker::clone_helpers::{sc_intrinsic_fn, PRIV_IB_DETACHED, PRIV_OC_DETACHED};
-use crate::worker_bridge::CrossThreadPortEndpoint;
+use crate::webidl::streams::streams_core::{rs_rec_priv, ts_pair_of, ws_stream_rec};
+use crate::webidl::worker::clone_helpers::{PRIV_IB_DETACHED, PRIV_OC_DETACHED};
 
 #[derive(Default)]
 pub(super) struct ParsedTransfers<'s> {
@@ -25,6 +23,8 @@ pub(super) struct ParsedTransfers<'s> {
     pub image_bitmaps: Vec<Local<'s, v8::Object>>,
     pub offscreen_canvases: Vec<Local<'s, v8::Object>>,
     pub readable_streams: Vec<Local<'s, v8::Object>>,
+    pub writable_streams: Vec<Local<'s, v8::Object>>,
+    pub transform_streams: Vec<Local<'s, v8::Object>>,
 }
 
 pub(super) fn parse_transfer_list<'s>(
@@ -84,9 +84,6 @@ pub(super) fn parse_transfer_list<'s>(
     let mp_ctor = get_ctor(scope, global, "MessagePort");
     let ib_ctor = get_ctor(scope, global, "ImageBitmap");
     let oc_ctor = get_ctor(scope, global, "OffscreenCanvas");
-    let rs_ctor = allow_in_realm_streams
-        .then(|| get_ctor(scope, global, "ReadableStream"))
-        .flatten();
     let seen_tx = v8::Set::new(scope);
     let mut tx = ParsedTransfers::default();
     const MAX_TRANSFER_LIST: usize = 4096;
@@ -209,10 +206,10 @@ pub(super) fn parse_transfer_list<'s>(
                 }
             }
         }
-        if let Some(rsc) = rs_ctor {
-            if item.instance_of(scope, rsc.into()).unwrap_or(false) {
-                if let Some(rso) = as_obj(item) {
-                    if prop_bool(scope, rso, "locked") {
+        if allow_in_realm_streams {
+            if let Some(so) = as_obj(item) {
+                if let Some(rs_rec) = rs_rec_priv(scope, so) {
+                    if idx_bool(scope, rs_rec, 4) {
                         throw_dom_exception(
                             scope,
                             &format!(
@@ -222,7 +219,41 @@ pub(super) fn parse_transfer_list<'s>(
                         );
                         return None;
                     }
-                    tx.readable_streams.push(rso);
+                    tx.readable_streams.push(so);
+                    continue;
+                }
+                if let Some(ws_rec) = ws_stream_rec(scope, so) {
+                    if idx_bool(scope, ws_rec, 1) {
+                        throw_dom_exception(
+                            scope,
+                            &format!(
+                                "Failed to execute '{api}': WritableStream in transfer list is locked."
+                            ),
+                            "DataCloneError",
+                        );
+                        return None;
+                    }
+                    tx.writable_streams.push(so);
+                    continue;
+                }
+                if let Some((orig_r, orig_w)) = ts_pair_of(scope, so) {
+                    let r_locked = rs_rec_priv(scope, orig_r)
+                        .is_some_and(|r| idx_bool(scope, r, 4))
+                        || prop_bool(scope, orig_r, "locked");
+                    let w_locked = ws_stream_rec(scope, orig_w)
+                        .is_some_and(|w| idx_bool(scope, w, 1))
+                        || prop_bool(scope, orig_w, "locked");
+                    if r_locked || w_locked {
+                        throw_dom_exception(
+                            scope,
+                            &format!(
+                                "Failed to execute '{api}': TransformStream in transfer list is locked."
+                            ),
+                            "DataCloneError",
+                        );
+                        return None;
+                    }
+                    tx.transform_streams.push(so);
                     continue;
                 }
             }
@@ -444,182 +475,3 @@ pub(super) fn make_view_wire_node(
 
 /// Helper to silence unused-import warnings when `WireVal` is referenced.
 pub(super) fn _wire_val_marker(_: &WireVal) {}
-
-// ============================================================================
-// Cross-Isolate `ReadableStream` transfer (WHATWG Streams §4.2.5)
-// ============================================================================
-
-fn send_stream_pkt(
-    scope: &mut v8::PinScope<'_, '_>,
-    port: Local<'_, v8::Object>,
-    tag: &str,
-    field: Option<(&str, Local<'_, v8::Value>)>,
-) -> bool {
-    let pkt = v8::Object::new(scope);
-    set_prop_str(scope, pkt, "t", tag);
-    if let Some((k, v)) = field {
-        set_prop(scope, pkt, k, v);
-    }
-    v8::tc_scope!(let tc, scope);
-    let _ = call_method(tc, port, "postMessage", &[pkt.into()]);
-    if tc.has_caught() {
-        tc.reset();
-        return false;
-    }
-    true
-}
-
-webidl_cb!(fn cb_xrs_sender_read_ok(scope, args) -> Option<()> {
-    let port = as_obj(args.data())?;
-    let res = as_obj(args.get(0));
-    if res.is_some_and(|ro| prop_bool(scope, ro, "done")) {
-        send_stream_pkt(scope, port, "close", None);
-        let _ = call_method(scope, port, "close", &[]);
-        return None;
-    }
-    let val = res
-        .and_then(|ro| get_prop(scope, ro, "value"))
-        .unwrap_or_else(|| v8::undefined(scope).into());
-    if !send_stream_pkt(scope, port, "chunk", Some(("v", val))) {
-        let fallback = v8_str(scope, "DataCloneError");
-        send_stream_pkt(scope, port, "error", Some(("v", fallback.into())));
-        let _ = call_method(scope, port, "close", &[]);
-    }
-});
-
-webidl_cb!(fn cb_xrs_sender_read_err(scope, args) -> Option<()> {
-    let port = as_obj(args.data())?;
-    let err = args.get(0);
-    if !send_stream_pkt(scope, port, "error", Some(("v", err))) {
-        let fallback = v8_str(scope, "Stream error");
-        send_stream_pkt(scope, port, "error", Some(("v", fallback.into())));
-    }
-    let _ = call_method(scope, port, "close", &[]);
-});
-
-webidl_cb!(fn cb_xrs_sender_onmsg(scope, args) -> Option<()> {
-    let ctx = as_arr(args.data())?;
-    let reader = idx_obj(scope, ctx, 0)?;
-    let port = idx_obj(scope, ctx, 1)?;
-    let ev = as_obj(args.get(0))?;
-    let msg = prop_obj(scope, ev, "data")?;
-    let tag = prop_str_lossy(scope, msg, "t").unwrap_or_default();
-    match tag.as_str() {
-        "pull" => {
-            if let Some(prom) = call_method(scope, reader, "read", &[]).and_then(as_obj) {
-                let on_ok = mk_fn(scope, cb_xrs_sender_read_ok, "", 1, port.into());
-                let on_err = mk_fn(scope, cb_xrs_sender_read_err, "", 1, port.into());
-                let _ = call_method(scope, prom, "then", &[on_ok.into(), on_err.into()]);
-            }
-        }
-        "cancel" => {
-            let reason = get_prop(scope, msg, "r").unwrap_or_else(|| v8::undefined(scope).into());
-            let _ = call_method(scope, reader, "cancel", &[reason]);
-            let _ = call_method(scope, port, "close", &[]);
-        }
-        _ => {}
-    }
-});
-
-/// Bridge transferred `ReadableStream`s on the sender Isolate into entangled
-/// [`CrossThreadPortEndpoint`]s for the destination Isolate (WHATWG Streams §4.2.5).
-pub(super) fn bridge_readable_streams_for_cross_thread_transfer<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    streams: &[Local<'s, v8::Object>],
-) -> Option<Vec<Arc<CrossThreadPortEndpoint>>> {
-    if streams.is_empty() {
-        return Some(Vec::new());
-    }
-    let mut out = Vec::with_capacity(streams.len());
-    for &rs in streams {
-        if prop_bool(scope, rs, "locked") {
-            throw_dom_exception(
-                scope,
-                "Failed to execute 'postMessage': ReadableStream in transfer list was locked during serialization.",
-                "DataCloneError",
-            );
-            return None;
-        }
-        let reader = call_method(scope, rs, "getReader", &[]).and_then(as_obj)?;
-        let (sender_ep, receiver_ep) = CrossThreadPortEndpoint::new_entangled_pair();
-        let sender_port = message_port::materialize_cross_thread_port(scope, global, sender_ep)?;
-        let ctx = v8::Array::new(scope, 2);
-        ctx.set_index(scope, 0, reader.into());
-        ctx.set_index(scope, 1, sender_port.into());
-        let onmsg = mk_fn(scope, cb_xrs_sender_onmsg, "", 1, ctx.into());
-        set_prop(scope, sender_port, "onmessage", onmsg.into());
-        out.push(receiver_ep);
-    }
-    Some(out)
-}
-
-webidl_cb!(fn cb_xrs_recv_onmsg(scope, args) -> Option<()> {
-    let ctx = as_arr(args.data())?;
-    let ctrl = idx_obj(scope, ctx, 0)?;
-    let port = idx_obj(scope, ctx, 1)?;
-    let ev = as_obj(args.get(0))?;
-    let msg = prop_obj(scope, ev, "data")?;
-    let tag = prop_str_lossy(scope, msg, "t").unwrap_or_default();
-    match tag.as_str() {
-        "chunk" => {
-            let val = get_prop(scope, msg, "v").unwrap_or_else(|| v8::undefined(scope).into());
-            let _ = call_method(scope, ctrl, "enqueue", &[val]);
-        }
-        "close" => {
-            let _ = call_method(scope, ctrl, "close", &[]);
-            let _ = call_method(scope, port, "close", &[]);
-        }
-        "error" => {
-            let err = get_prop(scope, msg, "v").unwrap_or_else(|| v8::undefined(scope).into());
-            let _ = call_method(scope, ctrl, "error", &[err]);
-            let _ = call_method(scope, port, "close", &[]);
-        }
-        _ => {}
-    }
-});
-
-webidl_cb!(fn cb_xrs_recv_start(scope, args) -> Option<()> {
-    let port = as_obj(args.data())?;
-    let ctrl = args.get(0);
-    let ctx = v8::Array::new(scope, 2);
-    ctx.set_index(scope, 0, ctrl);
-    ctx.set_index(scope, 1, port.into());
-    let onmsg = mk_fn(scope, cb_xrs_recv_onmsg, "", 1, ctx.into());
-    set_prop(scope, port, "onmessage", onmsg.into());
-});
-
-webidl_cb!(fn cb_xrs_recv_pull(scope, args) -> Option<()> {
-    let port = as_obj(args.data())?;
-    send_stream_pkt(scope, port, "pull", None);
-});
-
-webidl_cb!(fn cb_xrs_recv_cancel(scope, args) -> Option<()> {
-    let port = as_obj(args.data())?;
-    let reason = if args.length() > 0 {
-        args.get(0)
-    } else {
-        v8::undefined(scope).into()
-    };
-    if !send_stream_pkt(scope, port, "cancel", Some(("r", reason))) {
-        send_stream_pkt(scope, port, "cancel", None);
-    }
-    let _ = call_method(scope, port, "close", &[]);
-});
-
-/// Materialize a cross-Isolate transferred `ReadableStream` backed by `rx_port`.
-pub(super) fn materialize_transferred_readable_stream<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'_, v8::Object>,
-    rx_port: Local<'s, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    let rs_ctor = sc_intrinsic_fn(scope, global, "ReadableStream")?;
-    let source = v8::Object::new(scope);
-    let start_f = mk_fn(scope, cb_xrs_recv_start, "start", 1, rx_port.into());
-    let pull_f = mk_fn(scope, cb_xrs_recv_pull, "pull", 1, rx_port.into());
-    let cancel_f = mk_fn(scope, cb_xrs_recv_cancel, "cancel", 1, rx_port.into());
-    set_prop(scope, source, "start", start_f.into());
-    set_prop(scope, source, "pull", pull_f.into());
-    set_prop(scope, source, "cancel", cancel_f.into());
-    rs_ctor.new_instance(scope, &[source.into()])
-}

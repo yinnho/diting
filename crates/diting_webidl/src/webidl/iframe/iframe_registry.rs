@@ -552,6 +552,7 @@ webidl_cb!(fn cb_prune_removed_frames(scope, args) -> Option<()> {
             }
             if let Some(old_win) = prop_obj(scope, f, "_iframeWin") {
                 super::iframe_win::dispatch_win_unload_events(scope, global, old_win);
+                super::iframe_nav_api::abort_frame_navigation(scope, global, old_win);
             }
             host = Some(prop_obj(scope, f, "_parentWin").unwrap_or(global));
             let iv = v8::Integer::new_from_unsigned(scope, i);

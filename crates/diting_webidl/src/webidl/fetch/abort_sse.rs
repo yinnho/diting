@@ -153,8 +153,10 @@ webidl_cb!(fn cb_as_signal_abort(scope, global, args) {
         cur_src = deps_to_fire[scan_idx];
         scan_idx += 1;
     }
+    run_abort_steps(scope, this);
     dispatch_trusted_abort(scope, global, this);
     for dep in deps_to_fire {
+        run_abort_steps(scope, dep);
         dispatch_trusted_abort(scope, global, dep);
     }
 });
@@ -194,6 +196,66 @@ fn new_realm_dom_exception<'s>(
         }
     }
     new_dom_exception(scope, msg, name)
+}
+
+const PRIV_ABORT_STEPS: &[u8] = b"diting#abort_steps";
+
+/// DOM Standard §3.1.2: add an internal abort algorithm callback to an
+/// `AbortSignal`. Unlike `addEventListener("abort", ...)`, internal abort
+/// algorithms run before JS `"abort"` listeners, are immune to JS prototype
+/// patching, and still execute when a browsing context is being torn down.
+pub(crate) fn add_abort_step(
+    scope: &mut v8::PinScope<'_, '_>,
+    sig: Local<'_, v8::Object>,
+    cb: Local<'_, v8::Function>,
+) {
+    let arr = match crate::webidl::core::v8_util::priv_get_arr(scope, sig, PRIV_ABORT_STEPS) {
+        Some(a) => a,
+        None => {
+            let a = v8::Array::new(scope, 0);
+            crate::webidl::core::v8_util::priv_set(scope, sig, PRIV_ABORT_STEPS, a.into());
+            a
+        }
+    };
+    let len = arr.length();
+    arr.set_index(scope, len, cb.into());
+}
+
+/// DOM Standard §3.1.2: remove a previously registered internal abort algorithm.
+pub(crate) fn remove_abort_step(
+    scope: &mut v8::PinScope<'_, '_>,
+    sig: Local<'_, v8::Object>,
+    cb: Local<'_, v8::Function>,
+) {
+    let Some(arr) = crate::webidl::core::v8_util::priv_get_arr(scope, sig, PRIV_ABORT_STEPS) else {
+        return;
+    };
+    let nv = v8::null(scope);
+    for i in 0..arr.length() {
+        if arr
+            .get_index(scope, i)
+            .is_some_and(|v| v.strict_equals(cb.into()))
+        {
+            arr.set_index(scope, i, nv.into());
+        }
+    }
+}
+
+pub(crate) fn run_abort_steps(scope: &mut v8::PinScope<'_, '_>, sig: Local<'_, v8::Object>) {
+    let Some(arr) = crate::webidl::core::v8_util::priv_get_arr(scope, sig, PRIV_ABORT_STEPS) else {
+        return;
+    };
+    let nv = v8::null(scope);
+    crate::webidl::core::v8_util::priv_set(scope, sig, PRIV_ABORT_STEPS, nv.into());
+    for i in 0..arr.length() {
+        if let Some(f) = arr.get_index(scope, i).and_then(as_fn) {
+            v8::tc_scope!(let tc, scope);
+            let _ = f.call(tc, sig.into(), &[]);
+            if tc.has_caught() {
+                tc.reset();
+            }
+        }
+    }
 }
 
 fn dispatch_trusted_abort(

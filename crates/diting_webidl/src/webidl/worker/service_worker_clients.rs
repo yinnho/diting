@@ -359,6 +359,7 @@ pub(crate) fn sw_clients_match_all<'s>(
             &doc_href,
             "top-level",
             None,
+            None,
         );
         out.set_index(scope, out_idx, cl.into());
         out_idx += 1;
@@ -395,8 +396,16 @@ pub(crate) fn sw_clients_match_all<'s>(
                 idx_arr(scope, rec, 4).is_some_and(|c| c.strict_equals(entry.into()));
             if url_origin(scope, global, &u) == sw_origin && (ctrl_matches || include_uncontrolled)
             {
-                let cl =
-                    make_sw_client_obj_for(scope, global, entry, &cid, &u, "nested", Some(swc));
+                let cl = make_sw_client_obj_for(
+                    scope,
+                    global,
+                    entry,
+                    &cid,
+                    &u,
+                    "nested",
+                    Some(swc),
+                    Some(iwin),
+                );
                 out.set_index(scope, out_idx, cl.into());
                 out_idx += 1;
             }
@@ -423,6 +432,7 @@ pub(crate) fn sw_clients_get<'s>(
             "client-document-1",
             &doc_href,
             "top-level",
+            None,
             None,
         )
         .into();
@@ -454,8 +464,17 @@ pub(crate) fn sw_clients_get<'s>(
                 .map(|v| v.to_rust_string_lossy(scope))
                 .unwrap_or_default();
             if url_origin(scope, global, &u) == sw_origin {
-                return make_sw_client_obj_for(scope, global, entry, want, &u, "nested", Some(swc))
-                    .into();
+                return make_sw_client_obj_for(
+                    scope,
+                    global,
+                    entry,
+                    want,
+                    &u,
+                    "nested",
+                    Some(swc),
+                    Some(iwin),
+                )
+                .into();
             }
         }
     }

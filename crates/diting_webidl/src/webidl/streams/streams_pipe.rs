@@ -94,14 +94,24 @@ pub(crate) fn parse_pipe_options<'s>(
         v
     };
     let signal = if let Some(sv) = sig_val.filter(|v| !v.is_undefined()) {
+        let top_g =
+            crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+                .unwrap_or_else(|| Local::new(scope, global));
         let is_sig = as_obj(sv).is_some_and(|so| {
             let ak = v8_str(scope, "_aborted");
-            crate::webidl::core::value_families::is_instance_of_global(
+            let matches_proto = crate::webidl::core::value_families::is_instance_of_global(
                 scope,
                 global,
                 sv,
                 "AbortSignal",
-            ) && so.has_own_property(scope, ak.into()) == Some(true)
+            ) || (!top_g.strict_equals(global.into())
+                && crate::webidl::core::value_families::is_instance_of_global(
+                    scope,
+                    top_g,
+                    sv,
+                    "AbortSignal",
+                ));
+            matches_proto && so.has_own_property(scope, ak.into()) == Some(true)
         });
         if !is_sig {
             let msg = v8_str(
@@ -232,17 +242,7 @@ fn pipe_finalize(
     if let (Some(sig), Some(listener)) = (idx_obj(scope, pst, 10), idx_fn(scope, pst, 11)) {
         let nv = v8::null(scope);
         pst.set_index(scope, 11, nv.into());
-        let ev_k = v8_str(scope, "abort");
-        v8::tc_scope!(let tc, scope);
-        let _ = call_method(
-            tc,
-            sig,
-            "removeEventListener",
-            &[ev_k.into(), listener.into()],
-        );
-        if tc.has_caught() {
-            tc.reset();
-        }
+        crate::webidl::fetch::abort_sse::remove_abort_step(scope, sig, listener);
     }
 
     release_pipe_locks(scope, global, pst);
@@ -622,13 +622,7 @@ pub(crate) fn rs_pipe_to_start<'s>(
         }
         let abort_cb = mk_pipe_cb(scope, 5, pst, None, None, None, 0);
         pst.set_index(scope, 11, abort_cb.into());
-        let ev_k = v8_str(scope, "abort");
-        let _ = call_method(
-            scope,
-            sig,
-            "addEventListener",
-            &[ev_k.into(), abort_cb.into()],
-        );
+        crate::webidl::fetch::abort_sse::add_abort_step(scope, sig, abort_cb);
     }
 
     // Immediate error/close checks before starting the pump loop.
@@ -724,8 +718,15 @@ pub(crate) fn rs_pipe_to_start<'s>(
         attach_handled_then2(scope, wc_p, on_ws_close, on_ws_err);
     }
 
-    // Kick off pump asynchronously via native Promise microtask (non-observable).
-    if let Some(kick) = p_to_promise(scope, None) {
+    // If the source has not finished `start()` yet and its queue is empty, park
+    // the initial read synchronously (no user JS callbacks can run while
+    // `started == false`) so `start()` fulfillment sees the pending read and
+    // triggers `pull()` once instead of racing with a delayed `pullAgain`.
+    let q_empty = idx_arr(scope, rec, 1).is_none_or(|q| q.length() == 0);
+    if !idx_bool(scope, rec, 16) && q_empty {
+        pipe_pump_step(scope, global, pst);
+    } else if let Some(kick) = p_to_promise(scope, None) {
+        // Kick off pump asynchronously via native Promise microtask (non-observable).
         let start_cb = mk_pipe_cb(scope, 0, pst, None, None, None, 0);
         let noop_cb = mk_pipe_cb(scope, 9, pst, None, None, None, 1);
         attach_handled_then2(scope, kick, start_cb, noop_cb);

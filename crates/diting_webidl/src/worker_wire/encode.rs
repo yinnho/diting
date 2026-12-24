@@ -12,12 +12,13 @@ use super::{
     MAX_WIRE_NODES,
 };
 use crate::webidl::core::convert::throw_dom_exception;
-use crate::webidl::core::v8_util::{as_fn, priv_get_obj, prop_bool, prop_f64, prop_u32};
+use crate::webidl::core::v8_util::{as_fn, as_obj, priv_get_obj, prop_bool, prop_f64, prop_u32};
 use crate::webidl::fetch::blob_form::{call_method, get_prop, v8_str};
 use crate::webidl::storage::opfs;
 use crate::webidl::streams::message_port;
+use crate::webidl::streams::streams_core::{rs_rec_priv, ts_pair_of, ws_stream_rec};
 use crate::webidl::worker::clone_helpers::{
-    neuter_image_bitmap, neuter_offscreen_canvas, transfer_readable_stream, PRIV_IB_DETACHED,
+    neuter_image_bitmap, neuter_offscreen_canvas, PRIV_IB_DETACHED,
 };
 use crate::webidl::worker::worker_net;
 
@@ -39,6 +40,7 @@ struct WireEncoder<'s> {
     mode: EncodeMode,
     api: &'static str,
     max_depth: usize,
+    has_wasm_module: bool,
 }
 
 impl<'s> WireEncoder<'s> {
@@ -54,6 +56,7 @@ impl<'s> WireEncoder<'s> {
             } else {
                 MAX_WIRE_DEPTH
             },
+            has_wasm_module: false,
         }
     }
 
@@ -776,8 +779,9 @@ impl<'s> WireEncoder<'s> {
                     .is_some_and(|mc| val.instance_of(scope, mc).unwrap_or(false))
                 || get_ctor_obj(scope, global, "OffscreenCanvas")
                     .is_some_and(|oc| val.instance_of(scope, oc).unwrap_or(false))
-                || get_ctor_obj(scope, global, "ReadableStream")
-                    .is_some_and(|rs| val.instance_of(scope, rs).unwrap_or(false))
+                || rs_rec_priv(scope, obj).is_some()
+                || ws_stream_rec(scope, obj).is_some()
+                || ts_pair_of(scope, obj).is_some()
                 || worker_net::is_uncloneable_platform_obj(scope, global, obj, val))
         {
             throw_dom_exception(
@@ -805,6 +809,7 @@ impl<'s> WireEncoder<'s> {
 
         // In-realm WebAssembly.Module (cloneable within the same agent cluster)
         if self.mode == EncodeMode::InRealm && val.is_wasm_module_object() {
+            self.has_wasm_module = true;
             let id = self.push_opaque(scope, seen, val, val).ok_or(())?;
             return Ok(Some(WireVal::Node(id)));
         }
@@ -912,21 +917,33 @@ impl<'s> WireEncoder<'s> {
                 cause: None,
             },
         )?;
+        // HTML §2.7.3 step 14: only serialize an own data property `message`
+        // (ignoring inherited messages and accessor getters), stringifying non-string values.
         let mk = v8_str(scope, "message");
-        let has_own_msg = obj.has_own_property(scope, mk.into()).unwrap_or(false);
-        let msg_opt =
-            get_prop(scope, obj, "message").filter(|v| !v.is_undefined() && !v.is_symbol());
-        let (has_message, message) = if has_own_msg {
-            let s = msg_opt
-                .unwrap_or_else(|| v8_str(scope, "").into())
-                .to_string(scope)?;
-            (true, self.read_charged_wtf16(scope, s)?)
-        } else if let Some(mv) = msg_opt {
-            let s = mv.to_string(scope)?;
-            if s.length() == 0 {
-                (false, Arc::from([]))
+        let desc_opt = get_ctor_obj(scope, global, "Object")
+            .and_then(|oc| {
+                call_method(
+                    scope,
+                    oc,
+                    "getOwnPropertyDescriptor",
+                    &[obj.into(), mk.into()],
+                )
+            })
+            .and_then(as_obj);
+        let (has_message, message) = if let Some(desc) = desc_opt {
+            let vk = v8_str(scope, "value");
+            if desc.has_own_property(scope, vk.into()).unwrap_or(false) {
+                let mv = desc
+                    .get(scope, vk.into())
+                    .unwrap_or_else(|| v8::undefined(scope).into());
+                if mv.is_symbol() {
+                    (false, Arc::from([]))
+                } else {
+                    let s = mv.to_string(scope)?;
+                    (true, self.read_charged_wtf16(scope, s)?)
+                }
             } else {
-                (true, self.read_charged_wtf16(scope, s)?)
+                (false, Arc::from([]))
             }
         } else {
             (false, Arc::from([]))
@@ -1125,11 +1142,32 @@ pub(super) fn serialize_wire_value_impl<'s>(
         let pv: Local<v8::Value> = (*port_obj).into();
         let _ = seen.set(scope, pv, id_v.into());
     }
-    for (rs_idx, rs_obj) in tx.readable_streams.iter().enumerate() {
-        let node_id = enc.alloc_placeholder(scope, WireNode::TransferredReadableStream(rs_idx))?;
+    let mut next_sp_idx = 0usize;
+    for rs_obj in &tx.readable_streams {
+        let node_id =
+            enc.alloc_placeholder(scope, WireNode::TransferredReadableStream(next_sp_idx))?;
+        next_sp_idx += 1;
         let id_v = v8::Integer::new_from_unsigned(scope, node_id as u32);
         let rv: Local<v8::Value> = (*rs_obj).into();
         let _ = seen.set(scope, rv, id_v.into());
+    }
+    for ws_obj in &tx.writable_streams {
+        let node_id =
+            enc.alloc_placeholder(scope, WireNode::TransferredWritableStream(next_sp_idx))?;
+        next_sp_idx += 1;
+        let id_v = v8::Integer::new_from_unsigned(scope, node_id as u32);
+        let wv: Local<v8::Value> = (*ws_obj).into();
+        let _ = seen.set(scope, wv, id_v.into());
+    }
+    for ts_obj in &tx.transform_streams {
+        let r_idx = next_sp_idx;
+        let w_idx = next_sp_idx + 1;
+        next_sp_idx += 2;
+        let node_id =
+            enc.alloc_placeholder(scope, WireNode::TransferredTransformStream(r_idx, w_idx))?;
+        let id_v = v8::Integer::new_from_unsigned(scope, node_id as u32);
+        let tv: Local<v8::Value> = (*ts_obj).into();
+        let _ = seen.set(scope, tv, id_v.into());
     }
     for ib in &tx.image_bitmaps {
         let width = prop_f64(scope, *ib, "width").unwrap_or(0.0);
@@ -1170,10 +1208,12 @@ pub(super) fn serialize_wire_value_impl<'s>(
         }
     }
 
-    let stream_ports = super::extra::bridge_readable_streams_for_cross_thread_transfer(
+    let stream_ports = super::stream_transfer::bridge_streams_for_cross_thread_transfer(
         scope,
         global,
         &tx.readable_streams,
+        &tx.writable_streams,
+        &tx.transform_streams,
     )?;
     let bridged_ports =
         message_port::bridge_ports_for_cross_thread_transfer(scope, global, &tx.ports)?;
@@ -1196,13 +1236,14 @@ pub(super) fn serialize_wire_value_impl<'s>(
     })
 }
 
-pub(super) fn clone_in_realm_impl<'s>(
+pub(super) fn clone_in_realm_with_options_impl<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     value: Local<'s, v8::Value>,
     transfer_or_opts: Option<Local<'s, v8::Value>>,
     allow_seq: bool,
-) -> Option<(Local<'s, v8::Value>, Local<'s, v8::Array>)> {
+    target_win: Option<Local<'_, v8::Object>>,
+) -> Option<(Local<'s, v8::Value>, Local<'s, v8::Array>, bool)> {
     let tx = parse_transfer_list(
         scope,
         global,
@@ -1219,6 +1260,9 @@ pub(super) fn clone_in_realm_impl<'s>(
         Vec::with_capacity(tx.ports.len());
     for port in &tx.ports {
         let new_port = message_port::mint_transferred_port(scope, global, *port)?;
+        if let Some(tw) = target_win {
+            message_port::stamp_port_owner_win(scope, global, new_port, tw);
+        }
         enc.push_opaque(scope, seen, (*port).into(), new_port.into())?;
         port_pairs.push((*port, new_port));
     }
@@ -1247,7 +1291,7 @@ pub(super) fn clone_in_realm_impl<'s>(
             WireNode::OffscreenCanvas { width, height },
         )?;
     }
-    // Reserve opaque placeholder slots for ReadableStreams BEFORE `encode_val`,
+    // Reserve opaque placeholder slots for streams BEFORE `encode_val`,
     // deferring actual stream lock/transfer until serialization AND detached
     // ArrayBuffer checks succeed so a `DataCloneError` never locks transferred streams.
     let mut rs_slots: Vec<(usize, Local<'s, v8::Object>)> =
@@ -1256,6 +1300,20 @@ pub(super) fn clone_in_realm_impl<'s>(
         let slot_idx = enc.opaque.len();
         enc.push_opaque(scope, seen, (*rs).into(), (*rs).into())?;
         rs_slots.push((slot_idx, *rs));
+    }
+    let mut ws_slots: Vec<(usize, Local<'s, v8::Object>)> =
+        Vec::with_capacity(tx.writable_streams.len());
+    for ws in &tx.writable_streams {
+        let slot_idx = enc.opaque.len();
+        enc.push_opaque(scope, seen, (*ws).into(), (*ws).into())?;
+        ws_slots.push((slot_idx, *ws));
+    }
+    let mut ts_slots: Vec<(usize, Local<'s, v8::Object>)> =
+        Vec::with_capacity(tx.transform_streams.len());
+    for ts in &tx.transform_streams {
+        let slot_idx = enc.opaque.len();
+        enc.push_opaque(scope, seen, (*ts).into(), (*ts).into())?;
+        ts_slots.push((slot_idx, *ts));
     }
 
     let root = enc.encode_val(scope, global, value, seen, 0)?;
@@ -1272,10 +1330,26 @@ pub(super) fn clone_in_realm_impl<'s>(
     }
 
     for (slot_idx, rs) in rs_slots {
-        let new_rs = transfer_readable_stream(scope, global, rs)?;
+        let new_rs = super::stream_transfer::transfer_readable_stream_in_realm(
+            scope, global, target_win, rs,
+        )?;
         enc.opaque[slot_idx] = new_rs.into();
     }
+    for (slot_idx, ws) in ws_slots {
+        let new_ws = super::stream_transfer::transfer_writable_stream_in_realm(
+            scope, global, target_win, ws,
+        )?;
+        enc.opaque[slot_idx] = new_ws.into();
+    }
+    for (slot_idx, ts) in ts_slots {
+        let new_ts = super::stream_transfer::transfer_transform_stream_in_realm(
+            scope, global, target_win, ts,
+        )?;
+        enc.opaque[slot_idx] = new_ts.into();
+    }
 
+    let has_wasm = enc.has_wasm_module;
+    let decode_global = super::stream_transfer::target_global_for_win(scope, global, target_win);
     let payload = WirePayload {
         nodes: enc.nodes,
         root,
@@ -1284,7 +1358,7 @@ pub(super) fn clone_in_realm_impl<'s>(
     };
     let cloned = decode_payload(
         scope,
-        global,
+        decode_global,
         &payload,
         &[],
         &[],
@@ -1306,7 +1380,7 @@ pub(super) fn clone_in_realm_impl<'s>(
     for (idx, (_, new_port)) in port_pairs.iter().enumerate() {
         ports_arr.set_index(scope, idx as u32, (*new_port).into());
     }
-    Some((cloned, ports_arr))
+    Some((cloned, ports_arr, has_wasm))
 }
 
 pub(super) fn serialize_for_storage_impl<'s>(
