@@ -45,7 +45,7 @@ diting mcp                         # → 内置 MCP JSON-RPC 2.0 stdio 服务（
 - **7.1 MB 冷启动，10 路并发 V8 会话仅 56.2 MB**（对比 Headless Chrome `~1.8+ GB` 省 **96%** 内存），全关回落至 `14.9–15.3 MB`
 - **比 Headless Chrome 快 5.4× ～ 7.6×** 直出干净 Markdown / 编号引用，多步 Agent 任务**节省 92.0% 模型上下文 Token**（`1,517` vs `18,907`）
 - **一行命令接通全协议栈**：`diting setup <客户端>` 自动把**内置 16 工具 MCP**（零 Node.js）写入 Claude Code / Cursor / OpenCode / Codex / Windsurf / VS Code / Claude Desktop；同一进程 `:8089` 同时提供 **Firecrawl v1/v2 兼容层**、**Playwright CDP**（Lexbench 0.4.2 99.90%）、**21 引擎元搜索**与**原生 WebMCP**
-- **引擎优先的标准兼容与安全底盘**：47 套件官方上游 WPT Tier-A 实测 **88.02%**（`8,949 / 10,167`，**9 套件 100%**、**29 套件 ≥ 90%**、耗时 `-19.7%` 至 `18m38s`）且支持导出标准 `wpt.fyi` **`--wptreport` JSON**，真每 iframe 独立 `v8::Context`，Round 3 全仓安全/UB 审计 **50/50** 清零
+- **引擎优先的标准兼容与安全底盘**：47 套件官方上游 WPT Tier-A 实测 **88.02%**（`8,949 / 10,167`，**9 套件 100%**、**29 套件 ≥ 90%**、耗时 `-19.7%` 至 `18m38s`）且提供全量标准 `wpt.fyi` [**`wptreport.json.gz`**](https://diting.aginx.net/wpt/wptreport-v0.18.4-tier-a-47-suites.json.gz) 下载（10,167 用例可审计），真每 iframe 独立 `v8::Context`，Round 3 全仓安全/UB 审计 **50/50** 清零
 
 <details>
 <summary><strong>详细版本工程更新记录（v0.16.2 – v0.18.4）</strong></summary>

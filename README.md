@@ -40,7 +40,7 @@ Existing "browser automation" was built for humans or one-shot scraping. Agents 
 - **7.1 MB cold RAM, 56.2 MB for 10 concurrent V8 sessions** (`-96%` vs. Headless Chrome's `~1.8+ GB`), closing back down to `14.9–15.3 MB`
 - **5.4× – 7.6× faster** to clean Markdown/citations than headless Chrome, using **92.0% fewer model context tokens** (`1,517` vs `18,907` tokens across 10 multi-step agent tasks)
 - **One command, every protocol**: `diting setup <client>` wires **16 built-in MCP tools** (zero Node.js) into Claude Code, Cursor, OpenCode, Codex, Windsurf, VS Code, or Claude Desktop — while `:8089` serves **Firecrawl v1/v2**, **Playwright CDP** (`99.90%` Lexbench 0.4.2 parity), **21-engine meta-search**, and **native WebMCP**
-- **Engine-first standards & security**: **88.02%** (`8,949 / 10,167`, **9 suites 100%**, **29 ≥ 90%**, `-19.7%` faster at `18m38s`) across 47 curated official upstream WPT Tier-A suites with native `wpt.fyi` **`--wptreport` JSON** export, real per-iframe `v8::Context` realms, and **50/50** Round-3 security/UB audit findings cleared
+- **Engine-first standards & security**: **88.02%** (`8,949 / 10,167`, **9 suites 100%**, **29 ≥ 90%**, `-19.7%` faster at `18m38s`) across 47 curated official upstream WPT Tier-A suites with downloadable `wpt.fyi` [**`wptreport.json.gz`**](https://diting.aginx.net/wpt/wptreport-v0.18.4-tier-a-47-suites.json.gz) (10,167 tests), real per-iframe `v8::Context` realms, and **50/50** Round-3 security/UB audit findings cleared
 
 <details>
 <summary><strong>Detailed release engineering changelog (v0.16.2 – v0.18.4)</strong></summary>

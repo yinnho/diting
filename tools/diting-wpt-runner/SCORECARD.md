@@ -88,4 +88,7 @@ DITING_NO_PLUGINS=1 tools/diting-wpt-runner/target/release/diting-wpt-runner \
   --out /tmp/wpt_tier_a_report
 ```
 
-Every run writes both `<out>/summary.json` and a standard `wpt.fyi` / `wptrunner`-compatible `<out>/wptreport.json` (`run_info`, `time_start`, `time_end`, and per-test `status`/`duration`/`subtests[]`). Interactive HTML version: [`web/wpt.html`](../../web/wpt.html).
+Every run writes both `<out>/summary.json` and a standard `wpt.fyi` / `wptrunner`-compatible `<out>/wptreport.json` (`run_info`, `time_start`, `time_end`, and per-test `status`/`duration`/`subtests[]`).
+
+- **Download full 47-suite `wpt.fyi` report (`v0.18.4`, 10,167 tests, 11 MB `.json.gz`)**: [`wptreport-v0.18.4-tier-a-47-suites.json.gz`](https://diting.aginx.net/wpt/wptreport-v0.18.4-tier-a-47-suites.json.gz) (SHA-256: `9066124024bce07a435c10d5e51ff2da2f4e33ed1dd89d2a0ffae3bb46841154`; verified on the released `v0.18.4` binary: `8,950 / 10,167` cases `88.03%`, `1,459,449 / 1,469,268` subtests `99.33%`).
+- Interactive HTML scorecard: [`web/wpt.html`](../../web/wpt.html) ([live](https://diting.aginx.net/wpt.html)).
