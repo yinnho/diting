@@ -885,8 +885,8 @@ fn call_fp_rand(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>,
 const TIMING_KEYS: &[&str] = &[
     "navigationStart", "fetchStart", "domainLookupStart", "domainLookupEnd", "connectStart",
     "connectEnd", "secureConnectionStart", "requestStart", "responseStart", "responseEnd",
-    "domInteractive", "domContentLoadedEventStart", "domContentLoadedEventEnd", "domComplete",
-    "loadEventStart", "loadEventEnd",
+    "domLoading", "domInteractive", "domContentLoadedEventStart", "domContentLoadedEventEnd",
+    "domComplete", "loadEventStart", "loadEventEnd",
 ];
 
 fn set_or_install_hidden(
@@ -1171,10 +1171,31 @@ pub fn run_diting_init(
     // 2. Materialize dynamic hardware/screen/viewport persona (writes live ops)
     let _ = priv_call(scope, global, b"diting#g:setPersona", &[]);
 
-    // 3. Per-realm performance._noise, NavigationTiming, and memory seeding
-    let t0 = js_date_now(scope, global) - (5.0 + (call_fp_rand(scope, global, 641) * 95.0).floor());
-    let dcl = 60.0 + (call_fp_rand(scope, global, 642) * 540.0).floor();
-    let load = dcl + 40.0 + (call_fp_rand(scope, global, 643) * 760.0).floor();
+    // 3. Per-realm performance._noise, NavigationTiming, and memory seeding.
+    // Real page navigations overwrite the network phases with measured HTTP
+    // durations via `stamp_navigation_network_timing`; standalone realms still
+    // get non-constant, strictly monotonic per-realm phase timings.
+    let mut r = |salt: i32, lo: f64, span: f64| -> f64 {
+        lo + (call_fp_rand(scope, global, salt) * span).floor()
+    };
+    let fetch_off = r(645, 1.0, 3.0);
+    let dns_s_off = fetch_off + r(646, 0.0, 3.0);
+    let dns_e_off = dns_s_off + r(647, 2.0, 17.0);
+    let conn_s_off = dns_e_off + r(648, 0.0, 2.0);
+    let tls_s_off = conn_s_off + r(649, 4.0, 19.0);
+    let conn_e_off = tls_s_off + r(650, 6.0, 21.0);
+    let req_s_off = conn_e_off + r(651, 1.0, 4.0);
+    let resp_s_off = req_s_off + r(652, 12.0, 54.0);
+    let resp_e_off = resp_s_off + r(653, 4.0, 27.0);
+    let dom_loading_off = (resp_s_off + r(654, 1.0, 4.0)).min(resp_e_off);
+    let dom_inter_off = resp_e_off + r(642, 18.0, 140.0);
+    let dcl_s_off = dom_inter_off + r(655, 2.0, 14.0);
+    let dcl_e_off = dcl_s_off + r(656, 1.0, 7.0);
+    let dom_comp_off = dcl_e_off + r(643, 15.0, 120.0);
+    let load_s_off = dom_comp_off + r(657, 0.0, 3.0);
+    let load_e_off = load_s_off + r(658, 1.0, 6.0);
+    let lead = r(641, 2.0, 36.0);
+    let t0 = js_date_now(scope, global) - (resp_e_off + lead);
     if let Some(perf) = prop_obj(scope, global, "performance") {
         let target = crate::webidl::core::runtime_shims::ensure_lift_slot(scope, perf);
         let noise_n = js_math_random(scope, global) * 0.1;
@@ -1184,21 +1205,22 @@ pub fn run_diting_init(
 
         let vals = [
             t0,
-            t0 + 1.0,
-            t0 + 2.0,
-            t0 + 12.0,
-            t0 + 12.0,
-            t0 + 48.0,
-            t0 + 18.0,
-            t0 + 50.0,
-            t0 + 85.0,
-            t0 + 130.0,
-            t0 + (dcl * 0.8).floor(),
-            t0 + dcl - 4.0,
-            t0 + dcl,
-            t0 + load,
-            t0 + load,
-            t0 + load,
+            t0 + fetch_off,
+            t0 + dns_s_off,
+            t0 + dns_e_off,
+            t0 + conn_s_off,
+            t0 + conn_e_off,
+            t0 + tls_s_off,
+            t0 + req_s_off,
+            t0 + resp_s_off,
+            t0 + resp_e_off,
+            t0 + dom_loading_off,
+            t0 + dom_inter_off,
+            t0 + dcl_s_off,
+            t0 + dcl_e_off,
+            t0 + dom_comp_off,
+            t0 + load_s_off,
+            t0 + load_e_off,
         ];
         let baked_timing_slot = if already_baked {
             prop_obj(scope, target, "_timing")

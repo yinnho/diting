@@ -585,6 +585,19 @@ impl JsRuntime {
         self.runtime.set_ready_state(state);
     }
 
+    /// Stamp real navigation start & HTTP fetch timings onto `performance.timing`
+    /// and `PerformanceNavigationTiming` without compiling JS.
+    pub fn set_navigation_timing(&mut self, info: diting_webidl::NavigationNetworkTiming) {
+        self.runtime.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let global = tc.get_current_context().global(tc);
+            diting_webidl::stamp_navigation_network_timing(tc, global, info);
+            if tc.has_caught() {
+                tc.reset();
+            }
+        });
+    }
+
     /// Construct and dispatch a trusted lifecycle `Event` on `document` or
     /// `window` natively without compiling JS.
     pub fn dispatch_lifecycle_event(

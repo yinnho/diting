@@ -27,7 +27,7 @@ crate::webidl::core::v8_util::ext_refs!(=>
 
 use crate::webidl::core::convert::throw_type_error as throw_type_err;
 
-fn perf_slot<'s>(
+pub(super) fn perf_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     _global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
@@ -124,8 +124,14 @@ fn nav_timing<'s>(
         .or(nav_start)
         .unwrap_or(nav0);
     let extra = v8::Object::new(scope);
+    let nav_meta = prop_obj(scope, ps, "_navMeta");
     set_prop_str(scope, extra, "initiatorType", "navigation");
-    set_prop_str(scope, extra, "nextHopProtocol", "");
+    let proto_s = nav_meta
+        .and_then(|m| get_prop(scope, m, "nextHopProtocol"))
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    set_prop_str(scope, extra, "nextHopProtocol", &proto_s);
     set_prop_str(scope, extra, "type", "navigate");
     let z = v8::Integer::new(scope, 0);
     for k in [
@@ -136,12 +142,18 @@ fn nav_timing<'s>(
         "encodedBodySize",
         "decodedBodySize",
     ] {
-        set_prop(scope, extra, k, z.into());
+        let v = nav_meta
+            .and_then(|m| get_prop(scope, m, k))
+            .filter(|v| v.is_number())
+            .unwrap_or_else(|| z.into());
+        set_prop(scope, extra, k, v);
     }
     let fs_raw = read_rel(scope, "fetchStart");
     let fs = if fs_raw == 0.0 { 1.0 } else { fs_raw };
     set_prop_f64(scope, extra, "fetchStart", fs);
     for k in [
+        "redirectStart",
+        "redirectEnd",
         "domainLookupStart",
         "domainLookupEnd",
         "connectStart",
@@ -1208,7 +1220,11 @@ pub(crate) fn stamp_page_lifecycle_timing(
         .filter(|&n| n > 0.0 && n.is_finite())
         .or_else(|| prop_f64(scope, ps, "_timeOrigin").filter(|&n| n > 0.0 && n.is_finite()))
         .unwrap_or_else(|| now_epoch_ms(scope, global));
-    let now = now_epoch_ms(scope, global).max(nav0 + 1.0);
+    let floor_ms = prop_f64(scope, timing_store, "responseEnd")
+        .filter(|&n| n > 0.0 && n.is_finite())
+        .unwrap_or(nav0)
+        .max(nav0);
+    let now = now_epoch_ms(scope, global).max(floor_ms);
     let z: Local<v8::Value> = v8::Integer::new(scope, 0).into();
     let nv: Local<v8::Value> = v8::Number::new(scope, now).into();
     match phase {

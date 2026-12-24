@@ -350,3 +350,200 @@ fn iframe_dom_wrappers_and_listeners_survive_full_gc() {
         "live iframe DOM wrappers, listeners, and expandos must survive full GC"
     );
 }
+
+#[test]
+fn performance_timing_is_non_constant_monotonic_and_accepts_measured_nav() {
+    let probe = r#"(function() {
+        const t = performance.timing;
+        const seq = [
+            t.navigationStart, t.fetchStart, t.domainLookupStart, t.domainLookupEnd,
+            t.connectStart, t.connectEnd, t.requestStart, t.responseStart, t.responseEnd,
+            t.domInteractive, t.domContentLoadedEventStart, t.domContentLoadedEventEnd,
+            t.domComplete, t.loadEventStart, t.loadEventEnd
+        ];
+        const mono = seq.every((v, i) => v > 0 && (i === 0 || v >= seq[i - 1]));
+        const nav = performance.getEntriesByType('navigation')[0];
+        return JSON.stringify({
+            mono,
+            domLoadingOk: t.domLoading >= t.responseStart && t.domLoading <= t.responseEnd,
+            dns: t.domainLookupEnd - t.domainLookupStart,
+            conn: t.connectEnd - t.connectStart,
+            ttfb: t.responseStart - t.requestStart,
+            respSpan: t.responseEnd - t.navigationStart,
+            tls: t.secureConnectionStart,
+            redirCount: nav ? nav.redirectCount : -1,
+            decoded: nav ? nav.decodedBodySize : -1,
+            encoded: nav ? nav.encodedBodySize : -1,
+            proto: nav ? nav.nextHopProtocol : ''
+        });
+    })()"#;
+
+    let mut deltas = std::collections::HashSet::new();
+    for _ in 0..4 {
+        let mut rt = JsRuntime::new();
+        rt.set_dom(diting_dom::parse_html("<html><body></body></html>"));
+        let v: serde_json::Value =
+            serde_json::from_str(rt.evaluate(probe).unwrap().as_str().unwrap()).unwrap();
+        assert_eq!(v["mono"], true, "standalone timing must be monotonic: {v}");
+        assert_eq!(
+            v["domLoadingOk"], true,
+            "domLoading must be within response: {v}"
+        );
+        deltas.insert((
+            v["dns"].as_i64().unwrap(),
+            v["conn"].as_i64().unwrap(),
+            v["ttfb"].as_i64().unwrap(),
+        ));
+    }
+    assert!(
+        deltas.len() > 1 || !deltas.contains(&(10, 36, 35)),
+        "standalone performance.timing must not hardcode (10, 36, 35): {deltas:?}"
+    );
+
+    // Measured real navigation timing must propagate into both performance.timing
+    // and PerformanceNavigationTiming.
+    let mut rt = JsRuntime::new();
+    rt.set_dom(diting_dom::parse_html("<html><body>ok</body></html>"));
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
+        * 1000.0;
+    rt.set_navigation_timing(diting_webidl::NavigationNetworkTiming {
+        nav_start_epoch_ms: now_ms - 82.0,
+        fetch_elapsed_ms: 64.0,
+        is_https: true,
+        from_cache: false,
+        redirect_count: 1,
+        encoded_body_size: 4321,
+        decoded_body_size: 9876,
+    });
+    let v: serde_json::Value =
+        serde_json::from_str(rt.evaluate(probe).unwrap().as_str().unwrap()).unwrap();
+    assert_eq!(v["mono"], true, "measured timing must stay monotonic: {v}");
+    assert!(
+        v["respSpan"].as_f64().unwrap() >= 60.0 && v["respSpan"].as_f64().unwrap() <= 68.0,
+        "responseEnd - navigationStart must match measured ~64ms fetch: {v}"
+    );
+    assert!(
+        v["tls"].as_f64().unwrap() > 0.0,
+        "https navigation must stamp secureConnectionStart: {v}"
+    );
+    assert_eq!(v["redirCount"], 1);
+    assert_eq!(v["encoded"], 4321);
+    assert_eq!(v["decoded"], 9876);
+    assert_eq!(v["proto"], "h2");
+}
+
+#[test]
+fn webgl2_parameters_framebuffer_readpixels_and_todataurl() {
+    let mut rt = JsRuntime::new();
+    rt.set_dom(diting_dom::parse_html(
+        "<html><body><canvas id=\"c\" width=\"64\" height=\"64\"></canvas></body></html>",
+    ));
+    let out = rt
+        .evaluate(
+            r#"(function() {
+                const c = document.getElementById('c');
+                const gl = c.getContext('webgl2');
+                const blankUrl = c.toDataURL('image/png');
+                const caps = {
+                    maxSamples: gl.getParameter(gl.MAX_SAMPLES),
+                    max3d: gl.getParameter(gl.MAX_3D_TEXTURE_SIZE),
+                    maxDrawBuffers: gl.getParameter(gl.MAX_DRAW_BUFFERS),
+                    maxColorAttach: gl.getParameter(gl.MAX_COLOR_ATTACHMENTS),
+                    maxCube: gl.getParameter(gl.MAX_CUBE_MAP_TEXTURE_SIZE),
+                    maxLayers: gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS),
+                    maxUboSize: gl.getParameter(gl.MAX_UNIFORM_BLOCK_SIZE),
+                    samples: gl.getParameter(gl.SAMPLES),
+                    readFmt: gl.getParameter(gl.IMPLEMENTATION_COLOR_READ_FORMAT),
+                    readType: gl.getParameter(gl.IMPLEMENTATION_COLOR_READ_TYPE),
+                };
+
+                gl.viewport(0, 0, 64, 64);
+                gl.clearColor(0.2, 0.4, 0.8, 1.0);
+                gl.clear(gl.COLOR_BUFFER_BIT);
+                const clearVal = Array.from(gl.getParameter(gl.COLOR_CLEAR_VALUE)).map(x => Math.round(x * 10) / 10);
+                const clearPx = new Uint8Array(4);
+                gl.readPixels(2, 2, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, clearPx);
+                const clearedUrl = c.toDataURL('image/png');
+
+                const vs = gl.createShader(gl.VERTEX_SHADER);
+                gl.shaderSource(vs, 'attribute vec2 pos; void main(){ gl_Position = vec4(pos, 0.0, 1.0); }');
+                gl.compileShader(vs);
+                const fs = gl.createShader(gl.FRAGMENT_SHADER);
+                gl.shaderSource(fs, 'precision mediump float; void main(){ gl_FragColor = vec4(0.9, 0.1, 0.2, 1.0); }');
+                gl.compileShader(fs);
+                const prog = gl.createProgram();
+                gl.attachShader(prog, vs);
+                gl.attachShader(prog, fs);
+                gl.linkProgram(prog);
+                gl.useProgram(prog);
+
+                const buf = gl.createBuffer();
+                gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+                gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+                    -0.5, -0.5,
+                     0.5, -0.5,
+                     0.0,  0.5,
+                ]), gl.STATIC_DRAW);
+                const loc = gl.getAttribLocation(prog, 'pos');
+                gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+                gl.enableVertexAttribArray(loc);
+                gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+                const centerPx = new Uint8Array(4);
+                gl.readPixels(32, 32, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, centerPx);
+                const cornerPx = new Uint8Array(4);
+                gl.readPixels(1, 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, cornerPx);
+                const drawnUrl = c.toDataURL('image/png');
+                const jpegUrl = c.toDataURL('image/jpeg', 0.9);
+
+                return JSON.stringify({
+                    caps,
+                    clearVal,
+                    clearPx: Array.from(clearPx),
+                    centerPx: Array.from(centerPx),
+                    cornerPx: Array.from(cornerPx),
+                    blankDiffersFromCleared: blankUrl !== clearedUrl,
+                    clearedDiffersFromDrawn: clearedUrl !== drawnUrl,
+                    isPng: drawnUrl.startsWith('data:image/png;base64,'),
+                    isJpeg: jpegUrl.startsWith('data:image/jpeg;base64,'),
+                    shaderSrcEcho: gl.getShaderSource(fs).includes('0.9'),
+                });
+            })()"#,
+        )
+        .expect("webgl2 eval");
+    let v: serde_json::Value = serde_json::from_str(out.as_str().unwrap()).unwrap();
+    assert_eq!(v["caps"]["maxSamples"], 4, "{v}");
+    assert_eq!(v["caps"]["max3d"], 2048, "{v}");
+    assert_eq!(v["caps"]["maxDrawBuffers"], 8, "{v}");
+    assert_eq!(v["caps"]["maxColorAttach"], 8, "{v}");
+    assert_eq!(v["caps"]["maxCube"], 16384, "{v}");
+    assert_eq!(v["caps"]["maxLayers"], 2048, "{v}");
+    assert_eq!(v["caps"]["maxUboSize"], 65536, "{v}");
+    assert_eq!(v["caps"]["samples"], 4, "{v}");
+    assert_eq!(v["caps"]["readFmt"], 0x1908, "{v}");
+    assert_eq!(v["caps"]["readType"], 0x1401, "{v}");
+    assert_eq!(v["clearVal"], serde_json::json!([0.2, 0.4, 0.8, 1]), "{v}");
+    assert_eq!(v["clearPx"], serde_json::json!([51, 102, 204, 255]), "{v}");
+    let cpx: Vec<i64> = v["centerPx"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_i64().unwrap())
+        .collect();
+    assert!(
+        (cpx[0] - 230).abs() <= 1
+            && (cpx[1] - 26).abs() <= 1
+            && (cpx[2] - 51).abs() <= 1
+            && cpx[3] == 255,
+        "drawn triangle center pixel must match fragment vec4(0.9, 0.1, 0.2, 1.0): {v}"
+    );
+    assert_eq!(v["cornerPx"], serde_json::json!([51, 102, 204, 255]), "{v}");
+    assert_eq!(v["blankDiffersFromCleared"], true, "{v}");
+    assert_eq!(v["clearedDiffersFromDrawn"], true, "{v}");
+    assert_eq!(v["isPng"], true, "{v}");
+    assert_eq!(v["isJpeg"], true, "{v}");
+    assert_eq!(v["shaderSrcEcho"], true, "{v}");
+}

@@ -352,51 +352,56 @@ fn encode_canvas_bytes(
         0.92
     };
 
-    if let Some(ctx) = prop_obj(scope, canvas, "_ctx") {
-        if let Some(st) = c2d_state(scope, global, ctx) {
-            let has_op = if is_jpeg {
-                get_prop(scope, ops, "op_canvas_jpeg").is_some_and(|v| v.is_function())
-            } else {
-                get_prop(scope, ops, "op_canvas_png").is_some_and(|v| v.is_function())
-            };
-            if has_op {
+    let canvas_buf: Option<(i32, i32, Local<v8::ArrayBuffer>)> =
+        if let Some(ctx) = prop_obj(scope, canvas, "_ctx") {
+            c2d_state(scope, global, ctx).and_then(|st| {
                 let w = prop_i32(scope, st, "w").unwrap_or(300);
                 let h = prop_i32(scope, st, "h").unwrap_or(150);
-                if let Some(ab) = get_prop(scope, st, "ab")
-                    .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
-                {
-                    let px = v8::Uint8Array::new(scope, ab, 0, ab.byte_length())?;
-                    let wv = v8::Integer::new(scope, w);
-                    let hv = v8::Integer::new(scope, h);
-                    if is_jpeg {
-                        let qv = v8::Number::new(scope, q);
-                        let jpg_opt = {
-                            v8::tc_scope!(let tc, scope);
-                            call_method(
-                                tc,
-                                ops,
-                                "op_canvas_jpeg",
-                                &[wv.into(), hv.into(), px.into(), qv.into()],
-                            )
-                            .filter(|_| !tc.has_caught())
-                        };
-                        if let Some(jv) = jpg_opt {
-                            let bytes =
-                                crate::webidl::fetch::fetch_helpers::read_bytes_from_val(scope, jv);
-                            return Some(EncodedCanvas::Jpeg(bytes));
-                        }
-                    }
-                    let png_opt = {
-                        v8::tc_scope!(let tc, scope);
-                        call_method(tc, ops, "op_canvas_png", &[wv.into(), hv.into(), px.into()])
-                            .filter(|_| !tc.has_caught())
-                    };
-                    if let Some(pv) = png_opt {
-                        let bytes =
-                            crate::webidl::fetch::fetch_helpers::read_bytes_from_val(scope, pv);
-                        return Some(EncodedCanvas::Png(bytes));
-                    }
+                let ab = get_prop(scope, st, "ab")
+                    .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
+                Some((w, h, ab))
+            })
+        } else if let Some(gl_ctx) = prop_obj(scope, canvas, "_glCtx") {
+            super::webgl_fb::webgl_framebuffer_bytes(scope, global, gl_ctx)
+        } else {
+            None
+        };
+
+    if let Some((w, h, ab)) = canvas_buf {
+        let has_op = if is_jpeg {
+            get_prop(scope, ops, "op_canvas_jpeg").is_some_and(|v| v.is_function())
+        } else {
+            get_prop(scope, ops, "op_canvas_png").is_some_and(|v| v.is_function())
+        };
+        if has_op {
+            let px = v8::Uint8Array::new(scope, ab, 0, ab.byte_length())?;
+            let wv = v8::Integer::new(scope, w);
+            let hv = v8::Integer::new(scope, h);
+            if is_jpeg {
+                let qv = v8::Number::new(scope, q);
+                let jpg_opt = {
+                    v8::tc_scope!(let tc, scope);
+                    call_method(
+                        tc,
+                        ops,
+                        "op_canvas_jpeg",
+                        &[wv.into(), hv.into(), px.into(), qv.into()],
+                    )
+                    .filter(|_| !tc.has_caught())
+                };
+                if let Some(jv) = jpg_opt {
+                    let bytes = crate::webidl::fetch::fetch_helpers::read_bytes_from_val(scope, jv);
+                    return Some(EncodedCanvas::Jpeg(bytes));
                 }
+            }
+            let png_opt = {
+                v8::tc_scope!(let tc, scope);
+                call_method(tc, ops, "op_canvas_png", &[wv.into(), hv.into(), px.into()])
+                    .filter(|_| !tc.has_caught())
+            };
+            if let Some(pv) = png_opt {
+                let bytes = crate::webidl::fetch::fetch_helpers::read_bytes_from_val(scope, pv);
+                return Some(EncodedCanvas::Png(bytes));
             }
         }
     }
@@ -503,17 +508,20 @@ webidl_cb!(fn cb_flush_canvas_bitmaps(scope, global, _, mut rv) {
         let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, el) else {
             continue;
         };
-        let Some(ctx) = prop_obj(scope, el, "_ctx") else {
-            continue;
+        let fb = if let Some(ctx) = prop_obj(scope, el, "_ctx") {
+            c2d_state(scope, global, ctx).and_then(|st| {
+                let w = prop_i32(scope, st, "w").unwrap_or(0);
+                let h = prop_i32(scope, st, "h").unwrap_or(0);
+                let ab = get_prop(scope, st, "ab")
+                    .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
+                Some((w, h, ab))
+            })
+        } else if let Some(gl_ctx) = prop_obj(scope, el, "_glCtx") {
+            super::webgl_fb::webgl_framebuffer_bytes(scope, global, gl_ctx)
+        } else {
+            None
         };
-        let Some(st) = c2d_state(scope, global, ctx) else {
-            continue;
-        };
-        let w = prop_i32(scope, st, "w").unwrap_or(0);
-        let h = prop_i32(scope, st, "h").unwrap_or(0);
-        let Some(ab) =
-            get_prop(scope, st, "ab").and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
-        else {
+        let Some((w, h, ab)) = fb else {
             continue;
         };
         let Some(px) = v8::Uint8Array::new(scope, ab, 0, ab.byte_length()) else {

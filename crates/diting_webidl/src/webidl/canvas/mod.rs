@@ -10,4 +10,6 @@ pub(crate) mod path2d;
 pub(crate) mod videoframe;
 pub(crate) mod webgl;
 pub(crate) mod webgl_ext;
+pub(crate) mod webgl_fb;
+pub(crate) mod webgl_raster;
 pub(crate) mod webgl_tables;

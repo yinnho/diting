@@ -7721,3 +7721,85 @@ async fn challenges_surfaces_visible_dom_slider_in_iframe_without_private_signal
 
     assert!(mgr.close_and_wait(&sid).await);
 }
+
+/// Real HTTP navigation must stamp measured wall-clock fetch timings & body
+/// sizes into `performance.timing` and `PerformanceNavigationTiming`.
+#[tokio::test]
+async fn navigation_stamps_real_measured_performance_timing() {
+    use std::io::{Read, Write};
+    let _net = crate::server::test_util::net_env_guard();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let body = "<html><head><title>Timed</title></head><body>hello timing</body></html>";
+    let body_len = body.len();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            std::thread::sleep(std::time::Duration::from_millis(35));
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {body_len}\r\nconnection: close\r\n\r\n{body}"
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let mut mgr = SessionManager::new();
+    let sid = mgr.create(
+        Some(&format!("http://127.0.0.1:{port}/timed")),
+        false,
+        vec![],
+        None,
+        None,
+        None,
+        false,
+        false,
+        None,
+    );
+
+    let raw = mgr
+        .send(&sid, |reply| SessionCommand::Eval {
+            script: r#"JSON.stringify((function(){
+                const t = performance.timing;
+                const nav = performance.getEntriesByType('navigation')[0];
+                return {
+                    respElapsed: t.responseEnd - t.navigationStart,
+                    loadElapsed: t.loadEventEnd - t.navigationStart,
+                    tls: t.secureConnectionStart,
+                    mono: t.navigationStart <= t.fetchStart
+                        && t.fetchStart <= t.responseStart
+                        && t.responseStart <= t.responseEnd
+                        && t.responseEnd <= t.domInteractive
+                        && t.domInteractive <= t.loadEventEnd,
+                    decoded: nav ? nav.decodedBodySize : 0,
+                    encoded: nav ? nav.encodedBodySize : 0,
+                };
+            })())"#
+                .to_string(),
+            timeout_ms: None,
+            reply,
+        })
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_str(raw.as_str().expect("timing str")).expect("timing json");
+    assert_eq!(v["mono"], true, "real nav timing must be monotonic: {v}");
+    assert_eq!(
+        v["tls"], 0,
+        "http:// nav must have secureConnectionStart=0: {v}"
+    );
+    assert!(
+        v["respElapsed"].as_f64().unwrap_or(0.0) >= 25.0,
+        "responseEnd - navigationStart must reflect ~35ms server delay: {v}"
+    );
+    assert_eq!(
+        v["decoded"], body_len as u64,
+        "decodedBodySize must match HTML body: {v}"
+    );
+    assert_eq!(
+        v["encoded"], body_len as u64,
+        "encodedBodySize must match Content-Length: {v}"
+    );
+
+    assert!(mgr.close_and_wait(&sid).await);
+}

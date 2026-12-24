@@ -919,6 +919,10 @@ impl Page {
             }
         }
 
+        let nav_start_epoch_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
         let t_fetch = std::time::Instant::now();
         let response = self
             .fetch_navigation_response(&url, url_str, method, body)
@@ -1234,6 +1238,22 @@ impl Page {
         self.dom = Some(dom);
         self.commit_navigation_history(method);
         self.init_js();
+        if let Some(js) = self.js.as_mut() {
+            let decoded_len = response.body.len() as u64;
+            let encoded_len = response
+                .header("content-length")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(decoded_len);
+            js.set_navigation_timing(diting_js::NavigationNetworkTiming {
+                nav_start_epoch_ms,
+                fetch_elapsed_ms: fetch_ms as f64 / 1000.0,
+                is_https: response.url.scheme() == "https",
+                from_cache: response.from_cache,
+                redirect_count: response.redirect_hops.len() as u32,
+                encoded_body_size: encoded_len,
+                decoded_body_size: decoded_len,
+            });
+        }
         if !doc_csp.is_empty() {
             if let Some(js) = &self.js {
                 js.set_csp(doc_csp);

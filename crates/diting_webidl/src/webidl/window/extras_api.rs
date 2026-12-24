@@ -142,6 +142,9 @@ fn orig_canvas_type(scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Value>) -
 
 fn buf_is_blank(scope: &mut v8::PinScope<'_, '_>, canvas: Local<'_, v8::Object>) -> bool {
     v8::tc_scope!(let tc, scope);
+    if let Some(gl_ctx) = get_prop(tc, canvas, "_glCtx").and_then(as_obj) {
+        return crate::webidl::canvas::webgl_fb::webgl_framebuffer_is_blank(tc, gl_ctx);
+    }
     let ctx_v = match get_prop(tc, canvas, "_ctx") {
         Some(v) if !v.is_null_or_undefined() && v.is_object() => v,
         _ => return true,

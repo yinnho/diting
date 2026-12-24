@@ -1152,3 +1152,135 @@ pub(crate) fn install_perf_entries<'s>(
     super::perf_observer::install_perf_observers(scope, global, st, slot);
     Some(slot)
 }
+
+/// Real navigation network measurements collected by `Page::navigate_single`
+/// and stamped into `performance.timing` + `PerformanceNavigationTiming`.
+#[derive(Clone, Copy, Debug)]
+pub struct NavigationNetworkTiming {
+    pub nav_start_epoch_ms: f64,
+    pub fetch_elapsed_ms: f64,
+    pub is_https: bool,
+    pub from_cache: bool,
+    pub redirect_count: u32,
+    pub encoded_body_size: u64,
+    pub decoded_body_size: u64,
+}
+
+/// Stamp measured navigation start & HTTP fetch timings onto the realm's
+/// `performance.timing` / `performance.timeOrigin` / `PerformanceNavigationTiming`.
+pub fn stamp_navigation_network_timing(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    info: NavigationNetworkTiming,
+) {
+    let Some(perf) = prop_obj(scope, global, "performance") else {
+        return;
+    };
+    let Some(ps) = super::perf_api::perf_slot(scope, global, perf) else {
+        return;
+    };
+    let Some(timing) = prop_obj(scope, ps, "_timing") else {
+        return;
+    };
+    let timing_store = crate::webidl::core::runtime_shims::ensure_lift_slot(scope, timing);
+    let now_wall = crate::webidl::core::v8_util::date_now(scope, global);
+    let dur = info.fetch_elapsed_ms.max(0.0);
+    let nav_origin = if info.nav_start_epoch_ms.is_finite() && info.nav_start_epoch_ms > 0.0 {
+        info.nav_start_epoch_ms.min(now_wall)
+    } else {
+        (now_wall - dur).max(1.0)
+    };
+    let nav0 = nav_origin.floor();
+    let resp_end = (nav0 + dur).round().max(nav0).min(now_wall.ceil());
+    set_prop_f64(scope, ps, "_timeOrigin", nav_origin);
+
+    let (redir_s, redir_e, fetch_s) = if info.redirect_count > 0 && resp_end > nav0 + 2.0 {
+        let r_end = (nav0 + ((resp_end - nav0) * 0.25).floor().max(1.0)).min(resp_end);
+        (nav0, r_end, r_end)
+    } else {
+        (
+            0.0,
+            0.0,
+            (nav0 + ((resp_end - nav0) * 0.02).floor().min(2.0)).min(resp_end),
+        )
+    };
+    let net_dur = (resp_end - fetch_s).max(0.0);
+    let (dns_s, dns_e, conn_s, tls_s, conn_e, req_s, resp_s) = if info.from_cache || net_dur < 1.0 {
+        let rs = (fetch_s + (net_dur * 0.5).floor()).min(resp_end);
+        (fetch_s, fetch_s, fetch_s, 0.0, fetch_s, fetch_s, rs)
+    } else {
+        let dns_frac = 0.06 + super::navigator_subs::fp_rand(scope, global, 701) * 0.08;
+        let tcp_frac = 0.10 + super::navigator_subs::fp_rand(scope, global, 702) * 0.10;
+        let tls_frac = if info.is_https {
+            0.14 + super::navigator_subs::fp_rand(scope, global, 703) * 0.12
+        } else {
+            0.0
+        };
+        let ttfb_frac = 0.35 + super::navigator_subs::fp_rand(scope, global, 704) * 0.20;
+        let dns_e = (fetch_s + (net_dur * dns_frac).round()).min(resp_end);
+        let conn_s = dns_e;
+        let tcp_e = (conn_s + (net_dur * tcp_frac).round()).min(resp_end);
+        let (tls_s, conn_e) = if info.is_https {
+            let ce = (tcp_e + (net_dur * tls_frac).round()).min(resp_end);
+            (tcp_e, ce)
+        } else {
+            (0.0, tcp_e)
+        };
+        let req_s = conn_e;
+        let resp_s = (req_s + (net_dur * ttfb_frac).round())
+            .max(req_s)
+            .min(resp_end);
+        (fetch_s, dns_e, conn_s, tls_s, conn_e, req_s, resp_s)
+    };
+    let dom_loading = resp_s.max(fetch_s).min(resp_end);
+    for (k, v) in [
+        ("navigationStart", nav0),
+        ("redirectStart", redir_s),
+        ("redirectEnd", redir_e),
+        ("fetchStart", fetch_s),
+        ("domainLookupStart", dns_s),
+        ("domainLookupEnd", dns_e),
+        ("connectStart", conn_s),
+        ("secureConnectionStart", tls_s),
+        ("connectEnd", conn_e),
+        ("requestStart", req_s),
+        ("responseStart", resp_s),
+        ("responseEnd", resp_end),
+        ("domLoading", dom_loading),
+    ] {
+        set_prop_f64(scope, timing_store, k, v);
+    }
+    if let Some(nav_obj) = prop_obj(scope, ps, "_navigation") {
+        let rc = v8::Integer::new_from_unsigned(scope, info.redirect_count);
+        set_prop(scope, nav_obj, "redirectCount", rc.into());
+    }
+    let meta = v8::Object::new(scope);
+    let transfer = if info.from_cache {
+        0u64
+    } else {
+        info.encoded_body_size.saturating_add(300)
+    };
+    set_prop_f64(scope, meta, "redirectCount", f64::from(info.redirect_count));
+    set_prop_f64(scope, meta, "transferSize", transfer as f64);
+    set_prop_f64(
+        scope,
+        meta,
+        "encodedBodySize",
+        info.encoded_body_size as f64,
+    );
+    set_prop_f64(
+        scope,
+        meta,
+        "decodedBodySize",
+        info.decoded_body_size as f64,
+    );
+    set_prop_str(
+        scope,
+        meta,
+        "nextHopProtocol",
+        if info.is_https { "h2" } else { "http/1.1" },
+    );
+    set_prop(scope, ps, "_navMeta", meta.into());
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
+    set_prop(scope, ps, "_navEntry", undef);
+}
