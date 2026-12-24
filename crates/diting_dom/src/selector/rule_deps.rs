@@ -379,7 +379,17 @@ impl RuleDeps {
                 | PseudoClass::UserInvalid
                 | PseudoClass::Autofill
                 | PseudoClass::Fullscreen
-                | PseudoClass::PictureInPicture => self.state = true,
+                | PseudoClass::PictureInPicture
+                | PseudoClass::Playing
+                | PseudoClass::Paused
+                | PseudoClass::Seeking
+                | PseudoClass::Buffering
+                | PseudoClass::Stalled
+                | PseudoClass::VolumeLocked => self.state = true,
+                PseudoClass::Muted => {
+                    self.state = true;
+                    attrs.push("muted".into());
+                }
                 PseudoClass::Checked
                 | PseudoClass::Indeterminate
                 | PseudoClass::Link

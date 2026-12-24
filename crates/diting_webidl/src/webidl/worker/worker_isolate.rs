@@ -1147,12 +1147,7 @@ pub fn dress_dedicated_worker_global_scope(
     let clock_ms = Some(crate::webidl::perf::perf_api::clock_ms_now())
         .filter(|n| n.is_finite() && *n > 0.0)
         .unwrap_or(init.parent_time_origin + 1.0);
-    let bucket = (clock_ms * 5.0).floor() / 5.0;
-    let worker_to = if bucket <= init.parent_time_origin + 0.15 {
-        init.parent_time_origin
-    } else {
-        bucket
-    };
+    let worker_to = clock_ms.max(init.parent_time_origin);
     if let Some(perf_p) = prop_obj(scope, global, "Performance")
         .and_then(|c| get_prop(scope, c, "prototype"))
         .and_then(as_obj)

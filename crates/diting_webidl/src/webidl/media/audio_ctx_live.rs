@@ -431,6 +431,12 @@ webidl_cb!(pub(crate) fn cb_oac_ctor_method(scope, global, args, mut rv) -> Opti
                     }
                 }
             }
+            let len_frames = blen.uint32_value(scope).unwrap_or(128);
+            let sr_val = bsr.number_value(scope).unwrap_or(44100.0);
+            let num_quanta = len_frames.div_ceil(128).max(1);
+            crate::webidl::worker::worklet::run_audio_worklet_processors(
+                scope, this, num_quanta, sr_val,
+            );
             let mcfg = v8::Array::new(scope, 3);
             let k1 = v8::Integer::new(scope, 1);
             mcfg.set_index(scope, 0, k1.into());

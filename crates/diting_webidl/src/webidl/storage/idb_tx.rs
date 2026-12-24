@@ -8,7 +8,10 @@ use super::idb_keys::{
     idb_str_list, inherit_iface, install_idb_handlers, js_to_v8_string, mint_proto_obj,
     throw_idb_err, throw_idb_ex, WM_IX, WM_OS, WM_PARENTS, WM_RQ, WM_TX,
 };
-use super::idb_range::{enqueue_mt, idb_err_event, idb_fire, idb_new_event, mint_idb_et};
+use super::idb_range::{
+    enqueue_mt, enqueue_task, idb_err_event, idb_fire, idb_new_event, idb_schedule_deactivate,
+    mint_idb_et,
+};
 use crate::webidl::core::v8_util::{
     as_arr, as_map, as_obj, idx_fn, idx_obj, prop_arr, prop_bool, prop_fn, prop_map, prop_obj,
     prop_set, prop_str_lossy, set_prop_bool, set_prop_i32, webidl_cb,
@@ -19,9 +22,10 @@ use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
 use crate::webidl::media::audio_nodes::def_acc_on;
 
 crate::webidl::core::v8_util::ext_refs!(=>
-    cb_idb_queue_mt, cb_idb_complete_mt, cb_idb_abort_mt, cb_idb_snap_undo, cb_rq_result,
-    cb_rq_error, cb_rq_source, cb_rq_tx, cb_rq_ready_state, cb_tx_store_names, cb_tx_mode,
-    cb_tx_durability, cb_tx_db, cb_tx_error, cb_tx_abort, cb_tx_commit, cb_tx_object_store,
+    cb_idb_queue_mt, cb_idb_internal_step_mt, cb_idb_complete_mt, cb_idb_abort_mt,
+    cb_idb_snap_undo, cb_rq_result, cb_rq_error, cb_rq_source, cb_rq_tx, cb_rq_ready_state,
+    cb_tx_store_names, cb_tx_mode, cb_tx_durability, cb_tx_db, cb_tx_error, cb_tx_abort,
+    cb_tx_commit, cb_tx_object_store,
 );
 
 // ============================================================================
@@ -231,13 +235,71 @@ fn idb_tx_release(
                 set_prop(scope, t2, "waitQ", empty.into());
                 for j in 0..wq.length() {
                     if let Some(ctx) = wq.get_index(scope, j) {
-                        enqueue_mt(scope, cb_idb_queue_mt, ctx);
+                        let is_internal = as_arr(ctx)
+                            .and_then(|a| a.get_index(scope, 2))
+                            .is_some_and(|v| v.boolean_value(scope));
+                        if is_internal {
+                            enqueue_task(scope, global, cb_idb_internal_step_mt, ctx);
+                        } else {
+                            enqueue_task(scope, global, cb_idb_queue_mt, ctx);
+                        }
                     }
                 }
             }
         }
         idb_maybe_complete(scope, global, tx2);
     }
+}
+
+webidl_cb!(fn cb_idb_internal_step_mt(scope, args) -> Option<()> {
+    let ctx = as_arr(args.data())?;
+    let tx = idx_obj(scope, ctx, 0)?;
+    let step_fn = idx_fn(scope, ctx, 1)?;
+    let token = ctx.get_index(scope, 3)?;
+    let global = scope.get_current_context().global(scope);
+    let t = idb_get_obj(scope, WM_TX, tx.into())?;
+    if !prop_bool(scope, t, "aborted") && !prop_bool(scope, t, "done") {
+        let undef = v8::undefined(scope);
+        v8::tc_scope!(let tc, scope);
+        let res = step_fn.call(tc, undef.into(), &[]);
+        if tc.has_caught() {
+            let ex = tc.exception();
+            tc.reset();
+            idb_abort(tc, global, tx, ex);
+        } else if let Some(err_v) = res.filter(|v| !v.is_null_or_undefined()) {
+            idb_abort(tc, global, tx, Some(err_v));
+        }
+    }
+    if let Some(live) = prop_set(scope, t, "live") {
+        let _ = live.delete(scope, token);
+    }
+    idb_maybe_complete(scope, global, tx);
+});
+
+pub(crate) fn idb_queue_internal(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    tx: Local<'_, v8::Object>,
+    step_fn: Local<'_, v8::Function>,
+) {
+    let token = v8::Object::new(scope);
+    let ctx = v8::Array::new(scope, 4);
+    ctx.set_index(scope, 0, tx.into());
+    ctx.set_index(scope, 1, step_fn.into());
+    ctx.set_index(scope, 2, v8::Boolean::new(scope, true).into());
+    ctx.set_index(scope, 3, token.into());
+    if let Some(t) = idb_get_obj(scope, WM_TX, tx.into()) {
+        if let Some(live) = prop_set(scope, t, "live") {
+            let _ = live.add(scope, token.into());
+        }
+        if idb_tx_blocked(scope, global, tx, t) {
+            if let Some(wq) = prop_arr(scope, t, "waitQ") {
+                wq.set_index(scope, wq.length(), ctx.into());
+                return;
+            }
+        }
+    }
+    enqueue_task(scope, global, cb_idb_internal_step_mt, ctx.into());
 }
 
 pub(crate) fn idb_queue(
@@ -267,7 +329,7 @@ pub(crate) fn idb_queue(
             }
         }
     }
-    enqueue_mt(scope, cb_idb_queue_mt, ctx.into());
+    enqueue_task(scope, global, cb_idb_queue_mt, ctx.into());
 }
 
 webidl_cb!(fn cb_idb_complete_mt(scope, args) -> Option<()> {
@@ -281,6 +343,7 @@ webidl_cb!(fn cb_idb_complete_mt(scope, args) -> Option<()> {
     if done || aborted || live_sz > 0 {
         return None;
     }
+    set_prop_bool(scope, t, "active", false);
     set_prop_bool(scope, t, "done", true);
     freeze_vc_tx_scope(scope, t);
     if get_prop(scope, t, "mode").is_some_and(|v| v.to_rust_string_lossy(scope) == "readwrite") {
@@ -315,27 +378,9 @@ pub(crate) fn idb_maybe_complete(
         return;
     }
     set_prop_bool(scope, t, "completeQueued", true);
-    let committing = prop_bool(scope, t, "committing");
-    if committing {
-        enqueue_mt(scope, cb_idb_complete_mt, tx.into());
-        return;
-    }
-    // Schedule auto-commit in a macrotask (setTimeout 0) so chained microtasks
-    // (Promise.then / async-await after request `success`) keep the transaction
-    // active per W3C IndexedDB §2.7 before the transaction commits.
-    let scheduled_macro = v8::Function::builder_raw(cb_idb_complete_mt)
-        .data(tx.into())
-        .constructor_behavior(v8::ConstructorBehavior::Throw)
-        .build(scope)
-        .and_then(|f| {
-            let st = prop_fn(scope, global, "setTimeout")?;
-            let zero = v8::Integer::new(scope, 0);
-            st.call(scope, global.into(), &[f.into(), zero.into()])
-        })
-        .is_some();
-    if !scheduled_macro {
-        enqueue_mt(scope, cb_idb_complete_mt, tx.into());
-    }
+    // Schedule commit in a macrotask (setTimeout 0) so chained microtasks and
+    // prior queued requests finish before transaction completion per W3C IDB §2.7.
+    enqueue_task(scope, global, cb_idb_complete_mt, tx.into());
 }
 
 webidl_cb!(fn cb_idb_abort_mt(scope, args) -> Option<()> {
@@ -366,6 +411,7 @@ pub(crate) fn idb_abort(
     if prop_bool(scope, t, "done") || prop_bool(scope, t, "aborted") {
         return;
     }
+    set_prop_bool(scope, t, "active", false);
     set_prop_bool(scope, t, "aborted", true);
     let err_v: Local<v8::Value> = error.unwrap_or_else(|| v8::null(scope).into());
     set_prop(scope, t, "error", err_v);
@@ -625,6 +671,8 @@ pub(crate) fn idb_new_tx<'s>(
     set_prop(scope, t, "done", fls.into());
     set_prop(scope, t, "aborted", fls.into());
     set_prop(scope, t, "committing", fls.into());
+    set_prop_bool(scope, t, "active", true);
+    set_prop_i32(scope, t, "dispatchDepth", 0);
     set_prop(scope, t, "completeQueued", fls.into());
     set_prop(scope, t, "error", nul.into());
     set_prop(scope, t, "undo", undo.into());
@@ -647,6 +695,7 @@ pub(crate) fn idb_new_tx<'s>(
         }
     };
     active_tx.set_index(scope, active_tx.length(), tx.into());
+    idb_schedule_deactivate(scope, global, t);
     idb_maybe_complete(scope, global, tx);
     Some(tx)
 }
@@ -820,6 +869,7 @@ webidl_cb!(fn cb_tx_commit(scope, global, args) -> Option<()> {
     if prop_bool(scope, t, "done")
         || prop_bool(scope, t, "aborted")
         || prop_bool(scope, t, "committing")
+        || !prop_bool(scope, t, "active")
     {
         throw_idb_ex(
             scope,
@@ -827,10 +877,11 @@ webidl_cb!(fn cb_tx_commit(scope, global, args) -> Option<()> {
             "InvalidStateError",
             "commit",
             "IDBTransaction",
-            "The transaction has finished.",
+            "The transaction is not active.",
         );
         return None;
     }
+    set_prop_bool(scope, t, "active", false);
     set_prop_bool(scope, t, "committing", true);
     idb_maybe_complete(scope, global, args.this());
 });

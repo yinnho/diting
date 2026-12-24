@@ -2,15 +2,19 @@
 
 use v8::{Local, PropertyAttribute, ReturnValue};
 
-use super::idb_cursor::{idb_check_unique, idb_list, idb_open_cursor, idb_query_args, idb_rows};
+use super::idb_cursor::{
+    idb_check_unique, idb_idx_keys, idb_list, idb_open_cursor, idb_query_args, idb_rows,
+};
 use super::idb_keys::{
     cb_idb_illegal_ctor, def_pub_method, idb_argc, idb_brand, idb_can_inject, idb_clone_key,
-    idb_enc, idb_enum, idb_extract_checked, idb_get_obj, idb_inject, idb_str_list,
+    idb_enc, idb_enum, idb_err, idb_extract_checked, idb_get_obj, idb_inject, idb_str_list,
     idb_valid_key_checked, idb_valid_path, js_to_string, js_to_v8_string, throw_idb_err,
     throw_idb_ex, IDB_DIRS, IDB_KEYERR, WM_IX, WM_OS, WM_TX,
 };
 use super::idb_range::{has_array_cycle, idb_clone, idb_in_range, idb_mk_record, idb_to_range};
-use super::idb_tx::{idb_index_inst, idb_new_req, idb_queue, idb_snap, push_meta_undo};
+use super::idb_tx::{
+    idb_index_inst, idb_new_req, idb_queue, idb_queue_internal, idb_snap, push_meta_undo,
+};
 use crate::webidl::core::v8_util::{
     as_arr, as_map, as_obj, idx_bool, idx_f64, idx_i32, idx_map, idx_obj, idx_str_lossy, prop_arr,
     prop_bool, prop_f64, prop_map, prop_obj, prop_set, set_prop_bool, set_prop_f64, webidl_cb,
@@ -24,7 +28,7 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_os_name_get, cb_os_name_set, cb_os_key_path, cb_os_index_names, cb_os_tx, cb_os_auto_inc,
     cb_os_put_or_add, cb_os_get_or_key, cb_os_get_all_kind, cb_os_count, cb_os_delete,
     cb_os_clear, cb_os_open_cursor_kind, cb_os_index, cb_os_create_index, cb_os_delete_index,
-    cb_os_ix_undo, cb_os_prod_dispatch,
+    cb_os_ix_undo, cb_os_ix_exec_step, cb_os_prod_dispatch,
 );
 
 // ============================================================================
@@ -59,6 +63,7 @@ fn idb_os<'s>(
         || prop_bool(scope, t, "aborted")
         || prop_bool(scope, t, "committing")
         || prop_bool(scope, t, "cloning")
+        || !prop_bool(scope, t, "active")
     {
         throw_idb_ex(
             scope,
@@ -112,6 +117,7 @@ webidl_cb!(fn cb_os_name_set(scope, global, args) -> Option<()> {
         || prop_bool(scope, t, "aborted")
         || prop_bool(scope, t, "committing")
         || prop_bool(scope, t, "cloning")
+        || !prop_bool(scope, t, "active")
     {
         throw_idb_err(
             scope,
@@ -502,7 +508,7 @@ webidl_cb!(fn cb_os_put_or_add(scope, global, args, mut rv) -> Option<()> {
                     }
                     Err(()) => return None,
                 }
-                explicit = kv;
+                explicit = idb_clone_key(scope, kv);
             }
         }
     } else if !key.is_undefined() {
@@ -522,7 +528,7 @@ webidl_cb!(fn cb_os_put_or_add(scope, global, args, mut rv) -> Option<()> {
             }
             Err(()) => return None,
         }
-        explicit = key;
+        explicit = idb_clone_key(scope, key);
     } else if !ai {
         throw_idb_ex(
             scope,
@@ -775,21 +781,76 @@ webidl_cb!(fn cb_os_ix_undo(scope, args) -> Option<()> {
         return None;
     };
     let ix_bag = idx_obj(scope, ctx, 3);
+    let exec_ixs = idx_map(scope, ctx, 4);
     if let Some(irec) = ctx.get_index(scope, 2).filter(|v| !v.is_undefined()) {
-        // Undo deleteIndex: restore in map & un-delete unless created in this tx
+        // Undo deleteIndex: restore in maps & un-delete unless created in this tx
         let _ = ixs.set(scope, nv, irec);
+        if let Some(ex) = exec_ixs {
+            let _ = ex.set(scope, nv, irec);
+        }
         if let Some(bag) = ix_bag {
             if !prop_bool(scope, bag, "createdInTx") {
                 set_prop_bool(scope, bag, "deleted", false);
             }
         }
     } else {
-        // Undo createIndex: remove from map & mark index handle deleted
+        // Undo createIndex: remove from maps & mark index handle deleted
         let _ = ixs.delete(scope, nv);
+        if let Some(ex) = exec_ixs {
+            let _ = ex.delete(scope, nv);
+        }
         if let Some(bag) = ix_bag {
             set_prop_bool(scope, bag, "deleted", true);
         }
     }
+});
+
+// Queued execution step for createIndex (op=0) / deleteIndex (op=1):
+// validates existing rows against unique constraint at FIFO position in the tx queue.
+webidl_cb!(fn cb_os_ix_exec_step(scope, args, mut rv) -> Option<()> {
+    let ctx = as_arr(args.data())?;
+    let op = idx_i32(scope, ctx, 0).unwrap_or(-1);
+    let srec = idx_obj(scope, ctx, 1)?;
+    let nv = ctx.get_index(scope, 2)?;
+    let exec_ixs = prop_map(scope, srec, "execIndexes")?;
+    if op == 1 {
+        let _ = exec_ixs.delete(scope, nv);
+        rv.set_undefined();
+        return None;
+    }
+    let irec = idx_obj(scope, ctx, 3)?;
+    let global = scope.get_current_context().global(scope);
+    if prop_bool(scope, irec, "unique") {
+        if let Some(data) = prop_map(scope, srec, "data") {
+            let d_arr = data.as_array(scope);
+            let mut seen = std::collections::HashSet::new();
+            let mut j = 0u32;
+            while j + 1 < d_arr.length() {
+                if let Some(row) = idx_obj(scope, d_arr, j + 1) {
+                    let val = get_prop(scope, row, "value")
+                        .unwrap_or_else(|| v8::undefined(scope).into());
+                    for k in idb_idx_keys(scope, global, irec, val) {
+                        if !seen.insert(idb_enc(scope, k)) {
+                            let iname = nv.to_rust_string_lossy(scope);
+                            let err = idb_err(
+                                scope,
+                                global,
+                                "ConstraintError",
+                                &format!(
+                                    "Unable to add key to index '{iname}': at least one key does not satisfy the uniqueness requirements."
+                                ),
+                            );
+                            rv.set(err);
+                            return None;
+                        }
+                    }
+                }
+                j += 2;
+            }
+        }
+    }
+    let _ = exec_ixs.set(scope, nv, irec.into());
+    rv.set_undefined();
 });
 
 webidl_cb!(fn cb_os_create_index(scope, args, mut rv) {
@@ -800,11 +861,13 @@ webidl_cb!(fn cb_os_create_index(scope, args, mut rv) {
     let Some(s) = idb_brand(scope, global, WM_OS, args.this().into()) else {
         return;
     };
-    let Some(t) = get_prop(scope, s, "tx").and_then(|tx| idb_get_obj(scope, WM_TX, tx)) else {
+    let Some(tx) = prop_obj(scope, s, "tx") else {
+        return;
+    };
+    let Some(t) = idb_get_obj(scope, WM_TX, tx.into()) else {
         return;
     };
     if !get_prop(scope, t, "mode").is_some_and(|v| v.to_rust_string_lossy(scope) == "versionchange")
-        || prop_bool(scope, t, "done")
     {
         throw_idb_ex(
             scope,
@@ -824,6 +887,21 @@ webidl_cb!(fn cb_os_create_index(scope, args, mut rv) {
             "createIndex",
             "IDBObjectStore",
             "The object store has been deleted.",
+        );
+        return;
+    }
+    if prop_bool(scope, t, "done")
+        || prop_bool(scope, t, "aborted")
+        || prop_bool(scope, t, "committing")
+        || !prop_bool(scope, t, "active")
+    {
+        throw_idb_ex(
+            scope,
+            global,
+            "TransactionInactiveError",
+            "createIndex",
+            "IDBObjectStore",
+            "The transaction is not active.",
         );
         return;
     }
@@ -926,6 +1004,9 @@ webidl_cb!(fn cb_os_create_index(scope, args, mut rv) {
         );
         return;
     }
+    let Some(srec) = prop_obj(scope, s, "srec") else {
+        return;
+    };
     let irec = v8::Object::new(scope);
     set_prop(scope, irec, "name", nv.into());
     set_prop(scope, irec, "keyPath", kp);
@@ -939,13 +1020,16 @@ webidl_cb!(fn cb_os_create_index(scope, args, mut rv) {
         set_prop_bool(scope, bag, "createdInTx", true);
     }
 
-    let uctx = v8::Array::new(scope, 4);
+    let uctx = v8::Array::new(scope, 5);
     uctx.set_index(scope, 0, ixs.into());
     uctx.set_index(scope, 1, nv.into());
     let undef_v: Local<v8::Value> = v8::undefined(scope).into();
     uctx.set_index(scope, 2, undef_v);
     if let Some(bag) = ix_bag {
         uctx.set_index(scope, 3, bag.into());
+    }
+    if let Some(ex) = prop_map(scope, srec, "execIndexes") {
+        uctx.set_index(scope, 4, ex.into());
     }
     if let (Some(undo), Some(uf)) = (
         prop_arr(scope, t, "undo"),
@@ -955,6 +1039,19 @@ webidl_cb!(fn cb_os_create_index(scope, args, mut rv) {
             .build(scope),
     ) {
         undo.set_index(scope, undo.length(), uf.into());
+    }
+    // Queue index population & uniqueness validation in FIFO order on `tx`.
+    let ectx = v8::Array::new(scope, 4);
+    ectx.set_index(scope, 0, v8::Integer::new(scope, 0).into());
+    ectx.set_index(scope, 1, srec.into());
+    ectx.set_index(scope, 2, nv.into());
+    ectx.set_index(scope, 3, irec.into());
+    if let Some(ef) = v8::Function::builder_raw(cb_os_ix_exec_step)
+        .data(ectx.into())
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope)
+    {
+        idb_queue_internal(scope, global, tx, ef);
     }
     if let Some(inst) = inst_opt {
         rv.set(inst.into());
@@ -969,7 +1066,10 @@ webidl_cb!(fn cb_os_delete_index(scope, args) {
     let Some(s) = idb_brand(scope, global, WM_OS, args.this().into()) else {
         return;
     };
-    let Some(t) = get_prop(scope, s, "tx").and_then(|tx| idb_get_obj(scope, WM_TX, tx)) else {
+    let Some(tx) = prop_obj(scope, s, "tx") else {
+        return;
+    };
+    let Some(t) = idb_get_obj(scope, WM_TX, tx.into()) else {
         return;
     };
     if !get_prop(scope, t, "mode").is_some_and(|v| v.to_rust_string_lossy(scope) == "versionchange")
@@ -998,6 +1098,7 @@ webidl_cb!(fn cb_os_delete_index(scope, args) {
     if prop_bool(scope, t, "done")
         || prop_bool(scope, t, "aborted")
         || prop_bool(scope, t, "committing")
+        || !prop_bool(scope, t, "active")
     {
         throw_idb_ex(
             scope,
@@ -1012,10 +1113,10 @@ webidl_cb!(fn cb_os_delete_index(scope, args) {
     let Some(nv) = js_to_v8_string(scope, args.get(0)) else {
         return;
     };
-    let Some(ixs) = prop_obj(scope, s, "srec")
-        .and_then(|sr| get_prop(scope, sr, "indexes"))
-        .and_then(as_map)
-    else {
+    let Some(srec) = prop_obj(scope, s, "srec") else {
+        return;
+    };
+    let Some(ixs) = get_prop(scope, srec, "indexes").and_then(as_map) else {
         return;
     };
     let Some(irec) = ixs.get(scope, nv.into()).filter(|v| !v.is_undefined()) else {
@@ -1037,12 +1138,15 @@ webidl_cb!(fn cb_os_delete_index(scope, args) {
     if let Some(bag) = ix_bag {
         set_prop_bool(scope, bag, "deleted", true);
     }
-    let uctx = v8::Array::new(scope, 4);
+    let uctx = v8::Array::new(scope, 5);
     uctx.set_index(scope, 0, ixs.into());
     uctx.set_index(scope, 1, nv.into());
     uctx.set_index(scope, 2, irec);
     if let Some(bag) = ix_bag {
         uctx.set_index(scope, 3, bag.into());
+    }
+    if let Some(ex) = prop_map(scope, srec, "execIndexes") {
+        uctx.set_index(scope, 4, ex.into());
     }
     if let (Some(undo), Some(uf)) = (
         prop_arr(scope, t, "undo"),
@@ -1052,6 +1156,17 @@ webidl_cb!(fn cb_os_delete_index(scope, args) {
             .build(scope),
     ) {
         undo.set_index(scope, undo.length(), uf.into());
+    }
+    let ectx = v8::Array::new(scope, 3);
+    ectx.set_index(scope, 0, v8::Integer::new(scope, 1).into());
+    ectx.set_index(scope, 1, srec.into());
+    ectx.set_index(scope, 2, nv.into());
+    if let Some(ef) = v8::Function::builder_raw(cb_os_ix_exec_step)
+        .data(ectx.into())
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope)
+    {
+        idb_queue_internal(scope, global, tx, ef);
     }
 });
 

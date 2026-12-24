@@ -20,7 +20,7 @@ use crate::webidl::finalize::finalize_core::obj_helpers;
 use crate::webidl::finalize::finalize_window::make_native_fn;
 use crate::webidl::html::htmlelem_core::def_own_hidden;
 use crate::webidl::html::htmlelem_media_img::{
-    dispatch_simple_ev, find_media_source_child_src, media_meta_load_for_el,
+    dispatch_simple_ev, find_media_source_child_src, media_meta_load_for_el, sync_media_dom_state,
 };
 use crate::webidl::html::htmlelement_api::get_own_desc;
 use crate::webidl::svg::svg_values::{el_get_attr, get_num};
@@ -33,6 +33,7 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_media_error_msg_get,
     cb_media_err_prop_get,
     cb_media_format_fail,
+    cb_media_stall_timer,
     cb_media_hdr_collect,
     cb_media_async_step,
     cb_track_mode_get,
@@ -267,9 +268,20 @@ fn finish_media_load(
                 }
             }
         }
+        let bf = v8::Boolean::new(scope, false);
+        def_own_hidden(scope, el, "_mediaStalled", bf.into());
         def_own_hidden(scope, el, "_mediaNetworkState", i1.into());
         def_own_hidden(scope, el, "_mediaReadyState", i4.into());
-        dispatch_simple_ev(scope, global, el, "loadedmetadata");
+        sync_media_dom_state(scope, el);
+        for ev in ["loadedmetadata", "loadeddata", "canplay", "canplaythrough"] {
+            dispatch_simple_ev(scope, global, el, ev);
+        }
+        let is_playing = get_prop(scope, el, "_playing")
+            .is_some_and(|v| v.is_boolean() && v.boolean_value(scope));
+        if is_playing {
+            dispatch_simple_ev(scope, global, el, "playing");
+            dispatch_simple_ev(scope, global, el, "timeupdate");
+        }
     } else {
         let err = make_media_error(
             scope,
@@ -279,12 +291,33 @@ fn finish_media_load(
         );
         let i3 = v8::Integer::new(scope, 3);
         let z0 = v8::Integer::new(scope, 0);
+        let bf = v8::Boolean::new(scope, false);
+        def_own_hidden(scope, el, "_mediaStalled", bf.into());
         def_own_hidden(scope, el, "_mediaError", err);
         def_own_hidden(scope, el, "_mediaNetworkState", i3.into());
         def_own_hidden(scope, el, "_mediaReadyState", z0.into());
+        sync_media_dom_state(scope, el);
         dispatch_simple_ev(scope, global, el, "error");
     }
 }
+
+webidl_cb!(fn cb_media_stall_timer(scope, global, args) -> Option<()> {
+    let data = as_arr(args.data())?;
+    let el = idx_obj(scope, data, 0)?;
+    let gen = idx_f64(scope, data, 1).unwrap_or(-1.0);
+    if get_num(scope, el, "_mediaMetaToken") != Some(gen) {
+        return None;
+    }
+    let ns = get_num(scope, el, "_mediaNetworkState").map(|n| n as i32).unwrap_or(0);
+    let rs = get_num(scope, el, "_mediaReadyState").map(|n| n as i32).unwrap_or(0);
+    if ns != 2 || rs > 2 {
+        return None;
+    }
+    let bt = v8::Boolean::new(scope, true);
+    def_own_hidden(scope, el, "_mediaStalled", bt.into());
+    sync_media_dom_state(scope, el);
+    dispatch_simple_ev(scope, global, el, "stalled");
+});
 
 webidl_cb!(fn cb_media_format_fail(scope, global, args) -> Option<()> {
     let data = as_arr(args.data())?;
@@ -681,6 +714,15 @@ pub(crate) fn start_media_load(
     el: Local<'_, v8::Object>,
     run_local_probe: bool,
 ) {
+    // HTML §4.8.11.5 media element load algorithm synchronously resets
+    // playback, seeking, and stall state before selecting a resource.
+    let bf = v8::Boolean::new(scope, false);
+    def_own_hidden(scope, el, "_playing", bf.into());
+    def_own_hidden(scope, el, "_mediaSeeking", bf.into());
+    def_own_hidden(scope, el, "_mediaStalled", bf.into());
+    let next_seek_tok = get_num(scope, el, "_mediaSeekToken").unwrap_or(0.0) + 1.0;
+    let seek_tok_v = v8::Number::new(scope, next_seek_tok);
+    def_own_hidden(scope, el, "_mediaSeekToken", seek_tok_v.into());
     let raw = el_get_attr(scope, el, "src")
         .filter(|s| !s.is_empty())
         .or_else(|| {
@@ -698,9 +740,11 @@ pub(crate) fn start_media_load(
         def_own_hidden(scope, el, "_mediaNetworkState", z0.into());
         def_own_hidden(scope, el, "_mediaReadyState", z0.into());
         def_own_hidden(scope, el, "_mediaError", nul);
+        sync_media_dom_state(scope, el);
         return;
     }
     if is_local_media_scheme(&raw) {
+        sync_media_dom_state(scope, el);
         if run_local_probe {
             let _ = next_media_gen(scope, el);
             media_meta_load_for_el(scope, global, el, None);
@@ -711,6 +755,7 @@ pub(crate) fn start_media_load(
     def_own_hidden(scope, el, "_mediaError", nul);
     let gen = next_media_gen(scope, el);
     let Some(resolved) = resolve_media_url(scope, global, &raw) else {
+        sync_media_dom_state(scope, el);
         fail_media_async(scope, global, el, gen);
         return;
     };
@@ -721,6 +766,7 @@ pub(crate) fn start_media_load(
             .get(..6)
             .is_some_and(|p| p.eq_ignore_ascii_case("https:"));
     if !is_http {
+        sync_media_dom_state(scope, el);
         fail_media_async(scope, global, el, gen);
         return;
     }
@@ -728,10 +774,25 @@ pub(crate) fn start_media_load(
     let z0 = v8::Integer::new(scope, 0);
     def_own_hidden(scope, el, "_mediaNetworkState", i2.into());
     def_own_hidden(scope, el, "_mediaReadyState", z0.into());
+    sync_media_dom_state(scope, el);
     let tag = prop_str(scope, el, "tagName")
         .unwrap_or_else(|| "video".to_string())
         .to_ascii_lowercase();
     let tag_norm = if tag == "audio" { "audio" } else { "video" };
+    // Schedule a stall notification if the network media transfer remains
+    // pending without progressing (HTML §4.8.11.5).
+    let sdata = v8::Array::new(scope, 2);
+    sdata.set_index(scope, 0, el.into());
+    sdata.set_index(scope, 1, v8::Number::new(scope, gen).into());
+    if let Some(scb) = make_native_fn(scope, cb_media_stall_timer, "", 0, Some(sdata.into())) {
+        let ms = v8::Integer::new(scope, 750);
+        let _ = crate::webidl::fetch::blob_form::call_global(
+            scope,
+            global,
+            "setTimeout",
+            &[scb.into(), ms.into()],
+        );
+    }
     launch_media_fetch(scope, global, el, gen, tag_norm, &resolved);
 }
 

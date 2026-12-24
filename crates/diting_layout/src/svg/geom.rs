@@ -522,11 +522,15 @@ pub(super) fn layout_svg_text(
                 }
                 cur_x += attr_f(tree, child, "dx").unwrap_or(0.0);
                 cur_y += attr_f(tree, child, "dy").unwrap_or(0.0);
+                let p_css_fs = styles.get(&id).and_then(|s| s.font_size);
                 let c_fs = tree
                     .with_node(child, |n| n.get_attribute("font-size").map(str::to_string))
                     .flatten()
                     .and_then(|v| parse_svg_font_size(&v, user_fs, 16.0))
-                    .or_else(|| c_cs.and_then(|s| s.font_size))
+                    .or_else(|| {
+                        c_cs.and_then(|s| s.font_size)
+                            .filter(|fs| Some(*fs) != p_css_fs)
+                    })
                     .unwrap_or(user_fs);
                 let c_fams = svg_font_family(tree, styles, child);
                 let content = super::collect_text(tree, child, 0);

@@ -268,6 +268,7 @@ pub(super) fn is_always_emitted_prop(prop: &str) -> bool {
             | "line-clamp"
             | "-webkit-line-clamp"
             | "color-scheme"
+            | "accent-color"
             | "mask-image"
             | "-webkit-mask-image"
             | "clip-path"

@@ -22,3 +22,4 @@ pub(crate) mod worker_port_bc;
 pub(crate) mod worker_scope;
 pub(crate) mod worker_threaded;
 pub(crate) mod worklet;
+pub(crate) mod worklet_audio;

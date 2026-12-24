@@ -183,6 +183,14 @@ pub enum PseudoClass {
     /// CSS Selectors 4 / Fullscreen API `:fullscreen` & `:picture-in-picture`.
     Fullscreen,
     PictureInPicture,
+    /// CSS Selectors 4 media playback / loading / sound state pseudo-classes.
+    Playing,
+    Paused,
+    Seeking,
+    Buffering,
+    Stalled,
+    Muted,
+    VolumeLocked,
 }
 
 impl parser::NonTSPseudoClass for PseudoClass {
@@ -271,6 +279,13 @@ impl ToCss for PseudoClass {
             PseudoClass::OutOfRange => dest.write_str(":out-of-range"),
             PseudoClass::Fullscreen => dest.write_str(":fullscreen"),
             PseudoClass::PictureInPicture => dest.write_str(":picture-in-picture"),
+            PseudoClass::Playing => dest.write_str(":playing"),
+            PseudoClass::Paused => dest.write_str(":paused"),
+            PseudoClass::Seeking => dest.write_str(":seeking"),
+            PseudoClass::Buffering => dest.write_str(":buffering"),
+            PseudoClass::Stalled => dest.write_str(":stalled"),
+            PseudoClass::Muted => dest.write_str(":muted"),
+            PseudoClass::VolumeLocked => dest.write_str(":volume-locked"),
         }
     }
 }
@@ -511,6 +526,13 @@ impl<'i> parser::Parser<'i> for DitingSelectorParser {
             "out-of-range" => Ok(PseudoClass::OutOfRange),
             "fullscreen" => Ok(PseudoClass::Fullscreen),
             "picture-in-picture" => Ok(PseudoClass::PictureInPicture),
+            "playing" => Ok(PseudoClass::Playing),
+            "paused" => Ok(PseudoClass::Paused),
+            "seeking" => Ok(PseudoClass::Seeking),
+            "buffering" => Ok(PseudoClass::Buffering),
+            "stalled" => Ok(PseudoClass::Stalled),
+            "muted" => Ok(PseudoClass::Muted),
+            "volume-locked" => Ok(PseudoClass::VolumeLocked),
             // 0.41: the error kind dropped its payload and the trait dropped
             // the SourceLocation param — ParseError::custom fills both.
             _ => Err(diting_cssparser::ParseError::custom(
@@ -1127,7 +1149,9 @@ impl<'a> Element for DomElement<'a> {
                 self.chain_contains(self.tree.focused_node())
             }
             PseudoClass::FocusVisible => self.tree.is_focus_visible(self.node_id),
-            PseudoClass::Modal => self.tree.is_modal_dialog(self.node_id),
+            PseudoClass::Modal => {
+                self.tree.is_modal_dialog(self.node_id) || self.tree.is_fullscreen(self.node_id)
+            }
             PseudoClass::HostHas(rel) => {
                 selector_pseudo::matches_host_has(self.tree, self.node_id, rel)
             }
@@ -1136,7 +1160,14 @@ impl<'a> Element for DomElement<'a> {
             }
             PseudoClass::InRange => selector_pseudo::is_in_range(self),
             PseudoClass::OutOfRange => selector_pseudo::is_out_of_range(self),
-            PseudoClass::Fullscreen | PseudoClass::PictureInPicture => false,
+            PseudoClass::Fullscreen => self.tree.is_fullscreen(self.node_id),
+            PseudoClass::PictureInPicture | PseudoClass::VolumeLocked => false,
+            PseudoClass::Playing => self.tree.matches_media_pseudo(self.node_id, 0),
+            PseudoClass::Paused => self.tree.matches_media_pseudo(self.node_id, 1),
+            PseudoClass::Seeking => self.tree.matches_media_pseudo(self.node_id, 2),
+            PseudoClass::Buffering => self.tree.matches_media_pseudo(self.node_id, 3),
+            PseudoClass::Stalled => self.tree.matches_media_pseudo(self.node_id, 4),
+            PseudoClass::Muted => self.tree.matches_media_pseudo(self.node_id, 5),
             // Hover/active track the live pointer state the interaction
             // layer mirrors into the tree (#152): a mousemove that changes
             // the hit target re-stamps both chains, a press sets the active

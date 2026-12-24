@@ -1200,8 +1200,9 @@ pub fn run_diting_init(
         let target = crate::webidl::core::runtime_shims::ensure_lift_slot(scope, perf);
         let noise_n = js_math_random(scope, global) * 0.1;
         set_prop_f64(scope, target, "_noise", noise_n);
-        let to_n = t0 + call_fp_rand(scope, global, 644) * 0.9;
+        let to_n = ((t0 + call_fp_rand(scope, global, 644) * 0.9) * 8.0).floor() / 8.0;
         set_prop_f64(scope, target, "_timeOrigin", to_n);
+        set_prop_f64(scope, target, "_lastNow", f64::NEG_INFINITY);
 
         let vals = [
             t0,

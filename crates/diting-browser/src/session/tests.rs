@@ -924,8 +924,8 @@ async fn click_by_index_focuses_text_entry_controls() {
     let q = state_index_of(&state, "q");
     let go = state_index_of(&state, "go");
 
-    // Scope check first, while focus is untouched: a button click runs
-    // no focusing steps.
+    // HTML §6.6.3 + CSS Selectors 4: a pointer click on a <button> moves focus
+    // to the button without triggering :focus-visible (no focus ring).
     let resp = mgr
         .send(&sid, |reply| SessionCommand::Click { index: go, reply })
         .await
@@ -933,16 +933,25 @@ async fn click_by_index_focuses_text_entry_controls() {
     assert!(resp.clicked);
     let after = mgr
         .send(&sid, |reply| SessionCommand::Eval {
-            script: "document.activeElement.id || document.activeElement.tagName".to_string(),
+            script: "JSON.stringify({active: document.activeElement.id || document.activeElement.tagName,\
+                         focusVisible: document.getElementById('go').matches(':focus-visible')})"
+                .to_string(),
             timeout_ms: None,
             reply,
         })
         .await
         .unwrap();
+    let after_v: serde_json::Value =
+        serde_json::from_str(after.as_str().unwrap_or("")).unwrap_or_default();
     assert_eq!(
-        after.as_str().unwrap_or(""),
-        "BODY",
-        "button clicks must not move focus (no focus-ring heuristic)"
+        after_v["active"].as_str().unwrap_or(""),
+        "go",
+        "button clicks move focus to the button per HTML §6.6.3"
+    );
+    assert_eq!(
+        after_v["focusVisible"].as_bool(),
+        Some(false),
+        "pointer click on <button> must not match :focus-visible"
     );
 
     let resp = mgr

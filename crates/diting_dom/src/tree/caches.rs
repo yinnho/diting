@@ -228,12 +228,16 @@ impl DomTree {
     }
 
     /// A form control's live value / checkedness / indeterminate state
-    /// changed (`:checked`, `:indeterminate` and the other wild rules).
+    /// changed (`:checked`, `:indeterminate`, `:valid`/`:invalid`,
+    /// `:user-valid`/`:user-invalid` and the other live-state rules).
     pub fn note_live_change(&self) {
         let mut inner = self.inner.borrow_mut();
         if inner.match_cache.is_some() {
             inner.match_dirty.live = true;
+            inner.match_dirty.state = true;
         }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
+        inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
+        inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
     }
 }

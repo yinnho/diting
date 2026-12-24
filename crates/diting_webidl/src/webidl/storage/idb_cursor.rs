@@ -187,7 +187,7 @@ pub(crate) fn idb_check_unique<'s>(
     pk_enc: &str,
 ) -> Option<String> {
     let (Some(ixs), Some(data)) = (
-        prop_map(scope, srec, "indexes"),
+        prop_map(scope, srec, "execIndexes").or_else(|| prop_map(scope, srec, "indexes")),
         prop_map(scope, srec, "data"),
     ) else {
         return None;
@@ -600,6 +600,7 @@ fn idb_cursor_gate<'s>(
         || prop_bool(scope, t, "aborted")
         || prop_bool(scope, t, "committing")
         || prop_bool(scope, t, "cloning")
+        || !prop_bool(scope, t, "active")
     {
         throw_idb_ex(
             scope,

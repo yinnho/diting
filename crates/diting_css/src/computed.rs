@@ -265,6 +265,8 @@ pub struct ComputedStyle {
     pub scrollbar_gutter: Option<crate::ScrollbarGutter>,
     /// `scrollbar-color` (inherited): (thumb, track); `None` = `auto`.
     pub scrollbar_color: Option<(Color, Color)>,
+    /// `accent-color` (inherited): explicit color; `None` = `auto`.
+    pub accent_color: Option<Color>,
     /// Layout's post-solve verdict for this scroll container (never set by
     /// the cascade; see [`crate::UsedScrollbar`]).
     pub used_scrollbar: Option<crate::UsedScrollbar>,
@@ -827,6 +829,7 @@ impl ComputedStyle {
 
     pub fn strip_paint_for_solve_eq(&mut self) {
         self.scrollbar_color = None;
+        self.accent_color = None;
         self.used_scrollbar = None;
         self.color = None;
         self.color_modern = None;
@@ -984,6 +987,7 @@ impl ComputedStyle {
             scrollbar_width,
             scrollbar_gutter,
             scrollbar_color: _,
+            accent_color: _,
             used_scrollbar: _,
             text_align_last,
             flex_direction,

@@ -53,6 +53,76 @@ pub(super) struct InFunctionCtorSlot(pub(super) InFunctionCtor);
 #[derive(Clone)]
 pub(super) struct WsIframeCspVerifiedSlot(pub(super) WsIframeCspVerified);
 
+fn run_microtask_checkpoint_cleanup(
+    scope: &mut v8::PinScope<'_, '_>,
+    context: v8::Local<'_, v8::Context>,
+) {
+    let global = context.global(scope);
+    let Some(pk_name) =
+        v8::String::new_from_utf8(scope, b"diting#g:idbDeact", v8::NewStringType::Internalized)
+    else {
+        return;
+    };
+    let pk = v8::Private::for_api(scope, Some(pk_name));
+    let Some(arr_v) = global.get_private(scope, pk) else {
+        return;
+    };
+    let Ok(arr) = v8::Local::<v8::Array>::try_from(arr_v) else {
+        return;
+    };
+    let len = arr.length();
+    if len == 0 {
+        return;
+    }
+    let empty = v8::Array::new(scope, 0);
+    let _ = global.set_private(scope, pk, empty.into());
+    let (Some(ak), Some(dk), Some(done_k), Some(abort_k), Some(cq_k), Some(live_k), Some(comm_k)) = (
+        v8::String::new_from_utf8(scope, b"active", v8::NewStringType::Internalized),
+        v8::String::new_from_utf8(scope, b"dispatchDepth", v8::NewStringType::Internalized),
+        v8::String::new_from_utf8(scope, b"done", v8::NewStringType::Internalized),
+        v8::String::new_from_utf8(scope, b"aborted", v8::NewStringType::Internalized),
+        v8::String::new_from_utf8(scope, b"completeQueued", v8::NewStringType::Internalized),
+        v8::String::new_from_utf8(scope, b"live", v8::NewStringType::Internalized),
+        v8::String::new_from_utf8(scope, b"committing", v8::NewStringType::Internalized),
+    ) else {
+        return;
+    };
+    let fls = v8::Boolean::new(scope, false);
+    let tru = v8::Boolean::new(scope, true);
+    for i in 0..len {
+        let Some(tv) = arr.get_index(scope, i) else {
+            continue;
+        };
+        let Ok(t) = v8::Local::<v8::Object>::try_from(tv) else {
+            continue;
+        };
+        let depth = t
+            .get(scope, dk.into())
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0);
+        if depth <= 0 {
+            let _ = t.set(scope, ak.into(), fls.into());
+            let done = t
+                .get(scope, done_k.into())
+                .is_some_and(|v| v.boolean_value(scope));
+            let aborted = t
+                .get(scope, abort_k.into())
+                .is_some_and(|v| v.boolean_value(scope));
+            let cq = t
+                .get(scope, cq_k.into())
+                .is_some_and(|v| v.boolean_value(scope));
+            let live_sz = t
+                .get(scope, live_k.into())
+                .and_then(|v| v8::Local::<v8::Set>::try_from(v).ok())
+                .map(|s| s.size())
+                .unwrap_or(0);
+            if !done && !aborted && cq && live_sz == 0 {
+                let _ = t.set(scope, comm_k.into(), tru.into());
+            }
+        }
+    }
+}
+
 /// Perform a microtask checkpoint on the current context's own
 /// [`v8::MicrotaskQueue`] (falling back to the isolate's default queue if the
 /// context has been detached) and clear V8's kept-objects list so `WeakRef`
@@ -64,6 +134,7 @@ pub fn perform_current_microtask_checkpoint(scope: &mut v8::PinScope<'_, '_>) {
     } else {
         scope.perform_microtask_checkpoint();
     }
+    run_microtask_checkpoint_cleanup(scope, context);
     scope.clear_kept_objects();
 }
 

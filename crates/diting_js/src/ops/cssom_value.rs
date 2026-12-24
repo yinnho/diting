@@ -136,6 +136,7 @@ pub(crate) const COMPUTED_STYLE_PROPS: &[&str] = &[
     "outline-width",
     "outline-color",
     "outline-offset",
+    "accent-color",
     "font-size",
     "font-weight",
     "font-style",
@@ -460,6 +461,12 @@ fn computed_box(
         "outline-offset" => Some(diting_css::outline_px_css(s.outline_offset, "0px")),
         // Absent when the color is currentcolor.
         "outline-color" => s.outline_color.as_ref().map(cssom_color),
+        "accent-color" => Some(
+            s.accent_color
+                .as_ref()
+                .map(cssom_color)
+                .unwrap_or_else(|| "auto".into()),
+        ),
         "float" => Some(
             match s.float_side {
                 Some(FloatSide::Left) => "left",

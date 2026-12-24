@@ -38,14 +38,13 @@ use crate::webidl::window::tail_chrome157::make_ctor;
 use crate::webidl::window::tail_dom_canvas::{obj_create_proto, proto_of};
 use diting_runtime::modules::is_javascript_mime_essence as is_worker_js_mime;
 
-const PRIV_AW_ID: &str = "diting:audio_worklet_id";
-const PRIV_AW_PERF_INST: &str = "diting:aw_perf_inst";
-const PRIV_AW_PERF_TO: &str = "diting:aw_perf_to";
-const PRIV_AW_PERF_LAST: &str = "diting:aw_perf_last";
+pub(super) const PRIV_AW_ID: &str = "diting:audio_worklet_id";
 const PRIV_AWN_PORT: &str = "diting:awn_port";
 const PRIV_AWN_PARAMS: &str = "diting:awn_params";
 const PRIV_AWN_ONERR: &str = "diting:awn_onerr";
 const PRIV_AWN_BRAND: &str = "diting:awn_brand";
+
+pub(crate) use super::worklet_audio::run_audio_worklet_processors;
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_worklet_add_module, cb_worklet_step, cb_audio_worklet_node_ctor,
@@ -64,9 +63,10 @@ struct WorkletJob {
     resolver: Option<v8::Global<v8::PromiseResolver>>,
 }
 
-struct AudioWorkletRealm {
-    context: v8::Global<v8::Context>,
+pub(super) struct AudioWorkletRealm {
+    pub(super) context: v8::Global<v8::Context>,
     processors: HashMap<String, v8::Global<v8::Function>>,
+    pub(super) active_processors: Vec<v8::Global<v8::Object>>,
     pending_port: Option<v8::Global<v8::Object>>,
     graph: ChildModuleGraph,
 }
@@ -76,7 +76,7 @@ pub(crate) struct WorkletRegistry {
     next_job_id: u64,
     next_aw_id: u64,
     jobs: HashMap<u64, WorkletJob>,
-    audio_worklets: HashMap<u64, AudioWorkletRealm>,
+    pub(super) audio_worklets: HashMap<u64, AudioWorkletRealm>,
 }
 
 impl WorkletRegistry {
@@ -146,7 +146,7 @@ fn ensure_worklet_reg(scope: &mut v8::PinScope<'_, '_>) -> WorkletSlot {
     reg
 }
 
-fn worklet_reg(scope: &v8::PinScope<'_, '_>) -> Option<WorkletSlot> {
+pub(super) fn worklet_reg(scope: &v8::PinScope<'_, '_>) -> Option<WorkletSlot> {
     if let Some(realm) = crate::realm_state::realm_from_scope(scope) {
         return realm.worklets.borrow().clone();
     }
@@ -530,60 +530,6 @@ fn ensure_worklet_module<'s>(
     Some(p)
 }
 
-webidl_cb!(fn cb_worklet_perf_ctor(scope, _args) {
-    throw_type_error(scope, "Illegal constructor");
-});
-
-webidl_cb!(fn cb_worklet_perf_now(scope, args, mut rv) -> Option<()> {
-    let this = args.this();
-    let pk_to = priv_key(scope, PRIV_AW_PERF_TO);
-    let Some(to) = this
-        .get_private(scope, pk_to)
-        .filter(|v| v.is_number())
-        .and_then(|v| v.number_value(scope))
-    else {
-        illegal_invocation(scope);
-        return None;
-    };
-    let pk_last = priv_key(scope, PRIV_AW_PERF_LAST);
-    let last = this
-        .get_private(scope, pk_last)
-        .filter(|v| v.is_number())
-        .and_then(|v| v.number_value(scope))
-        .unwrap_or(0.0);
-    let mut ms = crate::webidl::perf::perf_api::clock_ms_now() - to;
-    if ms < last {
-        ms = last;
-    }
-    let mv = v8::Number::new(scope, ms);
-    let _ = this.set_private(scope, pk_last, mv.into());
-    rv.set(mv.into());
-});
-
-webidl_cb!(fn cb_aw_perf_get(scope, args, mut rv) -> Option<()> {
-    let this = args.this();
-    let pk = priv_key(scope, PRIV_AW_PERF_INST);
-    let Some(p) = this.get_private(scope, pk).filter(|v| !v.is_undefined()) else {
-        illegal_invocation(scope);
-        return None;
-    };
-    rv.set(p);
-});
-
-webidl_cb!(fn cb_aw_perf_set(scope, args) -> Option<()> {
-    let this = args.this();
-    let pk = priv_key(scope, PRIV_AW_PERF_INST);
-    if this.get_private(scope, pk).is_none_or(|v| v.is_undefined()) {
-        illegal_invocation(scope);
-        return None;
-    }
-    let k = v8_str(scope, "performance");
-    let mut desc = v8::PropertyDescriptor::new_from_value_writable(args.get(0), true);
-    desc.set_enumerable(true);
-    desc.set_configurable(true);
-    let _ = this.define_property(scope, k.into(), &desc);
-});
-
 fn ensure_audio_worklet_realm(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -613,6 +559,7 @@ fn ensure_audio_worklet_realm(
         .and_then(|v| v.number_value(scope))
         .filter(|n| n.is_finite())
         .unwrap_or_else(crate::webidl::perf::perf_api::clock_ms_now);
+    let owning_coi = prop_bool(scope, global, "crossOriginIsolated");
 
     // Use the bare ECMAScript-only snapshot context so AudioWorklet never
     // inherits main-window `window`/`document`/`trustedTypes`/`localStorage`.
@@ -659,53 +606,12 @@ fn ensure_audio_worklet_realm(
         set_prop(wscope, wg, "currentTime", z.into());
         set_prop(wscope, wg, "globalThis", wg.into());
         set_prop(wscope, wg, "self", wg.into());
-        // Expose W3C HR-Time `WorkletPerformance` + `[SameObject, Replaceable]`
-        // `performance` on `AudioWorkletGlobalScope` (inherits `Object.prototype`,
-        // not `EventTarget`, and does not expose `Performance`).
-        if let Some(wp_ctor) =
-            make_ctor(wscope, cb_worklet_perf_ctor, "WorkletPerformance", 0, None)
-        {
-            if let Some(wp_proto) = prop_obj(wscope, wp_ctor.into(), "prototype") {
-                let tag_sym = v8::Symbol::get_to_string_tag(wscope);
-                let tag_v = v8_str(wscope, "WorkletPerformance");
-                let _ = wp_proto.define_own_property(
-                    wscope,
-                    tag_sym.into(),
-                    tag_v.into(),
-                    PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
-                );
-                if let Some(now_fn) = make_native_fn(wscope, cb_worklet_perf_now, "now", 0, None) {
-                    set_prop(wscope, wp_proto, "now", now_fn.into());
-                }
-                let perf_inst =
-                    obj_create_proto(wscope, wp_proto).unwrap_or_else(|| v8::Object::new(wscope));
-                let pk_to = priv_key(wscope, PRIV_AW_PERF_TO);
-                let pk_last = priv_key(wscope, PRIV_AW_PERF_LAST);
-                let to_v = v8::Number::new(wscope, owning_time_origin);
-                let zero_v = v8::Number::new(wscope, 0.0);
-                let _ = perf_inst.set_private(wscope, pk_to, to_v.into());
-                let _ = perf_inst.set_private(wscope, pk_last, zero_v.into());
-                let pk_inst = priv_key(wscope, PRIV_AW_PERF_INST);
-                let _ = wg.set_private(wscope, pk_inst, perf_inst.into());
-                if let (Some(gf), Some(sf)) = (
-                    make_native_fn(wscope, cb_aw_perf_get, "get performance", 0, None),
-                    make_native_fn(wscope, cb_aw_perf_set, "set performance", 1, None),
-                ) {
-                    let mut desc = v8::PropertyDescriptor::new_from_get_set(gf.into(), sf.into());
-                    desc.set_enumerable(true);
-                    desc.set_configurable(true);
-                    let pk = v8_str(wscope, "performance");
-                    let _ = wg.define_property(wscope, pk.into(), &desc);
-                }
-            }
-            let wk = v8_str(wscope, "WorkletPerformance");
-            let _ = wg.define_own_property(
-                wscope,
-                wk.into(),
-                wp_ctor.into(),
-                PropertyAttribute::DONT_ENUM,
-            );
-        }
+        super::worklet_audio::install_worklet_performance(
+            wscope,
+            wg,
+            owning_time_origin,
+            owning_coi,
+        );
     }
 
     {
@@ -715,6 +621,7 @@ fn ensure_audio_worklet_realm(
             AudioWorkletRealm {
                 context: wctx_g,
                 processors: HashMap::new(),
+                active_processors: Vec::new(),
                 pending_port: None,
                 graph: ChildModuleGraph::default(),
             },
@@ -1226,7 +1133,7 @@ webidl_cb!(fn cb_audio_worklet_node_ctor(scope, args, mut rv) -> Option<()> {
     } else {
         None
     };
-    {
+    let proc_inst_g = {
         v8::scope!(let hs, scope);
         let wctx = Local::new(hs, &wctx_g);
         let wscope = &mut v8::ContextScope::new(hs, wctx);
@@ -1235,9 +1142,18 @@ webidl_cb!(fn cb_audio_worklet_node_ctor(scope, args, mut rv) -> Option<()> {
             .map(|g| Local::new(wscope, g))
             .unwrap_or_else(|| v8::Object::new(wscope).into());
         v8::tc_scope!(let tc, wscope);
-        let _ = ctor.new_instance(tc, &[opt_v]);
+        let created = ctor.new_instance(tc, &[opt_v]);
         if tc.has_caught() {
             tc.reset();
+            None
+        } else {
+            created.map(|obj| v8::Global::new(tc, obj))
+        }
+    };
+    if let Some(pg) = proc_inst_g {
+        let mut borrow = reg.borrow_mut();
+        if let Some(realm) = borrow.audio_worklets.get_mut(&aw_id) {
+            realm.active_processors.push(pg);
         }
     }
 

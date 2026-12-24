@@ -36,6 +36,27 @@ use crate::webidl::core::v8_util::get_proto;
 
 use crate::webidl::core::v8_util::object_create;
 
+pub(crate) fn media_muted_state(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> (bool, bool) {
+    if let Some(s) = priv_get_obj(scope, el, PRIV_HTML_MEDIA) {
+        let ek = istr(scope, b"mutedExplicit");
+        let explicit = s
+            .get(scope, ek.into())
+            .is_some_and(|v| v.boolean_value(scope));
+        if explicit {
+            let mk = istr(scope, b"muted");
+            let muted = s
+                .get(scope, mk.into())
+                .is_some_and(|v| v.boolean_value(scope));
+            return (muted, true);
+        }
+    }
+    let has_attr = crate::webidl::svg::svg_values::el_get_attr(scope, el, "muted").is_some();
+    (has_attr, false)
+}
+
 fn media_st<'s>(scope: &mut v8::PinScope<'s, '_>, el: Local<v8::Object>) -> Local<'s, v8::Object> {
     if let Some(s) = priv_get_obj(scope, el, PRIV_HTML_MEDIA) {
         return s;
@@ -266,9 +287,13 @@ webidl_cb!(fn cb_media_get(scope, args, mut rv) {
     let s = media_st(scope, el);
     match tag {
         0..=5 => {
+            if tag == 1 {
+                let (muted, _) = media_muted_state(scope, el);
+                rv.set_bool(muted);
+                return;
+            }
             let key = match tag {
                 0 => "volume",
-                1 => "muted",
                 2 => "preservesPitch",
                 3 => "defaultPlaybackRate",
                 4 => "mediaKeys",
@@ -352,8 +377,12 @@ webidl_cb!(fn cb_media_set(scope, args) -> Option<()> {
         1 => {
             let s = media_st(scope, el);
             let k = istr(scope, b"muted");
+            let ek = istr(scope, b"mutedExplicit");
             let bv: Local<v8::Value> = v8::Boolean::new(scope, v.boolean_value(scope)).into();
+            let tr: Local<v8::Value> = v8::Boolean::new(scope, true).into();
             s.set(scope, k.into(), bv);
+            s.set(scope, ek.into(), tr);
+            crate::webidl::html::htmlelem_media_img::sync_media_dom_state(scope, el);
         }
         2 => {
             let s = media_st(scope, el);

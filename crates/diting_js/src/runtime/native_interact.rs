@@ -184,20 +184,123 @@ pub(super) fn in_frame_scope<R>(
     out
 }
 
+fn is_text_entry_input_type(ty: &str) -> bool {
+    !matches!(
+        ty,
+        "button"
+            | "submit"
+            | "reset"
+            | "image"
+            | "checkbox"
+            | "radio"
+            | "file"
+            | "hidden"
+            | "range"
+            | "color"
+    )
+}
+
+fn is_mousedown_focusable(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
+    if get_prop(scope, el, "nodeType").and_then(|v| v.int32_value(scope)) != Some(1) {
+        return false;
+    }
+    let dk = s_val(scope, "disabled");
+    if call_method(scope, el, "hasAttribute", &[dk.into()]).is_some_and(|v| v.boolean_value(scope))
+        || get_bool(scope, el, "disabled")
+    {
+        return false;
+    }
+    let ln = get_str_opt(scope, el, "localName").unwrap_or_default();
+    if ln == "input"
+        && el_get_attr(scope, el, "type").is_some_and(|t| t.trim().eq_ignore_ascii_case("hidden"))
+    {
+        return false;
+    }
+    if let Some(ti) = el_get_attr(scope, el, "tabindex") {
+        let trimmed = ti.trim_matches(['\t', '\n', '\x0c', '\r', ' ']);
+        if trimmed.parse::<i32>().is_ok() {
+            return true;
+        }
+    }
+    match ln.as_str() {
+        "button" | "input" | "select" | "textarea" | "iframe" | "summary" | "embed" | "object" => {
+            true
+        }
+        "a" | "area" => {
+            let hk = s_val(scope, "href");
+            call_method(scope, el, "hasAttribute", &[hk.into()])
+                .is_some_and(|v| v.boolean_value(scope))
+        }
+        "audio" | "video" => {
+            let ck = s_val(scope, "controls");
+            call_method(scope, el, "hasAttribute", &[ck.into()])
+                .is_some_and(|v| v.boolean_value(scope))
+        }
+        _ => get_bool(scope, el, "isContentEditable"),
+    }
+}
+
+fn has_inert_ancestor(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
+    let ik = s_val(scope, "inert");
+    let mut cur = Some(el);
+    for _ in 0..256 {
+        let Some(node) = cur else {
+            break;
+        };
+        if get_prop(scope, node, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1)
+            && call_method(scope, node, "hasAttribute", &[ik.into()])
+                .is_some_and(|v| v.boolean_value(scope))
+        {
+            return true;
+        }
+        cur = get_obj(scope, node, "parentNode");
+    }
+    false
+}
+
 pub(super) fn focus_text_entry(scope: &mut v8::PinScope<'_, '_>, target: Local<'_, v8::Object>) {
     v8::tc_scope!(let tc, scope);
-    let ln = get_str_opt(tc, target, "localName").unwrap_or_default();
-    if ln != "input" && ln != "textarea" {
-        let global = tc.get_current_context().global(tc);
-        if super::native_keyboard_edit::focus_and_place_caret_in_editable(tc, global, target) {
-            if tc.has_caught() {
-                tc.reset();
-            }
-            return;
+    let global = tc.get_current_context().global(tc);
+    let target_ln = get_str_opt(tc, target, "localName").unwrap_or_default();
+    if target_ln != "input"
+        && target_ln != "textarea"
+        && super::native_keyboard_edit::focus_and_place_caret_in_editable(tc, global, target)
+    {
+        if tc.has_caught() {
+            tc.reset();
         }
-        // Clicking a non-text-entry element (e.g. body or modal dialog backdrop)
-        // clears focus from any previously focused control without applying a
-        // button focus-ring heuristic.
+        return;
+    }
+
+    // HTML §6.6.3: walk up from the pointer hit target to the nearest
+    // focusable ancestor (forwarding non-focusable <label> to label.control).
+    let mut focus_target: Option<Local<v8::Object>> = None;
+    let mut cur = Some(target);
+    for _ in 0..256 {
+        let Some(el) = cur else {
+            break;
+        };
+        if get_prop(tc, el, "nodeType").and_then(|v| v.int32_value(tc)) != Some(1) {
+            break;
+        }
+        if is_mousedown_focusable(tc, el) && !has_inert_ancestor(tc, el) {
+            focus_target = Some(el);
+            break;
+        }
+        if get_str_opt(tc, el, "localName").as_deref() == Some("label") {
+            if let Some(ctrl) = get_obj(tc, el, "control") {
+                if is_mousedown_focusable(tc, ctrl) && !has_inert_ancestor(tc, ctrl) {
+                    focus_target = Some(ctrl);
+                    break;
+                }
+            }
+        }
+        cur = get_obj(tc, el, "parentNode");
+    }
+
+    let Some(ft) = focus_target else {
+        // Clicking a non-focusable area clears focus from any previously
+        // focused control.
         if let Some(doc) =
             get_obj(tc, target, "ownerDocument").or_else(|| get_obj(tc, global, "document"))
         {
@@ -212,32 +315,23 @@ pub(super) fn focus_text_entry(scope: &mut v8::PinScope<'_, '_>, target: Local<'
             tc.reset();
         }
         return;
-    }
-    if ln == "input" {
-        let ty = el_get_attr(tc, target, "type")
-            .unwrap_or_else(|| "text".to_string())
-            .to_ascii_lowercase();
-        if matches!(
-            ty.as_str(),
-            "button"
-                | "submit"
-                | "reset"
-                | "image"
-                | "checkbox"
-                | "radio"
-                | "file"
-                | "hidden"
-                | "range"
-                | "color"
-        ) {
-            return;
-        }
-    }
-    let _ = call_method(tc, target, "focus", &[]);
-    if let Some(v) = get_prop(tc, target, "value") {
-        if let Ok(vs) = Local::<v8::String>::try_from(v) {
-            let len = v8::Integer::new(tc, vs.length() as i32);
-            let _ = call_method(tc, target, "setSelectionRange", &[len.into(), len.into()]);
+    };
+
+    let _ = call_method(tc, ft, "focus", &[]);
+    let ft_ln = get_str_opt(tc, ft, "localName").unwrap_or_default();
+    let is_text_entry = ft_ln == "textarea"
+        || (ft_ln == "input"
+            && is_text_entry_input_type(
+                &el_get_attr(tc, ft, "type")
+                    .unwrap_or_else(|| "text".to_string())
+                    .to_ascii_lowercase(),
+            ));
+    if is_text_entry {
+        if let Some(v) = get_prop(tc, ft, "value") {
+            if let Ok(vs) = Local::<v8::String>::try_from(v) {
+                let len = v8::Integer::new(tc, vs.length() as i32);
+                let _ = call_method(tc, ft, "setSelectionRange", &[len.into(), len.into()]);
+            }
         }
     }
     if tc.has_caught() {
@@ -688,6 +782,12 @@ impl JsRuntime {
                     "reason": "covered_by",
                     "covered_by": covered_by
                 });
+            }
+            {
+                let st = self.state.borrow();
+                if let Some(dom) = st.dom.as_ref() {
+                    dom.set_last_input_was_keyboard(false);
+                }
             }
             in_frame_scope(tc, global, frame_scope, |tc, _| {
                 focus_text_entry(tc, el);

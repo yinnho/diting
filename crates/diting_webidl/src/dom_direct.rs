@@ -1060,6 +1060,23 @@ impl<'a> DirectDom<'a> {
         Some(conn)
     }
 
+    pub(crate) fn set_fullscreen_node(self, nid: i32) -> Option<bool> {
+        let target = (nid >= 0).then(|| NodeId::new(nid as u32));
+        let conn = target.is_none_or(|id| self.0.is_connected(id));
+        self.0.set_fullscreen_node(target);
+        Some(conn)
+    }
+
+    pub(crate) fn set_media_state_flags(self, nid: i32, bits: u8) -> Option<bool> {
+        if nid < 0 {
+            return None;
+        }
+        let id = NodeId::new(nid as u32);
+        let conn = self.0.is_connected(id);
+        self.0.set_media_state_flags(id, bits);
+        Some(conn)
+    }
+
     pub(crate) fn set_focused(self, nid: i32, on: bool) -> Option<bool> {
         if nid < 0 {
             return None;

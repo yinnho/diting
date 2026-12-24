@@ -30,8 +30,49 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_media_play_pause_timer, cb_attach_img_state_fn, cb_img_st_load, cb_img_timer_data_blob,
     cb_img_fetch_start, cb_img_fetch_ok, cb_img_fetch_err, cb_image_ctor, cb_audio_ctor,
     cb_body_win_inline_fn, cb_body_win_on_get, cb_body_win_on_set, cb_plain_win_on_get,
-    cb_install_win_on_handlers, cb_media_seek_timer, cb_img_state_lookup,
+    cb_install_win_on_handlers, cb_media_seek_timer, cb_media_seek_done, cb_img_state_lookup,
 );
+
+/// Mirror live `<audio>`/`<video>` playback/seeking/loading/muted state into
+/// `DomTree` so `:playing`, `:paused`, `:seeking`, `:buffering`, `:stalled`,
+/// and `:muted` (including `:has(...)`) stay synchronously up to date.
+pub(crate) fn sync_media_dom_state(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) {
+    let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) else {
+        return;
+    };
+    let playing =
+        get_prop(scope, el, "_playing").is_some_and(|v| v.is_boolean() && v.boolean_value(scope));
+    let seeking = get_prop(scope, el, "_mediaSeeking")
+        .is_some_and(|v| v.is_boolean() && v.boolean_value(scope));
+    let rs = get_num(scope, el, "_mediaReadyState")
+        .map(|n| n as i32)
+        .unwrap_or(0);
+    let stalled_flag = get_prop(scope, el, "_mediaStalled")
+        .is_some_and(|v| v.is_boolean() && v.boolean_value(scope));
+    let (muted, muted_explicit) = crate::webidl::media::htmlmedia_api::media_muted_state(scope, el);
+    let mut bits = 0u8;
+    if playing {
+        bits |= 0x01;
+    }
+    if seeking {
+        bits |= 0x02;
+    }
+    if playing && rs <= 2 {
+        bits |= 0x04;
+        if stalled_flag {
+            bits |= 0x08;
+        }
+    }
+    if muted {
+        bits |= 0x10;
+    }
+    if muted_explicit {
+        bits |= 0x20;
+    }
+    crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
+        d.set_media_state_flags(nid, bits)
+    });
+}
 
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, idx_f64, idx_i32, idx_obj, prop_fn, prop_obj, webidl_cb,
@@ -233,6 +274,7 @@ webidl_cb!(fn cb_media_curtime_set(scope, args) {
     set_num(scope, this, "_currentTime", clamped);
     let bt = v8::Boolean::new(scope, true);
     def_own_hidden(scope, this, "_mediaSeeking", bt.into());
+    sync_media_dom_state(scope, this);
     let next_tok = get_num(scope, this, "_mediaSeekToken").unwrap_or(0.0) + 1.0;
     let tok_v = v8::Number::new(scope, next_tok);
     def_own_hidden(scope, this, "_mediaSeekToken", tok_v.into());
@@ -264,8 +306,30 @@ webidl_cb!(fn cb_media_seek_timer(scope, args) -> Option<()> {
     if get_num(tc, el, "_mediaSeekToken") != Some(tok) {
         return None;
     }
+    // Complete seek in a subsequent macrotask so microtasks awaiting `"seeking"`
+    // observe `seeking === true` and `:seeking` matching per HTML §4.8.11.9.
+    if let Some(cb) = v8::Function::builder_raw(cb_media_seek_done)
+        .data(ctx.into())
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(tc)
+    {
+        let z = v8::Integer::new(tc, 0);
+        let _ = call_global(tc, global, "setTimeout", &[cb.into(), z.into()]);
+    }
+});
+
+webidl_cb!(fn cb_media_seek_done(scope, args) -> Option<()> {
+    let ctx = as_arr(args.data())?;
+    let el = idx_obj(scope, ctx, 0)?;
+    let tok = idx_f64(scope, ctx, 1).unwrap_or(-1.0);
+    if get_num(scope, el, "_mediaSeekToken") != Some(tok) {
+        return None;
+    }
+    let global = scope.get_current_context().global(scope);
+    v8::tc_scope!(let tc, scope);
     let fl = v8::Boolean::new(tc, false);
     def_own_hidden(tc, el, "_mediaSeeking", fl.into());
+    sync_media_dom_state(tc, el);
     dispatch_simple_ev(tc, global, el, "timeupdate");
     dispatch_simple_ev(tc, global, el, "seeked");
 });
@@ -508,6 +572,8 @@ webidl_cb!(fn cb_media_meta_timer(scope, args) -> Option<()> {
     def_own_hidden(tc, el, "_videoH", vh_v);
     def_own_hidden(tc, el, "_mediaDuration", dur_v);
     def_own_hidden(tc, el, "_mediaReadyState", i4.into());
+    def_own_hidden(tc, el, "_mediaStalled", fl.into());
+    sync_media_dom_state(tc, el);
     dispatch_simple_ev(tc, global, el, "durationchange");
     if get_prop(tc, el, "tagName")
         .and_then(|v| v.to_string(tc))
@@ -524,7 +590,7 @@ webidl_cb!(fn cb_media_meta_timer(scope, args) -> Option<()> {
     }
 });
 
-// mode in arr[1]: 0 = play+playing, 1 = pause
+// mode in arr[1]: 0 = play+playing (or play+waiting if buffering), 1 = pause
 webidl_cb!(fn cb_media_play_pause_timer(scope, args) -> Option<()> {
     let arr = as_arr(args.data())?;
     let el = idx_obj(scope, arr, 0)?;
@@ -532,8 +598,20 @@ webidl_cb!(fn cb_media_play_pause_timer(scope, args) -> Option<()> {
     let global = scope.get_current_context().global(scope);
     v8::tc_scope!(let tc, scope);
     if mode == 0 {
+        if !get_prop(tc, el, "_playing")
+            .is_some_and(|v| v.is_boolean() && v.boolean_value(tc))
+        {
+            return None;
+        }
+        let rs = get_num(tc, el, "_mediaReadyState")
+            .map(|n| n as i32)
+            .unwrap_or(0);
         dispatch_simple_ev(tc, global, el, "play");
-        dispatch_simple_ev(tc, global, el, "playing");
+        if rs <= 2 {
+            dispatch_simple_ev(tc, global, el, "waiting");
+        } else {
+            dispatch_simple_ev(tc, global, el, "playing");
+        }
     } else {
         dispatch_simple_ev(tc, global, el, "pause");
     }
@@ -545,6 +623,7 @@ webidl_cb!(fn cb_media_play(scope, args, mut rv) {
         .is_some_and(|v| v.is_boolean() && v.boolean_value(scope));
     let bt = v8::Boolean::new(scope, true);
     def_own_hidden(scope, this, "_playing", bt.into());
+    sync_media_dom_state(scope, this);
     if was_paused {
         let global = scope.get_current_context().global(scope);
         let arr = v8::Array::new(scope, 2);
@@ -572,6 +651,7 @@ webidl_cb!(fn cb_media_pause(scope, args) {
     let was_playing =
         get_prop(scope, this, "_playing").is_some_and(|v| v.is_boolean() && v.boolean_value(scope));
     set_bool(scope, this, "_playing", false);
+    sync_media_dom_state(scope, this);
     if was_playing {
         let global = scope.get_current_context().global(scope);
         let arr = v8::Array::new(scope, 2);

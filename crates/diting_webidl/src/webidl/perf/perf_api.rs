@@ -9,7 +9,6 @@
 use super::perf_entries::{
     bump_dropped_count, install_perf_entries, mint_mark, mint_measure, mint_nav, mint_paint,
     mint_resource, mk_op, parse_mark_options, read_op_st, read_st, ST_PERF_INIT, ST_PERF_LAST,
-    ST_PERF_NOISE,
 };
 use super::perf_observer::{parse_measure_args, po_emit, sort_entries_by_start};
 use crate::webidl::core::v8_helpers::rv_opt;
@@ -37,16 +36,34 @@ pub(super) fn perf_slot<'s>(
     ))
 }
 
-/// Sub-ms wall clock quantized to 100µs steps (Chrome non-COI posture).
-/// Direct Rust call shared by Window, iframe, and Worker realms — zero `_OPS`.
+/// Raw unquantized epoch time in milliseconds for relative elapsed deltas.
 #[inline]
-pub(crate) fn clock_ms_now() -> f64 {
-    let ms = std::time::SystemTime::now()
+pub(crate) fn raw_epoch_ms_now() -> f64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs_f64()
-        * 1000.0;
-    (ms * 10.0).round() / 10.0
+        * 1000.0
+}
+
+/// Coarsen a relative elapsed duration in ms to exact IEEE-754 dyadic steps:
+/// 1/128 ms (7.8125us >= 5us) when cross-origin isolated, or 1/8 ms
+/// (125us >= 100us) otherwise. Dyadic steps avoid ULP drift across subtraction.
+#[inline]
+pub(crate) fn coarsen_elapsed_ms(elapsed_ms: f64, coi: bool) -> f64 {
+    let clamped = elapsed_ms.max(0.0);
+    if coi {
+        (clamped * 128.0).floor() / 128.0
+    } else {
+        (clamped * 8.0).floor() / 8.0
+    }
+}
+
+/// Sub-ms wall clock quantized to exact dyadic 1/8 ms (125us >= 100us) steps.
+/// Direct Rust call shared by Window, iframe, and Worker realms — zero `_OPS`.
+#[inline]
+pub(crate) fn clock_ms_now() -> f64 {
+    (raw_epoch_ms_now() * 8.0).floor() / 8.0
 }
 
 fn perf_now(
@@ -55,12 +72,16 @@ fn perf_now(
     st: Local<'_, v8::Array>,
     this: Local<'_, v8::Object>,
 ) -> f64 {
-    let clock_ms = clock_ms_now();
     let to = prop_f64(scope, this, "timeOrigin")
         .filter(|n| !n.is_nan())
         .unwrap_or(0.0);
-    let mut ms = clock_ms - to;
     let slot_obj = perf_slot(scope, global, this);
+    let coi = slot_obj
+        .and_then(|s| get_prop(scope, s, "_coi"))
+        .filter(|v| v.is_boolean())
+        .map(|v| v.boolean_value(scope))
+        .unwrap_or_else(|| prop_bool(scope, global, "crossOriginIsolated"));
+    let mut ms = coarsen_elapsed_ms(raw_epoch_ms_now() - to, coi);
     let last = slot_obj
         .and_then(|s| get_prop(scope, s, "_lastNow"))
         .and_then(|v| v.number_value(scope))
@@ -74,17 +95,7 @@ fn perf_now(
     } else {
         st.set_index(scope, ST_PERF_LAST, mv.into());
     }
-    let slot_noise = slot_obj
-        .and_then(|s| get_prop(scope, s, "_noise"))
-        .filter(|v| !v.is_undefined())
-        .and_then(|v| v.number_value(scope));
-    let own_noise = get_prop(scope, this, "_noise")
-        .filter(|v| !v.is_undefined())
-        .and_then(|v| v.number_value(scope));
-    let noise = slot_noise
-        .or(own_noise)
-        .unwrap_or_else(|| idx_f64(scope, st, ST_PERF_NOISE).unwrap_or(0.0));
-    ((ms - noise) * 10.0).floor() / 10.0 + noise
+    ms
 }
 
 use super::navigator_subs::fp_rand;
@@ -1114,21 +1125,29 @@ pub(crate) fn create_iframe_performance<'s>(
         set_prop(scope, ps, "_noise", zero.into());
         if let Some(timing) = prop_obj(scope, ps, "_timing") {
             let timing_store = crate::webidl::core::runtime_shims::ensure_lift_slot(scope, timing);
-            set_prop(scope, timing_store, "navigationStart", to_v.into());
-            set_prop(scope, timing_store, "domInteractive", zero.into());
-            set_prop(
-                scope,
-                timing_store,
-                "domContentLoadedEventStart",
-                zero.into(),
-            );
-            set_prop(scope, timing_store, "domContentLoadedEventEnd", zero.into());
-            set_prop(scope, timing_store, "domComplete", zero.into());
-            set_prop(scope, timing_store, "loadEventStart", zero.into());
-            set_prop(scope, timing_store, "loadEventEnd", zero.into());
+            for target in [timing, timing_store] {
+                set_prop(scope, target, "navigationStart", to_v.into());
+                set_prop(scope, target, "domInteractive", zero.into());
+                set_prop(scope, target, "domContentLoadedEventStart", zero.into());
+                set_prop(scope, target, "domContentLoadedEventEnd", zero.into());
+                set_prop(scope, target, "domComplete", zero.into());
+                set_prop(scope, target, "loadEventStart", zero.into());
+                set_prop(scope, target, "loadEventEnd", zero.into());
+            }
         }
     }
     Some(perf)
+}
+
+pub(crate) fn set_perf_coi(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    perf: Local<'_, v8::Object>,
+    coi: bool,
+) {
+    if let Some(ps) = perf_slot(scope, global, perf) {
+        set_prop_bool(scope, ps, "_coi", coi);
+    }
 }
 
 pub(crate) fn stamp_perf_lifecycle_timing(
@@ -1152,30 +1171,38 @@ pub(crate) fn stamp_perf_lifecycle_timing(
     let nv: Local<v8::Value> = v8::Number::new(scope, now).into();
     match phase {
         "interactive" => {
-            set_prop(scope, timing_store, "domInteractive", nv);
-            set_prop(scope, timing_store, "domContentLoadedEventStart", nv);
+            for target in [timing, timing_store] {
+                set_prop(scope, target, "domInteractive", nv);
+                set_prop(scope, target, "domContentLoadedEventStart", nv);
+            }
         }
         "dcl-end" => {
             let dcl_start = prop_f64(scope, timing_store, "domContentLoadedEventStart")
                 .filter(|&n| n > 0.0)
                 .unwrap_or(now);
             let ev: Local<v8::Value> = v8::Number::new(scope, now.max(dcl_start)).into();
-            set_prop(scope, timing_store, "domContentLoadedEventEnd", ev);
+            for target in [timing, timing_store] {
+                set_prop(scope, target, "domContentLoadedEventEnd", ev);
+            }
         }
         "complete" => {
             let dcl_end = prop_f64(scope, timing_store, "domContentLoadedEventEnd")
                 .filter(|&n| n > 0.0)
                 .unwrap_or(now);
             let cv: Local<v8::Value> = v8::Number::new(scope, now.max(dcl_end)).into();
-            set_prop(scope, timing_store, "domComplete", cv);
-            set_prop(scope, timing_store, "loadEventStart", cv);
+            for target in [timing, timing_store] {
+                set_prop(scope, target, "domComplete", cv);
+                set_prop(scope, target, "loadEventStart", cv);
+            }
         }
         "load-end" => {
             let load_start = prop_f64(scope, timing_store, "loadEventStart")
                 .filter(|&n| n > 0.0)
                 .unwrap_or(now);
             let ev: Local<v8::Value> = v8::Number::new(scope, now.max(load_start)).into();
-            set_prop(scope, timing_store, "loadEventEnd", ev);
+            for target in [timing, timing_store] {
+                set_prop(scope, target, "loadEventEnd", ev);
+            }
         }
         _ => {}
     }

@@ -1185,14 +1185,16 @@ pub fn stamp_navigation_network_timing(
     let timing_store = crate::webidl::core::runtime_shims::ensure_lift_slot(scope, timing);
     let now_wall = crate::webidl::core::v8_util::date_now(scope, global);
     let dur = info.fetch_elapsed_ms.max(0.0);
-    let nav_origin = if info.nav_start_epoch_ms.is_finite() && info.nav_start_epoch_ms > 0.0 {
+    let nav_origin_raw = if info.nav_start_epoch_ms.is_finite() && info.nav_start_epoch_ms > 0.0 {
         info.nav_start_epoch_ms.min(now_wall)
     } else {
         (now_wall - dur).max(1.0)
     };
+    let nav_origin = (nav_origin_raw * 8.0).floor() / 8.0;
     let nav0 = nav_origin.floor();
     let resp_end = (nav0 + dur).round().max(nav0).min(now_wall.ceil());
     set_prop_f64(scope, ps, "_timeOrigin", nav_origin);
+    set_prop_f64(scope, ps, "_lastNow", f64::NEG_INFINITY);
 
     let (redir_s, redir_e, fetch_s) = if info.redirect_count > 0 && resp_end > nav0 + 2.0 {
         let r_end = (nav0 + ((resp_end - nav0) * 0.25).floor().max(1.0)).min(resp_end);

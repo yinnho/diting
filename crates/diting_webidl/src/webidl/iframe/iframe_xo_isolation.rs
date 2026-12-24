@@ -1001,7 +1001,10 @@ pub(super) fn install_isolated_child_globals(
                 .get_index(sc, 1)
                 .and_then(|v| v.number_value(sc))
                 .unwrap_or(0.0);
-            let mut ms = crate::webidl::perf::perf_api::clock_ms_now() - to;
+            let mut ms = crate::webidl::perf::perf_api::coarsen_elapsed_ms(
+                crate::webidl::perf::perf_api::raw_epoch_ms_now() - to,
+                false,
+            );
             if ms < last {
                 ms = last;
             }
@@ -1244,6 +1247,14 @@ pub(super) fn install_isolated_child_globals(
             cscope,
             ik.into(),
             opaque_idb.into(),
+            PropertyAttribute::NONE,
+        );
+    } else if let Some(win_idb) = prop_obj(cscope, win, "indexedDB") {
+        let ik = v8_str(cscope, "indexedDB");
+        let _ = child_proxy.define_own_property(
+            cscope,
+            ik.into(),
+            win_idb.into(),
             PropertyAttribute::NONE,
         );
     }

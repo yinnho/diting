@@ -341,12 +341,16 @@ pub(crate) fn install_idb_handlers(
 // ============================================================================
 
 fn is_binary_key(val: Local<'_, v8::Value>) -> bool {
-    val.is_array_buffer() || val.is_array_buffer_view()
+    val.is_array_buffer() || val.is_shared_array_buffer() || val.is_array_buffer_view()
 }
 
 pub(crate) fn idb_bytes(_scope: &mut v8::PinScope<'_, '_>, k: Local<'_, v8::Value>) -> Vec<u8> {
     if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(k) {
         let bs = ab.get_backing_store();
+        return bs.iter().map(|c| c.get()).collect();
+    }
+    if let Ok(sab) = Local::<v8::SharedArrayBuffer>::try_from(k) {
+        let bs = sab.get_backing_store();
         return bs.iter().map(|c| c.get()).collect();
     }
     if let Ok(vw) = Local::<v8::ArrayBufferView>::try_from(k) {
@@ -402,7 +406,18 @@ pub(crate) fn idb_valid_key_checked<'s>(
     if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(k) {
         return Ok(!ab.was_detached());
     }
+    if k.is_shared_array_buffer() {
+        return Ok(true);
+    }
     if let Ok(vw) = Local::<v8::ArrayBufferView>::try_from(k) {
+        if let Some(buf) = get_prop(scope, vw.into(), "buffer") {
+            if buf.is_shared_array_buffer() {
+                return Ok(true);
+            }
+            if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(buf) {
+                return Ok(!ab.was_detached());
+            }
+        }
         return Ok(vw.buffer(scope).is_some_and(|ab| !ab.was_detached()));
     }
     if let Some(arr) = as_arr(k) {

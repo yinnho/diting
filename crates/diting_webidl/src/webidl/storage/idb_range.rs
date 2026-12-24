@@ -323,6 +323,63 @@ fn find_uncloneable<'s>(
     None
 }
 
+fn contains_shared_array_buffer<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    val: Local<'s, v8::Value>,
+    seen: &mut Vec<Local<'s, v8::Object>>,
+) -> bool {
+    if val.is_shared_array_buffer() {
+        return true;
+    }
+    if let Ok(vw) = Local::<v8::ArrayBufferView>::try_from(val) {
+        if get_prop(scope, vw.into(), "buffer").is_some_and(|b| b.is_shared_array_buffer()) {
+            return true;
+        }
+        return false;
+    }
+    let Some(obj) = as_obj(val) else {
+        return false;
+    };
+    if seen.len() >= 64 || seen.iter().any(|s| s.strict_equals(obj.into())) {
+        return false;
+    }
+    seen.push(obj);
+    if let Some(m) = as_map(val) {
+        let arr = m.as_array(scope);
+        for i in 0..arr.length().min(1024) {
+            if let Some(el) = arr.get_index(scope, i) {
+                if contains_shared_array_buffer(scope, el, seen) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if let Ok(set) = Local::<v8::Set>::try_from(val) {
+        let arr = set.as_array(scope);
+        for i in 0..arr.length().min(1024) {
+            if let Some(el) = arr.get_index(scope, i) {
+                if contains_shared_array_buffer(scope, el, seen) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if let Some(keys) = obj.get_own_property_names(scope, v8::GetPropertyNamesArgs::default()) {
+        for i in 0..keys.length().min(512) {
+            if let Some(k) = keys.get_index(scope, i) {
+                if let Some(sub) = obj.get(scope, k) {
+                    if contains_shared_array_buffer(scope, sub, seen) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn idb_clone<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -342,6 +399,21 @@ pub(crate) fn idb_clone<'s>(
         }
     };
     if let Some(c) = cloned {
+        // HTML StructuredSerializeForStorage: SharedArrayBuffer (and SAB-backed views)
+        // can never be serialized for storage, even when crossOriginIsolated is true.
+        // Inspect the clone (not `val`) so user getters on `val` execute only once.
+        let mut sab_seen = Vec::new();
+        if contains_shared_array_buffer(scope, c, &mut sab_seen) {
+            throw_idb_ex(
+                scope,
+                global,
+                "DataCloneError",
+                meth,
+                iface,
+                "SharedArrayBuffer object could not be cloned for storage.",
+            );
+            return None;
+        }
         return Some(c);
     }
     if let Some(ex) = caught {
@@ -405,6 +477,26 @@ pub(crate) fn idb_fire(
     }
 }
 
+pub(crate) fn idb_schedule_deactivate(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    t: Local<'_, v8::Object>,
+) {
+    let pk = crate::webidl::core::v8_util::priv_key(scope, "diting#g:idbDeact");
+    let arr = match global
+        .get_private(scope, pk)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        Some(a) => a,
+        None => {
+            let a = v8::Array::new(scope, 0);
+            let _ = global.set_private(scope, pk, a.into());
+            a
+        }
+    };
+    arr.set_index(scope, arr.length(), t.into());
+}
+
 pub(crate) fn idb_fire_in_tx(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -413,6 +505,16 @@ pub(crate) fn idb_fire_in_tx(
     tx_opt: Option<Local<'_, v8::Object>>,
     t_opt: Option<Local<'_, v8::Object>>,
 ) -> bool {
+    if let Some(t) = t_opt {
+        let depth = prop_i32(scope, t, "dispatchDepth").unwrap_or(0);
+        set_prop_i32(scope, t, "dispatchDepth", depth + 1);
+        if !prop_bool(scope, t, "done")
+            && !prop_bool(scope, t, "aborted")
+            && !prop_bool(scope, t, "committing")
+        {
+            crate::webidl::core::v8_util::set_prop_bool(scope, t, "active", true);
+        }
+    }
     let tap = priv_get_obj(scope, global, b"diting#g:etErrTap");
     if let Some(tp) = tap {
         let act = prop_i32(scope, tp, "active").unwrap_or(0);
@@ -422,6 +524,13 @@ pub(crate) fn idb_fire_in_tx(
         set_prop(scope, tp, "err", nv.into());
     }
     idb_fire(scope, target, ev);
+    if let Some(t) = t_opt {
+        let depth = (prop_i32(scope, t, "dispatchDepth").unwrap_or(1) - 1).max(0);
+        set_prop_i32(scope, t, "dispatchDepth", depth);
+        if depth == 0 {
+            idb_schedule_deactivate(scope, global, t);
+        }
+    }
     let mut listener_threw = false;
     if let Some(tp) = tap {
         let act = prop_i32(scope, tp, "active").unwrap_or(1);
@@ -486,6 +595,40 @@ pub(crate) fn enqueue_mt(scope: &mut v8::PinScope<'_, '_>, cb: RawCb, data: Loca
     }
 }
 
+/// Queue an IndexedDB task on the event loop macrotask queue (unclamped
+/// native `_mtQueue`, falling back to `setTimeout(cb, 0)` / microtask) per
+/// W3C IndexedDB §2.7 so chained cursor/request steps do not hit HTML's 4ms
+/// timer nesting clamp while still running as true macrotasks.
+pub(crate) fn enqueue_task(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    cb: RawCb,
+    data: Local<'_, v8::Value>,
+) {
+    let Some(f) = v8::Function::builder_raw(cb)
+        .data(data)
+        .constructor_behavior(v8::ConstructorBehavior::Throw)
+        .build(scope)
+    else {
+        return;
+    };
+    if let Some((slot_v, st, _sc)) =
+        crate::webidl::perf::timer_belt::lookup_timer_belt(scope, global)
+    {
+        crate::webidl::perf::timer_wheel::run_as_macrotask(scope, global, slot_v, st, f.into());
+        return;
+    }
+    let scheduled = prop_fn(scope, global, "setTimeout")
+        .and_then(|st| {
+            let zero = v8::Integer::new(scope, 0);
+            st.call(scope, global.into(), &[f.into(), zero.into()])
+        })
+        .is_some();
+    if !scheduled {
+        diting_runtime::vm::enqueue_current_microtask(scope, f);
+    }
+}
+
 // ============================================================================
 // Schema records & cross-connection protocol
 // ============================================================================
@@ -530,20 +673,26 @@ pub(crate) fn idb_new_store_rec<'s>(
     let z = v8::Number::new(scope, 0.0);
     let data = v8::Map::new(scope);
     let ixs = v8::Map::new(scope);
+    let exec_ixs = v8::Map::new(scope);
     set_prop(scope, sr, "name", nv.into());
     set_prop(scope, sr, "keyPath", kp_v);
     set_prop(scope, sr, "autoIncrement", ai_v.into());
     set_prop(scope, sr, "seq", z.into());
     set_prop(scope, sr, "data", data.into());
     set_prop(scope, sr, "indexes", ixs.into());
+    set_prop(scope, sr, "execIndexes", exec_ixs.into());
     sr
 }
 
 pub(crate) fn idb_meta_read_all<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
+    storage_key: Option<&str>,
 ) -> Option<Local<'s, v8::Object>> {
-    let origin = super::storage_api::storage_origin(scope, global)?;
+    let origin = match storage_key {
+        Some(k) if !k.is_empty() => k.to_string(),
+        _ => super::storage_api::storage_origin(scope, global)?,
+    };
     let ops = prop_obj(scope, global, "_OPS")?;
     let orig_v = v8_str(scope, &origin);
     let raw = call_method(scope, ops, "op_idb_read", &[orig_v.into()])?;
@@ -558,12 +707,17 @@ pub(crate) fn idb_meta_read_all<'s>(
 pub(crate) fn idb_meta_write(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
+    storage_key: Option<&str>,
     op: &str,
     name: &str,
     value: Option<Local<'_, v8::Value>>,
 ) {
-    let Some(origin) = super::storage_api::storage_origin(scope, global) else {
-        return;
+    let origin = match storage_key {
+        Some(k) if !k.is_empty() => k.to_string(),
+        _ => match super::storage_api::storage_origin(scope, global) {
+            Some(o) => o,
+            None => return,
+        },
     };
     let Some(ops) = prop_obj(scope, global, "_OPS") else {
         return;
@@ -677,39 +831,61 @@ pub(crate) fn idb_persist_meta(
     set_prop(tc, meta, "s", stores_out.into());
     if let Some(json_s) = v8::json::stringify(tc, meta.into()) {
         let rname = prop_str_lossy(tc, rec, "name").unwrap_or_default();
-        idb_meta_write(tc, global, "set", &rname, Some(json_s.into()));
+        let sk = prop_str_lossy(tc, rec, "storageKey");
+        idb_meta_write(
+            tc,
+            global,
+            sk.as_deref(),
+            "set",
+            &rname,
+            Some(json_s.into()),
+        );
     }
     if tc.has_caught() {
         tc.reset();
     }
 }
 
+pub(crate) fn idb_registry_key(storage_key: &str, name: &str) -> String {
+    if storage_key.is_empty() {
+        name.to_string()
+    } else {
+        format!("{storage_key}\0{name}")
+    }
+}
+
 pub(crate) fn idb_record<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
+    storage_key: &str,
     name: &str,
 ) -> Option<Local<'s, v8::Object>> {
     let reg_map = idb_st(scope, global)?
         .get_index(scope, MAP_REGISTRY)
         .and_then(as_map)?;
-    let nk = v8_str(scope, name);
+    let reg_k_s = idb_registry_key(storage_key, name);
+    let reg_k = v8_str(scope, &reg_k_s);
     if let Some(existing) = reg_map
-        .get(scope, nk.into())
+        .get(scope, reg_k.into())
         .filter(|v| !v.is_undefined())
         .and_then(as_obj)
     {
         return Some(existing);
     }
+    let nk = v8_str(scope, name);
     let rec = v8::Object::new(scope);
     let z = v8::Integer::new(scope, 0);
     let stores = v8::Map::new(scope);
+    let sk_v = v8_str(scope, storage_key);
     set_prop(scope, rec, "name", nk.into());
+    set_prop(scope, rec, "storageKey", sk_v.into());
     set_prop(scope, rec, "version", z.into());
     set_prop(scope, rec, "stores", stores.into());
 
     {
         v8::tc_scope!(let tc, scope);
-        if let Some(entries) = idb_meta_read_all(tc, global) {
+        let sk_opt = (!storage_key.is_empty()).then_some(storage_key);
+        if let Some(entries) = idb_meta_read_all(tc, global, sk_opt) {
             let db_k = v8_str(tc, name);
             if let Some(raw_s) = entries
                 .has_own_property(tc, db_k.into())
@@ -742,6 +918,7 @@ pub(crate) fn idb_record<'s>(
                             if let (Some(ixs), Some(ixa)) =
                                 (prop_map(tc, sr, "indexes"), idx_arr(tc, s, 3))
                             {
+                                let exec_ixs = prop_map(tc, sr, "execIndexes");
                                 for j in 0..ixa.length() {
                                     if let Some(ix) = idx_arr(tc, ixa, j) {
                                         let iname = ix
@@ -760,6 +937,9 @@ pub(crate) fn idb_record<'s>(
                                         set_prop(tc, irec, "unique", uqb.into());
                                         set_prop(tc, irec, "multiEntry", meb.into());
                                         let _ = ixs.set(tc, iname, irec.into());
+                                        if let Some(ex) = exec_ixs {
+                                            let _ = ex.set(tc, iname, irec.into());
+                                        }
                                     }
                                 }
                             }
@@ -809,7 +989,7 @@ pub(crate) fn idb_record<'s>(
         }
     }
 
-    let _ = reg_map.set(scope, nk.into(), rec.into());
+    let _ = reg_map.set(scope, reg_k.into(), rec.into());
     Some(rec)
 }
 
@@ -856,8 +1036,25 @@ pub(crate) fn idb_drain_next(scope: &mut v8::PinScope<'_, '_>, rec: Local<'_, v8
         return;
     }
     if let Some(run) = call_method(scope, parked.into(), "shift", &[]).filter(|v| v.is_function()) {
-        enqueue_mt(scope, cb_idb_drain_mt, run);
+        let global = scope.get_current_context().global(scope);
+        enqueue_task(scope, global, cb_idb_drain_mt, run);
     }
+}
+
+pub(crate) fn idb_park_front(
+    scope: &mut v8::PinScope<'_, '_>,
+    rec: Local<'_, v8::Object>,
+    run: Local<'_, v8::Function>,
+) {
+    let parked = match prop_arr(scope, rec, "parked") {
+        Some(a) => a,
+        None => {
+            let a = v8::Array::new(scope, 0);
+            set_prop(scope, rec, "parked", a.into());
+            a
+        }
+    };
+    let _ = call_method(scope, parked.into(), "unshift", &[run.into()]);
 }
 
 pub(crate) fn idb_park(

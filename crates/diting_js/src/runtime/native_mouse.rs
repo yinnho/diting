@@ -253,6 +253,35 @@ pub(super) fn map_to_el_frame(
     (cx, cy)
 }
 
+fn pierce_shadow_hit<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    mut hit_el: Local<'s, v8::Object>,
+    lxv: Local<'_, v8::Number>,
+    lyv: Local<'_, v8::Number>,
+) -> Local<'s, v8::Object> {
+    for _ in 0..16 {
+        let Some(sr) = get_obj(scope, hit_el, "shadowRoot") else {
+            break;
+        };
+        let inner = {
+            v8::tc_scope!(let tc, scope);
+            let r = call_method(tc, sr, "elementFromPoint", &[lxv.into(), lyv.into()])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            if tc.has_caught() {
+                tc.reset();
+                None
+            } else {
+                r
+            }
+        };
+        match inner {
+            Some(el) if !el.strict_equals(hit_el.into()) => hit_el = el,
+            _ => break,
+        }
+    }
+    hit_el
+}
+
 pub(super) fn hit_target<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -305,9 +334,10 @@ pub(super) fn hit_target<'s>(
                 r
             }
         });
-        let Some(hit_el) = el else {
+        let Some(hit_el) = el.map(|e| pierce_shadow_hit(scope, e, lxv, lyv)) else {
             break;
         };
+        el = Some(hit_el);
         if get_str_opt(scope, hit_el, "localName").as_deref() != Some("iframe") {
             break;
         }
@@ -594,7 +624,7 @@ fn scrollbar_mouse_down(
             }
             cur = get_obj(scope, c, "parentElement");
         }
-        let Some(hit_el) = el else {
+        let Some(hit_el) = el.map(|e| pierce_shadow_hit(scope, e, lxv, lyv)) else {
             break;
         };
         if get_str_opt(scope, hit_el, "localName").as_deref() != Some("iframe") {

@@ -164,6 +164,7 @@ pub(crate) fn on_dialog_removed_subtree(
     if crate::webidl::core::v8_util::priv_get_bool(scope, global, b"diting#g:inMoveBefore") {
         return;
     }
+    crate::webidl::dom::docmisc_api::on_fullscreen_removed_subtree(scope, global);
     if let Some(carr) = priv_get_arr(scope, global, b"diting#g:openCloseables") {
         let clen = carr.length();
         let mut ckept = Vec::with_capacity(clen as usize);

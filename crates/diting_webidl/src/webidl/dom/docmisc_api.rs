@@ -17,9 +17,11 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_dm_live_has, cb_dm_live_ownkeys, cb_dm_live_gopd, cb_dm_applets_get,
     cb_dm_design_mode_get, cb_dm_design_mode_set, cb_dm_color_get, cb_dm_color_set,
     cb_dm_const_get, cb_dm_noop_set, cb_dm_noop_method, cb_dm_caret_slot_get, cb_dm_caret_rect,
-    cb_dm_caret_from_point, cb_dm_exit_fullscreen, cb_dm_unpart_cookie,
+    cb_dm_caret_from_point, cb_dm_exit_fullscreen, cb_dm_fs_timer, cb_dm_unpart_cookie,
     cb_dm_frag_directive_get, cb_dm_privacy_method,
 );
+
+const PRIV_DOC_FULLSCREEN_EL: &[u8] = b"diting#d:fullscreenEl";
 
 fn check_doc(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>) -> bool {
     let global = scope.get_current_context().global(scope);
@@ -336,6 +338,16 @@ webidl_cb!(fn cb_dm_const_get(scope, args, mut rv) {
             }
             rv.set_null();
         }
+        4 => {
+            if let Some(el) = fullscreen_el_for_doc(scope, args.this()) {
+                rv.set(el.into());
+            } else {
+                rv.set_null();
+            }
+        }
+        5 => {
+            rv.set_bool(fullscreen_el_for_doc(scope, args.this()).is_some());
+        }
         _ => rv.set_null(),
     }
 });
@@ -420,8 +432,194 @@ webidl_cb!(fn cb_dm_caret_from_point(scope, args, mut rv) -> Option<()> {
     }
 });
 
+fn fullscreen_el_for_doc<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    doc: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let el = priv_get(scope, doc, PRIV_DOC_FULLSCREEN_EL).and_then(as_obj)?;
+    let ck = istr(scope, b"isConnected");
+    if el
+        .get(scope, ck.into())
+        .is_some_and(|v| v.boolean_value(scope))
+    {
+        Some(el)
+    } else {
+        None
+    }
+}
+
+fn new_deferred_promise<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<(Local<'s, v8::Value>, Local<'s, v8::Function>)> {
+    let pk = istr(scope, b"Promise");
+    let p_ctor = global.get(scope, pk.into()).and_then(as_obj)?;
+    let wr = call_method(scope, p_ctor, "withResolvers", &[]).and_then(as_obj)?;
+    let prom_k = istr(scope, b"promise");
+    let res_k = istr(scope, b"resolve");
+    let prom = wr.get(scope, prom_k.into())?;
+    let res = wr.get(scope, res_k.into()).and_then(as_fn)?;
+    Some((prom, res))
+}
+
+fn schedule_fullscreen_change<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    target: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+    resolve_fn: Option<Local<'_, v8::Function>>,
+) {
+    let payload = v8::Array::new(scope, 3);
+    payload.set_index(scope, 0, target.into());
+    payload.set_index(scope, 1, doc.into());
+    let rv: Local<v8::Value> = resolve_fn
+        .map(Into::into)
+        .unwrap_or_else(|| v8::null(scope).into());
+    payload.set_index(scope, 2, rv);
+    if let Some(cb) = make_native_fn(scope, cb_dm_fs_timer, "", 0, Some(payload.into())) {
+        let z = v8::Integer::new(scope, 0);
+        let _ = crate::webidl::fetch::blob_form::call_global(
+            scope,
+            global,
+            "setTimeout",
+            &[cb.into(), z.into()],
+        );
+    }
+}
+
+webidl_cb!(fn cb_dm_fs_timer(scope, args) -> Option<()> {
+    let payload = crate::webidl::core::v8_util::as_arr(args.data())?;
+    let target = idx_obj(scope, payload, 0)?;
+    let doc = idx_obj(scope, payload, 1)?;
+    let res = payload.get_index(scope, 2).and_then(as_fn);
+    let global = scope.get_current_context().global(scope);
+    let ck = istr(scope, b"isConnected");
+    let ev_target = if target
+        .get(scope, ck.into())
+        .is_some_and(|v| v.boolean_value(scope))
+    {
+        target
+    } else {
+        doc
+    };
+    let ek = istr(scope, b"Event");
+    if let Some(ctor) = global.get(scope, ek.into()).and_then(as_fn) {
+        let init = v8::Object::new(scope);
+        let bk = istr(scope, b"bubbles");
+        let comk = istr(scope, b"composed");
+        let tr = v8::Boolean::new(scope, true);
+        let _ = init.set(scope, bk.into(), tr.into());
+        let _ = init.set(scope, comk.into(), tr.into());
+        let name = istr(scope, b"fullscreenchange");
+        if let Some(ev) = ctor.new_instance(scope, &[name.into(), init.into()]) {
+            v8::tc_scope!(let tc, scope);
+            let _ = call_method(tc, ev_target, "dispatchEvent", &[ev.into()]);
+            if tc.has_caught() {
+                tc.reset();
+            }
+        }
+    }
+    if let Some(r) = res {
+        let u = v8::undefined(scope);
+        let _ = r.call(scope, u.into(), &[u.into()]);
+    }
+});
+
+/// Enter fullscreen for `el` when user activation is present; otherwise reject
+/// with `TypeError("Permissions check failed")` (matching Chrome 157).
+pub(crate) fn request_fullscreen_for_el<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    el: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Value>> {
+    let global = scope.get_current_context().global(scope);
+    let nk = istr(scope, b"navigator");
+    let uak = istr(scope, b"userActivation");
+    let iak = istr(scope, b"isActive");
+    let ua = global
+        .get(scope, nk.into())
+        .and_then(as_obj)
+        .and_then(|n| n.get(scope, uak.into()))
+        .and_then(as_obj)
+        .or_else(|| {
+            crate::webidl::core::v8_util::priv_get_obj(scope, global, b"diting#g:userActivation")
+        });
+    let is_active = ua.is_some_and(|u| {
+        u.get(scope, iak.into())
+            .is_some_and(|v| v.boolean_value(scope))
+    });
+    let ck = istr(scope, b"isConnected");
+    let connected = el
+        .get(scope, ck.into())
+        .is_some_and(|v| v.boolean_value(scope));
+    if !is_active || !connected {
+        let msg = istr(scope, b"Permissions check failed");
+        let err = v8::Exception::type_error(scope, msg);
+        let res = v8::PromiseResolver::new(scope)?;
+        let _ = res.reject(scope, err);
+        return Some(res.get_promise(scope).into());
+    }
+    let odk = istr(scope, b"ownerDocument");
+    let dk = istr(scope, b"document");
+    let Some(doc) = el
+        .get(scope, odk.into())
+        .and_then(as_obj)
+        .or_else(|| global.get(scope, dk.into()).and_then(as_obj))
+    else {
+        let msg = istr(scope, b"Permissions check failed");
+        let err = v8::Exception::type_error(scope, msg);
+        let res = v8::PromiseResolver::new(scope)?;
+        let _ = res.reject(scope, err);
+        return Some(res.get_promise(scope).into());
+    };
+    priv_set(scope, doc, PRIV_DOC_FULLSCREEN_EL, el.into());
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) {
+        crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| d.set_fullscreen_node(nid));
+    }
+    let (prom, res_fn) = new_deferred_promise(scope, global)?;
+    schedule_fullscreen_change(scope, global, el, doc, Some(res_fn));
+    Some(prom)
+}
+
+/// Fullscreen API §5 removing steps: when the active fullscreen element is
+/// disconnected from the document, exit fullscreen and queue `fullscreenchange`.
+pub(crate) fn on_fullscreen_removed_subtree(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) {
+    let dk = istr(scope, b"document");
+    let Some(doc) = global.get(scope, dk.into()).and_then(as_obj) else {
+        return;
+    };
+    let Some(el) = priv_get(scope, doc, PRIV_DOC_FULLSCREEN_EL).and_then(as_obj) else {
+        return;
+    };
+    let ck = istr(scope, b"isConnected");
+    if el
+        .get(scope, ck.into())
+        .is_some_and(|v| v.boolean_value(scope))
+    {
+        return;
+    }
+    let nv: Local<v8::Value> = v8::null(scope).into();
+    priv_set(scope, doc, PRIV_DOC_FULLSCREEN_EL, nv);
+    crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| d.set_fullscreen_node(-1));
+    schedule_fullscreen_change(scope, global, doc, doc, None);
+}
+
 webidl_cb!(fn cb_dm_exit_fullscreen(scope, args, mut rv) {
-    if !check_doc(scope, args.this()) {
+    let this = args.this();
+    if !check_doc(scope, this) {
+        return;
+    }
+    if let Some(prev_el) = fullscreen_el_for_doc(scope, this) {
+        let global = scope.get_current_context().global(scope);
+        let nv: Local<v8::Value> = v8::null(scope).into();
+        priv_set(scope, this, PRIV_DOC_FULLSCREEN_EL, nv);
+        crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| d.set_fullscreen_node(-1));
+        if let Some((prom, res_fn)) = new_deferred_promise(scope, global) {
+            schedule_fullscreen_change(scope, global, prev_el, this, Some(res_fn));
+            rv.set(prom);
+        }
         return;
     }
     let msg = v8::String::new(
@@ -576,14 +774,16 @@ pub fn install_docmisc_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
     let v_true: Local<v8::Value> = v8::Integer::new(scope, 1).into();
     let v_null: Local<v8::Value> = v8::Integer::new(scope, 2).into();
     let v_root_svg: Local<v8::Value> = v8::Integer::new(scope, 3).into();
+    let v_fs_el: Local<v8::Value> = v8::Integer::new(scope, 4).into();
+    let v_fs_bool: Local<v8::Value> = v8::Integer::new(scope, 5).into();
     for (name, val, has_set) in [
         ("wasDiscarded", v_false, false),
         ("prerendering", v_false, false),
         ("fullscreenEnabled", v_true, true),
-        ("fullscreen", v_false, true),
+        ("fullscreen", v_fs_bool, true),
         ("rootElement", v_root_svg, false),
         ("pointerLockElement", v_null, false),
-        ("fullscreenElement", v_null, true),
+        ("fullscreenElement", v_fs_el, true),
     ] {
         let gf = make_native_fn(scope, cb_dm_const_get, &format!("get {name}"), 0, Some(val));
         let sf = if has_set {

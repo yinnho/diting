@@ -444,6 +444,9 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
     set_prop_str(scope, this, "origin", &origin_s);
     if let Some(oc) = obj_ctor {
         let coi = super::iframe_nav::compute_iframe_coi(scope, global, owner_el, &origin_s);
+        if let Some(perf_obj) = prop_obj(scope, this, "performance") {
+            crate::webidl::perf::perf_api::set_perf_coi(scope, global, perf_obj, coi);
+        }
         let cfg = v8::Array::new(scope, 2);
         let fv = v8::Boolean::new(scope, coi);
         let k3 = v8::Integer::new(scope, 3);
@@ -486,6 +489,11 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
         }
     }
     crate::webidl::storage::storage_api::install_window_storage_accessors(scope, global, this);
+    if let Some(idb) =
+        crate::webidl::storage::idb_factory::make_window_idb_factory(scope, global, this)
+    {
+        set_prop(scope, this, "indexedDB", idb.into());
+    }
     let hist = make_frame_history(scope, global, this);
     set_prop(scope, this, "history", hist.into());
     let fnav = super::iframe_nav_api::make_frame_navigation(scope, global, this, hist, owner_el);

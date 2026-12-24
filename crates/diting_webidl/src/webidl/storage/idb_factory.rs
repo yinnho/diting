@@ -15,8 +15,9 @@ use super::idb_keys::{
     throw_type_err, IDB_KEYERR, MAP_REGISTRY, WM_DB, WM_FA, WM_RQ, WM_TX,
 };
 use super::idb_range::{
-    enqueue_mt, idb_err_event, idb_fire, idb_live_conns, idb_new_event, idb_park, idb_persist_meta,
-    idb_record, install_idb_ranges, mint_idb_et,
+    enqueue_task, idb_err_event, idb_fire, idb_live_conns, idb_new_event, idb_park, idb_park_front,
+    idb_persist_meta, idb_record, idb_registry_key, idb_schedule_deactivate, install_idb_ranges,
+    mint_idb_et,
 };
 use super::idb_store::install_idb_store;
 use super::idb_tx::{idb_abort, idb_new_req, idb_new_tx, install_idb_tx};
@@ -105,6 +106,18 @@ webidl_cb!(fn cb_fa_upgrade_undo(scope, args) -> Option<()> {
                 .and_then(as_obj)
             {
                 set_prop(scope, sr, "indexes", m);
+                if let Some(im) = as_map(m) {
+                    let ex = v8::Map::new(scope);
+                    let arr = im.as_array(scope);
+                    let mut j = 0;
+                    while j + 1 < arr.length() {
+                        if let (Some(k), Some(v)) = (arr.get_index(scope, j), arr.get_index(scope, j + 1)) {
+                            let _ = ex.set(scope, k, v);
+                        }
+                        j += 2;
+                    }
+                    set_prop(scope, sr, "execIndexes", ex.into());
+                }
             }
         }
         i += 2;
@@ -245,8 +258,16 @@ fn start_upgrade_impl(
         set_prop_i32(scope, tp, "active", act + 1);
         set_prop(scope, tp, "err", v8::null(scope).into());
     }
+    let prev_depth = prop_i32(scope, vt, "dispatchDepth").unwrap_or(0);
+    set_prop_i32(scope, vt, "dispatchDepth", prev_depth + 1);
+    set_prop_bool(scope, vt, "active", true);
     if let Some(ev) = new_vc_event(scope, global, "upgradeneeded", current, Some(tv)) {
         idb_fire(scope, req, ev);
+    }
+    let next_depth = (prop_i32(scope, vt, "dispatchDepth").unwrap_or(1) - 1).max(0);
+    set_prop_i32(scope, vt, "dispatchDepth", next_depth);
+    if next_depth == 0 {
+        idb_schedule_deactivate(scope, global, vt);
     }
     if let Some(tp) = tap {
         let act = prop_i32(scope, tp, "active").unwrap_or(1);
@@ -272,6 +293,38 @@ webidl_cb!(fn cb_fa_upgrade_run(scope, args) {
     }
 });
 
+const PRIV_IDB_WIN: &[u8] = b"diting#idbWin";
+
+fn idb_factory_storage_key(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    factory: Local<'_, v8::Object>,
+) -> String {
+    let owner_win = priv_get_obj(scope, factory, PRIV_IDB_WIN).unwrap_or(global);
+    if let Some((_orig, key)) =
+        super::storage_partition::win_storage_identity(scope, global, owner_win)
+    {
+        return key;
+    }
+    super::storage_api::storage_origin(scope, owner_win)
+        .or_else(|| super::storage_api::storage_origin(scope, global))
+        .unwrap_or_default()
+}
+
+/// Mint a per-window `IDBFactory` bound to `owner_win` for origin/storage-partition
+/// isolation across same-origin, cross-origin, `about:blank`, and popup frames.
+pub(crate) fn make_window_idb_factory<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    owner_win: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let factory = mint_proto_obj(scope, global, "IDBFactory")?;
+    let tru = v8::Boolean::new(scope, true);
+    idb_set(scope, WM_FA, factory, tru.into());
+    crate::webidl::core::v8_util::priv_set(scope, factory, PRIV_IDB_WIN, owner_win.into());
+    Some(factory)
+}
+
 webidl_cb!(fn cb_fa_open_mt(scope, args) {
     let Some(ctx) = as_arr(args.data()) else {
         return;
@@ -285,8 +338,13 @@ webidl_cb!(fn cb_fa_open_mt(scope, args) {
     };
     let global = scope.get_current_context().global(scope);
     let nm = nm_v.to_rust_string_lossy(scope);
+    let sk = ctx
+        .get_index(scope, 4)
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
     let (Some(rec), Some(rs)) = (
-        idb_record(scope, global, &nm),
+        idb_record(scope, global, &sk, &nm),
         idb_get_obj(scope, WM_RQ, req.into()),
     ) else {
         return;
@@ -294,11 +352,13 @@ webidl_cb!(fn cb_fa_open_mt(scope, args) {
     let is_queued_resume = idx_bool(scope, ctx, 3);
     let has_parked = prop_arr(scope, rec, "parked").is_some_and(|p| p.length() > 0);
     if prop_bool(scope, rec, "upgrading") || (!is_queued_resume && has_parked) {
-        let pctx = v8::Array::new(scope, 4);
+        let pctx = v8::Array::new(scope, 5);
         pctx.set_index(scope, 0, nm_v);
         pctx.set_index(scope, 1, target_v);
         pctx.set_index(scope, 2, req.into());
         pctx.set_index(scope, 3, v8::Boolean::new(scope, true).into());
+        let sk_v = v8_str(scope, &sk);
+        pctx.set_index(scope, 4, sk_v.into());
         if let Some(run_fn) = v8::Function::builder_raw(cb_fa_open_mt)
             .data(pctx.into())
             .constructor_behavior(v8::ConstructorBehavior::Throw)
@@ -377,7 +437,7 @@ webidl_cb!(fn cb_fa_open_mt(scope, args) {
                     .constructor_behavior(v8::ConstructorBehavior::Throw)
                     .build(scope)
                 {
-                    idb_park(scope, rec, run_fn);
+                    idb_park_front(scope, rec, run_fn);
                 }
                 if let Some(ev) = new_vc_event(scope, global, "blocked", current, Some(tv)) {
                     idb_fire(scope, req, ev);
@@ -433,14 +493,18 @@ webidl_cb!(fn cb_fa_open(scope, global, args, mut rv) -> Option<()> {
         target_v = v8::Number::new(scope, n).into();
     }
 
+    let sk = idb_factory_storage_key(scope, global, args.this());
     let nul = v8::null(scope);
     let req = idb_new_req(scope, global, "IDBOpenDBRequest", nul.into(), None)?;
-    let ctx = v8::Array::new(scope, 3);
+    let ctx = v8::Array::new(scope, 5);
     let nv = v8_str(scope, &nm);
     ctx.set_index(scope, 0, nv.into());
     ctx.set_index(scope, 1, target_v);
     ctx.set_index(scope, 2, req.into());
-    enqueue_mt(scope, cb_fa_open_mt, ctx.into());
+    ctx.set_index(scope, 3, v8::Boolean::new(scope, false).into());
+    let sk_v = v8_str(scope, &sk);
+    ctx.set_index(scope, 4, sk_v.into());
+    enqueue_task(scope, global, cb_fa_open_mt, ctx.into());
     rv.set(req.into());
 });
 
@@ -453,22 +517,29 @@ webidl_cb!(fn cb_fa_delete_mt(scope, args) {
     };
     let is_parked_run = idx_bool(scope, ctx, 2);
     let is_queued_resume = idx_bool(scope, ctx, 4);
+    let sk = ctx
+        .get_index(scope, 5)
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
     let global = scope.get_current_context().global(scope);
     let nm = nm_v.to_rust_string_lossy(scope);
     let (Some(rec), Some(rs)) = (
-        idb_record(scope, global, &nm),
+        idb_record(scope, global, &sk, &nm),
         idb_get_obj(scope, WM_RQ, req.into()),
     ) else {
         return;
     };
     let has_parked = prop_arr(scope, rec, "parked").is_some_and(|p| p.length() > 0);
     if !is_parked_run && (prop_bool(scope, rec, "upgrading") || (!is_queued_resume && has_parked)) {
-        let pctx = v8::Array::new(scope, 5);
+        let pctx = v8::Array::new(scope, 6);
         pctx.set_index(scope, 0, nm_v);
         pctx.set_index(scope, 1, req.into());
         pctx.set_index(scope, 2, v8::Boolean::new(scope, false).into());
         pctx.set_index(scope, 3, v8::Number::new(scope, 0.0).into());
         pctx.set_index(scope, 4, v8::Boolean::new(scope, true).into());
+        let sk_v = v8_str(scope, &sk);
+        pctx.set_index(scope, 5, sk_v.into());
         if let Some(run_fn) = v8::Function::builder_raw(cb_fa_delete_mt)
             .data(pctx.into())
             .constructor_behavior(v8::ConstructorBehavior::Throw)
@@ -496,17 +567,20 @@ webidl_cb!(fn cb_fa_delete_mt(scope, args) {
                 }
             }
             if !idb_live_conns(scope, rec).is_empty() {
-                let pctx = v8::Array::new(scope, 4);
+                let pctx = v8::Array::new(scope, 6);
                 pctx.set_index(scope, 0, nm_v);
                 pctx.set_index(scope, 1, req.into());
                 pctx.set_index(scope, 2, v8::Boolean::new(scope, true).into());
                 pctx.set_index(scope, 3, v8::Number::new(scope, old_v).into());
+                pctx.set_index(scope, 4, v8::Boolean::new(scope, true).into());
+                let sk_v = v8_str(scope, &sk);
+                pctx.set_index(scope, 5, sk_v.into());
                 if let Some(run_fn) = v8::Function::builder_raw(cb_fa_delete_mt)
                     .data(pctx.into())
                     .constructor_behavior(v8::ConstructorBehavior::Throw)
                     .build(scope)
                 {
-                    idb_park(scope, rec, run_fn);
+                    idb_park_front(scope, rec, run_fn);
                 }
                 if let Some(ev) = new_vc_event(scope, global, "blocked", old_v, None) {
                     idb_fire(scope, req, ev);
@@ -518,16 +592,30 @@ webidl_cb!(fn cb_fa_delete_mt(scope, args) {
 
     {
         v8::tc_scope!(let tc, scope);
-        super::idb_range::idb_meta_write(tc, global, "remove", &nm, None);
+        let sk_opt = (!sk.is_empty()).then_some(sk.as_str());
+        super::idb_range::idb_meta_write(tc, global, sk_opt, "remove", &nm, None);
         if tc.has_caught() {
             tc.reset();
         }
     }
-    if let Some(reg_map) = idb_st(scope, global)
+    let has_more_parked = prop_arr(scope, rec, "parked").is_some_and(|p| p.length() > 0);
+    if has_more_parked {
+        // Keep the live `rec` in `reg_map` (reset to empty version 0) so queued
+        // open/delete requests in `rec.parked` continue draining in FIFO order.
+        set_prop_f64(scope, rec, "version", 0.0);
+        let empty_stores = v8::Map::new(scope);
+        let empty_conns = v8::Array::new(scope, 0);
+        let empty_tx = v8::Array::new(scope, 0);
+        set_prop(scope, rec, "stores", empty_stores.into());
+        set_prop(scope, rec, "conns", empty_conns.into());
+        set_prop(scope, rec, "activeTx", empty_tx.into());
+        set_prop_bool(scope, rec, "upgrading", false);
+    } else if let Some(reg_map) = idb_st(scope, global)
         .and_then(|a| a.get_index(scope, MAP_REGISTRY))
         .and_then(as_map)
     {
-        let _ = reg_map.delete(scope, nm_v);
+        let rk = v8_str(scope, &idb_registry_key(&sk, &nm));
+        let _ = reg_map.delete(scope, rk.into());
     }
     set_prop_bool(scope, rs, "done", true);
     let undef = v8::undefined(scope);
@@ -546,13 +634,19 @@ webidl_cb!(fn cb_fa_delete_db(scope, global, args, mut rv) -> Option<()> {
         return None;
     }
     let nm = js_to_string(scope, args.get(0))?;
+    let sk = idb_factory_storage_key(scope, global, args.this());
     let nul = v8::null(scope);
     let req = idb_new_req(scope, global, "IDBOpenDBRequest", nul.into(), None)?;
-    let ctx = v8::Array::new(scope, 2);
+    let ctx = v8::Array::new(scope, 6);
     let nv = v8_str(scope, &nm);
     ctx.set_index(scope, 0, nv.into());
     ctx.set_index(scope, 1, req.into());
-    enqueue_mt(scope, cb_fa_delete_mt, ctx.into());
+    ctx.set_index(scope, 2, v8::Boolean::new(scope, false).into());
+    ctx.set_index(scope, 3, v8::Number::new(scope, 0.0).into());
+    ctx.set_index(scope, 4, v8::Boolean::new(scope, false).into());
+    let sk_v = v8_str(scope, &sk);
+    ctx.set_index(scope, 5, sk_v.into());
+    enqueue_task(scope, global, cb_fa_delete_mt, ctx.into());
     rv.set(req.into());
 });
 
@@ -566,10 +660,12 @@ webidl_cb!(fn cb_fa_databases(scope, global, args, mut rv) {
         }
         return;
     }
+    let sk = idb_factory_storage_key(scope, global, args.this());
     let out = v8::Array::new(scope, 0);
     {
         v8::tc_scope!(let tc, scope);
-        if let Some(entries) = super::idb_range::idb_meta_read_all(tc, global) {
+        let sk_opt = (!sk.is_empty()).then_some(sk.as_str());
+        if let Some(entries) = super::idb_range::idb_meta_read_all(tc, global, sk_opt) {
             if let Some(keys) =
                 entries.get_own_property_names(tc, v8::GetPropertyNamesArgs::default())
             {

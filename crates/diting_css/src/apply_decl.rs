@@ -338,6 +338,7 @@ css_wide_longhands! {
     "scrollbar-width" => scrollbar_width, false;
     "scrollbar-gutter" => scrollbar_gutter, false;
     "scrollbar-color" => scrollbar_color, true;
+    "accent-color" => accent_color, true;
     "overflow-x" => overflow_x, false;
     "overflow-y" => overflow_y, false;
     "flex-direction" => flex_direction, false;

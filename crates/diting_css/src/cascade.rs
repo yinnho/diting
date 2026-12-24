@@ -463,6 +463,7 @@ fn cascade_element_with_candidates(
         style.text_align = style.text_align.or(parent.text_align);
         style.direction = style.direction.or(parent.direction);
         style.scrollbar_color = style.scrollbar_color.or(parent.scrollbar_color);
+        style.accent_color = style.accent_color.or(parent.accent_color);
         style.text_align_last = style.text_align_last.or(parent.text_align_last);
         style.list_style_type = style.list_style_type.or(parent.list_style_type);
         style.list_style_position_inside = style

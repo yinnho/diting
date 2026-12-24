@@ -92,6 +92,7 @@ fn idb_need_vtx<'s>(
             if prop_bool(scope, t, "committing")
                 || prop_bool(scope, t, "aborted")
                 || prop_bool(scope, t, "cloning")
+                || !prop_bool(scope, t, "active")
             {
                 throw_idb_ex(
                     scope,
@@ -425,6 +426,7 @@ fn idb_ix<'s>(
         || prop_bool(scope, t, "aborted")
         || prop_bool(scope, t, "committing")
         || prop_bool(scope, t, "cloning")
+        || !prop_bool(scope, t, "active")
     {
         throw_idb_ex(
             scope,
@@ -478,6 +480,7 @@ webidl_cb!(fn cb_ix_name_set(scope, global, args) -> Option<()> {
         || prop_bool(scope, t, "aborted")
         || prop_bool(scope, t, "committing")
         || prop_bool(scope, t, "cloning")
+        || !prop_bool(scope, t, "active")
     {
         throw_idb_err(
             scope,
@@ -514,6 +517,12 @@ webidl_cb!(fn cb_ix_name_set(scope, global, args) -> Option<()> {
     set_prop(scope, irec, "name", nv.into());
     set_prop(scope, x, "name", nv.into());
     let _ = ixs.set(scope, nv.into(), irec.into());
+    if let Some(ex) = prop_obj(scope, os, "srec").and_then(|sr| prop_map(scope, sr, "execIndexes")) {
+        if ex.has(scope, cur_k).unwrap_or(false) {
+            let _ = ex.delete(scope, cur_k);
+            let _ = ex.set(scope, nv.into(), irec.into());
+        }
+    }
 });
 
 webidl_cb!(fn cb_ix_get_prop(scope, global, args, mut rv) -> Option<()> {

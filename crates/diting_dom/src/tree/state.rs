@@ -17,6 +17,13 @@ const KEY_LAST_INPUT_NOT_KBD: &str = "\0__diting_last_input_not_kbd";
 const KEY_MODAL_DIALOG: &str = "\0__diting_modal_dialog";
 const KEY_USER_INTERACTED: &str = "\0__diting_user_interacted";
 const KEY_XML_DOCUMENT: &str = "\0__diting_xml_document";
+const KEY_FULLSCREEN: &str = "\0__diting_fullscreen";
+const KEY_MEDIA_PLAYING: &str = "\0__diting_media_playing";
+const KEY_MEDIA_SEEKING: &str = "\0__diting_media_seeking";
+const KEY_MEDIA_BUFFERING: &str = "\0__diting_media_buffering";
+const KEY_MEDIA_STALLED: &str = "\0__diting_media_stalled";
+const KEY_MEDIA_MUTED: &str = "\0__diting_media_muted";
+const KEY_MEDIA_MUTED_EXPLICIT: &str = "\0__diting_media_muted_explicit";
 
 fn set_internal_flag(inner: &mut DomTreeInner, id: NodeId, key: &str, on: bool) -> bool {
     if on {
@@ -306,6 +313,103 @@ impl DomTree {
         };
         if changed {
             self.note_state_change();
+        }
+    }
+
+    /// True when `id` is the document's active fullscreen element and still connected.
+    pub fn is_fullscreen(&self, id: NodeId) -> bool {
+        let flag = {
+            let inner = self.inner.borrow();
+            has_internal_flag(&inner, id, KEY_FULLSCREEN)
+        };
+        flag && self.is_connected(id)
+    }
+
+    /// Set (or clear when `None`) the active fullscreen element for this tree.
+    pub fn set_fullscreen_node(&self, id: Option<NodeId>) {
+        let changed = {
+            let mut inner = self.inner.borrow_mut();
+            let prev: Vec<NodeId> = inner
+                .custom_states
+                .iter()
+                .filter_map(|(&nid, s)| s.contains(KEY_FULLSCREEN).then_some(nid))
+                .collect();
+            let mut any = false;
+            for pid in prev {
+                if Some(pid) != id {
+                    any |= set_internal_flag(&mut inner, pid, KEY_FULLSCREEN, false);
+                }
+            }
+            if let Some(nid) = id {
+                any |= set_internal_flag(&mut inner, nid, KEY_FULLSCREEN, true);
+            }
+            if any {
+                inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
+                inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+                inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
+            }
+            any
+        };
+        if changed {
+            self.note_state_change();
+        }
+    }
+
+    /// Sync CSS Selectors 4 media state flags for an `<audio>`/`<video>` element:
+    /// bit0=playing, bit1=seeking, bit2=buffering, bit3=stalled, bit4=muted, bit5=muted_explicit.
+    pub fn set_media_state_flags(&self, id: NodeId, bits: u8) {
+        let changed = {
+            let mut inner = self.inner.borrow_mut();
+            let mut any = false;
+            for (bit, key) in [
+                (0x01u8, KEY_MEDIA_PLAYING),
+                (0x02u8, KEY_MEDIA_SEEKING),
+                (0x04u8, KEY_MEDIA_BUFFERING),
+                (0x08u8, KEY_MEDIA_STALLED),
+                (0x10u8, KEY_MEDIA_MUTED),
+                (0x20u8, KEY_MEDIA_MUTED_EXPLICIT),
+            ] {
+                any |= set_internal_flag(&mut inner, id, key, (bits & bit) != 0);
+            }
+            if any {
+                inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
+                inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+                inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
+            }
+            any
+        };
+        if changed {
+            self.note_state_change();
+        }
+    }
+
+    /// Match a CSS Selectors 4 media pseudo-class (0=playing, 1=paused,
+    /// 2=seeking, 3=buffering, 4=stalled, 5=muted) against `id`.
+    pub fn matches_media_pseudo(&self, id: NodeId, kind: u8) -> bool {
+        let inner = self.inner.borrow();
+        let Some(node) = inner.nodes.get(id.index()).and_then(|s| s.as_ref()) else {
+            return false;
+        };
+        let is_media = node.as_element().is_some_and(|e| {
+            e.ns == diting_html5ever::ns!(html) && matches!(e.local.as_ref(), "audio" | "video")
+        });
+        if !is_media {
+            return false;
+        }
+        match kind {
+            0 => has_internal_flag(&inner, id, KEY_MEDIA_PLAYING),
+            1 => !has_internal_flag(&inner, id, KEY_MEDIA_PLAYING),
+            2 => has_internal_flag(&inner, id, KEY_MEDIA_SEEKING),
+            3 => has_internal_flag(&inner, id, KEY_MEDIA_BUFFERING),
+            4 => has_internal_flag(&inner, id, KEY_MEDIA_STALLED),
+            5 => {
+                if has_internal_flag(&inner, id, KEY_MEDIA_MUTED_EXPLICIT) {
+                    has_internal_flag(&inner, id, KEY_MEDIA_MUTED)
+                } else {
+                    node.get_attribute("muted").is_some()
+                }
+            }
+            _ => false,
         }
     }
 

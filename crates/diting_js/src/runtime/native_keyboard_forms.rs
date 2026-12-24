@@ -489,40 +489,110 @@ pub(super) fn handle_tab_key(
             }
         }
     }
-    let tab_stops: Vec<usize> = focusable_indices
+    let raw_stops: Vec<usize> = focusable_indices
         .into_iter()
         .filter(|p| !skipped_radios.contains(p))
         .collect();
-    if tab_stops.is_empty() {
+    if raw_stops.is_empty() {
         return;
     }
 
-    let next_pos = match cur_tree_pos {
-        None => {
-            if shift {
-                *tab_stops.last().unwrap()
+    // HTML §6.6.3 sequential focus navigation order: positive tabindex values
+    // sorted ascending first (tie-broken by tree order), then 0 / implicit stops.
+    let tabindex_of = |sc: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>| -> i32 {
+        el_get_attr(sc, el, "tabindex")
+            .and_then(|s| {
+                s.trim_matches(['\t', '\n', '\x0c', '\r', ' '])
+                    .parse::<i32>()
+                    .ok()
+            })
+            .filter(|&n| n > 0)
+            .unwrap_or(0)
+    };
+    let mut tab_stops: Vec<(usize, i32)> = raw_stops
+        .into_iter()
+        .map(|p| (p, tabindex_of(scope, tree_els[p])))
+        .collect();
+    tab_stops.sort_by_key(|&(pos, ti)| (if ti > 0 { 0u8 } else { 1u8 }, ti, pos));
+
+    let cur_stop_idx = cur_tree_pos.and_then(|cpos| tab_stops.iter().position(|&(p, _)| p == cpos));
+
+    let next_idx = if let Some(ci) = cur_stop_idx {
+        if shift {
+            if ci == 0 {
+                tab_stops.len() - 1
             } else {
-                tab_stops[0]
+                ci - 1
             }
+        } else {
+            (ci + 1) % tab_stops.len()
         }
-        Some(cpos) => {
+    } else {
+        // HTML §6.6.3 sequential focus navigation starting point: if the last
+        // sequentially focused element was removed from the DOM (causing
+        // `document.activeElement` to fall back to `document.body`), continue
+        // from its saved (tabindex, parent/tree) position instead of restarting.
+        let hint_idx = diting_webidl::global_priv_get(scope, global, b"diting#g:seqFocusHint")
+            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            .and_then(|arr| {
+                let prev_el = arr
+                    .get_index(scope, 0)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+                if get_bool(scope, prev_el, "isConnected") {
+                    return None;
+                }
+                let prev_ti = arr
+                    .get_index(scope, 1)
+                    .and_then(|v| v.int32_value(scope))
+                    .unwrap_or(0);
+                let prev_anc = arr
+                    .get_index(scope, 2)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                let anc_pos = prev_anc
+                    .and_then(|a| tree_els.iter().position(|e| e.same_value(a.into())))
+                    .unwrap_or(0);
+                let prev_key = (if prev_ti > 0 { 0u8 } else { 1u8 }, prev_ti, anc_pos);
+                if shift {
+                    tab_stops
+                        .iter()
+                        .rposition(|&(p, ti)| (if ti > 0 { 0u8 } else { 1u8 }, ti, p) < prev_key)
+                } else {
+                    tab_stops
+                        .iter()
+                        .position(|&(p, ti)| (if ti > 0 { 0u8 } else { 1u8 }, ti, p) > prev_key)
+                }
+            });
+        if let Some(hi) = hint_idx {
+            hi
+        } else if let Some(cpos) = cur_tree_pos {
+            // Current element is connected but not a tab stop (e.g. tabindex=-1).
             if shift {
                 tab_stops
                     .iter()
-                    .rev()
-                    .copied()
-                    .find(|&p| p < cpos)
-                    .unwrap_or_else(|| *tab_stops.last().unwrap())
+                    .rposition(|&(p, ti)| ti == 0 && p < cpos)
+                    .unwrap_or(tab_stops.len() - 1)
             } else {
                 tab_stops
                     .iter()
-                    .copied()
-                    .find(|&p| p > cpos)
-                    .unwrap_or(tab_stops[0])
+                    .position(|&(p, ti)| ti == 0 && p > cpos)
+                    .unwrap_or(0)
             }
+        } else if shift {
+            tab_stops.len() - 1
+        } else {
+            0
         }
     };
+    let (next_pos, next_ti) = tab_stops[next_idx];
     let next_el = tree_els[next_pos];
+    let hint = v8::Array::new(scope, 3);
+    hint.set_index(scope, 0, next_el.into());
+    hint.set_index(scope, 1, v8::Integer::new(scope, next_ti).into());
+    let parent_v: Local<v8::Value> = get_obj(scope, next_el, "parentElement")
+        .map(Into::into)
+        .unwrap_or_else(|| v8::null(scope).into());
+    hint.set_index(scope, 2, parent_v);
+    diting_webidl::global_priv_set(scope, global, b"diting#g:seqFocusHint", hint.into());
     let nl = v8::null(scope);
     diting_webidl::global_priv_set(scope, global, b"diting#g:spaceActiveEl", nl.into());
     let _ = diting_webidl::global_priv_call(

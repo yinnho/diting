@@ -455,13 +455,18 @@
   }
 
   function getPointerState(inputState, id, pointerType) {
-    const key = String(id || "default-pointer");
+    const pt = pointerType || "mouse";
+    const raw = String(id || "default-pointer");
+    const isDefaultMouse =
+      pt === "mouse" &&
+      (raw === "default-pointer" || raw === "click-pointer" || /^pointer\d+$/.test(raw));
+    const key = isDefaultMouse ? "mouse" : raw;
     let ps = inputState.pointers.get(key);
     if (!ps) {
       ps = {
         id: key,
         pointerId: inputState.nextPointerId++,
-        pointerType: pointerType || "mouse",
+        pointerType: pt,
         x: 0,
         y: 0,
         pressedButtons: new Set(),
@@ -662,11 +667,27 @@
     if (typeof doc.elementFromPoint === "function") {
       try {
         hit = doc.elementFromPoint(x, y);
+        let guard = 0;
+        while (
+          hit &&
+          hit.shadowRoot &&
+          typeof hit.shadowRoot.elementFromPoint === "function" &&
+          ++guard < 16
+        ) {
+          const inner = hit.shadowRoot.elementFromPoint(x, y);
+          if (!inner || inner === hit) break;
+          hit = inner;
+        }
       } catch (_) {}
     }
     let resolved = hit;
     if (originEl && originEl.isConnected && originEl.ownerDocument === doc) {
-      if (!hit || hit === doc.documentElement || hit === doc.body) {
+      const hitIsSvgAncestor =
+        hit &&
+        String(hit.localName || "").toLowerCase() === "svg" &&
+        typeof hit.contains === "function" &&
+        hit.contains(originEl);
+      if (!hit || hit === doc.documentElement || hit === doc.body || hitIsSvgAncestor) {
         try {
           const r = originEl.getBoundingClientRect();
           const noLayout = r.width === 0 && r.height === 0;
@@ -1261,7 +1282,7 @@
       ps.x = resolved.x;
       ps.y = resolved.y;
       ps.originHint = resolved.originEl || null;
-      if (ps.pointerType !== "touch" && ps.nativeScrollbarActive && getBridgeHost()) {
+      if (ps.pointerType !== "touch" && getBridgeHost() && activeDoc === global.document) {
         const pt = toTopViewportPoint(activeWin, ps.x, ps.y);
         try {
           await callCdpBridge("dispatch_mouse_move", {
@@ -1269,6 +1290,7 @@
             y: pt.y,
             buttons: ps.pressedButtons.has(0) ? 1 : 0,
           });
+          ps.lastTarget = hitTestElement(activeDoc, ps.x, ps.y, ps.originHint);
           return;
         } catch (_) {}
       }
@@ -1657,11 +1679,47 @@
     }
     const win = resolveContextWin(null, element);
     const doc = element.ownerDocument || win.document;
+    const text = String(keys == null ? "" : keys);
+    if (
+      String(element.tagName || "").toUpperCase() === "INPUT" &&
+      String(element.type || "").toLowerCase() === "file" &&
+      getBridgeHost()
+    ) {
+      const paths = text.split("\n").filter((p) => p.length > 0);
+      if (paths.length > 0) {
+        try {
+          const entries = await callCdpBridge("read_file_inputs", { paths });
+          if (Array.isArray(entries) && entries.length > 0) {
+            const DT = winCtor(win, "DataTransfer");
+            const FileCtor = winCtor(win, "File");
+            const Ev = winCtor(win, "Event");
+            if (DT && FileCtor) {
+              const dt = new DT();
+              for (const entry of entries) {
+                const bin = atob(entry.b64 || "");
+                const bytes = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                const f = new FileCtor([bytes], entry.name || "file", {
+                  type: entry.type || "",
+                  lastModified: entry.lastModified || Date.now(),
+                });
+                dt.items.add(f);
+              }
+              element.files = dt.files;
+              if (Ev) {
+                element.dispatchEvent(new Ev("input", { bubbles: true, composed: true }));
+                element.dispatchEvent(new Ev("change", { bubbles: true }));
+              }
+              return;
+            }
+          }
+        } catch (_) {}
+      }
+    }
     if (doc.activeElement !== element && typeof element.focus === "function") {
       element.focus();
     }
     const inputState = getInputState(win);
-    const text = String(keys == null ? "" : keys);
     for (const ch of text) {
       await performKeyDown(win, doc, inputState, ch);
       await performKeyUp(win, doc, inputState, ch);

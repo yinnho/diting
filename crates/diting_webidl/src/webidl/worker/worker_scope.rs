@@ -293,7 +293,7 @@ pub(crate) fn build_worker_surface<'s>(
     let clock_ms = Some(crate::webidl::perf::perf_api::clock_ms_now())
         .filter(|n| n.is_finite() && *n > 0.0)
         .unwrap_or(win_to + 1.0);
-    let worker_to = (clock_ms - 0.05).max(win_to + 0.05);
+    let worker_to = clock_ms.max(win_to);
     let to_v = v8::Number::new(scope, worker_to);
     let perf = if let Some(inst) =
         crate::webidl::perf::perf_api::create_iframe_performance(scope, global)
@@ -494,11 +494,13 @@ webidl_cb!(pub(crate) fn cb_surface_fn(scope, args, mut rv) {
             let to = prop_f64(scope, args.this(), "timeOrigin")
                 .filter(|n| n.is_finite())
                 .unwrap_or(0.0);
-            let clock_ms = Some(crate::webidl::perf::perf_api::clock_ms_now())
-                .filter(|n| n.is_finite())
-                .unwrap_or(to + 0.1);
-            let ms = ((clock_ms - to).max(0.01) * 10.0).round() / 10.0;
-            rv.set(v8::Number::new(scope, ms.max(0.01)).into());
+            let coi =
+                crate::webidl::core::v8_util::prop_bool(scope, global, "crossOriginIsolated");
+            let ms = crate::webidl::perf::perf_api::coarsen_elapsed_ms(
+                crate::webidl::perf::perf_api::raw_epoch_ms_now() - to,
+                coi,
+            );
+            rv.set(v8::Number::new(scope, ms).into());
         }
         1 => {
             rv_opt(&mut rv, get_prop(scope, args.this(), "href"));

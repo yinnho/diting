@@ -446,6 +446,16 @@ pub(crate) fn apply_paint_text(
                 .is_some(),
             None => false,
         },
+        "accent-color" => match one_token(v) {
+            Some(t) if t == "auto" => {
+                style.accent_color = None;
+                true
+            }
+            Some(t) => parse_color(&t)
+                .map(|c| style.accent_color = Some(c))
+                .is_some(),
+            None => false,
+        },
         "outline-width" => match one_token(v).and_then(|t| parse_outline_width_kw(&t, _fonts)) {
             Some(OutlineWidthParse::Medium) => {
                 style.outline_width = None;

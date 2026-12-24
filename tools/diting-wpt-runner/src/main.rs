@@ -535,6 +535,51 @@ impl DitingWorker {
                         .await
                         .map(|b| json!(b))
                 }
+                "read_file_inputs" => {
+                    let mut out = Vec::new();
+                    if let Some(paths) = req.get("paths").and_then(Value::as_array) {
+                        for pv in paths {
+                            let Some(raw) = pv.as_str() else {
+                                continue;
+                            };
+                            let p = Path::new(raw);
+                            if let Ok(bytes) = std::fs::read(p) {
+                                let name = p
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("file")
+                                    .to_string();
+                                let ext = p
+                                    .extension()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase();
+                                let mime = match ext.as_str() {
+                                    "txt" => "text/plain",
+                                    "html" | "htm" => "text/html",
+                                    "json" => "application/json",
+                                    "png" => "image/png",
+                                    "jpg" | "jpeg" => "image/jpeg",
+                                    _ => "",
+                                };
+                                let mtime_ms = std::fs::metadata(p)
+                                    .ok()
+                                    .and_then(|m| m.modified().ok())
+                                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                    .map(|d| d.as_millis() as i64)
+                                    .unwrap_or(0);
+                                let b64 = encode_base64_simple(&bytes);
+                                out.push(json!({
+                                    "name": name,
+                                    "type": mime,
+                                    "lastModified": mtime_ms,
+                                    "b64": b64,
+                                }));
+                            }
+                        }
+                    }
+                    Ok(Value::Array(out))
+                }
                 "dispatch_mouse_down" => {
                     let x = req.get("x").and_then(Value::as_f64).unwrap_or(0.0);
                     let y = req.get("y").and_then(Value::as_f64).unwrap_or(0.0);
@@ -694,9 +739,14 @@ impl DitingWorker {
                     if !text.is_empty() && cmd == "dispatch_key_down" {
                         params["text"] = json!(text);
                     }
-                    self.cdp_call("Input.dispatchKeyEvent", params, Some(active_sid), call_timeout)
-                        .await
-                        .map(|_| Value::Bool(true))
+                    self.cdp_call(
+                        "Input.dispatchKeyEvent",
+                        params,
+                        Some(active_sid),
+                        call_timeout,
+                    )
+                    .await
+                    .map(|_| Value::Bool(true))
                 }
                 other => Err(anyhow!("unsupported WPT bridge command: {other}")),
             };
@@ -1867,4 +1917,28 @@ async fn main() -> Result<()> {
     }
     println!("Reports written to: {}", args.out_dir.display());
     Ok(())
+}
+
+fn encode_base64_simple(bytes: &[u8]) -> String {
+    const LUT: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(LUT[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(LUT[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            LUT[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            LUT[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }

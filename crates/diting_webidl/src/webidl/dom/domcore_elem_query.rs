@@ -574,19 +574,6 @@ pub(crate) fn el_matches_entry(
                 }
                 return;
             }
-            if s_rust.contains(":modal") {
-                let modal = get_prop(scope, this, "_dialogModal").is_some_and(|v| v.is_true());
-                let rest = s_rust.replace(":modal", "");
-                let trimmed = rest.trim();
-                if trimmed.is_empty() {
-                    rv.set_bool(modal);
-                    return;
-                }
-                if let Some(r) = eval_matches_selector(scope, this, nid, trimmed) {
-                    rv.set_bool(modal && r);
-                }
-                return;
-            }
             cached_str = Some((s_v8, s_rust));
         }
     }

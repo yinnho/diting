@@ -1084,9 +1084,10 @@ match tag {
             );
         }
         7 => {
-            let msg = istr(scope, b"Permissions check failed");
-            let err = v8::Exception::type_error(scope, msg);
-            rv_opt(&mut rv, rejected_promise(scope, err));
+            rv_opt(
+                &mut rv,
+                crate::webidl::dom::docmisc_api::request_fullscreen_for_el(scope, el),
+            );
         }
         8 | 9 => {}
         10 => {
