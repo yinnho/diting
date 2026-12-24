@@ -329,7 +329,8 @@ pub struct DomFallbackBoxGeom {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RegisteredPropReply {
     Info(Option<(String, bool, String)>),
-    Names(Vec<String>),
+    /// All registered properties as `(name, syntax, inherits, resolved_initial)`.
+    Entries(Vec<(String, String, bool, String)>),
 }
 
 /// Narrow, final Rust-to-Rust seam from `diting_webidl` into `diting_layout`,

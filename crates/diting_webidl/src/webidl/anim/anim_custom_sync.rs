@@ -5,13 +5,13 @@
 use v8::Local;
 
 use super::anim_interp::{
-    el_nid, flush_pending_transitions, get_actx, get_or_init_set, is_in_flush,
-    list_registered_props, sample_waapi_prop, sample_waapi_prop_inner, seed_before_prop,
+    el_nid, flush_ancestors_transitions, flush_pending_transitions, get_actx, get_or_init_set,
+    is_in_flush, list_registered_prop_entries, sample_waapi_prop, sample_waapi_prop_inner,
     set_in_flush, PRIV_TRANS_BEFORE,
 };
 use super::anim_state::{eff_slot_of, is_relevant};
-use crate::webidl::core::v8_util::{priv_get_obj, priv_key};
-use crate::webidl::fetch::blob_form::{get_prop, v8_str};
+use crate::webidl::core::v8_util::{priv_get_obj, priv_key, priv_set, set_prop_f64};
+use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
 
 pub(super) fn resolve_waapi_kf_vars(
     scope: &mut v8::PinScope<'_, '_>,
@@ -77,29 +77,190 @@ pub(super) fn resolve_waapi_kf_vars(
     diting_css::substitute_vars(raw, &custom, 0)
 }
 
+/// Document-level cached snapshot of registered custom properties (`@property`
+/// and `CSS.registerProperty`), rebuilt only when `(stylesheet_epoch, js_reg_len)`
+/// advances. Returns `(gen, has_any, has_inherited, reg_snap_obj)`.
+fn cached_doc_reg_snap<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> (f64, bool, bool, Option<Local<'s, v8::Object>>) {
+    let sep = crate::document::stylesheet_epoch(scope)
+        .map(|e| e as f64)
+        .unwrap_or_else(|| crate::webidl::core::bootstrap::current_mutation_epoch(scope, global));
+    let jlen = {
+        let rk = priv_key(scope, "diting:css_reg_map");
+        global
+            .get_private(scope, rk)
+            .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+            .map_or(0.0, |m| m.size() as f64)
+    };
+    let ck = priv_key(scope, "diting:reg_snap_cache");
+    if let Some(arr) = global
+        .get_private(scope, ck)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        let c_sep = arr
+            .get_index(scope, 0)
+            .and_then(|v| v.number_value(scope))
+            .unwrap_or(-1.0);
+        let c_jlen = arr
+            .get_index(scope, 1)
+            .and_then(|v| v.number_value(scope))
+            .unwrap_or(-1.0);
+        if c_sep == sep && c_jlen == jlen {
+            let gen = arr
+                .get_index(scope, 2)
+                .and_then(|v| v.number_value(scope))
+                .unwrap_or(0.0);
+            let has_any = arr
+                .get_index(scope, 3)
+                .is_some_and(|v| v.boolean_value(scope));
+            let has_inh = arr
+                .get_index(scope, 4)
+                .is_some_and(|v| v.boolean_value(scope));
+            let snap = arr
+                .get_index(scope, 5)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            return (gen, has_any, has_inh, snap);
+        }
+        let prev_gen = arr
+            .get_index(scope, 2)
+            .and_then(|v| v.number_value(scope))
+            .unwrap_or(0.0);
+        let next_gen = prev_gen + 1.0;
+        let entries = list_registered_prop_entries(scope, global);
+        let has_any = !entries.is_empty();
+        let has_inh = entries.iter().any(|(_, _, inh, _)| *inh);
+        let snap_opt = if has_any {
+            let snap = v8::Object::new(scope);
+            for (name, syn, _, init) in &entries {
+                let pair = v8::Array::new(scope, 2);
+                let iv: Local<v8::Value> = v8_str(scope, init).into();
+                let sv: Local<v8::Value> = v8_str(scope, syn).into();
+                pair.set_index(scope, 0, iv);
+                pair.set_index(scope, 1, sv);
+                let nk = v8_str(scope, name);
+                let _ = snap.set(scope, nk.into(), pair.into());
+            }
+            Some(snap)
+        } else {
+            None
+        };
+        let sep_v: Local<v8::Value> = v8::Number::new(scope, sep).into();
+        let jlen_v: Local<v8::Value> = v8::Number::new(scope, jlen).into();
+        let gen_v: Local<v8::Value> = v8::Number::new(scope, next_gen).into();
+        let any_v: Local<v8::Value> = v8::Boolean::new(scope, has_any).into();
+        let inh_v: Local<v8::Value> = v8::Boolean::new(scope, has_inh).into();
+        let snap_v: Local<v8::Value> = snap_opt
+            .map(Into::into)
+            .unwrap_or_else(|| v8::null(scope).into());
+        arr.set_index(scope, 0, sep_v);
+        arr.set_index(scope, 1, jlen_v);
+        arr.set_index(scope, 2, gen_v);
+        arr.set_index(scope, 3, any_v);
+        arr.set_index(scope, 4, inh_v);
+        arr.set_index(scope, 5, snap_v);
+        return (next_gen, has_any, has_inh, snap_opt);
+    }
+    let entries = list_registered_prop_entries(scope, global);
+    let has_any = !entries.is_empty();
+    let has_inh = entries.iter().any(|(_, _, inh, _)| *inh);
+    let snap_opt = if has_any {
+        let snap = v8::Object::new(scope);
+        for (name, syn, _, init) in &entries {
+            let pair = v8::Array::new(scope, 2);
+            let iv: Local<v8::Value> = v8_str(scope, init).into();
+            let sv: Local<v8::Value> = v8_str(scope, syn).into();
+            pair.set_index(scope, 0, iv);
+            pair.set_index(scope, 1, sv);
+            let nk = v8_str(scope, name);
+            let _ = snap.set(scope, nk.into(), pair.into());
+        }
+        Some(snap)
+    } else {
+        None
+    };
+    let arr = v8::Array::new(scope, 6);
+    let sep_v: Local<v8::Value> = v8::Number::new(scope, sep).into();
+    let jlen_v: Local<v8::Value> = v8::Number::new(scope, jlen).into();
+    let gen_v: Local<v8::Value> = v8::Number::new(scope, 1.0).into();
+    let any_v: Local<v8::Value> = v8::Boolean::new(scope, has_any).into();
+    let inh_v: Local<v8::Value> = v8::Boolean::new(scope, has_inh).into();
+    let snap_v: Local<v8::Value> = snap_opt
+        .map(Into::into)
+        .unwrap_or_else(|| v8::null(scope).into());
+    arr.set_index(scope, 0, sep_v);
+    arr.set_index(scope, 1, jlen_v);
+    arr.set_index(scope, 2, gen_v);
+    arr.set_index(scope, 3, any_v);
+    arr.set_index(scope, 4, inh_v);
+    arr.set_index(scope, 5, snap_v);
+    let _ = global.set_private(scope, ck, arr.into());
+    (1.0, has_any, has_inh, snap_opt)
+}
+
 fn seed_ancestors_registered_props(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) {
-    let reg_props = list_registered_props(scope, global);
-    if reg_props.is_empty() {
+    let (gen, has_any, has_inherited, Some(reg_snap)) = cached_doc_reg_snap(scope, global) else {
+        return;
+    };
+    if !has_any {
         return;
     }
+    let seeded_k = priv_key(scope, "diting:reg_seeded_gen");
+    let el_gen = el
+        .get_private(scope, seeded_k)
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(0.0);
+    if el_gen == gen {
+        return;
+    }
+    let now_ep = crate::webidl::core::bootstrap::current_mutation_epoch(scope, global);
+    let gen_v: Local<v8::Value> = v8::Number::new(scope, gen).into();
+    let max_depth = if has_inherited { 32 } else { 1 };
     let mut cur = Some(el);
-    for _ in 0..32 {
+    for _ in 0..max_depth {
         let Some(node) = cur else { break };
+        let node_gen = node
+            .get_private(scope, seeded_k)
+            .and_then(|v| v.number_value(scope))
+            .unwrap_or(0.0);
+        if node_gen == gen {
+            break;
+        }
+        let _ = node.set_private(scope, seeded_k, gen_v);
         if priv_get_obj(scope, node, PRIV_TRANS_BEFORE).is_none() {
             if let Some(nid) = el_nid(scope, node) {
-                for prop in &reg_props {
-                    let arg2 = format!("{prop}|style_only");
-                    let val = crate::layout_host::with_layout_host(scope, |h| {
-                        h.computed_style_prop(nid, &arg2)
-                    })
-                    .unwrap_or_default();
-                    seed_before_prop(scope, global, node, prop, &val);
+                let connected = crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(nid))
+                    .unwrap_or(false);
+                if connected {
+                    let rec = v8::Object::new(scope);
+                    let vals = v8::Object::new(scope);
+                    set_prop(scope, rec, "vals", vals.into());
+                    set_prop(scope, rec, "baseRegSnap", reg_snap.into());
+                    set_prop_f64(scope, rec, "_epoch", now_ep);
+                    if let Some(overrides) = crate::layout_host::with_layout_host(scope, |h| {
+                        h.dom_custom_props_all_for(nid, "|reg_only")
+                    }) {
+                        for (prop, val) in overrides {
+                            let pk = v8_str(scope, &prop);
+                            let vv = v8_str(scope, &val);
+                            let _ = vals.set(scope, pk.into(), vv.into());
+                        }
+                    }
+                    priv_set(scope, node, PRIV_TRANS_BEFORE, rec.into());
+                    if let Some(seeded) = get_or_init_set(scope, global, "diting:trans_seeded_els")
+                    {
+                        let _ = seeded.add(scope, node.into());
+                    }
                 }
             }
+        }
+        if !has_inherited {
+            break;
         }
         cur = get_prop(scope, node, "parentElement")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok());
@@ -159,8 +320,8 @@ pub(crate) fn sync_live_custom_anim_overrides(
     }
     if let Some(el) = el_opt {
         seed_ancestors_registered_props(scope, global, el);
-    }
-    if let Some(seeded) = get_or_init_set(scope, global, "diting:trans_seeded_els") {
+        flush_ancestors_transitions(scope, global, el);
+    } else if let Some(seeded) = get_or_init_set(scope, global, "diting:trans_seeded_els") {
         if seeded.size() > 0 {
             flush_pending_transitions(scope, global, None);
         }

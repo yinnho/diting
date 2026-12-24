@@ -184,6 +184,18 @@ impl RegistrySnapshot {
             .ok()?;
         resolve_initial(&self.0[idx].1, fonts)
     }
+
+    /// Return all registered `@property` entries as `(name, raw_syntax, inherits, resolved_initial)`
+    /// without touching thread-local state.
+    pub fn resolved_entries(&self, fonts: &super::FontCtx) -> Vec<(String, String, bool, String)> {
+        self.0
+            .iter()
+            .map(|(k, p)| {
+                let init = resolve_initial(p, fonts).unwrap_or_default();
+                (k.clone(), p.raw_syntax.clone(), p.inherits, init)
+            })
+            .collect()
+    }
 }
 
 /// Fast single-entry `(raw_syntax, inherits, initial)` lookup for a

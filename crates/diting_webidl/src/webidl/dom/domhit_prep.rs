@@ -124,12 +124,32 @@ webidl_cb!(fn cb_style_load_timer(scope, global, args) -> Option<()> {
                 return None;
             }
             fetch_style_css_urls(scope, global, el);
-            if let Some(owner_doc) = prop_obj(scope, el, "ownerDocument")
-                .or_else(|| prop_obj(scope, global, "document"))
-            {
-                crate::webidl::cssom::fontfaceset_api::trigger_demand_font_loads_for_doc(
-                    scope, global, owner_doc,
-                );
+            let style_mentions_font = get_prop(scope, el, "textContent")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .is_some_and(|s| {
+                    let b = s.as_bytes();
+                    let mut i = 0usize;
+                    while i + 4 <= b.len() {
+                        let Some(rel) = b[i..].iter().position(|&c| c == b'f' || c == b'F') else {
+                            return false;
+                        };
+                        let pos = i + rel;
+                        if pos + 4 <= b.len() && b[pos..pos + 4].eq_ignore_ascii_case(b"font") {
+                            return true;
+                        }
+                        i = pos + 1;
+                    }
+                    false
+                });
+            if style_mentions_font {
+                if let Some(owner_doc) = prop_obj(scope, el, "ownerDocument")
+                    .or_else(|| prop_obj(scope, global, "document"))
+                {
+                    crate::webidl::cssom::fontfaceset_api::trigger_demand_font_loads_for_doc(
+                        scope, global, owner_doc,
+                    );
+                }
             }
         }
         fire_link_event(scope, global, el, if allowed { "load" } else { "error" });

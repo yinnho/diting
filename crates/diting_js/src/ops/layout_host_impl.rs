@@ -665,7 +665,9 @@ impl LayoutStyleHost for JsLayoutStyleHost {
             Some(n) => {
                 RegisteredPropReply::Info(super::dom_style::registered_prop_info_impl(&gs, n))
             }
-            None => RegisteredPropReply::Names(super::dom_style::registered_prop_names_impl(&gs)),
+            None => {
+                RegisteredPropReply::Entries(super::dom_style::registered_prop_entries_impl(&gs))
+            }
         }
     }
 

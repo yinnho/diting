@@ -155,6 +155,46 @@ pub(super) fn dom_custom_props_all_for_impl(
     if !dom.has_node(nid) {
         return Vec::new();
     }
+    if arg2 == "|reg_only" {
+        ensure_sheet_props_parsed(gs, dom);
+        let reg_names: Vec<String> = {
+            let mut names = Vec::new();
+            {
+                let reg_guard = gs.registered_props.borrow();
+                for (name, _, _, _) in reg_guard.iter() {
+                    if !names.iter().any(|s: &String| s == name) {
+                        names.push(name.clone());
+                    }
+                }
+            }
+            let eff = gs.effective_props_snap.borrow();
+            let sheet = gs.sheet_parse_cache.borrow();
+            if let Some(snap) = eff.as_ref().or_else(|| sheet.as_ref().map(|(_, p)| &p.3)) {
+                for name in snap.names() {
+                    if !names.iter().any(|s| s == name) {
+                        names.push(name.to_string());
+                    }
+                }
+            }
+            names
+        };
+        if reg_names.is_empty() {
+            return Vec::new();
+        }
+        return with_style_for_custom_direct(gs, dom, nid, None, |s, _, _| {
+            if s.custom.is_empty() {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            for name in &reg_names {
+                if let Some(v) = s.custom.get(name.as_str()) {
+                    out.push((name.clone(), v.clone()));
+                }
+            }
+            out
+        })
+        .unwrap_or_default();
+    }
     let (pseudo_kind, vp_override) = parse_custom_arg2(arg2);
     with_style_for_custom_direct(gs, dom, nid, vp_override, |s, vp, is_iframe| {
         let (custom_opt, fs) = match pseudo_kind {
@@ -203,6 +243,116 @@ pub(super) fn dom_custom_props_all_for_impl(
     .unwrap_or_default()
 }
 
+#[cfg(feature = "screenshot")]
+fn ensure_sheet_props_parsed(gs: &JsState, dom: &DomTree) {
+    use std::hash::{Hash, Hasher};
+    let env_sig = super::layout_run::sheet_cache::env_signature(gs);
+    let env_hash = {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        env_sig.hash(&mut h);
+        h.finish()
+    };
+    let (ext_len, ext_bytes) = {
+        let ext = gs.ext_sheets.borrow();
+        (ext.len(), ext.values().map(String::len).sum::<usize>())
+    };
+    let sheet_epoch = dom.stylesheet_epoch();
+    let has_shadow = dom.has_shadow_roots();
+    if let Some(prev) = gs.sheet_props_stamp.get() {
+        if prev.sheet_epoch == sheet_epoch
+            && prev.ext_len == ext_len
+            && prev.ext_bytes == ext_bytes
+            && prev.has_shadow == has_shadow
+            && prev.env_hash == env_hash
+            && (!prev.expect_cache || gs.sheet_parse_cache.borrow().is_some())
+        {
+            return;
+        }
+    }
+    if has_shadow {
+        super::layout_run::ensure_styles_needed(gs, dom, dom.layout_epoch(), None);
+        let expect_cache = gs.sheet_parse_cache.borrow().is_some();
+        gs.sheet_props_stamp
+            .set(Some(super::state::SheetPropsStamp {
+                sheet_epoch,
+                ext_len,
+                ext_bytes,
+                has_shadow,
+                env_hash,
+                expect_cache,
+            }));
+        return;
+    }
+    enum SheetPropsAction {
+        Empty,
+        Keep,
+        Store(u64, super::state::ParsedSheets),
+    }
+    let action = {
+        let ext = gs.ext_sheets.borrow();
+        let collected = super::layout_run::sheet_cache::collect_light_sheets(gs, dom, &ext);
+        if collected.pieces.is_empty() {
+            SheetPropsAction::Empty
+        } else {
+            let reg_props_snap = gs.registered_props.borrow().clone();
+            let css_content_hash = super::layout_run::sheet_cache::hash_css_pieces(
+                &collected.pieces,
+                collected.css_bytes,
+            );
+            let light_css_key = super::layout_run::sheet_cache::light_css_cache_key(
+                css_content_hash,
+                collected.css_bytes,
+                &reg_props_snap,
+                &env_sig,
+            );
+            let hit = gs
+                .sheet_parse_cache
+                .borrow()
+                .as_ref()
+                .is_some_and(|(k, _)| *k == light_css_key);
+            if hit {
+                SheetPropsAction::Keep
+            } else {
+                let p = super::layout_run::sheet_cache::parse_css_pieces(
+                    &collected.pieces,
+                    collected.css_bytes,
+                    gs.viewport,
+                    gs.media_type,
+                    &gs.media_overrides,
+                    &env_sig,
+                    &reg_props_snap,
+                );
+                SheetPropsAction::Store(light_css_key, p)
+            }
+        }
+    };
+    let expect_cache = match action {
+        SheetPropsAction::Empty => {
+            *gs.sheet_parse_cache.borrow_mut() = None;
+            *gs.effective_props_snap.borrow_mut() = None;
+            false
+        }
+        SheetPropsAction::Keep => {
+            *gs.effective_props_snap.borrow_mut() = None;
+            true
+        }
+        SheetPropsAction::Store(key, parsed) => {
+            *gs.sheet_parse_cache.borrow_mut() = Some((key, parsed));
+            *gs.effective_props_snap.borrow_mut() = None;
+            true
+        }
+    };
+    gs.sheet_props_stamp
+        .set(Some(super::state::SheetPropsStamp {
+            sheet_epoch,
+            ext_len,
+            ext_bytes,
+            has_shadow,
+            env_hash,
+            expect_cache,
+        }));
+}
+
 pub(super) fn registered_prop_info_impl(
     gs: &JsState,
     name: &str,
@@ -220,8 +370,7 @@ pub(super) fn registered_prop_info_impl(
     #[cfg(feature = "screenshot")]
     {
         if let Some(dom) = gs.dom.as_ref() {
-            let epoch = dom.layout_epoch();
-            super::layout_run::ensure_styles_needed(gs, dom, epoch, None);
+            ensure_sheet_props_parsed(gs, dom);
         }
         let eff = gs.effective_props_snap.borrow();
         let sheet = gs.sheet_parse_cache.borrow();
@@ -236,28 +385,50 @@ pub(super) fn registered_prop_info_impl(
     }
 }
 
-pub(super) fn registered_prop_names_impl(gs: &JsState) -> Vec<String> {
-    let mut out = Vec::new();
+pub(super) fn registered_prop_entries_impl(gs: &JsState) -> Vec<(String, String, bool, String)> {
+    #[cfg(feature = "screenshot")]
+    let fctx = diting_css::FontCtx {
+        own: 16.0,
+        root: 16.0,
+        viewport_w: gs.viewport.0,
+        viewport_h: gs.viewport.1,
+    };
+    #[cfg(not(feature = "screenshot"))]
+    let fctx = diting_css::FontCtx {
+        own: 16.0,
+        root: 16.0,
+        viewport_w: 1920.0,
+        viewport_h: 1000.0,
+    };
+    let mut out: Vec<(String, String, bool, String)> = Vec::new();
     {
         let reg_guard = gs.registered_props.borrow();
-        for (name, _, _, _) in reg_guard.iter() {
-            if !out.iter().any(|s: &String| s == name) {
-                out.push(name.clone());
+        for (name, syn, inh, init) in reg_guard.iter().rev() {
+            if !out.iter().any(|e| e.0 == *name) {
+                let resolved_init =
+                    diting_css::props::initial_for_js_entry(syn, *inh, init.as_deref(), &fctx)
+                        .unwrap_or_default();
+                let syn_s = if syn.is_empty() {
+                    "*".to_string()
+                } else {
+                    syn.clone()
+                };
+                out.push((name.clone(), syn_s, *inh, resolved_init));
             }
         }
     }
     #[cfg(feature = "screenshot")]
     {
         if let Some(dom) = gs.dom.as_ref() {
-            let epoch = dom.layout_epoch();
-            super::layout_run::ensure_styles_needed(gs, dom, epoch, None);
+            ensure_sheet_props_parsed(gs, dom);
         }
         let eff = gs.effective_props_snap.borrow();
         let sheet = gs.sheet_parse_cache.borrow();
         if let Some(snap) = eff.as_ref().or_else(|| sheet.as_ref().map(|(_, p)| &p.3)) {
-            for name in snap.names() {
-                if !out.iter().any(|s| s == name) {
-                    out.push(name.to_string());
+            for (name, syn, inh, init) in snap.resolved_entries(&fctx) {
+                if !out.iter().any(|e| e.0 == name) {
+                    let syn_s = if syn.is_empty() { "*".to_string() } else { syn };
+                    out.push((name, syn_s, inh, init));
                 }
             }
         }

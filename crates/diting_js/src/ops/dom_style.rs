@@ -15,7 +15,7 @@ pub(super) use super::dom_style_custom::{
     dom_custom_prop_for_impl, dom_custom_props_all_for_impl, lookup_registered_initial,
 };
 pub(super) use super::dom_style_custom::{
-    observer_geom_stamp, registered_prop_info_impl, registered_prop_names_impl,
+    observer_geom_stamp, registered_prop_entries_impl, registered_prop_info_impl,
 };
 #[cfg(feature = "screenshot")]
 pub(super) use super::hit_test::hit_test_point_impl;

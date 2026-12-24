@@ -390,12 +390,35 @@ pub(crate) fn demand_load_used_css_fonts(
         sync_ffs_ready_state(scope, global, ffs_st);
         return;
     }
+    // Fast-path: if every CSS-connected `@font-face` is already loading/loaded/error,
+    // skip the expensive DOM + stylesheet `font_used_families` scan completely.
+    let sk = istr(scope, b"status");
+    let mut has_unloaded = false;
+    for i in 0..css_arr.length() {
+        let Some(face_v) = css_arr.get_index(scope, i) else {
+            continue;
+        };
+        let Some(fst) = priv_get_val_obj(scope, face_v, PRIV_FF_ST) else {
+            continue;
+        };
+        let status = fst
+            .get(scope, sk.into())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        if status == "unloaded" {
+            has_unloaded = true;
+            break;
+        }
+    }
+    if !has_unloaded {
+        sync_ffs_ready_state(scope, global, ffs_st);
+        return;
+    }
     let doc_nid = doc_nid_of_ffs(scope, ffs_st);
     let used = crate::layout_host::with_layout_host_ref(scope, |h| h.font_used_families(doc_nid))
         .unwrap_or_default();
     if !used.is_empty() {
         let used_set: std::collections::HashSet<String> = used.into_iter().collect();
-        let sk = istr(scope, b"status");
         let fk = istr(scope, b"family");
         let noop_opt = make_native_fn(scope, cb_ffs_noop, "", 0, None);
         for i in 0..css_arr.length() {

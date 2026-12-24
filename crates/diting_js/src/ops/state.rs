@@ -180,6 +180,19 @@ pub(crate) struct LiveFetchStream {
     pub(crate) cache_meta: Option<StreamCacheMeta>,
 }
 
+/// Stamp memoizing `ensure_sheet_props_parsed` so `@property` metadata lookups
+/// never force a full-DOM style cascade on ordinary DOM mutations.
+#[cfg(feature = "screenshot")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SheetPropsStamp {
+    pub(super) sheet_epoch: u64,
+    pub(super) ext_len: usize,
+    pub(super) ext_bytes: usize,
+    pub(super) has_shadow: bool,
+    pub(super) env_hash: u64,
+    pub(super) expect_cache: bool,
+}
+
 pub struct JsState {
     pub dom: Option<DomTree>,
     /// The document this realm is committed to. The page owns the `Rc` and
@@ -446,6 +459,8 @@ pub struct JsState {
     #[cfg(feature = "screenshot")]
     pub(super) effective_props_snap:
         std::cell::RefCell<Option<diting_css::props::RegistrySnapshot>>,
+    #[cfg(feature = "screenshot")]
+    pub(super) sheet_props_stamp: std::cell::Cell<Option<SheetPropsStamp>>,
     /// Real per-request timings backing
     /// `performance.getEntriesByType('resource')` (#126). Populated by the
     /// navigation pipeline (stylesheet + script fetches); the JS fetch/XHR
@@ -899,6 +914,7 @@ impl JsState {
         self.last_layout_solve_at.set(None);
         *self.sheet_parse_cache.borrow_mut() = None;
         *self.effective_props_snap.borrow_mut() = None;
+        self.sheet_props_stamp.set(None);
         *self.var_rules_cache.borrow_mut() = None;
         self.web_fonts.borrow_mut().clear_parse_caches();
         self.image_decode_cache.clear();
@@ -1103,6 +1119,8 @@ impl JsState {
             shadow_sheet_parse_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
             #[cfg(feature = "screenshot")]
             effective_props_snap: std::cell::RefCell::new(None),
+            #[cfg(feature = "screenshot")]
+            sheet_props_stamp: std::cell::Cell::new(None),
             resource_timings: Rc::new(std::cell::RefCell::new(Vec::new())),
             pending_async_rt: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             codecs: std::cell::RefCell::new(super::compression::CodecRegistry::default()),

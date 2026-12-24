@@ -113,7 +113,7 @@ const MAX_SYNCED_FACES_PER_DOC: usize = 512;
 #[cfg(feature = "screenshot")]
 const MAX_FONT_DOCS: usize = 128;
 #[cfg(feature = "screenshot")]
-const MAX_SHEET_RULES_CACHE: usize = 64;
+const MAX_SHEET_RULES_CACHE: usize = 1024;
 
 impl WebFontRegistry {
     pub(crate) fn new() -> Self {
@@ -333,9 +333,35 @@ fn hash_str(s: &str) -> u64 {
 #[cfg(feature = "screenshot")]
 #[inline]
 fn contains_font_face_ci(css: &str) -> bool {
-    css.as_bytes()
-        .windows(10)
-        .any(|w| w.eq_ignore_ascii_case(b"@font-face"))
+    let bytes = css.as_bytes();
+    let mut i = 0usize;
+    while i + 10 <= bytes.len() {
+        let Some(rel) = bytes[i..].iter().position(|&b| b == b'@') else {
+            return false;
+        };
+        let pos = i + rel;
+        if pos + 10 <= bytes.len() && bytes[pos..pos + 10].eq_ignore_ascii_case(b"@font-face") {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
+}
+
+fn contains_font_keyword_ci(css: &str) -> bool {
+    let bytes = css.as_bytes();
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() {
+        let Some(rel) = bytes[i..].iter().position(|&b| b == b'f' || b == b'F') else {
+            return false;
+        };
+        let pos = i + rel;
+        if pos + 4 <= bytes.len() && bytes[pos..pos + 4].eq_ignore_ascii_case(b"font") {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
 }
 
 #[cfg(feature = "screenshot")]
@@ -703,17 +729,22 @@ fn scan_decl_block_for_families(
 /// Strip `@font-face { ... }` blocks from CSS text so style-rule scanning
 /// inspects only element-targeting rules (not `@font-face` declarations).
 #[cfg(feature = "screenshot")]
-fn strip_font_face_blocks(css: &str) -> String {
+fn strip_font_face_blocks<'a>(css: &'a str) -> Cow<'a, str> {
+    if !contains_font_face_ci(css) {
+        return Cow::Borrowed(css);
+    }
     let bytes = css.as_bytes();
     let mut out = String::with_capacity(css.len());
+    let mut chunk_start = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'@'
-            && bytes
-                .get(i..i + 10)
-                .is_some_and(|w| w.eq_ignore_ascii_case(b"@font-face"))
-        {
-            let mut j = i + 10;
+        let Some(rel) = bytes[i..].iter().position(|&b| b == b'@') else {
+            break;
+        };
+        let pos = i + rel;
+        if pos + 10 <= bytes.len() && bytes[pos..pos + 10].eq_ignore_ascii_case(b"@font-face") {
+            out.push_str(&css[chunk_start..pos]);
+            let mut j = pos + 10;
             while j < bytes.len() && bytes[j] != b'{' {
                 j += 1;
             }
@@ -732,14 +763,16 @@ fn strip_font_face_blocks(css: &str) -> String {
                     j += 1;
                 }
             }
+            chunk_start = j;
             i = j;
-            continue;
+        } else {
+            i = pos + 1;
         }
-        let ch = css[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
     }
-    out
+    if chunk_start < css.len() {
+        out.push_str(&css[chunk_start..]);
+    }
+    Cow::Owned(out)
 }
 
 /// Return lowercased `@font-face` family names that are actually referenced by
@@ -821,8 +854,11 @@ pub(crate) fn collect_used_font_families(gs: &JsState, dom: &DomTree, doc_nid: u
         let ext = gs.ext_sheets.borrow();
         let sheets = collect_doc_sheets(gs, dom, doc_nid, &ext);
         for (_, _, css_text, _) in sheets {
+            if !contains_font_keyword_ci(&css_text) {
+                continue;
+            }
             let stripped = strip_font_face_blocks(&css_text);
-            let mut rest = stripped.as_str();
+            let mut rest = stripped.as_ref();
             while let Some((head, after_open)) = rest.split_once('{') {
                 let Some((body, tail)) = after_open.split_once('}') else {
                     break;
@@ -946,7 +982,12 @@ pub(crate) fn collect_css_demand_resources(
             continue;
         }
         let base_parsed = Url::parse(&base_url).ok();
-        let cleaned = diting_css::strip_css_comments(&strip_font_face_blocks(&css_text));
+        let stripped = strip_font_face_blocks(&css_text);
+        let cleaned: Cow<'_, str> = if stripped.contains("/*") {
+            Cow::Owned(diting_css::strip_css_comments(&stripped))
+        } else {
+            stripped
+        };
         // Walk leaf rule blocks (skipping wrapper `@media`/`@supports`/`@layer`
         // preludes so nested rules inside at-rules are scanned cleanly).
         let mut cur = 0usize;
@@ -1472,5 +1513,38 @@ mod tests {
         assert!(gs.web_fonts.borrow().has_parse_caches());
         gs.release_layout_quiet();
         assert!(!gs.web_fonts.borrow().has_parse_caches());
+    }
+
+    #[test]
+    fn strip_font_face_blocks_borrows_when_absent_and_strips_mixed_case_utf8() {
+        let plain = ".p-button { color: red; content: '你好'; }";
+        let borrowed = strip_font_face_blocks(plain);
+        assert!(matches!(borrowed, Cow::Borrowed(_)));
+        assert_eq!(borrowed.as_ref(), plain);
+
+        let mixed = "/* 头部 */ @Font-Face { font-family: 'A'; src: url(a.woff2); } .x { font-family: 'A'; }";
+        assert!(contains_font_face_ci(mixed));
+        let stripped = strip_font_face_blocks(mixed);
+        assert!(matches!(stripped, Cow::Owned(_)));
+        assert_eq!(stripped.as_ref(), "/* 头部 */  .x { font-family: 'A'; }");
+    }
+
+    #[test]
+    fn sheet_rules_cache_handles_128_dynamic_style_sheets_without_thrashing() {
+        let mut reg = WebFontRegistry::new();
+        let sheets: Vec<String> = (0..128)
+            .map(|i| format!(".c-{i} {{ padding: {i}px; color: #333; }}"))
+            .collect();
+        for pass in 0..2 {
+            for css in &sheets {
+                let h = hash_str(css);
+                let res = reg.parse_sheet_cached(css, h, "https://example.test/", 42);
+                assert!(res.is_empty(), "pass {pass}");
+            }
+        }
+        assert_eq!(
+            reg.sheet_parse_misses, 128,
+            "128 stylesheets must stay resident across passes without FIFO thrashing"
+        );
     }
 }

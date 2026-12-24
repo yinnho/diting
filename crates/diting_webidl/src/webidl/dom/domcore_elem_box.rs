@@ -971,11 +971,10 @@ fn offset_parent_native<'s>(
             .map(|cs| cs_prop(scope, cs, "display"))
             .unwrap_or_default();
         if disp != "contents" {
-            let is_fixed_cb = super::domcore_elem_scroll::promises::establishes_fixed_cb_full(
-                scope, global, anc, cs_opt,
-            );
             if el_is_fixed {
-                if is_fixed_cb {
+                if super::domcore_elem_scroll::promises::establishes_fixed_cb_full(
+                    scope, global, anc, cs_opt,
+                ) {
                     return Some(anc);
                 }
             } else {
@@ -985,7 +984,12 @@ fn offset_parent_native<'s>(
                 let anc_pos = cs_opt
                     .map(|cs| cs_prop(scope, cs, "position"))
                     .unwrap_or_else(|| "static".to_string());
-                if (!anc_pos.is_empty() && anc_pos != "static") || is_fixed_cb {
+                if !anc_pos.is_empty() && anc_pos != "static" {
+                    return Some(anc);
+                }
+                if super::domcore_elem_scroll::promises::establishes_fixed_cb_full(
+                    scope, global, anc, cs_opt,
+                ) {
                     return Some(anc);
                 }
                 if el_is_static {

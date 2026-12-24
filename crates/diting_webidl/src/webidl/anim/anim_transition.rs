@@ -83,11 +83,56 @@ pub(crate) fn on_computed_style_flush(
     if IN_TRANS_STYLE_PROBE.with(|c| c.get()) {
         return;
     }
+    if !has_any_anim_or_transition_source(scope, global) {
+        return;
+    }
     if prop_i32(scope, el, "nodeType") != Some(1) || !node_in_document(scope, global, el.into()) {
         return;
     }
     IN_TRANS_STYLE_PROBE.with(|c| c.set(true));
     let _guard = TransProbeGuard;
+    let connected_nid = crate::dom_wrapper::dom_node_nid(scope, el)
+        .filter(|&n| n >= 0)
+        .filter(|&n| {
+            crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(n)).unwrap_or(false)
+        });
+    if let Some(nid) = connected_nid {
+        if priv_get_obj(scope, el, PRIV_TRANS_LAST).is_none() {
+            if let Some(vals) = with_layout_host(scope, |h| {
+                [
+                    h.computed_style_prop(nid, "opacity|style_only"),
+                    h.computed_style_prop(nid, "color|style_only"),
+                    h.computed_style_prop(nid, "background-color|style_only"),
+                    h.computed_style_prop(nid, "transform|style_only"),
+                ]
+            }) {
+                let snap_obj = v8::Object::new(scope);
+                let defaults = ["1", "rgb(0, 0, 0)", "rgba(0, 0, 0, 0)", "none"];
+                for ((&p, v), &def) in TRANS_WATCHED.iter().zip(vals.iter()).zip(defaults.iter()) {
+                    set_prop_str(
+                        scope,
+                        snap_obj,
+                        p,
+                        if v.is_empty() { def } else { v.as_str() },
+                    );
+                }
+                priv_set(scope, el, PRIV_TRANS_LAST, snap_obj.into());
+                return;
+            }
+        } else if let Some(dur) = with_layout_host(scope, |h| {
+            h.computed_style_prop(nid, "transition-duration|style_only")
+        }) {
+            if !dur.is_empty() && dur != "0s" && dur.split(',').any(|d| css_seconds(d) > 0.0) {
+                let _ = call_global(scope, global, "_scheduleTransitionCheck", &[el.into()]);
+            }
+            return;
+        }
+    }
+    // Fallback for iframe / detached / hostless realms: read through `cs`
+    // while suppressing custom-property transition flush/seeding so internal
+    // probes never trigger `sync_live_custom_anim_overrides`.
+    let was_flush = super::anim_interp::is_in_flush(scope, global);
+    super::anim_interp::set_in_flush(scope, global, true);
     if priv_get_obj(scope, el, PRIV_TRANS_LAST).is_none() {
         let snap_obj = v8::Object::new(scope);
         for &p in &TRANS_WATCHED {
@@ -99,6 +144,7 @@ pub(crate) fn on_computed_style_flush(
             set_prop_str(scope, snap_obj, p, &v);
         }
         priv_set(scope, el, PRIV_TRANS_LAST, snap_obj.into());
+        super::anim_interp::set_in_flush(scope, global, was_flush);
         return;
     }
     let dk = v8_str(scope, "transition-duration");
@@ -106,7 +152,8 @@ pub(crate) fn on_computed_style_flush(
         .filter(|v| !v.is_null_or_undefined())
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    if !dur.is_empty() && dur.split(',').any(|d| css_seconds(d) > 0.0) {
+    super::anim_interp::set_in_flush(scope, global, was_flush);
+    if !dur.is_empty() && dur != "0s" && dur.split(',').any(|d| css_seconds(d) > 0.0) {
         let _ = call_global(scope, global, "_scheduleTransitionCheck", &[el.into()]);
     }
 }

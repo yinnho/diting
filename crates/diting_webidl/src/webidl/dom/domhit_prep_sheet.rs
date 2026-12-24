@@ -253,11 +253,24 @@ webidl_cb!(pub(super) fn cb_sheet_fetch_settled(scope, global, args) -> Option<(
             if let Some(map) = prop_obj(scope, global, "_extSheetsMap") {
                 map.set(scope, abs_v.into(), body);
             }
-            if body_s
-                .as_bytes()
-                .windows(10)
-                .any(|w| w.eq_ignore_ascii_case(b"@font-face"))
-            {
+            let has_font_face = {
+                let b = body_s.as_bytes();
+                let mut i = 0usize;
+                let mut found = false;
+                while i + 10 <= b.len() {
+                    let Some(rel) = b[i..].iter().position(|&c| c == b'@') else {
+                        break;
+                    };
+                    let pos = i + rel;
+                    if pos + 10 <= b.len() && b[pos..pos + 10].eq_ignore_ascii_case(b"@font-face") {
+                        found = true;
+                        break;
+                    }
+                    i = pos + 1;
+                }
+                found
+            };
+            if has_font_face {
                 if let Some(owner_doc) = prop_obj(scope, link, "ownerDocument")
                     .or_else(|| prop_obj(scope, global, "document"))
                 {

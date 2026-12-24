@@ -754,3 +754,112 @@ async fn waapi_transform_computed_style_matrix_and_bezier_parity() {
     );
     assert_eq!(res["customTf"], "rotate(45deg)");
 }
+
+#[cfg(feature = "screenshot")]
+#[tokio::test(flavor = "current_thread")]
+async fn cssom_many_at_property_and_offset_parent_skip_quadratic_paths() {
+    let mut style_tags = String::new();
+    let mut at_props = String::new();
+    for i in 0..48 {
+        at_props.push_str(&format!(
+            "@property --tw-p{i} {{ syntax: \"*\"; inherits: false; initial-value: 0; }}\n"
+        ));
+    }
+    style_tags.push_str(&format!("<style>{at_props}</style>"));
+    for s in 0..40 {
+        let mut rules = String::new();
+        for r in 0..30 {
+            rules.push_str(&format!(".c{s}_{r} {{ opacity: 1; }}\n"));
+        }
+        style_tags.push_str(&format!("<style>{rules}</style>"));
+    }
+    let html = format!(
+        r#"<!doctype html><html><head>{style_tags}
+        <style>
+          #cb-contain {{ contain: layout; }}
+          #cb-preserve {{ transform-style: preserve-3d; }}
+          #fixed-a, #fixed-b {{ position: fixed; }}
+          #parent-inh {{ display: block; }}
+          #child-inh {{ margin-left: var(--inh-len); }}
+        </style></head>
+        <body>
+          <div id="cb-contain"><div><div id="fixed-a">A</div></div></div>
+          <div id="cb-preserve"><div><div id="fixed-b">B</div></div></div>
+          <div id="parent-inh"><div id="child-inh">C</div></div>
+          <div id="host"></div>
+          <div id="trans-all-target"></div>
+        </body></html>"#
+    );
+    let mut rt = setup_runtime(&html);
+    let script = r#"async () => {
+        const t0 = performance.now();
+        // 1. offsetParent must honor contain:layout and transform-style:preserve-3d
+        //    via LayoutStyleHost without crawling JS styleSheets.
+        const opContain = document.getElementById('fixed-a').offsetParent?.id ?? null;
+        const opPreserve = document.getElementById('fixed-b').offsetParent?.id ?? null;
+
+        // 2. Repeated DOM mutations + getComputedStyle + offsetParent under 48 @property
+        //    and 40 <style> tags must stay fast and never trip quadratic scans.
+        const host = document.getElementById('host');
+        for (let i = 0; i < 40; i++) {
+            const d = document.createElement('div');
+            d.className = 'c0_1';
+            host.appendChild(d);
+            void getComputedStyle(d).position;
+            void d.offsetParent;
+        }
+        const elapsedMs = performance.now() - t0;
+
+        // 3. Inherited registered property transition still reflects on child margin-left.
+        CSS.registerProperty({
+            name: '--inh-len',
+            syntax: '<length>',
+            inherits: true,
+            initialValue: '100px',
+        });
+        const parentInh = document.getElementById('parent-inh');
+        const childInh = document.getElementById('child-inh');
+        const mlBefore = getComputedStyle(childInh).marginLeft;
+        parentInh.style.transition = '--inh-len 1s -500ms linear';
+        parentInh.style.setProperty('--inh-len', '200px');
+        const mlMid = getComputedStyle(childInh).marginLeft;
+
+        // 4. transition-property: all on a registered custom property must NOT fire a
+        //    spurious "color" transition event (regression for on_computed_style_flush).
+        CSS.registerProperty({
+            name: '--all-len',
+            syntax: '<length>',
+            inherits: false,
+            initialValue: '10px',
+        });
+        const target = document.getElementById('trans-all-target');
+        const evProps = [];
+        target.addEventListener('transitionrun', (e) => evProps.push(e.propertyName));
+        const initVal = getComputedStyle(target).getPropertyValue('--all-len');
+        target.style.transition = 'all 1s -500ms linear';
+        target.style.setProperty('--all-len', '30px');
+        const midVal = getComputedStyle(target).getPropertyValue('--all-len');
+        await Promise.resolve();
+        await new Promise((r) => setTimeout(r, 20));
+
+        return { opContain, opPreserve, elapsedMs, mlBefore, mlMid, initVal, midVal, evProps };
+    }"#;
+    let res = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap()
+        .value
+        .unwrap();
+    assert_eq!(res["opContain"], "cb-contain");
+    assert_eq!(res["opPreserve"], "cb-preserve");
+    assert_eq!(res["mlBefore"], "100px");
+    assert_eq!(res["mlMid"], "150px");
+    assert_eq!(res["initVal"], "10px");
+    assert_eq!(res["midVal"], "20px");
+    assert_eq!(res["evProps"], serde_json::json!(["--all-len"]));
+    let elapsed_ms = res["elapsedMs"].as_f64().unwrap();
+    assert!(
+        elapsed_ms < 2500.0,
+        "48 @property + 40 style sheets x 40 mutations took too long: {elapsed_ms:.1}ms"
+    );
+}

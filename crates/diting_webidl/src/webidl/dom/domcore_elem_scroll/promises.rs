@@ -324,15 +324,68 @@ fn cs_get_prop(scope: &mut v8::PinScope<'_, '_>, cs: Local<'_, v8::Object>, prop
         .unwrap_or_default()
 }
 
+fn fixed_cb_contain_matches(contain: &str) -> bool {
+    contain
+        .split_whitespace()
+        .any(|t| matches!(t, "paint" | "layout" | "strict" | "content"))
+}
+
+fn fixed_cb_will_change_matches(wc: &str) -> bool {
+    wc.split(|c: char| c == ',' || c.is_whitespace()).any(|t| {
+        matches!(
+            t,
+            "transform"
+                | "perspective"
+                | "filter"
+                | "backdrop-filter"
+                | "contain"
+                | "transform-style"
+        )
+    })
+}
+
 /// True if `el` establishes a containing block for `position: fixed` descendants.
-/// Checks both `getComputedStyle` and stylesheet-rule fallback for `contain` /
-/// `transform-style` (which aren't serialized by the engine's computed-style JSON).
+/// Uses direct Rust `ComputedStyle` reads for connected main-document elements
+/// (all 7 properties are modeled in `diting_css` / `cssom_value`), falling back
+/// to `cs_opt` and only crawling JS `styleSheets` when neither provides a value
+/// (hostless standalone realms).
 pub(crate) fn establishes_fixed_cb_full(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
     cs_opt: Option<Local<'_, v8::Object>>,
 ) -> bool {
+    let connected_nid = crate::dom_wrapper::dom_node_nid(scope, el)
+        .filter(|&n| n >= 0)
+        .filter(|&n| {
+            crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(n)).unwrap_or(false)
+        });
+    if let Some(nid) = connected_nid {
+        if let Some(res) = crate::layout_host::with_layout_host(scope, |h| {
+            for prop in [
+                "transform|style_only",
+                "perspective|style_only",
+                "filter|style_only",
+                "backdrop-filter|style_only",
+            ] {
+                let v = h.computed_style_prop(nid, prop);
+                if !v.is_empty() && v != "none" {
+                    return true;
+                }
+            }
+            if h.computed_style_prop(nid, "transform-style|style_only") == "preserve-3d" {
+                return true;
+            }
+            if fixed_cb_contain_matches(&h.computed_style_prop(nid, "contain|style_only")) {
+                return true;
+            }
+            fixed_cb_will_change_matches(&h.computed_style_prop(nid, "will-change|style_only"))
+        }) {
+            return res;
+        }
+    }
+    let mut have_contain = false;
+    let mut have_ts = false;
     if let Some(cs) = cs_opt {
         for prop in ["transform", "perspective", "filter", "backdrop-filter"] {
             let v = cs_get_prop(scope, cs, prop);
@@ -341,40 +394,37 @@ pub(crate) fn establishes_fixed_cb_full(
             }
         }
         let ts = cs_get_prop(scope, cs, "transform-style");
+        if !ts.is_empty() {
+            have_ts = true;
+            if ts == "preserve-3d" {
+                return true;
+            }
+        }
+        let contain = cs_get_prop(scope, cs, "contain");
+        if !contain.is_empty() {
+            have_contain = true;
+            if fixed_cb_contain_matches(&contain) {
+                return true;
+            }
+        }
+        let wc = cs_get_prop(scope, cs, "will-change");
+        if fixed_cb_will_change_matches(&wc) {
+            return true;
+        }
+    }
+    if !have_contain {
+        let contain = scan_elem_css_prop(scope, global, el, "contain");
+        if fixed_cb_contain_matches(&contain) {
+            return true;
+        }
+    }
+    if !have_ts {
+        let ts = scan_elem_css_prop(scope, global, el, "transform-style");
         if ts == "preserve-3d" {
             return true;
         }
-        let contain = cs_get_prop(scope, cs, "contain");
-        if contain
-            .split_whitespace()
-            .any(|t| matches!(t, "paint" | "layout" | "strict" | "content"))
-        {
-            return true;
-        }
-        let wc = cs_get_prop(scope, cs, "will-change");
-        if wc.split(|c: char| c == ',' || c.is_whitespace()).any(|t| {
-            matches!(
-                t,
-                "transform"
-                    | "perspective"
-                    | "filter"
-                    | "backdrop-filter"
-                    | "contain"
-                    | "transform-style"
-            )
-        }) {
-            return true;
-        }
     }
-    let contain = scan_elem_css_prop(scope, global, el, "contain");
-    if contain
-        .split_whitespace()
-        .any(|t| matches!(t, "paint" | "layout" | "strict" | "content"))
-    {
-        return true;
-    }
-    let ts = scan_elem_css_prop(scope, global, el, "transform-style");
-    ts == "preserve-3d"
+    false
 }
 
 pub(super) fn has_smooth_scroll_behavior_elem(
@@ -382,20 +432,35 @@ pub(super) fn has_smooth_scroll_behavior_elem(
     global: Local<'_, v8::Object>,
     styled_el: Local<'_, v8::Object>,
 ) -> bool {
+    let connected_nid = crate::dom_wrapper::dom_node_nid(scope, styled_el)
+        .filter(|&n| n >= 0)
+        .filter(|&n| {
+            crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(n)).unwrap_or(false)
+        });
+    if let Some(nid) = connected_nid {
+        if let Some(sb) = crate::layout_host::with_layout_host(scope, |h| {
+            h.computed_style_prop(nid, "scroll-behavior|style_only")
+        }) {
+            if !sb.is_empty() {
+                return sb.eq_ignore_ascii_case("smooth");
+            }
+        }
+    }
     let own_win = get_prop(scope, styled_el, "ownerDocument")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|d| get_prop(scope, d, "defaultView"))
         .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    let cs_smooth = {
+    let cs_val = {
         v8::tc_scope!(let tc, scope);
         let cs = own_win
             .and_then(|w| call_method(tc, w, "getComputedStyle", &[styled_el.into()]))
             .or_else(|| call_global(tc, global, "getComputedStyle", &[styled_el.into()]));
         cs.and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .is_some_and(|cs| cs_str(tc, cs, "scrollBehavior") == "smooth")
+            .map(|cs| cs_str(tc, cs, "scrollBehavior"))
+            .unwrap_or_default()
     };
-    if cs_smooth {
-        return true;
+    if !cs_val.is_empty() {
+        return cs_val.eq_ignore_ascii_case("smooth");
     }
     scan_elem_css_prop(scope, global, styled_el, "scroll-behavior").eq_ignore_ascii_case("smooth")
 }
