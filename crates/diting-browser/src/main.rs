@@ -61,6 +61,7 @@ mod sanitize;
 mod search;
 mod server;
 mod session;
+mod setup_cli;
 mod store;
 // Session verdict (决策层 v1): the code-only fact sheet that answers
 // "where did this session land" — challenge/captcha/login/empty/landed/
@@ -340,10 +341,12 @@ diting — agent-owned browser & information engine (HTTP / CDP / MCP)
 USAGE:
     diting [FLAGS]
     diting mcp [FLAGS]
+    diting setup <CLIENT> [FLAGS]
     diting doctor
 
 SUBCOMMANDS:
     mcp                       run built-in Model Context Protocol (MCP) JSON-RPC 2.0 stdio server
+    setup                     configure Claude Code, Cursor, OpenCode, Windsurf, VS Code, or Codex
     doctor                    diagnose this box (env knobs, net, fonts), then exit
 
 FLAGS:
@@ -392,6 +395,16 @@ async fn main() -> anyhow::Result<()> {
     // CLI subcommands exit before the server boots — doctor especially must
     // not pay the V8 warmup below (self-hosters run it to debug a box that
     // may not even reach the network).
+
+    // CLI face: `diting setup` configures MCP clients and exits before V8 or
+    // global `--help` handling so `diting setup --help` prints setup usage.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "setup subcommand exits with its CLI status code"
+    )]
+    if args.get(1).map(String::as_str) == Some("setup") {
+        std::process::exit(setup_cli::run(&args[2..]));
+    }
 
     // Metadata flags exit before anything boots — before #98 these were
     // silently ignored and `diting --version` left a listening engine

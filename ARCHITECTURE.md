@@ -141,6 +141,7 @@ The protocol faces are:
 - `crates/diting-browser/src/webdriver.rs` and `crates/diting-browser/src/webdriver/`
 - `crates/diting-browser/src/mcp.rs`
 - `crates/diting-browser/src/doctor_cli.rs`
+- `crates/diting-browser/src/setup_cli.rs`
 - `crates/diting-browser/src/cdp/`
 - thin assembly in `crates/diting-browser/src/main.rs`
 
