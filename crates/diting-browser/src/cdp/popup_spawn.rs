@@ -31,6 +31,7 @@ pub(super) async fn open_popup_target(
         context_cache,
         context_origin_ctx,
         context_proxy,
+        context_proxy_bypass,
         inherit_ignore_cert,
     )) = ({
         let mut guard = hub.lock().await;
@@ -50,6 +51,7 @@ pub(super) async fn open_popup_target(
             let (jar, cache, origin_ctx, proxy) = guard
                 .contexts
                 .ensure_resources(&ctx, ctx == super::CONTEXT_ID);
+            let proxy_bypass = guard.contexts.proxy_bypass_list(&ctx);
             Some((
                 slot_guard,
                 owner,
@@ -59,6 +61,7 @@ pub(super) async fn open_popup_target(
                 cache,
                 origin_ctx,
                 proxy,
+                proxy_bypass,
                 hub_ignore_cert || opener_ignore_cert,
             ))
         })
@@ -82,6 +85,7 @@ pub(super) async fn open_popup_target(
             Some(context_origin_ctx),
             Some(storage_partition),
             context_proxy,
+            context_proxy_bypass,
         )
     };
     let mut engine_guard = super::hub::EngineSessionDropGuard::new(engine.clone());

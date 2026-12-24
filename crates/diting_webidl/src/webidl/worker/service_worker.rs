@@ -533,10 +533,27 @@ pub(crate) fn make_worker_sw_container<'s>(
     let proto = proto_or_et(scope, global, "ServiceWorkerContainer");
     let swc = v8::Object::with_prototype_and_properties(scope, proto, &[], &[]);
     let nv = v8::null(scope);
-    def_own_val(scope, swc, "controller", nv.into(), true);
-    def_own_val(scope, swc, "oncontrollerchange", nv.into(), true);
-    def_own_val(scope, swc, "onmessage", nv.into(), true);
-    def_own_val(scope, swc, "onmessageerror", nv.into(), true);
+    let slot = crate::webidl::core::runtime_shims::ensure_lift_slot(scope, swc);
+    // Keep `controller` and `on*` event-handler attributes off `swc` as own data
+    // properties when `ServiceWorkerContainer.prototype` already defines accessor
+    // slots (demoted by `apply_demote_own`), otherwise `is_handler_slot` rejects
+    // the shadowed own data property and `frame.contentWindow.navigator.serviceWorker.onmessage`
+    // never fires during `dispatchEvent`.
+    let has_proto_acc = as_obj(proto).is_some_and(|p| {
+        let mk = v8_str(scope, "onmessage");
+        p.has_own_property(scope, mk.into()).unwrap_or(false)
+    });
+    for name in [
+        "controller",
+        "oncontrollerchange",
+        "onmessage",
+        "onmessageerror",
+    ] {
+        set_prop(scope, slot, name, nv.into());
+        if !has_proto_acc {
+            def_own_val(scope, swc, name, nv.into(), true);
+        }
+    }
     let f_reg = mk_ctx_fn(scope, cb_worker_swc_method, "register", 1, 0, surf.into());
     let f_get = mk_ctx_fn(
         scope,

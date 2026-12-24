@@ -98,7 +98,8 @@ pub(super) async fn finalize_fetch_walk_response(
             let status = r.status().as_u16();
             let mut meta = diting_net::extract_wire_response_meta(r);
             meta.first_interim_response_at = live_first_interim_at;
-            let headers = diting_net::collect_response_headers(r.headers());
+            let headers =
+                diting_net::collect_response_headers_with_ext(r.headers(), r.extensions());
             (status, headers, meta, None, false, false)
         }
         OpFetchOutcome::Buffered(r, meta, already_dec) => {
@@ -136,15 +137,37 @@ pub(super) async fn finalize_fetch_walk_response(
             )
         }
     };
+    let build_store_req_headers =
+        |base_headers: &HashMap<String, String>| -> HashMap<String, String> {
+            let mut out = base_headers.clone();
+            let eff_origin = if tainted_origin {
+                "null"
+            } else {
+                page_origin.as_str()
+            };
+            let is_xo = cors_tainted
+                || url::Url::parse(&current_url)
+                    .ok()
+                    .is_some_and(|u| u.origin().ascii_serialization() != page_origin);
+            if !mode.eq_ignore_ascii_case("no-cors")
+                && is_xo
+                && !eff_origin.is_empty()
+                && !out.keys().any(|k| k.eq_ignore_ascii_case("origin"))
+            {
+                out.insert("Origin".to_string(), eff_origin.to_string());
+            }
+            out
+        };
     if status == 304 {
         if let Some(base) = revalidate_entry.take() {
+            let store_req_headers = build_store_req_headers(&custom_headers);
             let merged = deps.http_cache.merge_304_fetch(
                 &page_origin,
                 &current_url,
                 final_cookie_fp,
                 &base,
                 &resp_headers,
-                &custom_headers,
+                &store_req_headers,
                 tao_passed,
                 &wire_meta.next_hop_protocol,
             );
@@ -341,7 +364,7 @@ pub(super) async fn finalize_fetch_walk_response(
                     cookie_fp: final_cookie_fp,
                     effective_mode: eff_cache_mode.clone(),
                     status_text: wire_meta.status_text.clone().unwrap_or_default(),
-                    req_headers: custom_headers.clone(),
+                    req_headers: build_store_req_headers(&custom_headers),
                     content_encoding: content_encoding.clone(),
                     tao_passed,
                     next_hop_protocol: wire_meta.next_hop_protocol.clone(),
@@ -469,25 +492,7 @@ pub(super) async fn finalize_fetch_walk_response(
         && !manual_redirect_hit
         && deps.intercept_tx.is_none()
     {
-        let mut store_req_headers = custom_headers.clone();
-        let eff_origin = if tainted_origin {
-            "null"
-        } else {
-            page_origin.as_str()
-        };
-        let is_xo = cors_tainted
-            || url::Url::parse(&current_url)
-                .ok()
-                .is_some_and(|u| u.origin().ascii_serialization() != page_origin);
-        if !mode.eq_ignore_ascii_case("no-cors")
-            && is_xo
-            && !eff_origin.is_empty()
-            && !store_req_headers
-                .keys()
-                .any(|k| k.eq_ignore_ascii_case("origin"))
-        {
-            store_req_headers.insert("Origin".to_string(), eff_origin.to_string());
-        }
+        let store_req_headers = build_store_req_headers(&custom_headers);
         deps.http_cache.store_fetch(FetchCacheStore {
             origin: &page_origin,
             url: &current_url,

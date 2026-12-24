@@ -52,6 +52,25 @@ pub use site::{
 pub fn collect_response_headers(
     headers: &diting_wire::header::HeaderMap,
 ) -> std::collections::HashMap<String, String> {
+    collect_response_headers_inner(headers, None)
+}
+
+/// Like [`collect_response_headers`], additionally merging any HTTP/1.1
+/// `RawExtraResponseHeaders` (Fetch-valid non-framing headers with CTL bytes).
+pub fn collect_response_headers_with_ext(
+    headers: &diting_wire::header::HeaderMap,
+    extensions: &diting_wire::Extensions,
+) -> std::collections::HashMap<String, String> {
+    collect_response_headers_inner(
+        headers,
+        extensions.get::<diting_wire::RawExtraResponseHeaders>(),
+    )
+}
+
+fn collect_response_headers_inner(
+    headers: &diting_wire::header::HeaderMap,
+    raw_extra: Option<&diting_wire::RawExtraResponseHeaders>,
+) -> std::collections::HashMap<String, String> {
     use std::collections::HashMap;
 
     let mut grouped: HashMap<String, Vec<String>> = HashMap::new();
@@ -72,6 +91,19 @@ pub fn collect_response_headers(
             .entry(name.as_str().to_string())
             .or_default()
             .push(val_str);
+    }
+    if let Some(extra) = raw_extra {
+        let mut inserted_for_name: HashMap<String, usize> = HashMap::new();
+        for (prior_count, raw_name, raw_val) in &extra.0 {
+            let name = String::from_utf8_lossy(raw_name).to_ascii_lowercase();
+            let raw_str: String = raw_val.iter().map(|&b| char::from(b)).collect();
+            let val_str = raw_str.trim_matches(|c| c == ' ' || c == '\t').to_string();
+            let prior_extra = inserted_for_name.entry(name.clone()).or_insert(0);
+            let entry = grouped.entry(name).or_default();
+            let pos = (*prior_count + *prior_extra).min(entry.len());
+            entry.insert(pos, val_str);
+            *prior_extra += 1;
+        }
     }
     grouped
         .into_iter()
@@ -316,6 +348,45 @@ mod collect_headers_tests {
             collected.get("x-custom-header").map(String::as_str),
             Some("v")
         );
+    }
+
+    #[test]
+    fn raw_extra_response_headers_preserve_wire_order_on_combine() {
+        let h = map(&[
+            ("heya", ""),
+            ("heya", "1"),
+            ("heya", ""),
+            ("heya", ""),
+            ("heya", "2"),
+        ]);
+        let mut ext = diting_wire::Extensions::new();
+        ext.insert(diting_wire::RawExtraResponseHeaders(vec![(
+            1,
+            b"heya".as_slice().into(),
+            b"\x0b\x0c".as_slice().into(),
+        )]));
+        let collected = super::collect_response_headers_with_ext(&h, &ext);
+        assert_eq!(
+            collected.get("heya").map(String::as_str),
+            Some(", \x0b\x0c, 1, , , 2")
+        );
+    }
+
+    #[test]
+    fn proxy_bypassed_matches_exact_wildcard_dot_and_local_rules() {
+        use crate::client::routing::proxy_bypassed;
+        let rules = "web-platform.test,*.web-platform.test,127.0.0.1,localhost";
+        assert!(proxy_bypassed("http://web-platform.test:8000/a", rules));
+        assert!(proxy_bypassed(
+            "https://www.web-platform.test:8443/b",
+            rules
+        ));
+        assert!(proxy_bypassed("http://127.0.0.1:8000/", rules));
+        assert!(proxy_bypassed("http://localhost:8000/", rules));
+        assert!(!proxy_bypassed("ws://bad-port-9001.wpt:9001/x", rules));
+        assert!(!proxy_bypassed("http://example.com/", rules));
+        assert!(proxy_bypassed("http://intranet/", "<local>"));
+        assert!(!proxy_bypassed("http://example.com/", "<local>"));
     }
 }
 

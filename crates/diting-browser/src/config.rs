@@ -94,6 +94,8 @@ pub(crate) fn eager_restore_mode() -> EagerRestoreMode {
 pub struct BrowserConfig {
     /// Proxy URL (e.g., "socks5://127.0.0.1:1080")
     pub proxy: Option<String>,
+    /// Optional CDP `proxyBypassList` (comma/semicolon-separated host rules)
+    pub proxy_bypass_list: Option<String>,
     /// Enable stealth mode (fingerprint spoofing)
     pub stealth: bool,
     /// Custom User-Agent string

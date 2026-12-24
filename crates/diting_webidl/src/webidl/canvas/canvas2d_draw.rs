@@ -16,8 +16,8 @@ use super::canvas_api::PRIV_C2D_ATTR;
 use super::canvas_font::PRIV_C2D_FONT;
 use crate::webidl::core::convert::{throw_dom_exception, throw_type_error};
 use crate::webidl::core::v8_util::{
-    as_obj, priv_get, priv_get_obj, priv_set, prop_arr, prop_f64, prop_fn, prop_i32, prop_obj,
-    prop_str_lossy, set_prop_f64, webidl_cb,
+    as_obj, priv_get, priv_get_obj, priv_set, prop_arr, prop_bool, prop_f64, prop_fn, prop_i32,
+    prop_obj, prop_str_lossy, set_prop_bool, set_prop_f64, webidl_cb,
 };
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::make_native_fn;
@@ -397,6 +397,14 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
         }
         3 => {
             // getImageData(x, y, rw, rh)
+            if prop_bool(scope, st, "tainted") {
+                throw_dom_exception(
+                    scope,
+                    "Failed to execute 'getImageData' on 'CanvasRenderingContext2D': The canvas has been tainted by cross-origin data.",
+                    "SecurityError",
+                );
+                return None;
+            }
             let (Some(xf), Some(yf), Some(wf), Some(hf)) = (
                 args.get(0).number_value(scope),
                 args.get(1).number_value(scope),
@@ -526,6 +534,20 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
         6 => {
             // drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh)
             let img = as_obj(args.get(0))?;
+            let src_img_tainted = crate::webidl::core::v8_util::priv_get(
+                scope,
+                img,
+                crate::webidl::html::htmlelem_img_win::PRIV_IMG_STATE,
+            )
+            .and_then(as_obj)
+            .is_some_and(|ist| prop_bool(scope, ist, "tainted"));
+            let src_canvas_tainted = prop_obj(scope, img, "_ctx")
+                .and_then(|ctx| c2d_state(scope, global, ctx))
+                .is_some_and(|sst| prop_bool(scope, sst, "tainted"));
+            let src_ib_tainted = prop_bool(scope, img, "_tainted");
+            if src_img_tainted || src_canvas_tainted || src_ib_tainted {
+                set_prop_bool(scope, st, "tainted", true);
+            }
             let ib_rgba_opt = crate::webidl::core::v8_util::priv_get(scope, img, b"diting#ib_rgba")
                 .filter(|v| v.is_uint8_array());
             let (src_w, src_h, src_copy): (i32, i32, Vec<u8>) = if let Some(rgba_v) = ib_rgba_opt {

@@ -330,8 +330,10 @@ pub mod http2 {
     };
 }
 
-pub use diting_wire_proto::ext::ResponseFirstByte;
-pub use http::{Method, StatusCode, Uri, Version};
+pub use diting_wire_proto::ext::{
+    RawExtraRequestHeaders, RawExtraResponseHeaders, ResponseFirstByte,
+};
+pub use http::{Extensions, Method, StatusCode, Uri, Version};
 #[cfg(unix)]
 use libc as _;
 

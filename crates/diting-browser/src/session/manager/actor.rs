@@ -73,6 +73,7 @@ pub(crate) async fn run_session_actor_task(
         origin_ctx,
         storage_partition,
         proxy_url,
+        proxy_bypass_list,
         nav_shared,
         close_requested,
         mut cmd_rx,
@@ -138,6 +139,7 @@ pub(crate) async fn run_session_actor_task(
                             crate::server::build_browser_for_context(
                                 use_proxy,
                                 proxy_url.as_deref(),
+                                proxy_bypass_list.as_deref(),
                                 cookie_jar,
                                 http_cache,
                                 origin_ctx,

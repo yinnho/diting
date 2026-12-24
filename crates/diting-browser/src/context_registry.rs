@@ -21,6 +21,7 @@ pub(crate) struct IsolatedContext {
     pub http_cache: Arc<HttpCache>,
     pub origin_ctx: SharedOriginContext,
     pub proxy: Option<String>,
+    pub proxy_bypass_list: Option<String>,
     pub storage_partition: String,
     pub clear_prefixes: Vec<String>,
     pub last_active: Instant,
@@ -61,6 +62,7 @@ impl BrowserContextRegistry {
             http_cache: Arc::new(HttpCache::new()),
             origin_ctx: SharedOriginContext::new(),
             proxy,
+            proxy_bypass_list: None,
             storage_partition,
             clear_prefixes,
             last_active: Instant::now(),
@@ -110,6 +112,7 @@ impl BrowserContextRegistry {
                 http_cache: Arc::new(HttpCache::new()),
                 origin_ctx: SharedOriginContext::new(),
                 proxy: None,
+                proxy_bypass_list: None,
                 storage_partition: String::new(),
                 clear_prefixes: Vec::new(),
                 last_active: Instant::now(),
@@ -139,6 +142,18 @@ impl BrowserContextRegistry {
             .collect();
         ids.sort();
         ids
+    }
+
+    pub(crate) fn set_proxy_bypass_list(&mut self, id: &str, bypass: Option<String>) {
+        if let Some(c) = self.entries.get_mut(id) {
+            c.proxy_bypass_list = bypass;
+        }
+    }
+
+    pub(crate) fn proxy_bypass_list(&self, id: &str) -> Option<String> {
+        self.entries
+            .get(id)
+            .and_then(|c| c.proxy_bypass_list.clone())
     }
 
     pub(crate) fn get(&self, id: &str) -> Option<&IsolatedContext> {

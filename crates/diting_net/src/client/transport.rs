@@ -266,8 +266,9 @@ impl HttpClient {
         NetError,
     > {
         let allow_priv = self.effective_allow_private_network();
+        let eff_proxy = self.proxy_url_for(url.as_str());
         if self.ignore_cert_errors() {
-            let via_proxy = self.proxy_url.is_some();
+            let via_proxy = eff_proxy.is_some();
             if via_proxy {
                 match ssrf::pre_vet_auto_proxy_host(url, allow_priv).await {
                     ssrf::AutoProxyVet::Allowed => {}
@@ -280,7 +281,11 @@ impl HttpClient {
                     }
                 }
             }
-            let insecure = self.get_insecure_client_arc().await;
+            let insecure = if via_proxy {
+                self.get_insecure_client_arc().await
+            } else {
+                self.get_insecure_direct_client_arc().await
+            };
             return Ok((
                 crate::hedge::HopPlan::Single { via_proxy },
                 insecure,
@@ -290,7 +295,7 @@ impl HttpClient {
             ));
         }
 
-        if let Some(ref proxy) = self.proxy_url {
+        if let Some(proxy) = eff_proxy {
             match ssrf::pre_vet_auto_proxy_host(url, allow_priv).await {
                 ssrf::AutoProxyVet::Allowed => {}
                 ssrf::AutoProxyVet::Blocked(msg) => return Err(NetError::Network(msg)),
@@ -309,6 +314,16 @@ impl HttpClient {
                 c,
                 None,
                 true,
+                false,
+            ));
+        }
+        if self.proxy_url.is_some() {
+            let c = self.resolve_fresh_or_pooled_direct(profile).await;
+            return Ok((
+                crate::hedge::HopPlan::Single { via_proxy: false },
+                c,
+                None,
+                false,
                 false,
             ));
         }
@@ -1011,7 +1026,8 @@ impl HttpClient {
                 &cookie_ctx,
                 !omit_cookies,
             );
-            let mut response_headers = crate::collect_response_headers(resp.headers());
+            let mut response_headers =
+                crate::collect_response_headers_with_ext(resp.headers(), resp.extensions());
 
             if status.as_u16() == 304 && redirects.is_empty() {
                 if let Some((cached, req_hdrs)) = revalidate_state.take() {

@@ -247,6 +247,10 @@ pub(super) async fn browser_method(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            let proxy_bypass_list = optional_string(params, "proxyBypassList")?
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             if let Some(ref p) = proxy_server {
                 if !valid_proxy_server(p) {
                     return Err(invalid("Invalid proxyServer"));
@@ -267,6 +271,10 @@ pub(super) async fn browser_method(
                     format!("cdp:{client}:{context}::"),
                 ],
             );
+            if proxy_bypass_list.is_some() {
+                hub.contexts
+                    .set_proxy_bypass_list(&context, proxy_bypass_list);
+            }
             Ok(Out::from_frames(vec![ok(
                 id,
                 session,
@@ -663,7 +671,14 @@ async fn create_target(
     let context = optional_string(params, "browserContextId")?.unwrap_or(CONTEXT_ID);
     let background = optional_boolean(params, "background")?.unwrap_or(false);
     let for_tab = optional_boolean(params, "forTab")?.unwrap_or(false);
-    let (_page_slot_guard, context_jar, context_cache, context_origin_ctx, context_proxy) = {
+    let (
+        _page_slot_guard,
+        context_jar,
+        context_cache,
+        context_origin_ctx,
+        context_proxy,
+        context_proxy_bypass,
+    ) = {
         let mut hub = hub.lock().await;
         let Some(slot_guard) = hub.reserve_page_slot(MAX_CDP_PAGES) else {
             return Err(Failure::from("Maximum number of targets reached"));
@@ -678,7 +693,8 @@ async fn create_target(
         let (jar, cache, origin_ctx, proxy) = hub
             .contexts
             .ensure_resources(context, context == CONTEXT_ID);
-        (slot_guard, Some(jar), cache, origin_ctx, proxy)
+        let bypass = hub.contexts.proxy_bypass_list(context);
+        (slot_guard, Some(jar), cache, origin_ctx, proxy, bypass)
     };
     let requested_url = if url.is_empty() { "about:blank" } else { url };
     let storage_partition = if context == CONTEXT_ID {
@@ -696,6 +712,7 @@ async fn create_target(
             Some(context_origin_ctx),
             Some(storage_partition),
             context_proxy,
+            context_proxy_bypass,
         )
     };
     let mut engine_guard = super::hub::EngineSessionDropGuard::new(engine.clone());

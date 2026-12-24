@@ -901,6 +901,17 @@ webidl_cb!(fn cb_ws_ctor(scope, args, mut rv) -> Option<()> {
         };
         let len = list.length();
         list.set_index(scope, len, this.into());
+    } else {
+        let list = match priv_get(scope, global, b"diting#ownedWebSockets").and_then(as_arr) {
+            Some(a) => a,
+            None => {
+                let a = v8::Array::new(scope, 0);
+                priv_set(scope, global, b"diting#ownedWebSockets", a.into());
+                a
+            }
+        };
+        let len = list.length();
+        list.set_index(scope, len, this.into());
     }
 
     let ts = ws_now_secs(scope, global);
@@ -1158,15 +1169,24 @@ pub(crate) fn close_iframe_owned_websockets(
     scope: &mut v8::PinScope<'_, '_>,
     win: Local<'_, v8::Object>,
 ) {
-    let Some(list) = prop_arr(scope, win, "_ownedWebSockets") else {
-        return;
-    };
-    let empty = v8::Array::new(scope, 0);
-    set_prop(scope, win, "_ownedWebSockets", empty.into());
-    for i in 0..list.length() {
-        if let Some(ws) = idx_obj(scope, list, i) {
-            v8::tc_scope!(let tc, scope);
-            let _ = call_method(tc, ws, "close", &[]);
+    if let Some(list) = prop_arr(scope, win, "_ownedWebSockets") {
+        let empty = v8::Array::new(scope, 0);
+        set_prop(scope, win, "_ownedWebSockets", empty.into());
+        for i in 0..list.length() {
+            if let Some(ws) = idx_obj(scope, list, i) {
+                v8::tc_scope!(let tc, scope);
+                let _ = call_method(tc, ws, "close", &[]);
+            }
+        }
+    }
+    if let Some(list) = priv_get(scope, win, b"diting#ownedWebSockets").and_then(as_arr) {
+        let empty = v8::Array::new(scope, 0);
+        priv_set(scope, win, b"diting#ownedWebSockets", empty.into());
+        for i in 0..list.length() {
+            if let Some(ws) = idx_obj(scope, list, i) {
+                v8::tc_scope!(let tc, scope);
+                let _ = call_method(tc, ws, "close", &[]);
+            }
         }
     }
 }

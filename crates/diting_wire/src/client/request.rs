@@ -273,6 +273,20 @@ impl RequestBuilder {
         self
     }
 
+    /// Attach raw extra HTTP/1.1 request headers (for Fetch-valid CTL bytes
+    /// rejected by `http::HeaderValue`).
+    pub fn raw_extra_headers(
+        mut self,
+        extra: diting_wire_proto::ext::RawExtraRequestHeaders,
+    ) -> RequestBuilder {
+        if !extra.0.is_empty() {
+            if let Ok(ref mut req) = self.request {
+                req.extensions_mut().insert(extra);
+            }
+        }
+        self
+    }
+
     /// Enable or disable client default headers for this request.
     ///
     /// By default, client default headers are included. Set to `false` to skip them.

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
 import socket
 import sys
@@ -333,8 +334,55 @@ def main() -> int:
                     )
 
                     class _DitingH2Handler(wpt_server.Http2WebTestRequestHandler):
-                        def _stream_ws_thread(self, stream_id, queue, request_wrapper, stream_handler):
-                            with request_wrapper._wfile as wfile:
+                        def start_stream_thread(self, frame, queue):
+                            if self._is_extended_connect_frame(frame):
+                                target = _DitingH2Handler._stream_ws_thread
+                            else:
+                                target = wpt_server.Http2WebTestRequestHandler._stream_thread
+                            t = _th.Thread(
+                                target=target,
+                                args=(self, frame.stream_id, queue),
+                            )
+                            t.start()
+                            return t
+
+                        def _stream_ws_thread(self, stream_id, queue):
+                            frame = queue.get(True, None)
+                            if frame is None:
+                                return
+                            rfd, wfd = os.pipe()
+                            with os.fdopen(rfd, "rb") as rfile, os.fdopen(wfd, "wb", 0) as wfile:
+                                stream_handler = wpt_server.H2HandlerCopy(self, frame, rfile)
+                                h2request = wpt_server.H2Request(stream_handler)
+                                h2response = wpt_server.H2Response(stream_handler, h2request)
+                                dispatcher = wpt_server.dispatch.Dispatcher(
+                                    self.server.ws_doc_root, None, False
+                                )
+                                if not dispatcher.get_handler_suite(stream_handler.path):
+                                    h2response.set_error(404)
+                                    h2response.write()
+                                    return
+                                request_wrapper = wpt_server._WebSocketRequest(
+                                    stream_handler, h2response
+                                )
+                                handshaker = wpt_server.WsH2Handshaker(
+                                    request_wrapper, dispatcher
+                                )
+                                try:
+                                    handshaker.do_handshake()
+                                except wpt_server.HandshakeException as e:
+                                    self.logger.info("Handshake failed")
+                                    h2response.set_error(e.status, e)
+                                    h2response.write()
+                                    return
+                                except wpt_server.AbortedByUserException:
+                                    h2response.write()
+                                    return
+                                try:
+                                    h2response.write_status_headers()
+                                except (_H2StreamClosedErr, _H2ProtoErr, OSError):
+                                    return
+                                request_wrapper._dispatcher = dispatcher
                                 t = _th.Thread(
                                     target=_DitingH2Handler._stream_ws_sub_thread,
                                     args=(self, request_wrapper, stream_handler, queue),
@@ -346,12 +394,19 @@ def main() -> int:
                                     except _q.Empty:
                                         continue
                                     if isinstance(frame, _H2DataRec):
-                                        wfile.write(frame.data)
-                                        fc_len = getattr(frame, "flow_controlled_length", len(frame.data))
+                                        try:
+                                            wfile.write(frame.data)
+                                        except OSError:
+                                            break
+                                        fc_len = getattr(
+                                            frame, "flow_controlled_length", len(frame.data)
+                                        )
                                         if fc_len > 0:
                                             with self.conn as connection:
                                                 try:
-                                                    connection.acknowledge_received_data(fc_len, stream_id)
+                                                    connection.acknowledge_received_data(
+                                                        fc_len, stream_id
+                                                    )
                                                     ack_bytes = connection.data_to_send()
                                                     if ack_bytes:
                                                         self.request.sendall(ack_bytes)

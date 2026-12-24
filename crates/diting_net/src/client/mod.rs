@@ -257,6 +257,7 @@ pub struct HttpClient {
     /// through to the direct client without rebuilding).
     auto_proxy_client: tokio::sync::OnceCell<Option<Arc<Client>>>,
     proxy_url: Option<String>,
+    proxy_bypass_list: Option<String>,
     pub cookie_jar: Arc<CookieJar>,
     pub user_agent: RwLock<String>,
     /// Same default and env knob as the stealth transport (`diting_net::wreq_client`),
@@ -317,6 +318,7 @@ pub struct HttpClient {
     ignore_cert_errors: std::sync::atomic::AtomicBool,
     offline: std::sync::atomic::AtomicBool,
     insecure_client: tokio::sync::OnceCell<Arc<Client>>,
+    insecure_direct_client: tokio::sync::OnceCell<Arc<Client>>,
     /// When true (set by CDP `setDownloadBehavior(behavior: "deny")`), document
     /// responses carrying `Content-Disposition: attachment` drop the wire stream
     /// at header stage instead of buffering the body in RAM.
@@ -353,6 +355,7 @@ impl HttpClient {
             direct_client: tokio::sync::OnceCell::new(),
             auto_proxy_client: tokio::sync::OnceCell::new(),
             proxy_url: proxy_url.map(diting_env::env_knobs::normalize_proxy_url),
+            proxy_bypass_list: None,
             cookie_jar,
             user_agent: RwLock::new(diting_env::env_knobs::default_user_agent()),
             accept_language: RwLock::new(diting_env::locale::default_accept_language()),
@@ -383,6 +386,7 @@ impl HttpClient {
             ignore_cert_errors: std::sync::atomic::AtomicBool::new(false),
             offline: std::sync::atomic::AtomicBool::new(false),
             insecure_client: tokio::sync::OnceCell::new(),
+            insecure_direct_client: tokio::sync::OnceCell::new(),
             deny_attachment_body: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             fresh_pool: false,
         }
@@ -447,6 +451,7 @@ impl HttpClient {
             direct_client: tokio::sync::OnceCell::new(),
             auto_proxy_client: tokio::sync::OnceCell::new(),
             proxy_url: self.proxy_url.clone(),
+            proxy_bypass_list: self.proxy_bypass_list.clone(),
             cookie_jar: self.cookie_jar.clone(),
             user_agent: RwLock::new(ua),
             accept_language: RwLock::new(lang),
@@ -485,6 +490,7 @@ impl HttpClient {
                 self.offline.load(std::sync::atomic::Ordering::Relaxed),
             ),
             insecure_client: tokio::sync::OnceCell::new(),
+            insecure_direct_client: tokio::sync::OnceCell::new(),
             deny_attachment_body: self.deny_attachment_body.clone(),
             fresh_pool: true,
         }
@@ -559,6 +565,30 @@ impl HttpClient {
         self.proxy_url.as_deref()
     }
 
+    /// Optional comma/semicolon-separated CDP `proxyBypassList` rules.
+    pub fn proxy_bypass_list(&self) -> Option<&str> {
+        self.proxy_bypass_list.as_deref()
+    }
+
+    /// Configure the optional CDP `proxyBypassList` rules for this client.
+    pub fn set_proxy_bypass_list(&mut self, bypass: Option<String>) {
+        self.proxy_bypass_list = bypass
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    }
+
+    /// Effective explicit proxy URL for `url`, returning `None` when no explicit
+    /// proxy is configured or when `url` matches `proxy_bypass_list`.
+    pub fn proxy_url_for(&self, url: &str) -> Option<&str> {
+        let proxy = self.proxy_url.as_deref()?;
+        if let Some(bypass) = self.proxy_bypass_list.as_deref() {
+            if routing::proxy_bypassed(url, bypass) {
+                return None;
+            }
+        }
+        Some(proxy)
+    }
+
     /// The plain client this request should use (context-scoped, tied to
     /// this browser context). Cloning a `Client` is cheap — it shares
     /// the underlying connection pool — so callers that need an owned handle
@@ -585,7 +615,7 @@ impl HttpClient {
             return Ok(self.get_direct_client().await.clone());
         };
         let allow_priv = self.effective_allow_private_network();
-        if self.proxy_url.is_some() {
+        if self.proxy_url_for(url).is_some() {
             match ssrf::pre_vet_auto_proxy_host(&u, allow_priv).await {
                 ssrf::AutoProxyVet::Allowed => {}
                 ssrf::AutoProxyVet::Blocked(msg) => return Err(NetError::Network(msg)),
@@ -596,6 +626,10 @@ impl HttpClient {
                     )));
                 }
             }
+            return Ok(self.get_client_for(&u).await.0.clone());
+        }
+        if self.proxy_url.is_some() {
+            // Explicitly bypassed by `proxy_bypass_list`: go direct (never auto-proxy).
             return Ok(self.get_client_for(&u).await.0.clone());
         }
         let (client, via_proxy) = self.get_client_for(&u).await;

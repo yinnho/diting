@@ -1185,23 +1185,44 @@ pub(crate) fn boot_doc_css_resources(
         let mv = v8_str(scope, if is_cors { "cors" } else { "no-cors" });
         let cv = v8_str(scope, "same-origin");
         let rv = v8_str(scope, "\u{0000}about:client");
-        v8::tc_scope!(let tc, scope);
-        let Some(p) = call_method(
-            tc,
-            ops,
-            "op_fetch_url",
-            &[
-                av.into(),
-                gv.into(),
-                hv.into(),
-                ev.into(),
-                pv.into(),
-                mv.into(),
-                cv.into(),
-                rv.into(),
-            ],
+        let doc_root = prop_obj(scope, doc, "_root");
+        let sw_p = crate::webidl::worker::service_worker_fetch::sw_entry_for_element_or_incumbent(
+            scope, global, doc_root,
         )
-        .and_then(as_obj) else {
+        .and_then(|(sw_entry, cid)| {
+            crate::webidl::worker::service_worker_fetch::try_dispatch_sw_for_op_fetch(
+                scope,
+                global,
+                sw_entry,
+                &abs,
+                "GET",
+                if is_cors { "cors" } else { "no-cors" },
+                "image",
+                false,
+                false,
+                &cid,
+            )
+        })
+        .and_then(as_obj);
+        v8::tc_scope!(let tc, scope);
+        let Some(p) = sw_p.or_else(|| {
+            call_method(
+                tc,
+                ops,
+                "op_fetch_url",
+                &[
+                    av.into(),
+                    gv.into(),
+                    hv.into(),
+                    ev.into(),
+                    pv.into(),
+                    mv.into(),
+                    cv.into(),
+                    rv.into(),
+                ],
+            )
+            .and_then(as_obj)
+        }) else {
             if tc.has_caught() {
                 tc.reset();
             }

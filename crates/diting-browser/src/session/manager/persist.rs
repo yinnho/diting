@@ -349,6 +349,7 @@ impl SessionManager {
             None,
             None,
             None,
+            None,
         ) {
             return (false, false);
         }
@@ -771,6 +772,7 @@ impl SessionManager {
             None,
             None,
             None,
+            None,
         );
         if ok {
             if let Some(s) = self.sessions.get_mut(session_id) {
@@ -916,6 +918,7 @@ impl SessionManager {
             // jar (two tabs, one profile). An anonymous source stays None.
             // Cloned: the name is echoed into the response below.
             account.clone(),
+            None,
             None,
             None,
             None,

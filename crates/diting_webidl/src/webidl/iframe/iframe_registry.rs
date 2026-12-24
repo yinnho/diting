@@ -638,11 +638,13 @@ webidl_cb!(fn cb_dispatch_page_unload(scope, args) {
                     .and_then(|fe| prop_obj(scope, fe, "_iframeWin"))
                 {
                     super::iframe_win::dispatch_win_unload_events(scope, global, w);
+                    crate::webidl::streams::websocket::close_iframe_owned_websockets(scope, w);
                 }
             }
         }
     }
     super::iframe_win::dispatch_win_unload_events(scope, global, global);
+    crate::webidl::streams::websocket::close_iframe_owned_websockets(scope, global);
 });
 
 pub fn install_iframe_registry(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {

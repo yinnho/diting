@@ -735,6 +735,7 @@ pub(crate) fn attach_hop_headers_to_req(
     if has_cookie {
         orig_map.insert("Cookie");
     }
+    let mut raw_extra = Vec::new();
     for (k, v) in hop_headers {
         let wire_k = match k.as_str() {
             "accept" => "Accept",
@@ -750,10 +751,24 @@ pub(crate) fn attach_hop_headers_to_req(
         if let Ok(hname) = diting_net::wire::header::HeaderName::from_bytes(k.as_bytes()) {
             if let Some(hval) = diting_net::client::header_value_from_latin1(v) {
                 req = req.header(hname, hval);
+            } else {
+                let iso: Vec<u8> = v
+                    .chars()
+                    .map(|c| if (c as u32) <= 0xFF { c as u8 } else { b'?' })
+                    .collect();
+                if !iso.iter().any(|&b| matches!(b, 0x00 | b'\r' | b'\n')) {
+                    raw_extra.push((
+                        bytes::Bytes::copy_from_slice(wire_k.as_bytes()),
+                        bytes::Bytes::from(iso),
+                    ));
+                }
             }
             continue;
         }
         req = req.header(k.as_str(), v.as_str());
+    }
+    if !raw_extra.is_empty() {
+        req = req.raw_extra_headers(diting_net::wire::RawExtraRequestHeaders(raw_extra));
     }
     req.orig_headers(orig_map)
 }

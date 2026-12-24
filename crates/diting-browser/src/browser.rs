@@ -21,10 +21,12 @@ impl Browser {
         let context = if config.shared_cookie_jar.is_some()
             || config.shared_http_cache.is_some()
             || config.shared_origin_ctx.is_some()
+            || config.proxy_bypass_list.is_some()
         {
-            BrowserContext::with_shared_network_state(
+            BrowserContext::with_shared_network_state_and_bypass(
                 "api".to_string(),
                 config.proxy,
+                config.proxy_bypass_list,
                 config.stealth,
                 config.user_agent,
                 config.storage_dir.clone(),
@@ -86,6 +88,10 @@ pub struct BrowserBuilder {
 impl BrowserBuilder {
     pub fn proxy(mut self, proxy: impl Into<String>) -> Self {
         self.config.proxy = Some(proxy.into());
+        self
+    }
+    pub fn proxy_bypass_list(mut self, bypass: impl Into<String>) -> Self {
+        self.config.proxy_bypass_list = Some(bypass.into());
         self
     }
     pub fn stealth(mut self, stealth: bool) -> Self {

@@ -72,6 +72,7 @@ impl Page {
         // logged since the last pump must survive the realm swap (Chrome
         // preserves per-tab console history across navigations).
         if let Some(js) = self.js.as_mut() {
+            js.dispatch_page_unload();
             let calls = js.take_pending_console_calls();
             self.push_suspended_console(calls);
         }

@@ -829,7 +829,7 @@ impl Page {
         }
         if async_module_specs.is_empty() {
             if let Some(js) = &self.js {
-                if !js.has_pending_dynamic_imports() {
+                if !js.has_pending_dynamic_imports() && !js.has_pending_dynamic_scripts() {
                     js.clear_pending_module_preloads();
                 }
             }
@@ -983,7 +983,9 @@ impl Page {
             self.settle_pending_work_until(pre_load_ceil, None, false)
                 .await;
             if let Some(js) = &mut self.js {
-                js.clear_pending_module_preloads();
+                if !js.has_pending_dynamic_imports() && !js.has_pending_dynamic_scripts() {
+                    js.clear_pending_module_preloads();
+                }
                 let load_wd = js.arm_watchdog(std::time::Duration::from_secs(5));
                 js.set_ready_state("complete");
                 js.dispatch_lifecycle_event(

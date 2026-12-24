@@ -432,7 +432,18 @@ fn encode_canvas_bytes(
 }
 
 webidl_cb!(fn cb_canvas_to_data_url_raw(scope, global, args, mut rv) {
-    if let Some(enc) = encode_canvas_bytes(scope, global, args.this(), args.get(0), args.get(1)) {
+    let canvas = args.this();
+    if let Some(ctx) = prop_obj(scope, canvas, "_ctx") {
+        if c2d_state(scope, global, ctx).is_some_and(|st| prop_bool(scope, st, "tainted")) {
+            crate::webidl::core::convert::throw_dom_exception(
+                scope,
+                "Failed to execute 'toDataURL' on 'HTMLCanvasElement': Tainted canvases may not be exported.",
+                "SecurityError",
+            );
+            return;
+        }
+    }
+    if let Some(enc) = encode_canvas_bytes(scope, global, canvas, args.get(0), args.get(1)) {
         let s = match enc {
             EncodedCanvas::Jpeg(b) => {
                 format!(
@@ -455,11 +466,22 @@ webidl_cb!(fn cb_canvas_to_data_url_raw(scope, global, args, mut rv) {
 });
 
 webidl_cb!(fn cb_canvas_to_blob_raw(scope, args) -> Option<()> {
-    let cb = as_fn(args.get(0))?;
+    let canvas = args.this();
     let global = scope.get_current_context().global(scope);
+    if let Some(ctx) = prop_obj(scope, canvas, "_ctx") {
+        if c2d_state(scope, global, ctx).is_some_and(|st| prop_bool(scope, st, "tainted")) {
+            crate::webidl::core::convert::throw_dom_exception(
+                scope,
+                "Failed to execute 'toBlob' on 'HTMLCanvasElement': Tainted canvases may not be exported.",
+                "SecurityError",
+            );
+            return None;
+        }
+    }
+    let cb = as_fn(args.get(0))?;
     let blob_ctor = prop_fn(scope, global, "Blob")?;
     let undef: Local<v8::Value> = v8::undefined(scope).into();
-    if let Some(enc) = encode_canvas_bytes(scope, global, args.this(), args.get(1), args.get(2)) {
+    if let Some(enc) = encode_canvas_bytes(scope, global, canvas, args.get(1), args.get(2)) {
         let (bytes, mime) = match enc {
             EncodedCanvas::Jpeg(b) => (b, "image/jpeg"),
             EncodedCanvas::Png(b) => (b, "image/png"),

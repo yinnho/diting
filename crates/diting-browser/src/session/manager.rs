@@ -633,6 +633,7 @@ impl SessionManager {
             None,
             None,
             None,
+            None,
         );
         session_id
     }
@@ -645,6 +646,7 @@ impl SessionManager {
     /// Create a CDP/WebDriver-backed session with isolated cookie jar, HTTP
     /// cache, storage partition, and explicit proxy URL all installed on `Page`
     /// BEFORE `start_url` navigates (preventing initial-load proxy/storage leaks).
+    #[allow(clippy::too_many_arguments)]
     pub fn create_with_context(
         &mut self,
         start_url: Option<&str>,
@@ -653,6 +655,7 @@ impl SessionManager {
         origin_ctx: Option<diting::SharedOriginContext>,
         storage_partition: Option<String>,
         proxy_url: Option<String>,
+        proxy_bypass_list: Option<String>,
     ) -> String {
         let session_id = self.allocate_session_id();
         self.spawn_session(
@@ -672,6 +675,7 @@ impl SessionManager {
             origin_ctx,
             storage_partition,
             proxy_url,
+            proxy_bypass_list,
         );
         session_id
     }
@@ -697,6 +701,7 @@ impl SessionManager {
         origin_ctx: Option<diting::SharedOriginContext>,
         storage_partition: Option<String>,
         proxy_url: Option<String>,
+        proxy_bypass_list: Option<String>,
     ) -> bool {
         // Bound live 32 MB-stack session threads (DITING_MAX_SESSIONS, default
         // 64): reap expired/dead sessions first, then evict the LRU session so
@@ -774,6 +779,7 @@ impl SessionManager {
             origin_ctx,
             storage_partition,
             proxy_url,
+            proxy_bypass_list,
             nav_shared: std::sync::Arc::clone(&nav_shared),
             close_requested: std::sync::Arc::clone(&close_requested),
             cmd_rx,

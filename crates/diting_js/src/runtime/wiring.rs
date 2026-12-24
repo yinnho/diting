@@ -114,6 +114,27 @@ impl JsRuntime {
         });
     }
 
+    /// Fire top-level + nested iframe `pagehide`/`unload` events and close owned
+    /// WebSockets before tearing down the outgoing realm on navigation.
+    pub fn dispatch_page_unload(&mut self) {
+        self.runtime.with_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let global = tc.get_current_context().global(tc);
+            let Some(k) = v8::String::new(tc, "__ditingDispatchPageUnload") else {
+                return;
+            };
+            if let Some(f) = global
+                .get(tc, k.into())
+                .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+            {
+                let _ = f.call(tc, global.into(), &[]);
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+        });
+    }
+
     pub fn with_state<R>(&self, f: impl FnOnce(&JsState) -> R) -> R {
         let state = self.state.borrow();
         f(&state)

@@ -779,10 +779,6 @@ webidl_cb!(fn cb_op_fetch_url_wrap(scope, global, args, mut rv) {
     }
 
     let skip_doc_csp = !get_header_ci(scope, global, hdr_obj, "__diting_skip_doc_csp").is_empty();
-    if skip_doc_csp {
-        let sk = v8_str(scope, "__diting_skip_doc_csp");
-        let _ = hdr_obj.delete(scope, sk.into());
-    }
     let hdr_ct_s = get_header_ci(scope, global, hdr_obj, "content-type");
     let hdr_ct_v8 = v8_str(scope, &hdr_ct_s);
     let Some(p_val) = orig_fetch.call(

@@ -13,6 +13,7 @@ pub struct BrowserContext {
     pub origin_ctx: SharedOriginContext,
     pub user_agent: String,
     pub proxy_url: Option<String>,
+    pub proxy_bypass_list: Option<String>,
     /// Persona flags: stealth gates tracker-blocking at HttpClient
     /// construction and the lazy wreq client in page.rs. tls_fingerprint
     /// selects the wreq Emulation for that client (stealth builds only),
@@ -80,6 +81,7 @@ impl BrowserContext {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -108,6 +110,7 @@ impl BrowserContext {
             allow_private_network,
             tls_fingerprint,
             Some(cookie_jar),
+            None,
             None,
             None,
         )
@@ -140,6 +143,37 @@ impl BrowserContext {
             cookie_jar,
             http_cache,
             origin_ctx,
+            None,
+        )
+    }
+
+    /// Like `with_shared_network_state` with an optional CDP `proxyBypassList`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_shared_network_state_and_bypass(
+        id: String,
+        proxy_url: Option<String>,
+        proxy_bypass_list: Option<String>,
+        stealth: bool,
+        user_agent: Option<String>,
+        storage_dir: Option<PathBuf>,
+        allow_private_network: bool,
+        tls_fingerprint: Option<String>,
+        cookie_jar: Option<Arc<CookieJar>>,
+        http_cache: Option<Arc<HttpCache>>,
+        origin_ctx: Option<SharedOriginContext>,
+    ) -> Self {
+        Self::_new_with_jar(
+            id,
+            proxy_url,
+            stealth,
+            user_agent,
+            storage_dir,
+            allow_private_network,
+            tls_fingerprint,
+            cookie_jar,
+            http_cache,
+            origin_ctx,
+            proxy_bypass_list,
         )
     }
 
@@ -155,6 +189,7 @@ impl BrowserContext {
         cookie_jar: Option<Arc<CookieJar>>,
         http_cache: Option<Arc<HttpCache>>,
         origin_ctx: Option<SharedOriginContext>,
+        proxy_bypass_list: Option<String>,
     ) -> Self {
         let cookie_jar = cookie_jar.unwrap_or_else(|| Arc::new(CookieJar::new()));
 
@@ -193,6 +228,9 @@ impl BrowserContext {
             proxy_url.as_deref(),
             allow_private_network,
         );
+        if proxy_bypass_list.is_some() {
+            client.set_proxy_bypass_list(proxy_bypass_list.clone());
+        }
         if let Some(cache) = http_cache {
             client.set_shared_http_cache(cache);
         }
@@ -231,6 +269,7 @@ impl BrowserContext {
             origin_ctx: origin_ctx.unwrap_or_default(),
             user_agent: resolved_ua,
             proxy_url,
+            proxy_bypass_list,
             stealth,
             storage_dir,
             allow_private_network,

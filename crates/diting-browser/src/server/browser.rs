@@ -142,6 +142,7 @@ pub fn build_browser_for_account(
 pub fn build_browser_for_context(
     use_proxy: bool,
     proxy_override: Option<&str>,
+    proxy_bypass_list: Option<&str>,
     jar: Option<std::sync::Arc<CookieJar>>,
     http_cache: Option<std::sync::Arc<diting::diting_net::HttpCache>>,
     origin_ctx: Option<diting::SharedOriginContext>,
@@ -159,6 +160,9 @@ pub fn build_browser_for_context(
     }
     if let Some(proxy) = proxy_override.filter(|s| !s.trim().is_empty()) {
         builder = builder.proxy(proxy);
+        if let Some(bypass) = proxy_bypass_list.filter(|s| !s.trim().is_empty()) {
+            builder = builder.proxy_bypass_list(bypass);
+        }
     } else if use_proxy {
         if let Some(proxy) = crate::config::proxy_from_env() {
             builder = builder.proxy(&proxy);

@@ -928,7 +928,10 @@ pub(crate) async fn fetch_url_walk(
         let (hop_resp_headers, hop_req_headers, hop_allowed_origin, hop_allow_credentials) =
             match &hop_outcome {
                 OpFetchOutcome::Live(resp) => (
-                    diting_net::collect_response_headers(resp.headers()),
+                    diting_net::collect_response_headers_with_ext(
+                        resp.headers(),
+                        resp.extensions(),
+                    ),
                     final_hop_headers.clone(),
                     combined_cors_header_value(resp.headers(), "access-control-allow-origin"),
                     combined_cors_header_value(resp.headers(), "access-control-allow-credentials"),

@@ -57,20 +57,32 @@ pub(crate) fn record_doc_avail_image(
     cors_key: &str,
     dims: Option<(f64, f64)>,
 ) {
+    record_doc_avail_image_ex(scope, doc, resolved_url, cors_key, dims, false);
+}
+
+pub(crate) fn record_doc_avail_image_ex(
+    scope: &mut v8::PinScope<'_, '_>,
+    doc: Local<'_, v8::Object>,
+    resolved_url: &str,
+    cors_key: &str,
+    dims: Option<(f64, f64)>,
+    tainted: bool,
+) {
     if resolved_url.is_empty() {
         return;
     }
     let map = doc_avail_images_map(scope, doc);
     let key = v8_str(scope, &format!("{cors_key}\0{resolved_url}"));
-    let val: Local<v8::Value> = if let Some((w, h)) = dims {
-        let arr = v8::Array::new(scope, 2);
+    let arr = v8::Array::new(scope, 3);
+    if let Some((w, h)) = dims {
         arr.set_index(scope, 0, v8::Number::new(scope, w).into());
         arr.set_index(scope, 1, v8::Number::new(scope, h).into());
-        arr.into()
     } else {
-        v8::Boolean::new(scope, true).into()
-    };
-    let _ = map.set(scope, key.into(), val);
+        arr.set_index(scope, 0, v8::null(scope).into());
+        arr.set_index(scope, 1, v8::null(scope).into());
+    }
+    arr.set_index(scope, 2, v8::Boolean::new(scope, tainted).into());
+    let _ = map.set(scope, key.into(), arr.into());
 }
 
 fn lookup_doc_avail_image(
@@ -78,7 +90,7 @@ fn lookup_doc_avail_image(
     doc: Local<'_, v8::Object>,
     resolved_url: &str,
     cors_key: &str,
-) -> Option<Option<(f64, f64)>> {
+) -> Option<(Option<(f64, f64)>, bool)> {
     let map = priv_get(scope, doc, PRIV_DOC_AVAIL_IMAGES)
         .and_then(|v| Local::<v8::Map>::try_from(v).ok())?;
     let key = v8_str(scope, &format!("{cors_key}\0{resolved_url}"));
@@ -87,11 +99,19 @@ fn lookup_doc_avail_image(
         return None;
     }
     if let Some(arr) = as_arr(val) {
-        let w = idx_f64(scope, arr, 0).unwrap_or(0.0);
-        let h = idx_f64(scope, arr, 1).unwrap_or(0.0);
-        return Some(Some((w, h)));
+        let dims = if arr.get_index(scope, 0).is_some_and(|v| v.is_number()) {
+            let w = idx_f64(scope, arr, 0).unwrap_or(0.0);
+            let h = idx_f64(scope, arr, 1).unwrap_or(0.0);
+            Some((w, h))
+        } else {
+            None
+        };
+        let tainted = arr
+            .get_index(scope, 2)
+            .is_some_and(|v| v.boolean_value(scope));
+        return Some((dims, tainted));
     }
-    Some(None)
+    Some((None, false))
 }
 
 fn response_has_no_store(scope: &mut v8::PinScope<'_, '_>, parsed: Local<'_, v8::Object>) -> bool {
@@ -429,7 +449,10 @@ webidl_cb!(pub(crate) fn cb_img_fetch_start(scope, args, mut rv) -> Option<()> {
     // available images before starting a new fetch (reusing an available image
     // resolves immediately without creating a duplicate Resource Timing entry).
     if let Some(od) = owner_doc {
-        if let Some(cached_dims) = lookup_doc_avail_image(scope, od, &full_url_s, cors_key) {
+        if let Some((cached_dims, cached_tainted)) =
+            lookup_doc_avail_image(scope, od, &full_url_s, cors_key)
+        {
+            set_bool(scope, st, "tainted", cached_tainted);
             img_succeed(scope, global, img, st, cached_dims);
             rv.set(v8_str(scope, "__diting_csp_blocked").into());
             return None;
@@ -523,6 +546,7 @@ webidl_cb!(pub(crate) fn cb_img_fetch_ok(scope, args) -> Option<()> {
         return None;
     }
     let mut ok = false;
+    let mut tainted = false;
     let mut body_b64 = String::new();
     let parsed_obj = crate::webidl::core::v8_util::as_obj_or_parse_json(scope, args.get(0));
     if let Some(parsed) = parsed_obj {
@@ -547,6 +571,9 @@ webidl_cb!(pub(crate) fn cb_img_fetch_ok(scope, args) -> Option<()> {
             if is_cross {
                 set_bool(scope, parsed, "isOpaqueNoCors", true);
             }
+            tainted = is_cross
+                || prop_bool(scope, parsed, "isOpaqueNoCors")
+                || prop_bool(scope, parsed, "corsTainted");
         }
     }
     if let Some(full_url_v) = ctx.get_index(scope, 2).filter(|v| v.is_string()) {
@@ -577,6 +604,7 @@ webidl_cb!(pub(crate) fn cb_img_fetch_ok(scope, args) -> Option<()> {
     }
     if ok {
         let dims = dims_from_b64(scope, global, &body_b64);
+        set_bool(scope, st, "tainted", tainted);
         if let (Some(od), Some(full_url_s), Some(parsed)) = (
             idx_obj(scope, ctx, 10),
             idx_str_lossy(scope, ctx, 2),
@@ -584,7 +612,7 @@ webidl_cb!(pub(crate) fn cb_img_fetch_ok(scope, args) -> Option<()> {
         ) {
             if !response_has_no_store(scope, parsed) {
                 let cors_key = idx_str_lossy(scope, ctx, 11).unwrap_or_else(|| "no-cors".to_string());
-                record_doc_avail_image(scope, od, &full_url_s, &cors_key, dims);
+                record_doc_avail_image_ex(scope, od, &full_url_s, &cors_key, dims, tainted);
             }
         }
         img_succeed(scope, global, img, st, dims);
@@ -804,7 +832,9 @@ webidl_cb!(pub(crate) fn cb_image_ctor(scope, args, mut rv) -> Option<()> {
         return None;
     }
     let global = scope.get_current_context().global(scope);
-    let doc = prop_obj(scope, global, "document")?;
+    let doc = crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global)
+        .and_then(|w| prop_obj(scope, w, "document"))
+        .or_else(|| prop_obj(scope, global, "document"))?;
     let tag = v8_str(scope, "img");
     let img = call_method(scope, doc, "createElement", &[tag.into()]).and_then(as_obj)?;
     let w_arg = args.get(0);
@@ -832,7 +862,9 @@ webidl_cb!(pub(crate) fn cb_audio_ctor(scope, args, mut rv) -> Option<()> {
         return None;
     }
     let global = scope.get_current_context().global(scope);
-    let doc = prop_obj(scope, global, "document")?;
+    let doc = crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global)
+        .and_then(|w| prop_obj(scope, w, "document"))
+        .or_else(|| prop_obj(scope, global, "document"))?;
     let tag = v8_str(scope, "audio");
     let aud = call_method(scope, doc, "createElement", &[tag.into()]).and_then(as_obj)?;
     el_set_attr(scope, aud, "preload", "auto");

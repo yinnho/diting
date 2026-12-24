@@ -311,7 +311,7 @@ fn is_special_set_attr(n_str: &str) -> bool {
         Some(b'n') => matches!(n_str, "nonce" | "name"),
         Some(b'o') => n_str == "open" || n_str.starts_with("on"),
         Some(b'p') => n_str == "popover",
-        Some(b's') => matches!(n_str, "style" | "src" | "srcdoc" | "selected"),
+        Some(b's') => matches!(n_str, "style" | "src" | "srcdoc" | "selected" | "srcset"),
         Some(b't') => n_str == "type",
         Some(b'x') => n_str == "xlink:href",
         _ => false,
@@ -649,6 +649,49 @@ fn set_element_attr_impl(
                         || super::domcore_scan::in_iframe_doc_root(scope, this.into()))
                 {
                     super::domhit_subres::maybe_prepare_object_or_embed(scope, global, this.into());
+                }
+            }
+        }
+    }
+    if n_s == "srcset" {
+        let tag = get_prop(scope, this, "tagName")
+            .and_then(|v| v.to_string(scope))
+            .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        if tag.eq_ignore_ascii_case("IMG") {
+            crate::webidl::html::htmlelem_img_win::trigger_img_load(scope, global, this);
+        } else if tag.eq_ignore_ascii_case("SOURCE") {
+            if let Some(parent) = get_prop(scope, this, "parentNode")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let ptag = get_prop(scope, parent, "tagName")
+                    .and_then(|v| v.to_string(scope))
+                    .map(|s| s.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                if ptag.eq_ignore_ascii_case("PICTURE") {
+                    if let Some(ch) = get_prop(scope, parent, "children")
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        let len = get_prop(scope, ch, "length")
+                            .and_then(|v| v.uint32_value(scope))
+                            .unwrap_or(0);
+                        for i in 0..len {
+                            if let Some(child) = ch
+                                .get_index(scope, i)
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            {
+                                let ctag = get_prop(scope, child, "tagName")
+                                    .and_then(|v| v.to_string(scope))
+                                    .map(|s| s.to_rust_string_lossy(scope))
+                                    .unwrap_or_default();
+                                if ctag.eq_ignore_ascii_case("IMG") {
+                                    crate::webidl::html::htmlelem_img_win::trigger_img_load(
+                                        scope, global, child,
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

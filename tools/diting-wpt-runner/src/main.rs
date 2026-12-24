@@ -807,8 +807,19 @@ impl DitingWorker {
         request: WptCaseRequest,
     ) -> Result<WptCaseRun> {
         let cmd_timeout = Duration::from_secs(10);
+        let ctx_params = match (
+            request.proxy_server.as_deref(),
+            request.proxy_bypass_list.as_deref(),
+        ) {
+            (Some(proxy), Some(bypass)) => json!({
+                "proxyServer": proxy,
+                "proxyBypassList": bypass,
+            }),
+            (Some(proxy), None) => json!({ "proxyServer": proxy }),
+            (None, _) => json!({}),
+        };
         let ctx_res = self
-            .cdp_call("Target.createBrowserContext", json!({}), None, cmd_timeout)
+            .cdp_call("Target.createBrowserContext", ctx_params, None, cmd_timeout)
             .await?;
         let ctx_id = ctx_res
             .get("browserContextId")

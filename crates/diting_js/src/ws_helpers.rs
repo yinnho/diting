@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 
 use futures_util::{Sink, Stream};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use super::{WsInbound, WsOutbound, WsOutboundBudget, WS_WRITE_TIMEOUT};
@@ -306,6 +306,55 @@ pub(crate) fn handshake_lock_for(host: &str, port: u16) -> Arc<tokio::sync::Mute
     g.entry((host.to_ascii_lowercase(), port))
         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
         .clone()
+}
+
+/// Perform an HTTP/1.1 `CONNECT host:port` tunnel handshake over either a plain
+/// TCP proxy connection or an outer TLS proxy connection (`https://` proxy).
+pub(crate) async fn send_proxy_connect<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    host: &str,
+    port: u16,
+    auth: Option<(String, String)>,
+) -> Result<S, String> {
+    let hostport = format!("{host}:{port}");
+    let mut req = format!("CONNECT {hostport} HTTP/1.1\r\nHost: {hostport}\r\n");
+    if let Some((user, pass)) = auth {
+        let creds = b64_encode(format!("{user}:{pass}").as_bytes());
+        req.push_str(&format!("Proxy-Authorization: Basic {creds}\r\n"));
+    }
+    req.push_str("\r\n");
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    wr.write_all(req.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    wr.flush().await.map_err(|e| e.to_string())?;
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        let n = rd.read(&mut byte).await.map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("proxy closed the CONNECT tunnel".into());
+        }
+        head.push(byte[0]);
+        if head.ends_with(b"\r\n\r\n") {
+            break;
+        }
+        if head.len() > 16 * 1024 {
+            return Err("proxy CONNECT reply too large".into());
+        }
+    }
+    let status = head
+        .split(|b| *b == b' ')
+        .nth(1)
+        .map(|s| s.to_vec())
+        .unwrap_or_default();
+    if status != b"200" {
+        return Err(format!(
+            "proxy CONNECT refused (status {})",
+            String::from_utf8_lossy(&status)
+        ));
+    }
+    Ok(rd.unsplit(wr))
 }
 
 /// Returns true if `host` is a loopback host (delegated to `diting_dom::is_loopback_host`).

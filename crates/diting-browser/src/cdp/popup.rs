@@ -129,6 +129,16 @@ window.open = function open(url, target, features) {
   var _pw = _wm ? Math.max(100, parseInt(_wm[1], 10) || 100) : (window.outerWidth || 800);
   var _ph = _hm ? Math.max(100, parseInt(_hm[1], 10) || 100) : (window.outerHeight || 600);
   var _px = 0, _py = 0;
+  var _loc = {
+    get href() { return curUrl; },
+    set href(v) {
+      curUrl = _resolve(v);
+      _send('__diting_popup_nav', { popupId: pid, url: curUrl });
+    },
+    assign: function(v) { _loc.href = v; },
+    replace: function(v) { _loc.href = v; },
+    toString: function() { return curUrl; }
+  };
   var handle = {
     closed: false,
     opener: window,
@@ -164,16 +174,8 @@ window.open = function open(url, target, features) {
       if (ty === 'load' && typeof fn === 'function') setTimeout(function(){ try { fn({ type: 'load' }); } catch(_) {} }, 0);
     },
     removeEventListener: function() {},
-    location: {
-      get href() { return curUrl; },
-      set href(v) {
-        curUrl = _resolve(v);
-        _send('__diting_popup_nav', { popupId: pid, url: curUrl });
-      },
-      assign: function(v) { handle.location.href = v; },
-      replace: function(v) { handle.location.href = v; },
-      toString: function() { return curUrl; }
-    },
+    get location() { return _loc; },
+    set location(v) { _loc.href = v; },
     close: function() {
       if (!handle.closed) {
         handle.closed = true;
@@ -280,22 +282,24 @@ globalThis.__diting_openFormPostPopup = function(url, target, postMethod, postBo
   var resolved = _resolve(url);
   var pid = 'popup_' + (++_seq);
   var curUrl = resolved;
+  var _loc = {
+    get href() { return curUrl; },
+    set href(v) {
+      curUrl = _resolve(v);
+      _send('__diting_popup_nav', { popupId: pid, url: curUrl });
+    },
+    assign: function(v) { _loc.href = v; },
+    replace: function(v) { _loc.href = v; },
+    toString: function() { return curUrl; }
+  };
   var handle = {
     closed: false,
     opener: window,
     name: (tgt && tgt !== '_blank') ? tgt : '',
     get origin() { try { return new URL(curUrl).origin; } catch (e) { return ''; } },
     document: { readyState: 'complete' },
-    location: {
-      get href() { return curUrl; },
-      set href(v) {
-        curUrl = _resolve(v);
-        _send('__diting_popup_nav', { popupId: pid, url: curUrl });
-      },
-      assign: function(v) { handle.location.href = v; },
-      replace: function(v) { handle.location.href = v; },
-      toString: function() { return curUrl; }
-    },
+    get location() { return _loc; },
+    set location(v) { _loc.href = v; },
     close: function() {
       if (!handle.closed) {
         handle.closed = true;

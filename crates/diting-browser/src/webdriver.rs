@@ -246,6 +246,7 @@ async fn create_engine_tab(
             Some(origin_ctx),
             Some(storage_partition),
             None,
+            None,
         )
     };
     if let Err(err) =

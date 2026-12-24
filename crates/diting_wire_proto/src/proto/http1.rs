@@ -32,6 +32,13 @@ pub(crate) trait Http1Transaction {
         ctx: ParseContext<'_>,
     ) -> Result<Option<ParsedMessage<Self::Incoming>>, Parse>;
 
+    fn parse_eof(
+        _bytes: &mut BytesMut,
+        _ctx: ParseContext<'_>,
+    ) -> Result<Option<ParsedMessage<Self::Incoming>>, Parse> {
+        Ok(None)
+    }
+
     fn encode(enc: Encode<'_, Self::Outgoing>, dst: &mut Vec<u8>) -> Result<Encoder>;
 
     fn on_error(err: &Error) -> Option<MessageHead<Self::Outgoing>>;

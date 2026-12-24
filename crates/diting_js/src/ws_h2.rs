@@ -44,12 +44,12 @@ static WEBPKI_STORE: LazyLock<X509Store> = LazyLock::new(|| {
 });
 
 /// Perform a BoringSSL client TLS handshake with an explicit ALPN protocol list.
-pub(crate) async fn tls_upgrade_with_alpn(
-    tcp: TcpStream,
+pub(crate) async fn tls_upgrade_with_alpn<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
     host: &str,
     verify_certs: bool,
     alpn: &[u8],
-) -> Result<tokio_btls::SslStream<TcpStream>, String> {
+) -> Result<tokio_btls::SslStream<S>, String> {
     let mut builder = SslConnector::builder(SslMethod::tls())
         .map_err(|e| format!("TLS connector init failed: {e}"))?;
     builder.set_cert_store_ref(&WEBPKI_STORE);
@@ -69,7 +69,7 @@ pub(crate) async fn tls_upgrade_with_alpn(
     let ssl = cfg
         .into_ssl(host)
         .map_err(|e| format!("TLS SSL init for '{host}' failed: {e}"))?;
-    let mut tls = tokio_btls::SslStream::new(ssl, tcp)
+    let mut tls = tokio_btls::SslStream::new(ssl, stream)
         .map_err(|e| format!("TLS stream creation failed: {e}"))?;
     Pin::new(&mut tls)
         .connect()

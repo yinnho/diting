@@ -736,7 +736,8 @@ pub(super) async fn fetch_worker_module_code(
             .await
             .map_err(|e| format!("Failed to fetch module {current_url}: {e}"))?;
         let status = resp.status().as_u16();
-        let resp_headers = diting_net::collect_response_headers(resp.headers());
+        let resp_headers =
+            diting_net::collect_response_headers_with_ext(resp.headers(), resp.extensions());
         let acao =
             crate::ops::combined_cors_header_value(resp.headers(), "access-control-allow-origin");
         let acac = crate::ops::combined_cors_header_value(

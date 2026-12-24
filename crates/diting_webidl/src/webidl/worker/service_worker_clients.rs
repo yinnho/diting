@@ -249,7 +249,12 @@ pub(crate) fn attach_iframe_sw_controller(
     let swc = make_worker_sw_container(scope, global, iwin);
     if let Some(entry) = active_entry {
         if let Some(sw_obj) = entry.get_index(scope, RE_SW_OBJ) {
-            def_own_val(scope, swc, "controller", sw_obj, true);
+            let slot = crate::webidl::core::runtime_shims::ensure_lift_slot(scope, swc);
+            set_prop(scope, slot, "controller", sw_obj);
+            let ck = v8_str(scope, "controller");
+            if swc.has_own_property(scope, ck.into()).unwrap_or(false) {
+                def_own_val(scope, swc, "controller", sw_obj, true);
+            }
         }
         def_own_val(scope, iwin, "_swControllerEntry", entry.into(), false);
     }

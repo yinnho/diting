@@ -75,6 +75,7 @@ pub(crate) struct SessionLaunch {
     pub(crate) origin_ctx: Option<diting::SharedOriginContext>,
     pub(crate) storage_partition: Option<String>,
     pub(crate) proxy_url: Option<String>,
+    pub(crate) proxy_bypass_list: Option<String>,
     pub(crate) nav_shared: Arc<NavFrameShared>,
     pub(crate) close_requested: Arc<AtomicBool>,
     pub(crate) cmd_rx: mpsc::Receiver<SessionCommand>,

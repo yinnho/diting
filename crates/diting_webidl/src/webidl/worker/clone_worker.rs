@@ -519,9 +519,14 @@ webidl_cb!(fn cb_sw_ctor(scope, args) -> Option<()> {
     crate::webidl::dom::dom_shims_core::install_hidden_val(scope, this, "_name", nm_v.into());
     let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
 
-    if super::worker_isolate_shared::try_construct_threaded_shared_worker(
-        scope, global, this, &abs_url, &opts,
-    ) {
+    let sw_controlled =
+        super::service_worker_fetch::sw_entry_for_element_or_incumbent(scope, global, None)
+            .is_some();
+    if !sw_controlled
+        && super::worker_isolate_shared::try_construct_threaded_shared_worker(
+            scope, global, this, &abs_url, &opts,
+        )
+    {
         return None;
     }
 

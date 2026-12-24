@@ -18,7 +18,7 @@ use std::task::{Context, Poll};
 use diting_ops::diting_op;
 use diting_runtime::state::OpState;
 use futures_util::{SinkExt, StreamExt};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
@@ -30,8 +30,8 @@ mod ws_h2;
 mod ws_helpers;
 use ws_helpers::{
     b64_encode, classify_ip_address_space, handshake_lock_for, is_loopback_ws_host,
-    parse_proxy_endpoint, parse_ws_open_options, run_stream_mode_loop, strip_ws_userinfo,
-    ws_basic_auth_header, AddressSpace, UpgradeHeaderCaser,
+    parse_proxy_endpoint, parse_ws_open_options, run_stream_mode_loop, send_proxy_connect,
+    strip_ws_userinfo, ws_basic_auth_header, AddressSpace, UpgradeHeaderCaser,
 };
 
 /// Sockets a single page realm may hold. A page that leaks sockets (or
@@ -232,6 +232,7 @@ struct WsConnectJob {
 enum WsStream {
     Plain(TcpStream),
     Tls(Box<tokio_btls::SslStream<TcpStream>>),
+    TlsOverTls(Box<tokio_btls::SslStream<tokio_btls::SslStream<TcpStream>>>),
 }
 
 impl AsyncRead for WsStream {
@@ -243,6 +244,7 @@ impl AsyncRead for WsStream {
         match &mut *self {
             WsStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
             WsStream::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+            WsStream::TlsOverTls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
         }
     }
 }
@@ -256,18 +258,21 @@ impl AsyncWrite for WsStream {
         match &mut *self {
             WsStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
             WsStream::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+            WsStream::TlsOverTls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
         }
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match &mut *self {
             WsStream::Plain(s) => Pin::new(s).poll_flush(cx),
             WsStream::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+            WsStream::TlsOverTls(s) => Pin::new(s.as_mut()).poll_flush(cx),
         }
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match &mut *self {
             WsStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
             WsStream::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+            WsStream::TlsOverTls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
         }
     }
 }
@@ -464,10 +469,10 @@ impl WsConnectJob {
                 };
             }
             if lower.starts_with("http://") {
-                return self.dial_via_http_proxy(proxy, alpn).await;
+                return self.dial_via_http_proxy(proxy, alpn, false).await;
             }
             if lower.starts_with("https://") {
-                return Err("https:// proxies are not supported for WebSocket yet".into());
+                return self.dial_via_http_proxy(proxy, alpn, true).await;
             }
         }
 
@@ -550,59 +555,54 @@ impl WsConnectJob {
         }
     }
 
-    async fn dial_via_http_proxy(&self, proxy: &str, alpn: &[u8]) -> Result<WsStream, String> {
-        let ep = parse_proxy_endpoint(proxy, 8080)?;
+    async fn dial_via_http_proxy(
+        &self,
+        proxy: &str,
+        alpn: &[u8],
+        use_tls_proxy: bool,
+    ) -> Result<WsStream, String> {
+        let ep = parse_proxy_endpoint(proxy, if use_tls_proxy { 443 } else { 8080 })?;
         let tcp = TcpStream::connect((ep.host.as_str(), ep.port))
             .await
             .map_err(|e| format!("TCP connect to proxy {}:{} failed: {e}", ep.host, ep.port))?;
         let _ = tcp.set_nodelay(true);
-        let hostport = format!("{}:{}", self.host, self.port);
-        let mut req = format!("CONNECT {hp} HTTP/1.1\r\nHost: {hp}\r\n", hp = hostport);
-        if let Some((user, pass)) = ep.auth {
-            let creds = b64_encode(format!("{user}:{pass}").as_bytes());
-            req.push_str(&format!("Proxy-Authorization: Basic {creds}\r\n"));
-        }
-        req.push_str("\r\n");
-        let (mut rd, mut wr) = tokio::io::split(tcp);
-        wr.write_all(req.as_bytes())
-            .await
-            .map_err(|e| e.to_string())?;
-        wr.flush().await.map_err(|e| e.to_string())?;
-        let mut head = Vec::new();
-        // Read until the header terminator; a CONNECT reply is tiny.
-        let mut byte = [0u8; 1];
-        loop {
-            let n = rd.read(&mut byte).await.map_err(|e| e.to_string())?;
-            if n == 0 {
-                return Err("proxy closed the CONNECT tunnel".into());
-            }
-            head.push(byte[0]);
-            if head.ends_with(b"\r\n\r\n") {
-                break;
-            }
-            if head.len() > 16 * 1024 {
-                return Err("proxy CONNECT reply too large".into());
-            }
-        }
-        let status = head
-            .split(|b| *b == b' ')
-            .nth(1)
-            .map(|s| s.to_vec())
-            .unwrap_or_default();
-        if status != b"200" {
-            return Err(format!(
-                "proxy CONNECT refused (status {})",
-                String::from_utf8_lossy(&status)
-            ));
-        }
-        let tcp = rd.unsplit(wr);
-        if self.tls {
-            Ok(WsStream::Tls(Box::new(
-                ws_h2::tls_upgrade_with_alpn(tcp, self.dial_host(), !self.ignore_cert_errors, alpn)
+        if use_tls_proxy {
+            let proxy_tls = ws_h2::tls_upgrade_with_alpn(
+                tcp,
+                &ep.host,
+                !self.ignore_cert_errors,
+                ws_h2::ALPN_HTTP1_ONLY,
+            )
+            .await?;
+            let tunnel = send_proxy_connect(proxy_tls, &self.host, self.port, ep.auth).await?;
+            if self.tls {
+                Ok(WsStream::TlsOverTls(Box::new(
+                    ws_h2::tls_upgrade_with_alpn(
+                        tunnel,
+                        self.dial_host(),
+                        !self.ignore_cert_errors,
+                        alpn,
+                    )
                     .await?,
-            )))
+                )))
+            } else {
+                Ok(WsStream::Tls(Box::new(tunnel)))
+            }
         } else {
-            Ok(WsStream::Plain(tcp))
+            let tcp = send_proxy_connect(tcp, &self.host, self.port, ep.auth).await?;
+            if self.tls {
+                Ok(WsStream::Tls(Box::new(
+                    ws_h2::tls_upgrade_with_alpn(
+                        tcp,
+                        self.dial_host(),
+                        !self.ignore_cert_errors,
+                        alpn,
+                    )
+                    .await?,
+                )))
+            } else {
+                Ok(WsStream::Plain(tcp))
+            }
         }
     }
 
@@ -617,7 +617,7 @@ impl WsConnectJob {
     > {
         let initial = self.dial(ws_h2::ALPN_H2_HTTP1).await?;
         let h1_stream = match initial {
-            WsStream::Tls(tls) if ws_h2::is_alpn_h2(&tls) => {
+            WsStream::Tls(tls) if self.tls && ws_h2::is_alpn_h2(&tls) => {
                 match ws_h2::connect_ws_h2(*tls, &self.parsed_url, &self.request, self.stream_mode)
                     .await?
                 {
@@ -1016,8 +1016,11 @@ pub(crate) async fn op_ws_open_body(
         match &http_client {
             Some(c) => {
                 let mut lang = c.accept_language.read().await.clone();
-                let via_proxy = c.proxy_url().is_some()
-                    || (diting_env::env_knobs::proxy_from_env().is_some()
+                let explicit_for_target = c.proxy_url_for(parsed.as_str()).map(|s| s.to_string());
+                let has_explicit_proxy_cfg = c.proxy_url().is_some();
+                let via_proxy = explicit_for_target.is_some()
+                    || (!has_explicit_proxy_cfg
+                        && diting_env::env_knobs::proxy_from_env().is_some()
                         && diting_env::env_knobs::should_auto_proxy(parsed.as_str()));
                 if diting_net::client::wants_international_language(parsed.as_str(), via_proxy)
                     && !c.lang_pinned.load(Ordering::Relaxed)
@@ -1038,17 +1041,24 @@ pub(crate) async fn op_ws_open_body(
                     // Browsers are no longer pinned to the proxy for auto-proxy
                     // hosts (per-host routing), so the socket must pick its own
                     // route the same way the HTTP legs do — otherwise a wss://
-                    // to a blocked host goes direct and dies.
-                    c.proxy_url().map(|s| s.to_string()).or_else(|| {
+                    // to a blocked host goes direct and dies. When an explicit
+                    // proxy is configured with a `proxyBypassList`, bypassed
+                    // hosts go direct without falling back to env auto-proxy.
+                    if has_explicit_proxy_cfg {
+                        explicit_for_target
+                    } else {
                         diting_env::env_knobs::should_auto_proxy(parsed.as_str())
                             .then(diting_env::env_knobs::proxy_from_env)
                             .flatten()
-                    }),
+                    },
                 )
             }
             None => (String::new(), String::new(), Vec::new(), false, false, None),
         };
-    let explicit_proxy = http_client.as_ref().and_then(|c| c.proxy_url()).is_some();
+    let explicit_proxy = http_client
+        .as_ref()
+        .and_then(|c| c.proxy_url_for(parsed.as_str()))
+        .is_some();
     if !allow_private
         && !diting_net::env_allows_private_network()
         && !explicit_proxy

@@ -14,7 +14,7 @@ use super::{Encode, Encoder, Http1Transaction, ParseContext, ParsedMessage};
 use crate::{
     body::DecodedLength,
     error::Parse,
-    ext::{OnPreserveHeader, ReasonPhrase},
+    ext::{OnPreserveHeader, RawExtraRequestHeaders, RawExtraResponseHeaders, ReasonPhrase},
     proto::{headers, BodyLength, MessageHead, RequestHead, RequestLine},
     Error, Result,
 };
@@ -114,166 +114,14 @@ impl Http1Transaction for Client {
         buf: &mut BytesMut,
         ctx: ParseContext<'_>,
     ) -> Result<Option<ParsedMessage<Self::Incoming>>, Parse> {
-        debug_assert!(!buf.is_empty(), "parse called with empty buf");
+        Client::parse_inner(buf, ctx, false)
+    }
 
-        // Loop to skip information status code headers (100 Continue, etc).
-        loop {
-            let mut headers_indices: SmallVec<[MaybeUninit<HeaderIndices>; DEFAULT_MAX_HEADERS]> =
-                match ctx.h1_max_headers {
-                    Some(cap) => smallvec![MaybeUninit::uninit(); cap],
-                    None => smallvec_inline![MaybeUninit::uninit(); DEFAULT_MAX_HEADERS],
-                };
-
-            let mut used_lenient = false;
-            let (len, status, reason, version, headers_len) = {
-                let mut headers: SmallVec<
-                    [MaybeUninit<httparse::Header<'_>>; DEFAULT_MAX_HEADERS],
-                > = match ctx.h1_max_headers {
-                    Some(cap) => smallvec![MaybeUninit::uninit(); cap],
-                    None => smallvec_inline![MaybeUninit::uninit(); DEFAULT_MAX_HEADERS],
-                };
-
-                trace!(bytes = buf.len(), "Response.parse");
-
-                let mut res = httparse::Response::new(&mut []);
-                let bytes = buf.as_ref();
-                match ctx.h1_parser_config.parse_response_with_uninit_headers(
-                    &mut res,
-                    bytes,
-                    &mut headers,
-                ) {
-                    Ok(httparse::Status::Complete(len)) => {
-                        trace!("Response.parse Complete({})", len);
-                        let status = StatusCode::from_u16(res.code.unwrap())?;
-
-                        let reason = {
-                            let reason = res.reason.unwrap();
-                            // Only save the reason phrase if it isn't the canonical reason
-                            if Some(reason) != status.canonical_reason() {
-                                Some(Bytes::copy_from_slice(reason.as_bytes()))
-                            } else {
-                                None
-                            }
-                        };
-
-                        let version = if res.version.expect("httparse completed") == 1 {
-                            Version::HTTP_11
-                        } else {
-                            Version::HTTP_10
-                        };
-                        record_header_indices(bytes, res.headers, &mut headers_indices)?;
-                        let headers_len = res.headers.len();
-                        (len, status, reason, version, headers_len)
-                    }
-                    Ok(httparse::Status::Partial) => return Ok(None),
-                    Err(httparse::Error::Version) if ctx.h09_responses => {
-                        trace!("Response.parse accepted HTTP/0.9 response");
-
-                        (0, StatusCode::OK, None, Version::HTTP_09, 0)
-                    }
-                    Err(
-                        e @ (httparse::Error::HeaderValue
-                        | httparse::Error::HeaderName
-                        | httparse::Error::NewLine),
-                    ) => match parse_response_lenient(bytes, &mut headers_indices) {
-                        LenientParse::Complete(parsed) => {
-                            used_lenient = true;
-                            parsed
-                        }
-                        LenientParse::Partial => return Ok(None),
-                        LenientParse::Invalid => return Err(e.into()),
-                    },
-                    Err(e) => return Err(e.into()),
-                }
-            };
-
-            let mut slice = buf.split_to(len);
-
-            for header in &mut headers_indices[..headers_len] {
-                // SAFETY: array is valid up to `headers_len`
-                #[allow(unsafe_code)]
-                let header = unsafe { header.assume_init_mut() };
-                Client::obs_fold_line(&mut slice, header);
-            }
-
-            let slice = slice.freeze();
-
-            let mut headers = ctx.cached_headers.take().unwrap_or_default();
-
-            let mut keep_alive = version == Version::HTTP_11;
-
-            headers.reserve(headers_len);
-            for header in &headers_indices[..headers_len] {
-                // SAFETY: array is valid up to `headers_len`
-                #[allow(unsafe_code)]
-                let header = unsafe { header.assume_init_ref() };
-                let name = header_name!(&slice[header.name.0..header.name.1]);
-                let value = if used_lenient {
-                    HeaderValue::from_maybe_shared(slice.slice(header.value.0..header.value.1))
-                        .map_err(|_| Parse::from(httparse::Error::HeaderValue))?
-                } else {
-                    header_value!(slice.slice(header.value.0..header.value.1))
-                };
-
-                if let header::CONNECTION = name {
-                    // keep_alive was previously set to default for Version
-                    if keep_alive {
-                        // HTTP/1.1
-                        keep_alive = !headers::connection_close(&value);
-                    } else {
-                        // HTTP/1.0
-                        keep_alive = headers::connection_keep_alive(&value);
-                    }
-                }
-
-                headers.append(name, value);
-            }
-            if used_lenient {
-                // Never return a connection that emitted malformed HTTP/1.1 headers
-                // to the keep-alive pool.
-                keep_alive = false;
-            }
-
-            let mut extensions = http::Extensions::default();
-
-            if let Some(reason) = reason {
-                // Safety: httparse ensures that only valid reason phrase bytes are present in this
-                // field.
-                let reason = ReasonPhrase::from_bytes_unchecked(reason);
-                extensions.insert(reason);
-            }
-
-            let head = MessageHead {
-                version,
-                subject: status,
-                headers,
-                extensions,
-            };
-
-            if let Some((decode, is_upgrade)) = Client::decoder(&head, ctx.req_method)? {
-                return Ok(Some(ParsedMessage {
-                    head,
-                    decode,
-                    expect_continue: false,
-                    // a client upgrade means the connection can't be used
-                    // again, as it is definitely upgrading.
-                    keep_alive: keep_alive && !is_upgrade,
-                    wants_upgrade: is_upgrade,
-                }));
-            }
-
-            if head.subject.is_informational() {
-                if let Some(callback) = ctx.on_informational {
-                    callback.call(head.into_response(()));
-                }
-            }
-
-            // Parsing a 1xx response could have consumed the buffer, check if
-            // it is empty now...
-            if buf.is_empty() {
-                return Ok(None);
-            }
-        }
+    fn parse_eof(
+        buf: &mut BytesMut,
+        ctx: ParseContext<'_>,
+    ) -> Result<Option<ParsedMessage<Self::Incoming>>, Parse> {
+        Client::parse_inner(buf, ctx, true)
     }
 
     fn encode(msg: Encode<'_, Self::Outgoing>, dst: &mut Vec<u8>) -> Result<Encoder> {
@@ -323,6 +171,19 @@ impl Http1Transaction for Client {
             write_headers(&msg.head.headers, dst);
         }
 
+        if let Some(extra) = msg.head.extensions.get::<RawExtraRequestHeaders>() {
+            for (name, value) in &extra.0 {
+                extend(dst, name);
+                if value.is_empty() {
+                    extend(dst, b":\r\n");
+                } else {
+                    extend(dst, b": ");
+                    extend(dst, value);
+                    extend(dst, b"\r\n");
+                }
+            }
+        }
+
         extend(dst, b"\r\n");
         msg.head.headers.clear(); //TODO: remove when switching to drain()
 
@@ -336,6 +197,263 @@ impl Http1Transaction for Client {
 }
 
 impl Client {
+    fn parse_inner(
+        buf: &mut BytesMut,
+        ctx: ParseContext<'_>,
+        allow_eof: bool,
+    ) -> Result<Option<ParsedMessage<StatusCode>>, Parse> {
+        debug_assert!(!buf.is_empty(), "parse called with empty buf");
+
+        // Loop to skip information status code headers (100 Continue, etc).
+        loop {
+            let mut headers_indices: SmallVec<[MaybeUninit<HeaderIndices>; DEFAULT_MAX_HEADERS]> =
+                match ctx.h1_max_headers {
+                    Some(cap) => smallvec![MaybeUninit::uninit(); cap],
+                    None => smallvec_inline![MaybeUninit::uninit(); DEFAULT_MAX_HEADERS],
+                };
+
+            let mut used_lenient = false;
+            let (len, status, reason, version, headers_len) = {
+                let mut headers: SmallVec<
+                    [MaybeUninit<httparse::Header<'_>>; DEFAULT_MAX_HEADERS],
+                > = match ctx.h1_max_headers {
+                    Some(cap) => smallvec![MaybeUninit::uninit(); cap],
+                    None => smallvec_inline![MaybeUninit::uninit(); DEFAULT_MAX_HEADERS],
+                };
+
+                trace!(bytes = buf.len(), "Response.parse");
+
+                let mut res = httparse::Response::new(&mut []);
+                let bytes = buf.as_ref();
+                match ctx.h1_parser_config.parse_response_with_uninit_headers(
+                    &mut res,
+                    bytes,
+                    &mut headers,
+                ) {
+                    Ok(httparse::Status::Complete(len)) => {
+                        trace!("Response.parse Complete({})", len);
+                        // When `ignore_invalid_headers_in_responses(true)` is active,
+                        // `httparse` silently drops header lines carrying Fetch-valid
+                        // non-NUL CTL bytes (`0x01..=0x1F` excl. `\t`/`\r`/`\n`, `0x7F`)
+                        // and still returns `Complete(len)`. Re-parse the header block
+                        // leniently ONLY when such a byte is actually present so normal
+                        // responses take the zero-overhead fast path.
+                        let has_fetch_ctl = bytes[..len].iter().any(|&b| {
+                            (b > 0x00 && b < 0x20 && !matches!(b, b'\t' | b'\r' | b'\n'))
+                                || b == 0x7F
+                        });
+                        if has_fetch_ctl {
+                            if let LenientParse::Complete(parsed) =
+                                parse_response_lenient(&bytes[..len], &mut headers_indices, allow_eof)
+                            {
+                                used_lenient = true;
+                                parsed
+                            } else {
+                                let status = StatusCode::from_u16(res.code.unwrap())?;
+                                let reason = {
+                                    let reason = res.reason.unwrap();
+                                    if Some(reason) != status.canonical_reason() {
+                                        Some(Bytes::copy_from_slice(reason.as_bytes()))
+                                    } else {
+                                        None
+                                    }
+                                };
+                                let version = if res.version.expect("httparse completed") == 1 {
+                                    Version::HTTP_11
+                                } else {
+                                    Version::HTTP_10
+                                };
+                                record_header_indices(bytes, res.headers, &mut headers_indices)?;
+                                let headers_len = res.headers.len();
+                                (len, status, reason, version, headers_len)
+                            }
+                        } else {
+                            let status = StatusCode::from_u16(res.code.unwrap())?;
+
+                            let reason = {
+                                let reason = res.reason.unwrap();
+                                // Only save the reason phrase if it isn't the canonical reason
+                                if Some(reason) != status.canonical_reason() {
+                                    Some(Bytes::copy_from_slice(reason.as_bytes()))
+                                } else {
+                                    None
+                                }
+                            };
+
+                            let version = if res.version.expect("httparse completed") == 1 {
+                                Version::HTTP_11
+                            } else {
+                                Version::HTTP_10
+                            };
+                            record_header_indices(bytes, res.headers, &mut headers_indices)?;
+                            let headers_len = res.headers.len();
+                            (len, status, reason, version, headers_len)
+                        }
+                    }
+                    Ok(httparse::Status::Partial) => {
+                        if allow_eof {
+                            match parse_response_lenient(bytes, &mut headers_indices, true) {
+                                LenientParse::Complete(parsed) => {
+                                    used_lenient = true;
+                                    parsed
+                                }
+                                LenientParse::Partial | LenientParse::Invalid => return Ok(None),
+                            }
+                        } else {
+                            return Ok(None);
+                        }
+                    }
+                    Err(httparse::Error::Version) if ctx.h09_responses => {
+                        trace!("Response.parse accepted HTTP/0.9 response");
+
+                        (0, StatusCode::OK, None, Version::HTTP_09, 0)
+                    }
+                    Err(
+                        e @ (httparse::Error::HeaderValue
+                        | httparse::Error::HeaderName
+                        | httparse::Error::NewLine),
+                    ) => match parse_response_lenient(bytes, &mut headers_indices, allow_eof) {
+                        LenientParse::Complete(parsed) => {
+                            used_lenient = true;
+                            parsed
+                        }
+                        LenientParse::Partial => return Ok(None),
+                        LenientParse::Invalid => return Err(e.into()),
+                    },
+                    Err(e) => return Err(e.into()),
+                }
+            };
+
+            let mut slice = buf.split_to(len);
+
+            for header in &mut headers_indices[..headers_len] {
+                // SAFETY: array is valid up to `headers_len`
+                #[allow(unsafe_code)]
+                let header = unsafe { header.assume_init_mut() };
+                Client::obs_fold_line(&mut slice, header);
+            }
+
+            let slice = slice.freeze();
+
+            let mut headers = ctx.cached_headers.take().unwrap_or_default();
+
+            let mut keep_alive = version == Version::HTTP_11;
+
+            let mut raw_extra_headers: Vec<(usize, Bytes, Bytes)> = Vec::new();
+            headers.reserve(headers_len);
+            for header in &headers_indices[..headers_len] {
+                // SAFETY: array is valid up to `headers_len`
+                #[allow(unsafe_code)]
+                let header = unsafe { header.assume_init_ref() };
+                let name = header_name!(&slice[header.name.0..header.name.1]);
+                let raw_val = slice.slice(header.value.0..header.value.1);
+                let value = if used_lenient {
+                    match HeaderValue::from_maybe_shared(raw_val.clone()) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            // Never allow raw CTL bytes in framing/hop-by-hop headers.
+                            if matches!(
+                                name,
+                                header::CONTENT_LENGTH
+                                    | header::TRANSFER_ENCODING
+                                    | header::CONNECTION
+                                    | header::UPGRADE
+                                    | header::TE
+                                    | header::HOST
+                            ) {
+                                return Err(Parse::from(httparse::Error::HeaderValue));
+                            }
+                            let prior_count = headers.get_all(&name).iter().count();
+                            raw_extra_headers.push((
+                                prior_count,
+                                Bytes::copy_from_slice(name.as_str().as_bytes()),
+                                raw_val,
+                            ));
+                            continue;
+                        }
+                    }
+                } else {
+                    header_value!(raw_val)
+                };
+
+                if let header::CONNECTION = name {
+                    // keep_alive was previously set to default for Version
+                    if keep_alive {
+                        // HTTP/1.1
+                        keep_alive = !headers::connection_close(&value);
+                    } else {
+                        // HTTP/1.0
+                        keep_alive = headers::connection_keep_alive(&value);
+                    }
+                }
+
+                headers.append(name, value);
+            }
+            if used_lenient {
+                // Never return a connection that emitted malformed HTTP/1.1 headers
+                // to the keep-alive pool.
+                keep_alive = false;
+            }
+
+            let mut extensions = http::Extensions::default();
+
+            if !raw_extra_headers.is_empty() {
+                extensions.insert(RawExtraResponseHeaders(raw_extra_headers));
+            }
+
+            if let Some(reason) = reason {
+                // Safety: httparse ensures that only valid reason phrase bytes are present in this
+                // field.
+                let reason = ReasonPhrase::from_bytes_unchecked(reason);
+                extensions.insert(reason);
+            }
+
+            let head = MessageHead {
+                version,
+                subject: status,
+                headers,
+                extensions,
+            };
+
+            if allow_eof {
+                if head.subject.is_informational() {
+                    return Ok(None);
+                }
+                return Ok(Some(ParsedMessage {
+                    head,
+                    decode: DecodedLength::ZERO,
+                    expect_continue: false,
+                    keep_alive: false,
+                    wants_upgrade: false,
+                }));
+            }
+
+            if let Some((decode, is_upgrade)) = Client::decoder(&head, ctx.req_method)? {
+                return Ok(Some(ParsedMessage {
+                    head,
+                    decode,
+                    expect_continue: false,
+                    // a client upgrade means the connection can't be used
+                    // again, as it is definitely upgrading.
+                    keep_alive: keep_alive && !is_upgrade,
+                    wants_upgrade: is_upgrade,
+                }));
+            }
+
+            if head.subject.is_informational() {
+                if let Some(callback) = ctx.on_informational {
+                    callback.call(head.into_response(()));
+                }
+            }
+
+            // Parsing a 1xx response could have consumed the buffer, check if
+            // it is empty now...
+            if buf.is_empty() {
+                return Ok(None);
+            }
+        }
+    }
+
     /// Returns Some(length, wants_upgrade) if successful.
     ///
     /// Returns None if this message head should be skipped (like a 100 status).
@@ -659,6 +777,7 @@ enum LenientParse {
 fn parse_response_lenient(
     bytes: &[u8],
     indices: &mut [MaybeUninit<HeaderIndices>],
+    allow_eof: bool,
 ) -> LenientParse {
     // Locate header block terminator (`\r\n\r\n` or `\n\n`).
     let mut header_end = None;
@@ -678,12 +797,16 @@ fn parse_response_lenient(
         }
         i += 1;
     }
-    let Some(total_len) = header_end else {
-        return if bytes.len() < 65_536 {
-            LenientParse::Partial
-        } else {
-            LenientParse::Invalid
-        };
+    let total_len = match header_end {
+        Some(n) => n,
+        None if allow_eof && bytes.len() < 65_536 => bytes.len(),
+        None => {
+            return if bytes.len() < 65_536 {
+                LenientParse::Partial
+            } else {
+                LenientParse::Invalid
+            };
+        }
     };
     let Some(first_lf) = bytes[..total_len].iter().position(|&b| b == b'\n') else {
         return LenientParse::Invalid;
@@ -740,13 +863,24 @@ fn parse_response_lenient(
     let mut count = 0usize;
     let mut last_line_was_header = false;
     while pos < total_len {
-        let Some(rel_lf) = bytes[pos..total_len].iter().position(|&b| b == b'\n') else {
-            return LenientParse::Invalid;
-        };
-        let line_end = if rel_lf > 0 && bytes[pos + rel_lf - 1] == b'\r' {
-            pos + rel_lf - 1
-        } else {
-            pos + rel_lf
+        let (line_end, next_pos) = match bytes[pos..total_len].iter().position(|&b| b == b'\n') {
+            Some(rel_lf) => {
+                let le = if rel_lf > 0 && bytes[pos + rel_lf - 1] == b'\r' {
+                    pos + rel_lf - 1
+                } else {
+                    pos + rel_lf
+                };
+                (le, pos + rel_lf + 1)
+            }
+            None if allow_eof => {
+                let le = if total_len > pos && bytes[total_len - 1] == b'\r' {
+                    total_len - 1
+                } else {
+                    total_len
+                };
+                (le, total_len)
+            }
+            None => return LenientParse::Invalid,
         };
         if line_end == pos {
             break;
@@ -761,9 +895,9 @@ fn parse_response_lenient(
             if count == 0 || !last_line_was_header {
                 return LenientParse::Invalid;
             }
-            if !bytes[pos..line_end]
+            if bytes[pos..line_end]
                 .iter()
-                .all(|&b| b == b'\t' || (b >= 0x20 && b != 0x7F))
+                .any(|&b| matches!(b, 0x00 | b'\r' | b'\n'))
             {
                 return LenientParse::Invalid;
             }
@@ -771,7 +905,7 @@ fn parse_response_lenient(
             #[allow(unsafe_code)]
             let prev = unsafe { indices[count - 1].assume_init_mut() };
             prev.value.1 = line_end;
-            pos = pos + rel_lf + 1;
+            pos = next_pos;
             continue;
         }
         if !is_valid_hdr_start {
@@ -788,7 +922,7 @@ fn parse_response_lenient(
                 }
             }
             last_line_was_header = false;
-            pos = pos + rel_lf + 1;
+            pos = next_pos;
             continue;
         }
         let Some(colon) = colon_opt else {
@@ -807,9 +941,9 @@ fn parse_response_lenient(
         while val_end > val_start && matches!(bytes[val_end - 1], b' ' | b'\t') {
             val_end -= 1;
         }
-        if !bytes[val_start..val_end]
+        if bytes[val_start..val_end]
             .iter()
-            .all(|&b| b == b'\t' || (b >= 0x20 && b != 0x7F))
+            .any(|&b| matches!(b, 0x00 | b'\r' | b'\n'))
         {
             return LenientParse::Invalid;
         }
@@ -822,7 +956,7 @@ fn parse_response_lenient(
         });
         count += 1;
         last_line_was_header = true;
-        pos = pos + rel_lf + 1;
+        pos = next_pos;
     }
     LenientParse::Complete((total_len, status, reason, version, count))
 }
@@ -917,11 +1051,92 @@ mod lenient_security_tests {
 
     #[test]
     fn lenient_rejects_ctl_bytes_in_header_value_and_reason() {
+        let nul_val = b"HTTP/1.1 200 OK\nX-Foo: a\x00b\n\n";
+        assert!(parse_client_resp(nul_val).is_err());
+
+        let framing_ctl = b"HTTP/1.1 200 OK\nContent-Length: 5\x01\n\n";
+        assert!(parse_client_resp(framing_ctl).is_err());
+
         let ctl_val = b"HTTP/1.1 200 OK\nX-Foo: a\x01b\n\n";
-        assert!(parse_client_resp(ctl_val).is_err());
+        let msg = parse_client_resp(ctl_val)
+            .expect("non-framing Fetch CTL header parses leniently")
+            .expect("complete");
+        assert!(!msg.keep_alive);
+        let extra = msg
+            .head
+            .extensions
+            .get::<RawExtraResponseHeaders>()
+            .expect("raw extra header extension");
+        assert_eq!(extra.0.len(), 1);
+        assert_eq!(extra.0[0].0, 0);
+        assert_eq!(extra.0[0].1.as_ref(), b"x-foo");
+        assert_eq!(extra.0[0].2.as_ref(), b"a\x01b");
 
         let ctl_reason = b"HTTP/1.1 200 O\x07K\nX-Foo: a\n\n";
         assert!(parse_client_resp(ctl_reason).is_err());
+    }
+
+    #[test]
+    fn lenient_preserves_ctl_headers_and_wire_order_under_ignore_invalid() {
+        let raw = b"HTTP/1.1 200 OK\r\nHeya: \r\nHeya: \x0b\x0c\r\nHeya: 1\r\nX-Request-Val1: x\x01x\r\n\r\n";
+        let mut buf = BytesMut::from(&raw[..]);
+        let mut cfg = httparse::ParserConfig::default();
+        cfg.ignore_invalid_headers_in_responses(true);
+        let mut cached = None;
+        let mut method = Some(http::Method::GET);
+        let mut on_info = None;
+        let ctx = ParseContext {
+            cached_headers: &mut cached,
+            req_method: &mut method,
+            h1_parser_config: &cfg,
+            h1_max_headers: None,
+            h09_responses: false,
+            on_informational: &mut on_info,
+        };
+        let msg = Client::parse(&mut buf, ctx)
+            .expect("parses with CTL recovery")
+            .expect("complete");
+        let extra = msg
+            .head
+            .extensions
+            .get::<RawExtraResponseHeaders>()
+            .expect("raw extra headers");
+        assert_eq!(extra.0.len(), 2);
+        assert_eq!(extra.0[0], (1, Bytes::from_static(b"heya"), Bytes::from_static(b"\x0b\x0c")));
+        assert_eq!(
+            extra.0[1],
+            (0, Bytes::from_static(b"x-request-val1"), Bytes::from_static(b"x\x01x"))
+        );
+    }
+
+    #[test]
+    fn lenient_eof_parses_asis_headers_without_blank_line() {
+        let mut buf = BytesMut::from(&b"HTTP/1.1 200 OK\nContent-Length: 0\nX-Test: a\nX-Test: b"[..]);
+        let cfg = httparse::ParserConfig::default();
+        let mut cached = None;
+        let mut method = Some(http::Method::GET);
+        let mut on_info = None;
+        let ctx = ParseContext {
+            cached_headers: &mut cached,
+            req_method: &mut method,
+            h1_parser_config: &cfg,
+            h1_max_headers: None,
+            h09_responses: false,
+            on_informational: &mut on_info,
+        };
+        let msg = Client::parse_eof(&mut buf, ctx)
+            .expect("eof parse succeeds")
+            .expect("complete message");
+        assert!(!msg.keep_alive);
+        assert_eq!(msg.decode, DecodedLength::ZERO);
+        let vals: Vec<_> = msg
+            .head
+            .headers
+            .get_all("x-test")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(vals, vec!["a", "b"]);
     }
 
     #[test]

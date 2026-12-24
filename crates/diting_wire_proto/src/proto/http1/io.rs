@@ -221,6 +221,25 @@ where
             }
             let n = ready!(self.poll_read_from_io(cx)).map_err(Error::new_io)?;
             if n == 0 {
+                if is_client && !self.read_buf.is_empty() {
+                    if let Ok(Some(mut msg)) = S::parse_eof(
+                        &mut self.read_buf,
+                        ParseContext {
+                            cached_headers: parse_ctx.cached_headers,
+                            req_method: parse_ctx.req_method,
+                            h1_parser_config: parse_ctx.h1_parser_config,
+                            h1_max_headers: parse_ctx.h1_max_headers,
+                            h09_responses: parse_ctx.h09_responses,
+                            on_informational: parse_ctx.on_informational,
+                        },
+                    ) {
+                        self.partial_len = None;
+                        if let Some(ts) = self.first_head_byte_at.take() {
+                            msg.head.extensions.insert(crate::ext::ResponseFirstByte(ts));
+                        }
+                        return Poll::Ready(Ok(msg));
+                    }
+                }
                 trace!("parse eof");
                 self.first_head_byte_at = None;
                 return Poll::Ready(Err(Error::new_incomplete()));

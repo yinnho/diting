@@ -177,7 +177,7 @@ pub(super) fn gather_fetch_parts(
             proxy_url: gs
                 .http_client
                 .as_ref()
-                .and_then(|c| c.proxy_url().map(|s| s.to_string())),
+                .and_then(|c| c.proxy_url_for(url).map(|s| s.to_string())),
             http_client: gs.http_client.clone(),
             callbacks: gs.callbacks.clone(),
             document_url: gs.document.url(),

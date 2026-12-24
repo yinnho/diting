@@ -37,6 +37,8 @@ pub struct WptCaseRequest {
     pub wait_until: WptWaitUntil,
     pub timeout: Duration,
     pub actions: Vec<WptManifestAction>,
+    pub proxy_server: Option<String>,
+    pub proxy_bypass_list: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -322,6 +324,8 @@ pub fn case_request(server: &WptFixtureServer, test: &WptManifestTest) -> Result
         wait_until: wait_until_for(test)?,
         timeout: timeout_for(test),
         actions: test.actions.clone(),
+        proxy_server: None,
+        proxy_bypass_list: None,
     })
 }
 

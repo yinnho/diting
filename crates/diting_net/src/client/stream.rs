@@ -172,7 +172,10 @@ impl HttpClient {
                 redirect_hops.push(RedirectHop {
                     url: next.to_string(),
                     status: status.as_u16(),
-                    headers: crate::collect_response_headers(resp.headers()),
+                    headers: crate::collect_response_headers_with_ext(
+                        resp.headers(),
+                        resp.extensions(),
+                    ),
                     ..Default::default()
                 });
                 current = next;

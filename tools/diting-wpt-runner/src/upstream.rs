@@ -82,6 +82,18 @@ pub struct UpstreamDiscoveryOptions {
     pub include_tentative: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PacProxyKind {
+    Http,
+    Https,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PacProxyConfig {
+    pub kind: PacProxyKind,
+    pub bypass_list: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct DiscoveredUpstreamCase {
     pub plan: WptCasePlan,
@@ -90,6 +102,7 @@ pub struct DiscoveredUpstreamCase {
     pub h2: bool,
     pub subdomain_www: bool,
     pub suite_name: String,
+    pub pac_proxy: Option<PacProxyConfig>,
 }
 
 #[derive(Debug, Clone)]
@@ -179,7 +192,7 @@ pub fn discover_upstream_wpt_cases_with_stats(
                 continue;
             }
             let expanded =
-                expand_upstream_source_file(&file_path, &rel, suite, &commit, &mut stats)?;
+                expand_upstream_source_file(&root, &file_path, &rel, suite, &commit, &mut stats)?;
             for item in expanded {
                 if let Some(needle) = &opts.case_substring_filter
                     && !item.plan.test.id.contains(needle)
@@ -259,10 +272,11 @@ fn collect_suite_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-fn parse_js_meta(source: &str) -> (Vec<String>, Vec<String>, bool) {
+fn parse_js_meta(source: &str) -> (Vec<String>, Vec<String>, bool, Option<String>) {
     let mut globals_raw = Vec::new();
     let mut variants = Vec::new();
     let mut long_timeout = false;
+    let mut pac = None;
 
     for line in source.lines() {
         let trimmed = line.trim_start();
@@ -286,6 +300,11 @@ fn parse_js_meta(source: &str) -> (Vec<String>, Vec<String>, bool) {
             && t.trim() == "long"
         {
             long_timeout = true;
+        } else if let Some(p) = meta.strip_prefix("pac=") {
+            let p = p.trim();
+            if !p.is_empty() {
+                pac = Some(p.to_string());
+            }
         }
     }
 
@@ -293,7 +312,36 @@ fn parse_js_meta(source: &str) -> (Vec<String>, Vec<String>, bool) {
     if variants.is_empty() {
         variants.push(String::new());
     }
-    (resolved_globals, variants, long_timeout)
+    (resolved_globals, variants, long_timeout, pac)
+}
+
+fn resolve_pac_proxy_kind(
+    wpt_root: &Path,
+    fs_path: &Path,
+    pac_ref: &str,
+) -> Option<PacProxyConfig> {
+    let pac_path = if let Some(stripped) = pac_ref.strip_prefix('/') {
+        wpt_root.join(stripped)
+    } else {
+        fs_path.parent()?.join(pac_ref)
+    };
+    let body = std::fs::read_to_string(pac_path).ok()?;
+    let kind = if body.contains("\"HTTPS ") || body.contains("'HTTPS ") {
+        PacProxyKind::Https
+    } else if body.contains("\"PROXY ") || body.contains("'PROXY ") {
+        PacProxyKind::Http
+    } else {
+        return None;
+    };
+    // PAC scripts like `https-proxy.sub.pac` only route `.wpt` hosts through the
+    // proxy and return `"DIRECT"` for `web-platform.test` so the test harness
+    // page itself loads directly.
+    let bypass_list = if body.contains("DIRECT") && body.contains(".wpt") {
+        Some("web-platform.test,*.web-platform.test,127.0.0.1,localhost".to_string())
+    } else {
+        None
+    };
+    Some(PacProxyConfig { kind, bypass_list })
 }
 
 fn resolve_any_js_globals(tokens: &[String]) -> Vec<String> {
@@ -381,6 +429,7 @@ fn parse_html_variants_and_timeout(source: &str) -> (Vec<String>, bool) {
 }
 
 fn expand_upstream_source_file(
+    wpt_root: &Path,
     fs_path: &Path,
     rel_path: &str,
     suite_name: &str,
@@ -409,7 +458,10 @@ fn expand_upstream_source_file(
         let Ok(source) = std::fs::read_to_string(fs_path) else {
             return Ok(out);
         };
-        let (globals, variants, long_timeout) = parse_js_meta(&source);
+        let (globals, variants, long_timeout, pac_ref) = parse_js_meta(&source);
+        let pac_proxy = pac_ref
+            .as_deref()
+            .and_then(|p| resolve_pac_proxy_kind(wpt_root, fs_path, p));
         let timeout_ms = if long_timeout { 60_000 } else { 10_000 };
         for g in globals {
             let (html_path, global_label, force_https) = match g.as_str() {
@@ -437,7 +489,7 @@ fn expand_upstream_source_file(
             };
             for var in &variants {
                 let url_path = format!("{html_path}{var}");
-                out.push(make_discovered_case(
+                let mut item = make_discovered_case(
                     &url_path,
                     rel_path,
                     suite_name,
@@ -446,7 +498,9 @@ fn expand_upstream_source_file(
                     file_https || force_https,
                     file_h2,
                     commit,
-                ));
+                );
+                item.pac_proxy = pac_proxy.clone();
+                out.push(item);
             }
         }
         return Ok(out);
@@ -456,13 +510,18 @@ fn expand_upstream_source_file(
         let Ok(source) = std::fs::read_to_string(fs_path) else {
             return Ok(out);
         };
-        let (_globals, variants, long_timeout) = parse_js_meta(&source);
+        let (_globals, variants, long_timeout, pac_ref) = parse_js_meta(&source);
+        let pac_proxy = pac_ref
+            .as_deref()
+            .and_then(|p| resolve_pac_proxy_kind(wpt_root, fs_path, p));
         let timeout_ms = if long_timeout { 60_000 } else { 10_000 };
         for var in &variants {
             let url_path = format!("/{stem}.window.html{var}");
-            out.push(make_discovered_case(
+            let mut item = make_discovered_case(
                 &url_path, rel_path, suite_name, "window", timeout_ms, file_https, file_h2, commit,
-            ));
+            );
+            item.pac_proxy = pac_proxy.clone();
+            out.push(item);
         }
         return Ok(out);
     }
@@ -471,13 +530,18 @@ fn expand_upstream_source_file(
         let Ok(source) = std::fs::read_to_string(fs_path) else {
             return Ok(out);
         };
-        let (_globals, variants, long_timeout) = parse_js_meta(&source);
+        let (_globals, variants, long_timeout, pac_ref) = parse_js_meta(&source);
+        let pac_proxy = pac_ref
+            .as_deref()
+            .and_then(|p| resolve_pac_proxy_kind(wpt_root, fs_path, p));
         let timeout_ms = if long_timeout { 60_000 } else { 10_000 };
         for var in &variants {
             let url_path = format!("/{stem}.worker.html{var}");
-            out.push(make_discovered_case(
+            let mut item = make_discovered_case(
                 &url_path, rel_path, suite_name, "worker", timeout_ms, file_https, file_h2, commit,
-            ));
+            );
+            item.pac_proxy = pac_proxy.clone();
+            out.push(item);
         }
         return Ok(out);
     }
@@ -569,6 +633,7 @@ fn make_discovered_case(
         h2,
         subdomain_www,
         suite_name: suite_name.to_string(),
+        pac_proxy: None,
     }
 }
 
@@ -805,11 +870,23 @@ pub(crate) fn build_upstream_case_request_for_host(
     } else {
         format!("http://{host}:{http_port}{}", item.url_path_and_query)
     };
+    let (proxy_server, proxy_bypass_list) = match item.pac_proxy.as_ref() {
+        Some(cfg) => {
+            let srv = match cfg.kind {
+                PacProxyKind::Http => format!("http://127.0.0.1:{http_port}"),
+                PacProxyKind::Https => format!("https://127.0.0.1:{https_port}"),
+            };
+            (Some(srv), cfg.bypass_list.clone())
+        }
+        None => (None, None),
+    };
     WptCaseRequest {
         url,
         wait_until: WptWaitUntil::Load,
         timeout: Duration::from_millis(item.plan.test.timeout_ms),
         actions: Vec::new(),
+        proxy_server,
+        proxy_bypass_list,
     }
 }
 
