@@ -131,6 +131,15 @@ webidl_cb!(fn cb_el_click(scope, args) {
             set_bool(tc, init, "cancelable", true);
             let ct = v8_str(tc, "click");
             if let Some(ev) = me_ctor.new_instance(tc, &[ct.into(), init.into()]) {
+                let fk = v8::String::new_from_one_byte(
+                    tc,
+                    b"diting:from_el_click",
+                    v8::NewStringType::Internalized,
+                )
+                .unwrap();
+                let pk = v8::Private::for_api(tc, Some(fk));
+                let tr = v8::Boolean::new(tc, true);
+                let _ = ev.set_private(tc, pk, tr.into());
                 let _ = call_method(tc, this, "dispatchEvent", &[ev.into()]);
             }
         }

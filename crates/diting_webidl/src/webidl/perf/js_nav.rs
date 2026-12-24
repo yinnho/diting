@@ -21,7 +21,7 @@ use crate::webidl::security::csp_report::{
     check_element_csp_target, flush_csp_violations_with_target,
 };
 use crate::webidl::security::trusted_types::{
-    capture_js_callsite, decode_js_url_body, eval_iframe_csp_action,
+    capture_js_callsite_raw, decode_js_url_body, eval_iframe_csp_action,
     invoke_default_policy_on_factory, invoke_default_policy_raw, queue_iframe_csp_violations,
     record_tt_violation_with_callsite, tt_sink_flags, EvalDefaultPolicyResult,
 };
@@ -72,7 +72,7 @@ pub(crate) fn queue_js_nav(
     target_obj: Option<Local<'_, v8::Object>>,
     connected_el: Option<Local<'_, v8::Object>>,
 ) {
-    let (file, line, col) = capture_js_callsite(scope);
+    let (file, line, col) = capture_js_callsite_raw(scope);
     let inc_win: Local<v8::Value> =
         crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global)
             .filter(|w| !w.strict_equals(global.into()))

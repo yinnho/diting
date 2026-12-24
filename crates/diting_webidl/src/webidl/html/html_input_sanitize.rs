@@ -955,7 +955,7 @@ pub(crate) fn sanitize_input_value_mode(
                 max_n = min_n;
             }
             let mut n = parse_html_float(raw)
-                .unwrap_or_else(|| min_n + (max_n - min_n) / 2.0)
+                .unwrap_or(min_n + (max_n - min_n) / 2.0)
                 .clamp(min_n, max_n);
             let is_any = step_raw
                 .as_deref()

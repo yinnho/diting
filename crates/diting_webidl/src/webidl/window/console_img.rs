@@ -785,6 +785,12 @@ pub(crate) fn alloc_image_bitmap_raw<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     let proto = crate::dom_wrapper::get_priv_proto(scope, global, b"diting::imageBitmapProto")
         .or_else(|| {
+            crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+                .and_then(|tg| {
+                    crate::dom_wrapper::get_priv_proto(scope, tg, b"diting::imageBitmapProto")
+                })
+        })
+        .or_else(|| {
             prop_obj(scope, global, "ImageBitmap")
                 .and_then(|c| get_prop(scope, c, "prototype"))
                 .and_then(as_obj)

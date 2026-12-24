@@ -340,8 +340,11 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
     let parent_is_aux_tree = !parent_is_top
         && (prop_bool(scope, raw_parent_win, "__ditingAuxPopup")
             || parent_el_opt.is_some_and(|pe| prop_bool(scope, pe, "_isAuxPopup"))
-            || prop_obj(scope, raw_parent_win, "top")
-                .is_some_and(|t| prop_bool(scope, t, "__ditingAuxPopup")));
+            || prop_obj(scope, raw_parent_win, "top").is_some_and(|t| {
+                super::iframe_proxy::unwrap_window_proxy_el(scope, global, t)
+                    .is_some_and(|fe| prop_bool(scope, fe, "_isAuxPopup"))
+                    || (!t.is_proxy() && prop_bool(scope, t, "__ditingAuxPopup"))
+            }));
     let parent_face_opt = (!parent_is_top)
         .then(|| {
             parent_el_opt
@@ -356,7 +359,11 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
                 .unwrap_or_else(|| global.into())
         }
     } else if same_origin_with_parent {
-        parent_face_opt.unwrap_or_else(|| raw_parent_win.into())
+        if parent_is_aux_tree || same_origin_with_top {
+            parent_face_opt.unwrap_or_else(|| raw_parent_win.into())
+        } else {
+            raw_parent_win.into()
+        }
     } else {
         super::iframe_proxy::ensure_xo_window_proxy(scope, global, parent_el_opt, raw_parent_win)
             .unwrap_or_else(|| raw_parent_win.into())

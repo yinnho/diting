@@ -366,6 +366,8 @@ pub(crate) fn load_iframe_request_impl(
         return;
     }
     if is_get
+        && !force
+        && !prop_bool(scope, el, "_ditingNavIsReload")
         && crate::webidl::iframe::iframe_nav::try_iframe_same_doc_hash_nav(
             scope, global, el, &cur_u, &full_url,
         )

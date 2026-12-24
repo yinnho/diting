@@ -513,11 +513,209 @@ webidl_cb!(fn cb_raf_clear_ts(scope, global, _) {
     let _ = global.set_private(scope, raf_ts_sym, undef_v);
 });
 
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                out.push(((a << 4) | b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// HTML §4.2.4 `<link rel="expect" blocking="render" href="#...">` check:
+/// while `document.readyState === "loading"`, any connected `<link rel="expect">`
+/// (in the document tree or a connected shadow tree) with `blocking="render"`,
+/// matching `media`, and a same-document fragment href blocks rendering until
+/// its document-tree target element exists (or parsing finishes for `#`/`#top`).
+fn is_document_render_blocked(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> bool {
+    let Some(doc) = super::v8_util::prop_obj(scope, global, "document") else {
+        return false;
+    };
+    if super::v8_util::prop_str(scope, doc, "readyState").as_deref() != Some("loading") {
+        return false;
+    }
+    let candidates: Vec<(String, Option<String>)> =
+        crate::dom_direct::with_dom_tree_ref(scope, |h| {
+            let dom = &h.0;
+            let mut out = Vec::new();
+            let mut stack = vec![dom.document()];
+            while let Some(id) = stack.pop() {
+                if let Some(sr) = dom.shadow_root(id) {
+                    stack.push(sr);
+                }
+                for child in dom.children(id) {
+                    stack.push(child);
+                }
+                let _ = dom.with_node(id, |n| {
+                    let Some(name) = n.as_element() else {
+                        return;
+                    };
+                    if name.ns != diting_dom::diting_html5ever::ns!(html)
+                        || !str::eq_ignore_ascii_case(&name.local, "link")
+                    {
+                        return;
+                    }
+                    let has_expect = n.get_attribute_ns("", "rel").is_some_and(|r| {
+                        r.split_ascii_whitespace()
+                            .any(|t| t.eq_ignore_ascii_case("expect"))
+                    });
+                    if !has_expect {
+                        return;
+                    }
+                    let has_render = n.get_attribute_ns("", "blocking").is_some_and(|b| {
+                        b.split_ascii_whitespace()
+                            .any(|t| t.eq_ignore_ascii_case("render"))
+                    });
+                    if !has_render {
+                        return;
+                    }
+                    let Some(href) = n.get_attribute_ns("", "href") else {
+                        return;
+                    };
+                    if href.is_empty() {
+                        return;
+                    }
+                    let media = n
+                        .get_attribute_ns("", "media")
+                        .map(str::trim)
+                        .filter(|m| !m.is_empty())
+                        .map(str::to_string);
+                    out.push((href.to_string(), media));
+                });
+            }
+            out
+        })
+        .unwrap_or_default();
+    if candidates.is_empty() {
+        return false;
+    }
+    let doc_url_str = super::v8_util::prop_str(scope, doc, "URL")
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            super::v8_util::prop_obj(scope, global, "location")
+                .and_then(|l| super::v8_util::prop_str(scope, l, "href"))
+        })
+        .unwrap_or_default();
+    let base_url_str = super::v8_util::prop_str(scope, doc, "baseURI")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| doc_url_str.clone());
+    let Ok(mut doc_no_frag) = url::Url::parse(&doc_url_str) else {
+        return false;
+    };
+    doc_no_frag.set_fragment(None);
+    let Ok(base_url) = url::Url::parse(&base_url_str) else {
+        return false;
+    };
+    let mut required_frags: Vec<String> = Vec::new();
+    for (href, media) in candidates {
+        let Ok(mut resolved) = base_url.join(&href) else {
+            continue;
+        };
+        let Some(frag) = resolved.fragment().map(str::to_string) else {
+            continue;
+        };
+        resolved.set_fragment(None);
+        if resolved != doc_no_frag {
+            continue;
+        }
+        if let Some(m) = media {
+            v8::tc_scope!(let tc, scope);
+            let mv = crate::webidl::fetch::blob_form::v8_str(tc, &m);
+            let matches = crate::webidl::fetch::blob_form::call_global(
+                tc,
+                global,
+                "matchMedia",
+                &[mv.into()],
+            )
+            .and_then(as_obj)
+            .and_then(|mq| crate::webidl::fetch::blob_form::get_prop(tc, mq, "matches"))
+            .is_none_or(|v| v.boolean_value(tc));
+            if tc.has_caught() {
+                tc.reset();
+            }
+            if !matches {
+                continue;
+            }
+        }
+        if frag.is_empty() || frag.eq_ignore_ascii_case("top") {
+            return true;
+        }
+        required_frags.push(frag);
+    }
+    if required_frags.is_empty() {
+        return false;
+    }
+    crate::dom_direct::with_dom_tree_ref(scope, |h| {
+        let dom = &h.0;
+        let targets: Vec<(String, String)> = required_frags
+            .iter()
+            .map(|f| (f.clone(), percent_decode_utf8(f)))
+            .collect();
+        let mut found = vec![false; targets.len()];
+        let mut stack = vec![dom.document()];
+        while let Some(id) = stack.pop() {
+            for child in dom.children(id) {
+                stack.push(child);
+            }
+            let _ = dom.with_node(id, |n| {
+                let Some(name) = n.as_element() else {
+                    return;
+                };
+                let el_id = n.get_attribute_ns("", "id");
+                let a_name = if name.ns == diting_dom::diting_html5ever::ns!(html)
+                    && str::eq_ignore_ascii_case(&name.local, "a")
+                {
+                    n.get_attribute_ns("", "name")
+                } else {
+                    None
+                };
+                for (idx, (raw, dec)) in targets.iter().enumerate() {
+                    if found[idx] {
+                        continue;
+                    }
+                    if el_id.is_some_and(|v| v == raw || v == dec)
+                        || a_name.is_some_and(|v| v == raw || v == dec)
+                    {
+                        found[idx] = true;
+                    }
+                }
+            });
+            if found.iter().all(|&f| f) {
+                return false;
+            }
+        }
+        found.iter().any(|&f| !f)
+    })
+    .unwrap_or(false)
+}
+
 webidl_cb!(fn cb_raf_frame(scope, _args) -> Option<()> {
     let global = scope.get_current_context().global(scope);
     let rctx = super::v8_util::priv_get_arr(scope, global, b"diting#s:raf_ctx")?;
     let zv: Local<v8::Value> = v8::Integer::new(scope, 0).into();
     rctx.set_index(scope, 1, zv);
+    if is_document_render_blocked(scope, global) {
+        if let Some(pending) = idx_map(scope, rctx, 2) {
+            if pending.size() > 0 {
+                ensure_raf_scheduled(scope, global);
+            }
+        }
+        return None;
+    }
     let global = scope.get_current_context().global(scope);
     let pk = istr(scope, b"performance");
     let nk = istr(scope, b"now");

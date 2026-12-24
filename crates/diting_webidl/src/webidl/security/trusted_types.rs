@@ -289,6 +289,14 @@ pub(crate) fn tt_sink_flags(
 }
 
 pub(crate) fn capture_js_callsite(scope: &mut v8::PinScope<'_, '_>) -> (String, u32, u32) {
+    capture_js_callsite_inner(scope, true)
+}
+
+pub(crate) fn capture_js_callsite_raw(scope: &mut v8::PinScope<'_, '_>) -> (String, u32, u32) {
+    capture_js_callsite_inner(scope, false)
+}
+
+fn capture_js_callsite_inner(scope: &mut v8::PinScope<'_, '_>, adjust: bool) -> (String, u32, u32) {
     let Some(trace) = v8::StackTrace::current_stack_trace(scope, 8) else {
         return (String::new(), 0, 0);
     };
@@ -315,7 +323,7 @@ pub(crate) fn capture_js_callsite(scope: &mut v8::PinScope<'_, '_>) -> (String, 
         {
             continue;
         }
-        if script == "<script>" || script == "<inline>" || script.starts_with("<inline>") {
+        if script == "<script>" || script.starts_with("<inline>") {
             let global = scope.get_current_context().global(scope);
             script = prop_obj(scope, global, "document")
                 .and_then(|d| get_prop(scope, d, "URL"))
@@ -336,9 +344,12 @@ pub(crate) fn capture_js_callsite(scope: &mut v8::PinScope<'_, '_>) -> (String, 
             continue;
         }
         let raw_col = (frame.get_column() as u32).max(1);
-        let adj_col =
-            adjust_setter_callsite_col(scope, frame.get_script_id() as i32, line as u32, raw_col);
-        return (script, line as u32, adj_col);
+        let col = if adjust {
+            adjust_setter_callsite_col(scope, frame.get_script_id() as i32, line as u32, raw_col)
+        } else {
+            raw_col
+        };
+        return (script, line as u32, col);
     }
     (String::new(), 0, 0)
 }

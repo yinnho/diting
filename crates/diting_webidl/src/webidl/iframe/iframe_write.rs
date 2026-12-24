@@ -61,12 +61,15 @@ fn is_tag_delim(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0C' | b'>' | b'/')
 }
 
-/// Scan `html` for the first `<script ...>...</script>` element outside HTML
-/// comments (`<!-- ... -->`).
+/// Scan `html` for the first HTML-namespace `<script ...>...</script>` element
+/// outside HTML comments (`<!-- ... -->`) and foreign `<svg>...</svg>` subtrees
+/// (splitting an SVG `<script>` out of its enclosing `<svg>` loses the SVG
+/// element namespace and XLink attribute namespaces like `xlink:href`).
 pub(crate) fn split_at_next_complete_script(html: &str) -> ScriptSplit<'_> {
     let bytes = html.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
+    let mut svg_depth = 0usize;
     while i < len {
         if bytes[i] != b'<' {
             i += 1;
@@ -79,7 +82,34 @@ pub(crate) fn split_at_next_complete_script(html: &str) -> ScriptSplit<'_> {
             }
             return ScriptSplit::None(html);
         }
-        if i + 7 <= len
+        if i + 4 <= len
+            && bytes[i + 1..i + 4].eq_ignore_ascii_case(b"svg")
+            && (i + 4 == len || is_tag_delim(bytes[i + 4]))
+        {
+            if let Some(open_end) = find_tag_end(bytes, i + 4) {
+                let self_closing = open_end > i + 1 && bytes[open_end - 1] == b'/';
+                if !self_closing {
+                    svg_depth += 1;
+                }
+                i = open_end + 1;
+                continue;
+            }
+            return ScriptSplit::None(html);
+        }
+        if i + 5 <= len
+            && bytes[i + 1] == b'/'
+            && bytes[i + 2..i + 5].eq_ignore_ascii_case(b"svg")
+            && (i + 5 == len || is_tag_delim(bytes[i + 5]))
+        {
+            if let Some(close_end) = find_tag_end(bytes, i + 5) {
+                svg_depth = svg_depth.saturating_sub(1);
+                i = close_end + 1;
+                continue;
+            }
+            return ScriptSplit::None(html);
+        }
+        if svg_depth == 0
+            && i + 7 <= len
             && bytes[i + 1..i + 7].eq_ignore_ascii_case(b"script")
             && (i + 7 == len || is_tag_delim(bytes[i + 7]))
         {

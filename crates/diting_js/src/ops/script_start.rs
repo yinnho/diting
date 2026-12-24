@@ -294,6 +294,13 @@ pub(super) fn op_script_async_cleared_q(state: &OpState, nid: u32) -> bool {
 pub(super) fn op_script_iorder_complete(state: &OpState, nid: u32) -> String {
     let shared = state.borrow::<SharedState>().clone();
     let state = shared.borrow();
+    if nid == 0 {
+        return state
+            .script_iorder
+            .borrow()
+            .front()
+            .map_or_else(String::new, |id| id.raw().to_string());
+    }
     state
         .script_iorder_ready
         .borrow_mut()

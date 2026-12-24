@@ -383,3 +383,35 @@ pub fn flush_written_defer_scripts(
         }
     }
 }
+
+pub(super) fn dispatch_simple_event(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    target: Local<'_, v8::Object>,
+    ev_type: &str,
+) {
+    v8::tc_scope!(let tc, scope);
+    if let Some(ec) = crate::webidl::core::v8_util::prop_fn(tc, global, "Event") {
+        let ty = v8_str(tc, ev_type);
+        if let Some(ev) = ec.new_instance(tc, &[ty.into()]) {
+            let _ = crate::webidl::core::v8_util::priv_call(
+                tc,
+                global,
+                b"diting#g:markTrusted",
+                &[ev.into()],
+            );
+            let _ = call_method(tc, target, "dispatchEvent", &[ev.into()]);
+        }
+    }
+}
+
+pub(super) fn release_script_rb(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    script: Local<'_, v8::Object>,
+) {
+    if crate::webidl::core::v8_util::prop_bool(scope, script, "_ditingScriptRB") {
+        crate::webidl::core::v8_util::set_prop_bool(scope, script, "_ditingScriptRB", false);
+        crate::webidl::perf::perf_api::bump_render_blockers(scope, global, -1);
+    }
+}

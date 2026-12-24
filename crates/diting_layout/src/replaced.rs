@@ -592,7 +592,7 @@ pub(crate) fn build_replaced_leaf(
     } else {
         (false, false)
     };
-    let ratio = (ratio_transfer && nat_w > 0.0 && nat_h > 0.0).then(|| nat_w / nat_h);
+    let ratio = (ratio_transfer && nat_w > 0.0 && nat_h > 0.0).then_some(nat_w / nat_h);
     let css_w_px = match style.width {
         Some(diting_css::Length::Px(w)) => Some(w),
         _ => None,
@@ -677,7 +677,7 @@ pub(crate) fn build_replaced_leaf(
     // ever feeds the height→width transfer. Block-level callers pass strut
     // 0 and keep the raw natural ratio.
     s.aspect_ratio =
-        (ratio_transfer && nat_w > 0.0 && nat_h > 0.0).then(|| nat_w / (nat_h + strut_descent));
+        (ratio_transfer && nat_w > 0.0 && nat_h > 0.0).then_some(nat_w / (nat_h + strut_descent));
     // min-width / max-width / min-height / max-height clamp replaced boxes
     // just like normal boxes (e.g. `<svg width="-80" style="min-width:80px">`).
     let (pt, pr, pb, pl) = (

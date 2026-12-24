@@ -19,10 +19,11 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_sp_async_step,
 );
 
-// Shared state slot layout (Array len 3):
+// Shared state slot layout (Array len 4):
 // 0: iorderBodies Map (nid -> { body, failed, url })
 // 1: _OPS Object (Deno.core.ops captured at install time)
 // 2: dynImport Function (`new Function('u', 'return import(u)')`)
+// 3: iorderPendingMods Map (nid -> fctx deferred until nid reaches iorder head)
 
 use crate::webidl::core::v8_util::{
     as_arr, as_map, as_obj, idx_arr, idx_bool, idx_fn, idx_i32, idx_map, idx_obj, idx_str,
@@ -47,32 +48,11 @@ webidl_cb!(fn cb_decode_data_script_url(scope, args, mut rv) {
 });
 
 use super::script_prep_eval::{
-    dispatch_written_script_event, doc_base_url_for_script, global_eval_code,
-    global_eval_code_opts, is_retryable_http_url, pop_script_ctx, push_script_ctx,
-    store_written_defer_result,
+    dispatch_simple_event, dispatch_written_script_event, doc_base_url_for_script,
+    global_eval_code, global_eval_code_opts, is_retryable_http_url, pop_script_ctx,
+    push_script_ctx, release_script_rb, store_written_defer_result,
 };
 pub use super::script_prep_eval::{flush_written_defer_scripts, has_pending_written_defer_scripts};
-
-fn dispatch_simple_event(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    target: Local<'_, v8::Object>,
-    ev_type: &str,
-) {
-    v8::tc_scope!(let tc, scope);
-    if let Some(ec) = prop_fn(tc, global, "Event") {
-        let ty = v8_str(tc, ev_type);
-        if let Some(ev) = ec.new_instance(tc, &[ty.into()]) {
-            let _ = crate::webidl::core::v8_util::priv_call(
-                tc,
-                global,
-                b"diting#g:markTrusted",
-                &[ev.into()],
-            );
-            let _ = call_method(tc, target, "dispatchEvent", &[ev.into()]);
-        }
-    }
-}
 
 fn drain_iorder(
     scope: &mut v8::PinScope<'_, '_>,
@@ -146,6 +126,76 @@ fn drain_iorder(
             crate::webidl::dom::domcore_doc_ops::on_write_blocking_script_after_event(
                 scope, global, enid_i, tail,
             );
+        }
+    }
+    if let Some(pmod) = idx_map(scope, st, 3) {
+        if pmod.size() > 0 {
+            let z = v8::Integer::new(scope, 0);
+            let head_s = call_method(scope, ops, "op_script_iorder_complete", &[z.into()])
+                .filter(|v| v.boolean_value(scope))
+                .map(|v| v.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            if let Ok(hn) = head_s.parse::<f64>() {
+                let hv: Local<v8::Value> = v8::Number::new(scope, hn).into();
+                if let Some(fctx) = pmod.get(scope, hv).and_then(as_arr) {
+                    let _ = pmod.delete(scope, hv);
+                    let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
+                    start_module_import(scope, global, fctx);
+                }
+            }
+        }
+    }
+}
+
+fn start_module_import(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    fctx: Local<'_, v8::Array>,
+) {
+    let slot = idx_i32(scope, fctx, 0).unwrap_or(-1);
+    let (Some(script), Some(url_v)) = (idx_obj(scope, fctx, 1), fctx.get_index(scope, 2)) else {
+        return;
+    };
+    let full_url = url_v.to_rust_string_lossy(scope);
+    let inorder = idx_bool(scope, fctx, 4);
+    let nonce_s = idx_str(scope, fctx, 7).unwrap_or_default();
+    if crate::webidl::iframe::iframe_scripts::is_script_moved_from_prep_doc(
+        scope, global, script, None,
+    ) {
+        if inorder {
+            if let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, script) {
+                drain_iorder(scope, global, slot, nid);
+            }
+        }
+        return;
+    }
+    if let Some(st) = sp_state(scope, global, slot) {
+        let ops = idx_obj(scope, st, 1);
+        if let Some(imp) = idx_fn(scope, st, 2) {
+            if crate::webidl::perf::perf_api::elem_is_blocking_render(scope, script) {
+                crate::document::mark_script_render_blocking(scope, &full_url);
+                set_prop_bool(scope, script, "_ditingScriptRB", true);
+                crate::webidl::perf::perf_api::bump_render_blockers(scope, global, 1);
+            }
+            if let Some(ops_o) = ops {
+                push_script_ctx(scope, ops_o, &full_url, &nonce_s, Some(&full_url));
+            }
+            let undef: Local<v8::Value> = v8::undefined(scope).into();
+            let imp_res = imp.call(scope, undef, &[url_v]).and_then(as_obj);
+            if let Some(ops_o) = ops {
+                pop_script_ctx(scope, ops_o);
+            }
+            if let Some(p) = imp_res {
+                let okc = v8::Array::new(scope, 2);
+                okc.set_index(scope, 0, v8::Integer::new(scope, 4).into());
+                okc.set_index(scope, 1, fctx.into());
+                let on_ok = mk_fn(scope, cb_sp_async_step, "", 0, okc.into());
+                let erc = v8::Array::new(scope, 2);
+                erc.set_index(scope, 0, v8::Integer::new(scope, 5).into());
+                erc.set_index(scope, 1, fctx.into());
+                let on_er = mk_fn(scope, cb_sp_async_step, "", 1, erc.into());
+                let _ = call_method(scope, p, "then", &[on_ok.into(), on_er.into()]);
+            }
         }
     }
 }
@@ -468,17 +518,6 @@ fn start_fetch_attempt(
     }
 }
 
-fn release_script_rb(
-    scope: &mut v8::PinScope<'_, '_>,
-    global: Local<'_, v8::Object>,
-    script: Local<'_, v8::Object>,
-) {
-    if prop_bool(scope, script, "_ditingScriptRB") {
-        set_prop_bool(scope, script, "_ditingScriptRB", false);
-        crate::webidl::perf::perf_api::bump_render_blockers(scope, global, -1);
-    }
-}
-
 fn schedule_retry(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -511,50 +550,31 @@ webidl_cb!(fn cb_sp_async_step(scope, args) -> Option<()> {
             };
             let full_url = url_v.to_rust_string_lossy(scope);
             let inorder = idx_bool(scope, fctx, 4);
-            let nonce_s = idx_str(scope, fctx, 7).unwrap_or_default();
             if is_mod {
-                if crate::webidl::iframe::iframe_scripts::is_script_moved_from_prep_doc(
-                    scope, global, script, None,
-                ) {
-                    if inorder {
-                        if let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, script) {
-                            drain_iorder(scope, global, slot, nid);
-                        }
-                    }
-                    return None;
-                }
-                if let Some(st) = sp_state(scope, global, slot) {
-                    let ops = idx_obj(scope, st, 1);
-                    if let Some(imp) = idx_fn(scope, st, 2) {
-                        if crate::webidl::perf::perf_api::elem_is_blocking_render(scope, script) {
-                            crate::document::mark_script_render_blocking(scope, &full_url);
-                            set_prop_bool(scope, script, "_ditingScriptRB", true);
-                            crate::webidl::perf::perf_api::bump_render_blockers(scope, global, 1);
-                        }
-                        if let Some(ops_o) = ops {
-                            push_script_ctx(scope, ops_o, &full_url, &nonce_s, Some(&full_url));
-                        }
-                        let undef: Local<v8::Value> = v8::undefined(scope).into();
-                        let imp_res = imp.call(scope, undef, &[url_v]).and_then(as_obj);
-                        if let Some(ops_o) = ops {
-                            pop_script_ctx(scope, ops_o);
-                        }
-                        if let Some(p) = imp_res {
-                            let okc = v8::Array::new(scope, 2);
-                            let k4 = v8::Integer::new(scope, 4);
-                            okc.set_index(scope, 0, k4.into());
-                            okc.set_index(scope, 1, fctx.into());
-                            let on_ok = mk_fn(scope, cb_sp_async_step, "", 0, okc.into());
-
-                            let erc = v8::Array::new(scope, 2);
-                            let k5 = v8::Integer::new(scope, 5);
-                            erc.set_index(scope, 0, k5.into());
-                            erc.set_index(scope, 1, fctx.into());
-                            let on_er = mk_fn(scope, cb_sp_async_step, "", 1, erc.into());
-                            let _ = call_method(scope, p, "then", &[on_ok.into(), on_er.into()]);
+                if inorder {
+                    if let Some(st) = sp_state(scope, global, slot) {
+                        if let (Some(ops), Some(pmod), Some(nid)) = (
+                            idx_obj(scope, st, 1),
+                            idx_map(scope, st, 3),
+                            crate::dom_wrapper::dom_node_nid_opt(scope, script),
+                        ) {
+                            let z = v8::Integer::new(scope, 0);
+                            let head_s =
+                                call_method(scope, ops, "op_script_iorder_complete", &[z.into()])
+                                    .filter(|v| v.boolean_value(scope))
+                                    .map(|v| v.to_rust_string_lossy(scope))
+                                    .unwrap_or_default();
+                            if let (Ok(hn), Some(mn)) = (head_s.parse::<f64>(), nid.number_value(scope)) {
+                                if hn != 0.0 && hn != mn {
+                                    let _ = pmod.set(scope, nid, fctx.into());
+                                    let _ = call_method(scope, ops, "op_dyn_script_fetch_begin", &[]);
+                                    return None;
+                                }
+                            }
                         }
                     }
                 }
+                start_module_import(scope, global, fctx);
                 return None;
             }
             if full_url.starts_with("data:")
@@ -1425,9 +1445,11 @@ webidl_cb!(fn cb_prepare_inserted_script(scope, args) -> Option<()> {
 });
 
 pub fn install_script_prep(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let state = v8::Array::new(scope, 3);
+    let state = v8::Array::new(scope, 4);
     let iorder = v8::Map::new(scope);
     state.set_index(scope, 0, iorder.into());
+    let pmod = v8::Map::new(scope);
+    state.set_index(scope, 3, pmod.into());
     if let Some(ops) = get_prop(scope, global, "_OPS") {
         state.set_index(scope, 1, ops);
     }

@@ -405,10 +405,25 @@ fn run_single_activation_behavior(
                             .is_some_and(|t| t.eq_ignore_ascii_case("image"));
                     if is_img_input {
                         if let Some(ev) = ev_opt {
-                            let is_trusted =
-                                crate::webidl::fetch::blob_form::get_prop(scope, ev, "isTrusted")
-                                    .is_some_and(|v| v.boolean_value(scope));
-                            if is_trusted {
+                            let from_el_click = {
+                                let fk = v8::String::new_from_one_byte(
+                                    scope,
+                                    b"diting:from_el_click",
+                                    v8::NewStringType::Internalized,
+                                )
+                                .unwrap();
+                                let pk = v8::Private::for_api(scope, Some(fk));
+                                ev.get_private(scope, pk)
+                                    .is_some_and(|v| v.boolean_value(scope))
+                            };
+                            let is_mouse_ev =
+                                crate::webidl::core::value_families::is_instance_of_global(
+                                    scope,
+                                    global,
+                                    ev.into(),
+                                    "MouseEvent",
+                                );
+                            if is_mouse_ev && !from_el_click {
                                 let cx =
                                     crate::webidl::fetch::blob_form::get_prop(scope, ev, "clientX")
                                         .and_then(|v| v.number_value(scope))

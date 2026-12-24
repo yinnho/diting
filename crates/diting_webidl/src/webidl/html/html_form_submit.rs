@@ -559,12 +559,83 @@ pub(crate) fn navigate_form_submit(
         .and_then(|d| prop_obj(scope, d, "defaultView"))
         .unwrap_or_else(|| Local::new(scope, global));
     if crate::webidl::perf::js_nav::is_js_url(&target_url) {
+        let self_fe = prop_obj(scope, form_owner_win, "_iframeEl")
+            .or_else(|| doc_obj.and_then(|d| prop_obj(scope, d, "_iframeEl")));
+        let self_target = || match self_fe {
+            Some(fe) => (crate::webidl::perf::js_nav::TARGET_IFRAME, Some(fe)),
+            None => (crate::webidl::perf::js_nav::TARGET_SELF, None),
+        };
         let (tkind, tobj) = if let Some(fe) = iframe_target {
             (crate::webidl::perf::js_nav::TARGET_IFRAME, Some(fe))
-        } else if popup_target.is_some() {
-            (crate::webidl::perf::js_nav::TARGET_BLANK_OPENER, None)
+        } else if let Some(tname) = popup_target {
+            let ttrim = tname.trim();
+            let owner_name = crate::webidl::core::v8_util::prop_str(scope, form_owner_win, "name")
+                .unwrap_or_default();
+            let global_name =
+                crate::webidl::core::v8_util::prop_str(scope, global, "name").unwrap_or_default();
+            if !ttrim.is_empty() && (ttrim == owner_name || ttrim == global_name) {
+                self_target()
+            } else {
+                let mut found_named: Option<Local<'_, v8::Object>> = None;
+                if let Some(d) = doc_obj {
+                    let sel = v8_str(scope, "iframe[name],frame[name]");
+                    if let Some(list) =
+                        call_method(scope, d, "querySelectorAll", &[sel.into()]).and_then(as_obj)
+                    {
+                        let len = prop_u32(scope, list, "length").unwrap_or(0);
+                        for i in 0..len {
+                            if let Some(f) = idx_obj(scope, list, i) {
+                                if el_get_attr(scope, f, "name").as_deref() == Some(ttrim) {
+                                    found_named = Some(f);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if found_named.is_none() {
+                    if let Some(np_map) = crate::webidl::core::v8_util::priv_get(
+                        scope,
+                        global,
+                        b"diting#g:namedPopups",
+                    )
+                    .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+                    {
+                        let nk = v8_str(scope, ttrim);
+                        if let Some(np) = np_map.get(scope, nk.into()).and_then(as_obj) {
+                            if !prop_bool(scope, np, "closed") {
+                                found_named = prop_obj(scope, np, "_ditingAuxEl").or_else(|| {
+                                    crate::webidl::iframe::iframe_proxy::unwrap_window_proxy_el(
+                                        scope, global, np,
+                                    )
+                                });
+                            }
+                        }
+                    }
+                }
+                if let Some(fe) = found_named {
+                    (crate::webidl::perf::js_nav::TARGET_IFRAME, Some(fe))
+                } else {
+                    let rel_raw = el_get_attr(scope, el, "rel").unwrap_or_default();
+                    let rel_tokens: Vec<String> = rel_raw
+                        .split_ascii_whitespace()
+                        .map(|t| t.to_ascii_lowercase())
+                        .collect();
+                    let has_noopener = rel_tokens
+                        .iter()
+                        .any(|t| t == "noreferrer" || t == "noopener")
+                        || (ttrim.eq_ignore_ascii_case("_blank")
+                            && !rel_tokens.iter().any(|t| t == "opener"));
+                    let kind = if has_noopener {
+                        crate::webidl::perf::js_nav::TARGET_BLANK_NOOPENER
+                    } else {
+                        crate::webidl::perf::js_nav::TARGET_BLANK_OPENER
+                    };
+                    (kind, None)
+                }
+            }
         } else {
-            (crate::webidl::perf::js_nav::TARGET_SELF, None)
+            self_target()
         };
         let saved = crate::webidl::iframe::iframe_nav::swap_incumbent_window(
             scope,
