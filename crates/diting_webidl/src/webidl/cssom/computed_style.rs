@@ -482,6 +482,16 @@ fn lookup_prop_base(
     };
 
     let kebab = prop_to_kebab(raw_prop);
+    if pseudo_ref.is_none()
+        && matches!(
+            kebab.as_str(),
+            "background-image" | "mask-image" | "list-style-image" | "border-image-source"
+        )
+    {
+        if let Some(resolved) = super::css_dom::inline_url_prop_resolved(scope, el, &kebab) {
+            return resolved;
+        }
+    }
     let need_layout = super::computed_style_proxy::prop_needs_layout(&kebab);
     match try_fast_prop_lookup(scope, global, el, pseudo_ref, snapshot, &kebab, need_layout) {
         FastPropOutcome::Hit(hit) => {
@@ -1221,6 +1231,150 @@ fn lookup_more_shorthands(
             ["outline-color", "outline-style", "outline-width"],
         )
         .map(|[c, s, w]| format!("{c} {s} {w}"));
+    }
+
+    if let Some((a_nm, b_nm)) = match kebab {
+        "border-block-width" => Some(("border-block-start-width", "border-block-end-width")),
+        "border-block-style" => Some(("border-block-start-style", "border-block-end-style")),
+        "border-block-color" => Some(("border-block-start-color", "border-block-end-color")),
+        "border-inline-width" => Some(("border-inline-start-width", "border-inline-end-width")),
+        "border-inline-style" => Some(("border-inline-start-style", "border-inline-end-style")),
+        "border-inline-color" => Some(("border-inline-start-color", "border-inline-end-color")),
+        "scroll-margin-block" => Some(("scroll-margin-block-start", "scroll-margin-block-end")),
+        "scroll-margin-inline" => Some(("scroll-margin-inline-start", "scroll-margin-inline-end")),
+        "scroll-padding-block" => Some(("scroll-padding-block-start", "scroll-padding-block-end")),
+        "scroll-padding-inline" => {
+            Some(("scroll-padding-inline-start", "scroll-padding-inline-end"))
+        }
+        "animation-range" => Some(("animation-range-start", "animation-range-end")),
+        "interest-delay" => Some(("interest-delay-start", "interest-delay-end")),
+        _ => None,
+    } {
+        return lookup_all(scope, global, ctx, [a_nm, b_nm]).map(|[a, b]| css_pair(&a, &b));
+    }
+
+    if let Some(alias) = match kebab {
+        "grid-column-gap" => Some("column-gap"),
+        "grid-row-gap" => Some("row-gap"),
+        "grid-gap" => Some("gap"),
+        "page-break-after" => Some("break-after"),
+        "page-break-before" => Some("break-before"),
+        "page-break-inside" => Some("break-inside"),
+        "word-wrap" => Some("overflow-wrap"),
+        "rule" => Some("column-rule"),
+        "rule-break" => Some("column-rule-break"),
+        "rule-color" => Some("column-rule-color"),
+        "rule-style" => Some("column-rule-style"),
+        "rule-width" => Some("column-rule-width"),
+        "rule-visibility-items" => Some("column-rule-visibility-items"),
+        _ => None,
+    } {
+        let v = lookup_prop(scope, global, ctx, alias);
+        return (!v.is_empty()).then_some(v);
+    }
+
+    if kebab == "text-box" {
+        let tr = lookup_prop(scope, global, ctx, "text-box-trim");
+        let ed = lookup_prop(scope, global, ctx, "text-box-edge");
+        if (tr.is_empty() || tr == "none") && (ed.is_empty() || ed == "auto") {
+            return Some("normal".to_string());
+        }
+        return Some(format!("{tr} {ed}").trim().to_string());
+    }
+    if kebab == "container" {
+        let nm = lookup_prop(scope, global, ctx, "container-name");
+        let tp = lookup_prop(scope, global, ctx, "container-type");
+        if tp.is_empty() || tp == "normal" {
+            return Some(if nm.is_empty() {
+                "none".to_string()
+            } else {
+                nm
+            });
+        }
+        return Some(format!(
+            "{} / {tp}",
+            if nm.is_empty() { "none" } else { &nm }
+        ));
+    }
+    if kebab == "grid-template" {
+        let r = lookup_prop(scope, global, ctx, "grid-template-rows");
+        let c = lookup_prop(scope, global, ctx, "grid-template-columns");
+        let a = lookup_prop(scope, global, ctx, "grid-template-areas");
+        if (r.is_empty() || r == "none")
+            && (c.is_empty() || c == "none")
+            && (a.is_empty() || a == "none")
+        {
+            return Some("none".to_string());
+        }
+        return Some(format!("{r} / {c}"));
+    }
+    if kebab == "scroll-timeline" || kebab == "view-timeline" {
+        let nm = lookup_prop(scope, global, ctx, &format!("{kebab}-name"));
+        let ax = lookup_prop(scope, global, ctx, &format!("{kebab}-axis"));
+        if ax.is_empty() || ax == "block" {
+            return Some(if nm.is_empty() {
+                "none".to_string()
+            } else {
+                nm
+            });
+        }
+        return Some(format!("{nm} {ax}"));
+    }
+    if kebab == "position-try" {
+        let ord = lookup_prop(scope, global, ctx, "position-try-order");
+        let fb = lookup_prop(scope, global, ctx, "position-try-fallbacks");
+        if ord.is_empty() || ord == "normal" {
+            return Some(if fb.is_empty() {
+                "none".to_string()
+            } else {
+                fb
+            });
+        }
+        return Some(format!("{ord} {fb}"));
+    }
+    if matches!(
+        kebab,
+        "column-rule-inset"
+            | "column-rule-inset-cap"
+            | "column-rule-inset-end"
+            | "column-rule-inset-junction"
+            | "column-rule-inset-start"
+            | "row-rule-inset"
+            | "row-rule-inset-cap"
+            | "row-rule-inset-end"
+            | "row-rule-inset-junction"
+            | "row-rule-inset-start"
+            | "rule-inset"
+            | "rule-inset-cap"
+            | "rule-inset-end"
+            | "rule-inset-junction"
+            | "rule-inset-start"
+    ) {
+        return Some("0px".to_string());
+    }
+    if matches!(
+        kebab,
+        "corner-shape"
+            | "corner-top-shape"
+            | "corner-right-shape"
+            | "corner-bottom-shape"
+            | "corner-left-shape"
+            | "corner-block-start-shape"
+            | "corner-block-end-shape"
+            | "corner-inline-start-shape"
+            | "corner-inline-end-shape"
+    ) {
+        return Some("round".to_string());
+    }
+    match kebab {
+        "timeline-trigger" => return Some("none".to_string()),
+        "timeline-trigger-activation-range" | "timeline-trigger-active-range" => {
+            return Some("normal".to_string());
+        }
+        "size" | "page" => return Some("auto".to_string()),
+        "page-margin-safety" => return Some("0px".to_string()),
+        "page-orientation" => return Some("upright".to_string()),
+        _ => {}
     }
 
     None

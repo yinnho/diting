@@ -418,6 +418,7 @@ pub(crate) fn is_known_css_property(prop: &str, rule_kind: Option<&str>) -> bool
             | "alignment-baseline"
             | "all"
             | "animation"
+            | "app-region"
             | "appearance"
             | "aspect-ratio"
             | "backdrop-filter"
@@ -429,6 +430,7 @@ pub(crate) fn is_known_css_property(prop: &str, rule_kind: Option<&str>) -> bool
             | "block-size"
             | "border"
             | "bottom"
+            | "buffered-rendering"
             | "caption-side"
             | "clear"
             | "clip"
@@ -445,6 +447,7 @@ pub(crate) fn is_known_css_property(prop: &str, rule_kind: Option<&str>) -> bool
             | "direction"
             | "display"
             | "dominant-baseline"
+            | "dynamic-range-limit"
             | "empty-cells"
             | "field-sizing"
             | "fill"
@@ -453,6 +456,7 @@ pub(crate) fn is_known_css_property(prop: &str, rule_kind: Option<&str>) -> bool
             | "float"
             | "font"
             | "forced-color-adjust"
+            | "frame-sizing"
             | "gap"
             | "grid"
             | "hanging-punctuation"
@@ -462,6 +466,7 @@ pub(crate) fn is_known_css_property(prop: &str, rule_kind: Option<&str>) -> bool
             | "inline-size"
             | "inset"
             | "interactivity"
+            | "interpolate-size"
             | "isolation"
             | "left"
             | "letter-spacing"
@@ -492,12 +497,14 @@ pub(crate) fn is_known_css_property(prop: &str, rule_kind: Option<&str>) -> bool
             | "right"
             | "rotate"
             | "row-gap"
+            | "rule"
             | "rx"
             | "ry"
             | "scale"
             | "size"
             | "speak"
             | "src"
+            | "window-drag"
             | "stroke"
             | "tab-size"
             | "table-layout"
@@ -1190,6 +1197,9 @@ pub(crate) fn make_rule_decl<'s>(
                 "_ruleKind",
                 rkv.into(),
             );
+            if rk == "page" {
+                crate::webidl::cssom::css_dom::apply_page_descriptors_proto(scope, global, raw_obj);
+            }
             if rk == "font-face" {
                 let tag = v8::Symbol::get_to_string_tag(scope);
                 let tv = v8_str(scope, "CSSFontFaceDescriptors");

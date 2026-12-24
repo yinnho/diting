@@ -298,8 +298,13 @@ webidl_cb!(pub(crate) fn cb_hit_candidates(scope, args, mut rv) {
         if let Some(ops) = prop_obj(scope, global, "_OPS") {
             let nx = v8::Number::new(scope, x);
             let ny = v8::Number::new(scope, y);
-            if let Some(res) = call_method(scope, ops, "op_hit_test_point", &[nx.into(), ny.into()])
-            {
+            let plural = v8::Boolean::new(scope, args.get(2).boolean_value(scope));
+            if let Some(res) = call_method(
+                scope,
+                ops,
+                "op_hit_test_point",
+                &[nx.into(), ny.into(), plural.into()],
+            ) {
                 if !res.is_null() {
                     if let Some(ids) = as_arr(res) {
                         let len = ids.length();

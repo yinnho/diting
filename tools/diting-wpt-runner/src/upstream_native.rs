@@ -685,13 +685,25 @@ fn apply_pipe_query(resp: &mut Response, query: &HashMap<String, String>) {
         } else if let Some(inner) = cmd
             .strip_prefix("header(")
             .and_then(|s| s.strip_suffix(')'))
-            && let Some((k, v)) = inner.split_once(',')
-            && let (Ok(hn), Ok(hv)) = (
-                HeaderName::from_bytes(k.trim().as_bytes()),
-                HeaderValue::from_str(v.trim()),
-            )
+            && let Some((k, rest)) = inner.split_once(',')
         {
-            resp.headers_mut().append(hn, hv);
+            // WPT pipe `header(name, value)` replaces existing header values;
+            // optional 3rd arg `True` appends (`header(name, value, True)`).
+            let (val_str, do_append) = match rest.rsplit_once(',') {
+                Some((lhs, rhs)) if rhs.trim().eq_ignore_ascii_case("true") => (lhs, true),
+                Some((lhs, rhs)) if rhs.trim().eq_ignore_ascii_case("false") => (lhs, false),
+                _ => (rest, false),
+            };
+            if let (Ok(hn), Ok(hv)) = (
+                HeaderName::from_bytes(k.trim().as_bytes()),
+                HeaderValue::from_str(val_str.trim()),
+            ) {
+                if do_append {
+                    resp.headers_mut().append(hn, hv);
+                } else {
+                    resp.headers_mut().insert(hn, hv);
+                }
+            }
         }
     }
 }

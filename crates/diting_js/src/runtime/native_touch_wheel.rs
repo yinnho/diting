@@ -322,6 +322,38 @@ fn remaining_room(cur: f64, max: f64, delta: f64) -> bool {
     }
 }
 
+fn handle_pinch_zoom_visual_viewport(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    kind: NativeTouchKind,
+    all_list: &[Local<'_, v8::Object>],
+) {
+    match kind {
+        NativeTouchKind::Start | NativeTouchKind::Move if all_list.len() == 2 => {
+            let p1 = (
+                num_prop(scope, all_list[0], "rootX"),
+                num_prop(scope, all_list[0], "rootY"),
+            );
+            let p2 = (
+                num_prop(scope, all_list[1], "rootX"),
+                num_prop(scope, all_list[1], "rootY"),
+            );
+            diting_webidl::update_visual_viewport_pinch(
+                scope,
+                global,
+                matches!(kind, NativeTouchKind::Start),
+                p1,
+                p2,
+            );
+        }
+        NativeTouchKind::End | NativeTouchKind::Cancel if all_list.len() < 2 => {
+            let u = v8::undefined(scope);
+            diting_webidl::global_priv_set(scope, global, b"diting#s:pinch_base", u.into());
+        }
+        _ => {}
+    }
+}
+
 impl JsRuntime {
     pub fn dispatch_wheel_native(
         &mut self,
@@ -1037,6 +1069,12 @@ impl JsRuntime {
                 if let Some(ev) = ev {
                     let ev = mark_trusted(s, global, ev);
                     let not_canceled = dispatch_native_event(s, global, target, ev);
+                    if not_canceled {
+                        handle_pinch_zoom_visual_viewport(s, global, kind, &all_list);
+                    } else if is_end && all_list.len() < 2 {
+                        let u = v8::undefined(s);
+                        diting_webidl::global_priv_set(s, global, b"diting#s:pinch_base", u.into());
+                    }
                     if not_canceled
                         && matches!(kind, NativeTouchKind::End)
                         && changed.len() == 1

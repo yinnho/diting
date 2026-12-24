@@ -762,11 +762,9 @@ async fn test_cross_parent_z_context_intermediate_consume() {
     assert_eq!(out.value.unwrap(), serde_json::json!("C"));
 }
 
-// DOCUMENTED DEVIATION (narrow slice): a clipping intermediate pins the
-// z child locally (a hoisted range would tear the Clip/PopClip pair).
-// Chrome hoists AND keeps the clip, answering B here; diting answers C
-// until clip-pair surgery makes hoisting clip-aware — flip this pin
-// consciously when that lands.
+// Clipping non-stacking-context ancestor (`overflow: hidden` with `position: relative`
+// and `z-index: auto`) clips child B to A's bounds while CSS 2.1 Appendix E stacking
+// order still hoists B (`z-index: 5`) above sibling C (`z-index: 1`), matching Chrome.
 #[tokio::test(flavor = "current_thread")]
 #[cfg(feature = "screenshot")]
 async fn test_cross_parent_z_clip_intermediate_pins_locally() {
@@ -784,7 +782,7 @@ async fn test_cross_parent_z_clip_intermediate_pins_locally() {
         .call_function_on_remote(script, None, &[], true, true)
         .await
         .unwrap();
-    assert_eq!(out.value.unwrap(), serde_json::json!("C"));
+    assert_eq!(out.value.unwrap(), serde_json::json!("B"));
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -837,12 +835,7 @@ async fn test_sticky_percent_pins_to_scrollport_content_box() {
     // edge. height 200, padding 20, border 10: top 0 would sit at 30,
     // top 10px at 40, top 10% (20px of the content height) at 50.
     let mut rt = setup_runtime(
-        r#"<html><body style="margin:0">\
-<div id="pct" style="width:200px;height:200px;overflow:auto;padding:20px;border:10px solid #000">\
-<div id="hp" style="position:sticky;top:10%;height:20px">P</div><div style="height:800px"></div></div>\
-<div id="px" style="width:200px;height:200px;overflow:auto;padding:20px;border:10px solid #000">\
-<div id="hx" style="position:sticky;top:10px;height:20px">X</div><div style="height:800px"></div></div>\
-</body></html>"#,
+        r#"<html><body style="margin:0"><div id="pct" style="width:200px;height:200px;overflow:auto;padding:20px;border:10px solid #000"><div id="hp" style="position:sticky;top:10%;height:20px">P</div><div style="height:800px"></div></div><div id="px" style="width:200px;height:200px;overflow:auto;padding:20px;border:10px solid #000"><div id="hx" style="position:sticky;top:10px;height:20px">X</div><div style="height:800px"></div></div></body></html>"#,
     );
     let script = r#"async () => {
             const pin = (sid, hid) => {

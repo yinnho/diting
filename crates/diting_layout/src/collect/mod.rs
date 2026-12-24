@@ -13,7 +13,7 @@ use crate::image::DecodedImage;
 use crate::layout_solve::map_rect_arr;
 use crate::paint_items::{PaintItem, TextGradient};
 use crate::pseudo::pseudo_leaf_style;
-use crate::sticky::{establishes_stacking_context, StickySpan};
+use crate::sticky::{establishes_stacking_context, PseudoHit, StickySpan};
 use crate::text::FontBook;
 use crate::text_run::{clamp_corner_radii, TextLeaf};
 use crate::text_src;
@@ -100,6 +100,7 @@ pub(crate) struct ZEscape {
     z: i32,
     child: diting_taffy::tree::NodeId,
     offset: (f32, f32),
+    raw_offset: (f32, f32),
     xf: Xf,
     alpha: f32,
     gradient: Option<(TextGradient, [f32; 6])>,
@@ -145,6 +146,7 @@ pub(crate) struct Out<'a> {
     pub(crate) scroller_spans: &'a mut Vec<StickySpan>,
     pub(crate) items: &'a mut Vec<PaintItem>,
     pub(crate) paint_order: &'a mut Vec<NodeId>,
+    pub(crate) pseudo_hits: &'a mut Vec<PseudoHit>,
     pub(crate) text_ink_extent: (f32, f32),
 }
 
@@ -157,11 +159,23 @@ pub(crate) fn collect(
     escaped: &mut Vec<ZEscape>,
     node: diting_taffy::tree::NodeId,
     offset: (f32, f32),
+    raw_offset: (f32, f32),
     xf: Xf,
     alpha: f32,
     text_gradient: Option<&(TextGradient, [f32; 6])>,
 ) {
-    collect_depth(cx, out, escaped, node, offset, xf, alpha, text_gradient, 0);
+    collect_depth(
+        cx,
+        out,
+        escaped,
+        node,
+        offset,
+        raw_offset,
+        xf,
+        alpha,
+        text_gradient,
+        0,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -171,6 +185,7 @@ fn collect_depth(
     escaped: &mut Vec<ZEscape>,
     node: diting_taffy::tree::NodeId,
     offset: (f32, f32),
+    raw_offset: (f32, f32),
     xf: Xf,
     alpha: f32,
     text_gradient: Option<&(TextGradient, [f32; 6])>,
@@ -212,6 +227,8 @@ fn collect_depth(
     // and `offsetLeft/Top` ignore ancestor translates while `rects` and
     // paint still apply the full composed transform).
     let mut offset = offset;
+    let mut raw_offset = raw_offset;
+    let ul = taffy_tree.unrounded_layout(node);
     let mut t_lin = (1.0f32, 0.0f32, 0.0f32, 1.0f32);
     let mut t_tr = (0.0f32, 0.0f32);
     if let Some(dom_id) = node_map.get(&node) {
@@ -250,6 +267,7 @@ fn collect_depth(
     // so the item's rect, paint and whole subtree move together.
     if let Some(dy) = baseline_shifts.get(&node) {
         offset.1 += dy;
+        raw_offset.1 += dy;
     }
     // Strut descent (replaced inline atoms): the taffy leaf is taller
     // than the element box by the strut's descent so the line box spans
@@ -260,6 +278,7 @@ fn collect_depth(
         _ => 0.0,
     };
     let mut abs = (offset.0 + layout.location.x, offset.1 + layout.location.y);
+    let mut raw_abs = (raw_offset.0 + ul.location.x, raw_offset.1 + ul.location.y);
     // Static-position override (the harvest pass): a both-auto axis of a
     // reparented/flex/grid out-of-flow box takes its harvested offset
     // relative to its containing block (`offset`), and ALL descendants
@@ -269,9 +288,11 @@ fn collect_depth(
             let s = styles.get(dom_id);
             if s.is_none_or(|s| s.left.is_none() && s.right.is_none()) {
                 abs.0 = offset.0 + *sx;
+                raw_abs.0 = raw_offset.0 + *sx;
             }
             if s.is_none_or(|s| s.top.is_none() && s.bottom.is_none()) {
                 abs.1 = offset.1 + *sy;
+                raw_abs.1 = raw_offset.1 + *sy;
             }
         }
     }
@@ -300,13 +321,21 @@ fn collect_depth(
         );
     }
     if cx.record_abs_by_node {
+        let h_raw = match taffy_tree.get_node_context(node) {
+            Some(TextLeaf::EmptyInline { content_h, .. })
+                if baseline_shifts.contains_key(&node) =>
+            {
+                *content_h
+            }
+            _ => ul.size.height - strut_pad,
+        };
         out.abs_by_node.insert(
             node,
             xf.map_rect(Rect {
-                x: abs.0,
-                y: abs.1,
-                width: layout.size.width,
-                height: layout.size.height - strut_pad,
+                x: raw_abs.0,
+                y: raw_abs.1,
+                width: ul.size.width,
+                height: h_raw,
             }),
         );
     }
@@ -328,6 +357,7 @@ fn collect_depth(
             node,
             layout,
             abs,
+            raw_abs,
             alpha,
             strut_pad,
             t_lin,
@@ -350,71 +380,104 @@ fn collect_depth(
             child_xf,
             text_gradient,
         } = state;
-    } else if cx.collect_paint
-        && taffy_tree
-            .get_node_context(node)
-            .is_some_and(|l| matches!(l, TextLeaf::Pseudo { .. }))
-    {
-        // An empty-content pseudo box (#172): the leaf has no DOM id,
-        // its ComputedStyle rides the HOST's styles entry — claim the
-        // pseudo's own decoration layers (background, gradient,
-        // shadows, border). No host-keyed bookkeeping: rects/
-        // paint_order/clip stay element-side, a pseudo generates no
-        // DOM box.
+    } else if let Some(&TextLeaf::Pseudo { host, before }) = taffy_tree.get_node_context(node) {
+        // A generated-content pseudo box (`::before` / `::after`): the leaf has
+        // no DOM id, its ComputedStyle rides the HOST's styles entry. Record
+        // its hit-test box in both geometry-only and paint passes, and claim
+        // its own decoration layers (background, gradient, shadows, border)
+        // when painting.
         if let Some(ps) = pseudo_leaf_style(taffy_tree, styles, node) {
-            let alpha = alpha * ps.opacity.unwrap_or(1.0);
-            let rect = Rect {
-                x: abs.0,
-                y: abs.1,
-                width: layout.size.width,
-                height: layout.size.height,
+            let raw_rect = Rect {
+                x: raw_abs.0,
+                y: raw_abs.1,
+                width: ul.size.width,
+                height: ul.size.height,
             };
-            // Same prebake split as the element path: geometry maps
-            // through the accumulated affine when diagonal, stays in
-            // local coordinates under a SetXf bracket.
-            let prebake = xf.is_diagonal();
-            let bg_rect = if prebake { xf.map_rect(rect) } else { rect };
-            let res = |l: &diting_css::Length, basis: f32| match l {
-                diting_css::Length::Px(v) => *v,
-                diting_css::Length::Percent(p) => p * basis / 100.0,
-                diting_css::Length::Calc { percent, .. } => percent * basis / 100.0,
-                diting_css::Length::Auto
-                | diting_css::Length::MinContent
-                | diting_css::Length::MaxContent
-                | diting_css::Length::FitContent => 0.0,
-            };
-            let radii: [(f32, f32); 4] = ps
-                .corner_radii
-                .as_ref()
-                .map(|corners| {
-                    let rs = std::array::from_fn(|i| {
-                        if prebake {
-                            (
-                                res(&corners[i].0, rect.width) * xf.a,
-                                res(&corners[i].1, rect.height) * xf.d,
-                            )
-                        } else {
-                            (
-                                res(&corners[i].0, rect.width),
-                                res(&corners[i].1, rect.height),
-                            )
-                        }
-                    });
-                    clamp_corner_radii(rs, bg_rect.width, bg_rect.height)
-                })
-                .unwrap_or([(0.0, 0.0); 4]);
-            box_paint::paint_box_surface(
-                out,
-                Some(ps),
-                ps.background_color,
-                alpha,
-                bg_rect,
-                xf,
-                radii,
-                rect,
-                None,
-            );
-            box_paint::paint_border_style(out, ps, alpha, bg_rect, xf, prebake, radii, None);
+            let mut p_xf = xf;
+            if let Some(t) = ps.effective_transform() {
+                let res_t = |l: diting_css::Length, basis: f32| match l {
+                    diting_css::Length::Px(v) => v,
+                    diting_css::Length::Percent(p) => p / 100.0 * basis,
+                    diting_css::Length::Calc { percent, px } => percent / 100.0 * basis + px,
+                    _ => 0.0,
+                };
+                let tx = res_t(t.tx, raw_rect.width);
+                let ty = res_t(t.ty, raw_rect.height);
+                let (rcx, rcy) = (
+                    raw_rect.x + raw_rect.width / 2.0,
+                    raw_rect.y + raw_rect.height / 2.0,
+                );
+                let own = Xf {
+                    a: t.a,
+                    b: t.b,
+                    c: t.c,
+                    d: t.d,
+                    e: rcx - (t.a * rcx + t.c * rcy) + tx,
+                    f: rcy - (t.b * rcx + t.d * rcy) + ty,
+                };
+                p_xf = Xf::compose(xf, own);
+            }
+            out.pseudo_hits.push(PseudoHit {
+                host,
+                before,
+                rect: p_xf.map_rect(raw_rect),
+                paint_rank: out.paint_order.len(),
+            });
+            if cx.collect_paint {
+                let alpha = alpha * ps.opacity.unwrap_or(1.0);
+                let rect = Rect {
+                    x: abs.0,
+                    y: abs.1,
+                    width: layout.size.width,
+                    height: layout.size.height,
+                };
+                // Same prebake split as the element path: geometry maps
+                // through the accumulated affine when diagonal, stays in
+                // local coordinates under a SetXf bracket.
+                let prebake = xf.is_diagonal();
+                let bg_rect = if prebake { xf.map_rect(rect) } else { rect };
+                let res = |l: &diting_css::Length, basis: f32| match l {
+                    diting_css::Length::Px(v) => *v,
+                    diting_css::Length::Percent(p) => p * basis / 100.0,
+                    diting_css::Length::Calc { percent, .. } => percent * basis / 100.0,
+                    diting_css::Length::Auto
+                    | diting_css::Length::MinContent
+                    | diting_css::Length::MaxContent
+                    | diting_css::Length::FitContent => 0.0,
+                };
+                let radii: [(f32, f32); 4] = ps
+                    .corner_radii
+                    .as_ref()
+                    .map(|corners| {
+                        let rs = std::array::from_fn(|i| {
+                            if prebake {
+                                (
+                                    res(&corners[i].0, rect.width) * xf.a,
+                                    res(&corners[i].1, rect.height) * xf.d,
+                                )
+                            } else {
+                                (
+                                    res(&corners[i].0, rect.width),
+                                    res(&corners[i].1, rect.height),
+                                )
+                            }
+                        });
+                        clamp_corner_radii(rs, bg_rect.width, bg_rect.height)
+                    })
+                    .unwrap_or([(0.0, 0.0); 4]);
+                box_paint::paint_box_surface(
+                    out,
+                    Some(ps),
+                    ps.background_color,
+                    alpha,
+                    bg_rect,
+                    xf,
+                    radii,
+                    rect,
+                    None,
+                );
+                box_paint::paint_border_style(out, ps, alpha, bg_rect, xf, prebake, radii, None);
+            }
         }
     }
     if cx.collect_paint {
@@ -464,11 +527,12 @@ fn collect_depth(
                     })
                     .collect()
             });
+        let text_origin = raw_abs;
         paint_text_run(
             cx,
             out,
             node,
-            abs,
+            text_origin,
             alpha,
             xf,
             &run_text_shadow,
@@ -497,8 +561,8 @@ fn collect_depth(
                     bold: *bold,
                     color: with_alpha(*color, alpha),
                     line_height: line_height * xf.d,
-                    x: abs.0 * xf.a + xf.e,
-                    y: abs.1 * xf.d + xf.f,
+                    x: text_origin.0 * xf.a + xf.e,
+                    y: text_origin.1 * xf.d + xf.f,
                     wrap_at: layout.size.width * xf.a,
                     gradient: text_gradient_fill.clone(),
                     decorations: *decorations,
@@ -521,8 +585,8 @@ fn collect_depth(
                     bold: *bold,
                     color: with_alpha(*color, alpha),
                     line_height: *line_height,
-                    x: abs.0,
-                    y: abs.1,
+                    x: text_origin.0,
+                    y: text_origin.1,
                     wrap_at: layout.size.width,
                     gradient: text_gradient_fill.clone(),
                     decorations: *decorations,
@@ -685,6 +749,7 @@ fn collect_depth(
         cx,
         &children,
         abs,
+        raw_abs,
         alpha,
         barrier,
         child_xf,
@@ -703,15 +768,29 @@ fn collect_depth(
     // mid band can hand escapes up.
     let mut below: Vec<ZEscape> = Vec::new();
     macro_rules! emit {
-        ($n:expr, $o:expr, $x:expr, $a:expr, $g:expr) => {
-            collect_depth(cx, out, &mut below, $n, $o, $x, $a, $g, depth + 1)
+        ($n:expr, $o:expr, $ro:expr, $x:expr, $a:expr, $g:expr) => {
+            collect_depth(cx, out, &mut below, $n, $o, $ro, $x, $a, $g, depth + 1)
         };
     }
     for (_, i) in neg {
-        emit!(children[i], abs, child_xf, alpha, text_gradient.as_ref());
+        emit!(
+            children[i],
+            abs,
+            raw_abs,
+            child_xf,
+            alpha,
+            text_gradient.as_ref()
+        );
     }
     for (_, i) in mid {
-        emit!(children[i], abs, child_xf, alpha, text_gradient.as_ref());
+        emit!(
+            children[i],
+            abs,
+            raw_abs,
+            child_xf,
+            alpha,
+            text_gradient.as_ref()
+        );
     }
     // Positive band: own z>0 children merged with the bubbled escapes,
     // stable-sorted by z — own children precede escapes on equal z
@@ -731,9 +810,23 @@ fn collect_depth(
     for (_, slot) in seq {
         match slot {
             PosSlot::Own(i) => {
-                emit!(children[i], abs, child_xf, alpha, text_gradient.as_ref())
+                emit!(
+                    children[i],
+                    abs,
+                    raw_abs,
+                    child_xf,
+                    alpha,
+                    text_gradient.as_ref()
+                )
             }
-            PosSlot::Up(e) => emit!(e.child, e.offset, e.xf, e.alpha, e.gradient.as_ref()),
+            PosSlot::Up(e) => emit!(
+                e.child,
+                e.offset,
+                e.raw_offset,
+                e.xf,
+                e.alpha,
+                e.gradient.as_ref()
+            ),
         }
     }
     if barrier {

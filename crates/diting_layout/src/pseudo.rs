@@ -326,7 +326,15 @@ fn pseudo_leaf(
             // Pseudo-element content leaf: no DOM id to walk a containing-
             // block chain from, and content strings aren't height-sized —
             // keep percent passthrough (the pre-fold behavior).
-            let mut taffy_style = to_taffy_style(p, true);
+            let mut taffy_style = if effective_display == Some(CssDisplay::Block)
+                && matches!(p.display, None | Some(CssDisplay::Inline))
+            {
+                let mut blockified = p.clone();
+                blockified.display = Some(CssDisplay::Block);
+                to_taffy_style(&blockified, true)
+            } else {
+                to_taffy_style(p, true)
+            };
             if float_flow::enabled()
                 && p.clear_side.is_some()
                 && !matches!(effective_display, Some(CssDisplay::InlineBlock))
@@ -354,10 +362,11 @@ fn pseudo_leaf(
                     )
                     .ok()
             } else {
-                taffy_tree
-                    .new_leaf_with_context(taffy_style, {
-                        let fs = p.font_size.unwrap_or(diting_css::DEFAULT_ROOT_FONT_SIZE);
-                        let bold = p.font_weight.is_some_and(|w| w >= 600);
+                let fs = p.font_size.unwrap_or(diting_css::DEFAULT_ROOT_FONT_SIZE);
+                let bold = p.font_weight.is_some_and(|w| w >= 600);
+                let run_leaf = taffy_tree
+                    .new_leaf_with_context(
+                        Style::default(),
                         TextLeaf::Run {
                             text: content.to_string(),
                             font_size: fs,
@@ -385,9 +394,21 @@ fn pseudo_leaf(
                             small_caps: p.font_variant_caps.unwrap_or(false),
                             han: p.lang.as_deref().and_then(crate::text::han_slot_for_lang),
                             clip_src: None,
-                        }
-                    })
-                    .ok()
+                        },
+                    )
+                    .ok();
+                run_leaf.and_then(|rl| {
+                    taffy_tree
+                        .new_with_children_with_context(
+                            taffy_style,
+                            TextLeaf::Pseudo {
+                                host,
+                                before: is_before,
+                            },
+                            &[rl],
+                        )
+                        .ok()
+                })
             };
             match leaf {
                 Some(leaf) => {

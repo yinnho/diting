@@ -190,6 +190,7 @@ pub(super) fn element_box(
     node: diting_taffy::tree::NodeId,
     layout: &diting_taffy::tree::Layout,
     abs: (f32, f32),
+    raw_abs: (f32, f32),
     alpha: f32,
     strut_pad: f32,
     t_lin: (f32, f32, f32, f32),
@@ -300,20 +301,16 @@ pub(super) fn element_box(
     // mapped bounds — a 4-corner bounding box under rotation;
     // translate is already in `rect` via the offset fold).
     let mrect = child_xf.map_rect(rect);
-    // #243: the JS-facing geometry maps keep taffy's UNROUNDED size —
-    // Chrome's gBCR serves subpixel border boxes (height:50.6px +
-    // 2px border reads 52.6, not 53). Paint below keeps the rounded
-    // box (whole-pixel text/bands are load-bearing), and the IDL
-    // integer accessors (offset*/client*/scroll*) round in JS
-    // (_ditingExtent's Math.round) — only the DOMRect family wants
-    // the fractional truth. Origins stay the walk's rounded
-    // positions: taffy's rounder pins edges to the integer grid, and
-    // authored origins are integral outside zoom/DPR pages.
+    // #243: the JS-facing geometry maps keep taffy's UNROUNDED origin AND
+    // size so adjacent subpixel siblings, range diffs, and zoomed offsets
+    // stay consistent without half-rounded overlap/gap artifacts. Paint below
+    // keeps the rounded box (`rect` / `mrect`, whole-pixel text/bands), and
+    // the IDL integer accessors round on read.
     let raw_rect = {
         let ul = taffy_tree.unrounded_layout(node);
         Rect {
-            x: rect.x,
-            y: rect.y,
+            x: raw_abs.0,
+            y: raw_abs.1,
             width: ul.size.width,
             height: ul.size.height - strut_pad,
         }
@@ -573,6 +570,7 @@ pub(super) fn band_children(
     cx: &Ctx,
     children: &[diting_taffy::tree::NodeId],
     abs: (f32, f32),
+    raw_abs: (f32, f32),
     alpha: f32,
     barrier: bool,
     child_xf: Xf,
@@ -690,6 +688,7 @@ pub(super) fn band_children(
                     z,
                     child,
                     offset: abs,
+                    raw_offset: raw_abs,
                     xf: child_xf,
                     alpha,
                     gradient: text_gradient.clone(),

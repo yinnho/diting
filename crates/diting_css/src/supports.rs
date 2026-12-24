@@ -184,9 +184,31 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
     }
     let name = name_l.as_str();
     // Unitless nonzero lengths are invalid everywhere (upstream 2c12b5a) —
-    // EXCEPT line-height, where a bare number is the canonical form, and
-    // opacity, which IS a bare number.
-    if !name.eq_ignore_ascii_case("line-height") && !name.eq_ignore_ascii_case("opacity") {
+    // EXCEPT properties whose grammar accepts a bare <number> or <integer>.
+    if !matches!(
+        name,
+        "line-height"
+            | "opacity"
+            | "flex"
+            | "flex-grow"
+            | "flex-shrink"
+            | "font-weight"
+            | "z-index"
+            | "order"
+            | "aspect-ratio"
+            | "scale"
+            | "column-count"
+            | "orphans"
+            | "widows"
+            | "tab-size"
+            | "zoom"
+            | "animation-iteration-count"
+            | "fill-opacity"
+            | "stroke-opacity"
+            | "stop-opacity"
+            | "flood-opacity"
+            | "stroke-miterlimit"
+    ) {
         if let Ok(num) = value.parse::<f64>() {
             return num == 0.0;
         }

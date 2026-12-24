@@ -29,10 +29,11 @@ use crate::text_ctx::{
     resolve_text_context, resolve_text_context_for_children_of, ResolvedTextCtx,
 };
 use crate::text_run::{
-    blockifies_for_block_child, br_strut_leaf, build_word_leaves,
-    collapse_adjacent_sibling_margins, fix_flex_basis_carry, font_context, ifc_white_space,
-    is_alignment_promote, leaf_descent, pin_leaf_widths, run_wrapper_style,
-    stretch_block_children_in_aligned_parent, ws_rank, TextLeaf,
+    blockifies_for_block_child, br_strut_leaf_dir, build_word_leaves,
+    collapse_adjacent_sibling_margins, empty_inline_anchor, fix_flex_basis_carry, font_context,
+    ifc_white_space, is_alignment_promote, leaf_descent, pin_leaf_widths, run_wrapper_style,
+    run_wrapper_style_dir, stretch_block_children_in_aligned_parent, take_shy_run_leaf,
+    unwrap_inline_run_wrappers, ws_rank, TextLeaf,
 };
 use crate::text_src::{self, collapse_run_whitespace, trim_run_edge_whitespace};
 
@@ -194,7 +195,8 @@ fn classify_child(
     } else {
         Some(CssDisplay::Block)
     });
-    let inline_level = matches!(display, Some(CssDisplay::Inline));
+    let inline_level =
+        matches!(display, Some(CssDisplay::Inline)) && style.is_none_or(|s| s.float_side.is_none());
     let out_of_flow = style.is_some_and(|s| {
         matches!(
             s.position,
@@ -487,7 +489,12 @@ pub(crate) fn flush_run_into(
         if ws.no_soft_wrap() {
             pin_leaf_widths(taffy_tree, &leaves);
         }
-        let mut wstyle = run_wrapper_style(ws);
+        let is_vert_owner = matches!(
+            owner,
+            RunOwner::Element { style, .. }
+                if crate::style_map::is_vertical_writing_mode(style)
+        );
+        let mut wstyle = run_wrapper_style_dir(ws, is_vert_owner);
         // #313: the host's center/right text-align rides the wrapper's justify.
         if let RunOwner::Element { id, .. } = owner {
             match styles.get(&id).and_then(|s| s.physical_text_align()) {
@@ -509,41 +516,6 @@ fn disable_flex_shrink(taffy_tree: &mut TaffyTree<TextLeaf>, node: diting_taffy:
         ls.flex_shrink = 0.0;
         let _ = taffy_tree.set_style(node, ls);
     }
-}
-
-/// Unwrap nested anonymous inline run wrappers when flattening an inline
-/// element (`<span>`) into its enclosing run. Keeping a child wrapper nested
-/// inside an outer flex run makes the inner wrapper an `auto`-width flex item,
-/// collapsing percentage-width children (`width: 100%` `<input>` inside
-/// `<span>`) to 0 + padding/border instead of resolving against the enclosing
-/// block container (CSS 2.1 §10.1 / §10.2). Multi-item `nowrap` wrappers stay
-/// intact so unbreakable phrases cannot split across lines, and multi-item
-/// wrapping wrappers stay intact inside a `nowrap` container so
-/// `<span style="white-space: normal">` retains its wrapping behavior.
-fn unwrap_inline_run_wrappers(
-    taffy_tree: &mut TaffyTree<TextLeaf>,
-    run_wrappers: &mut std::collections::HashSet<diting_taffy::tree::NodeId>,
-    nodes: Vec<diting_taffy::tree::NodeId>,
-    enclosing_nowrap: bool,
-) -> Vec<diting_taffy::tree::NodeId> {
-    let mut out = Vec::with_capacity(nodes.len());
-    for n in nodes {
-        let should_unwrap = run_wrappers.contains(&n)
-            && (taffy_tree.children(n).map_or(0, |c| c.len()) <= 1
-                || (!enclosing_nowrap
-                    && taffy_tree
-                        .style(n)
-                        .is_ok_and(|st| st.flex_wrap != diting_taffy::prelude::FlexWrap::NoWrap)));
-        if should_unwrap {
-            let kids = taffy_tree.children(n).unwrap_or_default().to_vec();
-            run_wrappers.remove(&n);
-            let _ = taffy_tree.remove(n);
-            out.extend(kids);
-        } else {
-            out.push(n);
-        }
-    }
-    out
 }
 
 /// The non-float child partition shared by `build_element_inner` and
@@ -654,7 +626,12 @@ pub(crate) fn build_flow_children(
             );
             if !line_has_content && child_display != Some(CssDisplay::None) {
                 let (_, _, lh) = font_context(tree, child, styles, fonts);
-                if let Some(strut) = br_strut_leaf(taffy_tree, lh) {
+                let is_vert = matches!(
+                    owner,
+                    RunOwner::Element { style, .. }
+                        if crate::style_map::is_vertical_writing_mode(style)
+                );
+                if let Some(strut) = br_strut_leaf_dir(taffy_tree, lh, is_vert) {
                     node_map.insert(strut, child);
                     direct.push(strut);
                 }
@@ -956,22 +933,28 @@ pub(crate) fn build_flow_children(
                         .filter(|&n| {
                             !taffy_tree.style(n).is_ok_and(|s| {
                                 s.position == diting_taffy::style::Position::Absolute
-                            })
+                                    || s.float != diting_taffy::style::Float::None
+                            }) && !node_map
+                                .get(&n)
+                                .and_then(|d| styles.get(d))
+                                .is_some_and(|cs| cs.float_side.is_some())
                         })
                         .collect();
-                    if owner_id.is_none() || !sub_children.is_empty() {
+                    if let Some((tn, text, fs, bold, color, lh, deco, vs, mono, wsp, ws, sc, han)) =
+                        take_shy_run_leaf(taffy_tree, &sub_children, &inflow_flat)
+                    {
+                        text_src::note_seg(run_frame, tn);
+                        run.push(RunSeg::Text(
+                            text, fs, bold, color, lh, deco, vs, mono, wsp, ws, sc, han,
+                        ));
+                    } else if owner_id.is_none() || !sub_children.is_empty() {
                         run.push(RunSeg::Nodes(sub_children));
                         if !inflow_flat.is_empty() {
                             flattened.insert(child, inflow_flat);
                         }
-                    } else if let Ok(anchor) = taffy_tree.new_leaf(diting_taffy::prelude::Style {
-                        size: diting_taffy::prelude::Size {
-                            width: diting_taffy::prelude::length(0.0),
-                            height: diting_taffy::prelude::length(0.0),
-                        },
-                        flex_shrink: 0.0,
-                        ..Default::default()
-                    }) {
+                    } else if let Some(anchor) =
+                        empty_inline_anchor(tree, child, styles, fonts, taffy_tree)
+                    {
                         run.push(RunSeg::Nodes(vec![anchor]));
                         flattened.insert(child, vec![anchor]);
                     }
@@ -1039,7 +1022,12 @@ fn build_element_inner(
     }
     let style: std::borrow::Cow<'_, ComputedStyle> = if raw_style.display
         == Some(CssDisplay::Inline)
-        && blockifies_for_block_child(tree, id, styles)
+        && (raw_style.float_side.is_some()
+            || matches!(
+                raw_style.position,
+                Some(PositionMode::Absolute | PositionMode::Fixed)
+            )
+            || blockifies_for_block_child(tree, id, styles))
     {
         let mut blockified = raw_style.clone();
         blockified.display = Some(CssDisplay::Block);
@@ -1152,7 +1140,8 @@ fn build_element_inner(
             .get(cid)
             .is_some_and(|s| s.float_side.is_some() && s.display != Some(CssDisplay::None))
     };
-    if !wrap_v2 && child_ids.iter().any(is_float_child) {
+    if !wrap_v2 && style.display != Some(CssDisplay::Inline) && child_ids.iter().any(is_float_child)
+    {
         if let Some(done) = build_float_zone(
             tree,
             id,
@@ -1229,10 +1218,13 @@ fn build_element_inner(
     // taffy hands the BlockContext only down a block chain, so the promote
     // would cut its lines out of the band — its alignment rides the run
     // wrapper's justify instead.
-    if (wrap_v2 || in_float_env) && is_alignment_promote(&taffy_style) {
+    let vert_rtl_promoted =
+        taffy_style.display == Display::Flex && crate::style_map::is_non_scrolling_vert_rtl(&style);
+    if (wrap_v2 || in_float_env) && (is_alignment_promote(&taffy_style) || vert_rtl_promoted) {
         taffy_style.display = Display::Block;
         taffy_style.flex_direction = FlexDirection::default();
         taffy_style.align_items = AlignItems::default();
+        taffy_style.justify_content = JustifyContent::default();
     }
     if is_alignment_promote(&taffy_style) {
         let vert_rl = crate::style_map::is_non_scrolling_vert_rl(&style);

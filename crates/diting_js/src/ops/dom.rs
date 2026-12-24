@@ -6,9 +6,7 @@ use diting_runtime::op_glue::{EncodeError, ToV8Object};
 use diting_runtime::state::OpState;
 
 #[cfg(feature = "screenshot")]
-use super::dom_style::{
-    attr_write_is_layout_inert, hit_test_point_impl, style_write_is_paint_only,
-};
+use super::dom_style::{attr_write_is_layout_inert, style_write_is_paint_only};
 use super::{JsState, SharedState};
 
 pub(super) fn document_base_url_impl(gs: &JsState, dom: &DomTree) -> String {
@@ -171,6 +169,7 @@ pub(super) fn op_hit_test_point(
     state: &OpState,
     x: f64,
     y: f64,
+    plural: bool,
 ) -> Result<NullableNodeIdList, deno_error::JsErrorBox> {
     #[cfg(feature = "screenshot")]
     {
@@ -179,13 +178,13 @@ pub(super) fn op_hit_test_point(
         let Some(dom) = &gs.dom else {
             return Ok(NullableNodeIdList(None));
         };
-        Ok(NullableNodeIdList(hit_test_point_impl(
-            &gs, dom, x as f32, y as f32,
-        )))
+        Ok(NullableNodeIdList(
+            super::hit_test::hit_test_point_mode_impl(&gs, dom, x as f32, y as f32, plural),
+        ))
     }
     #[cfg(not(feature = "screenshot"))]
     {
-        let _ = (state, x, y);
+        let _ = (state, x, y, plural);
         Ok(NullableNodeIdList(None))
     }
 }

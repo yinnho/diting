@@ -674,12 +674,14 @@ impl DitingWorker {
                         .get("type")
                         .and_then(Value::as_str)
                         .unwrap_or("touchStart");
-                    let x = req.get("x").and_then(Value::as_f64).unwrap_or(0.0);
-                    let y = req.get("y").and_then(Value::as_f64).unwrap_or(0.0);
-                    let id = req.get("pointerId").and_then(Value::as_i64).unwrap_or(1);
-                    let points = if kind == "touchEnd" || kind == "touchCancel" {
+                    let points = if let Some(arr) = req.get("points").and_then(Value::as_array) {
+                        Value::Array(arr.clone())
+                    } else if kind == "touchEnd" || kind == "touchCancel" {
                         json!([])
                     } else {
+                        let x = req.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+                        let y = req.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+                        let id = req.get("pointerId").and_then(Value::as_i64).unwrap_or(1);
                         json!([{ "x": x, "y": y, "id": id }])
                     };
                     self.cdp_call(

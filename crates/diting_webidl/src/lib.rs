@@ -36,6 +36,7 @@ pub use vm_bridge::{SettleStateSnapshot, VmWebidlExt};
 pub use webidl::core::v8_util::{ops_obj, PRIV_OPS};
 pub use webidl::perf::perf_entries::{stamp_navigation_network_timing, NavigationNetworkTiming};
 pub use webidl::perf::perf_rt::parse_server_timing_header;
+pub use webidl::perf::screen_cdp::update_visual_viewport_pinch;
 pub use webidl::security::parse_reporting_endpoints;
 
 /// Read a hidden `v8::Private` internal slot on `global` (invisible to JS,

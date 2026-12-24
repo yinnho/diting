@@ -17,7 +17,7 @@ pub(super) use super::dom_style_custom::{
 pub(super) use super::dom_style_custom::{
     observer_geom_stamp, registered_prop_entries_impl, registered_prop_info_impl,
 };
-#[cfg(feature = "screenshot")]
+#[cfg(all(feature = "screenshot", test))]
 pub(super) use super::hit_test::hit_test_point_impl;
 #[cfg(feature = "screenshot")]
 use super::hit_test::is_in_viewport_fixed_subtree_root;
@@ -442,6 +442,26 @@ pub(super) fn compute_scroll_extent(
                         )
                     })
                     .unwrap_or((0.0, 0.0, 0.0, 0.0));
+                // CSS Overflow 3 §2.2 & CSS 2.1 §10.3.3: an in-flow block child
+                // directly inside a scroll container keeps its positive used
+                // inline-end margin in scrollable overflow.
+                let is_in_flow_block = cur_st.is_some_and(|s| {
+                    s.display != Some(diting_css::Display::Inline)
+                        && !matches!(
+                            s.position,
+                            Some(
+                                diting_css::PositionMode::Absolute
+                                    | diting_css::PositionMode::Fixed
+                            )
+                        )
+                });
+                if !is_root
+                    && mr > 0.0
+                    && is_in_flow_block
+                    && self_st.is_some_and(|s| s.clips_descendants())
+                {
+                    max_w = max_w.max((r_rel + mr).max(0.0));
+                }
                 // Apply only negative margins to the direct-child extent used
                 // for end-side padding: positive collapsed margins do not
                 // create scrollable overflow, while negative margins pull the

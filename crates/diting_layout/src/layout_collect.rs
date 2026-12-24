@@ -145,6 +145,8 @@ fn run_collect_pass(
     paint_order: &mut Vec<NodeId>,
 ) -> (f32, f32) {
     let mut root_escapes: Vec<ZEscape> = Vec::new();
+    let mut pseudo_hits_buf = solved.pseudo_hits.borrow_mut();
+    pseudo_hits_buf.clear();
     let cx = collect::Ctx {
         tree,
         taffy_tree: &solved.taffy_tree,
@@ -170,6 +172,7 @@ fn run_collect_pass(
         scroller_spans,
         items,
         paint_order,
+        pseudo_hits: &mut pseudo_hits_buf,
         text_ink_extent: (0.0, 0.0),
     };
     collect(
@@ -177,6 +180,7 @@ fn run_collect_pass(
         &mut out,
         &mut root_escapes,
         icb_node,
+        (0.0, 0.0),
         (0.0, 0.0),
         Xf::IDENTITY,
         1.0,

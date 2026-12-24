@@ -266,6 +266,24 @@ impl<C> FlowTree<C> {
         Ok(id)
     }
 
+    pub fn new_with_children_with_context(
+        &mut self,
+        style: Style,
+        ctx: C,
+        children: &[NodeId],
+    ) -> Res<NodeId> {
+        for c in children {
+            if !self.exists(*c) {
+                return Err(TaffyError::InvalidChildNode(*c));
+            }
+        }
+        let id = self.push(style, Some(ctx), children.to_vec());
+        for c in children {
+            self.set_parent(*c, Some(id))?;
+        }
+        Ok(id)
+    }
+
     /// Drop a node; its children stay in the tree, detached.
     pub fn remove(&mut self, node: NodeId) -> Res<NodeId> {
         if !self.exists(node) {

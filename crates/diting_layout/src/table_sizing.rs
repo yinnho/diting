@@ -373,7 +373,16 @@ pub(super) fn size_table(
     // plus gaps, capped at the containing block width by a 100% max clamp
     // (the same fit-content idiom resolve_sizing_keywords uses).
     if style.width.is_none() && !col_max.is_empty() {
-        let gaps = gap * col_max.len().saturating_sub(1) as f32;
+        let collapsed = matches!(
+            style.border_collapse,
+            Some(diting_css::BorderCollapse::Collapse)
+        );
+        let outer_spacing = if collapsed || style.border_spacing.is_none() {
+            0.0
+        } else {
+            gap * 2.0
+        };
+        let gaps = gap * col_max.len().saturating_sub(1) as f32 + outer_spacing;
         // The caption's longest word is a floor: a table is never narrower.
         let cap_min = caption_node.map_or(0.0, |c| {
             measure_cell(taffy_tree, c, AvailableSpace::MinContent).0

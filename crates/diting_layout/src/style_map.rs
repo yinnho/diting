@@ -86,6 +86,20 @@ pub(crate) fn inset_rect(
     }
 }
 
+/// True when `style` establishes a vertical writing mode (`vertical-lr`,
+/// `vertical-rl`, `sideways-lr`, `sideways-rl`).
+pub(crate) fn is_vertical_writing_mode(style: &ComputedStyle) -> bool {
+    matches!(
+        style.writing_mode,
+        Some(
+            diting_css::WritingMode::VerticalLr
+                | diting_css::WritingMode::VerticalRl
+                | diting_css::WritingMode::SidewaysLr
+                | diting_css::WritingMode::SidewaysRl
+        )
+    )
+}
+
 /// True for non-scrolling `vertical-rl` / `sideways-rl` blocks whose block-start
 /// edge is the physical right edge (shared by `to_taffy_style` and child alignment).
 pub(crate) fn is_non_scrolling_vert_rl(style: &ComputedStyle) -> bool {
@@ -96,6 +110,21 @@ pub(crate) fn is_non_scrolling_vert_rl(style: &ComputedStyle) -> bool {
         style.overflow_x,
         Some(diting_css::Overflow::Scroll | diting_css::Overflow::Auto)
     )
+}
+
+/// True for non-scrolling vertical blocks with `direction: rtl`, whose inline-start
+/// edge is the physical bottom edge (for `vertical-lr`/`vertical-rl` + `rtl`).
+pub(crate) fn is_non_scrolling_vert_rtl(style: &ComputedStyle) -> bool {
+    is_vertical_writing_mode(style)
+        && matches!(style.direction, Some(diting_css::TextDirection::Rtl))
+        && !matches!(
+            style.overflow_x,
+            Some(diting_css::Overflow::Scroll | diting_css::Overflow::Auto)
+        )
+        && !matches!(
+            style.overflow_y,
+            Some(diting_css::Overflow::Scroll | diting_css::Overflow::Auto)
+        )
 }
 
 /// Map a computed style onto a taffy style. Mirrors upstream `to_taffy_style`
@@ -118,15 +147,18 @@ pub(crate) fn to_taffy_style(style: &ComputedStyle, pct_h_resolves: bool) -> Sty
     // block with no text-align right-aligns its inline content like Chrome;
     // ltr pages resolve to Left and keep the no-promote fast path.
     // Non-scrolling `vertical-rl` / `sideways-rl` blocks also start on the
-    // right edge (block-start = right), so they share the flex-column promote
-    // path while preserving native `Display::Block` for scroll containers and
-    // float environments (`element_build.rs`).
+    // right edge (block-start = right), and non-scrolling vertical `rtl` blocks
+    // start inline flow at the bottom edge, so they share the flex-column
+    // promote path while preserving native `Display::Block` for scroll
+    // containers and float environments (`element_build.rs`).
     let is_vert_rl = is_non_scrolling_vert_rl(style);
+    let is_vert_rtl = is_non_scrolling_vert_rtl(style);
     let text_align = style.physical_text_align();
     let promote = matches!(
         display,
         CssDisplay::Block | CssDisplay::TableCell | CssDisplay::InlineBlock
     ) && (is_vert_rl
+        || is_vert_rtl
         || matches!(text_align, Some(TextAlign::Center) | Some(TextAlign::Right)));
     s.display = match display {
         CssDisplay::Block if promote => Display::Flex,
@@ -153,6 +185,8 @@ pub(crate) fn to_taffy_style(style: &ComputedStyle, pct_h_resolves: bool) -> Sty
         s.flex_direction = FlexDirection::Column;
         s.align_items = if is_vert_rl {
             AlignItems::FLEX_END
+        } else if is_vert_rtl {
+            AlignItems::FLEX_START
         } else {
             match text_align {
                 Some(TextAlign::Center) => AlignItems::CENTER,
@@ -160,6 +194,9 @@ pub(crate) fn to_taffy_style(style: &ComputedStyle, pct_h_resolves: bool) -> Sty
                 _ => AlignItems::NORMAL,
             }
         };
+        if is_vert_rtl {
+            s.justify_content = JustifyContent::FLEX_END;
+        }
     } else if display == CssDisplay::Table {
         s.flex_direction = FlexDirection::Column;
         s.align_items = AlignItems::STRETCH;
@@ -609,6 +646,7 @@ pub(crate) fn measure_leaf_unfloated(
         Some(TextLeaf::Word { .. })
         | Some(TextLeaf::Replaced { .. })
         | Some(TextLeaf::Pseudo { .. })
+        | Some(TextLeaf::EmptyInline { .. })
         | None => diting_taffy::compute_leaf_layout(inputs, style, |_, _| 0.0, |_, _| Size::ZERO),
     }
 }

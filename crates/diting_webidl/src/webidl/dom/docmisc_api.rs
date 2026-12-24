@@ -415,8 +415,10 @@ webidl_cb!(fn cb_dm_caret_rect(scope, args, mut rv) {
                         } else {
                             crate::webidl::cssom::css_rects::get_scroll_xy(scope, global)
                         };
+                        let (rx, ry, _, rh) =
+                            crate::webidl::cssom::font_presence::clean_rect4(*r0);
                         if let Some(out) =
-                            mk_dom_rect(scope, global, r0[0] - sx, r0[1] - sy, 0.0, r0[3])
+                            mk_dom_rect(scope, global, rx - sx, ry - sy, 0.0, rh)
                         {
                             rv.set(out);
                             return;

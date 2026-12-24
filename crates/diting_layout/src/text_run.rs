@@ -128,6 +128,11 @@ pub(crate) enum TextLeaf {
     /// which pseudo it is; the paint walk claims the pseudo's own
     /// background layers from the host's styles entry (#172).
     Pseudo { host: NodeId, before: bool },
+    /// An empty non-replaced inline anchor (`<span></span>`): zero layout size
+    /// so it never inflates empty line boxes (CSS 2.1 §9.4.2), while carrying
+    /// its font baseline + content height so it baseline-aligns beside tall
+    /// siblings on populated lines (`getBoundingClientRect-empty-inline.html`).
+    EmptyInline { baseline: f32, content_h: f32 },
 }
 
 /// Used line height for a text run: the element's declared `line-height`
@@ -775,7 +780,7 @@ pub(crate) fn tokenize(text: &str) -> Vec<String> {
             if !tokens.last().is_some_and(|t| t.trim().is_empty()) {
                 tokens.push(" ".to_string());
             }
-        } else if is_cjk(ch) {
+        } else if ch == '\u{00AD}' || is_cjk(ch) {
             if !word.is_empty() {
                 tokens.push(std::mem::take(&mut word));
             }
@@ -837,7 +842,7 @@ pub(crate) fn tokenize_ws(text: &str, ws: diting_css::WhiteSpace) -> Vec<String>
                         }
                         tokens.push(ch.to_string());
                     }
-                    _ if is_cjk(ch) => {
+                    _ if ch == '\u{00AD}' || is_cjk(ch) => {
                         if !word.is_empty() {
                             tokens.push(std::mem::take(&mut word));
                         }
@@ -1136,6 +1141,8 @@ pub(crate) fn run_tokens(
                             is_break: true,
                             scale: 1.0,
                             is_ellipsis: false,
+                            is_shy: false,
+                            hyphen_width: 0.0,
                         });
                     }
                     out.extend(text::tokens_of(
@@ -1259,15 +1266,25 @@ pub(crate) fn measure_text_leaf(
 /// items stop shrinking (a nowrap run overflows its box like Chrome's, it
 /// never compresses its atoms to fit).
 pub(crate) fn run_wrapper_style(ws: WhiteSpace) -> Style {
+    run_wrapper_style_dir(ws, false)
+}
+
+pub(crate) fn run_wrapper_style_dir(ws: WhiteSpace, vertical: bool) -> Style {
     Style {
         // With float wrap on, a wrapping row is a block-level box the tree
         // lays out as a flex row (or, beside a float, into the float's slots).
-        display: if float_flow::enabled() && !ws.no_soft_wrap() {
+        // Vertical writing-mode runs stack inline items along the physical
+        // vertical axis via a column flex container.
+        display: if !vertical && float_flow::enabled() && !ws.no_soft_wrap() {
             Display::Block
         } else {
             Display::Flex
         },
-        flex_direction: FlexDirection::Row,
+        flex_direction: if vertical {
+            FlexDirection::Column
+        } else {
+            FlexDirection::Row
+        },
         flex_wrap: if ws.no_soft_wrap() {
             FlexWrap::NoWrap
         } else {
@@ -1338,13 +1355,175 @@ pub(crate) fn br_strut_leaf(
     taffy_tree: &mut TaffyTree<TextLeaf>,
     lh: f32,
 ) -> Option<diting_taffy::tree::NodeId> {
+    br_strut_leaf_dir(taffy_tree, lh, false)
+}
+
+pub(crate) fn br_strut_leaf_dir(
+    taffy_tree: &mut TaffyTree<TextLeaf>,
+    lh: f32,
+    vertical: bool,
+) -> Option<diting_taffy::tree::NodeId> {
+    let (w, h) = if vertical {
+        (lh.max(0.0), 0.0)
+    } else {
+        (0.0, lh.max(0.0))
+    };
     taffy_tree
         .new_leaf(Style {
             size: Size {
-                width: Dimension::length(0.0),
-                height: Dimension::length(lh.max(0.0)),
+                width: Dimension::length(w),
+                height: Dimension::length(h),
             },
             ..Style::default()
         })
         .ok()
+}
+
+/// Zero-size layout anchor for an empty non-replaced inline element (`<span></span>`)
+/// that records its active font baseline + content height for line-box alignment.
+pub(crate) fn empty_inline_anchor(
+    tree: &DomTree,
+    child: NodeId,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    fonts: &FontBook,
+    taffy_tree: &mut TaffyTree<TextLeaf>,
+) -> Option<diting_taffy::tree::NodeId> {
+    let (baseline, content_h) = crate::web_fonts::with_node_web_font(tree, child, styles, || {
+        let (fs, bold, lh) = font_context(tree, child, styles, fonts);
+        let m = fonts.metrics(fs, bold).unwrap_or(text::ScaledMetrics {
+            ascent: fs * 0.8,
+            descent: fs * 0.2,
+            line_gap: 0.0,
+        });
+        let b = text::baseline_offset(m.ascent, m.descent, lh);
+        (b, m.ascent + m.descent)
+    });
+    taffy_tree
+        .new_leaf_with_context(
+            Style {
+                size: Size {
+                    width: Dimension::length(0.0),
+                    height: Dimension::length(0.0),
+                },
+                flex_shrink: 0.0,
+                ..Style::default()
+            },
+            TextLeaf::EmptyInline {
+                baseline,
+                content_h,
+            },
+        )
+        .ok()
+}
+
+/// Unwrap nested anonymous inline run wrappers when flattening an inline
+/// element (`<span>`) into its enclosing run. Keeping a child wrapper nested
+/// inside an outer flex run makes the inner wrapper an `auto`-width flex item,
+/// collapsing percentage-width children (`width: 100%` `<input>` inside
+/// `<span>`) to 0 + padding/border instead of resolving against the enclosing
+/// block container (CSS 2.1 §10.1 / §10.2). Multi-item `nowrap` wrappers stay
+/// intact so unbreakable phrases cannot split across lines, and multi-item
+/// wrapping wrappers stay intact inside a `nowrap` container so
+/// `<span style="white-space: normal">` retains its wrapping behavior.
+pub(crate) fn unwrap_inline_run_wrappers(
+    taffy_tree: &mut TaffyTree<TextLeaf>,
+    run_wrappers: &mut std::collections::HashSet<diting_taffy::tree::NodeId>,
+    nodes: Vec<diting_taffy::tree::NodeId>,
+    enclosing_nowrap: bool,
+) -> Vec<diting_taffy::tree::NodeId> {
+    let mut out = Vec::with_capacity(nodes.len());
+    for n in nodes {
+        let should_unwrap = run_wrappers.contains(&n)
+            && (taffy_tree.children(n).map_or(0, |c| c.len()) <= 1
+                || (!enclosing_nowrap
+                    && taffy_tree
+                        .style(n)
+                        .is_ok_and(|st| st.flex_wrap != diting_taffy::prelude::FlexWrap::NoWrap)));
+        if should_unwrap {
+            let kids = taffy_tree.children(n).unwrap_or_default().to_vec();
+            run_wrappers.remove(&n);
+            let _ = taffy_tree.remove(n);
+            out.extend(kids);
+        } else {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// If `sub_children` is a single pure soft-hyphen (`\u{00AD}`) `TextLeaf::Run`
+/// leaf from a flattened inline `<span>`, extract its text-run parameters and
+/// source text node so the caller can splice it directly into the enclosing
+/// text run (keeping hyphenation continuous across `<span>&shy;</span>`).
+#[allow(clippy::type_complexity)]
+pub(crate) fn take_shy_run_leaf(
+    taffy_tree: &mut TaffyTree<TextLeaf>,
+    sub_children: &[diting_taffy::tree::NodeId],
+    inflow_flat: &[diting_taffy::tree::NodeId],
+) -> Option<(
+    NodeId,
+    String,
+    f32,
+    bool,
+    [u8; 4],
+    f32,
+    TextDecorations,
+    f32,
+    bool,
+    f32,
+    WhiteSpace,
+    bool,
+    Option<text::HanSlot>,
+)> {
+    if sub_children.len() != 1 || inflow_flat.len() != 1 {
+        return None;
+    }
+    let leaf = sub_children[0];
+    let is_shy_run = matches!(
+        taffy_tree.get_node_context(leaf),
+        Some(TextLeaf::Run { text, .. }) if text == "\u{00AD}"
+    );
+    if !is_shy_run {
+        return None;
+    }
+    let ctx = taffy_tree.get_node_context(leaf).cloned()?;
+    let TextLeaf::Run {
+        text,
+        font_size,
+        bold,
+        color,
+        line_height,
+        decorations,
+        baseline_shift,
+        mono,
+        word_spacing,
+        ws,
+        small_caps,
+        han,
+        ..
+    } = ctx
+    else {
+        return None;
+    };
+    let segs = text_src::take_building(leaf)?;
+    let Some(&(tn, _, _)) = segs.first() else {
+        text_src::register(leaf, segs.to_vec());
+        return None;
+    };
+    let _ = taffy_tree.remove(leaf);
+    Some((
+        tn,
+        text,
+        font_size,
+        bold,
+        color,
+        line_height,
+        decorations,
+        baseline_shift,
+        mono,
+        word_spacing,
+        ws,
+        small_caps,
+        han,
+    ))
 }

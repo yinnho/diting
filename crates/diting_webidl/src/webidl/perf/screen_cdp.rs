@@ -25,7 +25,7 @@ use crate::webidl::core::v8_util::{
 };
 
 const PRIV_SCREEN: &[u8] = b"diting#screen";
-const PRIV_VISUAL_VIEWPORT: &[u8] = b"diting#visual_viewport";
+pub(crate) const PRIV_VISUAL_VIEWPORT: &[u8] = b"diting#visual_viewport";
 const PRIV_VV_HANDLERS: &[u8] = b"diting#vv_handlers";
 
 use crate::webidl::core::v8_util::define_hidden_live_accessor;
@@ -210,16 +210,22 @@ webidl_cb!(fn cb_vv_slot_get(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_vv_page_get(scope, global, args, mut rv) {
-    if priv_get_obj(scope, args.this(), PRIV_VISUAL_VIEWPORT).is_none() {
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_VISUAL_VIEWPORT) else {
         throw_type_error(scope, "Illegal invocation");
         return;
-    }
+    };
     let is_top = args.data().int32_value(scope).unwrap_or(0) != 0;
-    let prop = if is_top { "scrollY" } else { "scrollX" };
-    let val = get_prop(scope, global, prop)
-        .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-        .unwrap_or_else(|| v8::Integer::new(scope, 0).into());
-    rv.set(val);
+    let scroll_prop = if is_top { "scrollY" } else { "scrollX" };
+    let off_prop = if is_top { "offsetTop" } else { "offsetLeft" };
+    let scroll = get_prop(scope, global, scroll_prop)
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0);
+    let off = get_prop(scope, st, off_prop)
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0);
+    rv.set(v8::Number::new(scope, scroll + off).into());
 });
 
 const VV_EVENTS: &[&str] = &["resize", "scroll", "scrollend"];
@@ -292,6 +298,236 @@ fn make_vv_instance<'s>(
     set_prop(scope, st, "scale", one.into());
     priv_set(scope, vv, PRIV_VISUAL_VIEWPORT, st.into());
     vv
+}
+
+fn vv_align_delta(start: f64, size: f64, vp_start: f64, vp_size: f64, mode: &str) -> f64 {
+    match mode {
+        "start" => start - vp_start,
+        "end" => (start + size) - (vp_start + vp_size),
+        "center" => (start + size * 0.5) - (vp_start + vp_size * 0.5),
+        _ => {
+            let end = start + size;
+            let vp_end = vp_start + vp_size;
+            if start < vp_start && end < vp_end {
+                if size > vp_size {
+                    end - vp_end
+                } else {
+                    start - vp_start
+                }
+            } else if end > vp_end && start > vp_start {
+                if size > vp_size {
+                    start - vp_start
+                } else {
+                    end - vp_end
+                }
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+fn dispatch_vv_event(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    vv: Local<'_, v8::Object>,
+    ev_type: &str,
+) {
+    v8::tc_scope!(let tc, scope);
+    if let Some(ev_ctor) =
+        get_prop(tc, global, "Event").and_then(|v| Local::<v8::Function>::try_from(v).ok())
+    {
+        let ty = v8_str(tc, ev_type);
+        if let Some(ev) = ev_ctor.new_instance(tc, &[ty.into()]) {
+            let _ = call_method(tc, vv, "dispatchEvent", &[ev.into()]);
+        }
+    }
+    if tc.has_caught() {
+        tc.reset();
+    }
+}
+
+/// Scroll the visual viewport (`offsetLeft`/`offsetTop`) when pinch-zoomed
+/// (`scale > 1.0`) so `target_rect` (layout-viewport `(top, left, width, height)`)
+/// is brought into view per CSSOM View `scrollIntoView()`.
+pub(crate) fn scroll_visual_viewport_to_rect(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    target_rect: (f64, f64, f64, f64),
+    block: &str,
+    inline: &str,
+) {
+    let Some(vv) = prop_obj(scope, global, "visualViewport") else {
+        return;
+    };
+    let Some(st) = priv_get_obj(scope, vv, PRIV_VISUAL_VIEWPORT) else {
+        return;
+    };
+    let scale = get_prop(scope, st, "scale")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite())
+        .unwrap_or(1.0);
+    if scale <= 1.0 + 1e-6 {
+        return;
+    }
+    let vw = get_prop(scope, global, "innerWidth")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .unwrap_or(1280.0);
+    let vh = get_prop(scope, global, "innerHeight")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .unwrap_or(720.0);
+    let vv_w = get_prop(scope, st, "width")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .unwrap_or(vw / scale);
+    let vv_h = get_prop(scope, st, "height")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .unwrap_or(vh / scale);
+    let off_x = get_prop(scope, st, "offsetLeft")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0);
+    let off_y = get_prop(scope, st, "offsetTop")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0);
+    let max_ox = (vw - vv_w).max(0.0);
+    let max_oy = (vh - vv_h).max(0.0);
+    let (et, el, ew, eh) = target_rect;
+    let new_ox = (off_x + vv_align_delta(el, ew, off_x, vv_w, inline)).clamp(0.0, max_ox);
+    let new_oy = (off_y + vv_align_delta(et, eh, off_y, vv_h, block)).clamp(0.0, max_oy);
+    if (new_ox - off_x).abs() > 1e-4 || (new_oy - off_y).abs() > 1e-4 {
+        let nx = v8::Number::new(scope, new_ox);
+        let ny = v8::Number::new(scope, new_oy);
+        set_prop(scope, st, "offsetLeft", nx.into());
+        set_prop(scope, st, "offsetTop", ny.into());
+        dispatch_vv_event(scope, global, vv, "scroll");
+    }
+}
+
+/// Apply a native 2-finger pinch-zoom gesture to `window.visualViewport`,
+/// updating `scale`, `width`, `height`, `offsetLeft`, `offsetTop`, and firing
+/// `"resize"` / `"scroll"` events on `visualViewport` when changed.
+pub fn update_visual_viewport_pinch(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    is_start: bool,
+    p1: (f64, f64),
+    p2: (f64, f64),
+) {
+    let Some(vv) = prop_obj(scope, global, "visualViewport") else {
+        return;
+    };
+    let Some(st) = priv_get_obj(scope, vv, PRIV_VISUAL_VIEWPORT) else {
+        return;
+    };
+    let vw = get_prop(scope, global, "innerWidth")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .unwrap_or(1280.0);
+    let vh = get_prop(scope, global, "innerHeight")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .unwrap_or(720.0);
+    let cur_scale = get_prop(scope, st, "scale")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .unwrap_or(1.0);
+    let cur_ox = get_prop(scope, st, "offsetLeft")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0);
+    let cur_oy = get_prop(scope, st, "offsetTop")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0);
+
+    let dist = (p2.0 - p1.0).hypot(p2.1 - p1.1);
+    let mid_x = (p1.0 + p2.0) * 0.5;
+    let mid_y = (p1.1 + p2.1) * 0.5;
+
+    let base_key = b"diting#s:pinch_base";
+    let base_obj = priv_get_obj(scope, global, base_key);
+    if is_start || base_obj.is_none() {
+        let b = v8::Object::new(scope);
+        let d_v = v8::Number::new(scope, dist);
+        let mx_v = v8::Number::new(scope, mid_x);
+        let my_v = v8::Number::new(scope, mid_y);
+        let sc_v = v8::Number::new(scope, cur_scale);
+        let ox_v = v8::Number::new(scope, cur_ox);
+        let oy_v = v8::Number::new(scope, cur_oy);
+        set_prop(scope, b, "dist", d_v.into());
+        set_prop(scope, b, "midX", mx_v.into());
+        set_prop(scope, b, "midY", my_v.into());
+        set_prop(scope, b, "scale", sc_v.into());
+        set_prop(scope, b, "offX", ox_v.into());
+        set_prop(scope, b, "offY", oy_v.into());
+        priv_set(scope, global, base_key, b.into());
+        if is_start {
+            return;
+        }
+    }
+    let Some(b) = priv_get_obj(scope, global, base_key) else {
+        return;
+    };
+    let init_dist = get_prop(scope, b, "dist")
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(0.0);
+    let init_mid_x = get_prop(scope, b, "midX")
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(mid_x);
+    let init_mid_y = get_prop(scope, b, "midY")
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(mid_y);
+    let base_scale = get_prop(scope, b, "scale")
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite() && *n > 0.0)
+        .unwrap_or(1.0);
+    let base_ox = get_prop(scope, b, "offX")
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(0.0);
+    let base_oy = get_prop(scope, b, "offY")
+        .and_then(|v| v.number_value(scope))
+        .unwrap_or(0.0);
+
+    if dist <= 1.0 {
+        return;
+    }
+    let new_scale = if init_dist < 1.0 {
+        (base_scale * (1.0 + dist / 150.0)).clamp(1.0, 4.0)
+    } else {
+        (base_scale * (dist / init_dist)).clamp(1.0, 4.0)
+    };
+    let new_w = vw / new_scale;
+    let new_h = vh / new_scale;
+    let anchor_x = base_ox + init_mid_x / base_scale;
+    let anchor_y = base_oy + init_mid_y / base_scale;
+    let new_ox = (anchor_x - mid_x / new_scale).clamp(0.0, (vw - new_w).max(0.0));
+    let new_oy = (anchor_y - mid_y / new_scale).clamp(0.0, (vh - new_h).max(0.0));
+
+    let resized = (new_scale - cur_scale).abs() > 1e-4;
+    let scrolled = (new_ox - cur_ox).abs() > 1e-4 || (new_oy - cur_oy).abs() > 1e-4;
+    if resized || scrolled {
+        let sc_v = v8::Number::new(scope, new_scale);
+        let w_v = v8::Number::new(scope, new_w);
+        let h_v = v8::Number::new(scope, new_h);
+        let ox_v = v8::Number::new(scope, new_ox);
+        let oy_v = v8::Number::new(scope, new_oy);
+        set_prop(scope, st, "scale", sc_v.into());
+        set_prop(scope, st, "width", w_v.into());
+        set_prop(scope, st, "height", h_v.into());
+        set_prop(scope, st, "offsetLeft", ox_v.into());
+        set_prop(scope, st, "offsetTop", oy_v.into());
+        if resized {
+            dispatch_vv_event(scope, global, vv, "resize");
+        }
+        if scrolled {
+            dispatch_vv_event(scope, global, vv, "scroll");
+        }
+    }
 }
 
 webidl_cb!(fn cb_make_visual_viewport(scope, global, args, mut rv) {

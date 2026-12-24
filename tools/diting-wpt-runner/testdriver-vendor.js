@@ -443,15 +443,26 @@
     if (!st) {
       st = {
         pointers: new Map(),
+        activeNativeTouches: new Map(),
         nextPointerId: 1,
         keysPressed: new Set(),
         modifiers: { ctrlKey: false, shiftKey: false, altKey: false, metaKey: false },
+        _queue: Promise.resolve(),
       };
       try {
         win[STATE_KEY] = st;
       } catch (_) {}
     }
+    if (!st.activeNativeTouches) st.activeNativeTouches = new Map();
     return st;
+  }
+
+  function enqueueInput(win, fn) {
+    const st = getInputState(win);
+    const prev = st._queue || Promise.resolve();
+    const next = prev.then(fn, fn);
+    st._queue = next.then(() => {}, () => {});
+    return next;
   }
 
   function getPointerState(inputState, id, pointerType) {
@@ -1282,17 +1293,32 @@
       ps.x = resolved.x;
       ps.y = resolved.y;
       ps.originHint = resolved.originEl || null;
-      if (ps.pointerType !== "touch" && getBridgeHost() && activeDoc === global.document) {
+      if (getBridgeHost() && activeDoc === global.document) {
         const pt = toTopViewportPoint(activeWin, ps.x, ps.y);
-        try {
-          await callCdpBridge("dispatch_mouse_move", {
-            x: pt.x,
-            y: pt.y,
-            buttons: ps.pressedButtons.has(0) ? 1 : 0,
-          });
-          ps.lastTarget = hitTestElement(activeDoc, ps.x, ps.y, ps.originHint);
-          return;
-        } catch (_) {}
+        if (ps.pointerType === "touch") {
+          if (ps.nativeTouchActive && ps.pressedButtons.size > 0) {
+            const pid = ps.pointerId || 1;
+            inputState.activeNativeTouches.set(pid, { x: pt.x, y: pt.y, id: pid });
+            try {
+              await callCdpBridge("dispatch_touch", {
+                type: "touchMove",
+                points: [{ x: pt.x, y: pt.y, id: pid }],
+              });
+              ps.lastTarget = hitTestElement(activeDoc, ps.x, ps.y, ps.originHint);
+              return;
+            } catch (_) {}
+          }
+        } else {
+          try {
+            await callCdpBridge("dispatch_mouse_move", {
+              x: pt.x,
+              y: pt.y,
+              buttons: ps.pressedButtons.has(0) ? 1 : 0,
+            });
+            ps.lastTarget = hitTestElement(activeDoc, ps.x, ps.y, ps.originHint);
+            return;
+          } catch (_) {}
+        }
       }
       const newTarget = hitTestElement(activeDoc, ps.x, ps.y, ps.originHint);
       dispatchHoverTransition(activeWin, ps, mods, ps.lastTarget, newTarget);
@@ -1333,19 +1359,20 @@
       if (getBridgeHost() && targetDoc === global.document) {
         const pt = toTopViewportPoint(targetWin, ps.x, ps.y);
         if (ps.pointerType === "touch") {
+          const pid = ps.pointerId || 1;
           try {
             ps.nativeTouchActive = true;
-            inputState.nativeTouchActive = { x: pt.x, y: pt.y, id: ps.pointerId || 1 };
+            inputState.nativeTouchActive = { x: pt.x, y: pt.y, id: pid };
+            inputState.activeNativeTouches.set(pid, { x: pt.x, y: pt.y, id: pid });
             await callCdpBridge("dispatch_touch", {
               type: "touchStart",
-              x: pt.x,
-              y: pt.y,
-              pointerId: ps.pointerId || 1,
+              points: [{ x: pt.x, y: pt.y, id: pid }],
             });
             return;
           } catch (_) {
             ps.nativeTouchActive = false;
             inputState.nativeTouchActive = null;
+            inputState.activeNativeTouches.delete(pid);
           }
         } else {
           try {
@@ -1418,15 +1445,17 @@
       if (ps.pointerType === "touch" && (ps.nativeTouchActive || inputState.nativeTouchActive) && getBridgeHost()) {
         const usePs = !!ps.nativeTouchActive;
         const saved = inputState.nativeTouchActive;
+        const pid = usePs ? (ps.pointerId || 1) : (saved.id || 1);
         ps.nativeTouchActive = false;
-        inputState.nativeTouchActive = null;
-        const pt = usePs ? toTopViewportPoint(targetWin, ps.x, ps.y) : { x: saved.x, y: saved.y };
+        inputState.activeNativeTouches.delete(pid);
+        if (inputState.activeNativeTouches.size === 0) {
+          inputState.nativeTouchActive = null;
+        }
+        const remaining = Array.from(inputState.activeNativeTouches.values());
         try {
           await callCdpBridge("dispatch_touch", {
             type: "touchEnd",
-            x: pt.x,
-            y: pt.y,
-            pointerId: usePs ? (ps.pointerId || 1) : (saved.id || 1),
+            points: remaining,
           });
           return;
         } catch (_) {}
@@ -1587,143 +1616,149 @@
     }
   }
 
-  internal.action_sequence = async function (actions, context) {
+  internal.action_sequence = function (actions, context) {
     if (!Array.isArray(actions) || actions.length === 0) {
-      return undefined;
+      return Promise.resolve(undefined);
     }
     const win = resolveContextWin(context, null);
-    const doc = win.document || global.document;
-    const inputState = getInputState(win);
+    return enqueueInput(win, async () => {
+      const doc = win.document || global.document;
+      const inputState = getInputState(win);
 
-    let maxTicks = 0;
-    for (const src of actions) {
-      if (src && Array.isArray(src.actions) && src.actions.length > maxTicks) {
-        maxTicks = src.actions.length;
-      }
-    }
-
-    for (let tick = 0; tick < maxTicks; tick++) {
-      let maxDuration = 0;
+      let maxTicks = 0;
       for (const src of actions) {
-        if (!src || !Array.isArray(src.actions)) continue;
-        const act = src.actions[tick];
-        if (!act || typeof act !== "object") continue;
-        if (typeof act.duration === "number" && act.duration > maxDuration) {
-          maxDuration = act.duration;
+        if (src && Array.isArray(src.actions) && src.actions.length > maxTicks) {
+          maxTicks = src.actions.length;
         }
-        if (act.type === "pause") continue;
-        if (src.type === "key") {
-          if (act.type === "keyDown") {
-            await performKeyDown(win, doc, inputState, act.value);
-          } else if (act.type === "keyUp") {
-            await performKeyUp(win, doc, inputState, act.value);
+      }
+
+      for (let tick = 0; tick < maxTicks; tick++) {
+        let maxDuration = 0;
+        for (const src of actions) {
+          if (!src || !Array.isArray(src.actions)) continue;
+          const act = src.actions[tick];
+          if (!act || typeof act !== "object") continue;
+          if (typeof act.duration === "number" && act.duration > maxDuration) {
+            maxDuration = act.duration;
           }
-        } else if (src.type === "pointer") {
-          await performPointerAction(win, doc, inputState, src, act);
-        } else if (src.type === "wheel") {
-          await performWheelAction(win, doc, inputState, src, act);
+          if (act.type === "pause") continue;
+          if (src.type === "key") {
+            if (act.type === "keyDown") {
+              await performKeyDown(win, doc, inputState, act.value);
+            } else if (act.type === "keyUp") {
+              await performKeyUp(win, doc, inputState, act.value);
+            }
+          } else if (src.type === "pointer") {
+            await performPointerAction(win, doc, inputState, src, act);
+          } else if (src.type === "wheel") {
+            await performWheelAction(win, doc, inputState, src, act);
+          }
+        }
+        if (maxDuration > 0 || tick + 1 < maxTicks) {
+          await nextTick(maxDuration);
         }
       }
-      if (maxDuration > 0 || tick + 1 < maxTicks) {
-        await nextTick(maxDuration);
-      }
-    }
-    return undefined;
+      return undefined;
+    });
   };
 
   // ---------------------------------------------------------------------------
   // Convenience primitives: click, send_keys, bless, set_permission
   // ---------------------------------------------------------------------------
-  internal.click = async function (element) {
+  internal.click = function (element) {
     if (!element) {
-      throw new Error("test_driver.click: missing element");
+      return Promise.reject(new Error("test_driver.click: missing element"));
     }
     const win = resolveContextWin(null, element);
-    const doc = element.ownerDocument || win.document;
-    triggerUserActivation(win);
-    if (typeof element.scrollIntoView === "function") {
-      try {
-        element.scrollIntoView({ block: "center", inline: "center" });
-      } catch (_) {}
-    }
-    if (doc === global.document && getBridgeHost() && typeof element.getBoundingClientRect === "function") {
-      try {
-        const rect = element.getBoundingClientRect();
-        if (rect && rect.width > 0 && rect.height > 0) {
-          const cx = rect.left + rect.width / 2;
-          const cy = rect.top + rect.height / 2;
-          const hit = typeof doc.elementFromPoint === "function" ? doc.elementFromPoint(cx, cy) : null;
-          if (hit && (hit === element || element.contains(hit))) {
-            await callCdpBridge("dispatch_mouse_down", { x: cx, y: cy });
-            await callCdpBridge("dispatch_mouse_up", { x: cx, y: cy });
-            return;
-          }
-        }
-      } catch (_) {}
-    }
-    const inputState = getInputState(win);
-    const src = { id: "click-pointer", type: "pointer", parameters: { pointerType: "mouse" } };
-    await performPointerAction(win, doc, inputState, src, {
-      type: "pointerMove",
-      x: 0,
-      y: 0,
-      origin: element,
-    });
-    await performPointerAction(win, doc, inputState, src, { type: "pointerDown", button: 0 });
-    await performPointerAction(win, doc, inputState, src, { type: "pointerUp", button: 0 });
-  };
-
-  internal.send_keys = async function (element, keys) {
-    if (!element) {
-      throw new Error("test_driver.send_keys: missing element");
-    }
-    const win = resolveContextWin(null, element);
-    const doc = element.ownerDocument || win.document;
-    const text = String(keys == null ? "" : keys);
-    if (
-      String(element.tagName || "").toUpperCase() === "INPUT" &&
-      String(element.type || "").toLowerCase() === "file" &&
-      getBridgeHost()
-    ) {
-      const paths = text.split("\n").filter((p) => p.length > 0);
-      if (paths.length > 0) {
+    return enqueueInput(win, async () => {
+      const doc = element.ownerDocument || win.document;
+      triggerUserActivation(win);
+      if (typeof element.scrollIntoView === "function") {
         try {
-          const entries = await callCdpBridge("read_file_inputs", { paths });
-          if (Array.isArray(entries) && entries.length > 0) {
-            const DT = winCtor(win, "DataTransfer");
-            const FileCtor = winCtor(win, "File");
-            const Ev = winCtor(win, "Event");
-            if (DT && FileCtor) {
-              const dt = new DT();
-              for (const entry of entries) {
-                const bin = atob(entry.b64 || "");
-                const bytes = new Uint8Array(bin.length);
-                for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-                const f = new FileCtor([bytes], entry.name || "file", {
-                  type: entry.type || "",
-                  lastModified: entry.lastModified || Date.now(),
-                });
-                dt.items.add(f);
-              }
-              element.files = dt.files;
-              if (Ev) {
-                element.dispatchEvent(new Ev("input", { bubbles: true, composed: true }));
-                element.dispatchEvent(new Ev("change", { bubbles: true }));
-              }
+          element.scrollIntoView({ block: "center", inline: "center" });
+        } catch (_) {}
+      }
+      if (doc === global.document && getBridgeHost() && typeof element.getBoundingClientRect === "function") {
+        try {
+          const rect = element.getBoundingClientRect();
+          if (rect && rect.width > 0 && rect.height > 0) {
+            const cx = rect.left + rect.width / 2;
+            const cy = rect.top + rect.height / 2;
+            const hit = typeof doc.elementFromPoint === "function" ? doc.elementFromPoint(cx, cy) : null;
+            if (hit && (hit === element || element.contains(hit))) {
+              await callCdpBridge("dispatch_mouse_down", { x: cx, y: cy });
+              await callCdpBridge("dispatch_mouse_up", { x: cx, y: cy });
               return;
             }
           }
         } catch (_) {}
       }
+      const inputState = getInputState(win);
+      const src = { id: "click-pointer", type: "pointer", parameters: { pointerType: "mouse" } };
+      await performPointerAction(win, doc, inputState, src, {
+        type: "pointerMove",
+        x: 0,
+        y: 0,
+        origin: element,
+      });
+      await performPointerAction(win, doc, inputState, src, { type: "pointerDown", button: 0 });
+      await performPointerAction(win, doc, inputState, src, { type: "pointerUp", button: 0 });
+    });
+  };
+
+  internal.send_keys = function (element, keys) {
+    if (!element) {
+      return Promise.reject(new Error("test_driver.send_keys: missing element"));
     }
-    if (doc.activeElement !== element && typeof element.focus === "function") {
-      element.focus();
-    }
-    const inputState = getInputState(win);
-    for (const ch of text) {
-      await performKeyDown(win, doc, inputState, ch);
-      await performKeyUp(win, doc, inputState, ch);
-    }
+    const win = resolveContextWin(null, element);
+    return enqueueInput(win, async () => {
+      const doc = element.ownerDocument || win.document;
+      const text = String(keys == null ? "" : keys);
+      if (
+        String(element.tagName || "").toUpperCase() === "INPUT" &&
+        String(element.type || "").toLowerCase() === "file" &&
+        getBridgeHost()
+      ) {
+        const paths = text.split("\n").filter((p) => p.length > 0);
+        if (paths.length > 0) {
+          try {
+            const entries = await callCdpBridge("read_file_inputs", { paths });
+            if (Array.isArray(entries) && entries.length > 0) {
+              const DT = winCtor(win, "DataTransfer");
+              const FileCtor = winCtor(win, "File");
+              const Ev = winCtor(win, "Event");
+              if (DT && FileCtor) {
+                const dt = new DT();
+                for (const entry of entries) {
+                  const bin = atob(entry.b64 || "");
+                  const bytes = new Uint8Array(bin.length);
+                  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                  const f = new FileCtor([bytes], entry.name || "file", {
+                    type: entry.type || "",
+                    lastModified: entry.lastModified || Date.now(),
+                  });
+                  dt.items.add(f);
+                }
+                element.files = dt.files;
+                if (Ev) {
+                  element.dispatchEvent(new Ev("input", { bubbles: true, composed: true }));
+                  element.dispatchEvent(new Ev("change", { bubbles: true }));
+                }
+                return;
+              }
+            }
+          } catch (_) {}
+        }
+      }
+      if (doc.activeElement !== element && typeof element.focus === "function") {
+        element.focus();
+      }
+      const inputState = getInputState(win);
+      for (const ch of text) {
+        await performKeyDown(win, doc, inputState, ch);
+        await performKeyUp(win, doc, inputState, ch);
+      }
+    });
   };
 
   internal.bless = async function (_intent, action) {

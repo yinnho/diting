@@ -1382,6 +1382,14 @@ webidl_cb!(pub(crate) fn cb_el_scroll_into_view(scope, args, mut rv) {
         }
     }
 
+    if !scrolled_nearest && !is_iframe_doc_fast(scope, global, root) {
+        if let Some(trect) = rect_quad(scope, this) {
+            crate::webidl::perf::screen_cdp::scroll_visual_viewport_to_rect(
+                scope, global, trect, &block, &inline,
+            );
+        }
+    }
+
     if container == "all" && !scrolled_nearest {
         if let Some(odoc) = owner_doc {
             if let Some(trect) = rect_quad(scope, this) {

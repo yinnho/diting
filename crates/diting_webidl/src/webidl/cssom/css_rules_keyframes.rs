@@ -709,6 +709,9 @@ pub(crate) fn canonicalize_css_decl_value(prop: &str, raw: &str) -> Option<Strin
             let n = parse_css_integer(trimmed)?;
             Some(n.to_string())
         }
+        "page-orientation" | "size" => {
+            super::css_decl::serialize::validate_page_descriptor_value(prop, trimmed)
+        }
         _ => {
             let norm = super::css_decl::serialize::canonicalize_css_numeric_tokens(trimmed);
             Some(super::css_decl::helpers::canonicalize_math_fn_commas(&norm))
@@ -754,6 +757,39 @@ pub(crate) fn shorthand_longhands(prop: &str) -> Option<&'static [&'static str]>
             "border-bottom-color",
             "border-left-color",
         ]),
+        "border" => Some(&[
+            "border-top-width",
+            "border-top-style",
+            "border-top-color",
+            "border-right-width",
+            "border-right-style",
+            "border-right-color",
+            "border-bottom-width",
+            "border-bottom-style",
+            "border-bottom-color",
+            "border-left-width",
+            "border-left-style",
+            "border-left-color",
+            "border-image",
+        ]),
+        "border-top" => Some(&["border-top-width", "border-top-style", "border-top-color"]),
+        "border-right" => Some(&[
+            "border-right-width",
+            "border-right-style",
+            "border-right-color",
+        ]),
+        "border-bottom" => Some(&[
+            "border-bottom-width",
+            "border-bottom-style",
+            "border-bottom-color",
+        ]),
+        "border-left" => Some(&[
+            "border-left-width",
+            "border-left-style",
+            "border-left-color",
+        ]),
+        "outline" => Some(&["outline-width", "outline-style", "outline-color"]),
+        "list-style" => Some(&["list-style-position", "list-style-image", "list-style-type"]),
         "background-position" => Some(&["background-position-x", "background-position-y"]),
         _ => None,
     }

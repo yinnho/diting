@@ -760,8 +760,16 @@ fn listbox_option_rect(
         let (mut x, mut y, w, bh) = clean_rect4(h.layout_rect(sel_nid, None)?);
         let (rsx, rsy) = h.scroll_pos(0, true);
         let (rsx, rsy) = (
-            if rsx.is_nan() { 0.0 } else { rsx },
-            if rsy.is_nan() { 0.0 } else { rsy },
+            if rsx.is_nan() {
+                0.0
+            } else {
+                clean_f32_coord(rsx)
+            },
+            if rsy.is_nan() {
+                0.0
+            } else {
+                clean_f32_coord(rsy)
+            },
         );
         if (rsx != 0.0 || rsy != 0.0) && !h.is_viewport_fixed(sel_nid) {
             x -= rsx;
@@ -858,8 +866,8 @@ webidl_cb!(fn cb_el_gbcr(scope, args, mut rv) {
             let (mut x, mut y, w, bh) = clean_rect4(h.layout_rect(nid, None)?);
             let (sx, sy) = h.scroll_pos(0, true);
             let (sx, sy) = (
-                if sx.is_nan() { 0.0 } else { sx },
-                if sy.is_nan() { 0.0 } else { sy },
+                if sx.is_nan() { 0.0 } else { clean_f32_coord(sx) },
+                if sy.is_nan() { 0.0 } else { clean_f32_coord(sy) },
             );
             if (sx != 0.0 || sy != 0.0) && !h.is_viewport_fixed(nid) {
                 x -= sx;

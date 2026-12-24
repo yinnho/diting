@@ -25,6 +25,10 @@ pub struct Token {
     /// ink, but skipped by decoration strokes (Chrome leaves the ellipsis
     /// undecorated) and by any text built FROM the run.
     pub is_ellipsis: bool,
+    /// Soft hyphen (U+00AD): invisible (`width == 0.0`) mid-line, renders as
+    /// a hyphen (`hyphen_width`) when ending a wrapped line.
+    pub is_shy: bool,
+    pub hyphen_width: f32,
 }
 
 /// The small-caps synthesis ratio (Blink's kSmallCapsFontSizeMultiplier).
@@ -81,6 +85,8 @@ fn push_caps_segment(
             is_space: false,
             is_break: false,
             is_ellipsis: false,
+            is_shy: false,
+            hyphen_width: 0.0,
             width,
             text: up,
             scale: SMALL_CAPS_RATIO,
@@ -91,6 +97,8 @@ fn push_caps_segment(
             is_space: false,
             is_break: false,
             is_ellipsis: false,
+            is_shy: false,
+            hyphen_width: 0.0,
             width,
             text: seg.to_string(),
             scale: 1.0,
@@ -125,13 +133,21 @@ pub fn tokens_of(
         .into_iter()
         .flat_map(|t| {
             let is_break = t == "\n";
-            let is_space = !is_break && t.trim().is_empty();
-            if is_break || is_space || !small_caps {
+            let is_shy = t == "\u{00AD}";
+            let is_space = !is_break && !is_shy && t.trim().is_empty();
+            if is_break || is_space || is_shy || !small_caps {
+                let hyphen_width = if is_shy {
+                    fonts.advance_width("-", font_size, bold, mono, han)
+                } else {
+                    0.0
+                };
                 vec![Token {
                     is_space,
                     is_break,
                     is_ellipsis: false,
-                    width: if is_break {
+                    is_shy,
+                    hyphen_width,
+                    width: if is_break || is_shy {
                         0.0
                     } else {
                         fonts.advance_width(&t, font_size, bold, mono, han)
@@ -160,6 +176,9 @@ pub fn tokens_of(
 pub struct WrapLine {
     pub token_idx: Vec<usize>,
     pub width: f32,
+    /// True when this line broke at a trailing soft-hyphen (`is_shy`) token,
+    /// which renders as a visible hyphen contributing `hyphen_width`.
+    pub trailing_hyphen: bool,
 }
 
 /// Per-line x offset for `text-align-last` (#214, blitz#998): only the
@@ -215,6 +234,7 @@ pub fn greedy_wrap_by(
     let mut lines = vec![WrapLine {
         token_idx: Vec::new(),
         width: 0.0,
+        trailing_hyphen: false,
     }];
     let mut pending_space = 0.0f32;
     let mut pending_idx: Vec<usize> = Vec::new();
@@ -227,13 +247,18 @@ pub fn greedy_wrap_by(
     // three). `break_opened_last` clears only when a token COMMITS to a
     // line, so collapsible spaces after the break can't resurrect it.
     let mut break_opened_last = false;
-    for (i, t) in tokens.iter().enumerate() {
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let i = idx;
+        let t = &tokens[i];
+        idx += 1;
         if t.is_break {
             pending_space = 0.0;
             pending_idx.clear();
             lines.push(WrapLine {
                 token_idx: Vec::new(),
                 width: 0.0,
+                trailing_hyphen: false,
             });
             break_opened_last = true;
             continue;
@@ -247,9 +272,44 @@ pub fn greedy_wrap_by(
         let cur = lines.last_mut().expect("always one line");
         if let Some(avail) = avail {
             if cur.width > 0.0 && cur.width + pending_space + t.width > avail {
+                // Soft-hyphen (U+00AD) line break: if there is no intervening
+                // whitespace between the current line and this overflowing
+                // token, try breaking at the latest `is_shy` in the current
+                // line whose rendered hyphen fits within `avail` (CSS Text 3).
+                if pending_idx.is_empty() && cur.token_idx.iter().any(|&ti| tokens[ti].is_shy) {
+                    let mut prefix_w = 0.0f32;
+                    let mut best_pos: Option<(usize, f32)> = None;
+                    for (pos, &ti) in cur.token_idx.iter().enumerate() {
+                        prefix_w += tokens[ti].width;
+                        if tokens[ti].is_shy && prefix_w + tokens[ti].hyphen_width <= avail {
+                            best_pos = Some((pos, prefix_w + tokens[ti].hyphen_width));
+                        }
+                    }
+                    if let Some((shy_pos, new_w)) = best_pos {
+                        let moved: Vec<usize> = cur.token_idx.drain((shy_pos + 1)..).collect();
+                        cur.width = new_w;
+                        cur.trailing_hyphen = true;
+                        let mut next_toks = Vec::with_capacity(moved.len() + 1);
+                        let mut next_w = 0.0f32;
+                        for mi in moved {
+                            next_w += tokens[mi].width;
+                            next_toks.push(mi);
+                        }
+                        next_w += t.width;
+                        next_toks.push(i);
+                        lines.push(WrapLine {
+                            token_idx: next_toks,
+                            width: next_w,
+                            trailing_hyphen: false,
+                        });
+                        break_opened_last = false;
+                        continue;
+                    }
+                }
                 lines.push(WrapLine {
                     token_idx: vec![i],
                     width: t.width,
+                    trailing_hyphen: false,
                 });
                 pending_space = 0.0;
                 pending_idx.clear();
@@ -286,6 +346,7 @@ fn greedy_wrap_preserved(
     let mut lines = vec![WrapLine {
         token_idx: Vec::new(),
         width: 0.0,
+        trailing_hyphen: false,
     }];
     let mut break_opened_last = false;
     for (i, t) in tokens.iter().enumerate() {
@@ -293,6 +354,7 @@ fn greedy_wrap_preserved(
             lines.push(WrapLine {
                 token_idx: Vec::new(),
                 width: 0.0,
+                trailing_hyphen: false,
             });
             break_opened_last = true;
             continue;
@@ -305,6 +367,7 @@ fn greedy_wrap_preserved(
                     lines.push(WrapLine {
                         token_idx: vec![i],
                         width: t.width,
+                        trailing_hyphen: false,
                     });
                     continue;
                 }
@@ -313,6 +376,7 @@ fn greedy_wrap_preserved(
                     lines.push(WrapLine {
                         token_idx: vec![i],
                         width: t.width,
+                        trailing_hyphen: false,
                     });
                     continue;
                 }
@@ -408,6 +472,8 @@ pub(crate) fn truncate_tokens(
                         is_space: false,
                         is_break: false,
                         is_ellipsis: false,
+                        is_shy: false,
+                        hyphen_width: 0.0,
                         scale: t.scale,
                     });
                 }
@@ -421,6 +487,8 @@ pub(crate) fn truncate_tokens(
             is_space: t.is_space,
             is_break: t.is_break,
             is_ellipsis: false,
+            is_shy: t.is_shy,
+            hyphen_width: t.hyphen_width,
             scale: t.scale,
         });
     }
@@ -542,6 +610,8 @@ pub(crate) fn line_clamp_bake(
                         is_space: false,
                         is_break: false,
                         is_ellipsis: false,
+                        is_shy: false,
+                        hyphen_width: 0.0,
                         scale: t.scale,
                     });
                 }

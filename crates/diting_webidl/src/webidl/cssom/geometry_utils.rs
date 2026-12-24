@@ -1254,7 +1254,8 @@ webidl_cb!(pub(crate) fn cb_doc_or_sr_from_point(scope, args, mut rv) -> Option<
         empty_ret(scope, &mut rv);
         return None;
     };
-    let cands_v = hc_fn.call(scope, doc.into(), &[xn.into(), yn.into()])?;
+    let plural_v = v8::Boolean::new(scope, is_plural);
+    let cands_v = hc_fn.call(scope, doc.into(), &[xn.into(), yn.into(), plural_v.into()])?;
     if cands_v.is_null() {
         empty_ret(scope, &mut rv);
         return None;

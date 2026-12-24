@@ -367,10 +367,19 @@ impl FontBook {
                 if line.token_idx.is_empty() {
                     continue;
                 }
+                let last_pos = line.token_idx.len() - 1;
                 let s: String = line
                     .token_idx
                     .iter()
-                    .map(|&i| tokens[i].text.as_str())
+                    .enumerate()
+                    .filter_map(|(pos, &i)| {
+                        let t = &tokens[i];
+                        if t.is_shy {
+                            (line.trailing_hyphen && pos == last_pos).then_some("-")
+                        } else {
+                            Some(t.text.as_str())
+                        }
+                    })
                     .collect();
                 let off = wrap::last_line_offset(&lines, li, last_line_align);
                 self.blit_line(
@@ -390,8 +399,28 @@ impl FontBook {
         } else {
             for (li, (line, baseline)) in lines.iter().zip(&baselines).enumerate() {
                 let mut pen = wrap::last_line_offset(&lines, li, last_line_align);
-                for &i in &line.token_idx {
+                let last_pos = line.token_idx.len().saturating_sub(1);
+                for (pos, &i) in line.token_idx.iter().enumerate() {
                     let t = &tokens[i];
+                    if t.is_shy {
+                        if line.trailing_hyphen && pos == last_pos {
+                            self.blit_line(
+                                &mut alpha,
+                                layer.as_deref_mut(),
+                                width,
+                                height,
+                                "-",
+                                font_size * t.scale,
+                                bold,
+                                mono,
+                                han,
+                                pen,
+                                baseline - top,
+                            );
+                            pen += t.hyphen_width;
+                        }
+                        continue;
+                    }
                     if !t.is_space {
                         self.blit_line(
                             &mut alpha,

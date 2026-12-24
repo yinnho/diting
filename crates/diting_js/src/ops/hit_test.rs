@@ -11,6 +11,12 @@ use diting_dom::{DomTree, NodeData, NodeId};
 #[cfg(feature = "screenshot")]
 use super::dom_style::border_sides_px;
 #[cfg(feature = "screenshot")]
+use super::hit_stacking::{
+    build_stacking_chain, compare_stacking_chains, creates_stacking_context, css_paint_phase,
+    is_positioned_style, is_pseudo_stacking_context, is_svg_element, nearest_stacking_context,
+    HitCand, StackStep,
+};
+#[cfg(feature = "screenshot")]
 use super::layout_run::ensure_layout_run;
 #[cfg(feature = "screenshot")]
 use super::JsState;
@@ -425,7 +431,7 @@ pub(crate) fn sticky_shifts(gs: &JsState, dom: &DomTree) -> std::rc::Rc<HashMap<
 
 #[cfg(feature = "screenshot")]
 #[allow(clippy::too_many_arguments)]
-fn hit_point_clipped_by_ancestors(
+fn hit_point_clipped_from(
     dom: &DomTree,
     rects: &HashMap<NodeId, [f32; 4]>,
     styles: &HashMap<NodeId, diting_css::ComputedStyle>,
@@ -436,19 +442,11 @@ fn hit_point_clipped_by_ancestors(
     sy: f32,
     x: f32,
     y: f32,
-    nid: NodeId,
+    mut cur: Option<NodeId>,
+    mut need_transform_cb: bool,
+    mut need_positioned: bool,
 ) -> bool {
     use diting_css::{Overflow, PositionMode};
-    let mut need_transform_cb = false;
-    let mut need_positioned = false;
-    if let Some(st) = styles.get(&nid) {
-        match st.position {
-            Some(PositionMode::Fixed) => need_transform_cb = true,
-            Some(PositionMode::Absolute) => need_positioned = true,
-            _ => {}
-        }
-    }
-    let mut cur = flat_parent(dom, nid);
     while let Some(anc) = cur {
         if anc == dom.document() || Some(anc) == doc_el {
             break;
@@ -506,6 +504,42 @@ fn hit_point_clipped_by_ancestors(
         cur = flat_parent(dom, anc);
     }
     false
+}
+
+#[cfg(feature = "screenshot")]
+#[allow(clippy::too_many_arguments)]
+fn hit_point_clipped_by_ancestors(
+    dom: &DomTree,
+    rects: &HashMap<NodeId, [f32; 4]>,
+    styles: &HashMap<NodeId, diting_css::ComputedStyle>,
+    shifts: &HashMap<NodeId, [f32; 2]>,
+    doc_el: Option<NodeId>,
+    doc_body: Option<NodeId>,
+    sx: f32,
+    sy: f32,
+    x: f32,
+    y: f32,
+    nid: NodeId,
+) -> bool {
+    use diting_css::PositionMode;
+    let st = styles.get(&nid);
+    let need_transform_cb = st.is_some_and(|s| s.position == Some(PositionMode::Fixed));
+    let need_positioned = st.is_some_and(|s| s.position == Some(PositionMode::Absolute));
+    hit_point_clipped_from(
+        dom,
+        rects,
+        styles,
+        shifts,
+        doc_el,
+        doc_body,
+        sx,
+        sy,
+        x,
+        y,
+        flat_parent(dom, nid),
+        need_transform_cb,
+        need_positioned,
+    )
 }
 
 #[cfg(feature = "screenshot")]
@@ -705,10 +739,21 @@ fn hit_test_image_map(dom: &DomTree, img_nid: NodeId, lx: f32, ly: f32) -> Optio
 }
 
 /// Native Rust hit-test over the cached layout run (`rects` + `sticky_shifts` +
-/// `local_geom` transform inverse check + `paint_order` ranking) with strict
-/// half-open viewport `[0, vw) × [0, vh)` and box `[left, right)` bounds.
-#[cfg(feature = "screenshot")]
+/// `local_geom` transform inverse check + CSS 2.1 Appendix E stacking order)
+/// with strict half-open viewport `[0, vw) × [0, vh)` and box `[left, right)` bounds.
+#[cfg(all(test, feature = "screenshot"))]
 pub(super) fn hit_test_point_impl(gs: &JsState, dom: &DomTree, x: f32, y: f32) -> Option<Vec<i32>> {
+    hit_test_point_mode_impl(gs, dom, x, y, false)
+}
+
+#[cfg(feature = "screenshot")]
+pub(super) fn hit_test_point_mode_impl(
+    gs: &JsState,
+    dom: &DomTree,
+    x: f32,
+    y: f32,
+    plural: bool,
+) -> Option<Vec<i32>> {
     if !x.is_finite() || !y.is_finite() {
         return Some(Vec::new());
     }
@@ -780,7 +825,20 @@ pub(super) fn hit_test_point_impl(gs: &JsState, dom: &DomTree, x: f32, y: f32) -
     let guard = gs.layout_cache.borrow();
     let (_, (rects, order, styles, items, local_geom, _, _)) =
         guard.as_ref().filter(|(e, _)| *e == epoch)?;
-    let mut cands: Vec<NodeId> = Vec::new();
+    let rank_map: HashMap<NodeId, usize> =
+        order.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    let rank_key = |nid: NodeId| -> usize {
+        let mut cur = Some(nid);
+        while let Some(id) = cur {
+            if let Some(&pos) = rank_map.get(&id) {
+                return pos * 2 + 1;
+            }
+            cur = flat_parent(dom, id);
+        }
+        0
+    };
+    let mut cands: Vec<HitCand> = Vec::new();
+    let mut neg_z_scs: Vec<NodeId> = Vec::new();
     for (&nid, &[rx, ry, rw, rh]) in rects.iter() {
         if Some(nid) == doc_el {
             continue;
@@ -820,7 +878,8 @@ pub(super) fn hit_test_point_impl(gs: &JsState, dom: &DomTree, x: f32, y: f32) -
         }
         let st = styles.get(&nid);
         if st.is_some_and(|s| {
-            s.pointer_events_none
+            s.display_contents
+                || s.pointer_events_none
                 || matches!(
                     s.visibility,
                     Some(diting_css::Visibility::Hidden | diting_css::Visibility::Collapse)
@@ -840,6 +899,22 @@ pub(super) fn hit_test_point_impl(gs: &JsState, dom: &DomTree, x: f32, y: f32) -
             })
             .flatten()
             .unwrap_or((false, String::new()));
+        // CSSOM-View / table hit-testing: table rows (`<tr>` / `display: table-row`)
+        // and row groups (`<thead>`/`<tbody>`/`<tfoot>`) are not returned as hit
+        // targets; their cells (`<td>`/`<th>`) and owning `<table>` own hit rects.
+        if !is_svg_el {
+            if st.and_then(|s| s.display) == Some(diting_css::Display::TableRow) {
+                continue;
+            }
+            if matches!(tag_lc.as_str(), "thead" | "tbody" | "tfoot") {
+                let in_table = flat_parent(dom, nid)
+                    .and_then(|p| styles.get(&p))
+                    .is_some_and(|ps| ps.display == Some(diting_css::Display::Table));
+                if in_table {
+                    continue;
+                }
+            }
+        }
         if is_svg_el && !pe_bbox {
             if tag_lc == "g" {
                 continue;
@@ -1006,31 +1081,268 @@ pub(super) fn hit_test_point_impl(gs: &JsState, dom: &DomTree, x: f32, y: f32) -
         ) {
             continue;
         }
-        cands.push(nid);
-    }
-    let ordered: Vec<NodeId> = if cands.len() > 1 {
-        let rank_of = |nid: NodeId| -> i32 {
-            let mut cur = Some(nid);
-            while let Some(id) = cur {
-                if let Some(pos) = order.iter().position(|&o| o == id) {
-                    return pos as i32;
+        if st.is_some_and(|s| is_positioned_style(s) && s.z_index.is_some_and(|z| z < 0)) {
+            if let Some(sc) = nearest_stacking_context(dom, styles, doc_el, nid) {
+                if !neg_z_scs.contains(&sc) {
+                    neg_z_scs.push(sc);
                 }
-                cur = flat_parent(dom, id);
             }
-            -1
-        };
-        let mut ranked: Vec<(i32, NodeId)> =
-            cands.into_iter().map(|id| (rank_of(id), id)).collect();
-        // Tie-break equal paint-order ranks by actual DOM tree order rather
-        // than `NodeId::raw()` (nodes moved via `appendChild`/`insertBefore`
-        // keep their original creation id).
-        ranked.sort_by(|(ra, a), (rb, b)| {
-            rb.cmp(ra).then_with(|| compare_dom_tree_order(dom, *b, *a))
+        }
+        cands.push(HitCand {
+            dom_id: nid,
+            pseudo: None,
+            paint_key: rank_key(nid),
+            first_line_owner: false,
         });
-        ranked.into_iter().map(|(_, id)| id).collect()
+    }
+    // Include generated pseudo-element (`::before`/`::after`) hit boxes at
+    // their own paint order and stacking level, resolving to their host element.
+    let pseudo_hits = gs
+        .geometry_cache
+        .borrow()
+        .as_ref()
+        .map(|(_, solved, _)| solved.pseudo_hits())
+        .unwrap_or_default();
+    for ph in pseudo_hits {
+        if ph.rect.width <= 0.0 || ph.rect.height <= 0.0 {
+            continue;
+        }
+        let Some(ps) = styles
+            .get(&ph.host)
+            .and_then(|s| s.pseudos.as_deref())
+            .and_then(|p| {
+                if ph.before {
+                    p.before.as_ref()
+                } else {
+                    p.after.as_ref()
+                }
+            })
+        else {
+            continue;
+        };
+        if ps.pointer_events_none
+            || matches!(
+                ps.visibility,
+                Some(diting_css::Visibility::Hidden | diting_css::Visibility::Collapse)
+            )
+        {
+            continue;
+        }
+        let is_fixed = ps.position == Some(diting_css::PositionMode::Fixed)
+            || is_in_viewport_fixed_subtree(dom, styles, ph.host);
+        let (eff_sx, eff_sy) = if is_fixed { (0.0, 0.0) } else { (sx, sy) };
+        let sh = shifts.get(&ph.host).copied().unwrap_or([0.0, 0.0]);
+        let left = ph.rect.x + sh[0] - eff_sx;
+        let top = ph.rect.y + sh[1] - eff_sy;
+        if !(x >= left && x < left + ph.rect.width && y >= top && y < top + ph.rect.height) {
+            continue;
+        }
+        if !point_in_rounded_box(ps, x - left, y - top, ph.rect.width, ph.rect.height) {
+            continue;
+        }
+        if hit_point_clipped_from(
+            dom,
+            rects,
+            styles,
+            &shifts,
+            doc_el,
+            doc_body,
+            sx,
+            sy,
+            x,
+            y,
+            Some(ph.host),
+            ps.position == Some(diting_css::PositionMode::Fixed),
+            ps.position == Some(diting_css::PositionMode::Absolute),
+        ) {
+            continue;
+        }
+        cands.push(HitCand {
+            dom_id: ph.host,
+            pseudo: Some(ph.before),
+            paint_key: ph.paint_rank * 2,
+            first_line_owner: false,
+        });
+    }
+    // CSS 2.1 Appendix E step 6: a stacking context's `::first-line` background
+    // paints above its negative z-index children. Only probe `::first-line` when
+    // a negative z-index candidate actually hit inside `sc`.
+    for sc in neg_z_scs {
+        if Some(sc) == doc_el {
+            continue;
+        }
+        let Some(sc_style) = styles.get(&sc) else {
+            continue;
+        };
+        if !cands.iter().any(|c| c.dom_id == sc && c.pseudo.is_none()) {
+            continue;
+        }
+        let fl = super::first_pseudo::resolve_first_pseudo_style(
+            gs,
+            dom,
+            sc,
+            sc_style,
+            "::first-line",
+            gs.viewport,
+        );
+        let has_fl_bg = fl.background_color.is_some_and(|c| c.3 > 0)
+            && fl.background_color != sc_style.background_color;
+        if has_fl_bg {
+            cands.push(HitCand {
+                dom_id: sc,
+                pseudo: None,
+                paint_key: rank_key(sc) + 1,
+                first_line_owner: true,
+            });
+        }
+    }
+    let ordered_cands: Vec<HitCand> = if cands.len() > 1 {
+        let mut ranked: Vec<(Vec<StackStep>, HitCand)> = cands
+            .into_iter()
+            .map(|c| (build_stacking_chain(dom, styles, doc_el, &rank_key, c), c))
+            .collect();
+        ranked.sort_by(|(ca, a), (cb, b)| compare_stacking_chains(dom, cb, *b, ca, *a));
+        ranked.into_iter().map(|(_, c)| c).collect()
     } else {
         cands
     };
+    let mut ordered: Vec<NodeId> = Vec::with_capacity(ordered_cands.len());
+    for c in ordered_cands {
+        if ordered.last().copied() != Some(c.dom_id) {
+            ordered.push(c.dom_id);
+        }
+    }
+    // CSS 2.1 Appendix E step 6 (`elementFromPoint` only): in-flow foreground
+    // text of an ancestor paints above non-positioned in-flow block children
+    // (step 4, e.g. negative-margin block overlapping its parent's text).
+    if !plural {
+        let top_is_static_block = ordered.first().is_some_and(|&top_id| {
+            let st = styles.get(&top_id);
+            css_paint_phase(st, is_svg_element(dom, top_id), false) == (2, 0)
+        });
+        if top_is_static_block {
+            let top_id = ordered[0];
+            let top_sc = nearest_stacking_context(dom, styles, doc_el, top_id);
+            let mut text_owners: Vec<NodeId> = Vec::new();
+            let mut cur = flat_parent(dom, top_id);
+            while let Some(anc) = cur {
+                if anc == dom.document() || Some(anc) == doc_el {
+                    break;
+                }
+                let has_direct_text = dom.children(anc).into_iter().any(|ch| {
+                    dom.with_node(ch, |n| {
+                        n.text_content_of_text_node()
+                            .is_some_and(|t| !t.trim().is_empty())
+                    })
+                    .unwrap_or(false)
+                });
+                if has_direct_text
+                    && ordered.contains(&anc)
+                    && styles.get(&anc).is_none_or(|s| {
+                        !s.pointer_events_none
+                            && !matches!(
+                                s.visibility,
+                                Some(
+                                    diting_css::Visibility::Hidden
+                                        | diting_css::Visibility::Collapse
+                                )
+                            )
+                    })
+                {
+                    text_owners.push(anc);
+                }
+                if Some(anc) == top_sc
+                    || styles.get(&anc).is_some_and(|s| {
+                        creates_stacking_context(s) || is_pseudo_stacking_context(s)
+                    })
+                {
+                    break;
+                }
+                cur = flat_parent(dom, anc);
+            }
+            if !text_owners.is_empty() {
+                drop(guard);
+                if !gs.layout_paint_ready.get() {
+                    super::layout_run::ensure_paint_layout_run(gs, dom, epoch);
+                }
+                let guard2 = gs.layout_cache.borrow();
+                if let Some((_, (_, _, styles2, items2, _, _, _))) =
+                    guard2.as_ref().filter(|(e, _)| *e == epoch)
+                {
+                    let mut fg_owner: Option<NodeId> = None;
+                    for item in items2.iter().rev() {
+                        let diting_layout::PaintItem::Text {
+                            text,
+                            font_size,
+                            line_height,
+                            x: tx,
+                            y: ty,
+                            wrap_at,
+                            src: Some(segs),
+                            ..
+                        } = item
+                        else {
+                            continue;
+                        };
+                        for &(tnid, _, _) in segs.iter() {
+                            let Some(parent) = dom.get_node(tnid).and_then(|n| n.parent) else {
+                                continue;
+                            };
+                            if !text_owners.contains(&parent) {
+                                continue;
+                            }
+                            let (eff_sx, eff_sy) =
+                                if is_in_viewport_fixed_subtree(dom, styles2, parent) {
+                                    (0.0, 0.0)
+                                } else {
+                                    (sx, sy)
+                                };
+                            let sh = shifts.get(&parent).copied().unwrap_or([0.0, 0.0]);
+                            let lx = *tx + sh[0] - eff_sx;
+                            let ly = *ty + sh[1] - eff_sy;
+                            let est_w = (text.chars().count() as f32 * *font_size * 0.6)
+                                .min(*wrap_at)
+                                .max(*font_size * 0.5);
+                            let lh = (*line_height).max(*font_size);
+                            if x >= lx && x < lx + est_w && y >= ly && y < ly + lh {
+                                fg_owner = Some(parent);
+                                break;
+                            }
+                        }
+                        if fg_owner.is_some() {
+                            break;
+                        }
+                    }
+                    if let Some(owner) = fg_owner {
+                        ordered.retain(|&id| id != owner);
+                        ordered.insert(0, owner);
+                    }
+                }
+                let guard3 = gs.layout_cache.borrow();
+                let (_, (rects3, _, styles3, _, _, _, _)) =
+                    guard3.as_ref().filter(|(e, _)| *e == epoch)?;
+                let mut out_ids = Vec::with_capacity(ordered.len());
+                for id in ordered {
+                    let mut resolved = id;
+                    if let Some(&[rx, ry, _, _]) = rects3.get(&id) {
+                        let (eff_sx, eff_sy) = if is_in_viewport_fixed_subtree(dom, styles3, id) {
+                            (0.0, 0.0)
+                        } else {
+                            (sx, sy)
+                        };
+                        let sh = shifts.get(&id).copied().unwrap_or([0.0, 0.0]);
+                        let lx = x - (rx + sh[0] - eff_sx);
+                        let ly = y - (ry + sh[1] - eff_sy);
+                        if let Some(area) = hit_test_image_map(dom, id, lx, ly) {
+                            resolved = area;
+                        }
+                    }
+                    out_ids.push(resolved.raw() as i32);
+                }
+                return Some(out_ids);
+            }
+        }
+    }
     let mut out_ids = Vec::with_capacity(ordered.len());
     for id in ordered {
         let mut resolved = id;
@@ -1050,51 +1362,4 @@ pub(super) fn hit_test_point_impl(gs: &JsState, dom: &DomTree, x: f32, y: f32) -
         out_ids.push(resolved.raw() as i32);
     }
     Some(out_ids)
-}
-
-#[cfg(feature = "screenshot")]
-fn compare_dom_tree_order(dom: &DomTree, a: NodeId, b: NodeId) -> std::cmp::Ordering {
-    if a == b {
-        return std::cmp::Ordering::Equal;
-    }
-    let lineage = |start: NodeId| -> Vec<NodeId> {
-        let mut chain = Vec::with_capacity(16);
-        let mut cur = Some(start);
-        let mut steps = 0usize;
-        while let Some(id) = cur {
-            if steps >= 4096 {
-                break;
-            }
-            steps += 1;
-            chain.push(id);
-            cur = flat_parent(dom, id);
-        }
-        chain.reverse();
-        chain
-    };
-    let la = lineage(a);
-    let lb = lineage(b);
-    let common = la.iter().zip(lb.iter()).take_while(|(x, y)| x == y).count();
-    if common == la.len() {
-        // `a` is an ancestor of `b` -> `a` precedes `b` in tree order.
-        return std::cmp::Ordering::Less;
-    }
-    if common == lb.len() {
-        return std::cmp::Ordering::Greater;
-    }
-    if common > 0 {
-        let parent = la[common - 1];
-        let ca = la[common];
-        let cb = lb[common];
-        let mut kids = dom.children(parent);
-        if let Some(sr) = dom.shadow_root(parent) {
-            kids.extend(dom.children(sr));
-        }
-        let pa = kids.iter().position(|&k| k == ca);
-        let pb = kids.iter().position(|&k| k == cb);
-        if let (Some(ia), Some(ib)) = (pa, pb) {
-            return ia.cmp(&ib);
-        }
-    }
-    a.raw().cmp(&b.raw())
 }

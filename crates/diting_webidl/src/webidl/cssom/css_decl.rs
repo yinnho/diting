@@ -10,7 +10,7 @@ pub(crate) mod helpers;
 pub(crate) mod serialize;
 
 use crate::webidl::core::v8_helpers::rv_str;
-use serialize::{join_bg_pos_layers, serialize_css_props};
+use serialize::{join_bg_pos_layers, normalize_css_prop_name, serialize_css_props};
 
 use v8::{self, Local};
 
@@ -45,6 +45,7 @@ use crate::webidl::core::v8_util::{as_obj, prop_fn, prop_obj, prop_str, webidl_c
 #[derive(Default)]
 pub(crate) struct CssDeclState {
     pub(crate) entries: Vec<(String, String, bool)>,
+    pub(crate) url_bases: std::collections::HashMap<String, String>,
 }
 
 pub(super) fn is_all_excluded_prop(k: &str) -> bool {
@@ -353,7 +354,9 @@ impl CssDeclState {
                 }),
             );
         }
-        if let Some(expanded) = expand_box_shorthand(k_str, val_trim) {
+        if let Some(expanded) = expand_box_shorthand(k_str, val_trim)
+            .or_else(|| serialize::expand_compound_shorthand(k_str, val_trim))
+        {
             let Some(pairs) = expanded else {
                 return Some(false);
             };
@@ -364,9 +367,16 @@ impl CssDeclState {
         None
     }
 
-    fn parse_css_str(&mut self, text: &str, rule_kind: Option<&str>, is_fresh: bool) {
+    fn parse_css_str(
+        &mut self,
+        text: &str,
+        rule_kind: Option<&str>,
+        is_fresh: bool,
+        base_url: Option<&str>,
+    ) {
         if !is_fresh {
             self.entries.clear();
+            self.url_bases.clear();
         }
         if text.is_empty() {
             return;
@@ -390,7 +400,10 @@ impl CssDeclState {
                 continue;
             }
             let raw_after_colon_orig = &decl[colon + 1..];
-            let k_str = normalize_css_prop_name(raw_k, true);
+            let mut k_str = normalize_css_prop_name(raw_k, true);
+            if k_str == "-webkit-line-clamp" {
+                k_str = "line-clamp".to_string();
+            }
             if k_str.is_empty()
                 || !helpers::is_known_css_property(&k_str, rule_kind)
                 || !helpers::prop_allowed_in_rule_kind(rule_kind, &k_str)
@@ -462,12 +475,29 @@ impl CssDeclState {
                         self.remove(lh);
                     }
                 }
-                let _ = self.set_one_slot(&k_str, &canon_v, is_important, true, true);
+                if self.set_one_slot(&k_str, &canon_v, is_important, true, true) {
+                    if let Some(b) = base_url.filter(|b| !b.is_empty()) {
+                        if canon_v
+                            .as_bytes()
+                            .windows(4)
+                            .any(|w| w.eq_ignore_ascii_case(b"url("))
+                        {
+                            self.url_bases.insert(k_str.clone(), b.to_string());
+                        } else {
+                            self.url_bases.remove(&k_str);
+                        }
+                    }
+                }
             }
         }
     }
 
     fn read_prop_value(&self, k_str: &str) -> String {
+        let k_str = if k_str == "-webkit-line-clamp" {
+            "line-clamp"
+        } else {
+            k_str
+        };
         if k_str == "all" {
             let Some((all_i, all_v, all_imp)) = self.all_fallback() else {
                 return String::new();
@@ -544,7 +574,11 @@ impl CssDeclState {
                 self.effective_longhand("background-position-y"),
             ) {
                 if px == py && !xs.is_empty() && !ys.is_empty() {
-                    return join_bg_pos_layers(xs, ys);
+                    let any_wide = is_css_wide_keyword(xs) || is_css_wide_keyword(ys);
+                    if !any_wide || xs == ys {
+                        return join_bg_pos_layers(xs, ys);
+                    }
+                    return String::new();
                 }
             }
             if let Some(bgs) = self.get("background") {
@@ -590,8 +624,25 @@ impl CssDeclState {
                 }
             }
         }
+        if let Some(val) =
+            serialize::reconstruct_compound_shorthand(k_str, |lh| self.effective_longhand(lh))
+        {
+            return val;
+        }
         if let Some(lhs) = shorthand_longhands(k_str) {
-            if !matches!(k_str, "overflow" | "flex" | "background-position") {
+            if !matches!(
+                k_str,
+                "overflow"
+                    | "flex"
+                    | "background-position"
+                    | "border"
+                    | "border-top"
+                    | "border-right"
+                    | "border-bottom"
+                    | "border-left"
+                    | "outline"
+                    | "list-style"
+            ) {
                 let mut vals: Vec<&str> = Vec::with_capacity(lhs.len());
                 let mut p0: Option<bool> = None;
                 for &lh in lhs {
@@ -633,92 +684,6 @@ impl CssDeclState {
         }
         String::new()
     }
-}
-
-fn unescape_css_ident(raw: &str) -> Option<String> {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            let Some(&next) = chars.peek() else {
-                out.push('\u{FFFD}');
-                break;
-            };
-            if next == '\n' || next == '\r' || next == '\x0c' {
-                return None;
-            }
-            if next.is_ascii_hexdigit() {
-                let mut val = 0u32;
-                let mut digits = 0;
-                while digits < 6 {
-                    if let Some(&h) = chars.peek() {
-                        if let Some(d) = h.to_digit(16) {
-                            val = (val << 4) | d;
-                            digits += 1;
-                            chars.next();
-                            continue;
-                        }
-                    }
-                    break;
-                }
-                if let Some(&ws) = chars.peek() {
-                    if ws == '\r' {
-                        chars.next();
-                        if chars.peek() == Some(&'\n') {
-                            chars.next();
-                        }
-                    } else if matches!(ws, ' ' | '\t' | '\n' | '\x0c') {
-                        chars.next();
-                    }
-                }
-                let decoded = if val == 0 || (0xD800..=0xDFFF).contains(&val) || val > 0x10_FFFF {
-                    '\u{FFFD}'
-                } else {
-                    char::from_u32(val).unwrap_or('\u{FFFD}')
-                };
-                out.push(decoded);
-            } else {
-                out.push(chars.next().unwrap());
-            }
-        } else if c.is_ascii_whitespace() {
-            return None;
-        } else {
-            out.push(c);
-        }
-    }
-    Some(out)
-}
-
-fn normalize_css_prop_name(raw_k: &str, from_css_block: bool) -> String {
-    let t = raw_k.trim();
-    if t.is_empty() {
-        return String::new();
-    }
-    if t.starts_with("--") {
-        let name = if from_css_block && t.contains('\\') {
-            match unescape_css_ident(t) {
-                Some(u) => u,
-                None => return String::new(),
-            }
-        } else if from_css_block && t.bytes().any(|b| b.is_ascii_whitespace()) {
-            return String::new();
-        } else {
-            t.to_string()
-        };
-        return if name.len() > 2 { name } else { String::new() };
-    }
-    if from_css_block {
-        return t.to_ascii_lowercase();
-    }
-    let starts_upper = t.as_bytes().first().is_some_and(u8::is_ascii_uppercase);
-    let is_vendor_pascal = t.starts_with("Webkit") || t.starts_with("Moz");
-    if t.contains('-')
-        || t.bytes().all(|b| !b.is_ascii_lowercase())
-        || (starts_upper && !is_vendor_pascal)
-    {
-        return t.to_ascii_lowercase();
-    }
-    super::css_dom::camel_to_kebab(t)
 }
 
 fn decl_rule_kind(scope: &mut v8::PinScope<'_, '_>, raw: Local<'_, v8::Object>) -> Option<String> {
@@ -840,8 +805,14 @@ pub(crate) fn css_decl_pull(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8
                     return;
                 }
                 let rk = decl_rule_kind(scope, raw);
+                let base_url = super::css_dom::decl_owner_base_uri(scope, owner);
                 let _ = with_decl_state_mut(scope, raw, |st| {
-                    st.parse_css_str(attr_opt.as_deref().unwrap_or(""), rk.as_deref(), false);
+                    st.parse_css_str(
+                        attr_opt.as_deref().unwrap_or(""),
+                        rk.as_deref(),
+                        false,
+                        base_url.as_deref(),
+                    );
                 });
                 let next_last: Local<v8::Value> = match attr_opt {
                     Some(s) => v8_str(scope, &s).into(),
@@ -865,13 +836,14 @@ pub(crate) fn css_decl_pull(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8
         }
     }
     let rk = decl_rule_kind(scope, raw);
+    let base_url = super::css_dom::decl_owner_base_uri(scope, owner);
     let text = if attr.is_null_or_undefined() || !attr.boolean_value(scope) {
         String::new()
     } else {
         attr.to_rust_string_lossy(scope)
     };
     let _ = with_decl_state_mut(scope, raw, |st| {
-        st.parse_css_str(&text, rk.as_deref(), false);
+        st.parse_css_str(&text, rk.as_deref(), false, base_url.as_deref());
     });
     let _ = raw.set_private(scope, pk_last, attr);
 }
@@ -942,6 +914,9 @@ pub(crate) fn create_rule_decl_fast<'s>(
             rkv.into(),
             v8::PropertyAttribute::DONT_ENUM,
         );
+        if rk == "page" {
+            super::css_dom::apply_page_descriptors_proto(scope, global, raw);
+        }
         if rk == "font-face" {
             let tag = v8::Symbol::get_to_string_tag(scope);
             let tv = v8_str(scope, "CSSFontFaceDescriptors");
@@ -953,7 +928,7 @@ pub(crate) fn create_rule_decl_fast<'s>(
     }
     let mut state = CssDeclState::default();
     if !text.is_empty() {
-        state.parse_css_str(text, rk_opt, true);
+        state.parse_css_str(text, rk_opt, true, None);
     }
     let _ = attach_decl_state(scope, raw, state);
     let prk = v8_str(scope, "_parentRule");
@@ -987,6 +962,11 @@ pub(crate) fn create_decl_raw<'s>(
         let pk_last = decl_priv(scope, PRIV_DECL_LAST);
         let nl: Local<v8::Value> = v8::null(scope).into();
         let _ = raw.set_private(scope, pk_last, nl);
+        if let Some(owner_o) = as_obj(owner_v) {
+            if super::css_dom::owner_style_has_url(scope, owner_o) {
+                css_decl_pull(scope, raw);
+            }
+        }
     }
     Some(raw)
 }
@@ -1042,7 +1022,10 @@ fn set_property_core(
     if !has_decl_state(scope, raw) {
         return;
     }
-    let k_str = normalize_css_prop_name(name_raw, false);
+    let mut k_str = normalize_css_prop_name(name_raw, false);
+    if k_str == "-webkit-line-clamp" {
+        k_str = "line-clamp".to_string();
+    }
     let rk = decl_rule_kind(scope, raw);
     if k_str.is_empty()
         || !helpers::is_known_css_property(&k_str, rk.as_deref())
@@ -1108,6 +1091,8 @@ fn set_property_core(
         if !k_str.starts_with("--") && split_css_important(&v_str).1 {
             return;
         }
+        let cur_base =
+            decl_owner_obj(scope, raw).and_then(|o| super::css_dom::decl_owner_base_uri(scope, o));
         with_decl_state_mut(scope, raw, |st| {
             if let Some(sh_changed) =
                 st.try_expand_shorthand(&k_str, v_str.trim(), is_important, false)
@@ -1148,7 +1133,19 @@ fn set_property_core(
                     move_on_redeclare = true;
                 }
             }
-            st.set_one_slot(&k_str, &final_str, is_important, false, move_on_redeclare)
+            let ch = st.set_one_slot(&k_str, &final_str, is_important, false, move_on_redeclare);
+            let has_url = final_str
+                .as_bytes()
+                .windows(4)
+                .any(|w| w.eq_ignore_ascii_case(b"url("));
+            if has_url {
+                if let Some(b) = cur_base.as_deref().filter(|b| !b.is_empty()) {
+                    st.url_bases.insert(k_str.clone(), b.to_string());
+                }
+            } else {
+                st.url_bases.remove(&k_str);
+            }
+            ch
         })
         .unwrap_or(false)
     };
@@ -1235,7 +1232,10 @@ pub(crate) fn get_property_value_direct<'s>(
     name_raw: &str,
 ) -> Local<'s, v8::String> {
     css_decl_pull(scope, raw_decl);
-    let k_str = normalize_css_prop_name(name_raw, false);
+    let mut k_str = normalize_css_prop_name(name_raw, false);
+    if k_str == "-webkit-line-clamp" {
+        k_str = "line-clamp".to_string();
+    }
     if k_str.is_empty() {
         return v8::String::empty(scope);
     }
@@ -1364,8 +1364,10 @@ webidl_cb!(fn cb_css_decl_csstext_set(scope, global, args) -> Option<()> {
             );
         }
     }
+    let cur_base =
+        decl_owner_obj(scope, raw).and_then(|o| super::css_dom::decl_owner_base_uri(scope, o));
     let _ = with_decl_state_mut(scope, raw, |st| {
-        st.parse_css_str(&text, rk.as_deref(), false);
+        st.parse_css_str(&text, rk.as_deref(), false, cur_base.as_deref());
     });
     css_decl_push(scope, raw);
 });

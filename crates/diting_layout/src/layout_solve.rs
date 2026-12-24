@@ -22,7 +22,7 @@ use crate::solve_fixup::{
     continue_floats, harvest_static_positions, repair_box_sizes, repair_calc_widths,
     repair_wrap_host_intrinsics, reparent_out_of_flow,
 };
-use crate::sticky::LayoutCollect;
+use crate::sticky::{LayoutCollect, PseudoHit};
 use crate::table::{place_table_spans, TableBuildMeta};
 use crate::text::{self, FontBook};
 use crate::text_run::{leaf_descent, run_tokens, shift_pad, TextLeaf};
@@ -102,14 +102,19 @@ pub fn layout_dom_with_paint_and_images(
 /// [`expand_wrapped_leaves`] can map through a recorded array — the walk's
 /// `Xf` type is fn-local.
 pub(crate) fn map_rect_arr(m: [f32; 6], r: Rect) -> Rect {
+    if m == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] {
+        return r;
+    }
     if m[1] == 0.0 && m[2] == 0.0 {
-        let (x1, x2) = (r.x * m[0] + m[4], (r.x + r.width) * m[0] + m[4]);
-        let (y1, y2) = (r.y * m[3] + m[5], (r.y + r.height) * m[3] + m[5]);
+        let x1 = r.x * m[0] + m[4];
+        let y1 = r.y * m[3] + m[5];
+        let width = r.width * m[0].abs();
+        let height = r.height * m[3].abs();
         Rect {
-            x: x1.min(x2),
-            y: y1.min(y2),
-            width: (x2 - x1).abs(),
-            height: (y2 - y1).abs(),
+            x: if m[0] < 0.0 { x1 - width } else { x1 },
+            y: if m[3] < 0.0 { y1 - height } else { y1 },
+            width,
+            height,
         }
     } else {
         let pt = |x: f32, y: f32| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]);
@@ -339,7 +344,7 @@ fn subtree_last_baseline(
         }
         // A pseudo box is textless (#172): its children (none) hold no
         // baseline, the bottom-edge fallback applies.
-        Some(TextLeaf::Pseudo { .. }) | None => {}
+        Some(TextLeaf::Pseudo { .. }) | Some(TextLeaf::EmptyInline { .. }) | None => {}
     }
     for child in taffy_tree.children(node).unwrap_or_default() {
         let Ok(cl) = taffy_tree.layout(child) else {
@@ -393,6 +398,14 @@ fn compute_baseline_shifts(
     ordered.sort_by_key(|w| (std::cmp::Reverse(depth(*w)), u64::from(*w)));
 
     for wrapper in ordered {
+        // Vertical writing-mode run wrappers stack items along `y` (Column),
+        // not along a shared horizontal baseline row.
+        if taffy_tree
+            .style(wrapper)
+            .is_ok_and(|s| s.flex_direction == diting_taffy::prelude::FlexDirection::Column)
+        {
+            continue;
+        }
         let children = taffy_tree.children(wrapper).unwrap_or_default().to_vec();
         if children.len() < 2 {
             // A lone item aligns to itself; nothing to shift. Still record
@@ -426,8 +439,13 @@ fn compute_baseline_shifts(
             };
             // Whitespace-only word leaves carry no height and no ink.
             // Real DOM elements (e.g. an empty 0x0 `display: inline-block` with
-            // `box-shadow`) still participate in baseline alignment per CSS 2.1 §10.8.1.
-            if l.size.height <= 0.0 && !node_map.contains_key(&child) {
+            // `box-shadow`) and empty inline anchors still participate in
+            // baseline alignment per CSS 2.1 §10.8.1.
+            let is_empty_inline = matches!(
+                taffy_tree.get_node_context(child),
+                Some(TextLeaf::EmptyInline { .. })
+            );
+            if l.size.height <= 0.0 && !node_map.contains_key(&child) && !is_empty_inline {
                 continue;
             }
             let b = item_baseline(
@@ -552,6 +570,7 @@ fn item_baseline(
             height - strut_descent
                 + atomic_vertical_align_raise(tree, node_map, styles, child, fonts)
         }
+        Some(TextLeaf::EmptyInline { baseline, .. }) => *baseline,
         // A pseudo box is textless (#172): bottom-edge fallback, same as a
         // textless box.
         Some(TextLeaf::Pseudo { .. }) | None => {
@@ -650,6 +669,9 @@ pub struct SolvedGeometry {
     pub(crate) used_scrollbars: HashMap<NodeId, diting_css::UsedScrollbar>,
     /// Document viewport height (CSS px) for viewport-relative SVG units (`vh`/`vw`).
     pub(crate) viewport_height: f32,
+    /// Hit-testable `::before`/`::after` boxes populated during the most recent
+    /// `collect` walk over this solved geometry (both geometry-only and paint passes).
+    pub(crate) pseudo_hits: std::cell::RefCell<Vec<PseudoHit>>,
 }
 
 impl SolvedGeometry {
@@ -721,6 +743,12 @@ impl SolvedGeometry {
         self.taffy_tree.used_grid_templates(tid)
     }
 
+    /// Hit-testable generated pseudo-element boxes (`::before`/`::after`) captured
+    /// by the last collect pass over this geometry.
+    pub fn pseudo_hits(&self) -> Vec<PseudoHit> {
+        self.pseudo_hits.borrow().clone()
+    }
+
     /// The empty solve the early-return paths hand back: nothing walked,
     /// nothing collected.
     fn aborted() -> Self {
@@ -741,6 +769,7 @@ impl SolvedGeometry {
             float_lines: Default::default(),
             used_scrollbars: HashMap::new(),
             viewport_height: 0.0,
+            pseudo_hits: std::cell::RefCell::new(Vec::new()),
         }
     }
 }
@@ -1262,6 +1291,7 @@ fn solve_pass(
             float_lines: float_lines::take_slots(),
             used_scrollbars: HashMap::new(),
             viewport_height,
+            pseudo_hits: std::cell::RefCell::new(Vec::new()),
         },
         can_fast_vp,
     )

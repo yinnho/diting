@@ -128,7 +128,7 @@ thread_local! {
     /// `line-height: normal` ratios (ascent+descent+line_gap at size 1) for
     /// [regular, bold], keyed by book fingerprint — the same identity
     /// contract as the raster cache (#16).
-    static NORMAL_LH_RATIOS: RefCell<HashMap<u64, [f32; 2]>> = RefCell::new(HashMap::new());
+    static NORMAL_LH_RATIOS: RefCell<HashMap<u64, [f64; 2]>> = RefCell::new(HashMap::new());
     /// Bounded thread-local shaped-advance cache for short repeated tokens
     /// (UI labels, spaces, CJK glyphs, digits), bucketed by
     /// `(book_fingerprint, font_size_bits, flags)` so lookups take `&str`
@@ -649,6 +649,17 @@ impl FontBook {
     /// the descender magnitude; we normalize with `abs` so the sign
     /// convention can't leak).
     pub fn metrics(&self, font_size: f32, bold: bool) -> Option<ScaledMetrics> {
+        if let Some((ascent, total)) = crate::web_fonts::try_metrics(font_size) {
+            return Some(ScaledMetrics {
+                ascent,
+                descent: (total - ascent).max(0.0),
+                line_gap: 0.0,
+            });
+        }
+        self.primary_metrics(font_size, bold)
+    }
+
+    fn primary_metrics(&self, font_size: f32, bold: bool) -> Option<ScaledMetrics> {
         let bytes = self.face(bold);
         let font = self.font_ref(bytes)?;
         let m = MetricsProxy::from_font(&font).materialize_metrics(&font, &[]);
@@ -658,6 +669,19 @@ impl FontBook {
             descent: m.descent.abs() * scale,
             line_gap: m.leading.abs() * scale,
         })
+    }
+
+    fn primary_normal_lh_ratio(&self, bold: bool) -> Option<f64> {
+        let bytes = self.face(bold);
+        let font = self.font_ref(bytes)?;
+        let m = MetricsProxy::from_font(&font).materialize_metrics(&font, &[]);
+        if m.units_per_em == 0 {
+            return None;
+        }
+        Some(
+            (f64::from(m.ascent) + f64::from(m.descent.abs()) + f64::from(m.leading.abs()))
+                / f64::from(m.units_per_em),
+        )
     }
 
     /// Used line height for `line-height: normal`: the face's own vertical
@@ -673,12 +697,8 @@ impl FontBook {
                 return *r;
             }
             let r = [
-                self.metrics(1.0, false)
-                    .map(|m| m.ascent + m.descent + m.line_gap)
-                    .unwrap_or(1.2),
-                self.metrics(1.0, true)
-                    .map(|m| m.ascent + m.descent + m.line_gap)
-                    .unwrap_or(1.2),
+                self.primary_normal_lh_ratio(false).unwrap_or(1.2),
+                self.primary_normal_lh_ratio(true).unwrap_or(1.2),
             ];
             let mut m = memo.borrow_mut();
             if m.len() >= NORMAL_LH_RATIOS_MAX {
@@ -687,7 +707,7 @@ impl FontBook {
             m.insert(fp, r);
             r
         });
-        font_size * ratios[usize::from(bold)]
+        (f64::from(font_size) * ratios[usize::from(bold)]) as f32
     }
 }
 

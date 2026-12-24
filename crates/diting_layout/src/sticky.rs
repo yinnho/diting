@@ -106,6 +106,17 @@ fn translate_item(it: &mut PaintItem, tx: f32, ty: f32) {
 /// [`apply_sticky_to_items`].
 pub type StickySpan = (NodeId, usize, usize);
 
+/// Hit-testable generated pseudo-element box (`::before` / `::after`) recorded
+/// during the collect walk in exact paint order, carrying its originating DOM
+/// element, before/after flag, transformed bounding rect, and paint-order rank.
+#[derive(Debug, Clone, Copy)]
+pub struct PseudoHit {
+    pub host: NodeId,
+    pub before: bool,
+    pub rect: Rect,
+    pub paint_rank: usize,
+}
+
 /// Stacking-context predicates for the cross-parent z walk: positioned
 /// with an integer z-index (z:0 included), any transform, opacity<1,
 /// backdrop-filter. The PAINT-order view; `collect` adds two walk-internal

@@ -53,15 +53,19 @@ impl Frag {
                     return s.x + s.w;
                 }
                 let into = (p - s.cs) as usize;
+                if into == 0 {
+                    return s.x;
+                }
                 let prefix: String = s.text.chars().take(into).collect();
                 let part =
                     fonts.advance_width(&prefix, self.font_size, self.bold, self.mono, self.han);
                 let whole = fonts
                     .advance_width(&s.text, self.font_size, self.bold, self.mono, self.han)
                     .max(0.001);
-                // Scale the measured prefix onto the laid-out advance (word
-                // spacing and rounding ride the token width, not the shaper).
-                return s.x + part * (s.w / whole);
+                // Scale the measured prefix onto the laid-out advance in f64
+                // to avoid f32 ratio rounding drift (e.g. 5 * 10px != 49.999996).
+                return (f64::from(s.x) + f64::from(part) * (f64::from(s.w) / f64::from(whole)))
+                    as f32;
             }
         }
         self.spans.last().map(|s| s.x + s.w).unwrap_or(0.0)
@@ -189,11 +193,21 @@ pub fn node_frags(items: &[PaintItem], fonts: &FontBook, target: NodeId) -> Vec<
             // x of each token inside the line, in order.
             let mut cursor = 0.0f32;
             let mut spans_run: Vec<(u32, u32, f32, f32, String)> = Vec::new();
-            for &ti in &line.token_idx {
+            let last_pos = line.token_idx.len().saturating_sub(1);
+            for (pos, &ti) in line.token_idx.iter().enumerate() {
                 let t = &toks[ti];
                 let (cs, ce) = ranges[ti];
-                spans_run.push((cs, ce, cursor, t.width, t.text.clone()));
-                cursor += t.width;
+                let w = if t.is_shy {
+                    if line.trailing_hyphen && pos == last_pos {
+                        t.hyphen_width
+                    } else {
+                        0.0
+                    }
+                } else {
+                    t.width
+                };
+                spans_run.push((cs, ce, cursor, w, t.text.clone()));
+                cursor += w;
             }
             let run_cs = ranges[first].0;
             let run_ce = ranges[last].1;

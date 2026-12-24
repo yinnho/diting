@@ -255,7 +255,10 @@ fn to_client_rects<'s>(
     };
     rects
         .iter()
-        .map(|r| make_rect(scope, global, r[0] - sx, r[1] - sy, r[2], r[3]))
+        .map(|r| {
+            let (x, y, w, h) = crate::webidl::cssom::font_presence::clean_rect4(*r);
+            make_rect(scope, global, x - sx, y - sy, w, h)
+        })
         .collect()
 }
 

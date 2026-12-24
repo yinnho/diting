@@ -75,17 +75,25 @@ pub(crate) fn run_typed(
             })
             .flatten()
             .unwrap_or((from, to));
+        let parent_style = dom
+            .get_node(nid)
+            .and_then(|n| n.parent)
+            .and_then(|p| styles.get(&p));
         let mut out = Vec::new();
-        for f in diting_layout::text_geom::node_frags(items, fonts, nid) {
-            let hit = if from_c == to_c {
-                f.start <= from_c && from_c <= f.end
-            } else {
-                f.start < to_c && from_c < f.end
-            };
-            if hit {
-                out.push(widen(f.sub_rect(fonts, from_c, to_c)));
-            }
-        }
+        super::fonts::with_doc_web_fonts(gs, dom, 0, || {
+            diting_layout::web_fonts::with_style_web_font(parent_style, || {
+                for f in diting_layout::text_geom::node_frags(items, fonts, nid) {
+                    let hit = if from_c == to_c {
+                        f.start <= from_c && from_c <= f.end
+                    } else {
+                        f.start < to_c && from_c < f.end
+                    };
+                    if hit {
+                        out.push(widen(f.sub_rect(fonts, from_c, to_c)));
+                    }
+                }
+            });
+        });
         if out.is_empty() && to_c > from_c {
             // SVG `<text>` / `<tspan>` / `<textPath>` text nodes aren't laid out
             // as Taffy text leaves — derive the character sub-range proportionally
@@ -119,35 +127,195 @@ pub(crate) fn run_typed(
         }
         Some(out)
     } else {
-        let inline = styles
-            .get(&nid)
-            .is_some_and(|s| s.display == Some(diting_css::Display::Inline) && !s.display_contents);
+        let own_st = styles.get(&nid)?;
+        let inline =
+            own_st.display == Some(diting_css::Display::Inline) && !own_st.display_contents;
         if !inline {
             return None;
         }
-        let mut lines: Vec<[f32; 4]> = Vec::new();
-        for d in dom.descendants(nid) {
-            if !dom.with_node(d, |n| n.is_text()).unwrap_or(false) {
-                continue;
-            }
-            for f in diting_layout::text_geom::node_frags(items, fonts, d) {
-                let r = f.rect();
-                match lines.iter_mut().find(|l| (l[1] - r[1]).abs() < 0.5) {
-                    Some(l) => {
-                        let x0 = l[0].min(r[0]);
-                        let x1 = (l[0] + l[2]).max(r[0] + r[2]);
-                        l[0] = x0;
-                        l[2] = x1 - x0;
+        let is_inflow_block = |id: NodeId| {
+            styles.get(&id).is_some_and(|s| {
+                !s.display_contents
+                    && matches!(
+                        s.display,
+                        Some(
+                            diting_css::Display::Block
+                                | diting_css::Display::Flex
+                                | diting_css::Display::Grid
+                                | diting_css::Display::Table
+                        ) | None
+                    )
+                    && !matches!(
+                        s.position,
+                        Some(diting_css::PositionMode::Absolute | diting_css::PositionMode::Fixed)
+                    )
+                    && s.float_side.is_none()
+            })
+        };
+        // CSS 2.1 §9.2.1.1 (ib-split): an inline split around in-flow block
+        // children produces leading/trailing inline fragments around each block.
+        let direct_kids = dom.children(nid);
+        let first_blk = direct_kids
+            .iter()
+            .copied()
+            .find(|&c| dom.with_node(c, |n| n.is_element()).unwrap_or(false) && is_inflow_block(c));
+        let last_blk =
+            direct_kids.iter().rev().copied().find(|&c| {
+                dom.with_node(c, |n| n.is_element()).unwrap_or(false) && is_inflow_block(c)
+            });
+        if let (Some(fb), Some(lb)) = (first_blk, last_blk) {
+            if let (Some(&[fx, fy, _, _]), Some(&[lx, ly, _, lh])) =
+                (rects.get(&fb), rects.get(&lb))
+            {
+                let mut frags: Vec<[f32; 4]> = Vec::new();
+                let mut seen_blk = false;
+                let mut has_pre_text = false;
+                let mut has_post_text = false;
+                for &c in &direct_kids {
+                    let is_blk =
+                        dom.with_node(c, |n| n.is_element()).unwrap_or(false) && is_inflow_block(c);
+                    if is_blk {
+                        if !seen_blk && !has_pre_text {
+                            frags.push([fx, fy, 0.0, 0.0]);
+                        }
+                        seen_blk = true;
+                        continue;
                     }
-                    None => lines.push(r),
+                    let mut seg_nodes = vec![c];
+                    seg_nodes.extend(dom.descendants(c));
+                    for d in seg_nodes {
+                        if !dom.with_node(d, |n| n.is_text()).unwrap_or(false) {
+                            continue;
+                        }
+                        for f in diting_layout::text_geom::node_frags(items, fonts, d) {
+                            if seen_blk {
+                                has_post_text = true;
+                            } else {
+                                has_pre_text = true;
+                            }
+                            frags.push(f.rect());
+                        }
+                    }
+                }
+                if !has_post_text {
+                    frags.push([lx, ly + lh, 0.0, 0.0]);
+                }
+                if !frags.is_empty() {
+                    return Some(frags.into_iter().map(widen).collect());
                 }
             }
         }
-        if lines.is_empty() {
-            None
-        } else {
-            Some(lines.into_iter().map(widen).collect())
+
+        let own_fs = own_st.font_size.unwrap_or(16.0);
+        let own_bold = own_st.font_weight.unwrap_or(400) >= 600;
+        let (own_asc, own_content_h) = super::fonts::with_doc_web_fonts(gs, dom, 0, || {
+            diting_layout::web_fonts::with_style_web_font(Some(own_st), || {
+                fonts
+                    .metrics(own_fs, own_bold)
+                    .map(|m| (m.ascent, m.ascent + m.descent))
+                    .unwrap_or((own_fs * 0.8, own_fs))
+            })
+        });
+        let mut lines: Vec<[f32; 4]> = Vec::new();
+        super::fonts::with_doc_web_fonts(gs, dom, 0, || {
+            for d in dom.descendants(nid) {
+                if !dom.with_node(d, |n| n.is_text()).unwrap_or(false) {
+                    continue;
+                }
+                // Compute vertical-align baseline shift introduced by descendant
+                // inline elements strictly inside `nid` (so `<sub style="vertical-align:sub">`
+                // does not shift or resize its ancestor `<span>`'s own inline box).
+                let mut extra_valign_y = 0.0f32;
+                let mut cur = dom.get_node(d).and_then(|n| n.parent);
+                let mut diff_inline_child = false;
+                while let Some(anc) = cur {
+                    if anc == nid {
+                        break;
+                    }
+                    if let Some(ast) = styles.get(&anc) {
+                        if ast.display == Some(diting_css::Display::Inline) {
+                            match ast.vertical_align {
+                                Some(diting_css::VerticalAlign::Sub) => {
+                                    let pfs = dom
+                                        .get_node(anc)
+                                        .and_then(|n| n.parent)
+                                        .and_then(|p| styles.get(&p))
+                                        .and_then(|s| s.font_size)
+                                        .unwrap_or(own_fs);
+                                    extra_valign_y += 0.2 * pfs;
+                                    diff_inline_child = true;
+                                }
+                                Some(diting_css::VerticalAlign::Super) => {
+                                    let pfs = dom
+                                        .get_node(anc)
+                                        .and_then(|n| n.parent)
+                                        .and_then(|p| styles.get(&p))
+                                        .and_then(|s| s.font_size)
+                                        .unwrap_or(own_fs);
+                                    extra_valign_y -= 0.4 * pfs;
+                                    diff_inline_child = true;
+                                }
+                                Some(diting_css::VerticalAlign::Length(px)) if px != 0.0 => {
+                                    extra_valign_y -= px;
+                                    diff_inline_child = true;
+                                }
+                                Some(diting_css::VerticalAlign::Percent(p)) if p != 0.0 => {
+                                    let fs = ast.font_size.unwrap_or(own_fs);
+                                    extra_valign_y -= (p / 100.0) * fs * 1.2;
+                                    diff_inline_child = true;
+                                }
+                                _ => {}
+                            }
+                            if ast.font_size.is_some_and(|fs| (fs - own_fs).abs() > 0.01) {
+                                diff_inline_child = true;
+                            }
+                        }
+                    }
+                    cur = dom.get_node(anc).and_then(|n| n.parent);
+                }
+                let p_st = dom
+                    .get_node(d)
+                    .and_then(|n| n.parent)
+                    .and_then(|p| styles.get(&p));
+                diting_layout::web_fonts::with_style_web_font(p_st, || {
+                    for f in diting_layout::text_geom::node_frags(items, fonts, d) {
+                        let mut r = f.rect();
+                        if diff_inline_child {
+                            r[1] -= extra_valign_y;
+                            r[3] = own_content_h;
+                        }
+                        match lines.iter_mut().find(|l| (l[1] - r[1]).abs() < 0.5) {
+                            Some(l) => {
+                                let x0 = l[0].min(r[0]);
+                                let x1 = (l[0] + l[2]).max(r[0] + r[2]);
+                                l[0] = x0;
+                                l[2] = x1 - x0;
+                            }
+                            None => lines.push(r),
+                        }
+                    }
+                });
+            }
+        });
+        if !lines.is_empty() {
+            return Some(lines.into_iter().map(widen).collect());
         }
+        // Inline element with no text descendants but wrapping atomic inline
+        // descendants (`display: inline-block` / replaced): per CSS 2.1 §10.6.1,
+        // the inline box's height is its own font's content height, not the
+        // atomic child's height (`getClientRects-inline-atomic-child.html`).
+        let has_atomic_child = dom.descendants(nid).into_iter().any(|d| {
+            styles
+                .get(&d)
+                .is_some_and(|s| s.display == Some(diting_css::Display::InlineBlock))
+        });
+        if has_atomic_child {
+            if let Some(&[rx, ry, rw, rh]) = rects.get(&nid) {
+                let y = ry + rh - own_asc;
+                return Some(vec![widen([rx, y, rw, own_content_h])]);
+            }
+        }
+        None
     }
 }
 

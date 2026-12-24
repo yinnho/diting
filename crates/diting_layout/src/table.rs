@@ -147,6 +147,9 @@ fn build_table_rows(
     col_authored: &mut Vec<Option<f32>>,
     fixed: bool,
     gap: f32,
+    is_vertical: bool,
+    is_rtl: bool,
+    has_explicit_block_size: bool,
     n_rows: usize,
     span_attr: &impl Fn(NodeId, &str) -> usize,
     occupied: &mut [Vec<bool>],
@@ -521,18 +524,36 @@ fn build_table_rows(
                 }),
             RowSrc::Anon(_) => None,
         };
+        let row_dir = match (is_vertical, is_rtl) {
+            (false, false) => FlexDirection::Row,
+            (false, true) => FlexDirection::RowReverse,
+            (true, false) => FlexDirection::Column,
+            (true, true) => FlexDirection::ColumnReverse,
+        };
         let row_style = Style {
             display: Display::Flex,
-            flex_direction: FlexDirection::Row,
+            flex_direction: row_dir,
             align_items: AlignItems::STRETCH,
             flex_wrap: FlexWrap::NoWrap,
-            gap: diting_taffy::geometry::Size {
-                width: LengthPercentage::length(gap),
-                height: LengthPercentage::length(0.0),
+            flex_grow: if has_explicit_block_size && row_height.is_none() {
+                1.0
+            } else {
+                0.0
             },
-            size: diting_taffy::geometry::Size {
-                width: auto(),
-                height: row_height.map(Dimension::length).unwrap_or_else(auto),
+            gap: diting_taffy::geometry::Size {
+                width: LengthPercentage::length(if is_vertical { 0.0 } else { gap }),
+                height: LengthPercentage::length(if is_vertical { gap } else { 0.0 }),
+            },
+            size: if is_vertical {
+                diting_taffy::geometry::Size {
+                    width: row_height.map(Dimension::length).unwrap_or_else(auto),
+                    height: auto(),
+                }
+            } else {
+                diting_taffy::geometry::Size {
+                    width: auto(),
+                    height: row_height.map(Dimension::length).unwrap_or_else(auto),
+                }
             },
             ..Default::default()
         };
@@ -906,6 +927,25 @@ pub(crate) fn build_table(
     // (grid row, wrapper node, cells) — wrappers only exist for rows that
     // produced at least one cell box.
     let mut row_wrappers: Vec<(usize, diting_taffy::tree::NodeId, Vec<CellSlot>)> = Vec::new();
+    let is_vertical = matches!(
+        style.writing_mode,
+        Some(
+            diting_css::WritingMode::VerticalLr
+                | diting_css::WritingMode::VerticalRl
+                | diting_css::WritingMode::SidewaysLr
+                | diting_css::WritingMode::SidewaysRl
+        )
+    );
+    let is_vrl = matches!(
+        style.writing_mode,
+        Some(diting_css::WritingMode::VerticalRl | diting_css::WritingMode::SidewaysRl)
+    );
+    let is_rtl = matches!(style.direction, Some(diting_css::TextDirection::Rtl));
+    let has_explicit_block_size = if is_vertical {
+        style.width.is_some()
+    } else {
+        style.height.is_some()
+    };
     build_table_rows(
         tree,
         id,
@@ -921,6 +961,9 @@ pub(crate) fn build_table(
         &mut col_authored,
         fixed,
         gap,
+        is_vertical,
+        is_rtl,
+        has_explicit_block_size,
         n_rows,
         &span_attr,
         &mut occupied,
@@ -979,14 +1022,26 @@ pub(crate) fn build_table(
                         members.push(row_wrappers[gi].1);
                         gi += 1;
                     }
+                    let group_dir = if !is_vertical {
+                        FlexDirection::Column
+                    } else if is_vrl {
+                        FlexDirection::RowReverse
+                    } else {
+                        FlexDirection::Row
+                    };
                     let group_style = Style {
                         display: Display::Flex,
-                        flex_direction: FlexDirection::Column,
+                        flex_direction: group_dir,
                         align_items: AlignItems::STRETCH,
                         flex_wrap: FlexWrap::NoWrap,
+                        flex_grow: if has_explicit_block_size {
+                            members.len() as f32
+                        } else {
+                            0.0
+                        },
                         gap: diting_taffy::geometry::Size {
-                            width: LengthPercentage::length(0.0),
-                            height: LengthPercentage::length(gap_y),
+                            width: LengthPercentage::length(if is_vertical { gap_y } else { 0.0 }),
+                            height: LengthPercentage::length(if is_vertical { 0.0 } else { gap_y }),
                         },
                         ..Default::default()
                     };
@@ -1001,6 +1056,44 @@ pub(crate) fn build_table(
         }
     }
     let mut grid_style = to_taffy_style(style, pct_height_resolves(tree, styles, id));
+    if is_vertical {
+        grid_style.flex_direction = if is_vrl {
+            FlexDirection::RowReverse
+        } else {
+            FlexDirection::Row
+        };
+        grid_style.gap = diting_taffy::geometry::Size {
+            width: LengthPercentage::length(gap_y),
+            height: LengthPercentage::length(0.0),
+        };
+    }
+    if !matches!(
+        style.border_collapse,
+        Some(diting_css::BorderCollapse::Collapse)
+    ) && (gap_x > 0.0 || gap_y > 0.0)
+        && (style.width.is_some() || style.height.is_some() || style.border_spacing.is_some())
+    {
+        // CSS 2.1 §17.6.1: separated-borders tables reserve outer border-spacing
+        // around the cell grid between the table's border/padding edge and the
+        // outer cells.
+        let (pad_x, pad_y) = if is_vertical {
+            (gap_y, gap_x)
+        } else {
+            (gap_x, gap_y)
+        };
+        let add_lp = |cur: LengthPercentage, extra: f32| -> LengthPercentage {
+            match cur.expand() {
+                diting_taffy::style::ExpandedLengthPercentage::Length(v) => {
+                    LengthPercentage::length(v + extra)
+                }
+                _ => cur,
+            }
+        };
+        grid_style.padding.left = add_lp(grid_style.padding.left, pad_x);
+        grid_style.padding.right = add_lp(grid_style.padding.right, pad_x);
+        grid_style.padding.top = add_lp(grid_style.padding.top, pad_y);
+        grid_style.padding.bottom = add_lp(grid_style.padding.bottom, pad_y);
+    }
     let mut wrapper_outer_style: Option<Style> = None;
     if caption_node.is_some() {
         // CSS 2.1 §17.4: the table wrapper box wraps caption + table grid

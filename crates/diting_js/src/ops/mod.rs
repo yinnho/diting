@@ -264,6 +264,8 @@ mod dom_style;
 mod dom_style_custom;
 mod dom_style_snap;
 mod fetch_ops;
+#[cfg(feature = "screenshot")]
+mod hit_stacking;
 mod hit_test;
 #[cfg(feature = "screenshot")]
 mod hover_reveal;

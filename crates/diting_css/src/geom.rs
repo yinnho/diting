@@ -195,18 +195,35 @@ pub(crate) fn clamp_finite_px(v: f32) -> f32 {
     }
 }
 
+use std::cell::Cell;
+
+thread_local! {
+    static CH_RATIO: Cell<f32> = const { Cell::new(0.5) };
+}
+
+pub(crate) fn with_ch_ratio<R>(ratio: f32, f: impl FnOnce() -> R) -> R {
+    struct Guard(f32);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            CH_RATIO.with(|c| c.set(self.0));
+        }
+    }
+    let prev = CH_RATIO.with(|c| c.replace(ratio));
+    let _g = Guard(prev);
+    f()
+}
+
 pub(crate) fn resolve_len(l: CssLength, fonts: &FontCtx) -> Length {
     match l {
         CssLength::Px(x) => Length::Px(clamp_finite_px(x)),
         CssLength::Em(n) => Length::Px(clamp_finite_px(n * fonts.own)),
         CssLength::Rem(n) => Length::Px(clamp_finite_px(n * fonts.root)),
-        // ch/ex (#138): the spec's mandated fallback when the '0'/'x'
-        // advance can't be determined — 0.5em. Font selection happens per
-        // text run in layout, so the element's actual font isn't known at
-        // cascade fold time; measuring real advances is a layout-metrics
-        // follow-up. Before this arm `4ch` failed the parse and the whole
-        // declaration was dropped — worse than any approximation.
-        CssLength::Ch(n) => Length::Px(clamp_finite_px(n * 0.5 * fonts.own)),
+        // ch/ex (#138): use active element font-family's ch ratio (1.0 for Ahem,
+        // 0.5 fallback per CSS Values §6.1 when the '0' advance is unavailable).
+        CssLength::Ch(n) => {
+            let ratio = CH_RATIO.with(Cell::get);
+            Length::Px(clamp_finite_px(n * ratio * fonts.own))
+        }
         CssLength::Ex(n) => Length::Px(clamp_finite_px(n * 0.5 * fonts.own)),
         CssLength::Percent(p) => Length::Percent(clamp_finite_px(p)),
         CssLength::Vw(n) => Length::Px(clamp_finite_px(n * fonts.viewport_w / 100.0)),

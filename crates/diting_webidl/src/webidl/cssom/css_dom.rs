@@ -22,7 +22,7 @@ use v8::{Local, Name};
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_dom_string_map_ctor, cb_sp_get, cb_sp_set, cb_sp_has, cb_sp_own_keys, cb_sp_gopd,
     cb_list_long_get, cb_list_long_set, cb_list_str_get, cb_list_str_set, cb_list_bool_get,
-    cb_list_bool_set,
+    cb_list_bool_set, cb_page_desc_get, cb_page_desc_set,
 );
 
 // ---------------------------------------------------------------------------
@@ -509,12 +509,26 @@ webidl_cb!(fn cb_sp_get(scope, args, mut rv) -> Option<()> {
         rv_opt(&mut rv, t.get(scope, p));
         return None;
     }
+    let is_page = get_prop_str(scope, t, "_ruleKind").as_deref() == Some("page");
     if let Ok(p_str) = Local::<v8::String>::try_from(p) {
         let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 128];
         let ps = p_str.to_rust_cow_lossy(scope, &mut buf);
+        if is_page && ps.as_ref() == "cssFloat" {
+            rv.set_undefined();
+            return None;
+        }
         if CSS_PROPERTY_NAMES.binary_search(&ps.as_ref()).is_ok()
             && super::css_decl::has_decl_state(scope, t)
         {
+            if is_page
+                && !super::css_decl::helpers::prop_allowed_in_rule_kind(
+                    Some("page"),
+                    &camel_to_kebab(ps.as_ref()),
+                )
+            {
+                rv.set_undefined();
+                return None;
+            }
             let global = scope.get_current_context().global(scope);
             let out = super::css_decl::get_property_value_direct(scope, global, t, &ps);
             rv.set(out.into());
@@ -549,6 +563,10 @@ webidl_cb!(fn cb_sp_get(scope, args, mut rv) -> Option<()> {
         rv.set_undefined();
         return None;
     };
+    if is_page && !super::css_decl::helpers::prop_allowed_in_rule_kind(Some("page"), &css_key) {
+        rv.set_undefined();
+        return None;
+    }
     if super::css_decl::has_decl_state(scope, t) {
         let out = super::css_decl::get_property_value_direct(scope, global, t, &css_key);
         rv.set(out.into());
@@ -898,6 +916,138 @@ pub fn install_dataset_style(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         v8::Private::for_api(scope, Some(k))
     };
     let _ = global.set_private(scope, pk_h, handler.into());
+}
+
+const PRIV_PAGE_DESC_PROTO: &str = "diting:css_page_desc_proto";
+
+webidl_cb!(fn cb_page_desc_get(scope, args, mut rv) {
+    let prop = args.data().to_rust_string_lossy(scope);
+    let global = scope.get_current_context().global(scope);
+    if let Some(raw) = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, args.this()) {
+        let out = super::css_decl::get_property_value_direct(scope, global, raw, &prop);
+        rv.set(out.into());
+    } else {
+        rv.set(v8::String::empty(scope).into());
+    }
+});
+
+webidl_cb!(fn cb_page_desc_set(scope, args) {
+    let prop = args.data().to_rust_string_lossy(scope);
+    let global = scope.get_current_context().global(scope);
+    if let Some(raw) = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, args.this()) {
+        super::css_decl::set_property_direct(scope, global, raw, &prop, args.get(0));
+    }
+});
+
+pub(crate) fn apply_page_descriptors_proto(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    raw: Local<'_, v8::Object>,
+) {
+    let pk = {
+        let k = istr(scope, PRIV_PAGE_DESC_PROTO.as_bytes());
+        v8::Private::for_api(scope, Some(k))
+    };
+    let proto = if let Some(existing) = global.get_private(scope, pk).and_then(as_obj) {
+        existing
+    } else {
+        let Some(base) = proto_of(scope, global, "CSSStyleDeclaration") else {
+            return;
+        };
+        let p = v8::Object::with_prototype_and_properties(scope, base.into(), &[], &[]);
+        const PAGE_PROPS: &[(&str, &str)] = &[
+            ("margin", "margin"),
+            ("page-orientation", "page-orientation"),
+            ("pageOrientation", "page-orientation"),
+            ("size", "size"),
+            ("margin-left", "margin-left"),
+            ("marginLeft", "margin-left"),
+            ("margin-right", "margin-right"),
+            ("marginRight", "margin-right"),
+            ("margin-top", "margin-top"),
+            ("marginTop", "margin-top"),
+            ("margin-bottom", "margin-bottom"),
+            ("marginBottom", "margin-bottom"),
+        ];
+        for &(js_name, css_name) in PAGE_PROPS {
+            let dv: Local<v8::Value> = v8::String::new(scope, css_name).unwrap().into();
+            let gf = make_native_fn(
+                scope,
+                cb_page_desc_get,
+                &format!("get {js_name}"),
+                0,
+                Some(dv),
+            );
+            let sf = make_native_fn(
+                scope,
+                cb_page_desc_set,
+                &format!("set {js_name}"),
+                1,
+                Some(dv),
+            );
+            let kn: Local<Name> = v8::String::new(scope, js_name).unwrap().into();
+            define_accessor(scope, p, kn, gf, sf);
+        }
+        let _ = global.set_private(scope, pk, p.into());
+        p
+    };
+    let _ = raw.set_prototype(scope, proto.into());
+}
+
+pub(crate) fn decl_owner_base_uri(
+    scope: &mut v8::PinScope<'_, '_>,
+    owner: Local<'_, v8::Object>,
+) -> Option<String> {
+    let odk = istr(scope, b"ownerDocument");
+    let doc = owner.get(scope, odk.into()).and_then(as_obj).or_else(|| {
+        let global = scope.get_current_context().global(scope);
+        let dk = istr(scope, b"document");
+        global.get(scope, dk.into()).and_then(as_obj)
+    })?;
+    get_prop_str(scope, doc, "baseURI").or_else(|| get_prop_str(scope, doc, "URL"))
+}
+
+pub(crate) fn owner_style_has_url(
+    scope: &mut v8::PinScope<'_, '_>,
+    owner: Local<'_, v8::Object>,
+) -> bool {
+    if let Some((nid, _)) = crate::dom_wrapper::dom_node_nid_and_brand(scope, owner) {
+        if nid >= 0 {
+            if let Some(Some(s)) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+                h.get_attribute_ns(nid, "", "style")
+            }) {
+                return s
+                    .as_bytes()
+                    .windows(4)
+                    .any(|w| w.eq_ignore_ascii_case(b"url("));
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn inline_url_prop_resolved(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Value>,
+    prop: &str,
+) -> Option<String> {
+    let eo = as_obj(el)?;
+    let sk = istr(scope, b"_style");
+    let style_obj = eo.get(scope, sk.into()).and_then(as_obj)?;
+    super::css_decl::css_decl_pull(scope, style_obj);
+    let (raw_val, saved_base) = super::css_decl::with_decl_state(scope, style_obj, |st| {
+        let v = st.get(prop)?.to_string();
+        let b = st.url_bases.get(prop)?.clone();
+        Some((v, b))
+    })
+    .flatten()?;
+    if raw_val.is_empty() || saved_base.is_empty() {
+        return None;
+    }
+    Some(super::css_decl::serialize::resolve_css_urls_with_base(
+        &raw_val,
+        &saved_base,
+    ))
 }
 
 // ---------------------------------------------------------------------------

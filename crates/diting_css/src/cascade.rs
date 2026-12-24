@@ -912,71 +912,128 @@ fn cascade_element_with_candidates(
     let needs_revert_pass = has_revert_any
         || (style.custom.may_contain_revert()
             && style.custom.values().any(|v| contains_revert_ci(v)));
-    if needs_revert_pass {
-        apply_author_decls_with_revert(
-            &mut style,
-            candidates,
-            &important_order,
-            inline_block.as_ref(),
-            &fonts,
-            parent,
-        );
-    } else {
-        for candidate in candidates {
-            if candidate.block.has_normal_decl() {
-                crate::unit_cycles::with_rule_base_url(candidate.base_url, || {
-                    super::apply_decl::apply_parsed_decls_no_custom(
-                        &mut style,
-                        candidate.block,
-                        &fonts,
-                        Importance::Normal,
-                        parent,
-                    );
-                });
+    // Pre-detect Ahem primary `font-family` (whose '0' advance is 1.0em per
+    // CSS/WPT spec) so `ch` units in the same rule resolve against 1.0em
+    // regardless of declaration order.
+    let mut pre_ff: Option<String> =
+        parent.and_then(|p| p.font_family.as_deref().map(str::to_string));
+    if !needs_revert_pass {
+        let scan_ff = |ff: &mut Option<String>, block: &ParsedDeclBlock, want_imp: bool| {
+            for d in block.decls() {
+                if d.important != want_imp {
+                    continue;
+                }
+                if d.name == "font-family" {
+                    *ff = Some(d.value.clone());
+                } else if d.name == "font" {
+                    if let Some(sh) = crate::font_shorthand::parse_font_shorthand(&d.value, &fonts)
+                    {
+                        *ff = Some(sh.family);
+                    }
+                }
+            }
+        };
+        for c in candidates {
+            if c.block.has_normal_decl() {
+                scan_ff(&mut pre_ff, c.block, false);
             }
         }
-        // Inline style (same font context: inline em resolves against the
-        // element's own font-size too).
         if let Some(ref inline) = inline_block {
             if inline.has_normal_decl() {
-                crate::unit_cycles::with_rule_base_url(None, || {
-                    super::apply_decl::apply_parsed_decls_no_custom(
-                        &mut style,
-                        inline,
-                        &fonts,
-                        Importance::Normal,
-                        parent,
-                    );
-                });
+                scan_ff(&mut pre_ff, inline, false);
             }
         }
-        for candidate in &important_order {
-            if candidate.block.has_important_decl() {
-                crate::unit_cycles::with_rule_base_url(candidate.base_url, || {
-                    super::apply_decl::apply_parsed_decls_no_custom(
-                        &mut style,
-                        candidate.block,
-                        &fonts,
-                        Importance::Important,
-                        parent,
-                    );
-                });
+        for c in &important_order {
+            if c.block.has_important_decl() {
+                scan_ff(&mut pre_ff, c.block, true);
             }
         }
         if let Some(ref inline) = inline_block {
             if inline.has_important_decl() {
-                crate::unit_cycles::with_rule_base_url(None, || {
-                    super::apply_decl::apply_parsed_decls_no_custom(
-                        &mut style,
-                        inline,
-                        &fonts,
-                        Importance::Important,
-                        parent,
-                    );
-                });
+                scan_ff(&mut pre_ff, inline, true);
             }
         }
     }
+    let ch_ratio = if pre_ff.as_deref().is_some_and(|f| {
+        f.split(',').next().is_some_and(|first| {
+            first
+                .trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .eq_ignore_ascii_case("ahem")
+        })
+    }) {
+        1.0
+    } else {
+        0.5
+    };
+    crate::geom::with_ch_ratio(ch_ratio, || {
+        if needs_revert_pass {
+            apply_author_decls_with_revert(
+                &mut style,
+                candidates,
+                &important_order,
+                inline_block.as_ref(),
+                &fonts,
+                parent,
+            );
+        } else {
+            for candidate in candidates {
+                if candidate.block.has_normal_decl() {
+                    crate::unit_cycles::with_rule_base_url(candidate.base_url, || {
+                        super::apply_decl::apply_parsed_decls_no_custom(
+                            &mut style,
+                            candidate.block,
+                            &fonts,
+                            Importance::Normal,
+                            parent,
+                        );
+                    });
+                }
+            }
+            // Inline style (same font context: inline em resolves against the
+            // element's own font-size too).
+            if let Some(ref inline) = inline_block {
+                if inline.has_normal_decl() {
+                    crate::unit_cycles::with_rule_base_url(None, || {
+                        super::apply_decl::apply_parsed_decls_no_custom(
+                            &mut style,
+                            inline,
+                            &fonts,
+                            Importance::Normal,
+                            parent,
+                        );
+                    });
+                }
+            }
+            for candidate in &important_order {
+                if candidate.block.has_important_decl() {
+                    crate::unit_cycles::with_rule_base_url(candidate.base_url, || {
+                        super::apply_decl::apply_parsed_decls_no_custom(
+                            &mut style,
+                            candidate.block,
+                            &fonts,
+                            Importance::Important,
+                            parent,
+                        );
+                    });
+                }
+            }
+            if let Some(ref inline) = inline_block {
+                if inline.has_important_decl() {
+                    crate::unit_cycles::with_rule_base_url(None, || {
+                        super::apply_decl::apply_parsed_decls_no_custom(
+                            &mut style,
+                            inline,
+                            &fonts,
+                            Importance::Important,
+                            parent,
+                        );
+                    });
+                }
+            }
+        }
+    });
     if unit_cycles.font_size_cyclic {
         style.font_size = Some(parent_fs);
     } else if fs_win.is_some() && !needs_revert_pass {
