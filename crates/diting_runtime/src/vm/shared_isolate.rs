@@ -1104,7 +1104,7 @@ mod tests {
 
     fn block_on_sync<F: Future>(fut: F) -> F::Output {
         let mut cx = Context::from_waker(Waker::noop());
-        let mut fut = Box::pin(fut);
+        let mut fut = std::pin::pin!(fut);
         loop {
             match fut.as_mut().poll(&mut cx) {
                 Poll::Ready(v) => return v,

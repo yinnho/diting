@@ -1062,27 +1062,26 @@ async fn in_flight_counter_survives_cancelled_send() {
     let client = referrer_client();
     let url = Url::parse(&format!("http://{addr}/slow.json")).unwrap();
 
-    // Box::pin, not tokio::pin!: the test must be able to DROP the
-    // future (a stack pin would only drop the borrowed handle).
-    let mut fut = Box::pin(client.fetch_subresource(&url, None));
     let mut saw_in_flight = false;
-    for _ in 0..100 {
-        if client.active_requests() >= 1 {
-            saw_in_flight = true;
-            break;
-        }
-        tokio::select! {
-            _ = fut.as_mut() => panic!("sink never answers; the fetch cannot complete"),
-            _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+    // Inner block scopes the stack-pinned future so dropping out of the block
+    // drops the future mid-send — the realm-swap cancellation shape.
+    {
+        let mut fut = std::pin::pin!(client.fetch_subresource(&url, None));
+        for _ in 0..100 {
+            if client.active_requests() >= 1 {
+                saw_in_flight = true;
+                break;
+            }
+            tokio::select! {
+                _ = fut.as_mut() => panic!("sink never answers; the fetch cannot complete"),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(10)) => {}
+            }
         }
     }
     assert!(
         saw_in_flight,
         "the parked request must register as in flight"
     );
-
-    // Drop the future mid-send — the realm-swap cancellation shape.
-    drop(fut);
     assert_eq!(
         client.active_requests(),
         0,

@@ -1071,7 +1071,7 @@ fn run_dedicated_worker_thread(
                     Ok(mod_id) => {
                         module_loader.finish_worker_initial_graph();
                         active_js.store(true, Ordering::SeqCst);
-                        let mut eval_fut = Box::pin(runtime.mod_evaluate(mod_id));
+                        let mut eval_fut = std::pin::pin!(runtime.mod_evaluate(mod_id));
                         let mut mod_native_timer: crate::runtime::NativeTimerSlot = None;
                         let mod_outcome = std::future::poll_fn(|cx| {
                             if ctrl.terminated.load(Ordering::SeqCst) {
@@ -1201,8 +1201,7 @@ fn run_dedicated_worker_thread(
             }
 
             let mut pending_cdp_evals: Vec<PendingCdpEval> = Vec::new();
-            let mut notified: Pin<Box<tokio::sync::futures::Notified<'_>>> =
-                Box::pin(worker_notify.notified());
+            let mut notified = std::pin::pin!(worker_notify.notified());
             let mut worker_native_timer: crate::runtime::NativeTimerSlot = None;
             let mut shared_grace_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
 

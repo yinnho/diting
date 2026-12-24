@@ -808,8 +808,7 @@ impl JsRuntime {
         let stale = self.stale_termination.clone();
         let unwound_flag = self.termination_unwound.clone();
         let notify = self.bridge_waker_notify.clone();
-        let mut notified: std::pin::Pin<Box<tokio::sync::futures::Notified<'_>>> =
-            Box::pin(notify.notified());
+        let mut notified = std::pin::pin!(notify.notified());
         let mut native_timer: NativeTimerSlot = None;
         let mut stall_checked = false;
 

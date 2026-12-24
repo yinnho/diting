@@ -196,7 +196,7 @@ fn already_evaluated_module_settles_on_the_fast_path() {
         use std::task::{Context, Poll, Waker};
         let noop = Waker::noop();
         let mut cx = Context::from_waker(noop);
-        let mut fut = Box::pin(vm.mod_evaluate(id));
+        let mut fut = std::pin::pin!(vm.mod_evaluate(id));
         loop {
             if let Poll::Ready(r) = fut.as_mut().poll(&mut cx) {
                 r.unwrap();
@@ -235,7 +235,7 @@ fn futures_block_on<F: std::future::Future>(fut: F) -> F::Output {
     use std::task::{Context, Poll, Waker};
     let noop = Waker::noop();
     let mut cx = Context::from_waker(noop);
-    let mut fut = Box::pin(fut);
+    let mut fut = std::pin::pin!(fut);
     loop {
         match fut.as_mut().poll(&mut cx) {
             Poll::Ready(v) => return v,

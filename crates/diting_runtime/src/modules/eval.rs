@@ -480,7 +480,7 @@ mod tests {
 
     fn block_on_sync<F: Future>(fut: F) -> F::Output {
         let mut cx = Context::from_waker(Waker::noop());
-        let mut fut = Box::pin(fut);
+        let mut fut = std::pin::pin!(fut);
         loop {
             match fut.as_mut().poll(&mut cx) {
                 Poll::Ready(v) => return v,
@@ -514,7 +514,7 @@ mod tests {
         ))
         .expect("module loads");
 
-        let mut eval_fut = Box::pin(vm.mod_evaluate(id));
+        let mut eval_fut = std::pin::pin!(vm.mod_evaluate(id));
         let eval_slot_weak = Rc::downgrade(&vm.realm_slots().pending_eval);
 
         let mut cx = Context::from_waker(Waker::noop());
@@ -567,7 +567,7 @@ mod tests {
             "globalThis.okVal = await Promise.resolve('done');".to_string(),
         ))
         .expect("ok module loads");
-        let mut ok_fut = Box::pin(vm.mod_evaluate(ok_id));
+        let mut ok_fut = std::pin::pin!(vm.mod_evaluate(ok_id));
         let mut cx = Context::from_waker(Waker::noop());
         let ok_res = loop {
             if let Poll::Ready(r) = ok_fut.as_mut().poll(&mut cx) {
@@ -584,7 +584,7 @@ mod tests {
             "await Promise.reject(new Error('tla-boom'));".to_string(),
         ))
         .expect("err module loads");
-        let mut err_fut = Box::pin(vm.mod_evaluate(err_id));
+        let mut err_fut = std::pin::pin!(vm.mod_evaluate(err_id));
         let err_res = loop {
             if let Poll::Ready(r) = err_fut.as_mut().poll(&mut cx) {
                 break r;
@@ -626,8 +626,8 @@ mod tests {
         )
         .unwrap();
 
-        let mut fut_a = Box::pin(vm.mod_evaluate(id_a));
-        let mut fut_b = Box::pin(vm.mod_evaluate(id_b));
+        let mut fut_a = std::pin::pin!(vm.mod_evaluate(id_a));
+        let mut fut_b = std::pin::pin!(vm.mod_evaluate(id_b));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(matches!(fut_a.as_mut().poll(&mut cx), Poll::Pending));
         assert!(matches!(fut_b.as_mut().poll(&mut cx), Poll::Pending));

@@ -65,7 +65,7 @@ impl ModuleLoader for TestLoader {
 fn block_on<F: Future>(fut: F) -> F::Output {
     let noop_waker = Waker::noop();
     let mut cx = Context::from_waker(noop_waker);
-    let mut fut = Box::pin(fut);
+    let mut fut = std::pin::pin!(fut);
     loop {
         match fut.as_mut().poll(&mut cx) {
             Poll::Ready(v) => return v,
@@ -79,7 +79,7 @@ fn block_on<F: Future>(fut: F) -> F::Output {
 fn drive_evaluate(vm: &mut Vm, id: usize) -> Result<(), diting_runtime::ModuleEvalError> {
     let noop_waker = Waker::noop();
     let mut cx = Context::from_waker(noop_waker);
-    let mut fut = Box::pin(vm.mod_evaluate(id));
+    let mut fut = std::pin::pin!(vm.mod_evaluate(id));
     loop {
         if let Poll::Ready(r) = fut.as_mut().poll(&mut cx) {
             return r;
