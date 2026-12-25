@@ -1180,3 +1180,265 @@ async fn isolated_world_exempt_from_host_page_csp_eval_block() {
     assert_eq!(iso_dom["result"]["value"]["cn0Val"], "CSP-OK", "{iso_dom}");
     assert_eq!(iso_dom["result"]["value"]["all0Type"], 1, "{iso_dom}");
 }
+
+#[tokio::test]
+async fn isolated_world_full_membrane_bindings_resolve_node_and_child_iframe_isolation() {
+    use axum::response::IntoResponse;
+    let _net = crate::server::test_util::net_env_guard();
+    let page_html = concat!(
+        "<!doctype html><html><body>",
+        "<h1 id=\"h\" data-k=\"v\">Main</h1>",
+        "<form id=\"f\"><input id=\"inp\" name=\"user\" value=\"ok\"></form>",
+        "<iframe id=\"fr\" srcdoc=\"<!doctype html><html><body>",
+        "<h1 id='ch' style='color:rgb(40,50,60)'>Child</h1>",
+        "<script>",
+        "document.__childDocExp = 'CHILD_DOC';",
+        "document.getElementById('ch').__childElExp = 'CHILD_EL';",
+        "</script></body></html>\"></iframe>",
+        "<script>",
+        "window.__mainGlobalSecret = 'MAIN_WIN';",
+        "document.__mainDocExp = 'MAIN_DOC';",
+        "history.__mainHistExp = 'MAIN_HIST';",
+        "document.getElementById('h').__mainElExp = 'MAIN_EL';",
+        "document.getElementById('f').__mainFormExp = 'MAIN_FORM';",
+        "document.querySelector = () => 'HIJACKED';",
+        "Element.prototype.getAttribute = () => 'HIJACKED';",
+        "</script></body></html>"
+    );
+    let app = axum::Router::new().route(
+        "/",
+        axum::routing::get(move || async move { axum::response::Html(page_html).into_response() }),
+    );
+    let (mut client, addr) = connect(app).await;
+    let t = client
+        .run("Target.createTarget", json!({ "url": "about:blank" }), None)
+        .await["targetId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sid = client
+        .run(
+            "Target.attachToTarget",
+            json!({ "targetId": t, "flatten": true }),
+            None,
+        )
+        .await["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.run("Page.enable", json!({}), Some(&sid)).await;
+    client.run("Runtime.enable", json!({}), Some(&sid)).await;
+    client.run("DOM.enable", json!({}), Some(&sid)).await;
+    client
+        .run(
+            "Page.navigate",
+            json!({ "url": format!("http://{addr}/") }),
+            Some(&sid),
+        )
+        .await;
+    let _ = client.next_event(Duration::from_millis(250)).await;
+
+    let iso_ctx = client
+        .run(
+            "Page.createIsolatedWorld",
+            json!({ "frameId": t, "worldName": "audit_world" }),
+            Some(&sid),
+        )
+        .await["executionContextId"]
+        .as_i64()
+        .unwrap();
+
+    // Wave 1 + Wave 2: String(window), NodeFilter constants, top/parent/frames isolation,
+    // tamper immunity, collection/traversal/event/MutationObserver identity & expando isolation,
+    // reverse-leak prevention, form exotic properties, customElements === null.
+    let res = client
+        .run(
+            "Runtime.evaluate",
+            json!({
+                "contextId": iso_ctx,
+                "expression": r#"(() => {
+                    document.__isoDocSecret = 99;
+                    const h = document.getElementById('h');
+                    const f = document.getElementById('f');
+                    const inp = document.getElementById('inp');
+                    let evOk = false;
+                    h.addEventListener('x', function(e) {
+                        evOk = (this === h && e.target === h && e.currentTarget === h && e.target.__mainElExp === undefined);
+                    });
+                    h.dispatchEvent(new CustomEvent('x', { detail: 7 }));
+                    let docEvOk = false;
+                    document.addEventListener('y', function(e) {
+                        docEvOk = (this === document && e.target === document && e.currentTarget === document && e.target.__mainDocExp === undefined);
+                    });
+                    document.dispatchEvent(new Event('y'));
+                    const tw = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT);
+                    const twFirst = tw.nextNode();
+                    return {
+                        winStr: String(window),
+                        winInstObj: window instanceof Object,
+                        topEq: top === window && parent === window && frames === window,
+                        customNull: window.customElements === null,
+                        nfAccept: NodeFilter.FILTER_ACCEPT,
+                        nfShowEl: NodeFilter.SHOW_ELEMENT,
+                        qsTag: document.querySelector('#h').tagName,
+                        getAttr: h.getAttribute('data-k'),
+                        docExp: typeof document.__mainDocExp,
+                        histExp: typeof history.__mainHistExp,
+                        qsaEq: document.querySelectorAll('#h')[0] === h,
+                        qsaLeak: typeof document.querySelectorAll('#h')[0].__mainElExp,
+                        allEq: document.all['h'] === h && document.all('h') === h && typeof document.all === 'undefined',
+                        formEq: f[0] === inp && f['user'] === inp && f.elements[0] === inp,
+                        formLeak: typeof f.__mainFormExp,
+                        twEq: twFirst === h && twFirst.__mainElExp === undefined,
+                        docProtoQsEq: Document.prototype.querySelector.call(document, '#h') === h,
+                        evOk,
+                        docEvOk
+                    };
+                })()"#,
+                "returnByValue": true
+            }),
+            Some(&sid),
+        )
+        .await;
+    let v = &res["result"]["value"];
+    assert_eq!(v["winStr"], "[object Window]", "{res}");
+    assert_eq!(v["winInstObj"], true, "{res}");
+    assert_eq!(v["topEq"], true, "{res}");
+    assert_eq!(v["customNull"], true, "{res}");
+    assert_eq!(v["nfAccept"], 1, "{res}");
+    assert_eq!(v["nfShowEl"], 1, "{res}");
+    assert_eq!(v["qsTag"], "H1", "{res}");
+    assert_eq!(v["getAttr"], "v", "{res}");
+    assert_eq!(v["docExp"], "undefined", "{res}");
+    assert_eq!(v["histExp"], "undefined", "{res}");
+    assert_eq!(v["qsaEq"], true, "{res}");
+    assert_eq!(v["qsaLeak"], "undefined", "{res}");
+    assert_eq!(v["allEq"], true, "{res}");
+    assert_eq!(v["formEq"], true, "{res}");
+    assert_eq!(v["formLeak"], "undefined", "{res}");
+    assert_eq!(v["twEq"], true, "{res}");
+    assert_eq!(v["docProtoQsEq"], true, "{res}");
+    assert_eq!(v["evOk"], true, "{res}");
+    assert_eq!(v["docEvOk"], true, "{res}");
+
+    // Reverse leak check: isolated world's `document.__isoDocSecret` must not appear in main world.
+    let rev = client
+        .run(
+            "Runtime.evaluate",
+            json!({ "expression": "typeof document.__isoDocSecret", "returnByValue": true }),
+            Some(&sid),
+        )
+        .await;
+    assert_eq!(rev["result"]["value"], "undefined", "{rev}");
+
+    // P0-4: Runtime.addBinding({ executionContextName }) must NOT leak into main world.
+    client
+        .run(
+            "Runtime.addBinding",
+            json!({ "name": "__isoOnlyBind", "executionContextName": "audit_world" }),
+            Some(&sid),
+        )
+        .await;
+    let bind_main = client
+        .run(
+            "Runtime.evaluate",
+            json!({ "expression": "typeof window.__isoOnlyBind", "returnByValue": true }),
+            Some(&sid),
+        )
+        .await;
+    assert_eq!(bind_main["result"]["value"], "undefined", "{bind_main}");
+    let bind_iso = client
+        .run(
+            "Runtime.evaluate",
+            json!({ "contextId": iso_ctx, "expression": "typeof window.__isoOnlyBind", "returnByValue": true }),
+            Some(&sid),
+        )
+        .await;
+    assert_eq!(bind_iso["result"]["value"], "function", "{bind_iso}");
+
+    // P0-5: DOM.resolveNode({ executionContextId: iso_ctx }) returns a membrane-wrapped handle.
+    let doc_node = client
+        .run("DOM.getDocument", json!({ "depth": 3 }), Some(&sid))
+        .await;
+    let root_nid = doc_node["root"]["nodeId"].as_i64().unwrap();
+    let h_nid = client
+        .run(
+            "DOM.querySelector",
+            json!({ "nodeId": root_nid, "selector": "#h" }),
+            Some(&sid),
+        )
+        .await["nodeId"]
+        .as_i64()
+        .unwrap();
+    let resolved = client
+        .run(
+            "DOM.resolveNode",
+            json!({ "nodeId": h_nid, "executionContextId": iso_ctx }),
+            Some(&sid),
+        )
+        .await;
+    let oid = resolved["object"]["objectId"].as_str().unwrap().to_string();
+    let cfo = client
+        .run(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": oid,
+                "functionDeclaration": "function() { return { eq: this === document.getElementById('h'), leak: typeof this.__mainElExp }; }",
+                "returnByValue": true
+            }),
+            Some(&sid),
+        )
+        .await;
+    assert_eq!(cfo["result"]["value"]["eq"], true, "{cfo}");
+    assert_eq!(cfo["result"]["value"]["leak"], "undefined", "{cfo}");
+
+    // P1-1 & P0-3: Child iframe world + isolated world checks (XPath, getRootNode,
+    // HTMLDocument tag, CSSStyleDeclaration proto, per-frame membrane isolation).
+    let ftree = client.run("Page.getFrameTree", json!({}), Some(&sid)).await;
+    let child_fid = ftree["frameTree"]["childFrames"][0]["frame"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let child_iso = client
+        .run(
+            "Page.createIsolatedWorld",
+            json!({ "frameId": child_fid, "worldName": "audit_world" }),
+            Some(&sid),
+        )
+        .await["executionContextId"]
+        .as_i64()
+        .unwrap();
+    let child_res = client
+        .run(
+            "Runtime.evaluate",
+            json!({
+                "contextId": child_iso,
+                "expression": r#"(() => {
+                    const ch = document.getElementById('ch');
+                    const xp = document.evaluate('//h1', document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+                    return {
+                        docTag: Object.prototype.toString.call(document),
+                        rootEq: ch.getRootNode() === document,
+                        xpathEq: xp === ch,
+                        styleInst: ch.style instanceof CSSStyleDeclaration,
+                        docLeak: typeof document.__childDocExp,
+                        elLeak: typeof ch.__childElExp,
+                        histLeak: typeof history.__mainHistExp,
+                        docProtoQsEq: Document.prototype.querySelector.call(document, '#ch') === ch
+                    };
+                })()"#,
+                "returnByValue": true
+            }),
+            Some(&sid),
+        )
+        .await;
+    let cv = &child_res["result"]["value"];
+    assert_eq!(cv["docTag"], "[object HTMLDocument]", "{child_res}");
+    assert_eq!(cv["rootEq"], true, "{child_res}");
+    assert_eq!(cv["xpathEq"], true, "{child_res}");
+    assert_eq!(cv["styleInst"], true, "{child_res}");
+    assert_eq!(cv["docLeak"], "undefined", "{child_res}");
+    assert_eq!(cv["elLeak"], "undefined", "{child_res}");
+    assert_eq!(cv["histLeak"], "undefined", "{child_res}");
+    assert_eq!(cv["docProtoQsEq"], true, "{child_res}");
+}

@@ -145,16 +145,16 @@ fn emit_internal_console(
                                             && w.name.as_deref() == wanted
                                     })
                                     .or_else(|| {
-                                        page.worlds
-                                            .iter()
-                                            .find(|w| w.frame_id.as_deref() == call_frame_id)
-                                    })
-                                    .or_else(|| {
                                         wanted.and_then(|wn| {
                                             page.worlds
                                                 .iter()
                                                 .find(|w| w.name.as_deref() == Some(wn))
                                         })
+                                    })
+                                    .or_else(|| {
+                                        page.worlds
+                                            .iter()
+                                            .find(|w| w.frame_id.as_deref() == call_frame_id)
                                     })
                                     .map(|w| w.id)
                             })
@@ -536,8 +536,26 @@ pub(super) fn page_side_frames(
         );
     }
     if write_nav {
-        let Some(loader) = hub.pages.get(target).map(loader_of) else {
-            return;
+        let loader = {
+            let Some(page) = hub.pages.get_mut(target) else {
+                return;
+            };
+            page.child_frames.clear();
+            page.object_frames.clear();
+            let mut dead_child_wids = Vec::new();
+            page.worlds.retain(|w| {
+                if w.frame_id.is_some() {
+                    dead_child_wids.push(w.id);
+                    false
+                } else {
+                    true
+                }
+            });
+            if !dead_child_wids.is_empty() {
+                page.object_worlds
+                    .retain(|_, wid| !dead_child_wids.contains(wid));
+            }
+            loader_of(page)
         };
         let event_of = |name: &str| lifecycle(target, &loader, name, timestamp);
         to_sessions(

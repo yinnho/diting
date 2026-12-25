@@ -135,8 +135,9 @@ fn convert_nodes<'s>(
     for i in 0..args.length() {
         let n = args.get(i);
         if let Some(no) = as_obj(n) {
-            if crate::dom_wrapper::dom_node_nid(scope, no).is_some() {
-                out.push(no);
+            let raw = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, no).unwrap_or(no);
+            if crate::dom_wrapper::dom_node_nid(scope, raw).is_some() {
+                out.push(raw);
                 continue;
             }
         }
@@ -335,7 +336,9 @@ webidl_cb!(pub(crate) fn cb_el_replace_children(scope, global, args) -> Option<(
 // mode: 0 = before, 1 = after, 2 = replaceWith
 webidl_cb!(pub(crate) fn cb_el_before_after_replace(scope, args) -> Option<()> {
     let mode = args.data().int32_value(scope).unwrap_or(0);
-    let this = args.this();
+    let raw_this = args.this();
+    let this = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, raw_this)
+        .unwrap_or(raw_this);
     let parent = prop_obj(scope, this, "parentNode")?;
     let global = scope.get_current_context().global(scope);
     let conv = convert_nodes(scope, global, &args)?;

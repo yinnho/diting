@@ -1021,7 +1021,36 @@ pub(super) async fn dom_run(
                     return Err("Node with given id does not belong to the document".into());
                 }
             }
-            let held = dom_call(engine, params, 0, false, true, "return node;", UNNAMED)
+            let resolve_body = if let Some(wid) =
+                params.get("__ditingIsoWorldId").and_then(Value::as_i64)
+            {
+                let fid_lit = params
+                    .get("__ditingChildFrameId")
+                    .and_then(Value::as_str)
+                    .and_then(|s| serde_json::to_string(s).ok())
+                    .unwrap_or_else(|| "null".to_string());
+                format!(
+                    "var __c = globalThis.__diting_cdp;\
+                     if (__c && typeof __c.wrapForIsoWorld === 'function') {{\
+                         {helper}\
+                         var __hw = globalThis;\
+                         var __fid = {fid_lit};\
+                         if (__fid) {{\
+                             var __f = __c.findIframeById && __c.findIframeById(__fid);\
+                             var __h = __f && __c.iframeHandles ? __c.iframeHandles(__f, true) : null;\
+                             if (__h && __h.win) __hw = __h.win;\
+                             else if (__f && __f.contentWindow) __hw = __f.contentWindow;\
+                         }}\
+                         __getIsoProto({wid}, __hw);\
+                         return __c.wrapForIsoWorld({wid}, node);\
+                     }}\
+                     return node;",
+                    helper = super::frames::ISOLATED_WORLD_HELPER,
+                )
+            } else {
+                "return node;".to_string()
+            };
+            let held = dom_call(engine, params, 0, false, true, &resolve_body, UNNAMED)
                 .await
                 .map_err(|refusal| resolve_words(refusal, numbered))?;
             let held_outcome = take(held);

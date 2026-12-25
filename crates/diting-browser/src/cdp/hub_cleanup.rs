@@ -16,6 +16,7 @@ pub(super) struct DetachCleanup {
     pub clear_tz: bool,
     pub remove_init_scripts: Vec<String>,
     pub remove_bindings: Vec<String>,
+    pub dispose_iso_worlds: Vec<i64>,
     pub disarm_fetch: bool,
     pub pending_fetch: Option<
         std::sync::Arc<
@@ -65,17 +66,55 @@ pub(super) async fn apply_detach_cleanups(cleanups: Vec<DetachCleanup>) {
         for bname in c.remove_bindings {
             if let Ok(lit) = serde_json::to_string(&bname) {
                 let js = format!(
-                    "if (globalThis.__diting_live_bindings) delete globalThis.__diting_live_bindings[{lit}];"
+                    "(function(){{\
+                        delete globalThis[{lit}];\
+                        if (globalThis.__diting_bindings) delete globalThis.__diting_bindings[{lit}];\
+                        if (globalThis.__diting_live_bindings) delete globalThis.__diting_live_bindings[{lit}];\
+                        var __gw = globalThis.__diting_cdp && globalThis.__diting_cdp.iso_worlds;\
+                        if (__gw) {{ for (var __k in __gw) {{ try {{ delete __gw[__k][{lit}]; }} catch (e) {{}} }} }}\
+                    }})()"
                 );
                 let _ = crate::session::send_command(&c.engine, |reply| {
-                    crate::session::SessionCommand::Eval {
+                    crate::session::SessionCommand::EvalRemotePrivileged {
                         script: js,
+                        await_promise: false,
+                        return_by_value: true,
                         timeout_ms: Some(1500),
                         reply,
                     }
                 })
                 .await;
             }
+        }
+        if !c.dispose_iso_worlds.is_empty() {
+            let ids_lit =
+                serde_json::to_string(&c.dispose_iso_worlds).unwrap_or_else(|_| "[]".into());
+            let js = format!(
+                "(function(){{\
+                    var __c = globalThis.__diting_cdp;\
+                    var __gw = __c && __c.iso_worlds;\
+                    var __wm = globalThis.__diting_iso_inits;\
+                    var __ids = {ids_lit};\
+                    for (var i = 0; i < __ids.length; i++) {{\
+                        var wid = __ids[i];\
+                        if (__c && typeof __c.disposeIsolatedWorld === 'function') {{\
+                            try {{ __c.disposeIsolatedWorld(wid); }} catch (e) {{}}\
+                        }}\
+                        if (__gw) {{ try {{ delete __gw[wid]; }} catch (e) {{}} }}\
+                        if (__wm) {{ try {{ delete __wm[wid]; }} catch (e) {{}} }}\
+                    }}\
+                }})()"
+            );
+            let _ = crate::session::send_command(&c.engine, |reply| {
+                crate::session::SessionCommand::EvalRemotePrivileged {
+                    script: js,
+                    await_promise: false,
+                    return_by_value: true,
+                    timeout_ms: Some(1500),
+                    reply,
+                }
+            })
+            .await;
         }
         if let Some(disabled) = c.cache_disabled {
             let _ = super::emulation::page_run(
@@ -284,6 +323,7 @@ impl Hub {
                 None
             };
             let mut remove_init_scripts = Vec::new();
+            let mut dispose_iso_worlds = Vec::new();
             let mut disarm_fetch = false;
             let mut pending_fetch = None;
             let (engine, v8_inspector) = {
@@ -303,8 +343,20 @@ impl Hub {
                 page.init_worlds.retain(|(owner, _, _)| owner != &gone.id);
                 page.init_world_scripts
                     .retain(|(owner, _, _, _)| owner != &gone.id);
-                page.worlds
-                    .retain(|w| w.owner_session.as_deref() != Some(gone.id.as_str()));
+                page.worlds.retain(|w| {
+                    if w.owner_session.as_deref() == Some(gone.id.as_str()) {
+                        if w.name.is_some() {
+                            dispose_iso_worlds.push(w.id);
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if !dispose_iso_worlds.is_empty() {
+                    page.object_worlds
+                        .retain(|_, wid| !dispose_iso_worlds.contains(wid));
+                }
                 for bname in &remove_bindings {
                     let bident = format!("__binding:{bname}");
                     page.bindings.remove(bname);
@@ -331,6 +383,7 @@ impl Hub {
                 || clear_tz
                 || !remove_init_scripts.is_empty()
                 || !remove_bindings.is_empty()
+                || !dispose_iso_worlds.is_empty()
                 || disarm_fetch
                 || blocked_urls.is_some()
                 || extra_headers.is_some()
@@ -348,6 +401,7 @@ impl Hub {
                     clear_tz,
                     remove_init_scripts,
                     remove_bindings,
+                    dispose_iso_worlds,
                     disarm_fetch,
                     pending_fetch,
                     blocked_urls,

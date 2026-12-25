@@ -833,6 +833,7 @@ async fn forward(
         contexts,
         child_frame,
         isolated_world,
+        resolved_ctx_id,
         include_ws,
         child_init_scripts,
         dom_gen,
@@ -866,6 +867,7 @@ async fn forward(
                 .and_then(|oid| page.object_frames.get(oid).cloned())
         });
         let isolated_world = frames::isolated_world_info(page, params);
+        let resolved_ctx_id = frames::resolved_context_id(page, params);
         let child_init_scripts = if child_frame.is_some() {
             page.init_scripts
                 .iter()
@@ -889,6 +891,7 @@ async fn forward(
             contexts,
             child_frame,
             isolated_world,
+            resolved_ctx_id,
             include_ws,
             child_init_scripts,
             dom_gen,
@@ -929,6 +932,14 @@ async fn forward(
         ) {
             // The contexts the page announced, for a command that names one.
             fields.insert("__ditingContexts".into(), json!(contexts));
+            if method == "DOM.resolveNode" {
+                if let Some(ref iso) = isolated_world {
+                    fields.insert("__ditingIsoWorldId".into(), json!(iso.id));
+                }
+                if let Some(ref fid) = child_frame {
+                    fields.insert("__ditingChildFrameId".into(), json!(fid));
+                }
+            }
         }
     }
     // `Runtime.evaluate` is an IR command now, not a Cdp passthrough: the
@@ -937,8 +948,8 @@ async fn forward(
     if method == "Runtime.evaluate" {
         let args = runtime::eval_params(&params)?;
         let script = match (&child_frame, &isolated_world) {
-            (cf, Some((wid, ws))) => {
-                frames::wrap_eval_for_isolated_world(cf.as_deref(), *wid, &args.script, ws)
+            (cf, Some(iso)) => {
+                frames::wrap_eval_for_isolated_world(cf.as_deref(), iso, &args.script)
             }
             (Some(fid), None) => {
                 frames::wrap_eval_for_frame(fid, &args.script, &child_init_scripts)
@@ -981,40 +992,25 @@ async fn forward(
             reset_dom_registry_on_write_nav(&engine).await;
         }
         if !console.is_empty() || write_nav {
-            let context_id = params
-                .get("contextId")
-                .or_else(|| params.get("executionContextId"))
-                .and_then(|v| v.as_i64())
-                .filter(|id| *id > 0);
             let side = json!({
                 "console": console,
                 "writeNav": write_nav,
-                "contextId": context_id,
+                "contextId": resolved_ctx_id,
             });
             let mut hub = hub.lock().await;
             side_frames(&mut hub, local, session, &side, out);
         }
-        if let Some(oid) = value
-            .get("result")
-            .and_then(|r| r.get("objectId"))
-            .and_then(Value::as_str)
-        {
-            let group = params.get("objectGroup").and_then(Value::as_str);
-            let iso_wid = isolated_world.as_ref().map(|(wid, _)| *wid);
-            if group.is_some() || child_frame.is_some() || iso_wid.is_some() {
-                let mut hub = hub.lock().await;
-                if let Ok(page) = page_of_mut(&mut hub, session) {
-                    objects::record_object_tracking(
-                        page,
-                        session,
-                        group,
-                        child_frame.as_deref(),
-                        iso_wid,
-                        oid,
-                    );
-                }
-            }
-        }
+        let iso_wid = isolated_world.as_ref().map(|iso| iso.id);
+        objects::track_result_object(
+            &hub,
+            session,
+            &params,
+            child_frame.as_deref(),
+            iso_wid,
+            &value,
+            "result",
+        )
+        .await;
         if dom_front_pushed {
             dom_extra::flush_dom_mutations(&hub, &engine, local, session, &params, out).await;
         }
@@ -1029,8 +1025,8 @@ async fn forward(
     if method == "Runtime.callFunctionOn" {
         let args = runtime::call_params(&params)?;
         let declaration = match (&child_frame, &isolated_world) {
-            (cf, Some((wid, ws))) => {
-                frames::wrap_call_on_for_isolated_world(cf.as_deref(), *wid, &args.declaration, ws)
+            (cf, Some(iso)) => {
+                frames::wrap_call_on_for_isolated_world(cf.as_deref(), iso, &args.declaration)
             }
             (Some(fid), None) => {
                 frames::wrap_call_on_for_frame(fid, &args.declaration, &child_init_scripts)
@@ -1070,40 +1066,25 @@ async fn forward(
             reset_dom_registry_on_write_nav(&engine).await;
         }
         if !console.is_empty() || write_nav {
-            let context_id = params
-                .get("executionContextId")
-                .or_else(|| params.get("contextId"))
-                .and_then(|v| v.as_i64())
-                .filter(|id| *id > 0);
             let side = json!({
                 "console": console,
                 "writeNav": write_nav,
-                "contextId": context_id,
+                "contextId": resolved_ctx_id,
             });
             let mut hub = hub.lock().await;
             side_frames(&mut hub, local, session, &side, out);
         }
-        if let Some(oid) = value
-            .get("result")
-            .and_then(|r| r.get("objectId"))
-            .and_then(Value::as_str)
-        {
-            let group = params.get("objectGroup").and_then(Value::as_str);
-            let iso_wid = isolated_world.as_ref().map(|(wid, _)| *wid);
-            if group.is_some() || child_frame.is_some() || iso_wid.is_some() {
-                let mut hub = hub.lock().await;
-                if let Ok(page) = page_of_mut(&mut hub, session) {
-                    objects::record_object_tracking(
-                        page,
-                        session,
-                        group,
-                        child_frame.as_deref(),
-                        iso_wid,
-                        oid,
-                    );
-                }
-            }
-        }
+        let iso_wid = isolated_world.as_ref().map(|iso| iso.id);
+        objects::track_result_object(
+            &hub,
+            session,
+            &params,
+            child_frame.as_deref(),
+            iso_wid,
+            &value,
+            "result",
+        )
+        .await;
         if dom_front_pushed {
             dom_extra::flush_dom_mutations(&hub, &engine, local, session, &params, out).await;
         }
@@ -1143,6 +1124,19 @@ async fn forward(
     ) {
         let (mut value, side) = runtime::dom_run(&engine, method, &params).await?;
         dom::bump_dom_next(&hub, session, &mut value).await;
+        if method == "DOM.resolveNode" {
+            let iso_wid = isolated_world.as_ref().map(|iso| iso.id);
+            objects::track_result_object(
+                &hub,
+                session,
+                &params,
+                child_frame.as_deref(),
+                iso_wid,
+                &value,
+                "object",
+            )
+            .await;
+        }
         if let Some(side) = side {
             let mut hub = hub.lock().await;
             side_frames(&mut hub, local, session, &side, out);

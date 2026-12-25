@@ -171,3 +171,7 @@ jobs:
         run: |
           python3 scripts/gate_borrow.py --self-test
           python3 scripts/gate_borrow.py
+      - name: Cross-realm and membrane proxy gate
+        run: |
+          python3 scripts/gate_realm.py --self-test
+          python3 scripts/gate_realm.py

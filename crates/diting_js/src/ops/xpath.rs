@@ -379,6 +379,28 @@ fn op_xpath_eval_inner(
     // context's topmost ancestor (the snapshot root). A batch of evaluate
     // calls against an unmutated document shares one rebuild instead of
     // paying O(tree) per call.
+    if attr_name == "\x01doc" {
+        let Some(built) = crate::xpath_eval::build_snapshot_with_synthetic_doc(dom, context) else {
+            return XPathEvalReply::err("no-context");
+        };
+        let doc_snap = built.root_snapshot_id;
+        return format_xpath_result(
+            evaluate_parsed_snapshot_xpath(&built.snapshot, &expr_parsed, doc_snap),
+            |ids| {
+                ids.iter()
+                    .filter_map(|i| {
+                        if *i == doc_snap {
+                            return Some(XPathNodeRef::StandaloneAttr);
+                        }
+                        built.back.get(*i).cloned().flatten().map(|r| match r {
+                            BackRef::Node(n) => XPathNodeRef::Node(n.raw()),
+                            BackRef::Attr(owner, q) => XPathNodeRef::Attr(owner.raw(), q),
+                        })
+                    })
+                    .collect()
+            },
+        );
+    }
     let mut root = context;
     while let Some(p) = dom.get_node(root).and_then(|n| n.parent) {
         root = p;

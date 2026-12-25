@@ -28,6 +28,7 @@ use v8::{Local, MapFnTo, Name, PropertyAttribute};
 
 const PRIV_DOC_ALL: &[u8] = b"diting#docAll";
 const PRIV_ALL_DOC: &[u8] = b"diting#allDoc";
+const PRIV_ALL_MEMBRANE: &[u8] = b"diting#allMemWorld";
 const PRIV_DOC_ALL_ST: &[u8] = b"diting#s:doc_all_st";
 
 unsafe extern "C" {
@@ -47,6 +48,39 @@ fn mark_template_undetectable(tmpl: Local<'_, v8::ObjectTemplate>) {
     unsafe {
         v8_object_template_mark_as_undetectable(&*tmpl);
     }
+}
+
+fn wrap_if_all_membrane<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    holder: Local<'_, v8::Object>,
+    val: Local<'s, v8::Value>,
+) -> Local<'s, v8::Value> {
+    if let Some(pair) = priv_get_arr(scope, holder, PRIV_ALL_MEMBRANE) {
+        return crate::webidl::core::world_membrane::wrap_for_world_pair_arr(
+            scope, global, pair, val,
+        );
+    }
+    val
+}
+
+/// Allocate a real native undetectable `HTMLAllCollection` instance bound to
+/// `(owner_doc, real_all, [ms, w])` so CDP isolated worlds preserve V8's
+/// `[[IsHTMLDDA]]` (`typeof document.all === "undefined"`, `Boolean(all) === false`,
+/// callable `document.all(name)`) while membrane-wrapping every returned node
+/// and isolating own expandos.
+pub(crate) fn make_html_all_membrane_instance<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    proto: Local<'_, v8::Value>,
+    owner_doc: Local<'_, v8::Object>,
+    real_all: Local<'_, v8::Object>,
+    world_pair: Local<'_, v8::Array>,
+) -> Option<Local<'s, v8::Object>> {
+    let call_data = v8::Array::new_with_elements(scope, &[owner_doc.into(), world_pair.into()]);
+    let obj = make_html_all_instance_inner(scope, proto, Some(owner_doc), Some(call_data.into()))?;
+    priv_set(scope, obj, PRIV_ALL_MEMBRANE, world_pair.into());
+    crate::webidl::core::dispatch::mark_membrane_object_backing(scope, obj, real_all);
+    Some(obj)
 }
 
 fn parse_array_index_prop_name(s: &str) -> Option<u32> {
@@ -317,16 +351,43 @@ fn all_call_cb(
             rv.set_null();
             return;
         }
-        let global = scope.get_current_context().global(scope);
-        let doc = as_obj(args.data()).or_else(|| {
-            let dk = istr(scope, b"document");
-            global.get(scope, dk.into()).and_then(as_obj)
-        });
-        if let Some(doc) = doc {
-            if let Some(hit) = eval_all_item(scope, global, doc, args.get(0)) {
-                rv.set(hit);
-                return;
+        let holder = args.this();
+        let data = args.data();
+        let arg0 = args.get(0);
+        // Membrane-wrapped `document.all` passes `[owner_doc, world_pair]` in `data`.
+        let (doc_data, mem_pair): (Option<Local<v8::Object>>, Option<Local<v8::Array>>) =
+            if let Ok(arr) = Local::<v8::Array>::try_from(data) {
+                let d = arr.get_index(scope, 0).and_then(as_obj);
+                let p = arr
+                    .get_index(scope, 1)
+                    .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+                (d, p)
+            } else {
+                (as_obj(data), None)
+            };
+        let realm_anchor = doc_data.unwrap_or(holder);
+        let hit = with_all_holder_realm(scope, realm_anchor, |rscope, global| {
+            let doc = doc_data.or_else(|| {
+                let dk = istr(rscope, b"document");
+                global.get(rscope, dk.into()).and_then(as_obj)
+            });
+            if let Some(doc) = doc {
+                if let Some(hit) = eval_all_item(rscope, global, doc, arg0) {
+                    let out = if let Some(pair) = mem_pair {
+                        crate::webidl::core::world_membrane::wrap_for_world_pair_arr(
+                            rscope, global, pair, hit,
+                        )
+                    } else {
+                        hit
+                    };
+                    rv.set(out);
+                    return true;
+                }
             }
+            false
+        });
+        if hit {
+            return;
         }
         rv.set_null();
     });
@@ -336,7 +397,7 @@ fn all_call_cb(
 fn with_all_holder_realm<R>(
     scope: &mut v8::PinScope<'_, '_>,
     holder: Local<'_, v8::Object>,
-    f: impl FnOnce(&mut v8::PinScope<'_, '_>, Local<'_, v8::Object>) -> R,
+    f: impl for<'s> FnOnce(&mut v8::PinScope<'s, '_>, Local<'s, v8::Object>) -> R,
 ) -> R {
     let cur_ctx = scope.get_current_context();
     if let Some(owner_ctx) = holder.get_creation_context(scope) {
@@ -363,7 +424,7 @@ fn all_idx_getter(
                 return v8::Intercepted::kNo;
             };
             if let Some(hit) = doc_all_at(rscope, global, doc, index) {
-                rv.set(hit);
+                rv.set(wrap_if_all_membrane(rscope, global, holder, hit));
                 return v8::Intercepted::kYes;
             }
             v8::Intercepted::kNo
@@ -432,7 +493,7 @@ fn all_named_getter(
                 return v8::Intercepted::kNo;
             };
             if let Some(hit) = doc_all_named(rscope, global, doc, &s) {
-                rv.set(hit);
+                rv.set(wrap_if_all_membrane(rscope, global, holder, hit));
                 return v8::Intercepted::kYes;
             }
             v8::Intercepted::kNo
@@ -523,14 +584,15 @@ pub(crate) fn html_all_external_refs() -> Vec<v8::ExternalReference> {
     ]
 }
 
-fn make_html_all_instance<'s>(
+fn make_html_all_instance_inner<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     proto: Local<'_, v8::Value>,
     owner_doc: Option<Local<'_, v8::Object>>,
+    call_data: Option<Local<'_, v8::Value>>,
 ) -> Option<Local<'s, v8::Object>> {
     let tmpl = v8::ObjectTemplate::new(scope);
     mark_template_undetectable(tmpl);
-    tmpl.set_call_as_function_handler(all_call_cb, owner_doc.map(Into::into));
+    tmpl.set_call_as_function_handler(all_call_cb, call_data);
     tmpl.set_indexed_property_handler(
         v8::IndexedPropertyHandlerConfiguration::new()
             .getter(all_idx_getter)
@@ -553,6 +615,14 @@ fn make_html_all_instance<'s>(
         priv_set(scope, obj, PRIV_ALL_DOC, doc.into());
     }
     Some(obj)
+}
+
+fn make_html_all_instance<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    proto: Local<'_, v8::Value>,
+    owner_doc: Option<Local<'_, v8::Object>>,
+) -> Option<Local<'s, v8::Object>> {
+    make_html_all_instance_inner(scope, proto, owner_doc, owner_doc.map(Into::into))
 }
 
 webidl_cb!(pub(crate) fn cb_doc_all_get(scope, global, args, mut rv) -> Option<()> {
@@ -593,10 +663,11 @@ webidl_cb!(pub(crate) fn cb_all_item(scope, args, mut rv) -> Option<()> {
         rv.set_null();
         return None;
     }
+    let this = args.this();
     let global = scope.get_current_context().global(scope);
-    if let Some(doc) = all_doc_of(scope, global, args.this().into()) {
+    if let Some(doc) = all_doc_of(scope, global, this.into()) {
         if let Some(hit) = eval_all_item(scope, global, doc, args.get(0)) {
-            rv.set(hit);
+            rv.set(wrap_if_all_membrane(scope, global, this, hit));
             return None;
         }
     }
@@ -614,10 +685,11 @@ webidl_cb!(pub(crate) fn cb_all_named_item(scope, args, mut rv) -> Option<()> {
     }
     let n_str = args.get(0).to_string(scope)?;
     let want = n_str.to_rust_string_lossy(scope);
+    let this = args.this();
     let global = scope.get_current_context().global(scope);
-    if let Some(doc) = all_doc_of(scope, global, args.this().into()) {
+    if let Some(doc) = all_doc_of(scope, global, this.into()) {
         if let Some(hit) = doc_all_named(scope, global, doc, &want) {
-            rv.set(hit);
+            rv.set(wrap_if_all_membrane(scope, global, this, hit));
             return None;
         }
     }

@@ -949,7 +949,20 @@ pub(crate) fn create_decl_raw<'s>(
     global: Local<'_, v8::Object>,
     owner: Option<Local<'_, v8::Value>>,
 ) -> Option<Local<'s, v8::Object>> {
-    let proto = css_decl_proto(scope, global)?;
+    // If `owner` belongs to a child iframe document, inherit that iframe
+    // window's `CSSStyleDeclaration.prototype` so `el.style instanceof
+    // CSSStyleDeclaration` is true inside the iframe realm.
+    let iframe_proto = owner
+        .and_then(as_obj)
+        .and_then(|o| get_prop(scope, o, "ownerDocument"))
+        .and_then(as_obj)
+        .and_then(|d| get_prop(scope, d, "_win"))
+        .and_then(as_obj)
+        .and_then(|w| get_prop(scope, w, "CSSStyleDeclaration"))
+        .and_then(as_obj)
+        .and_then(|c| get_prop(scope, c, "prototype"))
+        .and_then(as_obj);
+    let proto = iframe_proto.or_else(|| css_decl_proto(scope, global))?;
     let raw = v8::Object::with_prototype_and_properties(scope, proto.into(), &[], &[]);
     let _ = attach_decl_state(scope, raw, CssDeclState::default());
     let owner_v: Local<v8::Value> = match owner {
@@ -1266,9 +1279,13 @@ webidl_cb!(fn cb_css_decl_get_property_value(scope, args, mut rv) -> Option<()> 
     if !has_decl_state(scope, raw_decl) {
         if this.is_proxy() {
             if let Some(f) = prop_fn(scope, this, "getPropertyValue") {
-                if let Some(res) = f.call(scope, this.into(), &[args.get(0)]) {
-                    rv.set(res);
-                    return None;
+                let proto_fn = css_decl_proto(scope, global)
+                    .and_then(|p| prop_fn(scope, p, "getPropertyValue"));
+                if proto_fn.is_none_or(|pf| !f.strict_equals(pf.into())) {
+                    if let Some(res) = f.call(scope, this.into(), &[args.get(0)]) {
+                        rv.set(res);
+                        return None;
+                    }
                 }
             }
         }

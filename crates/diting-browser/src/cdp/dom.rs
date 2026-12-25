@@ -535,9 +535,13 @@ async fn handle_dom_query(
                     {dom_init}\
                     var node = dom.byFrontId({node_id}, {sid_lit});\
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
-                    if (typeof node.querySelector !== 'function') return {{ __err: 'DOM Error while querying' }};\
+                    var __proto = node.nodeType === 9 ? Document.prototype : node.nodeType === 11 ? DocumentFragment.prototype : Element.prototype;\
+                    var __cp = globalThis.__diting_cdp && globalThis.__diting_cdp.isoCleanProtos;\
+                    var __cd = __cp && __proto && __cp.get(__proto);\
+                    var __qs = (__cd && __cd.querySelector && __cd.querySelector.value) || (__proto && __proto.querySelector) || node.querySelector;\
+                    if (typeof __qs !== 'function') return {{ __err: 'DOM Error while querying' }};\
                     try {{\
-                        var found = node.querySelector({sel_lit});\
+                        var found = __qs.call(node, {sel_lit});\
                         if (!found) return {{ nodeId: 0, __next: dom.reg.backendNext }};\
                         dom.id(found);\
                         var p = dom.publishPath({sid_lit}, found, {frame_lit}, {include_ws});\
@@ -562,9 +566,13 @@ async fn handle_dom_query(
                     {dom_init}\
                     var node = dom.byFrontId({node_id}, {sid_lit});\
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
-                    if (typeof node.querySelectorAll !== 'function') return {{ __err: 'DOM Error while querying' }};\
+                    var __proto = node.nodeType === 9 ? Document.prototype : node.nodeType === 11 ? DocumentFragment.prototype : Element.prototype;\
+                    var __cp = globalThis.__diting_cdp && globalThis.__diting_cdp.isoCleanProtos;\
+                    var __cd = __cp && __proto && __cp.get(__proto);\
+                    var __qsa = (__cd && __cd.querySelectorAll && __cd.querySelectorAll.value) || (__proto && __proto.querySelectorAll) || node.querySelectorAll;\
+                    if (typeof __qsa !== 'function') return {{ __err: 'DOM Error while querying' }};\
                     try {{\
-                        var list = node.querySelectorAll({sel_lit});\
+                        var list = __qsa.call(node, {sel_lit});\
                         var ids = [];\
                         var evs = [];\
                         for (var i = 0; i < list.length; i++) {{\

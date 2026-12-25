@@ -9,6 +9,10 @@
 //! lazily on first read of `globalThis.__diting_iso_worlds`) with zero
 //! `v8::Script::compile` calls.
 
+#[path = "world_membrane_doc.rs"]
+mod doc;
+#[path = "world_membrane_dom.rs"]
+mod dom;
 #[path = "world_membrane_ops.rs"]
 mod ops;
 
@@ -18,7 +22,7 @@ use v8::{self, Local, Name, PropertyAttribute, PropertyDescriptor};
 use super::convert::throw_type_error;
 use super::v8_util::{
     as_arr, as_fn, as_obj, cb_noop, cb_ret_data, get_proto, idx_arr, idx_bool, idx_fn, idx_i32,
-    idx_obj, prop_bool, prop_fn, prop_obj, webidl_cb,
+    idx_obj, priv_get_obj, prop_bool, prop_fn, prop_obj, prop_u32, webidl_cb,
 };
 use crate::native::event;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
@@ -26,12 +30,21 @@ use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_nav_ev_ctor, cb_nav_ev_prop_get, cb_iso_worlds_get, cb_iso_worlds_set,
-    cb_wm_entry_get_state, cb_entry_prop_get, cb_sig_op, cb_hist_proxy_get, cb_hist_proxy_set,
-    cb_hist_method_call, cb_doc_proxy_get, cb_doc_proxy_set, cb_doc_method_call,
+    cb_wm_entry_get_state, cb_entry_prop_get, cb_sig_op, doc::cb_hist_proxy_get,
+    doc::cb_hist_proxy_set, doc::cb_hist_method_call, doc::cb_doc_proxy_get,
+    doc::cb_doc_proxy_set, doc::cb_doc_proxy_has, doc::cb_doc_proxy_gopd,
+    doc::cb_doc_proxy_ownkeys, doc::cb_doc_proxy_delete, doc::cb_doc_method_call,
     cb_backing_proxy_set, ops::cb_file_op, ops::cb_fd_op, ops::cb_fd_iter_next,
     ops::cb_fd_foreach_cb, ops::cb_el_proxy_get, ops::cb_el_proxy_set, ops::cb_el_proxy_get_proto,
-    ops::cb_el_method_call, ops::cb_el_listener_wrap, ops::cb_ev_view_op, ops::cb_wrapped_listener,
-    ops::cb_nav_op,
+    ops::cb_el_proxy_has, ops::cb_el_proxy_gopd, ops::cb_el_proxy_ownkeys,
+    ops::cb_el_proxy_delete, ops::cb_el_method_call, ops::cb_ev_view_op,
+    ops::cb_wrapped_listener, ops::cb_nav_op, dom::cb_col_iter_next, dom::cb_col_foreach_cb,
+    dom::cb_col_method_call, dom::cb_col_proxy_get, dom::cb_col_proxy_set, dom::cb_col_proxy_has,
+    dom::cb_col_proxy_gopd, dom::cb_col_proxy_ownkeys, dom::cb_col_proxy_delete,
+    dom::cb_ev_proxy_method, dom::cb_ev_proxy_get, dom::cb_ev_proxy_set,
+    dom::cb_dom_listener_wrap, dom::cb_tw_filter_wrap, dom::cb_mr_proxy_get, dom::cb_iso_mo_tramp,
+    dom::cb_iso_mo_op, dom::cb_iso_mo_ctor, dom::cb_iso_win_et, dom::cb_iso_dom_ctor,
+    cb_cdp_wrap_for_iso_world,
 );
 
 // MembraneState (`ms`) V8 Array slot layout.
@@ -84,7 +97,11 @@ const MS_OBJ_CTOR: u32 = 45;
 const MS_OBJ_GOPD: u32 = 46;
 const MS_STRUCTURED_CLONE: u32 = 47;
 const MS_ITER_PROTO: u32 = 48;
-const MS_LEN: u32 = 49;
+const MS_CLEAN_PROTOS: u32 = 49;
+const MS_ORIG_DOC_LOC_GET: u32 = 50;
+const MS_ORIG_DOC_LOC_SET: u32 = 51;
+const MS_ORIG_MO_CTOR: u32 = 52;
+const MS_LEN: u32 = 53;
 
 // Per-world state (`w`) V8 Array slot layout.
 const W_ID: u32 = 0;
@@ -96,6 +113,13 @@ const W_HIST: u32 = 5;
 const W_CACHED_HIST_ENTRY: u32 = 6;
 const W_CACHED_HIST_STATE: u32 = 7;
 const W_HAS_CACHED_HIST: u32 = 8;
+const W_HOST_WIN: u32 = 9;
+const W_REAL_DOC: u32 = 10;
+const W_REAL_HIST: u32 = 11;
+const W_REAL_NAV: u32 = 12;
+const W_ISO_WIN: u32 = 13;
+const W_DOC_LISTENER_WRAPS: u32 = 14;
+const W_WIN_LISTENER_WRAPS: u32 = 15;
 
 fn priv_sym<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Local<'s, v8::Private> {
     let k = v8_str(scope, name);
@@ -287,7 +311,8 @@ fn proto_chain_matches(
     else {
         return false;
     };
-    let mut cur = obj.get_prototype(scope);
+    let raw = super::dispatch::unwrap_platform_proxy(scope, obj).unwrap_or(obj);
+    let mut cur = raw.get_prototype(scope);
     for _ in 0..16 {
         let Some(pv) = cur else {
             return false;
@@ -530,10 +555,22 @@ fn find_proto_desc<'s>(
     proto: Local<'s, v8::Value>,
     prop: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
+    let clean_protos = idx_obj(scope, ms, MS_CLEAN_PROTOS);
     let mut cur = Some(proto);
     for _ in 0..16 {
         let pv = cur?;
         let po = as_obj(pv)?;
+        if let Some(cp) = clean_protos {
+            if let Some(cmap) = wm_get(scope, cp, po.into()).and_then(as_obj) {
+                if has_own(scope, cmap, prop) {
+                    if let Some(d) = cmap.get(scope, prop).and_then(as_obj) {
+                        return Some(d);
+                    }
+                }
+                cur = po.get_prototype(scope);
+                continue;
+            }
+        }
         if let Some(d) = get_own_desc_val(scope, ms, po, prop) {
             return Some(d);
         }
@@ -606,6 +643,11 @@ fn record_wrapper(
     if let Some(um) = idx_obj(scope, ms, MS_UNWRAP_MAP) {
         wm_set(scope, um, wrapper, real_obj.into());
     }
+    if let Some(wobj) = as_obj(wrapper) {
+        if !wobj.is_proxy() {
+            super::dispatch::mark_membrane_object_backing(scope, wobj, real_obj);
+        }
+    }
 }
 
 fn get_world<'s>(
@@ -624,8 +666,13 @@ fn get_world<'s>(
     }
     let wrappers = new_wm_from_ms(scope, ms)?;
     let listener_wraps = new_wm_from_ms(scope, ms)?;
+    let doc_listener_wraps = new_wm_from_ms(scope, ms)?;
+    let win_listener_wraps = new_wm_from_ms(scope, ms)?;
     let nl: Local<v8::Value> = v8::null(scope).into();
     let fl: Local<v8::Value> = v8::Boolean::new(scope, false).into();
+    let real_doc = ms.get_index(scope, MS_REAL_DOC).unwrap_or(nl);
+    let real_hist = ms.get_index(scope, MS_REAL_HIST).unwrap_or(nl);
+    let real_nav = ms.get_index(scope, MS_REAL_NAV).unwrap_or(nl);
     let w = v8::Array::new_with_elements(
         scope,
         &[
@@ -638,6 +685,13 @@ fn get_world<'s>(
             nl,
             nl,
             fl,
+            nl,
+            real_doc,
+            real_hist,
+            real_nav,
+            nl,
+            doc_listener_wraps.into(),
+            win_listener_wraps.into(),
         ],
     );
     let _ = worlds.set(scope, key, w.into());
@@ -720,7 +774,7 @@ fn prep_wrap<'s>(
     w: Local<'_, v8::Array>,
     real_val: Local<'s, v8::Value>,
 ) -> Result<Local<'s, v8::Object>, Local<'s, v8::Value>> {
-    if !is_non_fn_obj(real_val) {
+    if !dom::is_wrappable_obj(scope, real_val) {
         return Err(real_val);
     }
     let unwrapped = unwrap_val(scope, ms, real_val);
@@ -868,201 +922,6 @@ fn wrap_signal<'s>(
 }
 
 // ============================================================================
-// History Proxy wrapper
-// ============================================================================
-
-webidl_cb!(fn cb_hist_method_call(scope, args, mut rv) -> Option<()> {
-    let mctx = as_arr(args.data())?;
-    let real_hist = idx_obj(scope, mctx, 0)?;
-    let w = idx_arr(scope, mctx, 1)?;
-    let method_fn = idx_fn(scope, mctx, 2)?;
-    let call_args = collect_args(&args);
-    if let Some(r) = method_fn.call(scope, real_hist.into(), &call_args) {
-        let fl = v8::Boolean::new(scope, false);
-        w.set_index(scope, W_HAS_CACHED_HIST, fl.into());
-        rv.set(r);
-    }
-});
-
-webidl_cb!(fn cb_hist_proxy_get(scope, global, args, mut rv) -> Option<()> {
-    let (ms, w) = unpack_ms_w(scope, args.data())?;
-    let real_hist = idx_obj(scope, ms, MS_REAL_HIST)?;
-    let t = as_obj(args.get(0))?;
-    let p = args.get(1);
-    if has_own(scope, t, p) {
-        if let Some(v) = t.get(scope, p) {
-            rv.set(v);
-        }
-        return None;
-    }
-    if p.is_string() && p.to_rust_string_lossy(scope) == "state" {
-        let raw = get_prop(scope, real_hist, "state")?;
-        let same = idx_bool(scope, w, W_HAS_CACHED_HIST)
-            && w.get_index(scope, W_CACHED_HIST_ENTRY)
-                .is_some_and(|ce| ce.strict_equals(raw));
-        if !same {
-            let cloned = if raw.is_null_or_undefined() {
-                raw
-            } else {
-                let sc = if let Some(sc_fn) = idx_fn(scope, ms, MS_STRUCTURED_CLONE) {
-                    let undef = v8::undefined(scope);
-                    sc_fn.call(scope, undef.into(), &[raw])
-                } else {
-                    call_global(scope, global, "structuredClone", &[raw])
-                };
-
-                sc?
-            };
-            let tr = v8::Boolean::new(scope, true);
-            w.set_index(scope, W_CACHED_HIST_ENTRY, raw);
-            w.set_index(scope, W_HAS_CACHED_HIST, tr.into());
-            w.set_index(scope, W_CACHED_HIST_STATE, cloned);
-        }
-        if let Some(st) = w.get_index(scope, W_CACHED_HIST_STATE) {
-            rv.set(st);
-        }
-        return None;
-    }
-    let v = real_hist.get(scope, p)?;
-    if let Some(method_fn) = as_fn(v) {
-        let mctx =
-            v8::Array::new_with_elements(scope, &[real_hist.into(), w.into(), method_fn.into()]);
-        if let Some(f) = make_native_fn(scope, cb_hist_method_call, "", 0, Some(mctx.into())) {
-            rv.set(f.into());
-        }
-        return None;
-    }
-    rv.set(v);
-});
-
-webidl_cb!(fn cb_hist_proxy_set(scope, args, mut rv) -> Option<()> {
-    let (ms, _) = unpack_ms_w(scope, args.data())?;
-    let real_hist = idx_obj(scope, ms, MS_REAL_HIST)?;
-    let t = as_obj(args.get(0))?;
-    let p = args.get(1);
-    let v = args.get(2);
-    if p.is_string() && p.to_rust_string_lossy(scope) == "scrollRestoration" {
-        real_hist.set(scope, p, v)?;
-        rv.set_bool(true);
-        return None;
-    }
-    let _ = t.set(scope, p, v);
-    rv.set_bool(true);
-});
-
-fn create_world_history<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'s, v8::Object>,
-    ms: Local<'s, v8::Array>,
-    w: Local<'s, v8::Array>,
-) -> Option<Local<'s, v8::Value>> {
-    if let Some(existing) = w.get_index(scope, W_HIST).filter(|v| !v.is_null()) {
-        return Some(existing);
-    }
-    let real_hist = idx_obj(scope, ms, MS_REAL_HIST)?;
-    let target = obj_with_global_proto(scope, global, "History");
-    let ctx = v8::Array::new_with_elements(scope, &[ms.into(), w.into()]);
-    let handler = v8::Object::new(scope);
-    super::dispatch::mark_membrane_proxy_handler(scope, handler, real_hist);
-    if let Some(f) = make_native_fn(scope, cb_hist_proxy_get, "get", 2, Some(ctx.into())) {
-        set_prop(scope, handler, "get", f.into());
-    }
-    if let Some(f) = make_native_fn(scope, cb_hist_proxy_set, "set", 3, Some(ctx.into())) {
-        set_prop(scope, handler, "set", f.into());
-    }
-    let proxy = v8::Proxy::new(scope, target, handler)?;
-    record_wrapper(scope, ms, w, real_hist, proxy.into());
-    w.set_index(scope, W_HIST, proxy.into());
-    Some(proxy.into())
-}
-
-// ============================================================================
-// Document Proxy wrapper
-// ============================================================================
-
-webidl_cb!(fn cb_doc_method_call(scope, global, args, mut rv) -> Option<()> {
-    let mctx = as_arr(args.data())?;
-    let ms = idx_arr(scope, mctx, 0)?;
-    let w = idx_arr(scope, mctx, 1)?;
-    let real_doc = idx_obj(scope, mctx, 2)?;
-    let method_fn = idx_fn(scope, mctx, 3)?;
-    let argc = args.length();
-    let mut call_args = Vec::with_capacity(argc.max(0) as usize);
-    for i in 0..argc {
-        call_args.push(unwrap_val(scope, ms, args.get(i)));
-    }
-    if let Some(r) = method_fn.call(scope, real_doc.into(), &call_args) {
-        rv.set(ops::maybe_wrap_element(scope, global, ms, w, r));
-    }
-});
-
-webidl_cb!(fn cb_doc_proxy_get(scope, global, args, mut rv) -> Option<()> {
-    let (ms, w) = unpack_ms_w(scope, args.data())?;
-    let real_doc = idx_obj(scope, ms, MS_REAL_DOC)?;
-    let t = as_obj(args.get(0))?;
-    let p = args.get(1);
-    if has_own(scope, t, p) {
-        if let Some(v) = t.get(scope, p) {
-            rv.set(v);
-        }
-        return None;
-    }
-    let v = real_doc.get(scope, p)?;
-    // Skip undetectable callable host objects like `document.all` (`typeof === "undefined"`).
-    let fn_ty = super::v8_util::istr(scope, b"function");
-    if v.type_of(scope).strict_equals(fn_ty.into()) {
-        if let Some(method_fn) = as_fn(v) {
-            let mctx = v8::Array::new_with_elements(
-                scope,
-                &[ms.into(), w.into(), real_doc.into(), method_fn.into()],
-            );
-            if let Some(f) = make_native_fn(scope, cb_doc_method_call, "", 0, Some(mctx.into())) {
-                rv.set(f.into());
-            }
-            return None;
-        }
-    }
-    rv.set(ops::maybe_wrap_element(scope, global, ms, w, v));
-});
-
-webidl_cb!(fn cb_doc_proxy_set(scope, args, mut rv) -> Option<()> {
-    let (ms, _) = unpack_ms_w(scope, args.data())?;
-    let real_doc = idx_obj(scope, ms, MS_REAL_DOC)?;
-    let p = args.get(1);
-    let uv = unwrap_val(scope, ms, args.get(2));
-    real_doc.set(scope, p, uv)?;
-    rv.set_bool(true);
-});
-
-fn create_world_document<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    ms: Local<'s, v8::Array>,
-    w: Local<'s, v8::Array>,
-) -> Option<Local<'s, v8::Value>> {
-    if let Some(existing) = w.get_index(scope, W_DOC).filter(|v| !v.is_null()) {
-        return Some(existing);
-    }
-    let real_doc = idx_obj(scope, ms, MS_REAL_DOC)?;
-    let proto = real_doc
-        .get_prototype(scope)
-        .unwrap_or_else(|| v8::null(scope).into());
-    let target = obj_with_proto(scope, proto);
-    let ctx = v8::Array::new_with_elements(scope, &[ms.into(), w.into()]);
-    let handler = v8::Object::new(scope);
-    super::dispatch::mark_membrane_proxy_handler(scope, handler, real_doc);
-    if let Some(f) = make_native_fn(scope, cb_doc_proxy_get, "get", 2, Some(ctx.into())) {
-        set_prop(scope, handler, "get", f.into());
-    }
-    if let Some(f) = make_native_fn(scope, cb_doc_proxy_set, "set", 3, Some(ctx.into())) {
-        set_prop(scope, handler, "set", f.into());
-    }
-    let proxy = v8::Proxy::new(scope, target, handler)?;
-    record_wrapper(scope, ms, w, real_doc, proxy.into());
-    w.set_index(scope, W_DOC, proxy.into());
-    Some(proxy.into())
-}
-
-// ============================================================================
 // Top-level `__diting_iso_worlds` backing Proxy & lazy membrane init
 // ============================================================================
 
@@ -1078,18 +937,38 @@ webidl_cb!(fn cb_backing_proxy_set(scope, global, args, mut rv) {
     let id = args.get(1);
     let iso_proxy_val = args.get(2);
     let _ = t.set(scope, id, iso_proxy_val);
-    if is_non_fn_obj(iso_proxy_val) {
+    if dom::is_wrappable_obj(scope, iso_proxy_val) {
         if let Some(iso_proxy) = as_obj(iso_proxy_val) {
             if let Some(w) = get_world(scope, ms, id) {
+                // Capture per-frame host window from `protoProxy`'s target bag
+                // so child iframe isolated worlds wrap their OWN document,
+                // history, and navigation rather than the top frame's.
+                let host_win = Local::<v8::Proxy>::try_from(iso_proxy)
+                    .ok()
+                    .and_then(|p| as_obj(p.get_target(scope)))
+                    .and_then(|bag| prop_obj(scope, bag, "__hostWin"))
+                    .unwrap_or(global);
+                let is_child = !host_win.strict_equals(global.into());
+                w.set_index(scope, W_HOST_WIN, host_win.into());
+                if is_child {
+                    let nl: Local<v8::Value> = v8::null(scope).into();
+                    let cdoc = get_prop(scope, host_win, "document").unwrap_or(nl);
+                    let chist = get_prop(scope, host_win, "history").unwrap_or(nl);
+                    let cnav = get_prop(scope, host_win, "navigation").unwrap_or(nl);
+                    w.set_index(scope, W_REAL_DOC, cdoc);
+                    w.set_index(scope, W_REAL_HIST, chist);
+                    w.set_index(scope, W_REAL_NAV, cnav);
+                }
                 if let Some(nav) = ops::create_world_nav(scope, global, ms, w) {
                     set_prop(scope, iso_proxy, "navigation", nav);
                 }
-                if let Some(hist) = create_world_history(scope, global, ms, w) {
+                if let Some(hist) = doc::create_world_history(scope, global, ms, w) {
                     set_prop(scope, iso_proxy, "history", hist);
                 }
-                if let Some(doc) = create_world_document(scope, ms, w) {
-                    set_prop(scope, iso_proxy, "document", doc);
+                if let Some(doc_v) = doc::create_world_document(scope, ms, w) {
+                    set_prop(scope, iso_proxy, "document", doc_v);
                 }
+                dom::install_world_win_methods_and_ctors(scope, global, ms, w, iso_proxy);
             }
         }
     }
@@ -1131,6 +1010,18 @@ fn init_membrane<'s>(
     );
     let ip = iterator_prototype(scope);
     set_slot_opt(scope, ms, MS_ITER_PROTO, ip);
+    let clean_protos = priv_get_obj(scope, global, b"diting#g:cdpIsoCleanProtos").map(Into::into);
+    set_slot_opt(scope, ms, MS_CLEAN_PROTOS, clean_protos);
+    if let Some(ldesc) = priv_get_obj(scope, global, b"diting#g:docLocDesc") {
+        set_slot_prop(scope, ms, MS_ORIG_DOC_LOC_GET, Some(ldesc), "get");
+        set_slot_prop(scope, ms, MS_ORIG_DOC_LOC_SET, Some(ldesc), "set");
+    }
+    let clean_win = priv_get_obj(scope, global, b"diting#g:cdpIsoCleanWin");
+    let orig_mo = clean_win
+        .and_then(|cw| prop_obj(scope, cw, "MutationObserver"))
+        .and_then(|d| get_prop(scope, d, "value"))
+        .or_else(|| get_prop(scope, global, "MutationObserver"));
+    set_slot_opt(scope, ms, MS_ORIG_MO_CTOR, orig_mo);
 
     for (iface, slots) in [
         (
@@ -1244,6 +1135,8 @@ fn init_membrane<'s>(
     let set_fn = make_native_fn(scope, cb_backing_proxy_set, "set", 3, Some(ms.into()))?;
     set_prop(scope, handler, "set", set_fn.into());
     let proxy = v8::Proxy::new(scope, backing, handler)?;
+    let ms_sym = priv_sym(scope, "diting#iso_membrane_state");
+    let _ = global.set_private(scope, ms_sym, ms.into());
     Some(proxy.into())
 }
 
@@ -1284,6 +1177,79 @@ webidl_cb!(fn cb_iso_worlds_set(scope, global, args) {
     let sym = priv_sym(scope, "diting#iso_worlds_proxy");
     let _ = global.set_private(scope, sym, args.get(0));
 });
+
+webidl_cb!(pub(crate) fn cb_cdp_wrap_for_iso_world(scope, global, args, mut rv) {
+    let world_id = args.get(0);
+    let val = args.get(1);
+    if !diting_runtime::vm::is_cdp_bridge_privileged() {
+        rv.set(val);
+        return;
+    }
+    let ms_sym = priv_sym(scope, "diting#iso_membrane_state");
+    let ms = global
+        .get_private(scope, ms_sym)
+        .and_then(as_arr)
+        .or_else(|| {
+            let _ = init_membrane(scope, global);
+            global.get_private(scope, ms_sym).and_then(as_arr)
+        });
+    if let Some(ms) = ms {
+        if let Some(w) = get_world(scope, ms, world_id) {
+            let wrapped = dom::maybe_wrap_dom_value(scope, global, ms, w, val);
+            rv.set(wrapped);
+            return;
+        }
+    }
+    rv.set(val);
+});
+
+/// Record `iso_proxy` (the isolated world's `JSGlobalProxy`) on world `world_id`
+/// so `document.defaultView` and `window` event listeners wrap `host_win` -> `iso_proxy`.
+pub(crate) fn set_world_iso_win(
+    scope: &mut v8::PinScope<'_, '_>,
+    main_global: Local<'_, v8::Object>,
+    world_id: i64,
+    iso_proxy: Local<'_, v8::Object>,
+) {
+    let ms_sym = priv_sym(scope, "diting#iso_membrane_state");
+    let Some(ms) = main_global.get_private(scope, ms_sym).and_then(as_arr) else {
+        return;
+    };
+    let wid_v: Local<v8::Value> = v8::Number::new(scope, world_id as f64).into();
+    if let Some(w) = get_world(scope, ms, wid_v) {
+        w.set_index(scope, W_ISO_WIN, iso_proxy.into());
+    }
+}
+
+/// Wrap `val` into the isolated world identified by `pair = [ms, w]`.
+pub(crate) fn wrap_for_world_pair_arr<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    pair: Local<'_, v8::Array>,
+    val: Local<'s, v8::Value>,
+) -> Local<'s, v8::Value> {
+    let Some(ms) = idx_arr(scope, pair, 0) else {
+        return val;
+    };
+    let Some(w) = idx_arr(scope, pair, 1) else {
+        return val;
+    };
+    dom::maybe_wrap_dom_value(scope, global, ms, w, val)
+}
+
+/// If `receiver` is a world-membrane Proxy (e.g. `Document.prototype.querySelector.call(isoDoc, ...)`),
+/// wrap `val` back into `receiver`'s isolated world; otherwise return `val` unchanged.
+pub(crate) fn wrap_if_receiver_is_membrane<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    receiver: Local<'_, v8::Object>,
+    val: Local<'s, v8::Value>,
+) -> Local<'s, v8::Value> {
+    let Some(pair) = super::dispatch::membrane_world_of(scope, receiver) else {
+        return val;
+    };
+    wrap_for_world_pair_arr(scope, global, pair, val)
+}
 
 pub(crate) fn install_world_membrane(
     scope: &mut v8::PinScope<'_, '_>,

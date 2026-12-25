@@ -277,7 +277,7 @@ fn get_or_create_live_table_collection<'s>(
         let f = mk_fn(scope, cb_table_method, tname, arity, d);
         set_prop(scope, handler, tname, f.into());
     }
-    let proxy = v8::Proxy::new(scope, target, handler)?;
+    let proxy = crate::webidl::core::dispatch::new_platform_proxy(scope, target, handler)?;
     let proxy_v: Local<v8::Value> = proxy.into();
     let _ = owner.set_private(scope, pk, proxy_v);
     Some(proxy_v)

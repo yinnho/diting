@@ -779,16 +779,15 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
             }
             if let Some(root) = prop_obj(scope, this, "_root") {
                 let sel = v8_str(scope, "[id]");
-                let id_k = v8_str(scope, "id");
                 if let Some(list) =
                     call_method(scope, root, "querySelectorAll", &[sel.into()]).and_then(as_obj)
                 {
                     let len = prop_u32(scope, list, "length").unwrap_or(0);
                     for i in 0..len {
                         if let Some(el) = idx_obj(scope, list, i) {
-                            if call_method(scope, el, "getAttribute", &[id_k.into()])
-                                .filter(|v| v.is_string())
-                                .is_some_and(|v| v.to_rust_string_lossy(scope) == id)
+                            if crate::webidl::svg::svg_values::el_get_attr(scope, el, "id")
+                                .as_deref()
+                                == Some(id.as_str())
                             {
                                 reproto_iframe_template(scope, this, el);
                                 rv.set(el.into());
@@ -1371,6 +1370,11 @@ pub(crate) fn install_iframe_doc_and_xo<'s>(
     // Remove global binding so only hidden export exposes it (build_iface puts it on global)
     let cname = v8_str(scope, "_IframeDocument");
     let _ = global.delete(scope, cname.into());
+    // Delete the synthetic `"_IframeDocument"` `[Symbol.toStringTag]` so
+    // `Object.prototype.toString.call(iframe.contentDocument)` inherits
+    // `"[object HTMLDocument]"` from `HTMLDocument.prototype` (matches Chrome).
+    let tag_sym = v8::Symbol::get_to_string_tag(scope);
+    let _ = proto.delete(scope, tag_sym.into());
 
     let obj_ctor = prop_obj(scope, global, "Object");
     if let Some(oc) = obj_ctor {

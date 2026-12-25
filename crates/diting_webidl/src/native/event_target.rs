@@ -152,19 +152,33 @@ pub(super) fn receiver<'a>(
     if this.is_undefined() || this.is_null() {
         return Some(scope.get_current_context().global(scope));
     }
-    let obj = Local::<v8::Object>::try_from(this).ok()?;
+    let orig = Local::<v8::Object>::try_from(this).ok()?;
     let global = scope.get_current_context().global(scope);
-    if let Some(win) = crate::webidl::iframe::iframe_context::win_for_child_global(scope, obj) {
+    if orig.is_proxy()
+        && crate::webidl::iframe::iframe_proxy::is_same_origin_window_proxy(scope, global, orig)
+    {
+        return Some(orig);
+    }
+    let raw = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, orig)?;
+    // Preserve host platform Proxies (such as HTMLFormElement's named-access proxy)
+    // as the returned EventTarget receiver so `ev.target === form` holds, while
+    // unwrapping isolated-world membrane Proxies to their backing host target.
+    let ret = if crate::webidl::core::dispatch::membrane_world_of(scope, orig).is_some() {
+        raw
+    } else {
+        orig
+    };
+    if let Some(win) = crate::webidl::iframe::iframe_context::win_for_child_global(scope, raw) {
         return Some(
             crate::webidl::iframe::iframe_proxy::event_target_for_iframe_win(scope, global, win),
         );
     }
     let key = private(scope, "diting#et-proto");
     let et_proto = global.get_private(scope, key)?;
-    let mut cur = obj.get_prototype(scope);
+    let mut cur = raw.get_prototype(scope);
     while let Some(p) = cur {
         if p.strict_equals(et_proto) {
-            return Some(obj);
+            return Some(ret);
         }
         cur = Local::<v8::Object>::try_from(p)
             .ok()
@@ -172,33 +186,8 @@ pub(super) fn receiver<'a>(
     }
     // The global object itself has window's prototype chain through a proxy;
     // accept it explicitly.
-    if obj.strict_equals(global.into()) {
-        return Some(obj);
-    }
-    // JSProxies (form elements ride the named-access proxy): the C++
-    // get_prototype answers null for them — the [[Prototype]] lives on the
-    // target behind the trap. Pierce with the JS-level Object.getPrototypeOf,
-    // captured at install so a page overwrite cannot redirect the check.
-    let okey = private(scope, "diting#object");
-    let object = global
-        .get_private(scope, okey)
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    let gk = s(scope, "getPrototypeOf");
-    let gop = object
-        .get(scope, gk.into())
-        .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
-    let u = v8::undefined(scope);
-    let mut cur = gop.call(scope, u.into(), &[this]);
-    for _ in 0..64 {
-        let p = cur?;
-        if p.is_null() || p.is_undefined() {
-            break;
-        }
-        if p.strict_equals(et_proto) {
-            return Some(obj);
-        }
-        let po = Local::<v8::Object>::try_from(p).ok()?;
-        cur = gop.call(scope, u.into(), &[po.into()]);
+    if raw.strict_equals(global.into()) {
+        return Some(ret);
     }
     None
 }
@@ -215,7 +204,10 @@ pub(super) const E_WORLD: u32 = 6;
 pub(super) const E_ON_PROP: u32 = 7;
 
 pub(super) fn current_iso_world(scope: &mut v8::PinScope<'_, '_>) -> i32 {
-    let global = scope.get_current_context().global(scope);
+    let cur_global = scope.get_current_context().global(scope);
+    let global =
+        crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, cur_global)
+            .unwrap_or(cur_global);
     let k = s(scope, "__diting_current_iso_world");
     global
         .get(scope, k.into())
@@ -283,6 +275,8 @@ pub(super) fn store<'a>(
     target: Local<'a, v8::Object>,
     create: bool,
 ) -> Option<Local<'a, v8::Object>> {
+    let target =
+        crate::webidl::core::dispatch::unwrap_platform_proxy(scope, target).unwrap_or(target);
     let target = if let Some(win) =
         crate::webidl::iframe::iframe_context::win_for_child_global(scope, target)
     {

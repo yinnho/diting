@@ -20,6 +20,7 @@ use crate::webidl::finalize::finalize_window::{make_native_fn, read_patch_slot};
 use v8::Local;
 
 const PRIV_WIN_PROXY_EL: &[u8] = b"diting#winProxyEl";
+const PRIV_WIN_PROXY_HOLDER: &[u8] = b"diting#winProxyHolder";
 
 fn live_win_from_holder<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -68,6 +69,28 @@ fn holder_is_same_origin(
         Some(caller_win),
         Some(target_win),
     )
+}
+
+pub(crate) fn is_same_origin_window_proxy(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    proxy: Local<'_, v8::Object>,
+) -> bool {
+    let Ok(p) = Local::<v8::Proxy>::try_from(proxy) else {
+        return false;
+    };
+    if p.is_revoked() {
+        return false;
+    }
+    let Some(target) = as_obj(p.get_target(scope)) else {
+        return false;
+    };
+    let Some(holder) =
+        crate::webidl::core::v8_util::priv_get_arr(scope, target, PRIV_WIN_PROXY_HOLDER)
+    else {
+        return false;
+    };
+    holder_is_same_origin(scope, global, holder)
 }
 
 pub(crate) fn unwrap_window_proxy_el<'s>(
@@ -875,6 +898,7 @@ pub(crate) fn ensure_xo_window_proxy<'s>(
         set_prop(scope, win_handler, "ownKeys", ok_fn.into());
     }
     let dummy_target = v8::Object::new(scope);
+    priv_set(scope, dummy_target, PRIV_WIN_PROXY_HOLDER, holder.into());
     let proxy = v8::Proxy::new(scope, dummy_target, win_handler)?;
     holder.set_index(scope, 0, proxy.into());
     if let Some(el) = el {

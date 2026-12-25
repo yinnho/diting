@@ -3,6 +3,7 @@
 pub(crate) mod iframe_context;
 pub(crate) mod iframe_doc;
 mod iframe_html;
+pub(crate) mod iframe_isolated;
 pub(crate) mod iframe_module;
 pub(crate) mod iframe_nav;
 pub(crate) mod iframe_nav_api;

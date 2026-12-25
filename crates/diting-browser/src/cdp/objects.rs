@@ -147,3 +147,31 @@ pub(super) fn record_object_tracking(
         page.object_worlds.insert(oid.to_string(), wid);
     }
 }
+
+/// Record tracking metadata for a `Runtime.evaluate` / `Runtime.callFunctionOn` result.
+pub(super) async fn track_result_object(
+    hub: &super::SharedHub,
+    session: &str,
+    params: &serde_json::Value,
+    child_frame: Option<&str>,
+    iso_wid: Option<i64>,
+    value: &serde_json::Value,
+    field: &str,
+) {
+    let Some(oid) = value
+        .get(field)
+        .and_then(|r| r.get("objectId"))
+        .and_then(serde_json::Value::as_str)
+    else {
+        return;
+    };
+    let group = params
+        .get("objectGroup")
+        .and_then(serde_json::Value::as_str);
+    if group.is_some() || child_frame.is_some() || iso_wid.is_some() {
+        let mut hub = hub.lock().await;
+        if let Ok(page) = super::page_of_mut(&mut hub, session) {
+            record_object_tracking(page, session, group, child_frame, iso_wid, oid);
+        }
+    }
+}

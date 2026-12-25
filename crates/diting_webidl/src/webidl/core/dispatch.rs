@@ -177,8 +177,73 @@ pub(crate) fn mark_membrane_proxy_handler(
     }
 }
 
+#[inline]
+fn membrane_world_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
+    let k = v8::String::new_from_utf8(
+        scope,
+        b"diting#membraneWorld",
+        v8::NewStringType::Internalized,
+    )
+    .unwrap();
+    v8::Private::for_api(scope, Some(k))
+}
+
+/// Attach `[ms, w]` world-membrane metadata to a membrane proxy's `handler` so
+/// native prototype methods called via `Document.prototype.querySelector.call(isoDoc, ...)`
+/// can wrap their returned DOM values back into the receiver's isolated world.
+#[inline]
+pub fn mark_membrane_world(
+    scope: &mut v8::PinScope<'_, '_>,
+    handler: Local<'_, v8::Object>,
+    world_pair: Local<'_, v8::Value>,
+) {
+    if !handler.is_proxy() {
+        let key = membrane_world_priv_key(scope);
+        let _ = handler.set_private(scope, key, world_pair);
+    }
+}
+
+/// If `obj` is a membrane proxy with recorded world metadata, return `[ms, w]`.
+#[inline]
+pub fn membrane_world_of<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Array>> {
+    if !obj.is_proxy() {
+        return None;
+    }
+    let proxy = Local::<v8::Proxy>::try_from(obj).ok()?;
+    if proxy.is_revoked() {
+        return None;
+    }
+    let handler = as_obj(proxy.get_handler(scope))?;
+    if handler.is_proxy() {
+        return None;
+    }
+    let key = membrane_world_priv_key(scope);
+    handler
+        .get_private(scope, key)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+}
+
+/// Mark a non-Proxy isolated-world membrane wrapper object (such as `File`,
+/// `Blob`, `FormData`, `AbortSignal`, `Navigation`, `NavigationHistoryEntry`)
+/// with its native backing object so `unwrap_platform_proxy` unwraps it in O(1).
+#[inline]
+pub fn mark_membrane_object_backing(
+    scope: &mut v8::PinScope<'_, '_>,
+    wrapper: Local<'_, v8::Object>,
+    backing: Local<'_, v8::Object>,
+) {
+    if !wrapper.is_proxy() {
+        let key = platform_proxy_priv_key(scope);
+        let _ = wrapper.set_private(scope, key, backing.into());
+    }
+}
+
 /// Resolve a JS object to its native WebIDL backing object:
-/// - Ordinary (non-Proxy) objects return `Some(obj)`.
+/// - Ordinary (non-Proxy) objects unwrap any `mark_membrane_object_backing`
+///   slot and otherwise return `Some(obj)`.
 /// - Diting-owned platform Proxies unwrap to their underlying target without
 ///   invoking JS traps.
 /// - Diting-owned isolated-world membrane Proxies unwrap to their private
@@ -193,28 +258,39 @@ pub fn unwrap_platform_proxy<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     let mut obj = Local::new(scope, obj);
     let mut hops = 0u8;
-    while obj.is_proxy() {
-        if hops >= 3 {
+    loop {
+        if hops >= 4 {
             return None;
         }
-        hops += 1;
-        let proxy = Local::<v8::Proxy>::try_from(obj).ok()?;
-        if proxy.is_revoked() {
-            return None;
-        }
-        let handler = as_obj(proxy.get_handler(scope))?;
-        if handler.is_proxy() {
-            return None;
+        if obj.is_proxy() {
+            hops += 1;
+            let proxy = Local::<v8::Proxy>::try_from(obj).ok()?;
+            if proxy.is_revoked() {
+                return None;
+            }
+            let handler = as_obj(proxy.get_handler(scope))?;
+            if handler.is_proxy() {
+                return None;
+            }
+            let key = platform_proxy_priv_key(scope);
+            let priv_val = handler.get_private(scope, key)?;
+            if priv_val.is_boolean() && priv_val.boolean_value(scope) {
+                obj = as_obj(proxy.get_target(scope))?;
+            } else {
+                obj = as_obj(priv_val)?;
+            }
+            continue;
         }
         let key = platform_proxy_priv_key(scope);
-        let priv_val = handler.get_private(scope, key)?;
-        if priv_val.is_boolean() && priv_val.boolean_value(scope) {
-            obj = as_obj(proxy.get_target(scope))?;
-        } else {
-            obj = as_obj(priv_val)?;
+        if let Some(backing) = obj.get_private(scope, key).and_then(as_obj) {
+            if !backing.strict_equals(obj.into()) {
+                hops += 1;
+                obj = backing;
+                continue;
+            }
         }
+        return Some(obj);
     }
-    Some(obj)
 }
 
 #[inline]

@@ -14,18 +14,76 @@ use crate::session::{send_command, SessionCommand};
 /// `window.close()` signal the CDP hub via the hidden `CDP_EVENT_PREFIX` channel.
 pub(super) const POPUP_HOOK_JS: &str = r#"(function(){
 if (globalThis.__diting_popup_hooked) return;
-globalThis.__diting_popup_hooked = true;
 try {
-  var _b = new Set(Object.getOwnPropertyNames(globalThis));
+  var _b = new Set();
+  var _cw = Object.create(null);
+  var _addClean = function(obj) {
+    if (!obj) return;
+    var ks = Object.getOwnPropertyNames(obj);
+    for (var i = 0; i < ks.length; i++) {
+      var k = ks[i];
+      if (k.indexOf('__diting') === 0) continue;
+      _b.add(k);
+      if (!Object.prototype.hasOwnProperty.call(_cw, k)) {
+        var d = Object.getOwnPropertyDescriptor(obj, k);
+        if (d) {
+          if (d.get || d.set) {
+            _cw[k] = { get: d.get, set: d.set, enumerable: !!d.enumerable };
+          } else if (typeof d.value === 'function') {
+            _cw[k] = { value: d.value, enumerable: !!d.enumerable };
+          } else if (d.value !== null && typeof d.value === 'object' && k !== 'opener') {
+            _cw[k] = { value: d.value, enumerable: !!d.enumerable };
+          }
+        }
+      }
+    }
+  };
+  _addClean(globalThis);
   if (typeof Window === 'function' && Window.prototype) {
-    Object.getOwnPropertyNames(Window.prototype).forEach(function(k){ _b.add(k); });
+    _addClean(Window.prototype);
   }
   if (typeof EventTarget === 'function' && EventTarget.prototype) {
-    Object.getOwnPropertyNames(EventTarget.prototype).forEach(function(k){ _b.add(k); });
+    _addClean(EventTarget.prototype);
   }
   ['undefined','NaN','Infinity','eval','window','self','globalThis'].forEach(function(k){ _b.add(k); });
-  globalThis.__diting_builtins = _b;
+  if (globalThis.__diting_cdp) {
+    globalThis.__diting_cdp.isoBuiltins = _b;
+    globalThis.__diting_cdp.isoCleanWin = _cw;
+    var _cp = new WeakMap();
+    var _snapProto = function(p) {
+      if (!p || typeof p !== 'object' || p === Object.prototype || _cp.has(p)) return;
+      var m = Object.create(null);
+      var pks = Object.getOwnPropertyNames(p);
+      for (var j = 0; j < pks.length; j++) {
+        var pk = pks[j];
+        var pd = Object.getOwnPropertyDescriptor(p, pk);
+        if (pd) m[pk] = pd;
+      }
+      var psyms = Object.getOwnPropertySymbols(p);
+      for (var j = 0; j < psyms.length; j++) {
+        var ps = psyms[j];
+        var pd2 = Object.getOwnPropertyDescriptor(p, ps);
+        if (pd2) m[ps] = pd2;
+      }
+      _cp.set(p, m);
+    };
+    _b.forEach(function(k) {
+      var cd = _cw[k];
+      var fn = cd && cd.value;
+      if (typeof fn === 'function' && fn.prototype) {
+        var cur = fn.prototype;
+        for (var depth = 0; depth < 12 && cur && cur !== Object.prototype; depth++) {
+          _snapProto(cur);
+          cur = Object.getPrototypeOf(cur);
+        }
+      }
+    });
+    globalThis.__diting_cdp.isoCleanProtos = _cp;
+  } else {
+    globalThis.__diting_builtins = _b;
+  }
 } catch (e) {}
+globalThis.__diting_popup_hooked = true;
 var _send = (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.mintEventJsonEmitter === 'function')
   ? globalThis.__diting_cdp.mintEventJsonEmitter()
   : function() {};

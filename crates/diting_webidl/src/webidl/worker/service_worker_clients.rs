@@ -76,26 +76,29 @@ webidl_cb!(fn cb_iframe_nav_proxy_get(scope, global, args, mut rv) -> Option<()>
         "get",
         &[top_nav.into(), prop, top_nav.into()],
     )?;
-    if let Some(f) = as_fn(val) {
-        let mpack = v8::Array::new(scope, 3);
-        let _ = mpack.set_index(scope, 0, f.into());
-        let _ = mpack.set_index(scope, 1, top_nav.into());
-        let _ = mpack.set_index(scope, 2, iwin);
-        let fname = if prop.is_string() {
-            prop.to_rust_string_lossy(scope)
-        } else {
-            String::new()
-        };
-        let wrapped = mk_fn(scope, cb_iframe_nav_method_proxy, &fname, 0, mpack.into());
-        rv.set(wrapped.into());
-        return None;
+    let fn_ty = crate::webidl::core::v8_util::istr(scope, b"function");
+    if val.is_function() && val.type_of(scope).strict_equals(fn_ty.into()) {
+        if let Some(f) = as_fn(val) {
+            let mpack = v8::Array::new(scope, 3);
+            let _ = mpack.set_index(scope, 0, f.into());
+            let _ = mpack.set_index(scope, 1, top_nav.into());
+            let _ = mpack.set_index(scope, 2, iwin);
+            let fname = if prop.is_string() {
+                prop.to_rust_string_lossy(scope)
+            } else {
+                String::new()
+            };
+            let wrapped = mk_fn(scope, cb_iframe_nav_method_proxy, &fname, 0, mpack.into());
+            rv.set(wrapped.into());
+            return None;
+        }
     }
     rv.set(val);
 });
 
 fn make_iframe_navigator_proxy<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    top_nav: Local<'_, v8::Object>,
+    top_nav: Local<'s, v8::Object>,
     swc: Local<'_, v8::Object>,
     iwin: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
@@ -106,7 +109,7 @@ fn make_iframe_navigator_proxy<'s>(
     let traps = v8::Object::new(scope);
     let get_f = mk_fn(scope, cb_iframe_nav_proxy_get, "get", 3, pack.into());
     set_prop(scope, traps, "get", get_f.into());
-    v8::Proxy::new(scope, top_nav, traps).map(Into::into)
+    crate::webidl::core::dispatch::new_platform_proxy(scope, top_nav, traps).map(Into::into)
 }
 
 fn ensure_sw_iframe_clients<'s>(

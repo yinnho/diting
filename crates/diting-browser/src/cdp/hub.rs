@@ -53,7 +53,11 @@ pub(super) async fn handle_page_registry_op(
         let world_name = params::optional_string(params, "worldName")?
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let (local_id, engine_id, is_world_script) = {
+        let (local_id, engine_id, run_world_now): (
+            String,
+            String,
+            Option<super::frames::IsoWorldExec>,
+        ) = {
             let mut guard = hub.lock().await;
             if let Ok(page) = page_of_mut(&mut guard, session) {
                 let existing_count = page.init_scripts.len() + page.init_worlds.len();
@@ -80,7 +84,7 @@ pub(super) async fn handle_page_registry_op(
             let lid = slot.next_init_script_id.to_string();
             slot.next_init_script_id += 1;
             let eid = format!("{session}:{lid}");
-            let is_world = world_name.is_some();
+            let mut run_world_now = None;
             if let Ok(page) = page_of_mut(&mut guard, session) {
                 if let Some(wn) = world_name {
                     page.init_worlds
@@ -89,9 +93,43 @@ pub(super) async fn handle_page_registry_op(
                         page.init_world_scripts.push((
                             session.to_string(),
                             lid.clone(),
-                            wn,
+                            wn.clone(),
                             source.to_string(),
                         ));
+                        if run_immediately {
+                            let wid = if let Some(w) = page.worlds.iter().find(|w| {
+                                w.frame_id.is_none()
+                                    && w.name.as_deref() == Some(wn.as_str())
+                                    && w.owner_session.as_deref() == Some(session)
+                            }) {
+                                w.id
+                            } else {
+                                let id = page.next_ctx;
+                                page.next_ctx += 1;
+                                page.worlds.push(World {
+                                    id,
+                                    name: Some(wn.clone()),
+                                    frame_id: None,
+                                    owner_session: Some(session.to_string()),
+                                });
+                                id
+                            };
+                            run_world_now = Some(super::frames::IsoWorldExec {
+                                id: wid,
+                                scripts: vec![(format!("{session}:{lid}"), source.to_string())],
+                                bindings: page
+                                    .bindings
+                                    .iter()
+                                    .filter_map(|(bname, (cid, bwn))| {
+                                        let m_id = cid.is_some_and(|id| id == wid);
+                                        let m_wn =
+                                            cid.is_none() && bwn.as_deref() == Some(wn.as_str());
+                                        (m_id || m_wn).then(|| bname.clone())
+                                    })
+                                    .collect(),
+                                nonce: page.binding_nonce.clone(),
+                            });
+                        }
                     }
                 } else if !source.is_empty() {
                     page.init_scripts.push((
@@ -102,9 +140,22 @@ pub(super) async fn handle_page_registry_op(
                     ));
                 }
             }
-            (lid, eid, is_world)
+            (lid, eid, run_world_now)
         };
-        if !is_world_script {
+        if let Some(iso_exec) = run_world_now {
+            let script = super::frames::wrap_eval_for_isolated_world(None, &iso_exec, "undefined");
+            let _ = send_command(engine, |reply| SessionCommand::EvalRemotePrivileged {
+                script,
+                await_promise: false,
+                return_by_value: true,
+                timeout_ms: None,
+                reply,
+            })
+            .await;
+        } else if params::optional_string(params, "worldName")?
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
             let unique_source = format!("{source}\n//# diting-init-id={engine_id}");
             send_command(engine, |reply| SessionCommand::Page {
                 op: PageOp::AddInitScript {
@@ -138,19 +189,6 @@ pub(super) async fn handle_page_registry_op(
                     .retain(|(owner, lid, _, _)| !(owner == session && lid == ident));
                 page.init_worlds.len() < before || page.init_world_scripts.len() < before_s
             };
-            let still_has_scripts = page
-                .init_scripts
-                .iter()
-                .any(|(owner, _, _, _)| owner == session)
-                || page
-                    .init_worlds
-                    .iter()
-                    .any(|(owner, _, _)| owner == session);
-            if !still_has_scripts {
-                if let Some(slot) = guard.sessions.get_mut(session) {
-                    slot.next_init_script_id = 1;
-                }
-            }
             (found_eng, had_world)
         };
         if found_eng.is_none() && !had_world {
@@ -456,6 +494,7 @@ pub(super) struct PageSlot {
     pub(super) binding_nonce: String,
 }
 
+#[derive(Clone)]
 pub(super) struct World {
     pub(super) id: i64,
     /// `None` is the default main world. `Some` is an isolated world name.

@@ -815,7 +815,9 @@ pub(crate) fn get_or_create_adopted_proxy<'s>(
         let f = mk_fn(scope, cb_adopted_proxy_trap, trap_name, 3, ctx.into());
         set_prop(scope, handler, trap_name, f.into());
     }
-    if let Some(proxy) = v8::Proxy::new(scope, backing.into(), handler) {
+    if let Some(proxy) =
+        crate::webidl::core::dispatch::new_platform_proxy(scope, backing.into(), handler)
+    {
         install_hidden_val(scope, owner, "_adoptedProxy", proxy.into());
         proxy.into()
     } else {

@@ -185,6 +185,7 @@ pub(crate) fn is_main_document_fast(
     global: Local<'_, v8::Object>,
     doc: Local<'_, v8::Object>,
 ) -> bool {
+    let doc = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, doc).unwrap_or(doc);
     if let Some(cached) = cached_main_document(scope, global) {
         if cached.strict_equals(doc.into()) {
             return true;

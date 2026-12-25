@@ -333,7 +333,10 @@ webidl_cb!(fn cb_cdp_binding_call(scope, global, args) {
         return;
     };
     let payload = args.get(0).to_rust_string_lossy(scope);
-    let frame_id_json = get_prop(scope, global, "__diting_frame_id")
+    let frame_id_json = get_prop(scope, global, "__diting_current_win")
+        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .and_then(|w| get_prop(scope, w, "__diting_frame_id"))
+        .or_else(|| get_prop(scope, global, "__diting_frame_id"))
         .filter(|v| v.is_string())
         .map(|v| json_escape_str(&v.to_rust_string_lossy(scope)))
         .unwrap_or_else(|| "null".to_string());

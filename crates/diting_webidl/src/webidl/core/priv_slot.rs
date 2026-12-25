@@ -774,6 +774,14 @@ pub(crate) fn finalize_cdp_ns(scope: &mut v8::PinScope<'_, '_>, global: Local<'_
     cdp_ns_set_priv_accessor(scope, global, "cdpCargs", b"diting#g:cdpCargs");
     cdp_ns_set_priv_accessor(scope, global, "wdReg", b"diting#g:wdReg");
     cdp_ns_set_priv_accessor(scope, global, "paTable", b"diting#g:paTable");
+    cdp_ns_set_priv_accessor(scope, global, "isoBuiltins", b"diting#g:cdpIsoBuiltins");
+    cdp_ns_set_priv_accessor(scope, global, "isoCleanWin", b"diting#g:cdpIsoCleanWin");
+    cdp_ns_set_priv_accessor(
+        scope,
+        global,
+        "isoCleanProtos",
+        b"diting#g:cdpIsoCleanProtos",
+    );
     cdp_ns_set_write_once_priv_accessor(scope, global, "domInit", b"diting#g:cdpDomInit");
     for (name, len, cb) in [
         (
@@ -796,6 +804,16 @@ pub(crate) fn finalize_cdp_ns(scope: &mut v8::PinScope<'_, '_>, global: Local<'_
             "callIsolatedWorld",
             6,
             crate::webidl::iframe::iframe_context::cb_cdp_call_isolated_world,
+        ),
+        (
+            "disposeIsolatedWorld",
+            1,
+            crate::webidl::iframe::iframe_context::cb_cdp_dispose_isolated_world,
+        ),
+        (
+            "wrapForIsoWorld",
+            2,
+            crate::webidl::core::world_membrane::cb_cdp_wrap_for_iso_world,
         ),
         ("iframeHandles", 1, cb_cdp_iframe_handles),
         ("wrapNodeById", 1, cb_cdp_wrap_node_by_id),

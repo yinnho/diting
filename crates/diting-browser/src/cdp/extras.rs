@@ -417,26 +417,69 @@ pub(super) async fn handle(
                     return {{ result: result, internalProperties: internal }};\
                 }}"
             );
-            let (outcome, _pre, calls, write_nav) =
-                send_command(&engine, |reply| SessionCommand::CallOn {
-                    args: CallOnRequest {
-                        declaration,
-                        object_id: Some(object_id.to_string()),
-                        arguments: Vec::new(),
-                        by_value: true,
-                        await_promise: false,
-                        return_by_value: false,
-                        timeout_ms: None,
-                        receiver: Some(objects::handle_parts(object_id)),
-                        arg_ids: Vec::new(),
-                    },
-                    reply,
-                })
-                .await
-                .map_err(|err| engine_failure(session_msg(err)))?;
+            let (prop_frame, prop_iso, prop_child_inits) = {
+                let guard = hub.lock().await;
+                if let Ok(page) = page_of(&guard, session) {
+                    let pf = page.object_frames.get(object_id).cloned();
+                    let p_val = json!({ "objectId": object_id });
+                    let piso = super::frames::isolated_world_info(page, &p_val);
+                    let c_inits = if pf.is_some() && piso.is_none() {
+                        page.init_scripts
+                            .iter()
+                            .map(|(_, _, eid, src)| (eid.clone(), src.clone()))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    (pf, piso, c_inits)
+                } else {
+                    (None, None, Vec::new())
+                }
+            };
+            let prop_needs_bridge = prop_frame.is_some() || prop_iso.is_some();
+            let wrapped_decl = match (&prop_frame, &prop_iso) {
+                (cf, Some(iso)) => {
+                    super::frames::wrap_call_on_for_isolated_world(cf.as_deref(), iso, &declaration)
+                }
+                (Some(fid), None) => {
+                    super::frames::wrap_call_on_for_frame(fid, &declaration, &prop_child_inits)
+                }
+                (None, None) => declaration,
+            };
+            let (outcome, _pre, calls, write_nav) = send_command(&engine, |reply| {
+                let req = CallOnRequest {
+                    declaration: wrapped_decl,
+                    object_id: Some(object_id.to_string()),
+                    arguments: Vec::new(),
+                    by_value: true,
+                    await_promise: false,
+                    return_by_value: false,
+                    timeout_ms: None,
+                    receiver: Some(objects::handle_parts(object_id)),
+                    arg_ids: Vec::new(),
+                };
+                if prop_needs_bridge {
+                    SessionCommand::CallOnPrivileged { args: req, reply }
+                } else {
+                    SessionCommand::CallOn { args: req, reply }
+                }
+            })
+            .await
+            .map_err(|err| engine_failure(session_msg(err)))?;
             let mut val = value_of(&outcome).map_err(words)?;
+            let mut minted_oids: Vec<String> = Vec::new();
             if let Some(props) = val.get_mut("result").and_then(Value::as_array_mut) {
                 let mut minted = 0usize;
+                let sub_raw = "function(k){ var d = Object.getOwnPropertyDescriptor(this, k); return d && !('get' in d || 'set' in d) ? d.value : undefined; }";
+                let sub_decl = match (&prop_frame, &prop_iso) {
+                    (cf, Some(iso)) => {
+                        super::frames::wrap_call_on_for_isolated_world(cf.as_deref(), iso, sub_raw)
+                    }
+                    (Some(fid), None) => {
+                        super::frames::wrap_call_on_for_frame(fid, sub_raw, &prop_child_inits)
+                    }
+                    (None, None) => sub_raw.to_string(),
+                };
                 for prop in props.iter_mut() {
                     if minted >= 64 {
                         break;
@@ -451,22 +494,25 @@ pub(super) async fn handle(
                     });
                     if is_own && needs_id {
                         if let Some(key) = prop_name {
-                            if let Ok((sub_out, _, _, _)) =
-                                send_command(&engine, |reply| SessionCommand::CallOn {
-                                    args: CallOnRequest {
-                                        declaration: "function(k){ var d = Object.getOwnPropertyDescriptor(this, k); return d && !('get' in d || 'set' in d) ? d.value : undefined; }".to_string(),
-                                        object_id: Some(object_id.to_string()),
-                                        arguments: vec![json!({ "value": key })],
-                                        by_value: false,
-                                        await_promise: false,
-                                        return_by_value: false,
-                                        timeout_ms: Some(2_000),
-                                        receiver: Some(objects::handle_parts(object_id)),
-                                        arg_ids: vec![None],
-                                    },
-                                    reply,
-                                })
-                                .await
+                            if let Ok((sub_out, _, _, _)) = send_command(&engine, |reply| {
+                                let req = CallOnRequest {
+                                    declaration: sub_decl.clone(),
+                                    object_id: Some(object_id.to_string()),
+                                    arguments: vec![json!({ "value": key })],
+                                    by_value: false,
+                                    await_promise: false,
+                                    return_by_value: false,
+                                    timeout_ms: Some(2_000),
+                                    receiver: Some(objects::handle_parts(object_id)),
+                                    arg_ids: vec![None],
+                                };
+                                if prop_needs_bridge {
+                                    SessionCommand::CallOnPrivileged { args: req, reply }
+                                } else {
+                                    SessionCommand::CallOn { args: req, reply }
+                                }
+                            })
+                            .await
                             {
                                 if let Some(oid) = sub_out.info.object_id {
                                     if let Some(vobj) =
@@ -474,10 +520,27 @@ pub(super) async fn handle(
                                     {
                                         vobj.insert("objectId".to_string(), json!(oid));
                                     }
+                                    minted_oids.push(oid);
                                     minted += 1;
                                 }
                             }
                         }
+                    }
+                }
+            }
+            if !minted_oids.is_empty() && prop_needs_bridge {
+                let mut guard = hub.lock().await;
+                if let Ok(page) = page_of_mut(&mut guard, session) {
+                    let wid = prop_iso.as_ref().map(|i| i.id);
+                    for oid in &minted_oids {
+                        objects::record_object_tracking(
+                            page,
+                            session,
+                            None,
+                            prop_frame.as_deref(),
+                            wid,
+                            oid,
+                        );
                     }
                 }
             }
@@ -491,10 +554,18 @@ pub(super) async fn handle(
                 return Err(super::params::invalid("Invalid binding name"));
             }
             let ctx_id = optional_integer(params, "executionContextId")?;
-            let ctx_name = optional_string(params, "executionContextName")?.map(str::to_string);
+            let ctx_name = optional_string(params, "executionContextName")?
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let name_lit = serde_json::to_string(name).map_err(|e| Failure::from(e.to_string()))?;
             let ident = format!("__binding:{name}");
-            let (source, nonce_lit, iso_target): (String, String, Option<(i64, Option<String>)>) = {
+            enum BindMode {
+                Global(String),
+                MainOnly,
+                ChildFrame(String),
+                IsoWorlds(Vec<(i64, Option<String>)>),
+            }
+            let (nonce_lit, bind_mode): (String, BindMode) = {
                 let mut guard = hub.lock().await;
                 let page_nonce = page_of(&guard, session)
                     .map(|p| p.binding_nonce.clone())
@@ -510,29 +581,47 @@ pub(super) async fn handle(
                             "Runtime.addBinding: binding limit ({MAX_BINDINGS_PER_PAGE}) exceeded"
                         )));
                     }
+                    if let Some(cid) = ctx_id {
+                        if !page.worlds.iter().any(|w| w.id == cid) {
+                            return Err(Failure::from("Cannot find context with specified id"));
+                        }
+                    }
                 }
                 if let Some(slot) = guard.sessions.get_mut(session) {
                     slot.bindings.insert(name.to_string());
                 }
-                let iso_target = if let Ok(page) = page_of_mut(&mut guard, session) {
-                    let iso = ctx_id.and_then(|cid| {
-                        page.worlds.iter().find(|w| w.id == cid && w.name.is_some())
-                    });
-                    if let Some(w) = iso {
-                        let res = (w.id, w.frame_id.clone());
+                let mode = if let Ok(page) = page_of_mut(&mut guard, session) {
+                    if let Some(cid) = ctx_id {
+                        let w = page.worlds.iter().find(|w| w.id == cid).cloned();
+                        match w {
+                            Some(w) if w.name.is_some() => {
+                                page.bindings
+                                    .insert(name.to_string(), (Some(w.id), w.name.clone()));
+                                BindMode::IsoWorlds(vec![(w.id, w.frame_id)])
+                            }
+                            Some(w) if w.frame_id.is_some() => {
+                                page.bindings.insert(name.to_string(), (Some(w.id), None));
+                                BindMode::ChildFrame(w.frame_id.unwrap_or_default())
+                            }
+                            _ => {
+                                page.bindings.insert(name.to_string(), (Some(cid), None));
+                                BindMode::MainOnly
+                            }
+                        }
+                    } else if let Some(wn) = ctx_name {
+                        // World-name scoped binding: NEVER leak into main world
+                        // `globalThis` or global `init_scripts` / `__diting_bindings`.
                         page.bindings
-                            .insert(name.to_string(), (Some(w.id), w.name.clone()));
-                        Some(res)
+                            .insert(name.to_string(), (None, Some(wn.clone())));
+                        let targets: Vec<(i64, Option<String>)> = page
+                            .worlds
+                            .iter()
+                            .filter(|w| w.name.as_deref() == Some(wn.as_str()))
+                            .map(|w| (w.id, w.frame_id.clone()))
+                            .collect();
+                        BindMode::IsoWorlds(targets)
                     } else {
-                        let eff_name = ctx_name.or_else(|| {
-                            ctx_id.and_then(|cid| {
-                                page.worlds
-                                    .iter()
-                                    .find(|w| w.id == cid)
-                                    .and_then(|w| w.name.clone())
-                            })
-                        });
-                        page.bindings.insert(name.to_string(), (ctx_id, eff_name));
+                        page.bindings.insert(name.to_string(), (None, None));
                         page.init_scripts
                             .retain(|(_, _, eng_id, _)| eng_id != &ident);
                         page.init_scripts.push((
@@ -541,53 +630,98 @@ pub(super) async fn handle(
                             ident.clone(),
                             source.clone(),
                         ));
-                        None
+                        BindMode::Global(source)
                     }
                 } else {
-                    None
+                    BindMode::Global(source)
                 };
-                (source, nonce_lit, iso_target)
+                (nonce_lit, mode)
             };
-            if let Some((wid, frame_id_opt)) = iso_target {
-                let host_js = if let Some(ref fid) = frame_id_opt {
-                    let fid_lit = serde_json::to_string(fid).unwrap_or_else(|_| "\"\"".into());
-                    format!(
-                        "(function(){{ var __c = globalThis.__diting_cdp; var f = __c && __c.findIframeById && __c.findIframeById({fid_lit}); var h = f && __c.iframeHandles ? __c.iframeHandles(f, true) : null; return (h && h.win) || (f && f.contentWindow) || globalThis; }})()"
-                    )
-                } else {
-                    "globalThis".to_string()
-                };
-                let iso_js = format!(
-                    "(function(){{\
-                        {helper}\
-                        var __iso = __getIsoProto({wid}, {host_js});\
-                        var name = {name_lit};\
-                        var fn = (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.mintBinding === 'function')\
-                            ? globalThis.__diting_cdp.mintBinding(name, {nonce_lit})\
-                            : null;\
-                        if (typeof fn === 'function') __iso[name] = fn;\
-                    }})()",
-                    helper = super::frames::ISOLATED_WORLD_HELPER,
-                );
-                let _ = send_command(&engine, |reply| SessionCommand::EvalRemotePrivileged {
-                    script: iso_js,
-                    await_promise: false,
-                    return_by_value: true,
-                    timeout_ms: None,
-                    reply,
-                })
-                .await;
-            } else {
-                send_command(&engine, |reply| SessionCommand::Page {
-                    op: PageOp::AddInitScript {
-                        identifier: ident,
-                        source,
-                        run_immediately: true,
-                    },
-                    reply,
-                })
-                .await
-                .map_err(|err| engine_failure(session_msg(err)))?;
+            match bind_mode {
+                BindMode::IsoWorlds(targets) => {
+                    for (wid, frame_id_opt) in targets {
+                        let host_js = if let Some(ref fid) = frame_id_opt {
+                            let fid_lit =
+                                serde_json::to_string(fid).unwrap_or_else(|_| "\"\"".into());
+                            format!(
+                                "(function(){{ var __c = globalThis.__diting_cdp; var f = __c && __c.findIframeById && __c.findIframeById({fid_lit}); var h = f && __c.iframeHandles ? __c.iframeHandles(f, true) : null; return (h && h.win) || (f && f.contentWindow) || globalThis; }})()"
+                            )
+                        } else {
+                            "globalThis".to_string()
+                        };
+                        let iso_js = format!(
+                            "(function(){{\
+                                {helper}\
+                                var __iso = __getIsoProto({wid}, {host_js});\
+                                var name = {name_lit};\
+                                var fn = (globalThis.__diting_cdp && typeof globalThis.__diting_cdp.mintBinding === 'function')\
+                                    ? globalThis.__diting_cdp.mintBinding(name, {nonce_lit})\
+                                    : null;\
+                                if (typeof fn === 'function') __iso[name] = fn;\
+                            }})()",
+                            helper = super::frames::ISOLATED_WORLD_HELPER,
+                        );
+                        let _ =
+                            send_command(&engine, |reply| SessionCommand::EvalRemotePrivileged {
+                                script: iso_js,
+                                await_promise: false,
+                                return_by_value: true,
+                                timeout_ms: None,
+                                reply,
+                            })
+                            .await;
+                    }
+                }
+                BindMode::ChildFrame(fid) => {
+                    let fid_lit = serde_json::to_string(&fid).unwrap_or_else(|_| "\"\"".into());
+                    let js = format!(
+                        "(function(){{\
+                            var __c = globalThis.__diting_cdp;\
+                            var f = __c && __c.findIframeById && __c.findIframeById({fid_lit});\
+                            var h = f && __c.iframeHandles ? __c.iframeHandles(f, true) : null;\
+                            var w = (h && h.win) || (f && f.contentWindow);\
+                            var fn = (__c && typeof __c.mintBinding === 'function') ? __c.mintBinding({name_lit}, {nonce_lit}) : null;\
+                            if (w && typeof fn === 'function') w[{name_lit}] = fn;\
+                        }})()"
+                    );
+                    let _ = send_command(&engine, |reply| SessionCommand::EvalRemotePrivileged {
+                        script: js,
+                        await_promise: false,
+                        return_by_value: true,
+                        timeout_ms: None,
+                        reply,
+                    })
+                    .await;
+                }
+                BindMode::MainOnly => {
+                    let js = format!(
+                        "(function(){{\
+                            var __c = globalThis.__diting_cdp;\
+                            var fn = (__c && typeof __c.mintBinding === 'function') ? __c.mintBinding({name_lit}, {nonce_lit}) : null;\
+                            if (typeof fn === 'function') globalThis[{name_lit}] = fn;\
+                        }})()"
+                    );
+                    let _ = send_command(&engine, |reply| SessionCommand::EvalRemotePrivileged {
+                        script: js,
+                        await_promise: false,
+                        return_by_value: true,
+                        timeout_ms: None,
+                        reply,
+                    })
+                    .await;
+                }
+                BindMode::Global(source) => {
+                    send_command(&engine, |reply| SessionCommand::Page {
+                        op: PageOp::AddInitScript {
+                            identifier: ident,
+                            source,
+                            run_immediately: true,
+                        },
+                        reply,
+                    })
+                    .await
+                    .map_err(|err| engine_failure(session_msg(err)))?;
+                }
             }
             (json!({}), None)
         }
@@ -620,8 +754,16 @@ pub(super) async fn handle(
                 .await;
                 let name_lit =
                     serde_json::to_string(name).map_err(|e| Failure::from(e.to_string()))?;
-                let _ = send_command(&engine, |reply| SessionCommand::EvalRemote {
-                    script: format!("delete globalThis[{name_lit}]; if (globalThis.__diting_bindings) delete globalThis.__diting_bindings[{name_lit}]; if (globalThis.__diting_live_bindings) delete globalThis.__diting_live_bindings[{name_lit}];"),
+                let _ = send_command(&engine, |reply| SessionCommand::EvalRemotePrivileged {
+                    script: format!(
+                        "(function(){{\
+                            delete globalThis[{name_lit}];\
+                            if (globalThis.__diting_bindings) delete globalThis.__diting_bindings[{name_lit}];\
+                            if (globalThis.__diting_live_bindings) delete globalThis.__diting_live_bindings[{name_lit}];\
+                            var __gw = globalThis.__diting_cdp && globalThis.__diting_cdp.iso_worlds;\
+                            if (__gw) {{ for (var __k in __gw) {{ try {{ delete __gw[__k][{name_lit}]; }} catch (e) {{}} }} }}\
+                        }})()"
+                    ),
                     await_promise: false,
                     return_by_value: true,
                     timeout_ms: None,
@@ -822,6 +964,21 @@ pub(super) async fn handle(
                     let page = page_of_mut(&mut guard, session)?;
                     if is_main {
                         page.title = new_title;
+                        page.child_frames.clear();
+                        page.object_frames.clear();
+                        let mut dead_child_wids = Vec::new();
+                        page.worlds.retain(|w| {
+                            if w.frame_id.is_some() {
+                                dead_child_wids.push(w.id);
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        if !dead_child_wids.is_empty() {
+                            page.object_worlds
+                                .retain(|_, wid| !dead_child_wids.contains(wid));
+                        }
                         let fval = super::frame_of(page);
                         (page.target_id.clone(), loader_of(page), fval)
                     } else {

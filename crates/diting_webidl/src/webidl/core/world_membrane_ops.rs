@@ -341,37 +341,8 @@ fn wrap_form_data<'s>(
 }
 
 // ============================================================================
-// Element Proxy wrapper
+// Element / Node / Traversal / Range Proxy wrapper
 // ============================================================================
-
-pub(super) fn maybe_wrap_element<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'s, v8::Object>,
-    ms: Local<'s, v8::Array>,
-    w: Local<'s, v8::Array>,
-    val: Local<'s, v8::Value>,
-) -> Local<'s, v8::Value> {
-    if is_non_fn_obj(val) {
-        if let Some(obj) = as_obj(val) {
-            if idx_obj(scope, ms, MS_REAL_DOC).is_some_and(|rd| rd.strict_equals(obj.into())) {
-                if let Some(doc_proxy) = w.get_index(scope, W_DOC).filter(|v| !v.is_null()) {
-                    return doc_proxy;
-                }
-            }
-            if proto_chain_matches(scope, global, obj, "Element") {
-                return wrap_element(scope, ms, w, val);
-            }
-        }
-    }
-    val
-}
-
-webidl_cb!(pub(super) fn cb_el_listener_wrap(scope, args, mut rv) -> Option<()> {
-    let lctx = as_arr(args.data())?;
-    let user_fn = idx_fn(scope, lctx, 0)?;
-    let proxy = lctx.get_index(scope, 1)?;
-    rv_opt(&mut rv, user_fn.call(scope, proxy, &[args.get(0)]));
-});
 
 struct ElCtx<'s> {
     ms: Local<'s, v8::Array>,
@@ -380,6 +351,7 @@ struct ElCtx<'s> {
     proto: Local<'s, v8::Value>,
     fn_wraps: Local<'s, v8::Object>,
     proxy_val: Local<'s, v8::Value>,
+    mcache: Local<'s, v8::Object>,
 }
 
 fn unpack_el_ctx<'s>(
@@ -392,6 +364,7 @@ fn unpack_el_ctx<'s>(
     let proto = el_ctx.get_index(scope, 3)?;
     let fn_wraps = idx_obj(scope, el_ctx, 4)?;
     let proxy_val = el_ctx.get_index(scope, 5)?;
+    let mcache = idx_obj(scope, el_ctx, 6)?;
     Some(ElCtx {
         ms,
         w,
@@ -399,6 +372,7 @@ fn unpack_el_ctx<'s>(
         proto,
         fn_wraps,
         proxy_val,
+        mcache,
     })
 }
 
@@ -418,38 +392,25 @@ webidl_cb!(pub(super) fn cb_el_method_call(scope, global, args, mut rv) -> Optio
     if p.is_string() {
         let ps = p.to_rust_string_lossy(scope);
         if ps == "addEventListener" {
-            if let Some(user_fn) = call_args.get(1).copied().and_then(as_fn) {
-                let wrapped = match wm_get(scope, ec.fn_wraps, user_fn.into()).and_then(as_fn) {
-                    Some(existing) => existing,
-                    None => {
-                        let lctx =
-                            v8::Array::new_with_elements(scope, &[user_fn.into(), ec.proxy_val]);
-                        if let Some(wf) =
-                            make_native_fn(scope, cb_el_listener_wrap, "", 1, Some(lctx.into()))
-                        {
-                            def_orig_listener(scope, wf, user_fn.into());
-                            wm_set(scope, ec.fn_wraps, user_fn.into(), wf.into());
-                            wf
-                        } else {
-                            user_fn
-                        }
-                    }
-                };
-                call_args[1] = wrapped.into();
+            if let Some(l) = call_args.get(1).copied() {
+                call_args[1] = dom::wrap_dom_listener(
+                    scope,
+                    ec.ms,
+                    ec.w,
+                    ec.fn_wraps,
+                    ec.proxy_val,
+                    l,
+                );
             }
         } else if ps == "removeEventListener" {
-            if let Some(user_fn) = call_args.get(1).copied().and_then(as_fn) {
-                if let Some(wrapped) =
-                    wm_get(scope, ec.fn_wraps, user_fn.into()).filter(|v| !v.is_undefined())
-                {
-                    call_args[1] = wrapped;
-                }
+            if let Some(l) = call_args.get(1).copied() {
+                call_args[1] = dom::lookup_dom_listener(scope, ec.fn_wraps, l);
             }
         }
     }
 
     if let Some(r) = method_fn.call(scope, ec.real_el.into(), &call_args) {
-        rv.set(maybe_wrap_element(scope, global, ec.ms, ec.w, r));
+        rv.set(dom::maybe_wrap_dom_value(scope, global, ec.ms, ec.w, r));
     }
 });
 
@@ -462,26 +423,56 @@ webidl_cb!(pub(super) fn cb_el_proxy_get(scope, global, args, mut rv) -> Option<
         return None;
     }
     let ec = unpack_el_ctx(scope, el_arr)?;
-    let Some(d) = find_proto_desc(scope, ec.ms, ec.proto, p) else {
-        rv.set_undefined();
-        return None;
-    };
-    if let Some(getter) = prop_fn(scope, d, "get") {
-        if let Some(v) = getter.call(scope, ec.real_el.into(), &[]) {
-            rv.set(maybe_wrap_element(scope, global, ec.ms, ec.w, v));
+    if let Some(d) = find_proto_desc(scope, ec.ms, ec.proto, p) {
+        if let Some(getter) = prop_fn(scope, d, "get") {
+            if let Some(v) = getter.call(scope, ec.real_el.into(), &[]) {
+                rv.set(dom::maybe_wrap_dom_value(scope, global, ec.ms, ec.w, v));
+            }
+            return None;
         }
+        let Some(dval) = get_prop(scope, d, "value") else {
+            rv.set_undefined();
+            return None;
+        };
+        if dom::is_typeof_function(scope, dval) {
+            if has_own(scope, ec.mcache, p) {
+                rv_opt(&mut rv, ec.mcache.get(scope, p));
+                return None;
+            }
+            if let Some(method_fn) = as_fn(dval) {
+                let mctx =
+                    v8::Array::new_with_elements(scope, &[el_arr.into(), method_fn.into(), p]);
+                let fname = if p.is_string() {
+                    p.to_rust_string_lossy(scope)
+                } else {
+                    String::new()
+                };
+                if let Some(f) =
+                    make_native_fn(scope, cb_el_method_call, &fname, 0, Some(mctx.into()))
+                {
+                    let _ = ec.mcache.set(scope, p, f.into());
+                    rv.set(f.into());
+                }
+                return None;
+            }
+        }
+        rv.set(dom::maybe_wrap_dom_value(scope, global, ec.ms, ec.w, dval));
         return None;
     }
-    let Some(dval) = get_prop(scope, d, "value") else {
-        rv.set_undefined();
-        return None;
-    };
-    if let Some(method_fn) = as_fn(dval) {
-        let mctx = v8::Array::new_with_elements(scope, &[el_arr.into(), method_fn.into(), p]);
-        rv_opt(&mut rv, make_native_fn(scope, cb_el_method_call, "", 0, Some(mctx.into())));
-        return None;
+    // Exotic indexed/named properties on platform-proxied elements (`<form>`,
+    // `<select>`): delegate ONLY when `p` is NOT an own author expando on the
+    // unwrapped backing target so main-world expandos never leak.
+    if ec.real_el.is_proxy() {
+        let raw_el = super::super::dispatch::unwrap_platform_proxy(scope, ec.real_el)
+            .unwrap_or(ec.real_el);
+        if !has_own(scope, raw_el, p) {
+            if let Some(v) = ec.real_el.get(scope, p) {
+                rv.set(dom::maybe_wrap_dom_value(scope, global, ec.ms, ec.w, v));
+                return None;
+            }
+        }
     }
-    rv.set(dval);
+    rv.set_undefined();
 });
 
 webidl_cb!(pub(super) fn cb_el_proxy_set(scope, args, mut rv) -> Option<()> {
@@ -498,7 +489,65 @@ webidl_cb!(pub(super) fn cb_el_proxy_set(scope, args, mut rv) -> Option<()> {
             return None;
         }
     }
+    if ec.real_el.is_proxy() && p.is_string() {
+        let ps = p.to_rust_string_lossy(scope);
+        if dom::parse_array_index(&ps).is_some() {
+            let uv = unwrap_val(scope, ec.ms, v);
+            let _ = ec.real_el.set(scope, p, uv);
+            rv.set_bool(true);
+            return None;
+        }
+    }
     let _ = t.set(scope, p, v);
+    rv.set_bool(true);
+});
+
+webidl_cb!(pub(super) fn cb_el_proxy_has(scope, args, mut rv) -> Option<()> {
+    let el_arr = as_arr(args.data())?;
+    let ec = unpack_el_ctx(scope, el_arr)?;
+    let t = as_obj(args.get(0))?;
+    let p = args.get(1);
+    if has_own(scope, t, p) || find_proto_desc(scope, ec.ms, ec.proto, p).is_some() {
+        rv.set_bool(true);
+        return None;
+    }
+    if ec.real_el.is_proxy() {
+        let raw_el = super::super::dispatch::unwrap_platform_proxy(scope, ec.real_el)
+            .unwrap_or(ec.real_el);
+        if !has_own(scope, raw_el, p) {
+            rv.set_bool(ec.real_el.has(scope, p).unwrap_or(false));
+            return None;
+        }
+    }
+    rv.set_bool(false);
+});
+
+webidl_cb!(pub(super) fn cb_el_proxy_gopd(scope, args, mut rv) -> Option<()> {
+    let el_arr = as_arr(args.data())?;
+    let ec = unpack_el_ctx(scope, el_arr)?;
+    let t = as_obj(args.get(0))?;
+    let p = args.get(1);
+    if has_own(scope, t, p) {
+        if let Some(d) = get_own_desc_val(scope, ec.ms, t, p) {
+            rv.set(d.into());
+        }
+        return None;
+    }
+    rv.set_undefined();
+});
+
+webidl_cb!(pub(super) fn cb_el_proxy_ownkeys(scope, args, mut rv) -> Option<()> {
+    let t = as_obj(args.get(0))?;
+    if let Some(keys) = t.get_own_property_names(scope, v8::GetPropertyNamesArgs::default()) {
+        rv.set(keys.into());
+        return None;
+    }
+    rv.set(v8::Array::new(scope, 0).into());
+});
+
+webidl_cb!(pub(super) fn cb_el_proxy_delete(scope, args, mut rv) -> Option<()> {
+    let t = as_obj(args.get(0))?;
+    let _ = t.delete(scope, args.get(1));
     rv.set_bool(true);
 });
 
@@ -512,7 +561,7 @@ webidl_cb!(pub(super) fn cb_el_proxy_get_proto(scope, args, mut rv) {
     rv.set_null();
 });
 
-fn wrap_element<'s>(
+pub(super) fn wrap_element<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     ms: Local<'s, v8::Array>,
     w: Local<'s, v8::Array>,
@@ -522,13 +571,16 @@ fn wrap_element<'s>(
         Ok(o) => o,
         Err(v) => return v,
     };
-    let proto = real_el
+    let raw = super::super::dispatch::unwrap_platform_proxy(scope, real_el).unwrap_or(real_el);
+    let proto = raw
         .get_prototype(scope)
         .unwrap_or_else(|| v8::null(scope).into());
     let target = obj_with_proto(scope, proto);
     let Some(fn_wraps) = new_wm_from_ms(scope, ms) else {
         return real_val;
     };
+    let nl = v8::null(scope);
+    let mcache = obj_with_proto(scope, nl.into());
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     let el_ctx = v8::Array::new_with_elements(
         scope,
@@ -539,25 +591,26 @@ fn wrap_element<'s>(
             proto,
             fn_wraps.into(),
             undef,
+            mcache.into(),
         ],
     );
 
     let handler = v8::Object::new(scope);
     super::super::dispatch::mark_membrane_proxy_handler(scope, handler, real_el);
-    if let Some(f) = make_native_fn(scope, cb_el_proxy_get, "get", 3, Some(el_ctx.into())) {
-        set_prop(scope, handler, "get", f.into());
-    }
-    if let Some(f) = make_native_fn(scope, cb_el_proxy_set, "set", 3, Some(el_ctx.into())) {
-        set_prop(scope, handler, "set", f.into());
-    }
-    if let Some(f) = make_native_fn(
-        scope,
-        cb_el_proxy_get_proto,
-        "getPrototypeOf",
-        1,
-        Some(el_ctx.into()),
-    ) {
-        set_prop(scope, handler, "getPrototypeOf", f.into());
+    let pair = v8::Array::new_with_elements(scope, &[ms.into(), w.into()]);
+    super::super::dispatch::mark_membrane_world(scope, handler, pair.into());
+    for (name, cb, len) in [
+        ("get", cb_el_proxy_get as RawCb, 3),
+        ("set", cb_el_proxy_set as RawCb, 4),
+        ("has", cb_el_proxy_has as RawCb, 2),
+        ("getOwnPropertyDescriptor", cb_el_proxy_gopd as RawCb, 2),
+        ("ownKeys", cb_el_proxy_ownkeys as RawCb, 1),
+        ("deleteProperty", cb_el_proxy_delete as RawCb, 2),
+        ("getPrototypeOf", cb_el_proxy_get_proto as RawCb, 1),
+    ] {
+        if let Some(f) = make_native_fn(scope, cb, name, len, Some(el_ctx.into())) {
+            set_prop(scope, handler, name, f.into());
+        }
     }
     let Some(proxy) = v8::Proxy::new(scope, target, handler) else {
         return real_val;
@@ -624,7 +677,7 @@ webidl_cb!(pub(super) fn cb_ev_view_op(scope, global, args, mut rv) -> Option<()
             if let (Some(w), Some(raw)) = (w_opt, raw_opt) {
                 if raw.boolean_value(scope) {
                     let wrapped = if op == 8 {
-                        maybe_wrap_element(scope, global, ms, w, raw)
+                        dom::maybe_wrap_dom_value(scope, global, ms, w, raw)
                     } else {
                         wrap_entry(scope, global, ms, w, raw)
                     };
@@ -795,7 +848,7 @@ fn wrap_event_for_world<'s>(
             let ua_vis = read_nf_bool(scope, "hasUAVisualTransition");
             let raw_src = read_nf(scope, "sourceElement");
             let wrapped_src = if raw_src.boolean_value(scope) {
-                maybe_wrap_element(scope, global, ms, w, raw_src)
+                dom::maybe_wrap_dom_value(scope, global, ms, w, raw_src)
             } else {
                 v8::null(scope).into()
             };
@@ -950,7 +1003,7 @@ fn make_wrapped_listener<'s>(
 
 webidl_cb!(pub(super) fn cb_nav_op(scope, global, args, mut rv) -> Option<()> {
     let (ms, w, world_nav_obj, op) = unpack_ms_w_obj_op(scope, args.data())?;
-    let real_nav = idx_obj(scope, ms, MS_REAL_NAV)?;
+    let real_nav = idx_obj(scope, w, W_REAL_NAV).or_else(|| idx_obj(scope, ms, MS_REAL_NAV))?;
     let world_nav: Local<v8::Value> = world_nav_obj.into();
     match op {
         0 => {
@@ -1097,6 +1150,7 @@ pub(super) fn create_world_nav<'s>(
     if let Some(existing) = w.get_index(scope, W_NAV).filter(|v| !v.is_null()) {
         return Some(existing);
     }
+    let real_nav = idx_obj(scope, w, W_REAL_NAV).or_else(|| idx_obj(scope, ms, MS_REAL_NAV))?;
     let nav = obj_with_global_proto(scope, global, "Navigation");
     let base = [ms.into(), w.into(), nav.into()];
     def_op_getters(
@@ -1127,6 +1181,7 @@ pub(super) fn create_world_nav<'s>(
         ],
     );
     install_nav_et_methods(scope, ms, w, nav);
+    record_wrapper(scope, ms, w, real_nav, nav.into());
     w.set_index(scope, W_NAV, nav.into());
     Some(nav.into())
 }

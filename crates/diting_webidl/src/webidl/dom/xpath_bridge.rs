@@ -623,6 +623,7 @@ pub(crate) fn run_native<'s>(
     resolver: Option<Local<'_, v8::Value>>,
 ) -> Option<Local<'s, v8::Value>> {
     let map = resolve_map(scope, src, resolver, pre)?;
+    let node = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, node).unwrap_or(node);
 
     let raw_nid = crate::dom_wrapper::dom_node_nid_val(scope, node);
     let (cnid, aname): (Local<v8::Value>, String) = if !raw_nid.is_null_or_undefined() {
@@ -635,7 +636,21 @@ pub(crate) fn run_native<'s>(
             .get(scope, ntk.into())
             .and_then(|v| v.int32_value(scope))
             .unwrap_or(0);
-        if nt == 2 {
+        if nt == 9 {
+            // Child iframe `_IframeDocument` has no DOM nid of its own; its
+            // `<html>` documentElement is stored in `_root`.
+            let rk = istr(scope, b"_root");
+            if let Some(root_el) = node.get(scope, rk.into()).and_then(as_obj) {
+                let rnid = crate::dom_wrapper::dom_node_nid_val(scope, root_el);
+                if !rnid.is_null_or_undefined() {
+                    (rnid, "\x01doc".to_string())
+                } else {
+                    (v8::Integer::new(scope, -1).into(), String::new())
+                }
+            } else {
+                (v8::Integer::new(scope, -1).into(), String::new())
+            }
+        } else if nt == 2 {
             let nm = node
                 .get(scope, nk.into())
                 .map(|v| v.to_rust_string_lossy(scope))

@@ -94,8 +94,7 @@ webidl_cb!(fn cb_child_named_has(scope, args, mut rv) -> Option<()> {
 
 const PRIV_IFRAME_CTX_ID: &[u8] = b"diting#iframeCtxId";
 const PRIV_IFRAME_CHILD_WIN: &[u8] = b"diting#iframeChildWin";
-const PRIV_IFRAME_CHILD_TOP_GLOBAL: &[u8] = b"diting#iframeChildTopGlobal";
-const PRIV_CDP_ISO_WORLD: &[u8] = b"diting#cdpIsoWorld";
+pub(super) const PRIV_IFRAME_CHILD_TOP_GLOBAL: &[u8] = b"diting#iframeChildTopGlobal";
 const PRIV_IFRAME_IS_XO_OR_SB: &[u8] = b"diting#iframeIsXoOrSb";
 const PRIV_PROXY_REALM_MAP: &[u8] = b"diting#g:proxyRealmMap";
 pub(crate) const PRIV_ORIG_CHILD_EVAL: &[u8] = b"diting#origChildEval";
@@ -175,10 +174,10 @@ pub(crate) struct IframeContextRegistry {
     next_id: u32,
     contexts: HashMap<u32, v8::Global<v8::Context>>,
     pub(super) modules: HashMap<u32, super::iframe_module::IframeModuleRealm>,
-    iso_contexts: HashMap<i64, v8::Global<v8::Context>>,
+    pub(super) iso_contexts: HashMap<i64, v8::Global<v8::Context>>,
     /// Maps CDP isolated `world_id` -> owning child iframe `ctx_id` so detaching
     /// or navigating a child iframe evicts its isolated-world contexts too.
-    iso_owners: HashMap<i64, u32>,
+    pub(super) iso_owners: HashMap<i64, u32>,
 }
 
 impl IframeContextRegistry {
@@ -395,12 +394,10 @@ pub(crate) fn win_for_child_global<'s>(
 }
 
 /// True when `obj` is the global proxy of a CDP isolated world `v8::Context`.
-pub(crate) fn is_isolated_world_global(
-    scope: &mut v8::PinScope<'_, '_>,
-    obj: Local<'_, v8::Object>,
-) -> bool {
-    priv_get(scope, obj, PRIV_CDP_ISO_WORLD).is_some_and(|v| v.boolean_value(scope))
-}
+pub(crate) use super::iframe_isolated::{
+    cb_cdp_call_isolated_world, cb_cdp_dispose_isolated_world, cb_cdp_eval_isolated_world,
+    is_isolated_world_global,
+};
 
 /// Look up the top-level main `Vm` global object associated with a child
 /// `v8::Context` global.
@@ -1188,77 +1185,7 @@ pub(crate) fn live_context_count(scope: &v8::PinScope<'_, '_>) -> usize {
         .unwrap_or(0)
 }
 
-/// Get or lazily create a real `BARE_CONTEXT_SNAPSHOT_INDEX` child `v8::Context`
-/// for CDP isolated world `world_id`.
-///
-/// The isolated world receives its own genuine ECMAScript intrinsics (`Object`,
-/// `Array`, `Function`, `Promise`, `Error`, ...) and native V8 global lexical
-/// environment (`var`/`let`/`const`/`function`/`class` without `with(__iso)`),
-/// while inheriting allowed DOM/WebIDL builtins and `Runtime.addBinding` hooks
-/// through `proto_proxy` and sharing `host_doc` as `document`.
-fn ensure_isolated_world_context<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    world_id: i64,
-    host_doc: Option<Local<'_, v8::Value>>,
-    proto_proxy: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Context>> {
-    const MAX_ISO_CONTEXTS: usize = 512;
-    let reg = ensure_iframe_ctx_reg(scope);
-    if let Some(existing) = reg.borrow().iso_contexts.get(&world_id).cloned() {
-        return Some(Local::new(scope, &existing));
-    }
-    if reg.borrow().iso_contexts.len() >= MAX_ISO_CONTEXTS {
-        return None;
-    }
-    let main_ctx = scope.get_current_context();
-    let iso_ctx = crate::webidl::core::v8_util::new_bare_child_context(scope, main_ctx);
-    // Chrome CDP isolated worlds (e.g. Playwright utility world) are exempt
-    // from host-page `script-src` eval restrictions.
-    iso_ctx.set_allow_generation_from_strings(true);
-    let iso_ctx_g = v8::Global::new(scope, iso_ctx);
-    {
-        v8::scope!(let hs, scope);
-        let iso_ctx_l = Local::new(hs, &iso_ctx_g);
-        let cscope = &mut v8::ContextScope::new(hs, iso_ctx_l);
-        let iso_proxy = iso_ctx_l.global(cscope);
-        let _ = iso_proxy.set_prototype(cscope, proto_proxy.into());
-        let iso_flag = v8::Boolean::new(cscope, true);
-        priv_set(cscope, iso_proxy, PRIV_CDP_ISO_WORLD, iso_flag.into());
-        for alias in ["window", "self"] {
-            let k = v8_str(cscope, alias);
-            let _ = iso_proxy.define_own_property(
-                cscope,
-                k.into(),
-                iso_proxy.into(),
-                PropertyAttribute::NONE,
-            );
-        }
-        if let Some(doc_v) = host_doc.filter(|v| !v.is_null_or_undefined()) {
-            let dk = v8_str(cscope, "document");
-            let _ =
-                iso_proxy.define_own_property(cscope, dk.into(), doc_v, PropertyAttribute::NONE);
-        }
-    }
-    let owner_iframe_id = host_doc
-        .and_then(as_obj)
-        .and_then(|d| prop_obj(scope, d, "_iframeEl"))
-        .and_then(|el| prop_obj(scope, el, "_iframeWin"))
-        .and_then(|w| ctx_id_of_win(scope, w));
-    {
-        let mut borrow = reg.borrow_mut();
-        borrow.iso_contexts.insert(world_id, iso_ctx_g);
-        if let Some(oid) = owner_iframe_id {
-            borrow.iso_owners.insert(world_id, oid);
-        }
-    }
-    let borrow = reg.borrow();
-    borrow
-        .iso_contexts
-        .get(&world_id)
-        .map(|g| Local::new(scope, g))
-}
-
-fn run_script_in_target_context<'s>(
+pub(super) fn run_script_in_target_context<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     target_ctx: Local<'_, v8::Context>,
     code: &str,
@@ -1302,7 +1229,7 @@ fn run_script_in_target_context<'s>(
     }
 }
 
-fn call_decl_in_target_context<'s>(
+pub(super) fn call_decl_in_target_context<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     main_global: Local<'_, v8::Object>,
     target_ctx: Local<'_, v8::Context>,
@@ -1429,56 +1356,6 @@ webidl_cb!(pub(crate) fn cb_cdp_call_in_frame(scope, global, args, mut rv) {
     let res = call_decl_in_target_context(scope, global, ctx, &decl, args.get(2), args.get(3));
     super::iframe_nav::restore_incumbent_window(scope, global, saved_inc);
     match res {
-        Ok(val) => rv_opt(&mut rv, val),
-        Err(Some(ex)) => {
-            scope.throw_exception(ex);
-        }
-        Err(None) => {}
-    }
-});
-
-// `__diting_cdp.evalIsolatedWorld(worldId, hostDoc, protoProxy, script)`:
-// evaluate `script` in a real `BARE_CONTEXT_SNAPSHOT_INDEX` isolated world.
-webidl_cb!(pub(crate) fn cb_cdp_eval_isolated_world(scope, args, mut rv) {
-    let world_id = args.get(0).integer_value(scope).unwrap_or(0);
-    let host_doc = Some(args.get(1));
-    let Some(proto_proxy) = as_obj(args.get(2)) else {
-        let msg = v8_str(scope, "Execution context was destroyed");
-        scope.throw_exception(v8::Exception::error(scope, msg));
-        return;
-    };
-    let Some(ctx) = ensure_isolated_world_context(scope, world_id, host_doc, proto_proxy) else {
-        let msg = v8_str(scope, "Execution context was destroyed");
-        scope.throw_exception(v8::Exception::error(scope, msg));
-        return;
-    };
-    let code = args.get(3).to_rust_string_lossy(scope);
-    match run_script_in_target_context(scope, ctx, &code) {
-        Ok(val) => rv_opt(&mut rv, val),
-        Err(Some(ex)) => {
-            scope.throw_exception(ex);
-        }
-        Err(None) => {}
-    }
-});
-
-// `__diting_cdp.callIsolatedWorld(worldId, hostDoc, protoProxy, decl, thisArg, argsArray)`:
-// compile and invoke `decl` in a real `BARE_CONTEXT_SNAPSHOT_INDEX` isolated world.
-webidl_cb!(pub(crate) fn cb_cdp_call_isolated_world(scope, global, args, mut rv) {
-    let world_id = args.get(0).integer_value(scope).unwrap_or(0);
-    let host_doc = Some(args.get(1));
-    let Some(proto_proxy) = as_obj(args.get(2)) else {
-        let msg = v8_str(scope, "Execution context was destroyed");
-        scope.throw_exception(v8::Exception::error(scope, msg));
-        return;
-    };
-    let Some(ctx) = ensure_isolated_world_context(scope, world_id, host_doc, proto_proxy) else {
-        let msg = v8_str(scope, "Execution context was destroyed");
-        scope.throw_exception(v8::Exception::error(scope, msg));
-        return;
-    };
-    let decl = args.get(3).to_rust_string_lossy(scope);
-    match call_decl_in_target_context(scope, global, ctx, &decl, args.get(4), args.get(5)) {
         Ok(val) => rv_opt(&mut rv, val),
         Err(Some(ex)) => {
             scope.throw_exception(ex);

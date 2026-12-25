@@ -1017,18 +1017,25 @@ webidl_cb!(pub(crate) fn cb_doc_query_mth(scope, args, mut rv) -> Option<()> {
     {
         return None;
     }
-    let this = args.this();
+    let raw_this = args.this();
+    let this = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, raw_this)
+        .unwrap_or(raw_this);
     let global = scope.get_current_context().global(scope);
+    let iframe_root =
+        get_prop(scope, this, "_root").and_then(|v| Local::<v8::Object>::try_from(v).ok());
     let k_det = istr(scope, b"_detachedDoc");
-    let is_detached = this
-        .get(scope, k_det.into())
-        .is_some_and(|v| v.boolean_value(scope));
-    let scope_nid = if is_detached {
+    let is_detached = iframe_root.is_some()
+        || this
+            .get(scope, k_det.into())
+            .is_some_and(|v| v.boolean_value(scope));
+    let scope_nid = if let Some(root) = iframe_root {
+        nid_val(scope, root)
+    } else if is_detached {
         nid_val(scope, this)
     } else {
         v8::Integer::new(scope, -1).into()
     };
-    match mode {
+    let out: Option<Local<v8::Value>> = match mode {
         0 => {
             let ns = args.get(0).to_string(scope)?;
             if ns.length() == 0 {
@@ -1039,13 +1046,13 @@ webidl_cb!(pub(crate) fn cb_doc_query_mth(scope, args, mut rv) -> Option<()> {
             if is_detached {
                 let escaped = css_escape_attr_str(&id_str);
                 let sel = v8_str(scope, &format!("[id=\"{escaped}\"]"));
-                rv_opt(&mut rv, query_selector_on(scope, global, this, scope_nid, sel.into()));
-                return None;
-            }
-            if let Some(found_nid) = crate::dom_direct::with_dom_tree_ref(scope, |h| h.get_element_by_id(&id_str)) {
-                rv.set(wrap_nid_fast(scope, global, found_nid));
+                query_selector_on(scope, global, this, scope_nid, sel.into())
+            } else if let Some(found_nid) =
+                crate::dom_direct::with_dom_tree_ref(scope, |h| h.get_element_by_id(&id_str))
+            {
+                Some(wrap_nid_fast(scope, global, found_nid))
             } else {
-                rv.set_null();
+                Some(v8::null(scope).into())
             }
         }
         1 => {
@@ -1053,14 +1060,14 @@ webidl_cb!(pub(crate) fn cb_doc_query_mth(scope, args, mut rv) -> Option<()> {
                 throw_type_in_node_realm(scope, this, "Failed to execute 'querySelector' on 'Document': 1 argument required, but only 0 present.");
                 return None;
             }
-            rv_opt(&mut rv, query_selector_on(scope, global, this, scope_nid, args.get(0)));
+            query_selector_on(scope, global, this, scope_nid, args.get(0))
         }
         2 => {
             if args.length() < 1 {
                 throw_type_in_node_realm(scope, this, "Failed to execute 'querySelectorAll' on 'Document': 1 argument required, but only 0 present.");
                 return None;
             }
-            rv_opt(&mut rv, query_selector_all_on(scope, global, this, scope_nid, args.get(0)));
+            query_selector_all_on(scope, global, this, scope_nid, args.get(0))
         }
         _ => {
             if args.length() < 1 {
@@ -1071,8 +1078,18 @@ webidl_cb!(pub(crate) fn cb_doc_query_mth(scope, args, mut rv) -> Option<()> {
                 return None;
             }
             let ns = args.get(0).to_string(scope)?;
-            rv_opt(&mut rv, super::live_collections::make_live_elements_by_name(scope, global, this, ns));
+            super::live_collections::make_live_elements_by_name(scope, global, this, ns)
         }
+    };
+    if let Some(res) = out {
+        let final_v = if raw_this.is_proxy() {
+            crate::webidl::core::world_membrane::wrap_if_receiver_is_membrane(
+                scope, global, raw_this, res,
+            )
+        } else {
+            res
+        };
+        rv.set(final_v);
     }
 });
 
@@ -1227,8 +1244,20 @@ pub(crate) fn doc_create_elem_direct<'s>(
     doc_create_elem_with_str(scope, this, ts, &raw)
 }
 
-webidl_cb!(pub(crate) fn cb_doc_create_elem(scope, args, mut rv) {
-    rv_opt(&mut rv, doc_create_elem_direct(scope, args.this(), args.get(0)));
+webidl_cb!(pub(crate) fn cb_doc_create_elem(scope, global, args, mut rv) {
+    let raw_this = args.this();
+    let this = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, raw_this)
+        .unwrap_or(raw_this);
+    if let Some(el) = doc_create_elem_direct(scope, this, args.get(0)) {
+        let out = if raw_this.is_proxy() {
+            crate::webidl::core::world_membrane::wrap_if_receiver_is_membrane(
+                scope, global, raw_this, el,
+            )
+        } else {
+            el
+        };
+        rv.set(out);
+    }
 });
 
 pub(crate) fn doc_create_elem_ns_direct<'s>(
@@ -1292,8 +1321,20 @@ pub(crate) fn doc_create_elem_ns_direct<'s>(
     Some(el_v)
 }
 
-webidl_cb!(pub(crate) fn cb_doc_create_elem_ns(scope, args, mut rv) {
-    rv_opt(&mut rv, doc_create_elem_ns_direct(scope, args.this(), args.get(0), args.get(1)));
+webidl_cb!(pub(crate) fn cb_doc_create_elem_ns(scope, global, args, mut rv) {
+    let raw_this = args.this();
+    let this = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, raw_this)
+        .unwrap_or(raw_this);
+    if let Some(el) = doc_create_elem_ns_direct(scope, this, args.get(0), args.get(1)) {
+        let out = if raw_this.is_proxy() {
+            crate::webidl::core::world_membrane::wrap_if_receiver_is_membrane(
+                scope, global, raw_this, el,
+            )
+        } else {
+            el
+        };
+        rv.set(out);
+    }
 });
 
 pub(crate) fn get_or_create_doc_implementation<'s>(

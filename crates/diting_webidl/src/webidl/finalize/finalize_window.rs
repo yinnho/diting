@@ -48,6 +48,7 @@ pub(crate) fn window_external_refs() -> Vec<RawCb> {
         crate::webidl::iframe::iframe_context::cb_cdp_call_in_frame,
         crate::webidl::iframe::iframe_context::cb_cdp_eval_isolated_world,
         crate::webidl::iframe::iframe_context::cb_cdp_call_isolated_world,
+        crate::webidl::iframe::iframe_context::cb_cdp_dispose_isolated_world,
         crate::webidl::dom::event_subclasses::cb_post_click_activation_v2,
         super::finalize_sweeps::cb_win_slot_doc_get,
         super::finalize_sweeps::cb_win_slot_doc_set,
@@ -107,13 +108,20 @@ pub(crate) fn read_patch_slot<'s>(
         return Some(v8::Local::new(scope, idx_val));
     }
     let idx = idx_val.uint32_value(scope)?;
-    if let Some(hit) = crate::dom_wrapper::cached_patch_slot(scope, idx as usize) {
-        return Some(hit);
-    }
     let global = scope.get_current_context().global(scope);
+    // Child iframe realms allocate their own `PRIV_PATCH_SLOTS` starting at 0;
+    // never share the top-frame flat `RealmState.dom_wrappers.patch_slots` cache
+    // across child iframes or their slot 0 entries corrupt each other.
+    let is_child_realm =
+        crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global).is_some();
+    if !is_child_realm {
+        if let Some(hit) = crate::dom_wrapper::cached_patch_slot(scope, idx as usize) {
+            return Some(hit);
+        }
+    }
     let arr = as_arr(priv_get(scope, global, PRIV_PATCH_SLOTS)?)?;
     let val = arr.get_index(scope, idx)?;
-    if crate::layout_host::with_layout_host_ref(scope, |_| ()).is_some() {
+    if !is_child_realm && crate::layout_host::with_layout_host_ref(scope, |_| ()).is_some() {
         crate::dom_wrapper::store_patch_slot(scope, idx as usize, val);
     }
     Some(val)

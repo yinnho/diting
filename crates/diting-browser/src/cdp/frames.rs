@@ -42,23 +42,48 @@ pub(super) fn context_of(page: &PageSlot, world: &World) -> Value {
     })
 }
 
-/// Look up whether a requested `contextId` / `executionContextId` belongs to a
-/// non-driver isolated world (main frame or child iframe) on `page`, returning
-/// `(world_id, matching_init_world_scripts)`.
-pub(super) fn isolated_world_info(
-    page: &PageSlot,
-    params: &Value,
-) -> Option<(i64, Vec<(String, String)>)> {
-    let ctx_id = params
+/// Resolved execution metadata for a non-driver CDP isolated world.
+#[derive(Clone, Debug)]
+pub(super) struct IsoWorldExec {
+    pub id: i64,
+    pub scripts: Vec<(String, String)>,
+    pub bindings: Vec<String>,
+    pub nonce: String,
+}
+
+fn resolve_world_id(page: &PageSlot, params: &Value, include_object_id: bool) -> Option<i64> {
+    if let Some(cid) = params
         .get("contextId")
         .or_else(|| params.get("executionContextId"))
         .and_then(Value::as_i64)
-        .or_else(|| {
-            params
-                .get("objectId")
-                .and_then(Value::as_str)
-                .and_then(|oid| page.object_worlds.get(oid).copied())
-        })?;
+    {
+        return Some(cid);
+    }
+    if let Some(ucid) = params.get("uniqueContextId").and_then(Value::as_str) {
+        if let Some(w) = page.worlds.iter().find(|w| super::unique_id(w.id) == ucid) {
+            return Some(w.id);
+        }
+    }
+    if include_object_id {
+        if let Some(oid) = params.get("objectId").and_then(Value::as_str) {
+            if let Some(&wid) = page.object_worlds.get(oid) {
+                return Some(wid);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve the numeric executionContextId from `contextId`, `executionContextId`,
+/// or `uniqueContextId` for console/event attribution.
+pub(super) fn resolved_context_id(page: &PageSlot, params: &Value) -> Option<i64> {
+    resolve_world_id(page, params, false).filter(|id| *id > 0)
+}
+
+/// Look up whether a requested `contextId` / `executionContextId` / `uniqueContextId`
+/// / `objectId` belongs to a non-driver isolated world (main frame or child iframe).
+pub(super) fn isolated_world_info(page: &PageSlot, params: &Value) -> Option<IsoWorldExec> {
+    let ctx_id = resolve_world_id(page, params, true)?;
     let w = page.worlds.iter().find(|w| w.id == ctx_id)?;
     let name = w.name.as_deref()?;
     let scripts: Vec<(String, String)> = page
@@ -73,16 +98,27 @@ pub(super) fn isolated_world_info(
         })
         .map(|(owner, lid, _, src)| (format!("{owner}:{lid}"), src.clone()))
         .collect();
-    Some((w.id, scripts))
+    let bindings: Vec<String> = page
+        .bindings
+        .iter()
+        .filter_map(|(bname, (cid, wn))| {
+            let matches_id = cid.is_some_and(|id| id == w.id);
+            let matches_name = cid.is_none() && wn.as_deref() == Some(name);
+            (matches_id || matches_name).then(|| bname.clone())
+        })
+        .collect();
+    Some(IsoWorldExec {
+        id: w.id,
+        scripts,
+        bindings,
+        nonce: page.binding_nonce.clone(),
+    })
 }
 
-/// Look up whether a requested `contextId` / `executionContextId` belongs to a
-/// child iframe world on `page`.
+/// Look up whether a requested `contextId` / `executionContextId` / `uniqueContextId`
+/// belongs to a child iframe world on `page`.
 pub(super) fn world_frame_id(page: &PageSlot, params: &Value) -> Option<String> {
-    let ctx_id = params
-        .get("contextId")
-        .or_else(|| params.get("executionContextId"))
-        .and_then(Value::as_i64)?;
+    let ctx_id = resolve_world_id(page, params, false)?;
     page.worlds
         .iter()
         .find(|w| w.id == ctx_id)
@@ -386,8 +422,9 @@ pub(super) fn handle_frame_event(
         }
         "navigated" => {
             let mut newly_attached = false;
-            let mut destroyed_ids: Vec<i64> = Vec::new();
-            let (frame_val, ctx_vals) = {
+            let mut destroyed: Vec<(i64, Option<String>)> = Vec::new();
+            let mut dispose_iso: Vec<i64> = Vec::new();
+            let (engine_sess, frame_val, ctx_vals) = {
                 let Some(page) = hub.pages.get_mut(target_id) else {
                     return;
                 };
@@ -416,15 +453,28 @@ pub(super) fn handle_frame_event(
                 // Replace any previous worlds belonging to this child frame.
                 page.worlds.retain(|w| {
                     if w.frame_id.as_deref() == Some(fid) {
-                        destroyed_ids.push(w.id);
+                        destroyed.push((w.id, w.owner_session.clone()));
+                        if w.name.is_some() {
+                            dispose_iso.push(w.id);
+                        }
                         false
                     } else {
                         true
                     }
                 });
+                page.object_frames.retain(|_, f| f != fid);
+                if !destroyed.is_empty() {
+                    page.object_worlds
+                        .retain(|_, wid| !destroyed.iter().any(|(d, _)| d == wid));
+                }
                 let ctx_vals = ensure_child_worlds(page, fid);
-                (child_frame_object(&frame_clone), ctx_vals)
+                (
+                    page.engine_session.clone(),
+                    child_frame_object(&frame_clone),
+                    ctx_vals,
+                )
             };
+            spawn_dispose_iso_worlds(engine_sess, dispose_iso);
             if newly_attached {
                 to_sessions(
                     hub,
@@ -436,15 +486,18 @@ pub(super) fn handle_frame_event(
                     || json!({ "frameId": fid, "parentFrameId": parent_id }),
                 );
             }
-            for dead in destroyed_ids {
+            for (dead, owner_sess) in destroyed {
                 to_sessions(
                     hub,
                     out,
                     local,
                     target_id,
-                    |slot| slot.runtime_on,
+                    |slot| {
+                        slot.runtime_on
+                            && owner_sess.as_deref().is_none_or(|o| o == slot.id.as_str())
+                    },
                     "Runtime.executionContextDestroyed",
-                    || json!({ "executionContextId": dead }),
+                    || json!({ "executionContextId": dead, "executionContextUniqueId": super::unique_id(dead) }),
                 );
             }
             let started_url = frame_val
@@ -547,11 +600,14 @@ pub(super) fn handle_frame_event(
                 }
             }
             let mut detached_fids: Vec<String> = Vec::new();
-            let mut destroyed_ids: Vec<i64> = Vec::new();
+            let mut destroyed: Vec<(i64, Option<String>)> = Vec::new();
+            let mut dispose_iso: Vec<i64> = Vec::new();
+            let mut engine_sess = None;
             if let Some(page) = hub.pages.get_mut(target_id) {
                 let mut visited = std::collections::HashSet::new();
                 collect_subtree(fid, &page.child_frames, &mut visited, &mut detached_fids, 0);
                 if !detached_fids.is_empty() {
+                    engine_sess = Some(page.engine_session.clone());
                     page.child_frames
                         .retain(|f| !detached_fids.iter().any(|d| d == &f.id));
                     page.worlds.retain(|w| {
@@ -559,23 +615,38 @@ pub(super) fn handle_frame_event(
                             .as_deref()
                             .is_some_and(|wf| detached_fids.iter().any(|d| d == wf))
                         {
-                            destroyed_ids.push(w.id);
+                            destroyed.push((w.id, w.owner_session.clone()));
+                            if w.name.is_some() {
+                                dispose_iso.push(w.id);
+                            }
                             false
                         } else {
                             true
                         }
                     });
+                    page.object_frames
+                        .retain(|_, f| !detached_fids.iter().any(|d| d == f));
+                    if !destroyed.is_empty() {
+                        page.object_worlds
+                            .retain(|_, wid| !destroyed.iter().any(|(d, _)| d == wid));
+                    }
                 }
             }
-            for dead in destroyed_ids {
+            if let Some(eng) = engine_sess {
+                spawn_dispose_iso_worlds(eng, dispose_iso);
+            }
+            for (dead, owner_sess) in destroyed {
                 to_sessions(
                     hub,
                     out,
                     local,
                     target_id,
-                    |slot| slot.runtime_on,
+                    |slot| {
+                        slot.runtime_on
+                            && owner_sess.as_deref().is_none_or(|o| o == slot.id.as_str())
+                    },
                     "Runtime.executionContextDestroyed",
-                    || json!({ "executionContextId": dead }),
+                    || json!({ "executionContextId": dead, "executionContextUniqueId": super::unique_id(dead) }),
                 );
             }
             if !detached_fids.is_empty() {
@@ -595,6 +666,41 @@ pub(super) fn handle_frame_event(
         }
         _ => {}
     }
+}
+
+fn spawn_dispose_iso_worlds(engine: String, wids: Vec<i64>) {
+    if wids.is_empty() {
+        return;
+    }
+    let ids_lit = serde_json::to_string(&wids).unwrap_or_else(|_| "[]".into());
+    let js = format!(
+        "(function(){{\
+            var __c = globalThis.__diting_cdp;\
+            var __gw = __c && __c.iso_worlds;\
+            var __wm = globalThis.__diting_iso_inits;\
+            var __ids = {ids_lit};\
+            for (var i = 0; i < __ids.length; i++) {{\
+                var wid = __ids[i];\
+                if (__c && typeof __c.disposeIsolatedWorld === 'function') {{\
+                    try {{ __c.disposeIsolatedWorld(wid); }} catch (e) {{}}\
+                }}\
+                if (__gw) {{ try {{ delete __gw[wid]; }} catch (e) {{}} }}\
+                if (__wm) {{ try {{ delete __wm[wid]; }} catch (e) {{}} }}\
+            }}\
+        }})()"
+    );
+    tokio::spawn(async move {
+        let _ = crate::session::send_command(&engine, |reply| {
+            crate::session::SessionCommand::EvalRemotePrivileged {
+                script: js,
+                await_promise: false,
+                return_by_value: true,
+                timeout_ms: Some(1500),
+                reply,
+            }
+        })
+        .await;
+    });
 }
 
 fn child_init_prelude(init_scripts: &[(String, String)]) -> String {
@@ -682,50 +788,131 @@ pub(super) fn wrap_call_on_for_frame(
     )
 }
 
-pub(super) const ISOLATED_WORLD_HELPER: &str = "var __gw = globalThis.__diting_cdp.iso_worlds || (globalThis.__diting_cdp.iso_worlds = Object.create(null));\
+pub(super) const ISOLATED_WORLD_HELPER: &str = "var __cdp = globalThis.__diting_cdp;\
+    var __gw = __cdp.iso_worlds || (__cdp.iso_worlds = Object.create(null));\
     var __getIsoProto = function(id, hostWin) {\
         if (__gw[id]) return __gw[id];\
         var hw = hostWin || globalThis;\
+        var isMain = (hw === globalThis);\
         var bag = Object.create(null);\
         var bound = Object.create(null);\
-        var bi = globalThis.__diting_builtins;\
+        var bi = (__cdp && __cdp.isoBuiltins) || globalThis.__diting_builtins;\
+        var cw = isMain ? (__cdp && __cdp.isoCleanWin) : null;\
+        var inNamed = false;\
         var isAllowed = function(p) {\
-            if (typeof p === 'symbol') return false;\
+            if (typeof p !== 'string') return false;\
+            if (p.indexOf('__diting') === 0) return false;\
             if (globalThis.__diting_bindings && globalThis.__diting_bindings[p]) return true;\
             return bi ? bi.has(p) : (p in hw);\
+        };\
+        var findDesc = function(obj, p) {\
+            var cur = obj;\
+            while (cur && cur !== Object.prototype) {\
+                var d = Object.getOwnPropertyDescriptor(cur, p);\
+                if (d) return d;\
+                cur = Object.getPrototypeOf(cur);\
+            }\
+            return undefined;\
+        };\
+        var namedEl = function(t, p) {\
+            if (inNamed || typeof p !== 'string' || !p || p.charCodeAt(0) === 95) return null;\
+            var d = Object.prototype.hasOwnProperty.call(t, 'document') ? t.document : null;\
+            if (!d || typeof d.getElementById !== 'function') return null;\
+            inNamed = true;\
+            try {\
+                var el = d.getElementById(p);\
+                return el || null;\
+            } catch (e) { return null; } finally { inNamed = false; }\
+        };\
+        var wrapFn = function(p, v) {\
+            if (typeof v === 'function' && !('prototype' in v) && !(p.length > 0 && p.charCodeAt(0) >= 65 && p.charCodeAt(0) <= 90)) {\
+                return bound[p] || (bound[p] = v.bind(hw));\
+            }\
+            return v;\
         };\
         var protoProxy = new Proxy(bag, {\
             has: function(t, p) {\
                 if (Object.prototype.hasOwnProperty.call(t, p)) return true;\
-                return isAllowed(p);\
+                if (typeof p === 'symbol') return (p in t);\
+                if (isAllowed(p)) return true;\
+                if (p in t) return true;\
+                return namedEl(t, p) !== null;\
             },\
-            get: function(t, p) {\
+            get: function(t, p, receiver) {\
                 if (Object.prototype.hasOwnProperty.call(t, p)) return t[p];\
-                if (!isAllowed(p)) return undefined;\
-                var v = Reflect.get(hw, p, hw);\
-                if (typeof v === 'function' && !('prototype' in v)) {\
-                    return bound[p] || (bound[p] = v.bind(hw));\
+                if (typeof p === 'symbol') return Reflect.get(t, p, receiver);\
+                if (isAllowed(p)) {\
+                    if (cw && Object.prototype.hasOwnProperty.call(cw, p)) {\
+                        var cd = cw[p];\
+                        if (cd.get) return cd.get.call(hw);\
+                        return wrapFn(p, cd.value);\
+                    }\
+                    return wrapFn(p, Reflect.get(hw, p, hw));\
                 }\
-                return v;\
+                if (p in t) return Reflect.get(t, p, receiver);\
+                var nel = namedEl(t, p);\
+                return nel !== null ? nel : undefined;\
             },\
             set: function(t, p, v, receiver) {\
                 if (receiver && receiver !== protoProxy) {\
+                    if (p === 'location' || p === 'name' || p === 'status') {\
+                        var cd = cw && Object.prototype.hasOwnProperty.call(cw, p) ? cw[p] : findDesc(hw, p);\
+                        if (cd && typeof cd.set === 'function') {\
+                            cd.set.call(hw, v);\
+                            return true;\
+                        }\
+                    }\
                     return Reflect.defineProperty(receiver, p, { value: v, writable: true, enumerable: true, configurable: true });\
                 }\
                 t[p] = v;\
                 return true;\
             },\
+            deleteProperty: function(t, p) {\
+                delete t[p];\
+                return true;\
+            },\
             getOwnPropertyDescriptor: function(t, p) {\
                 if (Object.prototype.hasOwnProperty.call(t, p)) return Object.getOwnPropertyDescriptor(t, p);\
-                if (!isAllowed(p)) return undefined;\
-                var d = Object.getOwnPropertyDescriptor(hw, p);\
+                if (typeof p !== 'string' || !isAllowed(p)) return undefined;\
+                var d = (cw && Object.prototype.hasOwnProperty.call(cw, p)) ? cw[p] : findDesc(hw, p);\
                 if (!d) return undefined;\
-                return { value: Reflect.get(hw, p, hw), writable: true, enumerable: !!d.enumerable, configurable: true };\
+                var val = d.get ? d.get.call(hw) : wrapFn(p, 'value' in d ? d.value : Reflect.get(hw, p, hw));\
+                return { value: val, writable: true, enumerable: !!d.enumerable, configurable: true };\
+            },\
+            ownKeys: function(t) {\
+                var out = Reflect.ownKeys(t);\
+                if (bi) {\
+                    var seen = new Set(out);\
+                    bi.forEach(function(k) { if (!seen.has(k)) { seen.add(k); out.push(k); } });\
+                }\
+                return out;\
             }\
         });\
+        bag.__hostWin = hw;\
         __gw[id] = protoProxy;\
+        delete bag.__hostWin;\
         return protoProxy;\
     };";
+
+fn iso_world_bindings_prelude(bindings: &[String], nonce: &str) -> String {
+    if bindings.is_empty() {
+        return String::new();
+    }
+    let list_lit = serde_json::to_string(bindings).unwrap_or_else(|_| "[]".into());
+    let nonce_lit = serde_json::to_string(nonce).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        "if (__c && typeof __c.mintBinding === 'function') {{\
+             var __wb = {list_lit};\
+             for (var __bi = 0; __bi < __wb.length; __bi++) {{\
+                 var __bn = __wb[__bi];\
+                 if (!Object.prototype.hasOwnProperty.call(__isoProto, __bn)) {{\
+                     var __bf = __c.mintBinding(__bn, {nonce_lit});\
+                     if (typeof __bf === 'function') __isoProto[__bn] = __bf;\
+                 }}\
+             }}\
+         }}"
+    )
+}
 
 fn iso_world_init_prelude(world_id: i64, world_scripts: &[(String, String)]) -> String {
     if world_scripts.is_empty() {
@@ -757,12 +944,13 @@ fn iso_world_init_prelude(world_id: i64, world_scripts: &[(String, String)]) -> 
 /// `(session, frame, worldName)` without `with(__iso)`.
 pub(super) fn wrap_eval_for_isolated_world(
     frame_id: Option<&str>,
-    world_id: i64,
+    iso: &IsoWorldExec,
     script: &str,
-    world_scripts: &[(String, String)],
 ) -> String {
+    let world_id = iso.id;
     let script_lit = serde_json::to_string(script).unwrap_or_else(|_| "\"\"".into());
-    let prelude = iso_world_init_prelude(world_id, world_scripts);
+    let bind_prelude = iso_world_bindings_prelude(&iso.bindings, &iso.nonce);
+    let prelude = iso_world_init_prelude(world_id, &iso.scripts);
     if let Some(fid) = frame_id {
         let fid_lit = serde_json::to_string(fid).unwrap_or_else(|_| "\"\"".into());
         return format!(
@@ -775,7 +963,8 @@ pub(super) fn wrap_eval_for_isolated_world(
                 if (!__w || !__d) throw new Error('Execution context was destroyed');\
                 {ISOLATED_WORLD_HELPER}\
                 var __isoProto = __getIsoProto({world_id}, __w);\
-                var __isoDoc = __d;\
+                var __isoDoc = __isoProto.document || __d;\
+                {bind_prelude}\
                 {prelude}\
                 var __prevWin = globalThis.__diting_current_win;\
                 var __prevIso = globalThis.__diting_current_iso_world;\
@@ -796,6 +985,7 @@ pub(super) fn wrap_eval_for_isolated_world(
             {ISOLATED_WORLD_HELPER}\
             var __isoProto = __getIsoProto({world_id}, globalThis);\
             var __isoDoc = null;\
+            {bind_prelude}\
             {prelude}\
             var __prevIso = globalThis.__diting_current_iso_world;\
             globalThis.__diting_current_iso_world = {world_id};\
@@ -813,12 +1003,13 @@ pub(super) fn wrap_eval_for_isolated_world(
 /// `v8::Context`.
 pub(super) fn wrap_call_on_for_isolated_world(
     frame_id: Option<&str>,
-    world_id: i64,
+    iso: &IsoWorldExec,
     declaration: &str,
-    world_scripts: &[(String, String)],
 ) -> String {
+    let world_id = iso.id;
     let decl_lit = serde_json::to_string(declaration).unwrap_or_else(|_| "\"\"".into());
-    let prelude = iso_world_init_prelude(world_id, world_scripts);
+    let bind_prelude = iso_world_bindings_prelude(&iso.bindings, &iso.nonce);
+    let prelude = iso_world_init_prelude(world_id, &iso.scripts);
     if let Some(fid) = frame_id {
         let fid_lit = serde_json::to_string(fid).unwrap_or_else(|_| "\"\"".into());
         return format!(
@@ -831,7 +1022,8 @@ pub(super) fn wrap_call_on_for_isolated_world(
                 if (!__w || !__d) throw new Error('Execution context was destroyed');\
                 {ISOLATED_WORLD_HELPER}\
                 var __isoProto = __getIsoProto({world_id}, __w);\
-                var __isoDoc = __d;\
+                var __isoDoc = __isoProto.document || __d;\
+                {bind_prelude}\
                 {prelude}\
                 var __prevWin = globalThis.__diting_current_win;\
                 var __prevIso = globalThis.__diting_current_iso_world;\
@@ -852,6 +1044,7 @@ pub(super) fn wrap_call_on_for_isolated_world(
             {ISOLATED_WORLD_HELPER}\
             var __isoProto = __getIsoProto({world_id}, globalThis);\
             var __isoDoc = null;\
+            {bind_prelude}\
             {prelude}\
             var __prevIso = globalThis.__diting_current_iso_world;\
             globalThis.__diting_current_iso_world = {world_id};\
@@ -978,8 +1171,14 @@ mod round58_frame_tests {
     fn round62_wrap_call_on_escapes_declaration_against_wrapper_breakout() {
         let hostile = "function(){}})(); globalThis.escaped = 1; //";
         let frame_js = wrap_call_on_for_frame("f1", hostile, &[]);
-        let iso_js = wrap_call_on_for_isolated_world(None, 2, hostile, &[]);
-        let iso_child_js = wrap_call_on_for_isolated_world(Some("f1"), 3, hostile, &[]);
+        let iso_exec = |id| IsoWorldExec {
+            id,
+            scripts: Vec::new(),
+            bindings: Vec::new(),
+            nonce: String::new(),
+        };
+        let iso_js = wrap_call_on_for_isolated_world(None, &iso_exec(2), hostile);
+        let iso_child_js = wrap_call_on_for_isolated_world(Some("f1"), &iso_exec(3), hostile);
         for js in [&frame_js, &iso_js, &iso_child_js] {
             assert!(
                 js.contains("__c.callInFrame(") || js.contains("__c.callIsolatedWorld("),

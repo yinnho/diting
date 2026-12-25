@@ -55,13 +55,7 @@ fn el_attr_name(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>) -> Opti
     if !is_html_el(scope, el) {
         return None;
     }
-    let k: Local<v8::Value> = istr(scope, b"name").into();
-    let v = call_method(scope, el, "getAttribute", &[k])?;
-    if v.is_null_or_undefined() {
-        None
-    } else {
-        Some(v.to_rust_string_lossy(scope))
-    }
+    crate::webidl::svg::svg_values::el_get_attr(scope, el, "name")
 }
 
 fn lookup_single<'s>(

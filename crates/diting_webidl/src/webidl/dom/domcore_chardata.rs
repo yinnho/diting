@@ -63,6 +63,22 @@ webidl_cb!(fn cb_node_get_root_node(scope, args, mut rv) {
             let nv = v8::Integer::new(scope, rn);
             let w = wrap_node(scope, global, nv.into());
             if w.boolean_value(scope) {
+                // Inside a child `<iframe>`, `_root` (`<html>`) is detached in
+                // the shared DOM arena with `_isIframeDocRoot = true` and
+                // `_ownerDoc = _IframeDocument`. Return `_ownerDoc` as the
+                // document root so `el.getRootNode() === document` is true.
+                if let Ok(w_obj) = Local::<v8::Object>::try_from(w) {
+                    if get_prop(scope, w_obj, "_isIframeDocRoot")
+                        .is_some_and(|v| v.boolean_value(scope))
+                    {
+                        if let Some(od) = get_prop(scope, w_obj, "_ownerDoc")
+                            .filter(|v| !v.is_null_or_undefined())
+                        {
+                            rv.set(od);
+                            return;
+                        }
+                    }
+                }
                 rv.set(w);
                 return;
             }

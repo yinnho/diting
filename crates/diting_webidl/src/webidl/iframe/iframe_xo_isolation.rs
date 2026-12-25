@@ -191,28 +191,30 @@ fn wrap_fn_for_xo_child<'s>(
                         v,
                         PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_DELETE,
                     );
-                } else if let Some(sf) = as_fn(v) {
-                    let pair = v8::Array::new(cscope, 2);
-                    pair.set_index(cscope, 0, sf.into());
-                    pair.set_index(cscope, 1, orig.into());
-                    let slen = prop_i32(cscope, sf.into(), "length").unwrap_or(0);
-                    if let Some(bound) = v8::Function::builder(cb_xo_bound_method_forward)
-                        .data(pair.into())
-                        .length(slen)
-                        .build(cscope)
-                    {
-                        if let Some(sn) =
-                            crate::webidl::fetch::blob_form::get_prop(cscope, sf.into(), "name")
-                                .and_then(|v| Local::<v8::String>::try_from(v).ok())
+                } else if is_typeof_fn(cscope, v) {
+                    if let Some(sf) = as_fn(v) {
+                        let pair = v8::Array::new(cscope, 2);
+                        pair.set_index(cscope, 0, sf.into());
+                        pair.set_index(cscope, 1, orig.into());
+                        let slen = prop_i32(cscope, sf.into(), "length").unwrap_or(0);
+                        if let Some(bound) = v8::Function::builder(cb_xo_bound_method_forward)
+                            .data(pair.into())
+                            .length(slen)
+                            .build(cscope)
                         {
-                            bound.set_name(sn);
+                            if let Some(sn) =
+                                crate::webidl::fetch::blob_form::get_prop(cscope, sf.into(), "name")
+                                    .and_then(|v| Local::<v8::String>::try_from(v).ok())
+                            {
+                                bound.set_name(sn);
+                            }
+                            let _ = wrapper.define_own_property(
+                                cscope,
+                                kn,
+                                bound.into(),
+                                PropertyAttribute::NONE,
+                            );
                         }
-                        let _ = wrapper.define_own_property(
-                            cscope,
-                            kn,
-                            bound.into(),
-                            PropertyAttribute::NONE,
-                        );
                     }
                 }
             }
@@ -220,6 +222,15 @@ fn wrap_fn_for_xo_child<'s>(
     }
     let _ = cache.set(cscope, orig.into(), wrapper.into());
     wrapper.into()
+}
+
+#[inline]
+fn is_typeof_fn(scope: &mut v8::PinScope<'_, '_>, val: Local<'_, v8::Value>) -> bool {
+    if !val.is_function() {
+        return false;
+    }
+    let fn_ty = crate::webidl::core::v8_util::istr(scope, b"function");
+    val.type_of(scope).strict_equals(fn_ty.into())
 }
 
 fn cb_xo_bridge_get(
@@ -258,9 +269,11 @@ fn cb_xo_bridge_get(
             }
         }
         if let Some(val) = win.get(sc, prop) {
-            if let Some(f) = as_fn(val) {
-                rv.set(wrap_fn_for_xo_child(sc, target, f));
-                return;
+            if is_typeof_fn(sc, val) {
+                if let Some(f) = as_fn(val) {
+                    rv.set(wrap_fn_for_xo_child(sc, target, f));
+                    return;
+                }
             }
             rv.set(val);
         }
@@ -425,18 +438,20 @@ fn cb_xo_obj_proxy_get(
             }
         }
         if let Some(val) = backing.get(sc, prop) {
-            if let Some(f) = as_fn(val) {
-                let pair = v8::Array::new(sc, 2);
-                pair.set_index(sc, 0, f.into());
-                pair.set_index(sc, 1, backing.into());
-                let len = prop_i32(sc, f.into(), "length").unwrap_or(0);
-                if let Some(bound) = v8::Function::builder(cb_xo_bound_method_forward)
-                    .data(pair.into())
-                    .length(len)
-                    .build(sc)
-                {
-                    rv.set(bound.into());
-                    return;
+            if is_typeof_fn(sc, val) {
+                if let Some(f) = as_fn(val) {
+                    let pair = v8::Array::new(sc, 2);
+                    pair.set_index(sc, 0, f.into());
+                    pair.set_index(sc, 1, backing.into());
+                    let len = prop_i32(sc, f.into(), "length").unwrap_or(0);
+                    if let Some(bound) = v8::Function::builder(cb_xo_bound_method_forward)
+                        .data(pair.into())
+                        .length(len)
+                        .build(sc)
+                    {
+                        rv.set(bound.into());
+                        return;
+                    }
                 }
             }
             rv.set(val);
@@ -750,17 +765,21 @@ fn build_xo_obj_proxy<'s>(
             crate::webidl::fetch::blob_form::set_prop(sc, desc, "configurable", tr.into());
             crate::webidl::fetch::blob_form::set_prop(sc, desc, "enumerable", tr.into());
             if let Some(val) = bk.get(sc, prop) {
-                let wrapped = if let Some(f) = as_fn(val) {
-                    let pair = v8::Array::new(sc, 2);
-                    pair.set_index(sc, 0, f.into());
-                    pair.set_index(sc, 1, bk.into());
-                    let len = prop_i32(sc, f.into(), "length").unwrap_or(0);
-                    v8::Function::builder(cb_xo_bound_method_forward)
-                        .data(pair.into())
-                        .length(len)
-                        .build(sc)
-                        .map(Into::into)
-                        .unwrap_or(val)
+                let wrapped = if is_typeof_fn(sc, val) {
+                    if let Some(f) = as_fn(val) {
+                        let pair = v8::Array::new(sc, 2);
+                        pair.set_index(sc, 0, f.into());
+                        pair.set_index(sc, 1, bk.into());
+                        let len = prop_i32(sc, f.into(), "length").unwrap_or(0);
+                        v8::Function::builder(cb_xo_bound_method_forward)
+                            .data(pair.into())
+                            .length(len)
+                            .build(sc)
+                            .map(Into::into)
+                            .unwrap_or(val)
+                    } else {
+                        val
+                    }
                 } else {
                     val
                 };
@@ -835,6 +854,7 @@ fn build_xo_obj_proxy<'s>(
         let k = v8_str(cscope, "setPrototypeOf");
         let _ = handler.set(cscope, k.into(), f.into());
     }
+    crate::webidl::core::dispatch::mark_membrane_proxy_handler(cscope, handler, backing);
     v8::Proxy::new(cscope, target, handler)
 }
 

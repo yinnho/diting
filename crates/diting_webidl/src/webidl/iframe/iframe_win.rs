@@ -1164,9 +1164,10 @@ pub fn install_iframe_realm(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
             PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
         );
 
-        // Prototype chains: _IframeDocument -> Document, Window -> EventTarget, _IframeWindow -> Window
-        if let Some(dp) =
-            prop_obj(scope, global, "Document").and_then(|c| get_prop(scope, c, "prototype"))
+        // Prototype chains: _IframeDocument -> HTMLDocument -> Document, Window -> EventTarget, _IframeWindow -> Window
+        if let Some(dp) = prop_obj(scope, global, "HTMLDocument")
+            .or_else(|| prop_obj(scope, global, "Document"))
+            .and_then(|c| get_prop(scope, c, "prototype"))
         {
             let _ = doc_proto.set_prototype(scope, dp);
         }

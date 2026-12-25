@@ -55,6 +55,17 @@ fn qual_parts(name: &diting_html5ever::QualName) -> (String, Option<String>, Opt
 /// Build a snapshot covering the whole tree the context node belongs to
 /// (detached trees included: the root is the context's topmost ancestor).
 pub fn build_snapshot(tree: &DomTree, context: NodeId) -> Option<Built> {
+    build_snapshot_inner(tree, context, false)
+}
+
+/// Build a snapshot wrapping an iframe `_root` (`<html>`) element inside a
+/// synthetic Document node so XPath expressions like `//h1` and `/html/body/h1`
+/// evaluate identically to a real `Document` node.
+pub fn build_snapshot_with_synthetic_doc(tree: &DomTree, root_el: NodeId) -> Option<Built> {
+    build_snapshot_inner(tree, root_el, true)
+}
+
+fn build_snapshot_inner(tree: &DomTree, context: NodeId, synthetic_doc: bool) -> Option<Built> {
     // topmost ancestor of the context node
     let mut root = context;
     while let Some(p) = tree.get_node(root).and_then(|n| n.parent) {
@@ -99,7 +110,13 @@ pub fn build_snapshot(tree: &DomTree, context: NodeId) -> Option<Built> {
     // root, so `/` selects it and `/x` walks its children.
     let root_data = tree.get_node(root)?;
     let root_snap;
-    if matches!(
+    if synthetic_doc {
+        let doc_snap = b.append_document();
+        push_tracking(&mut back, &mut node_snap, &mut attr_snap, doc_snap, None);
+        root_snap = doc_snap;
+        ctx_snap = Some(doc_snap);
+        stack.push((root, Some(doc_snap)));
+    } else if matches!(
         root_data.data,
         NodeData::Document | NodeData::DocumentFragment
     ) {
