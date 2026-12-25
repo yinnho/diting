@@ -414,10 +414,9 @@ impl Page {
             });
             if let Some(Some(tok)) = meta_tok {
                 meta_ref_policy = Some(tok);
-                break;
             }
         }
-        let doc_referrer_policy = header_ref_policy.or(meta_ref_policy).unwrap_or_default();
+        let doc_referrer_policy = meta_ref_policy.or(header_ref_policy).unwrap_or_default();
         let has_custom_per_el_referrer_or_base = sheet_base != response.url
             || dom
                 .query_selector_all("script[referrerpolicy],link[referrerpolicy]")

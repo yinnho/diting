@@ -365,9 +365,6 @@ pub(crate) struct DomTreeInner {
     /// from the document light tree, allowing `get_element_by_id` to answer
     /// misses in O(1) without scanning all descendants.
     pub(crate) id_index_complete: bool,
-    /// True once a node with an `id` was detached without freeing; cleared on
-    /// the next full `id_index` rebuild.
-    pub(crate) id_index_detached_any: bool,
     /// Cached `(structure_epoch_gen, is_xml)` for `is_xml_document()`.
     pub(crate) xml_doc_cache: std::cell::Cell<Option<(u64, bool)>>,
     /// Shadow roots are arena nodes with their own child list. They are kept
@@ -565,7 +562,6 @@ impl DomTree {
                 id_index: HashMap::new(),
                 dup_ids: HashSet::new(),
                 id_index_complete: true,
-                id_index_detached_any: false,
                 xml_doc_cache: std::cell::Cell::new(None),
                 shadow_roots: FxHashMap::default(),
                 shadow_root_flags: FxHashMap::default(),

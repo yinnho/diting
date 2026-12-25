@@ -557,6 +557,13 @@ impl Page {
                             && diting_js::module_loader::is_javascript_mime_essence(&content_type)
                         {
                             let code = helpers::decode_utf8_bom_only(&resp_arc.body);
+                            if let Some(rp) = resp_arc
+                                .header("referrer-policy")
+                                .and_then(diting_js::ops::last_valid_referrer_token)
+                            {
+                                js.set_module_referrer_policy(&url, &rp);
+                                js.set_module_referrer_policy(resp_arc.url.as_str(), &rp);
+                            }
                             js.seed_module_cache_entry(
                                 url,
                                 resp_arc.url.to_string(),
@@ -587,6 +594,10 @@ impl Page {
                     if !module_sources.contains_key(&url) && !async_ext_urls.contains(&url) {
                         if let Some(rt_rec) = entry.rt_record {
                             js.push_async_rt(rt_rec);
+                        }
+                        if let Some(ref rp) = entry.resp_referrer_policy {
+                            js.set_module_referrer_policy(&url, rp);
+                            js.set_module_referrer_policy(&entry.final_url, rp);
                         }
                         js.seed_module_cache_entry(
                             url,

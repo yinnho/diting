@@ -9,6 +9,33 @@ use std::collections::HashSet;
 
 use super::{DomTree, NodeId};
 
+/// Keep `id_index` + `id_index_complete` exact when attaching a node into a
+/// connected light-tree parent: update leaf elements in O(1), and mark
+/// `id_index_complete = false` for non-leaf subtrees so the next
+/// `get_element_by_id` rebuilds lazily.
+#[inline]
+fn on_connected_id_attached(inner: &mut super::DomTreeInner, node_id: NodeId) {
+    if !inner.id_index_complete {
+        return;
+    }
+    let (has_children, id_val) = match inner.nodes.get(node_id.index()).and_then(Option::as_ref) {
+        Some(n) => (
+            n.first_child.is_some(),
+            n.get_attribute_ns("", "id")
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        ),
+        None => return,
+    };
+    if has_children {
+        inner.id_index_complete = false;
+        return;
+    }
+    if let Some(id_str) = id_val {
+        super::id_index::update_id_index_inner(inner, node_id, None, Some(&id_str));
+    }
+}
+
 fn link_child_at_end(
     inner: &mut super::DomTreeInner,
     parent_id: NodeId,
@@ -105,9 +132,7 @@ impl DomTree {
                 child_id,
                 anc.inside_style,
             );
-        }
-        if inner.id_index_detached_any {
-            inner.id_index_complete = false;
+            on_connected_id_attached(&mut inner, child_id);
         }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
     }
@@ -216,6 +241,7 @@ impl DomTree {
                 new_sibling_id,
                 anc.inside_style,
             );
+            on_connected_id_attached(&mut inner, new_sibling_id);
         }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
     }
@@ -350,21 +376,21 @@ impl DomTree {
     /// Unlike `remove()`, this does NOT free the nodes — the JS side may
     /// still hold references to the wrappers.
     pub fn remove_child(&self, node_id: NodeId) {
-        // Collect all id attribute values in the subtree. We snapshot them
+        // Collect all `(NodeId, id)` pairs in the subtree. We snapshot them
         // before detaching so `get_attribute` can still see the tree.
-        let ids_to_remove: Vec<String> = {
+        let ids_to_remove: Vec<(NodeId, String)> = {
             let descendants = self.descendants(node_id);
             let inner = self.inner.borrow();
-            let mut ids: Vec<String> = Vec::new();
+            let mut ids: Vec<(NodeId, String)> = Vec::new();
             if let Some(Some(node)) = inner.nodes.get(node_id.index()) {
                 if let Some(id_val) = node.get_attribute("id") {
-                    ids.push(id_val.to_string());
+                    ids.push((node_id, id_val.to_string()));
                 }
             }
             for desc_id in &descendants {
                 if let Some(Some(node)) = inner.nodes.get(desc_id.index()) {
                     if let Some(id_val) = node.get_attribute("id") {
-                        ids.push(id_val.to_string());
+                        ids.push((*desc_id, id_val.to_string()));
                     }
                 }
             }
@@ -374,11 +400,10 @@ impl DomTree {
         self.detach(node_id);
 
         let mut inner = self.inner.borrow_mut();
-        if !ids_to_remove.is_empty() {
-            inner.id_index_detached_any = true;
-        }
-        for id_str in &ids_to_remove {
-            inner.id_index.remove(id_str);
+        for (nid, id_str) in &ids_to_remove {
+            if inner.id_index.get(id_str.as_str()) == Some(nid) {
+                inner.id_index.remove(id_str.as_str());
+            }
         }
     }
 
@@ -460,17 +485,19 @@ impl DomTree {
             inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
         }
 
-        let mut ids_to_remove = Vec::new();
+        let mut ids_to_remove: Vec<(NodeId, String)> = Vec::new();
         for &id in &nodes_to_remove {
             if let Some(Some(node)) = inner.nodes.get(id.index()) {
                 if let Some(id_val) = node.get_attribute("id") {
-                    ids_to_remove.push(id_val.to_string());
+                    ids_to_remove.push((id, id_val.to_string()));
                 }
             }
         }
 
-        for id_str in ids_to_remove {
-            inner.id_index.remove(&id_str);
+        for (nid, id_str) in ids_to_remove {
+            if inner.id_index.get(id_str.as_str()) == Some(&nid) {
+                inner.id_index.remove(id_str.as_str());
+            }
         }
 
         // Remove both shadow-registry and template-host directions before
@@ -801,6 +828,7 @@ impl DomTree {
                     kid,
                     anc.inside_style,
                 );
+                on_connected_id_attached(&mut inner, kid);
             }
             cur = next;
         }

@@ -50,6 +50,7 @@ impl JsRuntime {
                 code,
                 final_url,
                 content_type,
+                resp_referrer_policy: None,
             },
         );
     }

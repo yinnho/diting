@@ -407,6 +407,42 @@ fn flush_drain_reg(reg: &mut MoRegistry) -> Vec<DomMoBatch> {
     out
 }
 
+pub(crate) fn mo_has_pending_records(core: &DomCore) -> bool {
+    if !core.has_mo.get() {
+        return false;
+    }
+    let Ok(reg) = core.mo_registry.try_borrow() else {
+        return true;
+    };
+    reg.observers.iter().any(|(_, obs)| !obs.queue.is_empty())
+}
+
+pub(crate) fn mo_collect_pending_nids(core: &DomCore, out: &mut std::collections::HashSet<i32>) {
+    if !core.has_mo.get() {
+        return;
+    }
+    let Ok(reg) = core.mo_registry.try_borrow() else {
+        return;
+    };
+    for (_, obs) in &reg.observers {
+        for r in &obs.queue {
+            out.insert(r.target.raw() as i32);
+            for n in &r.added {
+                out.insert(n.raw() as i32);
+            }
+            for n in &r.removed {
+                out.insert(n.raw() as i32);
+            }
+            if let Some(p) = r.prev {
+                out.insert(p.raw() as i32);
+            }
+            if let Some(n) = r.next {
+                out.insert(n.raw() as i32);
+            }
+        }
+    }
+}
+
 pub(crate) fn mo_flush_drain(core: &DomCore) -> Vec<DomMoBatch> {
     let mut reg = core.mo_registry.borrow_mut();
     flush_drain_reg(&mut reg)

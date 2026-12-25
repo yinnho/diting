@@ -324,6 +324,7 @@ pub(super) async fn fetch_module_code(
                 code,
                 final_url: resp.url.to_string(),
                 content_type,
+                resp_referrer_policy: resp_rp.clone(),
             },
             resp_rp,
         ));
@@ -541,6 +542,7 @@ pub(super) async fn fetch_module_code(
             code,
             final_url,
             content_type,
+            resp_referrer_policy: resp_rp.clone(),
         },
         resp_rp,
     ))
@@ -852,6 +854,7 @@ pub(super) async fn fetch_worker_module_code(
             code,
             final_url,
             content_type,
+            resp_referrer_policy: None,
         });
     }
     Err(format!("Module {url} exceeded redirect limit"))

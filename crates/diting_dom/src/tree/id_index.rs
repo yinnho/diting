@@ -69,7 +69,6 @@ impl DomTree {
             }
         }
         inner.id_index_complete = true;
-        inner.id_index_detached_any = false;
     }
 
     pub fn get_element_by_id(&self, id: &str) -> Option<NodeId> {
@@ -84,7 +83,8 @@ impl DomTree {
                 inner.id_index_complete,
             )
         };
-        if !is_dup
+        if complete
+            && !is_dup
             && indexed.is_some_and(|node| {
                 self.containing_shadow_root(node).is_none()
                     && self.is_in_document(node)

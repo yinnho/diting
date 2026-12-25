@@ -40,26 +40,6 @@ impl SubresourceTransport {
             .await
     }
 
-    pub(super) async fn fetch_with_initiator(
-        &self,
-        parsed: &Url,
-        resource_type: ResourceType,
-        referrer: Option<&str>,
-        initiator: Option<&str>,
-        fire_observers: bool,
-    ) -> Result<Response, NetError> {
-        self.client
-            .fetch_with_headers_and_initiator(
-                parsed,
-                None,
-                fire_observers.then_some(self.callbacks.as_ref()),
-                resource_type,
-                referrer,
-                initiator,
-            )
-            .await
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn fetch_with_referrer_policy(
         &self,

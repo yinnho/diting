@@ -344,6 +344,61 @@ pub fn unwrap_platform_proxy<'s>(
     }
 }
 
+/// Unwrap ONLY isolated-world membrane wrappers (Proxy or non-Proxy), stopping
+/// at native platform Proxies such as `HTMLFormElement` or `HTMLSelectElement`
+/// so wrapper identity (`form === button.form`) is never broken when passing
+/// nodes into DOM mutation APIs or wrapper tables.
+#[inline]
+pub fn unwrap_membrane_only<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    obj: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let mut obj = Local::new(scope, obj);
+    let mut hops = 0u8;
+    loop {
+        if hops >= 4 {
+            return None;
+        }
+        if obj.is_proxy() {
+            let proxy = Local::<v8::Proxy>::try_from(obj).ok()?;
+            if proxy.is_revoked() {
+                return None;
+            }
+            let handler = as_obj(proxy.get_handler(scope))?;
+            if handler.is_proxy() {
+                return None;
+            }
+            let key = platform_proxy_priv_key(scope);
+            let priv_val = handler.get_private(scope, key)?;
+            if priv_val.is_boolean() && priv_val.boolean_value(scope) {
+                // Native platform Proxy (e.g. HTMLFormElement / HTMLSelectElement):
+                // preserve its public Proxy identity!
+                return Some(obj);
+            }
+            hops += 1;
+            if priv_val.is_int32() {
+                let target = as_obj(proxy.get_target(scope))?;
+                obj = target.get_private(scope, key).and_then(as_obj)?;
+            } else {
+                obj = as_obj(priv_val)?;
+            }
+            continue;
+        }
+        if !crate::dom_wrapper::has_membrane_objects(scope) {
+            return Some(obj);
+        }
+        let key = platform_proxy_priv_key(scope);
+        if let Some(backing) = obj.get_private(scope, key).and_then(as_obj) {
+            if !backing.strict_equals(obj.into()) {
+                hops += 1;
+                obj = backing;
+                continue;
+            }
+        }
+        return Some(obj);
+    }
+}
+
 #[inline]
 fn is_brand_unwrapped(
     scope: &mut v8::PinScope<'_, '_>,

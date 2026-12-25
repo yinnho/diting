@@ -26,6 +26,10 @@ pub(crate) struct DomWrapperTable {
     overflow: HashMap<i32, WrapperSlot>,
     pending_gc: Rc<RefCell<Vec<i32>>>,
     pending_gc_flag: Rc<Cell<bool>>,
+    /// Nesting depth during which `drain_pending_gc_for_state` is deferred
+    /// (e.g. while `MutationObserver` is materializing drained `DomMoRecord`s
+    /// into V8 objects so detached targets are not freed mid-flush).
+    gc_defer_depth: Cell<u32>,
     upper_tag_strings: Vec<Option<v8::Global<v8::String>>>,
     lower_tag_strings: Vec<Option<v8::Global<v8::String>>>,
     /// Per-realm cached C++ `ObjectTemplate` + paired ctor `Function` (keeps
@@ -85,6 +89,7 @@ impl DomWrapperTable {
             overflow: HashMap::new(),
             pending_gc: Rc::new(RefCell::new(Vec::new())),
             pending_gc_flag: Rc::new(Cell::new(false)),
+            gc_defer_depth: Cell::new(0),
             upper_tag_strings: Vec::new(),
             lower_tag_strings: Vec::new(),
             html_tag_templates: Vec::new(),
@@ -392,14 +397,19 @@ impl DomWrapperTable {
         }
     }
 
-    pub(crate) fn has_live_in_subtree(&mut self, dom: DirectDom<'_>, root: i32) -> bool {
+    pub(crate) fn has_live_in_subtree(
+        &mut self,
+        dom: DirectDom<'_>,
+        root: i32,
+        pinned: Option<&HashSet<i32>>,
+    ) -> bool {
         let mut stack = vec![root];
         let mut seen = HashSet::new();
         while let Some(n) = stack.pop() {
             if !seen.insert(n) || seen.len() > 200_000 {
                 continue;
             }
-            if self.is_live(n) {
+            if self.is_live(n) || pinned.is_some_and(|p| p.contains(&n)) {
                 return true;
             }
             let mut c = dom.first_child(n);
@@ -459,8 +469,14 @@ impl DomWrapperTable {
         self.main_doc_nid = -1;
         self.main_doc_ct_kind = -1;
         self.ce_binds_ever = false;
+        self.has_membrane_objects = false;
+        self.has_child_iframes = false;
+        self.has_surrogate_attrs = false;
+        self.has_win_self_override = false;
+        self.has_capture_listeners = false;
         self.iframe_roots.clear();
         self.pending_gc_flag.set(false);
+        self.gc_defer_depth.set(0);
         if let Ok(mut q) = self.pending_gc.try_borrow_mut() {
             q.clear();
         }
@@ -1251,9 +1267,28 @@ pub(crate) fn drain_pending_gc(scope: &v8::PinScope<'_, '_>) {
     drain_pending_gc_for_state(&state);
 }
 
+pub(crate) fn defer_pending_gc_enter(scope: &v8::PinScope<'_, '_>) {
+    let _ = with_wrappers_ref(scope, |tbl| {
+        let t = tbl.borrow();
+        t.gc_defer_depth
+            .set(t.gc_defer_depth.get().saturating_add(1));
+    });
+}
+
+pub(crate) fn defer_pending_gc_exit(scope: &v8::PinScope<'_, '_>) {
+    let _ = with_wrappers_ref(scope, |tbl| {
+        let t = tbl.borrow();
+        t.gc_defer_depth
+            .set(t.gc_defer_depth.get().saturating_sub(1));
+    });
+}
+
 pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealmState) {
-    if !state.dom_wrappers.borrow().has_pending_gc() {
-        return;
+    {
+        let tbl = state.dom_wrappers.borrow();
+        if tbl.gc_defer_depth.get() > 0 || !tbl.has_pending_gc() {
+            return;
+        }
     }
     let pending = state.dom_wrappers.borrow().take_pending_gc();
     if pending.is_empty() {
@@ -1263,6 +1298,17 @@ pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealm
         return;
     };
     let dom = DirectDom(&dom_tree);
+    let mo_pinned = {
+        let core = state.dom_core.borrow();
+        if core.mo_has_pending_records() {
+            let mut set = HashSet::new();
+            core.mo_collect_pending_nids(&mut set);
+            (!set.is_empty()).then_some(set)
+        } else {
+            None
+        }
+    };
+    let mut deferred_gc: Vec<i32> = Vec::new();
     let mut checked_roots: HashSet<i32> = HashSet::new();
     for nid in pending {
         if nid < 0 {
@@ -1291,12 +1337,28 @@ pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealm
         if dom.is_connected(root) || state.dom_wrappers.borrow().is_iframe_root(root) {
             continue;
         }
-        let any_live = state
-            .dom_wrappers
-            .borrow_mut()
-            .has_live_in_subtree(dom, root);
+        let any_live =
+            state
+                .dom_wrappers
+                .borrow_mut()
+                .has_live_in_subtree(dom, root, mo_pinned.as_ref());
         if !any_live {
             let _ = dom.free_subtree(root);
+        } else if mo_pinned.is_some()
+            && !state
+                .dom_wrappers
+                .borrow_mut()
+                .has_live_in_subtree(dom, root, None)
+        {
+            deferred_gc.push(root);
+        }
+    }
+    if !deferred_gc.is_empty() {
+        let tbl = state.dom_wrappers.borrow();
+        let res = tbl.pending_gc.try_borrow_mut();
+        if let Ok(mut q) = res {
+            q.extend(deferred_gc);
+            tbl.pending_gc_flag.set(true);
         }
     }
 }

@@ -653,10 +653,14 @@ impl PreloadedScript {
                         if diting_js::module_loader::is_javascript_mime_essence(&content_type) {
                             let code =
                                 super::scripts::helpers::decode_utf8_bom_only(&resp_arc.body);
+                            let resp_referrer_policy = resp_arc
+                                .header("referrer-policy")
+                                .and_then(diting_js::ops::last_valid_referrer_token);
                             Ok(diting_js::module_loader::CachedModuleEntry {
                                 code,
                                 final_url: resp_arc.url.to_string(),
                                 content_type,
+                                resp_referrer_policy,
                             })
                         } else {
                             Err(format!("Module {url} non-JS MIME ({content_type})"))
@@ -704,6 +708,7 @@ pub(super) struct PreloadedModuleEntry {
     pub(super) final_url: String,
     pub(super) content_type: String,
     pub(super) code: String,
+    pub(super) resp_referrer_policy: Option<String>,
     pub(super) rt_record: Option<diting_js::ops::ResourceTimingRecord>,
 }
 
@@ -870,6 +875,7 @@ fn spawn_transitive_module_deps(
     inner: &Arc<PreloadedModuleGraphInner>,
     base_url: &Url,
     source: &str,
+    referrer_policy: &str,
     depth: usize,
 ) {
     const MAX_DEPTH: usize = 8;
@@ -924,6 +930,7 @@ fn spawn_transitive_module_deps(
         }
         let inner_bg = inner.clone();
         let ref_bg = referrer.clone();
+        let policy_bg = referrer_policy.to_string();
         let url_key = full_url.clone();
         let (tx, rx) = tokio::sync::watch::channel(None);
         let handle = tokio::spawn(async move {
@@ -945,10 +952,12 @@ fn spawn_transitive_module_deps(
                     let t_fetch = std::time::Instant::now();
                     let resp = tokio::time::timeout(
                         tokio::time::Duration::from_millis(inner_bg.budget_ms),
-                        inner_bg.transport.fetch_with_initiator(
+                        inner_bg.transport.fetch_with_referrer_policy(
                             &resolved,
                             ResourceType::ModuleScript,
                             Some(&ref_bg),
+                            &policy_bg,
+                            inner_bg.page_url.as_ref(),
                             inner_bg.page_url.as_ref().map(Url::as_str),
                             false,
                         ),
@@ -1007,12 +1016,22 @@ fn spawn_transitive_module_deps(
                         return Err(format!("Module {full_url} non-JS MIME ({content_type})"));
                     }
                     let code = super::scripts::helpers::decode_utf8_bom_only(&resp.body);
+                    let resp_rp = resp
+                        .header("referrer-policy")
+                        .and_then(diting_js::ops::last_valid_referrer_token);
                     let final_url = resp.url.to_string();
                     if !inner_bg
                         .stop_spawning
                         .load(std::sync::atomic::Ordering::Acquire)
                     {
-                        spawn_transitive_module_deps(&inner_bg, &resp.url, &code, depth + 1);
+                        let child_policy = resp_rp.clone().unwrap_or_else(|| policy_bg.clone());
+                        spawn_transitive_module_deps(
+                            &inner_bg,
+                            &resp.url,
+                            &code,
+                            &child_policy,
+                            depth + 1,
+                        );
                     }
                     let mut done = inner_bg.completed.lock().unwrap_or_else(|e| e.into_inner());
                     if !inner_bg
@@ -1029,6 +1048,7 @@ fn spawn_transitive_module_deps(
                                     final_url: final_url.clone(),
                                     content_type: content_type.clone(),
                                     code: code.clone(),
+                                    resp_referrer_policy: resp_rp.clone(),
                                     rt_record: None,
                                 });
                         }
@@ -1038,6 +1058,7 @@ fn spawn_transitive_module_deps(
                                 final_url,
                                 content_type,
                                 code,
+                                resp_referrer_policy: resp_rp,
                                 rt_record: Some(rt_rec),
                             },
                         );
@@ -1059,6 +1080,7 @@ fn spawn_transitive_module_deps(
                             code,
                             final_url,
                             content_type,
+                            resp_referrer_policy: resp_rp,
                         }))
                     }
                 }
@@ -1145,16 +1167,20 @@ pub(super) fn spawn_script_prefetches(
                         ));
                     }
                 };
-                let computed_ref = doc_url.as_ref().and_then(|du| {
-                    let r = diting_js::ops::fetch_referer(&policy, "about:client", du, &parsed);
-                    (!r.is_empty()).then_some(r)
-                });
                 let rt_t0 = std::time::Instant::now();
                 let fetched = diting_net::progress::track_response_start(
                     started_bg.clone(),
                     tokio::time::timeout(
                         tokio::time::Duration::from_millis(budget_ms),
-                        transport.fetch(&parsed, resource_type, computed_ref.as_deref(), false),
+                        transport.fetch_with_referrer_policy(
+                            &parsed,
+                            resource_type,
+                            None,
+                            &policy,
+                            doc_url.as_ref(),
+                            doc_url.as_ref().map(Url::as_str),
+                            false,
+                        ),
                     ),
                 )
                 .await;
@@ -1181,7 +1207,17 @@ pub(super) fn spawn_script_prefetches(
                             {
                                 let code =
                                     super::scripts::helpers::decode_utf8_bom_only(&resp.body);
-                                spawn_transitive_module_deps(&graph, &resp.url, &code, 0);
+                                let child_policy = resp
+                                    .header("referrer-policy")
+                                    .and_then(diting_js::ops::last_valid_referrer_token)
+                                    .unwrap_or_else(|| policy.to_string());
+                                spawn_transitive_module_deps(
+                                    &graph,
+                                    &resp.url,
+                                    &code,
+                                    &child_policy,
+                                    0,
+                                );
                             }
                         }
                         diting_js::ops::DocumentPreloadOutcome::Ok(Arc::new(resp), dur_ms)

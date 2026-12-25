@@ -725,6 +725,15 @@ impl ModuleMap {
         })
     }
 
+    /// Store the host event-loop waker without entering V8 so dynamic imports
+    /// started later in a microtask can still wake the loop via [`Self::wake`].
+    pub(crate) fn register_waker(&self, waker: &std::task::Waker) {
+        let mut slot = self.waker.borrow_mut();
+        if !slot.as_ref().is_some_and(|cur| cur.will_wake(waker)) {
+            *slot = Some(waker.clone());
+        }
+    }
+
     /// Wake the host loop (module-side completion: TLA handler ran,
     /// evaluation promise settled).
     pub(crate) fn wake(&self) {

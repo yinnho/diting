@@ -47,6 +47,7 @@ pub struct CachedModuleEntry {
     pub code: String,
     pub final_url: String,
     pub content_type: String,
+    pub resp_referrer_policy: Option<String>,
 }
 
 /// Handle to a speculatively preloaded transitive ES module spawned alongside
@@ -88,6 +89,15 @@ impl ModuleCache {
         module_type: RequestedModuleType,
         entry: CachedModuleEntry,
     ) {
+        if let Some(ref rp) = entry.resp_referrer_policy {
+            if !rp.is_empty() {
+                self.referrer_policies.insert(url.clone(), rp.clone());
+                if !entry.final_url.is_empty() && entry.final_url != url {
+                    self.referrer_policies
+                        .insert(entry.final_url.clone(), rp.clone());
+                }
+            }
+        }
         let key = (url, module_type);
         let sz = entry.code.len();
         if sz > MAX_CACHED_MODULE_BYTES {
@@ -652,6 +662,7 @@ fn data_module_source(
             code,
             final_url: url.to_string(),
             content_type: decoded.meta.raw_essence,
+            resp_referrer_policy: None,
         },
         module_type,
     )
@@ -712,6 +723,7 @@ fn blob_module_source(
             code,
             final_url: url.to_string(),
             content_type,
+            resp_referrer_policy: None,
         },
         module_type,
     )
@@ -1452,6 +1464,7 @@ mod tests {
                 code: "export const x = 42;".to_string(),
                 final_url: spec.to_string(),
                 content_type: "application/javascript".to_string(),
+                resp_referrer_policy: None,
             },
         );
         match loader.load(&spec, None) {
@@ -1601,6 +1614,7 @@ mod tests {
                     code: "export default 1;".to_string(),
                     final_url: u,
                     content_type: "text/javascript".to_string(),
+                    resp_referrer_policy: None,
                 },
             );
         }
@@ -1679,6 +1693,7 @@ mod tests {
                 code: code.clone(),
                 final_url: spec.to_string(),
                 content_type: "application/javascript".to_string(),
+                resp_referrer_policy: None,
             },
         );
         assert_eq!(loader.cache.borrow().ready.len(), 1);
@@ -1706,6 +1721,7 @@ mod tests {
                 code: oversized,
                 final_url: "https://example.com/huge.js".to_string(),
                 content_type: "text/javascript".to_string(),
+                resp_referrer_policy: None,
             },
         );
         assert!(cache.ready.is_empty());

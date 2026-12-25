@@ -1018,7 +1018,7 @@ webidl_cb!(pub(crate) fn cb_doc_query_mth(scope, args, mut rv) -> Option<()> {
         return None;
     }
     let raw_this = args.this();
-    let this = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, raw_this)
+    let this = crate::webidl::core::dispatch::unwrap_membrane_only(scope, raw_this)
         .unwrap_or(raw_this);
     let global = scope.get_current_context().global(scope);
     let iframe_root =
@@ -1246,7 +1246,7 @@ pub(crate) fn doc_create_elem_direct<'s>(
 
 webidl_cb!(pub(crate) fn cb_doc_create_elem(scope, global, args, mut rv) {
     let raw_this = args.this();
-    let this = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, raw_this)
+    let this = crate::webidl::core::dispatch::unwrap_membrane_only(scope, raw_this)
         .unwrap_or(raw_this);
     if let Some(el) = doc_create_elem_direct(scope, this, args.get(0)) {
         let out = if raw_this.is_proxy() {
@@ -1323,7 +1323,7 @@ pub(crate) fn doc_create_elem_ns_direct<'s>(
 
 webidl_cb!(pub(crate) fn cb_doc_create_elem_ns(scope, global, args, mut rv) {
     let raw_this = args.this();
-    let this = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, raw_this)
+    let this = crate::webidl::core::dispatch::unwrap_membrane_only(scope, raw_this)
         .unwrap_or(raw_this);
     if let Some(el) = doc_create_elem_ns_direct(scope, this, args.get(0), args.get(1)) {
         let out = if raw_this.is_proxy() {

@@ -815,6 +815,11 @@ impl Vm {
             return Ok(());
         };
         if !map.has_pending_dynamic_imports() && !map.has_pending_module_evaluation() {
+            // Keep the host waker registered even on the idle fast path: a
+            // microtask (e.g. `Promise.resolve().then(() => import(...))` in a
+            // worker) can queue a new dynamic import later in the same turn
+            // and call `ModuleMap::wake()`.
+            map.register_waker(cx.waker());
             return Ok(());
         }
         let r = {
@@ -1051,6 +1056,12 @@ impl Vm {
         };
         let delivered = delivered?;
         rej_res?;
+        if self.has_pending_dynamic_imports() || self.has_pending_module_evaluation() {
+            // Drive any dynamic `import()` / TLA queued during the microtask
+            // checkpoint or native timer turn above so its async future starts
+            // and registers `cx.waker()` immediately instead of idling.
+            self.poll_modules(cx)?;
+        }
         if let Some(att) = self.realm_slots.attachment.borrow().clone() {
             att.drain_gc();
         }
