@@ -580,7 +580,6 @@ impl Canvas {
     /// Source-over fill of an axis-aligned integer rect, clipped to the
     /// canvas and the clip stack. Opaque colors overwrite, matching how
     /// vello_cpu paints a solid blitz background over whatever is beneath.
-    #[optimize(speed)]
     pub fn fill_rect(&mut self, x: i64, y: i64, w: i64, h: i64, color: [u8; 4]) {
         if w <= 0 || h <= 0 || color[3] == 0 {
             return;

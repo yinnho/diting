@@ -49,6 +49,7 @@ pub(super) struct TerminalWalkState {
     pub(super) callbacks: Option<Arc<diting_net::CallbackRegistry>>,
 }
 
+#[optimize(size)]
 pub(super) async fn finalize_fetch_walk_response(
     deps: &mut FetchWalkDeps,
     st: TerminalWalkState,

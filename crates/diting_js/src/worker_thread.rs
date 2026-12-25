@@ -690,6 +690,7 @@ fn is_worker_turn_quiescent(vm: &mut Vm) -> bool {
     vm.settle_quiet(50)
 }
 
+#[optimize(size)]
 #[allow(clippy::too_many_arguments)]
 fn run_dedicated_worker_thread(
     sup: Arc<JsWorkerSupervisorHandle>,

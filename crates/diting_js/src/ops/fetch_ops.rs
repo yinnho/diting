@@ -519,6 +519,7 @@ pub(super) fn op_fetch_take(state: &mut OpState, #[string] key: String) -> Optio
     table.take(&key)
 }
 
+#[optimize(size)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn op_fetch_url_body(
     state: Rc<RefCell<OpState>>,

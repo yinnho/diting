@@ -763,6 +763,7 @@ pub fn report_dedicated_worker_exception(
 
 /// Transform a fresh `Vm::from_snapshot(SNAPSHOT)` global object in-place into
 /// a genuine `DedicatedWorkerGlobalScope`.
+#[optimize(size)]
 pub fn dress_dedicated_worker_global_scope(
     scope: &mut v8::PinScope<'_, '_>,
     init: WorkerGlobalInit,

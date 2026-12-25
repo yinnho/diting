@@ -363,8 +363,19 @@ Bind address comes from DITING_BIND (default 127.0.0.1:8089; bind
 0.0.0.0:8089 explicitly for LAN/container access and set DITING_TOKEN).
 Run `diting doctor` for the full environment-knob report.";
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    // Configure mimalloc, cap glibc C-malloc arenas (Linux/gnu `M_ARENA_MAX=2`),
+    // and raise `RLIMIT_NOFILE` BEFORE Tokio spawns its multi-threaded worker
+    // pool so glibc arenas never fan out across worker threads and `diting doctor`
+    // observes the real runtime limits.
+    let nofile_raised = release_mem::raise_nofile_limit();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async_main(nofile_raised))
+}
+
+async fn async_main(nofile_raised: Option<(u64, u64)>) -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let is_mcp = args.get(1).map(String::as_str) == Some("mcp");
 
@@ -428,10 +439,8 @@ async fn main() -> anyhow::Result<()> {
         std::process::exit(doctor_cli::run().await);
     }
 
-    // macOS defaults soft RLIMIT_NOFILE to 256, which 4 concurrent CDP pages
-    // exhaust in seconds (EMFILE -> DNS ERR_NAME_NOT_RESOLVED cascade). Raise
-    // it before opening sockets or sessions.
-    if let Some((from, to)) = release_mem::raise_nofile_limit() {
+    // Log any `RLIMIT_NOFILE` increase performed in `main()` before Tokio booted.
+    if let Some((from, to)) = nofile_raised {
         tracing::info!("raised open-file soft limit (RLIMIT_NOFILE): {from} -> {to}");
     }
 

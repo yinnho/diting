@@ -6,6 +6,7 @@ name = "diting-browser"
 # crates/diting 锁死同步继承。v0.9.2 前手抄两处，diting 卡 0.8.3 整月
 # 没人发现（8b5fa03 才追平）。
 version.workspace = true
+rust-version.workspace = true
 edition = "2021"
 authors = ["OpenCarrier Team"]
 description = "Pure server-side browser engine with built-in V8. HTTP API for scraping, search, and interactive browsing. No Chromium required."

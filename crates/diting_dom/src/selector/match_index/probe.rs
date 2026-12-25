@@ -80,7 +80,6 @@ impl RuleBuckets {
     /// Probe an element node against these buckets, appending candidate rule
     /// indices to `candidates`. Returns `true` if `candidates` may be unsorted
     /// or contain duplicates and therefore needs `sort_unstable` + `dedup`.
-    #[optimize(speed)]
     pub(in crate::selector) fn probe_element(
         &self,
         node: &crate::tree::Node,
@@ -583,7 +582,6 @@ impl DomTree {
 /// true iff matching an outer-document stylesheet against a shadow descendant
 /// (`isolate_outer_shadow && context.shadow_host().is_none() && in_shadow`),
 /// restricting matching to `::part(...)` sub-selectors.
-#[optimize(speed)]
 pub(in crate::selector) fn matched_selector_specificity(
     selector_list: &SelectorList<DitingSelector>,
     hashes: &[SelectorBloomFilter],

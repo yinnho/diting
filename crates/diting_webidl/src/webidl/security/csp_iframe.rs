@@ -430,6 +430,7 @@ fn push_deferred_spvs(
     }
 }
 
+#[optimize(size)]
 fn setup_iframe_csp_on_srcdoc<'s>(
     tc: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,

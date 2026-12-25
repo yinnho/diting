@@ -19,6 +19,8 @@ information engine** for AI agents (zero Chromium, zero Docker).
 
 ## Building from source
 
+Requires **Rust 1.101.0+** (pinned in `rust-toolchain.toml` and `rust-version = "1.101"`).
+
 The runnable engine binary is the **`diting-browser`** crate (not `-p diting`,
 which is the facade library):
 
@@ -33,13 +35,14 @@ curl -sS http://127.0.0.1:8089/health
 
 ## Required local gates
 
-Every Rust/Cargo PR must pass all five local gates plus workspace tests and
+Every Rust/Cargo PR must pass all six local gates plus workspace tests and
 Clippy (`-D warnings` on `stealth,screenshot`, all targets) before merge:
 
 ```bash
 ./scripts/gate_fmt.sh
 python3 scripts/audit_layers.py
 python3 scripts/gate_borrow.py
+python3 scripts/gate_realm.py
 tools/webplatform/check_fresh.sh
 python3 scripts/check_assets.py
 cargo test --workspace --features screenshot

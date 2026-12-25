@@ -431,7 +431,10 @@ pub(crate) fn clamp_tracked_scrollers_on_frame(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal scroll-clamp helper carries target, viewport flags, and read position"
+)]
 pub(super) fn clamp_pos_scroll_on_read<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,

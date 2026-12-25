@@ -1,6 +1,7 @@
 [package]
 name = "diting_js"
 version.workspace = true
+rust-version.workspace = true
 edition = "2021"
 description = "Diting engine: V8 runtime, ops, the snapshot (js/ + build.rs), WebSocket transport."
 license = "Apache-2.0"
@@ -72,13 +73,13 @@ diting_ops = { path = "../diting_ops" }
 # the engine-bindings crate (crates.io "v8"; deno_core's chain renames
 # it deno_v8 -> rusty_v8, same crate underneath). Exact-pinned so engine
 # bumps are our call (fingerprint self-consistency).
-v8 = { version = "=152.2.0", default-features = false }
+v8 = { version = "=152.2.0", default-features = false, features = ["simdutf"] }
 deno_error = "0.7"
 base64 = "0.23"
 sha1 = "0.11"
 sha2 = "0.11"
 # WebCrypto (crypto.subtle) secret-key primitives. RustCrypto, pure Rust, no
-# CMake/OpenSSL, unify on the digest 0.10 / cipher 0.4 stack already in tree.
+# CMake/OpenSSL, unify on the digest 0.11 / cipher 0.5 stack already in tree.
 hmac = "0.13"
 aes = "0.9"
 # ghash: AES-GCM by hand (any IV length, truncated tags — Chrome takes
@@ -126,7 +127,7 @@ btls-sys = { version = "0.5.6", features = ["mlkem"] }
 # (host aarch64-gnu / target aarch64-musl) stay non-ptrcomp so host == target
 # snapshot ABI matches across all 5 release legs.
 [target.'cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))'.dependencies]
-v8 = { version = "=152.2.0", default-features = false, features = ["v8_enable_pointer_compression"] }
+v8 = { version = "=152.2.0", default-features = false, features = ["simdutf", "v8_enable_pointer_compression"] }
 
 [build-dependencies]
 # 10d host flip: the snapshot is baked by OUR runtime crate (container

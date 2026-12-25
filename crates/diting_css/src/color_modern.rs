@@ -819,18 +819,13 @@ fn parse_function(name: &str, args: &str, ld: bool, depth: usize) -> Option<Col>
             v.push(("alpha", base_alpha));
             v
         };
-        let slash = rest.iter().position(|t| t.as_str() == "/");
-        let (chs, al) = match slash {
-            Some(i) => {
-                if rest.len() != i + 2 {
-                    return None;
-                }
-                (&rest[..i], Some(rest[i + 1]))
-            }
-            None => (&rest[..], None),
+        let (has_slash, chs, al) = match rest.split_once(|t| t.as_str() == "/") {
+            Some((left, [a])) => (true, left, Some(*a)),
+            Some(_) => return None,
+            None => (false, &rest[..], None),
         };
         // Legacy comma syntax carries alpha as a 4th plain token.
-        let (chs, al) = if slash.is_none() && chs.len() == 4 {
+        let (chs, al) = if !has_slash && chs.len() == 4 {
             (&chs[..3], Some(chs[3]))
         } else {
             (chs, al)
@@ -841,7 +836,7 @@ fn parse_function(name: &str, args: &str, ld: bool, depth: usize) -> Option<Col>
         // CSS Color 4 §5.1: legacy comma-separated rgb()/rgba() forbids mixing
         // percentages and bare numbers, and forbids `/`.
         if matches!(name, "rgb" | "rgba") && args.contains(',') {
-            if slash.is_some() {
+            if has_slash {
                 return None;
             }
             let pct_count = chs.iter().filter(|t| t.ends_with('%')).count();
@@ -902,14 +897,9 @@ fn parse_function(name: &str, args: &str, ld: bool, depth: usize) -> Option<Col>
                 vars.push(("alpha", base.a));
             }
             let rest = &toks[space_idx + 1..];
-            let slash = rest.iter().position(|t| t == "/");
-            let (chs, al) = match slash {
-                Some(i) => {
-                    if rest.len() != i + 2 {
-                        return None;
-                    }
-                    (&rest[..i], Some(&rest[i + 1]))
-                }
+            let (chs, al) = match rest.split_once(|t| t == "/") {
+                Some((left, [a])) => (left, Some(a)),
+                Some(_) => return None,
                 None => (rest, None),
             };
             if chs.len() != 3 {

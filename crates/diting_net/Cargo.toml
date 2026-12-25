@@ -1,6 +1,7 @@
 [package]
 name = "diting_net"
 version.workspace = true
+rust-version.workspace = true
 edition = "2021"
 description = "Diting engine: HTTP client (diting_wire, plain and Chrome-emulating), cookies, encodings, site/PSL tables."
 license = "Apache-2.0"

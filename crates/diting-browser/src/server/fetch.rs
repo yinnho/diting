@@ -450,6 +450,7 @@ pub async fn do_fetch_with_prefetch_async(
         .await
 }
 
+#[optimize(size)]
 async fn do_fetch_with_prefetch_inner(
     req: FetchRequest,
     prefetched: Option<diting::diting_net::Response>,

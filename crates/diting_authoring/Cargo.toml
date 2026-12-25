@@ -2,6 +2,7 @@
 name = "diting_authoring"
 description = "diting authoring cluster: page pump (PDF/PNG/JPEG), timeline video, OOXML (PPTX/DOCX) and docgen HTML"
 version.workspace = true
+rust-version.workspace = true
 edition = "2021"
 publish = false
 

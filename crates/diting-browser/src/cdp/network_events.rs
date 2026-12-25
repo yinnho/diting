@@ -227,6 +227,7 @@ pub(super) fn associated_cookies_json(hub: &Hub, page: &PageSlot, hop_url: &str)
 /// The events for `rows`, written for the sessions of `page` that have
 /// `Network` on. `local` is the socket a command came in on, or 0 for
 /// none.
+#[optimize(size)]
 pub(super) fn network_frames(
     hub: &Hub,
     local: u64,

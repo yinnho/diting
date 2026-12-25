@@ -447,8 +447,7 @@ impl HttpCache {
                     break;
                 };
                 if let Some(vs) = map.get_mut(&vk) {
-                    if vidx < vs.len() {
-                        let ev = vs.remove(vidx);
+                    if let Some(ev) = vs.try_remove(vidx) {
                         self.total_bytes
                             .fetch_sub(ev.entry_bytes, Ordering::Relaxed);
                         self.entry_count.fetch_sub(1, Ordering::Relaxed);

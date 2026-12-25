@@ -2,6 +2,7 @@
 name = "diting"
 # 和 root(diting-browser) 锁死同步——单源见根 Cargo.toml [workspace.package]
 version.workspace = true
+rust-version.workspace = true
 edition = "2021"
 description = "The Diting (谛听) browser engine: network → DOM → CSS → layout → paint, V8 runtime, the Page API. Facade over the diting_* engine crates."
 license = "Apache-2.0"

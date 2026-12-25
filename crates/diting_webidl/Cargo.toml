@@ -1,6 +1,7 @@
 [package]
 name = "diting_webidl"
 version.workspace = true
+rust-version.workspace = true
 edition = "2021"
 description = "Diting engine: native Rust WebIDL bindings, DOM/CSSOM wrappers, Web APIs, and worker wire."
 license = "Apache-2.0"

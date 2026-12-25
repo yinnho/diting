@@ -221,7 +221,6 @@ pub fn greedy_wrap(
 /// [`greedy_wrap`] where the room on line `n` comes from `width_of(n)`: lines
 /// beside a float are shorter than those below it. The `pre` family keeps one
 /// width (line 0's).
-#[optimize(speed)]
 pub fn greedy_wrap_by(
     tokens: &[Token],
     ws: diting_css::WhiteSpace,

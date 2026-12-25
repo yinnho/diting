@@ -520,6 +520,7 @@ pub(super) async fn resolve(
 /// the pending map the resolution commands answer from. Ends when the
 /// page's interception channel closes (page or session teardown) — the
 /// pending map then drops with it and in-flight pauses fall through.
+#[optimize(size)]
 fn drain(
     hub: SharedHub,
     target: String,

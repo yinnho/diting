@@ -165,6 +165,7 @@ fn def_anim_kind(
     svg_dacc(scope, proto, prop, cb_el_anim_get, None, Some(c.into()));
 }
 
+#[optimize(size)]
 fn install_svg_element_faces(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     // 1. SVGMarkerElement
     if let Some((ctor, p)) = svg_proto(scope, global, "SVGMarkerElement") {

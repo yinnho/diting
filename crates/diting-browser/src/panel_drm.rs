@@ -417,7 +417,11 @@ impl Drm {
                 release_buffers(fd, &fb, &handles, &maps, map_len);
                 return Err("mmap dumb failed".into());
             }
-            maps[_b] = m as *mut u32;
+            let Some(aligned) = m.cast::<u8>().try_cast_aligned::<u32>() else {
+                release_buffers(fd, &fb, &handles, &maps, map_len);
+                return Err("mmap dumb buffer unaligned for u32".into());
+            };
+            maps[_b] = aligned;
             pitch_px = cur_pitch_px;
             map_len = dumb.size as usize;
         }

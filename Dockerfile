@@ -5,12 +5,12 @@ FROM rust:1-bookworm AS builder
 WORKDIR /src
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config libfontconfig1-dev \
+    && apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config libfontconfig1-dev git \
     && rm -rf /var/lib/apt/lists/* \
-    && (rustc --version | grep -Eq 'rustc 1\.(10[1-9]|1[1-9][0-9]|[2-9][0-9][0-9])\.' \
+    && (rustc --version | grep -q 'rustc 1\.101\.0 ' \
         || (rustup toolchain install 1.101.0 --profile minimal --no-self-update && rustup default 1.101.0))
 
-COPY Cargo.toml Cargo.lock README.md ./
+COPY rust-toolchain.toml Cargo.toml Cargo.lock README.md ./
 COPY crates ./crates
 COPY config ./config
 COPY templates ./templates

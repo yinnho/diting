@@ -474,7 +474,6 @@ impl FontBook {
     /// ligatures apply; CJK comes out at one full-width advance per glyph.
     /// `han` is the run's Han slot from its lang (#139) — `None` shapes the
     /// plain cascade.
-    #[optimize(speed)]
     pub fn advance_width(
         &self,
         text: &str,

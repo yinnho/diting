@@ -157,11 +157,9 @@ pub(crate) fn parse_clip_path_bbox(
     }
     if let Some(args) = extract_fn_args(trimmed, "circle") {
         let toks: Vec<&str> = args.split_whitespace().collect();
-        let at_pos = toks.iter().position(|t| t.eq_ignore_ascii_case("at"));
-        let (r_toks, pos_toks) = match at_pos {
-            Some(i) => (&toks[..i], &toks[i + 1..]),
-            None => (&toks[..], &[][..]),
-        };
+        let (r_toks, pos_toks) = toks
+            .split_once(|t| t.eq_ignore_ascii_case("at"))
+            .unwrap_or((&toks[..], &[][..]));
         let cx = pos_toks
             .first()
             .and_then(|t| parse_pos_tok(t, bw, true))
@@ -182,11 +180,9 @@ pub(crate) fn parse_clip_path_bbox(
     }
     if let Some(args) = extract_fn_args(trimmed, "ellipse") {
         let toks: Vec<&str> = args.split_whitespace().collect();
-        let at_pos = toks.iter().position(|t| t.eq_ignore_ascii_case("at"));
-        let (r_toks, pos_toks) = match at_pos {
-            Some(i) => (&toks[..i], &toks[i + 1..]),
-            None => (&toks[..], &[][..]),
-        };
+        let (r_toks, pos_toks) = toks
+            .split_once(|t| t.eq_ignore_ascii_case("at"))
+            .unwrap_or((&toks[..], &[][..]));
         let cx = pos_toks
             .first()
             .and_then(|t| parse_pos_tok(t, bw, true))

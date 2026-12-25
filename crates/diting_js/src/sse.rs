@@ -379,6 +379,7 @@ async fn send_inbound(
     ok
 }
 
+#[optimize(size)]
 pub(crate) async fn op_sse_open_body(
     gs_cell: SharedState,
     url: String,

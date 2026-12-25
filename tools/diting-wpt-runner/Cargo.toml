@@ -2,9 +2,15 @@
 name = "diting-wpt-runner"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.101"
 publish = false
 
 [workspace]
+
+[profile.release]
+strip = true
+trim-paths = "object"
+lto = "thin"
 
 [dependencies]
 anyhow = "1"

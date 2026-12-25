@@ -75,6 +75,7 @@ __pycache__/
 !/.mcp.json
 !/.claude-plugin/
 !/PLUGIN_PROTOCOL.md
+!/rust-toolchain.toml
 !/server.json
 !/.cargo/
 !/.config/

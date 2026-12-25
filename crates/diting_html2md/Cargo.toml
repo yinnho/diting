@@ -1,6 +1,7 @@
 [package]
 name = "diting_html2md"
 version.workspace = true
+rust-version.workspace = true
 edition = "2021"
 description = "Read-only DOM to Markdown conversion with an iterative state machine."
 license = "Apache-2.0"

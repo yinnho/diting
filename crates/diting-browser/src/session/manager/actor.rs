@@ -56,6 +56,7 @@ use helpers::{
 #[cfg(feature = "screenshot")]
 const BAND_FRAME_IDLE_EVICT_SECS: u64 = 30;
 
+#[optimize(size)]
 pub(crate) async fn run_session_actor_task(
     launch: SessionLaunch,
     worker_ctx: WorkerTaskContext,

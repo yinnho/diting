@@ -34,7 +34,6 @@ pub fn encode_png_rgba_fastest(width: u32, height: u32, rgba: &[u8]) -> Result<V
     encode_png_rgba_with_compression(width, height, rgba, diting_png::Compression::Fastest)
 }
 
-#[optimize(speed)]
 fn encode_png_rgba_with_compression(
     width: u32,
     height: u32,
