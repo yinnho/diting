@@ -557,10 +557,10 @@ pub fn app_data_dir() -> Option<std::path::PathBuf> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
-            if !xdg.is_empty() {
-                return Some(std::path::PathBuf::from(xdg).join("diting"));
-            }
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+            && !xdg.is_empty()
+        {
+            return Some(std::path::PathBuf::from(xdg).join("diting"));
         }
         std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share/diting"))
     }
