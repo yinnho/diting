@@ -225,6 +225,35 @@ pub(super) async fn follow(
                             &mut out,
                         );
                     }
+                    SessionEvent::FileChooserOpened {
+                        mode,
+                        backend_node_id,
+                    } => {
+                        if hub_guard
+                            .pages
+                            .get(&target)
+                            .is_some_and(|p| p.intercept_file_chooser)
+                        {
+                            super::to_sessions(
+                                &hub_guard,
+                                &mut out,
+                                0,
+                                &target,
+                                |slot| slot.page_on,
+                                "Page.fileChooserOpened",
+                                || {
+                                    let mut payload = json!({
+                                        "frameId": target,
+                                        "mode": mode,
+                                    });
+                                    if backend_node_id > 0 {
+                                        payload["backendNodeId"] = json!(backend_node_id);
+                                    }
+                                    payload
+                                },
+                            );
+                        }
+                    }
                     SessionEvent::ParserTailSettled { .. } => {}
                     SessionEvent::ParserMediaSettled => {
                         super::navigation::emit_deferred_load(&mut hub_guard, &target, 0, &mut out);

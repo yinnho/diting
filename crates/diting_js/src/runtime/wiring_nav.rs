@@ -12,6 +12,60 @@ pub struct VirtualUrlSnapshot {
 }
 
 impl JsRuntime {
+    /// Drain any queued `Page.fileChooserOpened` entries natively from the
+    /// `diting#g:fcQueue` private slot without compiling or evaluating JS.
+    pub fn take_file_chooser_events(&mut self) -> Vec<(String, i64)> {
+        self.runtime.with_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            let Some(val) = diting_webidl::global_priv_get(scope, global, b"diting#g:fcQueue")
+            else {
+                return Vec::new();
+            };
+            let Ok(arr) = v8::Local::<v8::Array>::try_from(val) else {
+                return Vec::new();
+            };
+            let len = arr.length().min(64);
+            if len == 0 {
+                return Vec::new();
+            }
+            let mode_key =
+                v8::String::new_from_one_byte(scope, b"mode", v8::NewStringType::Internalized);
+            let bid_key = v8::String::new_from_one_byte(
+                scope,
+                b"backendNodeId",
+                v8::NewStringType::Internalized,
+            );
+            let mut out = Vec::with_capacity(len as usize);
+            for i in 0..len {
+                let Some(item) = arr
+                    .get_index(scope, i)
+                    .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+                else {
+                    continue;
+                };
+                let mode = mode_key
+                    .and_then(|mk| item.get(scope, mk.into()))
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .map(|s| {
+                        if s == "selectMultiple" {
+                            "selectMultiple".to_string()
+                        } else {
+                            "selectSingle".to_string()
+                        }
+                    })
+                    .unwrap_or_else(|| "selectSingle".to_string());
+                let bid = bid_key
+                    .and_then(|bk| item.get(scope, bk.into()))
+                    .and_then(|v| v.integer_value(scope))
+                    .unwrap_or(0);
+                out.push((mode, bid));
+            }
+            let empty = v8::Array::new(scope, 0);
+            diting_webidl::global_priv_set(scope, global, b"diting#g:fcQueue", empty.into());
+            out
+        })
+    }
+
     /// Flush dirty 2D canvases into the layout bitmap table natively (zero JS compile).
     pub fn flush_canvas_bitmaps(&mut self) {
         self.runtime.with_scope(|scope| {

@@ -1014,7 +1014,6 @@ async fn forward(
         if dom_front_pushed {
             dom_extra::flush_dom_mutations(&hub, &engine, local, session, &params, out).await;
         }
-        emulation_extra::drain_file_chooser_events(&hub, session, out).await;
         inspector_extra::emit_csp_audit_if_needed(&hub, session, out).await;
         flush_push_barrier(&hub, session).await;
         return Ok(value);
@@ -1088,7 +1087,6 @@ async fn forward(
         if dom_front_pushed {
             dom_extra::flush_dom_mutations(&hub, &engine, local, session, &params, out).await;
         }
-        emulation_extra::drain_file_chooser_events(&hub, session, out).await;
         inspector_extra::emit_csp_audit_if_needed(&hub, session, out).await;
         flush_push_barrier(&hub, session).await;
         return Ok(value);
@@ -1141,7 +1139,7 @@ async fn forward(
             let mut hub = hub.lock().await;
             side_frames(&mut hub, local, session, &side, out);
         }
-        emulation_extra::drain_file_chooser_events(&hub, session, out).await;
+        flush_file_chooser_barrier(&hub, session).await;
         inspector_extra::emit_csp_audit_if_needed(&hub, session, out).await;
         return Ok(value);
     }
@@ -1279,6 +1277,20 @@ async fn flush_push_barrier(hub: &SharedHub, session: &str) {
         {
             let _ = tokio::time::timeout(std::time::Duration::from_secs(2), done_rx).await;
         }
+    }
+}
+
+/// Synchronize the push event channel (never the session actor) when file
+/// chooser interception is armed so any `Page.fileChooserOpened` emitted during
+/// an input/DOM command lands strictly ahead of the command's reply without
+/// blocking behind a post-click page navigation.
+async fn flush_file_chooser_barrier(hub: &SharedHub, session: &str) {
+    let armed = {
+        let guard = hub.lock().await;
+        page_of(&guard, session).is_ok_and(|p| p.intercept_file_chooser)
+    };
+    if armed {
+        flush_push_barrier(hub, session).await;
     }
 }
 

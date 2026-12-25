@@ -1219,7 +1219,7 @@ pub(super) async fn dispatch_input_and_flush(
         let local = super::local_of(&guard, session);
         super::side_frames(&mut guard, local, session, &side, out);
     }
-    super::emulation_extra::drain_file_chooser_events(hub, session, out).await;
+    super::flush_file_chooser_barrier(hub, session).await;
     Ok(())
 }
 

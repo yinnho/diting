@@ -392,3 +392,116 @@ async fn control_a_selects_and_reaches_the_page() {
         "0/5"
     );
 }
+
+/// `Page.setInterceptFileChooserDialog(true)` delivers `Page.fileChooserOpened`
+/// via the native V8 slot drain (zero extra `EvalPrivileged` round-trip) when
+/// clicking `<input type=file>`.
+#[tokio::test]
+async fn file_chooser_event_fires_via_native_drain_without_extra_actor_roundtrip() {
+    let (mut client, session) = bridge(
+        "data:text/html,<style>*{margin:0;padding:0}</style><input id=f type=file multiple style='display:block;width:200px;height:60px'>",
+    )
+    .await;
+    let on = Some(session.as_str());
+    let _ = client.run("Page.enable", json!({}), on).await;
+    let _ = client
+        .run(
+            "Page.setInterceptFileChooserDialog",
+            json!({ "enabled": true }),
+            on,
+        )
+        .await;
+    let _ = client
+        .ask(
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mousePressed", "x": 40, "y": 20, "button": "left", "clickCount": 1 }),
+            on,
+        )
+        .await;
+    let (reply, events) = client
+        .with_events(
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mouseReleased", "x": 40, "y": 20, "button": "left", "clickCount": 1 }),
+            on,
+        )
+        .await;
+    assert_eq!(reply, json!({}));
+    let fc = events
+        .iter()
+        .find(|ev| ev["method"] == "Page.fileChooserOpened")
+        .expect("Page.fileChooserOpened must fire on file input click");
+    assert_eq!(fc["params"]["mode"], "selectMultiple");
+    assert!(
+        fc["params"]["backendNodeId"].as_i64().unwrap_or(0) > 0,
+        "expected positive backendNodeId, got {fc}"
+    );
+}
+
+/// Clicking a slow link while `Page.setInterceptFileChooserDialog(true)` is
+/// armed (Playwright's default) must reply immediately from
+/// `Input.dispatchMouseEvent` rather than blocking behind `post_command_flush`'s
+/// asynchronous navigation fetch.
+#[tokio::test]
+async fn mouse_click_on_slow_link_does_not_block_behind_navigation() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let _net = crate::server::test_util::net_env_guard();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let is_slow = req.starts_with("GET /slow ");
+                let body = if is_slow {
+                    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                    "<!doctype html><title>LandedSlow</title><h1>slow-ok</h1>"
+                } else {
+                    "<!doctype html><style>*{margin:0;padding:0}</style><a id=lnk href='/slow' style='display:block;width:240px;height:80px'>Go</a>"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let (mut client, session) = bridge(&format!("http://127.0.0.1:{port}/")).await;
+    let on = Some(session.as_str());
+    let _ = client.run("Page.enable", json!({}), on).await;
+    let _ = client
+        .run(
+            "Page.setInterceptFileChooserDialog",
+            json!({ "enabled": true }),
+            on,
+        )
+        .await;
+    let _ = client
+        .ask(
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mousePressed", "x": 50, "y": 30, "button": "left", "clickCount": 1 }),
+            on,
+        )
+        .await;
+    let t0 = std::time::Instant::now();
+    let res = client
+        .ask(
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mouseReleased", "x": 50, "y": 30, "button": "left", "clickCount": 1 }),
+            on,
+        )
+        .await;
+    let click_ms = t0.elapsed().as_millis();
+    assert_eq!(res, Ok(json!({})));
+    assert!(
+        click_ms < 800,
+        "Input.dispatchMouseEvent blocked for {click_ms}ms behind 1200ms link navigation"
+    );
+    assert_eq!(client.eval("document.title", &session).await, "LandedSlow");
+    server.abort();
+}

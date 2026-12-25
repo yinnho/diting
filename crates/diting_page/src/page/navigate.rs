@@ -141,6 +141,13 @@ impl Page {
         }
     }
 
+    pub fn take_file_chooser_events(&mut self) -> Vec<(String, i64)> {
+        match &mut self.js {
+            Some(js) => js.take_file_chooser_events(),
+            None => Vec::new(),
+        }
+    }
+
     /// Drain any downloads captured during navigation (`Content-Disposition:
     /// attachment` or `<a download>`).
     pub fn take_downloads(&mut self) -> Vec<super::PageDownload> {

@@ -116,6 +116,10 @@ pub enum SessionEvent {
     /// A navigation response captured as a file download (`Content-Disposition:
     /// attachment` or `<a download>`).
     Download(Box<diting::diting_browser::page::PageDownload>),
+    /// Intercepted `<input type=file>` activation (`Page.fileChooserOpened`),
+    /// drained natively from V8 right before command replies so input/eval
+    /// commands never issue a second actor round-trip behind pending navigations.
+    FileChooserOpened { mode: String, backend_node_id: i64 },
     /// Synchronization barrier so a CDP command can wait until `push.rs` has
     /// flushed all queued `SessionEvent`s to the client's outbox before sending
     /// the command's JSON-RPC response.

@@ -244,6 +244,7 @@ impl SessionActor {
                 let write_nav = self.page.inner.take_pending_write_nav();
                 let outcome = settled.map(|(outcome, pre)| (outcome, pre, calls, write_nav));
                 super::publish_network(&mut self.page, &mut self.net_seen, &mut self.console_subs);
+                self.publish_file_choosers();
                 if !self.console_subs.is_empty()
                     && !self.page.inner.has_pending_history_jump()
                     && !self.page.inner.has_pending_navigation()
@@ -348,6 +349,7 @@ impl SessionActor {
         let write_nav = self.page.inner.take_pending_write_nav();
         let outcome = outcome.map(|(outcome, pre)| (outcome, pre, calls, write_nav));
         super::publish_network(&mut self.page, &mut self.net_seen, &mut self.console_subs);
+        self.publish_file_choosers();
         // A pushState the evaluation just ran is the page's move already —
         // adopt it before replying so `flush_push_barrier` delivers
         // `Page.navigatedWithinDocument` strictly ahead of the reply.
@@ -388,6 +390,7 @@ impl SessionActor {
         forward_xhr_hints(&mut calls, &mut self.console_subs);
         let write_nav = self.page.inner.take_pending_write_nav();
         super::publish_network(&mut self.page, &mut self.net_seen, &mut self.console_subs);
+        self.publish_file_choosers();
         if !self.console_subs.is_empty()
             && !self.page.inner.has_pending_history_jump()
             && !self.page.inner.has_pending_navigation()
@@ -395,6 +398,21 @@ impl SessionActor {
             self.follow_same_document_move();
         }
         let _ = reply.send(raw.map(|val| (val, calls, write_nav)));
+    }
+
+    pub(super) fn publish_file_choosers(&mut self) {
+        if self.console_subs.is_empty() {
+            return;
+        }
+        let items = self.page.inner.take_file_chooser_events();
+        for (mode, backend_node_id) in items {
+            let ev = super::super::super::commands::SessionEvent::FileChooserOpened {
+                mode,
+                backend_node_id,
+            };
+            self.console_subs
+                .retain(|sub| super::super::super::state::try_publish_event(sub, ev.clone()));
+        }
     }
 
     /// `SessionCommand::CallOn`: `Runtime.callFunctionOn` — Chrome's
@@ -500,6 +518,7 @@ impl SessionActor {
         let write_nav = self.page.inner.take_pending_write_nav();
         let outcome = outcome.map(|(outcome, pre)| (outcome, pre, calls, write_nav));
         super::publish_network(&mut self.page, &mut self.net_seen, &mut self.console_subs);
+        self.publish_file_choosers();
         // A pushState the evaluation just ran is the page's move already —
         // adopt it before replying so `flush_push_barrier` delivers
         // `Page.navigatedWithinDocument` strictly ahead of the reply.

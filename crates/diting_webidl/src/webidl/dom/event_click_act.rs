@@ -77,6 +77,7 @@ enum ActKind {
     Radio,
     Submit,
     Reset,
+    File,
     Command,
     Link,
     Summary,
@@ -90,6 +91,7 @@ impl ActKind {
             ActKind::Radio => "radio",
             ActKind::Submit => "submit",
             ActKind::Reset => "reset",
+            ActKind::File => "file",
             ActKind::Command => "command",
             ActKind::Link => "link",
             ActKind::Summary => "summary",
@@ -102,6 +104,7 @@ impl ActKind {
             "radio" => Some(ActKind::Radio),
             "submit" => Some(ActKind::Submit),
             "reset" => Some(ActKind::Reset),
+            "file" => Some(ActKind::File),
             "command" => Some(ActKind::Command),
             "link" => Some(ActKind::Link),
             "summary" => Some(ActKind::Summary),
@@ -223,6 +226,7 @@ fn classify_activation_el(
                 "radio" => Some(ActKind::Radio),
                 "submit" | "image" => Some(ActKind::Submit),
                 "reset" => Some(ActKind::Reset),
+                "file" => Some(ActKind::File),
                 _ => None,
             }
         }
@@ -383,6 +387,16 @@ fn run_single_activation_behavior(
 ) {
     match kind {
         ActKind::Checkbox | ActKind::Radio => {}
+        ActKind::File => {
+            if !el_is_disabled(scope, act_el)
+                && matches!(classify_activation_el(scope, act_el), Some(ActKind::File))
+            {
+                maybe_consume_picker_activation(scope, global, act_el);
+                let _ = crate::webidl::dom::domcore_elem_ext::record_file_chooser_if_intercepted(
+                    scope, global, act_el,
+                );
+            }
+        }
         ActKind::Submit => {
             if el_is_disabled(scope, act_el)
                 || !crate::webidl::fetch::blob_form::get_prop(scope, act_el, "isConnected")
@@ -819,7 +833,7 @@ pub(crate) fn act_post_click(
             let ev_tag = el_tag_upper(scope, ev_target);
             if matches!(ev_tag.as_str(), "INPUT" | "BUTTON") {
                 maybe_consume_picker_activation(scope, global, ev_target);
-                if let Some(new_kind @ (ActKind::Submit | ActKind::Reset)) =
+                if let Some(new_kind @ (ActKind::Submit | ActKind::Reset | ActKind::File)) =
                     classify_activation_el(scope, ev_target)
                 {
                     run_single_activation_behavior(
@@ -897,7 +911,7 @@ pub(crate) fn act_post_click(
                     }
                 }
             }
-            Some(new_kind @ (ActKind::Submit | ActKind::Reset)) => {
+            Some(new_kind @ (ActKind::Submit | ActKind::Reset | ActKind::File)) => {
                 run_single_activation_behavior(
                     scope,
                     global,

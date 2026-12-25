@@ -1184,6 +1184,17 @@ webidl_cb!(fn cb_post_click_activation(scope, global, args, mut rv) {
             return;
         }
     }
+    if tag == "INPUT"
+        && elem_attr(scope, el, "type").is_some_and(|t| t.trim().eq_ignore_ascii_case("file"))
+        && !is_form_control_disabled_impl(scope, el)
+        && crate::webidl::dom::domcore_elem_ext::record_file_chooser_if_intercepted(
+            scope, global, el,
+        )
+    {
+        let s = v8_str(scope, "file");
+        rv.set(s.into());
+        return;
+    }
     rv.set_null();
 });
 

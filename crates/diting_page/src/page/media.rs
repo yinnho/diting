@@ -141,9 +141,12 @@ impl Page {
         let per_request_timeout = if has_intercept {
             Duration::from_secs(30)
         } else {
-            Duration::from_secs(5)
+            Duration::from_secs(4)
         };
-        const MAX_CONCURRENT_PARSER_MEDIA: usize = 6;
+        const MAX_CONCURRENT_PARSER_MEDIA: usize = 12;
+        const UNINTERCEPTED_BATCH_BUDGET: Duration = Duration::from_secs(4);
+        let batch_deadline =
+            (!has_intercept).then(|| tokio::time::Instant::now() + UNINTERCEPTED_BATCH_BUDGET);
         let (tx, rx) = watch::channel(None);
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_PARSER_MEDIA));
@@ -168,7 +171,35 @@ impl Page {
                             })),
                         };
                     }
-                    let _permit = sem.acquire_owned().await.ok();
+                    let _permit = match batch_deadline {
+                        Some(dl) => match tokio::time::timeout_at(dl, sem.acquire_owned()).await {
+                            Ok(Ok(p)) => Some(p),
+                            _ => {
+                                return DeferredMediaOutcome {
+                                    url,
+                                    rt,
+                                    minted: None,
+                                    result: Err(()),
+                                };
+                            }
+                        },
+                        None => sem.acquire_owned().await.ok(),
+                    };
+                    let req_budget = match batch_deadline {
+                        Some(dl) => {
+                            let rem = dl.saturating_duration_since(tokio::time::Instant::now());
+                            if rem.is_zero() {
+                                return DeferredMediaOutcome {
+                                    url,
+                                    rt,
+                                    minted: None,
+                                    result: Err(()),
+                                };
+                            }
+                            per_request_timeout.min(rem)
+                        }
+                        None => per_request_timeout,
+                    };
                     let parsed = match Url::parse(&url) {
                         Ok(u) if matches!(u.scheme(), "http" | "https") => u,
                         _ => {
@@ -183,7 +214,7 @@ impl Page {
                     let referrer = (!doc_url.is_empty() && doc_url.starts_with("http"))
                         .then_some(doc_url.as_str());
                     let fetch_fut = tokio::time::timeout(
-                        per_request_timeout,
+                        req_budget,
                         transport.fetch_script_with_intercept(&parsed, rt, referrer),
                     );
                     let cancel_wait = async move {
