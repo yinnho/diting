@@ -2,15 +2,11 @@ use async_trait::async_trait;
 
 use super::{strip_tags, RawSearchResult, SearchEngine, SearchEngineError, SearchParams};
 
-pub struct BaiduEngine {
-    stealth: std::sync::Arc<diting::diting_net::HttpClient>,
-}
+pub struct BaiduEngine;
 
 impl BaiduEngine {
     pub fn new() -> Self {
-        BaiduEngine {
-            stealth: super::build_stealth_client(false), // Baidu direct (domestic)
-        }
+        BaiduEngine
     }
 }
 
@@ -40,14 +36,16 @@ impl SearchEngine for BaiduEngine {
             gpc.as_deref().unwrap_or(""),
         );
 
-        let (html, _) = super::stealth_fetch(self.stealth.as_ref(), &url).await?;
+        // Fresh CookieJar per search while reusing the shared TLS/H2 pool so a
+        // flagged BAIDUID cookie never poisons subsequent searches indefinitely.
+        let stealth = super::build_stealth_client(false);
+        let (html, final_url) = super::stealth_fetch(stealth.as_ref(), &url).await?;
 
-        // The 200-body wall variant: the page is nothing but a captcha
-        // link (wappass / static/captcha / 百度安全验证). The 302 variant is
-        // caught during the fetch itself.
-        if looks_walled(&html) {
+        // Catch both classic wappass/captcha walls and Baidu's newer
+        // `bioc-static.cdn.bcebos.com/pages/ds_svcp.html` anti-spider wall.
+        if looks_walled(&final_url) || looks_walled(&html) {
             return Err(SearchEngineError::Captcha {
-                url: url.to_string(),
+                url: final_url,
                 captcha_type: crate::captcha::detect_captcha_type(&url, Some(&html)),
             });
         }
@@ -57,11 +55,13 @@ impl SearchEngine for BaiduEngine {
 }
 
 /// Wall fingerprints for Baidu's risk-control pages, matched against a
-/// served body. A real SERP never carries these.
-fn looks_walled(html: &str) -> bool {
-    html.contains("wappass.baidu.com")
-        || html.contains("百度安全验证")
-        || html.contains("/static/captcha/")
+/// served body or final redirect URL. A real SERP never carries these.
+fn looks_walled(html_or_url: &str) -> bool {
+    html_or_url.contains("wappass.baidu.com")
+        || html_or_url.contains("百度安全验证")
+        || html_or_url.contains("/static/captcha/")
+        || html_or_url.contains("bioc-static.cdn.bcebos.com")
+        || html_or_url.contains("ds_svcp.html")
 }
 
 /// A result container node: the outer card carries `result` /
@@ -111,6 +111,12 @@ fn parse_baidu_html(html: &str) -> Result<Vec<RawSearchResult>, SearchEngineErro
         let Some(url) = url else {
             continue;
         };
+        // Skip Baidu's hot-search sidebar card (`top.baidu.com/board`).
+        if url.starts_with("https://top.baidu.com/board")
+            || url.starts_with("http://top.baidu.com/board")
+        {
+            continue;
+        }
         // One card can carry a second heading (related links); the mu URL
         // is the card's identity, so keep the first.
         if results.iter().any(|r| r.url == url) {

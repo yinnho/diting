@@ -17,7 +17,14 @@ impl WikipediaEngine {
 
 const WIKI_HEADERS: &[(&str, &str)] = &[
     ("Accept", "application/json"),
-    ("User-Agent", diting::chrome_target::UA_DEFAULT),
+    (
+        "User-Agent",
+        concat!(
+            "diting/",
+            env!("CARGO_PKG_VERSION"),
+            " (+https://github.com/yinnho/diting)"
+        ),
+    ),
 ];
 
 #[async_trait]
@@ -57,10 +64,10 @@ impl SearchEngine for WikipediaEngine {
         fn is_api_body(body: &str) -> bool {
             body.contains("\"search\"")
         }
-        let body = super::get_direct_first_if(
+        let body = super::get_api_direct_first_if(
             &url,
             WIKI_HEADERS,
-            super::proxied_plain_client,
+            super::proxied_api_client,
             is_api_body,
         )
         .await?;

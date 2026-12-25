@@ -32,14 +32,7 @@ impl SearchEngine for BingEngine {
         query: &str,
         params: SearchParams,
     ) -> Result<Vec<RawSearchResult>, SearchEngineError> {
-        // Use cn.bing.com directly — the server is in China and www.bing.com
-        // 302-redirects to cn.bing.com, which plain_fetch treats as a transient
-        // error (redirect policy is "none" for CAPTCHA detection). Using the
-        // China endpoint directly avoids the redirect entirely.
         let offset = params.pageno.saturating_sub(1).saturating_mul(10);
-        // qft interval: Bing 的日期窗（天数）。date filter 在国际 Bing 是
-        // filters=ex1，cn.bing 接受轻量 qft 形式；两者都不响应时结果
-        // 不变（只是没过滤），无害。
         let qft = match params.time_range {
             Some(crate::search::SearchTimeRange::Day) => "&qft=interval%3d%221%22",
             Some(crate::search::SearchTimeRange::Week) => "&qft=interval%3d%227%22",
@@ -47,16 +40,51 @@ impl SearchEngine for BingEngine {
             Some(crate::search::SearchTimeRange::Year) => "&qft=interval%3d%22365%22",
             None => "",
         };
-        let url = format!(
-            "https://cn.bing.com/search?q={}&count=10&offset={}&setlang={}{}",
-            urlencoding::encode(query),
-            offset,
-            urlencoding::encode(&params.language),
-            qft,
-        );
-
-        let html = super::plain_fetch(&self.client, &url).await?;
-        parse_bing_html(&html)
+        let is_zh = params.language.to_ascii_lowercase().starts_with("zh");
+        let html = if is_zh && crate::config::proxy_from_env().is_none() {
+            let url = format!(
+                "https://cn.bing.com/search?q={}&count=10&offset={}&setlang={}{}",
+                urlencoding::encode(query),
+                offset,
+                urlencoding::encode(&params.language),
+                qft,
+            );
+            super::plain_fetch(&self.client, &url).await?
+        } else {
+            let cc = if is_zh { "" } else { "&cc=US" };
+            let url = format!(
+                "https://www.bing.com/search?q={}&count=10&offset={}&setlang={}{}{}",
+                urlencoding::encode(query),
+                offset,
+                urlencoding::encode(&params.language),
+                cc,
+                qft,
+            );
+            const BING_HEADERS: &[(&str, &str)] = &[
+                ("User-Agent", diting::chrome_target::UA_DEFAULT),
+                (
+                    "Accept",
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                ),
+            ];
+            fn is_bing_serp(body: &str) -> bool {
+                body.contains("b_algo") && !body.to_ascii_lowercase().contains("object moved")
+            }
+            super::get_direct_first_if(
+                &url,
+                BING_HEADERS,
+                super::proxied_plain_client,
+                is_bing_serp,
+            )
+            .await?
+        };
+        let results = parse_bing_html(&html)?;
+        if super::query_plan::looks_like_first_word_decoy(query, &results) {
+            return Err(SearchEngineError::Transient(
+                "bing soft-blocked (first-word-only decoy SERP)".into(),
+            ));
+        }
+        Ok(results)
     }
 }
 

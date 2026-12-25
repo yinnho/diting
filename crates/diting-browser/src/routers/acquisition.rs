@@ -892,16 +892,23 @@ pub(crate) async fn search_handler(
     req.wait_secs = req.wait_secs.min(30);
     req.max_chars_per = req.max_chars_per.clamp(1, 200_000);
     let categories = req.categories.clone();
+    let should_persist = req.engines.is_empty()
+        && req.time_range.is_none()
+        && req.language.eq_ignore_ascii_case("zh-CN");
     let resp = do_search(req).await.map_err(|e| match e {
         SearchError::Other(msg) => AppError::Internal(msg),
         SearchError::BadRequest(msg) => AppError::BadRequest(msg),
     })?;
-    let resp = tokio::task::spawn_blocking(move || {
-        store::record_search(store::REST_OWNER, &resp.query, &categories, &resp);
+    let resp = if should_persist {
+        tokio::task::spawn_blocking(move || {
+            store::record_search(store::REST_OWNER, &resp.query, &categories, &resp);
+            resp
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("store search record panicked: {e}")))?
+    } else {
         resp
-    })
-    .await
-    .map_err(|e| AppError::Internal(format!("store search record panicked: {e}")))?;
+    };
     Ok((StatusCode::OK, Json(resp)))
 }
 

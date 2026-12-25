@@ -143,6 +143,48 @@ pub async fn get_direct_first_if<F>(
 where
     F: FnOnce() -> Option<diting::diting_net::wire::Client>,
 {
+    get_direct_first_with_plain(
+        url,
+        headers,
+        build_plain_client(DIRECT_PROBE_TIMEOUT_SECS),
+        build_proxied_client,
+        body_ok,
+    )
+    .await
+}
+
+/// Like [`get_direct_first_if`] but uses stock TLS (`ClientTlsProfile::Plain`)
+/// without Chrome emulation headers — required by REST APIs like Wikimedia
+/// that reject generic browser User-Agent / `sec-ch-ua` headers.
+pub async fn get_api_direct_first_if<F>(
+    url: &str,
+    headers: &[(&str, &str)],
+    build_proxied_client: F,
+    body_ok: impl Fn(&str) -> bool,
+) -> Result<String, SearchEngineError>
+where
+    F: FnOnce() -> Option<diting::diting_net::wire::Client>,
+{
+    get_direct_first_with_plain(
+        url,
+        headers,
+        super::build_api_client(DIRECT_PROBE_TIMEOUT_SECS),
+        build_proxied_client,
+        body_ok,
+    )
+    .await
+}
+
+async fn get_direct_first_with_plain<F>(
+    url: &str,
+    headers: &[(&str, &str)],
+    plain: diting::diting_net::wire::Client,
+    build_proxied_client: F,
+    body_ok: impl Fn(&str) -> bool,
+) -> Result<String, SearchEngineError>
+where
+    F: FnOnce() -> Option<diting::diting_net::wire::Client>,
+{
     let host = Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(diting::route_table::normalize_host));
@@ -157,7 +199,6 @@ where
     }
 
     let proxied = build_proxied_client();
-    let plain = build_plain_client(DIRECT_PROBE_TIMEOUT_SECS);
     let hop_plan = hedge::plan_auto_hop(url, true, proxied.is_some());
 
     let (resp, via_proxy) = execute_routed_get(

@@ -23,12 +23,13 @@ pub mod wikipedia;
 mod captcha;
 mod dual_path;
 mod obs;
+mod query_plan;
 mod validate;
 
 #[cfg(test)]
 mod tests;
 
-pub use dual_path::{get_direct_first, get_direct_first_if};
+pub use dual_path::{get_api_direct_first_if, get_direct_first, get_direct_first_if};
 pub use obs::search_obs_snapshot;
 pub use validate::classify_rejected_body;
 #[cfg(test)]
@@ -452,9 +453,17 @@ pub async fn native_search(
 ) {
     registry.cleanup_suspensions().await;
 
-    // Filter engines by category.
+    // Parse `site:<domain>` clauses and query terms once for routing + scoring.
+    let plan = query_plan::QueryPlan::parse(query);
+    let has_explicit_filter = !params.engine_filter.is_empty();
+
+    // Filter engines by category + `site:<domain>` routing.
     let requested: Vec<&str> = categories.split(',').map(|s| s.trim()).collect();
-    let cjk_heavy = is_cjk_heavy(query);
+    let cjk_heavy = is_cjk_heavy(if plan.clean_query.is_empty() {
+        query
+    } else {
+        &plan.clean_query
+    });
     // Explicit engine_filter always wins; otherwise CJK-heavy general queries
     // drop registry/AI engines that fuzzy-match Chinese into irrelevant
     // English hits (measured: huggingface/arxiv-class noise on TCM queries).
@@ -466,35 +475,49 @@ pub async fn native_search(
                     "code" | "packages" | "ai" | "academic" | "news" | "images"
                 )
             }));
-    let eligible: Vec<Arc<dyn SearchEngine>> = registry
+    let has_github_token = std::env::var("GITHUB_TOKEN")
+        .ok()
+        .or_else(|| std::env::var("GH_TOKEN").ok())
+        .is_some_and(|v| !v.trim().is_empty());
+    let eligible: Vec<(Arc<dyn SearchEngine>, String)> = registry
         .engines
         .iter()
-        .filter(|e| e.categories().iter().any(|c| requested.contains(c)))
         .filter(|e| {
-            params.engine_filter.is_empty()
-                || params.engine_filter.iter().any(|n| n.as_str() == e.name())
+            !has_explicit_filter || params.engine_filter.iter().any(|n| n.as_str() == e.name())
         })
-        .filter(|e| {
-            if !params.engine_filter.is_empty() {
-                return true;
+        .filter_map(|e| {
+            let in_cats = e.categories().iter().any(|c| requested.contains(c));
+            let engine_q = plan.engine_query_and_allowed(e.name(), in_cats, has_explicit_filter)?;
+            if !has_explicit_filter
+                && plan.site_domains.is_empty()
+                && general_only
+                && e.name() == "github"
+                && !has_github_token
+                && !plan.github_should_run_unauthenticated()
+            {
+                return None;
             }
-            if cjk_heavy && general_only && is_cjk_noise_engine(e.name()) {
+            if !has_explicit_filter
+                && plan.site_domains.is_empty()
+                && cjk_heavy
+                && general_only
+                && is_cjk_noise_engine(e.name())
+            {
                 tracing::debug!(
                     "search: skipping engine {} for CJK-heavy general query",
                     e.name()
                 );
-                return false;
+                return None;
             }
-            true
+            Some((Arc::clone(e), engine_q))
         })
-        .cloned() // Arc clone — cheap
         .collect();
 
     // Dispatch to all eligible engines concurrently.
     let mut handles = Vec::with_capacity(eligible.len());
-    for engine in eligible {
+    for (engine, engine_query) in eligible {
         let name = engine.name().to_string();
-        let query = query.to_string();
+        let query = engine_query;
         let params = SearchParams {
             language: params.language.clone(),
             pageno: params.pageno.clamp(1, 1000),
@@ -616,7 +639,7 @@ pub async fn native_search(
                 );
             }
             Ok(Ok((name, Err(SearchEngineError::Suspended)))) => {
-                let (remaining, streak_zero) = {
+                let (remaining, is_captcha) = {
                     let state = registry.state.read().await;
                     state
                         .get(&name)
@@ -628,20 +651,22 @@ pub async fn native_search(
                                             .as_secs()
                                     })
                                     .unwrap_or(0),
-                                s.transient_streak == 0,
+                                s.captcha_count > 0,
                             )
                         })
-                        .unwrap_or((0, true))
+                        .unwrap_or((0, false))
                 };
                 tracing::debug!("search: engine {} skipped (suspended)", name);
-                // A zeroed streak at suspension time is the transient-cooldown
-                // path (the strike counter resets as it lands); a nonzero one
-                // is the CAPTCHA ladder.
-                engine_errors.insert(name, if streak_zero {
-                    format!("skipped: cooling down after repeated transient failures, resumes in {remaining}s")
-                } else {
-                    format!("skipped: CAPTCHA suspension, resumes in {remaining}s")
-                });
+                engine_errors.insert(
+                    name,
+                    if is_captcha {
+                        format!("skipped: CAPTCHA suspension, resumes in {remaining}s")
+                    } else {
+                        format!(
+                            "skipped: cooling down after repeated transient failures, resumes in {remaining}s"
+                        )
+                    },
+                );
             }
             // Deadline hit while this engine was still in flight. Elapsed is
             // just another Err to a bare arm — so there deliberately is no
@@ -662,10 +687,9 @@ pub async fn native_search(
         }
     }
 
-    // Merge and dedup. time_range rides along so engines without native
-    // date filtering (most of the tail: wikipedia, npm, arxiv...) contribute
-    // — demoted — instead of silently ignoring the caller's date intent.
-    let merged = merge_results_with_time(all_results, max_results, params.time_range);
+    // Merge, enforce explicit `site:<domain>` filters, apply query-term
+    // relevance weighting, and dedup.
+    let merged = merge_results_with_plan(all_results, max_results, params.time_range, &plan);
     (merged, total_count, captcha_events, engine_errors)
 }
 
@@ -785,6 +809,7 @@ fn engine_supports_time_range(name: &str) -> bool {
 /// filtered server-side keep their score; hits from engines that cannot
 /// (wikipedia/npm/arxiv...) are demoted by a fixed factor — present if
 /// genuinely relevant, but not competing head-to-head with time-scoped hits.
+#[cfg(test)]
 fn merge_results_with_time(
     results: Vec<RawSearchResult>,
     max_results: usize,
@@ -805,9 +830,38 @@ fn merge_results_with_time(
     merge_results(tilted, max_results)
 }
 
+fn merge_results_with_plan(
+    results: Vec<RawSearchResult>,
+    max_results: usize,
+    time_range: Option<SearchTimeRange>,
+    plan: &query_plan::QueryPlan,
+) -> Vec<SearchResultItem> {
+    let scoped: Vec<RawSearchResult> = results
+        .into_iter()
+        .filter(|r| plan.url_matches_site(&r.url))
+        .map(|mut r| {
+            if time_range.is_some() && !engine_supports_time_range(&r.engine) {
+                r.score *= 0.5;
+            }
+            r.score *= plan.relevance_multiplier(&r.title, &r.url, &r.snippet);
+            r
+        })
+        .collect();
+    merge_results_inner(scoped, max_results, plan.site_domains.is_empty())
+}
+
 /// Merge raw results from all engines: dedup by normalized URL, combine engine
 /// lists and scores, sort by total score descending.
+#[cfg(test)]
 fn merge_results(results: Vec<RawSearchResult>, max_results: usize) -> Vec<SearchResultItem> {
+    merge_results_inner(results, max_results, true)
+}
+
+fn merge_results_inner(
+    results: Vec<RawSearchResult>,
+    max_results: usize,
+    enforce_host_diversity: bool,
+) -> Vec<SearchResultItem> {
     // Group by normalized URL.
     let mut grouped: HashMap<String, Vec<RawSearchResult>> = HashMap::new();
     for r in results {
@@ -891,10 +945,12 @@ fn merge_results(results: Vec<RawSearchResult>, max_results: usize) -> Vec<Searc
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    // Soft domain diversity: at most MAX_PER_HOST from one host before
-    // filling remaining slots, so a single noisy engine (arxiv/hf) cannot
-    // dominate the page for a Chinese medical query.
-    diversify_by_host(merged, max_results)
+    if enforce_host_diversity {
+        diversify_by_host(merged, max_results)
+    } else {
+        merged.truncate(max_results);
+        merged
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1014,12 +1070,13 @@ pub(crate) fn strip_tags(s: &str) -> String {
 /// `diting_net::client::pool` (runtime-scoped, `validated_proxy` socks5h
 /// normalization, automatically reclaimed by `flush_idle_pools` /
 /// `flush_runtime_pools`).
-fn cached_search_client(
+fn cached_search_client_with_profile(
     timeout_secs: u64,
     proxy_url: Option<&str>,
+    profile: diting::diting_net::client::pool::ClientTlsProfile,
 ) -> diting::diting_net::wire::Client {
     use diting::diting_net::client::pool::{
-        get_or_build_with_fallback, ClientPoolRoute, ClientPoolSpec, ClientTlsProfile,
+        get_or_build_with_fallback, ClientPoolRoute, ClientPoolSpec,
     };
     let route = match proxy_url {
         Some(proxy) => ClientPoolRoute::Proxied(proxy.to_string()),
@@ -1027,14 +1084,46 @@ fn cached_search_client(
             allow_private_network: false,
         },
     };
-    let spec = ClientPoolSpec::total(route, ClientTlsProfile::ChromeDefault, timeout_secs);
+    let spec = ClientPoolSpec::total(route, profile, timeout_secs);
     (*get_or_build_with_fallback(spec)).clone()
+}
+
+fn cached_search_client(
+    timeout_secs: u64,
+    proxy_url: Option<&str>,
+) -> diting::diting_net::wire::Client {
+    cached_search_client_with_profile(
+        timeout_secs,
+        proxy_url,
+        diting::diting_net::client::pool::ClientTlsProfile::ChromeDefault,
+    )
 }
 
 /// One-shot search client: Chrome-emulating, no auto-redirect, total
 /// `timeout_secs` cap.
 pub fn build_plain_client(timeout_secs: u64) -> diting::diting_net::wire::Client {
     cached_search_client(timeout_secs, None)
+}
+
+/// Stock-TLS REST API client (no Chrome emulation headers) for public JSON/Atom
+/// APIs like Wikimedia and arXiv that require a descriptive application UA.
+pub(crate) fn build_api_client(timeout_secs: u64) -> diting::diting_net::wire::Client {
+    cached_search_client_with_profile(
+        timeout_secs,
+        None,
+        diting::diting_net::client::pool::ClientTlsProfile::Plain,
+    )
+}
+
+/// Proxied counterpart of [`build_api_client`].
+pub(crate) fn proxied_api_client() -> Option<diting::diting_net::wire::Client> {
+    crate::config::proxy_from_env().map(|proxy_str| {
+        cached_search_client_with_profile(
+            12,
+            Some(&proxy_str),
+            diting::diting_net::client::pool::ClientTlsProfile::Plain,
+        )
+    })
 }
 
 /// Build a search client through the unified top-level proxy resolver

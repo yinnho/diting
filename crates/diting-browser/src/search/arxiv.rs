@@ -34,18 +34,50 @@ impl SearchEngine for ArxivEngine {
         params: SearchParams,
     ) -> Result<Vec<RawSearchResult>, SearchEngineError> {
         let start = params.pageno.saturating_sub(1).saturating_mul(10);
-        // https: the http:// endpoint 301s to it and our search clients don't
-        // follow redirects (redirect policy none, for CAPTCHA detection).
+        // arXiv's Atom API requires explicit `+AND+` between multi-word terms
+        // (`all:a+AND+all:b`); a bare `all:a%20b` matches poorly or returns empty.
+        let search_expr = build_arxiv_search_expr(query);
         let url = format!(
-            "https://export.arxiv.org/api/query?search_query=all:{}&start={}&max_results=10&sortBy=relevance",
-            urlencoding::encode(query),
-            start,
+            "https://export.arxiv.org/api/query?search_query={search_expr}&start={start}&max_results=10&sortBy=relevance",
         );
 
-        const AX_HEADERS: &[(&str, &str)] = &[("Accept", "application/atom+xml")];
-        let body = super::get_direct_first(&url, AX_HEADERS, super::proxied_plain_client).await?;
+        const AX_HEADERS: &[(&str, &str)] = &[
+            ("Accept", "application/atom+xml"),
+            (
+                "User-Agent",
+                concat!(
+                    "diting/",
+                    env!("CARGO_PKG_VERSION"),
+                    " (+https://github.com/yinnho/diting)"
+                ),
+            ),
+        ];
+        let body =
+            super::get_api_direct_first_if(&url, AX_HEADERS, super::proxied_api_client, |b| {
+                b.contains("<feed")
+            })
+            .await?;
         parse_arxiv_atom(&body)
     }
+}
+
+/// Build an arXiv `search_query` expression joining up to 6 significant query
+/// tokens with `+AND+` so long paper titles resolve directly to the exact paper.
+fn build_arxiv_search_expr(query: &str) -> String {
+    let terms = super::query_plan::extract_query_terms(query);
+    let clean: Vec<String> = terms
+        .into_iter()
+        .filter(|t| t.len() >= 2 && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        .take(6)
+        .collect();
+    if clean.len() <= 1 {
+        return format!("all:{}", urlencoding::encode(query.trim()));
+    }
+    clean
+        .iter()
+        .map(|t| format!("all:{}", urlencoding::encode(t)))
+        .collect::<Vec<_>>()
+        .join("+AND+")
 }
 
 /// Minimal Atom reader: entries are flat (no nesting beyond one level of
@@ -65,10 +97,14 @@ fn parse_arxiv_atom(body: &str) -> Result<Vec<RawSearchResult>, SearchEngineErro
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        let id_url = tag_content(entry, "id");
-        if title.is_empty() || id_url.is_empty() {
+        let raw_id_url = tag_content(entry, "id");
+        if title.is_empty() || raw_id_url.is_empty() {
             continue;
         }
+        let id_url = raw_id_url
+            .strip_prefix("http://arxiv.org/")
+            .map(|rest| format!("https://arxiv.org/{rest}"))
+            .unwrap_or(raw_id_url);
 
         // Authors are repeated <name> elements.
         let authors: Vec<String> = entry
@@ -179,7 +215,7 @@ mod tests {
         let results = parse_arxiv_atom(SAMPLE).unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].title, "A Study of & Agents on the Web");
-        assert_eq!(results[0].url, "http://arxiv.org/abs/2401.00001v1");
+        assert_eq!(results[0].url, "https://arxiv.org/abs/2401.00001v1");
         assert!(results[0]
             .snippet
             .starts_with("Ada Lovelace, Alan Turing | [cs.AI, cs.CL] | "));

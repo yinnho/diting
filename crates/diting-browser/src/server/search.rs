@@ -259,7 +259,14 @@ pub(crate) async fn do_search_with_registry_and_plugins(
     }
 
     // Step 0.5: persistent-layer hit (offloaded from Tokio async worker).
-    if req.fetch_top == 0 && plugin_catalog.is_empty() {
+    // Only applies to default-locale, unfiltered searches because the SQLite
+    // row is keyed by (owner, query, categories) without engines/time_range/language.
+    if req.fetch_top == 0
+        && plugin_catalog.is_empty()
+        && req.engines.is_empty()
+        && req.time_range.is_none()
+        && req.language.eq_ignore_ascii_case("zh-CN")
+    {
         let q_lookup = req.q.clone();
         let cat_lookup = req.categories.clone();
         let persisted = tokio::task::spawn_blocking(move || {

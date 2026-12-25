@@ -33,20 +33,12 @@ impl SearchEngine for BingNewsEngine {
         query: &str,
         params: SearchParams,
     ) -> Result<Vec<RawSearchResult>, SearchEngineError> {
-        // SearXNG's request shape: 10 items per page, `first` is the 1-based
-        // item offset and SFX the 0-based page echo.
-        // CN exits geo-substitute www.bing.com → cn.bing.com ("Object moved");
-        // start on cn.bing when the request language is Chinese so the direct
-        // leg has a chance, and still fall through get_direct_first_if's
-        // proxy retry for the www fragment when needed.
+        // Always target `www.bing.com` — `cn.bing.com/news` 302s to `/` from CN
+        // IPs and 302s back to `www.bing.com` through overseas proxies, which
+        // previously triggered false `geo-substitute` cooldowns on both paths.
         let page = params.pageno.saturating_sub(1);
-        let host = if params.language.to_ascii_lowercase().starts_with("zh") {
-            "cn.bing.com"
-        } else {
-            "www.bing.com"
-        };
         let url = format!(
-            "https://{host}/news/infinitescrollajax?q={}&InfiniteScroll=1&first={}&SFX={}&form=PTFTNR&setlang={}",
+            "https://www.bing.com/news/infinitescrollajax?q={}&InfiniteScroll=1&first={}&SFX={}&form=PTFTNR&setlang={}",
             urlencoding::encode(query),
             page * 10 + 1,
             page,
@@ -65,16 +57,13 @@ impl SearchEngine for BingNewsEngine {
             None => url,
         };
 
-        // The fragment is bare HTML — a page of `div.newsitem` cards, no
-        // page chrome. The CN geo-302 lands on the portal home instead, an
-        // HTTP-level success transport errors can't flag; body_ok makes the
-        // helper retry through the proxy whenever the direct body isn't a
-        // news fragment (the blocked-target signature for this engine).
+        // The fragment is bare HTML — a page of `div.newsitem` cards, or an
+        // empty 200 body when a query legitimately has zero news hits. A CN
+        // geo-302 lands on an "Object moved" stub or full `<html>` portal home
+        // instead, so reject full-document / redirect bodies while accepting
+        // genuine empty or card fragments.
         fn is_fragment(body: &str) -> bool {
-            // Real fragment. Reject the CN "Object moved" portal and empty
-            // home pages that www.bing geo-substitutes for CN exits.
-            (body.contains("newsitem") || body.contains("news-card"))
-                && !body.to_ascii_lowercase().contains("object moved")
+            is_valid_bing_news_fragment(body)
         }
         let body =
             super::get_direct_first_if(&url, BN_HEADERS, super::proxied_plain_client, is_fragment)
@@ -159,6 +148,14 @@ fn parse_bing_news_fragment(body: &str) -> Result<Vec<RawSearchResult>, SearchEn
     Ok(results)
 }
 
+fn is_valid_bing_news_fragment(body: &str) -> bool {
+    let low = body.to_ascii_lowercase();
+    if low.contains("object moved") || low.contains("<html") || low.contains("<!doctype") {
+        return false;
+    }
+    body.trim().is_empty() || body.contains("newsitem") || body.contains("news-card")
+}
+
 #[cfg(test)]
 mod tests {
     use super::parse_bing_news_fragment;
@@ -233,8 +230,8 @@ mod tests {
     fn object_moved_body_is_not_a_news_fragment() {
         // Mirrors the CN geo-302 body that used to pass HTTP and fail later.
         let body = r#"<html><head><title>Object moved</title></head><body><h2>Object moved to <a href="https://cn.bing.com/">here</a>.</h2></body></html>"#;
-        let ok = (body.contains("newsitem") || body.contains("news-card"))
-            && !body.to_ascii_lowercase().contains("object moved");
-        assert!(!ok);
+        assert!(!super::is_valid_bing_news_fragment(body));
+        assert!(super::is_valid_bing_news_fragment(""));
+        assert!(super::is_valid_bing_news_fragment(FRAGMENT));
     }
 }

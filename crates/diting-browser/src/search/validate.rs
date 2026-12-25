@@ -59,8 +59,8 @@ pub fn classify_rejected_body(body: &str) -> BodyRejectClass {
 /// Hosts that recently failed *both* direct and proxy with a challenge-class
 /// body. Next fetch for that host fails fast (no dual-path spam).
 pub(crate) const CHALLENGE_SKIP_SECS: u64 = 600;
-/// Proxy budget when retrying a challenge/geo reject (REQ: ≤2s).
-pub(crate) const CHALLENGE_PROXY_TIMEOUT_SECS: u64 = 2;
+/// Proxy budget when retrying a challenge/geo reject.
+pub(crate) const CHALLENGE_PROXY_TIMEOUT_SECS: u64 = 5;
 
 static CHALLENGE_SKIPS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<String, u64>>,

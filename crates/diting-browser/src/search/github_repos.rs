@@ -43,11 +43,29 @@ impl SearchEngine for GithubEngine {
             page,
         );
 
-        const GH_HEADERS: &[(&str, &str)] = &[
+        let auth_header = std::env::var("GITHUB_TOKEN")
+            .ok()
+            .or_else(|| std::env::var("GH_TOKEN").ok())
+            .filter(|v| !v.trim().is_empty())
+            .map(|tok| format!("Bearer {}", tok.trim()));
+        let mut headers: Vec<(&str, &str)> = vec![
             ("Accept", "application/vnd.github+json"),
-            ("User-Agent", "diting-search"),
+            (
+                "User-Agent",
+                concat!(
+                    "diting/",
+                    env!("CARGO_PKG_VERSION"),
+                    " (+https://github.com/yinnho/diting)"
+                ),
+            ),
         ];
-        let body = super::get_direct_first(&url, GH_HEADERS, super::proxied_plain_client).await?;
+        if let Some(auth) = auth_header.as_deref() {
+            headers.push(("Authorization", auth));
+        }
+        let body = super::get_api_direct_first_if(&url, &headers, super::proxied_api_client, |b| {
+            b.contains("\"items\"") || b.contains("rate limit")
+        })
+        .await?;
         if body.contains("API rate limit exceeded") || body.contains("rate limit") {
             return Err(SearchEngineError::Transient(
                 "github api rate limited (unauthenticated quota 10/min)".into(),
