@@ -118,7 +118,9 @@ fn recover_mt_termination_in(
     st: Local<'_, v8::Array>,
     sc: Local<'_, v8::Object>,
 ) {
-    sc_set_f64(scope, sc, "mtDepth", 0.0);
+    if !super::timer_wheel::mt_depth_set(scope, 0.0) {
+        sc_set_f64(scope, sc, "mtDepth", 0.0);
+    }
     let _ = call_global(scope, global, "__probeInflightFetches", &[]);
     {
         v8::tc_scope!(let tc, scope);
@@ -356,7 +358,8 @@ pub(crate) fn timer_belt_snapshot(
 ) -> Option<TimerBeltSnapshot> {
     let (_, st, sc) = lookup_timer_belt(scope, global)?;
     let now = now_ms(scope, global);
-    let depth = sc_f64(scope, sc, "mtDepth");
+    let depth =
+        super::timer_wheel::mt_depth_get(scope).unwrap_or_else(|| sc_f64(scope, sc, "mtDepth"));
     let armed = sc_bool(scope, sc, "mtArmed");
     let qlen = mt_qlen(scope, st);
     let heap_len = st_vec(scope, st, ST_HEAP).map(|h| h.length()).unwrap_or(0);
@@ -418,8 +421,10 @@ webidl_cb!(fn cb_tb_global_fn(scope, global, args, mut rv) -> Option<()> {
         }
         5 => run_as_macrotask(scope, global, slot_v, st, args.get(0)),
         6 => {
-            let d = sc_f64(scope, sc, "mtDepth") + 1.0;
-            sc_set_f64(scope, sc, "mtDepth", d);
+            if !super::timer_wheel::mt_depth_add(scope, 1.0) {
+                let d = sc_f64(scope, sc, "mtDepth") + 1.0;
+                sc_set_f64(scope, sc, "mtDepth", d);
+            }
             let call_res = if let Some(body) = as_fn(args.get(0)) {
                 v8::tc_scope!(let tc, scope);
                 match body.call(tc, global.into(), &[]) {
@@ -437,8 +442,12 @@ webidl_cb!(fn cb_tb_global_fn(scope, global, args, mut rv) -> Option<()> {
             } else {
                 Ok(None)
             };
-            let d2 = (sc_f64(scope, sc, "mtDepth") - 1.0).max(0.0);
-            sc_set_f64(scope, sc, "mtDepth", d2);
+            if let Some(cur) = super::timer_wheel::mt_depth_get(scope) {
+                super::timer_wheel::mt_depth_set(scope, (cur - 1.0).max(0.0));
+            } else {
+                let d2 = (sc_f64(scope, sc, "mtDepth") - 1.0).max(0.0);
+                sc_set_f64(scope, sc, "mtDepth", d2);
+            }
             match call_res {
                 Ok(Some(v)) => rv.set(v),
                 Ok(None) => {}
@@ -476,7 +485,8 @@ webidl_cb!(fn cb_tb_global_fn(scope, global, args, mut rv) -> Option<()> {
                     call_method(scope, r.into(), "slice", &[n6.into()])
                 })
                 .unwrap_or_else(|| v8::Array::new(scope, 0).into());
-            let n_depth = sc_f64(scope, sc, "mtDepth");
+            let n_depth = super::timer_wheel::mt_depth_get(scope)
+                .unwrap_or_else(|| sc_f64(scope, sc, "mtDepth"));
             let b_armed = sc_bool(scope, sc, "mtArmed");
             let n_defers = sc_f64(scope, sc, "mtDefers");
             let n_beats = sc_f64(scope, sc, "mtBeats");
@@ -1018,10 +1028,18 @@ webidl_cb!(fn cb_tb_live_acc(scope, args, mut rv) -> Option<()> {
             st.set_index(scope, ST_FETCH_RING, args.get(0));
         }
         2 => {
-            rv_opt(&mut rv, get_prop(scope, sc, "mtDepth"));
+            if let Some(d) = super::timer_wheel::mt_depth_get(scope) {
+                rv.set(v8::Number::new(scope, d).into());
+            } else {
+                rv_opt(&mut rv, get_prop(scope, sc, "mtDepth"));
+            }
         }
         3 => {
-            set_prop(scope, sc, "mtDepth", args.get(0));
+            let v = args.get(0);
+            let n = v.number_value(scope).unwrap_or(0.0);
+            if !super::timer_wheel::mt_depth_set(scope, n) {
+                set_prop(scope, sc, "mtDepth", v);
+            }
         }
         4 => {
             rv_opt(&mut rv, get_prop(scope, sc, "timerArmed"));

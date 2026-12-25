@@ -119,6 +119,15 @@ impl DomCore {
         (reg.all_window_names(dom), reg.all_document_names(dom))
     }
 
+    /// Prime the named registry and return only document-level named properties
+    /// (`<form>`/`<img>`/`<iframe>`/`<embed>`/`<object>`), skipping the window
+    /// name list because `WindowProperties` resolves lazily via its Proxy traps.
+    pub fn named_prime_document(&self, dom: &DomTree) -> Vec<String> {
+        let mut reg = self.named_reg.borrow_mut();
+        reg.ensure_primed(dom);
+        reg.all_document_names(dom)
+    }
+
     pub fn named_resolve_batch(&self, dom: &DomTree, names: &[String]) -> Vec<DomNamedBatchItem> {
         let mut reg = self.named_reg.borrow_mut();
         reg.ensure_primed(dom);

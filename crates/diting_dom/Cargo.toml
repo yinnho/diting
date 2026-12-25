@@ -13,6 +13,7 @@ diting_html5ever = { path = "../diting_html5ever" }
 diting_selectors = { path = "../diting_selectors" }
 diting_cssparser = { path = "../diting_cssparser" }
 precomputed-hash = "0.1"
+rustc-hash = "2"
 
 [lints]
 workspace = true

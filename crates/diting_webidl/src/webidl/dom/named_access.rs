@@ -393,7 +393,7 @@ webidl_cb!(fn cb_named_boot(scope, args) -> Option<()> {
     let tv = v8::Boolean::new(scope, true);
     st.set_index(scope, 3, tv.into());
     v8::tc_scope!(let tc, scope);
-    let (_w, d) = with_dom_core_and_tree(tc, |c, dom| c.named_prime(dom))?;
+    let d = with_dom_core_and_tree(tc, |c, dom| c.named_prime_document(dom))?;
     if d.is_empty() {
         return None;
     }

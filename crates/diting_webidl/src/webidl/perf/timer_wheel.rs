@@ -93,6 +93,27 @@ pub(crate) fn now_ms(_scope: &mut v8::PinScope<'_, '_>, _global: Local<'_, v8::O
     now_epoch_ms()
 }
 
+#[inline]
+pub(crate) fn mt_depth_get(scope: &v8::PinScope<'_, '_>) -> Option<f64> {
+    crate::realm_state::with_active_realm_ref(scope, |st| st.mt_depth.get())
+}
+
+#[inline]
+pub(crate) fn mt_depth_set(scope: &v8::PinScope<'_, '_>, val: f64) -> bool {
+    crate::realm_state::with_active_realm_ref(scope, |st| {
+        st.mt_depth.set(val);
+    })
+    .is_some()
+}
+
+#[inline]
+pub(crate) fn mt_depth_add(scope: &v8::PinScope<'_, '_>, delta: f64) -> bool {
+    crate::realm_state::with_active_realm_ref(scope, |st| {
+        st.mt_depth.set(st.mt_depth.get() + delta);
+    })
+    .is_some()
+}
+
 pub(crate) const SC_TIMER_NESTING: u32 = 1;
 const SC_TIMER_SEQ: u32 = 2;
 const SC_TIMER_BG: u32 = 8;
@@ -684,7 +705,9 @@ pub(crate) fn run_as_macrotask(
     let armed = idx_bool(scope, sc, SC_MT_ARMED);
     if armed {
         set_native_mt_pending(scope, true);
-        if sc_idx_i32(scope, sc, SC_MT_DEPTH) > 0 {
+        if mt_depth_get(scope).unwrap_or_else(|| f64::from(sc_idx_i32(scope, sc, SC_MT_DEPTH)))
+            > 0.0
+        {
             return;
         }
         if (st_cnt & 63) != 1 {
@@ -747,7 +770,7 @@ fn pump_one_macrotask(
         realm.native_mt_pending.set(false);
         return false;
     };
-    if sc_idx_i32(scope, sc, SC_MT_DEPTH) > 0 {
+    if realm.mt_depth.get() > 0.0 {
         return false;
     }
     let head = sc_idx_i32(scope, sc, SC_MT_HEAD) as u32;
@@ -760,7 +783,7 @@ fn pump_one_macrotask(
     let t0_inst = std::time::Instant::now();
     sc_set_idx_f64(scope, sc, SC_MT_LAST_BEAT, now_epoch_ms());
     let items = sc_idx_i32(scope, sc, SC_MT_ITEMS) + 1;
-    sc_set_idx_i32(scope, sc, SC_MT_DEPTH, 1);
+    realm.mt_depth.set(1.0);
     sc_set_idx_i32(scope, sc, SC_MT_ITEMS, items);
     sc_set_idx_i32(scope, sc, SC_MT_STALE, 0);
     sc_set_idx_i32(scope, sc, SC_MT_HEAD, (head + 1) as i32);
@@ -872,8 +895,8 @@ fn pump_one_macrotask(
             let _ = priv_call(scope, global, b"diting#g:reportUncaughtError", &[err]);
         }
     }
-    let d_out = sc_idx_i32(scope, sc, SC_MT_DEPTH) - 1;
-    sc_set_idx_i32(scope, sc, SC_MT_DEPTH, d_out);
+    let d_out = realm.mt_depth.get() - 1.0;
+    realm.mt_depth.set(d_out);
     if !can_cont || scope.is_execution_terminating() {
         sc_set_bool(scope, sc, "mtArmed", false);
         realm.native_mt_pending.set(false);

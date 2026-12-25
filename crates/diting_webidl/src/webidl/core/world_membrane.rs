@@ -120,6 +120,7 @@ const W_REAL_NAV: u32 = 12;
 const W_ISO_WIN: u32 = 13;
 const W_DOC_LISTENER_WRAPS: u32 = 14;
 const W_WIN_LISTENER_WRAPS: u32 = 15;
+const W_EL_HANDLER: u32 = 16;
 
 fn priv_sym<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Local<'s, v8::Private> {
     let k = v8_str(scope, name);
@@ -692,6 +693,7 @@ fn get_world<'s>(
             nl,
             doc_listener_wraps.into(),
             win_listener_wraps.into(),
+            nl,
         ],
     );
     let _ = worlds.set(scope, key, w.into());

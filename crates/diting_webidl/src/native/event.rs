@@ -64,8 +64,7 @@ pub(crate) const S_WAS_DISPATCHED: u32 = 18;
 /// Presence of the slot IS the Event brand (unforgeable: page scripts can
 /// neither create for_api symbols nor see them).
 pub(crate) fn state_key<'a>(scope: &mut v8::PinScope<'a, '_>) -> Local<'a, v8::Private> {
-    let n = s(scope, "diting#ev-state");
-    v8::Private::for_api(scope, Some(n))
+    crate::realm_state::cached_ev_priv(scope, 0, b"diting#ev-state")
 }
 
 /// An object's event state array, or None when the object is not branded.
@@ -341,7 +340,7 @@ crate::webidl::core::v8_util::webidl_cb!(fn ctor(scope, args) {
             return;
         }
     }
-    let now = {
+    let now = crate::webidl::perf::perf_api::fast_event_timestamp_now(scope).unwrap_or_else(|| {
         let global = scope.get_current_context().global(scope);
         let pk = s(scope, "performance");
         let nk = s(scope, "now");
@@ -364,7 +363,7 @@ crate::webidl::core::v8_util::webidl_cb!(fn ctor(scope, args) {
             })
             .filter(|n| n.is_finite())
             .unwrap_or(0.0)
-    };
+    });
     let null: Local<v8::Value> = v8::null(scope).into();
     let zero: Local<v8::Value> = v8::Integer::new(scope, 0).into();
     let stamp: Local<v8::Value> = v8::Number::new(scope, now).into();
@@ -372,7 +371,6 @@ crate::webidl::core::v8_util::webidl_cb!(fn ctor(scope, args) {
     let fb: Local<v8::Value> = b(scope, bubbles);
     let fc: Local<v8::Value> = b(scope, cancelable);
     let fp: Local<v8::Value> = b(scope, composed);
-    let empty_path: Local<v8::Value> = v8::Array::new(scope, 0).into();
     let st = v8::Array::new_with_elements(
         scope,
         &[
@@ -391,7 +389,7 @@ crate::webidl::core::v8_util::webidl_cb!(fn ctor(scope, args) {
             f_false,
             f_false,
             detail,
-            empty_path,
+            null,
             f_false,
             f_false,
             f_false,
@@ -407,6 +405,39 @@ crate::webidl::core::v8_util::webidl_cb!(fn ctor(scope, args) {
 /// `{e:true, c:false}` on every instance - including instances of page
 /// subclasses, whose `this` the base constructor just branded.
 fn install_is_trusted(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>) {
+    let getter_opt = crate::realm_state::with_active_realm_ref(scope, |st| {
+        st.ev_is_trusted_getter
+            .borrow()
+            .as_ref()
+            .map(|g| Local::new(scope, g))
+    })
+    .flatten()
+    .or_else(|| {
+        let global = scope.get_current_context().global(scope);
+        let dk = private(scope, "diting#ev-itdesc");
+        let desc = global
+            .get_private(scope, dk)
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
+        let gk = s(scope, "get");
+        let gf = desc
+            .get(scope, gk.into())
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())?;
+        let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+            *st.ev_is_trusted_getter.borrow_mut() = Some(v8::Global::new(scope, gf));
+        });
+        Some(gf)
+    });
+    if let Some(gf) = getter_opt {
+        let undef = v8::undefined(scope);
+        let mut desc = v8::PropertyDescriptor::new_from_get_set(gf.into(), undef.into());
+        desc.set_enumerable(true);
+        desc.set_configurable(false);
+        let name =
+            v8::String::new_from_one_byte(scope, b"isTrusted", v8::NewStringType::Internalized)
+                .unwrap();
+        let _ = this.define_property(scope, name.into(), &desc);
+        return;
+    }
     let global = scope.get_current_context().global(scope);
     let dpk = private(scope, "diting#ev-dp");
     let Some(dp) = global
@@ -692,7 +723,12 @@ crate::webidl::core::v8_util::webidl_cb!(
         _ => return,
     };
     if val.is_undefined() {
-        rv.set(idx(scope, st, i));
+        let cur = idx(scope, st, i);
+        if i == S_PATH && cur.is_null_or_undefined() {
+            rv.set(v8::Array::new(scope, 0).into());
+        } else {
+            rv.set(cur);
+        }
     } else {
         put(scope, st, i, val);
         if i == S_TRUSTED && val.boolean_value(scope) {

@@ -346,6 +346,9 @@ pub(crate) fn object_iframe_win<'s>(
     top_global: Local<'_, v8::Object>,
     obj: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
+    if !crate::dom_wrapper::has_child_iframes(scope) {
+        return None;
+    }
     if obj.is_proxy() {
         if let Some(wm) = priv_get_obj(scope, top_global, PRIV_PROXY_REALM_MAP) {
             if let Some(w) =
@@ -371,6 +374,9 @@ pub(crate) fn object_realm_context<'s>(
     top_global: Local<'_, v8::Object>,
     obj: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Context>> {
+    if !crate::dom_wrapper::has_child_iframes(scope) {
+        return Some(scope.get_current_context());
+    }
     if obj.is_proxy() {
         if let Some(wm) = priv_get_obj(scope, top_global, PRIV_PROXY_REALM_MAP) {
             if let Some(w) =
@@ -390,6 +396,9 @@ pub(crate) fn win_for_child_global<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
+    if !crate::dom_wrapper::has_child_iframes(scope) {
+        return None;
+    }
     priv_get_obj(scope, obj, PRIV_IFRAME_CHILD_WIN)
 }
 
@@ -405,6 +414,9 @@ pub(crate) fn top_global_for_child_global<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
+    if !crate::dom_wrapper::has_child_iframes(scope) {
+        return None;
+    }
     priv_get_obj(scope, obj, PRIV_IFRAME_CHILD_TOP_GLOBAL)
 }
 

@@ -161,6 +161,50 @@ pub(crate) fn mark_platform_proxy_handler(
     }
 }
 
+/// Mark a reusable CDP isolated-world membrane Proxy handler whose per-element
+/// native backing object lives in the proxy target's private slot
+/// ([`mark_membrane_proxy_target_backing`]). Sharing one stateless handler per
+/// isolated world avoids allocating 7 trap closures per wrapped DOM element.
+#[inline]
+pub(crate) fn mark_membrane_proxy_handler_shared(
+    scope: &mut v8::PinScope<'_, '_>,
+    handler: Local<'_, v8::Object>,
+) {
+    if !handler.is_proxy() {
+        let key = platform_proxy_priv_key(scope);
+        let tag = v8::Integer::new(scope, 2);
+        let _ = handler.set_private(scope, key, tag.into());
+    }
+}
+
+/// Attach the native WebIDL backing object to the `target` of a membrane Proxy
+/// using a shared stateless handler marked with [`mark_membrane_proxy_handler_shared`].
+#[inline]
+pub(crate) fn mark_membrane_proxy_target_backing(
+    scope: &mut v8::PinScope<'_, '_>,
+    target: Local<'_, v8::Object>,
+    backing: Local<'_, v8::Object>,
+) {
+    if !target.is_proxy() {
+        let key = platform_proxy_priv_key(scope);
+        let _ = target.set_private(scope, key, backing.into());
+    }
+}
+
+/// Construct a membrane `v8::Proxy` whose shared handler was marked with
+/// [`mark_membrane_proxy_handler_shared`] and whose per-element native backing
+/// is stored on `target`.
+#[inline]
+pub(crate) fn new_shared_membrane_proxy<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    target: Local<'s, v8::Object>,
+    handler: Local<'s, v8::Object>,
+    backing: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Proxy>> {
+    mark_membrane_proxy_target_backing(scope, target, backing);
+    v8::Proxy::new(scope, target, handler)
+}
+
 /// Mark a CDP isolated-world membrane Proxy handler whose JS target is an
 /// isolated expando bag rather than the underlying native WebIDL object.
 /// [`unwrap_platform_proxy`] resolves this handler directly to `backing`
@@ -277,6 +321,9 @@ pub fn unwrap_platform_proxy<'s>(
             let priv_val = handler.get_private(scope, key)?;
             if priv_val.is_boolean() && priv_val.boolean_value(scope) {
                 obj = as_obj(proxy.get_target(scope))?;
+            } else if priv_val.is_int32() {
+                let target = as_obj(proxy.get_target(scope))?;
+                obj = target.get_private(scope, key).and_then(as_obj)?;
             } else {
                 obj = as_obj(priv_val)?;
             }

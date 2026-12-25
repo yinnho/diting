@@ -804,6 +804,11 @@ pub(crate) fn has_any_anim_or_transition_source(
     if crate::document::has_css_anim_or_transition(scope) {
         return true;
     }
+    if crate::realm_state::with_active_realm_ref(scope, |st| !st.has_adopted_sheets.get())
+        .unwrap_or(false)
+    {
+        return false;
+    }
     let doc = crate::dom_wrapper::cached_main_doc_fast(scope)
         .or_else(|| prop_obj(scope, global, "document"));
     match doc {

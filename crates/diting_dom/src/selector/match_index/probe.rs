@@ -6,6 +6,8 @@
 
 use std::collections::HashMap;
 
+use rustc_hash::FxHashMap;
+
 use diting_html5ever::LocalName;
 use diting_selectors::context::QuirksMode;
 use diting_selectors::matching::{
@@ -27,10 +29,10 @@ use crate::tree::{DomTree, DomTreeInner, NodeId};
 /// `IndexedSelectorSet` (`query.rs`), and shadow-root probing (`shadow_match.rs`).
 #[derive(Default)]
 pub(in crate::selector) struct RuleBuckets {
-    pub(in crate::selector) by_id: HashMap<String, Vec<u32>>,
-    pub(in crate::selector) by_class: HashMap<String, Vec<u32>>,
-    pub(in crate::selector) by_attr: HashMap<String, Vec<u32>>,
-    pub(in crate::selector) by_tag: HashMap<String, Vec<u32>>,
+    pub(in crate::selector) by_id: FxHashMap<String, Vec<u32>>,
+    pub(in crate::selector) by_class: FxHashMap<String, Vec<u32>>,
+    pub(in crate::selector) by_attr: FxHashMap<String, Vec<u32>>,
+    pub(in crate::selector) by_tag: FxHashMap<String, Vec<u32>>,
     pub(in crate::selector) root_only: Vec<u32>,
     pub(in crate::selector) unkeyed: Vec<u32>,
 }
@@ -78,6 +80,7 @@ impl RuleBuckets {
     /// Probe an element node against these buckets, appending candidate rule
     /// indices to `candidates`. Returns `true` if `candidates` may be unsorted
     /// or contain duplicates and therefore needs `sort_unstable` + `dedup`.
+    #[optimize(speed)]
     pub(in crate::selector) fn probe_element(
         &self,
         node: &crate::tree::Node,
@@ -100,7 +103,7 @@ impl RuleBuckets {
             }
             candidates.extend(self.root_only.iter().map(|&r| r as usize));
         }
-        let mut probe = |bucket: &HashMap<String, Vec<u32>>, key: &str| {
+        let mut probe = |bucket: &FxHashMap<String, Vec<u32>>, key: &str| {
             if let Some(rules) = bucket.get(key) {
                 if !rules.is_empty() {
                     if !need_sort {
@@ -150,7 +153,7 @@ impl RuleBuckets {
     }
 }
 
-fn insert_bucket(map: &mut HashMap<String, Vec<u32>>, key: &str, ri_u32: u32) {
+fn insert_bucket(map: &mut FxHashMap<String, Vec<u32>>, key: &str, ri_u32: u32) {
     if let Some(v) = map.get_mut(key) {
         if v.last() != Some(&ri_u32) {
             v.push(ri_u32);
@@ -282,7 +285,7 @@ impl SubBuckets {
     }
 }
 
-fn compact_buckets(map: &mut HashMap<String, Vec<u32>>) {
+fn compact_buckets(map: &mut FxHashMap<String, Vec<u32>>) {
     for v in map.values_mut() {
         // Buckets are populated in non-decreasing rule order; deduplicating
         // once here guarantees strictly ascending unique entries per bucket.
@@ -580,6 +583,7 @@ impl DomTree {
 /// true iff matching an outer-document stylesheet against a shadow descendant
 /// (`isolate_outer_shadow && context.shadow_host().is_none() && in_shadow`),
 /// restricting matching to `::part(...)` sub-selectors.
+#[optimize(speed)]
 pub(in crate::selector) fn matched_selector_specificity(
     selector_list: &SelectorList<DitingSelector>,
     hashes: &[SelectorBloomFilter],

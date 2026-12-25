@@ -824,6 +824,9 @@ pub(crate) fn seed_before_prop(
             priv_set(scope, el, PRIV_TRANS_BEFORE, r.into());
             if let Some(seeded) = get_or_init_set(scope, global, "diting:trans_seeded_els") {
                 let _ = seeded.add(scope, el.into());
+                let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+                    st.has_waapi_or_reg_props.set(true);
+                });
             }
             r
         }
@@ -869,6 +872,12 @@ pub(crate) fn flush_and_sample(
     underlying: &str,
     snapshot: Local<'_, v8::Object>,
 ) -> Option<String> {
+    if !prop.starts_with("--")
+        && crate::realm_state::with_active_realm_ref(scope, |st| !st.has_waapi_or_reg_props.get())
+            .unwrap_or(false)
+    {
+        return None;
+    }
     let el = Local::<v8::Object>::try_from(el_val).ok()?;
     if pseudo.is_none() {
         flush_transitions_for_el(scope, global, el, Some(snapshot));

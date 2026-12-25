@@ -1,10 +1,12 @@
 //! Direct `LayoutStyleHost` single-property fast path and full-snapshot refresh helpers
 //! for `computed_style_d1q.rs`.
 
-use crate::webidl::core::v8_util::{priv_get_bool, set_prop_bool};
+use crate::webidl::core::v8_util::set_prop_bool;
 use v8::Local;
 
-use super::rendered_own_prop;
+use super::{
+    cs_elem_snapshot_definitely_empty, mark_cs_elem_snapshot_populated, rendered_own_prop,
+};
 use crate::webidl::core::bootstrap::current_mutation_epoch;
 use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
 
@@ -42,9 +44,9 @@ pub(super) fn el_nid_and_arg2(
     if nid_i < 0 {
         return None;
     }
-    let nid_v: Local<v8::Value> = v8::Integer::new(scope, nid_i).into();
-    let has_iframes = priv_get_bool(scope, global, b"diting#g:iframeDocCount");
+    let has_iframes = crate::dom_wrapper::has_child_iframes(scope);
     let vp_suffix = if has_iframes {
+        let nid_v: Local<v8::Value> = v8::Integer::new(scope, nid_i).into();
         let is_main_conn = crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(nid_i))
             .unwrap_or(false)
             || crate::webidl::dom::domcore_node::main_doc_connected_fast(scope, global, nid_v)
@@ -90,22 +92,43 @@ pub(super) fn try_fast_prop_lookup(
     kebab: &str,
     need_layout: bool,
 ) -> FastPropOutcome {
+    // Fast path for unpopulated element snapshots: skip `current_snapshot_epoch`
+    // and V8 `snapshot.epoch` / `snapshot.hasLayout` lookups completely and go
+    // straight to the single-property Rust cascade lookup.
+    let direct_ok = !kebab.is_empty()
+        && !kebab.starts_with("--")
+        && !kebab.starts_with('_')
+        && kebab.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
+    if direct_ok && pseudo_ref.is_none() {
+        if let Some((nid, arg2_base)) = el_nid_and_arg2(scope, global, el, None) {
+            if cs_elem_snapshot_definitely_empty(scope, nid) {
+                let prop_arg2 = build_prop_arg2(kebab, &arg2_base, !need_layout);
+                if let Some(val) = crate::layout_host::with_layout_host(scope, |h| {
+                    h.computed_style_prop(nid as i32, &prop_arg2)
+                }) {
+                    if !val.is_empty() {
+                        return FastPropOutcome::Hit(val);
+                    }
+                }
+                return FastPropOutcome::NeedsRefresh;
+            }
+        }
+    }
     let now = current_snapshot_epoch(scope, global);
     let cur_ep = get_prop(scope, snapshot, "epoch")
         .and_then(|v| v.number_value(scope))
         .unwrap_or(-1.0);
-    let has_layout = get_prop(scope, snapshot, "hasLayout").is_some_and(|v| v.boolean_value(scope));
-    if cur_ep == now && (!need_layout || has_layout) {
-        return match rendered_own_prop(scope, snapshot, kebab) {
-            Some(hit) => FastPropOutcome::Hit(hit),
-            None => FastPropOutcome::SnapshotFreshMiss,
-        };
+    if cur_ep == now {
+        let has_layout =
+            get_prop(scope, snapshot, "hasLayout").is_some_and(|v| v.boolean_value(scope));
+        if !need_layout || has_layout {
+            return match rendered_own_prop(scope, snapshot, kebab) {
+                Some(hit) => FastPropOutcome::Hit(hit),
+                None => FastPropOutcome::SnapshotFreshMiss,
+            };
+        }
     }
-    if !kebab.is_empty()
-        && !kebab.starts_with("--")
-        && !kebab.starts_with('_')
-        && kebab.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
-    {
+    if direct_ok {
         if let Some((nid, arg2_base)) = el_nid_and_arg2(scope, global, el, pseudo_ref) {
             let prop_arg2 = build_prop_arg2(kebab, &arg2_base, !need_layout);
             if let Some(val) = crate::layout_host::with_layout_host(scope, |h| {
@@ -248,6 +271,9 @@ pub(super) fn refresh_rendered(
     let Some((nid, mut arg2_str)) = el_nid_and_arg2(scope, global, el, pseudo_name) else {
         return;
     };
+    if pseudo_name.is_none() {
+        mark_cs_elem_snapshot_populated(scope, nid);
+    }
     if !need_layout {
         arg2_str.push_str("|style_only");
     }

@@ -261,6 +261,7 @@ pub(super) fn emit_pub_events(val: &mut Value, session: &str, out: &mut Out) {
     }
 }
 
+#[optimize(size)]
 pub(super) async fn handle(
     hub: SharedHub,
     id: &Value,

@@ -86,6 +86,28 @@ pub struct WebidlRealmState {
     /// True when the embedding page opted into `disable_css` (skip external
     /// `<link rel="stylesheet">` and `<style>@import</style>` / CSS URL fetches).
     pub(crate) disable_css: Cell<bool>,
+    /// Fast O(1) Rust realm flags replacing repeated hot-path V8 `get_private` /
+    /// property lookups in `getComputedStyle`, `dispatchEvent`, `new Event`, and
+    /// timer macrotask depth accounting.
+    pub(crate) has_before_event_listener: Cell<bool>,
+    pub(crate) has_waapi_or_reg_props: Cell<bool>,
+    pub(crate) has_adopted_sheets: Cell<bool>,
+    pub(crate) is_window_realm: Cell<i8>,
+    pub(crate) anim_override_epoch: Cell<u64>,
+    pub(crate) anim_in_flush: Cell<bool>,
+    pub(crate) anim_custom_pushed: Cell<bool>,
+    pub(crate) reg_sheet_checked_epoch: Cell<u64>,
+    pub(crate) reg_sheet_has_any: Cell<bool>,
+    pub(crate) mt_depth: Cell<f64>,
+    pub(crate) perf_time_origin: Cell<f64>,
+    pub(crate) perf_coi: Cell<bool>,
+    pub(crate) perf_last_now: Cell<f64>,
+    pub(crate) ev_is_trusted_getter: RefCell<Option<v8::Global<v8::Function>>>,
+    pub(crate) has_stamped_incumbent: Cell<bool>,
+    /// Cached `v8::Private` handles for hot Event/EventTarget paths:
+    /// 0=`diting#ev-state`, 1=`diting#et-listeners`, 2=`diting#event-hooks`,
+    /// 3=`diting#current-event`, 4=`diting#et-proto`.
+    pub(crate) ev_priv_cache: RefCell<[Option<v8::Global<v8::Private>>; 5]>,
 }
 
 impl Default for WebidlRealmState {
@@ -132,6 +154,22 @@ impl WebidlRealmState {
             xo_child_depth: Cell::new(0),
             xo_child_script_ids: RefCell::new(std::collections::HashSet::new()),
             disable_css: Cell::new(false),
+            has_before_event_listener: Cell::new(false),
+            has_waapi_or_reg_props: Cell::new(false),
+            has_adopted_sheets: Cell::new(false),
+            is_window_realm: Cell::new(-1),
+            anim_override_epoch: Cell::new(0),
+            anim_in_flush: Cell::new(false),
+            anim_custom_pushed: Cell::new(false),
+            reg_sheet_checked_epoch: Cell::new(u64::MAX),
+            reg_sheet_has_any: Cell::new(false),
+            mt_depth: Cell::new(0.0),
+            perf_time_origin: Cell::new(f64::NAN),
+            perf_coi: Cell::new(false),
+            perf_last_now: Cell::new(f64::NEG_INFINITY),
+            ev_is_trusted_getter: RefCell::new(None),
+            has_stamped_incumbent: Cell::new(false),
+            ev_priv_cache: RefCell::new([const { None }; 5]),
         }
     }
 
@@ -179,6 +217,22 @@ impl WebidlRealmState {
         self.xo_child_script_ids.borrow_mut().clear();
         self.native_mt_pending.set(false);
         self.native_timer_deadline_ms.set(f64::INFINITY);
+        self.has_before_event_listener.set(false);
+        self.has_waapi_or_reg_props.set(false);
+        self.has_adopted_sheets.set(false);
+        self.is_window_realm.set(-1);
+        self.anim_override_epoch.set(0);
+        self.anim_in_flush.set(false);
+        self.anim_custom_pushed.set(false);
+        self.reg_sheet_checked_epoch.set(u64::MAX);
+        self.reg_sheet_has_any.set(false);
+        self.mt_depth.set(0.0);
+        self.perf_time_origin.set(f64::NAN);
+        self.perf_coi.set(false);
+        self.perf_last_now.set(f64::NEG_INFINITY);
+        *self.ev_is_trusted_getter.borrow_mut() = None;
+        self.has_stamped_incumbent.set(false);
+        *self.ev_priv_cache.borrow_mut() = [const { None }; 5];
         self.dom_tree.borrow_mut().take();
         *self.dom_core.borrow_mut() = Rc::new(DomCore::new());
         self.layout_host.borrow_mut().take();
@@ -303,6 +357,29 @@ pub(crate) fn with_active_realm_addr<R>(
         let (cached_addr, st) = guard.as_ref()?;
         (*cached_addr == addr).then(|| f(st))
     })
+}
+
+/// Fast per-realm cached `v8::Private` handle for hot Event/EventTarget slots
+/// (`0=ev-state, 1=et-listeners, 2=event-hooks, 3=current-event, 4=et-proto`).
+#[inline]
+pub(crate) fn cached_ev_priv<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    slot: usize,
+    name: &[u8],
+) -> v8::Local<'s, v8::Private> {
+    if let Some(Some(pk)) = with_active_realm_ref(scope, |st| {
+        st.ev_priv_cache.borrow()[slot]
+            .as_ref()
+            .map(|g| v8::Local::new(scope, g))
+    }) {
+        return pk;
+    }
+    let k = v8::String::new_from_one_byte(scope, name, v8::NewStringType::Internalized).unwrap();
+    let pk = v8::Private::for_api(scope, Some(k));
+    let _ = with_active_realm_ref(scope, |st| {
+        st.ev_priv_cache.borrow_mut()[slot] = Some(v8::Global::new(scope, pk));
+    });
+    pk
 }
 
 /// Zero-`Rc`-clone fast borrow of the active realm's [`WebidlRealmState`].

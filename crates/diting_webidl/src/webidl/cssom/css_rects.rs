@@ -147,6 +147,9 @@ webidl_cb!(fn cb_css_register_property(scope, global, args) -> Option<()> {
             );
         }
     }
+    let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+        st.has_waapi_or_reg_props.set(true);
+    });
     crate::webidl::core::bootstrap::bump_mutation_epoch(scope, global);
 });
 

@@ -215,6 +215,7 @@ pub(super) fn binding_install_js(name_lit: &str, nonce_lit: &str) -> String {
     )
 }
 
+#[optimize(size)]
 pub(super) async fn handle(
     hub: SharedHub,
     id: &Value,

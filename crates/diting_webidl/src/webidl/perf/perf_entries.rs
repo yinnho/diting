@@ -1195,6 +1195,10 @@ pub fn stamp_navigation_network_timing(
     let resp_end = (nav0 + dur).round().max(nav0).min(now_wall.ceil());
     set_prop_f64(scope, ps, "_timeOrigin", nav_origin);
     set_prop_f64(scope, ps, "_lastNow", f64::NEG_INFINITY);
+    let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+        st.perf_time_origin.set(nav_origin);
+        st.perf_last_now.set(f64::NEG_INFINITY);
+    });
 
     let (redir_s, redir_e, fetch_s) = if info.redirect_count > 0 && resp_end > nav0 + 2.0 {
         let r_end = (nav0 + ((resp_end - nav0) * 0.25).floor().max(1.0)).min(resp_end);

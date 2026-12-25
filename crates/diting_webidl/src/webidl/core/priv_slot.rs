@@ -561,7 +561,13 @@ super::webidl_cb!(pub(crate) fn cb_cdp_priv_set(scope, global, args) {
         return;
     }
     let key = args.data().to_rust_string_lossy(scope);
-    priv_set(scope, global, key.as_bytes(), args.get(0));
+    let val = args.get(0);
+    if key == "diting#g:beforeEventListener" {
+        let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+            st.has_before_event_listener.set(val.is_function());
+        });
+    }
+    priv_set(scope, global, key.as_bytes(), val);
 });
 
 super::webidl_cb!(pub(crate) fn cb_cdp_cargs_is_on(scope, global, _args, mut rv) {

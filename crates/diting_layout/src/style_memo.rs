@@ -25,7 +25,7 @@
 
 use diting_css::{ComputedStyle, ParsedRule};
 use diting_dom::tree::{Attribute, DomTree, NodeId};
-use std::collections::HashMap;
+use rustc_hash::{FxHashMap, FxHasher};
 
 /// Parent version of a root element (no parent face). Real versions start
 /// at 1.
@@ -65,7 +65,7 @@ struct FaceMemo {
     viewport: (u32, u32),
     /// Sparse element-only map keyed by `NodeId::index() as u32` — skips
     /// text/comment/document slots and avoids dense power-of-2 Vec doubling.
-    entries: HashMap<u32, Entry>,
+    entries: FxHashMap<u32, Entry>,
 }
 
 fn layer_ranks_match(stored: &[u32], rules: &[ParsedRule]) -> bool {
@@ -76,41 +76,33 @@ fn layer_ranks_match(stored: &[u32], rules: &[ParsedRule]) -> bool {
         })
 }
 
-/// Deterministic 128-bit fingerprint of an element's attribute list using
-/// SipHash-1-3 + FNV-1a over length-delimited `(ns, prefix, local, value)`
-/// tuples in slice order.
+/// Deterministic 128-bit fingerprint of an element's attribute list using two
+/// independent word-at-a-time `FxHasher` streams over length-delimited
+/// `(ns, prefix, local, value)` tuples in slice order.
 fn attrs_fingerprint(attrs: &[Attribute]) -> (u64, u64) {
     if attrs.is_empty() {
         return (0, 0);
     }
-    use std::hash::{Hash, Hasher};
+    use std::hash::Hasher;
 
-    let mut h1 = std::collections::hash_map::DefaultHasher::new();
-    0x6174_7472_5f6c_6131u64.hash(&mut h1);
-    (attrs.len() as u64).hash(&mut h1);
+    let mut h1 = FxHasher::with_seed(0x6174_7472_5f6c_6131usize);
+    let mut h2 = FxHasher::with_seed(0x9e37_79b9_7f4a_7c15usize);
+    h1.write_usize(attrs.len());
+    h2.write_usize(attrs.len() ^ 0x517c_c1b7_2722_0a95usize);
 
-    let mut h2: u64 = 0xcbf2_9ce4_8422_2325 ^ (attrs.len() as u64);
-    let mix = |h: &mut u64, bytes: &[u8]| {
-        for &b in bytes {
-            *h ^= u64::from(b);
-            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    };
     for attr in attrs {
-        let ns = attr.name.ns.as_str();
-        let prefix = attr.name.prefix.as_deref().unwrap_or("");
-        let local = attr.name.local.as_str();
-        let value = attr.value.as_str();
-        for s in [ns, prefix, local, value] {
-            let b = s.as_bytes();
-            (b.len() as u64).hash(&mut h1);
+        let ns = attr.name.ns.as_str().as_bytes();
+        let prefix = attr.name.prefix.as_deref().unwrap_or("").as_bytes();
+        let local = attr.name.local.as_str().as_bytes();
+        let value = attr.value.as_bytes();
+        for b in [ns, prefix, local, value] {
+            h1.write_usize(b.len());
             h1.write(b);
-            h2 ^= b.len() as u64;
-            h2 = h2.wrapping_mul(0x0000_0100_0000_01b3);
-            mix(&mut h2, b);
+            h2.write(b);
+            h2.write_usize(b.len().wrapping_mul(0x9e37_79b9usize));
         }
     }
-    (h1.finish(), h2)
+    (h1.finish(), h2.finish())
 }
 
 fn pack_matched(matched: &[(usize, u32)]) -> Box<[(u32, u32)]> {
@@ -128,31 +120,24 @@ fn matched_eq(stored: &[(u32, u32)], live: &[(usize, u32)]) -> bool {
             .all(|(&(si, ss), &(li, ls))| si != u32::MAX && si as usize == li && ss == ls)
 }
 
-/// Deterministic 128-bit fingerprint of a `ParsedRule` (SipHash-1-3 + FNV-1a
+/// Deterministic 128-bit fingerprint of a `ParsedRule` (dual-seed `FxHasher`
 /// over length-delimited `(layer, selector, declarations)`).
 fn rule_fingerprint(r: &ParsedRule) -> (u64, u64) {
-    use std::hash::{Hash, Hasher};
-    let mut h1 = std::collections::hash_map::DefaultHasher::new();
-    r.layer.hash(&mut h1);
-    r.selector.len().hash(&mut h1);
-    r.selector.as_bytes().hash(&mut h1);
-    r.declarations.len().hash(&mut h1);
-    r.declarations.as_bytes().hash(&mut h1);
+    use std::hash::Hasher;
+    let mut h1 = FxHasher::with_seed(0x7275_6c65_5f66_7031usize);
+    let mut h2 = FxHasher::with_seed(0xd6e8_feb8_6659_fd93usize);
+    h1.write_u32(r.layer);
+    h1.write_usize(r.selector.len());
+    h1.write(r.selector.as_bytes());
+    h1.write_usize(r.declarations.len());
+    h1.write(r.declarations.as_bytes());
 
-    let mut h2: u64 = 0xcbf2_9ce4_8422_2325;
-    let mix = |h: &mut u64, bytes: &[u8]| {
-        for &b in bytes {
-            *h ^= u64::from(b);
-            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    };
-    mix(&mut h2, &r.layer.to_le_bytes());
-    mix(&mut h2, &(r.selector.len() as u64).to_le_bytes());
-    mix(&mut h2, r.selector.as_bytes());
-    mix(&mut h2, &(r.declarations.len() as u64).to_le_bytes());
-    mix(&mut h2, r.declarations.as_bytes());
+    h2.write(r.selector.as_bytes());
+    h2.write_u32(r.layer ^ 0xa5a5_5a5a);
+    h2.write(r.declarations.as_bytes());
+    h2.write_usize(r.selector.len() ^ r.declarations.len().rotate_left(17));
 
-    (h1.finish(), h2)
+    (h1.finish(), h2.finish())
 }
 
 impl FaceMemo {
@@ -165,7 +150,8 @@ impl FaceMemo {
     /// equals a live index): those entries miss, but keep their face for
     /// the version comparison.
     fn remap(mut self, rule_hashes: Vec<(u64, u64)>, layer_ranks: Vec<u32>) -> FaceMemo {
-        let mut new_pos: HashMap<(u64, u64), usize> = HashMap::with_capacity(rule_hashes.len());
+        let mut new_pos: FxHashMap<(u64, u64), usize> =
+            FxHashMap::with_capacity_and_hasher(rule_hashes.len(), Default::default());
         for (j, &fp) in rule_hashes.iter().enumerate() {
             new_pos.entry(fp).or_insert(j);
         }
@@ -329,7 +315,10 @@ impl MemoRun {
                 layer_ranks: diting_css::rule_layer_ranks(rules),
                 registry,
                 viewport,
-                entries: HashMap::with_capacity(tree.node_slot_count() / 2 + 16),
+                entries: FxHashMap::with_capacity_and_hasher(
+                    tree.node_slot_count() / 2 + 16,
+                    Default::default(),
+                ),
             },
         };
         let run = MemoRun {

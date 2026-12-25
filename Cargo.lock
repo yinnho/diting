@@ -809,6 +809,7 @@ dependencies = [
  "diting_html5ever",
  "diting_selectors",
  "precomputed-hash",
+ "rustc-hash",
 ]
 
 [[package]]
@@ -888,6 +889,7 @@ dependencies = [
  "p521",
  "pbkdf2",
  "rsa",
+ "rustc-hash",
  "sec1",
  "serde",
  "serde_json",
@@ -919,6 +921,7 @@ dependencies = [
  "gif",
  "image-webp",
  "memmap2",
+ "rustc-hash",
  "tempfile",
  "url",
  "zune-core",

@@ -66,6 +66,29 @@ pub(crate) fn clock_ms_now() -> f64 {
     (raw_epoch_ms_now() * 8.0).floor() / 8.0
 }
 
+/// Fast pure-Rust high-resolution timestamp for `new Event(...)` (`DOM §2.2`),
+/// bypassing JS `performance.now()` property lookup and function call overhead
+/// once the realm's `timeOrigin` has been seeded.
+#[inline]
+pub(crate) fn fast_event_timestamp_now(scope: &v8::PinScope<'_, '_>) -> Option<f64> {
+    crate::realm_state::with_active_realm_ref(scope, |st| {
+        let to = st.perf_time_origin.get();
+        if !to.is_finite() {
+            return None;
+        }
+        let coi = st.perf_coi.get();
+        let mut ms = coarsen_elapsed_ms(raw_epoch_ms_now() - to, coi);
+        let last = st.perf_last_now.get();
+        if ms < last {
+            ms = last;
+        } else {
+            st.perf_last_now.set(ms);
+        }
+        Some(ms)
+    })
+    .flatten()
+}
+
 fn perf_now(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -1122,6 +1145,10 @@ pub(crate) fn create_iframe_performance<'s>(
         let to_v = v8::Number::new(scope, clock_ms);
         let zero = v8::Number::new(scope, 0.0);
         set_prop(scope, ps, "_timeOrigin", to_v.into());
+        let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+            st.perf_time_origin.set(clock_ms);
+            st.perf_last_now.set(f64::NEG_INFINITY);
+        });
         set_prop(scope, ps, "_noise", zero.into());
         if let Some(timing) = prop_obj(scope, ps, "_timing") {
             let timing_store = crate::webidl::core::runtime_shims::ensure_lift_slot(scope, timing);
@@ -1145,6 +1172,9 @@ pub(crate) fn set_perf_coi(
     perf: Local<'_, v8::Object>,
     coi: bool,
 ) {
+    let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+        st.perf_coi.set(coi);
+    });
     if let Some(ps) = perf_slot(scope, global, perf) {
         set_prop_bool(scope, ps, "_coi", coi);
     }

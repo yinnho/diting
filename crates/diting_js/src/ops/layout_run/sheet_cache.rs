@@ -588,8 +588,8 @@ fn hash_piece_key(
     base_url: Option<&str>,
     env_hash: u64,
 ) -> PieceCacheKey {
-    let mut h1 = std::collections::hash_map::DefaultHasher::new();
-    let mut h2 = super::Fnv1aHasher::default();
+    let mut h1 = rustc_hash::FxHasher::with_seed(0x7069_6563_6531_3131usize);
+    let mut h2 = rustc_hash::FxHasher::with_seed(0x9e37_79b9_7f4a_7c15usize);
     if let Some(mq) = media {
         1u8.hash(&mut h1);
         h1.write(mq.as_bytes());

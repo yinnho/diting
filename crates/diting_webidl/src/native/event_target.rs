@@ -126,7 +126,7 @@ pub(super) fn throw_dom(scope: &mut v8::PinScope<'_, '_>, msg: &str, name: &str)
 
 pub(super) fn hooks<'a>(scope: &mut v8::PinScope<'a, '_>) -> Option<Local<'a, v8::Object>> {
     let global = scope.get_current_context().global(scope);
-    let key = private(scope, "diting#event-hooks");
+    let key = crate::realm_state::cached_ev_priv(scope, 2, b"diting#event-hooks");
     global
         .get_private(scope, key)
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -173,7 +173,7 @@ pub(super) fn receiver<'a>(
             crate::webidl::iframe::iframe_proxy::event_target_for_iframe_win(scope, global, win),
         );
     }
-    let key = private(scope, "diting#et-proto");
+    let key = crate::realm_state::cached_ev_priv(scope, 4, b"diting#et-proto");
     let et_proto = global.get_private(scope, key)?;
     let mut cur = raw.get_prototype(scope);
     while let Some(p) = cur {
@@ -242,6 +242,9 @@ pub(crate) fn stamp_incumbent_on_handler(
     if !inc.is_undefined() {
         let key = private(scope, "diting#incumbent");
         ho.set_private(scope, key, inc);
+        let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+            st.has_stamped_incumbent.set(true);
+        });
     }
 }
 
@@ -250,21 +253,32 @@ pub(super) fn handler_incumbent<'a>(
     handler: Local<'a, v8::Object>,
     target: Local<'a, v8::Object>,
 ) -> Option<Local<'a, v8::Value>> {
-    let key = private(scope, "diting#incumbent");
-    if let Some(inc) = handler
-        .get_private(scope, key)
-        .filter(|v| v.is_object() && !v.is_null())
-    {
-        return Some(inc);
+    let has_iframes = crate::dom_wrapper::has_child_iframes(scope);
+    let has_stamped =
+        crate::realm_state::with_active_realm_ref(scope, |st| st.has_stamped_incumbent.get())
+            .unwrap_or(true);
+    if !has_iframes && !has_stamped {
+        return None;
     }
-    let global = scope.get_current_context().global(scope);
-    if !target.strict_equals(global.into()) {
-        let fe_k = s(scope, "frameElement");
-        let u_k = s(scope, "_url");
-        if target.has_own_property(scope, fe_k.into()) == Some(true)
-            && target.has_own_property(scope, u_k.into()) == Some(true)
+    if has_stamped {
+        let key = private(scope, "diting#incumbent");
+        if let Some(inc) = handler
+            .get_private(scope, key)
+            .filter(|v| v.is_object() && !v.is_null())
         {
-            return Some(target.into());
+            return Some(inc);
+        }
+    }
+    if has_iframes {
+        let global = scope.get_current_context().global(scope);
+        if !target.strict_equals(global.into()) {
+            let fe_k = s(scope, "frameElement");
+            let u_k = s(scope, "_url");
+            if target.has_own_property(scope, fe_k.into()) == Some(true)
+                && target.has_own_property(scope, u_k.into()) == Some(true)
+            {
+                return Some(target.into());
+            }
         }
     }
     None
@@ -287,7 +301,7 @@ pub(super) fn store<'a>(
     } else {
         target
     };
-    let key = private(scope, "diting#et-listeners");
+    let key = crate::realm_state::cached_ev_priv(scope, 1, b"diting#et-listeners");
     if let Some(o) = target
         .get_private(scope, key)
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())

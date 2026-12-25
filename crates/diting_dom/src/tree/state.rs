@@ -559,7 +559,12 @@ impl DomTree {
 
     /// The live element-scroller offsets, for the read-time shift walks.
     pub fn scroll_offsets(&self) -> HashMap<NodeId, [f32; 2]> {
-        self.inner.borrow().scroll_offsets.clone()
+        self.inner
+            .borrow()
+            .scroll_offsets
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect()
     }
 
     pub fn scroll_gen(&self) -> u64 {

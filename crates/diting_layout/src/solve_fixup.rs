@@ -7,6 +7,8 @@
 
 use std::collections::HashMap;
 
+use rustc_hash::FxHashMap;
+
 use diting_css::{
     AlignMode, ComputedStyle, Display as CssDisplay, FlexDirection as CssFlexDirection,
     JustifyMode, Overflow, PositionMode, WhiteSpace,
@@ -70,7 +72,7 @@ pub(crate) fn harvest_static_positions(
             .map(|(t, d)| (*t, *d))
             .collect();
         if !raw_candidates.is_empty() {
-            let dom_of: HashMap<NodeId, diting_taffy::tree::NodeId> =
+            let dom_of: FxHashMap<NodeId, diting_taffy::tree::NodeId> =
                 node_map.iter().map(|(k, v)| (*v, *k)).collect();
             let find_cb_tnid = |dom_id: NodeId| -> diting_taffy::tree::NodeId {
                 let fixed = styles
@@ -135,7 +137,8 @@ pub(crate) fn harvest_static_positions(
                     )
                     .is_ok();
                 if laid_out {
-                    let mut now: HashMap<diting_taffy::tree::NodeId, Rect> = HashMap::new();
+                    let mut now: FxHashMap<diting_taffy::tree::NodeId, Rect> =
+                        FxHashMap::with_capacity_and_hasher(node_map.len(), Default::default());
                     abs_rects::collect(
                         taffy_tree,
                         styles,
@@ -678,9 +681,86 @@ fn parent_content_width(
     })
 }
 
+/// Pre-resolve `calc()` / content-box `%` widths for nodes whose direct Taffy
+/// parent is `icb_node` right after `reparent_out_of_flow` (before the main
+/// `compute_layout` pass), because the ICB's content width is already exact.
+/// Avoiding a post-solve width mutation eliminates an entire extra full-tree
+/// Taffy re-solve when only ICB-parented out-of-flow boxes use `calc()` widths.
+pub(crate) fn pre_resolve_icb_calc_widths(
+    styles: &HashMap<NodeId, ComputedStyle>,
+    taffy_tree: &mut TaffyTree<TextLeaf>,
+    node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
+    icb_node: diting_taffy::tree::NodeId,
+    icb_content_w: f32,
+) -> HashMap<diting_taffy::tree::NodeId, f32> {
+    let mut repaired: HashMap<diting_taffy::tree::NodeId, f32> = HashMap::new();
+    let is_pct = |l: Option<diting_css::Length>| matches!(l, Some(diting_css::Length::Percent(_)));
+    let has_calc_width = |s: &diting_css::ComputedStyle| {
+        matches!(s.width, Some(diting_css::Length::Calc { .. }))
+            || matches!(s.min_width, Some(diting_css::Length::Calc { .. }))
+            || matches!(s.max_width, Some(diting_css::Length::Calc { .. }))
+            || ((is_pct(s.width) || is_pct(s.min_width) || is_pct(s.max_width))
+                && !matches!(s.box_sizing, Some(diting_css::BoxSizing::BorderBox))
+                && horiz_pb(s) > 0.0)
+    };
+    let cbw = icb_content_w.max(0.0);
+    for (&tnid, &dom_id) in node_map {
+        if taffy_tree.parent(tnid) != Some(icb_node) {
+            continue;
+        }
+        let Some(st) = styles.get(&dom_id) else {
+            continue;
+        };
+        if !has_calc_width(st) {
+            continue;
+        }
+        let pb = horiz_pb(st);
+        let border_box = matches!(st.box_sizing, Some(diting_css::BoxSizing::BorderBox));
+        let infl = if border_box { 0.0 } else { pb };
+        let Some(mut ts) = taffy_tree.style(tnid).ok().cloned() else {
+            continue;
+        };
+        let as_calc = |l: Option<diting_css::Length>| match l {
+            Some(diting_css::Length::Calc { percent, px }) => Some((percent, px)),
+            Some(diting_css::Length::Percent(p)) if infl > 0.0 => Some((p, 0.0)),
+            _ => None,
+        };
+        let calc_px = |e: Option<&str>, percent: f32, px: f32| {
+            e.and_then(|e| diting_css::eval_width_expr(e, cbw))
+                .unwrap_or(cbw * percent / 100.0 + px)
+                .max(0.0)
+        };
+        if let Some((percent, px)) = as_calc(st.width) {
+            let content = calc_px(st.width_expr.as_deref(), percent, px);
+            ts.size.width = Dimension::length(content + infl);
+            repaired.insert(
+                tnid,
+                if border_box {
+                    (content - pb).max(0.0)
+                } else {
+                    content
+                },
+            );
+        }
+        if let Some((percent, px)) = as_calc(st.min_width) {
+            let content = calc_px(st.min_width_expr.as_deref(), percent, px);
+            ts.min_size.width = LengthPercentageAuto::length(content + infl);
+        }
+        if let Some((percent, px)) = as_calc(st.max_width) {
+            let content = calc_px(st.max_width_expr.as_deref(), percent, px);
+            ts.max_size.width = LengthPercentageAuto::length(content + infl);
+        }
+        let _ = taffy_tree.set_style(tnid, ts);
+        // Mark even min/max-only ICB calc nodes so `repair_calc_widths` skips them.
+        repaired.entry(tnid).or_insert(cbw);
+    }
+    repaired
+}
+
 /// calc() width repair of `layout_solve_rooted` (moved out verbatim):
 /// resolved shallow-first so a calc width inside a calc-width parent
-/// cascades; returns the repaired nodes for the #245 pass.
+/// cascades; merges into `repaired` (skipping nodes already pre-resolved
+/// against the exact ICB width) for the #245 pass.
 pub(crate) fn repair_calc_widths(
     styles: &HashMap<NodeId, ComputedStyle>,
     fonts: &FontBook,
@@ -688,8 +768,8 @@ pub(crate) fn repair_calc_widths(
     node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
     icb_node: diting_taffy::tree::NodeId,
     available: Size<AvailableSpace>,
-) -> Result<HashMap<diting_taffy::tree::NodeId, f32>, SolveAborted> {
-    let mut repaired: HashMap<diting_taffy::tree::NodeId, f32> = HashMap::new();
+    repaired: &mut HashMap<diting_taffy::tree::NodeId, f32>,
+) -> Result<(), SolveAborted> {
     {
         let is_pct =
             |l: Option<diting_css::Length>| matches!(l, Some(diting_css::Length::Percent(_)));
@@ -703,7 +783,9 @@ pub(crate) fn repair_calc_widths(
         };
         let mut fixups: Vec<(diting_taffy::tree::NodeId, NodeId)> = node_map
             .iter()
-            .filter(|(_, d)| styles.get(*d).is_some_and(has_calc_width))
+            .filter(|(t, d)| {
+                !repaired.contains_key(*t) && styles.get(*d).is_some_and(has_calc_width)
+            })
             .map(|(t, d)| (*t, *d))
             .collect();
         if !fixups.is_empty() {
@@ -714,7 +796,7 @@ pub(crate) fn repair_calc_widths(
                     continue;
                 };
                 float_fixups |= st.float_side.is_some();
-                let Some(cbw) = parent_content_width(taffy_tree, tnid, &repaired) else {
+                let Some(cbw) = parent_content_width(taffy_tree, tnid, repaired) else {
                     continue;
                 };
                 let pb = horiz_pb(st);
@@ -761,7 +843,7 @@ pub(crate) fn repair_calc_widths(
             re_solve_taffy(taffy_tree, fonts, icb_node, available)?;
         }
     }
-    Ok(repaired)
+    Ok(())
 }
 
 /// #245 repair pass of `layout_solve_rooted` (moved out verbatim):

@@ -19,8 +19,8 @@ use crate::layout_collect::layout_collect;
 use crate::paint_items::PaintItem;
 use crate::replaced::resolve_img_source;
 use crate::solve_fixup::{
-    continue_floats, harvest_static_positions, repair_box_sizes, repair_calc_widths,
-    repair_wrap_host_intrinsics, reparent_out_of_flow,
+    continue_floats, harvest_static_positions, pre_resolve_icb_calc_widths, repair_box_sizes,
+    repair_calc_widths, repair_wrap_host_intrinsics, reparent_out_of_flow,
 };
 use crate::sticky::{LayoutCollect, PseudoHit};
 use crate::table::{place_table_spans, TableBuildMeta};
@@ -942,6 +942,13 @@ pub fn layout_solve_rooted_with_cache(
                     bottom: diting_taffy::style::LengthPercentage::length(vp.bottom),
                 };
                 let _ = solved.taffy_tree.set_style(icb_node, icb_style);
+                let mut repaired = pre_resolve_icb_calc_widths(
+                    styles,
+                    &mut solved.taffy_tree,
+                    &solved.node_map,
+                    icb_node,
+                    (viewport_width - vp.left - vp.right).max(0.0),
+                );
                 float_lines::reset();
                 let re_ok = solved
                     .taffy_tree
@@ -951,6 +958,26 @@ pub fn layout_solve_rooted_with_cache(
                         |inputs, id, ctx, style, block| {
                             float_lines::measure_node(fonts, inputs, id, ctx, style, block)
                         },
+                    )
+                    .is_ok()
+                    && repair_calc_widths(
+                        styles,
+                        fonts,
+                        &mut solved.taffy_tree,
+                        &solved.node_map,
+                        icb_node,
+                        available,
+                        &mut repaired,
+                    )
+                    .is_ok()
+                    && repair_box_sizes(
+                        styles,
+                        fonts,
+                        &mut solved.taffy_tree,
+                        &solved.node_map,
+                        icb_node,
+                        available,
+                        &mut repaired,
                     )
                     .is_ok();
                 if re_ok {
@@ -1188,7 +1215,10 @@ fn solve_pass(
         height: AvailableSpace::MaxContent,
     };
 
-    let static_pos = harvest_static_positions(
+    let mut vp = vp;
+    let trace_solve = std::env::var("DITING_LAYOUT_TRACE").is_ok();
+    let t_s0 = trace_solve.then(std::time::Instant::now);
+    let mut static_pos = harvest_static_positions(
         tree,
         styles,
         fonts,
@@ -1197,7 +1227,50 @@ fn solve_pass(
         icb_node,
         available,
     );
+    // If `harvest_static_positions` already ran a full flow layout and proved
+    // vertical viewport overflow, reserve the vertical viewport bar right now
+    // (while out-of-flow boxes are still in their DOM parents) so the single
+    // `TaffyTree` finishes in ONE `solve_pass` without rebuilding from scratch.
+    if !static_pos.is_empty() && vp.left == 0.0 && vp.right == 0.0 {
+        if let Some(new_vp) = crate::scrollbars::pre_check_viewport_vertical(
+            tree,
+            styles,
+            root_id,
+            &taffy_tree,
+            root_node,
+            viewport_height,
+        ) {
+            vp = new_vp;
+            if let Ok(mut icb_style) = taffy_tree.style(icb_node).cloned() {
+                icb_style.border = diting_taffy::geometry::Rect {
+                    left: diting_taffy::style::LengthPercentage::length(vp.left),
+                    right: diting_taffy::style::LengthPercentage::length(vp.right),
+                    top: diting_taffy::style::LengthPercentage::length(vp.top),
+                    bottom: diting_taffy::style::LengthPercentage::length(vp.bottom),
+                };
+                let _ = taffy_tree.set_style(icb_node, icb_style);
+                float_lines::reset();
+                static_pos = harvest_static_positions(
+                    tree,
+                    styles,
+                    fonts,
+                    &mut taffy_tree,
+                    &node_map,
+                    icb_node,
+                    available,
+                );
+            }
+        }
+    }
+    let t_harvest = t_s0.map(|t| t.elapsed()).unwrap_or_default();
     reparent_out_of_flow(tree, styles, &mut taffy_tree, &node_map, icb_node, root);
+    let mut repaired = pre_resolve_icb_calc_widths(
+        styles,
+        &mut taffy_tree,
+        &node_map,
+        icb_node,
+        (viewport_width - vp.left - vp.right).max(0.0),
+    );
     // Measured-leaf dispatch (batch 3a): pure-text runs carry a TextLeaf
     // context and measure through the FontBook; every other leaf must fall
     // through to taffy's own style-based sizing — the closure fires for ALL
@@ -1213,6 +1286,7 @@ fn solve_pass(
     if measured.is_err() {
         return (SolvedGeometry::aborted(), false);
     }
+    let t_main = t_s0.map(|t| t.elapsed()).unwrap_or_default();
 
     let Ok(floats_changed) = continue_floats(
         tree,
@@ -1225,18 +1299,20 @@ fn solve_pass(
     ) else {
         return (SolvedGeometry::aborted(), false);
     };
-    let Ok(mut repaired) = repair_calc_widths(
+    if repair_calc_widths(
         styles,
         fonts,
         &mut taffy_tree,
         &node_map,
         icb_node,
         available,
-    ) else {
+        &mut repaired,
+    )
+    .is_err()
+    {
         return (SolvedGeometry::aborted(), false);
-    };
-    let calc_repaired = !repaired.is_empty();
-    let Ok(box_repaired) = repair_box_sizes(
+    }
+    let Ok(_box_repaired) = repair_box_sizes(
         styles,
         fonts,
         &mut taffy_tree,
@@ -1262,17 +1338,30 @@ fn solve_pass(
         return (SolvedGeometry::aborted(), false);
     }
     let has_table_spans = !table_meta.span_jobs.is_empty();
-    let can_fast_vp = static_pos.is_empty()
-        && !had_imgs
-        && !floats_changed
-        && !calc_repaired
-        && !box_repaired
-        && !wrap_repaired
-        && !has_table_spans;
+    let can_fast_vp =
+        static_pos.is_empty() && !had_imgs && !floats_changed && !wrap_repaired && !has_table_spans;
+    let t_fixup = t_s0.map(|t| t.elapsed()).unwrap_or_default();
     // Baseline alignment of inline runs (blitz#750 family): per-line shifts
     // computed against the FINAL layout, applied during the collect walk.
     let baseline_shifts =
         compute_baseline_shifts(tree, &node_map, styles, &taffy_tree, &run_wrappers, fonts);
+    if let Some(t0) = t_s0 {
+        let t_end = t0.elapsed();
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!(
+                "[solve-trace] nodes={} vp_r={} static={} harvest={:?} main={:?} fixup={:?} base={:?} total={:?}\n",
+                node_map.len(),
+                vp.right,
+                static_pos.len(),
+                t_harvest,
+                t_main.saturating_sub(t_harvest),
+                t_fixup.saturating_sub(t_main),
+                t_end.saturating_sub(t_fixup),
+                t_end,
+            ),
+        );
+    }
 
     (
         SolvedGeometry {

@@ -20,8 +20,8 @@
 //! composes the lines into one tile whose box is exactly the box the measure
 //! function reported — measure and paint share one wrap truth.
 
+use rustc_hash::FxHashMap;
 use std::cell::RefCell;
-use std::collections::HashMap;
 #[cfg(test)]
 use std::sync::{atomic::Ordering, Arc, Mutex};
 
@@ -67,7 +67,7 @@ pub struct PdfGlyph {
 }
 
 type AsciiMasks = ([u64; 2], [u64; 2], Option<[u64; 2]>);
-type AdvanceCache = HashMap<(u64, u32, u8), HashMap<Box<str>, f32>>;
+type AdvanceCache = FxHashMap<(u64, u32, u8), FxHashMap<Box<str>, f32>>;
 
 /// A regular/bold face pair loaded from raw TTF/OTF bytes.
 ///
@@ -128,16 +128,16 @@ thread_local! {
     /// `line-height: normal` ratios (ascent+descent+line_gap at size 1) for
     /// [regular, bold], keyed by book fingerprint — the same identity
     /// contract as the raster cache (#16).
-    static NORMAL_LH_RATIOS: RefCell<HashMap<u64, [f64; 2]>> = RefCell::new(HashMap::new());
+    static NORMAL_LH_RATIOS: RefCell<FxHashMap<u64, [f64; 2]>> = RefCell::new(FxHashMap::default());
     /// Bounded thread-local shaped-advance cache for short repeated tokens
     /// (UI labels, spaces, CJK glyphs, digits), bucketed by
     /// `(book_fingerprint, font_size_bits, flags)` so lookups take `&str`
     /// with zero allocation.
-    static ADVANCE_CACHE: RefCell<AdvanceCache> = RefCell::new(HashMap::new());
+    static ADVANCE_CACHE: RefCell<AdvanceCache> = RefCell::new(FxHashMap::default());
 }
 
 const NORMAL_LH_RATIOS_MAX: usize = 256;
-const ADVANCE_CACHE_BUCKET_MAX: usize = 512;
+const ADVANCE_CACHE_BUCKET_MAX: usize = 4096;
 const ADVANCE_CACHE_BUCKETS_MAX: usize = 32;
 
 /// Reset thread-local text shaping, outline scaling, web-font, line-height
@@ -474,6 +474,7 @@ impl FontBook {
     /// ligatures apply; CJK comes out at one full-width advance per glyph.
     /// `han` is the run's Han slot from its lang (#139) — `None` shapes the
     /// plain cascade.
+    #[optimize(speed)]
     pub fn advance_width(
         &self,
         text: &str,

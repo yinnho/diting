@@ -52,6 +52,7 @@ pub(crate) use super::fetch_types::{FetchOpResponse, FetchWalkDeps};
 /// failure events collect into `deps.failures` and the success network event
 /// returns in the outcome, both for the driver to record once the walk
 /// returns and OpState is reachable again.
+#[optimize(size)]
 pub(crate) async fn fetch_url_walk(
     deps: &mut FetchWalkDeps,
 ) -> Result<FetchWalkOutcome, deno_error::JsErrorBox> {

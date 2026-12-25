@@ -348,6 +348,7 @@ fn contains_font_face_ci(css: &str) -> bool {
     false
 }
 
+#[cfg(feature = "screenshot")]
 fn contains_font_keyword_ci(css: &str) -> bool {
     let bytes = css.as_bytes();
     let mut i = 0usize;

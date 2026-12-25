@@ -112,20 +112,29 @@ fn bearer_names(is_html: bool, tag: &str, id: &str, name: &str) -> (Vec<String>,
 
 fn element_id_name(node: &diting_dom::tree::Node) -> Option<(bool, String, String, String)> {
     if let NodeData::Element { name, attrs, .. } = &node.data {
-        let is_html = name.ns == diting_html5ever::ns!(html);
-        let tag = name.local.as_str().to_string();
-        let mut id = String::new();
-        let mut nm = String::new();
+        let mut id: Option<&str> = None;
+        let mut nm: Option<&str> = None;
         for a in attrs.iter() {
             if a.name.ns == diting_html5ever::ns!() {
                 match a.name.local.as_str() {
-                    "id" => id = a.value.to_string(),
-                    "name" => nm = a.value.to_string(),
+                    "id" => id = Some(a.value.as_str()),
+                    "name" => nm = Some(a.value.as_str()),
                     _ => {}
                 }
             }
         }
-        Some((is_html, tag, id, nm))
+        let id_s = id.unwrap_or("");
+        let nm_s = nm.unwrap_or("");
+        if id_s.is_empty() && nm_s.is_empty() {
+            return None;
+        }
+        let is_html = name.ns == diting_html5ever::ns!(html);
+        Some((
+            is_html,
+            name.local.as_str().to_string(),
+            id_s.to_string(),
+            nm_s.to_string(),
+        ))
     } else {
         None
     }
@@ -150,10 +159,10 @@ fn document_order_connected(dom: &DomTree, nid: NodeId) -> bool {
         if id == document {
             return true;
         }
-        let Some(node) = dom.get_node(id) else {
+        let Some(parent) = dom.with_node(id, |n| n.parent) else {
             return false;
         };
-        cur = node.parent;
+        cur = parent;
     }
     false
 }
@@ -168,12 +177,11 @@ impl NamedRegistry {
         }
         self.primed = true;
         let root = dom.document();
-        let mut walk = vec![root];
-        walk.extend(dom.descendants(root));
-        for nid in walk {
-            if document_order_connected(dom, nid) {
-                self.register_node(dom, nid);
-            }
+        // `descendants_iter(root)` traverses plain `first_child`/`next_sibling`
+        // links only (never crossing shadow hosts), so every yielded node is
+        // already guaranteed document-order-connected without per-node ancestor walks.
+        for nid in dom.descendants_iter(root) {
+            self.register_node(dom, nid);
         }
     }
 
@@ -181,10 +189,7 @@ impl NamedRegistry {
     /// unregister before re-registering on moves/attr writes).
     fn register_node(&mut self, dom: &DomTree, nid: NodeId) -> NamedDelta {
         let mut delta = NamedDelta::default();
-        let Some(node) = dom.get_node(nid) else {
-            return delta;
-        };
-        let Some((is_html, tag, id, nm)) = element_id_name(&node) else {
+        let Some((is_html, tag, id, nm)) = dom.with_node(nid, element_id_name).flatten() else {
             return delta;
         };
         let (win, doc) = bearer_names(is_html, &tag, &id, &nm);
@@ -303,8 +308,7 @@ impl NamedRegistry {
         let mut out: Vec<(NodeId, &'static str)> = nids
             .iter()
             .filter_map(|nid| {
-                let node = dom.get_node(*nid)?;
-                let (is_html, tag, id, nm) = element_id_name(&node)?;
+                let (is_html, tag, id, nm) = dom.with_node(*nid, element_id_name).flatten()?;
                 let via = if is_html && nm == name && DOCUMENT_NAME_TAGS.contains(&tag.as_str()) {
                     "name"
                 } else if id == name {
@@ -317,22 +321,74 @@ impl NamedRegistry {
                 Some((*nid, via))
             })
             .collect();
-        // Tree order, not registration order: sort by document position.
-        out.sort_by(|a, b| dom.compare_node_order(a.0, b.0).cmp(&0));
+        // Tree order, not registration order: sort by document position only
+        // when multiple elements share the same name.
+        if out.len() > 1 {
+            out.sort_by(|a, b| dom.compare_node_order(a.0, b.0).cmp(&0));
+        }
         out
     }
 
     fn ordered_names(&self, dom: &DomTree, document: bool) -> Vec<String> {
-        let mut nids: Vec<NodeId> = self.by_nid.keys().copied().collect();
-        nids.sort_by(|a, b| dom.compare_node_order(*a, *b).cmp(&0));
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for nid in nids {
-            if let Some((win, doc)) = self.by_nid.get(&nid) {
-                let list = if document { doc } else { win };
-                for name in list {
-                    if seen.insert(name.as_str()) {
-                        out.push(name.clone());
+        if (document && self.document.is_empty()) || (!document && self.window.is_empty()) {
+            return Vec::new();
+        }
+        let matching_count = if document {
+            self.by_nid
+                .values()
+                .filter(|(_, doc)| !doc.is_empty())
+                .count()
+        } else {
+            self.by_nid
+                .values()
+                .filter(|(win, _)| !win.is_empty())
+                .count()
+        };
+        if matching_count == 0 {
+            return Vec::new();
+        }
+        let mut seen = HashSet::with_capacity(matching_count);
+        let mut out = Vec::with_capacity(matching_count);
+        if matching_count <= 8 {
+            let mut nids: Vec<NodeId> = self
+                .by_nid
+                .iter()
+                .filter_map(|(&nid, (win, doc))| {
+                    let list = if document { doc } else { win };
+                    (!list.is_empty()).then_some(nid)
+                })
+                .collect();
+            if nids.len() > 1 {
+                nids.sort_by(|a, b| dom.compare_node_order(*a, *b).cmp(&0));
+            }
+            for nid in nids {
+                if let Some((win, doc)) = self.by_nid.get(&nid) {
+                    let list = if document { doc } else { win };
+                    for name in list {
+                        if seen.insert(name.as_str()) {
+                            out.push(name.clone());
+                        }
+                    }
+                }
+            }
+        } else {
+            // Single O(N) preorder traversal avoids O(N^2 log N) sibling-chain
+            // scans inside `compare_node_order` on pages with hundreds/thousands
+            // of ID-bearing elements.
+            let mut remaining = matching_count;
+            for nid in dom.descendants_iter(dom.document()) {
+                if let Some((win, doc)) = self.by_nid.get(&nid) {
+                    let list = if document { doc } else { win };
+                    if !list.is_empty() {
+                        for name in list {
+                            if seen.insert(name.as_str()) {
+                                out.push(name.clone());
+                            }
+                        }
+                        remaining -= 1;
+                        if remaining == 0 {
+                            break;
+                        }
                     }
                 }
             }

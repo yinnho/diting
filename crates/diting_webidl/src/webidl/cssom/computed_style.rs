@@ -30,7 +30,7 @@ use crate::webidl::core::v8_util::{
     as_arr, as_map, as_obj, idx_obj, idx_str, priv_get, priv_set, prop_bool, prop_fn, prop_obj,
     set_prop_str, webidl_cb,
 };
-use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
+use crate::webidl::fetch::blob_form::{call_method, get_prop, v8_str};
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_get_computed_style, cb_cs_lookup_fn, cb_cs_get_prop_val, cb_cs_item_checked,
@@ -63,7 +63,7 @@ const EMPHASIS_KW: &[&str] = &[
 const CS_CACHE_CAP: usize = 64;
 
 struct CsRing {
-    entries: Vec<(u32, v8::Global<v8::Object>)>,
+    entries: Vec<(u32, v8::Global<v8::Object>, bool)>,
     head: usize,
 }
 
@@ -76,24 +76,41 @@ impl CsRing {
     }
 
     fn get(&self, nid: u32) -> Option<&v8::Global<v8::Object>> {
-        self.entries.iter().find(|(k, _)| *k == nid).map(|(_, g)| g)
+        self.entries
+            .iter()
+            .find(|(k, _, _)| *k == nid)
+            .map(|(_, g, _)| g)
+    }
+
+    fn is_definitely_empty(&self, nid: u32) -> bool {
+        self.entries
+            .iter()
+            .find(|(k, _, _)| *k == nid)
+            .is_some_and(|(_, _, populated)| !*populated)
+    }
+
+    fn mark_populated(&mut self, nid: u32) {
+        if let Some(slot) = self.entries.iter_mut().find(|(k, _, _)| *k == nid) {
+            slot.2 = true;
+        }
     }
 
     fn insert(&mut self, nid: u32, snap: v8::Global<v8::Object>) {
-        if let Some(slot) = self.entries.iter_mut().find(|(k, _)| *k == nid) {
+        if let Some(slot) = self.entries.iter_mut().find(|(k, _, _)| *k == nid) {
             slot.1 = snap;
+            slot.2 = false;
             return;
         }
         if self.entries.len() < CS_CACHE_CAP {
-            self.entries.push((nid, snap));
+            self.entries.push((nid, snap, false));
         } else {
-            self.entries[self.head] = (nid, snap);
+            self.entries[self.head] = (nid, snap, false);
             self.head = (self.head + 1) % CS_CACHE_CAP;
         }
     }
 
     fn has(&self, nid: u32) -> bool {
-        self.entries.iter().any(|(k, _)| *k == nid)
+        self.entries.iter().any(|(k, _, _)| *k == nid)
     }
 
     fn clear(&mut self) {
@@ -125,6 +142,27 @@ impl ComputedStyleCache {
     pub(crate) fn has_elem_nid(&self, nid: u32) -> bool {
         self.elem.has(nid)
     }
+
+    pub(crate) fn is_elem_definitely_empty(&self, nid: u32) -> bool {
+        self.elem.is_definitely_empty(nid)
+    }
+
+    pub(crate) fn mark_elem_populated(&mut self, nid: u32) {
+        self.elem.mark_populated(nid);
+    }
+}
+
+pub(crate) fn cs_elem_snapshot_definitely_empty(scope: &v8::PinScope<'_, '_>, nid: u32) -> bool {
+    crate::realm_state::with_active_realm_ref(scope, |st| {
+        st.cs_cache.borrow().is_elem_definitely_empty(nid)
+    })
+    .unwrap_or(false)
+}
+
+pub(crate) fn mark_cs_elem_snapshot_populated(scope: &v8::PinScope<'_, '_>, nid: u32) {
+    let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+        st.cs_cache.borrow_mut().mark_elem_populated(nid);
+    });
 }
 
 /// Inspect whether the active realm's `getComputedStyle` snapshot cache retains
@@ -228,17 +266,12 @@ pub(crate) fn get_snapshot_obj<'s>(
     snap
 }
 
+/// Fresh unpopulated snapshot object. All snapshot readers treat missing
+/// properties as defaults (`epoch = -1`, `rendered = null`, `customAll = false`,
+/// `customKeys = null`, `hasLayout = false`), saving 5 V8 property writes per
+/// `getComputedStyle(el)` call when the direct single-property fast path hits.
 fn new_empty_snapshot<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Object> {
-    let snap = v8::Object::new(scope);
-    let nul = v8::null(scope);
-    let neg1 = v8::Number::new(scope, -1.0);
-    let f = v8::Boolean::new(scope, false);
-    set_prop(scope, snap, "rendered", nul.into());
-    set_prop(scope, snap, "epoch", neg1.into());
-    set_prop(scope, snap, "customAll", f.into());
-    set_prop(scope, snap, "customKeys", nul.into());
-    set_prop(scope, snap, "hasLayout", f.into());
-    snap
+    v8::Object::new(scope)
 }
 
 fn dimension_for(

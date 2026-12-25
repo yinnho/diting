@@ -1,4 +1,5 @@
 use diting_html5ever::{LocalName, Namespace, QualName};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -372,14 +373,14 @@ pub(crate) struct DomTreeInner {
     /// Shadow roots are arena nodes with their own child list. They are kept
     /// outside the ordinary parent links so light-tree traversal never crosses
     /// into a shadow tree by accident.
-    pub(crate) shadow_roots: HashMap<NodeId, ShadowRoot>,
-    pub(crate) shadow_root_flags: HashMap<NodeId, ShadowRootFlags>,
-    pub(crate) manual_slot_assignments: HashMap<NodeId, Vec<NodeId>>,
-    shadow_roots_by_host: HashMap<NodeId, NodeId>,
+    pub(crate) shadow_roots: FxHashMap<NodeId, ShadowRoot>,
+    pub(crate) shadow_root_flags: FxHashMap<NodeId, ShadowRootFlags>,
+    pub(crate) manual_slot_assignments: FxHashMap<NodeId, Vec<NodeId>>,
+    shadow_roots_by_host: FxHashMap<NodeId, NodeId>,
     /// Reverse index from `<template>`'s `template_contents` DocumentFragment
     /// back to its host `<template>` element (WHATWG DOM §4.2.4 host-including
     /// ancestor check: prevents `t.content.appendChild(t)` cycles).
-    pub(crate) template_hosts_by_contents: HashMap<NodeId, NodeId>,
+    pub(crate) template_hosts_by_contents: FxHashMap<NodeId, NodeId>,
     // Whether the document was parsed in (full) quirks mode; quirks makes CSS
     // class/id selectors ASCII-case-insensitive.
     pub(crate) quirks: bool,
@@ -404,63 +405,63 @@ pub(crate) struct DomTreeInner {
     selection: Option<(NodeId, usize, usize)>,
     /// Elements currently in the popover `showing` state (`showPopover()`),
     /// matching `:popover-open` and exempt from the `[popover]` UA `display: none`.
-    pub(crate) open_popovers: HashSet<NodeId>,
+    pub(crate) open_popovers: FxHashSet<NodeId>,
     /// Currently open picker element (`<select>` / `<input>` via `showPicker()` or click)
     /// matching `:open`.
     pub(crate) open_picker: Option<NodeId>,
     /// Text nodes created as XML `<![CDATA[...]]>` sections (`nodeType === 4`),
     /// preserved across cloning/import and emitted verbatim by `serialize_xml`.
-    pub(crate) cdata_nodes: HashSet<NodeId>,
+    pub(crate) cdata_nodes: FxHashSet<NodeId>,
     /// WebMCP declarative execution state: forms matching `:tool-form-active`
     /// and submit buttons matching `:tool-submit-active`.
-    pub(crate) tool_forms: HashSet<NodeId>,
-    pub(crate) tool_submits: HashSet<NodeId>,
+    pub(crate) tool_forms: FxHashSet<NodeId>,
+    pub(crate) tool_submits: FxHashSet<NodeId>,
     /// Autonomous custom elements upgraded or constructed via `CustomElementRegistry`
     /// (`custom` state in HTML §4.13.6), matching `:defined`.
-    pub(crate) defined_custom_elements: HashSet<NodeId>,
+    pub(crate) defined_custom_elements: FxHashSet<NodeId>,
     /// Per-node `ElementInternals.states` custom states matching `:state(ident)`.
-    pub(crate) custom_states: HashMap<NodeId, HashSet<String>>,
+    pub(crate) custom_states: FxHashMap<NodeId, HashSet<String>>,
     /// Form-associated custom elements (`static formAssociated = true`).
-    pub(crate) form_associated_elements: HashSet<NodeId>,
+    pub(crate) form_associated_elements: FxHashSet<NodeId>,
     /// Parser-assigned form owners (`TreeSink::associate_with_form`, HTML §4.10.18.3),
     /// preserved across foster parenting and pruned when tree mutations separate
     /// a control from its parser form owner's home subtree.
-    pub(crate) parser_form_owners: HashMap<NodeId, NodeId>,
+    pub(crate) parser_form_owners: FxHashMap<NodeId, NodeId>,
     /// Reverse index `form_id -> [control_ids]` so `detach()` only checks
     /// parser-assigned form ownership for nodes inside the detached subtree.
-    pub(crate) parser_form_by_form: HashMap<NodeId, Vec<NodeId>>,
+    pub(crate) parser_form_by_form: FxHashMap<NodeId, Vec<NodeId>>,
     /// Nesting depth of active `TreeSink` reparenting operations so adoption-agency
     /// moves during HTML parsing do not prematurely clear `parser_form_owners`.
     pub(crate) parser_reparent_depth: u32,
     /// HTML §2.6.9 hidden cryptographic nonces (`[[CryptographicNonce]]`) stored
     /// when header-delivered CSP clears the DOM `nonce` content attribute to `""`.
-    pub(crate) hidden_nonces: HashMap<NodeId, String>,
+    pub(crate) hidden_nonces: FxHashMap<NodeId, String>,
     /// Original `nonce` values hidden before custom-element upgrade so
     /// `customElements.define()` replays HTML §2.6.9 reactions in order:
     /// `attributeChanged(null, orig)` -> `connected` -> `attributeChanged(orig, "")`.
-    pub(crate) ce_pending_nonce_hide: HashMap<NodeId, String>,
+    pub(crate) ce_pending_nonce_hide: FxHashMap<NodeId, String>,
     /// True while parsing an HTML fragment via `parse_fragment*`.
     pub(crate) is_fragment_parse: bool,
     /// Scripts marked once by `TreeSink::mark_script_already_started` during parse.
-    pub(crate) parser_script_started: HashSet<NodeId>,
+    pub(crate) parser_script_started: FxHashSet<NodeId>,
     /// Scripts left unclosed at parser EOF (HTML §13.2.6.4.8): must remain
     /// permanently `already started` even under `createContextualFragment` or
     /// `setHTMLUnsafe({ runScripts: true })`.
-    pub(crate) eof_unclosed_scripts: HashSet<NodeId>,
+    pub(crate) eof_unclosed_scripts: FxHashSet<NodeId>,
     /// Custom/form elements currently marked invalid (`setValidity`), for `:valid`/`:invalid`.
-    pub(crate) custom_invalid_elements: HashSet<NodeId>,
+    pub(crate) custom_invalid_elements: FxHashSet<NodeId>,
     /// Per-node element-scroller offsets (scrollTop/scrollLeft mirrors,
     /// sticky v2). Truth lives HERE, not in a JsState map: NodeId slots are
     /// recycled through `free_list`, so a side table that outlives its node
     /// would hand a new node a dead offset. Slot freeing drops the entry —
     /// the offset dies with its node, exactly like a real scroll container.
-    scroll_offsets: HashMap<NodeId, [f32; 2]>,
+    scroll_offsets: FxHashMap<NodeId, [f32; 2]>,
     /// Dense monotonic per-document CDP `backendNodeId` bidirectional table.
     /// Decoupled from generational `NodeId` slot recycling so `backendNodeId`
     /// grows +1 per inspected node and never overflows `i32` or holds V8 refs.
     pub(crate) backend_next: i32,
-    pub(crate) node_to_backend: HashMap<NodeId, i32>,
-    pub(crate) backend_to_node: HashMap<i32, NodeId>,
+    pub(crate) node_to_backend: FxHashMap<NodeId, i32>,
+    pub(crate) backend_to_node: FxHashMap<i32, NodeId>,
     /// Bumped on every `set_node_scroll` write. Scroll must NOT invalidate
     /// the layout caches (it is read-time paint state, like the root
     /// offset), so consumers fingerprint their caches with this instead of
@@ -566,11 +567,11 @@ impl DomTree {
                 id_index_complete: true,
                 id_index_detached_any: false,
                 xml_doc_cache: std::cell::Cell::new(None),
-                shadow_roots: HashMap::new(),
-                shadow_root_flags: HashMap::new(),
-                manual_slot_assignments: HashMap::new(),
-                shadow_roots_by_host: HashMap::new(),
-                template_hosts_by_contents: HashMap::new(),
+                shadow_roots: FxHashMap::default(),
+                shadow_root_flags: FxHashMap::default(),
+                manual_slot_assignments: FxHashMap::default(),
+                shadow_roots_by_host: FxHashMap::default(),
+                template_hosts_by_contents: FxHashMap::default(),
                 quirks: false,
                 scripting_enabled: true,
                 focused_node: None,
@@ -580,27 +581,27 @@ impl DomTree {
                 active_self_only: false,
                 css_target: String::new(),
                 selection: None,
-                open_popovers: HashSet::new(),
+                open_popovers: FxHashSet::default(),
                 open_picker: None,
-                cdata_nodes: HashSet::new(),
-                tool_forms: HashSet::new(),
-                tool_submits: HashSet::new(),
-                defined_custom_elements: HashSet::new(),
-                custom_states: HashMap::new(),
-                form_associated_elements: HashSet::new(),
-                parser_form_owners: HashMap::new(),
-                parser_form_by_form: HashMap::new(),
+                cdata_nodes: FxHashSet::default(),
+                tool_forms: FxHashSet::default(),
+                tool_submits: FxHashSet::default(),
+                defined_custom_elements: FxHashSet::default(),
+                custom_states: FxHashMap::default(),
+                form_associated_elements: FxHashSet::default(),
+                parser_form_owners: FxHashMap::default(),
+                parser_form_by_form: FxHashMap::default(),
                 parser_reparent_depth: 0,
-                hidden_nonces: HashMap::new(),
-                ce_pending_nonce_hide: HashMap::new(),
+                hidden_nonces: FxHashMap::default(),
+                ce_pending_nonce_hide: FxHashMap::default(),
                 is_fragment_parse: false,
-                parser_script_started: HashSet::new(),
-                eof_unclosed_scripts: HashSet::new(),
-                custom_invalid_elements: HashSet::new(),
-                scroll_offsets: HashMap::new(),
+                parser_script_started: FxHashSet::default(),
+                eof_unclosed_scripts: FxHashSet::default(),
+                custom_invalid_elements: FxHashSet::default(),
+                scroll_offsets: FxHashMap::default(),
                 backend_next: 1,
-                node_to_backend: HashMap::new(),
-                backend_to_node: HashMap::new(),
+                node_to_backend: FxHashMap::default(),
+                backend_to_node: FxHashMap::default(),
                 scroll_gen: 0,
                 epoch_gen: 0,
                 layout_epoch_gen: 0,

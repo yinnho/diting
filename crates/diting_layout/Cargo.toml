@@ -59,6 +59,7 @@ zune-jpeg = "0.5"
 zune-core = "0.5"
 image-webp = "0.2"
 gif = "0.14"
+rustc-hash = "2"
 
 [dev-dependencies]
 base64 = "0.23"

@@ -684,6 +684,7 @@ async fn dispatch_interrupt_or_fallback(
     .map_err(|_| Failure::Refused("Inspected target navigated or closed".to_string()))
 }
 
+#[optimize(size)]
 pub(super) async fn handle_page(
     hub: SharedHub,
     id: &Value,

@@ -16,6 +16,8 @@
 
 use std::collections::HashMap;
 
+use rustc_hash::FxHashMap;
+
 use diting_taffy::style::Position;
 
 use super::flow_tree::FlowTree as TaffyTree;
@@ -42,7 +44,7 @@ pub(crate) fn collect(
     node: diting_taffy::tree::NodeId,
     offset: (f32, f32),
     cb: (f32, f32),
-    out: &mut HashMap<diting_taffy::tree::NodeId, Rect>,
+    out: &mut FxHashMap<diting_taffy::tree::NodeId, Rect>,
 ) {
     collect_depth(taffy_tree, styles, node_map, node, offset, cb, out, 0);
 }
@@ -55,7 +57,7 @@ fn collect_depth(
     node: diting_taffy::tree::NodeId,
     offset: (f32, f32),
     cb: (f32, f32),
-    out: &mut HashMap<diting_taffy::tree::NodeId, Rect>,
+    out: &mut FxHashMap<diting_taffy::tree::NodeId, Rect>,
     depth: usize,
 ) {
     if depth >= MAX_ABS_RECT_DEPTH {

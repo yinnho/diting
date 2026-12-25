@@ -23,30 +23,6 @@ pub(crate) use sheet_cache::clear_thread_piece_cache as clear_thread_sheet_piece
 #[cfg(feature = "screenshot")]
 pub(super) type LayoutIdentity = (usize, u64, u64);
 
-#[cfg(feature = "screenshot")]
-struct Fnv1aHasher(u64);
-
-#[cfg(feature = "screenshot")]
-impl Default for Fnv1aHasher {
-    fn default() -> Self {
-        Self(0xcbf2_9ce4_8422_2325)
-    }
-}
-
-#[cfg(feature = "screenshot")]
-impl std::hash::Hasher for Fnv1aHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 ^= u64::from(b);
-            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-}
-
 /// One style+layout run over the live tree (see [`JsState::layout_cache`]):
 /// every element's border-box rect, the paint order, the cascaded
 /// ComputedStyle per element, the flat paint-item list in paint order
@@ -776,14 +752,14 @@ fn layout_identity(styles: &HashMap<NodeId, diting_css::ComputedStyle>) -> Layou
     let mut entries: Vec<(u32, &diting_css::ComputedStyle)> =
         styles.iter().map(|(id, style)| (id.0, style)).collect();
     entries.sort_unstable_by_key(|(id, _)| *id);
-    let mut h1 = std::collections::hash_map::DefaultHasher::new();
-    let mut h2 = Fnv1aHasher::default();
+    let mut h1 = rustc_hash::FxHasher::with_seed(0x6c61_796f_7574_3131usize);
+    let mut h2 = rustc_hash::FxHasher::with_seed(0x9e37_79b9_7f4a_7c15usize);
     entries.len().hash(&mut h1);
     entries.len().hash(&mut h2);
     for (id, style) in &entries {
         id.hash(&mut h1);
         style.hash_layout_fields(&mut h1);
-        id.hash(&mut h2);
+        id.rotate_left(13).hash(&mut h2);
         style.hash_layout_fields(&mut h2);
     }
     (entries.len(), h1.finish(), h2.finish())

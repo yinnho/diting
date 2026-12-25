@@ -514,6 +514,58 @@ pub(crate) fn detect(
     out
 }
 
+/// Early viewport vertical-scrollbar check after `harvest_static_positions`
+/// (before `reparent_out_of_flow`): when the in-flow document root ALREADY
+/// overflows `viewport_height` and no in-flow `calc()` width can shrink it
+/// back below the viewport, force the vertical viewport bar right away so the
+/// existing `TaffyTree` finishes in ONE `solve_pass` instead of rebuilding
+/// from scratch after `detect()`.
+pub(crate) fn pre_check_viewport_vertical(
+    tree: &DomTree,
+    styles: &HashMap<NodeId, ComputedStyle>,
+    root: NodeId,
+    taffy_tree: &crate::flow_tree::FlowTree<crate::text_run::TextLeaf>,
+    root_node: diting_taffy::tree::NodeId,
+    viewport_height: f32,
+) -> Option<UsedScrollbar> {
+    if !CLASSIC.with(|c| c.get()) || HIDDEN.with(|h| h.get()) {
+        return None;
+    }
+    let root_style = styles.get(&root)?;
+    let (_ox, oy) = viewport_overflow(tree, styles, root, |b| has_box(styles, b));
+    if oy != Overflow::Auto {
+        return None;
+    }
+    let forced = viewport_forced();
+    if forced.1 {
+        return None;
+    }
+    let l = taffy_tree.layout(root_node).ok()?;
+    const EPS: f32 = 0.01;
+    if l.size.height <= viewport_height + EPS {
+        return None;
+    }
+    let has_in_flow_calc = styles.values().any(|s| {
+        !matches!(
+            s.position,
+            Some(diting_css::PositionMode::Absolute | diting_css::PositionMode::Fixed)
+        ) && (matches!(s.width, Some(Length::Calc { .. }))
+            || matches!(s.min_width, Some(Length::Calc { .. }))
+            || matches!(s.max_width, Some(Length::Calc { .. })))
+    });
+    if has_in_flow_calc {
+        return None;
+    }
+    let candidate = plan_axes(root_style, _ox, oy, (forced.0, true), false)?;
+    if candidate.right <= 0.0 && candidate.left <= 0.0 {
+        return None;
+    }
+    FORCED.with(|f| {
+        f.borrow_mut().viewport.1 = true;
+    });
+    Some(viewport_plan(tree, styles, root))
+}
+
 fn has_box(styles: &HashMap<NodeId, ComputedStyle>, id: NodeId) -> bool {
     styles
         .get(&id)

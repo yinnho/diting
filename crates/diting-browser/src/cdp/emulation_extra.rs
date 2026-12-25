@@ -34,6 +34,7 @@ pub(super) fn is_handled(method: &str) -> bool {
     )
 }
 
+#[optimize(size)]
 pub(super) async fn handle_page(
     hub: SharedHub,
     id: &Value,

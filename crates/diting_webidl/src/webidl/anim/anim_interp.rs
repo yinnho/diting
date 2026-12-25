@@ -62,6 +62,9 @@ pub(super) fn get_or_init_set<'s>(
 }
 
 pub(super) fn is_in_flush(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> bool {
+    if let Some(v) = crate::realm_state::with_active_realm_ref(scope, |st| st.anim_in_flush.get()) {
+        return v;
+    }
     let k = priv_key(scope, "diting:anim_in_flush");
     global
         .get_private(scope, k)
@@ -73,6 +76,13 @@ pub(super) fn set_in_flush(
     global: Local<'_, v8::Object>,
     val: bool,
 ) {
+    if crate::realm_state::with_active_realm_ref(scope, |st| {
+        st.anim_in_flush.set(val);
+    })
+    .is_some()
+    {
+        return;
+    }
     let k = priv_key(scope, "diting:anim_in_flush");
     let bv = v8::Boolean::new(scope, val);
     let _ = global.set_private(scope, k, bv.into());

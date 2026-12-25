@@ -490,6 +490,9 @@ fn live_add(scope: &mut v8::PinScope<'_, '_>, actx: Local<v8::Array>, a: Local<v
         }
     }
     live.set_index(scope, len, a.into());
+    let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+        st.has_waapi_or_reg_props.set(true);
+    });
 }
 
 fn live_delete(scope: &mut v8::PinScope<'_, '_>, actx: Local<v8::Array>, a: Local<v8::Object>) {

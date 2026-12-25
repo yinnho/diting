@@ -255,6 +255,9 @@ fn seed_ancestors_registered_props(
                     if let Some(seeded) = get_or_init_set(scope, global, "diting:trans_seeded_els")
                     {
                         let _ = seeded.add(scope, node.into());
+                        let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+                            st.has_waapi_or_reg_props.set(true);
+                        });
                     }
                 }
             }
@@ -271,6 +274,11 @@ pub(crate) fn current_anim_override_epoch(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> f64 {
+    if let Some(ep) =
+        crate::realm_state::with_active_realm_ref(scope, |st| st.anim_override_epoch.get() as f64)
+    {
+        return ep;
+    }
     let k = priv_key(scope, "diting:anim_ov_epoch");
     global
         .get_private(scope, k)
@@ -284,6 +292,14 @@ pub(crate) fn bump_anim_override_epoch(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) {
+    if crate::realm_state::with_active_realm_ref(scope, |st| {
+        st.anim_override_epoch
+            .set(st.anim_override_epoch.get().wrapping_add(1));
+    })
+    .is_some()
+    {
+        return;
+    }
     let k = priv_key(scope, "diting:anim_ov_epoch");
     let cur = current_anim_override_epoch(scope, global);
     let next = v8::Number::new(scope, cur + 1.0);
@@ -307,10 +323,44 @@ pub(crate) fn sync_live_custom_anim_overrides(
     if is_in_flush(scope, global) {
         return false;
     }
+    // O(1) pure-Rust short-circuit when the realm has no pushed overrides, no
+    // WAAPI animations / JS-registered custom properties / transition seeds,
+    // and no `@property` rules in the current stylesheet epoch.
+    if let Some((was_pushed_r, has_waapi, checked_ep, sheet_has_any)) =
+        crate::realm_state::with_active_realm_ref(scope, |st| {
+            (
+                st.anim_custom_pushed.get(),
+                st.has_waapi_or_reg_props.get(),
+                st.reg_sheet_checked_epoch.get(),
+                st.reg_sheet_has_any.get(),
+            )
+        })
+    {
+        if !was_pushed_r && !has_waapi {
+            let cur_sep = crate::document::stylesheet_epoch(scope).unwrap_or(u64::MAX - 1);
+            let has_sheet_reg = if checked_ep == cur_sep {
+                sheet_has_any
+            } else {
+                let any = !list_registered_prop_entries(scope, global).is_empty();
+                let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+                    st.reg_sheet_checked_epoch.set(cur_sep);
+                    st.reg_sheet_has_any.set(any);
+                });
+                any
+            };
+            if !has_sheet_reg {
+                return false;
+            }
+        }
+    }
     let pushed_k = priv_key(scope, "diting:anim_custom_pushed");
-    let was_pushed = global
-        .get_private(scope, pushed_k)
-        .is_some_and(|v| v.boolean_value(scope));
+    let was_pushed =
+        crate::realm_state::with_active_realm_ref(scope, |st| st.anim_custom_pushed.get())
+            .unwrap_or_else(|| {
+                global
+                    .get_private(scope, pushed_k)
+                    .is_some_and(|v| v.boolean_value(scope))
+            });
     // Clear any stale overrides BEFORE seeding/flushing transitions so
     // `flush_pending_transitions` reads pure underlying (non-animated) styles.
     if was_pushed {
@@ -328,6 +378,9 @@ pub(crate) fn sync_live_custom_anim_overrides(
     }
     let clear_pushed = |sc: &mut v8::PinScope<'_, '_>| {
         if was_pushed {
+            let _ = crate::realm_state::with_active_realm_ref(sc, |st| {
+                st.anim_custom_pushed.set(false);
+            });
             let bv = v8::Boolean::new(sc, false);
             let _ = global.set_private(sc, pushed_k, bv.into());
             bump_anim_override_epoch(sc, global);
@@ -432,6 +485,9 @@ pub(crate) fn sync_live_custom_anim_overrides(
         }
     }
     let has_any = !grouped.is_empty();
+    let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+        st.anim_custom_pushed.set(has_any);
+    });
     let bv = v8::Boolean::new(scope, has_any);
     let _ = global.set_private(scope, pushed_k, bv.into());
     let _ = crate::layout_host::with_layout_host(scope, |h| h.set_anim_custom_overrides(grouped));

@@ -104,7 +104,9 @@ fn maybe_wrap_dom_value_depth<'s>(
             return np;
         }
     }
-    if proto_chain_matches(scope, global, obj, "Node") {
+    if crate::dom_wrapper::dom_node_nid(scope, obj).is_some()
+        || proto_chain_matches(scope, global, obj, "Node")
+    {
         return ops::wrap_element(scope, ms, w, obj.into());
     }
     if proto_chain_matches(scope, global, obj, "HTMLAllCollection") {

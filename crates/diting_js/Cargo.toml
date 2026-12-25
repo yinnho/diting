@@ -55,6 +55,7 @@ webpki-root-certs = "1"
 # upstream, crates/VENDORED.md); the crates.io crate pins thiserror 1.
 diting_socks = { path = "../diting_socks" }
 url = "2"
+rustc-hash = "2"
 diting_html5ever = { path = "../diting_html5ever" }
 # --- V8 / JS runtime (claimed: diting_runtime, engine = v8 crate) ---
 # Claim step 6 (docs/diting_runtime认领计划_20261017.md): deno_core is

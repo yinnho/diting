@@ -36,14 +36,18 @@ pub(crate) fn any_shadow_roots(scope: &v8::PinScope<'_, '_>) -> bool {
 
 #[inline]
 pub(crate) fn eh_enter_direct(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let cur = prop_f64(scope, global, "_mtDepth").unwrap_or(0.0);
-    set_prop_f64(scope, global, "_mtDepth", cur + 1.0);
+    if !crate::webidl::perf::timer_wheel::mt_depth_add(scope, 1.0) {
+        let cur = prop_f64(scope, global, "_mtDepth").unwrap_or(0.0);
+        set_prop_f64(scope, global, "_mtDepth", cur + 1.0);
+    }
 }
 
 #[inline]
 pub(crate) fn eh_exit_direct(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let cur = prop_f64(scope, global, "_mtDepth").unwrap_or(0.0);
-    set_prop_f64(scope, global, "_mtDepth", cur - 1.0);
+    if !crate::webidl::perf::timer_wheel::mt_depth_add(scope, -1.0) {
+        let cur = prop_f64(scope, global, "_mtDepth").unwrap_or(0.0);
+        set_prop_f64(scope, global, "_mtDepth", cur - 1.0);
+    }
 }
 
 /// Fast Rust origin hook for ordinary non-mouse events on non-window targets
@@ -53,15 +57,17 @@ pub(crate) fn eh_origin_fast(
     global: Local<'_, v8::Object>,
     target: Local<'_, v8::Object>,
     ev: Local<'_, v8::Object>,
-    _ty_str: &str,
+    ty_str: &str,
 ) -> bool {
     if crate::dom_wrapper::has_child_iframes(scope) || target.strict_equals(global.into()) {
         return false;
     }
     let Some(_nid) = crate::dom_wrapper::dom_node_nid(scope, target) else {
         // Non-DOM EventTarget (e.g. `new EventTarget()`, `XMLHttpRequest`):
-        // only push active dispatch event and skip mouse offset computation.
-        super::event_subclasses::push_active_dispatch_ev(scope, global, ev);
+        // `peek_active_dispatch_ev` is only read during `click` activation.
+        if ty_str == "click" {
+            super::event_subclasses::push_active_dispatch_ev(scope, global, ev);
+        }
         return true;
     };
     let cx_k = v8_str(scope, "clientX");
@@ -69,7 +75,9 @@ pub(crate) fn eh_origin_fast(
         // Mouse/PointerEvent may need `offsetX`/`offsetY`: let full hook run.
         return false;
     }
-    super::event_subclasses::push_active_dispatch_ev(scope, global, ev);
+    if ty_str == "click" {
+        super::event_subclasses::push_active_dispatch_ev(scope, global, ev);
+    }
     true
 }
 
@@ -158,8 +166,29 @@ pub(crate) fn eh_act_post_fast(
     {
         return false;
     }
-    super::event_subclasses::pop_active_dispatch_ev(scope, global);
+    // Non-click events did not push onto `ev_dispatch_stack` when handled by
+    // `eh_origin_fast`; pop only if the slow `cb_eh_origin` path pushed one
+    // (e.g. MouseEvent with `clientX` on a non-click event like `mousemove`).
     true
+}
+
+/// Precompute the lowercase HTML `on<type>` attribute key once per dispatch.
+#[inline]
+pub(crate) fn eh_inline_handler_key(ty_str: &str) -> Option<String> {
+    match ty_str {
+        "webkitAnimationEnd" => Some("onwebkitanimationend".to_string()),
+        "webkitAnimationIteration" => Some("onwebkitanimationiteration".to_string()),
+        "webkitAnimationStart" => Some("onwebkitanimationstart".to_string()),
+        "webkitTransitionEnd" => Some("onwebkittransitionend".to_string()),
+        _ => {
+            let k = format!("on{ty_str}");
+            if DEAD_HANDLERS.contains(&k.as_str()) {
+                None
+            } else {
+                Some(k)
+            }
+        }
+    }
 }
 
 /// Fast check before invoking `hook_fn("handler")` on a DOM Element: returns
@@ -168,7 +197,7 @@ pub(crate) fn eh_act_post_fast(
 pub(crate) fn eh_dom_node_definitely_no_handler(
     scope: &mut v8::PinScope<'_, '_>,
     target: Local<'_, v8::Object>,
-    ty_str: &str,
+    on_key: Option<&str>,
 ) -> bool {
     let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, target) else {
         return false;
@@ -177,25 +206,15 @@ pub(crate) fn eh_dom_node_definitely_no_handler(
     if target.has_own_property(scope, oh_k.into()) == Some(true) {
         return false;
     }
-    let key = match ty_str {
-        "webkitAnimationEnd" => "onwebkitanimationend".to_string(),
-        "webkitAnimationIteration" => "onwebkitanimationiteration".to_string(),
-        "webkitAnimationStart" => "onwebkitanimationstart".to_string(),
-        "webkitTransitionEnd" => "onwebkittransitionend".to_string(),
-        _ => {
-            let k = format!("on{ty_str}");
-            if DEAD_HANDLERS.contains(&k.as_str()) {
-                return true;
-            }
-            k
-        }
+    let Some(key) = on_key else {
+        return true;
     };
     crate::dom_direct::with_dom_tree_ref(scope, |d| {
         if nid < 0 {
             return false;
         }
         d.0.with_node(diting_dom::NodeId::new(nid as u32), |n| {
-            n.is_element() && n.get_attribute(&key).is_none()
+            n.is_element() && n.get_attribute(key).is_none()
         })
         .unwrap_or(false)
     })
@@ -361,13 +380,11 @@ webidl_cb!(fn cb_et_has_listeners(scope, args, mut rv) {
 });
 
 webidl_cb!(fn cb_eh_enter(scope, global, _) {
-    let cur = prop_f64(scope, global, "_mtDepth").unwrap_or(0.0);
-    set_prop_f64(scope, global, "_mtDepth", cur + 1.0);
+    eh_enter_direct(scope, global);
 });
 
 webidl_cb!(fn cb_eh_exit(scope, global, _) {
-    let cur = prop_f64(scope, global, "_mtDepth").unwrap_or(0.0);
-    set_prop_f64(scope, global, "_mtDepth", cur - 1.0);
+    eh_exit_direct(scope, global);
 });
 
 webidl_cb!(fn cb_eh_report(scope, global, args) {
@@ -944,9 +961,11 @@ webidl_cb!(fn cb_eh_origin(scope, args) -> Option<()> {
     let global = scope.get_current_context().global(scope);
     let target = as_obj(args.get(0))?;
     let ev = as_obj(args.get(1))?;
-    super::event_subclasses::push_active_dispatch_ev(scope, global, ev);
+    let ev_type = prop_str_lossy(scope, ev, "type").unwrap_or_default();
+    if ev_type == "click" {
+        super::event_subclasses::push_active_dispatch_ev(scope, global, ev);
+    }
     if target.strict_equals(global.into()) {
-        let ev_type = prop_str_lossy(scope, ev, "type").unwrap_or_default();
         let set_doc_target = (ev_type == "load"
             && crate::webidl::perf::perf_api::has_lifecycle_flag(scope, global, "_pendingPageLoadLifecycle"))
             || (ev_type == "pageshow"
@@ -1050,9 +1069,12 @@ webidl_cb!(fn cb_eh_act_pre(scope, args, mut rv) -> Option<()> {
 webidl_cb!(fn cb_eh_act_post(scope, args, mut rv) -> Option<()> {
     let _slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
-    super::event_subclasses::pop_active_dispatch_ev(scope, global);
     let target = args.get(0);
     let ev = as_obj(args.get(1))?;
+    let ty = prop_str_lossy(scope, ev, "type").unwrap_or_default();
+    if ty == "click" {
+        super::event_subclasses::pop_active_dispatch_ev(scope, global);
+    }
     if let Some(tobj) = as_obj(target) {
         if let Some(iwin) = iframe_win_for_target(scope, global, tobj) {
             let sk_s = v8_str(scope, "diting#iframe-ev-stack");
@@ -1070,7 +1092,6 @@ webidl_cb!(fn cb_eh_act_post(scope, args, mut rv) -> Option<()> {
         }
     }
     let flip = args.get(2);
-    let ty = prop_str_lossy(scope, ev, "type").unwrap_or_default();
     if ty == "click" {
         if as_obj(target).is_some_and(|tobj| prop_bool(scope, tobj, "_ditingClickInProgress")) {
             return None;

@@ -770,6 +770,9 @@ fn ensure_backing_arr<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     owner: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Array> {
+    let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+        st.has_adopted_sheets.set(true);
+    });
     if let Some(a) = prop_arr(scope, owner, "_adoptedStyleSheets") {
         return a;
     }

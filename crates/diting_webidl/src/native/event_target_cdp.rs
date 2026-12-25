@@ -151,6 +151,11 @@ pub(super) fn maybe_pause_event_listener<'a>(
     ty: Local<'a, v8::String>,
     cb: Local<'a, v8::Value>,
 ) {
+    if crate::realm_state::with_active_realm_ref(scope, |st| !st.has_before_event_listener.get())
+        .unwrap_or(false)
+    {
+        return;
+    }
     if is_internal_listener(scope, cb) {
         return;
     }
