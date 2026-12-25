@@ -80,6 +80,7 @@ pub(super) async fn screenshot(
                 selector: None,
                 selector_all: false,
                 scale,
+                clip: None,
             })
             .await
             .map_err(|e| format!("screenshot failed: {e}"))?;
@@ -107,6 +108,7 @@ pub(super) async fn screenshot(
             selector,
             selector_all,
             scale,
+            clip: None,
         })
         .await
         .map_err(|e| format!("screenshot failed: {e}"))?;

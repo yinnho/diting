@@ -29,6 +29,7 @@ pub struct CaptureRgbaRequest<'a> {
     pub selector: Option<&'a str>,
     pub selector_all: bool,
     pub scale: f32,
+    pub clip: Option<(f32, f32, f32, f32)>,
 }
 
 /// Emulated media environment from CDP `Emulation.setEmulatedMedia`
@@ -360,8 +361,12 @@ impl Page {
             full_page: req.full_page,
             selector: req.selector,
             selector_all: req.selector_all,
-            splice_scrollbars: !req.full_page && req.selector.is_none() && !resized,
+            splice_scrollbars: !req.full_page
+                && req.selector.is_none()
+                && req.clip.is_none()
+                && !resized,
             root_bg_url: root_bg_url.as_deref(),
+            clip: req.clip,
         };
 
         let capture_once =

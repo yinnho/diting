@@ -22,6 +22,79 @@ use crate::webidl::crypto::crypto_keys::{set_bool, set_str};
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
 
+const PRIV_CS_CTX: &[u8] = b"diting#cs_ctx";
+const PRIV_CS_SHARED_HANDLER: &[u8] = b"diting#cs_shared_handler";
+const PRIV_CS_DEFAULT_PROTO: &[u8] = b"diting#cs_default_proto";
+
+/// Extract the computed-style `ctx` array from either the Proxy target's
+/// `PRIV_CS_CTX` private slot (shared stateless handler path) or `args.data()`.
+#[inline]
+fn ctx_from_target<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    target: Local<'_, v8::Object>,
+    data: Local<'s, v8::Value>,
+) -> Option<Local<'s, v8::Array>> {
+    priv_get(scope, target, PRIV_CS_CTX)
+        .and_then(as_arr)
+        .or_else(|| as_arr(data))
+}
+
+/// Lazily materialize `ctx[1]` (the element's inline `CSSStyleDeclaration`
+/// target) only when an inline fallback or disconnected-element path needs it,
+/// avoiding 1,500+ eager `el.style` proxy creations during `getComputedStyle`.
+pub(crate) fn ensure_cs_style_target<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    ctx: Local<'_, v8::Array>,
+) -> Local<'s, v8::Object> {
+    if let Some(existing) = idx_obj(scope, ctx, 1) {
+        return existing;
+    }
+    let el = ctx
+        .get_index(scope, 0)
+        .unwrap_or_else(|| v8::undefined(scope).into());
+    let style = as_obj(el)
+        .and_then(|eo| {
+            get_prop(scope, eo, "style")
+                .filter(|v| v.boolean_value(scope))
+                .or_else(|| get_prop(scope, eo, "_style").filter(|v| v.boolean_value(scope)))
+        })
+        .and_then(as_obj)
+        .or_else(|| super::css_decl::create_decl_raw(scope, global, None))
+        .unwrap_or_else(|| v8::Object::new(scope));
+    ctx.set_index(scope, 1, style.into());
+    style
+}
+
+/// Shared stateless Proxy handler per realm (6 V8 functions allocated ONCE per
+/// page instead of 6 fresh closures on every `getComputedStyle(el)` call).
+fn shared_cs_handler<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Local<'s, v8::Object> {
+    if let Some(h) = priv_get_obj(scope, global, PRIV_CS_SHARED_HANDLER) {
+        return h;
+    }
+    let handler = v8::Object::new(scope);
+    for (tname, tcb) in [
+        ("get", cb_cs_px_get as RawCb),
+        ("set", cb_cs_px_set as RawCb),
+        ("ownKeys", cb_cs_px_own_keys as RawCb),
+        ("getOwnPropertyDescriptor", cb_cs_px_gopd as RawCb),
+        ("has", cb_cs_px_has as RawCb),
+        ("getPrototypeOf", cb_cs_px_get_proto as RawCb),
+    ] {
+        if let Some(tf) = v8::Function::builder_raw(tcb)
+            .constructor_behavior(v8::ConstructorBehavior::Throw)
+            .build(scope)
+        {
+            set_prop(scope, handler, tname, tf.into());
+        }
+    }
+    priv_set(scope, global, PRIV_CS_SHARED_HANDLER, handler.into());
+    handler
+}
+
 /// Cached `v8::Array` of custom property names (`--*`) stored on
 /// `snapshot.customKeys` for the active mutation epoch. Keeps indexed
 /// `CSSStyleDeclaration` access (`G[i]`, `G.item(i)`, `getOwnPropertyDescriptor`,
@@ -77,7 +150,7 @@ fn custom_props_array<'s>(
     if !pseudo_is_none {
         return None;
     }
-    let target = idx_obj(scope, ctx, 1)?;
+    let target = ensure_cs_style_target(scope, global, ctx);
     const MAX_STYLE_CUSTOM_SCAN: u32 = 16_384;
     let arr = v8::Array::new(scope, 0);
     let mut out_idx: u32 = 0;
@@ -162,10 +235,10 @@ fn css_names_has(
 }
 
 webidl_cb!(pub(crate) fn cb_cs_px_get(scope, args, mut rv) {
-    let Some(ctx) = as_arr(args.data()) else {
+    let Some(px_target) = as_obj(args.get(0)) else {
         return;
     };
-    let Some(target) = as_obj(args.get(0)) else {
+    let Some(ctx) = ctx_from_target(scope, px_target, args.data()) else {
         return;
     };
     let prop = args.get(1);
@@ -180,6 +253,7 @@ webidl_cb!(pub(crate) fn cb_cs_px_get(scope, args, mut rv) {
             rv.set(v8_str(scope, "CSSStyleDeclaration").into());
             return;
         }
+        let target = ensure_cs_style_target(scope, global, ctx);
         if target.has(scope, prop).unwrap_or(false) {
             rv_opt(&mut rv, target.get(scope, prop));
         }
@@ -290,6 +364,7 @@ webidl_cb!(pub(crate) fn cb_cs_px_get(scope, args, mut rv) {
         rv.set(v8_str(scope, &val).into());
         return;
     }
+    let target = ensure_cs_style_target(scope, global, ctx);
     if target.has(scope, prop).unwrap_or(false) {
         rv_opt(&mut rv, target.get(scope, prop));
         return;
@@ -298,11 +373,12 @@ webidl_cb!(pub(crate) fn cb_cs_px_get(scope, args, mut rv) {
 });
 
 webidl_cb!(pub(crate) fn cb_cs_px_own_keys(scope, global, args, mut rv) {
-    let empty = as_arr(args.data()).is_some_and(|ctx| is_empty_computed_style(scope, ctx));
+    let ctx_opt = as_obj(args.get(0)).and_then(|t| ctx_from_target(scope, t, args.data()));
+    let empty = ctx_opt.is_some_and(|ctx| is_empty_computed_style(scope, ctx));
     let custom_n = if empty {
         0
     } else {
-        as_arr(args.data())
+        ctx_opt
             .map(|ctx| custom_props_len(scope, global, ctx))
             .unwrap_or(0)
     };
@@ -331,8 +407,8 @@ webidl_cb!(pub(crate) fn cb_cs_px_own_keys(scope, global, args, mut rv) {
 });
 
 webidl_cb!(pub(crate) fn cb_cs_px_gopd(scope, args, mut rv) -> Option<()> {
-    let ctx = as_arr(args.data())?;
-    let target = as_obj(args.get(0))?;
+    let px_target = as_obj(args.get(0))?;
+    let ctx = ctx_from_target(scope, px_target, args.data())?;
     let prop = args.get(1);
     let global = scope.get_current_context().global(scope);
     if prop.is_string() {
@@ -370,24 +446,26 @@ webidl_cb!(pub(crate) fn cb_cs_px_gopd(scope, args, mut rv) -> Option<()> {
         }
     }
     if let Ok(nm) = Local::<Name>::try_from(prop) {
+        let target = ensure_cs_style_target(scope, global, ctx);
         rv_opt(&mut rv, target.get_own_property_descriptor(scope, nm));
     }
 });
 
 webidl_cb!(pub(crate) fn cb_cs_px_has(scope, args, mut rv) -> Option<()> {
-    let target = as_obj(args.get(0))?;
+    let px_target = as_obj(args.get(0))?;
+    let ctx_opt = ctx_from_target(scope, px_target, args.data());
     let prop = args.get(1);
     let global = scope.get_current_context().global(scope);
     if prop.is_string() {
         let s = prop.to_rust_string_lossy(scope);
         if let Some(idx) = parse_canonical_uint(&s) {
-            let empty = as_arr(args.data()).is_some_and(|ctx| is_empty_computed_style(scope, ctx));
+            let empty = ctx_opt.is_some_and(|ctx| is_empty_computed_style(scope, ctx));
             if empty {
                 rv.set_bool(false);
                 return None;
             }
             let total = COMPUTED_PROPS_KEBAB.len()
-                + as_arr(args.data())
+                + ctx_opt
                     .map(|ctx| custom_props_len(scope, global, ctx) as usize)
                     .unwrap_or(0);
             rv.set_bool(idx < total);
@@ -398,18 +476,29 @@ webidl_cb!(pub(crate) fn cb_cs_px_has(scope, args, mut rv) -> Option<()> {
             return None;
         }
     }
-    rv.set_bool(target.has(scope, prop).unwrap_or(false));
+    let has = match ctx_opt {
+        Some(ctx) => ensure_cs_style_target(scope, global, ctx)
+            .has(scope, prop)
+            .unwrap_or(false),
+        None => px_target.has(scope, prop).unwrap_or(false),
+    };
+    rv.set_bool(has);
 });
 
 webidl_cb!(pub(crate) fn cb_cs_px_get_proto(scope, args, mut rv) {
-    if let Some(ctx) = as_arr(args.data()) {
-        if let Some(p) = ctx.get_index(scope, 6).filter(|v| v.is_object() && !v.is_null()) {
-            rv.set(p);
-            return;
-        }
-    }
-    if let Some(target) = as_obj(args.get(0)) {
-        if let Some(p) = target.get_prototype(scope) {
+    if let Some(px_target) = as_obj(args.get(0)) {
+        if let Some(ctx) = ctx_from_target(scope, px_target, args.data()) {
+            if let Some(p) = ctx.get_index(scope, 6).filter(|v| v.is_object() && !v.is_null()) {
+                rv.set(p);
+                return;
+            }
+            let global = scope.get_current_context().global(scope);
+            let target = ensure_cs_style_target(scope, global, ctx);
+            if let Some(p) = target.get_prototype(scope) {
+                rv.set(p);
+                return;
+            }
+        } else if let Some(p) = px_target.get_prototype(scope) {
             rv.set(p);
             return;
         }
@@ -427,17 +516,37 @@ webidl_cb!(pub(crate) fn cb_get_computed_style(scope, args, mut rv) {
     ) {
         return;
     }
+    let global = scope.get_current_context().global(scope);
     // Capture the receiver Window's `CSSStyleDeclaration.prototype` BEFORE
     // WebIDL argument conversion (`pseudoElt.toString()`) so detaching or
     // navigating the receiver during conversion still preserves its realm.
-    let recv_proto = get_prop(scope, args.this(), "CSSStyleDeclaration")
-        .and_then(as_obj)
-        .and_then(|c| get_prop(scope, c, "prototype"))
-        .filter(|v| v.is_object() && !v.is_null());
-    let Ok(pseudo_opt) = normalize_pseudo_elt(scope, args.get(1)) else {
-        return;
+    let recv_proto = if args.this().strict_equals(global.into()) {
+        priv_get(scope, global, PRIV_CS_DEFAULT_PROTO)
+            .filter(|v| v.is_object() && !v.is_null())
+            .or_else(|| {
+                let p = get_prop(scope, global, "CSSStyleDeclaration")
+                    .and_then(as_obj)
+                    .and_then(|c| get_prop(scope, c, "prototype"))
+                    .filter(|v| v.is_object() && !v.is_null());
+                if let Some(rp) = p {
+                    priv_set(scope, global, PRIV_CS_DEFAULT_PROTO, rp);
+                }
+                p
+            })
+    } else {
+        get_prop(scope, args.this(), "CSSStyleDeclaration")
+            .and_then(as_obj)
+            .and_then(|c| get_prop(scope, c, "prototype"))
+            .filter(|v| v.is_object() && !v.is_null())
     };
-    let global = scope.get_current_context().global(scope);
+    let pseudo_opt = if args.length() < 2 {
+        None
+    } else {
+        match normalize_pseudo_elt(scope, args.get(1)) {
+            Ok(p) => p,
+            Err(()) => return,
+        }
+    };
     let mut el = args.get(0);
     if !el.boolean_value(scope) {
         el = prop_obj(scope, global, "document")
@@ -445,20 +554,10 @@ webidl_cb!(pub(crate) fn cb_get_computed_style(scope, args, mut rv) {
             .filter(|v| v.boolean_value(scope))
             .unwrap_or_else(|| v8::Object::new(scope).into());
     }
-    let style = as_obj(el)
-        .and_then(|eo| {
-            get_prop(scope, eo, "style")
-                .filter(|v| v.boolean_value(scope))
-                .or_else(|| get_prop(scope, eo, "_style").filter(|v| v.boolean_value(scope)))
-        })
-        .and_then(as_obj)
-        .or_else(|| super::css_decl::create_decl_raw(scope, global, None))
-        .unwrap_or_else(|| v8::Object::new(scope));
-
     let snapshot = get_snapshot_obj(scope, global, el, pseudo_opt.as_deref());
     let ctx = v8::Array::new(scope, 8);
     ctx.set_index(scope, 0, el);
-    ctx.set_index(scope, 1, style.into());
+    // ctx[1] (element's inline `style` target) stays lazy until actually needed!
     let pv: Local<v8::Value> = match &pseudo_opt {
         Some(ps) => v8_str(scope, ps).into(),
         None => v8::null(scope).into(),
@@ -469,24 +568,10 @@ webidl_cb!(pub(crate) fn cb_get_computed_style(scope, args, mut rv) {
         ctx.set_index(scope, 6, rp);
     }
 
-    let handler = v8::Object::new(scope);
-    for (tname, tcb) in [
-        ("get", cb_cs_px_get as RawCb),
-        ("set", cb_cs_px_set as RawCb),
-        ("ownKeys", cb_cs_px_own_keys as RawCb),
-        ("getOwnPropertyDescriptor", cb_cs_px_gopd as RawCb),
-        ("has", cb_cs_px_has as RawCb),
-        ("getPrototypeOf", cb_cs_px_get_proto as RawCb),
-    ] {
-        if let Some(tf) = v8::Function::builder_raw(tcb)
-            .data(ctx.into())
-            .constructor_behavior(v8::ConstructorBehavior::Throw)
-            .build(scope)
-        {
-            set_prop(scope, handler, tname, tf.into());
-        }
-    }
-    let px = crate::webidl::core::dispatch::new_platform_proxy(scope, style, handler);
+    let px_target = v8::Object::new(scope);
+    priv_set(scope, px_target, PRIV_CS_CTX, ctx.into());
+    let handler = shared_cs_handler(scope, global);
+    let px = crate::webidl::core::dispatch::new_platform_proxy(scope, px_target, handler);
     if pseudo_opt.is_none() {
         if let (Some(eo), Some(cs_obj)) = (as_obj(el), px.and_then(as_obj)) {
             crate::webidl::anim::anim_transition::on_computed_style_flush(

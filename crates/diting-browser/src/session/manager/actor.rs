@@ -824,11 +824,9 @@ pub(crate) async fn run_session_actor_task(
                         SessionCommand::Har { reply } => actor.on_har(reply).await,
                         SessionCommand::Screenshot { width, height, full_page, selector, selector_all, dpr, reply } => actor.on_screenshot(width, height, full_page, selector, selector_all, dpr, reply).await,
                         #[cfg(feature = "screenshot")]
-                        SessionCommand::CaptureRgba {
-                            full_page,
-                            scale,
-                            reply,
-                        } => actor.on_capture_rgba(full_page, scale, reply).await,
+                        SessionCommand::CaptureRgba { full_page, scale, clip, reply } => {
+                            actor.on_capture_rgba(full_page, scale, clip, reply).await
+                        }
                         #[cfg(all(feature = "screenshot", feature = "authoring"))]
                         SessionCommand::PrintToPdf {
                             paper_w_in,

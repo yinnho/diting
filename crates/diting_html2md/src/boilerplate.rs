@@ -395,6 +395,56 @@ pub fn should_keep_pruned(pruned_len: usize, full_len: usize, has_landmark: bool
         || (pruned_len >= 40 && pruned_len * 2 >= full_len)
 }
 
+/// Cheap, conservative upper bound on the character count of full-tree
+/// Markdown conversion. Because [`should_keep_pruned`] is monotonically
+/// non-increasing in `full_len`, if `should_keep_pruned(pruned_len, upper,
+/// has_landmark)` is already `true` we are guaranteed the full conversion
+/// would keep `pruned` and can skip running `converter.convert` a second time.
+pub fn full_markdown_len_upper_bound<D: Dom + ?Sized>(dom: &D, root: D::NodeId) -> usize {
+    let mut stack: Vec<(D::NodeId, usize)> = vec![(root, 0)];
+    let mut visited = 0usize;
+    let mut upper = 0usize;
+    while let Some((node, depth)) = stack.pop() {
+        visited += 1;
+        if visited > MAX_BOILERPLATE_NODES {
+            return usize::MAX / 16;
+        }
+        match dom.node_kind(node) {
+            NodeKind::Text(text) => {
+                // Text characters plus worst-case backslash escaping.
+                upper = upper.saturating_add(text.chars().count().saturating_mul(2));
+            }
+            NodeKind::Element(tag) => {
+                if matches!(tag, "script" | "style" | "noscript" | "template" | "head") {
+                    continue;
+                }
+                // Generous syntax overhead per element (brackets, pipes, headings,
+                // fences, list markers) + any link/media URL attributes.
+                upper = upper.saturating_add(24);
+                for attr in ["href", "src", "alt", "title"] {
+                    if let Some(v) = dom.attribute(node, attr) {
+                        upper = upper.saturating_add(v.chars().count().saturating_mul(2));
+                    }
+                }
+                if depth < MAX_BOILERPLATE_DEPTH {
+                    for child in dom.children(node) {
+                        stack.push((child, depth + 1));
+                    }
+                }
+            }
+            NodeKind::Document => {
+                if depth < MAX_BOILERPLATE_DEPTH {
+                    for child in dom.children(node) {
+                        stack.push((child, depth + 1));
+                    }
+                }
+            }
+            NodeKind::Other => {}
+        }
+    }
+    upper
+}
+
 /// Convert the main-content view of `root`: landmark chrome, off-main
 /// siblings and link-dense blocks are hidden. Falls back to the full tree when
 /// pruning would drop too much of the document (see [`should_keep_pruned`]).
@@ -416,9 +466,13 @@ where
     if pruned_len == 0 {
         return converter.convert(dom, root);
     }
+    let has_landmark = has_main_landmark(&pruned_dom, root);
+    let full_upper = full_markdown_len_upper_bound(dom, root);
+    if should_keep_pruned(pruned_len, full_upper, has_landmark) {
+        return pruned;
+    }
     let full = converter.convert(dom, root);
     let full_len = full.trim().chars().count();
-    let has_landmark = has_main_landmark(&pruned_dom, root);
     if should_keep_pruned(pruned_len, full_len, has_landmark) {
         pruned
     } else {

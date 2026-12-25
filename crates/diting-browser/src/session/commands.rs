@@ -610,6 +610,7 @@ pub enum SessionCommand {
     CaptureRgba {
         full_page: bool,
         scale: f32,
+        clip: Option<(f32, f32, f32, f32)>,
         reply: CaptureRgbaReply,
     },
     /// Render the session's live DOM to a real multi-page vector-text PDF via

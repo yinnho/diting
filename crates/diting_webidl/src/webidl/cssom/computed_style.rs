@@ -472,9 +472,6 @@ fn lookup_prop_base(
     let el = ctx
         .get_index(scope, 0)
         .unwrap_or_else(|| v8::undefined(scope).into());
-    let Some(target) = idx_obj(scope, ctx, 1) else {
-        return String::new();
-    };
     let pseudo_opt = idx_str(scope, ctx, 2);
     let pseudo_ref = pseudo_opt.as_deref();
     let Some(snapshot) = idx_obj(scope, ctx, 3) else {
@@ -511,6 +508,7 @@ fn lookup_prop_base(
             }
         }
     }
+    let target = super::computed_style_proxy::ensure_cs_style_target(scope, global, ctx);
     let has_rendered =
         get_prop(scope, snapshot, "rendered").is_some_and(|v| v.is_object() && !v.is_null());
     // When `snapshot.rendered` is populated for a connected node, resolve `--*`

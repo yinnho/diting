@@ -14,6 +14,193 @@ use crate::webidl::finalize::finalize_window::RawCb;
 use crate::webidl::window::tail_dom_canvas::alloc_patch_slot;
 
 const PRIV_ET_LIVE_TYPES: &[u8] = b"diting#et_live_types";
+const PRIV_NATIVE_EVENT_HOOKS: &[u8] = b"diting#native_event_hooks";
+
+#[inline]
+pub(crate) fn is_native_event_hooks(
+    scope: &mut v8::PinScope<'_, '_>,
+    h: Local<'_, v8::Object>,
+) -> bool {
+    priv_get(scope, h, PRIV_NATIVE_EVENT_HOOKS).is_some_and(|v| v.is_true())
+}
+
+#[inline]
+fn dom_has_shadow_roots(scope: &v8::PinScope<'_, '_>) -> bool {
+    crate::dom_direct::with_dom_tree_ref(scope, |d| d.0.has_shadow_roots()).unwrap_or(true)
+}
+
+#[inline]
+pub(crate) fn any_shadow_roots(scope: &v8::PinScope<'_, '_>) -> bool {
+    dom_has_shadow_roots(scope)
+}
+
+#[inline]
+pub(crate) fn eh_enter_direct(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+    let cur = prop_f64(scope, global, "_mtDepth").unwrap_or(0.0);
+    set_prop_f64(scope, global, "_mtDepth", cur + 1.0);
+}
+
+#[inline]
+pub(crate) fn eh_exit_direct(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+    let cur = prop_f64(scope, global, "_mtDepth").unwrap_or(0.0);
+    set_prop_f64(scope, global, "_mtDepth", cur - 1.0);
+}
+
+/// Fast Rust origin hook for ordinary non-mouse events on non-window targets
+/// when no child iframes are present. Returns `true` if fully handled.
+pub(crate) fn eh_origin_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    target: Local<'_, v8::Object>,
+    ev: Local<'_, v8::Object>,
+    _ty_str: &str,
+) -> bool {
+    if crate::dom_wrapper::has_child_iframes(scope) || target.strict_equals(global.into()) {
+        return false;
+    }
+    let Some(_nid) = crate::dom_wrapper::dom_node_nid(scope, target) else {
+        // Non-DOM EventTarget (e.g. `new EventTarget()`, `XMLHttpRequest`):
+        // only push active dispatch event and skip mouse offset computation.
+        super::event_subclasses::push_active_dispatch_ev(scope, global, ev);
+        return true;
+    };
+    let cx_k = v8_str(scope, "clientX");
+    if ev.has(scope, cx_k.into()) == Some(true) {
+        // Mouse/PointerEvent may need `offsetX`/`offsetY`: let full hook run.
+        return false;
+    }
+    super::event_subclasses::push_active_dispatch_ev(scope, global, ev);
+    true
+}
+
+/// Fast Rust event-path builder for ordinary DOM trees (no shadow roots, no
+/// child iframes, no custom `PRIV_ET_PARENT` override). Avoids N× V8 function
+/// bounces through `cb_eh_parent` + `is_instance_of_ctor` + `parentNode`.
+pub(crate) fn eh_build_path_fast<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    target: Local<'s, v8::Object>,
+    ty_str: &str,
+) -> Option<Vec<Local<'s, v8::Object>>> {
+    if dom_has_shadow_roots(scope) || crate::dom_wrapper::has_child_iframes(scope) {
+        return None;
+    }
+    if priv_get_val(
+        scope,
+        target.into(),
+        crate::webidl::storage::idb_keys::PRIV_ET_PARENT,
+    )
+    .is_some_and(|v| v.boolean_value(scope))
+    {
+        return None;
+    }
+    if target.strict_equals(global.into()) {
+        return Some(vec![target]);
+    }
+    let Some(start_nid) = crate::dom_wrapper::dom_node_nid(scope, target) else {
+        // Plain non-DOM `EventTarget` (e.g. `new EventTarget()`) has no parent.
+        return Some(vec![target]);
+    };
+    let mut parent_nids: Vec<i32> = Vec::with_capacity(8);
+    let reached_doc = crate::dom_direct::with_dom_tree_ref(scope, |d| {
+        let mut cur = start_nid;
+        for _ in 0..4096 {
+            let p = d.parent_node(cur);
+            if p < 0 {
+                return d.node_type(cur) == 9;
+            }
+            parent_nids.push(p);
+            cur = p;
+        }
+        false
+    })?;
+    let mut path = Vec::with_capacity(parent_nids.len() + 2);
+    path.push(target);
+    for pnid in parent_nids {
+        let obj = super::dom_wrap_sel::wrap_nid_fast(scope, global, pnid);
+        let obj = as_obj(obj)?;
+        path.push(obj);
+    }
+    if reached_doc && ty_str != "load" {
+        // Main document bubbles to `window` unless `load`.
+        if let Some(doc) = crate::dom_wrapper::cached_main_doc_fast(scope) {
+            if path
+                .last()
+                .is_some_and(|last| last.strict_equals(doc.into()))
+            {
+                path.push(global);
+            }
+        } else if get_prop(scope, global, "document")
+            .is_some_and(|d| path.last().is_some_and(|last| last.strict_equals(d)))
+        {
+            path.push(global);
+        }
+    }
+    Some(path)
+}
+
+/// Fast Rust `activationPost` hook for non-click, non-lifecycle events on
+/// non-iframe targets. Returns `true` if fully handled (no return override).
+pub(crate) fn eh_act_post_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    target: Local<'_, v8::Object>,
+    ty_str: &str,
+    has_flip: bool,
+) -> bool {
+    if has_flip
+        || ty_str == "click"
+        || crate::dom_wrapper::has_child_iframes(scope)
+        || ((ty_str == "DOMContentLoaded" || ty_str == "load")
+            && (target.strict_equals(global.into())
+                || crate::dom_wrapper::cached_main_doc_fast(scope)
+                    .is_some_and(|d| target.strict_equals(d.into()))))
+    {
+        return false;
+    }
+    super::event_subclasses::pop_active_dispatch_ev(scope, global);
+    true
+}
+
+/// Fast check before invoking `hook_fn("handler")` on a DOM Element: returns
+/// `true` iff the element definitely has neither an `__onHandlers` entry nor an
+/// `on<ty>` inline HTML attribute, skipping V8 function call + `resolveInlineHandler`.
+pub(crate) fn eh_dom_node_definitely_no_handler(
+    scope: &mut v8::PinScope<'_, '_>,
+    target: Local<'_, v8::Object>,
+    ty_str: &str,
+) -> bool {
+    let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, target) else {
+        return false;
+    };
+    let oh_k = v8_str(scope, "__onHandlers");
+    if target.has_own_property(scope, oh_k.into()) == Some(true) {
+        return false;
+    }
+    let key = match ty_str {
+        "webkitAnimationEnd" => "onwebkitanimationend".to_string(),
+        "webkitAnimationIteration" => "onwebkitanimationiteration".to_string(),
+        "webkitAnimationStart" => "onwebkitanimationstart".to_string(),
+        "webkitTransitionEnd" => "onwebkittransitionend".to_string(),
+        _ => {
+            let k = format!("on{ty_str}");
+            if DEAD_HANDLERS.contains(&k.as_str()) {
+                return true;
+            }
+            k
+        }
+    };
+    crate::dom_direct::with_dom_tree_ref(scope, |d| {
+        if nid < 0 {
+            return false;
+        }
+        d.0.with_node(diting_dom::NodeId::new(nid as u32), |n| {
+            n.is_element() && n.get_attribute(&key).is_none()
+        })
+        .unwrap_or(false)
+    })
+    .unwrap_or(false)
+}
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_et_has_listeners, cb_eh_enter, cb_eh_exit, cb_eh_report, cb_eh_parent, cb_eh_handler,
@@ -95,7 +282,7 @@ fn iframe_win_for_target<'s>(
     global: Local<'_, v8::Object>,
     target: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    if target.strict_equals(global.into()) {
+    if !crate::dom_wrapper::has_child_iframes(scope) || target.strict_equals(global.into()) {
         return None;
     }
     let nt = prop_i32(scope, target, "nodeType").unwrap_or(0);
@@ -227,6 +414,9 @@ fn shadow_host_of_obj<'s>(
     global: Local<'_, v8::Object>,
     obj: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
+    if !dom_has_shadow_roots(scope) {
+        return None;
+    }
     if super::domcore_node::is_native_shadow_root(scope, global, obj.into()) {
         if let Some(h) = prop_obj(scope, obj, "_host") {
             return Some(h);
@@ -291,6 +481,9 @@ pub(crate) fn path_has_shadow_root(
     scope: &mut v8::PinScope<'_, '_>,
     path: &[Local<'_, v8::Object>],
 ) -> bool {
+    if !dom_has_shadow_roots(scope) && !crate::dom_wrapper::has_child_iframes(scope) {
+        return false;
+    }
     let global = scope.get_current_context().global(scope);
     path.iter().any(|o| {
         shadow_host_of_obj(scope, global, *o).is_some()
@@ -342,6 +535,9 @@ pub(crate) fn is_in_shadow_tree<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: Local<'s, v8::Object>,
 ) -> bool {
+    if !dom_has_shadow_roots(scope) {
+        return false;
+    }
     let nt = prop_i32(scope, obj, "nodeType").unwrap_or(0);
     if nt == 0 {
         return false;
@@ -1021,6 +1217,8 @@ pub fn install_event_hooks(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
             let f = mk_fn(scope, cb, name, len, data);
             set_prop(scope, hooks, name, f.into());
         }
+        let tv = v8::Boolean::new(scope, true);
+        priv_set(scope, hooks, PRIV_NATIVE_EVENT_HOOKS, tv.into());
         let undef: Local<v8::Value> = v8::undefined(scope).into();
         let _ = register.call(scope, undef, &[hooks.into()]);
     }

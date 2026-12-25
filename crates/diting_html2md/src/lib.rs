@@ -22,7 +22,8 @@ mod visibility;
 mod writer;
 
 pub use boilerplate::{
-    convert_main_content, has_main_landmark, prune_boilerplate, should_keep_pruned, Pruned,
+    convert_main_content, full_markdown_len_upper_bound, has_main_landmark, prune_boilerplate,
+    should_keep_pruned, Pruned,
 };
 pub use chunks::{chunk_markdown, MarkdownChunk, DEFAULT_CHUNK_MAX_CHARS};
 pub use citations::{fold_reference_links, CitedMarkdown, LinkReference};

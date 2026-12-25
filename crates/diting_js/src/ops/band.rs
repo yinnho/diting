@@ -608,6 +608,8 @@ pub struct LiveCaptureOptions<'a> {
     pub selector_all: bool,
     pub splice_scrollbars: bool,
     pub root_bg_url: Option<&'a str>,
+    /// Optional explicit CSS-px clip `(x, y, w, h)` in document space.
+    pub clip: Option<(f32, f32, f32, f32)>,
 }
 
 /// Output of [`capture_live_rgba`]: raw RGBA8 pixels plus matched CSS-px
@@ -713,7 +715,14 @@ pub fn capture_live_rgba(
     );
 
     let mut out_rects: Vec<[f64; 4]> = Vec::new();
-    let mut crop: Option<(f32, f32, f32, f32)> = None;
+    let mut crop: Option<(f32, f32, f32, f32)> = opts.clip.map(|(x, y, w, h)| {
+        (
+            x.max(0.0),
+            y.max(0.0),
+            w.clamp(0.5, MAX_DIM),
+            h.clamp(0.5, MAX_DIM),
+        )
+    });
     if let Some(sel) = opts.selector {
         let matched = dom
             .query_selector_all(sel)

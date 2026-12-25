@@ -357,9 +357,18 @@ fn invoke_for_type<'a>(
             .iter()
             .any(|e| flag(scope, *e, E_ON_PROP) && !flag(scope, *e, E_REMOVED));
     let mut found_listener = false;
+    let native_hooks =
+        h.is_some_and(|h_obj| crate::webidl::dom::event_hooks::is_native_event_hooks(scope, h_obj));
     // Fallback for event handler IDL attributes (`target.onfoo` or inline
     // HTML attributes) that were not registered via `sync_on_handler_listener`.
-    if !capture_pass && !has_synced_on_prop && !ev.truthy(scope, S_IMMEDIATE) {
+    if !capture_pass
+        && !has_synced_on_prop
+        && !ev.truthy(scope, S_IMMEDIATE)
+        && !(native_hooks
+            && crate::webidl::dom::event_hooks::eh_dom_node_definitely_no_handler(
+                scope, target, &ty_str,
+            ))
+    {
         if let Some((h_obj, hf)) =
             h.and_then(|h_obj| hook_fn(scope, h_obj, "handler").map(|hf| (h_obj, hf)))
         {
@@ -481,7 +490,9 @@ fn invoke_for_type<'a>(
     if snapshot.is_empty() {
         return found_listener;
     }
-    if let Some(h) = h {
+    if native_hooks {
+        crate::webidl::dom::event_hooks::eh_enter_direct(scope, global_for_ty);
+    } else if let Some(h) = h {
         if let Some(f) = hook_fn(scope, h, "enter") {
             let u = v8::undefined(scope);
             f.call(scope, u.into(), &[]);
@@ -825,7 +836,9 @@ fn invoke_for_type<'a>(
             break;
         }
     }
-    if let Some(h) = h {
+    if native_hooks {
+        crate::webidl::dom::event_hooks::eh_exit_direct(scope, global_for_ty);
+    } else if let Some(h) = h {
         if let Some(f) = hook_fn(scope, h, "exit") {
             let u = v8::undefined(scope);
             f.call(scope, u.into(), &[]);
@@ -918,6 +931,10 @@ crate::webidl::core::v8_util::webidl_cb!(pub(super) fn dispatch(scope, args, mut
     let mut flip: Option<Local<v8::Value>> = None;
     let mut clear_targets = false;
     let mut final_rel_override: Option<Local<v8::Object>> = None;
+    let native_hooks = h.is_some_and(|h_obj| {
+        crate::webidl::dom::event_hooks::is_native_event_hooks(scope, h_obj)
+    });
+    let ty_s = ty.to_rust_string_lossy(scope);
     if !dead_unload {
         // #335: window.event via private slot `diting#current-event` so
         // `[Replaceable]` author overrides (`window.event = ...`) are never
@@ -927,7 +944,6 @@ crate::webidl::core::v8_util::webidl_cb!(pub(super) fn dispatch(scope, args, mut
         // HTML §6.4.4.1: trusted activation-triggering input events trigger
         // user activation on the target's owning window and ancestors.
         if ev.truthy(scope, S_TRUSTED) {
-            let ty_s = ty.to_rust_string_lossy(scope);
             let is_act_ev = match ty_s.as_str() {
                 "click" | "mousedown" | "pointerdown" | "pointerup" | "keyup" | "touchend" => true,
                 "keydown" => {
@@ -946,39 +962,79 @@ crate::webidl::core::v8_util::webidl_cb!(pub(super) fn dispatch(scope, args, mut
             crate::webidl::dom::event_hooks::is_in_shadow_tree(scope, target);
         // Origin observation: fires once per dispatch, right after the target is
         // stamped (mouse offsetX/Y resolution for Nodes).
-        if let Some(h) = h {
+        if native_hooks {
+            if !crate::webidl::dom::event_hooks::eh_origin_fast(scope, global, target, evo, &ty_s) {
+                if let Some(h) = h {
+                    if let Some(f) = hook_fn(scope, h, "origin") {
+                        let u = v8::undefined(scope);
+                        f.call(scope, u.into(), &[target.into(), evo.into()]);
+                    }
+                }
+            }
+        } else if let Some(h) = h {
             if let Some(f) = hook_fn(scope, h, "origin") {
                 let u = v8::undefined(scope);
                 f.call(scope, u.into(), &[target.into(), evo.into()]);
             }
         }
 
-        // event path: target first, then ancestors through the parent hook
-        let mut path: Vec<Local<v8::Object>> = vec![target];
-        if let Some(pf) = h.and_then(|h| hook_fn(scope, h, "parent")) {
-            let mut cur = target;
-            for _ in 0..4096 {
-                let u = v8::undefined(scope);
-                let next = pf.call(scope, u.into(), &[cur.into(), evo.into(), target.into()]);
-                match next.and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
-                    Some(n) => {
-                        path.push(n);
-                        cur = n;
+        // event path: target first, then ancestors through the fast direct DOM
+        // parent walk (or parent hook fallback for shadow/iframe/custom targets).
+        let mut path: Vec<Local<v8::Object>> = if native_hooks {
+            if let Some(fast_path) =
+                crate::webidl::dom::event_hooks::eh_build_path_fast(scope, global, target, &ty_s)
+            {
+                fast_path
+            } else {
+                let mut p = vec![target];
+                if let Some(pf) = h.and_then(|h| hook_fn(scope, h, "parent")) {
+                    let mut cur = target;
+                    for _ in 0..4096 {
+                        let u = v8::undefined(scope);
+                        let next =
+                            pf.call(scope, u.into(), &[cur.into(), evo.into(), target.into()]);
+                        match next.and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
+                            Some(n) => {
+                                p.push(n);
+                                cur = n;
+                            }
+                            None => break,
+                        }
                     }
-                    None => break,
+                }
+                p
+            }
+        } else {
+            let mut p = vec![target];
+            if let Some(pf) = h.and_then(|h| hook_fn(scope, h, "parent")) {
+                let mut cur = target;
+                for _ in 0..4096 {
+                    let u = v8::undefined(scope);
+                    let next = pf.call(scope, u.into(), &[cur.into(), evo.into(), target.into()]);
+                    match next.and_then(|v| Local::<v8::Object>::try_from(v).ok()) {
+                        Some(n) => {
+                            p.push(n);
+                            cur = n;
+                        }
+                        None => break,
+                    }
                 }
             }
-        }
-        let rel_in_shadow = {
+            p
+        };
+        let _ = &mut path;
+        let rel_in_shadow = if crate::webidl::dom::event_hooks::any_shadow_roots(scope) {
             let rk = s(scope, "relatedTarget");
             evo.get(scope, rk.into())
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 .is_some_and(|rt| crate::webidl::dom::event_hooks::is_in_shadow_tree(scope, rt))
+        } else {
+            false
         };
         let has_shadow = orig_target_in_shadow
             || rel_in_shadow
             || crate::webidl::dom::event_hooks::path_has_shadow_root(scope, &path);
-        if !orig_target_in_shadow {
+        if !orig_target_in_shadow && crate::webidl::dom::event_hooks::any_shadow_roots(scope) {
             final_rel_override =
                 crate::webidl::dom::event_hooks::pre_dispatch_retarget_related(scope, evo, target);
         }
@@ -1018,47 +1074,54 @@ crate::webidl::core::v8_util::webidl_cb!(pub(super) fn dispatch(scope, args, mut
         ev.set_bool(scope, S_PATH_DONE, false);
         // Activation pre-pass (the click pre-flip): an opaque token handed back
         // to activationPost in the epilogue. undefined = no activation arm.
-        flip = h
-            .and_then(|h| hook_fn(scope, h, "activationPre"))
-            .and_then(|f| {
-                let u = v8::undefined(scope);
-                f.call(scope, u.into(), &[target.into(), ty.into()])
-            })
-            .filter(|v| !v.is_undefined() && !v.is_null());
+        flip = if native_hooks && ty_s != "click" {
+            None
+        } else {
+            h.and_then(|h| hook_fn(scope, h, "activationPre"))
+                .and_then(|f| {
+                    let u = v8::undefined(scope);
+                    f.call(scope, u.into(), &[target.into(), ty.into()])
+                })
+                .filter(|v| !v.is_undefined() && !v.is_null())
+        };
 
         let mut host_empty_stack: Option<bool> = None;
+        let any_capture = crate::dom_wrapper::has_capture_listeners(scope);
         if !has_shadow {
-            // capture phase: root first
-            for i in (1..path.len()).rev() {
-                if ev.truthy(scope, S_STOPPED) {
-                    break;
+            // capture phase: root first (skipped completely when no capture
+            // listeners have ever been registered in this realm).
+            if any_capture {
+                for i in (1..path.len()).rev() {
+                    if ev.truthy(scope, S_STOPPED) {
+                        break;
+                    }
+                    invoke(
+                        scope,
+                        h,
+                        &ev,
+                        path[i],
+                        ty,
+                        1,
+                        true,
+                        false,
+                        &mut host_empty_stack,
+                    );
                 }
-                invoke(
-                    scope,
-                    h,
-                    &ev,
-                    path[i],
-                    ty,
-                    1,
-                    true,
-                    false,
-                    &mut host_empty_stack,
-                );
+                if !ev.truthy(scope, S_STOPPED) {
+                    invoke(
+                        scope,
+                        h,
+                        &ev,
+                        path[0],
+                        ty,
+                        2,
+                        true,
+                        false,
+                        &mut host_empty_stack,
+                    );
+                }
             }
-            // target: capture listeners, then bubble listeners
-            if !ev.truthy(scope, S_STOPPED) {
-                invoke(
-                    scope,
-                    h,
-                    &ev,
-                    path[0],
-                    ty,
-                    2,
-                    true,
-                    false,
-                    &mut host_empty_stack,
-                );
-            }
+            // target: bubble listeners
             if !ev.truthy(scope, S_STOPPED) {
                 invoke(
                     scope,
@@ -1238,7 +1301,28 @@ crate::webidl::core::v8_util::webidl_cb!(pub(super) fn dispatch(scope, args, mut
     // activation. A boolean return overrides dispatchEvent's result (the
     // legacy checked-change arm returns early with !defaultPrevented).
     let mut ret = !canceled;
-    if let Some(h) = h {
+    let global_post = scope.get_current_context().global(scope);
+    if native_hooks {
+        if !crate::webidl::dom::event_hooks::eh_act_post_fast(
+            scope,
+            global_post,
+            target,
+            &ty_s,
+            flip.is_some(),
+        ) {
+            if let Some(h) = h {
+                if let Some(f) = hook_fn(scope, h, "activationPost") {
+                    let u = v8::undefined(scope);
+                    let tok = flip.unwrap_or_else(|| u.into());
+                    if let Some(r) = f.call(scope, u.into(), &[target.into(), evo.into(), tok]) {
+                        if r.is_boolean() {
+                            ret = r.is_true();
+                        }
+                    }
+                }
+            }
+        }
+    } else if let Some(h) = h {
         if let Some(f) = hook_fn(scope, h, "activationPost") {
             let u = v8::undefined(scope);
             let tok = flip.unwrap_or_else(|| u.into());

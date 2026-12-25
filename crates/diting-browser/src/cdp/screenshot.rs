@@ -177,7 +177,8 @@ pub(super) async fn capture(
         .filter(|dpr| dpr.is_finite() && *dpr > 0.0)
         .map(|dpr| dpr.clamp(1.0, MAX_SCALE))
         .unwrap_or(1.0);
-    let (take, scale) = plan(&geometry_of(&metrics, dpr), clip, beyond)?;
+    let geom = geometry_of(&metrics, dpr);
+    let (take, scale) = plan(&geom, clip, beyond)?;
     let engine_session = {
         let guard = hub.lock().await;
         page_of(&guard, session)?.engine_session.clone()
@@ -192,8 +193,8 @@ pub(super) async fn capture(
                 })??
         }
         Take::Viewport => {
-            let mut image = raster_rgba(&engine_session, false, scale).await?;
-            composite_iframes_rgba(&engine_session, &mut image, false, scale).await?;
+            let mut image = raster_rgba(&engine_session, false, scale, None).await?;
+            composite_iframes_rgba(&engine_session, &mut image, false, scale, (0.0, 0.0)).await?;
             tokio::task::spawn_blocking(move || encoded(image, optimize_for_speed))
                 .await
                 .map_err(|err| {
@@ -201,8 +202,8 @@ pub(super) async fn capture(
                 })??
         }
         Take::Document => {
-            let mut image = raster_rgba(&engine_session, true, scale).await?;
-            composite_iframes_rgba(&engine_session, &mut image, true, scale).await?;
+            let mut image = raster_rgba(&engine_session, true, scale, None).await?;
+            composite_iframes_rgba(&engine_session, &mut image, true, scale, (0.0, 0.0)).await?;
             tokio::task::spawn_blocking(move || encoded(image, optimize_for_speed))
                 .await
                 .map_err(|err| {
@@ -210,14 +211,81 @@ pub(super) async fn capture(
                 })??
         }
         Take::Cut(cut, whole_doc) => {
-            let mut image = raster_rgba(&engine_session, *whole_doc, scale).await?;
-            composite_iframes_rgba(&engine_session, &mut image, *whole_doc, scale).await?;
-            let cut = *cut;
-            tokio::task::spawn_blocking(move || encoded(cut_out(&image, &cut), optimize_for_speed))
+            if *whole_doc {
+                // Direct clip-band rasterization: paint ONLY the intersection
+                // of `cut` with the document instead of allocating a full-page
+                // multi-thousand-pixel RGBA canvas just to crop a small rect.
+                let doc_w_px = (geom.view_width.clamp(1.0, 16_000.0) * scale).round() as i32;
+                let doc_h_px = (geom
+                    .content_height
+                    .max(geom.view_height)
+                    .clamp(1.0, 16_000.0)
+                    * scale)
+                    .round() as i32;
+                let ix0 = cut.x.max(0);
+                let iy0 = cut.y.max(0);
+                let ix1 = cut.x.saturating_add(cut.width as i32).min(doc_w_px);
+                let iy1 = cut.y.saturating_add(cut.height as i32).min(doc_h_px);
+                if ix1 <= ix0 || iy1 <= iy0 {
+                    let size = *cut;
+                    tokio::task::spawn_blocking(move || white_base64(&size, optimize_for_speed))
+                        .await
+                        .map_err(|err| {
+                            Failure::from(format!("{METHOD}: screenshot task failed: {err}"))
+                        })??
+                } else {
+                    let clip_css = (
+                        ix0 as f32 / scale as f32,
+                        iy0 as f32 / scale as f32,
+                        (ix1 - ix0) as f32 / scale as f32,
+                        (iy1 - iy0) as f32 / scale as f32,
+                    );
+                    let mut image =
+                        raster_rgba(&engine_session, true, scale, Some(clip_css)).await?;
+                    composite_iframes_rgba(
+                        &engine_session,
+                        &mut image,
+                        true,
+                        scale,
+                        (clip_css.0 as f64, clip_css.1 as f64),
+                    )
+                    .await?;
+                    let exact = cut.x == ix0
+                        && cut.y == iy0
+                        && image.width == cut.width
+                        && image.height == cut.height;
+                    let rel_cut = Cut {
+                        x: cut.x - ix0,
+                        y: cut.y - iy0,
+                        width: cut.width,
+                        height: cut.height,
+                    };
+                    tokio::task::spawn_blocking(move || {
+                        let out_img = if exact {
+                            image
+                        } else {
+                            cut_out(&image, &rel_cut)
+                        };
+                        encoded(out_img, optimize_for_speed)
+                    })
+                    .await
+                    .map_err(|err| {
+                        Failure::from(format!("{METHOD}: screenshot task failed: {err}"))
+                    })??
+                }
+            } else {
+                let mut image = raster_rgba(&engine_session, false, scale, None).await?;
+                composite_iframes_rgba(&engine_session, &mut image, false, scale, (0.0, 0.0))
+                    .await?;
+                let cut = *cut;
+                tokio::task::spawn_blocking(move || {
+                    encoded(cut_out(&image, &cut), optimize_for_speed)
+                })
                 .await
                 .map_err(|err| {
                     Failure::from(format!("{METHOD}: screenshot task failed: {err}"))
                 })??
+            }
         }
     };
     out.frames
@@ -371,10 +439,12 @@ async fn raster_rgba(
     engine_session: &str,
     whole_document: bool,
     scale: f64,
+    clip: Option<(f32, f32, f32, f32)>,
 ) -> Result<DecodedImage, String> {
     let (w, h, rgba) = send_command(engine_session, |reply| SessionCommand::CaptureRgba {
         full_page: whole_document,
         scale: scale as f32,
+        clip,
         reply,
     })
     .await
@@ -481,6 +551,7 @@ async fn composite_iframes_rgba(
     image: &mut DecodedImage,
     whole_document: bool,
     scale: f64,
+    origin_css: (f64, f64),
 ) -> Result<(), String> {
     if !scale.is_finite() || scale <= 0.0 {
         return Ok(());
@@ -497,7 +568,6 @@ async fn composite_iframes_rgba(
     if image.rgba.len() < base_bytes {
         return Ok(());
     }
-    let mut dst_rgba: Option<Vec<u8>> = None;
     for ifr in iframes.iter().take(MAX_COMPOSITED_IFRAMES) {
         if !ifr.x.is_finite()
             || !ifr.y.is_finite()
@@ -510,8 +580,8 @@ async fn composite_iframes_rgba(
             continue;
         }
         let mut eff_scale = ((scale * ifr.scale_x) as f32).clamp(0.1, 4.0);
-        let dst_x0 = (ifr.x * scale).round();
-        let dst_y0 = (ifr.y * scale).round();
+        let dst_x0 = ((ifr.x - origin_css.0) * scale).round();
+        let dst_y0 = ((ifr.y - origin_css.1) * scale).round();
         // Clip the requested iframe CSS extent to what can actually land inside
         // the target image `(bw, bh)`, avoiding multi-gigabyte off-screen rasters.
         let max_vis_w_px = ((bw as f64) - dst_x0).max(0.0);
@@ -549,7 +619,7 @@ async fn composite_iframes_rgba(
             .ok()
             .flatten()
         {
-            let rgba = dst_rgba.get_or_insert_with(|| image.rgba.as_ref().clone());
+            let rgba = std::sync::Arc::make_mut(&mut image.rgba);
             blit_rgba_clipped(
                 rgba,
                 bw,
@@ -561,9 +631,6 @@ async fn composite_iframes_rgba(
                 dst_y0 as i64,
             );
         }
-    }
-    if let Some(rgba) = dst_rgba {
-        *image = DecodedImage::new(image.width, image.height, rgba);
     }
     Ok(())
 }
@@ -609,8 +676,8 @@ pub(super) async fn capture_viewport_rgba(
         let guard = hub.lock().await;
         page_of(&guard, session)?.engine_session.clone()
     };
-    let mut image = raster_rgba(&engine_session, false, dpr).await?;
-    composite_iframes_rgba(&engine_session, &mut image, false, dpr).await?;
+    let mut image = raster_rgba(&engine_session, false, dpr, None).await?;
+    composite_iframes_rgba(&engine_session, &mut image, false, dpr, (0.0, 0.0)).await?;
     Ok(ScreencastSnapshot {
         image,
         device_width: geom.view_width,

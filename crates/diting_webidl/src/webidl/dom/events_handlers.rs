@@ -972,6 +972,9 @@ pub(crate) fn target_is_fully_active(
     global: Local<'_, v8::Object>,
     target: Local<'_, v8::Object>,
 ) -> bool {
+    if !crate::dom_wrapper::has_child_iframes(scope) {
+        return true;
+    }
     if target.strict_equals(global.into()) {
         return true;
     }

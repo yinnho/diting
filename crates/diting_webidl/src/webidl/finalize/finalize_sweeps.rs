@@ -5,7 +5,7 @@
 //! carries only Smi indices (into `globalThis.__diting_patch_slots`) or primitives.
 
 use super::finalize_core::{get_own_desc, get_proto, is_configurable, obj_helpers, own_prop_names};
-use super::finalize_window::{define_accessor, make_native_fn};
+use super::finalize_window::{define_accessor, make_native_fn, RawCb};
 use super::html_all::{
     cb_all_item, cb_all_length_get, cb_all_named_item, cb_doc_all_get, cb_install_all,
 };
@@ -18,7 +18,7 @@ use std::collections::HashSet;
 use v8::{Local, Name, PropertyAttribute};
 
 crate::webidl::core::v8_util::ext_refs!(=>
-    cb_win_slot_get, cb_win_slot_set, cb_win_doc_get, cb_install_all,
+    cb_win_slot_get, cb_win_slot_set, cb_win_self_get, cb_win_doc_get, cb_install_all,
     cb_doc_all_get, cb_all_length_get, cb_all_item, cb_all_named_item,
 );
 
@@ -285,7 +285,11 @@ webidl_cb!(fn cb_win_slot_set(scope, global, args) -> Option<()> {
     }
     let slot = priv_get_obj(scope, global, PRIV_WIN_SLOT)?;
     let key = args.data();
-    let coerce = matches!(key.to_rust_string_lossy(scope).as_str(), "name" | "status");
+    let key_s = key.to_rust_string_lossy(scope);
+    if matches!(key_s.as_str(), "window" | "self" | "top") {
+        crate::dom_wrapper::mark_win_self_override(scope);
+    }
+    let coerce = matches!(key_s.as_str(), "name" | "status");
     let val = if coerce {
         {
             let s = args.get(0).to_string(scope)?;
@@ -295,6 +299,43 @@ webidl_cb!(fn cb_win_slot_set(scope, global, args) -> Option<()> {
         args.get(0)
     };
     let _ = slot.set(scope, key, val);
+});
+
+// Fast getter for `window` / `self`: returns `global` in O(1) without touching
+// `PRIV_WIN_SLOT` / `PRIV_WIN_SLOT_HIDE` unless overridden or invoked on a
+// non-global receiver.
+webidl_cb!(fn cb_win_self_get(scope, args, mut rv) -> Option<()> {
+    let this_v: Local<v8::Value> = args.this().into();
+    let global = scope.get_current_context().global(scope);
+    if !crate::dom_wrapper::has_win_self_override(scope)
+        && (this_v.is_null_or_undefined() || this_v.strict_equals(global.into()))
+    {
+        rv.set(global.into());
+        return None;
+    }
+    if !this_v.is_null_or_undefined() && !this_v.strict_equals(global.into()) {
+        let win_ok = v8::String::new(scope, "Window")
+            .and_then(|wk| global.get(scope, wk.into()))
+            .and_then(as_obj)
+            .and_then(|wctor| args.this().instance_of(scope, wctor))
+            .unwrap_or(false);
+        if !win_ok {
+            let msg = istr(scope, b"Illegal invocation");
+            let err = v8::Exception::type_error(scope, msg);
+            scope.throw_exception(err);
+            return None;
+        }
+    }
+    let slot = priv_get_obj(scope, global, PRIV_WIN_SLOT)?;
+    let hide = priv_get(scope, global, PRIV_WIN_SLOT_HIDE)?;
+    let key = args.data();
+    if let Some(val) = slot.get(scope, key) {
+        if val.strict_equals(hide) {
+            rv.set_undefined();
+        } else {
+            rv.set(val);
+        }
+    }
 });
 
 #[inline]
@@ -553,7 +594,12 @@ pub fn apply_interface_sweep(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
             let _ = slot.set(scope, k_str.into(), cur_val);
 
             let gname = format!("get {n}");
-            let gf = make_native_fn(scope, cb_win_slot_get, &gname, 0, Some(k_str.into()));
+            let gcb: RawCb = if matches!(n, "window" | "self") {
+                cb_win_self_get
+            } else {
+                cb_win_slot_get
+            };
+            let gf = make_native_fn(scope, gcb, &gname, 0, Some(k_str.into()));
 
             let sf = if replaceable {
                 let sname = format!("set {n}");

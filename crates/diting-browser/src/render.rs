@@ -228,8 +228,7 @@ fn strip_tags_with_body(html: &str, drop_tags: &[&[u8]]) -> String {
 }
 
 /// Extract root `<html lang>` / `xml:lang` attribute per HTML5 §3.2.6.2.
-fn extract_document_language(html: &str) -> Option<String> {
-    let doc = crate::dom_query::parse_html(html);
+fn extract_document_language_dom(doc: &crate::dom_query::DomTree) -> Option<String> {
     let el = doc.query_selector("html").ok()??;
     let lang = doc
         .with_node(el, |n| {
@@ -245,8 +244,12 @@ fn extract_document_language(html: &str) -> Option<String> {
 
 /// Extract `<title>` from raw HTML per HTML5 §4.2.2 (preferring `<head><title>`,
 /// decoding character references, and avoiding `<svg><title>` collisions).
+#[cfg(test)]
 fn extract_title(html: &str) -> Option<String> {
-    let doc = crate::dom_query::parse_html(html);
+    extract_title_dom(&crate::dom_query::parse_html(html))
+}
+
+fn extract_title_dom(doc: &crate::dom_query::DomTree) -> Option<String> {
     for pat in ["head > title", "title"] {
         if let Ok(els) = doc.query_selector_all(pat) {
             for el in els {
@@ -444,10 +447,16 @@ fn collect_ld_json_media(
 /// meta, preload/image_src links, Schema.org JSON-LD MediaObjects, and
 /// video/audio sources + poster — resolved against `<base href>` and `base_url`
 /// (HTML5 §4.2.3).
+#[cfg(test)]
 fn collect_media(html: &str, base_url: Option<&url::Url>) -> Vec<String> {
-    use crate::dom_query::{attr, parse_html, NodeId};
-    let doc = parse_html(html);
-    let eff_base = crate::html_md::effective_document_base(&doc, base_url);
+    collect_media_dom(&crate::dom_query::parse_html(html), base_url)
+}
+
+/// Single-pass media collector over a pre-parsed [`DomTree`] (eliminates 6×
+/// `query_selector_all` full-tree scans and a duplicate HTML5 parse).
+fn collect_media_dom(doc: &crate::dom_query::DomTree, base_url: Option<&url::Url>) -> Vec<String> {
+    use crate::dom_query::{attr, NodeId};
+    let eff_base = crate::html_md::effective_document_base(doc, base_url);
     let push_resolved = |raw: &str, out: &mut Vec<String>| {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.starts_with("data:") || trimmed.starts_with("blob:") {
@@ -457,19 +466,16 @@ fn collect_media(html: &str, base_url: Option<&url::Url>) -> Vec<String> {
             .unwrap_or_else(|| trimmed.to_string());
         out.push(resolved);
     };
-    let mut urls: Vec<String> = Vec::new();
     let take = |el: NodeId, attrs: &[&str], out: &mut Vec<String>| {
         for a in attrs {
-            if let Some(v) = attr(&doc, el, a) {
+            if let Some(v) = attr(doc, el, a) {
                 push_resolved(&v, out);
             }
         }
     };
-    // srcset entries: pick the largest valid candidate (aligned with
-    // diting_html2md and Tier 2 media probing).
     let take_largest_candidate = |el: NodeId, attrs: &[&str], out: &mut Vec<String>| {
         for a in attrs {
-            if let Some(v) = attr(&doc, el, a) {
+            if let Some(v) = attr(doc, el, a) {
                 if let Some(best) = diting_html2md::parse_srcset(&v)
                     .into_iter()
                     .filter(|c| !c.url.is_empty() && !c.url.starts_with("data:"))
@@ -485,69 +491,120 @@ fn collect_media(html: &str, base_url: Option<&url::Url>) -> Vec<String> {
             }
         }
     };
-    if let Ok(els) = doc.query_selector_all(
-        "meta[property='og:image'], meta[property='og:image:url'], meta[property='og:image:secure_url'], \
-         meta[name='og:image'], meta[name='twitter:image'], meta[name='twitter:image:src'], \
-         meta[property='twitter:image'], meta[property='og:video'], meta[property='og:video:url'], \
-         meta[property='og:video:secure_url'], meta[property='og:audio'], meta[property='og:audio:url'], \
-         meta[property='og:audio:secure_url']",
-    ) {
-        for el in els {
-            if let Some(c) = attr(&doc, el, "content") {
-                push_resolved(&c, &mut urls);
-            }
-        }
-    }
-    if let Ok(els) = doc.query_selector_all("link[rel]") {
-        for el in els {
-            let rel = attr(&doc, el, "rel").unwrap_or_default();
-            let tokens: Vec<String> = rel
-                .split_ascii_whitespace()
-                .map(|t| t.to_ascii_lowercase())
-                .collect();
-            if tokens.iter().any(|t| t == "image_src") {
-                take(el, &["href"], &mut urls);
-            } else if tokens.iter().any(|t| t == "preload") {
-                let as_attr = attr(&doc, el, "as")
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                if matches!(as_attr.as_str(), "image" | "video" | "audio") {
-                    take_largest_candidate(el, &["imagesrcset"], &mut urls);
-                    take(el, &["href"], &mut urls);
+    let (mut meta_urls, mut link_urls, mut ld_urls, mut av_urls, mut img_urls, mut pic_urls) = (
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    for el in doc.descendants(doc.document()) {
+        let Some(tag) = doc
+            .with_node(el, |n| n.as_element().map(|e| e.local.clone()))
+            .flatten()
+        else {
+            continue;
+        };
+        match tag.as_ref() {
+            "meta" => {
+                let prop = attr(doc, el, "property").unwrap_or_default();
+                let name = attr(doc, el, "name").unwrap_or_default();
+                if matches!(
+                    prop.as_str(),
+                    "og:image"
+                        | "og:image:url"
+                        | "og:image:secure_url"
+                        | "twitter:image"
+                        | "og:video"
+                        | "og:video:url"
+                        | "og:video:secure_url"
+                        | "og:audio"
+                        | "og:audio:url"
+                        | "og:audio:secure_url"
+                ) || matches!(
+                    name.as_str(),
+                    "og:image" | "twitter:image" | "twitter:image:src"
+                ) {
+                    if let Some(c) = attr(doc, el, "content") {
+                        push_resolved(&c, &mut meta_urls);
+                    }
                 }
             }
-        }
-    }
-    if let Ok(els) = doc.query_selector_all("script[type='application/ld+json']") {
-        for el in els {
-            let raw_json = doc.text_content(el);
-            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw_json) {
-                collect_ld_json_media(&parsed, false, 0, &mut |u| push_resolved(u, &mut urls));
+            "link" => {
+                if let Some(rel) = attr(doc, el, "rel") {
+                    if rel
+                        .split_ascii_whitespace()
+                        .any(|t| t.eq_ignore_ascii_case("image_src"))
+                    {
+                        take(el, &["href"], &mut link_urls);
+                    } else if rel
+                        .split_ascii_whitespace()
+                        .any(|t| t.eq_ignore_ascii_case("preload"))
+                    {
+                        let as_attr = attr(doc, el, "as").unwrap_or_default();
+                        if as_attr.eq_ignore_ascii_case("image")
+                            || as_attr.eq_ignore_ascii_case("video")
+                            || as_attr.eq_ignore_ascii_case("audio")
+                        {
+                            take_largest_candidate(el, &["imagesrcset"], &mut link_urls);
+                            take(el, &["href"], &mut link_urls);
+                        }
+                    }
+                }
             }
+            "script" => {
+                if attr(doc, el, "type").as_deref() == Some("application/ld+json") {
+                    let raw_json = doc.text_content(el);
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw_json) {
+                        collect_ld_json_media(&parsed, false, 0, &mut |u| {
+                            push_resolved(u, &mut ld_urls)
+                        });
+                    }
+                }
+            }
+            "video" | "audio" => take(el, &["src", "data-src", "poster"], &mut av_urls),
+            "img" => {
+                take(
+                    el,
+                    &["src", "data-src", "data-original", "data-lazy-src"],
+                    &mut img_urls,
+                );
+                take_largest_candidate(el, &["srcset", "data-srcset"], &mut img_urls);
+            }
+            "source" => {
+                let mut in_av = false;
+                let mut in_pic = false;
+                for anc in doc.ancestors(el) {
+                    if let Some(atag) = doc
+                        .with_node(anc, |n| n.as_element().map(|e| e.local.clone()))
+                        .flatten()
+                    {
+                        if matches!(&*atag, "video" | "audio") {
+                            in_av = true;
+                        }
+                        if &*atag == "picture" {
+                            in_pic = true;
+                        }
+                    }
+                }
+                if in_av {
+                    take(el, &["src", "data-src", "poster"], &mut av_urls);
+                }
+                if in_pic {
+                    take_largest_candidate(el, &["srcset", "data-srcset"], &mut pic_urls);
+                    take(el, &["src"], &mut pic_urls);
+                }
+            }
+            _ => {}
         }
     }
-    if let Ok(els) = doc.query_selector_all("video, audio, video source, audio source") {
-        for el in els {
-            take(el, &["src", "data-src", "poster"], &mut urls);
-        }
-    }
-    if let Ok(els) = doc.query_selector_all("img") {
-        for el in els {
-            take(
-                el,
-                &["src", "data-src", "data-original", "data-lazy-src"],
-                &mut urls,
-            );
-            take_largest_candidate(el, &["srcset", "data-srcset"], &mut urls);
-        }
-    }
-    if let Ok(els) = doc.query_selector_all("picture source") {
-        for el in els {
-            take_largest_candidate(el, &["srcset", "data-srcset"], &mut urls);
-            take(el, &["src"], &mut urls);
-        }
-    }
-    finalize_media(urls)
+    meta_urls.extend(link_urls);
+    meta_urls.extend(ld_urls);
+    meta_urls.extend(av_urls);
+    meta_urls.extend(img_urls);
+    meta_urls.extend(pic_urls);
+    finalize_media(meta_urls)
 }
 
 fn iframe_elem_hidden(el: &diting::diting_dom::tree::Node) -> bool {
@@ -1073,25 +1130,24 @@ async fn http_fetch_inner(
         });
     }
 
-    let title = extract_title(&html);
-    let document_language = extract_document_language(&html);
-    // Drop <style>/<script>/<head> so they don't leak into markdown/text.
-    let body_html = strip_non_content(&html);
+    // Parse HTML once and reuse across title, lang, markdown, tables, and media.
+    let doc = crate::dom_query::parse_html(&html);
+    let title = extract_title_dom(&doc);
+    let document_language = extract_document_language_dom(&doc);
     let want_refs = extract.reference_links || format == OutputFormat::Citations;
     let content = match format {
         OutputFormat::Html => {
             if let Some(sel) = selector {
-                extract_selector_html(&body_html, sel)
+                extract_selector_html(&strip_non_content(&html), sel)
             } else {
                 html.clone()
             }
         }
-        OutputFormat::Text => strip_html_tags(&body_html),
+        OutputFormat::Text => strip_html_tags(&strip_non_content(&html)),
         OutputFormat::Markdown | OutputFormat::Citations => {
             if let Some(sel) = selector {
-                let doc = crate::dom_query::parse_html(&html);
                 let eff_base = crate::html_md::effective_document_base(&doc, Some(&resp.url));
-                let h = extract_selector_html(&body_html, sel);
+                let h = extract_selector_html(&strip_non_content(&html), sel);
                 if h.is_empty() {
                     String::new()
                 } else {
@@ -1103,15 +1159,15 @@ async fn http_fetch_inner(
                     )
                 }
             } else if extract.full_document {
-                crate::html_md::parse_html_filtered(
-                    &html,
+                crate::html_md::parse_dom_filtered(
+                    &doc,
                     Some(&resp.url),
                     extract.exclude_selectors,
                     false,
                 )
             } else {
-                crate::html_md::parse_main_html_filtered(
-                    &html,
+                crate::html_md::parse_main_dom_filtered(
+                    &doc,
                     Some(&resp.url),
                     extract.exclude_selectors,
                     false,
@@ -1182,7 +1238,7 @@ async fn http_fetch_inner(
         Vec::new()
     };
     let tables = if extract.tables {
-        crate::html_md::extract_tables_json(&html)
+        crate::html_md::extract_tables_json_dom(&doc)
     } else {
         Vec::new()
     };
@@ -1203,7 +1259,7 @@ async fn http_fetch_inner(
             changed_since_prev: None,
             sanitize_report,
             xhr: Vec::new(),
-            media: collect_media(&html, Some(&resp.url)),
+            media: collect_media_dom(&doc, Some(&resp.url)),
             // Tier 1 has no engine: the cost knobs forced it ineligible, so
             // their response fields never exist on this path.
             layout: None,

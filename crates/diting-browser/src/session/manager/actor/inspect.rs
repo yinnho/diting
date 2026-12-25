@@ -321,6 +321,7 @@ impl SessionActor {
         &mut self,
         full_page: bool,
         scale: f32,
+        clip: Option<(f32, f32, f32, f32)>,
         reply: super::super::super::commands::CaptureRgbaReply,
     ) {
         self.drain_pending_navigation().await;
@@ -334,6 +335,7 @@ impl SessionActor {
                 selector: None,
                 selector_all: false,
                 scale,
+                clip,
             })
             .await
             .map(|frame| (frame.width, frame.height, frame.rgba));

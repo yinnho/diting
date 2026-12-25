@@ -6,13 +6,16 @@
 
 use std::collections::HashMap;
 
+use diting_html5ever::LocalName;
 use diting_selectors::context::QuirksMode;
 use diting_selectors::matching::{
     MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags,
 };
-use diting_selectors::parser::{AncestorHashes, SelectorList};
+use diting_selectors::parser::{AncestorHashes, Combinator, Component, Selector, SelectorList};
+use precomputed_hash::PrecomputedHash;
 
 use super::super::bloom::AncestorBloom;
+use super::super::djb2_hash;
 use super::super::rule_compile::{
     compile_rule, selector_crosses_shadow, selector_has_part, CompiledRule, RuleKey,
 };
@@ -357,11 +360,11 @@ impl DomTree {
             bucket_rule(rule, ri_u32, quirks, &mut buckets);
         }
         buckets.compact();
-        let hashes_for = |list: Option<&SelectorList<DitingSelector>>| -> Vec<AncestorHashes> {
+        let hashes_for = |list: Option<&SelectorList<DitingSelector>>| -> Vec<SelectorBloomFilter> {
             list.map(|l| {
                 l.slice()
                     .iter()
-                    .map(|s| AncestorHashes::new(s, quirks_mode))
+                    .map(|s| SelectorBloomFilter::new(s, quirks_mode))
                     .collect()
             })
             .unwrap_or_default()
@@ -579,13 +582,13 @@ impl DomTree {
 /// restricting matching to `::part(...)` sub-selectors.
 pub(in crate::selector) fn matched_selector_specificity(
     selector_list: &SelectorList<DitingSelector>,
-    hashes: &[AncestorHashes],
+    hashes: &[SelectorBloomFilter],
     element: DomElement<'_>,
     context: &mut MatchingContext<DitingSelector>,
     in_shadow_from_outer_doc: bool,
 ) -> Option<u32> {
     let mut best: Option<u32> = None;
-    for (selector, anc) in selector_list.slice().iter().zip(hashes.iter()) {
+    for (selector, bloom) in selector_list.slice().iter().zip(hashes.iter()) {
         if in_shadow_from_outer_doc && !selector_has_part(selector) {
             continue;
         }
@@ -593,12 +596,132 @@ pub(in crate::selector) fn matched_selector_specificity(
         if best.is_some_and(|b| spec <= b) {
             continue;
         }
-        let anc_opt = (!selector_crosses_shadow(selector)).then_some(anc);
+        if !bloom.any_anc_hashes.is_empty() {
+            if let Some(bf) = context.bloom_filter {
+                if !bloom
+                    .any_anc_hashes
+                    .iter()
+                    .any(|&h| bf.might_contain_hash(h))
+                {
+                    continue;
+                }
+            }
+        }
+        let anc_opt = (!selector_crosses_shadow(selector)).then_some(&bloom.ancestor);
         if diting_selectors::matching::matches_selector(selector, 0, anc_opt, element, context) {
             best = Some(spec);
         }
     }
     best
+}
+
+/// Extract one concrete Bloom-filter hash (matching `bloom.rs::for_each_element_hash`)
+/// from a selector's rightmost compound, preferring ID > Class > Tag > Attr.
+fn rightmost_bloom_hash(selector: &Selector<DitingSelector>, quirks: bool) -> Option<u32> {
+    let mut best: Option<(u8, u32)> = None;
+    for comp in selector.iter() {
+        let cand = match comp {
+            Component::ID(id) if !quirks => Some((4, djb2_hash(id.0.as_bytes()))),
+            Component::Class(class) if !quirks => Some((3, djb2_hash(class.0.as_bytes()))),
+            Component::LocalName(name) => Some((
+                2,
+                LocalName::from(name.lower_name.0.as_str()).precomputed_hash(),
+            )),
+            Component::AttributeInNoNamespaceExists {
+                local_name_lower, ..
+            } => Some((
+                1,
+                LocalName::from(local_name_lower.0.as_str()).precomputed_hash(),
+            )),
+            Component::AttributeInNoNamespace { local_name, .. } => {
+                let lower = local_name.0.as_str().to_ascii_lowercase();
+                Some((1, LocalName::from(lower.as_str()).precomputed_hash()))
+            }
+            Component::AttributeOther(attr) => Some((
+                1,
+                LocalName::from(attr.local_name_lower.0.as_str()).precomputed_hash(),
+            )),
+            _ => None,
+        };
+        if let Some((rank, h)) = cand {
+            if best.is_none_or(|(br, _)| rank > br) {
+                best = Some((rank, h));
+            }
+        }
+    }
+    best.map(|(_, h)| h)
+}
+
+/// For ancestor `:is(...)` / `:where(...)` compounds (e.g. Tailwind v4
+/// `:is(.badge-0, .chip-0) > :where(span, strong)`) that `AncestorHashes`
+/// skips because they are disjunctions, collect the union of branch hashes
+/// whenever EVERY branch in the list yields a concrete Bloom hash.
+fn collect_disjunctive_ancestor_hashes(
+    selector: &Selector<DitingSelector>,
+    quirks: bool,
+) -> Vec<u32> {
+    if selector_crosses_shadow(selector) {
+        return Vec::new();
+    }
+    let mut in_ancestor_compound = false;
+    let mut best_group: Vec<u32> = Vec::new();
+    for comp in selector.iter_raw_match_order() {
+        match comp {
+            Component::Combinator(Combinator::Child | Combinator::Descendant) => {
+                in_ancestor_compound = true;
+            }
+            Component::Combinator(_) => {
+                in_ancestor_compound = false;
+            }
+            Component::Is(list) | Component::Where(list)
+                if in_ancestor_compound && !list.slice().is_empty() && list.slice().len() <= 8 =>
+            {
+                let mut group = Vec::with_capacity(list.slice().len());
+                let mut all_ok = true;
+                for sub in list.slice() {
+                    if let Some(h) = rightmost_bloom_hash(sub, quirks) {
+                        if !group.contains(&h) {
+                            group.push(h);
+                        }
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok
+                    && !group.is_empty()
+                    && (best_group.is_empty() || group.len() < best_group.len())
+                {
+                    best_group = group;
+                }
+            }
+            _ => {}
+        }
+    }
+    best_group
+}
+
+/// Per-sub-selector Bloom prefilter combining Servo's conjunctive
+/// [`AncestorHashes`] with an optional disjunctive `:is()`/`:where()` ancestor
+/// hash set.
+pub(in crate::selector) struct SelectorBloomFilter {
+    pub(in crate::selector) ancestor: AncestorHashes,
+    pub(in crate::selector) any_anc_hashes: Vec<u32>,
+}
+
+impl SelectorBloomFilter {
+    fn new(selector: &Selector<DitingSelector>, quirks_mode: QuirksMode) -> Self {
+        let ancestor = AncestorHashes::new(selector, quirks_mode);
+        let any_anc_hashes = if ancestor.packed_hashes == [0, 0, 0] {
+            collect_disjunctive_ancestor_hashes(selector, quirks_mode == QuirksMode::Quirks)
+        } else {
+            Vec::new()
+        };
+        Self {
+            ancestor,
+            any_anc_hashes,
+        }
+    }
 }
 
 /// Chrome-style rule-hash match sets for stylesheet application, built by
@@ -614,13 +737,13 @@ pub struct RuleMatchSets {
     pub pseudo_hits: HashMap<usize, [Vec<(usize, u32)>; 2]>,
 }
 
-/// Precomputed per-sub-selector [`AncestorHashes`] for one rule, aligned with
+/// Precomputed per-sub-selector Bloom prefilters for one rule, aligned with
 /// `CompiledRule::{plain, routing.before, routing.after}` under the index's
 /// quirks mode.
 pub(in crate::selector) struct RuleAncestorHashes {
-    pub(in crate::selector) plain: Vec<AncestorHashes>,
-    pub(in crate::selector) before: Vec<AncestorHashes>,
-    pub(in crate::selector) after: Vec<AncestorHashes>,
+    pub(in crate::selector) plain: Vec<SelectorBloomFilter>,
+    pub(in crate::selector) before: Vec<SelectorBloomFilter>,
+    pub(in crate::selector) after: Vec<SelectorBloomFilter>,
 }
 
 /// The compiled selector-side state a match run probes against: parsed

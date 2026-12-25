@@ -6,6 +6,7 @@
 //! - Session `/state` & `/snapshot` role and accessible-name computation
 //!   (`interactive_state.rs`).
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -76,7 +77,7 @@ use dom_role::{
 
 fn compute_properties(
     scope: &mut v8::PinScope<'_, '_>,
-    doc: Local<'_, v8::Object>,
+    active_el: Option<Local<'_, v8::Object>>,
     el: Local<'_, v8::Object>,
     role: &str,
 ) -> Vec<Value> {
@@ -131,7 +132,7 @@ fn compute_properties(
         let open = el_has_attr(scope, el, "open");
         props.push(json!({ "name": "expanded", "value": { "type": "boolean", "value": open } }));
     }
-    if get_obj(scope, doc, "activeElement").is_some_and(|ae| ae.same_value(el.into())) {
+    if active_el.is_some_and(|ae| ae.same_value(el.into())) {
         props.push(json!({ "name": "focused", "value": { "type": "boolean", "value": true } }));
     }
     if !is_disabled {
@@ -235,10 +236,22 @@ fn compute_value(
     None
 }
 
+#[derive(Clone, Copy, Default)]
+struct AxStyleFlags {
+    display_none: bool,
+    display_contents: bool,
+    display_explicit: bool,
+    vis_hidden: Option<bool>,
+    cv_hidden: bool,
+}
+
 struct AxBuilder<'s> {
     global: Local<'s, v8::Object>,
     doc: Local<'s, v8::Object>,
+    active_el: Option<Local<'s, v8::Object>>,
     cdp_dom: Option<Local<'s, v8::Object>>,
+    cdp_dom_id_fn: Option<Local<'s, v8::Function>>,
+    ax_styles: HashMap<i32, AxStyleFlags>,
     next_fallback_id: i64,
     frame_id: String,
     depth_limit: Option<i64>,
@@ -248,7 +261,17 @@ struct AxBuilder<'s> {
 
 impl<'s> AxBuilder<'s> {
     fn backend_id(&mut self, scope: &mut v8::PinScope<'_, '_>, node: Local<'_, v8::Object>) -> i64 {
-        if let Some(dom) = self.cdp_dom {
+        if let (Some(dom), Some(id_fn)) = (self.cdp_dom, self.cdp_dom_id_fn) {
+            v8::tc_scope!(let tc, scope);
+            let res = id_fn
+                .call(tc, dom.into(), &[node.into()])
+                .and_then(|v| v.integer_value(tc));
+            if tc.has_caught() {
+                tc.reset();
+            } else if let Some(bid) = res {
+                return bid;
+            }
+        } else if let Some(dom) = self.cdp_dom {
             v8::tc_scope!(let tc, scope);
             let res = call_method(tc, dom, "id", &[node.into()]).and_then(|v| v.integer_value(tc));
             if tc.has_caught() {
@@ -406,15 +429,47 @@ impl<'s> AxBuilder<'s> {
             return Vec::new();
         }
 
-        let cs = get_style(scope, self.global, node);
-        let vis_hidden = effective_visibility(scope, node, cs, anc.vis_hidden);
-        let self_display_none = is_display_none_self(scope, node, cs);
+        let fast_flags = (!self.ax_styles.is_empty())
+            .then(|| diting_webidl::dom_wrapper::dom_node_nid(scope, node))
+            .flatten()
+            .and_then(|nid| self.ax_styles.get(&nid).copied());
+        let (vis_hidden, self_display_none, cv_hidden) = if let Some(fl) = fast_flags {
+            let vis = fl.vis_hidden.unwrap_or(anc.vis_hidden);
+            let disp_none = if tag == "OPTION" || tag == "OPTGROUP" {
+                false
+            } else if fl.display_none
+                || (tag == "INPUT"
+                    && el_get_attr(scope, node, "type")
+                        .unwrap_or_default()
+                        .eq_ignore_ascii_case("hidden"))
+            {
+                true
+            } else if el_has_attr(scope, node, "hidden") {
+                !el_get_attr(scope, node, "hidden")
+                    .unwrap_or_default()
+                    .eq_ignore_ascii_case("until-found")
+                    && !fl.display_explicit
+            } else {
+                false
+            };
+            let cv = !fl.display_contents
+                && (fl.cv_hidden
+                    || el_get_attr(scope, node, "hidden")
+                        .unwrap_or_default()
+                        .eq_ignore_ascii_case("until-found"));
+            (vis, disp_none, cv)
+        } else {
+            let cs = get_style(scope, self.global, node);
+            let vis = effective_visibility(scope, node, cs, anc.vis_hidden);
+            let disp = is_display_none_self(scope, node, cs);
+            let cv = is_content_vis_hidden(scope, node, cs);
+            (vis, disp, cv)
+        };
         let not_rendered = anc.not_rendered || self_display_none;
         let self_inert = is_inert_self(scope, node);
         let inert = anc.inert || self_inert;
         let self_aria_hidden = el_get_attr(scope, node, "aria-hidden").as_deref() == Some("true");
         let aria_hidden = anc.aria_hidden || self_aria_hidden;
-        let cv_hidden = is_content_vis_hidden(scope, node, cs);
 
         let child_anc = AncestorState {
             vis_hidden,
@@ -529,7 +584,7 @@ impl<'s> AxBuilder<'s> {
         }
         obj.insert(
             "properties".into(),
-            Value::Array(compute_properties(scope, self.doc, node, &role)),
+            Value::Array(compute_properties(scope, self.active_el, node, &role)),
         );
         self.nodes.push(Value::Object(obj));
 
@@ -638,6 +693,42 @@ impl JsRuntime {
             }
             _ => None,
         };
+        // Precompute lightweight Rust visibility/display flags from the layout
+        // style cache once per tree when no shadow roots exist, avoiding N×
+        // `window.getComputedStyle(el)` + `el.style` + `el.getRootNode()` V8 calls.
+        #[cfg(feature = "screenshot")]
+        let precomputed_ax_styles: HashMap<i32, AxStyleFlags> = {
+            let st = self.state.borrow();
+            crate::ops::with_computed_styles_map(&st, |dom, styles, _, _| {
+                if dom.has_shadow_roots() {
+                    return HashMap::new();
+                }
+                let mut out = HashMap::with_capacity(styles.len());
+                for (&nid, cs) in styles {
+                    out.insert(
+                        nid.raw() as i32,
+                        AxStyleFlags {
+                            display_none: cs.display == Some(diting_css::Display::None),
+                            display_contents: cs.display_contents,
+                            display_explicit: cs.display.is_some() || cs.display_contents,
+                            vis_hidden: cs.visibility.map(|v| {
+                                matches!(
+                                    v,
+                                    diting_css::Visibility::Hidden
+                                        | diting_css::Visibility::Collapse
+                                )
+                            }),
+                            cv_hidden: cs.content_visibility
+                                == Some(diting_css::ContentVisibility::Hidden),
+                        },
+                    );
+                }
+                out
+            })
+            .unwrap_or_default()
+        };
+        #[cfg(not(feature = "screenshot"))]
+        let precomputed_ax_styles: HashMap<i32, AxStyleFlags> = HashMap::new();
         let token = self.arm_watchdog(timeout);
         let result = diting_runtime::vm::with_cdp_bridge_privileged(|| {
             self.runtime.with_active_scope(|scope| {
@@ -771,11 +862,23 @@ impl JsRuntime {
                 } else {
                     get_obj(tc, root_node, "ownerDocument").unwrap_or(doc)
                 };
+                let is_main_doc = target_doc.same_value(doc.into());
+                let active_el = get_obj(tc, target_doc, "activeElement");
+                let cdp_dom_id_fn = cdp_dom
+                    .and_then(|d| get_prop(tc, d, "id"))
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok());
                 let seen = v8::Set::new(tc);
                 let mut builder = AxBuilder {
                     global,
                     doc: target_doc,
+                    active_el,
                     cdp_dom,
+                    cdp_dom_id_fn,
+                    ax_styles: if is_main_doc {
+                        precomputed_ax_styles
+                    } else {
+                        HashMap::new()
+                    },
                     next_fallback_id: req.dom_next.max(1),
                     frame_id: req.frame_id.clone(),
                     depth_limit,

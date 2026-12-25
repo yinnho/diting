@@ -773,6 +773,7 @@ async fn scrape_with_session(
                         selector: None,
                         selector_all: false,
                         scale: 1.0,
+                        clip: None,
                     })
                     .await
                     .and_then(|frame| {

@@ -10,8 +10,8 @@ use crate::dom_query::{self, attr, text_joined, DomTree, NodeData, NodeId};
 use diting::diting_dom::tree::Node;
 use diting::diting_dom::DomReadView;
 use diting_html2md::{
-    has_main_landmark, parse_srcset, prune_boilerplate, resource_url_attributes,
-    should_keep_pruned, Converter, Dom, NodeKind, Options, Pruned,
+    full_markdown_len_upper_bound, has_main_landmark, parse_srcset, prune_boilerplate,
+    resource_url_attributes, should_keep_pruned, Converter, Dom, NodeKind, Options, Pruned,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -120,8 +120,19 @@ pub fn parse_main_html_filtered(
     reference_links: bool,
 ) -> String {
     let doc = dom_query::parse_html(html);
-    let eff_base = effective_document_base(&doc, base_url);
-    let resolved_urls = collect_resolved_urls(&doc, eff_base.as_ref());
+    parse_main_dom_filtered(&doc, base_url, exclude_selectors, reference_links)
+}
+
+/// Convert a pre-parsed [`DomTree`] to markdown with landmark chrome pruning,
+/// optional `exclude_selectors` removal, and optional citation folding.
+pub fn parse_main_dom_filtered(
+    doc: &DomTree,
+    base_url: Option<&Url>,
+    exclude_selectors: &[String],
+    reference_links: bool,
+) -> String {
+    let eff_base = effective_document_base(doc, base_url);
+    let resolved_urls = collect_resolved_urls(doc, eff_base.as_ref());
     let mut excluded: HashSet<NodeId> = HashSet::new();
     for raw_sel in exclude_selectors {
         let trimmed = raw_sel.trim();
@@ -175,6 +186,16 @@ pub fn parse_main_html_filtered(
         strip_chrome: false,
         resolved_urls: dom_pruned_cfg.resolved_urls,
     };
+    if pruned_len > 0 {
+        let full_upper = if excluded.is_empty() {
+            full_markdown_len_upper_bound(&dom_full_cfg, root)
+        } else {
+            full_markdown_len_upper_bound(&Pruned::new(&dom_full_cfg, excluded.clone()), root)
+        };
+        if should_keep_pruned(pruned_len, full_upper, has_landmark) {
+            return pruned;
+        }
+    }
     let full_raw = if excluded.is_empty() {
         converter.convert(&dom_full_cfg, root)
     } else {
@@ -196,19 +217,29 @@ pub fn parse_html_filtered(
     exclude_selectors: &[String],
     reference_links: bool,
 ) -> String {
-    parse_html_with_options(html, false, base_url, exclude_selectors, reference_links)
+    let doc = dom_query::parse_html(html);
+    parse_dom_with_options(&doc, false, base_url, exclude_selectors, reference_links)
 }
 
-fn parse_html_with_options(
-    html: &str,
+/// Convert a pre-parsed [`DomTree`] to full-document markdown.
+pub fn parse_dom_filtered(
+    doc: &DomTree,
+    base_url: Option<&Url>,
+    exclude_selectors: &[String],
+    reference_links: bool,
+) -> String {
+    parse_dom_with_options(doc, false, base_url, exclude_selectors, reference_links)
+}
+
+fn parse_dom_with_options(
+    doc: &DomTree,
     strip_chrome: bool,
     base_url: Option<&Url>,
     exclude_selectors: &[String],
     reference_links: bool,
 ) -> String {
-    let doc = dom_query::parse_html(html);
-    let eff_base = effective_document_base(&doc, base_url);
-    let resolved_urls = collect_resolved_urls(&doc, eff_base.as_ref());
+    let eff_base = effective_document_base(doc, base_url);
+    let resolved_urls = collect_resolved_urls(doc, eff_base.as_ref());
     let mut excluded: Vec<NodeId> = Vec::new();
     for raw_sel in exclude_selectors {
         let trimmed = raw_sel.trim();
@@ -255,6 +286,10 @@ fn parse_html_with_options(
 /// only; skips empty layout tables with no text cells).
 pub fn extract_tables_json(html: &str) -> Vec<ExtractedTable> {
     let doc = dom_query::parse_html(html);
+    extract_tables_json_dom(&doc)
+}
+
+pub fn extract_tables_json_dom(doc: &DomTree) -> Vec<ExtractedTable> {
     let Ok(tables) = doc.query_selector_all("table") else {
         return Vec::new();
     };
@@ -279,7 +314,7 @@ pub fn extract_tables_json(html: &str) -> Vec<ExtractedTable> {
     let mut out = Vec::new();
     for table in tables {
         // Skip nested tables so inner cells aren't double-counted.
-        if has_ancestor_tag_in_tree(&doc, table, &["table"]) {
+        if has_ancestor_tag_in_tree(doc, table, &["table"]) {
             continue;
         }
         let caption = doc
@@ -287,7 +322,7 @@ pub fn extract_tables_json(html: &str) -> Vec<ExtractedTable> {
             .unwrap_or_default()
             .into_iter()
             .find(|&c| owned_by_table(c, table))
-            .map(|c| collapse_ws(&text_joined(&doc, c, " ")))
+            .map(|c| collapse_ws(&text_joined(doc, c, " ")))
             .filter(|s| !s.is_empty());
 
         let mut headers: Vec<String> = Vec::new();
@@ -298,7 +333,7 @@ pub fn extract_tables_json(html: &str) -> Vec<ExtractedTable> {
             if !owned_by_table(tr, table) {
                 continue;
             }
-            let in_thead = has_ancestor_tag_in_tree(&doc, tr, &["thead"]);
+            let in_thead = has_ancestor_tag_in_tree(doc, tr, &["thead"]);
             let mut cells: Vec<(bool, String)> = Vec::new();
             for cell in doc
                 .query_selector_all_from(tr, "th, td")
@@ -311,7 +346,7 @@ pub fn extract_tables_json(html: &str) -> Vec<ExtractedTable> {
                 let is_th = doc
                     .with_node(cell, |n| n.as_element().is_some_and(|e| &*e.local == "th"))
                     .unwrap_or(false);
-                let txt = collapse_ws(&text_joined(&doc, cell, " "));
+                let txt = collapse_ws(&text_joined(doc, cell, " "));
                 cells.push((is_th, txt));
             }
             if cells.is_empty() || cells.iter().all(|(_, t)| t.is_empty()) {

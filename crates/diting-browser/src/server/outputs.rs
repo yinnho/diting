@@ -130,6 +130,7 @@ async fn do_screenshot_inner(req: ScreenshotRequest) -> Result<ScreenshotRespons
             selector: req.selector.as_deref(),
             selector_all: req.selector_all,
             scale: req.scale,
+            clip: None,
         })
         .await
         .map_err(anyhow::Error::msg)?;

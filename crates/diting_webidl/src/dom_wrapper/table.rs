@@ -61,6 +61,11 @@ pub(crate) struct DomWrapperTable {
     /// in this realm. When `false`, `getAttribute`/`setAttribute`/`removeAttribute`
     /// skip `PRIV_RAW_SURROGATE_ATTRS` V8 FFI lookups completely.
     has_surrogate_attrs: bool,
+    /// True once `window`/`self`/`top` has been overwritten via `__ditingWinSlot`.
+    has_win_self_override: bool,
+    /// True once any `addEventListener(..., { capture: true })` has registered
+    /// in this realm. When `false`, `dispatchEvent` skips empty capture walks.
+    has_capture_listeners: bool,
     /// Root `NodeId`s of active `_IframeDocument` trees (`_isIframeDocRoot = true`)
     /// so wrappers inside live iframes stay `Strong` across GC cycles just like
     /// main-document connected nodes.
@@ -97,6 +102,8 @@ impl DomWrapperTable {
             has_membrane_objects: false,
             has_child_iframes: false,
             has_surrogate_attrs: false,
+            has_win_self_override: false,
+            has_capture_listeners: false,
             iframe_roots: HashSet::new(),
         }
     }
@@ -892,6 +899,30 @@ pub(crate) fn has_surrogate_attrs(scope: &v8::PinScope<'_, '_>) -> bool {
 pub(crate) fn mark_surrogate_attrs_present(scope: &v8::PinScope<'_, '_>) {
     let _ = with_wrappers_ref(scope, |tbl| {
         tbl.borrow_mut().has_surrogate_attrs = true;
+    });
+}
+
+#[inline]
+pub(crate) fn has_win_self_override(scope: &v8::PinScope<'_, '_>) -> bool {
+    with_wrappers_ref(scope, |tbl| tbl.borrow().has_win_self_override).unwrap_or(true)
+}
+
+#[inline]
+pub(crate) fn mark_win_self_override(scope: &v8::PinScope<'_, '_>) {
+    let _ = with_wrappers_ref(scope, |tbl| {
+        tbl.borrow_mut().has_win_self_override = true;
+    });
+}
+
+#[inline]
+pub(crate) fn has_capture_listeners(scope: &v8::PinScope<'_, '_>) -> bool {
+    with_wrappers_ref(scope, |tbl| tbl.borrow().has_capture_listeners).unwrap_or(true)
+}
+
+#[inline]
+pub(crate) fn mark_capture_listeners_present(scope: &v8::PinScope<'_, '_>) {
+    let _ = with_wrappers_ref(scope, |tbl| {
+        tbl.borrow_mut().has_capture_listeners = true;
     });
 }
 

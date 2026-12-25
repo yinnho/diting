@@ -569,6 +569,9 @@ crate::webidl::core::v8_util::webidl_cb!(fn add(scope, args) {
     if add_entry(scope, target, ty, cb, &o).is_none() {
         return;
     }
+    if o.capture {
+        crate::dom_wrapper::mark_capture_listeners_present(scope);
+    }
     // Host observation of registrations (the animation check: a listener for
     // an animation* type is the practical signal a page cares about
     // markup-declared animations no mutation hook can see).

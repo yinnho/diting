@@ -572,11 +572,16 @@ impl Canvas {
         }
     }
 
+    #[inline]
+    fn has_non_rect_clip(&self) -> bool {
+        self.clip.iter().any(|c| !matches!(c, ClipShape::Rect(..)))
+    }
+
     /// Source-over fill of an axis-aligned integer rect, clipped to the
     /// canvas and the clip stack. Opaque colors overwrite, matching how
     /// vello_cpu paints a solid blitz background over whatever is beneath.
     pub fn fill_rect(&mut self, x: i64, y: i64, w: i64, h: i64, color: [u8; 4]) {
-        if w <= 0 || h <= 0 {
+        if w <= 0 || h <= 0 || color[3] == 0 {
             return;
         }
         let (ax0, ay0, ax1, ay1) = self.allowed();
@@ -584,6 +589,30 @@ impl Canvas {
         let y1 = y.saturating_add(h).min(self.height as i64).min(ay1);
         let x0 = x.max(0).max(ax0);
         let x1 = x.saturating_add(w).min(self.width as i64).min(ax1);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        if !self.has_non_rect_clip() {
+            let ux0 = x0 as usize;
+            let ux1 = x1 as usize;
+            let stride = self.width * 4;
+            if color[3] == 255 {
+                for gy in y0 as usize..y1 as usize {
+                    let row = &mut self.data[gy * stride + ux0 * 4..gy * stride + ux1 * 4];
+                    for px in row.as_chunks_mut::<4>().0 {
+                        *px = color;
+                    }
+                }
+            } else {
+                for gy in y0 as usize..y1 as usize {
+                    let row = &mut self.data[gy * stride + ux0 * 4..gy * stride + ux1 * 4];
+                    for px in row.as_chunks_mut::<4>().0 {
+                        over(px, color);
+                    }
+                }
+            }
+            return;
+        }
         for gy in y0..y1 {
             for gx in x0..x1 {
                 if !self.clip_accepts(gx as f64 + 0.5, gy as f64 + 0.5) {
