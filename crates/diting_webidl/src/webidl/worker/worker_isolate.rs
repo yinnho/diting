@@ -841,6 +841,9 @@ pub fn dress_dedicated_worker_global_scope(
     }
 
     let win_slot = prop_obj(scope, global, "__ditingWinSlot");
+    if win_slot.is_some() {
+        crate::dom_wrapper::mark_win_self_override(scope);
+    }
     let hide_tok = get_prop(scope, global, "__ditingWinSlotHide")
         .unwrap_or_else(|| v8::undefined(scope).into());
 

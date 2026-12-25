@@ -924,7 +924,7 @@ pub(crate) fn has_win_self_override(scope: &v8::PinScope<'_, '_>) -> bool {
 }
 
 #[inline]
-pub(crate) fn mark_win_self_override(scope: &v8::PinScope<'_, '_>) {
+pub fn mark_win_self_override(scope: &v8::PinScope<'_, '_>) {
     let _ = with_wrappers_ref(scope, |tbl| {
         tbl.borrow_mut().has_win_self_override = true;
     });

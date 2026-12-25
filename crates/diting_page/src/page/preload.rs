@@ -1019,12 +1019,13 @@ fn spawn_transitive_module_deps(
                     let resp_rp = resp
                         .header("referrer-policy")
                         .and_then(diting_js::ops::last_valid_referrer_token);
+                    let child_policy = resp_rp.unwrap_or_else(|| policy_bg.clone());
+                    let effective_rp = (!child_policy.is_empty()).then_some(child_policy.clone());
                     let final_url = resp.url.to_string();
                     if !inner_bg
                         .stop_spawning
                         .load(std::sync::atomic::Ordering::Acquire)
                     {
-                        let child_policy = resp_rp.clone().unwrap_or_else(|| policy_bg.clone());
                         spawn_transitive_module_deps(
                             &inner_bg,
                             &resp.url,
@@ -1048,7 +1049,7 @@ fn spawn_transitive_module_deps(
                                     final_url: final_url.clone(),
                                     content_type: content_type.clone(),
                                     code: code.clone(),
-                                    resp_referrer_policy: resp_rp.clone(),
+                                    resp_referrer_policy: effective_rp.clone(),
                                     rt_record: None,
                                 });
                         }
@@ -1058,7 +1059,7 @@ fn spawn_transitive_module_deps(
                                 final_url,
                                 content_type,
                                 code,
-                                resp_referrer_policy: resp_rp,
+                                resp_referrer_policy: effective_rp,
                                 rt_record: Some(rt_rec),
                             },
                         );
@@ -1080,7 +1081,7 @@ fn spawn_transitive_module_deps(
                             code,
                             final_url,
                             content_type,
-                            resp_referrer_policy: resp_rp,
+                            resp_referrer_policy: effective_rp,
                         }))
                     }
                 }

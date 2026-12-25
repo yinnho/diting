@@ -466,7 +466,7 @@ webidl_cb!(pub(super) fn cb_el_method_call(scope, global, args, mut rv) -> Optio
         } else if ps == "removeEventListener" {
             if let Some(l) = call_args.get(1).copied() {
                 if let Some(fn_wraps) = idx_obj(scope, el_arr, 4) {
-                    call_args[1] = dom::lookup_dom_listener(scope, fn_wraps, l);
+                    call_args[1] = dom::lookup_dom_listener(scope, ec.ms, fn_wraps, l);
                 }
             }
         }
@@ -1042,7 +1042,7 @@ fn make_wrapped_listener<'s>(
     let Some(lw) = idx_obj(scope, w, W_LISTENER_WRAPS) else {
         return listener;
     };
-    if let Some(existing) = wm_get(scope, lw, listener).filter(|v| !v.is_undefined()) {
+    if let Some(existing) = wm_get(scope, ms, lw, listener).filter(|v| !v.is_undefined()) {
         return existing;
     }
     let lctx = v8::Array::new_with_elements(scope, &[ms.into(), w.into(), world_nav, listener]);
@@ -1050,7 +1050,7 @@ fn make_wrapped_listener<'s>(
         return listener;
     };
     def_orig_listener(scope, disp, listener);
-    wm_set(scope, lw, listener, disp.into());
+    wm_set(scope, ms, lw, listener, disp.into());
     disp.into()
 }
 
@@ -1131,7 +1131,7 @@ webidl_cb!(pub(super) fn cb_nav_op(scope, global, args, mut rv) -> Option<()> {
         12 => {
             let listener = args.get(1);
             let wrapped = idx_obj(scope, w, W_LISTENER_WRAPS)
-                .and_then(|lw| wm_get(scope, lw, listener))
+                .and_then(|lw| wm_get(scope, ms, lw, listener))
                 .filter(|v| !v.is_undefined())
                 .unwrap_or(listener);
             let call_args = [args.get(0), wrapped, args.get(2)];

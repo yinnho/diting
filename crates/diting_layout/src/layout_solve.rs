@@ -942,13 +942,14 @@ pub fn layout_solve_rooted_with_cache(
                     bottom: diting_taffy::style::LengthPercentage::length(vp.bottom),
                 };
                 let _ = solved.taffy_tree.set_style(icb_node, icb_style);
-                let mut repaired = pre_resolve_icb_calc_widths(
+                let pre_resolved = pre_resolve_icb_calc_widths(
                     styles,
                     &mut solved.taffy_tree,
                     &solved.node_map,
                     icb_node,
                     (viewport_width - vp.left - vp.right).max(0.0),
                 );
+                let mut repaired = HashMap::new();
                 float_lines::reset();
                 let re_ok = solved
                     .taffy_tree
@@ -967,6 +968,7 @@ pub fn layout_solve_rooted_with_cache(
                         &solved.node_map,
                         icb_node,
                         available,
+                        &pre_resolved,
                         &mut repaired,
                     )
                     .is_ok()
@@ -1264,13 +1266,17 @@ fn solve_pass(
     }
     let t_harvest = t_s0.map(|t| t.elapsed()).unwrap_or_default();
     reparent_out_of_flow(tree, styles, &mut taffy_tree, &node_map, icb_node, root);
-    let mut repaired = pre_resolve_icb_calc_widths(
+    let pre_resolved = pre_resolve_icb_calc_widths(
         styles,
         &mut taffy_tree,
         &node_map,
         icb_node,
         (viewport_width - vp.left - vp.right).max(0.0),
     );
+    let mut repaired = HashMap::new();
+    // Clear any float-slot measurements recorded during `harvest_static_positions`
+    // before reparenting out-of-flow boxes.
+    float_lines::reset();
     // Measured-leaf dispatch (batch 3a): pure-text runs carry a TextLeaf
     // context and measure through the FontBook; every other leaf must fall
     // through to taffy's own style-based sizing — the closure fires for ALL
@@ -1306,6 +1312,7 @@ fn solve_pass(
         &node_map,
         icb_node,
         available,
+        &pre_resolved,
         &mut repaired,
     )
     .is_err()

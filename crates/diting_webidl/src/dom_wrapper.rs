@@ -11,6 +11,7 @@
 //! recycled arena slot can never alias a stale wrapper.
 
 mod table;
+pub use table::mark_win_self_override;
 pub(crate) use table::*;
 
 use v8::{FunctionCallbackInfo, Local};

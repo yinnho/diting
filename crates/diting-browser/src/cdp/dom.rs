@@ -536,13 +536,16 @@ async fn handle_dom_query(
                     {dom_init}\
                     var node = dom.byFrontId({node_id}, {sid_lit});\
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
-                    var __proto = node.nodeType === 9 ? Document.prototype : node.nodeType === 11 ? DocumentFragment.prototype : Element.prototype;\
-                    var __cp = globalThis.__diting_cdp && globalThis.__diting_cdp.isoCleanProtos;\
-                    var __cd = __cp && __proto && __cp.get(__proto);\
+                    var __c = globalThis.__diting_cdp;\
+                    var __cw = __c && __c.isoCleanWin;\
+                    var __cName = node.nodeType === 9 ? 'Document' : node.nodeType === 11 ? 'DocumentFragment' : 'Element';\
+                    var __ctor = (__cw && __cw[__cName] && __cw[__cName].value) || globalThis[__cName];\
+                    var __proto = __ctor && __ctor.prototype;\
+                    var __cd = __c && __c.isoCleanProtoGet && __proto ? __c.isoCleanProtoGet(__proto) : null;\
                     var __qs = (__cd && __cd.querySelector && __cd.querySelector.value) || (__proto && __proto.querySelector) || node.querySelector;\
                     if (typeof __qs !== 'function') return {{ __err: 'DOM Error while querying' }};\
                     try {{\
-                        var found = __qs.call(node, {sel_lit});\
+                        var found = __c && __c.fnCall ? __c.fnCall(__qs, node, {sel_lit}) : __qs.call(node, {sel_lit});\
                         if (!found) return {{ nodeId: 0, __next: dom.reg.backendNext }};\
                         dom.id(found);\
                         var p = dom.publishPath({sid_lit}, found, {frame_lit}, {include_ws});\
@@ -567,13 +570,16 @@ async fn handle_dom_query(
                     {dom_init}\
                     var node = dom.byFrontId({node_id}, {sid_lit});\
                     if (!node) return {{ {VERDICT}: 'noFront' }};\
-                    var __proto = node.nodeType === 9 ? Document.prototype : node.nodeType === 11 ? DocumentFragment.prototype : Element.prototype;\
-                    var __cp = globalThis.__diting_cdp && globalThis.__diting_cdp.isoCleanProtos;\
-                    var __cd = __cp && __proto && __cp.get(__proto);\
+                    var __c = globalThis.__diting_cdp;\
+                    var __cw = __c && __c.isoCleanWin;\
+                    var __cName = node.nodeType === 9 ? 'Document' : node.nodeType === 11 ? 'DocumentFragment' : 'Element';\
+                    var __ctor = (__cw && __cw[__cName] && __cw[__cName].value) || globalThis[__cName];\
+                    var __proto = __ctor && __ctor.prototype;\
+                    var __cd = __c && __c.isoCleanProtoGet && __proto ? __c.isoCleanProtoGet(__proto) : null;\
                     var __qsa = (__cd && __cd.querySelectorAll && __cd.querySelectorAll.value) || (__proto && __proto.querySelectorAll) || node.querySelectorAll;\
                     if (typeof __qsa !== 'function') return {{ __err: 'DOM Error while querying' }};\
                     try {{\
-                        var list = __qsa.call(node, {sel_lit});\
+                        var list = __c && __c.fnCall ? __c.fnCall(__qsa, node, {sel_lit}) : __qsa.call(node, {sel_lit});\
                         var ids = [];\
                         var evs = [];\
                         for (var i = 0; i < list.length; i++) {{\

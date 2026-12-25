@@ -15,17 +15,38 @@ use crate::session::{send_command, SessionCommand};
 pub(super) const POPUP_HOOK_JS: &str = r#"(function(){
 if (globalThis.__diting_popup_hooked) return;
 try {
-  var _b = new Set();
-  var _cw = Object.create(null);
+  var _O = Object;
+  var _gopd = _O.getOwnPropertyDescriptor;
+  var _gopn = _O.getOwnPropertyNames;
+  var _gops = _O.getOwnPropertySymbols;
+  var _gpo = _O.getPrototypeOf;
+  var _create = _O.create;
+  var _hasOwn = _O.prototype.hasOwnProperty;
+  var _WM = WeakMap;
+  var _wmGet = _WM.prototype.get;
+  var _wmSet = _WM.prototype.set;
+  var _wmHas = _WM.prototype.has;
+  var _Set = Set;
+  var _setAdd = _Set.prototype.add;
+  var _setHas = _Set.prototype.has;
+  var _setForEach = _Set.prototype.forEach;
+  var _Proxy = Proxy;
+  var _rGet = Reflect.get;
+  var _rDef = Reflect.defineProperty;
+  var _rOwn = Reflect.ownKeys;
+  var _call = Function.prototype.call.bind(Function.prototype.call);
+  var _bind = Function.prototype.call.bind(Function.prototype.bind);
+  var _b = new _Set();
+  var _cw = _create(null);
   var _addClean = function(obj) {
     if (!obj) return;
-    var ks = Object.getOwnPropertyNames(obj);
+    var ks = _gopn(obj);
     for (var i = 0; i < ks.length; i++) {
       var k = ks[i];
       if (k.indexOf('__diting') === 0) continue;
-      _b.add(k);
-      if (!Object.prototype.hasOwnProperty.call(_cw, k)) {
-        var d = Object.getOwnPropertyDescriptor(obj, k);
+      _call(_setAdd, _b, k);
+      if (!_call(_hasOwn, _cw, k)) {
+        var d = _gopd(obj, k);
         if (d) {
           if (d.get || d.set) {
             _cw[k] = { get: d.get, set: d.set, enumerable: !!d.enumerable };
@@ -45,62 +66,68 @@ try {
   if (typeof EventTarget === 'function' && EventTarget.prototype) {
     _addClean(EventTarget.prototype);
   }
-  ['undefined','NaN','Infinity','eval','window','self','globalThis'].forEach(function(k){ _b.add(k); });
+  ['undefined','NaN','Infinity','eval','window','self','globalThis'].forEach(function(k){ _call(_setAdd, _b, k); });
   if (globalThis.__diting_cdp) {
     globalThis.__diting_cdp.isoBuiltins = _b;
     globalThis.__diting_cdp.isoCleanWin = _cw;
-    var _cp = new WeakMap();
+    globalThis.__diting_cdp.hasOwn = function(o, k) { return _call(_hasOwn, o, k); };
+    globalThis.__diting_cdp.fnCall = _call;
+    var _cp = new _WM();
+    var _objProto = _O.prototype;
     var _snapProto = function(p) {
-      if (!p || typeof p !== 'object' || p === Object.prototype || _cp.has(p)) return;
-      var m = Object.create(null);
-      var pks = Object.getOwnPropertyNames(p);
+      if (!p || typeof p !== 'object' || p === _objProto || _call(_wmHas, _cp, p)) return;
+      var m = _create(null);
+      var pks = _gopn(p);
       for (var j = 0; j < pks.length; j++) {
         var pk = pks[j];
-        var pd = Object.getOwnPropertyDescriptor(p, pk);
+        var pd = _gopd(p, pk);
         if (pd) m[pk] = pd;
       }
-      var psyms = Object.getOwnPropertySymbols(p);
+      var psyms = _gops(p);
       for (var j = 0; j < psyms.length; j++) {
         var ps = psyms[j];
-        var pd2 = Object.getOwnPropertyDescriptor(p, ps);
+        var pd2 = _gopd(p, ps);
         if (pd2) m[ps] = pd2;
       }
-      _cp.set(p, m);
+      _call(_wmSet, _cp, p, m);
     };
-    var _coreProtos = [
-      'EventTarget','Node','Document','HTMLDocument','XMLDocument','DocumentFragment','ShadowRoot',
-      'DocumentType','CharacterData','Text','Comment','Attr','Element','HTMLElement','SVGElement',
-      'HTMLFormElement','HTMLInputElement','HTMLSelectElement','HTMLTextAreaElement','HTMLButtonElement',
-      'HTMLAnchorElement','HTMLImageElement','HTMLIFrameElement','HTMLTableElement','HTMLTableRowElement',
-      'HTMLTableSectionElement','HTMLTableCellElement','HTMLOptionElement','HTMLScriptElement',
-      'HTMLStyleElement','HTMLLinkElement','HTMLCollection','HTMLFormControlsCollection',
-      'HTMLOptionsCollection','HTMLAllCollection','NodeList','RadioNodeList','DOMTokenList',
-      'NamedNodeMap','CSSStyleDeclaration','Event','CustomEvent','UIEvent','MouseEvent',
-      'PointerEvent','KeyboardEvent','InputEvent','FocusEvent','History','Navigation',
-      'NavigationHistoryEntry','AbortSignal','FormData','Blob','File','TreeWalker',
-      'NodeIterator','Range','StaticRange','XPathResult','Selection','MutationObserver','MutationRecord'
-    ];
-    for (var _ci = 0; _ci < _coreProtos.length; _ci++) {
-      var _ck = _coreProtos[_ci];
+    var _esBuiltins = _create(null);
+    ['Object','Function','Array','String','Number','Boolean','Symbol','BigInt','RegExp','Date',
+     'Error','EvalError','RangeError','ReferenceError','SyntaxError','TypeError','URIError',
+     'AggregateError','SuppressedError','Promise','Map','Set','WeakMap','WeakSet','WeakRef',
+     'FinalizationRegistry','Proxy','Reflect','JSON','Math','Intl','Atomics','ArrayBuffer',
+     'SharedArrayBuffer','DataView','Int8Array','Uint8Array','Uint8ClampedArray','Int16Array',
+     'Uint16Array','Int32Array','Uint32Array','Float16Array','Float32Array','Float64Array',
+     'BigInt64Array','BigUint64Array','WebAssembly','Iterator','DisposableStack','AsyncDisposableStack'
+    ].forEach(function(k){ _esBuiltins[k] = 1; });
+    var _cwKeys = _gopn(_cw);
+    for (var _ci = 0; _ci < _cwKeys.length; _ci++) {
+      var _ck = _cwKeys[_ci];
+      if (_esBuiltins[_ck]) continue;
+      var _c0 = _ck.charCodeAt(0);
+      if (_c0 < 65 || _c0 > 90) continue;
       var cd = _cw[_ck];
       var fn = cd && cd.value;
       if (typeof fn === 'function' && fn.prototype) {
         var cur = fn.prototype;
-        for (var depth = 0; depth < 12 && cur && cur !== Object.prototype; depth++) {
+        for (var depth = 0; depth < 12 && cur && cur !== _objProto; depth++) {
           _snapProto(cur);
-          cur = Object.getPrototypeOf(cur);
+          cur = _gpo(cur);
         }
       }
     }
     globalThis.__diting_cdp.isoCleanProtos = _cp;
+    globalThis.__diting_cdp.isoCleanProtoGet = function(p) {
+      return p ? _call(_wmGet, _cp, p) : undefined;
+    };
     globalThis.__diting_cdp.getIsoProto = function(id, hostWin) {
       var __cdp = globalThis.__diting_cdp;
-      var __gw = __cdp.iso_worlds || (__cdp.iso_worlds = Object.create(null));
+      var __gw = __cdp.iso_worlds || (__cdp.iso_worlds = _create(null));
       if (__gw[id]) return __gw[id];
       var hw = hostWin || globalThis;
       var isMain = (hw === globalThis);
-      var bag = Object.create(null);
-      var bound = Object.create(null);
+      var bag = _create(null);
+      var bound = _create(null);
       var bi = (__cdp && __cdp.isoBuiltins) || globalThis.__diting_builtins;
       var cw = isMain ? (__cdp && __cdp.isoCleanWin) : null;
       var inNamed = false;
@@ -108,20 +135,20 @@ try {
         if (typeof p !== 'string') return false;
         if (p.indexOf('__diting') === 0) return false;
         if (globalThis.__diting_bindings && globalThis.__diting_bindings[p]) return true;
-        return bi ? bi.has(p) : (p in hw);
+        return bi ? _call(_setHas, bi, p) : (p in hw);
       };
       var findDesc = function(obj, p) {
         var cur = obj;
-        while (cur && cur !== Object.prototype) {
-          var d = Object.getOwnPropertyDescriptor(cur, p);
+        while (cur && cur !== _objProto) {
+          var d = _gopd(cur, p);
           if (d) return d;
-          cur = Object.getPrototypeOf(cur);
+          cur = _gpo(cur);
         }
         return undefined;
       };
       var namedEl = function(t, p) {
         if (inNamed || typeof p !== 'string' || !p || p.charCodeAt(0) === 95) return null;
-        var d = Object.prototype.hasOwnProperty.call(t, 'document') ? t.document : null;
+        var d = _call(_hasOwn, t, 'document') ? t.document : null;
         if (!d || typeof d.getElementById !== 'function') return null;
         inNamed = true;
         try {
@@ -131,43 +158,43 @@ try {
       };
       var wrapFn = function(p, v) {
         if (typeof v === 'function' && !('prototype' in v) && !(p.length > 0 && p.charCodeAt(0) >= 65 && p.charCodeAt(0) <= 90)) {
-          return bound[p] || (bound[p] = v.bind(hw));
+          return bound[p] || (bound[p] = _bind(v, hw));
         }
         return v;
       };
-      var protoProxy = new Proxy(bag, {
+      var protoProxy = new _Proxy(bag, {
         has: function(t, p) {
-          if (Object.prototype.hasOwnProperty.call(t, p)) return true;
+          if (_call(_hasOwn, t, p)) return true;
           if (typeof p === 'symbol') return (p in t);
           if (isAllowed(p)) return true;
           if (p in t) return true;
           return namedEl(t, p) !== null;
         },
         get: function(t, p, receiver) {
-          if (Object.prototype.hasOwnProperty.call(t, p)) return t[p];
-          if (typeof p === 'symbol') return Reflect.get(t, p, receiver);
+          if (_call(_hasOwn, t, p)) return t[p];
+          if (typeof p === 'symbol') return _rGet(t, p, receiver);
           if (isAllowed(p)) {
-            if (cw && Object.prototype.hasOwnProperty.call(cw, p)) {
+            if (cw && _call(_hasOwn, cw, p)) {
               var cd = cw[p];
-              if (cd.get) return cd.get.call(hw);
+              if (cd.get) return _call(cd.get, hw);
               return wrapFn(p, cd.value);
             }
-            return wrapFn(p, Reflect.get(hw, p, hw));
+            return wrapFn(p, _rGet(hw, p, hw));
           }
-          if (p in t) return Reflect.get(t, p, receiver);
+          if (p in t) return _rGet(t, p, receiver);
           var nel = namedEl(t, p);
           return nel !== null ? nel : undefined;
         },
         set: function(t, p, v, receiver) {
           if (receiver && receiver !== protoProxy) {
             if (p === 'location' || p === 'name' || p === 'status') {
-              var cd = cw && Object.prototype.hasOwnProperty.call(cw, p) ? cw[p] : findDesc(hw, p);
+              var cd = cw && _call(_hasOwn, cw, p) ? cw[p] : findDesc(hw, p);
               if (cd && typeof cd.set === 'function') {
-                cd.set.call(hw, v);
+                _call(cd.set, hw, v);
                 return true;
               }
             }
-            return Reflect.defineProperty(receiver, p, { value: v, writable: true, enumerable: true, configurable: true });
+            return _rDef(receiver, p, { value: v, writable: true, enumerable: true, configurable: true });
           }
           t[p] = v;
           return true;
@@ -177,18 +204,20 @@ try {
           return true;
         },
         getOwnPropertyDescriptor: function(t, p) {
-          if (Object.prototype.hasOwnProperty.call(t, p)) return Object.getOwnPropertyDescriptor(t, p);
+          if (_call(_hasOwn, t, p)) return _gopd(t, p);
           if (typeof p !== 'string' || !isAllowed(p)) return undefined;
-          var d = (cw && Object.prototype.hasOwnProperty.call(cw, p)) ? cw[p] : findDesc(hw, p);
+          var d = (cw && _call(_hasOwn, cw, p)) ? cw[p] : findDesc(hw, p);
           if (!d) return undefined;
-          var val = d.get ? d.get.call(hw) : wrapFn(p, 'value' in d ? d.value : Reflect.get(hw, p, hw));
+          var val = d.get ? _call(d.get, hw) : wrapFn(p, 'value' in d ? d.value : _rGet(hw, p, hw));
           return { value: val, writable: true, enumerable: !!d.enumerable, configurable: true };
         },
         ownKeys: function(t) {
-          var out = Reflect.ownKeys(t);
+          var out = _rOwn(t);
           if (bi) {
-            var seen = new Set(out);
-            bi.forEach(function(k) { if (!seen.has(k)) { seen.add(k); out.push(k); } });
+            var seen = new _Set(out);
+            _call(_setForEach, bi, function(k) {
+              if (!_call(_setHas, seen, k)) { _call(_setAdd, seen, k); out.push(k); }
+            });
           }
           return out;
         }

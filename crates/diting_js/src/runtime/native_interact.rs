@@ -143,6 +143,7 @@ pub(super) fn in_frame_scope<R>(
         get_prop(scope, global, "frames"),
     );
     if let Some(s) = sl {
+        diting_webidl::dom_wrapper::mark_win_self_override(scope);
         set_prop(scope, s, "document", fdoc.into());
         set_prop(scope, s, "window", fwin.into());
         set_prop(scope, s, "self", fwin.into());

@@ -1309,6 +1309,31 @@ pub(crate) fn build_rust_resource_rec<'s>(
     rec
 }
 
+/// Drain asynchronous Rust-side `ResourceTimingRecord`s (ES module dependency
+/// fetches, completed `<link rel="modulepreload">` hints) into the top-level
+/// `performance` timeline and emit them to live `PerformanceObserver`s.
+pub fn flush_pending_async_rt(scope: &mut v8::PinScope<'_, '_>) -> usize {
+    let recs = crate::document::take_pending_async_rt(scope);
+    if recs.is_empty() {
+        return 0;
+    }
+    let global = scope.get_current_context().global(scope);
+    let Some(perf) = prop_obj(scope, global, "performance") else {
+        return 0;
+    };
+    let to = crate::webidl::core::v8_util::prop_f64(scope, perf, "timeOrigin")
+        .filter(|n| !n.is_nan())
+        .unwrap_or(0.0);
+    let count = recs.len();
+    for r in &recs {
+        let rec = build_rust_resource_rec(scope, r, to);
+        v8::tc_scope!(let tc, scope);
+        let _ = call_method(tc, perf, "_recordResource", &[rec.into()]);
+        crate::webidl::core::v8_util::tc_reset_safe!(tc);
+    }
+    count
+}
+
 /// Install private `diting#g:recordFetchTimingEx` and upgrade
 /// `globalThis.__recordFetchTiming` to delegate directly to it.
 pub(crate) fn install_perf_rt(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {

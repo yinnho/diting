@@ -358,10 +358,13 @@ impl SendContext {
     }
 }
 
+static NEXT_JAR_ISOLATION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub struct CookieJar {
     cookies: RwLock<HashMap<String, DomainCookies>>,
     trace: RwLock<VecDeque<CookieTraceEntry>>,
     next_seq: std::sync::atomic::AtomicU64,
+    isolation_id: u64,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -387,7 +390,15 @@ impl CookieJar {
             cookies: RwLock::new(HashMap::new()),
             trace: RwLock::new(VecDeque::new()),
             next_seq: std::sync::atomic::AtomicU64::new(1),
+            isolation_id: NEXT_JAR_ISOLATION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
+    }
+
+    /// Monotonic isolation identifier unique to this `CookieJar` (shared across
+    /// tabs belonging to the same `BrowserContext`, distinct across isolated
+    /// contexts and sessions) used to partition connection and TLS session pools.
+    pub fn isolation_id(&self) -> u64 {
+        self.isolation_id
     }
 
     fn alloc_creation_seq(&self) -> u64 {

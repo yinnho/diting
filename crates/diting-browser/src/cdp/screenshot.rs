@@ -468,16 +468,34 @@ async fn collect_visible_iframes(
     let whole = if whole_document { "true" } else { "false" };
     let script = format!(
         r#"(function(){{
-  var list = document.querySelectorAll ? document.querySelectorAll('iframe') : [];
+  var __c = globalThis.__diting_cdp;
+  var __cw = __c && __c.isoCleanWin;
+  var __cpGet = __c && __c.isoCleanProtoGet;
+  var __call = (__c && __c.fnCall) || Function.prototype.call.bind(Function.prototype.call);
+  var __docCtor = (__cw && __cw.Document && __cw.Document.value) || globalThis.Document;
+  var __elCtor = (__cw && __cw.Element && __cw.Element.value) || globalThis.Element;
+  var __ifrCtor = (__cw && __cw.HTMLIFrameElement && __cw.HTMLIFrameElement.value) || globalThis.HTMLIFrameElement;
+  var __docP = __cpGet && __docCtor && __docCtor.prototype ? __cpGet(__docCtor.prototype) : null;
+  var __elP = __cpGet && __elCtor && __elCtor.prototype ? __cpGet(__elCtor.prototype) : null;
+  var __ifrP = __cpGet && __ifrCtor && __ifrCtor.prototype ? __cpGet(__ifrCtor.prototype) : null;
+  var __doc = (__cw && __cw.document && __cw.document.get) ? __call(__cw.document.get, globalThis) : document;
+  var __qsa = (__docP && __docP.querySelectorAll && __docP.querySelectorAll.value) || (__doc && __doc.querySelectorAll);
+  var list = typeof __qsa === 'function' ? __call(__qsa, __doc, 'iframe') : [];
   if (!list || !list.length) return [];
   var out = [];
-  var sx = window.scrollX || 0, sy = window.scrollY || 0;
-  var geomFn = (globalThis.__diting_cdp && globalThis.__diting_cdp.iframeHostGeom) || null;
+  var sx = (__cw && __cw.scrollX && __cw.scrollX.get ? __call(__cw.scrollX.get, globalThis) : window.scrollX) || 0;
+  var sy = (__cw && __cw.scrollY && __cw.scrollY.get ? __call(__cw.scrollY.get, globalThis) : window.scrollY) || 0;
+  var geomFn = (__c && __c.iframeHostGeom) || null;
+  var __cdGet = __ifrP && __ifrP.contentDocument && __ifrP.contentDocument.get;
+  var __deGet = __docP && __docP.documentElement && __docP.documentElement.get;
+  var __gbcr = __elP && __elP.getBoundingClientRect && __elP.getBoundingClientRect.value;
   for (var i = 0; i < list.length; i++) {{
     var f = list[i];
     var doc = null;
-    try {{ doc = f.contentDocument; }} catch (_) {{}}
-    if (!doc || !doc.documentElement) continue;
+    try {{ doc = __cdGet ? __call(__cdGet, f) : f.contentDocument; }} catch (_) {{}}
+    var docEl = null;
+    try {{ docEl = doc ? (__deGet ? __call(__deGet, doc) : doc.documentElement) : null; }} catch (_) {{}}
+    if (!doc || !docEl) continue;
     var g = null;
     if (typeof geomFn === 'function') {{
       try {{
@@ -495,7 +513,7 @@ async fn collect_visible_iframes(
       y = b * lx + d * ly + ey + shy - (({whole} || fixed) ? 0 : sy);
       scx = Math.hypot(a, b) || 1;
     }} else {{
-      var r = f.getBoundingClientRect ? f.getBoundingClientRect() : null;
+      var r = typeof __gbcr === 'function' ? __call(__gbcr, f) : (f.getBoundingClientRect ? f.getBoundingClientRect() : null);
       if (!r || r.width <= 0 || r.height <= 0) continue;
       x = r.left + ({whole} ? sx : 0);
       y = r.top + ({whole} ? sy : 0);
@@ -504,9 +522,9 @@ async fn collect_visible_iframes(
       scx = 1;
     }}
     if (cw <= 0 || ch <= 0) continue;
-    var __fh = (globalThis.__diting_cdp && globalThis.__diting_cdp.iframeHandles) ? globalThis.__diting_cdp.iframeHandles(f) : null;
+    var __fh = (__c && __c.iframeHandles) ? __c.iframeHandles(f) : null;
     var idoc = (__fh && __fh.doc) || doc;
-    var rEl = (idoc && idoc._root) || doc.documentElement;
+    var rEl = (idoc && idoc._root) || docEl;
     var rNidRaw = (rEl && globalThis._nodeId) ? globalThis._nodeId(rEl) : undefined;
     if (rNidRaw === undefined || rNidRaw === null) continue;
     out.push({{ x: x, y: y, cw: cw, ch: ch, scx: scx, rootNid: rNidRaw }});

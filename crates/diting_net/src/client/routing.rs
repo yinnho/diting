@@ -141,26 +141,26 @@ pub(super) fn attach_proxy_or_ssrf_guard(
 impl HttpClient {
     /// The option set every plain (non-stealth) client shares — see
     /// [`tuned_builder`] (module level, also the shared-pool recipe).
-    pub(super) async fn get_client(&self) -> &Client {
-        &**self
-            .client
+    pub(super) async fn get_client(&self) -> Arc<Client> {
+        if !self.fresh_pool && shared_plain_pool_enabled() {
+            let tls = if self.emulate_chrome {
+                ClientTlsProfile::ChromeDefault
+            } else {
+                ClientTlsProfile::Plain
+            };
+            let route = match self.proxy_url.as_deref() {
+                Some(p) => ClientPoolRoute::Proxied(p.to_string()),
+                None => ClientPoolRoute::Direct {
+                    allow_private_network: self.effective_allow_private_network(),
+                },
+            };
+            return get_or_build_with_fallback(
+                ClientPoolSpec::stream(route, tls, 10, 30_000)
+                    .with_isolation_id(self.cookie_jar.isolation_id()),
+            );
+        }
+        self.client
             .get_or_init(|| async {
-                if !self.fresh_pool && shared_plain_pool_enabled() {
-                    let tls = if self.emulate_chrome {
-                        ClientTlsProfile::ChromeDefault
-                    } else {
-                        ClientTlsProfile::Plain
-                    };
-                    let route = match self.proxy_url.as_deref() {
-                        Some(p) => ClientPoolRoute::Proxied(p.to_string()),
-                        None => ClientPoolRoute::Direct {
-                            allow_private_network: self.effective_allow_private_network(),
-                        },
-                    };
-                    return get_or_build_with_fallback(ClientPoolSpec::stream(
-                        route, tls, 10, 30_000,
-                    ));
-                }
                 // No manual Accept-Encoding header: with the gzip/brotli/
                 // deflate/zstd features the client advertises and decodes on
                 // its own, by the RESPONSE's Content-Encoding.
@@ -172,28 +172,31 @@ impl HttpClient {
                 Arc::new(builder.build().expect("failed to build HTTP client"))
             })
             .await
+            .clone()
     }
 
     /// Build (once) a direct-connect client with no upstream proxy.
-    pub(super) async fn get_direct_client(&self) -> &Client {
-        &**self
-            .direct_client
+    pub(super) async fn get_direct_client(&self) -> Arc<Client> {
+        if !self.fresh_pool && shared_plain_pool_enabled() {
+            let tls = if self.emulate_chrome {
+                ClientTlsProfile::ChromeDefault
+            } else {
+                ClientTlsProfile::Plain
+            };
+            return get_or_build_with_fallback(
+                ClientPoolSpec::stream(
+                    ClientPoolRoute::Direct {
+                        allow_private_network: self.effective_allow_private_network(),
+                    },
+                    tls,
+                    10,
+                    30_000,
+                )
+                .with_isolation_id(self.cookie_jar.isolation_id()),
+            );
+        }
+        self.direct_client
             .get_or_init(|| async {
-                if !self.fresh_pool && shared_plain_pool_enabled() {
-                    let tls = if self.emulate_chrome {
-                        ClientTlsProfile::ChromeDefault
-                    } else {
-                        ClientTlsProfile::Plain
-                    };
-                    return get_or_build_with_fallback(ClientPoolSpec::stream(
-                        ClientPoolRoute::Direct {
-                            allow_private_network: self.effective_allow_private_network(),
-                        },
-                        tls,
-                        10,
-                        30_000,
-                    ));
-                }
                 Arc::new(
                     attach_proxy_or_ssrf_guard(
                         tuned_builder(self.base_builder()),
@@ -205,6 +208,7 @@ impl HttpClient {
                 )
             })
             .await
+            .clone()
     }
 
     pub(super) async fn get_insecure_client_arc(&self) -> Arc<Client> {
@@ -225,24 +229,6 @@ impl HttpClient {
             .clone()
     }
 
-    pub(super) async fn get_insecure_client(&self) -> &Client {
-        &**self
-            .insecure_client
-            .get_or_init(|| async {
-                let builder = attach_proxy_or_ssrf_guard(
-                    tuned_builder(self.base_builder()).tls_cert_verification(false),
-                    self.proxy_url.as_deref(),
-                    self.effective_allow_private_network(),
-                );
-                Arc::new(
-                    builder
-                        .build()
-                        .expect("failed to build insecure HTTP client"),
-                )
-            })
-            .await
-    }
-
     pub(super) async fn get_insecure_direct_client_arc(&self) -> Arc<Client> {
         self.insecure_direct_client
             .get_or_init(|| async {
@@ -261,34 +247,16 @@ impl HttpClient {
             .clone()
     }
 
-    pub(super) async fn get_insecure_direct_client(&self) -> &Client {
-        &**self
-            .insecure_direct_client
-            .get_or_init(|| async {
-                let builder = attach_proxy_or_ssrf_guard(
-                    tuned_builder(self.base_builder()).tls_cert_verification(false),
-                    None,
-                    self.effective_allow_private_network(),
-                );
-                Arc::new(
-                    builder
-                        .build()
-                        .expect("failed to build insecure direct HTTP client"),
-                )
-            })
-            .await
-    }
-
-    pub(super) async fn get_client_for(&self, url: &Url) -> (&Client, bool) {
+    pub(super) async fn get_client_for(&self, url: &Url) -> (Arc<Client>, bool) {
         let eff_proxy = self.proxy_url_for(url.as_str());
         if self
             .ignore_cert_errors
             .load(std::sync::atomic::Ordering::Relaxed)
         {
             if eff_proxy.is_some() {
-                return (self.get_insecure_client().await, true);
+                return (self.get_insecure_client_arc().await, true);
             }
-            return (self.get_insecure_direct_client().await, false);
+            return (self.get_insecure_direct_client_arc().await, false);
         }
         if eff_proxy.is_some() {
             return (self.get_client().await, true);
@@ -302,7 +270,7 @@ impl HttpClient {
         (self.get_direct_client().await, false)
     }
 
-    pub(super) async fn get_auto_proxy_client(&self, url: &Url) -> Option<&Client> {
+    pub(super) async fn get_auto_proxy_client(&self, url: &Url) -> Option<Arc<Client>> {
         if !diting_env::env_knobs::should_auto_proxy(url.as_str()) {
             return None;
         }
@@ -320,23 +288,21 @@ impl HttpClient {
         self.get_auto_proxy_client_raw().await
     }
 
-    pub(super) async fn get_auto_proxy_client_raw(&self) -> Option<&Client> {
+    pub(super) async fn get_auto_proxy_client_raw(&self) -> Option<Arc<Client>> {
         let proxy = diting_env::env_knobs::proxy_from_env()?;
+        if !self.fresh_pool && shared_plain_pool_enabled() {
+            let tls = if self.emulate_chrome {
+                ClientTlsProfile::ChromeDefault
+            } else {
+                ClientTlsProfile::Plain
+            };
+            return Some(get_or_build_with_fallback(
+                ClientPoolSpec::stream(ClientPoolRoute::Proxied(proxy), tls, 10, 30_000)
+                    .with_isolation_id(self.cookie_jar.isolation_id()),
+            ));
+        }
         self.auto_proxy_client
             .get_or_init(|| async move {
-                if !self.fresh_pool && shared_plain_pool_enabled() {
-                    let tls = if self.emulate_chrome {
-                        ClientTlsProfile::ChromeDefault
-                    } else {
-                        ClientTlsProfile::Plain
-                    };
-                    return Some(get_or_build_with_fallback(ClientPoolSpec::stream(
-                        ClientPoolRoute::Proxied(proxy.clone()),
-                        tls,
-                        10,
-                        30_000,
-                    )));
-                }
                 let Ok(p) = validated_proxy(&proxy) else {
                     tracing::warn!(
                         "auto-proxy URL '{}' is invalid; ignoring",
@@ -352,7 +318,6 @@ impl HttpClient {
                 ))
             })
             .await
-            .as_ref()
-            .map(|a| &**a)
+            .clone()
     }
 }

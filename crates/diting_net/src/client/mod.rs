@@ -174,7 +174,8 @@ pub(crate) fn tuned_builder(builder: diting_wire::ClientBuilder) -> diting_wire:
         .read_timeout(Duration::from_secs(30))
         .connect_timeout(Duration::from_secs(10))
         .pool_idle_timeout(Duration::from_secs(20))
-        .pool_max_idle_per_host(6)
+        .pool_max_idle_per_host(8)
+        .pool_max_size(128)
         .tcp_keepalive(Duration::from_secs(30))
 }
 
@@ -596,14 +597,14 @@ impl HttpClient {
     /// itself) can take one without copying the pool.
     pub async fn request_client(&self, url: &str) -> Client {
         match url::Url::parse(url) {
-            Ok(u) => self.get_client_for(&u).await.0.clone(),
-            Err(_) => self.get_direct_client().await.clone(),
+            Ok(u) => (*self.get_client_for(&u).await.0).clone(),
+            Err(_) => (*self.get_direct_client().await).clone(),
         }
     }
 
     /// Return the direct (non-proxy, `SsrfGuardResolver`-protected) client.
     pub async fn direct_request_client(&self) -> Client {
-        self.get_direct_client().await.clone()
+        (*self.get_direct_client().await).clone()
     }
 
     /// Per-hop SSRF-vetted request client: explicit operator proxies pass
@@ -612,7 +613,7 @@ impl HttpClient {
     /// (or error on `Blocked`) so redirect hops cannot escape SSRF protection.
     pub async fn request_client_vetted(&self, url: &str) -> Result<Client, NetError> {
         let Ok(u) = url::Url::parse(url) else {
-            return Ok(self.get_direct_client().await.clone());
+            return Ok((*self.get_direct_client().await).clone());
         };
         let allow_priv = self.effective_allow_private_network();
         if self.proxy_url_for(url).is_some() {
@@ -626,20 +627,20 @@ impl HttpClient {
                     )));
                 }
             }
-            return Ok(self.get_client_for(&u).await.0.clone());
+            return Ok((*self.get_client_for(&u).await.0).clone());
         }
         if self.proxy_url.is_some() {
             // Explicitly bypassed by `proxy_bypass_list`: go direct (never auto-proxy).
-            return Ok(self.get_client_for(&u).await.0.clone());
+            return Ok((*self.get_client_for(&u).await.0).clone());
         }
         let (client, via_proxy) = self.get_client_for(&u).await;
         if !via_proxy {
-            return Ok(client.clone());
+            return Ok((*client).clone());
         }
         match ssrf::pre_vet_auto_proxy_host(&u, allow_priv).await {
-            ssrf::AutoProxyVet::Allowed => Ok(client.clone()),
+            ssrf::AutoProxyVet::Allowed => Ok((*client).clone()),
             ssrf::AutoProxyVet::Blocked(msg) => Err(NetError::Network(msg)),
-            ssrf::AutoProxyVet::DeferredDns => Ok(self.get_direct_client().await.clone()),
+            ssrf::AutoProxyVet::DeferredDns => Ok((*self.get_direct_client().await).clone()),
         }
     }
 
@@ -662,24 +663,114 @@ impl HttpClient {
     /// the origin; downgrades (https -> http) and non-HTTP(S) schemes send
     /// nothing. Referrer-Policy overrides are not yet plumbed through.
     pub fn navigation_referrer(source: &Url, target: &Url) -> String {
-        if !matches!(source.scheme(), "http" | "https")
-            || !matches!(target.scheme(), "http" | "https")
-            || (source.scheme() == "https" && target.scheme() == "http")
-        {
+        Self::compute_referer_for_policy(
+            "strict-origin-when-cross-origin",
+            source.as_str(),
+            None,
+            target,
+        )
+    }
+
+    /// Parse a comma-separated `Referrer-Policy` header / `<meta>` value and
+    /// return the last valid policy token per W3C Referrer Policy §8.1.
+    pub fn last_valid_referrer_policy_token(value: &str) -> Option<String> {
+        const VALID: &[&str] = &[
+            "no-referrer",
+            "no-referrer-when-downgrade",
+            "origin",
+            "origin-when-cross-origin",
+            "same-origin",
+            "strict-origin",
+            "strict-origin-when-cross-origin",
+            "unsafe-url",
+        ];
+        let mut found = None;
+        for tok in value.split(',') {
+            let t = tok.trim().to_ascii_lowercase();
+            if VALID.contains(&t.as_str()) {
+                found = Some(t);
+            }
+        }
+        found
+    }
+
+    /// Derive the outbound HTTP `Referer` header for a single hop `target`
+    /// under `policy` per W3C Referrer Policy §8.3. Empty `policy` defaults to
+    /// `strict-origin-when-cross-origin`. When `referrer_init == "about:client"`,
+    /// uses `document` (`None` yields `""`, never fabricating a self-Referer).
+    pub fn compute_referer_for_policy(
+        policy: &str,
+        referrer_init: &str,
+        document: Option<&Url>,
+        target: &Url,
+    ) -> String {
+        if !matches!(target.scheme(), "http" | "https") {
             return String::new();
         }
-
-        if source.origin() == target.origin() {
-            let mut sanitized = source.clone();
-            sanitized.set_fragment(None);
-            let _ = sanitized.set_username("");
-            let _ = sanitized.set_password(None);
-            return sanitized.to_string();
+        let referrer = if referrer_init.is_empty() || referrer_init == "no-referrer" {
+            return String::new();
+        } else if referrer_init == "about:client" {
+            match document {
+                Some(doc) if matches!(doc.scheme(), "http" | "https") => doc.clone(),
+                _ => return String::new(),
+            }
+        } else {
+            match Url::parse(referrer_init) {
+                Ok(u) if matches!(u.scheme(), "http" | "https") => u,
+                _ => return String::new(),
+            }
+        };
+        let full = |u: &Url| -> String {
+            let mut u = u.clone();
+            u.set_fragment(None);
+            let _ = u.set_username("");
+            let _ = u.set_password(None);
+            u.to_string()
+        };
+        let origin = format!("{}/", referrer.origin().ascii_serialization());
+        let same_origin = referrer.origin() == target.origin();
+        let downgrade = referrer.scheme() == "https" && target.scheme() != "https";
+        let policy = if policy.is_empty() {
+            "strict-origin-when-cross-origin"
+        } else {
+            policy
+        };
+        match policy {
+            "no-referrer" => String::new(),
+            "unsafe-url" => full(&referrer),
+            "origin" => origin,
+            "same-origin" => {
+                if same_origin {
+                    full(&referrer)
+                } else {
+                    String::new()
+                }
+            }
+            "strict-origin" => {
+                if downgrade {
+                    String::new()
+                } else {
+                    origin
+                }
+            }
+            "no-referrer-when-downgrade" => {
+                if downgrade {
+                    String::new()
+                } else {
+                    full(&referrer)
+                }
+            }
+            "origin-when-cross-origin" | "strict-origin-when-cross-origin" => {
+                if same_origin {
+                    full(&referrer)
+                } else if downgrade && policy == "strict-origin-when-cross-origin" {
+                    String::new()
+                } else {
+                    origin
+                }
+            }
+            _ => String::new(),
         }
-
-        let mut origin = source.origin().ascii_serialization();
-        origin.push('/');
-        origin
     }
 
     /// Page-subresource fetch (render-time img/media prefetch): a plain GET
@@ -765,6 +856,30 @@ impl HttpClient {
         spec.request_headers = override_headers;
         spec.callbacks = callbacks;
         spec.referrer = referrer;
+        spec.initiator_override = initiator;
+        self.execute_fetch_pipeline(spec).await.map(|(r, _, _)| r)
+    }
+
+    /// Like [`fetch_with_headers_and_initiator`], with a first-class W3C
+    /// `referrer_policy` recomputed on **every** redirect hop against each
+    /// hop's `current_url` (preventing cross-origin redirect and HTTPS→HTTP
+    /// downgrade `Referer` leaks).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fetch_with_referrer_policy(
+        &self,
+        url: &Url,
+        override_headers: Option<&HashMap<String, String>>,
+        callbacks: Option<&CallbackRegistry>,
+        resource_type: ResourceType,
+        referrer: Option<&str>,
+        referrer_policy: Option<&str>,
+        initiator: Option<&str>,
+    ) -> Result<Response, NetError> {
+        let mut spec = transport::FetchPipelineSpec::standard(Method::GET, url, resource_type);
+        spec.request_headers = override_headers;
+        spec.callbacks = callbacks;
+        spec.referrer = referrer;
+        spec.referrer_policy = referrer_policy;
         spec.initiator_override = initiator;
         self.execute_fetch_pipeline(spec).await.map(|(r, _, _)| r)
     }
@@ -1016,5 +1131,123 @@ mod memory_cache_tests {
                 "expected SSRF guard fail-closed error, got: {msg}"
             );
         });
+    }
+
+    #[test]
+    fn compute_referer_for_policy_strips_cross_origin_and_downgrade() {
+        let src = "https://app.example/reset?token=SECRET#frag";
+        let same = Url::parse("https://app.example/script.js").unwrap();
+        let xorig = Url::parse("https://cdn.other.test/a.js").unwrap();
+        let http_downgrade = Url::parse("http://app.example/script.js").unwrap();
+
+        assert_eq!(
+            HttpClient::compute_referer_for_policy(
+                "strict-origin-when-cross-origin",
+                src,
+                None,
+                &same,
+            ),
+            "https://app.example/reset?token=SECRET"
+        );
+        assert_eq!(
+            HttpClient::compute_referer_for_policy(
+                "strict-origin-when-cross-origin",
+                src,
+                None,
+                &xorig,
+            ),
+            "https://app.example/"
+        );
+        assert_eq!(
+            HttpClient::compute_referer_for_policy(
+                "strict-origin-when-cross-origin",
+                src,
+                None,
+                &http_downgrade,
+            ),
+            "",
+            "HTTPS -> HTTP downgrade must strip Referer"
+        );
+        assert_eq!(
+            HttpClient::compute_referer_for_policy("no-referrer", src, None, &same),
+            ""
+        );
+        assert_eq!(
+            HttpClient::compute_referer_for_policy(
+                "strict-origin-when-cross-origin",
+                "about:client",
+                None,
+                &same,
+            ),
+            "",
+            "about:client without document must never fabricate a self-Referer"
+        );
+        assert_eq!(
+            HttpClient::last_valid_referrer_policy_token("no-referrer, invalid-token, origin")
+                .as_deref(),
+            Some("origin")
+        );
+    }
+
+    #[tokio::test]
+    async fn redirect_recomputes_referer_and_honors_3xx_referrer_policy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen_referers = Arc::new(std::sync::Mutex::new(Vec::<Option<String>>::new()));
+        let seen_clone = Arc::clone(&seen_referers);
+
+        let srv = tokio::spawn(async move {
+            for hop in 0..2 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let referer = req.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("referer")
+                        .then(|| v.trim().to_string())
+                });
+                seen_clone.lock().unwrap().push(referer);
+                let resp = if hop == 0 {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/final\r\nReferrer-Policy: no-referrer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                        .to_string()
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = HttpClient::with_full_options(Arc::new(CookieJar::new()), None, true);
+        let url = Url::parse(&format!("http://127.0.0.1:{port}/start")).unwrap();
+        let src = format!("http://127.0.0.1:{port}/page?secret=1");
+        let resp = client
+            .fetch_with_referrer_policy(
+                &url,
+                None,
+                None,
+                ResourceType::Script,
+                Some(&src),
+                Some("strict-origin-when-cross-origin"),
+                None,
+            )
+            .await
+            .expect("redirect fetch must succeed");
+        assert_eq!(resp.status, 200);
+        let _ = srv.await;
+
+        let seen = seen_referers.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].as_deref(), Some(src.as_str()));
+        assert_eq!(
+            seen[1], None,
+            "302 Referrer-Policy: no-referrer must suppress Referer on redirected hop"
+        );
     }
 }

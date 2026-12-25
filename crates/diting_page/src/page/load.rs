@@ -51,21 +51,19 @@ impl SubresourceTransport {
         initiator: Option<&str>,
         fire_observers: bool,
     ) -> Result<Response, NetError> {
-        let base_doc = doc_url.unwrap_or(parsed);
-        let ref_init = raw_referrer.unwrap_or("about:client");
-        let computed = diting_js::ops::fetch_referer(referrer_policy, ref_init, base_doc, parsed);
-        let mut hdrs = std::collections::HashMap::new();
-        if !computed.is_empty() {
-            hdrs.insert("referer".to_string(), computed);
-        }
-        let extra = (!hdrs.is_empty()).then_some(hdrs);
+        let ref_source = match raw_referrer {
+            Some("") | Some("no-referrer") => None,
+            Some("about:client") | None => doc_url.map(Url::as_str),
+            Some(r) => Some(r),
+        };
         self.client
-            .fetch_with_headers_and_initiator(
+            .fetch_with_referrer_policy(
                 parsed,
-                extra.as_ref(),
+                None,
                 fire_observers.then_some(self.callbacks.as_ref()),
                 resource_type,
-                None,
+                ref_source,
+                Some(referrer_policy),
                 initiator,
             )
             .await

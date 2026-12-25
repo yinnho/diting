@@ -13,13 +13,15 @@
 //! - [`flush_idle_pools`] and [`flush_runtime_pools`] tear down every pooled
 //!   client across stealth, plain, JS fetch, and search in one place.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use diting_wire::redirect::Policy;
+use diting_wire::tls::session::{Key as TlsSessionKey, TlsSession, TlsSessionCache};
+use diting_wire::tls::TlsVersion;
 use diting_wire::Client;
 
 /// Route dimension of a pooled wire client: proxied vs direct with SSRF posture.
@@ -63,6 +65,11 @@ pub struct ClientPoolSpec {
     pub tls: ClientTlsProfile,
     pub timeouts: ClientTimeouts,
     pub tls_verify: bool,
+    /// BrowserContext / session isolation partition key (`0` = stateless
+    /// process-wide callers like `/search` and `robots.txt`; non-zero =
+    /// `CookieJar::isolation_id()` so distinct contexts never share TCP/H2
+    /// connections or TLS session tickets).
+    pub isolation_id: u64,
 }
 
 impl ClientPoolSpec {
@@ -80,6 +87,7 @@ impl ClientPoolSpec {
                 read_ms,
             },
             tls_verify: true,
+            isolation_id: 0,
         }
     }
 
@@ -89,7 +97,13 @@ impl ClientPoolSpec {
             tls,
             timeouts: ClientTimeouts::Total { total_secs },
             tls_verify: true,
+            isolation_id: 0,
         }
+    }
+
+    pub fn with_isolation_id(mut self, isolation_id: u64) -> Self {
+        self.isolation_id = isolation_id;
+        self
     }
 }
 
@@ -163,14 +177,90 @@ const MAX_POOLED_CLIENTS: usize = 128;
 static CLIENT_POOL: LazyLock<Mutex<ClientPoolCache>> =
     LazyLock::new(|| Mutex::new(ClientPoolCache::new()));
 
-/// Shared TLS session ticket cache across pooled clients (64 tickets per host
-/// instead of the default private 8-entry cache per Client, enabling 1-RTT TLS
-/// resumption across Tier 1/2, redirects, and multi-origin pages).
-static SHARED_TLS_SESSION_CACHE: LazyLock<Arc<diting_wire::tls::session::LruTlsSessionCache>> =
-    LazyLock::new(|| Arc::new(diting_wire::tls::session::LruTlsSessionCache::new(64)));
+/// Per-`Client` bounded TLS session cache: limits BOTH tickets per host AND
+/// total cached hosts so long-running crawlers cannot leak BoringSSL
+/// `SSL_SESSION` structs unboundedly, while keeping sessions strictly
+/// partitioned per pooled client `(isolation_id, route, tls_profile,
+/// tls_verify, ssl_cert_file, ssl_cert_dir, runtime_id)` and freeing them
+/// completely when `flush_idle_pools()` drops the owning `Client`.
+struct BoundedTlsSessionCache {
+    inner: Mutex<BoundedTlsInner>,
+    per_host_cap: usize,
+    max_hosts: usize,
+}
 
-/// Whether plain `HttpClient` wire legs route through the process-global pool
-/// (default `true`; opt out with `DITING_SHARED_POOL=0`).
+struct BoundedTlsInner {
+    hosts: HashMap<TlsSessionKey, (VecDeque<TlsSession>, u64)>,
+    clock: u64,
+}
+
+impl BoundedTlsSessionCache {
+    fn new(per_host_cap: usize, max_hosts: usize) -> Self {
+        Self {
+            inner: Mutex::new(BoundedTlsInner {
+                hosts: HashMap::new(),
+                clock: 0,
+            }),
+            per_host_cap: per_host_cap.max(1),
+            max_hosts: max_hosts.max(1),
+        }
+    }
+}
+
+impl TlsSessionCache for BoundedTlsSessionCache {
+    fn put(&self, key: TlsSessionKey, session: TlsSession) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.clock = inner.clock.wrapping_add(1);
+        let tick = inner.clock;
+        if !inner.hosts.contains_key(&key) && inner.hosts.len() >= self.max_hosts {
+            if let Some(evict) = inner
+                .hosts
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                inner.hosts.remove(&evict);
+            }
+        }
+        let (queue, last_used) = inner
+            .hosts
+            .entry(key)
+            .or_insert_with(|| (VecDeque::new(), tick));
+        *last_used = tick;
+        while queue.len() >= self.per_host_cap {
+            queue.pop_front();
+        }
+        queue.push_back(session);
+    }
+
+    fn pop(&self, key: &TlsSessionKey) -> Option<TlsSession> {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.clock = inner.clock.wrapping_add(1);
+        let tick = inner.clock;
+        let (session, remove_empty) = {
+            let (queue, last_used) = inner.hosts.get_mut(key)?;
+            *last_used = tick;
+            let front = queue.front()?.clone();
+            // RFC 8446 §C.4: TLS 1.3 tickets are single-use to prevent tracking
+            // correlation across concurrent handshakes; TLS 1.2 sessions remain
+            // reusable until evicted.
+            if front.protocol_version() == TlsVersion::TLS_1_3 {
+                let s = queue.pop_front()?;
+                (s, queue.is_empty())
+            } else {
+                (front, false)
+            }
+        };
+        if remove_empty {
+            inner.hosts.remove(key);
+        }
+        Some(session)
+    }
+}
+
+/// Whether plain `HttpClient` wire legs route through the unified pool
+/// (default `true`, partitioned by `CookieJar::isolation_id()`; opt out with
+/// `DITING_SHARED_POOL=0`).
 pub fn shared_plain_pool_enabled() -> bool {
     diting_env::env_knobs::parse_env_bool(std::env::var("DITING_SHARED_POOL").ok().as_deref(), true)
 }
@@ -224,10 +314,18 @@ fn build_client_inner(
                 .ignore_invalid_headers_in_responses(true)
                 .build(),
         )
-        .pool_idle_timeout(Duration::from_secs(60))
-        .pool_max_idle_per_host(12)
-        .tcp_keepalive(Duration::from_secs(30))
-        .tls_session_cache(Arc::clone(&*SHARED_TLS_SESSION_CACHE));
+        .pool_idle_timeout(Duration::from_secs(20))
+        .pool_max_idle_per_host(8)
+        .pool_max_size(128)
+        .tcp_keepalive(Duration::from_secs(30));
+
+    // Attach a bounded per-Client TLS session cache ONLY when certificate
+    // verification is enabled so unverified sessions can never be resumed via
+    // PSK and tickets stay partitioned by `(isolation_id, route, tls_profile,
+    // CA roots, runtime_id)`.
+    if spec.tls_verify {
+        builder = builder.tls_session_cache(Arc::new(BoundedTlsSessionCache::new(16, 256)));
+    }
 
     builder = match spec.timeouts {
         ClientTimeouts::Stream {
@@ -427,5 +525,40 @@ mod tests {
         assert_eq!(count_matching(|k| k.spec == spec), 1);
         crate::flush_runtime_pools(id2);
         assert_eq!(count_matching(|k| k.spec == spec), 0);
+    }
+
+    #[test]
+    fn distinct_isolation_ids_partition_client_pool() {
+        let _guard = crate::POOL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::flush_idle_pools();
+        let jar1 = crate::CookieJar::new();
+        let jar2 = crate::CookieJar::new();
+        assert_ne!(jar1.isolation_id(), 0);
+        assert_ne!(jar1.isolation_id(), jar2.isolation_id());
+
+        let base = ClientPoolSpec::stream(
+            ClientPoolRoute::Direct {
+                allow_private_network: false,
+            },
+            ClientTlsProfile::ChromeDefault,
+            10,
+            30_000,
+        );
+        let s1 = base.clone().with_isolation_id(jar1.isolation_id());
+        let s2 = base.with_isolation_id(jar2.isolation_id());
+
+        let c1a = get_or_build_strict(s1.clone()).expect("ctx 1 builds");
+        let c1b = get_or_build_strict(s1.clone()).expect("ctx 1 reuses");
+        let c2 = get_or_build_strict(s2.clone()).expect("ctx 2 builds");
+        assert!(Arc::ptr_eq(&c1a, &c1b));
+        assert!(
+            !Arc::ptr_eq(&c1a, &c2),
+            "separate BrowserContexts must not share pooled Client or TLS ticket cache"
+        );
+        assert_eq!(count_matching(|k| k.spec == s1 || k.spec == s2), 2);
+        crate::flush_idle_pools();
+        assert_eq!(count_matching(|k| k.spec == s1 || k.spec == s2), 0);
     }
 }

@@ -401,23 +401,47 @@ impl Page {
             .header("referrer-policy")
             .and_then(diting_js::ops::last_valid_referrer_token);
         let mut meta_ref_policy: Option<String> = None;
-        for nid in dom.query_selector_all("meta[name]").unwrap_or_default() {
-            let meta_tok = dom.with_node(nid, |n| {
-                if n.get_attribute("name")
-                    .is_some_and(|v| v.eq_ignore_ascii_case("referrer"))
-                {
-                    n.get_attribute("content")
-                        .and_then(diting_js::ops::last_valid_referrer_token)
-                } else {
-                    None
+        let mut seen_script_or_link = false;
+        let mut late_meta_referrer = false;
+        for nid in dom
+            .query_selector_all("meta[name],script,link[href]")
+            .unwrap_or_default()
+        {
+            let info = dom.with_node(nid, |n| {
+                let el = n.as_element()?;
+                let is_html = el.ns.as_str() == "http://www.w3.org/1999/xhtml";
+                let local = el.local.as_str();
+                if local == "meta" {
+                    if is_html
+                        && n.get_attribute("name")
+                            .is_some_and(|v| v.eq_ignore_ascii_case("referrer"))
+                    {
+                        return Some((
+                            true,
+                            n.get_attribute("content")
+                                .and_then(diting_js::ops::last_valid_referrer_token),
+                        ));
+                    }
+                    return None;
                 }
+                Some((false, None))
             });
-            if let Some(Some(tok)) = meta_tok {
-                meta_ref_policy = Some(tok);
+            match info {
+                Some(Some((true, Some(tok)))) => {
+                    if seen_script_or_link {
+                        late_meta_referrer = true;
+                    }
+                    meta_ref_policy = Some(tok);
+                }
+                Some(Some((false, _))) => {
+                    seen_script_or_link = true;
+                }
+                _ => {}
             }
         }
         let doc_referrer_policy = meta_ref_policy.or(header_ref_policy).unwrap_or_default();
-        let has_custom_per_el_referrer_or_base = sheet_base != response.url
+        let has_custom_per_el_referrer_or_base = late_meta_referrer
+            || sheet_base != response.url
             || dom
                 .query_selector_all("script[referrerpolicy],link[referrerpolicy]")
                 .unwrap_or_default()

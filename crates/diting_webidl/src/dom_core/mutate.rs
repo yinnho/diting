@@ -1305,7 +1305,7 @@ pub(crate) fn append_fragment_bulk(
     let frag_id = NodeId::new(frag as u32);
     let (parent_conn, kids, promote_nids, has_named) = {
         let view = dom.read_view();
-        if view.has_shadow_roots() {
+        if view.has_shadow_roots() || view.has_template_hosts() {
             return None;
         }
         let pnode = view.get(parent_id)?;
@@ -1394,6 +1394,7 @@ pub(crate) fn append_fragment_bulk(
                             | "base"
                             | "details"
                             | "input"
+                            | "template"
                     ) || local.contains('-')
                     {
                         return None;

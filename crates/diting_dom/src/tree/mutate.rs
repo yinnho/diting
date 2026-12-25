@@ -618,7 +618,7 @@ impl DomTree {
         }
         let mut inner = self.inner.borrow_mut();
         if !inner.shadow_roots.is_empty()
-            || inner.template_hosts_by_contents.contains_key(&child_id)
+            || !inner.template_hosts_by_contents.is_empty()
             || inner.generations.get(parent_id.index()).copied() != Some(parent_id.generation())
             || inner.generations.get(child_id.index()).copied() != Some(child_id.generation())
         {
@@ -761,7 +761,9 @@ impl DomTree {
             return false;
         }
         let mut inner = self.inner.borrow_mut();
-        if inner.generations.get(parent_id.index()).copied() != Some(parent_id.generation())
+        if !inner.shadow_roots.is_empty()
+            || !inner.template_hosts_by_contents.is_empty()
+            || inner.generations.get(parent_id.index()).copied() != Some(parent_id.generation())
             || inner.generations.get(frag_id.index()).copied() != Some(frag_id.generation())
         {
             return false;

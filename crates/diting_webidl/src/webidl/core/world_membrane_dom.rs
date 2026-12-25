@@ -78,7 +78,7 @@ fn maybe_wrap_dom_value_depth<'s>(
     let Some(obj) = as_obj(unwrapped) else {
         return unwrapped;
     };
-    if let Some(cached) = cached_wrapper(scope, w, obj) {
+    if let Some(cached) = cached_wrapper(scope, ms, w, obj) {
         return cached;
     }
     if idx_obj(scope, w, W_REAL_DOC).is_some_and(|rd| rd.strict_equals(obj.into())) {
@@ -523,7 +523,7 @@ fn wrap_collection_common<'s>(
     real_col: Local<'s, v8::Object>,
     is_html_col: bool,
 ) -> Local<'s, v8::Value> {
-    if let Some(cached) = cached_wrapper(scope, w, real_col) {
+    if let Some(cached) = cached_wrapper(scope, ms, w, real_col) {
         return cached;
     }
     let raw = super::super::dispatch::unwrap_platform_proxy(scope, real_col).unwrap_or(real_col);
@@ -584,7 +584,7 @@ pub(super) fn wrap_html_all_proxy<'s>(
     w: Local<'s, v8::Array>,
     real_all: Local<'s, v8::Object>,
 ) -> Local<'s, v8::Value> {
-    if let Some(cached) = cached_wrapper(scope, w, real_all) {
+    if let Some(cached) = cached_wrapper(scope, ms, w, real_all) {
         return cached;
     }
     let raw = super::super::dispatch::unwrap_platform_proxy(scope, real_all).unwrap_or(real_all);
@@ -764,7 +764,7 @@ pub(super) fn wrap_dom_listener<'s>(
     if listener.is_null_or_undefined() || (!listener.is_function() && !listener.is_object()) {
         return listener;
     }
-    if let Some(existing) = wm_get(scope, fn_wraps, listener).filter(|v| !v.is_undefined()) {
+    if let Some(existing) = wm_get(scope, ms, fn_wraps, listener).filter(|v| !v.is_undefined()) {
         return existing;
     }
     let lctx = v8::Array::new_with_elements(scope, &[ms.into(), w.into(), listener, recv_proxy]);
@@ -772,19 +772,20 @@ pub(super) fn wrap_dom_listener<'s>(
         return listener;
     };
     def_orig_listener(scope, wf, listener);
-    wm_set(scope, fn_wraps, listener, wf.into());
+    wm_set(scope, ms, fn_wraps, listener, wf.into());
     wf.into()
 }
 
 pub(super) fn lookup_dom_listener<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    ms: Local<'_, v8::Array>,
     fn_wraps: Local<'_, v8::Object>,
     listener: Local<'s, v8::Value>,
 ) -> Local<'s, v8::Value> {
     if listener.is_null_or_undefined() || (!listener.is_function() && !listener.is_object()) {
         return listener;
     }
-    wm_get(scope, fn_wraps, listener)
+    wm_get(scope, ms, fn_wraps, listener)
         .filter(|v| !v.is_undefined())
         .unwrap_or(listener)
 }
@@ -1008,7 +1009,7 @@ webidl_cb!(pub(super) fn cb_iso_win_et(scope, args, mut rv) -> Option<()> {
         }
         1 => {
             if let Some(l) = call_args.get(1).copied() {
-                call_args[1] = lookup_dom_listener(scope, fn_wraps, l);
+                call_args[1] = lookup_dom_listener(scope, ms, fn_wraps, l);
             }
             call_slot_rv(scope, ms, MS_ORIG_ET_REM, host_win, &call_args, &mut rv);
         }

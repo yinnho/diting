@@ -36,6 +36,12 @@ pub fn resolve_referrer_policy_from(gs: &JsState, dom: &DomTree) -> String {
     }
     for nid in dom.query_selector_all("meta").unwrap_or_default() {
         let Some(n) = dom.get_node(nid) else { continue };
+        let is_html_meta = n
+            .as_element()
+            .is_some_and(|e| e.ns.as_str() == "http://www.w3.org/1999/xhtml");
+        if !is_html_meta {
+            continue;
+        }
         let is_referrer_meta = n
             .get_attribute("name")
             .map(|v| v.eq_ignore_ascii_case("referrer"))
@@ -74,66 +80,10 @@ pub(crate) fn resolve_document_referrer_policy(state: &OpState) -> String {
 /// established (Chrome serializes without it; servers parse the header as a
 /// URL either way).
 pub fn fetch_referer(policy: &str, referrer_init: &str, document: &Url, target: &Url) -> String {
-    let referrer = if referrer_init.is_empty() || referrer_init == "no-referrer" {
-        return String::new();
-    } else if referrer_init == "about:client" {
-        document.clone()
-    } else {
-        match Url::parse(referrer_init) {
-            Ok(u) if matches!(u.scheme(), "http" | "https") => u,
-            _ => return String::new(),
-        }
-    };
-    let full = |u: &Url| -> String {
-        let mut u = u.clone();
-        u.set_fragment(None);
-        let _ = u.set_username("");
-        let _ = u.set_password(None);
-        u.to_string()
-    };
-    let origin = format!("{}/", referrer.origin().ascii_serialization());
-    let same_origin = referrer.origin() == target.origin();
-    let downgrade = referrer.scheme() == "https" && target.scheme() != "https";
-    let policy = if policy.is_empty() {
-        "strict-origin-when-cross-origin"
-    } else {
-        policy
-    };
-    match policy {
-        "no-referrer" => String::new(),
-        "unsafe-url" => full(&referrer),
-        "origin" => origin,
-        "same-origin" => {
-            if same_origin {
-                full(&referrer)
-            } else {
-                String::new()
-            }
-        }
-        "strict-origin" => {
-            if downgrade {
-                String::new()
-            } else {
-                origin
-            }
-        }
-        "no-referrer-when-downgrade" => {
-            if downgrade {
-                String::new()
-            } else {
-                full(&referrer)
-            }
-        }
-        "origin-when-cross-origin" | "strict-origin-when-cross-origin" => {
-            if same_origin {
-                full(&referrer)
-            } else if downgrade && policy == "strict-origin-when-cross-origin" {
-                String::new()
-            } else {
-                origin
-            }
-        }
-        // JS validates the token; an unreachable value must not leak a URL.
-        _ => String::new(),
-    }
+    diting_net::HttpClient::compute_referer_for_policy(
+        policy,
+        referrer_init,
+        Some(document),
+        target,
+    )
 }

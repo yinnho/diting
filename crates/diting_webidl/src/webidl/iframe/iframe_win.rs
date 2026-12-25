@@ -270,6 +270,7 @@ webidl_cb!(fn cb_iframe_win_on_set(scope, args) {
 });
 
 webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
+    crate::dom_wrapper::mark_child_iframes_present(scope);
     let this = args.this();
 
     let doc = args.get(0);

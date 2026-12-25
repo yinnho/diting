@@ -404,24 +404,15 @@ mod pool_tests {
             allow_private_network: true,
         };
 
-        let c1 = StealthHttpClient::with_proxy_and_emulation(
-            Arc::new(CookieJar::new()),
-            None,
-            Some(os),
-            emu,
-        );
-        let c2 = StealthHttpClient::with_proxy_and_emulation(
-            Arc::new(CookieJar::new()),
-            None,
-            Some(os),
-            emu,
-        );
+        let jar = Arc::new(CookieJar::new());
+        let c1 = StealthHttpClient::with_proxy_and_emulation(Arc::clone(&jar), None, Some(os), emu);
+        let c2 = StealthHttpClient::with_proxy_and_emulation(Arc::clone(&jar), None, Some(os), emu);
         let _ = c1.resolve_direct_client();
         let _ = c2.resolve_direct_client();
         assert_eq!(
             pool_count_for(&route_strict, os, emu),
             1,
-            "two pooled sessions with identical profile must reuse one pool entry"
+            "two pooled clients in the same BrowserContext must reuse one pool entry"
         );
         assert_eq!(
             pool_count_for(&route_priv, os, emu),
@@ -429,10 +420,23 @@ mod pool_tests {
             "strict sessions must not populate allow_private_network=true slot"
         );
 
+        let c_other_ctx = StealthHttpClient::with_proxy_and_emulation(
+            Arc::new(CookieJar::new()),
+            None,
+            Some(os),
+            emu,
+        );
+        let _ = c_other_ctx.resolve_direct_client();
+        assert_eq!(
+            pool_count_for(&route_strict, os, emu),
+            2,
+            "distinct CookieJar contexts must isolate connection & TLS ticket pools"
+        );
+
         c2.allow_private_network.store(true, Ordering::Relaxed);
         let _ = c2.resolve_direct_client();
         assert_eq!(pool_count_for(&route_priv, os, emu), 1);
-        assert_eq!(pool_count_for(&route_strict, os, emu), 1);
+        assert_eq!(pool_count_for(&route_strict, os, emu), 2);
 
         let fresh_os = diting_profiles::Platform::Android;
         let fresh_emu = diting_profiles::Profile::Safari17_5;
@@ -479,12 +483,8 @@ mod pool_tests {
         };
         let url = Url::parse(&format!("http://127.0.0.1:{port}/ping")).unwrap();
 
-        let c1 = StealthHttpClient::with_proxy_and_emulation(
-            Arc::new(CookieJar::new()),
-            None,
-            Some(os),
-            emu,
-        );
+        let jar = Arc::new(CookieJar::new());
+        let c1 = StealthHttpClient::with_proxy_and_emulation(Arc::clone(&jar), None, Some(os), emu);
         c1.allow_private_network.store(true, Ordering::Relaxed);
         let r1 = c1.fetch(&url).await.expect("initial direct fetch");
         assert_eq!(r1.status, 200);
@@ -503,17 +503,24 @@ mod pool_tests {
         assert_eq!(r2.body, b"ok");
         assert_eq!(pool_count_for(&route_priv, os, emu), 1);
 
-        let c2 = StealthHttpClient::with_proxy_and_emulation(
+        let c2 = StealthHttpClient::with_proxy_and_emulation(Arc::clone(&jar), None, Some(os), emu);
+        c2.allow_private_network.store(true, Ordering::Relaxed);
+        let r3 = c2.fetch(&url).await.expect("same-context direct fetch");
+        assert_eq!(r3.status, 200);
+        assert_eq!(r3.body, b"ok");
+        assert_eq!(pool_count_for(&route_priv, os, emu), 1);
+
+        let c3 = StealthHttpClient::with_proxy_and_emulation(
             Arc::new(CookieJar::new()),
             None,
             Some(os),
             emu,
         );
-        c2.allow_private_network.store(true, Ordering::Relaxed);
-        let r3 = c2.fetch(&url).await.expect("second session direct fetch");
-        assert_eq!(r3.status, 200);
-        assert_eq!(r3.body, b"ok");
-        assert_eq!(pool_count_for(&route_priv, os, emu), 1);
+        c3.allow_private_network.store(true, Ordering::Relaxed);
+        let r4 = c3.fetch(&url).await.expect("other-context direct fetch");
+        assert_eq!(r4.status, 200);
+        assert_eq!(r4.body, b"ok");
+        assert_eq!(pool_count_for(&route_priv, os, emu), 2);
 
         server.abort();
     }
@@ -542,9 +549,10 @@ mod pool_tests {
         let id2 = rt2.handle().id();
         assert_ne!(id1, id2);
 
+        let shared_jar = Arc::new(CookieJar::new());
         rt1.block_on(async {
             let c1 = StealthHttpClient::with_proxy_and_emulation(
-                Arc::new(CookieJar::new()),
+                Arc::clone(&shared_jar),
                 None,
                 Some(os),
                 emu,
@@ -552,7 +560,7 @@ mod pool_tests {
             c1.allow_private_network.store(true, Ordering::Relaxed);
             let _ = c1.resolve_direct_client();
             let c1b = StealthHttpClient::with_proxy_and_emulation(
-                Arc::new(CookieJar::new()),
+                Arc::clone(&shared_jar),
                 None,
                 Some(os),
                 emu,
@@ -564,7 +572,7 @@ mod pool_tests {
 
         rt2.block_on(async {
             let c2 = StealthHttpClient::with_proxy_and_emulation(
-                Arc::new(CookieJar::new()),
+                Arc::clone(&shared_jar),
                 None,
                 Some(os),
                 emu,

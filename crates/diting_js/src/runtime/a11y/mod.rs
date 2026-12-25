@@ -256,6 +256,7 @@ struct AxBuilder<'s> {
     frame_id: String,
     depth_limit: Option<i64>,
     seen: Local<'s, v8::Set>,
+    label_cache: Local<'s, v8::Map>,
     nodes: Vec<Value>,
 }
 
@@ -546,8 +547,15 @@ impl<'s> AxBuilder<'s> {
             return vec![nid];
         }
 
-        let (nm_val, nm_src) =
-            compute_accessible_name(scope, self.global, self.doc, node, &role, cv_hidden);
+        let (nm_val, nm_src) = compute_accessible_name(
+            scope,
+            self.global,
+            self.doc,
+            node,
+            &role,
+            cv_hidden,
+            Some(self.label_cache),
+        );
         if !nm_val.is_empty()
             || matches!(
                 role.as_str(),
@@ -868,6 +876,7 @@ impl JsRuntime {
                     .and_then(|d| get_prop(tc, d, "id"))
                     .and_then(|v| Local::<v8::Function>::try_from(v).ok());
                 let seen = v8::Set::new(tc);
+                let label_cache = v8::Map::new(tc);
                 let mut builder = AxBuilder {
                     global,
                     doc: target_doc,
@@ -883,10 +892,10 @@ impl JsRuntime {
                     frame_id: req.frame_id.clone(),
                     depth_limit,
                     seen,
+                    label_cache,
                     nodes: Vec::new(),
                 };
                 builder.build_node(tc, root_node, None, 0, anc);
-                accname::clear_label_for_cache(tc, target_doc);
                 let dom_next = builder.final_dom_next(tc);
                 if tc.has_caught() {
                     tc.reset();

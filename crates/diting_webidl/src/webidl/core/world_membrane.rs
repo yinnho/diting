@@ -101,7 +101,9 @@ const MS_CLEAN_PROTOS: u32 = 49;
 const MS_ORIG_DOC_LOC_GET: u32 = 50;
 const MS_ORIG_DOC_LOC_SET: u32 = 51;
 const MS_ORIG_MO_CTOR: u32 = 52;
-const MS_LEN: u32 = 53;
+const MS_WM_GET: u32 = 53;
+const MS_WM_SET: u32 = 54;
+const MS_LEN: u32 = 55;
 
 // Per-world state (`w`) V8 Array slot layout.
 const W_ID: u32 = 0;
@@ -562,7 +564,7 @@ fn find_proto_desc<'s>(
         let pv = cur?;
         let po = as_obj(pv)?;
         if let Some(cp) = clean_protos {
-            if let Some(cmap) = wm_get(scope, cp, po.into()).and_then(as_obj) {
+            if let Some(cmap) = wm_get(scope, ms, cp, po.into()).and_then(as_obj) {
                 if has_own(scope, cmap, prop) {
                     if let Some(d) = cmap.get(scope, prop).and_then(as_obj) {
                         return Some(d);
@@ -580,28 +582,31 @@ fn find_proto_desc<'s>(
     None
 }
 
-// Whitelisted WeakMap helpers strictly for cross-world bidirectional weak
+// Primordial WeakMap helpers strictly for cross-world bidirectional weak
 // membrane mapping (keyed by arbitrary author JS objects/Proxies across
-// isolated worlds).
+// isolated worlds). Always invokes the bootstrap-snapshotted
+// `WeakMap.prototype.{get,set}` from `ms` rather than live property lookup
+// on `WeakMap.prototype`, preventing page scripts from intercepting or
+// escalating privilege via `WeakMap.prototype.{get,set}` overrides.
 fn wm_get<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    ms: Local<'_, v8::Array>,
     wm: Local<'_, v8::Object>,
     key: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
-    let gk = super::v8_util::istr(scope, b"get");
-    let gfn = as_fn(wm.get(scope, gk.into())?)?;
+    let gfn = idx_fn(scope, ms, MS_WM_GET)?;
     v8::tc_scope!(let tc, scope);
     gfn.call(tc, wm.into(), &[key])
 }
 
 fn wm_set(
     scope: &mut v8::PinScope<'_, '_>,
+    ms: Local<'_, v8::Array>,
     wm: Local<'_, v8::Object>,
     key: Local<'_, v8::Value>,
     val: Local<'_, v8::Value>,
 ) {
-    let sk = super::v8_util::istr(scope, b"set");
-    if let Some(sfn) = wm.get(scope, sk.into()).and_then(as_fn) {
+    if let Some(sfn) = idx_fn(scope, ms, MS_WM_SET) {
         v8::tc_scope!(let tc, scope);
         let _ = sfn.call(tc, wm.into(), &[key, val]);
     }
@@ -614,7 +619,7 @@ fn unwrap_val<'s>(
 ) -> Local<'s, v8::Value> {
     if val.is_object() {
         if let Some(um) = idx_obj(scope, ms, MS_UNWRAP_MAP) {
-            if let Some(real) = wm_get(scope, um, val).filter(|v| !v.is_undefined()) {
+            if let Some(real) = wm_get(scope, ms, um, val).filter(|v| !v.is_undefined()) {
                 return real;
             }
         }
@@ -624,11 +629,12 @@ fn unwrap_val<'s>(
 
 fn cached_wrapper<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    ms: Local<'_, v8::Array>,
     w: Local<'_, v8::Array>,
     real_obj: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Value>> {
     let wm = idx_obj(scope, w, W_WRAPPERS)?;
-    wm_get(scope, wm, real_obj.into()).filter(|v| !v.is_undefined())
+    wm_get(scope, ms, wm, real_obj.into()).filter(|v| !v.is_undefined())
 }
 
 fn record_wrapper(
@@ -639,10 +645,10 @@ fn record_wrapper(
     wrapper: Local<'_, v8::Value>,
 ) {
     if let Some(wm) = idx_obj(scope, w, W_WRAPPERS) {
-        wm_set(scope, wm, real_obj.into(), wrapper);
+        wm_set(scope, ms, wm, real_obj.into(), wrapper);
     }
     if let Some(um) = idx_obj(scope, ms, MS_UNWRAP_MAP) {
-        wm_set(scope, um, wrapper, real_obj.into());
+        wm_set(scope, ms, um, wrapper, real_obj.into());
     }
     if let Some(wobj) = as_obj(wrapper) {
         if !wobj.is_proxy() {
@@ -783,7 +789,7 @@ fn prep_wrap<'s>(
     let Some(obj) = as_obj(unwrapped) else {
         return Err(unwrapped);
     };
-    if let Some(cached) = cached_wrapper(scope, w, obj) {
+    if let Some(cached) = cached_wrapper(scope, ms, w, obj) {
         return Err(cached);
     }
     Ok(obj)
@@ -977,53 +983,47 @@ webidl_cb!(fn cb_backing_proxy_set(scope, global, args, mut rv) {
     rv.set_bool(true);
 });
 
-fn init_membrane<'s>(
+/// Snapshot immutable ES & WebIDL primordials during realm bootstrap (before
+/// any untrusted page script runs) so `init_membrane` and `wm_get`/`wm_set`
+/// never touch page-tamperable globals or prototypes.
+fn capture_membrane_primordials<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Value>> {
-    let real_nav = prop_obj(scope, global, "navigation")?;
-    let real_hist = prop_obj(scope, global, "history")?;
-    let real_doc = prop_obj(scope, global, "document")?;
-    let wm_ctor = prop_fn(scope, global, "WeakMap")?;
-    let obj_ctor = prop_obj(scope, global, "Object")?;
-    let obj_gopd = prop_fn(scope, obj_ctor, "getOwnPropertyDescriptor")?;
-
-    let unwrap_map = wm_ctor.new_instance(scope, &[])?;
-    let nl = v8::null(scope);
-    let worlds = obj_with_proto(scope, nl.into());
-    let dispatch_stack = v8::Array::new(scope, 0);
-
-    let ms = v8::Array::new(scope, MS_LEN as i32);
-    ms.set_index(scope, MS_REAL_NAV, real_nav.into());
-    ms.set_index(scope, MS_REAL_HIST, real_hist.into());
-    ms.set_index(scope, MS_REAL_DOC, real_doc.into());
-    ms.set_index(scope, MS_UNWRAP_MAP, unwrap_map.into());
-    ms.set_index(scope, MS_WORLDS, worlds.into());
-    ms.set_index(scope, MS_DISPATCH_STACK, dispatch_stack.into());
-    ms.set_index(scope, MS_WM_CTOR, wm_ctor.into());
-    ms.set_index(scope, MS_OBJ_CTOR, obj_ctor.into());
-    ms.set_index(scope, MS_OBJ_GOPD, obj_gopd.into());
+) -> Local<'s, v8::Array> {
+    let prim = v8::Array::new(scope, MS_LEN as i32);
+    if let Some(wm_ctor) = prop_fn(scope, global, "WeakMap") {
+        prim.set_index(scope, MS_WM_CTOR, wm_ctor.into());
+        if let Some(wm_proto) = prop_obj(scope, wm_ctor.into(), "prototype") {
+            set_slot_prop(scope, prim, MS_WM_GET, Some(wm_proto), "get");
+            set_slot_prop(scope, prim, MS_WM_SET, Some(wm_proto), "set");
+        }
+    }
+    if let Some(obj_ctor) = prop_obj(scope, global, "Object") {
+        prim.set_index(scope, MS_OBJ_CTOR, obj_ctor.into());
+        set_slot_prop(
+            scope,
+            prim,
+            MS_OBJ_GOPD,
+            Some(obj_ctor),
+            "getOwnPropertyDescriptor",
+        );
+    }
     set_slot_prop(
         scope,
-        ms,
+        prim,
         MS_STRUCTURED_CLONE,
         Some(global),
         "structuredClone",
     );
     let ip = iterator_prototype(scope);
-    set_slot_opt(scope, ms, MS_ITER_PROTO, ip);
-    let clean_protos = priv_get_obj(scope, global, b"diting#g:cdpIsoCleanProtos").map(Into::into);
-    set_slot_opt(scope, ms, MS_CLEAN_PROTOS, clean_protos);
-    if let Some(ldesc) = priv_get_obj(scope, global, b"diting#g:docLocDesc") {
-        set_slot_prop(scope, ms, MS_ORIG_DOC_LOC_GET, Some(ldesc), "get");
-        set_slot_prop(scope, ms, MS_ORIG_DOC_LOC_SET, Some(ldesc), "set");
-    }
-    let clean_win = priv_get_obj(scope, global, b"diting#g:cdpIsoCleanWin");
-    let orig_mo = clean_win
-        .and_then(|cw| prop_obj(scope, cw, "MutationObserver"))
-        .and_then(|d| get_prop(scope, d, "value"))
-        .or_else(|| get_prop(scope, global, "MutationObserver"));
-    set_slot_opt(scope, ms, MS_ORIG_MO_CTOR, orig_mo);
+    set_slot_opt(scope, prim, MS_ITER_PROTO, ip);
+    set_slot_prop(
+        scope,
+        prim,
+        MS_ORIG_MO_CTOR,
+        Some(global),
+        "MutationObserver",
+    );
 
     for (iface, slots) in [
         (
@@ -1069,7 +1069,7 @@ fn init_membrane<'s>(
     ] {
         let p = get_proto(scope, global, iface);
         for &(slot, prop) in slots {
-            set_slot_prop(scope, ms, slot, p, prop);
+            set_slot_prop(scope, prim, slot, p, prop);
         }
     }
 
@@ -1099,7 +1099,229 @@ fn init_membrane<'s>(
     ] {
         let p = get_proto(scope, global, iface);
         for &(slot, prop) in slots {
-            set_slot_getter(scope, ms, slot, p, prop);
+            set_slot_getter(scope, prim, slot, p, prop);
+        }
+    }
+
+    if let Some(real_nav) = prop_obj(scope, global, "navigation") {
+        prim.set_index(scope, MS_REAL_NAV, real_nav.into());
+        for (slot, prop) in [
+            (MS_ORIG_NAV_ADD, "addEventListener"),
+            (MS_ORIG_NAV_REM, "removeEventListener"),
+            (MS_ORIG_NAV_DISP, "dispatchEvent"),
+            (MS_ORIG_NAV_ENTRIES, "entries"),
+            (MS_ORIG_NAV_UPD, "updateCurrentEntry"),
+            (MS_ORIG_NAV_NAVIGATE, "navigate"),
+            (MS_ORIG_NAV_RELOAD, "reload"),
+            (MS_ORIG_NAV_TRAVERSE, "traverseTo"),
+            (MS_ORIG_NAV_BACK, "back"),
+            (MS_ORIG_NAV_FWD, "forward"),
+        ] {
+            set_slot_prop(scope, prim, slot, Some(real_nav), prop);
+        }
+        let nav_cur_get = get_own_getter(scope, prim, real_nav, "currentEntry")
+            .or_else(|| {
+                get_proto(scope, global, "Navigation")
+                    .and_then(|p| get_own_getter(scope, prim, p, "currentEntry"))
+            })
+            .map(Into::into);
+        set_slot_opt(scope, prim, MS_ORIG_NAV_CUR_GET, nav_cur_get);
+    }
+    if let Some(real_hist) = prop_obj(scope, global, "history") {
+        prim.set_index(scope, MS_REAL_HIST, real_hist.into());
+    }
+    if let Some(real_doc) = prop_obj(scope, global, "document") {
+        prim.set_index(scope, MS_REAL_DOC, real_doc.into());
+    }
+    prim
+}
+
+fn clean_win_obj<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    clean_win: Option<Local<'_, v8::Object>>,
+    name: &str,
+) -> Option<Local<'s, v8::Object>> {
+    if let Some(cw) = clean_win {
+        if let Some(desc) = prop_obj(scope, cw, name) {
+            if let Some(getter) = prop_fn(scope, desc, "get") {
+                v8::tc_scope!(let tc, scope);
+                if let Some(obj) = getter.call(tc, global.into(), &[]).and_then(as_obj) {
+                    return Some(obj);
+                }
+            }
+            if let Some(obj) = prop_obj(scope, desc, "value") {
+                return Some(obj);
+            }
+        }
+    }
+    None
+}
+
+fn copy_prim_or<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    prim: Option<Local<'_, v8::Array>>,
+    ms: Local<'_, v8::Array>,
+    slot: u32,
+    fallback: impl FnOnce(&mut v8::PinScope<'s, '_>) -> Option<Local<'s, v8::Value>>,
+) {
+    if let Some(v) = prim
+        .and_then(|p| p.get_index(scope, slot))
+        .filter(|v| !v.is_undefined())
+    {
+        ms.set_index(scope, slot, v);
+        return;
+    }
+    let val = fallback(scope);
+    set_slot_opt(scope, ms, slot, val);
+}
+
+fn init_membrane<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Value>> {
+    let prim_sym = priv_sym(scope, "diting#iso_membrane_primordials");
+    let prim = global.get_private(scope, prim_sym).and_then(as_arr);
+    let clean_win = priv_get_obj(scope, global, b"diting#g:cdpIsoCleanWin");
+
+    let real_nav = clean_win_obj(scope, global, clean_win, "navigation")
+        .or_else(|| prim.and_then(|p| idx_obj(scope, p, MS_REAL_NAV)))
+        .or_else(|| prop_obj(scope, global, "navigation"))?;
+    let real_hist = clean_win_obj(scope, global, clean_win, "history")
+        .or_else(|| prim.and_then(|p| idx_obj(scope, p, MS_REAL_HIST)))
+        .or_else(|| prop_obj(scope, global, "history"))?;
+    let real_doc = clean_win_obj(scope, global, clean_win, "document")
+        .or_else(|| prim.and_then(|p| idx_obj(scope, p, MS_REAL_DOC)))
+        .or_else(|| prop_obj(scope, global, "document"))?;
+    let wm_ctor = prim
+        .and_then(|p| idx_fn(scope, p, MS_WM_CTOR))
+        .or_else(|| prop_fn(scope, global, "WeakMap"))?;
+    let wm_get_fn = prim.and_then(|p| idx_fn(scope, p, MS_WM_GET)).or_else(|| {
+        prop_obj(scope, wm_ctor.into(), "prototype").and_then(|pr| prop_fn(scope, pr, "get"))
+    })?;
+    let wm_set_fn = prim.and_then(|p| idx_fn(scope, p, MS_WM_SET)).or_else(|| {
+        prop_obj(scope, wm_ctor.into(), "prototype").and_then(|pr| prop_fn(scope, pr, "set"))
+    })?;
+    let obj_ctor = prim
+        .and_then(|p| idx_obj(scope, p, MS_OBJ_CTOR))
+        .or_else(|| prop_obj(scope, global, "Object"))?;
+    let obj_gopd = prim
+        .and_then(|p| idx_fn(scope, p, MS_OBJ_GOPD))
+        .or_else(|| prop_fn(scope, obj_ctor, "getOwnPropertyDescriptor"))?;
+
+    let unwrap_map = wm_ctor.new_instance(scope, &[])?;
+    let nl = v8::null(scope);
+    let worlds = obj_with_proto(scope, nl.into());
+    let dispatch_stack = v8::Array::new(scope, 0);
+
+    let ms = v8::Array::new(scope, MS_LEN as i32);
+    ms.set_index(scope, MS_REAL_NAV, real_nav.into());
+    ms.set_index(scope, MS_REAL_HIST, real_hist.into());
+    ms.set_index(scope, MS_REAL_DOC, real_doc.into());
+    ms.set_index(scope, MS_UNWRAP_MAP, unwrap_map.into());
+    ms.set_index(scope, MS_WORLDS, worlds.into());
+    ms.set_index(scope, MS_DISPATCH_STACK, dispatch_stack.into());
+    ms.set_index(scope, MS_WM_CTOR, wm_ctor.into());
+    ms.set_index(scope, MS_WM_GET, wm_get_fn.into());
+    ms.set_index(scope, MS_WM_SET, wm_set_fn.into());
+    ms.set_index(scope, MS_OBJ_CTOR, obj_ctor.into());
+    ms.set_index(scope, MS_OBJ_GOPD, obj_gopd.into());
+    copy_prim_or(scope, prim, ms, MS_STRUCTURED_CLONE, |sc| {
+        get_prop(sc, global, "structuredClone")
+    });
+    copy_prim_or(scope, prim, ms, MS_ITER_PROTO, iterator_prototype);
+    let clean_protos = priv_get_obj(scope, global, b"diting#g:cdpIsoCleanProtos").map(Into::into);
+    set_slot_opt(scope, ms, MS_CLEAN_PROTOS, clean_protos);
+    if let Some(ldesc) = priv_get_obj(scope, global, b"diting#g:docLocDesc") {
+        set_slot_prop(scope, ms, MS_ORIG_DOC_LOC_GET, Some(ldesc), "get");
+        set_slot_prop(scope, ms, MS_ORIG_DOC_LOC_SET, Some(ldesc), "set");
+    }
+    copy_prim_or(scope, prim, ms, MS_ORIG_MO_CTOR, |sc| {
+        clean_win
+            .and_then(|cw| prop_obj(sc, cw, "MutationObserver"))
+            .and_then(|d| get_prop(sc, d, "value"))
+            .or_else(|| get_prop(sc, global, "MutationObserver"))
+    });
+
+    for (iface, slots) in [
+        (
+            "EventTarget",
+            &[
+                (MS_ORIG_ET_ADD, "addEventListener"),
+                (MS_ORIG_ET_REM, "removeEventListener"),
+                (MS_ORIG_ET_DISP, "dispatchEvent"),
+            ][..],
+        ),
+        (
+            "Event",
+            &[
+                (MS_ORIG_EV_PREVENT, "preventDefault"),
+                (MS_ORIG_EV_STOP, "stopPropagation"),
+                (MS_ORIG_EV_STOP_IMM, "stopImmediatePropagation"),
+            ][..],
+        ),
+        (
+            "FormData",
+            &[
+                (MS_ORIG_FD_GET, "get"),
+                (MS_ORIG_FD_GET_ALL, "getAll"),
+                (MS_ORIG_FD_SET, "set"),
+                (MS_ORIG_FD_APPEND, "append"),
+                (MS_ORIG_FD_DELETE, "delete"),
+                (MS_ORIG_FD_HAS, "has"),
+                (MS_ORIG_FD_ENTRIES, "entries"),
+                (MS_ORIG_FD_KEYS, "keys"),
+                (MS_ORIG_FD_VALUES, "values"),
+                (MS_ORIG_FD_FOR_EACH, "forEach"),
+            ][..],
+        ),
+        (
+            "Blob",
+            &[
+                (MS_ORIG_BLOB_TEXT, "text"),
+                (MS_ORIG_BLOB_AB, "arrayBuffer"),
+                (MS_ORIG_BLOB_SLICE, "slice"),
+            ][..],
+        ),
+        ("AbortSignal", &[(MS_ORIG_SIG_THROW, "throwIfAborted")][..]),
+    ] {
+        for &(slot, prop) in slots {
+            copy_prim_or(scope, prim, ms, slot, |sc| {
+                get_proto(sc, global, iface).and_then(|p| get_prop(sc, p, prop))
+            });
+        }
+    }
+
+    for (iface, slots) in [
+        (
+            "File",
+            &[
+                (MS_ORIG_FILE_NAME_GET, "name"),
+                (MS_ORIG_FILE_LM_GET, "lastModified"),
+                (MS_ORIG_FILE_WRP_GET, "webkitRelativePath"),
+            ][..],
+        ),
+        (
+            "Blob",
+            &[
+                (MS_ORIG_BLOB_SIZE_GET, "size"),
+                (MS_ORIG_BLOB_TYPE_GET, "type"),
+            ][..],
+        ),
+        (
+            "AbortSignal",
+            &[
+                (MS_ORIG_SIG_ABORTED_GET, "aborted"),
+                (MS_ORIG_SIG_REASON_GET, "reason"),
+            ][..],
+        ),
+    ] {
+        for &(slot, prop) in slots {
+            copy_prim_or(scope, prim, ms, slot, |sc| {
+                get_proto(sc, global, iface)
+                    .and_then(|p| get_own_getter(sc, ms, p, prop))
+                    .map(Into::into)
+            });
         }
     }
 
@@ -1115,15 +1337,16 @@ fn init_membrane<'s>(
         (MS_ORIG_NAV_BACK, "back"),
         (MS_ORIG_NAV_FWD, "forward"),
     ] {
-        set_slot_prop(scope, ms, slot, Some(real_nav), prop);
+        copy_prim_or(scope, prim, ms, slot, |sc| get_prop(sc, real_nav, prop));
     }
-    let nav_cur_get = get_own_getter(scope, ms, real_nav, "currentEntry")
-        .or_else(|| {
-            get_proto(scope, global, "Navigation")
-                .and_then(|p| get_own_getter(scope, ms, p, "currentEntry"))
-        })
-        .map(Into::into);
-    set_slot_opt(scope, ms, MS_ORIG_NAV_CUR_GET, nav_cur_get);
+    copy_prim_or(scope, prim, ms, MS_ORIG_NAV_CUR_GET, |sc| {
+        get_own_getter(sc, ms, real_nav, "currentEntry")
+            .or_else(|| {
+                get_proto(sc, global, "Navigation")
+                    .and_then(|p| get_own_getter(sc, ms, p, "currentEntry"))
+            })
+            .map(Into::into)
+    });
 
     // Patch main world (world 0) realNav so cross-world dispatch from isolated -> main works.
     let zero: Local<v8::Value> = v8::Integer::new(scope, 0).into();
@@ -1257,6 +1480,9 @@ pub(crate) fn install_world_membrane(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) {
+    let prim = capture_membrane_primordials(scope, global);
+    let prim_sym = priv_sym(scope, "diting#iso_membrane_primordials");
+    let _ = global.set_private(scope, prim_sym, prim.into());
     let gf = make_native_fn(scope, cb_iso_worlds_get, "", 0, None);
     let sf = make_native_fn(scope, cb_iso_worlds_set, "", 1, None);
     if let (Some(gf), Some(sf)) = (gf, sf) {

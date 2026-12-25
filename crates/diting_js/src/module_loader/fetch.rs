@@ -122,33 +122,25 @@ pub(super) async fn fetch_module_code(
         RequestedModuleType::JavaScript => None,
     };
 
-    let eff_referer = {
-        let base_doc = doc_url.as_ref().unwrap_or(&specifier);
-        let computed = crate::ops::fetch_referer(
-            referrer_policy,
-            if http_referrer.is_empty() {
-                "about:client"
-            } else {
-                http_referrer
-            },
-            base_doc,
-            &specifier,
-        );
-        (!computed.is_empty()).then_some(computed)
-    };
+    let raw_ref_source: Option<&str> =
+        if http_referrer.is_empty() || http_referrer == "about:client" {
+            doc_url.as_ref().map(|u| u.as_str())
+        } else if http_referrer == "no-referrer" {
+            None
+        } else {
+            Some(http_referrer)
+        };
 
     if let Some(hc) = http_client {
         let mut hdrs: HashMap<String, String> = HashMap::new();
         if let Some(v) = module_accept {
             hdrs.insert("accept".to_string(), v.to_string());
         }
-        if let Some(ref r) = eff_referer {
-            hdrs.insert("referer".to_string(), r.clone());
-        }
         // Per Fetch §4.5, CORS `Origin` and `Sec-Fetch-Site` come from the
-        // document's origin (`initiator_origin`), not from `Referer`. Passing
-        // `eff_referer` via `hdrs` with `referrer = None` preserves policies
-        // like `unsafe-url` without `transport.rs` re-stripping cross-origin.
+        // document's origin (`initiator_origin`), while `Referer` is recomputed
+        // per redirect hop from `(raw_ref_source, referrer_policy)` inside
+        // `diting_net` so cross-origin redirects & HTTPS→HTTP downgrades never
+        // leak full URLs or query parameters.
         let initiator_url = (!initiator_origin.is_empty())
             .then(|| doc_url.as_ref().map(|u| u.as_str()))
             .flatten();
@@ -162,12 +154,13 @@ pub(super) async fn fetch_module_code(
             diting_net::ResourceType::ModuleScript
         };
         let resp = hc
-            .fetch_with_headers_and_initiator(
+            .fetch_with_referrer_policy(
                 &specifier,
                 extra_hdrs.as_ref(),
                 None,
                 res_type,
-                None,
+                raw_ref_source,
+                Some(referrer_policy),
                 initiator_url,
             )
             .await

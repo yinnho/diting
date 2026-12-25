@@ -221,6 +221,7 @@ fn reproto_iframe_templates_in(
 }
 
 webidl_cb!(fn cb_iframe_doc_ctor(scope, global, args, mut rv) {
+    crate::dom_wrapper::mark_child_iframes_present(scope);
     let this = args.this();
     crate::webidl::dom::webmcp_api::stamp_document_brand(scope, this);
     let html = args.get(0).to_rust_string_lossy(scope);

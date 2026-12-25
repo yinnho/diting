@@ -413,29 +413,14 @@ fn text_alt(
     String::new()
 }
 
-/// Clear the per-pass `label[for]` index attached to `doc` during AX tree builds.
-pub(super) fn clear_label_for_cache(scope: &mut v8::PinScope<'_, '_>, doc: Local<'_, v8::Object>) {
-    let pk_name = s_val(scope, "diting#axLabelCache");
-    let pk = v8::Private::for_api(scope, Some(pk_name));
-    let _ = doc.delete_private(scope, pk);
-}
-
 fn lookup_labels_for_id<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     doc: Local<'_, v8::Object>,
     root: Local<'_, v8::Object>,
     id: &str,
+    label_cache: Option<Local<'_, v8::Map>>,
 ) -> Option<Local<'s, v8::Array>> {
-    let pk_name = s_val(scope, "diting#axLabelCache");
-    let pk = v8::Private::for_api(scope, Some(pk_name));
-    let root_map = doc
-        .get_private(scope, pk)
-        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
-        .unwrap_or_else(|| {
-            let m = v8::Map::new(scope);
-            let _ = doc.set_private(scope, pk, m.into());
-            m
-        });
+    let root_map = label_cache.unwrap_or_else(|| v8::Map::new(scope));
     let id_map = if let Some(existing) = root_map
         .get(scope, root.into())
         .and_then(|v| Local::<v8::Map>::try_from(v).ok())
@@ -499,6 +484,7 @@ fn label_for_control(
     global: Local<'_, v8::Object>,
     doc: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
+    label_cache: Option<Local<'_, v8::Map>>,
 ) -> String {
     let tag = tag_upper(scope, el);
     if !is_labelable_tag(&tag) {
@@ -517,7 +503,7 @@ fn label_for_control(
     }
     .unwrap_or(doc);
     if let Some(id) = el_get_attr(scope, el, "id").filter(|s| !s.is_empty()) {
-        if let Some(labels) = lookup_labels_for_id(scope, doc, root, &id) {
+        if let Some(labels) = lookup_labels_for_id(scope, doc, root, &id, label_cache) {
             let len = labels.length();
             let mut parts = Vec::new();
             for i in 0..len {
@@ -578,6 +564,11 @@ fn label_for_control(
 
 /// Compute AccName 1.2 accessible name `(value, source)` — shared by CDP
 /// `Accessibility.*` and `/state` / `/snapshot`.
+///
+/// `label_cache` is a caller-owned, single-pass `v8::Map` scoped to the active
+/// traversal's `HandleScope` (never persisted on `document`) so `label[for]`
+/// queries are amortized across one pass without ever going stale or leaking
+/// detached `<label>` wrappers.
 pub(crate) fn compute_accessible_name(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -585,6 +576,7 @@ pub(crate) fn compute_accessible_name(
     el: Local<'_, v8::Object>,
     role: &str,
     cv_hidden: bool,
+    label_cache: Option<Local<'_, v8::Map>>,
 ) -> (String, &'static str) {
     let consumed = v8::Set::new(scope);
     let mut env = NameEnv {
@@ -606,7 +598,7 @@ pub(crate) fn compute_accessible_name(
     }
     let tag = tag_upper(scope, el);
     if is_labelable_tag(&tag) {
-        let lbl = label_for_control(scope, global, doc, el);
+        let lbl = label_for_control(scope, global, doc, el, label_cache);
         if !lbl.is_empty() {
             return (lbl, "relatedElement");
         }

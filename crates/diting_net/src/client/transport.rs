@@ -87,6 +87,7 @@ pub(crate) struct FetchPipelineSpec<'a> {
     pub content_type: Option<&'a str>,
     pub resource_type: ResourceType,
     pub referrer: Option<&'a str>,
+    pub referrer_policy: Option<&'a str>,
     pub initiator_override: Option<&'a str>,
     pub request_headers: Option<&'a HashMap<String, String>>,
     pub include_cookies: bool,
@@ -109,6 +110,7 @@ impl<'a> FetchPipelineSpec<'a> {
             content_type: None,
             resource_type,
             referrer: None,
+            referrer_policy: None,
             initiator_override: None,
             request_headers: None,
             include_cookies: true,
@@ -161,14 +163,17 @@ impl HttpClient {
         let allow_priv = self.effective_allow_private_network();
         let use_shared = !self.fresh_pool && (profile.is_emulated() || shared_plain_pool_enabled());
         if use_shared {
-            return get_or_build_with_fallback(ClientPoolSpec::stream(
-                ClientPoolRoute::Direct {
-                    allow_private_network: allow_priv,
-                },
-                profile.pool_tls(),
-                profile.connect_timeout_secs(),
-                30_000,
-            ));
+            return get_or_build_with_fallback(
+                ClientPoolSpec::stream(
+                    ClientPoolRoute::Direct {
+                        allow_private_network: allow_priv,
+                    },
+                    profile.pool_tls(),
+                    profile.connect_timeout_secs(),
+                    30_000,
+                )
+                .with_isolation_id(self.cookie_jar.isolation_id()),
+            );
         }
         let flag = Arc::clone(&self.allow_private_network_atomic);
         if allow_priv {
@@ -190,12 +195,15 @@ impl HttpClient {
     fn resolve_proxied_wire_client(&self, proxy_url: &str, profile: WireProfile) -> Arc<Client> {
         let use_shared = !self.fresh_pool && (profile.is_emulated() || shared_plain_pool_enabled());
         if use_shared {
-            return get_or_build_with_fallback(ClientPoolSpec::stream(
-                ClientPoolRoute::Proxied(proxy_url.to_string()),
-                profile.pool_tls(),
-                profile.connect_timeout_secs(),
-                30_000,
-            ));
+            return get_or_build_with_fallback(
+                ClientPoolSpec::stream(
+                    ClientPoolRoute::Proxied(proxy_url.to_string()),
+                    profile.pool_tls(),
+                    profile.connect_timeout_secs(),
+                    30_000,
+                )
+                .with_isolation_id(self.cookie_jar.isolation_id()),
+            );
         }
         Arc::new(build_unpooled_with_ssrf_flag(
             ClientPoolSpec::stream(
@@ -405,6 +413,7 @@ impl HttpClient {
         resource_type: ResourceType,
         initiator: Option<&Url>,
         referrer: Option<&str>,
+        referrer_policy: Option<&str>,
         redirects: &[Url],
         via_proxy: bool,
         override_headers: Option<&HashMap<String, String>>,
@@ -496,13 +505,19 @@ impl HttpClient {
             );
         }
         if let Some(src) = referrer {
-            if let Ok(source) = Url::parse(src) {
-                let ref_value = Self::navigation_referrer(&source, current_url);
-                if !ref_value.is_empty() {
-                    if let Ok(v) = HeaderValue::from_str(&ref_value) {
-                        headers.insert(diting_wire::header::REFERER, v);
-                    }
+            let ref_value = match referrer_policy {
+                Some(pol) => Self::compute_referer_for_policy(pol, src, None, current_url),
+                None => Url::parse(src)
+                    .ok()
+                    .map(|source| Self::navigation_referrer(&source, current_url))
+                    .unwrap_or_default(),
+            };
+            if !ref_value.is_empty() {
+                if let Ok(v) = HeaderValue::from_str(&ref_value) {
+                    headers.insert(diting_wire::header::REFERER, v);
                 }
+            }
+            if let Ok(source) = Url::parse(src) {
                 if *method != Method::GET
                     && *method != Method::HEAD
                     && !headers.contains_key(diting_wire::header::ORIGIN)
@@ -708,6 +723,7 @@ impl HttpClient {
         let mut redirect_crossed_origin = false;
         let mut ever_cross_origin = false;
         let mut tainted_origin = false;
+        let mut active_referrer_policy: Option<String> = spec.referrer_policy.map(str::to_string);
         let mut hop_idx: usize = 0;
 
         while hop_idx < spec.max_redirects {
@@ -765,6 +781,7 @@ impl HttpClient {
                     spec.resource_type,
                     parsed_initiator.as_ref(),
                     spec.referrer,
+                    active_referrer_policy.as_deref(),
                     &redirects,
                     via_proxy,
                     spec.request_headers,
@@ -1074,6 +1091,14 @@ impl HttpClient {
                 &mut redirect_hops,
             )? {
                 record_redirect_hop_request(&mut redirect_hops, &method, &wire_headers, send_body);
+                if let Some(rp_val) = resp
+                    .headers()
+                    .get("referrer-policy")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(Self::last_valid_referrer_policy_token)
+                {
+                    active_referrer_policy = Some(rp_val);
+                }
                 redirect_pinned_proxy |= actual_via_proxy;
                 if current_url.origin() != redirect.next_url.origin() {
                     redirect_crossed_origin = true;

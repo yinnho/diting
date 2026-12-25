@@ -692,8 +692,9 @@ pub(crate) fn pre_resolve_icb_calc_widths(
     node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
     icb_node: diting_taffy::tree::NodeId,
     icb_content_w: f32,
-) -> HashMap<diting_taffy::tree::NodeId, f32> {
-    let mut repaired: HashMap<diting_taffy::tree::NodeId, f32> = HashMap::new();
+) -> rustc_hash::FxHashSet<diting_taffy::tree::NodeId> {
+    let mut pre_resolved: rustc_hash::FxHashSet<diting_taffy::tree::NodeId> =
+        rustc_hash::FxHashSet::default();
     let is_pct = |l: Option<diting_css::Length>| matches!(l, Some(diting_css::Length::Percent(_)));
     let has_calc_width = |s: &diting_css::ComputedStyle| {
         matches!(s.width, Some(diting_css::Length::Calc { .. }))
@@ -733,14 +734,6 @@ pub(crate) fn pre_resolve_icb_calc_widths(
         if let Some((percent, px)) = as_calc(st.width) {
             let content = calc_px(st.width_expr.as_deref(), percent, px);
             ts.size.width = Dimension::length(content + infl);
-            repaired.insert(
-                tnid,
-                if border_box {
-                    (content - pb).max(0.0)
-                } else {
-                    content
-                },
-            );
         }
         if let Some((percent, px)) = as_calc(st.min_width) {
             let content = calc_px(st.min_width_expr.as_deref(), percent, px);
@@ -751,16 +744,19 @@ pub(crate) fn pre_resolve_icb_calc_widths(
             ts.max_size.width = LengthPercentageAuto::length(content + infl);
         }
         let _ = taffy_tree.set_style(tnid, ts);
-        // Mark even min/max-only ICB calc nodes so `repair_calc_widths` skips them.
-        repaired.entry(tnid).or_insert(cbw);
+        // Mark all pre-resolved ICB calc nodes so `repair_calc_widths` skips
+        // them without polluting `repaired` (children read true clamped layout
+        // from `taffy_tree.layout(p)` after `compute_layout`).
+        pre_resolved.insert(tnid);
     }
-    repaired
+    pre_resolved
 }
 
 /// calc() width repair of `layout_solve_rooted` (moved out verbatim):
 /// resolved shallow-first so a calc width inside a calc-width parent
-/// cascades; merges into `repaired` (skipping nodes already pre-resolved
-/// against the exact ICB width) for the #245 pass.
+/// cascades; merges into `repaired` (skipping nodes in `pre_resolved`
+/// already resolved against the exact ICB width) for the #245 pass.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn repair_calc_widths(
     styles: &HashMap<NodeId, ComputedStyle>,
     fonts: &FontBook,
@@ -768,6 +764,7 @@ pub(crate) fn repair_calc_widths(
     node_map: &HashMap<diting_taffy::tree::NodeId, NodeId>,
     icb_node: diting_taffy::tree::NodeId,
     available: Size<AvailableSpace>,
+    pre_resolved: &rustc_hash::FxHashSet<diting_taffy::tree::NodeId>,
     repaired: &mut HashMap<diting_taffy::tree::NodeId, f32>,
 ) -> Result<(), SolveAborted> {
     {
@@ -784,7 +781,9 @@ pub(crate) fn repair_calc_widths(
         let mut fixups: Vec<(diting_taffy::tree::NodeId, NodeId)> = node_map
             .iter()
             .filter(|(t, d)| {
-                !repaired.contains_key(*t) && styles.get(*d).is_some_and(has_calc_width)
+                !pre_resolved.contains(*t)
+                    && !repaired.contains_key(*t)
+                    && styles.get(*d).is_some_and(has_calc_width)
             })
             .map(|(t, d)| (*t, *d))
             .collect();

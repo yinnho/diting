@@ -46,6 +46,7 @@ pub(crate) fn build_iframe_doc_win_ct(
     use_def_hidden: bool,
     ct_essence: &str,
 ) {
+    crate::dom_wrapper::mark_child_iframes_present(scope);
     let Some(doc_ctor) = prop_fn(scope, global, "_IframeDocument") else {
         return;
     };
@@ -1418,6 +1419,7 @@ webidl_cb!(pub(crate) fn cb_iframe_content_win_get(scope, global, args, mut rv) 
 });
 
 pub(crate) fn install_iframe(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+    use crate::webidl::finalize::finalize_window::RawCb;
     let z: Local<v8::Value> = v8::Integer::new(scope, 0).into();
     priv_set(scope, global, b"diting#g:inflightIframes", z);
     priv_set_fn(
@@ -1433,38 +1435,22 @@ pub(crate) fn install_iframe(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
         html_interface_impl(scope, global, "HTMLIFrameElement", &["iframe"], None, None)
     {
         set_prop(scope, global, "HTMLIFrameElement", ic.into());
-        svg_dacc(
-            scope,
-            ip,
-            "src",
-            cb_resolved_src_get,
-            Some(cb_iframe_src_set),
-            None,
-        );
-        svg_dacc(
-            scope,
-            ip,
-            "srcdoc",
-            cb_iframe_srcdoc_get,
-            Some(cb_iframe_srcdoc_set),
-            None,
-        );
-        svg_dacc(
-            scope,
-            ip,
-            "contentDocument",
-            cb_iframe_content_doc_get,
-            None,
-            None,
-        );
-        svg_dacc(
-            scope,
-            ip,
-            "contentWindow",
-            cb_iframe_content_win_get,
-            None,
-            None,
-        );
+        for (prop, get, set) in [
+            (
+                "src",
+                cb_resolved_src_get as RawCb,
+                Some(cb_iframe_src_set as RawCb),
+            ),
+            (
+                "srcdoc",
+                cb_iframe_srcdoc_get as RawCb,
+                Some(cb_iframe_srcdoc_set as RawCb),
+            ),
+            ("contentDocument", cb_iframe_content_doc_get as RawCb, None),
+            ("contentWindow", cb_iframe_content_win_get as RawCb, None),
+        ] {
+            svg_dacc(scope, ip, prop, get, set, None);
+        }
     }
 
     if let Some((fc, fp)) =
@@ -1472,29 +1458,27 @@ pub(crate) fn install_iframe(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
     {
         set_prop(scope, global, "HTMLFrameElement", fc.into());
         let frame_tag: Local<v8::Value> = v8_str(scope, "HTMLFrameElement").into();
-        svg_dacc(
-            scope,
-            fp,
-            "src",
-            cb_resolved_src_get,
-            Some(cb_iframe_src_set),
-            None,
-        );
-        svg_dacc(
-            scope,
-            fp,
-            "contentDocument",
-            cb_iframe_content_doc_get,
-            None,
-            Some(frame_tag),
-        );
-        svg_dacc(
-            scope,
-            fp,
-            "contentWindow",
-            cb_iframe_content_win_get,
-            None,
-            Some(frame_tag),
-        );
+        for (prop, get, set, data) in [
+            (
+                "src",
+                cb_resolved_src_get as RawCb,
+                Some(cb_iframe_src_set as RawCb),
+                None,
+            ),
+            (
+                "contentDocument",
+                cb_iframe_content_doc_get as RawCb,
+                None,
+                Some(frame_tag),
+            ),
+            (
+                "contentWindow",
+                cb_iframe_content_win_get as RawCb,
+                None,
+                Some(frame_tag),
+            ),
+        ] {
+            svg_dacc(scope, fp, prop, get, set, data);
+        }
     }
 }

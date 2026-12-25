@@ -805,7 +805,7 @@ fn iso_world_bindings_prelude(bindings: &[String], nonce: &str) -> String {
              var __wb = {list_lit};\
              for (var __bi = 0; __bi < __wb.length; __bi++) {{\
                  var __bn = __wb[__bi];\
-                 if (!Object.prototype.hasOwnProperty.call(__isoProto, __bn)) {{\
+                 if (!(__c.hasOwn ? __c.hasOwn(__isoProto, __bn) : false)) {{\
                      var __bf = __c.mintBinding(__bn, {nonce_lit});\
                      if (typeof __bf === 'function') __isoProto[__bn] = __bf;\
                  }}\

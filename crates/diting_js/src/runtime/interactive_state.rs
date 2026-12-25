@@ -520,6 +520,7 @@ fn walk_element<'s>(
     walk_children(scope, ctx, el, frame_path, shadow_path, pos);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn snapshot_name(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -528,9 +529,18 @@ fn snapshot_name(
     role: &str,
     tag: &str,
     text: &str,
+    label_cache: Local<'_, v8::Map>,
 ) -> String {
     let take100 = |s: &str| -> String { s.trim().chars().take(100).collect() };
-    let (acc_name, _) = super::a11y::compute_accessible_name(scope, global, doc, el, role, false);
+    let (acc_name, _) = super::a11y::compute_accessible_name(
+        scope,
+        global,
+        doc,
+        el,
+        role,
+        false,
+        Some(label_cache),
+    );
     if !acc_name.is_empty() {
         return take100(&acc_name);
     }
@@ -622,6 +632,7 @@ impl JsRuntime {
             let mut elements: Vec<Value> = Vec::with_capacity(ctx.collected.len());
             let mut index_map = Map::new();
             let disabled_sel = s_val(tc, ":disabled");
+            let label_cache = v8::Map::new(tc);
 
             for (idx, item) in ctx
                 .collected
@@ -648,7 +659,7 @@ impl JsRuntime {
                 };
                 let is_password = tag_low == "input" && el_type == "password";
                 let role = super::a11y::compute_role(tc, el);
-                let name = snapshot_name(tc, global, doc, el, &role, &tag_low, &text);
+                let name = snapshot_name(tc, global, doc, el, &role, &tag_low, &text, label_cache);
 
                 let mut attrs = Map::new();
                 for an in [

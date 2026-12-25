@@ -70,7 +70,21 @@ pub(crate) fn clock_ms_now() -> f64 {
 /// bypassing JS `performance.now()` property lookup and function call overhead
 /// once the realm's `timeOrigin` has been seeded.
 #[inline]
-pub(crate) fn fast_event_timestamp_now(scope: &v8::PinScope<'_, '_>) -> Option<f64> {
+pub(crate) fn fast_event_timestamp_now(scope: &mut v8::PinScope<'_, '_>) -> Option<f64> {
+    // When child iframe realms exist, a child iframe's `Event` constructor runs
+    // in its own `v8::Context` with a distinct `performance.timeOrigin` and
+    // `_coi`. Only take the main-realm fast path when executing in the main
+    // realm context.
+    if crate::dom_wrapper::has_child_iframes(scope) {
+        let cur_global = scope.get_current_context().global(scope);
+        let mk = crate::webidl::core::v8_util::priv_key(scope, "diting#iso_membrane_primordials");
+        if cur_global
+            .get_private(scope, mk)
+            .is_none_or(|v| v.is_undefined())
+        {
+            return None;
+        }
+    }
     crate::realm_state::with_active_realm_ref(scope, |st| {
         let to = st.perf_time_origin.get();
         if !to.is_finite() {
@@ -105,12 +119,29 @@ fn perf_now(
         .map(|v| v.boolean_value(scope))
         .unwrap_or_else(|| prop_bool(scope, global, "crossOriginIsolated"));
     let mut ms = coarsen_elapsed_ms(raw_epoch_ms_now() - to, coi);
-    let last = slot_obj
+    let is_main_perf = prop_obj(scope, global, "performance").is_some_and(|p| p == this);
+    let mut last = slot_obj
         .and_then(|s| get_prop(scope, s, "_lastNow"))
         .and_then(|v| v.number_value(scope))
         .unwrap_or_else(|| idx_f64(scope, st, ST_PERF_LAST).unwrap_or(f64::NEG_INFINITY));
+    if is_main_perf {
+        if let Some(rust_last) =
+            crate::realm_state::with_active_realm_ref(scope, |rs| rs.perf_last_now.get())
+        {
+            if rust_last > last {
+                last = rust_last;
+            }
+        }
+    }
     if ms < last {
         ms = last;
+    }
+    if is_main_perf {
+        let _ = crate::realm_state::with_active_realm_ref(scope, |rs| {
+            if ms > rs.perf_last_now.get() {
+                rs.perf_last_now.set(ms);
+            }
+        });
     }
     let mv = v8::Number::new(scope, ms);
     if let Some(s) = slot_obj {
@@ -1145,10 +1176,6 @@ pub(crate) fn create_iframe_performance<'s>(
         let to_v = v8::Number::new(scope, clock_ms);
         let zero = v8::Number::new(scope, 0.0);
         set_prop(scope, ps, "_timeOrigin", to_v.into());
-        let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
-            st.perf_time_origin.set(clock_ms);
-            st.perf_last_now.set(f64::NEG_INFINITY);
-        });
         set_prop(scope, ps, "_noise", zero.into());
         if let Some(timing) = prop_obj(scope, ps, "_timing") {
             let timing_store = crate::webidl::core::runtime_shims::ensure_lift_slot(scope, timing);
@@ -1172,9 +1199,11 @@ pub(crate) fn set_perf_coi(
     perf: Local<'_, v8::Object>,
     coi: bool,
 ) {
-    let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
-        st.perf_coi.set(coi);
-    });
+    if prop_obj(scope, global, "performance").is_some_and(|p| p == perf) {
+        let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+            st.perf_coi.set(coi);
+        });
+    }
     if let Some(ps) = perf_slot(scope, global, perf) {
         set_prop_bool(scope, ps, "_coi", coi);
     }
@@ -1413,30 +1442,7 @@ webidl_cb!(fn cb_ready_state_set(scope, global, args) {
     }
 });
 
-/// Drain asynchronous Rust-side `ResourceTimingRecord`s (ES module dependency
-/// fetches, completed `<link rel="modulepreload">` hints) into the top-level
-/// `performance` timeline and emit them to live `PerformanceObserver`s.
-pub fn flush_pending_async_rt(scope: &mut v8::PinScope<'_, '_>) -> usize {
-    let recs = crate::document::take_pending_async_rt(scope);
-    if recs.is_empty() {
-        return 0;
-    }
-    let global = scope.get_current_context().global(scope);
-    let Some(perf) = prop_obj(scope, global, "performance") else {
-        return 0;
-    };
-    let to = prop_f64(scope, perf, "timeOrigin")
-        .filter(|n| !n.is_nan())
-        .unwrap_or(0.0);
-    let count = recs.len();
-    for r in &recs {
-        let rec = super::perf_rt::build_rust_resource_rec(scope, r, to);
-        v8::tc_scope!(let tc, scope);
-        let _ = call_method(tc, perf, "_recordResource", &[rec.into()]);
-        crate::webidl::core::v8_util::tc_reset_safe!(tc);
-    }
-    count
-}
+pub use super::perf_rt::flush_pending_async_rt;
 
 webidl_cb!(fn cb_popups_get(scope, global, _, mut rv) {
     if !diting_runtime::vm::is_cdp_bridge_privileged() {

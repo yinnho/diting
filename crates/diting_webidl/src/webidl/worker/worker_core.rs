@@ -443,6 +443,7 @@ pub(crate) fn swap_win_slot_self<'s>(
     global: Local<'_, v8::Object>,
     new_self: Local<'_, v8::Value>,
 ) -> Option<(Local<'s, v8::Object>, Local<'s, v8::Value>)> {
+    crate::dom_wrapper::mark_win_self_override(scope);
     let ws = prop_obj(scope, global, "__ditingWinSlot")?;
     let prev = get_prop(scope, ws, "self")?;
     set_prop(scope, ws, "self", new_self);

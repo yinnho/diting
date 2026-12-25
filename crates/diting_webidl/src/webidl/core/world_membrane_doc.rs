@@ -175,7 +175,7 @@ webidl_cb!(pub(super) fn cb_doc_method_call(scope, global, args, mut rv) -> Opti
                 idx_obj(scope, w, W_DOC_LISTENER_WRAPS),
                 call_args.get(1).copied(),
             ) {
-                call_args[1] = lookup_dom_listener(scope, fn_wraps, l);
+                call_args[1] = lookup_dom_listener(scope, ms, fn_wraps, l);
             }
         } else if (ps == "createTreeWalker" || ps == "createNodeIterator") && call_args.len() >= 3
         {
