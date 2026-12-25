@@ -4,16 +4,18 @@ Thanks for your interest in contributing to **Diting**!
 
 ## Product scope
 
-Diting is an **engine-first, local/self-hosted, single-binary Rust + V8
+Diting's engine is an **engine-first, local/self-hosted, single-binary Rust + V8
 information engine** for AI agents (zero Chromium, zero Docker).
 
 - Contributions that improve web-platform conformance (upstream WPT), V8/Worker
   isolation, DOM/CSS/layout performance, CDP/Playwright parity, native WebMCP,
   content extraction, security hardening, or cross-platform build reliability are
   very welcome.
-- Hosted multi-tenant browser platforms, cloud control planes, billing/metering,
-  managed proxy services, and public site-specific flow marketplaces are
-  explicitly out of scope (see `ARCHITECTURE.md` §1.1).
+- The paid cloud browser (API keys, prepaid billing, per-key concurrency and
+  memory caps) is a separate door outside this binary. Pull requests that add
+  API-key checks, balances, invoices, a hosted session fleet, managed proxy
+  services, or a public site-specific flow marketplace to the engine are out
+  of scope (see `ARCHITECTURE.md` §1.1).
 
 ## Building from source
 

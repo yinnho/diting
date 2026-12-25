@@ -30,21 +30,34 @@ The product thesis remains:
 
 ## 1.1 Product strategy guardrail
 
-The current owner-approved strategy is **engine-first, local/self-hosted, and
-single-binary**. Diting is not currently trying to become a hosted multi-tenant
-browser platform. Do not roadmap cloud control planes, hosted session fleets,
-billing/usage metering, managed proxy businesses, hosted runtimes, or platform
-template marketplaces merely because Browserbase, Steel, Hyperbrowser, or
-Lexmount have them. A previous hosted/free-trial attempt was abused at a cost
-the current team cannot carry; any reversal of this boundary is a product
-decision requiring explicit owner direction, not an inference from competitor
-movement.
+The current owner-approved strategy (2026-12-25) is two layers.
 
-Competitor watching therefore has a narrow purpose: improve the engine and its
-agent-facing usability. Moli, Obscura, Lightpanda, and similar projects are
-signals for browser correctness, performance, extraction quality, protocol
-compatibility, and real-site reliability. Hosted-platform packaging is market
-intelligence only, not a feature mandate.
+The engine stays **engine-first, local/self-hosted, and single-binary**. The
+browser binary serves local sessions only. It does not grow API-key checks,
+balances, invoices, a hosted session fleet, a managed proxy business, or a
+public flow marketplace. Heap protection and dormant restore stay in the
+engine: a realm that hits the heap limit three times is dropped, and a process
+restart registers leftover sessions as dormant shells instead of re-running
+their pages.
+
+A separate front door, outside the browser binary, is an approved product: a
+paid cloud browser. Callers authenticate with an API key, and that key is the
+billing account. Usage is prepaid. When a key's balance reaches zero, the door
+kills that key's sessions immediately. Each key has a concurrency cap and a
+memory cap; a create that would exceed either is refused. A bill sent after
+the fact is not a control. Hosted-incident 10-14 is why the caps and the
+prepaid kill exist: a public process OOM-looped because restart eager-revived
+every leftover keepalive SPA, and one heavy SPA climbed to about 7GB RSS by
+repeatedly surviving heap-limit cancellation. Charging without those caps does
+not contain that failure. Managed residential proxies and a public catalog of
+site-specific flows stay out of both layers.
+
+Do not add this door, or a copy of Browserbase, Steel, Hyperbrowser, or
+Lexmount, to the browser binary. Competitor watching still improves the
+engine: correctness, performance, extraction, protocol compatibility, and
+real-site reliability. Moli, Obscura, Lightpanda, and similar projects are
+engine signals. Their hosted packaging is not a feature mandate for the
+binary.
 
 High-value site-specific flows are **private operational memory**, not public
 content inventory. Publishing concrete site flows can invite countermeasures,
@@ -77,8 +90,10 @@ sharing must stay inside an explicit trust boundary.
    provenance useful to agents;
 5. agent operability: stable typed APIs, diagnosable failures, replayable
    private flows, and zero-token reuse;
-6. local control: no Chromium dependency, no required cloud control plane, and
-   user custody of credentials, sessions, and workflow assets.
+6. local control of the engine: no Chromium dependency, no cloud control plane
+   inside the binary, and user custody of credentials, sessions, and workflow
+   assets on a self-hosted process. The paid door is optional and external; a
+   self-hosted binary runs without it.
 
 ## 2. Dependency direction, crate map, and binding rules
 

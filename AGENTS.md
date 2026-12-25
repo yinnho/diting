@@ -2,13 +2,15 @@
 
 ## Product strategy guardrail
 
-The current owner-approved strategy is engine-first, local/self-hosted, and
-single-binary. Do not propose a hosted multi-tenant browser platform, cloud
-control plane, billing/usage metering, managed proxy business, hosted runtime,
-or public site-specific flow marketplace as a roadmap item without explicit
-owner direction. Flows are private, agent-generated user assets. The binding
-version of this boundary and the competitor-watch interpretation live in
-`ARCHITECTURE.md` §1.1.
+The owner-approved strategy (2026-12-25) is two layers. The engine stays
+engine-first, local/self-hosted, and single-binary: do not add API-key checks,
+balances, invoices, a hosted session fleet, a managed proxy business, or a
+public flow marketplace to the browser binary. A paid cloud-browser door
+outside the binary is approved: an API key is the billing account, usage is
+prepaid, that key's sessions are killed at zero balance, and each key has a
+concurrency cap and a memory cap. Managed residential proxies and a public
+catalog of site-specific flows stay out of both layers. Flows are private,
+agent-generated user assets. The binding text is `ARCHITECTURE.md` §1.1.
 
 ## Gate contract (#64)
 
