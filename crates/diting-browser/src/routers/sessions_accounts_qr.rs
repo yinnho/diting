@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use super::sessions::session_err;
 use crate::session;
-use crate::{account, curl_import, flow, AppError};
+use crate::{AppError, account, curl_import, flow};
 
 /// Credential transfer from a real browser: paste a DevTools "Copy as cURL"
 /// command (any authenticated request from the Network panel) and get back a

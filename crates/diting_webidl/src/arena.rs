@@ -30,10 +30,10 @@ pub(crate) struct ArenaHandle(i32);
 
 impl ArenaHandle {
     #[inline]
-    fn pack(slot: u32, gen: u8) -> Self {
+    fn pack(slot: u32, generation: u8) -> Self {
         debug_assert!(slot <= SLOT_MASK);
-        debug_assert!((1..=GEN_MASK).contains(&gen));
-        Self((((gen as u32) << SLOT_BITS) | (slot & SLOT_MASK)) as i32)
+        debug_assert!((1..=GEN_MASK).contains(&generation));
+        Self((((generation as u32) << SLOT_BITS) | (slot & SLOT_MASK)) as i32)
     }
 
     #[inline]
@@ -59,13 +59,13 @@ impl ArenaHandle {
     }
 
     #[inline]
-    fn gen(self) -> u8 {
+    fn generation(self) -> u8 {
         ((self.0 as u32) >> SLOT_BITS) as u8
     }
 }
 
 struct ArenaEntry<T> {
-    gen: u8,
+    generation: u8,
     val: T,
     _weak: v8::Weak<v8::Object>,
 }
@@ -111,13 +111,19 @@ impl<T> NativeArena<T> {
                 continue;
             };
             let idx = h.slot();
-            if let Some(slot) = self.slots.get_mut(idx) {
-                if slot.as_ref().is_some_and(|e| e.gen == h.gen()) {
-                    *slot = None;
-                    let next_gen = if h.gen() >= GEN_MASK { 1 } else { h.gen() + 1 };
-                    self.generations[idx] = next_gen;
-                    self.free_list.push(idx as u32);
-                }
+            if let Some(slot) = self.slots.get_mut(idx)
+                && slot
+                    .as_ref()
+                    .is_some_and(|e| e.generation == h.generation())
+            {
+                *slot = None;
+                let next_gen = if h.generation() >= GEN_MASK {
+                    1
+                } else {
+                    h.generation() + 1
+                };
+                self.generations[idx] = next_gen;
+                self.free_list.push(idx as u32);
             }
         }
     }
@@ -130,7 +136,7 @@ impl<T> NativeArena<T> {
         val: T,
     ) -> ArenaHandle {
         self.drain_gc();
-        let (idx, gen) = if let Some(slot) = self.free_list.pop() {
+        let (idx, generation) = if let Some(slot) = self.free_list.pop() {
             let i = slot as usize;
             (i, self.generations[i])
         } else {
@@ -146,7 +152,7 @@ impl<T> NativeArena<T> {
             self.generations.push(1);
             (i, 1)
         };
-        let handle = ArenaHandle::pack(idx as u32, gen);
+        let handle = ArenaHandle::pack(idx as u32, generation);
         let raw = handle.raw();
         let q = Rc::clone(&self.pending_free);
         let flag = Rc::clone(&self.pending_flag);
@@ -163,7 +169,7 @@ impl<T> NativeArena<T> {
             }),
         );
         self.slots[idx] = Some(ArenaEntry {
-            gen,
+            generation,
             val,
             _weak: weak,
         });
@@ -176,7 +182,7 @@ impl<T> NativeArena<T> {
             return None;
         }
         let entry = self.slots.get(h.slot())?.as_ref()?;
-        (entry.gen == h.gen()).then_some(&entry.val)
+        (entry.generation == h.generation()).then_some(&entry.val)
     }
 
     #[inline]
@@ -185,7 +191,7 @@ impl<T> NativeArena<T> {
             return None;
         }
         let entry = self.slots.get_mut(h.slot())?.as_mut()?;
-        (entry.gen == h.gen()).then_some(&mut entry.val)
+        (entry.generation == h.generation()).then_some(&mut entry.val)
     }
 
     /// Cancel all pending `v8::Weak` finalizers and release all Rust backing
@@ -270,7 +276,7 @@ mod tests {
             arena.alloc(scope, o2, "world".to_string())
         });
         assert_eq!(h2.slot(), h1.slot());
-        assert_ne!(h2.gen(), h1.gen());
+        assert_ne!(h2.generation(), h1.generation());
         assert_eq!(arena.get(h1), None);
         assert_eq!(arena.get(h2).map(String::as_str), Some("world"));
         arena.clear();

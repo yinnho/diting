@@ -61,14 +61,13 @@ pub(super) fn get_edit_utf16_val(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
 ) -> Vec<u16> {
-    if is_raw_edit_input(scope, el) {
-        if let Some(rv) = elem_priv_get(scope, el, b"diting#rawEditVal").filter(|v| v.is_string()) {
-            if let Some(s) = rv.to_string(scope) {
-                let mut buf = vec![0u16; s.length()];
-                s.write_v2(scope, 0, &mut buf, v8::WriteFlags::empty());
-                return buf;
-            }
-        }
+    if is_raw_edit_input(scope, el)
+        && let Some(rv) = elem_priv_get(scope, el, b"diting#rawEditVal").filter(|v| v.is_string())
+        && let Some(s) = rv.to_string(scope)
+    {
+        let mut buf = vec![0u16; s.length()];
+        s.write_v2(scope, 0, &mut buf, v8::WriteFlags::empty());
+        return buf;
     }
     let Some(v) = get_prop(scope, el, "value").filter(|v| !v.is_null_or_undefined()) else {
         return Vec::new();
@@ -519,11 +518,7 @@ pub(super) fn handle_tab_key(
 
     let next_idx = if let Some(ci) = cur_stop_idx {
         if shift {
-            if ci == 0 {
-                tab_stops.len() - 1
-            } else {
-                ci - 1
-            }
+            if ci == 0 { tab_stops.len() - 1 } else { ci - 1 }
         } else {
             (ci + 1) % tab_stops.len()
         }
@@ -801,13 +796,13 @@ pub(super) fn handle_select_typeahead(
             break;
         }
     }
-    if let Some(idx) = found {
-        if idx as i32 != cur {
-            let iv = v8::Integer::new(scope, idx as i32);
-            set_prop(scope, el, "selectedIndex", iv.into());
-            dispatch_trusted_ev(scope, global, el, "input", true);
-            dispatch_trusted_ev(scope, global, el, "change", false);
-        }
+    if let Some(idx) = found
+        && idx as i32 != cur
+    {
+        let iv = v8::Integer::new(scope, idx as i32);
+        set_prop(scope, el, "selectedIndex", iv.into());
+        dispatch_trusted_ev(scope, global, el, "input", true);
+        dispatch_trusted_ev(scope, global, el, "change", false);
     }
     true
 }
@@ -974,10 +969,10 @@ pub(super) fn handle_scroll_or_caret_key(
         }
         cur = get_obj(scope, c, "parentElement");
     }
-    if chosen.is_none() {
-        if let Some(r) = root {
-            chosen = Some((r, true));
-        }
+    if chosen.is_none()
+        && let Some(r) = root
+    {
+        chosen = Some((r, true));
     }
     let Some((sc, is_root)) = chosen else {
         return;

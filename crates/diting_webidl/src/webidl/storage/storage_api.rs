@@ -2,8 +2,8 @@
 //! Replaces `platform/gen/storage.gen.js` and `platform/storage.impl.js`.
 
 use super::storage_partition::{
-    check_win_storage_access, storage_backing_owner, storage_ctx_array, storage_notify,
-    storage_used_bytes_excluding, win_storage_identity, StorageAccessErr,
+    StorageAccessErr, check_win_storage_access, storage_backing_owner, storage_ctx_array,
+    storage_notify, storage_used_bytes_excluding, win_storage_identity,
 };
 use crate::webidl::core::convert::{
     boolean, dom_string, fail, illegal_invocation, new_dom_exception, unsigned_long, usv_string,
@@ -15,7 +15,7 @@ use crate::webidl::core::value_families::{
 };
 use crate::webidl::finalize::finalize_core::obj_helpers;
 use crate::webidl::finalize::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
+    RawCb, alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot,
 };
 use v8::{Local, Name};
 
@@ -122,16 +122,14 @@ fn storage_ensure_loaded(scope: &mut v8::PinScope<'_, '_>, backing: Local<v8::Ar
     let epochs_map = storage_ctx_array(tc, global)
         .and_then(|ctx| ctx.get_index(tc, 5))
         .and_then(as_map);
-    if cur_epoch > 0.0 {
-        if let Some(em) = epochs_map {
-            if em
-                .get(tc, orig_v)
-                .and_then(|v| v.number_value(tc))
-                .is_some_and(|e| e == cur_epoch)
-            {
-                return;
-            }
-        }
+    if cur_epoch > 0.0
+        && let Some(em) = epochs_map
+        && em
+            .get(tc, orig_v)
+            .and_then(|v| v.number_value(tc))
+            .is_some_and(|e| e == cur_epoch)
+    {
+        return;
     }
     let Some(raw) = call_method(tc, ops, "op_storage_read", &[orig_v]) else {
         return;
@@ -146,28 +144,28 @@ fn storage_ensure_loaded(scope: &mut v8::PinScope<'_, '_>, backing: Local<v8::Ar
     };
     if let Some(old_keys) = data.get_own_property_names(tc, v8::GetPropertyNamesArgs::default()) {
         for i in 0..old_keys.length() {
-            if let Some(k) = old_keys.get_index(tc, i).and_then(|v| v.to_string(tc)) {
-                if !entries.has_own_property(tc, k.into()).unwrap_or(false) {
-                    let _ = data.delete(tc, k.into());
-                }
+            if let Some(k) = old_keys.get_index(tc, i).and_then(|v| v.to_string(tc))
+                && !entries.has_own_property(tc, k.into()).unwrap_or(false)
+            {
+                let _ = data.delete(tc, k.into());
             }
         }
     }
     if let Some(new_keys) = entries.get_own_property_names(tc, v8::GetPropertyNamesArgs::default())
     {
         for i in 0..new_keys.length() {
-            if let Some(k) = new_keys.get_index(tc, i) {
-                if let Some(v) = entries.get(tc, k) {
-                    let _ = data.set(tc, k, v);
-                }
+            if let Some(k) = new_keys.get_index(tc, i)
+                && let Some(v) = entries.get(tc, k)
+            {
+                let _ = data.set(tc, k, v);
             }
         }
     }
-    if cur_epoch > 0.0 {
-        if let Some(em) = epochs_map {
-            let ev = v8::Number::new(tc, cur_epoch);
-            let _ = em.set(tc, orig_v, ev.into());
-        }
+    if cur_epoch > 0.0
+        && let Some(em) = epochs_map
+    {
+        let ev = v8::Number::new(tc, cur_epoch);
+        let _ = em.set(tc, orig_v, ev.into());
     }
 }
 
@@ -206,14 +204,12 @@ fn storage_flush(
     if let Some(next_ep) = call_method(tc, ops, "op_storage_write", &[orig_v, payload.into()])
         .and_then(|v| v.number_value(tc))
         .filter(|&n| n > 0.0)
-    {
-        if let Some(em) = storage_ctx_array(tc, global)
+        && let Some(em) = storage_ctx_array(tc, global)
             .and_then(|ctx| ctx.get_index(tc, 5))
             .and_then(as_map)
-        {
-            let ev = v8::Number::new(tc, next_ep);
-            let _ = em.set(tc, orig_v, ev.into());
-        }
+    {
+        let ev = v8::Number::new(tc, next_ep);
+        let _ = em.set(tc, orig_v, ev.into());
     }
 }
 
@@ -398,17 +394,13 @@ webidl_cb!(fn cb_storage_key(scope, args, mut rv) {
     };
     let idx = idx_f as u32;
     storage_ensure_loaded(scope, backing);
-    if let Some((_, data)) = storage_backing_parts(scope, backing) {
-        if let Some(keys) = data.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
-        {
-            if idx < keys.length() {
-                if let Some(k) = keys.get_index(scope, idx).and_then(|v| v.to_string(scope)) {
+    if let Some((_, data)) = storage_backing_parts(scope, backing)
+        && let Some(keys) = data.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
+            && idx < keys.length()
+                && let Some(k) = keys.get_index(scope, idx).and_then(|v| v.to_string(scope)) {
                     rv.set(k.into());
                     return;
                 }
-            }
-        }
-    }
     rv.set_null();
 });
 
@@ -481,8 +473,8 @@ webidl_cb!(fn cb_storage_proxy_get(scope, args, mut rv) -> Option<()> {
     let target = as_obj(args.get(0))?;
     let prop = args.get(1);
     let receiver = args.get(2);
-    if is_named_storage_prop(scope, target, prop) {
-        if let (Some(backing), Ok(ks)) = (
+    if is_named_storage_prop(scope, target, prop)
+        && let (Some(backing), Ok(ks)) = (
             proxy_backing_from_data(scope, args.data()),
             Local::<v8::String>::try_from(prop),
         ) {
@@ -492,7 +484,6 @@ webidl_cb!(fn cb_storage_proxy_get(scope, args, mut rv) -> Option<()> {
                 return None;
             }
         }
-    }
     rv_opt(&mut rv, reflect_call(scope, "get", &[target.into(), prop, receiver]));
 });
 
@@ -501,8 +492,8 @@ webidl_cb!(fn cb_storage_proxy_set(scope, args, mut rv) -> Option<()> {
     let prop = args.get(1);
     let val = args.get(2);
     let receiver = args.get(3);
-    if prop.is_string() && !is_own_storage_prop(scope, target, prop) {
-        if let (Some(backing), Ok(ks)) = (
+    if prop.is_string() && !is_own_storage_prop(scope, target, prop)
+        && let (Some(backing), Ok(ks)) = (
             proxy_backing_from_data(scope, args.data()),
             Local::<v8::String>::try_from(prop),
         ) {
@@ -514,7 +505,6 @@ webidl_cb!(fn cb_storage_proxy_set(scope, args, mut rv) -> Option<()> {
             }
             return None;
         }
-    }
     rv_opt(&mut rv, reflect_call(scope, "set", &[target.into(), prop, val, receiver]));
 });
 
@@ -522,14 +512,13 @@ webidl_cb!(fn cb_storage_proxy_defprop(scope, args, mut rv) -> Option<()> {
     let target = as_obj(args.get(0))?;
     let prop = args.get(1);
     let desc = args.get(2);
-    if prop.is_string() && !is_own_storage_prop(scope, target, prop) {
-        if let Some(d) = as_obj(desc) {
+    if prop.is_string() && !is_own_storage_prop(scope, target, prop)
+        && let Some(d) = as_obj(desc) {
             let gk = istr(scope, b"get");
             let sk = istr(scope, b"set");
             if !d.has(scope, gk.into()).unwrap_or(false)
                 && !d.has(scope, sk.into()).unwrap_or(false)
-            {
-                if let (Some(backing), Ok(ks)) = (
+                && let (Some(backing), Ok(ks)) = (
                     proxy_backing_from_data(scope, args.data()),
                     Local::<v8::String>::try_from(prop),
                 ) {
@@ -545,17 +534,15 @@ webidl_cb!(fn cb_storage_proxy_defprop(scope, args, mut rv) -> Option<()> {
                     }
                     return None;
                 }
-            }
         }
-    }
     rv_opt(&mut rv, reflect_call(scope, "defineProperty", &[target.into(), prop, desc]));
 });
 
 webidl_cb!(fn cb_storage_proxy_delprop(scope, args, mut rv) -> Option<()> {
     let target = as_obj(args.get(0))?;
     let prop = args.get(1);
-    if prop.is_string() && !is_own_storage_prop(scope, target, prop) {
-        if let (Some(backing), Ok(ks)) = (
+    if prop.is_string() && !is_own_storage_prop(scope, target, prop)
+        && let (Some(backing), Ok(ks)) = (
             proxy_backing_from_data(scope, args.data()),
             Local::<v8::String>::try_from(prop),
         ) {
@@ -563,7 +550,6 @@ webidl_cb!(fn cb_storage_proxy_delprop(scope, args, mut rv) -> Option<()> {
             rv.set_bool(true);
             return None;
         }
-    }
     rv_opt(&mut rv, reflect_call(scope, "deleteProperty", &[target.into(), prop]));
 });
 
@@ -577,31 +563,28 @@ webidl_cb!(fn cb_storage_proxy_has(scope, args, mut rv) {
         rv.set_bool(true);
         return;
     }
-    if prop.is_string() {
-        if let (Some(backing), Ok(ks)) = (
+    if prop.is_string()
+        && let (Some(backing), Ok(ks)) = (
             proxy_backing_from_data(scope, args.data()),
             Local::<v8::String>::try_from(prop),
-        ) {
-            if !storage_get_item_inner(scope, backing, ks).is_null() {
+        )
+            && !storage_get_item_inner(scope, backing, ks).is_null() {
                 rv.set_bool(true);
                 return;
             }
-        }
-    }
     rv.set_bool(false);
 });
 
 webidl_cb!(fn cb_storage_proxy_gopd(scope, args, mut rv) -> Option<()> {
     let target = as_obj(args.get(0))?;
     let prop = args.get(1);
-    if let Some(own) = reflect_call(scope, "getOwnPropertyDescriptor", &[target.into(), prop]) {
-        if !own.is_undefined() {
+    if let Some(own) = reflect_call(scope, "getOwnPropertyDescriptor", &[target.into(), prop])
+        && !own.is_undefined() {
             rv.set(own);
             return None;
         }
-    }
-    if is_named_storage_prop(scope, target, prop) {
-        if let (Some(backing), Ok(ks)) = (
+    if is_named_storage_prop(scope, target, prop)
+        && let (Some(backing), Ok(ks)) = (
             proxy_backing_from_data(scope, args.data()),
             Local::<v8::String>::try_from(prop),
         ) {
@@ -622,7 +605,6 @@ webidl_cb!(fn cb_storage_proxy_gopd(scope, args, mut rv) -> Option<()> {
                 return None;
             }
         }
-    }
     rv.set_undefined();
 });
 
@@ -631,19 +613,17 @@ webidl_cb!(fn cb_storage_proxy_ownkeys(scope, args, mut rv) -> Option<()> {
     let set = v8::Set::new(scope);
     if let Some(backing) = proxy_backing_from_data(scope, args.data()) {
         storage_ensure_loaded(scope, backing);
-        if let Some((_, data)) = storage_backing_parts(scope, backing) {
-            if let Some(keys) =
+        if let Some((_, data)) = storage_backing_parts(scope, backing)
+            && let Some(keys) =
                 data.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
             {
                 for i in 0..keys.length() {
-                    if let Some(k) = keys.get_index(scope, i).and_then(|v| v.to_string(scope)) {
-                        if is_named_storage_prop(scope, target, k.into()) {
+                    if let Some(k) = keys.get_index(scope, i).and_then(|v| v.to_string(scope))
+                        && is_named_storage_prop(scope, target, k.into()) {
                             let _ = set.add(scope, k.into());
                         }
-                    }
                 }
             }
-        }
     }
     if let Some(own) = reflect_call(scope, "ownKeys", &[target.into()]).and_then(as_arr) {
         for i in 0..own.length() {
@@ -902,12 +882,11 @@ webidl_cb!(fn cb_win_storage_get(scope, global, args, mut rv) -> Option<()> {
         cache_entry
             .get_index(scope, proxy_idx)
             .filter(|v| v.is_object() && !v.is_null()),
-    ) {
-        if prev_tag == cache_tag {
+    )
+        && prev_tag == cache_tag {
             rv.set(prev_proxy);
             return None;
         }
-    }
 
     if let Some(proxy) = create_storage_proxy(scope, global, sp, persistent, target_win) {
         let tag_v = v8::String::new(scope, &cache_tag).unwrap();

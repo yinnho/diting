@@ -673,7 +673,7 @@ fn flex_auto_cross_uses_final_main_ratio_transfer() {
 /// assertion: no Chrome oracle, we lock our own contract.
 #[test]
 fn flattened_inline_union_carries_strut_height() {
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body><p>before <a style="line-height:32px"><span style="font-size:8px">x</span></a> after</p></body></html>"#;
@@ -733,7 +733,7 @@ fn flattened_inline_union_carries_strut_height() {
 /// img box itself stays 40; a block img takes no strut).
 #[test]
 fn sub_super_grows_line_box_and_strut_keeps_img_honest() {
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body>
@@ -831,7 +831,7 @@ fn sub_super_grows_line_box_and_strut_keeps_img_honest() {
 /// accident). Structural assertions, no Chrome oracle.
 #[test]
 fn inline_block_is_atomic_shrink_to_fit_and_wraps() {
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let items: String = (0..17)
@@ -896,7 +896,7 @@ fn inline_block_is_atomic_shrink_to_fit_and_wraps() {
 /// shrink-to-fits its label.
 #[test]
 fn unstyled_form_controls_get_default_boxes() {
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body>
@@ -988,7 +988,7 @@ fn unstyled_form_controls_get_default_boxes() {
 #[test]
 fn form_controls_paint_their_value_run() {
     use crate::PaintItem;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body>
@@ -1082,7 +1082,7 @@ fn form_controls_paint_their_value_run() {
 #[test]
 fn select_paints_one_option_label_not_the_option_list() {
     use crate::PaintItem;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body>
@@ -1202,7 +1202,7 @@ fn select_paints_one_option_label_not_the_option_list() {
 #[test]
 fn checkable_inputs_paint_native_widgets() {
     use crate::{FormWidget, PaintItem};
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body>
@@ -1324,7 +1324,7 @@ fn checkable_inputs_paint_native_widgets() {
 #[test]
 fn form_runs_resolve_layout_kind() {
     use crate::{FormRun, PaintItem};
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body>
@@ -1422,7 +1422,7 @@ fn form_runs_resolve_layout_kind() {
 #[test]
 fn authored_transparent_borderless_or_appearance_none_inputs_suppress_ua_chrome() {
     use crate::PaintItem;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body>
@@ -1484,7 +1484,7 @@ fn authored_transparent_borderless_or_appearance_none_inputs_suppress_ua_chrome(
 /// border boxes, which is exactly what gBCR/offsetWidth report.
 #[test]
 fn box_sizing_picks_the_measured_edge() {
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body>
@@ -1554,7 +1554,7 @@ fn box_sizing_picks_the_measured_edge() {
 #[test]
 fn background_clip_text_moves_gradient_into_glyphs() {
     use crate::PaintItem;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body style="margin:0">
@@ -1697,7 +1697,7 @@ fn span_baseline_y(
 /// Structural assertions through the fixture font, no Chrome oracle.
 #[test]
 fn mixed_font_run_aligns_baselines() {
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body><p><span id="a" style="font-size:16px">A</span> <span id="b" style="font-size:24px">B</span></p></body></html>"#;
@@ -1735,7 +1735,7 @@ fn mixed_font_run_aligns_baselines() {
 /// all relative to its own top.
 #[test]
 fn mixed_font_run_aligns_baselines_per_wrapped_line() {
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body><div style="width:140px"><span id="a" style="font-size:16px">AAAA</span> <span id="b" style="font-size:24px">BBBB</span> <span id="c" style="font-size:16px">CCCC CCCC CCCC</span></div></body></html>"#;
@@ -1781,7 +1781,7 @@ fn mixed_font_run_aligns_baselines_per_wrapped_line() {
 /// the box's last-line baseline, not its first line or its bottom edge.
 #[test]
 fn inline_block_baseline_is_its_last_line() {
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body><p><span id="t">text</span> <span id="box" style="display:inline-block;width:36px">AA BB CC</span></p></body></html>"#;
@@ -1830,7 +1830,7 @@ fn inline_block_baseline_is_its_last_line() {
 /// box's BOTTOM, not share its top (the pre-shift FLEX_START behavior).
 #[test]
 fn empty_inline_block_aligns_bottom_edge() {
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body><p><span id="t">text</span> <span id="box" style="display:inline-block;width:30px;height:40px"></span></p></body></html>"#;
@@ -2083,7 +2083,7 @@ fn taffy_grid_item_negative_margin_still_stretches() {
 /// isolates the keyword plumbing, not the font metrics).
 #[test]
 fn width_sizing_keywords_resolve_to_intrinsic() {
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body>
@@ -2171,7 +2171,7 @@ fn width_sizing_keywords_resolve_to_intrinsic() {
 #[test]
 fn inline_background_paints_band_under_own_ink() {
     use crate::PaintItem;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body><p>aaa <span class="hl">bbb ccc</span> ddd</p></body></html>"#;
@@ -2253,7 +2253,7 @@ fn inline_background_paints_band_under_own_ink() {
 #[test]
 fn inline_background_splits_bands_per_wrapped_line() {
     use crate::PaintItem;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body><p style="width:120px">x <span class="hl">one two three four five six seven</span> y</p></body></html>"#;
@@ -2298,7 +2298,7 @@ fn inline_background_splits_bands_per_wrapped_line() {
 #[test]
 fn nested_inline_backgrounds_stack_outer_under_inner() {
     use crate::PaintItem;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body><p>pre <span class="outer">a <b class="inner">x</b> d</span> post</p></body></html>"#;
@@ -2343,7 +2343,7 @@ fn nested_inline_backgrounds_stack_outer_under_inner() {
 #[test]
 fn per_side_border_width_longhand_zeroes_one_side() {
     use crate::PaintItem;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let border_widths = |html: &str| -> [f32; 4] {
@@ -2440,7 +2440,7 @@ fn resolve_img_source_absolutizes_relative_srcs() {
 #[test]
 fn relative_img_src_hits_absolute_keyed_byte_table() {
     use crate::PaintItem;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     // 2×1 PNG, red | blue (the pixel pattern image.rs tests pin).
@@ -2510,7 +2510,7 @@ fn emoji_text_paints_colored_ink_e2e() {
         eprintln!("skipping: no platform emoji font on this host");
         return;
     }
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html =
@@ -2658,7 +2658,7 @@ fn fallback_segments_pen_across_the_run_not_stacked_at_origin() {
 #[test]
 fn oversized_border_radius_clamps_to_half_box() {
     use crate::PaintItem;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body style="margin:0">
@@ -2786,7 +2786,7 @@ fn oversized_border_radius_clamps_to_half_box() {
 #[test]
 fn word_spacing_widens_word_gaps_in_mixed_runs() {
     use crate::PaintItem;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body>
@@ -2841,7 +2841,7 @@ fn word_spacing_widens_word_gaps_in_mixed_runs() {
 #[test]
 fn phrasing_content_uas_share_one_text_line() {
     use crate::PaintItem;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body><p>a<mark>m</mark><ins>i</ins><del>d</del><big>g</big><u>u</u><s>s</s><strike>k</strike><tt>tt</tt><samp>sa</samp><kbd>kb</kbd><dfn>df</dfn><var>v</var><cite>ci</cite><bdi>b1</bdi><bdo>b2</bdo></p></body></html>"#;
@@ -2888,7 +2888,7 @@ fn phrasing_content_uas_share_one_text_line() {
 #[test]
 fn nowrap_ellipsis_marks_paint_truncation_and_keeps_full_text() {
     use crate::PaintItem;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let probe = |style: &str| {
@@ -2980,7 +2980,7 @@ fn nowrap_ellipsis_marks_paint_truncation_and_keeps_full_text() {
 /// the other reparent tests (no border/padding on the CB) never exercised.
 #[test]
 fn absolute_containing_block_is_padding_box_of_positioned_ancestor() {
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body>

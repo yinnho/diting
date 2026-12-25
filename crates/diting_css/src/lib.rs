@@ -8,15 +8,15 @@ mod color;
 mod color_modern;
 mod image_text;
 pub use color::{
-    canonicalize_specified_color, is_system_color_keyword, parse_color, parse_linear_gradient,
-    rgb_css, LinearGradient,
+    LinearGradient, canonicalize_specified_color, is_system_color_keyword, parse_color,
+    parse_linear_gradient, rgb_css,
 };
 pub use color_modern::ModernColor;
 pub use image_text::computed_image_text;
 mod content;
 pub use content::{
-    format_counter_value, parse_content_value, parse_counter_modifiers, parse_quotes, ContentValue,
-    CounterStyle, PseudoPair,
+    ContentValue, CounterStyle, PseudoPair, format_counter_value, parse_content_value,
+    parse_counter_modifiers, parse_quotes,
 };
 mod animation;
 #[cfg(test)]
@@ -37,7 +37,7 @@ mod vars;
 #[cfg(test)]
 use calc::eval_calc_with;
 pub use calc::{eval_math_call, eval_width_expr};
-pub use props_compute::{eval_typed_dim, PropComputeCtx};
+pub use props_compute::{PropComputeCtx, eval_typed_dim};
 pub use vars::{is_valid_var_syntax, substitute_vars};
 mod anim_sample;
 mod apply_border;
@@ -55,7 +55,7 @@ mod font_shorthand;
 mod geom;
 mod grid_areas;
 mod len_parse;
-pub use grid_areas::{explicit_track_line_names, grid_layout_tracks, LaidTrack};
+pub use grid_areas::{LaidTrack, explicit_track_line_names, grid_layout_tracks};
 mod media;
 mod parsed_decl;
 mod shadow_parse;
@@ -72,13 +72,13 @@ pub use apply_decl::{apply_declarations, apply_declarations_with, scale_computed
 #[cfg(test)]
 use apply_decl::{apply_one, css_wide_copy_field};
 pub use cascade::{
-    cascade_element, cascade_element_indexed, reapply_var_decls, rule_layer_ranks,
-    SHADOW_ENCAPSULATED_SPEC_BIT,
+    SHADOW_ENCAPSULATED_SPEC_BIT, cascade_element, cascade_element_indexed, reapply_var_decls,
+    rule_layer_ranks,
 };
 pub use computed::{ComputedStyle, CounterOps};
 pub use custom_props::{CustomProps, CustomPropsIter, CustomPropsValues};
 pub use font_face::{
-    parse_font_face_rules, parse_font_face_sources, CssFontFaceRule, FontFaceSource,
+    CssFontFaceRule, FontFaceSource, parse_font_face_rules, parse_font_face_sources,
 };
 #[cfg(test)]
 use font_shorthand::parse_font_shorthand;
@@ -90,11 +90,11 @@ fn eval_calc(expr: &str, fonts: &FontCtx) -> Option<Length> {
 }
 pub use geom::{Color, CssLength, FontCtx, Length, LineHeightSpec, Sides, SvgPaint, Transform2D};
 pub use geom::{DEFAULT_ROOT_FONT_SIZE, DEFAULT_VIEWPORT};
-pub use media::{media_query_applies, media_query_applies_with, CssMediaType, MediaOverrides};
-pub use parsed_decl::{parse_declaration_block, CssWideKeyword, ParsedDecl, ParsedDeclBlock};
+pub use media::{CssMediaType, MediaOverrides, media_query_applies, media_query_applies_with};
+pub use parsed_decl::{CssWideKeyword, ParsedDecl, ParsedDeclBlock, parse_declaration_block};
 pub use shadow_parse::{
-    parse_backdrop_blur, parse_box_shadow, parse_mix_blend_mode, parse_text_shadow, BoxShadow,
-    MixBlendMode, TextShadow,
+    BoxShadow, MixBlendMode, TextShadow, parse_backdrop_blur, parse_box_shadow,
+    parse_mix_blend_mode, parse_text_shadow,
 };
 #[cfg(test)]
 use sheet::parse_container_condition;
@@ -108,24 +108,25 @@ fn parse_stylesheet(css: &str) -> Vec<ParsedRule> {
 pub use layers::with_isolated_layers;
 pub use props_syntax::strip_css_comments;
 pub use scrollbar::{
-    ScrollbarColors, ScrollbarGutter, ScrollbarWidth, UsedScrollbar, SCROLLBAR_AUTO_PX,
-    SCROLLBAR_THIN_PX,
+    SCROLLBAR_AUTO_PX, SCROLLBAR_THIN_PX, ScrollbarColors, ScrollbarGutter, ScrollbarWidth,
+    UsedScrollbar,
 };
 pub use sheet::{
-    collect_selector_attr_names, parse_stylesheet_for, parse_stylesheet_full,
-    parse_stylesheet_pieces, parse_stylesheet_timed, parse_stylesheet_timed_with, ContainerAxis,
-    ContainerCmp, ContainerCondition, ContainerFeature, ContainerRule, ContainerType, ParsedRule,
+    ContainerAxis, ContainerCmp, ContainerCondition, ContainerFeature, ContainerRule,
+    ContainerType, ParsedRule, collect_selector_attr_names, parse_stylesheet_for,
+    parse_stylesheet_full, parse_stylesheet_pieces, parse_stylesheet_timed,
+    parse_stylesheet_timed_with,
 };
 pub use style_kw::{
-    align_content_css, align_mode_css, append_origin_z, column_count_css, column_width_css,
-    deco_line_css, deco_style_css, deco_thick_css, justify_mode_css, outline_px_css,
-    outline_style_css, overflow_name, AlignContentMode, AlignMode, BackgroundClip, BorderCollapse,
-    BorderSides, BorderStyle, BoxSizing, ClearSide, ColumnSpan, ContentVisibility, DecoStyle,
-    DecoThick, Display, FlexDirection, FlexWrapMode, FloatSide, FontStyle, FontVariantEmoji,
-    FontVariantPosition, GridTrack, JustifyMode, ListStyleType, MathNode, ObjectFit,
-    ObjectPositionPart, OutlineStyle, Overflow, OverflowWrap, PositionMode, ResizeMode,
-    TableLayout, TextDecorations, TextOverflow, TrackSize, VerticalAlign, Visibility,
-    WebkitBoxKind, WhiteSpace, WhiteSpaceCollapse, WritingMode,
+    AlignContentMode, AlignMode, BackgroundClip, BorderCollapse, BorderSides, BorderStyle,
+    BoxSizing, ClearSide, ColumnSpan, ContentVisibility, DecoStyle, DecoThick, Display,
+    FlexDirection, FlexWrapMode, FloatSide, FontStyle, FontVariantEmoji, FontVariantPosition,
+    GridTrack, JustifyMode, ListStyleType, MathNode, ObjectFit, ObjectPositionPart, OutlineStyle,
+    Overflow, OverflowWrap, PositionMode, ResizeMode, TableLayout, TextDecorations, TextOverflow,
+    TrackSize, VerticalAlign, Visibility, WebkitBoxKind, WhiteSpace, WhiteSpaceCollapse,
+    WritingMode, align_content_css, align_mode_css, append_origin_z, column_count_css,
+    column_width_css, deco_line_css, deco_style_css, deco_thick_css, justify_mode_css,
+    outline_px_css, outline_style_css, overflow_name,
 };
 pub use supports::supports_declaration;
 pub use supports_cond::supports_condition_applies;
@@ -134,8 +135,8 @@ pub use transform::{
     parse_transform, parse_transform_3d_mat4, parse_transform_with_fonts, parse_transform_with_vp,
 };
 pub use transition::{
-    parse_easing_token, sample_css_transitions, AnimationSpec, CssTransition, Easing, StepPos,
-    TransitionSpec, TransitionValue,
+    AnimationSpec, CssTransition, Easing, StepPos, TransitionSpec, TransitionValue,
+    parse_easing_token, sample_css_transitions,
 };
 pub use ua::{
     ua_border, ua_display, ua_font_family, ua_font_size, ua_font_weight, ua_list_style, ua_margin,

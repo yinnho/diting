@@ -92,15 +92,15 @@ fn parse_huggingface_json(
         };
 
         let mut parts: Vec<String> = Vec::new();
-        if let Some(likes) = entry.get("likes").and_then(|v| v.as_i64()) {
-            if likes > 0 {
-                parts.push(format!("♥ {likes}"));
-            }
+        if let Some(likes) = entry.get("likes").and_then(|v| v.as_i64())
+            && likes > 0
+        {
+            parts.push(format!("♥ {likes}"));
         }
-        if let Some(dl) = entry.get("downloads").and_then(|v| v.as_i64()) {
-            if dl > 0 {
-                parts.push(format!("↓ {dl}"));
-            }
+        if let Some(dl) = entry.get("downloads").and_then(|v| v.as_i64())
+            && dl > 0
+        {
+            parts.push(format!("↓ {dl}"));
         }
         if let Some(pipeline) = entry.get("pipeline_tag").and_then(|v| v.as_str()) {
             parts.push(pipeline.to_string());

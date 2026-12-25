@@ -6,7 +6,7 @@ use v8::{self, Local, Name, PropertyAttribute, ReturnValue};
 use super::v8_util::{istr, priv_set};
 use crate::webidl::dom::dom_shims_core::install_hidden_val;
 use crate::webidl::fetch::blob_form::v8_str;
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 use crate::webidl::window::tail_dom_canvas::define_accessor;
 
 /// Define an own property with a 1-byte internalized ASCII key and explicit attributes.
@@ -135,9 +135,5 @@ pub(crate) fn js_round(x: f64) -> f64 {
     }
     let f = x.floor();
     let r = if x - f >= 0.5 { f + 1.0 } else { f };
-    if r == 0.0 {
-        0.0
-    } else {
-        r
-    }
+    if r == 0.0 { 0.0 } else { r }
 }

@@ -433,17 +433,15 @@ pub(crate) fn ctrl_enqueue_impl<'s>(
             return;
         }
     }
-    if let Some(pending) = idx_arr(scope, rec, 6) {
-        if pending.length() > 0 {
-            if let Some(w) =
-                crate::webidl::core::v8_util::arr_shift_own(scope, pending).and_then(as_arr)
-            {
-                settle_pending_read_ok(scope, w, chunk, false);
-                let global = scope.get_current_context().global(scope);
-                rs_pull_if_needed(scope, global, rec);
-                return;
-            }
-        }
+    if let Some(pending) = idx_arr(scope, rec, 6)
+        && pending.length() > 0
+        && let Some(w) =
+            crate::webidl::core::v8_util::arr_shift_own(scope, pending).and_then(as_arr)
+    {
+        settle_pending_read_ok(scope, w, chunk, false);
+        let global = scope.get_current_context().global(scope);
+        rs_pull_if_needed(scope, global, rec);
+        return;
     }
     if let Some(q) = idx_arr(scope, rec, 1) {
         let chunk_sz = if idx_bool(scope, rec, 11) {
@@ -650,14 +648,12 @@ webidl_cb!(pub(crate) fn cb_stream_runtime_cb(scope, global, args, mut rv) -> Op
             rv_opt(&mut rv, handle_ts_runtime_cb(scope, global, ctx, &args));
         }
         15 | 16 | 17 | 19 => {
-            if kind == 16 {
-                if let Some(ts) = idx_arr(scope, ctx, 1) {
-                    if idx_bool(scope, ts, 14) {
+            if kind == 16
+                && let Some(ts) = idx_arr(scope, ctx, 1)
+                    && idx_bool(scope, ts, 14) {
                         rv_opt(&mut rv, handle_tee_clone_step(scope, global, ctx, ts, &args));
                         return None;
                     }
-                }
-            }
             rv_opt(&mut rv, handle_tee_runtime_cb(scope, global, ctx, kind, &args));
         }
         18 => {

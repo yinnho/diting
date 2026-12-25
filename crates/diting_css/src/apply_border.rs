@@ -8,7 +8,7 @@ use crate::color_modern::ModernColor;
 use crate::computed::ComputedStyle;
 use crate::geom::{Color, FontCtx, Length, Sides};
 use crate::len_parse::{css_len, expand_sides, split_sides};
-use crate::style_kw::{border_style_kw, BorderStyle, BorderStyleKw};
+use crate::style_kw::{BorderStyle, BorderStyleKw, border_style_kw};
 
 /// Apply `border` / `border-*` shorthand or longhand declaration onto `style`.
 /// Returns `None` if `name` is not a border property handled here.
@@ -75,16 +75,16 @@ pub(crate) fn apply_border_prop(
                         bs_box.colors[idx] = Some(c);
                         bs_box.colors_modern[idx] = color_modern;
                     }
-                    if let Some(Some(bs)) = line {
-                        if style.border_style.is_none() {
-                            style.border_style = Some(bs);
-                        }
+                    if let Some(Some(bs)) = line
+                        && style.border_style.is_none()
+                    {
+                        style.border_style = Some(bs);
                     }
-                    if let Some(c) = color {
-                        if style.border_color.is_none() {
-                            style.border_color = Some(c);
-                            style.border_color_modern = color_modern;
-                        }
+                    if let Some(c) = color
+                        && style.border_color.is_none()
+                    {
+                        style.border_color = Some(c);
+                        style.border_color_modern = color_modern;
                     }
                 }
             } else {
@@ -144,10 +144,10 @@ pub(crate) fn apply_border_prop(
                 _ => 3,
             };
             style.ensure_border_sides().styles[idx] = st;
-            if let Some(bs) = st {
-                if style.border_style.is_none() {
-                    style.border_style = Some(bs);
-                }
+            if let Some(bs) = st
+                && style.border_style.is_none()
+            {
+                style.border_style = Some(bs);
             }
             style.ua_chrome_flags |= 2;
             true

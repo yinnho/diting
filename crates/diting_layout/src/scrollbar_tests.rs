@@ -1,11 +1,11 @@
 // Classic scrollbar reservation: boxes, gutters and the viewport.
 use std::collections::HashMap;
 
-use diting_css::{parse_stylesheet_for, ComputedStyle, CssMediaType, UsedScrollbar};
+use diting_css::{ComputedStyle, CssMediaType, UsedScrollbar, parse_stylesheet_for};
 use diting_dom::tree::NodeId;
 use diting_dom::tree_sink::parse_html;
 
-use crate::{compute_styles, layout_collect, layout_solve, Rect};
+use crate::{Rect, compute_styles, layout_collect, layout_solve};
 
 struct Run {
     tree: diting_dom::tree::DomTree,

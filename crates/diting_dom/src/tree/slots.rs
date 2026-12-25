@@ -189,10 +189,10 @@ impl DomTree {
         {
             let mut inner = self.inner.borrow_mut();
             for &other_slot in &all_slots {
-                if other_slot != slot {
-                    if let Some(list) = inner.manual_slot_assignments.get_mut(&other_slot) {
-                        list.retain(|n| !deduped.contains(n));
-                    }
+                if other_slot != slot
+                    && let Some(list) = inner.manual_slot_assignments.get_mut(&other_slot)
+                {
+                    list.retain(|n| !deduped.contains(n));
                 }
             }
             inner.manual_slot_assignments.insert(slot, deduped);

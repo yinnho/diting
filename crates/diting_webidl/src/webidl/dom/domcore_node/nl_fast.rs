@@ -3,10 +3,10 @@
 
 use v8::{Local, ReturnValue};
 
+use super::RawCb;
 use super::hotpath::{
     exec_node_getter_fast, node_parent_node_get_elem_fast, node_rel_get_impl_nid, v8_text_str,
 };
-use super::RawCb;
 
 use crate::webidl::dom::dom_patches_api::nodelevel::nl_resolve_entry_slow;
 
@@ -37,10 +37,10 @@ fn nl_resolve_entry_val<'s>(
     match target.get_prototype(scope) {
         Some(proto) if proto.is_object() => {
             let fast_cache = data.get_index(scope, 2).and_then(as_map)?;
-            if let Some(hit) = fast_cache.get(scope, proto) {
-                if !hit.is_undefined() {
-                    return Some(hit);
-                }
+            if let Some(hit) = fast_cache.get(scope, proto)
+                && !hit.is_undefined()
+            {
+                return Some(hit);
             }
             nl_resolve_entry_slow(scope, data, fast_cache, proto)
         }
@@ -65,10 +65,10 @@ fn nl_resolve_and_call_getter(
         }
         return;
     }
-    if let Some(gf) = crate::webidl::core::v8_util::as_fn(entry) {
-        if let Some(res) = gf.call(scope, this.into(), &[]) {
-            rv.set(res);
-        }
+    if let Some(gf) = crate::webidl::core::v8_util::as_fn(entry)
+        && let Some(res) = gf.call(scope, this.into(), &[])
+    {
+        rv.set(res);
     }
 }
 
@@ -96,12 +96,11 @@ use crate::webidl::core::v8_util::webidl_cb;
 
 webidl_cb!(pub(crate) fn cb_nl_node_type_get(scope, args, mut rv) {
     let this = args.this();
-    if let Some(b) = crate::dom_wrapper::dom_node_brand_fast(this) {
-        if (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
+    if let Some(b) = crate::dom_wrapper::dom_node_brand_fast(this)
+        && (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
             rv.set_int32(1);
             return;
         }
-    }
     nl_resolve_and_call_getter(scope, this, args.data(), &mut rv);
 });
 
@@ -113,11 +112,11 @@ fn cb_nl_rel_fast(
     mode: i32,
 ) {
     let this = args.this();
-    if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) {
-        if (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
-            node_rel_get_impl_nid(scope, nid, mode, rv);
-            return;
-        }
+    if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+        && (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0
+    {
+        node_rel_get_impl_nid(scope, nid, mode, rv);
+        return;
     }
     nl_resolve_and_call_getter(scope, this, args.data(), rv);
 }
@@ -132,8 +131,8 @@ webidl_cb!(pub(crate) fn cb_nl_last_child_get(scope, args, mut rv) {
 
 webidl_cb!(pub(crate) fn cb_nl_next_sibling_get(scope, args, mut rv) {
     let this = args.this();
-    if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) {
-        if (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
+    if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+        && (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
             let addr = diting_runtime::isolate_identity(scope);
             let rn = crate::dom_direct::with_dom_tree_by_addr(addr, |h| h.next_sibling(nid))
                 .or_else(|| crate::dom_direct::with_dom_tree_ref(scope, |h| h.next_sibling(nid)))
@@ -151,7 +150,6 @@ webidl_cb!(pub(crate) fn cb_nl_next_sibling_get(scope, args, mut rv) {
             }
             return;
         }
-    }
     nl_resolve_and_call_getter(scope, this, args.data(), &mut rv);
 });
 
@@ -161,20 +159,19 @@ webidl_cb!(pub(crate) fn cb_nl_prev_sibling_get(scope, args, mut rv) {
 
 webidl_cb!(pub(crate) fn cb_nl_parent_node_get(scope, args, mut rv) {
     let this = args.this();
-    if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) {
-        if (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
+    if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+        && (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
             node_parent_node_get_elem_fast(scope, this, nid, &mut rv);
             return;
         }
-    }
     nl_resolve_and_call_getter(scope, this, args.data(), &mut rv);
 });
 
 webidl_cb!(pub(crate) fn cb_nl_child_nodes_get(scope, args, mut rv) {
     let this = args.this();
-    if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) {
-        if (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
-            if let Some(nl) =
+    if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+        && (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0
+            && let Some(nl) =
                 crate::webidl::dom::live_collections::get_or_create_child_nodes_packed3(
                     scope, this, nid,
                 )
@@ -182,21 +179,18 @@ webidl_cb!(pub(crate) fn cb_nl_child_nodes_get(scope, args, mut rv) {
                 rv.set(nl);
                 return;
             }
-        }
-    }
     nl_resolve_and_call_getter(scope, this, args.data(), &mut rv);
 });
 
 webidl_cb!(pub(crate) fn cb_nl_is_connected_get(scope, args, mut rv) {
     let this = args.this();
-    if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) {
-        if (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0
+    if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+        && (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0
             && matches!(
                 crate::dom_wrapper::cached_realm_doc_flags(scope),
                 Some((0, _))
             )
-        {
-            if let Some(res) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+            && let Some(res) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
                 if h.is_connected(nid) {
                     Some(true)
                 } else if h.parent_node(nid) < 0 {
@@ -210,20 +204,16 @@ webidl_cb!(pub(crate) fn cb_nl_is_connected_get(scope, args, mut rv) {
                 rv.set_bool(res);
                 return;
             }
-        }
-    }
     nl_resolve_and_call_getter(scope, this, args.data(), &mut rv);
 });
 
 webidl_cb!(pub(crate) fn cb_nl_text_content_get(scope, args, mut rv) {
     let this = args.this();
-    if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) {
-        if (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 && nid >= 0 {
-            if let Some(s) = crate::dom_direct::with_dom_tree_ref(scope, |h| h.text_content(nid)) {
+    if let Some((nid, b)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+        && (b & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 && nid >= 0
+            && let Some(s) = crate::dom_direct::with_dom_tree_ref(scope, |h| h.text_content(nid)) {
                 rv.set(v8_text_str(scope, &s).into());
                 return;
             }
-        }
-    }
     nl_resolve_and_call_getter(scope, this, args.data(), &mut rv);
 });

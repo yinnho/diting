@@ -904,10 +904,12 @@ async fn call_function_on_runs_on_the_handle() {
         looks(&reply),
         json!({ "type": "object", "className": "Object", "description": "Object" })
     );
-    assert!(!reply["result"]["objectId"]
-        .as_str()
-        .unwrap_or("")
-        .is_empty());
+    assert!(
+        !reply["result"]["objectId"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty()
+    );
 
     // A declaration that will not read, or a body that throws: shown.
     let no_parenthesis = error("SyntaxError", "SyntaxError: Unexpected token ')'");

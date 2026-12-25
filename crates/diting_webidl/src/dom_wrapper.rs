@@ -601,14 +601,15 @@ pub fn dom_node_nid(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>
         if dom_node_brand_legacy2(scope, obj).is_some() {
             return None;
         }
-    } else if count == 0 && obj.is_proxy() {
-        if let Some(target) = unwrap_platform_proxy(scope, obj) {
-            if let Some((nid, _)) = dom_node_nid_and_brand_unwrapped(scope, target) {
-                return Some(nid);
-            }
-            if is_dom_wrapper_unwrapped(scope, target) {
-                return None;
-            }
+    } else if count == 0
+        && obj.is_proxy()
+        && let Some(target) = unwrap_platform_proxy(scope, obj)
+    {
+        if let Some((nid, _)) = dom_node_nid_and_brand_unwrapped(scope, target) {
+            return Some(nid);
+        }
+        if is_dom_wrapper_unwrapped(scope, target) {
+            return None;
         }
     }
     None
@@ -632,23 +633,23 @@ pub fn dom_node_nid_val<'s>(
         }
     } else if count == 2 {
         if dom_node_brand_legacy2(scope, obj).is_some() {
-            if let Some(raw) = obj.get_internal_field(scope, 0) {
-                if let Ok(val) = Local::<v8::Value>::try_from(raw) {
-                    if val.is_int32() {
-                        return val;
-                    }
-                }
+            if let Some(raw) = obj.get_internal_field(scope, 0)
+                && let Ok(val) = Local::<v8::Value>::try_from(raw)
+                && val.is_int32()
+            {
+                return val;
             }
             return v8::undefined(scope).into();
         }
-    } else if count == 0 && obj.is_proxy() {
-        if let Some(target) = unwrap_platform_proxy(scope, obj) {
-            if let Some((nid, _)) = dom_node_nid_and_brand_unwrapped(scope, target) {
-                return v8::Integer::new(scope, nid).into();
-            }
-            if is_dom_wrapper_unwrapped(scope, target) {
-                return v8::undefined(scope).into();
-            }
+    } else if count == 0
+        && obj.is_proxy()
+        && let Some(target) = unwrap_platform_proxy(scope, obj)
+    {
+        if let Some((nid, _)) = dom_node_nid_and_brand_unwrapped(scope, target) {
+            return v8::Integer::new(scope, nid).into();
+        }
+        if is_dom_wrapper_unwrapped(scope, target) {
+            return v8::undefined(scope).into();
         }
     }
     v8::undefined(scope).into()
@@ -886,9 +887,10 @@ mod tests {
             let o2 = v8::Object::new(scope);
             tbl.insert_strong(scope, nid_gen1, o1);
 
-            assert!(tbl
-                .get(scope, nid_gen1)
-                .is_some_and(|v| v.strict_equals(o1.into())));
+            assert!(
+                tbl.get(scope, nid_gen1)
+                    .is_some_and(|v| v.strict_equals(o1.into()))
+            );
             assert!(
                 tbl.get(scope, nid_gen2).is_none(),
                 "different 7-bit generation on same 24-bit slot must never alias"
@@ -897,9 +899,10 @@ mod tests {
             assert!(!tbl.is_live(nid_gen2));
 
             tbl.insert_strong(scope, nid_gen2, o2);
-            assert!(tbl
-                .get(scope, nid_gen2)
-                .is_some_and(|v| v.strict_equals(o2.into())));
+            assert!(
+                tbl.get(scope, nid_gen2)
+                    .is_some_and(|v| v.strict_equals(o2.into()))
+            );
             assert!(tbl.get(scope, nid_gen1).is_none());
 
             // Overflow HashMap path: negative nid and slot >= DENSE_SLOT_CAP.
@@ -909,12 +912,14 @@ mod tests {
             let o_big = v8::Object::new(scope);
             tbl.insert_strong(scope, neg_nid, o_neg);
             tbl.insert_strong(scope, big_nid, o_big);
-            assert!(tbl
-                .get(scope, neg_nid)
-                .is_some_and(|v| v.strict_equals(o_neg.into())));
-            assert!(tbl
-                .get(scope, big_nid)
-                .is_some_and(|v| v.strict_equals(o_big.into())));
+            assert!(
+                tbl.get(scope, neg_nid)
+                    .is_some_and(|v| v.strict_equals(o_neg.into()))
+            );
+            assert!(
+                tbl.get(scope, big_nid)
+                    .is_some_and(|v| v.strict_equals(o_big.into()))
+            );
 
             tbl.demote_nids(scope, &[neg_nid, big_nid]);
             assert!(tbl.is_weak(neg_nid));
@@ -922,9 +927,10 @@ mod tests {
             tbl.promote_nids(scope, &[neg_nid, big_nid], None);
             assert!(!tbl.is_weak(neg_nid));
             assert!(!tbl.is_weak(big_nid));
-            assert!(tbl
-                .get(scope, big_nid)
-                .is_some_and(|v| v.strict_equals(o_big.into())));
+            assert!(
+                tbl.get(scope, big_nid)
+                    .is_some_and(|v| v.strict_equals(o_big.into()))
+            );
             tbl.clear();
         });
     }
@@ -1059,9 +1065,10 @@ mod tests {
             )
             .unwrap();
             assert_eq!(el.internal_field_count(), DOM_PACKED_FIELD_COUNT);
-            assert!(el
-                .get_prototype(scope)
-                .is_some_and(|p| p.strict_equals(Local::new(scope, &g_proto).into())));
+            assert!(
+                el.get_prototype(scope)
+                    .is_some_and(|p| p.strict_equals(Local::new(scope, &g_proto).into()))
+            );
             assert_eq!(
                 dom_node_nid_and_brand_fast(el),
                 Some((

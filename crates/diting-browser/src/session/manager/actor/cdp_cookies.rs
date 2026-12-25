@@ -4,7 +4,7 @@
 //! `CookieJar`. Split from actor.rs for the god-file cap.
 
 use diting::diting_net::cookies::CookieInfo;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use url::Url;
 

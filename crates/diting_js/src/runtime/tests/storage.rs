@@ -1,5 +1,5 @@
 //! IndexedDB + localStorage/sessionStorage + storage 事件
-use super::common::{setup_runtime, STORAGE_ENV_LOCK};
+use super::common::{STORAGE_ENV_LOCK, setup_runtime};
 
 #[test]
 fn test_storage_event_constructor_and_legacy_factory() {
@@ -44,7 +44,8 @@ async fn local_storage_persists_across_realms_and_session_storage_does_not() {
     let dir = std::env::temp_dir().join(format!("diting-ls-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    std::env::set_var("DITING_STORAGE_DIR", &dir);
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_STORAGE_DIR", &dir) };
     crate::ops::reset_local_storage_for_tests();
 
     // Realm 1: the method path and the property path both flush, and
@@ -113,7 +114,9 @@ async fn local_storage_persists_across_realms_and_session_storage_does_not() {
         "removal reached disk: {on_disk}"
     );
 
-    std::env::remove_var("DITING_STORAGE_DIR");
+    // SAFETY: serialized test-only process env mutation.
+
+    unsafe { std::env::remove_var("DITING_STORAGE_DIR") };
     crate::ops::reset_local_storage_for_tests();
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -846,7 +849,8 @@ async fn round22_idb_records_autoincrement_blobs_files_and_cycles_persist_across
     let dir = std::env::temp_dir().join(format!("diting-r22-idb-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    std::env::set_var("DITING_STORAGE_DIR", &dir);
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_STORAGE_DIR", &dir) };
     crate::ops::reset_local_storage_for_tests();
 
     {

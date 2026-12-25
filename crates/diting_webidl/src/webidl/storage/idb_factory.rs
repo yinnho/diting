@@ -10,9 +10,9 @@ use v8::{Local, PropertyAttribute};
 use super::idb_cursor::install_idb_cursors;
 use super::idb_db_index::install_idb_db_and_index;
 use super::idb_keys::{
-    cb_idb_illegal_ctor, def_pub_method, idb_argc, idb_cmp, idb_err, idb_get_obj, idb_has, idb_set,
-    idb_st, idb_valid_key_checked, install_idb_state, js_to_string, mint_proto_obj, throw_idb_ex,
-    throw_type_err, IDB_KEYERR, MAP_REGISTRY, WM_DB, WM_FA, WM_RQ, WM_TX,
+    IDB_KEYERR, MAP_REGISTRY, WM_DB, WM_FA, WM_RQ, WM_TX, cb_idb_illegal_ctor, def_pub_method,
+    idb_argc, idb_cmp, idb_err, idb_get_obj, idb_has, idb_set, idb_st, idb_valid_key_checked,
+    install_idb_state, js_to_string, mint_proto_obj, throw_idb_ex, throw_type_err,
 };
 use super::idb_range::{
     enqueue_task, idb_err_event, idb_fire, idb_live_conns, idb_new_event, idb_park, idb_park_front,
@@ -99,8 +99,8 @@ webidl_cb!(fn cb_fa_upgrade_undo(scope, args) -> Option<()> {
     let ia = snap_idx.as_array(scope);
     let mut i = 0;
     while i + 1 < ia.length() {
-        if let (Some(n), Some(m)) = (ia.get_index(scope, i), ia.get_index(scope, i + 1)) {
-            if let Some(sr) = snap_stores
+        if let (Some(n), Some(m)) = (ia.get_index(scope, i), ia.get_index(scope, i + 1))
+            && let Some(sr) = snap_stores
                 .get(scope, n)
                 .filter(|v| !v.is_undefined())
                 .and_then(as_obj)
@@ -119,7 +119,6 @@ webidl_cb!(fn cb_fa_upgrade_undo(scope, args) -> Option<()> {
                     set_prop(scope, sr, "execIndexes", ex.into());
                 }
             }
-        }
         i += 2;
     }
 });
@@ -665,8 +664,8 @@ webidl_cb!(fn cb_fa_databases(scope, global, args, mut rv) {
     {
         v8::tc_scope!(let tc, scope);
         let sk_opt = (!sk.is_empty()).then_some(sk.as_str());
-        if let Some(entries) = super::idb_range::idb_meta_read_all(tc, global, sk_opt) {
-            if let Some(keys) =
+        if let Some(entries) = super::idb_range::idb_meta_read_all(tc, global, sk_opt)
+            && let Some(keys) =
                 entries.get_own_property_names(tc, v8::GetPropertyNamesArgs::default())
             {
                 let mut idx = 0u32;
@@ -674,14 +673,13 @@ webidl_cb!(fn cb_fa_databases(scope, global, args, mut rv) {
                     if let Some(kv) = keys.get_index(tc, i).filter(|v| v.is_string()) {
                         let nm = kv.to_rust_string_lossy(tc);
                         let mut ver = 0.0;
-                        if let Some(raw) = entries.get(tc, kv).and_then(as_str) {
-                            if let Some(parsed) = v8::json::parse(tc, raw).and_then(as_obj) {
+                        if let Some(raw) = entries.get(tc, kv).and_then(as_str)
+                            && let Some(parsed) = v8::json::parse(tc, raw).and_then(as_obj) {
                                 ver = prop_f64(tc, parsed, "v")
                                     .filter(|n| n.is_finite() && *n >= 0.0)
                                     .map(|n| n.trunc())
                                     .unwrap_or(0.0);
                             }
-                        }
                         if tc.has_caught() {
                             tc.reset();
                         }
@@ -693,7 +691,6 @@ webidl_cb!(fn cb_fa_databases(scope, global, args, mut rv) {
                     }
                 }
             }
-        }
         if tc.has_caught() {
             tc.reset();
         }

@@ -26,7 +26,7 @@ use crate::style_kw::{
     WhiteSpace, WhiteSpaceCollapse, WritingMode,
 };
 use crate::text_align::{TextAlign, TextAlignLast, TextDirection, TextTransform};
-use crate::transition::{add_len, mul_len, AnimationSpec, TransitionSpec};
+use crate::transition::{AnimationSpec, TransitionSpec, add_len, mul_len};
 use crate::{BoxShadow, MixBlendMode, TextShadow};
 
 /// Compact 8-byte storage for `counter-reset` / `counter-increment` lists:
@@ -639,11 +639,7 @@ impl ComputedStyle {
             Overflow::Clip => 1,
             Overflow::Visible => 0,
         };
-        if rank(x) >= rank(y) {
-            x
-        } else {
-            y
-        }
+        if rank(x) >= rank(y) { x } else { y }
     }
 
     /// True when either axis clips descendants' paint (the paint clip gates

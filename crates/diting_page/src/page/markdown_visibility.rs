@@ -122,14 +122,13 @@ impl<'a, D: Dom<NodeId = NodeId>> MarkdownDom<'a, D> {
                     .attribute(node, "role")
                     .is_some_and(|role| has_role(role, "tab")))
                 && !dom.attribute(node, "aria-haspopup").is_some_and(has_popup)
+                && let Some(controlled) = dom.attribute(node, "aria-controls")
             {
-                if let Some(controlled) = dom.attribute(node, "aria-controls") {
-                    disclosures.extend(
-                        controlled
-                            .split_ascii_whitespace()
-                            .filter(|id| target_is_disclosure(dom, &parent_map, &targets, id)),
-                    );
-                }
+                disclosures.extend(
+                    controlled
+                        .split_ascii_whitespace()
+                        .filter(|id| target_is_disclosure(dom, &parent_map, &targets, id)),
+                );
             }
         }
         let mut disclosure_roots: HashSet<NodeId> = disclosures
@@ -762,14 +761,13 @@ fn aria_hidden_duplicates_parent_visible_text<D: Dom<NodeId = NodeId>>(
                 if tag == "a" && dom.attribute(cur, "href").is_some() {
                     return false;
                 }
-                if let Some(st) = styles.get(&cur) {
-                    if st.display_none
+                if let Some(st) = styles.get(&cur)
+                    && (st.display_none
                         || st.hides_contents
                         || st.visibility_hidden
-                        || st.visibility_collapse
-                    {
-                        continue;
-                    }
+                        || st.visibility_collapse)
+                {
+                    continue;
                 }
                 let kids: Vec<NodeId> = dom.children(cur).collect();
                 for kid in kids.into_iter().rev() {
@@ -837,15 +835,14 @@ fn collect_normalized_visible_text<D: Dom<NodeId = NodeId>>(
                 {
                     continue;
                 }
-                if let Some(st) = styles.get(&cur) {
-                    if st.display_none
+                if let Some(st) = styles.get(&cur)
+                    && (st.display_none
                         || st.hides_contents
                         || st.visibility_hidden
                         || st.visibility_collapse
-                        || (skip_visually_clipped && st.visually_clipped)
-                    {
-                        continue;
-                    }
+                        || (skip_visually_clipped && st.visually_clipped))
+                {
+                    continue;
                 }
                 let kids: Vec<NodeId> = dom.children(cur).collect();
                 for kid in kids.into_iter().rev() {

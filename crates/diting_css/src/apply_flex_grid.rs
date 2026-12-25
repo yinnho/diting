@@ -6,13 +6,14 @@ use crate::computed::ComputedStyle;
 use crate::geom::{FontCtx, Length};
 use crate::grid_areas::parse_grid_line;
 use crate::len_parse::{
-    css_len, grid_areas_css, parse_grid_area, parse_grid_areas_template, parse_grid_auto_flow,
-    parse_grid_template_areas, parse_grid_tracks, parse_num_f32, specified_auto_tracks,
-    specified_track_list, split_sides, GridAreasTemplate,
+    GridAreasTemplate, css_len, grid_areas_css, parse_grid_area, parse_grid_areas_template,
+    parse_grid_auto_flow, parse_grid_template_areas, parse_grid_tracks, parse_num_f32,
+    specified_auto_tracks, specified_track_list, split_sides,
 };
 use crate::style_kw::{
-    parse_column_count_token, parse_column_width_token, parse_columns_shorthand, AlignContentMode,
-    AlignMode, ColCount, ColWidth, ColumnSpan, FlexDirection, FlexWrapMode, GridTrack, JustifyMode,
+    AlignContentMode, AlignMode, ColCount, ColWidth, ColumnSpan, FlexDirection, FlexWrapMode,
+    GridTrack, JustifyMode, parse_column_count_token, parse_column_width_token,
+    parse_columns_shorthand,
 };
 
 struct ParsedGridShorthand {

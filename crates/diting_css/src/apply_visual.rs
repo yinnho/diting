@@ -11,19 +11,19 @@ use crate::font_shorthand::{
     parse_font_shorthand, parse_font_stretch_val, parse_font_style_val, parse_font_weight,
 };
 use crate::geom::{
-    clamp_finite_px, parse_css_length, parse_line_height, resolve_len, Color, CssLength, FontCtx,
-    Length, LineHeightRaw, LineHeightSpec, SvgPaint,
+    Color, CssLength, FontCtx, Length, LineHeightRaw, LineHeightSpec, SvgPaint, clamp_finite_px,
+    parse_css_length, parse_line_height, resolve_len,
 };
 use crate::len_parse::{
-    css_box_offset, css_len, css_len_sizing, expand_sides, parse_font_size_len, set_side,
-    sides_no_auto, split_sides, CssF32,
+    CssF32, css_box_offset, css_len, css_len_sizing, expand_sides, parse_font_size_len, set_side,
+    sides_no_auto, split_sides,
 };
 use crate::style_kw::{
-    parse_outline_offset_kw, parse_outline_shorthand, parse_outline_style_kw,
-    parse_outline_width_kw, parse_text_decoration, parse_text_decoration_shorthand, BorderCollapse,
-    DecoStyle, DecoThick, Display, FontVariantEmoji, FontVariantPosition, OutlineStyleParse,
-    OutlineWidthParse, OverflowWrap, TableLayout, VerticalAlign, WebkitBoxKind, WhiteSpaceCollapse,
-    WritingMode,
+    BorderCollapse, DecoStyle, DecoThick, Display, FontVariantEmoji, FontVariantPosition,
+    OutlineStyleParse, OutlineWidthParse, OverflowWrap, TableLayout, VerticalAlign, WebkitBoxKind,
+    WhiteSpaceCollapse, WritingMode, parse_outline_offset_kw, parse_outline_shorthand,
+    parse_outline_style_kw, parse_outline_width_kw, parse_text_decoration,
+    parse_text_decoration_shorthand,
 };
 use crate::text_align::{TextAlign, TextAlignLast, TextDirection, TextTransform};
 use crate::ua::parse_list_style_type;
@@ -118,12 +118,12 @@ fn valid_image_list(v: &str) -> bool {
                     if layers > MAX_IMAGE_LAYERS {
                         return false;
                     }
-                } else if let Some(top) = grad_stack.last_mut() {
-                    if top.0 == depth {
-                        top.1 += 1;
-                        if top.1 > MAX_GRADIENT_ARGS {
-                            return false;
-                        }
+                } else if let Some(top) = grad_stack.last_mut()
+                    && top.0 == depth
+                {
+                    top.1 += 1;
+                    if top.1 > MAX_GRADIENT_ARGS {
+                        return false;
                     }
                 }
                 i += 1;

@@ -9,10 +9,10 @@ use std::collections::HashMap;
 
 use diting_dom::{DomTree, NodeData, NodeId};
 
+use super::JsState;
 use super::cssom_value::computed_style_value;
 use super::dom_style::style_property_map;
 use super::layout_run::ensure_styles_needed;
-use super::JsState;
 
 #[derive(Clone, Default)]
 struct ItState {

@@ -11,7 +11,7 @@ use v8::Local;
 
 use super::domcore_elem_ext::popover_type_maybe_changed;
 use super::domcore_node::{nid_i32, nid_val, v8_text_str};
-use crate::dom_wrapper::{dom_node_nid_and_brand, DOM_BRAND_HTML};
+use crate::dom_wrapper::{DOM_BRAND_HTML, dom_node_nid_and_brand};
 use crate::layout_host::DomAttrWrite;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, v8_str};
 use crate::webidl::svg::svg_values::svg_dmth;
@@ -74,13 +74,12 @@ pub(crate) fn sync_raw_attr_surrogate(
         crate::dom_wrapper::mark_surrogate_attrs_present(scope);
         let k = v8_str(scope, attr_lower);
         let _ = map.set(scope, k.into(), val_s.into());
-    } else if crate::dom_wrapper::has_surrogate_attrs(scope) {
-        if let Some(map) =
+    } else if crate::dom_wrapper::has_surrogate_attrs(scope)
+        && let Some(map) =
             crate::webidl::core::v8_util::priv_get_obj(scope, el, PRIV_RAW_SURROGATE_ATTRS)
-        {
-            let k = v8_str(scope, attr_lower);
-            let _ = map.delete(scope, k.into());
-        }
+    {
+        let k = v8_str(scope, attr_lower);
+        let _ = map.delete(scope, k.into());
     }
 }
 
@@ -119,10 +118,10 @@ fn resolve_elem_global<'s>(
     global: Local<'_, v8::Object>,
     this: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Object> {
-    if let Some(cctx) = this.get_creation_context(scope) {
-        if cctx != scope.get_current_context() {
-            return cctx.global(scope);
-        }
+    if let Some(cctx) = this.get_creation_context(scope)
+        && cctx != scope.get_current_context()
+    {
+        return cctx.global(scope);
     }
     v8::Local::new(scope, global)
 }
@@ -240,15 +239,13 @@ pub(crate) fn handle_dom_attr_write(
     w: &DomAttrWrite,
     check_nd: bool,
 ) {
-    if check_nd {
-        if let Some(names) = &w.nd {
-            let arr = v8::Array::new(scope, names.len() as i32);
-            for (i, n) in names.iter().enumerate() {
-                let s = v8_str(scope, n);
-                arr.set_index(scope, i as u32, s.into());
-            }
-            let _ = call_global(scope, global, "_namedDelta", &[arr.into()]);
+    if check_nd && let Some(names) = &w.nd {
+        let arr = v8::Array::new(scope, names.len() as i32);
+        for (i, n) in names.iter().enumerate() {
+            let s = v8_str(scope, n);
+            arr.set_index(scope, i as u32, s.into());
         }
+        let _ = call_global(scope, global, "_namedDelta", &[arr.into()]);
     }
     if let Some(ce) = &w.ce {
         let a1: Local<v8::Value> = v8_str(scope, &ce.local).into();
@@ -309,23 +306,22 @@ pub(crate) fn finish_class_name_write(
         let _ = call_global(scope, global, "_scheduleAnimationCheck", &[this.into()]);
         let _ = call_global(scope, global, "_scheduleTransitionCheck", &[this.into()]);
     }
-    if w.conn {
-        if let Some(doc) = crate::webidl::core::v8_util::owner_doc_get(scope, this.into())
+    if w.conn
+        && let Some(doc) = crate::webidl::core::v8_util::owner_doc_get(scope, this.into())
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .or_else(|| {
                 get_prop(scope, global, "document")
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             })
-        {
-            let has_csp = crate::webidl::core::v8_util::prop_obj(scope, doc, "_iframeEl").is_some()
-                || get_prop(scope, global, "_OPS")
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    .is_some_and(|ops| {
-                        crate::webidl::security::csp_report::doc_has_csp_fast(scope, ops)
-                    });
-            if has_csp {
-                super::domhit_subres::schedule_doc_css_resources_microtask(scope, global, doc);
-            }
+    {
+        let has_csp = crate::webidl::core::v8_util::prop_obj(scope, doc, "_iframeEl").is_some()
+            || get_prop(scope, global, "_OPS")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .is_some_and(|ops| {
+                    crate::webidl::security::csp_report::doc_has_csp_fast(scope, ops)
+                });
+        if has_csp {
+            super::domhit_subres::schedule_doc_css_resources_microtask(scope, global, doc);
         }
     }
 }
@@ -459,7 +455,9 @@ fn set_element_attr_impl(
     if !super::dom_names::is_valid_attribute_name(n_s) {
         crate::webidl::core::convert::throw_dom_exception(
             scope,
-            &format!("Failed to execute 'setAttribute' on 'Element': '{n_s}' is not a valid attribute name."),
+            &format!(
+                "Failed to execute 'setAttribute' on 'Element': '{n_s}' is not a valid attribute name."
+            ),
             "InvalidCharacterError",
         );
         return;
@@ -704,36 +702,34 @@ fn set_element_attr_impl(
             .unwrap_or_default();
         if tag.eq_ignore_ascii_case("IMG") {
             crate::webidl::html::htmlelem_img_win::trigger_img_load(scope, global, this);
-        } else if tag.eq_ignore_ascii_case("SOURCE") {
-            if let Some(parent) = get_prop(scope, this, "parentNode")
+        } else if tag.eq_ignore_ascii_case("SOURCE")
+            && let Some(parent) = get_prop(scope, this, "parentNode")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let ptag = get_prop(scope, parent, "tagName")
+                .and_then(|v| v.to_string(scope))
+                .map(|s| s.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            if ptag.eq_ignore_ascii_case("PICTURE")
+                && let Some(ch) = get_prop(scope, parent, "children")
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
-                let ptag = get_prop(scope, parent, "tagName")
-                    .and_then(|v| v.to_string(scope))
-                    .map(|s| s.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
-                if ptag.eq_ignore_ascii_case("PICTURE") {
-                    if let Some(ch) = get_prop(scope, parent, "children")
+                let len = get_prop(scope, ch, "length")
+                    .and_then(|v| v.uint32_value(scope))
+                    .unwrap_or(0);
+                for i in 0..len {
+                    if let Some(child) = ch
+                        .get_index(scope, i)
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                     {
-                        let len = get_prop(scope, ch, "length")
-                            .and_then(|v| v.uint32_value(scope))
-                            .unwrap_or(0);
-                        for i in 0..len {
-                            if let Some(child) = ch
-                                .get_index(scope, i)
-                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                            {
-                                let ctag = get_prop(scope, child, "tagName")
-                                    .and_then(|v| v.to_string(scope))
-                                    .map(|s| s.to_rust_string_lossy(scope))
-                                    .unwrap_or_default();
-                                if ctag.eq_ignore_ascii_case("IMG") {
-                                    crate::webidl::html::htmlelem_img_win::trigger_img_load(
-                                        scope, global, child,
-                                    );
-                                }
-                            }
+                        let ctag = get_prop(scope, child, "tagName")
+                            .and_then(|v| v.to_string(scope))
+                            .map(|s| s.to_rust_string_lossy(scope))
+                            .unwrap_or_default();
+                        if ctag.eq_ignore_ascii_case("IMG") {
+                            crate::webidl::html::htmlelem_img_win::trigger_img_load(
+                                scope, global, child,
+                            );
                         }
                     }
                 }
@@ -782,31 +778,28 @@ fn set_element_attr_impl(
         crate::webidl::html::forms_act::enforce_radio_group_exclusivity(scope, this);
     } else if n_s == "id" {
         crate::webidl::html::forms_act::enforce_radio_group_for_form_id_change(scope, this);
-    } else if n_s == "disabled" {
-        if let Some(foc) =
+    } else if n_s == "disabled"
+        && let Some(foc) =
             crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:focused")
                 .filter(|v| v.is_object())
-        {
-            if call_global(scope, global, "_isFormControlDisabled", &[foc])
-                .is_some_and(|v| v.boolean_value(scope))
-            {
-                let _ = call_global(scope, global, "_fireBlurFamily", &[foc]);
-            }
-        }
+        && call_global(scope, global, "_isFormControlDisabled", &[foc])
+            .is_some_and(|v| v.boolean_value(scope))
+    {
+        let _ = call_global(scope, global, "_fireBlurFamily", &[foc]);
     }
-    if let Some(old_t) = old_input_type {
-        if let Some(new_t) = normalized_input_type(scope, this) {
-            crate::webidl::html::html_input_sanitize::sanitize_input_on_type_change(
-                scope, global, this, &old_t, &new_t,
-            );
-            if new_t == "image" && old_t != "image" {
-                let sk = v8_str(scope, "src");
-                let has_src = call_method(scope, this, "getAttribute", &[sk.into()])
-                    .filter(|v| v.is_string())
-                    .is_some_and(|v| !v.to_rust_string_lossy(scope).trim().is_empty());
-                if has_src {
-                    crate::webidl::html::htmlelem_img_win::trigger_img_load(scope, global, this);
-                }
+    if let Some(old_t) = old_input_type
+        && let Some(new_t) = normalized_input_type(scope, this)
+    {
+        crate::webidl::html::html_input_sanitize::sanitize_input_on_type_change(
+            scope, global, this, &old_t, &new_t,
+        );
+        if new_t == "image" && old_t != "image" {
+            let sk = v8_str(scope, "src");
+            let has_src = call_method(scope, this, "getAttribute", &[sk.into()])
+                .filter(|v| v.is_string())
+                .is_some_and(|v| !v.to_rust_string_lossy(scope).trim().is_empty());
+            if has_src {
+                crate::webidl::html::htmlelem_img_win::trigger_img_load(scope, global, this);
             }
         }
     }
@@ -855,60 +848,51 @@ unsafe extern "C" fn fast_el_set_attr(
     diting_runtime::op_reg::guard_v8_boundary((), || {
         // SAFETY: `name` and `options` are non-null and valid for the duration of the call.
         let (bytes, opts) = unsafe { ((&*name).as_bytes(), &*options) };
-        if let Ok(n_s) = std::str::from_utf8(bytes) {
-            if !n_s.is_empty()
-                && n_s.is_ascii()
-                && !n_s.bytes().any(|b| {
-                    b.is_ascii_uppercase()
-                        || matches!(
-                            b,
-                            b'\t' | b'\n' | 0x0C | b'\r' | b' ' | 0 | b'/' | b'=' | b'>'
-                        )
-                })
-                && !is_special_set_attr(n_s)
-            {
-                if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(recv) {
-                    if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 && nid >= 0 {
-                        if let Ok(val_s) = Local::<v8::String>::try_from(val) {
-                            // SAFETY: `opts` belongs to the currently entered isolate on this thread.
-                            let isolate = unsafe { opts.isolate_unchecked() };
-                            let mut buf = [0u8; 256];
-                            if let Some(val_str) =
-                                crate::dom_wrapper::v8_str_ascii_fast(isolate, val_s, &mut buf)
-                            {
-                                let addr = diting_runtime::isolate_identity(isolate);
-                                if !crate::dom_wrapper::has_surrogate_attrs_by_addr(addr) {
-                                    if let Some(w) =
-                                        crate::dom_core::with_dom_core_tree_host_by_addr(
-                                            addr,
-                                            |c, dom, h| {
-                                                c.set_attribute(dom, h, nid, n_s, val_str, "")
-                                            },
-                                        )
-                                    {
-                                        if !w.has_reactions() && !w.sh {
-                                            return;
-                                        }
-                                        // SAFETY: `opts` originates from this active Fast API callback.
-                                        v8::callback_scope!(unsafe scope, opts);
-                                        let global = resolve_elem_global_opt(scope, None, recv);
-                                        if w.has_reactions() {
-                                            handle_dom_attr_write(scope, global, recv, &w, true);
-                                        }
-                                        if w.sh {
-                                            let _ = call_global(
-                                                scope,
-                                                global,
-                                                "__prepareInsertedStylesheetLink",
-                                                &[recv.into()],
-                                            );
-                                        }
-                                        return;
-                                    }
-                                }
-                            }
-                        }
+        if let Ok(n_s) = std::str::from_utf8(bytes)
+            && !n_s.is_empty()
+            && n_s.is_ascii()
+            && !n_s.bytes().any(|b| {
+                b.is_ascii_uppercase()
+                    || matches!(
+                        b,
+                        b'\t' | b'\n' | 0x0C | b'\r' | b' ' | 0 | b'/' | b'=' | b'>'
+                    )
+            })
+            && !is_special_set_attr(n_s)
+            && let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(recv)
+            && (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0
+            && nid >= 0
+            && let Ok(val_s) = Local::<v8::String>::try_from(val)
+        {
+            // SAFETY: `opts` belongs to the currently entered isolate on this thread.
+            let isolate = unsafe { opts.isolate_unchecked() };
+            let mut buf = [0u8; 256];
+            if let Some(val_str) = crate::dom_wrapper::v8_str_ascii_fast(isolate, val_s, &mut buf) {
+                let addr = diting_runtime::isolate_identity(isolate);
+                if !crate::dom_wrapper::has_surrogate_attrs_by_addr(addr)
+                    && let Some(w) =
+                        crate::dom_core::with_dom_core_tree_host_by_addr(addr, |c, dom, h| {
+                            c.set_attribute(dom, h, nid, n_s, val_str, "")
+                        })
+                {
+                    if !w.has_reactions() && !w.sh {
+                        return;
                     }
+                    // SAFETY: `opts` originates from this active Fast API callback.
+                    v8::callback_scope!(unsafe scope, opts);
+                    let global = resolve_elem_global_opt(scope, None, recv);
+                    if w.has_reactions() {
+                        handle_dom_attr_write(scope, global, recv, &w, true);
+                    }
+                    if w.sh {
+                        let _ = call_global(
+                            scope,
+                            global,
+                            "__prepareInsertedStylesheetLink",
+                            &[recv.into()],
+                        );
+                    }
+                    return;
                 }
             }
         }
@@ -971,18 +955,18 @@ webidl_cb!(pub(crate) fn cb_el_set_attr_ns(scope, args) -> Option<()> {
     let global = scope.get_current_context().global(scope);
     let local_lower = local_name.to_ascii_lowercase();
     let v_s = if crate::webidl::security::trusted_types::is_skip_attr_tt_check() {
-        let s = args.get(2).to_string(scope)?;
-        s
+
+        args.get(2).to_string(scope)?
     } else {
-        let s = crate::webidl::security::trusted_types::check_element_attribute_tt(
+
+        crate::webidl::security::trusted_types::check_element_attribute_tt(
             scope,
             global,
             this,
             &local_lower,
             norm_ns.as_deref(),
             args.get(2),
-        )?;
-        s
+        )?
     };
     let ns_str = norm_ns.as_deref().unwrap_or("");
     let nid_opt = nid_i32(scope, this).filter(|&n| n >= 0);
@@ -1167,12 +1151,12 @@ pub(crate) fn remove_element_attr_native(
         );
     } else if n_s == "multiple" {
         crate::webidl::html::html_controls_sel::sync_select_multiple_removed(scope, global, this);
-    } else if let Some(old_t) = old_input_type {
-        if let Some(new_t) = normalized_input_type(scope, this) {
-            crate::webidl::html::html_input_sanitize::sanitize_input_on_type_change(
-                scope, global, this, &old_t, &new_t,
-            );
-        }
+    } else if let Some(old_t) = old_input_type
+        && let Some(new_t) = normalized_input_type(scope, this)
+    {
+        crate::webidl::html::html_input_sanitize::sanitize_input_on_type_change(
+            scope, global, this, &old_t, &new_t,
+        );
     }
     if n_s == "nonce" {
         crate::webidl::security::trusted_types::set_crypto_nonce_slot(
@@ -1201,8 +1185,8 @@ webidl_cb!(pub(crate) fn cb_el_rm_attr_ns(scope, args) -> Option<()> {
     let ns_s = if ns_arg.is_null_or_undefined() {
         v8_str(scope, "")
     } else {
-        let s = ns_arg.to_string(scope)?;
-        s
+
+        ns_arg.to_string(scope)?
     };
     let n_s = args.get(1).to_string(scope)?;
     let global = scope.get_current_context().global(scope);
@@ -1285,8 +1269,8 @@ webidl_cb!(pub(crate) fn cb_el_has_attr(scope, args, mut rv) {
     if let Some((nid, is_html_brand)) = match dom_node_nid_and_brand(scope, this) {
         Some((n, b)) if n >= 0 => Some((n, (b & DOM_BRAND_HTML) != 0)),
         _ => nid_i32(scope, this).filter(|&n| n >= 0).map(|n| (n, false)),
-    } {
-        if let Some(has) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+    }
+        && let Some(has) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
             let is_html_lookup = is_html_brand || h.wrap_meta(nid).is_html_ns;
             if is_html_lookup && n_rust.bytes().any(|b| b.is_ascii_uppercase()) {
                 let lower = n_rust.to_ascii_lowercase();
@@ -1297,7 +1281,6 @@ webidl_cb!(pub(crate) fn cb_el_has_attr(scope, args, mut rv) {
             rv.set_bool(has);
             return;
         }
-    }
     let Some(v) = call_method(scope, this, "getAttribute", &[n_js.into()]) else {
         return;
     };

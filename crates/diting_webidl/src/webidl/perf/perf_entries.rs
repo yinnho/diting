@@ -85,7 +85,9 @@ pub(crate) fn parse_mark_options<'s>(
     if is_window_global(scope, global) && RESERVED_TIMING_ATTRS.contains(&name) {
         crate::webidl::core::convert::throw_dom_exception(
             scope,
-            &format!("{ctx_msg}: '{name}' is part of the PerformanceTiming interface, and cannot be used as a mark name."),
+            &format!(
+                "{ctx_msg}: '{name}' is part of the PerformanceTiming interface, and cannot be used as a mark name."
+            ),
             "SyntaxError",
         );
         return None;
@@ -398,12 +400,11 @@ fn pe_to_json_obj<'s>(
     let nid =
         get_prop(scope, this, "navigationId").unwrap_or_else(|| v8::Integer::new(scope, 1).into());
     set_prop(scope, o, "navigationId", nid);
-    if let Some(b) = bag {
-        if let Some(det) = get_prop(scope, b, "detail") {
-            if !det.is_null() {
-                set_prop(scope, o, "detail", det);
-            }
-        }
+    if let Some(b) = bag
+        && let Some(det) = get_prop(scope, b, "detail")
+        && !det.is_null()
+    {
+        set_prop(scope, o, "detail", det);
     }
     o
 }

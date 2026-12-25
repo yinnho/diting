@@ -311,11 +311,7 @@ pub fn sample_css_transitions(
         };
         let elapsed = t - tr.start - tr.delay as f64;
         let p = if tr.duration <= 0.0 {
-            if elapsed >= 0.0 {
-                1.0
-            } else {
-                0.0
-            }
+            if elapsed >= 0.0 { 1.0 } else { 0.0 }
         } else {
             ((elapsed / tr.duration as f64).clamp(0.0, 1.0)) as f32
         };

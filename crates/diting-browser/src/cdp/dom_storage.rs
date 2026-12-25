@@ -5,10 +5,10 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use super::{security_origin, to_sessions, Hub, Out};
+use super::{Hub, Out, security_origin, to_sessions};
 
 static PEER_STORAGE_QUEUES: OnceLock<Mutex<HashMap<String, mpsc::UnboundedSender<String>>>> =
     OnceLock::new();
@@ -19,10 +19,10 @@ static PEER_STORAGE_QUEUES: OnceLock<Mutex<HashMap<String, mpsc::UnboundedSender
 fn enqueue_peer_storage_eval(engine_session: String, js: String) {
     let map = PEER_STORAGE_QUEUES.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(tx) = guard.get(&engine_session) {
-        if tx.send(js.clone()).is_ok() {
-            return;
-        }
+    if let Some(tx) = guard.get(&engine_session)
+        && tx.send(js.clone()).is_ok()
+    {
+        return;
     }
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
     let _ = tx.send(js);

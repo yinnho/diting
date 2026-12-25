@@ -4,11 +4,11 @@
 //! Split out of `cdp/dom.rs::handle` so the DOM dispatcher stays concise and
 //! each command group owns its own helper logic.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
-use super::dom::{emit_pub_events, eval_dom, finish_dom_val, DomCmdCtx};
-use super::params::{integer, kinds, optional_boolean, string, texts, Kind};
-use super::runtime::{dom_call, side_value, value_of, words, EITHER, VERDICT};
+use super::dom::{DomCmdCtx, emit_pub_events, eval_dom, finish_dom_val};
+use super::params::{Kind, integer, kinds, optional_boolean, string, texts};
+use super::runtime::{EITHER, VERDICT, dom_call, side_value, value_of, words};
 use super::{Failure, Out};
 
 pub(super) async fn handle_file_input(

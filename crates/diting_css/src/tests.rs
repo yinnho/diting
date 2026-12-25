@@ -136,9 +136,11 @@ fn custom_property_braces_do_not_reflatten_forever() {
     assert!(rules.iter().any(|r| r.selector == "div"
         && r.declarations.contains("color")
         && r.declarations.contains("red")));
-    assert!(rules
-        .iter()
-        .any(|r| r.selector.contains(":is(div)") && r.selector.contains("span")));
+    assert!(
+        rules
+            .iter()
+            .any(|r| r.selector.contains(":is(div)") && r.selector.contains("span"))
+    );
 }
 
 #[test]
@@ -982,9 +984,11 @@ fn parse_transform_rotate_skew_matrix_ground_truth() {
     assert!(parse_transform("rotate(10deg) translate(50%)").is_none());
 
     // The diagonal cases keep the pre-baked geometry path.
-    assert!(parse_transform("translate(10px, 20px)")
-        .unwrap()
-        .is_axis_aligned());
+    assert!(
+        parse_transform("translate(10px, 20px)")
+            .unwrap()
+            .is_axis_aligned()
+    );
     assert!(parse_transform("scale(2)").unwrap().is_axis_aligned());
 }
 
@@ -1058,9 +1062,11 @@ fn vector_2022_minified_media_rule_reaches_computed_style() {
 
     // Same sheet below the breakpoint: the scaffold stays out.
     let narrow = parse_stylesheet_for(css, (375.0, 700.0), CssMediaType::Screen);
-    assert!(!narrow
-        .iter()
-        .any(|r| r.selector == ".mw-page-container-inner"));
+    assert!(
+        !narrow
+            .iter()
+            .any(|r| r.selector == ".mw-page-container-inner")
+    );
 }
 
 #[test]
@@ -3999,10 +4005,12 @@ fn keyframes_table_parses_stops_offsets_and_percent_selectors() {
     let kf = kf.get("agxIn").expect("keyframes captured");
     let offsets: Vec<f32> = kf.stops.iter().map(|s| s.offset).collect();
     assert_eq!(offsets, vec![0.0, 0.4, 1.0]);
-    assert!(kf.stops[2]
-        .decls
-        .iter()
-        .any(|(k, v)| k == "opacity" && v.trim() == "1"));
+    assert!(
+        kf.stops[2]
+            .decls
+            .iter()
+            .any(|(k, v)| k == "opacity" && v.trim() == "1")
+    );
     // Unsorted source still lands sorted.
     let (_, kf) = parse_stylesheet_timed(
         "@keyframes r { to { opacity: 1 } from { opacity: 0 } }",

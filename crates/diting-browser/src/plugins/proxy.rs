@@ -7,22 +7,22 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Body as HttpBody, Bytes, Frame};
 use hyper_util::rt::TokioIo;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::net::TcpStream;
 use uuid::Uuid;
 
 use super::manifest::PluginRoute;
 use super::supervisor::{
-    InFlightGuard, PluginManager, PluginSlot, HDR_BYPASS_PLUGIN, HDR_HOST_TOKEN, HDR_PLUGIN_TOKEN,
+    HDR_BYPASS_PLUGIN, HDR_HOST_TOKEN, HDR_PLUGIN_TOKEN, InFlightGuard, PluginManager, PluginSlot,
 };
 
 /// Wraps a streamed plugin response body so a stalled upstream cannot hold open
@@ -140,7 +140,7 @@ async fn forward_to_plugin(
                 return bad_gateway(
                     &slot.spec.manifest.id,
                     format!("connect 127.0.0.1:{port}: {err}"),
-                )
+                );
             }
             Err(_) => return timeout_resp(),
         };
@@ -152,7 +152,7 @@ async fn forward_to_plugin(
                 return bad_gateway(
                     &slot.spec.manifest.id,
                     format!("http1 handshake failed: {err}"),
-                )
+                );
             }
             Err(_) => return timeout_resp(),
         };

@@ -6,13 +6,13 @@ use crate::webidl::core::v8_util::{
 };
 use v8::Local;
 
-use super::anim_effect::{document_timeline, new_effect, pnow, PRIV_ANIM_SLOT};
+use super::anim_effect::{PRIV_ANIM_SLOT, document_timeline, new_effect, pnow};
 use super::anim_interp::{
-    cb_clear_trans_turn, get_actx, get_or_init_set, is_in_flush, kebab_to_camel,
-    list_registered_props, lookup_reg_meta, queue_transition_event, read_el_font_ctx,
-    sample_waapi_prop, set_in_flush, PRIV_TRANS_ACTIVE, PRIV_TRANS_BEFORE, TRANS_WATCHED,
+    PRIV_TRANS_ACTIVE, PRIV_TRANS_BEFORE, TRANS_WATCHED, cb_clear_trans_turn, get_actx,
+    get_or_init_set, is_in_flush, kebab_to_camel, list_registered_props, lookup_reg_meta,
+    queue_transition_event, read_el_font_ctx, sample_waapi_prop, set_in_flush,
 };
-use super::anim_math::{parse_keyframes, Timing};
+use super::anim_math::{Timing, parse_keyframes};
 use super::anim_state::{
     anim_changed, do_cancel, get_str_opt, make_animation, play_state_of, set_null, set_opt_f,
     set_str, tl_now,
@@ -41,10 +41,10 @@ fn el_is_connected(
     el: Local<'_, v8::Object>,
     nid_opt: Option<i32>,
 ) -> bool {
-    if let Some(nid) = nid_opt {
-        if crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(nid)).unwrap_or(false) {
-            return true;
-        }
+    if let Some(nid) = nid_opt
+        && crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(nid)).unwrap_or(false)
+    {
+        return true;
     }
     get_prop(scope, el, "isConnected").is_some_and(|v| v.boolean_value(scope))
 }
@@ -367,17 +367,16 @@ fn flush_transitions_for_el(
     };
 
     if !has_positive_timing {
-        if let Some(active_obj) = priv_get_obj(scope, el, PRIV_TRANS_ACTIVE) {
-            if let Some(akeys) =
+        if let Some(active_obj) = priv_get_obj(scope, el, PRIV_TRANS_ACTIVE)
+            && let Some(akeys) =
                 active_obj.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
-            {
-                for i in 0..akeys.length() {
-                    let Some(kv) = akeys.get_index(scope, i) else {
-                        continue;
-                    };
-                    let p = kv.to_rust_string_lossy(scope);
-                    cancel_active_transition(scope, actx, active_obj, &p);
-                }
+        {
+            for i in 0..akeys.length() {
+                let Some(kv) = akeys.get_index(scope, i) else {
+                    continue;
+                };
+                let p = kv.to_rust_string_lossy(scope);
+                cancel_active_transition(scope, actx, active_obj, &p);
             }
         }
         // Keep explicitly tracked `--*` before-change snapshots fresh without
@@ -396,17 +395,16 @@ fn flush_transitions_for_el(
                 }
             }
         }
-        if let Some(nid) = nid_opt {
-            if get_prop(scope, before_rec, "baseRegSnap").is_some_and(|v| v.is_object()) {
-                if let Some(overrides) = crate::layout_host::with_layout_host(scope, |h| {
-                    h.dom_custom_props_all_for(nid, "|reg_only")
-                }) {
-                    for (p, v) in overrides {
-                        let pk = v8_str(scope, &p);
-                        let vv = v8_str(scope, &v);
-                        let _ = vals_obj.set(scope, pk.into(), vv.into());
-                    }
-                }
+        if let Some(nid) = nid_opt
+            && get_prop(scope, before_rec, "baseRegSnap").is_some_and(|v| v.is_object())
+            && let Some(overrides) = crate::layout_host::with_layout_host(scope, |h| {
+                h.dom_custom_props_all_for(nid, "|reg_only")
+            })
+        {
+            for (p, v) in overrides {
+                let pk = v8_str(scope, &p);
+                let vv = v8_str(scope, &v);
+                let _ = vals_obj.set(scope, pk.into(), vv.into());
             }
         }
         set_in_flush(scope, global, false);
@@ -467,42 +465,41 @@ fn flush_transitions_for_el(
     // Cancel any existing active transitions that are no longer matched by
     // transition-property, have combined duration <= 0, or whose @property was removed/retyped.
     let mut active_obj_opt = priv_get_obj(scope, el, PRIV_TRANS_ACTIVE);
-    if let Some(active_obj) = active_obj_opt {
-        if let Some(akeys) =
+    if let Some(active_obj) = active_obj_opt
+        && let Some(akeys) =
             active_obj.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
-        {
-            for i in 0..akeys.length() {
-                let Some(kv) = akeys.get_index(scope, i) else {
-                    continue;
-                };
-                let p = kv.to_rust_string_lossy(scope);
-                let Some(slot) = active_obj
-                    .get(scope, kv)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                else {
-                    continue;
-                };
-                let ps = play_state_of(scope, actx, slot);
-                if ps == "idle" || ps == "finished" {
-                    let _ = active_obj.delete(scope, kv);
-                    continue;
+    {
+        for i in 0..akeys.length() {
+            let Some(kv) = akeys.get_index(scope, i) else {
+                continue;
+            };
+            let p = kv.to_rust_string_lossy(scope);
+            let Some(slot) = active_obj
+                .get(scope, kv)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            else {
+                continue;
+            };
+            let ps = play_state_of(scope, actx, slot);
+            if ps == "idle" || ps == "finished" {
+                let _ = active_obj.delete(scope, kv);
+                continue;
+            }
+            let drop_it = if spec_for(&p).is_none() {
+                true
+            } else if p.starts_with("--") {
+                let old_syn = get_str_opt(scope, slot, "transitionSyntax");
+                let cur_meta = lookup_reg_meta(scope, global, &p);
+                match (old_syn, cur_meta) {
+                    (Some(os), Some(cm)) => os != cm.syntax,
+                    (Some(_), None) => true,
+                    _ => false,
                 }
-                let drop_it = if spec_for(&p).is_none() {
-                    true
-                } else if p.starts_with("--") {
-                    let old_syn = get_str_opt(scope, slot, "transitionSyntax");
-                    let cur_meta = lookup_reg_meta(scope, global, &p);
-                    match (old_syn, cur_meta) {
-                        (Some(os), Some(cm)) => os != cm.syntax,
-                        (Some(_), None) => true,
-                        _ => false,
-                    }
-                } else {
-                    false
-                };
-                if drop_it {
-                    cancel_active_transition(scope, actx, active_obj, &p);
-                }
+            } else {
+                false
+            };
+            if drop_it {
+                cancel_active_transition(scope, actx, active_obj, &p);
             }
         }
     }
@@ -617,17 +614,14 @@ fn flush_transitions_for_el(
             };
 
             // If an active transition exists and targets the SAME after_v, keep it running.
-            if let Some(active_obj) = active_obj_opt {
-                if let Some(existing_slot) = active_obj
+            if let Some(active_obj) = active_obj_opt
+                && let Some(existing_slot) = active_obj
                     .get(scope, pk.into())
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    if get_str_opt(scope, existing_slot, "transitionTarget").as_deref()
-                        == Some(after_v.as_str())
-                    {
-                        continue;
-                    }
-                }
+                && get_str_opt(scope, existing_slot, "transitionTarget").as_deref()
+                    == Some(after_v.as_str())
+            {
+                continue;
             }
 
             let reg = lookup_reg_meta(scope, global, &prop);
@@ -696,30 +690,29 @@ fn flush_transitions_for_el(
             };
 
             // Cancel any previous active transition for this property before starting a new one.
-            if let Some(active_obj) = active_obj_opt {
-                if active_obj
+            if let Some(active_obj) = active_obj_opt
+                && active_obj
                     .has_own_property(scope, pk.into())
                     .unwrap_or(false)
-                {
-                    cancel_active_transition(scope, actx, active_obj, &prop);
-                }
+            {
+                cancel_active_transition(scope, actx, active_obj, &prop);
             }
 
-            if can_start {
-                if let Some(new_slot) = create_css_transition(
+            if can_start
+                && let Some(new_slot) = create_css_transition(
                     scope, global, actx, el, &prop, &before_v, &after_v, dur, del, &eas, syn_ref,
-                ) {
-                    let active_obj = match active_obj_opt {
-                        Some(o) => o,
-                        None => {
-                            let o = v8::Object::new(scope);
-                            priv_set(scope, el, PRIV_TRANS_ACTIVE, o.into());
-                            active_obj_opt = Some(o);
-                            o
-                        }
-                    };
-                    let _ = active_obj.set(scope, pk.into(), new_slot.into());
-                }
+                )
+            {
+                let active_obj = match active_obj_opt {
+                    Some(o) => o,
+                    None => {
+                        let o = v8::Object::new(scope);
+                        priv_set(scope, el, PRIV_TRANS_ACTIVE, o.into());
+                        active_obj_opt = Some(o);
+                        o
+                    }
+                };
+                let _ = active_obj.set(scope, pk.into(), new_slot.into());
             }
             // Update stored before-change snapshot to current animated or final value.
             let cur_now = sample_waapi_prop(scope, global, el, None, &prop, &after_v)

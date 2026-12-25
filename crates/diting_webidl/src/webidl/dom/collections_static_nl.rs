@@ -2,7 +2,7 @@
 //! `HTMLFormControlsCollection` callbacks plus tamper-proof static `NodeList`
 //! factory and prototype accessors (`length`, `item`).
 
-use super::collections_api::{lookup_controls, slot_arr, store_slot, PRIV_COLL_RADIOS};
+use super::collections_api::{PRIV_COLL_RADIOS, lookup_controls, slot_arr, store_slot};
 use crate::webidl::core::convert::{dom_string, illegal_invocation, unsigned_long};
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{as_arr, as_obj, idx_obj, istr, priv_get, priv_set, webidl_cb};
@@ -102,12 +102,11 @@ webidl_cb!(fn cb_static_nl_len(scope, args, mut rv) {
         return;
     }
     let len_pk = static_nl_len_key(scope);
-    if let Some(v) = this.get_private(scope, len_pk) {
-        if v.is_uint32() {
+    if let Some(v) = this.get_private(scope, len_pk)
+        && v.is_uint32() {
             rv.set(v);
             return;
         }
-    }
     if let Some(arr) = radio_list_arr(scope, args.data(), this) {
         rv.set_uint32(arr.length());
         return;
@@ -136,23 +135,20 @@ webidl_cb!(fn cb_static_nl_item(scope, args, mut rv) -> Option<()> {
     let idx_f = unsigned_long(scope, args.get(0), PRE)?;
     let idx = idx_f as u32;
     if let Some(items) = items_opt.or(radio_opt) {
-        if idx < items.length() {
-            if let Some(v) = items.get_index(scope, idx) {
-                if !v.is_null_or_undefined() {
+        if idx < items.length()
+            && let Some(v) = items.get_index(scope, idx)
+                && !v.is_null_or_undefined() {
                     rv.set(v);
                     return None;
                 }
-            }
-        }
         rv.set_null();
         return None;
     }
-    if let Some(v) = this.get_index(scope, idx) {
-        if !v.is_null_or_undefined() {
+    if let Some(v) = this.get_index(scope, idx)
+        && !v.is_null_or_undefined() {
             rv.set(v);
             return None;
         }
-    }
     rv.set_null();
 });
 
@@ -248,11 +244,10 @@ webidl_cb!(pub(crate) fn cb_opt_len_set(scope, args) -> Option<()> {
     if n < cur {
         let pnk = istr(scope, b"parentNode");
         for i in (n..cur).rev() {
-            if let Some(o) = idx_obj(scope, arr, i) {
-                if let Some(p) = o.get(scope, pnk.into()).and_then(as_obj) {
+            if let Some(o) = idx_obj(scope, arr, i)
+                && let Some(p) = o.get(scope, pnk.into()).and_then(as_obj) {
                     let _ = call_method(scope, p, "removeChild", &[o.into()]);
                 }
-            }
         }
         let lk = istr(scope, b"length");
         let _ = arr.set(
@@ -359,14 +354,13 @@ webidl_cb!(pub(crate) fn cb_opt_remove(scope, args) {
     if n < 0 {
         return;
     }
-    if let Some(arr) = slot_arr(scope, st) {
-        if let Some(o) = idx_obj(scope, arr, n as u32) {
+    if let Some(arr) = slot_arr(scope, st)
+        && let Some(o) = idx_obj(scope, arr, n as u32) {
             let pnk = istr(scope, b"parentNode");
             if let Some(p) = o.get(scope, pnk.into()).and_then(as_obj) {
                 let _ = call_method(scope, p, "removeChild", &[o.into()]);
             }
         }
-    }
 });
 
 fn is_radio_input(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>) -> bool {
@@ -387,18 +381,15 @@ webidl_cb!(pub(crate) fn cb_radio_val_get(scope, args, mut rv) {
     let ck = istr(scope, b"checked");
     let vk = istr(scope, b"value");
     for i in 0..items.length() {
-        if let Some(el) = idx_obj(scope, items, i) {
-            if is_radio_input(scope, el)
+        if let Some(el) = idx_obj(scope, items, i)
+            && is_radio_input(scope, el)
                 && el
                     .get(scope, ck.into())
                     .is_some_and(|v| v.boolean_value(scope))
-            {
-                if let Some(v) = el.get(scope, vk.into()) {
+                && let Some(v) = el.get(scope, vk.into()) {
                     rv.set(v);
                     return;
                 }
-            }
-        }
     }
     rv.set(v8::String::empty(scope).into());
 });
@@ -418,8 +409,8 @@ webidl_cb!(pub(crate) fn cb_radio_val_set(scope, args) {
     let vk = istr(scope, b"value");
     let ck = istr(scope, b"checked");
     for i in 0..items.length() {
-        if let Some(el) = idx_obj(scope, items, i) {
-            if is_radio_input(scope, el)
+        if let Some(el) = idx_obj(scope, items, i)
+            && is_radio_input(scope, el)
                 && el
                     .get(scope, vk.into())
                     .is_some_and(|v| v.is_string() && v.to_rust_string_lossy(scope) == want)
@@ -427,7 +418,6 @@ webidl_cb!(pub(crate) fn cb_radio_val_set(scope, args) {
                 let _ = el.set(scope, ck.into(), v8::Boolean::new(scope, true).into());
                 return;
             }
-        }
     }
 });
 

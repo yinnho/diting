@@ -4,8 +4,8 @@
 
 #[allow(unused_imports)]
 use crate::webidl::{
-    attr_flags, CtorKind, IfaceDesc, IfaceFlags, MemberDesc, MemberHandler, MemberKey, StubReturn,
-    WebIdlRegistry, WellKnownSymbol, WindowEntry,
+    CtorKind, IfaceDesc, IfaceFlags, MemberDesc, MemberHandler, MemberKey, StubReturn,
+    WebIdlRegistry, WellKnownSymbol, WindowEntry, attr_flags,
 };
 
 #[rustfmt::skip]

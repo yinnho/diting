@@ -246,11 +246,11 @@ impl OpDriver {
             std::mem::take(&mut *q)
         };
         let mut completed = 0;
-        for (idx, gen) in batch {
+        for (idx, generation) in batch {
             let Some(slot) = self.slots.get_mut(idx).and_then(Option::as_mut) else {
                 continue;
             };
-            if slot.generation != gen {
+            if slot.generation != generation {
                 continue;
             }
             slot.wake_state.queued.swap(false, Ordering::AcqRel);

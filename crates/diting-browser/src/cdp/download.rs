@@ -7,11 +7,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use diting::diting_browser::page::PageDownload;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use super::params::{invalid, optional_boolean, optional_string, string};
-use super::{deliver, ok, to_sessions, Failure, Hub, Out, SharedHub, CONTEXT_ID};
+use super::{CONTEXT_ID, Failure, Hub, Out, SharedHub, deliver, ok, to_sessions};
 
 #[derive(Clone, Debug)]
 pub(super) struct DownloadConfig {
@@ -304,12 +304,13 @@ pub(super) async fn set_download_behavior(
     let events_enabled = optional_boolean(params, "eventsEnabled")?.unwrap_or(false);
     let ctx = optional_string(params, "browserContextId")?;
     let mut hub = hub.lock().await;
-    if let Some(context) = ctx {
-        if context != CONTEXT_ID && !hub.contexts.contains_non_default(context) {
-            return Err(invalid(&format!(
-                "Failed to find browser context for id {context}"
-            )));
-        }
+    if let Some(context) = ctx
+        && context != CONTEXT_ID
+        && !hub.contexts.contains_non_default(context)
+    {
+        return Err(invalid(&format!(
+            "Failed to find browser context for id {context}"
+        )));
     }
     if matches!(behavior, "allow" | "allowAndName") && validated_path.is_none() {
         return Err(invalid("downloadPath not provided"));
@@ -636,10 +637,10 @@ pub(super) fn on_download(
                 "receivedBytes": if state == "completed" { total_bytes } else { 0 },
                 "state": state,
             });
-            if state == "completed" {
-                if let Some(path) = final_written_path.as_ref().or(dest_path.as_ref()) {
-                    progress_params["filePath"] = json!(path.to_string_lossy());
-                }
+            if state == "completed"
+                && let Some(path) = final_written_path.as_ref().or(dest_path.as_ref())
+            {
+                progress_params["filePath"] = json!(path.to_string_lossy());
             }
             let mut finish_out = Out::default();
             let canceled_late = {

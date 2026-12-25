@@ -216,9 +216,11 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].title, "A Study of & Agents on the Web");
         assert_eq!(results[0].url, "https://arxiv.org/abs/2401.00001v1");
-        assert!(results[0]
-            .snippet
-            .starts_with("Ada Lovelace, Alan Turing | [cs.AI, cs.CL] | "));
+        assert!(
+            results[0]
+                .snippet
+                .starts_with("Ada Lovelace, Alan Turing | [cs.AI, cs.CL] | ")
+        );
         assert!(results[0].snippet.contains("(2024-01-01T00:00:00Z)"));
         // Newlines flattened.
         assert!(!results[0].snippet.contains('\n'));

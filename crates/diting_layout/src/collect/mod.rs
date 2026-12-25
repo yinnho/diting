@@ -8,21 +8,21 @@ use std::collections::HashMap;
 use diting_css::{ComputedStyle, PositionMode, WhiteSpace};
 use diting_dom::tree::{DomTree, NodeId};
 
+use crate::Rect;
 use crate::flow_tree::FlowTree as TaffyTree;
 use crate::image::DecodedImage;
 use crate::layout_solve::map_rect_arr;
 use crate::paint_items::{PaintItem, TextGradient};
 use crate::pseudo::pseudo_leaf_style;
-use crate::sticky::{establishes_stacking_context, PseudoHit, StickySpan};
+use crate::sticky::{PseudoHit, StickySpan, establishes_stacking_context};
 use crate::text::FontBook;
-use crate::text_run::{clamp_corner_radii, TextLeaf};
+use crate::text_run::{TextLeaf, clamp_corner_radii};
 use crate::text_src;
-use crate::Rect;
 
 mod box_paint;
 mod element_box;
 mod text_run;
-use element_box::{band_children, element_box, BoxState};
+use element_box::{BoxState, band_children, element_box};
 use text_run::paint_text_run;
 
 // Accumulate locations down the taffy tree: child location already
@@ -231,23 +231,23 @@ fn collect_depth(
     let ul = taffy_tree.unrounded_layout(node);
     let mut t_lin = (1.0f32, 0.0f32, 0.0f32, 1.0f32);
     let mut t_tr = (0.0f32, 0.0f32);
-    if let Some(dom_id) = node_map.get(&node) {
-        if let Some(t) = styles.get(dom_id).and_then(|s| s.effective_transform()) {
-            let resolve = |l: diting_css::Length, basis: f32| match l {
-                diting_css::Length::Px(v) => v,
-                diting_css::Length::Percent(p) => p / 100.0 * basis,
-                diting_css::Length::Calc { percent, px } => percent / 100.0 * basis + px,
-                diting_css::Length::Auto
-                | diting_css::Length::MinContent
-                | diting_css::Length::MaxContent
-                | diting_css::Length::FitContent => 0.0,
-            };
-            t_tr = (
-                resolve(t.tx, layout.size.width),
-                resolve(t.ty, layout.size.height),
-            );
-            t_lin = (t.a, t.b, t.c, t.d);
-        }
+    if let Some(dom_id) = node_map.get(&node)
+        && let Some(t) = styles.get(dom_id).and_then(|s| s.effective_transform())
+    {
+        let resolve = |l: diting_css::Length, basis: f32| match l {
+            diting_css::Length::Px(v) => v,
+            diting_css::Length::Percent(p) => p / 100.0 * basis,
+            diting_css::Length::Calc { percent, px } => percent / 100.0 * basis + px,
+            diting_css::Length::Auto
+            | diting_css::Length::MinContent
+            | diting_css::Length::MaxContent
+            | diting_css::Length::FitContent => 0.0,
+        };
+        t_tr = (
+            resolve(t.tx, layout.size.width),
+            resolve(t.ty, layout.size.height),
+        );
+        t_lin = (t.a, t.b, t.c, t.d);
     }
     // opacity (animation batch A): non-inherited, multiplies down the
     // subtree — a faded parent fades everything inside it, matching
@@ -283,17 +283,17 @@ fn collect_depth(
     // reparented/flex/grid out-of-flow box takes its harvested offset
     // relative to its containing block (`offset`), and ALL descendants
     // inherit that shifted origin together.
-    if let Some(dom_id) = node_map.get(&node) {
-        if let Some((sx, sy)) = cx.static_pos.get(dom_id) {
-            let s = styles.get(dom_id);
-            if s.is_none_or(|s| s.left.is_none() && s.right.is_none()) {
-                abs.0 = offset.0 + *sx;
-                raw_abs.0 = raw_offset.0 + *sx;
-            }
-            if s.is_none_or(|s| s.top.is_none() && s.bottom.is_none()) {
-                abs.1 = offset.1 + *sy;
-                raw_abs.1 = raw_offset.1 + *sy;
-            }
+    if let Some(dom_id) = node_map.get(&node)
+        && let Some((sx, sy)) = cx.static_pos.get(dom_id)
+    {
+        let s = styles.get(dom_id);
+        if s.is_none_or(|s| s.left.is_none() && s.right.is_none()) {
+            abs.0 = offset.0 + *sx;
+            raw_abs.0 = raw_offset.0 + *sx;
+        }
+        if s.is_none_or(|s| s.top.is_none() && s.bottom.is_none()) {
+            abs.1 = offset.1 + *sy;
+            raw_abs.1 = raw_offset.1 + *sy;
         }
     }
     // The map handed to descendants (animation batch B): upgraded below
@@ -865,13 +865,12 @@ fn collect_depth(
         // children (z-sorted), then the closing brackets — so the span is
         // exactly [item0, len) recorded here, pre-splice. Item0 was
         // captured at entry, before this node pushed anything.
-        if let Some(dom_id) = node_map.get(&node) {
-            if styles
+        if let Some(dom_id) = node_map.get(&node)
+            && styles
                 .get(dom_id)
                 .is_some_and(|s| s.position == Some(PositionMode::Sticky))
-            {
-                out.sticky_spans.push((*dom_id, item0, out.items.len()));
-            }
+        {
+            out.sticky_spans.push((*dom_id, item0, out.items.len()));
         }
     }
 }

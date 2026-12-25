@@ -91,10 +91,12 @@ pub(crate) fn active_incumbent_window<'s>(
     global: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     let cont = scope.get_continuation_preserved_embedder_data();
-    if cont.is_object() && !cont.is_null() && !cont.strict_equals(global.into()) {
-        if let Some(w) = as_obj(cont) {
-            return Some(w);
-        }
+    if cont.is_object()
+        && !cont.is_null()
+        && !cont.strict_equals(global.into())
+        && let Some(w) = as_obj(cont)
+    {
+        return Some(w);
     }
     priv_get(scope, global, b"diting#g:incumbentWindow")
         .filter(|v| v.is_object() && !v.is_null() && !v.strict_equals(global.into()))
@@ -135,12 +137,12 @@ pub(crate) fn resolve_script_caller_window<'s>(
             {
                 let len = prop_u32(scope, list, "length").unwrap_or(0);
                 for i in 0..len {
-                    if let Some(fe) = idx_obj(scope, list, i) {
-                        if let Some(iw) = prop_obj(scope, fe, "_iframeWin") {
-                            let iu = prop_str(scope, iw, "_url").unwrap_or_default();
-                            if !iu.is_empty() && iu.split('#').next().unwrap_or(&iu) == s_base {
-                                return iw;
-                            }
+                    if let Some(fe) = idx_obj(scope, list, i)
+                        && let Some(iw) = prop_obj(scope, fe, "_iframeWin")
+                    {
+                        let iu = prop_str(scope, iw, "_url").unwrap_or_default();
+                        if !iu.is_empty() && iu.split('#').next().unwrap_or(&iu) == s_base {
+                            return iw;
                         }
                     }
                 }
@@ -189,15 +191,14 @@ pub(crate) fn window_base_url(
         if let Some(wu) = prop_str(scope, w, "_url").filter(|s| s.contains("://")) {
             return wu;
         }
-    } else if get_prop(scope, global, "document").is_none_or(|v| v.is_null_or_undefined()) {
-        if let Some(href) = prop_obj(scope, global, "location")
+    } else if get_prop(scope, global, "document").is_none_or(|v| v.is_null_or_undefined())
+        && let Some(href) = prop_obj(scope, global, "location")
             .and_then(|l| get_prop(scope, l, "href"))
             .filter(|v| v.is_string())
             .map(|v| v.to_rust_string_lossy(scope))
             .filter(|s| !s.is_empty())
-        {
-            return href;
-        }
+    {
+        return href;
     }
     call_global(scope, global, "_docBase", &[])
         .filter(|v| v.is_string())
@@ -215,12 +216,11 @@ pub(crate) fn el_attr_native(
     el: Local<'_, v8::Object>,
     attr_name: &str,
 ) -> Option<String> {
-    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) {
-        if let Some(val) =
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el)
+        && let Some(val) =
             crate::dom_direct::with_dom_tree_ref(scope, |d| d.get_attribute(nid, attr_name))
-        {
-            return val;
-        }
+    {
+        return val;
     }
     let ak = v8_str(scope, attr_name);
     if get_prop(scope, el, "hasAttribute").is_some_and(|v| v.is_function()) {
@@ -338,10 +338,10 @@ fn window_origin_depth(
 ) -> String {
     if let Some(w) = win_opt {
         let fe = frame_el_of_win(scope, w);
-        if let Some(fe) = fe {
-            if is_sandboxed_opaque(scope, fe) {
-                return "null".to_string();
-            }
+        if let Some(fe) = fe
+            && is_sandboxed_opaque(scope, fe)
+        {
+            return "null".to_string();
         }
         let target_w = if w.is_proxy() {
             fe.and_then(|el| get_prop(scope, el, "_iframeWin"))
@@ -373,12 +373,11 @@ fn window_origin_depth(
                         fe.and_then(|el| parent_frame_el(scope, el))
                             .and_then(|pfe| prop_obj(scope, pfe, "_iframeWin"))
                     });
-                if let Some(pw) = parent_w {
-                    if !pw.strict_equals(global.into())
-                        && target_w.is_none_or(|tw| !pw.strict_equals(tw.into()))
-                    {
-                        return window_origin_depth(scope, global, Some(pw), fallback, depth + 1);
-                    }
+                if let Some(pw) = parent_w
+                    && !pw.strict_equals(global.into())
+                    && target_w.is_none_or(|tw| !pw.strict_equals(tw.into()))
+                {
+                    return window_origin_depth(scope, global, Some(pw), fallback, depth + 1);
                 }
             }
             return page_origin(scope, global, fallback);
@@ -554,28 +553,28 @@ pub(crate) fn frame_loc_navigate(
         restore_incumbent_window(scope, global, saved_inc);
     }
     let has_loader = priv_get_fn(scope, global, b"diting#g:loadIframeSrc").is_some();
-    if let Some(el) = iframe_el {
-        if has_loader {
-            // Resource Timing §4.5: child-initiated self-navigations must NOT
-            // mutate the container's `src` attribute nor emit a parent RT entry.
-            set_prop_bool(scope, el, "_ditingSuppressNextRt", true);
-            let ini_win = resolve_script_caller_window(scope, global);
-            crate::webidl::html::htmlelem_core::def_own_hidden(
-                scope,
-                el,
-                "_ditingNavInitiatorWin",
-                ini_win.into(),
-            );
-            let nv = v8_str(scope, &next);
-            let tr = v8::Boolean::new(scope, true);
-            let _ = priv_call(
-                scope,
-                global,
-                b"diting#g:loadIframeSrc",
-                &[el.into(), nv.into(), tr.into()],
-            );
-            return;
-        }
+    if let Some(el) = iframe_el
+        && has_loader
+    {
+        // Resource Timing §4.5: child-initiated self-navigations must NOT
+        // mutate the container's `src` attribute nor emit a parent RT entry.
+        set_prop_bool(scope, el, "_ditingSuppressNextRt", true);
+        let ini_win = resolve_script_caller_window(scope, global);
+        crate::webidl::html::htmlelem_core::def_own_hidden(
+            scope,
+            el,
+            "_ditingNavInitiatorWin",
+            ini_win.into(),
+        );
+        let nv = v8_str(scope, &next);
+        let tr = v8::Boolean::new(scope, true);
+        let _ = priv_call(
+            scope,
+            global,
+            b"diting#g:loadIframeSrc",
+            &[el.into(), nv.into(), tr.into()],
+        );
+        return;
     }
     set_prop_str(scope, win, "_url", &next);
 }
@@ -789,11 +788,10 @@ pub(crate) fn exec_frame_hist_acc(
             if let Some(entry) = prop_arr(scope, hst, "stack")
                 .and_then(|a| a.get_index(scope, idx))
                 .and_then(as_obj)
+                && let Some(st) = get_prop(scope, entry, "state")
             {
-                if let Some(st) = get_prop(scope, entry, "state") {
-                    rv.set(st);
-                    return;
-                }
+                rv.set(st);
+                return;
             }
             rv.set_null();
         }
@@ -906,26 +904,24 @@ pub(crate) fn try_iframe_same_doc_hash_nav(
     let fu_v = v8_str(scope, full_url);
     crate::webidl::html::htmlelem_core::def_own_hidden(scope, el, "_iframeLoadUrl", fu_v.into());
     hist_sync_url(scope, win, full_url);
-    if let Some(hist) = prop_obj(scope, win, "history") {
-        if let Some(hst) = frame_hist_state(scope, hist) {
-            if let Some(stack) = prop_arr(scope, hst, "stack") {
-                let idx = prop_u32(scope, hst, "idx").unwrap_or(0);
-                let cur_doc_id = idx_obj(scope, stack, idx)
-                    .and_then(|e| prop_i32(scope, e, "docId"))
-                    .unwrap_or(1);
-                let entry = v8::Object::new(scope);
-                let nl = v8::null(scope);
-                set_prop(scope, entry, "state", nl.into());
-                set_prop(scope, entry, "url", fu_v.into());
-                set_prop_i32(scope, entry, "docId", cur_doc_id);
-                let new_len = v8::Integer::new_from_unsigned(scope, idx + 1);
-                set_prop(scope, stack.into(), "length", new_len.into());
-                let _ = call_method(scope, stack.into(), "push", &[entry.into()]);
-                let next_idx =
-                    v8::Integer::new_from_unsigned(scope, stack.length().saturating_sub(1));
-                set_prop(scope, hst, "idx", next_idx.into());
-            }
-        }
+    if let Some(hist) = prop_obj(scope, win, "history")
+        && let Some(hst) = frame_hist_state(scope, hist)
+        && let Some(stack) = prop_arr(scope, hst, "stack")
+    {
+        let idx = prop_u32(scope, hst, "idx").unwrap_or(0);
+        let cur_doc_id = idx_obj(scope, stack, idx)
+            .and_then(|e| prop_i32(scope, e, "docId"))
+            .unwrap_or(1);
+        let entry = v8::Object::new(scope);
+        let nl = v8::null(scope);
+        set_prop(scope, entry, "state", nl.into());
+        set_prop(scope, entry, "url", fu_v.into());
+        set_prop_i32(scope, entry, "docId", cur_doc_id);
+        let new_len = v8::Integer::new_from_unsigned(scope, idx + 1);
+        set_prop(scope, stack.into(), "length", new_len.into());
+        let _ = call_method(scope, stack.into(), "push", &[entry.into()]);
+        let next_idx = v8::Integer::new_from_unsigned(scope, stack.length().saturating_sub(1));
+        set_prop(scope, hst, "idx", next_idx.into());
     }
     if let Some(idoc) = prop_obj(scope, win, "document") {
         crate::webidl::window::window_shims::loc_scroll_to_fragment_on(
@@ -1057,50 +1053,43 @@ pub(crate) fn exec_frame_hist_method<'s>(
             let tgt_doc_id = tgt_entry
                 .and_then(|e| prop_i32(scope, e, "docId"))
                 .unwrap_or(1);
-            if let Some(ce) = cur_entry {
-                if let Some(ic) = prop_obj(scope, win, "__diting_iframeCsp") {
-                    set_prop(scope, ce, "iframeCsp", ic.into());
-                }
+            if let Some(ce) = cur_entry
+                && let Some(ic) = prop_obj(scope, win, "__diting_iframeCsp")
+            {
+                set_prop(scope, ce, "iframeCsp", ic.into());
             }
-            if cur_doc_id != tgt_doc_id {
-                if let (Some(fe), Some(te)) = (frame_el_of_win(scope, win), tgt_entry) {
-                    set_prop_i32(scope, hst, "idx", target);
-                    let target_url = prop_str_lossy(scope, te, "url").unwrap_or_default();
-                    let saved_srcdoc = get_prop(scope, te, "srcdoc").filter(|v| v.is_string());
-                    let saved_csp = prop_obj(scope, te, "iframeCsp");
-                    let fire_cfg = v8::Array::new(scope, 6);
-                    let op6 = v8::Integer::new(scope, 6);
-                    let tu_v = v8_str(scope, &target_url);
-                    let sd_v = saved_srcdoc.unwrap_or_else(|| v8::null(scope).into());
-                    let sc_v = saved_csp
-                        .map(Local::<v8::Value>::from)
-                        .unwrap_or_else(|| v8::null(scope).into());
-                    fire_cfg.set_index(scope, 0, hst.into());
-                    fire_cfg.set_index(scope, 1, op6.into());
-                    fire_cfg.set_index(scope, 2, fe.into());
-                    fire_cfg.set_index(scope, 3, tu_v.into());
-                    fire_cfg.set_index(scope, 4, sd_v);
-                    fire_cfg.set_index(scope, 5, sc_v);
-                    if let Some(fire_fn) =
-                        make_native_fn(scope, cb_frame_hist_method, "", 0, Some(fire_cfg.into()))
-                    {
-                        if get_prop(scope, global, "_runAsMacrotask")
-                            .is_some_and(|v| v.is_function())
-                        {
-                            let _ =
-                                call_global(scope, global, "_runAsMacrotask", &[fire_fn.into()]);
-                        } else {
-                            let z = v8::Integer::new(scope, 0);
-                            let _ = call_global(
-                                scope,
-                                global,
-                                "setTimeout",
-                                &[fire_fn.into(), z.into()],
-                            );
-                        }
+            if cur_doc_id != tgt_doc_id
+                && let (Some(fe), Some(te)) = (frame_el_of_win(scope, win), tgt_entry)
+            {
+                set_prop_i32(scope, hst, "idx", target);
+                let target_url = prop_str_lossy(scope, te, "url").unwrap_or_default();
+                let saved_srcdoc = get_prop(scope, te, "srcdoc").filter(|v| v.is_string());
+                let saved_csp = prop_obj(scope, te, "iframeCsp");
+                let fire_cfg = v8::Array::new(scope, 6);
+                let op6 = v8::Integer::new(scope, 6);
+                let tu_v = v8_str(scope, &target_url);
+                let sd_v = saved_srcdoc.unwrap_or_else(|| v8::null(scope).into());
+                let sc_v = saved_csp
+                    .map(Local::<v8::Value>::from)
+                    .unwrap_or_else(|| v8::null(scope).into());
+                fire_cfg.set_index(scope, 0, hst.into());
+                fire_cfg.set_index(scope, 1, op6.into());
+                fire_cfg.set_index(scope, 2, fe.into());
+                fire_cfg.set_index(scope, 3, tu_v.into());
+                fire_cfg.set_index(scope, 4, sd_v);
+                fire_cfg.set_index(scope, 5, sc_v);
+                if let Some(fire_fn) =
+                    make_native_fn(scope, cb_frame_hist_method, "", 0, Some(fire_cfg.into()))
+                {
+                    if get_prop(scope, global, "_runAsMacrotask").is_some_and(|v| v.is_function()) {
+                        let _ = call_global(scope, global, "_runAsMacrotask", &[fire_fn.into()]);
+                    } else {
+                        let z = v8::Integer::new(scope, 0);
+                        let _ =
+                            call_global(scope, global, "setTimeout", &[fire_fn.into(), z.into()]);
                     }
-                    return;
                 }
+                return;
             }
             let from_entry =
                 super::iframe_nav_api::frame_nav_prepare_history_change(scope, global, win);
@@ -1213,11 +1202,10 @@ webidl_cb!(fn cb_frame_hist_method(scope, global, args) -> Option<()> {
             || target_url == "about:srcdoc"
             || target_url.starts_with("blob:")
             || target_url.starts_with("data:");
-        if is_local_target {
-            if let Some(sc) = saved_csp {
+        if is_local_target
+            && let Some(sc) = saved_csp {
                 set_prop(scope, fe, "_ditingRestoredIframeCsp", sc.into());
             }
-        }
         if let Some(sd) = saved_srcdoc {
             let cur_seq = get_prop(scope, fe, "_iframeLoadSeq")
                 .and_then(|v| v.number_value(scope))
@@ -1315,43 +1303,40 @@ pub(crate) fn make_frame_history<'s>(
         if let Some(ex) = existing {
             set_prop(scope, ex, "win", win.into());
             let traversing = prop_bool(scope, fe, "_ditingHistTraversing");
-            if !traversing {
-                if let Some(stack) = prop_arr(scope, ex, "stack") {
-                    let cur_idx = prop_u32(scope, ex, "idx").unwrap_or(0);
-                    if let Some(prev_entry) = idx_obj(scope, stack, cur_idx) {
-                        if let Some(prev_csp) = prop_obj(scope, fe, "_iframeDoc")
-                            .and_then(|d| prop_obj(scope, d, "__diting_iframeCsp"))
-                        {
-                            set_prop(scope, prev_entry, "iframeCsp", prev_csp.into());
-                        }
-                    }
-                    let next_doc_id = prop_i32(scope, ex, "nextDocId").unwrap_or(2);
-                    set_prop_i32(scope, ex, "nextDocId", next_doc_id + 1);
-                    let entry = v8::Object::new(scope);
-                    let nl = v8::null(scope);
-                    set_prop(scope, entry, "state", nl.into());
-                    set_prop(scope, entry, "url", init_url);
-                    set_prop_i32(scope, entry, "docId", next_doc_id);
-                    if init_url_s == "about:srcdoc" {
-                        if let Some(sd) = el_attr_native(scope, fe, "srcdoc") {
-                            let sdv = v8_str(scope, &sd);
-                            set_prop(scope, entry, "srcdoc", sdv.into());
-                        }
-                    }
-                    let prev_is_initial_blank = stack.length() == 1
-                        && idx_obj(scope, stack, 0)
-                            .is_some_and(|e| prop_bool(scope, e, "isInitialBlank"));
-                    if prev_is_initial_blank {
-                        stack.set_index(scope, 0, entry.into());
-                        set_prop_i32(scope, ex, "idx", 0);
-                    } else {
-                        let new_len = v8::Integer::new_from_unsigned(scope, cur_idx + 1);
-                        set_prop(scope, stack.into(), "length", new_len.into());
-                        let _ = call_method(scope, stack.into(), "push", &[entry.into()]);
-                        let next_idx =
-                            v8::Integer::new_from_unsigned(scope, stack.length().saturating_sub(1));
-                        set_prop(scope, ex, "idx", next_idx.into());
-                    }
+            if !traversing && let Some(stack) = prop_arr(scope, ex, "stack") {
+                let cur_idx = prop_u32(scope, ex, "idx").unwrap_or(0);
+                if let Some(prev_entry) = idx_obj(scope, stack, cur_idx)
+                    && let Some(prev_csp) = prop_obj(scope, fe, "_iframeDoc")
+                        .and_then(|d| prop_obj(scope, d, "__diting_iframeCsp"))
+                {
+                    set_prop(scope, prev_entry, "iframeCsp", prev_csp.into());
+                }
+                let next_doc_id = prop_i32(scope, ex, "nextDocId").unwrap_or(2);
+                set_prop_i32(scope, ex, "nextDocId", next_doc_id + 1);
+                let entry = v8::Object::new(scope);
+                let nl = v8::null(scope);
+                set_prop(scope, entry, "state", nl.into());
+                set_prop(scope, entry, "url", init_url);
+                set_prop_i32(scope, entry, "docId", next_doc_id);
+                if init_url_s == "about:srcdoc"
+                    && let Some(sd) = el_attr_native(scope, fe, "srcdoc")
+                {
+                    let sdv = v8_str(scope, &sd);
+                    set_prop(scope, entry, "srcdoc", sdv.into());
+                }
+                let prev_is_initial_blank = stack.length() == 1
+                    && idx_obj(scope, stack, 0)
+                        .is_some_and(|e| prop_bool(scope, e, "isInitialBlank"));
+                if prev_is_initial_blank {
+                    stack.set_index(scope, 0, entry.into());
+                    set_prop_i32(scope, ex, "idx", 0);
+                } else {
+                    let new_len = v8::Integer::new_from_unsigned(scope, cur_idx + 1);
+                    set_prop(scope, stack.into(), "length", new_len.into());
+                    let _ = call_method(scope, stack.into(), "push", &[entry.into()]);
+                    let next_idx =
+                        v8::Integer::new_from_unsigned(scope, stack.length().saturating_sub(1));
+                    set_prop(scope, ex, "idx", next_idx.into());
                 }
             }
             ex
@@ -1364,11 +1349,11 @@ pub(crate) fn make_frame_history<'s>(
             set_prop_i32(scope, first, "docId", 1);
             if init_url_s == "about:blank" {
                 set_prop_bool(scope, first, "isInitialBlank", true);
-            } else if init_url_s == "about:srcdoc" {
-                if let Some(sd) = el_attr_native(scope, fe, "srcdoc") {
-                    let sdv = v8_str(scope, &sd);
-                    set_prop(scope, first, "srcdoc", sdv.into());
-                }
+            } else if init_url_s == "about:srcdoc"
+                && let Some(sd) = el_attr_native(scope, fe, "srcdoc")
+            {
+                let sdv = v8_str(scope, &sd);
+                set_prop(scope, first, "srcdoc", sdv.into());
             }
             let stack = v8::Array::new(scope, 1);
             stack.set_index(scope, 0, first.into());

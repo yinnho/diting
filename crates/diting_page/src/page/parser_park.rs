@@ -13,8 +13,8 @@ use diting_dom::NodeId;
 use diting_net::ResourceType;
 use url::Url;
 
-use super::load::subresource_allowed;
 use super::Page;
+use super::load::subresource_allowed;
 use crate::lifecycle::{LifecycleState, WaitUntil};
 
 type GateRx = tokio::sync::watch::Receiver<Option<diting_js::ops::DocumentPreloadOutcome>>;
@@ -245,17 +245,17 @@ impl Page {
                 })
             })
             .unwrap_or((false, false));
-        if self.fetch_parser_media {
-            if let Some(items) = self.with_dom(|dom_ref| {
+        if self.fetch_parser_media
+            && let Some(items) = self.with_dom(|dom_ref| {
                 super::load::collect_parser_media_resources(
                     dom_ref,
                     &sheet_base,
                     &doc_url,
                     &self.blocked_urls,
                 )
-            }) {
-                self.pending_parser_media = items;
-            }
+            })
+        {
+            self.pending_parser_media = items;
         }
 
         // Spec: DOMContentLoaded fires AFTER parser-blocking scripts run,
@@ -297,10 +297,10 @@ impl Page {
             return Ok(());
         }
 
-        if let Some(js) = &mut self.js {
-            if let Some(t) = js.document_title() {
-                self.document.set_title(&t);
-            }
+        if let Some(js) = &mut self.js
+            && let Some(t) = js.document_title()
+        {
+            self.document.set_title(&t);
         }
 
         self.lifecycle = LifecycleState::Loaded;

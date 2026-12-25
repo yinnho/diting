@@ -43,7 +43,8 @@ async fn oac_empty_render_is_silence() {
 #[tokio::test(flavor = "current_thread")]
 async fn image_factory_fires_load_on_2xx_fetch() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     // Minimal PNG-magic body — the load face gates on transport status,
     // not on decode (no JS-face decoder; documented boundary in #41).
@@ -84,7 +85,8 @@ async fn image_factory_fires_load_on_2xx_fetch() {
         )
         .await
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     let v = result.value.unwrap();
     assert_eq!(v["how"], serde_json::json!("fired"));
@@ -102,7 +104,8 @@ async fn image_factory_fires_load_on_2xx_fetch() {
 #[tokio::test(flavor = "current_thread")]
 async fn image_factory_backfills_natural_dimensions_from_2xx_body() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     // Sig + chunk len + "IHDR" + w=62 + h=33 — the parser reads offsets
     // 16..24, so a header-only body pins the parse without a decoder.
@@ -155,7 +158,8 @@ async fn image_factory_backfills_natural_dimensions_from_2xx_body() {
         )
         .await
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     let v = result.value.unwrap();
     assert_eq!(v["how"], serde_json::json!("fired"));
@@ -394,7 +398,8 @@ async fn mse_init_segment_reports_video_size() {
 #[tokio::test(flavor = "current_thread")]
 async fn image_factory_fires_error_on_refused_port() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     // Bind then drop: the port answers connection-refused.
     let port = {
@@ -424,7 +429,8 @@ async fn image_factory_fires_error_on_refused_port() {
         )
         .await
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     let v = result.value.unwrap();
     assert_eq!(v["how"], serde_json::json!("fired"));

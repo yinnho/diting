@@ -13,8 +13,8 @@ use std::rc::Rc;
 use v8::{FunctionCallbackArguments, Local, ReturnValue};
 
 use diting_runtime::modules::{
-    eval_synthetic_default, parse_import_attributes, resolve_module_specifier_str,
-    ChildCompileError, ChildModuleGraph, RequestedModuleType,
+    ChildCompileError, ChildModuleGraph, RequestedModuleType, eval_synthetic_default,
+    parse_import_attributes, resolve_module_specifier_str,
 };
 
 use super::worker_classic::{define_readonly_self, extract_data_url_mime, stamp_err_loc};
@@ -908,64 +908,63 @@ fn ensure_module_graph_opts<'s>(
     // Initial static module graph of a Dedicated/Shared Module Worker checks the
     // creator document's CSP (`worker-src` / `connect-src` for JSON) before the
     // initial request and before every redirect hop via `op_csp_fetch_url`.
-    if !is_dynamic {
-        if let Some(ops) = crate::webidl::core::v8_util::ops_obj(scope, global) {
-            if get_prop(scope, ops, "op_csp_fetch_url").is_some_and(|v| v.is_function()) {
-                // HTML §10.2.5: initial static module graph fetches use the outside
-                // settings object's origin (even when the root script is a `data:` URL;
-                // opaque `"null"` applies to dynamic `import()` inside the worker).
-                let page_origin = prop_obj(scope, global, "location")
-                    .and_then(|l| get_prop(scope, l, "href"))
-                    .filter(|v| v.is_string())
-                    .and_then(|v| url::Url::parse(&v.to_rust_string_lossy(scope)).ok())
-                    .filter(|u| matches!(u.scheme(), "http" | "https"))
-                    .map(|u| u.origin().ascii_serialization())
-                    .unwrap_or_else(|| "null".to_string());
-                let hdrs = v8::Object::new(scope);
-                match mod_type {
-                    RequestedModuleType::Json => {
-                        set_prop_str(scope, hdrs, "Accept", "application/json,*/*;q=0.5");
-                    }
-                    RequestedModuleType::Text => {
-                        set_prop_str(scope, hdrs, "Accept", "text/plain,*/*;q=0.5");
-                    }
-                    _ => {}
-                }
-                let ref_pack = format!("{ref_pol}\0{root_url}");
-                let ck = v8_str(scope, doc_csp_kind);
-                let cr = v8_str(scope, &creds);
-                let og = v8_str(scope, &page_origin);
-                let rp = v8_str(scope, &ref_pack);
-                if let Some(fp) = call_method(
-                    scope,
-                    ops,
-                    "op_csp_fetch_url",
-                    &[
-                        uv.into(),
-                        ck.into(),
-                        cr.into(),
-                        hdrs.into(),
-                        og.into(),
-                        rp.into(),
-                    ],
-                )
-                .and_then(as_obj)
-                {
-                    let f_ok = mk_step_fn(scope, cb_worker_mod_step, "", 1, 4, fbox.into());
-                    let f_clean = mk_step_fn(scope, cb_worker_mod_step, "", 1, 3, fbox.into());
-                    let p = call_method(scope, fp, "then", &[f_ok.into(), f_clean.into()])?;
-                    if let Ok(p_prom) = Local::<v8::Promise>::try_from(p) {
-                        let mut borrow = reg.borrow_mut();
-                        if let Some(realm) = borrow.realms.get_mut(&realm_id) {
-                            realm.in_flight.insert(
-                                (req_url.to_string(), mod_type),
-                                v8::Global::new(scope, p_prom),
-                            );
-                        }
-                    }
-                    return Some(p);
+    if !is_dynamic
+        && let Some(ops) = crate::webidl::core::v8_util::ops_obj(scope, global)
+        && get_prop(scope, ops, "op_csp_fetch_url").is_some_and(|v| v.is_function())
+    {
+        // HTML §10.2.5: initial static module graph fetches use the outside
+        // settings object's origin (even when the root script is a `data:` URL;
+        // opaque `"null"` applies to dynamic `import()` inside the worker).
+        let page_origin = prop_obj(scope, global, "location")
+            .and_then(|l| get_prop(scope, l, "href"))
+            .filter(|v| v.is_string())
+            .and_then(|v| url::Url::parse(&v.to_rust_string_lossy(scope)).ok())
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .map(|u| u.origin().ascii_serialization())
+            .unwrap_or_else(|| "null".to_string());
+        let hdrs = v8::Object::new(scope);
+        match mod_type {
+            RequestedModuleType::Json => {
+                set_prop_str(scope, hdrs, "Accept", "application/json,*/*;q=0.5");
+            }
+            RequestedModuleType::Text => {
+                set_prop_str(scope, hdrs, "Accept", "text/plain,*/*;q=0.5");
+            }
+            _ => {}
+        }
+        let ref_pack = format!("{ref_pol}\0{root_url}");
+        let ck = v8_str(scope, doc_csp_kind);
+        let cr = v8_str(scope, &creds);
+        let og = v8_str(scope, &page_origin);
+        let rp = v8_str(scope, &ref_pack);
+        if let Some(fp) = call_method(
+            scope,
+            ops,
+            "op_csp_fetch_url",
+            &[
+                uv.into(),
+                ck.into(),
+                cr.into(),
+                hdrs.into(),
+                og.into(),
+                rp.into(),
+            ],
+        )
+        .and_then(as_obj)
+        {
+            let f_ok = mk_step_fn(scope, cb_worker_mod_step, "", 1, 4, fbox.into());
+            let f_clean = mk_step_fn(scope, cb_worker_mod_step, "", 1, 3, fbox.into());
+            let p = call_method(scope, fp, "then", &[f_ok.into(), f_clean.into()])?;
+            if let Ok(p_prom) = Local::<v8::Promise>::try_from(p) {
+                let mut borrow = reg.borrow_mut();
+                if let Some(realm) = borrow.realms.get_mut(&realm_id) {
+                    realm.in_flight.insert(
+                        (req_url.to_string(), mod_type),
+                        v8::Global::new(scope, p_prom),
+                    );
                 }
             }
+            return Some(p);
         }
     }
 
@@ -1071,20 +1070,19 @@ webidl_cb!(fn cb_bare_worker_fetch(scope, global, args, mut rv) -> Option<()> {
         if tc.has_caught() {
             let ex = tc.exception().unwrap_or_else(|| v8::undefined(tc).into());
             let mapped = remap_error_to_current_realm(tc, ex);
-            if let Some(pc) = prom_ctor {
-                if let Some(rej) = call_method(tc, pc, "reject", &[mapped]) {
+            if let Some(pc) = prom_ctor
+                && let Some(rej) = call_method(tc, pc, "reject", &[mapped]) {
                     rv.set(rej);
                     return None;
                 }
-            }
             tc.throw_exception(mapped);
             return None;
         }
         r
     };
     let val = ret.unwrap_or_else(|| v8::undefined(scope).into());
-    if let Some(pc) = prom_ctor {
-        if let Some(w_prom) = call_method(scope, pc, "resolve", &[val]).and_then(as_obj) {
+    if let Some(pc) = prom_ctor
+        && let Some(w_prom) = call_method(scope, pc, "resolve", &[val]).and_then(as_obj) {
             if let Some(on_err) =
                 make_native_fn(scope, cb_bare_worker_fetch_rethrow, "", 1, None)
             {
@@ -1097,7 +1095,6 @@ webidl_cb!(fn cb_bare_worker_fetch(scope, global, args, mut rv) -> Option<()> {
             rv.set(w_prom.into());
             return None;
         }
-    }
     rv.set(val);
 });
 
@@ -1214,26 +1211,26 @@ pub(crate) fn populate_bare_worker_context(
                 set_prop(wscope, wg, &ks, val);
             }
         }
-        if wloc_state_priv.is_some() || wnav_state_priv.is_some() {
-            if let (Some((wloc_c, wloc_p)), Some((wnav_c, wnav_p))) = (
+        if (wloc_state_priv.is_some() || wnav_state_priv.is_some())
+            && let (Some((wloc_c, wloc_p)), Some((wnav_c, wnav_p))) = (
                 super::worker_scope::build_worker_iface_ctor(wscope, "WorkerLocation", None, None),
                 super::worker_scope::build_worker_iface_ctor(wscope, "WorkerNavigator", None, None),
-            ) {
-                super::worker_classic::install_worker_nav_loc_protos(wscope, wnav_p, wloc_p);
-                set_prop(wscope, wg, "WorkerLocation", wloc_c.into());
-                set_prop(wscope, wg, "WorkerNavigator", wnav_c.into());
-                if let Some(st) = wloc_state_priv {
-                    let wloc = v8::Object::new(wscope);
-                    let _ = wloc.set_prototype(wscope, wloc_p.into());
-                    super::worker_classic::stamp_worker_priv_state(wscope, wloc, "diting#wloc", st);
-                    set_prop(wscope, wg, "location", wloc.into());
-                }
-                if let Some(st) = wnav_state_priv {
-                    let wnav = v8::Object::new(wscope);
-                    let _ = wnav.set_prototype(wscope, wnav_p.into());
-                    super::worker_classic::stamp_worker_priv_state(wscope, wnav, "diting#wnav", st);
-                    set_prop(wscope, wg, "navigator", wnav.into());
-                }
+            )
+        {
+            super::worker_classic::install_worker_nav_loc_protos(wscope, wnav_p, wloc_p);
+            set_prop(wscope, wg, "WorkerLocation", wloc_c.into());
+            set_prop(wscope, wg, "WorkerNavigator", wnav_c.into());
+            if let Some(st) = wloc_state_priv {
+                let wloc = v8::Object::new(wscope);
+                let _ = wloc.set_prototype(wscope, wloc_p.into());
+                super::worker_classic::stamp_worker_priv_state(wscope, wloc, "diting#wloc", st);
+                set_prop(wscope, wg, "location", wloc.into());
+            }
+            if let Some(st) = wnav_state_priv {
+                let wnav = v8::Object::new(wscope);
+                let _ = wnav.set_prototype(wscope, wnav_p.into());
+                super::worker_classic::stamp_worker_priv_state(wscope, wnav, "diting#wnav", st);
+                set_prop(wscope, wg, "navigator", wnav.into());
             }
         }
         for (hname, init_val) in on_handlers {
@@ -1293,16 +1290,16 @@ pub(crate) fn populate_bare_worker_context(
         }
         // Wrap `fetch` inside `wctx` so rejections/throws carry the bare worker
         // realm's own `TypeError`/`Error` intrinsics instead of the parent realm's.
-        if let Some(orig_fetch) = crate::webidl::core::v8_util::prop_fn(wscope, wg, "fetch") {
-            if let Some(wrapped_fetch) = make_native_fn(
+        if let Some(orig_fetch) = crate::webidl::core::v8_util::prop_fn(wscope, wg, "fetch")
+            && let Some(wrapped_fetch) = make_native_fn(
                 wscope,
                 cb_bare_worker_fetch,
                 "fetch",
                 1,
                 Some(orig_fetch.into()),
-            ) {
-                set_prop(wscope, wg, "fetch", wrapped_fetch.into());
-            }
+            )
+        {
+            set_prop(wscope, wg, "fetch", wrapped_fetch.into());
         }
         super::worker_net_hooks::localize_bare_worker_xhr_ifaces(wscope, wg);
         // Wrap `Function` / `AsyncFunction` / `GeneratorFunction` /

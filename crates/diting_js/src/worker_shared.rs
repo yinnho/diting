@@ -163,11 +163,11 @@ pub(crate) fn poll_shared_worker_grace(
             if need_new {
                 *grace_sleep = Some(Box::pin(tokio::time::sleep_until(target)));
             }
-            if let Some(sleep) = grace_sleep.as_mut() {
-                if matches!(sleep.as_mut().poll(cx), Poll::Ready(())) {
-                    *grace_sleep = None;
-                    return matches!(lc.check_exit_or_deadline(Instant::now()), Ok(true));
-                }
+            if let Some(sleep) = grace_sleep.as_mut()
+                && matches!(sleep.as_mut().poll(cx), Poll::Ready(()))
+            {
+                *grace_sleep = None;
+                return matches!(lc.check_exit_or_deadline(Instant::now()), Ok(true));
             }
             false
         }

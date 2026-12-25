@@ -9,7 +9,7 @@
 use v8::Local;
 
 use super::webgl_ext::{
-    gl_base, gl_x_state, PRIV_GL_ATTRS, PRIV_GL_CANVAS, PRIV_GL_SH_SRC, PRIV_GL_SH_TYPE,
+    PRIV_GL_ATTRS, PRIV_GL_CANVAS, PRIV_GL_SH_SRC, PRIV_GL_SH_TYPE, gl_base, gl_x_state,
 };
 pub(crate) use super::webgl_raster::{op_draw_arrays, op_draw_elements, op_read_pixels};
 use crate::webidl::core::v8_util::{
@@ -71,14 +71,13 @@ fn ensure_fb_on<'s>(
     }
     let cur_w = prop_i32(scope, holder, "_fbW").unwrap_or(-1);
     let cur_h = prop_i32(scope, holder, "_fbH").unwrap_or(-1);
-    if cur_w == w && cur_h == h {
-        if let Some(ab) = get_prop(scope, holder, "_fbAb")
+    if cur_w == w
+        && cur_h == h
+        && let Some(ab) = get_prop(scope, holder, "_fbAb")
             .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
-        {
-            if ab.byte_length() == byte_len {
-                return Some((w, h, ab));
-            }
-        }
+        && ab.byte_length() == byte_len
+    {
+        return Some((w, h, ab));
     }
     let ab = v8::ArrayBuffer::new(scope, byte_len);
     if !has_alpha {
@@ -782,10 +781,10 @@ pub(crate) fn op_get_shader_source<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     shader_val: Local<'_, v8::Value>,
 ) -> Local<'s, v8::Value> {
-    if let Some(src) = priv_get_val(scope, shader_val, PRIV_GL_SH_SRC) {
-        if src.is_string() {
-            return src;
-        }
+    if let Some(src) = priv_get_val(scope, shader_val, PRIV_GL_SH_SRC)
+        && src.is_string()
+    {
+        return src;
     }
     v8_str(scope, "").into()
 }

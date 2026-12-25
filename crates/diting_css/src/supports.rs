@@ -5,7 +5,7 @@
 use crate::color::parse_color;
 use crate::font_shorthand::parse_font_weight;
 use crate::geom::{parse_css_length, parse_line_height};
-use crate::len_parse::{parse_font_size_len, CssF32};
+use crate::len_parse::{CssF32, parse_font_size_len};
 use crate::transform::parse_transform;
 
 /// Declaration support probe for @supports. Modeled on the properties this
@@ -208,10 +208,9 @@ pub fn supports_declaration(name: &str, value: &str) -> bool {
             | "stop-opacity"
             | "flood-opacity"
             | "stroke-miterlimit"
-    ) {
-        if let Ok(num) = value.parse::<f64>() {
-            return num == 0.0;
-        }
+    ) && let Ok(num) = value.parse::<f64>()
+    {
+        return num == 0.0;
     }
     if value.is_empty() {
         return false;

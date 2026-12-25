@@ -208,11 +208,11 @@ fn doc_origin_tuple(
                 return ("null".to_string(), true);
             }
             if crate::webidl::iframe::iframe_nav::url_inherits_parent_origin(&url_s) {
-                if let Some(parent_doc) = doc_of_node(tc, fe) {
-                    if !parent_doc.strict_equals(cur_doc.into()) {
-                        cur_doc = parent_doc;
-                        continue;
-                    }
+                if let Some(parent_doc) = doc_of_node(tc, fe)
+                    && !parent_doc.strict_equals(cur_doc.into())
+                {
+                    cur_doc = parent_doc;
+                    continue;
                 }
                 let orig =
                     crate::webidl::iframe::iframe_nav::window_origin(tc, global, None, "null");
@@ -418,15 +418,14 @@ pub(crate) fn build_root_clip_context<'s>(
     let (mt, mr, mb, ml) = parse_margin_px(&rm_str, rb_w, rb_h);
     let (mut rb_x0, mut rb_x1) = snap_margin_collapse(rb_x - ml, rb_x + rb_w + mr);
     let (mut rb_y0, mut rb_y1) = snap_margin_collapse(rb_y - mt, rb_y + rb_h + mb);
-    if let Some(cs) = root_cs {
-        if let Some((px0, py0, px1, py1)) =
+    if let Some(cs) = root_cs
+        && let Some((px0, py0, px1, py1)) =
             super::intersection_proj::elem_clip_path_bbox_from_cs(scope, cs, rb_x, rb_y, rb_w, rb_h)
-        {
-            rb_x0 = rb_x0.max(px0 - ml);
-            rb_x1 = rb_x1.min(px1 + mr);
-            rb_y0 = rb_y0.max(py0 - mt);
-            rb_y1 = rb_y1.min(py1 + mb);
-        }
+    {
+        rb_x0 = rb_x0.max(px0 - ml);
+        rb_x1 = rb_x1.min(px1 + mr);
+        rb_y0 = rb_y0.max(py0 - mt);
+        rb_y1 = rb_y1.min(py1 + mb);
     }
 
     let smk = v8::String::new(scope, "scrollMargin").unwrap();
@@ -491,10 +490,11 @@ pub(crate) fn apply_overflow_clip_margin(
         match tok {
             "content-box" | "padding-box" | "border-box" => visual_box = Some(tok),
             _ => {
-                if let Some(n) = tok.strip_suffix("px").and_then(|s| s.parse::<f64>().ok()) {
-                    if n.is_finite() && n > 0.0 {
-                        margin_px = n;
-                    }
+                if let Some(n) = tok.strip_suffix("px").and_then(|s| s.parse::<f64>().ok())
+                    && n.is_finite()
+                    && n > 0.0
+                {
+                    margin_px = n;
                 }
             }
         }
@@ -628,13 +628,14 @@ pub(crate) fn expand_svg_stroke_rect(
                     .split(|c: char| c == ',' || c.is_whitespace())
                     .filter_map(|t| t.parse::<f64>().ok().filter(|n| n.is_finite()))
                     .collect();
-                if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
-                    if let Some(sr) = call_method(scope, node, "getBoundingClientRect", &[])
+                if nums.len() == 4
+                    && nums[2] > 0.0
+                    && nums[3] > 0.0
+                    && let Some(sr) = call_method(scope, node, "getBoundingClientRect", &[])
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        let (_, _, sw_px, sh_px) = rect_nums(scope, sr);
-                        scale = (sw_px / nums[2]).min(sh_px / nums[3]);
-                    }
+                {
+                    let (_, _, sw_px, sh_px) = rect_nums(scope, sr);
+                    scale = (sw_px / nums[2]).min(sh_px / nums[3]);
                 }
             }
             break;

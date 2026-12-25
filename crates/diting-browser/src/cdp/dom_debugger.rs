@@ -5,14 +5,14 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::params::{integer, optional_boolean, optional_integer, optional_string, string};
 use super::runtime::{
-    dom_preamble, engine_failure, install_dom_helper, DOM_HELPER_SENTINEL, VERDICT,
+    DOM_HELPER_SENTINEL, VERDICT, dom_preamble, engine_failure, install_dom_helper,
 };
-use super::{ack, ok, page_of, page_of_mut, session_msg, Failure, Out, SharedHub};
-use crate::session::{send_command, PageOp, SessionCommand};
+use super::{Failure, Out, SharedHub, ack, ok, page_of, page_of_mut, session_msg};
+use crate::session::{PageOp, SessionCommand, send_command};
 
 static DOM_BP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -355,10 +355,10 @@ pub(super) async fn handle_page(
             }
             if let Some(next_id) = payload.get("__next").and_then(Value::as_i64) {
                 let mut guard = hub.lock().await;
-                if let Ok(page) = page_of_mut(&mut guard, session) {
-                    if next_id > page.dom_next {
-                        page.dom_next = next_id;
-                    }
+                if let Ok(page) = page_of_mut(&mut guard, session)
+                    && next_id > page.dom_next
+                {
+                    page.dom_next = next_id;
                 }
             }
             let mut listeners = payload
@@ -410,15 +410,15 @@ pub(super) async fn handle_page(
 
                 for item in &mut listeners {
                     if let Some(obj) = item.as_object_mut() {
-                        if let Some(h_idx) = obj.remove("_hIdx").and_then(|v| v.as_u64()) {
-                            if let Some(Some(rem)) = minted_remotes.get(h_idx as usize) {
-                                obj.insert("handler".to_string(), rem.clone());
-                            }
+                        if let Some(h_idx) = obj.remove("_hIdx").and_then(|v| v.as_u64())
+                            && let Some(Some(rem)) = minted_remotes.get(h_idx as usize)
+                        {
+                            obj.insert("handler".to_string(), rem.clone());
                         }
-                        if let Some(o_idx) = obj.remove("_oIdx").and_then(|v| v.as_u64()) {
-                            if let Some(Some(rem)) = minted_remotes.get(o_idx as usize) {
-                                obj.insert("originalHandler".to_string(), rem.clone());
-                            }
+                        if let Some(o_idx) = obj.remove("_oIdx").and_then(|v| v.as_u64())
+                            && let Some(Some(rem)) = minted_remotes.get(o_idx as usize)
+                        {
+                            obj.insert("originalHandler".to_string(), rem.clone());
                         }
                     }
                 }

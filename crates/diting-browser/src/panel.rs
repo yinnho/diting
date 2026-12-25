@@ -89,11 +89,7 @@ mod on {
             return None;
         }
         let span = info.maximum - info.minimum;
-        if span > 1 {
-            Some(span)
-        } else {
-            None
-        }
+        if span > 1 { Some(span) } else { None }
     }
 
     impl Touch {
@@ -243,10 +239,10 @@ mod on {
 
     /// 盯的页。env 覆盖仅供 host 试验；机上永远是 SHOW_PATH。
     fn watch_path() -> String {
-        if let Ok(p) = std::env::var("DITING_PANEL_HTML") {
-            if !p.is_empty() {
-                return p;
-            }
+        if let Ok(p) = std::env::var("DITING_PANEL_HTML")
+            && !p.is_empty()
+        {
+            return p;
         }
         SHOW_PATH.to_string()
     }
@@ -531,8 +527,7 @@ mod on {
                             if let Some(url) = href
                                 .as_str()
                                 .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
-                            {
-                                if crate::rate::check_domain(url).is_ok()
+                                && crate::rate::check_domain(url).is_ok()
                                     && crate::robots::assert_allowed(url).await.is_ok()
                                 {
                                     tracing::info!("panel: open {url}");
@@ -551,7 +546,6 @@ mod on {
                                         }
                                     }
                                 }
-                            }
                         }
                         Gesture::None => {
                             let fd = touch.as_ref().map(|t| t.fd.as_raw_fd()).unwrap_or(-1);

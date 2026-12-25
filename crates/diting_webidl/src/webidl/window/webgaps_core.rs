@@ -189,11 +189,11 @@ webidl_cb!(fn cb_sched_post_exec(scope, args) -> Option<()> {
 
     let _ = shared_done;
     let dv = v8::Number::new(scope, delay);
-    if let Some(tcb) = make_native_fn(scope, cb_sched_timer_or_abort, "", 0, Some(st.into())) {
-        if let Some(tid) = call_global(scope, global, "setTimeout", &[tcb.into(), dv.into()]) {
+    if let Some(tcb) = make_native_fn(scope, cb_sched_timer_or_abort, "", 0, Some(st.into()))
+        && let Some(tid) = call_global(scope, global, "setTimeout", &[tcb.into(), dv.into()]) {
             st.set_index(scope, 5, tid);
-            if let Some(sig) = sig_opt {
-                if get_prop(scope, sig, "addEventListener").is_some_and(|v| v.is_function()) {
+            if let Some(sig) = sig_opt
+                && get_prop(scope, sig, "addEventListener").is_some_and(|v| v.is_function()) {
                     // Wait: abort needs kind=1 while sharing the same `done` box!
                     // Keep `done` as a 1-element nested array or check tid!
                     // Even simpler: if abort fires, set st[0]=true, clearTimeout(st[5]), reject!
@@ -214,9 +214,7 @@ webidl_cb!(fn cb_sched_post_exec(scope, args) -> Option<()> {
                         );
                     }
                 }
-            }
         }
-    }
 });
 
 webidl_cb!(fn cb_sched_abort_wrap(scope, args) -> Option<()> {
@@ -252,13 +250,12 @@ webidl_cb!(fn cb_sched_post_task(scope, global, args, mut rv) {
     let sig_opt = opts
         .and_then(|o| get_prop(scope, o, "signal"))
         .and_then(as_obj);
-    if let Some(sig) = sig_opt {
-        if prop_bool(scope, sig, "aborted") {
+    if let Some(sig) = sig_opt
+        && prop_bool(scope, sig, "aborted") {
             let reason = abort_reason_or_exc(scope, global, sig);
             rv_opt(&mut rv, promise_reject(scope, global, reason));
             return;
         }
-    }
     let base_delay = opts
         .and_then(|o| get_prop(scope, o, "delay"))
         .and_then(|v| v.number_value(scope))
@@ -314,13 +311,11 @@ webidl_cb!(fn cb_blob_stream_ab_then(scope, args) -> Option<()> {
     let global = scope.get_current_context().global(scope);
     if let Some(bo) = as_obj(buf) {
         let blen = prop_u32(scope, bo, "byteLength").unwrap_or(0);
-        if blen > 0 {
-            if let Some(u8c) = prop_fn(scope, global, "Uint8Array") {
-                if let Some(chunk) = u8c.new_instance(scope, &[buf]) {
+        if blen > 0
+            && let Some(u8c) = prop_fn(scope, global, "Uint8Array")
+                && let Some(chunk) = u8c.new_instance(scope, &[buf]) {
                     let _ = call_method(scope, ctrl, "enqueue", &[chunk.into()]);
                 }
-            }
-        }
     }
     let _ = call_method(scope, ctrl, "close", &[]);
 });
@@ -332,13 +327,12 @@ webidl_cb!(fn cb_blob_stream_start(scope, args, mut rv) -> Option<()> {
     let ctrl = as_obj(args.get(0))?;
     let global = scope.get_current_context().global(scope);
     if kind == 0 {
-        if let Some(ab_p) = call_method(scope, blob, "arrayBuffer", &[]).and_then(as_obj) {
-            if let Some(on_then) =
+        if let Some(ab_p) = call_method(scope, blob, "arrayBuffer", &[]).and_then(as_obj)
+            && let Some(on_then) =
                 make_native_fn(scope, cb_blob_stream_ab_then, "", 1, Some(ctrl.into()))
             {
                 rv_opt(&mut rv, call_method(scope, ab_p, "then", &[on_then.into()]));
             }
-        }
     } else {
         let bytes = get_prop(scope, blob, "_bytes").unwrap_or_else(|| {
             prop_fn(scope, global, "Uint8Array")
@@ -349,15 +343,12 @@ webidl_cb!(fn cb_blob_stream_start(scope, args, mut rv) -> Option<()> {
                 .map(Into::into)
                 .unwrap_or_else(|| v8::undefined(scope).into())
         });
-        if let Some(td_ctor) = prop_fn(scope, global, "TextDecoder") {
-            if let Some(td) = td_ctor.new_instance(scope, &[]) {
-                if let Some(text) = call_method(scope, td, "decode", &[bytes]).and_then(as_str) {
-                    if text.length() > 0 {
+        if let Some(td_ctor) = prop_fn(scope, global, "TextDecoder")
+            && let Some(td) = td_ctor.new_instance(scope, &[])
+                && let Some(text) = call_method(scope, td, "decode", &[bytes]).and_then(as_str)
+                    && text.length() > 0 {
                         let _ = call_method(scope, ctrl, "enqueue", &[text.into()]);
                     }
-                }
-            }
-        }
         let _ = call_method(scope, ctrl, "close", &[]);
     }
 });
@@ -413,27 +404,26 @@ fn make_transition<'s>(
     root: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
     let types = v8::Set::new(scope);
-    if !update.is_null_or_undefined() && !update.is_function() {
-        if let Some(uo) = as_obj(update) {
-            if let Some(tv) =
-                get_prop(scope, uo, "types").filter(|v| !v.is_null_or_undefined() && !v.is_string())
-            {
-                let mut collected = Vec::new();
-                {
-                    v8::tc_scope!(let tc, scope);
-                    if let Some(items) = crate::webidl::fetch::blob_form::collect_iterable(tc, tv) {
-                        for it in items {
-                            collected.push(it.to_rust_string_lossy(tc));
-                        }
-                    } else {
-                        tc.reset();
-                    }
+    if !update.is_null_or_undefined()
+        && !update.is_function()
+        && let Some(uo) = as_obj(update)
+        && let Some(tv) =
+            get_prop(scope, uo, "types").filter(|v| !v.is_null_or_undefined() && !v.is_string())
+    {
+        let mut collected = Vec::new();
+        {
+            v8::tc_scope!(let tc, scope);
+            if let Some(items) = crate::webidl::fetch::blob_form::collect_iterable(tc, tv) {
+                for it in items {
+                    collected.push(it.to_rust_string_lossy(tc));
                 }
-                for s in collected {
-                    let sv = v8_str(scope, &s);
-                    let _ = types.add(scope, sv.into());
-                }
+            } else {
+                tc.reset();
             }
+        }
+        for s in collected {
+            let sv = v8_str(scope, &s);
+            let _ = types.add(scope, sv.into());
         }
     }
     let cb_val: Local<v8::Value> = if update.is_function() {
@@ -564,12 +554,11 @@ fn inject_xhtml_xmlns(s: &str) -> String {
     if bytes
         .get(i..i + 9)
         .is_some_and(|w| w.eq_ignore_ascii_case(b"<!DOCTYPE"))
+        && let Some(gt) = s[i..].find('>')
     {
-        if let Some(gt) = s[i..].find('>') {
-            i += gt + 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
+        i += gt + 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
         }
     }
     if bytes.get(i) != Some(&b'<') || !bytes.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic()) {
@@ -740,45 +729,43 @@ pub(crate) fn install_webgaps_core(
 ) {
     // Include cb_sched_abort_wrap in external_refs? Wait — let's register it too!
     // 1. scheduler
-    if let Some(sched) = prop_obj(scope, global, "scheduler") {
-        if !get_prop(scope, sched, "postTask").is_some_and(|v| v.is_function()) {
-            let obj_proto =
-                prop_obj(scope, global, "Object").and_then(|c| get_prop(scope, c, "prototype"));
-            let home = sched
-                .get_prototype(scope)
-                .filter(|p| !obj_proto.is_some_and(|op| p.strict_equals(op)))
-                .and_then(as_obj)
-                .unwrap_or(sched);
-            if let Some(pt) = make_native_fn(scope, cb_sched_post_task, "postTask", 1, None) {
-                set_prop(scope, home, "postTask", pt.into());
-            }
-            if let Some(yf) = make_native_fn(scope, cb_sched_yield, "yield", 0, None) {
-                set_prop(scope, home, "yield", yf.into());
-            }
+    if let Some(sched) = prop_obj(scope, global, "scheduler")
+        && !get_prop(scope, sched, "postTask").is_some_and(|v| v.is_function())
+    {
+        let obj_proto =
+            prop_obj(scope, global, "Object").and_then(|c| get_prop(scope, c, "prototype"));
+        let home = sched
+            .get_prototype(scope)
+            .filter(|p| !obj_proto.is_some_and(|op| p.strict_equals(op)))
+            .and_then(as_obj)
+            .unwrap_or(sched);
+        if let Some(pt) = make_native_fn(scope, cb_sched_post_task, "postTask", 1, None) {
+            set_prop(scope, home, "postTask", pt.into());
+        }
+        if let Some(yf) = make_native_fn(scope, cb_sched_yield, "yield", 0, None) {
+            set_prop(scope, home, "yield", yf.into());
         }
     }
 
     // 2. Blob.stream / Blob.textStream
-    if get_prop(scope, global, "ReadableStream").is_some_and(|v| v.is_function()) {
-        if let Some(bp) = prop_obj(scope, global, "Blob")
+    if get_prop(scope, global, "ReadableStream").is_some_and(|v| v.is_function())
+        && let Some(bp) = prop_obj(scope, global, "Blob")
             .and_then(|c| get_prop(scope, c, "prototype"))
             .and_then(as_obj)
-        {
-            if !get_prop(scope, bp, "stream").is_some_and(|v| v.is_function()) {
-                let z = v8::Integer::new(scope, 0);
-                if let Some(sf) = make_native_fn(scope, cb_blob_stream, "stream", 0, Some(z.into()))
-                {
-                    def_non_enum_fn(scope, global, bp, "stream", sf, true);
-                }
+    {
+        if !get_prop(scope, bp, "stream").is_some_and(|v| v.is_function()) {
+            let z = v8::Integer::new(scope, 0);
+            if let Some(sf) = make_native_fn(scope, cb_blob_stream, "stream", 0, Some(z.into())) {
+                def_non_enum_fn(scope, global, bp, "stream", sf, true);
             }
-            if !get_prop(scope, bp, "textStream").is_some_and(|v| v.is_function()) {
-                let one = v8::Integer::new(scope, 1);
-                if let Some(tf) =
-                    make_native_fn(scope, cb_blob_stream, "textStream", 0, Some(one.into()))
-                {
-                    let _ = call_global(scope, global, "_markNative", &[tf.into()]);
-                    set_prop(scope, bp, "textStream", tf.into());
-                }
+        }
+        if !get_prop(scope, bp, "textStream").is_some_and(|v| v.is_function()) {
+            let one = v8::Integer::new(scope, 1);
+            if let Some(tf) =
+                make_native_fn(scope, cb_blob_stream, "textStream", 0, Some(one.into()))
+            {
+                let _ = call_global(scope, global, "_markNative", &[tf.into()]);
+                set_prop(scope, bp, "textStream", tf.into());
             }
         }
     }
@@ -788,10 +775,10 @@ pub(crate) fn install_webgaps_core(
         .and_then(|c| get_prop(scope, c, "prototype"))
         .and_then(as_obj)
     {
-        if !get_prop(scope, dp, "startViewTransition").is_some_and(|v| v.is_function()) {
-            if let Some(sf) = make_native_fn(scope, cb_vt_start, "startViewTransition", 0, None) {
-                def_non_enum_fn(scope, global, dp, "startViewTransition", sf, true);
-            }
+        if !get_prop(scope, dp, "startViewTransition").is_some_and(|v| v.is_function())
+            && let Some(sf) = make_native_fn(scope, cb_vt_start, "startViewTransition", 0, None)
+        {
+            def_non_enum_fn(scope, global, dp, "startViewTransition", sf, true);
         }
         // 4. document.queryCommand*
         for (name, len, op) in [
@@ -812,21 +799,20 @@ pub(crate) fn install_webgaps_core(
     if let Some(ep) = prop_obj(scope, global, "Element")
         .and_then(|c| get_prop(scope, c, "prototype"))
         .and_then(as_obj)
+        && !get_prop(scope, ep, "startViewTransition").is_some_and(|v| v.is_function())
     {
-        if !get_prop(scope, ep, "startViewTransition").is_some_and(|v| v.is_function()) {
-            let el_flag: Local<v8::Value> = v8::Integer::new(scope, 1).into();
-            if let Some(sf) =
-                make_native_fn(scope, cb_vt_start, "startViewTransition", 0, Some(el_flag))
-            {
-                let _ = call_global(scope, global, "_markNative", &[sf.into()]);
-                set_prop(scope, ep, "startViewTransition", sf.into());
-            }
-            if let Some(gf) =
-                make_native_fn(scope, cb_vt_active_get, "get activeViewTransition", 0, None)
-            {
-                let _ = call_global(scope, global, "_markNative", &[gf.into()]);
-                def_acc_on(scope, global, ep, "activeViewTransition", gf, None);
-            }
+        let el_flag: Local<v8::Value> = v8::Integer::new(scope, 1).into();
+        if let Some(sf) =
+            make_native_fn(scope, cb_vt_start, "startViewTransition", 0, Some(el_flag))
+        {
+            let _ = call_global(scope, global, "_markNative", &[sf.into()]);
+            set_prop(scope, ep, "startViewTransition", sf.into());
+        }
+        if let Some(gf) =
+            make_native_fn(scope, cb_vt_active_get, "get activeViewTransition", 0, None)
+        {
+            let _ = call_global(scope, global, "_markNative", &[gf.into()]);
+            def_acc_on(scope, global, ep, "activeViewTransition", gf, None);
         }
     }
 
@@ -834,14 +820,13 @@ pub(crate) fn install_webgaps_core(
     if let Some(xp) = prop_obj(scope, global, "XMLSerializer")
         .and_then(|c| get_prop(scope, c, "prototype"))
         .and_then(as_obj)
+        && let Some(orig) = get_prop(scope, xp, "serializeToString").filter(|v| v.is_function())
     {
-        if let Some(orig) = get_prop(scope, xp, "serializeToString").filter(|v| v.is_function()) {
-            let slot = alloc_patch_slot(scope, global, orig);
-            if let Some(wf) =
-                make_native_fn(scope, cb_xml_serialize, "serializeToString", 1, Some(slot))
-            {
-                def_non_enum_fn(scope, global, xp, "serializeToString", wf, true);
-            }
+        let slot = alloc_patch_slot(scope, global, orig);
+        if let Some(wf) =
+            make_native_fn(scope, cb_xml_serialize, "serializeToString", 1, Some(slot))
+        {
+            def_non_enum_fn(scope, global, xp, "serializeToString", wf, true);
         }
     }
 
@@ -849,46 +834,40 @@ pub(crate) fn install_webgaps_core(
     if let Some(ep) = prop_obj(scope, global, "Element")
         .and_then(|c| get_prop(scope, c, "prototype"))
         .and_then(as_obj)
+        && let Some(orig_anim) = get_prop(scope, ep, "animate").filter(|v| v.is_function())
     {
-        if let Some(orig_anim) = get_prop(scope, ep, "animate").filter(|v| v.is_function()) {
-            let pair = v8::Array::new(scope, 2);
-            pair.set_index(scope, 0, orig_anim);
-            let pslot = alloc_patch_slot(scope, global, pair.into());
-            if let Some(af) = make_native_fn(scope, cb_waapi, "animate", 2, Some(pslot)) {
-                pair.set_index(scope, 1, af.into());
-                let _ = call_global(scope, global, "_markNative", &[af.into()]);
-                set_prop(scope, ep, "animate", af.into());
-            }
-            let neg1 = v8::Integer::new(scope, -1);
-            if let Some(ga) = make_native_fn(scope, cb_waapi, "getAnimations", 1, Some(neg1.into()))
+        let pair = v8::Array::new(scope, 2);
+        pair.set_index(scope, 0, orig_anim);
+        let pslot = alloc_patch_slot(scope, global, pair.into());
+        if let Some(af) = make_native_fn(scope, cb_waapi, "animate", 2, Some(pslot)) {
+            pair.set_index(scope, 1, af.into());
+            let _ = call_global(scope, global, "_markNative", &[af.into()]);
+            set_prop(scope, ep, "animate", af.into());
+        }
+        let neg1 = v8::Integer::new(scope, -1);
+        if let Some(ga) = make_native_fn(scope, cb_waapi, "getAnimations", 1, Some(neg1.into())) {
+            def_non_enum_fn(scope, global, ep, "getAnimations", ga, true);
+        }
+        if let Some(dp) = prop_obj(scope, global, "Document")
+            .and_then(|c| get_prop(scope, c, "prototype"))
+            .and_then(as_obj)
+            && !get_prop(scope, dp, "getAnimations").is_some_and(|v| v.is_function())
+        {
+            let neg2 = v8::Integer::new(scope, -2);
+            if let Some(ga) = make_native_fn(scope, cb_waapi, "getAnimations", 0, Some(neg2.into()))
             {
-                def_non_enum_fn(scope, global, ep, "getAnimations", ga, true);
+                def_non_enum_fn(scope, global, dp, "getAnimations", ga, true);
             }
-            if let Some(dp) = prop_obj(scope, global, "Document")
-                .and_then(|c| get_prop(scope, c, "prototype"))
-                .and_then(as_obj)
+        }
+        if let Some(sp) = prop_obj(scope, global, "ShadowRoot")
+            .and_then(|c| get_prop(scope, c, "prototype"))
+            .and_then(as_obj)
+            && !get_prop(scope, sp, "getAnimations").is_some_and(|v| v.is_function())
+        {
+            let neg3 = v8::Integer::new(scope, -3);
+            if let Some(ga) = make_native_fn(scope, cb_waapi, "getAnimations", 0, Some(neg3.into()))
             {
-                if !get_prop(scope, dp, "getAnimations").is_some_and(|v| v.is_function()) {
-                    let neg2 = v8::Integer::new(scope, -2);
-                    if let Some(ga) =
-                        make_native_fn(scope, cb_waapi, "getAnimations", 0, Some(neg2.into()))
-                    {
-                        def_non_enum_fn(scope, global, dp, "getAnimations", ga, true);
-                    }
-                }
-            }
-            if let Some(sp) = prop_obj(scope, global, "ShadowRoot")
-                .and_then(|c| get_prop(scope, c, "prototype"))
-                .and_then(as_obj)
-            {
-                if !get_prop(scope, sp, "getAnimations").is_some_and(|v| v.is_function()) {
-                    let neg3 = v8::Integer::new(scope, -3);
-                    if let Some(ga) =
-                        make_native_fn(scope, cb_waapi, "getAnimations", 0, Some(neg3.into()))
-                    {
-                        def_non_enum_fn(scope, global, sp, "getAnimations", ga, true);
-                    }
-                }
+                def_non_enum_fn(scope, global, sp, "getAnimations", ga, true);
             }
         }
     }
@@ -929,19 +908,18 @@ pub(crate) fn install_webgaps_core(
             &[lp.into(), ck.into()],
         )
         .and_then(as_obj)
+            && prop_bool(scope, cd, "configurable")
         {
-            if prop_bool(scope, cd, "configurable") {
-                {
-                    v8::tc_scope!(let tc, scope);
-                    lp.delete(tc, ck.into());
-                }
-                let _ = call_method(
-                    scope,
-                    oc,
-                    "defineProperty",
-                    &[lp.into(), ck.into(), cd.into()],
-                );
+            {
+                v8::tc_scope!(let tc, scope);
+                lp.delete(tc, ck.into());
             }
+            let _ = call_method(
+                scope,
+                oc,
+                "defineProperty",
+                &[lp.into(), ck.into(), cd.into()],
+            );
         }
     }
 
@@ -997,10 +975,10 @@ pub(crate) fn install_webgaps_core(
         "scrollBy",
         "scrollTo",
     ] {
-        if let Some(f) = prop_fn(scope, global, n) {
-            if prop_i32(scope, f.into(), "length") != Some(0) {
-                pin_fn_length(scope, global, f, 0);
-            }
+        if let Some(f) = prop_fn(scope, global, n)
+            && prop_i32(scope, f.into(), "length") != Some(0)
+        {
+            pin_fn_length(scope, global, f, 0);
         }
     }
 

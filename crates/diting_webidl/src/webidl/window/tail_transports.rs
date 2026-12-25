@@ -18,7 +18,7 @@ use crate::webidl::core::v8_util::{
 };
 use crate::webidl::core::value_families::is_instance_of_global;
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 use crate::webidl::html::htmlelement_api::has_own;
 use v8::{Local, Name};
 

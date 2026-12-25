@@ -9,10 +9,10 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
-use super::checks::{audit, AuditFrame, AuditRoute, AuditScene, Composition, Readability};
+use super::checks::{AuditFrame, AuditRoute, AuditScene, Composition, Readability, audit};
 use super::graph::{
-    arrowhead, label_point, label_rect, plan_grid_edge, polyline_d, Corridors, PlacedRoute, Pt,
-    Rect, RouteError, RouteKind, RouteRepair, RouteRequest, RouteScene, Side, COLUMN_COUNT,
+    COLUMN_COUNT, Corridors, PlacedRoute, Pt, Rect, RouteError, RouteKind, RouteRepair,
+    RouteRequest, RouteScene, Side, arrowhead, label_point, label_rect, plan_grid_edge, polyline_d,
 };
 use super::sigil;
 use super::spec::text_units;
@@ -262,13 +262,13 @@ pub(super) fn route_grid_edges<'a>(
                 return Err(vec![format!(
                     "{} \"{}\" requests route \"{preset}\" but no verified substitute fits — {}",
                     cfg.kind_word, edge.name, cfg.preset_hint
-                )])
+                )]);
             }
             Err(_) => {
                 return Err(vec![format!(
                     "{} \"{}\" has no feasible route between {}",
                     cfg.kind_word, edge.name, cfg.infeasible_hint
-                )])
+                )]);
             }
         }
     }

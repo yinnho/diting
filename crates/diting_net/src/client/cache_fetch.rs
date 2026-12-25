@@ -8,9 +8,10 @@ use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use super::Response;
 use super::cache::{
-    compute_entry_bytes, cors_origin_compatible, CachedEntry, HttpCache, MAX_ENTRIES,
-    MAX_VARIANTS_PER_URL,
+    CachedEntry, HttpCache, MAX_ENTRIES, MAX_VARIANTS_PER_URL, compute_entry_bytes,
+    cors_origin_compatible,
 };
 use super::cache_policy::{
     compute_expires_at, extract_validators, get_header_ci, has_conditional_request_header,
@@ -18,7 +19,6 @@ use super::cache_policy::{
     request_forbids_cache_lookup, request_forbids_cache_storage, request_requires_validation,
     snapshot_vary_headers, vary_matches,
 };
-use super::Response;
 
 /// Default total/entry limits for a standalone per-realm `JsRuntime` `HttpCache`
 /// when no shared `HttpClient` is attached.
@@ -196,10 +196,10 @@ pub fn apply_request_cache_headers(
                 if !has(hop_headers, "if-none-match") {
                     hop_headers.insert("If-None-Match".to_string(), etag.clone());
                 }
-            } else if let Some(ref lm) = entry.last_modified {
-                if !has(hop_headers, "if-modified-since") {
-                    hop_headers.insert("If-Modified-Since".to_string(), lm.clone());
-                }
+            } else if let Some(ref lm) = entry.last_modified
+                && !has(hop_headers, "if-modified-since")
+            {
+                hop_headers.insert("If-Modified-Since".to_string(), lm.clone());
             }
             if *add_max_age_zero && !has(hop_headers, "cache-control") {
                 hop_headers.insert("Cache-Control".to_string(), "max-age=0".to_string());
@@ -345,18 +345,16 @@ impl HttpCache {
             && effective_mode == "default"
             && !request_forbids_cache_lookup(Some(req_headers))
             && !request_requires_validation(Some(req_headers))
+            && let Some(variants) = map.get(url)
+            && let Some(entry) = variants.iter().find(|e| {
+                e.cookie_fingerprint == cookie_fp
+                    && cors_origin_compatible(&e.response, Some(req_headers))
+                    && !e.vary_star
+                    && vary_matches(&e.vary_snapshot, Some(req_headers), false)
+                    && e.expires_at.is_some_and(|exp| now < exp)
+            })
         {
-            if let Some(variants) = map.get(url) {
-                if let Some(entry) = variants.iter().find(|e| {
-                    e.cookie_fingerprint == cookie_fp
-                        && cors_origin_compatible(&e.response, Some(req_headers))
-                        && !e.vary_star
-                        && vary_matches(&e.vary_snapshot, Some(req_headers), false)
-                        && e.expires_at.is_some_and(|exp| now < exp)
-                }) {
-                    return FetchCacheLookup::Hit(entry_to_fetch_entry(entry));
-                }
-            }
+            return FetchCacheLookup::Hit(entry_to_fetch_entry(entry));
         }
 
         result

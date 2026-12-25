@@ -3,10 +3,10 @@
 //! `diting_js::runtime::native_{touch_wheel,drag}` (Wave L3 — zero JS injection).
 
 use diting::diting_js::{NativeInputOp, NativeTouchKind, NativeTouchPoint};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::params::string;
-use super::{page_of_mut, Failure, Out, SharedHub};
+use super::{Failure, Out, SharedHub, page_of_mut};
 
 pub(super) fn is_handled(method: &str) -> bool {
     matches!(
@@ -44,7 +44,7 @@ async fn handle_touch(
         _ => {
             return Err(Failure::Invalid(format!(
                 "Invalid touch event type: {kind_str}"
-            )))
+            )));
         }
     };
     let points = params

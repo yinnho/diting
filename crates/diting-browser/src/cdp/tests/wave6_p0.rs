@@ -5,8 +5,8 @@
 //!    while same-context targets share the context HTTP cache.
 //! 4. `Page.stopLoading` target-local abort of paused parser media without firing `load`.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
 
@@ -679,8 +679,8 @@ async fn p0_5_unsafe_port_navigation_commits_error_doc_and_recovers() {
 /// `Fetch.continueResponse`, and honor `responseCode` + `responseHeaders`
 /// overrides without duplicating `Network.responseReceivedExtraInfo`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn p0_6_document_response_stage_pause_emits_pre_pause_extra_info_and_honors_continue_response(
-) {
+async fn p0_6_document_response_stage_pause_emits_pre_pause_extra_info_and_honors_continue_response()
+ {
     let _net = crate::server::test_util::net_env_guard();
     let site = axum::Router::new().route(
         "/resp-stage",

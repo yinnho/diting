@@ -16,17 +16,17 @@
 use std::collections::{BTreeMap, HashMap};
 
 use super::graph::{
-    anchor, default_sides, label_point, label_rect, plan_route, solve_columns, ColConstraint,
-    Feedback, PlannedRoute, Pt, Rect, RouteError, RouteKind, RouteRepair, RouteRequest, RouteScene,
-    Side, COLUMN_COUNT, PX,
+    COLUMN_COUNT, ColConstraint, Feedback, PX, PlannedRoute, Pt, Rect, RouteError, RouteKind,
+    RouteRepair, RouteRequest, RouteScene, Side, anchor, default_sides, label_point, label_rect,
+    plan_route, solve_columns,
 };
 use super::grid::{
+    Bounds, KIND_LEGEND_CATALOG, LEGEND_SWATCH_TEXT_GAP, LEGEND_SWATCH_W, LEGEND_UNITS, PlacedEdge,
     audit_composition, cmp_edge_key, edge_name, index_by_id, placed_routes, workflow_ladder,
-    Bounds, PlacedEdge, KIND_LEGEND_CATALOG, LEGEND_SWATCH_TEXT_GAP, LEGEND_SWATCH_W, LEGEND_UNITS,
 };
 use super::spec::{
-    text_units, workflow_node_height, Lane, NodeGroup, Phase, WorkflowEdge, WorkflowNode,
-    WorkflowSpec,
+    Lane, NodeGroup, Phase, WorkflowEdge, WorkflowNode, WorkflowSpec, text_units,
+    workflow_node_height,
 };
 use super::theme::Theme;
 use super::tx;
@@ -412,7 +412,7 @@ fn compile_once(
                      spread its endpoints across columns or shorten its label",
                     edge_name(edge.id.as_deref(), &edge.from, &edge.to),
                     families.join(", ")
-                )]))
+                )]));
             }
             Err(RouteError::PresetConflict { preset }) => {
                 // Engine self-repair: the authored shape cannot be honored,
@@ -461,7 +461,7 @@ fn compile_once(
                                  lanes or column offsets",
                                 edge_name(edge.id.as_deref(), &edge.from, &edge.to),
                                 preset
-                            )]))
+                            )]));
                         }
                     },
                 }

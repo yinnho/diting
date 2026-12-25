@@ -146,14 +146,15 @@ fn has_target_visual_effects(
                 return true;
             }
             let tf = cs_str(scope, cs, "transform");
-            if !tf.is_empty() && tf != "none" {
-                if let Some(m) = parse_computed_transform_mat4(&tf) {
-                    // W3C IOv2: 3D transforms and 2D non-axis-aligned transforms
-                    // (skew / rotation, where off-diagonal linear terms are non-zero)
-                    // mark the target as having distorting visual effects.
-                    if mat4_is_3d(&m) || m[1].abs() > 1e-5 || m[4].abs() > 1e-5 {
-                        return true;
-                    }
+            if !tf.is_empty()
+                && tf != "none"
+                && let Some(m) = parse_computed_transform_mat4(&tf)
+            {
+                // W3C IOv2: 3D transforms and 2D non-axis-aligned transforms
+                // (skew / rotation, where off-diagonal linear terms are non-zero)
+                // mark the target as having distorting visual effects.
+                if mat4_is_3d(&m) || m[1].abs() > 1e-5 || m[4].abs() > 1e-5 {
+                    return true;
                 }
             }
         }
@@ -341,10 +342,8 @@ fn push_first_line_paint_rects(
     let ink_h = if fs > 0.0 { fs } else { lh };
     let ink_y0 = base_r.1 + (lh - ink_h) * 0.5;
     let ink_box = (base_r.0, ink_y0, base_r.2, ink_y0 + ink_h);
-    if has_fl_bg {
-        if let Some(r) = clip_rect(ink_box) {
-            paint_rects.push(r);
-        }
+    if has_fl_bg && let Some(r) = clip_rect(ink_box) {
+        paint_rects.push(r);
     }
     if has_fl_shadow {
         for part in split_top_level_commas(&fl_bsh) {
@@ -449,24 +448,26 @@ fn is_occluded_in_doc(
             continue;
         };
         let (mut ex, mut ey, mut ew, mut eh) = rect_nums(scope, rect_o);
-        if ew == 0.0 && eh == 0.0 {
-            if let Some((sx, sy, sw, sh)) =
+        if ew == 0.0
+            && eh == 0.0
+            && let Some((sx, sy, sw, sh)) =
                 super::intersection_api::svg_elem_vp_rect(scope, el, &tag)
-            {
-                ex = sx;
-                ey = sy;
-                ew = sw;
-                eh = sh;
-            }
+        {
+            ex = sx;
+            ey = sy;
+            ew = sw;
+            eh = sh;
         }
         let base_r = (ex, ey, ex + ew, ey + eh);
         let refl_css = super::intersection_api::matched_box_reflect(scope, doc, el, cs);
         if let Some((px0, py0, px1, py1)) =
             super::intersection_api::box_reflect_rect(&refl_css, base_r)
+            && px0 < tx1
+            && px1 > tx0
+            && py0 < ty1
+            && py1 > ty0
         {
-            if px0 < tx1 && px1 > tx0 && py0 < ty1 && py1 > ty0 {
-                return true;
-            }
+            return true;
         }
         let mut paints_after = if el_z != subj_z {
             el_z > subj_z
@@ -477,29 +478,30 @@ fn is_occluded_in_doc(
         };
         // 3D preserve-3d depth test against z=0 plane of subject.
         let tf = cs_str(scope, cs, "transform");
-        if (el_p3d || subj_p3d) && !tf.is_empty() && tf != "none" {
-            if let Some(m) = parse_computed_transform_mat4(&tf) {
-                if mat4_is_3d(&m) {
-                    let (ox, oy) =
-                        parse_transform_origin_xy(&cs_str(scope, cs, "transform-origin"), ew, eh);
-                    let mut max_z = f64::NEG_INFINITY;
-                    for &(cx, cy) in &[(0.0, 0.0), (ew, 0.0), (0.0, eh), (ew, eh)] {
-                        let pt = mat4_transform_pt(&m, cx - ox, cy - oy);
-                        let z = if pt[3].abs() > 1e-6 {
-                            pt[2] / pt[3]
-                        } else {
-                            pt[2]
-                        };
-                        if z > max_z {
-                            max_z = z;
-                        }
-                    }
-                    if max_z > 0.01 {
-                        paints_after = true;
-                    } else if max_z < -0.01 {
-                        paints_after = false;
-                    }
+        if (el_p3d || subj_p3d)
+            && !tf.is_empty()
+            && tf != "none"
+            && let Some(m) = parse_computed_transform_mat4(&tf)
+            && mat4_is_3d(&m)
+        {
+            let (ox, oy) =
+                parse_transform_origin_xy(&cs_str(scope, cs, "transform-origin"), ew, eh);
+            let mut max_z = f64::NEG_INFINITY;
+            for &(cx, cy) in &[(0.0, 0.0), (ew, 0.0), (0.0, eh), (ew, eh)] {
+                let pt = mat4_transform_pt(&m, cx - ox, cy - oy);
+                let z = if pt[3].abs() > 1e-6 {
+                    pt[2] / pt[3]
+                } else {
+                    pt[2]
+                };
+                if z > max_z {
+                    max_z = z;
                 }
+            }
+            if max_z > 0.01 {
+                paints_after = true;
+            } else if max_z < -0.01 {
+                paints_after = false;
             }
         }
         if !paints_after {
@@ -534,13 +536,12 @@ fn is_occluded_in_doc(
             prop_obj(scope, el, "childNodes").is_some_and(|cn| {
                 let cl = prop_u32(scope, cn, "length").unwrap_or(0);
                 for j in 0..cl.min(16) {
-                    if let Some(ch) = idx_obj(scope, cn, j) {
-                        if prop_i32(scope, ch, "nodeType") == Some(3)
-                            && get_prop(scope, ch, "data")
-                                .is_some_and(|d| !d.to_rust_string_lossy(scope).trim().is_empty())
-                        {
-                            return true;
-                        }
+                    if let Some(ch) = idx_obj(scope, cn, j)
+                        && prop_i32(scope, ch, "nodeType") == Some(3)
+                        && get_prop(scope, ch, "data")
+                            .is_some_and(|d| !d.to_rust_string_lossy(scope).trim().is_empty())
+                    {
+                        return true;
                     }
                 }
                 false

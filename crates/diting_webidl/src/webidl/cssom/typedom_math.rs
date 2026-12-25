@@ -11,9 +11,9 @@ use v8::{self, Local};
 
 use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_obj, idx_arr, idx_i32, idx_u32, priv_get_val_obj, priv_set, prop_arr,
-    prop_bool, prop_fn, prop_obj, prop_str_lossy, set_prop_bool, set_prop_i32, set_prop_str,
-    webidl_cb, PRIV_TOM_STATE,
+    PRIV_TOM_STATE, as_arr, as_fn, as_obj, idx_arr, idx_i32, idx_u32, priv_get_val_obj, priv_set,
+    prop_arr, prop_bool, prop_fn, prop_obj, prop_str_lossy, set_prop_bool, set_prop_i32,
+    set_prop_str, webidl_cb,
 };
 use crate::webidl::dom::dom_wrap_sel::{def_acc_data, mk_fn};
 use crate::webidl::dom::event_hooks::is_instance_of_ctor;
@@ -188,7 +188,9 @@ fn coerce_cnv<'s>(
     if !n.is_finite() {
         throw_type_error(
             scope,
-            &format!("Failed to execute '{op}' on 'CSSNumericValue': The provided double value is non-finite."),
+            &format!(
+                "Failed to execute '{op}' on 'CSSNumericValue': The provided double value is non-finite."
+            ),
         );
         return None;
     }
@@ -218,18 +220,18 @@ fn ser_val(
     if depth >= MAX_MATH_DEPTH || x.is_null_or_undefined() {
         return None;
     }
-    if let Some(o) = as_obj(x) {
-        if let Some(u_v) = get_prop(scope, o, "_u").filter(|v| !v.is_undefined()) {
-            let u = u_v.to_rust_string_lossy(scope);
-            let v_str = prop_str_lossy(scope, o, "_v").unwrap_or_default();
-            return Some(if u == "number" {
-                v_str
-            } else if u == "percent" {
-                format!("{v_str}%")
-            } else {
-                format!("{v_str}{u}")
-            });
-        }
+    if let Some(o) = as_obj(x)
+        && let Some(u_v) = get_prop(scope, o, "_u").filter(|v| !v.is_undefined())
+    {
+        let u = u_v.to_rust_string_lossy(scope);
+        let v_str = prop_str_lossy(scope, o, "_v").unwrap_or_default();
+        return Some(if u == "number" {
+            v_str
+        } else if u == "percent" {
+            format!("{v_str}%")
+        } else {
+            format!("{v_str}{u}")
+        });
     }
     let st = st_of(scope, global, x)?;
     if let Some(src) = get_prop(scope, st, "src").filter(|v| !v.is_undefined()) {
@@ -615,10 +617,10 @@ fn collect_type_map(
     if is_uv(scope, global, val) {
         if let Some((_, tu)) = uv_parts(scope, val) {
             let from = if tu == "%" { "percent" } else { tu.as_str() };
-            if let Some(fam) = unit_family(from) {
-                if fam != "number" {
-                    *out.entry(fam).or_insert(0) += 1;
-                }
+            if let Some(fam) = unit_family(from)
+                && fam != "number"
+            {
+                *out.entry(fam).or_insert(0) += 1;
             }
         }
     } else {
@@ -655,8 +657,8 @@ webidl_cb!(fn cb_cnv_method(scope, args, mut rv) -> Option<()> {
             let mut cur = this;
             for i in 0..args.length() {
                 let a = coerce_cnv(scope, global, args.get(i), op)?;
-                if is_uv(scope, global, cur) && is_uv(scope, global, a) {
-                    if let (Some((cv, cu)), Some((av, au))) =
+                if is_uv(scope, global, cur) && is_uv(scope, global, a)
+                    && let (Some((cv, cu)), Some((av, au))) =
                         (uv_parts(scope, cur), uv_parts(scope, a))
                     {
                         if au == "number" {
@@ -673,7 +675,6 @@ webidl_cb!(fn cb_cnv_method(scope, args, mut rv) -> Option<()> {
                             }
                         }
                     }
-                }
                 let cur_st = st_of(scope, global, cur);
                 let cur_prod = cur_st
                     .and_then(|s| get_prop(scope, s, "op"))
@@ -714,8 +715,8 @@ webidl_cb!(fn cb_cnv_method(scope, args, mut rv) -> Option<()> {
                     }
                 })
                 .collect();
-            if let Some(Some(ref u0)) = units.first() {
-                if units.iter().all(|u| u.as_deref() == Some(u0.as_str())) {
+            if let Some(Some(u0)) = units.first()
+                && units.iter().all(|u| u.as_deref() == Some(u0.as_str())) {
                     let mut best = uv_parts(scope, items[0]).map(|(v, _)| v).unwrap_or(0.0);
                     for &it in &items[1..] {
                         let v = uv_parts(scope, it).map(|(v, _)| v).unwrap_or(0.0);
@@ -728,7 +729,6 @@ webidl_cb!(fn cb_cnv_method(scope, args, mut rv) -> Option<()> {
                     rv_opt(&mut rv, new_uv(scope, global, best, u0));
                     return None;
                 }
-            }
             if units.iter().any(|u| u.as_deref() == Some("number")) {
                 throw_type_error(
                     scope,
@@ -868,12 +868,11 @@ fn parse_term_rust(s: &str) -> Option<(f64, String)> {
 }
 
 fn parse_calc_term_rust(tok: &str) -> Option<(f64, String)> {
-    if let Some((lhs, rhs)) = tok.split_once('*') {
-        if let (Some((lv, lu)), Some((rv, ru))) = (parse_term_rust(lhs), parse_term_rust(rhs)) {
-            if lu == "number" {
-                return Some((lv * rv, ru));
-            }
-        }
+    if let Some((lhs, rhs)) = tok.split_once('*')
+        && let (Some((lv, lu)), Some((rv, ru))) = (parse_term_rust(lhs), parse_term_rust(rhs))
+        && lu == "number"
+    {
+        return Some((lv * rv, ru));
     }
     parse_term_rust(tok)
 }
@@ -1026,12 +1025,11 @@ webidl_cb!(fn cb_parse_static(scope, args, mut rv) {
         );
         return;
     }
-    if let Some((v, u)) = parse_term_rust(st) {
-        if let Some(uv) = new_uv(scope, global, v, &u) {
+    if let Some((v, u)) = parse_term_rust(st)
+        && let Some(uv) = new_uv(scope, global, v, &u) {
             rv.set(uv);
             return;
         }
-    }
     if st.len() >= 6
         && st.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("calc("))
         && st.ends_with(')')
@@ -1042,8 +1040,8 @@ webidl_cb!(fn cb_parse_static(scope, args, mut rv) {
             return;
         }
     }
-    if let Some(open) = st.find('(') {
-        if st.ends_with(')') {
+    if let Some(open) = st.find('(')
+        && st.ends_with(')') {
             let fn_name = st[..open].to_ascii_lowercase();
             let ctor_name = match fn_name.as_str() {
                 "min" => Some("CSSMathMin"),
@@ -1055,8 +1053,8 @@ webidl_cb!(fn cb_parse_static(scope, args, mut rv) {
                 let inner = &st[open + 1..st.len() - 1];
                 let parsed: Option<Vec<(f64, String)>> =
                     inner.split(',').map(parse_term_rust).collect();
-                if let Some(terms) = parsed {
-                    if fn_name != "clamp" || terms.len() == 3 {
+                if let Some(terms) = parsed
+                    && (fn_name != "clamp" || terms.len() == 3) {
                         let mut kids = Vec::with_capacity(terms.len());
                         for (v, u) in terms {
                             if let Some(uv) = new_uv(scope, global, v, &u) {
@@ -1068,10 +1066,8 @@ webidl_cb!(fn cb_parse_static(scope, args, mut rv) {
                             return;
                         }
                     }
-                }
             }
         }
-    }
     throw_syntax_error(
         scope,
         "Failed to execute 'parse' on 'CSSNumericValue': Invalid math expression",

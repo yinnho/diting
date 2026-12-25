@@ -3,7 +3,8 @@
 //! `cascade_element` stays re-exported from the crate root. This module
 //! names the declaration applier, the UA defaults, and the length resolver.
 
-use crate::apply_decl::{scheme_dark_of, Importance};
+use crate::ParsedRule;
+use crate::apply_decl::{Importance, scheme_dark_of};
 pub use crate::cascade_revert::reapply_var_decls;
 use crate::cascade_revert::{
     apply_author_decls_with_revert, last_font_size_decl_imp, parse_font_size_with_math,
@@ -11,12 +12,12 @@ use crate::cascade_revert::{
 };
 use crate::computed::ComputedStyle;
 use crate::geom::{
-    resolve_len, Color, CssLength, FontCtx, Length, LineHeightSpec, DEFAULT_ROOT_FONT_SIZE,
+    Color, CssLength, DEFAULT_ROOT_FONT_SIZE, FontCtx, Length, LineHeightSpec, resolve_len,
 };
 use crate::layers;
-use crate::len_parse::{font_size_px, CssF32};
+use crate::len_parse::{CssF32, font_size_px};
 use crate::parsed_decl::{
-    contains_revert_ci, parse_declaration_block, CssWideKeyword, ParsedDeclBlock,
+    CssWideKeyword, ParsedDeclBlock, contains_revert_ci, parse_declaration_block,
 };
 use crate::props;
 use crate::style_kw::{Display, PositionMode, VerticalAlign, WhiteSpace};
@@ -25,7 +26,6 @@ use crate::ua::{
     ua_border, ua_display, ua_font_family, ua_font_size, ua_font_weight, ua_list_style, ua_margin,
     ua_padding, ua_text_align, ua_text_decoration, ua_white_space,
 };
-use crate::ParsedRule;
 
 // ---------------------------------------------------------------------------
 // Cascade
@@ -426,19 +426,19 @@ fn cascade_element_with_candidates(
     }
     let is_input_hidden = hints.is_input_hidden;
     let has_controls_attr = hints.has_controls_attr;
-    if let Some((px, line)) = ua_border(tag) {
-        if !(is_iframe && hints.iframe_frameborder_zero) {
-            style.border_width.top = Some(Length::Px(px));
-            style.border_width.right = Some(Length::Px(px));
-            style.border_width.bottom = Some(Length::Px(px));
-            style.border_width.left = Some(Length::Px(px));
-            style.border_style = Some(line);
-            // The UA button border is the gray `buttonborder`, not currentColor
-            // (which would paint black); the same value the FormRun shell uses,
-            // so a <button> and an <input type=button> read as one control.
-            if tag == "button" {
-                style.border_color = Some(Color(118, 118, 118, 255));
-            }
+    if let Some((px, line)) = ua_border(tag)
+        && !(is_iframe && hints.iframe_frameborder_zero)
+    {
+        style.border_width.top = Some(Length::Px(px));
+        style.border_width.right = Some(Length::Px(px));
+        style.border_width.bottom = Some(Length::Px(px));
+        style.border_width.left = Some(Length::Px(px));
+        style.border_style = Some(line);
+        // The UA button border is the gray `buttonborder`, not currentColor
+        // (which would paint black); the same value the FormRun shell uses,
+        // so a <button> and an <input type=button> read as one control.
+        if tag == "button" {
+            style.border_color = Some(Color(118, 118, 118, 255));
         }
     }
 
@@ -507,10 +507,10 @@ fn cascade_element_with_candidates(
         style.line_height = Some(LineHeightSpec::Normal);
     }
     let linked_anchor = hints.linked_anchor;
-    if let Some(d) = ua_text_decoration(tag) {
-        if !(tag == "a" && !linked_anchor) {
-            style.text_decoration_line = Some(d);
-        }
+    if let Some(d) = ua_text_decoration(tag)
+        && !(tag == "a" && !linked_anchor)
+    {
+        style.text_decoration_line = Some(d);
     }
     if linked_anchor {
         style.color = Some(Color(0, 0, 238, 255));
@@ -669,13 +669,13 @@ fn cascade_element_with_candidates(
                 }
             }
         }
-        if let Some(ref inline) = inline_block {
-            if inline.has_font_size() {
-                let (d, inherit) = last_font_size_decl_imp(inline, &parent_fonts, false);
-                if d.is_some() || inherit {
-                    fs_decl = d;
-                    fs_inherit = inherit;
-                }
+        if let Some(ref inline) = inline_block
+            && inline.has_font_size()
+        {
+            let (d, inherit) = last_font_size_decl_imp(inline, &parent_fonts, false);
+            if d.is_some() || inherit {
+                fs_decl = d;
+                fs_inherit = inherit;
             }
         }
         for candidate in &important_order {
@@ -687,13 +687,13 @@ fn cascade_element_with_candidates(
                 }
             }
         }
-        if let Some(ref inline) = inline_block {
-            if inline.has_font_size() {
-                let (d, inherit) = last_font_size_decl_imp(inline, &parent_fonts, true);
-                if d.is_some() || inherit {
-                    fs_decl = d;
-                    fs_inherit = inherit;
-                }
+        if let Some(ref inline) = inline_block
+            && inline.has_font_size()
+        {
+            let (d, inherit) = last_font_size_decl_imp(inline, &parent_fonts, true);
+            if d.is_some() || inherit {
+                fs_decl = d;
+                fs_inherit = inherit;
             }
         }
     } else {
@@ -781,17 +781,16 @@ fn cascade_element_with_candidates(
         style.overflow_y = Some(crate::style_kw::Overflow::Hidden);
     }
     // SVG presentation attribute `clip-path` (lower priority than author CSS).
-    if !is_html_ns {
-        if let Some(cp) = tree
+    if !is_html_ns
+        && let Some(cp) = tree
             .with_node(node_id, |n| {
                 n.get_attribute("clip-path").map(str::to_string)
             })
             .flatten()
-        {
-            let trimmed = cp.trim();
-            if !trimmed.is_empty() {
-                style.clip_path = Some(trimmed.to_string());
-            }
+    {
+        let trimmed = cp.trim();
+        if !trimmed.is_empty() {
+            style.clip_path = Some(trimmed.to_string());
         }
     }
 
@@ -882,20 +881,20 @@ fn cascade_element_with_candidates(
                 scan_wm_dir(&mut style, c.block, false);
             }
         }
-        if let Some(ref inline) = inline_block {
-            if inline.has_normal_decl() {
-                scan_wm_dir(&mut style, inline, false);
-            }
+        if let Some(ref inline) = inline_block
+            && inline.has_normal_decl()
+        {
+            scan_wm_dir(&mut style, inline, false);
         }
         for c in &important_order {
             if c.block.has_important_decl() {
                 scan_wm_dir(&mut style, c.block, true);
             }
         }
-        if let Some(ref inline) = inline_block {
-            if inline.has_important_decl() {
-                scan_wm_dir(&mut style, inline, true);
-            }
+        if let Some(ref inline) = inline_block
+            && inline.has_important_decl()
+        {
+            scan_wm_dir(&mut style, inline, true);
         }
     }
 
@@ -925,11 +924,10 @@ fn cascade_element_with_candidates(
                 }
                 if d.name == "font-family" {
                     *ff = Some(d.value.clone());
-                } else if d.name == "font" {
-                    if let Some(sh) = crate::font_shorthand::parse_font_shorthand(&d.value, &fonts)
-                    {
-                        *ff = Some(sh.family);
-                    }
+                } else if d.name == "font"
+                    && let Some(sh) = crate::font_shorthand::parse_font_shorthand(&d.value, &fonts)
+                {
+                    *ff = Some(sh.family);
                 }
             }
         };
@@ -938,20 +936,20 @@ fn cascade_element_with_candidates(
                 scan_ff(&mut pre_ff, c.block, false);
             }
         }
-        if let Some(ref inline) = inline_block {
-            if inline.has_normal_decl() {
-                scan_ff(&mut pre_ff, inline, false);
-            }
+        if let Some(ref inline) = inline_block
+            && inline.has_normal_decl()
+        {
+            scan_ff(&mut pre_ff, inline, false);
         }
         for c in &important_order {
             if c.block.has_important_decl() {
                 scan_ff(&mut pre_ff, c.block, true);
             }
         }
-        if let Some(ref inline) = inline_block {
-            if inline.has_important_decl() {
-                scan_ff(&mut pre_ff, inline, true);
-            }
+        if let Some(ref inline) = inline_block
+            && inline.has_important_decl()
+        {
+            scan_ff(&mut pre_ff, inline, true);
         }
     }
     let ch_ratio = if pre_ff.as_deref().is_some_and(|f| {
@@ -993,18 +991,18 @@ fn cascade_element_with_candidates(
             }
             // Inline style (same font context: inline em resolves against the
             // element's own font-size too).
-            if let Some(ref inline) = inline_block {
-                if inline.has_normal_decl() {
-                    crate::unit_cycles::with_rule_base_url(None, || {
-                        super::apply_decl::apply_parsed_decls_no_custom(
-                            &mut style,
-                            inline,
-                            &fonts,
-                            Importance::Normal,
-                            parent,
-                        );
-                    });
-                }
+            if let Some(ref inline) = inline_block
+                && inline.has_normal_decl()
+            {
+                crate::unit_cycles::with_rule_base_url(None, || {
+                    super::apply_decl::apply_parsed_decls_no_custom(
+                        &mut style,
+                        inline,
+                        &fonts,
+                        Importance::Normal,
+                        parent,
+                    );
+                });
             }
             for candidate in &important_order {
                 if candidate.block.has_important_decl() {
@@ -1019,18 +1017,18 @@ fn cascade_element_with_candidates(
                     });
                 }
             }
-            if let Some(ref inline) = inline_block {
-                if inline.has_important_decl() {
-                    crate::unit_cycles::with_rule_base_url(None, || {
-                        super::apply_decl::apply_parsed_decls_no_custom(
-                            &mut style,
-                            inline,
-                            &fonts,
-                            Importance::Important,
-                            parent,
-                        );
-                    });
-                }
+            if let Some(ref inline) = inline_block
+                && inline.has_important_decl()
+            {
+                crate::unit_cycles::with_rule_base_url(None, || {
+                    super::apply_decl::apply_parsed_decls_no_custom(
+                        &mut style,
+                        inline,
+                        &fonts,
+                        Importance::Important,
+                        parent,
+                    );
+                });
             }
         }
     });

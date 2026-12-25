@@ -14,7 +14,7 @@ use crate::webidl::core::v8_util::{
 };
 use crate::webidl::dom::domcore_node::ops_obj;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 use crate::webidl::perf::navigator_subs::{dir_scope, make_sw_registration, new_dom_exception};
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -192,13 +192,11 @@ fn set_swc_controller(
     };
     let slot_obj = crate::webidl::core::runtime_shims::ensure_lift_slot(scope, swc);
     set_prop(scope, slot_obj, "controller", sw_val);
-    if fire_event {
-        if let Some(ev_ctor) = prop_fn(scope, global, "Event") {
-            let ty = v8_str(scope, "controllerchange");
-            if let Some(ev) = ev_ctor.new_instance(scope, &[ty.into()]) {
-                v8::tc_scope!(let tc, scope);
-                let _ = call_method(tc, swc, "dispatchEvent", &[ev.into()]);
-            }
+    if fire_event && let Some(ev_ctor) = prop_fn(scope, global, "Event") {
+        let ty = v8_str(scope, "controllerchange");
+        if let Some(ev) = ev_ctor.new_instance(scope, &[ty.into()]) {
+            v8::tc_scope!(let tc, scope);
+            let _ = call_method(tc, swc, "dispatchEvent", &[ev.into()]);
         }
     }
 }
@@ -327,11 +325,11 @@ pub(crate) fn note_inflight_register<'s>(
     scope_str: &str,
 ) {
     let st = ensure_sw_state(scope, global);
-    if let Some(inf) = idx_set(scope, st, ST_INFLIGHT) {
-        if inf.size() < 128 {
-            let sv = v8_str(scope, scope_str);
-            let _ = inf.add(scope, sv.into());
-        }
+    if let Some(inf) = idx_set(scope, st, ST_INFLIGHT)
+        && inf.size() < 128
+    {
+        let sv = v8_str(scope, scope_str);
+        let _ = inf.add(scope, sv.into());
     }
 }
 
@@ -375,19 +373,19 @@ pub(crate) fn sw_ready_promise_for_base<'s>(
             return Some(resolver.get_promise(scope).into());
         }
         let (p, res_fn) = new_waiter_promise(scope, global)?;
-        if let Some(waiters) = idx_arr(scope, st, ST_READY_WAITERS) {
-            if waiters.length() < 1024 {
-                waiters.set_index(scope, waiters.length(), res_fn.into());
-            }
+        if let Some(waiters) = idx_arr(scope, st, ST_READY_WAITERS)
+            && waiters.length() < 1024
+        {
+            waiters.set_index(scope, waiters.length(), res_fn.into());
         }
         return Some(p);
     }
     if has_inflight_for_url(scope, st, href) {
         let (p, res_fn) = new_waiter_promise(scope, global)?;
-        if let Some(waiters) = idx_arr(scope, st, ST_READY_WAITERS) {
-            if waiters.length() < 1024 {
-                waiters.set_index(scope, waiters.length(), res_fn.into());
-            }
+        if let Some(waiters) = idx_arr(scope, st, ST_READY_WAITERS)
+            && waiters.length() < 1024
+        {
+            waiters.set_index(scope, waiters.length(), res_fn.into());
         }
         return Some(p);
     }
@@ -449,11 +447,11 @@ pub(crate) fn sw_get_registration_for_base<'s>(
         u
     };
     let resolver = v8::PromiseResolver::new(scope)?;
-    if let Some(entry) = find_matching_reg_entry(scope, global, st, &target_url) {
-        if let Some(ro) = entry.get_index(scope, RE_REG_OBJ) {
-            let _ = resolver.resolve(scope, ro);
-            return Some(resolver.get_promise(scope).into());
-        }
+    if let Some(entry) = find_matching_reg_entry(scope, global, st, &target_url)
+        && let Some(ro) = entry.get_index(scope, RE_REG_OBJ)
+    {
+        let _ = resolver.resolve(scope, ro);
+        return Some(resolver.get_promise(scope).into());
     }
     let undef = v8::undefined(scope);
     let _ = resolver.resolve(scope, undef.into());
@@ -483,11 +481,12 @@ pub(crate) fn sw_get_registrations_for_origin<'s>(
             if let Some(entry) = idx_arr(scope, flat, i + 1) {
                 let unreg = idx_bool(scope, entry, RE_UNREGISTERED);
                 let sc = idx_str_lossy(scope, entry, RE_SCOPE).unwrap_or_default();
-                if !unreg && url_origin(scope, global, &sc) == doc_origin {
-                    if let Some(ro) = entry.get_index(scope, RE_REG_OBJ) {
-                        out.set_index(scope, idx, ro);
-                        idx += 1;
-                    }
+                if !unreg
+                    && url_origin(scope, global, &sc) == doc_origin
+                    && let Some(ro) = entry.get_index(scope, RE_REG_OBJ)
+                {
+                    out.set_index(scope, idx, ro);
+                    idx += 1;
                 }
             }
             i += 2;
@@ -866,11 +865,10 @@ webidl_cb!(pub(super) fn cb_sw_wself_fn(scope, global, args, mut rv) -> Option<(
                 let mut a0 = args.get(0);
                 if args.length() >= 1 && a0.is_string() && !sw_url.is_empty() {
                     let raw_u = a0.to_rust_string_lossy(tc);
-                    if let Ok(base) = url::Url::parse(&sw_url) {
-                        if let Ok(abs) = base.join(&raw_u) {
+                    if let Ok(base) = url::Url::parse(&sw_url)
+                        && let Ok(abs) = base.join(&raw_u) {
                             a0 = v8_str(tc, abs.as_str()).into();
                         }
-                    }
                 }
                 let is_req_input = args.length() >= 1
                     && !a0.is_string()
@@ -883,15 +881,15 @@ webidl_cb!(pub(super) fn cb_sw_wself_fn(scope, global, args, mut rv) -> Option<(
                     let init_obj = v8::Object::new(tc);
                     let mut has_rp = false;
                     let mut has_ref = false;
-                    if args.length() >= 2 {
-                        if let Some(src) = as_obj(args.get(1)) {
+                    if args.length() >= 2
+                        && let Some(src) = as_obj(args.get(1)) {
                             if let Some(ks) = src.get_own_property_names(
                                 tc,
                                 v8::GetPropertyNamesArgs::default(),
                             ) {
                                 for i in 0..ks.length() {
-                                    if let Some(k) = ks.get_index(tc, i) {
-                                        if let Some(v) = src.get(tc, k) {
+                                    if let Some(k) = ks.get_index(tc, i)
+                                        && let Some(v) = src.get(tc, k) {
                                             let ks_s = k.to_rust_string_lossy(tc);
                                             if ks_s == "referrerPolicy" && !v.is_undefined() {
                                                 has_rp = true;
@@ -901,7 +899,6 @@ webidl_cb!(pub(super) fn cb_sw_wself_fn(scope, global, args, mut rv) -> Option<(
                                             }
                                             let _ = init_obj.set(tc, k, v);
                                         }
-                                    }
                                 }
                             }
                             for sym in [
@@ -930,7 +927,6 @@ webidl_cb!(pub(super) fn cb_sw_wself_fn(scope, global, args, mut rv) -> Option<(
                                 }
                             }
                         }
-                    }
                     // ServiceWorker global `fetch()` runs under the SW's own policy,
                     // not the host document's CSP / window mixed-content gate or host RT buffer.
                     crate::webidl::core::v8_util::set_priv_bool(
@@ -1064,11 +1060,10 @@ webidl_cb!(fn cb_sw_wait_until(scope, global, args) -> Option<()> {
     if wait_arr.length() >= 256 {
         return None;
     }
-    if let Some(pctor) = prop_obj(scope, global, "Promise") {
-        if let Some(pr) = call_method(scope, pctor, "resolve", &[args.get(0)]) {
+    if let Some(pctor) = prop_obj(scope, global, "Promise")
+        && let Some(pr) = call_method(scope, pctor, "resolve", &[args.get(0)]) {
             wait_arr.set_index(scope, wait_arr.length(), pr);
         }
-    }
 });
 
 pub(crate) fn make_extendable_event<'s>(
@@ -1283,12 +1278,12 @@ fn attach_claimed_controller_if_needed<'s>(
         return;
     }
     let (doc_href, _) = doc_href_and_origin(scope, global);
-    if let Some(best) = find_matching_reg_entry(scope, global, st, &doc_href) {
-        if idx_bool(scope, best, RE_CLAIMED) {
-            st.set_index(scope, ST_CONTROLLER, best.into());
-            if let Some(sw_obj) = best.get_index(scope, RE_SW_OBJ) {
-                set_swc_controller(scope, global, sw_obj, false);
-            }
+    if let Some(best) = find_matching_reg_entry(scope, global, st, &doc_href)
+        && idx_bool(scope, best, RE_CLAIMED)
+    {
+        st.set_index(scope, ST_CONTROLLER, best.into());
+        if let Some(sw_obj) = best.get_index(scope, RE_SW_OBJ) {
+            set_swc_controller(scope, global, sw_obj, false);
         }
     }
 }

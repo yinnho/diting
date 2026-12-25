@@ -76,11 +76,7 @@ fn sel_block_newlines(scope: &mut v8::PinScope<'_, '_>, n: Local<'_, v8::Object>
             | "FORM"
             | "FIELDSET"
     ) || (t.as_str() >= "H1" && t.as_str() <= "H6");
-    if margined {
-        2
-    } else {
-        1
-    }
+    if margined { 2 } else { 1 }
 }
 
 fn computed_style_prop(
@@ -393,10 +389,10 @@ fn sel_exit_block<'s>(
     let mut cur: Option<Local<'s, v8::Object>> = Some(a);
     for _ in 0..4096 {
         let n = cur?;
-        if let Some(stop) = stop_nid {
-            if node_nid(scope, n) == stop {
-                return None;
-            }
+        if let Some(stop) = stop_nid
+            && node_nid(scope, n) == stop
+        {
+            return None;
         }
         if sel_is_block_css(scope, global, n) {
             return Some(n);
@@ -515,15 +511,15 @@ pub(crate) fn sel_plain_text(
         }
     }
     // Trim trailing collapsible space at end of selection if last text wasn't preformatted.
-    if let Some(last_tn) = prev_text_node {
-        if !node_preserves_ws(scope, global, last_tn) {
-            let trimmed = s.trim_end_matches(' ');
-            if trimmed.len() != s.len() {
-                // Keep trailing space only if range explicitly ended mid-text node.
-                let last_seg = segs.iter().rev().find(|sg| is_text_node(scope, sg.node));
-                if last_seg.is_some_and(|sg| sg.to < 0) {
-                    s.truncate(trimmed.len());
-                }
+    if let Some(last_tn) = prev_text_node
+        && !node_preserves_ws(scope, global, last_tn)
+    {
+        let trimmed = s.trim_end_matches(' ');
+        if trimmed.len() != s.len() {
+            // Keep trailing space only if range explicitly ended mid-text node.
+            let last_seg = segs.iter().rev().find(|sg| is_text_node(scope, sg.node));
+            if last_seg.is_some_and(|sg| sg.to < 0) {
+                s.truncate(trimmed.len());
             }
         }
     }
@@ -536,18 +532,18 @@ pub(crate) fn sel_plain_text(
         let collapsed = rng_same(scope, sc.into(), ec.into()) && so == eo;
         if is_text_node(scope, last) && !collapsed {
             let root_nid = rng_root_nid(scope, global, sc);
-            if let Some(blk) = sel_exit_block(scope, global, last, root_nid) {
-                if let Some(par) = prop_obj(scope, blk, "parentNode") {
-                    let exit_off = super::range::rng_node_index(scope, global, blk) + 1;
-                    let cmp = rng_cmp(scope, global, par, exit_off, ec, eo);
-                    let has_vis_after = has_visible_sibling_after(scope, global, par, exit_off)
-                        || (cmp < 0
-                            && node_type(scope, ec) == 1
-                            && has_visible_sibling_after(scope, global, ec, eo));
-                    if cmp <= 0 && has_vis_after {
-                        for _ in 0..sel_block_newlines(scope, blk) {
-                            s.push('\n');
-                        }
+            if let Some(blk) = sel_exit_block(scope, global, last, root_nid)
+                && let Some(par) = prop_obj(scope, blk, "parentNode")
+            {
+                let exit_off = super::range::rng_node_index(scope, global, blk) + 1;
+                let cmp = rng_cmp(scope, global, par, exit_off, ec, eo);
+                let has_vis_after = has_visible_sibling_after(scope, global, par, exit_off)
+                    || (cmp < 0
+                        && node_type(scope, ec) == 1
+                        && has_visible_sibling_after(scope, global, ec, eo));
+                if cmp <= 0 && has_vis_after {
+                    for _ in 0..sel_block_newlines(scope, blk) {
+                        s.push('\n');
                     }
                 }
             }
@@ -986,15 +982,14 @@ pub(crate) fn adjust_ranges_for_pre_remove(
     if !priv_get_bool(scope, global, b"diting#g:inMoveBefore") {
         if let Some(focused) =
             crate::webidl::core::v8_util::priv_get_obj(scope, global, b"diting#g:focused")
+            && super::range_ops::is_shadow_including_descendant(scope, focused, child)
         {
-            if super::range_ops::is_shadow_including_descendant(scope, focused, child) {
-                let nl: Local<v8::Value> = v8::null(scope).into();
-                crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:focused", nl);
-                if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, focused) {
-                    crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
-                        d.set_focused(nid, false)
-                    });
-                }
+            let nl: Local<v8::Value> = v8::null(scope).into();
+            crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:focused", nl);
+            if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, focused) {
+                crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
+                    d.set_focused(nid, false)
+                });
             }
         }
         if super::events_handlers::has_active_pointer_captures(scope, global) {
@@ -1073,30 +1068,29 @@ pub(crate) fn adjust_ranges_for_pre_remove(
         let mo = rng_max_off_map(scope, map);
         let _ = mo.delete(scope, dk);
     }
-    if hit_parent {
-        if let Some(p_nid) = p_nid {
-            if nid_max_off(scope, map, p_nid) > old_idx {
-                for r in live_ranges_for_nid(scope, global, p_nid) {
-                    let sc_p = prop_obj(scope, r, "_sc")
-                        .and_then(|o| super::domcore_node::nid_i32(scope, o))
-                        == Some(p_nid);
-                    if sc_p {
-                        let so = prop_u32(scope, r, "_so").unwrap_or(0);
-                        if so > old_idx {
-                            let nv = v8::Integer::new_from_unsigned(scope, so - 1);
-                            set_prop(scope, r, "_so", nv.into());
-                        }
-                    }
-                    let ec_p = prop_obj(scope, r, "_ec")
-                        .and_then(|o| super::domcore_node::nid_i32(scope, o))
-                        == Some(p_nid);
-                    if ec_p {
-                        let eo = prop_u32(scope, r, "_eo").unwrap_or(0);
-                        if eo > old_idx {
-                            let nv = v8::Integer::new_from_unsigned(scope, eo - 1);
-                            set_prop(scope, r, "_eo", nv.into());
-                        }
-                    }
+    if hit_parent
+        && let Some(p_nid) = p_nid
+        && nid_max_off(scope, map, p_nid) > old_idx
+    {
+        for r in live_ranges_for_nid(scope, global, p_nid) {
+            let sc_p = prop_obj(scope, r, "_sc")
+                .and_then(|o| super::domcore_node::nid_i32(scope, o))
+                == Some(p_nid);
+            if sc_p {
+                let so = prop_u32(scope, r, "_so").unwrap_or(0);
+                if so > old_idx {
+                    let nv = v8::Integer::new_from_unsigned(scope, so - 1);
+                    set_prop(scope, r, "_so", nv.into());
+                }
+            }
+            let ec_p = prop_obj(scope, r, "_ec")
+                .and_then(|o| super::domcore_node::nid_i32(scope, o))
+                == Some(p_nid);
+            if ec_p {
+                let eo = prop_u32(scope, r, "_eo").unwrap_or(0);
+                if eo > old_idx {
+                    let nv = v8::Integer::new_from_unsigned(scope, eo - 1);
+                    set_prop(scope, r, "_eo", nv.into());
                 }
             }
         }
@@ -1216,43 +1210,39 @@ pub(crate) fn adjust_ranges_for_split_text(
     }
     if let Some((parent, node_idx)) = parent_opt {
         let target_off = node_idx.saturating_add(1);
-        if let Some(p_nid) = super::domcore_node::nid_i32(scope, parent) {
-            if let Some(map) = super::domcore_node::sr_slot_arr(scope, global)
+        if let Some(p_nid) = super::domcore_node::nid_i32(scope, parent)
+            && let Some(map) = super::domcore_node::sr_slot_arr(scope, global)
                 .and_then(|arr| arr.get_index(scope, 6))
                 .and_then(as_map)
-            {
-                if nid_max_off(scope, map, p_nid) >= target_off {
-                    let mut bumped = false;
-                    for r in live_ranges_for_nid(scope, global, p_nid) {
-                        let sc_p = prop_obj(scope, r, "_sc")
-                            .and_then(|o| super::domcore_node::nid_i32(scope, o))
-                            == Some(p_nid);
-                        if sc_p {
-                            let so = prop_u32(scope, r, "_so").unwrap_or(0);
-                            if so == target_off {
-                                let nv =
-                                    v8::Integer::new_from_unsigned(scope, so.saturating_add(1));
-                                set_prop(scope, r, "_so", nv.into());
-                                bumped = true;
-                            }
-                        }
-                        let ec_p = prop_obj(scope, r, "_ec")
-                            .and_then(|o| super::domcore_node::nid_i32(scope, o))
-                            == Some(p_nid);
-                        if ec_p {
-                            let eo = prop_u32(scope, r, "_eo").unwrap_or(0);
-                            if eo == target_off {
-                                let nv =
-                                    v8::Integer::new_from_unsigned(scope, eo.saturating_add(1));
-                                set_prop(scope, r, "_eo", nv.into());
-                                bumped = true;
-                            }
-                        }
-                    }
-                    if bumped {
-                        bump_nid_max_off(scope, map, p_nid, target_off.saturating_add(1));
+            && nid_max_off(scope, map, p_nid) >= target_off
+        {
+            let mut bumped = false;
+            for r in live_ranges_for_nid(scope, global, p_nid) {
+                let sc_p = prop_obj(scope, r, "_sc")
+                    .and_then(|o| super::domcore_node::nid_i32(scope, o))
+                    == Some(p_nid);
+                if sc_p {
+                    let so = prop_u32(scope, r, "_so").unwrap_or(0);
+                    if so == target_off {
+                        let nv = v8::Integer::new_from_unsigned(scope, so.saturating_add(1));
+                        set_prop(scope, r, "_so", nv.into());
+                        bumped = true;
                     }
                 }
+                let ec_p = prop_obj(scope, r, "_ec")
+                    .and_then(|o| super::domcore_node::nid_i32(scope, o))
+                    == Some(p_nid);
+                if ec_p {
+                    let eo = prop_u32(scope, r, "_eo").unwrap_or(0);
+                    if eo == target_off {
+                        let nv = v8::Integer::new_from_unsigned(scope, eo.saturating_add(1));
+                        set_prop(scope, r, "_eo", nv.into());
+                        bumped = true;
+                    }
+                }
+            }
+            if bumped {
+                bump_nid_max_off(scope, map, p_nid, target_off.saturating_add(1));
             }
         }
     }

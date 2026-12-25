@@ -10,7 +10,7 @@ use crate::webidl::core::v8_util::{
 };
 use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_core::obj_helpers;
-use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, define_accessor, make_native_fn};
 use crate::webidl::worker::worker_core::call_method;
 use v8::{Local, PropertyAttribute};
 
@@ -235,17 +235,16 @@ fn collect_iframe_csp_policies(
         || low_url == "about:srcdoc"
         || low_url.starts_with("blob:")
         || low_url.starts_with("data:");
-    if parts.is_empty() && is_local {
-        if let Some(ops) = prop_obj(scope, global, "_OPS") {
-            if let Some(ser) = call_method(scope, ops, "op_csp_get_serialized", &[])
-                .and_then(as_obj)
-                .and_then(|obj| prop_str(scope, obj, "csp"))
-            {
-                let t = ser.trim();
-                if !t.is_empty() {
-                    parts.push(t.to_string());
-                }
-            }
+    if parts.is_empty()
+        && is_local
+        && let Some(ops) = prop_obj(scope, global, "_OPS")
+        && let Some(ser) = call_method(scope, ops, "op_csp_get_serialized", &[])
+            .and_then(as_obj)
+            .and_then(|obj| prop_str(scope, obj, "csp"))
+    {
+        let t = ser.trim();
+        if !t.is_empty() {
+            parts.push(t.to_string());
         }
     }
     parts.join(", ")

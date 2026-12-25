@@ -6,8 +6,8 @@ use std::collections::HashSet;
 use diting_html2md::{Converter, Options, Pruned};
 use url::Url;
 
-use super::markdown_live_dom::LiveDom;
 use super::Page;
+use super::markdown_live_dom::LiveDom;
 
 /// Options controlling live-DOM -> Markdown conversion via
 /// [`Page::export_rendered_markdown_with_options`].
@@ -52,8 +52,7 @@ impl Page {
         if selector.map(str::trim).is_none_or(str::is_empty)
             && opts.exclude_selectors.is_empty()
             && self.content_type().eq_ignore_ascii_case("text/plain")
-        {
-            if let Some(plain) = self
+            && let Some(plain) = self
                 .with_dom(|dom| {
                     let body = dom.query_selector("body").ok().flatten()?;
                     let children = dom.children(body);
@@ -71,9 +70,8 @@ impl Page {
                     }
                 })
                 .flatten()
-            {
-                return plain;
-            }
+        {
+            return plain;
         }
         let (base_url_str, frame_map) = self.collect_frame_map_and_base(true);
         let frame_roots: Vec<(diting_dom::NodeId, String)> = frame_map
@@ -166,7 +164,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use diting_dom::{parse_html, EmbeddedDoc, NodeData, ShadowRootMode};
+    use diting_dom::{EmbeddedDoc, NodeData, ShadowRootMode, parse_html};
 
     use super::*;
     use crate::context::BrowserContext;
@@ -1011,7 +1009,9 @@ mod tests {
             "display:contents and 1px optical kerning must not split words: {md}"
         );
         assert!(
-            md.contains("Frame Onload Ready") && md.contains("Frame DCL Item") && !md.contains("Pending"),
+            md.contains("Frame Onload Ready")
+                && md.contains("Frame DCL Item")
+                && !md.contains("Pending"),
             "initial parser-built iframe must auto-register and run DCL + onload before Page::navigate finishes: {md}"
         );
         assert!(
@@ -1118,7 +1118,8 @@ mod tests {
             "forwarded nested shadow <slot> siblings must project in order: {scoped_md}"
         );
         assert!(
-            scoped_md.contains("```tsx\ntype ProFormInstance = { getFieldsFormatValue(): any };\n```"),
+            scoped_md
+                .contains("```tsx\ntype ProFormInstance = { getFieldsFormatValue(): any };\n```"),
             "320th IntersectionObserver target beyond old 256 cap must mount its code block: {scoped_md}"
         );
     }

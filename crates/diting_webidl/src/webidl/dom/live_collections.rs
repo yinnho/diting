@@ -10,13 +10,13 @@ pub(crate) use super::live_collections_html::{
     get_or_create_live_children, make_live_html_collection,
 };
 use crate::dom_wrapper::{
-    cached_child_nodes_priv, cached_live_nl_template, dom_node_nid_and_brand,
-    store_live_nl_template, wrapper_get_fast, DOM_BRAND_DOCUMENT, DOM_PTR_TAG,
+    DOM_BRAND_DOCUMENT, DOM_PTR_TAG, cached_child_nodes_priv, cached_live_nl_template,
+    dom_node_nid_and_brand, store_live_nl_template, wrapper_get_fast,
 };
 use crate::layout_host::has_layout_host;
 use crate::webidl::core::value_families::object_create;
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 
 /// 48-bit aligned pointer packing in `InternalField(1)` of native 4-field `NodeList`
 /// instances (`[owner, packed_aligned_ptr, name, cache_arr]`):
@@ -147,10 +147,10 @@ pub(crate) fn live_children_of<'s>(
     // Detached/JS-backed Document or Node (e.g. DOMParser document without _nid)
     if let Some(arr) = prop_arr(scope, owner, "_children") {
         for i in 0..arr.length() {
-            if let Some(v) = arr.get_index(scope, i) {
-                if !v.is_null_or_undefined() {
-                    out.push(v);
-                }
+            if let Some(v) = arr.get_index(scope, i)
+                && !v.is_null_or_undefined()
+            {
+                out.push(v);
             }
         }
         return out;
@@ -457,12 +457,12 @@ fn with_nl_holder_realm<R>(
     f: impl FnOnce(&mut v8::PinScope<'_, '_>, Local<'_, v8::Object>) -> R,
 ) -> R {
     let cur_ctx = scope.get_current_context();
-    if let Some(owner_ctx) = holder.get_creation_context(scope) {
-        if owner_ctx != cur_ctx {
-            let cscope = &mut v8::ContextScope::new(scope, owner_ctx);
-            let global = owner_ctx.global(cscope);
-            return f(cscope, global);
-        }
+    if let Some(owner_ctx) = holder.get_creation_context(scope)
+        && owner_ctx != cur_ctx
+    {
+        let cscope = &mut v8::ContextScope::new(scope, owner_ctx);
+        let global = owner_ctx.global(cscope);
+        return f(cscope, global);
     }
     let global = cur_ctx.global(scope);
     f(scope, global)
@@ -481,11 +481,11 @@ fn nl_idx_getter(
         };
         with_nl_holder_realm(scope, holder, |rscope, global| {
             let arr = native_nl_array(rscope, global, holder, owner, kind);
-            if index < arr.length() {
-                if let Some(v) = arr.get_index(rscope, index) {
-                    rv.set(v);
-                    return v8::Intercepted::kYes;
-                }
+            if index < arr.length()
+                && let Some(v) = arr.get_index(rscope, index)
+            {
+                rv.set(v);
+                return v8::Intercepted::kYes;
             }
             v8::Intercepted::kNo
         })
@@ -499,10 +499,10 @@ fn native_nl_len(
     owner: Local<'_, v8::Object>,
     kind: i32,
 ) -> u32 {
-    if kind == NL_KIND_CHILD_NODES {
-        if let Some(n) = native_child_nodes_len_fast(scope, owner) {
-            return n;
-        }
+    if kind == NL_KIND_CHILD_NODES
+        && let Some(n) = native_child_nodes_len_fast(scope, owner)
+    {
+        return n;
     }
     with_nl_holder_realm(scope, holder, |rscope, global| {
         native_nl_array(rscope, global, holder, owner, kind).length()
@@ -542,11 +542,11 @@ fn nl_idx_descriptor(
         };
         with_nl_holder_realm(scope, holder, |rscope, global| {
             let arr = native_nl_array(rscope, global, holder, owner, kind);
-            if index < arr.length() {
-                if let Some(val) = arr.get_index(rscope, index) {
-                    rv.set(make_readonly_prop_desc(rscope, val).into());
-                    return v8::Intercepted::kYes;
-                }
+            if index < arr.length()
+                && let Some(val) = arr.get_index(rscope, index)
+            {
+                rv.set(make_readonly_prop_desc(rscope, val).into());
+                return v8::Intercepted::kYes;
             }
             v8::Intercepted::kNo
         })
@@ -720,18 +720,17 @@ pub(crate) fn live_nodelist_len(
     scope: &mut v8::PinScope<'_, '_>,
     this: Local<'_, v8::Object>,
 ) -> Option<u32> {
-    if let Some(nid) = native_child_nodes_owner_nid_fast(this) {
-        if let Some(len) =
+    if let Some(nid) = native_child_nodes_owner_nid_fast(this)
+        && let Some(len) =
             crate::dom_direct::with_dom_tree_ref(scope, |h| h.child_count(nid).max(0) as u32)
-        {
-            return Some(len);
-        }
+    {
+        return Some(len);
     }
     if let Some((owner, kind)) = native_nl_parts(scope, this) {
-        if kind == NL_KIND_CHILD_NODES {
-            if let Some(len) = native_child_nodes_len_fast(scope, owner) {
-                return Some(len);
-            }
+        if kind == NL_KIND_CHILD_NODES
+            && let Some(len) = native_child_nodes_len_fast(scope, owner)
+        {
+            return Some(len);
         }
         let global = scope.get_current_context().global(scope);
         return Some(native_nl_array(scope, global, this, owner, kind).length());
@@ -805,18 +804,18 @@ pub(crate) fn get_or_create_child_nodes_packed3<'s>(
     if let Some(cached) = read_cached_child_nodes(scope, owner, true) {
         return Some(cached);
     }
-    if let Some(tmpl) = cached_live_nl_template(scope) {
-        if let Some(nl) = init_native_nl(
+    if let Some(tmpl) = cached_live_nl_template(scope)
+        && let Some(nl) = init_native_nl(
             scope,
             tmpl,
             owner,
             NL_KIND_CHILD_NODES,
             (owner_nid >= 0).then_some(owner_nid),
             None,
-        ) {
-            owner.set_internal_field(1, nl.into());
-            return Some(nl);
-        }
+        )
+    {
+        owner.set_internal_field(1, nl.into());
+        return Some(nl);
     }
     let global = scope.get_current_context().global(scope);
     get_or_create_child_nodes(scope, global, owner)
@@ -831,11 +830,11 @@ pub(crate) fn get_or_create_child_nodes_fast<'s>(
     if let Some(cached) = read_cached_child_nodes(scope, owner, packed3) {
         return Some(cached);
     }
-    if let Some(tmpl) = cached_live_nl_template(scope) {
-        if let Some(nl) = alloc_native_nl(scope, tmpl, owner, NL_KIND_CHILD_NODES, None) {
-            store_cached_child_nodes(scope, owner, packed3, nl);
-            return Some(nl);
-        }
+    if let Some(tmpl) = cached_live_nl_template(scope)
+        && let Some(nl) = alloc_native_nl(scope, tmpl, owner, NL_KIND_CHILD_NODES, None)
+    {
+        store_cached_child_nodes(scope, owner, packed3, nl);
+        return Some(nl);
     }
     let global = scope.get_current_context().global(scope);
     get_or_create_child_nodes(scope, global, owner)
@@ -907,10 +906,10 @@ pub(crate) fn make_live_elements_by_name<'s>(
     owner: Local<'_, v8::Object>,
     name: Local<'_, v8::String>,
 ) -> Option<Local<'s, v8::Value>> {
-    if let Some(tmpl) = get_or_build_live_nl_template(scope, global) {
-        if let Some(nl) = alloc_native_nl(scope, tmpl, owner, NL_KIND_BY_NAME, Some(name.into())) {
-            return Some(nl);
-        }
+    if let Some(tmpl) = get_or_build_live_nl_template(scope, global)
+        && let Some(nl) = alloc_native_nl(scope, tmpl, owner, NL_KIND_BY_NAME, Some(name.into()))
+    {
+        return Some(nl);
     }
     alloc_proxy_nl(scope, global, owner, Some(("diting#nl-name", name.into())))
 }
@@ -922,26 +921,23 @@ webidl_cb!(fn cb_nl_proxy_get(scope, args, mut rv) -> Option<()> {
     let global = scope.get_current_context().global(scope);
     if prop.is_string() {
         let ps = prop.to_rust_string_lossy(scope);
-        if let Some(idx) = parse_array_index(&ps) {
-            if let Some(owner) = nl_owner(scope, target) {
+        if let Some(idx) = parse_array_index(&ps)
+            && let Some(owner) = nl_owner(scope, target) {
                 let kids = live_nl_array(scope, global, target, owner);
-                if idx < kids.length() {
-                    if let Some(v) = kids.get_index(scope, idx) {
+                if idx < kids.length()
+                    && let Some(v) = kids.get_index(scope, idx) {
                         rv.set(v);
                         return None;
                     }
-                }
                 rv.set_undefined();
                 return None;
             }
-        }
-        if ps == "length" {
-            if let Some(owner) = nl_owner(scope, target) {
+        if ps == "length"
+            && let Some(owner) = nl_owner(scope, target) {
                 let len = live_nl_array(scope, global, target, owner).length();
                 rv.set_uint32(len);
                 return None;
             }
-        }
     }
     if let Some(v) = crate::webidl::core::v8_util::reflect_call(scope, "get", &[target.into(), prop, receiver]) {
         rv.set(v);
@@ -954,13 +950,12 @@ webidl_cb!(fn cb_nl_proxy_has(scope, args, mut rv) -> Option<()> {
     let global = scope.get_current_context().global(scope);
     if prop.is_string() {
         let ps = prop.to_rust_string_lossy(scope);
-        if let Some(idx) = parse_array_index(&ps) {
-            if let Some(owner) = nl_owner(scope, target) {
+        if let Some(idx) = parse_array_index(&ps)
+            && let Some(owner) = nl_owner(scope, target) {
                 let len = live_nl_array(scope, global, target, owner).length();
                 rv.set_bool(idx < len);
                 return None;
             }
-        }
     }
     if let Some(v) = crate::webidl::core::v8_util::reflect_call(scope, "has", &[target.into(), prop]) {
         rv.set(v);
@@ -1000,19 +995,17 @@ webidl_cb!(fn cb_nl_proxy_gopd(scope, args, mut rv) -> Option<()> {
     let global = scope.get_current_context().global(scope);
     if prop.is_string() {
         let ps = prop.to_rust_string_lossy(scope);
-        if let Some(idx) = parse_array_index(&ps) {
-            if let Some(owner) = nl_owner(scope, target) {
+        if let Some(idx) = parse_array_index(&ps)
+            && let Some(owner) = nl_owner(scope, target) {
                 let kids = live_nl_array(scope, global, target, owner);
-                if idx < kids.length() {
-                    if let Some(val) = kids.get_index(scope, idx) {
+                if idx < kids.length()
+                    && let Some(val) = kids.get_index(scope, idx) {
                         rv.set(make_readonly_prop_desc(scope, val).into());
                         return None;
                     }
-                }
                 rv.set_undefined();
                 return None;
             }
-        }
     }
     if let Some(v) = crate::webidl::core::v8_util::reflect_call(scope,
         "getOwnPropertyDescriptor",

@@ -154,10 +154,10 @@ fn sw_make_scope<'s>(
     let f_close = mk_fn(scope, cb_sw_scope_close, "close", 0, inst.into());
     set_prop(scope, wscope, "addEventListener", f_add.into());
     set_prop(scope, wscope, "removeEventListener", f_rem.into());
-    if let Some(dis_fn) = prop_obj(scope, et, "dispatchEvent") {
-        if let Some(bound) = call_method(scope, dis_fn, "bind", &[et.into()]) {
-            set_prop(scope, wscope, "dispatchEvent", bound);
-        }
+    if let Some(dis_fn) = prop_obj(scope, et, "dispatchEvent")
+        && let Some(bound) = call_method(scope, dis_fn, "bind", &[et.into()])
+    {
+        set_prop(scope, wscope, "dispatchEvent", bound);
     }
     set_prop(scope, wscope, "close", f_close.into());
     super::worker_classic::define_readonly_self(scope, wscope, wscope);
@@ -226,13 +226,13 @@ pub(crate) fn sw_fire_clients_error(
     let ty = v8_str(scope, "error");
     let tr = v8::Boolean::new(scope, true);
     for i in 0..clients.length() {
-        if let Some(client) = idx_obj(scope, clients, i) {
-            if let Some(ev) = ev_ctor.new_instance(scope, &[ty.into()]) {
-                if let Some(st) = crate::native::event::state_of(scope, ev) {
-                    st.set_index(scope, crate::native::event::S_TRUSTED, tr.into());
-                }
-                let _ = call_method(scope, client, "dispatchEvent", &[ev.into()]);
+        if let Some(client) = idx_obj(scope, clients, i)
+            && let Some(ev) = ev_ctor.new_instance(scope, &[ty.into()])
+        {
+            if let Some(st) = crate::native::event::state_of(scope, ev) {
+                st.set_index(scope, crate::native::event::S_TRUSTED, tr.into());
             }
+            let _ = call_method(scope, client, "dispatchEvent", &[ev.into()]);
         }
     }
 }
@@ -310,10 +310,10 @@ fn sw_connect_port(
         if let Some(h) = handler {
             let _ = h.call(tc, wself.into(), &[evt.into()]);
         }
-        if !tc.has_caught() {
-            if let Some(et_obj) = et {
-                let _ = call_method(tc, et_obj, "dispatchEvent", &[evt.into()]);
-            }
+        if !tc.has_caught()
+            && let Some(et_obj) = et
+        {
+            let _ = call_method(tc, et_obj, "dispatchEvent", &[evt.into()]);
         }
         if tc.has_caught() {
             let ex = tc.exception();
@@ -354,26 +354,23 @@ webidl_cb!(fn cb_sw_then_preload(scope, global, args, mut rv) -> Option<()> {
     let res = as_obj(args.get(0))?;
     super::worker_csp::copy_response_policy_meta(scope, res, inst);
     let shim = prop_obj(scope, inst, "shim")?;
-    if let Some(fu) = get_prop(scope, res, "fetchUrl") {
-        if fu.boolean_value(scope) {
+    if let Some(fu) = get_prop(scope, res, "fetchUrl")
+        && fu.boolean_value(scope) {
             set_prop(scope, shim, "_url", fu);
         }
-    }
-    if let Some(err) = get_prop(scope, res, "error") {
-        if err.boolean_value(scope) {
+    if let Some(err) = get_prop(scope, res, "error")
+        && err.boolean_value(scope) {
             set_prop(scope, inst, "fetchError", err);
         }
-    }
     let is_mod = get_prop(scope, inst, "workerType")
         .is_some_and(|v| v.to_rust_string_lossy(scope) == "module");
     let ct = prop_str(scope, res, "contentType");
-    if let Some(ct_s) = ct.filter(|s| !s.is_empty()) {
-        if !super::worker_loader::is_worker_js_mime(&ct_s) {
+    if let Some(ct_s) = ct.filter(|s| !s.is_empty())
+        && !super::worker_loader::is_worker_js_mime(&ct_s) {
             let undef: Local<v8::Value> = v8::undefined(scope).into();
             rv.set(undef);
             return None;
         }
-    }
     let code = get_prop(scope, res, "code").unwrap_or_else(|| v8::undefined(scope).into());
     if is_mod {
         rv_opt(&mut rv, super::worker_core::promise_resolve(scope, global, code));
@@ -398,15 +395,14 @@ webidl_cb!(fn cb_sw_then_run(scope, global, args) -> Option<()> {
         .is_some_and(|v| v.to_rust_string_lossy(scope) == "module");
     let code_str = code.to_rust_string_lossy(scope);
     if is_mod {
-        if let Some(shim) = prop_obj(scope, inst, "shim") {
-            if let Some(wscope) = sw_make_scope(scope, global, inst, shim) {
+        if let Some(shim) = prop_obj(scope, inst, "shim")
+            && let Some(wscope) = sw_make_scope(scope, global, inst, shim) {
                 set_prop(scope, inst, "scope", wscope.into());
                 super::worker_core::run_shared_module_worker(
                     scope, global, inst, shim, wscope, &code_str,
                 );
                 return None;
             }
-        }
         sw_fire_clients_error(scope, global, inst);
         return None;
     }
@@ -641,10 +637,10 @@ webidl_cb!(fn cb_sw_ctor(scope, args) -> Option<()> {
 });
 
 pub fn install_sharedworker(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    if let Some(existing) = get_prop(scope, global, "SharedWorker") {
-        if !existing.is_undefined() {
-            return;
-        }
+    if let Some(existing) = get_prop(scope, global, "SharedWorker")
+        && !existing.is_undefined()
+    {
+        return;
     }
     let has_map = prop_bool(scope, global, "__sharedWorkerInstances");
     if !has_map {
@@ -653,14 +649,14 @@ pub fn install_sharedworker(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     }
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     let ctor = mk_ctor(scope, cb_sw_ctor, "SharedWorker", 1, undef);
-    if let Some(et) = prop_obj(scope, global, "EventTarget") {
-        if let (Some(et_proto), Some(sw_proto)) = (
+    if let Some(et) = prop_obj(scope, global, "EventTarget")
+        && let (Some(et_proto), Some(sw_proto)) = (
             get_prop(scope, et, "prototype"),
             prop_obj(scope, ctor.into(), "prototype"),
-        ) {
-            let _ = sw_proto.set_prototype(scope, et_proto);
-            let _ = ctor.set_prototype(scope, et.into());
-        }
+        )
+    {
+        let _ = sw_proto.set_prototype(scope, et_proto);
+        let _ = ctor.set_prototype(scope, et.into());
     }
     set_prop(scope, global, "SharedWorker", ctor.into());
     let acc_arr = v8::Array::new(scope, 1);

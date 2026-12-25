@@ -61,22 +61,20 @@ webidl_cb!(fn cb_plugin_ctor(scope, args) {
     set_prop(scope, st, "description", args.get(2));
     let mut n: u32 = 0;
     let mimes_arg = args.get(3);
-    if !mimes_arg.is_null_or_undefined() && mimes_arg.boolean_value(scope) {
-        if let Some(items) = collect_iterable(scope, mimes_arg) {
+    if !mimes_arg.is_null_or_undefined() && mimes_arg.boolean_value(scope)
+        && let Some(items) = collect_iterable(scope, mimes_arg) {
             for m in items {
                 def_data_prop(scope, this, &n.to_string(), m, true);
                 n += 1;
-                if let Some(mo) = as_obj(m) {
-                    if let Some(tv) = get_prop(scope, mo, "type")
+                if let Some(mo) = as_obj(m)
+                    && let Some(tv) = get_prop(scope, mo, "type")
                         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
                     {
                         let ts = tv.to_rust_string_lossy(scope);
                         def_data_prop(scope, this, &ts, m, false);
                     }
-                }
             }
         }
-    }
     let lv = v8::Integer::new_from_unsigned(scope, n);
     set_prop(scope, st, "length", lv.into());
     priv_set(scope, this, PRIV_PLUGIN, st.into());
@@ -116,14 +114,12 @@ webidl_cb!(fn cb_plugin_named_item(scope, args, mut rv) {
     let needle = args.get(0);
     let len = prop_u32(scope, this, "length").unwrap_or(0);
     for i in 0..len {
-        if let Some(item) = idx_obj(scope, this, i) {
-            if let Some(tv) = get_prop(scope, item, "type") {
-                if tv.strict_equals(needle) {
+        if let Some(item) = idx_obj(scope, this, i)
+            && let Some(tv) = get_prop(scope, item, "type")
+                && tv.strict_equals(needle) {
                     rv.set(item.into());
                     return;
                 }
-            }
-        }
     }
     rv.set_null();
 });
@@ -154,15 +150,14 @@ webidl_cb!(fn cb_named_arr_ctor(scope, args) {
     }
     for i in 0..n {
         let item = args.get(i);
-        if let Some(obj) = as_obj(item) {
-            if let Some(kv) = get_prop(scope, obj, key_prop) {
+        if let Some(obj) = as_obj(item)
+            && let Some(kv) = get_prop(scope, obj, key_prop) {
                 let ks = kv.to_rust_string_lossy(scope);
                 let k_v8 = v8_str(scope, &ks);
                 if !this.has_own_property(scope, k_v8.into()).unwrap_or(false) {
                     def_data_prop(scope, this, &ks, item, false);
                 }
             }
-        }
     }
     priv_set(scope, this, priv_k, arr.into());
 });
@@ -190,14 +185,12 @@ webidl_cb!(fn cb_arr_named_item(scope, args, mut rv) {
     let needle = args.get(0);
     if let Some(arr) = priv_get(scope, args.this(), priv_k).and_then(as_arr) {
         for i in 0..arr.length() {
-            if let Some(item) = idx_obj(scope, arr, i) {
-                if let Some(kv) = get_prop(scope, item, key_prop) {
-                    if kv.strict_equals(needle) {
+            if let Some(item) = idx_obj(scope, arr, i)
+                && let Some(kv) = get_prop(scope, item, key_prop)
+                    && kv.strict_equals(needle) {
                         rv.set(item.into());
                         return;
                     }
-                }
-            }
         }
     }
     rv.set_null();
@@ -206,11 +199,10 @@ webidl_cb!(fn cb_arr_named_item(scope, args, mut rv) {
 webidl_cb!(fn cb_build_pdf_persona(scope, global, args) -> Option<()> {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let state = read_slot_obj(scope, global, slot)?;
-    if let Some(p) = get_prop(scope, state, "plugins") {
-        if !p.is_null_or_undefined() && p.boolean_value(scope) {
+    if let Some(p) = get_prop(scope, state, "plugins")
+        && !p.is_null_or_undefined() && p.boolean_value(scope) {
             return None;
         }
-    }
     let mt_ctor = prop_fn(scope, global, "MimeType")?;
     let mta_ctor = prop_fn(scope, global, "MimeTypeArray")?;
     let pl_ctor = prop_fn(scope, global, "Plugin")?;

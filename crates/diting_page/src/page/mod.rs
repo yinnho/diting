@@ -38,7 +38,7 @@ mod settle;
 pub use export::ExportedDom;
 pub use history::HistoryJump;
 pub use markdown::RenderedMarkdownOptions;
-pub use media::{split_blocking_body_stylesheet, ParserMediaGate};
+pub use media::{ParserMediaGate, split_blocking_body_stylesheet};
 pub use net::{NavigationRecord, NetworkEvent, StoredResponseBody};
 pub use parser_park::ParserGate;
 pub use readiness::collapse_rendered_whitespace;

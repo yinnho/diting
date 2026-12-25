@@ -255,11 +255,11 @@ fn visible_chars_bounded(
         if skip {
             continue;
         }
-        if matches!(tag.as_str(), "iframe" | "frame") {
-            if let Some(emb) = frame_map.and_then(|m| m.get(&nid)) {
-                stack.push(emb.doc_node);
-                continue;
-            }
+        if matches!(tag.as_str(), "iframe" | "frame")
+            && let Some(emb) = frame_map.and_then(|m| m.get(&nid))
+        {
+            stack.push(emb.doc_node);
+            continue;
         }
         let kids = if tag == "slot" {
             let assigned = dom.assigned_nodes(nid).unwrap_or_default();
@@ -289,11 +289,11 @@ fn probe_dom_outlets(dom: &DomTree, frame_map: &HashMap<NodeId, EmbeddedDoc>) ->
             let mut cur = view.get(ro).and_then(|n| n.next_sibling);
             while let Some(sib) = cur {
                 if let Some(node) = view.get(sib) {
-                    if let Some(name) = node.as_element() {
-                        if !name.local.as_str().eq_ignore_ascii_case("router-outlet") {
-                            router_outlet_empty = false;
-                            break 'outer;
-                        }
+                    if let Some(name) = node.as_element()
+                        && !name.local.as_str().eq_ignore_ascii_case("router-outlet")
+                    {
+                        router_outlet_empty = false;
+                        break 'outer;
                     }
                     cur = node.next_sibling;
                 } else {
@@ -1030,7 +1030,8 @@ mod tests {
         let _env_guard = crate::PRIVATE_NET_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1126,7 +1127,8 @@ mod tests {
         let _env_guard = crate::PRIVATE_NET_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1228,7 +1230,8 @@ mod tests {
         let _env_guard = crate::PRIVATE_NET_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()

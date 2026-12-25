@@ -15,7 +15,7 @@ use super::htmlelem_sub::{
 pub(crate) use super::htmlelem_sub::{install_htmlelem_core, mint_and_bind};
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, v8_str};
 use crate::webidl::finalize::finalize_window::{
-    make_native_fn, mark_native, read_patch_slot, RawCb,
+    RawCb, make_native_fn, mark_native, read_patch_slot,
 };
 use crate::webidl::storage::idb_keys::inherit_iface;
 use crate::webidl::svg::svg_values::{
@@ -160,11 +160,9 @@ webidl_cb!(pub(crate) fn cb_htmlelement_ctor(scope, args, mut rv) {
     let nt = args.new_target();
     if let Some(ce) = get_prop(scope, global, "customElements")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if let Some(by_ctor) =
+        && let Some(by_ctor) =
             get_prop(scope, ce, "_byCtor").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-        {
-            if let Some(tag_v) = by_ctor
+            && let Some(tag_v) = by_ctor
                 .get(scope, nt)
                 .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
             {
@@ -198,8 +196,6 @@ webidl_cb!(pub(crate) fn cb_htmlelement_ctor(scope, args, mut rv) {
                     }
                 }
             }
-        }
-    }
     let nm = new_target_name(scope, nt, "HTMLElement");
     svg_throw_type(
         scope,
@@ -252,12 +248,11 @@ webidl_cb!(fn cb_html_has_instance(scope, args, mut rv) {
         rv.set_bool(false);
         return;
     }
-    if let Some(this_proto) = get_prop(scope, args.this(), "prototype").filter(|v| v.is_object()) {
-        if let Some(obj_proto) = obj
+    if let Some(this_proto) = get_prop(scope, args.this(), "prototype").filter(|v| v.is_object())
+        && let Some(obj_proto) = obj
             .get_prototype(scope)
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if !obj_proto.strict_equals(this_proto)
+            && !obj_proto.strict_equals(this_proto)
                 && get_prop(scope, obj_proto, "constructor")
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                     .and_then(|c| get_prop(scope, c, "_isChildRealmCtor"))
@@ -266,8 +261,6 @@ webidl_cb!(fn cb_html_has_instance(scope, args, mut rv) {
                 rv.set_bool(false);
                 return;
             }
-        }
-    }
     let ns_ok = match get_prop(scope, obj, "namespaceURI") {
         None => true,
         Some(v) if v.is_undefined() => true,
@@ -518,29 +511,27 @@ fn elem_base_url<'s>(
         let main_doc = get_prop(scope, global, "document");
         if main_doc.is_none_or(|d| !d.strict_equals(od.into())) {
             let bsel = v8_str(scope, "base[href]");
-            if get_prop(scope, od, "querySelector").is_some_and(|v| v.is_function()) {
-                if let Some(base_el) = call_method(scope, od, "querySelector", &[bsel.into()])
+            if get_prop(scope, od, "querySelector").is_some_and(|v| v.is_function())
+                && let Some(base_el) = call_method(scope, od, "querySelector", &[bsel.into()])
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                && let Some(raw_href) = el_get_attr(scope, base_el, "href")
+            {
+                let fallback = call_global(scope, global, "_anchorBase", &[])
+                    .unwrap_or_else(|| v8_str(scope, "").into());
+                let raw_v = v8_str(scope, &raw_href);
+                if let Some(res) =
+                    call_global(scope, global, "_urlResolveOp", &[raw_v.into(), fallback])
+                        .filter(|v| !v.is_null_or_undefined())
                 {
-                    if let Some(raw_href) = el_get_attr(scope, base_el, "href") {
-                        let fallback = call_global(scope, global, "_anchorBase", &[])
-                            .unwrap_or_else(|| v8_str(scope, "").into());
-                        let raw_v = v8_str(scope, &raw_href);
-                        if let Some(res) =
-                            call_global(scope, global, "_urlResolveOp", &[raw_v.into(), fallback])
-                                .filter(|v| !v.is_null_or_undefined())
-                        {
-                            return res;
-                        }
-                        return v8_str(scope, &raw_href).into();
-                    }
+                    return res;
                 }
+                return v8_str(scope, &raw_href).into();
             }
         }
-        if get_prop(scope, od, "_iframeEl").is_some_and(|v| !v.is_undefined()) {
-            if let Some(bu) = get_prop(scope, od, "baseURI").filter(|v| v.is_string()) {
-                return bu;
-            }
+        if get_prop(scope, od, "_iframeEl").is_some_and(|v| !v.is_undefined())
+            && let Some(bu) = get_prop(scope, od, "baseURI").filter(|v| v.is_string())
+        {
+            return bu;
         }
     }
     call_global(scope, global, "_anchorBase", &[]).unwrap_or_else(|| v8_str(scope, "").into())
@@ -560,12 +551,10 @@ webidl_cb!(pub(crate) fn cb_resolved_href_get(scope, args, mut rv) {
         if let Some(uo) = call_global(scope, global, "_elemHrefURL", &[this.into()])
             .filter(|v| !v.is_null_or_undefined())
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if let Some(hv) = get_prop(scope, uo, "href") {
+            && let Some(hv) = get_prop(scope, uo, "href") {
                 rv.set(hv);
                 return;
             }
-        }
         rv.set(v8_str(scope, &raw).into());
         return;
     }
@@ -617,12 +606,10 @@ webidl_cb!(pub(crate) fn cb_anchor_part_get(scope, args, mut rv) {
     if let Some(uo) = call_global(scope, global, "_elemHrefURL", &[args.this().into()])
         .filter(|v| !v.is_null_or_undefined())
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if let Some(pv) = get_prop(scope, uo, key) {
+        && let Some(pv) = get_prop(scope, uo, key) {
             rv.set(pv);
             return;
         }
-    }
     rv.set(v8_str(scope, if idx == 0 { ":" } else { "" }).into());
 });
 
@@ -660,15 +647,14 @@ webidl_cb!(pub(crate) fn cb_media_src_set(scope, args) {
     crate::webidl::dom::domcore_elem::set_element_attr_native(scope, global, this, sk.into(), v);
     if v.is_string() {
         let s = v.to_rust_string_lossy(scope);
-        if s.starts_with("blob:") {
-            if let Some(ms) = get_prop(scope, global, "__mediaSources")
+        if s.starts_with("blob:")
+            && let Some(ms) = get_prop(scope, global, "__mediaSources")
                 .and_then(|x| Local::<v8::Object>::try_from(x).ok())
                 .and_then(|m| get_prop(scope, m, &s))
                 .and_then(|x| Local::<v8::Object>::try_from(x).ok())
             {
                 let _ = call_method(scope, ms, "_attachToElement", &[this.into()]);
             }
-        }
     }
 });
 

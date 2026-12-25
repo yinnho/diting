@@ -6,7 +6,7 @@
 //! session: navigate once, execute the actions in order on that page, then
 //! extract content (and optionally a screenshot) from its final state.
 
-use axum::{http::StatusCode, response::IntoResponse, Json};
+use axum::{Json, http::StatusCode, response::IntoResponse};
 use serde::{Deserialize, Serialize};
 
 use crate::render::smart_fetch;
@@ -320,11 +320,7 @@ async fn under_deadline<T>(
 
 /// `metadata.status_code` for a failed scrape: a timeout is 504, the rest 500.
 fn failure_code(e: &anyhow::Error) -> u16 {
-    if e.is::<ScrapeTimeout>() {
-        504
-    } else {
-        500
-    }
+    if e.is::<ScrapeTimeout>() { 504 } else { 500 }
 }
 
 fn convert_html_to_markdown_and_refs(
@@ -559,11 +555,10 @@ async fn scrape_with_session(
             }
             page.goto(&url).await?;
             let landed = page.url();
-            if !landed.is_empty() {
-                if let Err(e) = crate::robots::assert_allowed_walk(&landed, &[]).await {
+            if !landed.is_empty()
+                && let Err(e) = crate::robots::assert_allowed_walk(&landed, &[]).await {
                     return Err(anyhow::anyhow!("robots disallowed: {e}"));
                 }
-            }
 
             // Auto-bypass Cloudflare Turnstile challenges, matching do_fetch —
             // otherwise the "Just a moment..." stub would be scraped as content.
@@ -589,8 +584,8 @@ async fn scrape_with_session(
                             )
                             .unwrap_or(serde_json::Value::Null);
                         let mut navigated = false;
-                        if let Some(url) = nav.as_str().filter(|s| is_http_or_https(s)) {
-                            if crate::rate::check_domain(url).is_ok()
+                        if let Some(url) = nav.as_str().filter(|s| is_http_or_https(s))
+                            && crate::rate::check_domain(url).is_ok()
                                 && crate::robots::assert_allowed(url).await.is_ok()
                             {
                                 // A dead/timeout target must not abort the scrape —
@@ -601,7 +596,6 @@ async fn scrape_with_session(
                                     navigated = true;
                                 }
                             }
-                        }
                         // Drain any JS-initiated navigation from the click handler
                         // (location.href / form.submit) that evaluate couldn't
                         // complete.
@@ -661,8 +655,8 @@ async fn scrape_with_session(
                             )
                             .unwrap_or(serde_json::Value::Null);
                         let mut navigated = false;
-                        if let Some(url) = nav.as_str().filter(|s| is_http_or_https(s)) {
-                            if crate::rate::check_domain(url).is_ok()
+                        if let Some(url) = nav.as_str().filter(|s| is_http_or_https(s))
+                            && crate::rate::check_domain(url).is_ok()
                                 && crate::robots::assert_allowed(url).await.is_ok()
                             {
                                 // A dead/timeout target must not abort the scrape —
@@ -673,7 +667,6 @@ async fn scrape_with_session(
                                     navigated = true;
                                 }
                             }
-                        }
                         // Drain a navigation the site's own key handler started
                         // (e.g. Enter on a POST form whose submit handler runs).
                         match page.process_pending_navigation().await {
@@ -707,11 +700,10 @@ async fn scrape_with_session(
             page.settle(1500).await;
 
             let final_url = page.url();
-            if !final_url.is_empty() {
-                if let Err(e) = crate::robots::assert_allowed_walk(&final_url, &[]).await {
+            if !final_url.is_empty()
+                && let Err(e) = crate::robots::assert_allowed_walk(&final_url, &[]).await {
                     return Err(anyhow::anyhow!("robots disallowed: {e}"));
                 }
-            }
             let title = page
                 .evaluate_with_timeout(
                     "(document.title||'').trim()\
@@ -830,7 +822,7 @@ async fn scrape_with_session(
             let html = if wants_html { Some(outcome.html) } else { None };
             let description = html.as_deref().and_then(extract_description);
             let screenshot = outcome.screenshot_png.map(|png| {
-                use base64::{engine::general_purpose::STANDARD, Engine as _};
+                use base64::{Engine as _, engine::general_purpose::STANDARD};
                 format!("data:image/png;base64,{}", STANDARD.encode(&png))
             });
 
@@ -931,7 +923,7 @@ mod tests {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let saved = std::env::var_os("DITING_EPHEMERAL");
-            std::env::set_var("DITING_EPHEMERAL", "1");
+            crate::test_support::set_env("DITING_EPHEMERAL", "1");
             Self { _lock: lock, saved }
         }
     }
@@ -939,8 +931,8 @@ mod tests {
     impl Drop for Ephemeral {
         fn drop(&mut self) {
             match &self.saved {
-                Some(v) => std::env::set_var("DITING_EPHEMERAL", v),
-                None => std::env::remove_var("DITING_EPHEMERAL"),
+                Some(v) => crate::test_support::set_env("DITING_EPHEMERAL", v),
+                None => crate::test_support::remove_env("DITING_EPHEMERAL"),
             }
         }
     }

@@ -10,10 +10,10 @@ use std::collections::{HashMap, HashSet};
 
 use url::Url;
 
+use super::Page;
 use super::load::subresource_allowed;
 use super::preload::ClassicFetchTask;
-use super::scripts_security::{env_init_script_source, ClassicScriptSecurity};
-use super::Page;
+use super::scripts_security::{ClassicScriptSecurity, env_init_script_source};
 #[cfg(test)]
 pub(super) use helpers::{env_init_script_from, module_eval_budget_from};
 
@@ -205,19 +205,19 @@ impl Page {
             } else {
                 raw_src.to_string()
             };
-            if let Some(js) = &mut self.js {
-                if js.has_csp() {
-                    let allowed = Url::parse(&full_url)
-                        .ok()
-                        .is_none_or(|u| js.csp_allows_external_script(&u, script.nonce.as_deref()));
-                    if js.has_csp_violations() {
-                        js.flush_csp_violations(Some(script.nid), 0, 0);
-                    }
-                    if !allowed {
-                        tracing::info!("Blocked external script by CSP: {}", full_url);
-                        self.fire_parser_script_event(script.nid, "error", ceiling > 0);
-                        return;
-                    }
+            if let Some(js) = &mut self.js
+                && js.has_csp()
+            {
+                let allowed = Url::parse(&full_url)
+                    .ok()
+                    .is_none_or(|u| js.csp_allows_external_script(&u, script.nonce.as_deref()));
+                if js.has_csp_violations() {
+                    js.flush_csp_violations(Some(script.nid), 0, 0);
+                }
+                if !allowed {
+                    tracing::info!("Blocked external script by CSP: {}", full_url);
+                    self.fire_parser_script_event(script.nid, "error", ceiling > 0);
+                    return;
                 }
             }
         }
@@ -342,10 +342,10 @@ impl Page {
                             // text inside nested elements such as nested `<script>`).
                             let mut buf = String::new();
                             for child in dom.children(sid) {
-                                if let Some(cn) = dom.get_node(child) {
-                                    if let Some(t) = cn.text_content_of_text_node() {
-                                        buf.push_str(t);
-                                    }
+                                if let Some(cn) = dom.get_node(child)
+                                    && let Some(t) = cn.text_content_of_text_node()
+                                {
+                                    buf.push_str(t);
                                 }
                             }
                             buf
@@ -629,10 +629,10 @@ impl Page {
                 &mut next_deferred_meta,
                 spos,
             );
-            if has_frames || has_shadow {
-                if let Some(js) = &mut self.js {
-                    js.load_iframe_srcs_up_to(has_shadow, Some(script.nid));
-                }
+            if (has_frames || has_shadow)
+                && let Some(js) = &mut self.js
+            {
+                js.load_iframe_srcs_up_to(has_shadow, Some(script.nid));
             }
             let ceiling = parser_idx.get(&script.nid).map(|x| *x as i64).unwrap_or(-1);
             if ceiling > 0 {
@@ -644,10 +644,10 @@ impl Page {
                         .filter(|nid| !non_exec_set.contains(nid))
                         .collect();
                     marked_ceiling = ceil_u;
-                    if !delta.is_empty() {
-                        if let Some(js) = &mut self.js {
-                            js.mark_parser_scripts_started(&delta);
-                        }
+                    if !delta.is_empty()
+                        && let Some(js) = &mut self.js
+                    {
+                        js.mark_parser_scripts_started(&delta);
                     }
                 }
             }
@@ -724,15 +724,14 @@ impl Page {
             }
         }
 
-        if let Some(token) = exec_wd.take() {
-            if let Some(js) = self.js.as_mut() {
-                if js.disarm_watchdog(token) {
-                    tracing::warn!(
-                        "execute_scripts: classic script phase overran the watchdog; \
+        if let Some(token) = exec_wd.take()
+            && let Some(js) = self.js.as_mut()
+            && js.disarm_watchdog(token)
+        {
+            tracing::warn!(
+                "execute_scripts: classic script phase overran the watchdog; \
                          module + load phases continue on a recovered isolate"
-                    );
-                }
-            }
+            );
         }
     }
 
@@ -821,10 +820,10 @@ impl Page {
                     tracing::warn!("External import maps are not supported");
                     continue;
                 }
-                if let Some(js) = &self.js {
-                    if let Err(error) = js.add_import_map(&script.inline, &script.base_url) {
-                        tracing::warn!("Ignoring invalid import map: {}", error);
-                    }
+                if let Some(js) = &self.js
+                    && let Err(error) = js.add_import_map(&script.inline, &script.base_url)
+                {
+                    tracing::warn!("Ignoring invalid import map: {}", error);
                 }
             }
         }
@@ -990,10 +989,10 @@ impl Page {
                     tracing::debug!("Preload script error: {}", e);
                 }
             }
-            if let Some(source) = env_init.as_deref() {
-                if let Err(e) = js.execute_script_guarded("<init-script>", source) {
-                    tracing::debug!("Init script error: {}", e);
-                }
+            if let Some(source) = env_init.as_deref()
+                && let Err(e) = js.execute_script_guarded("<init-script>", source)
+            {
+                tracing::debug!("Init script error: {}", e);
             }
             // #120: hand bootstrap.js the document-order parser script list.
             js.init_parser_script_order(&parser_order, &non_exec_script_nids);

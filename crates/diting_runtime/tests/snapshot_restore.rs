@@ -13,7 +13,7 @@
 //! table means a call into the wrong address. That call landing cleanly
 //! IS the external-references contract, pinned.
 
-use diting_runtime::vm::{create_snapshot, LoopError, Triplet, Vm};
+use diting_runtime::vm::{LoopError, Triplet, Vm, create_snapshot};
 use std::sync::Mutex;
 
 /// Serializes the tests that touch isolate creation (both directions).

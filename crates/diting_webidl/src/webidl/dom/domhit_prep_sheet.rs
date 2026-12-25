@@ -30,11 +30,10 @@ webidl_cb!(pub(super) fn cb_sheet_fetch_settled(scope, global, args) -> Option<(
     let track_settle = ctx
         .get_index(scope, 8)
         .is_none_or(|v| v.boolean_value(scope));
-    if track_settle {
-        if let Some(ops) = prop_obj(scope, global, "_OPS") {
+    if track_settle
+        && let Some(ops) = prop_obj(scope, global, "_OPS") {
             let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
         }
-    }
     let is_rb = idx_bool(scope, ctx, 10);
     if is_rb {
         crate::webidl::perf::perf_api::bump_render_blockers(scope, global, -1);
@@ -74,8 +73,8 @@ webidl_cb!(pub(super) fn cb_sheet_fetch_settled(scope, global, args) -> Option<(
     }
     if stale {
         let st_ok = (200.0..=299.0).contains(&prop_f64(scope, parsed, "status").unwrap_or(0.0));
-        if cache_as_sheet && st_ok {
-            if let Some(body) = get_prop(scope, parsed, "body").filter(|v| !v.is_null_or_undefined())
+        if cache_as_sheet && st_ok
+            && let Some(body) = get_prop(scope, parsed, "body").filter(|v| !v.is_null_or_undefined())
             {
                 let body_s = body.to_rust_string_lossy(scope);
                 crate::document::ext_sheet_put(scope, &abs, &body_s);
@@ -83,7 +82,6 @@ webidl_cb!(pub(super) fn cb_sheet_fetch_settled(scope, global, args) -> Option<(
                     map.set(scope, abs_v.into(), body);
                 }
             }
-        }
         return None;
     }
 
@@ -270,15 +268,14 @@ webidl_cb!(pub(super) fn cb_sheet_fetch_settled(scope, global, args) -> Option<(
                 }
                 found
             };
-            if has_font_face {
-                if let Some(owner_doc) = prop_obj(scope, link, "ownerDocument")
+            if has_font_face
+                && let Some(owner_doc) = prop_obj(scope, link, "ownerDocument")
                     .or_else(|| prop_obj(scope, global, "document"))
                 {
                     crate::webidl::cssom::fontfaceset_api::trigger_demand_font_loads_for_doc(
                         scope, global, owner_doc,
                     );
                 }
-            }
             if start_dynamic_link_imports(
                 scope,
                 global,
@@ -306,11 +303,10 @@ webidl_cb!(pub(super) fn cb_sheet_fetch_rejected(scope, global, args) -> Option<
     let track_settle = ctx
         .get_index(scope, 8)
         .is_none_or(|v| v.boolean_value(scope));
-    if track_settle {
-        if let Some(ops) = prop_obj(scope, global, "_OPS") {
+    if track_settle
+        && let Some(ops) = prop_obj(scope, global, "_OPS") {
             let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
         }
-    }
     if idx_bool(scope, ctx, 10) {
         crate::webidl::perf::perf_api::bump_render_blockers(scope, global, -1);
     }

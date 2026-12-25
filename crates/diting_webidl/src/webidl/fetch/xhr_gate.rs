@@ -38,18 +38,16 @@ pub(crate) fn apply_local_xhr(
         v8::tc_scope!(let tc, scope);
         if is_blob_url {
             if method.eq_ignore_ascii_case("GET") {
-                if let Some(sb) = prop_obj(tc, bag, "_blobSnap") {
-                    if let Some(bv) = get_prop(tc, sb, "_bytes") {
-                        if bv.is_uint8_array() {
-                            if let Some(bo) = as_obj(bv) {
-                                bytes_opt = Some(bo);
-                                ctype = get_prop(tc, sb, "type")
-                                    .filter(|v| v.boolean_value(tc))
-                                    .map(|v| v.to_rust_string_lossy(tc))
-                                    .unwrap_or_default();
-                            }
-                        }
-                    }
+                if let Some(sb) = prop_obj(tc, bag, "_blobSnap")
+                    && let Some(bv) = get_prop(tc, sb, "_bytes")
+                    && bv.is_uint8_array()
+                    && let Some(bo) = as_obj(bv)
+                {
+                    bytes_opt = Some(bo);
+                    ctype = get_prop(tc, sb, "type")
+                        .filter(|v| v.boolean_value(tc))
+                        .map(|v| v.to_rust_string_lossy(tc))
+                        .unwrap_or_default();
                 }
                 if bytes_opt.is_none() {
                     let inc_win = prop_obj(tc, bag, "incumbentWin");
@@ -79,18 +77,15 @@ pub(crate) fn apply_local_xhr(
                         if let Some(b) = prop_obj(tc, global, "__blobObjs")
                             .and_then(|m| get_prop(tc, m, lookup_url))
                             .and_then(as_obj)
+                            && let Some(bv) = get_prop(tc, b, "_bytes")
+                            && bv.is_uint8_array()
+                            && let Some(bo) = as_obj(bv)
                         {
-                            if let Some(bv) = get_prop(tc, b, "_bytes") {
-                                if bv.is_uint8_array() {
-                                    if let Some(bo) = as_obj(bv) {
-                                        bytes_opt = Some(bo);
-                                        ctype = get_prop(tc, b, "type")
-                                            .filter(|v| v.boolean_value(tc))
-                                            .map(|v| v.to_rust_string_lossy(tc))
-                                            .unwrap_or_default();
-                                    }
-                                }
-                            }
+                            bytes_opt = Some(bo);
+                            ctype = get_prop(tc, b, "type")
+                                .filter(|v| v.boolean_value(tc))
+                                .map(|v| v.to_rust_string_lossy(tc))
+                                .unwrap_or_default();
                         }
                     }
                 }
@@ -98,14 +93,13 @@ pub(crate) fn apply_local_xhr(
         } else {
             let uv = v8_str(tc, url);
             if let Some(d) = call_global(tc, global, "_dataUrlBytes", &[uv.into()]).and_then(as_obj)
+                && let Some(bo) = prop_obj(tc, d, "bytes")
             {
-                if let Some(bo) = prop_obj(tc, d, "bytes") {
-                    bytes_opt = Some(bo);
-                    ctype = get_prop(tc, d, "mime")
-                        .filter(|v| !v.is_null_or_undefined())
-                        .map(|v| v.to_rust_string_lossy(tc))
-                        .unwrap_or_default();
-                }
+                bytes_opt = Some(bo);
+                ctype = get_prop(tc, d, "mime")
+                    .filter(|v| !v.is_null_or_undefined())
+                    .map(|v| v.to_rust_string_lossy(tc))
+                    .unwrap_or_default();
             }
         }
     }
@@ -358,39 +352,34 @@ pub(crate) fn send_sync_xhr(
             } else if body.is_array_buffer() {
                 if let Some(u8a) = prop_fn(tc, global, "Uint8Array")
                     .and_then(|ctor| ctor.new_instance(tc, &[body]))
+                    && let Some(b64) = call_global(tc, global, "_bytesToBase64", &[u8a.into()])
                 {
-                    if let Some(b64) = call_global(tc, global, "_bytesToBase64", &[u8a.into()]) {
-                        body_str = b64.to_rust_string_lossy(tc);
-                        set_prop_str(tc, hdrs, "__diting_body_b64", "1");
-                    }
+                    body_str = b64.to_rust_string_lossy(tc);
+                    set_prop_str(tc, hdrs, "__diting_body_b64", "1");
                 }
             } else if body.is_array_buffer_view() {
-                if let Some(bo) = as_obj(body) {
-                    if let (Some(buf), Some(off), Some(blen), Some(u8c)) = (
+                if let Some(bo) = as_obj(body)
+                    && let (Some(buf), Some(off), Some(blen), Some(u8c)) = (
                         get_prop(tc, bo, "buffer"),
                         get_prop(tc, bo, "byteOffset"),
                         get_prop(tc, bo, "byteLength"),
                         prop_fn(tc, global, "Uint8Array"),
-                    ) {
-                        if let Some(u8a) = u8c.new_instance(tc, &[buf, off, blen]) {
-                            if let Some(b64) =
-                                call_global(tc, global, "_bytesToBase64", &[u8a.into()])
-                            {
-                                body_str = b64.to_rust_string_lossy(tc);
-                                set_prop_str(tc, hdrs, "__diting_body_b64", "1");
-                            }
-                        }
-                    }
+                    )
+                    && let Some(u8a) = u8c.new_instance(tc, &[buf, off, blen])
+                    && let Some(b64) = call_global(tc, global, "_bytesToBase64", &[u8a.into()])
+                {
+                    body_str = b64.to_rust_string_lossy(tc);
+                    set_prop_str(tc, hdrs, "__diting_body_b64", "1");
                 }
             } else if crate::webidl::core::value_families::is_instance_of_global(
                 tc, global, body, "Blob",
             ) {
                 if let Some(bo) = as_obj(body) {
-                    if let Some(bv) = get_prop(tc, bo, "_bytes") {
-                        if let Some(b64) = call_global(tc, global, "_bytesToBase64", &[bv]) {
-                            body_str = b64.to_rust_string_lossy(tc);
-                            set_prop_str(tc, hdrs, "__diting_body_b64", "1");
-                        }
+                    if let Some(bv) = get_prop(tc, bo, "_bytes")
+                        && let Some(b64) = call_global(tc, global, "_bytesToBase64", &[bv])
+                    {
+                        body_str = b64.to_rust_string_lossy(tc);
+                        set_prop_str(tc, hdrs, "__diting_body_b64", "1");
                     }
                     if let Some(bt) = prop_str(tc, bo, "type").filter(|s| !s.is_empty()) {
                         body_default_ct = Some(bt);
@@ -420,10 +409,10 @@ pub(crate) fn send_sync_xhr(
                 body,
                 "URLSearchParams",
             ) {
-                if let Some(uo) = as_obj(body) {
-                    if let Some(s) = call_method(tc, uo, "toString", &[]) {
-                        body_str = s.to_rust_string_lossy(tc);
-                    }
+                if let Some(uo) = as_obj(body)
+                    && let Some(s) = call_method(tc, uo, "toString", &[])
+                {
+                    body_str = s.to_rust_string_lossy(tc);
                 }
                 body_default_ct =
                     Some("application/x-www-form-urlencoded;charset=UTF-8".to_string());
@@ -435,36 +424,34 @@ pub(crate) fn send_sync_xhr(
             }
         }
         let mut has_ct = false;
-        if let Some(req_hdrs) = prop_obj(tc, bag, "headers") {
-            if let Some(keys) = req_hdrs.get_own_property_names(tc, Default::default()) {
-                for i in 0..keys.length() {
-                    if let Some(k) = keys.get_index(tc, i) {
-                        let ks = k.to_rust_string_lossy(tc);
-                        if ks.len() >= 9 && ks.as_bytes()[..9].eq_ignore_ascii_case(b"__diting_") {
-                            continue;
-                        }
-                        let is_ct = ks.eq_ignore_ascii_case("content-type");
-                        if is_ct {
-                            has_ct = true;
-                        }
-                        if let Some(v) = req_hdrs.get(tc, k) {
-                            let vs = v.to_rust_string_lossy(tc);
-                            let out_vs = if is_ct && is_utf8_body {
-                                super::xhr_resp::rewrite_xhr_content_type_utf8(&vs)
-                            } else {
-                                vs
-                            };
-                            let sv = v8_str(tc, &out_vs);
-                            let _ = hdrs.set(tc, k, sv.into());
-                        }
+        if let Some(req_hdrs) = prop_obj(tc, bag, "headers")
+            && let Some(keys) = req_hdrs.get_own_property_names(tc, Default::default())
+        {
+            for i in 0..keys.length() {
+                if let Some(k) = keys.get_index(tc, i) {
+                    let ks = k.to_rust_string_lossy(tc);
+                    if ks.len() >= 9 && ks.as_bytes()[..9].eq_ignore_ascii_case(b"__diting_") {
+                        continue;
+                    }
+                    let is_ct = ks.eq_ignore_ascii_case("content-type");
+                    if is_ct {
+                        has_ct = true;
+                    }
+                    if let Some(v) = req_hdrs.get(tc, k) {
+                        let vs = v.to_rust_string_lossy(tc);
+                        let out_vs = if is_ct && is_utf8_body {
+                            super::xhr_resp::rewrite_xhr_content_type_utf8(&vs)
+                        } else {
+                            vs
+                        };
+                        let sv = v8_str(tc, &out_vs);
+                        let _ = hdrs.set(tc, k, sv.into());
                     }
                 }
             }
         }
-        if !has_ct {
-            if let Some(def_ct) = body_default_ct.as_deref() {
-                set_prop_str(tc, hdrs, "Content-Type", def_ct);
-            }
+        if !has_ct && let Some(def_ct) = body_default_ct.as_deref() {
+            set_prop_str(tc, hdrs, "Content-Type", def_ct);
         }
         let bag_inc = get_prop(tc, bag, "incumbentWin")
             .filter(|v| v.is_object() && !v.is_null())
@@ -610,15 +597,14 @@ pub(crate) fn send_sync_xhr(
                         let t = v.trim();
                         !t.is_empty() && !t.eq_ignore_ascii_case("identity")
                     });
-                    if status_num != 204 && !has_enc {
-                        if let Some(cl) = header_ci(tc, raw_rh, "content-length")
+                    if status_num != 204
+                        && !has_enc
+                        && let Some(cl) = header_ci(tc, raw_rh, "content-length")
                             .and_then(|s| super::xhr_resp::parse_identical_content_length(&s))
-                        {
-                            if cl > 0 {
-                                sync_computable = true;
-                                sync_total = cl as f64;
-                            }
-                        }
+                        && cl > 0
+                    {
+                        sync_computable = true;
+                        sync_total = cl as f64;
                     }
                     tc.has_caught()
                 } else {
@@ -626,16 +612,14 @@ pub(crate) fn send_sync_xhr(
                 }
             }
         } else {
-            if tc.has_caught() {
-                if let Some(ex) = tc.exception() {
-                    if ex
-                        .to_string(tc)
-                        .map(|s| s.to_rust_string_lossy(tc))
-                        .is_some_and(|s| s.contains("timed out"))
-                    {
-                        set_prop_bool(tc, bag, "timedOut", true);
-                    }
-                }
+            if tc.has_caught()
+                && let Some(ex) = tc.exception()
+                && ex
+                    .to_string(tc)
+                    .map(|s| s.to_rust_string_lossy(tc))
+                    .is_some_and(|s| s.contains("timed out"))
+            {
+                set_prop_bool(tc, bag, "timedOut", true);
             }
             true
         }
@@ -708,14 +692,14 @@ pub(crate) fn attach_xhr_worker_opts(
         .filter(|v| v.is_string());
         if let Some(wid) = wid_opt {
             let cloned_hdrs = v8::Object::new(scope);
-            if let Some(orig_h) = prop_obj(scope, opts, "headers") {
-                if let Some(keys) = orig_h.get_own_property_names(scope, Default::default()) {
-                    for i in 0..keys.length() {
-                        if let Some(k) = keys.get_index(scope, i) {
-                            if let Some(v) = orig_h.get(scope, k) {
-                                let _ = cloned_hdrs.set(scope, k, v);
-                            }
-                        }
+            if let Some(orig_h) = prop_obj(scope, opts, "headers")
+                && let Some(keys) = orig_h.get_own_property_names(scope, Default::default())
+            {
+                for i in 0..keys.length() {
+                    if let Some(k) = keys.get_index(scope, i)
+                        && let Some(v) = orig_h.get(scope, k)
+                    {
+                        let _ = cloned_hdrs.set(scope, k, v);
                     }
                 }
             }
@@ -735,12 +719,12 @@ pub(crate) fn attach_xhr_worker_opts(
             true,
         );
     }
-    if let Some(ac_ctor) = prop_fn(scope, global, "AbortController") {
-        if let Some(ac) = ac_ctor.new_instance(scope, &[]) {
-            set_prop(scope, bag, "abortCtrl", ac.into());
-            if let Some(sig) = get_prop(scope, ac, "signal") {
-                set_prop(scope, opts, "signal", sig);
-            }
+    if let Some(ac_ctor) = prop_fn(scope, global, "AbortController")
+        && let Some(ac) = ac_ctor.new_instance(scope, &[])
+    {
+        set_prop(scope, bag, "abortCtrl", ac.into());
+        if let Some(sig) = get_prop(scope, ac, "signal") {
+            set_prop(scope, opts, "signal", sig);
         }
     }
 }
@@ -906,10 +890,8 @@ pub(crate) fn clone_headers_with_ct<'s>(
             }
         }
     }
-    if !has_ct {
-        if let Some(ct) = default_ct {
-            set_prop_str(scope, out, "Content-Type", ct);
-        }
+    if !has_ct && let Some(ct) = default_ct {
+        set_prop_str(scope, out, "Content-Type", ct);
     }
     out
 }
@@ -942,17 +924,17 @@ pub(crate) fn format_all_response_headers(
     bag: Local<'_, v8::Object>,
 ) -> String {
     let mut pairs: Vec<(String, String)> = Vec::new();
-    if let Some(rh) = prop_obj(scope, bag, "responseHeaders") {
-        if let Some(keys) = rh.get_own_property_names(scope, Default::default()) {
-            for i in 0..keys.length() {
-                if let Some(k) = keys.get_index(scope, i) {
-                    let ks = k.to_rust_string_lossy(scope).to_ascii_lowercase();
-                    let vs = rh
-                        .get(scope, k)
-                        .map(|v| v.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
-                    pairs.push((ks, vs));
-                }
+    if let Some(rh) = prop_obj(scope, bag, "responseHeaders")
+        && let Some(keys) = rh.get_own_property_names(scope, Default::default())
+    {
+        for i in 0..keys.length() {
+            if let Some(k) = keys.get_index(scope, i) {
+                let ks = k.to_rust_string_lossy(scope).to_ascii_lowercase();
+                let vs = rh
+                    .get(scope, k)
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                pairs.push((ks, vs));
             }
         }
     }

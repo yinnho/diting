@@ -54,10 +54,10 @@ pub(crate) fn svg_point_store<'s>(
     global: Local<'_, v8::Object>,
     pt: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    if let Some(bag) = svg_bag_get(scope, global, pt) {
-        if let Some(ps) = prop_obj(scope, bag, "ps") {
-            return Some(ps);
-        }
+    if let Some(bag) = svg_bag_get(scope, global, pt)
+        && let Some(ps) = prop_obj(scope, bag, "ps")
+    {
+        return Some(ps);
     }
     as_obj(pt)
         .and_then(|o| get_prop(scope, o, "_ps"))
@@ -203,14 +203,14 @@ pub(crate) fn read_svg_matrix(
     global: Local<'_, v8::Object>,
     val: Local<'_, v8::Value>,
 ) -> [f64; 6] {
-    if let Some(bag) = svg_bag_get(scope, global, val) {
-        if get_prop(scope, bag, "a").is_some_and(|v| !v.is_undefined()) {
-            let mut out = IDENT_M;
-            for (i, k) in MAT_KEYS.iter().enumerate() {
-                out[i] = get_num(scope, bag, k).unwrap_or(IDENT_M[i]);
-            }
-            return out;
+    if let Some(bag) = svg_bag_get(scope, global, val)
+        && get_prop(scope, bag, "a").is_some_and(|v| !v.is_undefined())
+    {
+        let mut out = IDENT_M;
+        for (i, k) in MAT_KEYS.iter().enumerate() {
+            out[i] = get_num(scope, bag, k).unwrap_or(IDENT_M[i]);
         }
+        return out;
     }
     IDENT_M
 }
@@ -688,10 +688,10 @@ fn rect_parse_attr(s: &str) -> [f64; 4] {
         .take(4)
         .enumerate()
     {
-        if let Ok(v) = tok.parse::<f64>() {
-            if !v.is_nan() {
-                out[i] = v;
-            }
+        if let Ok(v) = tok.parse::<f64>()
+            && !v.is_nan()
+        {
+            out[i] = v;
         }
     }
     out

@@ -245,8 +245,8 @@ webidl_cb!(fn cb_idle_start(scope, args, mut rv) {
             return;
         };
         let tk = istr(scope, b"threshold");
-        if let Some(tv) = o.get(scope, tk.into()) {
-            if !tv.is_undefined() {
+        if let Some(tv) = o.get(scope, tk.into())
+            && !tv.is_undefined() {
                 let n = tv.number_value(scope).unwrap_or(f64::NAN);
                 if n.is_nan() || n < 60_000.0 {
                     reject_type_error(
@@ -257,10 +257,9 @@ webidl_cb!(fn cb_idle_start(scope, args, mut rv) {
                     return;
                 }
             }
-        }
         let sk = istr(scope, b"signal");
-        if let Some(sv) = o.get(scope, sk.into()) {
-            if !sv.is_undefined() {
+        if let Some(sv) = o.get(scope, sk.into())
+            && !sv.is_undefined() {
                 if !is_instance_of_global(scope, global, sv, "AbortSignal") {
                     reject_type_error(
                         scope,
@@ -291,7 +290,6 @@ webidl_cb!(fn cb_idle_start(scope, args, mut rv) {
                     signal_obj = Some(sig);
                 }
             }
-        }
     }
 
     let Some(resolver) = v8::PromiseResolver::new(scope) else {
@@ -313,8 +311,8 @@ webidl_cb!(fn cb_idle_start(scope, args, mut rv) {
         return;
     }
 
-    if let Some(sig) = signal_obj {
-        if let Some(ab_fn) = v8::Function::builder_raw(cb_idle_abort)
+    if let Some(sig) = signal_obj
+        && let Some(ab_fn) = v8::Function::builder_raw(cb_idle_abort)
             .data(st.into())
             .constructor_behavior(v8::ConstructorBehavior::Throw)
             .build(scope)
@@ -322,7 +320,6 @@ webidl_cb!(fn cb_idle_start(scope, args, mut rv) {
             let ev_s: Local<v8::Value> = istr(scope, b"abort").into();
             let _ = call_method(scope, sig, "addEventListener", &[ev_s, ab_fn.into()]);
         }
-    }
 
     let _ = st.set(scope, kst.into(), v8::Boolean::new(scope, true).into());
     let _ = st.set(scope, kab.into(), v8::Boolean::new(scope, false).into());

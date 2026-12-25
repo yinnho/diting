@@ -20,9 +20,9 @@ use rustc_hash::FxHashMap;
 
 use diting_taffy::style::Position;
 
+use super::Rect;
 use super::flow_tree::FlowTree as TaffyTree;
 use super::text_run::TextLeaf;
-use super::Rect;
 use diting_css::{ComputedStyle, Length};
 use diting_dom::tree::NodeId;
 

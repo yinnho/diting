@@ -380,19 +380,18 @@ impl super::JsRuntime {
 
             let global = scope.get_current_context().global(scope);
             let json_obj_str = v8::String::new(scope, "JSON").unwrap();
-            if let Some(json_obj) = global.get(scope, json_obj_str.into()) {
-                if let Some(json_obj) = json_obj.to_object(scope) {
-                    let stringify_str = v8::String::new(scope, "stringify").unwrap();
-                    if let Some(stringify_fn) = json_obj.get(scope, stringify_str.into()) {
-                        if let Ok(stringify_fn) = v8::Local::<v8::Function>::try_from(stringify_fn)
-                        {
-                            let args = [local];
-                            if let Some(result) = stringify_fn.call(scope, json_obj.into(), &args) {
-                                let json_str = result.to_rust_string_lossy(scope);
-                                if let Ok(val) = serde_json::from_str(&json_str) {
-                                    return Ok(val);
-                                }
-                            }
+            if let Some(json_obj) = global.get(scope, json_obj_str.into())
+                && let Some(json_obj) = json_obj.to_object(scope)
+            {
+                let stringify_str = v8::String::new(scope, "stringify").unwrap();
+                if let Some(stringify_fn) = json_obj.get(scope, stringify_str.into())
+                    && let Ok(stringify_fn) = v8::Local::<v8::Function>::try_from(stringify_fn)
+                {
+                    let args = [local];
+                    if let Some(result) = stringify_fn.call(scope, json_obj.into(), &args) {
+                        let json_str = result.to_rust_string_lossy(scope);
+                        if let Ok(val) = serde_json::from_str(&json_str) {
+                            return Ok(val);
                         }
                     }
                 }
@@ -771,10 +770,10 @@ impl super::JsRuntime {
         }
         self.runtime.with_scope(|scope| {
             let g = scope.get_current_context().global(scope);
-            if let Some(want) = expected_origin {
-                if read_location_origin(scope, g).as_deref() != Some(want) {
-                    return false;
-                }
+            if let Some(want) = expected_origin
+                && read_location_origin(scope, g).as_deref() != Some(want)
+            {
+                return false;
             }
             if !local_storage.is_empty() {
                 write_storage_map(scope, g, "localStorage", local_storage);
@@ -874,31 +873,27 @@ impl super::JsRuntime {
                         handlers.push((raw, on_attrs));
                     }
                 }
-                if parser_styled_nids.contains(&raw) {
-                    if let Some(sv) = node.get_attribute("style").filter(|s| !s.is_empty()) {
-                        let is_de = doc_elem_nid == Some(nid);
-                        if is_de {
-                            saw_doc_elem_style = true;
-                        }
-                        styled.push((raw, sv.to_string(), is_de));
+                if parser_styled_nids.contains(&raw)
+                    && let Some(sv) = node.get_attribute("style").filter(|s| !s.is_empty())
+                {
+                    let is_de = doc_elem_nid == Some(nid);
+                    if is_de {
+                        saw_doc_elem_style = true;
                     }
+                    styled.push((raw, sv.to_string(), is_de));
                 }
-                if tag.eq_ignore_ascii_case("link") {
-                    if let Some(rel) = node.get_attribute("rel") {
-                        if rel
-                            .split_ascii_whitespace()
-                            .any(|t| t.eq_ignore_ascii_case("stylesheet"))
-                        {
-                            if let Some(href) = node
-                                .get_attribute("href")
-                                .map(str::trim)
-                                .filter(|h| !h.is_empty())
-                            {
-                                let nonce = dom.effective_nonce(nid);
-                                links.push((raw, href.to_string(), nonce));
-                            }
-                        }
-                    }
+                if tag.eq_ignore_ascii_case("link")
+                    && let Some(rel) = node.get_attribute("rel")
+                    && rel
+                        .split_ascii_whitespace()
+                        .any(|t| t.eq_ignore_ascii_case("stylesheet"))
+                    && let Some(href) = node
+                        .get_attribute("href")
+                        .map(str::trim)
+                        .filter(|h| !h.is_empty())
+                {
+                    let nonce = dom.effective_nonce(nid);
+                    links.push((raw, href.to_string(), nonce));
                 }
             }
 
@@ -917,17 +912,16 @@ impl super::JsRuntime {
                     let is_csp_meta = node
                         .get_attribute("http-equiv")
                         .is_some_and(|h| h.trim().eq_ignore_ascii_case("content-security-policy"));
-                    if is_csp_meta {
-                        if let Some(c) = node
+                    if is_csp_meta
+                        && let Some(c) = node
                             .get_attribute("content")
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
-                        {
-                            if !mc.is_empty() {
-                                mc.push_str(", ");
-                            }
-                            mc.push_str(c);
+                    {
+                        if !mc.is_empty() {
+                            mc.push_str(", ");
                         }
+                        mc.push_str(c);
                     }
                 }
                 let ser = gs.csp.borrow().serialized_enforced();
@@ -1070,11 +1064,8 @@ impl super::JsRuntime {
                 let mut csp = gs.csp.borrow_mut();
                 let ok = csp.check_inline_and_record(ctx, "style-attr", &sv, None);
                 let has_v = csp.has_pending_violations();
-                if !ok {
-                    if let Some(dom) = gs.dom.as_ref() {
-                        let _ =
-                            dom.set_attribute_noted(diting_dom::NodeId::new(elnid), "style", "");
-                    }
+                if !ok && let Some(dom) = gs.dom.as_ref() {
+                    let _ = dom.set_attribute_noted(diting_dom::NodeId::new(elnid), "style", "");
                 }
                 (ok, has_v)
             };
@@ -1365,10 +1356,10 @@ impl super::JsRuntime {
                         tc.reset();
                         continue;
                     }
-                    if let Some(sr) = sr {
-                        if !seen_roots.has(tc, sr.into()).unwrap_or(false) {
-                            rq.push_back(v8::Global::new(tc, sr));
-                        }
+                    if let Some(sr) = sr
+                        && !seen_roots.has(tc, sr.into()).unwrap_or(false)
+                    {
+                        rq.push_back(v8::Global::new(tc, sr));
                     }
                 }
             }
@@ -1452,17 +1443,13 @@ impl super::JsRuntime {
                             if let (Some(k_ga), Some(k_src)) = (
                                 v8::String::new(tc, "getAttribute"),
                                 v8::String::new(tc, "src"),
-                            ) {
-                                if let Some(ga) = f
-                                    .get(tc, k_ga.into())
-                                    .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
-                                {
-                                    if let Some(v) = ga.call(tc, f.into(), &[k_src.into()]) {
-                                        if v.is_string() {
-                                            out = v.to_rust_string_lossy(tc);
-                                        }
-                                    }
-                                }
+                            ) && let Some(ga) = f
+                                .get(tc, k_ga.into())
+                                .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+                                && let Some(v) = ga.call(tc, f.into(), &[k_src.into()])
+                                && v.is_string()
+                            {
+                                out = v.to_rust_string_lossy(tc);
                             }
                             if tc.has_caught() {
                                 tc.reset();

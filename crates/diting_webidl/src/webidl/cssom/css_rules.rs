@@ -18,11 +18,10 @@ use super::css_rules_keyframes::{
     validate_and_norm_key_text, validate_and_norm_selector_via_op,
 };
 use super::css_rules_parse::{
-    collapse_ws, cs_valid_decl_head, escape_css_string, has_named_ns_prefix,
+    CS_ORDER, CssItem, collapse_ws, cs_valid_decl_head, escape_css_string, has_named_ns_prefix,
     is_valid_selector_text, norm_condition, norm_selector, parse_and_normalize_media_query,
     parse_at_head, parse_container_conditions, parse_import_parts, parse_media_query_list,
-    parse_namespace_strict, quote_urls, scan_css, serialize_keyframes_name, split_top, CssItem,
-    CS_ORDER,
+    parse_namespace_strict, quote_urls, scan_css, serialize_keyframes_name, split_top,
 };
 use super::css_rules_sheet::{
     cb_cs_get, cb_cs_set, cb_global_helper, cb_list_op, cb_media_list_op, cb_sheet_method,
@@ -375,12 +374,11 @@ fn build_rule_rec_ns<'s>(
                     idx += 1;
                 }
             }
-            if x.block {
-                if let Some(c) = build_rule_rec(scope, global, slot, x, r.into(), sheet, depth + 1)
-                {
-                    kids.set_index(scope, idx, c.into());
-                    idx += 1;
-                }
+            if x.block
+                && let Some(c) = build_rule_rec(scope, global, slot, x, r.into(), sheet, depth + 1)
+            {
+                kids.set_index(scope, idx, c.into());
+                idx += 1;
             }
         }
         if !pending.is_empty() {
@@ -1243,12 +1241,11 @@ webidl_cb!(pub(crate) fn cb_rule_get(scope, args, mut rv) {
             rv_opt(&mut rv, get_prop(scope, d, "name"));
         }
         10 => {
-            if let Some(mo) = get_prop(scope, d, "mediaObj") {
-                if mo.is_object() {
+            if let Some(mo) = get_prop(scope, d, "mediaObj")
+                && mo.is_object() {
                     rv.set(mo);
                     return;
                 }
-            }
             let cond = prop_str_lossy(scope, d, "cond").unwrap_or_default();
             let mo = make_media_list(scope, global, slot, &cond);
             set_prop(scope, d, "mediaObj", mo.into());
@@ -1259,16 +1256,14 @@ webidl_cb!(pub(crate) fn cb_rule_get(scope, args, mut rv) {
         }
         12 | 13 => {
             let list = get_container_conditions(scope, global, d);
-            if list.length() == 1 {
-                if let Some(first) = idx_obj(scope, list, 0) {
-                    if let Some(val) =
+            if list.length() == 1
+                && let Some(first) = idx_obj(scope, list, 0)
+                    && let Some(val) =
                         get_prop(scope, first, if op == 12 { "name" } else { "query" })
                     {
                         rv.set(val);
                         return;
                     }
-                }
-            }
             rv.set(v8_str(scope, "").into());
         }
         14 => {
@@ -1292,24 +1287,22 @@ webidl_cb!(pub(crate) fn cb_rule_get(scope, args, mut rv) {
             rv_opt(&mut rv, get_prop(scope, d, "href"));
         }
         17 => {
-            if let Some(mo) = get_prop(scope, d, "mediaObj") {
-                if mo.is_object() {
+            if let Some(mo) = get_prop(scope, d, "mediaObj")
+                && mo.is_object() {
                     rv.set(mo);
                     return;
                 }
-            }
             let mt = prop_str_lossy(scope, d, "mediaInit").unwrap_or_default();
             let mo = make_media_list(scope, global, slot, &mt);
             set_prop(scope, d, "mediaObj", mo.into());
             rv.set(mo.into());
         }
         19 => {
-            if let Some(v) = get_prop(scope, d, "layerName") {
-                if v.is_string() || v.is_null() {
+            if let Some(v) = get_prop(scope, d, "layerName")
+                && (v.is_string() || v.is_null()) {
                     rv.set(v);
                     return;
                 }
-            }
             let rest = prop_str_lossy(scope, d, "rest").unwrap_or_default();
             match parse_import_layer_name_strict(&rest) {
                 Some(s) => rv.set(v8_str(scope, &s).into()),

@@ -5,9 +5,9 @@
 //! through V8's Rust API (`remote_inspect`) with zero embedded JS wrappers.
 
 use super::remote_inspect::{
-    attach_thenable_native, call_function_native, eval_script_native, inspect_v8_exception,
-    inspect_v8_meta, parse_unserializable_v8, v8_by_value, v8_local_to_json, ByValueError,
-    NativeExecOutcome,
+    ByValueError, NativeExecOutcome, attach_thenable_native, call_function_native,
+    eval_script_native, inspect_v8_exception, inspect_v8_meta, parse_unserializable_v8,
+    v8_by_value, v8_local_to_json,
 };
 use super::{JsRuntime, RemoteObjectInfo, StackFrame};
 use v8::Local;

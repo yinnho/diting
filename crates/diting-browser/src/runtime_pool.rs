@@ -576,10 +576,10 @@ impl Drop for SessionCompletionGuard {
             // 3-strike heap guard), reclaim its dead heap immediately so
             // surviving sibling contexts on the shared isolate don't trip the
             // heap ceiling on their very next allocation.
-            if !self.normal_exit || self.shared.is_cordoned() {
-                if let Some(scope) = self.iso_scope.borrow().as_ref() {
-                    scope.shrink_heap();
-                }
+            if (!self.normal_exit || self.shared.is_cordoned())
+                && let Some(scope) = self.iso_scope.borrow().as_ref()
+            {
+                scope.shrink_heap();
             }
             diting::clear_thread_caches();
             crate::release_mem::release_to_os();
@@ -707,8 +707,7 @@ fn run_isolate_worker(
         let taken_scope = iso_scope.borrow_mut().take();
         drop(taken_scope);
 
-        let reply = final_reply.borrow_mut().take();
-        reply
+        final_reply.borrow_mut().take()
     });
 
     // Evict this worker runtime's pooled HTTP/TLS clients before shutting down

@@ -185,11 +185,7 @@ fn media_feature_applies(feature: &str, viewport: (f32, f32), overrides: &MediaO
         wraps += 1;
     }
     let matched = media_feature_atom_applies(cur, viewport, overrides);
-    if negate {
-        !matched
-    } else {
-        matched
-    }
+    if negate { !matched } else { matched }
 }
 
 fn media_feature_atom_applies(
@@ -393,7 +389,7 @@ pub(crate) fn parse_px(value: &str) -> Option<f32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{media_query_applies, CssMediaType};
+    use super::{CssMediaType, media_query_applies};
 
     #[test]
     fn only_prefix_and_device_dimensions_apply() {

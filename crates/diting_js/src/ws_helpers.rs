@@ -14,7 +14,7 @@ use futures_util::{Sink, Stream};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-use super::{WsInbound, WsOutbound, WsOutboundBudget, WS_WRITE_TIMEOUT};
+use super::{WS_WRITE_TIMEOUT, WsInbound, WsOutbound, WsOutboundBudget};
 
 pub(crate) fn b64_encode(data: &[u8]) -> String {
     use base64::Engine as _;
@@ -380,8 +380,8 @@ pub(crate) async fn run_stream_mode_loop<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
     use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 
     let mut close_sent = false;
     let mut close_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
@@ -395,17 +395,17 @@ pub(crate) async fn run_stream_mode_loop<S>(
 
     std::future::poll_fn(|cx| {
         loop {
-            if let Some(sl) = close_deadline.as_mut() {
-                if sl.as_mut().poll(cx).is_ready() {
-                    return Poll::Ready(());
-                }
+            if let Some(sl) = close_deadline.as_mut()
+                && sl.as_mut().poll(cx).is_ready()
+            {
+                return Poll::Ready(());
             }
-            if let Some(sl) = write_deadline.as_mut() {
-                if sl.as_mut().poll(cx).is_ready() {
-                    let _ = inbound_tx.send(WsInbound::Error("WebSocket write timed out".into()));
-                    let _ = inbound_tx.send(WsInbound::Close(1006, String::new(), false));
-                    return Poll::Ready(());
-                }
+            if let Some(sl) = write_deadline.as_mut()
+                && sl.as_mut().poll(cx).is_ready()
+            {
+                let _ = inbound_tx.send(WsInbound::Error("WebSocket write timed out".into()));
+                let _ = inbound_tx.send(WsInbound::Close(1006, String::new(), false));
+                return Poll::Ready(());
             }
 
             let mut made_progress = false;

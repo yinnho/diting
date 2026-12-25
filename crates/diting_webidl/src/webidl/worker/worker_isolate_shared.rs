@@ -7,12 +7,12 @@
 //! independent `v8::Isolate` and shares `SharedOriginContext` across all
 //! same-context tabs, popups, and iframes.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use v8::{Local, PropertyAttribute};
 
 use super::worker_classic::{extract_data_url_mime, make_error_event};
-use super::worker_core::{call_method, context_partition_key, ParsedWorkerOptions};
+use super::worker_core::{ParsedWorkerOptions, call_method, context_partition_key};
 use super::worker_csp::{check_doc_worker_csp, check_worker_csp_rust};
 use super::worker_isolate::{
     cb_dwgs_on_get, cb_dwgs_on_set, cb_threaded_import_scripts,
@@ -24,7 +24,7 @@ use super::worker_threaded::{
     snapshot_local_blob_fallback, snapshot_navigator_init,
 };
 use crate::shared_worker_registry::{
-    next_sw_client_handle_id, SharedWorkerClientWatch, SharedWorkerEntry, SharedWorkerLifecycle,
+    SharedWorkerClientWatch, SharedWorkerEntry, SharedWorkerLifecycle, next_sw_client_handle_id,
 };
 use crate::webidl::core::v8_util::{
     as_obj, priv_get_map, priv_set, prop_bool, prop_fn, prop_obj, webidl_cb,
@@ -32,8 +32,8 @@ use crate::webidl::core::v8_util::{
 use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::make_native_fn;
 use crate::worker_bridge::{
-    blob_registry_get_for_context, with_realm_bridge, worker_host_of, CrossThreadPortEndpoint,
-    WorkerInboundCmd, WorkerSpawnSpec,
+    CrossThreadPortEndpoint, WorkerInboundCmd, WorkerSpawnSpec, blob_registry_get_for_context,
+    with_realm_bridge, worker_host_of,
 };
 use diting_runtime::modules::is_javascript_mime_essence as is_worker_js_mime;
 
@@ -138,14 +138,12 @@ pub(crate) fn install_shared_worker_scope_surface(
             set_prop(scope, swgs_p, "close", cl_fn.into());
         }
     }
-    if let Some(wgs_c) = prop_obj(scope, bag, "WorkerGlobalScope") {
-        if let Some(wgs_p) = prop_obj(scope, wgs_c, "prototype") {
-            if let Some(imp_fn) =
-                make_native_fn(scope, cb_threaded_import_scripts, "importScripts", 0, None)
-            {
-                set_prop(scope, wgs_p, "importScripts", imp_fn.into());
-            }
-        }
+    if let Some(wgs_c) = prop_obj(scope, bag, "WorkerGlobalScope")
+        && let Some(wgs_p) = prop_obj(scope, wgs_c, "prototype")
+        && let Some(imp_fn) =
+            make_native_fn(scope, cb_threaded_import_scripts, "importScripts", 0, None)
+    {
+        set_prop(scope, wgs_p, "importScripts", imp_fn.into());
     }
 }
 
@@ -303,11 +301,10 @@ pub(crate) fn poll_shared_worker_client_watches(
         let _ = with_realm_bridge(scope, |b| b.remove_sw_watch(w.handle_id));
         if w.lifecycle.bootstrap_failed.load(Ordering::SeqCst)
             && !w.delivered.swap(true, Ordering::SeqCst)
+            && let Some(target) = target_opt
         {
-            if let Some(target) = target_opt {
-                schedule_sw_error(scope, global, target);
-                fired += 1;
-            }
+            schedule_sw_error(scope, global, target);
+            fired += 1;
         }
     }
     fired

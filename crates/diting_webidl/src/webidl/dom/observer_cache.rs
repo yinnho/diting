@@ -11,8 +11,8 @@ use crate::webidl::dom::domcore_elem_box::{
 };
 use crate::webidl::dom::domcore_node::nid_i32;
 use crate::webidl::dom::intersection_geom::{
-    cs_str, flat_tree_parent, implicit_root_viewport, parse_margin_px, rect_nums,
-    snap_margin_collapse, ClipBox,
+    ClipBox, cs_str, flat_tree_parent, implicit_root_viewport, parse_margin_px, rect_nums,
+    snap_margin_collapse,
 };
 use crate::webidl::dom::intersection_proj::has_degenerate_3d_transform_from_cs;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
@@ -181,10 +181,10 @@ pub(crate) fn is_node_in_other_doc(
     global: Local<'_, v8::Object>,
     node: Local<'_, v8::Object>,
 ) -> bool {
-    if let Some(nid) = nid_i32(scope, node) {
-        if crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(nid)) == Some(true) {
-            return false;
-        }
+    if let Some(nid) = nid_i32(scope, node)
+        && crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(nid)) == Some(true)
+    {
+        return false;
     }
     let Some(main_doc) = get_prop(scope, global, "document") else {
         return false;
@@ -664,11 +664,11 @@ impl IoPassCache {
                 break;
             }
             let anc_nid = nid_i32(scope, anc);
-            if let (Some(rk), Some(aid)) = (root_key, anc_nid) {
-                if let Some(&cached) = self.chain_clips.get(&(rk, sm_id, aid)) {
-                    base = cached;
-                    break;
-                }
+            if let (Some(rk), Some(aid)) = (root_key, anc_nid)
+                && let Some(&cached) = self.chain_clips.get(&(rk, sm_id, aid))
+            {
+                base = cached;
+                break;
             }
             if super::super::intersection_root::body_propagates_overflow_to_viewport(
                 scope, global, anc,
@@ -708,10 +708,8 @@ impl IoPassCache {
             if let Some((ax0, ay0, ax1, ay1)) = acc {
                 acc = Some((ax0.max(cx0), ay0.max(cy0), ax1.min(cx1), ay1.min(cy1)));
             }
-            if !terminated {
-                if let (Some(rk), Some(aid)) = (root_key, anc_nid_opt) {
-                    self.chain_clips.insert((rk, sm_id, aid), acc);
-                }
+            if !terminated && let (Some(rk), Some(aid)) = (root_key, anc_nid_opt) {
+                self.chain_clips.insert((rk, sm_id, aid), acc);
             }
         }
         acc

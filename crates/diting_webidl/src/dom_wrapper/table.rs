@@ -8,8 +8,8 @@ use std::rc::Rc;
 
 use v8::Local;
 
-use super::{html_tag_pair, istr, HTML_TAG_FORM, HTML_TAG_SELECT, KNOWN_HTML_TAGS};
-use crate::dom_direct::{with_dom_tree_ref, DirectDom};
+use super::{HTML_TAG_FORM, HTML_TAG_SELECT, KNOWN_HTML_TAGS, html_tag_pair, istr};
+use crate::dom_direct::{DirectDom, with_dom_tree_ref};
 
 /// Dense vector cap (`1 << 20` = 1,048,576 slots). Nodes beyond this slot index
 /// or with negative nids fall back to `overflow: HashMap<i32, WrapperSlot>`.
@@ -1359,10 +1359,10 @@ pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealm
     };
     if mo_pinned.is_none() {
         let tbl = state.dom_wrappers.borrow();
-        if let Ok(mut mo_q) = tbl.deferred_mo_gc.try_borrow_mut() {
-            if !mo_q.is_empty() {
-                pending.extend(mo_q.drain(..));
-            }
+        if let Ok(mut mo_q) = tbl.deferred_mo_gc.try_borrow_mut()
+            && !mo_q.is_empty()
+        {
+            pending.extend(mo_q.drain(..));
         };
     }
     let mut deferred_mo: Vec<i32> = Vec::new();

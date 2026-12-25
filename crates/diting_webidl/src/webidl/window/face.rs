@@ -175,10 +175,10 @@ fn sync_attr_form_faces(
     {
         let len = prop_u32(scope, list, "length").unwrap_or(0);
         for i in 0..len {
-            if let Some(el) = idx_obj(scope, list, i) {
-                if is_face(scope, el) {
-                    sync_face_form_one(scope, global, el);
-                }
+            if let Some(el) = idx_obj(scope, list, i)
+                && is_face(scope, el)
+            {
+                sync_face_form_one(scope, global, el);
             }
         }
     }
@@ -213,10 +213,10 @@ pub(crate) fn sync_face_after_dom_mutation(
         if let Some(doc) = prop_obj(scope, global, "document") {
             sync_attr_form_faces(scope, global, doc);
         }
-        if let Some(root) = call_method(scope, node, "getRootNode", &[]).and_then(as_obj) {
-            if get_prop(scope, root, "querySelectorAll").is_some_and(|v| v.is_function()) {
-                sync_attr_form_faces(scope, global, root);
-            }
+        if let Some(root) = call_method(scope, node, "getRootNode", &[]).and_then(as_obj)
+            && get_prop(scope, root, "querySelectorAll").is_some_and(|v| v.is_function())
+        {
+            sync_attr_form_faces(scope, global, root);
         }
     }
     if saw_legend {
@@ -259,12 +259,11 @@ pub(crate) fn sync_face_after_attr(
         }
     } else if attr_name.eq_ignore_ascii_case("id") {
         let ln = prop_str_lossy(scope, el, "localName").unwrap_or_default();
-        if ln == "form" {
-            if let Some(root) = call_method(scope, el, "getRootNode", &[]).and_then(as_obj) {
-                if get_prop(scope, root, "querySelectorAll").is_some_and(|v| v.is_function()) {
-                    sync_attr_form_faces(scope, global, root);
-                }
-            }
+        if ln == "form"
+            && let Some(root) = call_method(scope, el, "getRootNode", &[]).and_then(as_obj)
+            && get_prop(scope, root, "querySelectorAll").is_some_and(|v| v.is_function())
+        {
+            sync_attr_form_faces(scope, global, root);
         }
     }
 }
@@ -284,14 +283,14 @@ pub(crate) fn face_append_form_data(
     }
     if let Some(fd_arr) = prop_arr(scope, el, "_faceFdEntries") {
         for i in 0..fd_arr.length() {
-            if let Some(pair) = idx_arr(scope, fd_arr, i) {
-                if let (Some(k), Some(v)) = (pair.get_index(scope, 0), pair.get_index(scope, 1)) {
-                    let ks = k
-                        .to_string(scope)
-                        .map(|s| s.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
-                    form_data_push_val(scope, fd_obj, fd_h, ks, v);
-                }
+            if let Some(pair) = idx_arr(scope, fd_arr, i)
+                && let (Some(k), Some(v)) = (pair.get_index(scope, 0), pair.get_index(scope, 1))
+            {
+                let ks = k
+                    .to_string(scope)
+                    .map(|s| s.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                form_data_push_val(scope, fd_obj, fd_h, ks, v);
             }
         }
         return;
@@ -346,13 +345,12 @@ pub(crate) fn face_labels<'s>(
                 let len = prop_u32(scope, lbls, "length").unwrap_or(0);
                 let mut idx = 0u32;
                 for i in 0..len {
-                    if let Some(lbl) = lbls.get_index(scope, i) {
-                        if let Some(ctrl) = call_global(scope, global, "_labeledControl", &[lbl]) {
-                            if ctrl.strict_equals(el.into()) {
-                                out.set_index(scope, idx, lbl);
-                                idx += 1;
-                            }
-                        }
+                    if let Some(lbl) = lbls.get_index(scope, i)
+                        && let Some(ctrl) = call_global(scope, global, "_labeledControl", &[lbl])
+                        && ctrl.strict_equals(el.into())
+                    {
+                        out.set_index(scope, idx, lbl);
+                        idx += 1;
                     }
                 }
             }
@@ -433,26 +431,26 @@ pub(crate) fn adopt_node_impl<'s>(
     }
     if let Some(p) = prop_obj(scope, no, "parentNode") {
         let _ = call_method(scope, p, "removeChild", &[n_v]);
-    } else if let Some(od_obj) = old_doc.and_then(as_obj) {
-        if get_prop(scope, od_obj, "documentElement").is_some_and(|de| de.strict_equals(n_v)) {
-            let _ = call_method(scope, od_obj, "removeChild", &[n_v]);
-        }
+    } else if let Some(od_obj) = old_doc.and_then(as_obj)
+        && get_prop(scope, od_obj, "documentElement").is_some_and(|de| de.strict_equals(n_v))
+    {
+        let _ = call_method(scope, od_obj, "removeChild", &[n_v]);
     }
-    if let Some(old_d) = old_doc {
-        if !old_d.strict_equals(new_doc.into()) {
-            for el in nodes {
-                let nid = crate::dom_wrapper::dom_node_nid(scope, el)
-                    .map(f64::from)
-                    .unwrap_or(-1.0) as i64;
-                if nid >= 0
-                    && ce_get(scope, global, nid).0
-                    && get_prop(scope, el, "adoptedCallback").is_some_and(|v| v.is_function())
-                {
-                    v8::tc_scope!(let tc, scope);
-                    let _ = call_method(tc, el, "adoptedCallback", &[old_d, new_doc.into()]);
-                    if tc.has_caught() {
-                        tc.reset();
-                    }
+    if let Some(old_d) = old_doc
+        && !old_d.strict_equals(new_doc.into())
+    {
+        for el in nodes {
+            let nid = crate::dom_wrapper::dom_node_nid(scope, el)
+                .map(f64::from)
+                .unwrap_or(-1.0) as i64;
+            if nid >= 0
+                && ce_get(scope, global, nid).0
+                && get_prop(scope, el, "adoptedCallback").is_some_and(|v| v.is_function())
+            {
+                v8::tc_scope!(let tc, scope);
+                let _ = call_method(tc, el, "adoptedCallback", &[old_d, new_doc.into()]);
+                if tc.has_caught() {
+                    tc.reset();
                 }
             }
         }

@@ -5,10 +5,10 @@
 pub(crate) mod ext;
 
 use super::trusted_types::{
-    check_element_attribute_tt, check_iframe_tt_sink, find_owner_iframe_csp, get_crypto_nonce_slot,
+    PRIV_SCRIPT_TAINTED, PRIV_SCRIPT_TEXT, PRIV_SVG_SCRIPT_HREF, check_element_attribute_tt,
+    check_iframe_tt_sink, find_owner_iframe_csp, get_crypto_nonce_slot,
     get_trusted_type_compliant_string, get_trusted_type_compliant_string_ex, is_script_element,
     is_skip_attr_tt_check, priv_key, set_crypto_nonce_slot, tt_sink_flags, with_skip_attr_tt_check,
-    PRIV_SCRIPT_TAINTED, PRIV_SCRIPT_TEXT, PRIV_SVG_SCRIPT_HREF,
 };
 use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::core::v8_helpers::rv_opt;
@@ -19,7 +19,7 @@ use crate::webidl::core::v8_util::{
 use crate::webidl::dom::domcore_node::nid_val;
 use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::{
-    alloc_patch_slot, make_native_fn, read_patch_slot, RawCb,
+    RawCb, alloc_patch_slot, make_native_fn, read_patch_slot,
 };
 use crate::webidl::html::html_insert::{read_tt_kind, read_tt_val_v8_str};
 use crate::webidl::worker::worker_core::call_method;
@@ -307,12 +307,11 @@ webidl_cb!(fn cb_tt_fn_ctor_wrap(scope, args, mut rv) {
     for i in 0..argc {
         let a = args.get(i);
         let is_ts = as_obj(a).is_some_and(|o| read_tt_kind(scope, o) == Some(1));
-        if is_ts {
-            if let Some(o) = as_obj(a) {
+        if is_ts
+            && let Some(o) = as_obj(a) {
                 call_args.push(read_tt_val_v8_str(scope, o).into());
                 continue;
             }
-        }
         all_trusted = false;
         call_args.push(a);
     }
@@ -361,8 +360,8 @@ webidl_cb!(fn cb_tt_fn_ctor_wrap(scope, args, mut rv) {
                     .and_then(|o| o.get_prototype(s))
                     .zip(get_prop(s, orig.into(), "prototype"))
                     .is_some_and(|(a, b)| a.strict_equals(b));
-            if is_plain_target && out_v.is_function() {
-                if let Some(fn_src) = out_v.to_string(s).map(|v| v.to_rust_string_lossy(s)) {
+            if is_plain_target && out_v.is_function()
+                && let Some(fn_src) = out_v.to_string(s).map(|v| v.to_rust_string_lossy(s)) {
                     let wrapped = format!("({fn_src})");
                     v8::tc_scope!(let tc, s);
                     if let (Some(code_v), Some(name_v)) = (
@@ -383,20 +382,17 @@ webidl_cb!(fn cb_tt_fn_ctor_wrap(scope, args, mut rv) {
                             false,
                             Some(opts_v8),
                         );
-                        if let Some(sc) = v8::Script::compile(tc, code_v, Some(&origin)) {
-                            if let Some(rebuilt) = sc.run(tc) {
-                                if !tc.has_caught() && rebuilt.is_function() {
+                        if let Some(sc) = v8::Script::compile(tc, code_v, Some(&origin))
+                            && let Some(rebuilt) = sc.run(tc)
+                                && !tc.has_caught() && rebuilt.is_function() {
                                     rv.set(rebuilt);
                                     return;
                                 }
-                            }
-                        }
                     }
                     if tc.has_caught() {
                         tc.reset();
                     }
                 }
-            }
         }
         rv_opt(&mut rv, out);
     };
@@ -455,8 +451,8 @@ webidl_cb!(fn cb_nonce_get_wrap(scope, args, mut rv) -> Option<()> {
         rv.set(orig_v);
         return None;
     }
-    if let Some(nid_i) = nid_val(scope, this).int32_value(scope) {
-        if let Some(raw_s) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+    if let Some(nid_i) = nid_val(scope, this).int32_value(scope)
+        && let Some(raw_s) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
             h.hidden_nonce(nid_i)
                 .filter(|s| !s.is_empty())
                 .or_else(|| h.get_attribute(nid_i, "nonce").filter(|s| !s.is_empty()))
@@ -468,7 +464,6 @@ webidl_cb!(fn cb_nonce_get_wrap(scope, args, mut rv) -> Option<()> {
             rv.set(raw);
             return None;
         }
-    }
     rv.set(orig_v);
 });
 
@@ -490,9 +485,9 @@ webidl_cb!(fn cb_clone_node_nonce_wrap(scope, args, mut rv) -> Option<()> {
     if let Some(cloned_obj) = as_obj(cloned) {
         if let Some(n) = get_crypto_nonce_slot(scope, this) {
             set_crypto_nonce_slot(scope, cloned_obj, n.into());
-        } else if prop_i32(scope, this, "nodeType") == Some(1) {
-            if let Some(nid_i) = nid_val(scope, this).int32_value(scope) {
-                if let Some(raw_s) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+        } else if prop_i32(scope, this, "nodeType") == Some(1)
+            && let Some(nid_i) = nid_val(scope, this).int32_value(scope)
+                && let Some(raw_s) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
                     h.hidden_nonce(nid_i)
                         .filter(|s| !s.is_empty())
                         .or_else(|| h.get_attribute(nid_i, "nonce").filter(|s| !s.is_empty()))
@@ -502,8 +497,6 @@ webidl_cb!(fn cb_clone_node_nonce_wrap(scope, args, mut rv) -> Option<()> {
                     let raw: Local<v8::Value> = v8_str(scope, &raw_s).into();
                     set_crypto_nonce_slot(scope, cloned_obj, raw);
                 }
-            }
-        }
     }
     rv.set(cloned);
 });
@@ -687,10 +680,10 @@ pub(crate) fn wrap_function_ctor_family_in_context(
     use_patch_slots: bool,
 ) {
     let mut targets: Vec<(Option<&str>, Local<v8::Function>, Local<v8::Object>)> = Vec::new();
-    if let Some(fctor) = prop_fn(scope, global, "Function") {
-        if let Some(fproto) = prop_obj(scope, fctor.into(), "prototype") {
-            targets.push((Some("Function"), fctor, fproto));
-        }
+    if let Some(fctor) = prop_fn(scope, global, "Function")
+        && let Some(fproto) = prop_obj(scope, fctor.into(), "prototype")
+    {
+        targets.push((Some("Function"), fctor, fproto));
     }
     for expr in [
         "(async function(){})",
@@ -735,10 +728,10 @@ pub(crate) fn wrap_function_ctor_family_in_context(
         };
         wrapped.set_name(name_v);
         let wobj: Local<v8::Object> = wrapped.into();
-        if global_key.is_none() {
-            if let Some(wf) = wrapped_function_ctor {
-                let _ = wobj.set_prototype(scope, wf.into());
-            }
+        if global_key.is_none()
+            && let Some(wf) = wrapped_function_ctor
+        {
+            let _ = wobj.set_prototype(scope, wf.into());
         }
         let pk = v8_str(scope, "prototype");
         let _ = wobj.define_own_property(
@@ -1028,41 +1021,41 @@ pub fn install_trusted_types_sinks(
         });
     }
 
-    if let Some(sw_ctor) = prop_fn(scope, global, "SharedWorker") {
-        if let Some(sw_proto) = prop_obj(scope, sw_ctor.into(), "prototype") {
-            let slot = alloc_patch_slot(scope, global, sw_ctor.into());
-            let name_v = v8_str(scope, "SharedWorker");
-            let tmpl = v8::FunctionTemplate::builder_raw(cb_tt_shared_worker_wrap)
-                .data(slot)
-                .length(1)
-                .build(scope);
-            tmpl.set_class_name(name_v);
-            if let Some(wrapped) = tmpl.get_function(scope) {
-                wrapped.set_name(name_v);
-                let wobj: Local<v8::Object> = wrapped.into();
-                let pk = v8_str(scope, "prototype");
-                let _ = wobj.define_own_property(
-                    scope,
-                    pk.into(),
-                    sw_proto.into(),
-                    PropertyAttribute::READ_ONLY
-                        | PropertyAttribute::DONT_ENUM
-                        | PropertyAttribute::DONT_DELETE,
-                );
-                let ck = v8_str(scope, "constructor");
-                let _ = sw_proto.define_own_property(
-                    scope,
-                    ck.into(),
-                    wobj.into(),
-                    PropertyAttribute::DONT_ENUM,
-                );
-                let _ = global.define_own_property(
-                    scope,
-                    name_v.into(),
-                    wobj.into(),
-                    PropertyAttribute::DONT_ENUM,
-                );
-            }
+    if let Some(sw_ctor) = prop_fn(scope, global, "SharedWorker")
+        && let Some(sw_proto) = prop_obj(scope, sw_ctor.into(), "prototype")
+    {
+        let slot = alloc_patch_slot(scope, global, sw_ctor.into());
+        let name_v = v8_str(scope, "SharedWorker");
+        let tmpl = v8::FunctionTemplate::builder_raw(cb_tt_shared_worker_wrap)
+            .data(slot)
+            .length(1)
+            .build(scope);
+        tmpl.set_class_name(name_v);
+        if let Some(wrapped) = tmpl.get_function(scope) {
+            wrapped.set_name(name_v);
+            let wobj: Local<v8::Object> = wrapped.into();
+            let pk = v8_str(scope, "prototype");
+            let _ = wobj.define_own_property(
+                scope,
+                pk.into(),
+                sw_proto.into(),
+                PropertyAttribute::READ_ONLY
+                    | PropertyAttribute::DONT_ENUM
+                    | PropertyAttribute::DONT_DELETE,
+            );
+            let ck = v8_str(scope, "constructor");
+            let _ = sw_proto.define_own_property(
+                scope,
+                ck.into(),
+                wobj.into(),
+                PropertyAttribute::DONT_ENUM,
+            );
+            let _ = global.define_own_property(
+                scope,
+                name_v.into(),
+                wobj.into(),
+                PropertyAttribute::DONT_ENUM,
+            );
         }
     }
 

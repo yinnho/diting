@@ -3,11 +3,11 @@
 //! `manifestId` validation, and document-level caching invalidated by
 //! `<link rel~=manifest>` `href`/`rel` mutations.
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::params::optional_string;
-use super::{ok, page_of, page_of_mut, Failure, Out, SharedHub};
-use crate::session::{send_command, SessionCommand};
+use super::{Failure, Out, SharedHub, ok, page_of, page_of_mut};
+use crate::session::{SessionCommand, send_command};
 
 #[derive(Clone, Debug)]
 pub(super) struct CachedManifest {
@@ -127,17 +127,18 @@ pub(super) async fn handle_get_app_manifest(
     // Check document-level manifest cache.
     {
         let guard = hub.lock().await;
-        if let Ok(page) = page_of(&guard, session) {
-            if let Some(ref cached) = page.manifest_cache {
-                if cached.loader == loader && cached.href == href && cached.rev == rev {
-                    validate_manifest_id(&cached.response, expected_manifest_id.as_deref())?;
-                    return Ok(Out::from_frames(vec![ok(
-                        id,
-                        Some(session),
-                        cached.response.clone(),
-                    )]));
-                }
-            }
+        if let Ok(page) = page_of(&guard, session)
+            && let Some(ref cached) = page.manifest_cache
+            && cached.loader == loader
+            && cached.href == href
+            && cached.rev == rev
+        {
+            validate_manifest_id(&cached.response, expected_manifest_id.as_deref())?;
+            return Ok(Out::from_frames(vec![ok(
+                id,
+                Some(session),
+                cached.response.clone(),
+            )]));
         }
     }
 

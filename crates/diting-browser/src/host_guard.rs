@@ -17,7 +17,7 @@
 //! so the layer covers them too. `DITING_ALLOW_ANY_HOST=1` disables it.
 
 use axum::extract::Request;
-use axum::http::{header, StatusCode};
+use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
@@ -132,12 +132,11 @@ pub fn check(
         },
         None => None,
     };
-    if loopback_bind {
-        if let Some(h) = &host {
-            if !is_loopback_host(h) {
-                return Err("Host header is not a loopback name (DNS rebinding guard)");
-            }
-        }
+    if loopback_bind
+        && let Some(h) = &host
+        && !is_loopback_host(h)
+    {
+        return Err("Host header is not a loopback name (DNS rebinding guard)");
     }
     if let Some(o) = origin {
         let Some(oh) = origin_host(o) else {
@@ -351,12 +350,14 @@ mod tests {
         let lan = Some("192.168.1.5:8089");
         assert!(check(false, lan, Some("http://192.168.1.5:8089")).is_ok());
         assert!(check(false, lan, Some("http://evil.com")).is_err());
-        assert!(check(
-            false,
-            Some("rebind.evil.com:8089"),
-            Some("http://rebind.evil.com:8089")
-        )
-        .is_err());
+        assert!(
+            check(
+                false,
+                Some("rebind.evil.com:8089"),
+                Some("http://rebind.evil.com:8089")
+            )
+            .is_err()
+        );
         // WebSocket upgrades must require exact host+port match when Origin is present.
         assert!(check_ws_origin(Some("127.0.0.1:8089"), None).is_ok());
         assert!(check_ws_origin(Some("127.0.0.1:8089"), Some("http://127.0.0.1:8089")).is_ok());
@@ -366,7 +367,7 @@ mod tests {
 
     #[tokio::test]
     async fn guard_rejects_malformed_and_duplicate_host_headers() {
-        use axum::{body::Body, routing::get, Router};
+        use axum::{Router, body::Body, routing::get};
         use tower::ServiceExt as _;
 
         let app =
@@ -400,9 +401,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn round57_host_guard_blocks_non_http_origins_userinfo_malformed_host_and_duplicate_origin(
-    ) {
-        use axum::{body::Body, routing::get, Router};
+    async fn round57_host_guard_blocks_non_http_origins_userinfo_malformed_host_and_duplicate_origin()
+     {
+        use axum::{Router, body::Body, routing::get};
         use tower::ServiceExt as _;
 
         // Non-HTTP(S) schemes, userinfo, and path suffixes in Origin must be rejected.
@@ -465,7 +466,7 @@ mod tests {
 
     #[tokio::test]
     async fn round62_sec_fetch_site_blocks_cross_site_loopback_csrf() {
-        use axum::{body::Body, routing::get, Router};
+        use axum::{Router, body::Body, routing::get};
         use tower::ServiceExt;
 
         assert!(check_sec_fetch_site(true, Some("cross-site")).is_err());

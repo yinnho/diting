@@ -5,7 +5,7 @@
 
 use crate::style_memo::last_stats;
 use crate::{compute_styles_gated, compute_styles_timed};
-use diting_css::{parse_stylesheet_full, CssMediaType, CssTransition, KeyframesMap, ParsedRule};
+use diting_css::{CssMediaType, CssTransition, KeyframesMap, ParsedRule, parse_stylesheet_full};
 use diting_dom::tree::{Attribute, DomTree, NodeData, NodeId};
 use diting_dom::tree_sink::parse_html;
 use diting_html5ever::ns;
@@ -645,9 +645,11 @@ fn style_memo_bench() {
     let mut timings = Vec::new();
     for memo_on in [false, true] {
         if memo_on {
-            std::env::remove_var("DITING_STYLE_MEMO");
+            // SAFETY: serialized test-only process env mutation.
+            unsafe { std::env::remove_var("DITING_STYLE_MEMO") };
         } else {
-            std::env::set_var("DITING_STYLE_MEMO", "0");
+            // SAFETY: serialized test-only process env mutation.
+            unsafe { std::env::set_var("DITING_STYLE_MEMO", "0") };
         }
         run();
         let t = std::time::Instant::now();
@@ -666,7 +668,8 @@ fn style_memo_bench() {
         }
         timings.push(t.elapsed() / passes as u32);
     }
-    std::env::remove_var("DITING_STYLE_MEMO");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_STYLE_MEMO") };
     eprintln!(
         "[style-memo-bench] elements={n} rules={} per-pass: full={:?} memo={:?} ({:.1}x)",
         rules.len(),

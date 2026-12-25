@@ -416,13 +416,12 @@ pub(super) fn dispatch_lifecycle_event_in(
             .and_then(|k| global.get(tc, k.into()))
             .and_then(|v| v.try_cast::<v8::Object>().ok()),
     };
-    if let (Some(t_obj), Some(dk)) = (target_obj, v8::String::new(tc, "dispatchEvent")) {
-        if let Some(df) = t_obj
+    if let (Some(t_obj), Some(dk)) = (target_obj, v8::String::new(tc, "dispatchEvent"))
+        && let Some(df) = t_obj
             .get(tc, dk.into())
             .and_then(|v| v.try_cast::<v8::Function>().ok())
-        {
-            let _ = df.call(tc, t_obj.into(), &[ev.into()]);
-        }
+    {
+        let _ = df.call(tc, t_obj.into(), &[ev.into()]);
     }
     if tc.has_caught() && !tc.has_terminated() {
         tc.reset();
@@ -432,13 +431,12 @@ pub(super) fn dispatch_lifecycle_event_in(
 pub(super) fn call_global_void_in(scope: &mut v8::PinScope<'_, '_>, fn_name: &str) {
     v8::tc_scope!(let tc, scope);
     let global = tc.get_current_context().global(tc);
-    if let Some(k) = v8::String::new(tc, fn_name) {
-        if let Some(f) = global
+    if let Some(k) = v8::String::new(tc, fn_name)
+        && let Some(f) = global
             .get(tc, k.into())
             .and_then(|v| v.try_cast::<v8::Function>().ok())
-        {
-            let _ = f.call(tc, global.into(), &[]);
-        }
+    {
+        let _ = f.call(tc, global.into(), &[]);
     }
     if tc.has_caught() && !tc.has_terminated() {
         tc.reset();

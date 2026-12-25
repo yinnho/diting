@@ -139,26 +139,26 @@ fn wrap_iframe_fn_native_inner<'s>(
         .and_then(as_obj)
         {
             let vk = v8_str(scope, "value");
-            if pd.has(scope, vk.into()).unwrap_or(false) {
-                if let Some(pval) = get_prop(scope, pd, "value") {
-                    let writable = prop_bool(scope, pd, "writable");
-                    let attrs = if !writable {
-                        PropertyAttribute::DONT_ENUM
-                            | PropertyAttribute::DONT_DELETE
-                            | PropertyAttribute::READ_ONLY
-                    } else {
-                        PropertyAttribute::DONT_ENUM | PropertyAttribute::DONT_DELETE
-                    };
-                    v8::tc_scope!(let tc, scope);
-                    let ok = s
-                        .define_own_property(tc, pk.into(), pval, attrs)
-                        .unwrap_or(false);
-                    if tc.has_caught() {
-                        tc.reset();
-                    }
-                    if !ok {
-                        set_prop(tc, s.into(), "prototype", pval);
-                    }
+            if pd.has(scope, vk.into()).unwrap_or(false)
+                && let Some(pval) = get_prop(scope, pd, "value")
+            {
+                let writable = prop_bool(scope, pd, "writable");
+                let attrs = if !writable {
+                    PropertyAttribute::DONT_ENUM
+                        | PropertyAttribute::DONT_DELETE
+                        | PropertyAttribute::READ_ONLY
+                } else {
+                    PropertyAttribute::DONT_ENUM | PropertyAttribute::DONT_DELETE
+                };
+                v8::tc_scope!(let tc, scope);
+                let ok = s
+                    .define_own_property(tc, pk.into(), pval, attrs)
+                    .unwrap_or(false);
+                if tc.has_caught() {
+                    tc.reset();
+                }
+                if !ok {
+                    set_prop(tc, s.into(), "prototype", pval);
                 }
             }
         }
@@ -183,18 +183,18 @@ fn wrap_iframe_fn_native_inner<'s>(
         .and_then(as_obj)
         {
             let vk = v8_str(scope, "value");
-            if desc.has(scope, vk.into()).unwrap_or(false) {
-                if let Some(val) = get_prop(scope, desc, "value") {
-                    v8::tc_scope!(let tc, scope);
-                    let _ = shadow.define_own_property(
-                        tc,
-                        k.into(),
-                        val,
-                        PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
-                    );
-                    if tc.has_caught() {
-                        tc.reset();
-                    }
+            if desc.has(scope, vk.into()).unwrap_or(false)
+                && let Some(val) = get_prop(scope, desc, "value")
+            {
+                v8::tc_scope!(let tc, scope);
+                let _ = shadow.define_own_property(
+                    tc,
+                    k.into(),
+                    val,
+                    PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
+                );
+                if tc.has_caught() {
+                    tc.reset();
                 }
             }
         }
@@ -224,14 +224,12 @@ fn wrap_iframe_fn_native_inner<'s>(
             )
             .and_then(as_obj)
             {
-                if wrap_static_fns {
-                    if let Some(fv) = get_prop(scope, d, "value").and_then(as_fn) {
-                        if let Some(wf) =
-                            wrap_iframe_fn_native_inner(scope, host_global, fv, win, false)
-                        {
-                            set_prop(scope, d, "value", wf);
-                        }
-                    }
+                if wrap_static_fns
+                    && let Some(fv) = get_prop(scope, d, "value").and_then(as_fn)
+                    && let Some(wf) =
+                        wrap_iframe_fn_native_inner(scope, host_global, fv, win, false)
+                {
+                    set_prop(scope, d, "value", wf);
                 }
                 v8::tc_scope!(let tc, scope);
                 let _ = call_method(
@@ -399,99 +397,96 @@ pub(crate) fn install_iframe_globals_native(
             .and_then(|c| get_prop(scope, c, "prototype"))
             .and_then(as_obj),
         prop_obj(scope, host_global, "HTMLElement").and_then(|c| get_prop(scope, c, "prototype")),
-    ) {
-        if let Some(child_proto) =
-            call_method(scope, obj_ctor, "create", &[host_html_proto]).and_then(as_obj)
+    ) && let Some(child_proto) =
+        call_method(scope, obj_ctor, "create", &[host_html_proto]).and_then(as_obj)
+    {
+        if let Some(tkeys) =
+            call_method(scope, reflect, "ownKeys", &[host_tpl_proto.into()]).and_then(as_arr)
         {
-            if let Some(tkeys) =
-                call_method(scope, reflect, "ownKeys", &[host_tpl_proto.into()]).and_then(as_arr)
-            {
-                for i in 0..tkeys.length() {
-                    let Some(tk) = tkeys.get_index(scope, i) else {
-                        continue;
-                    };
-                    if tk.is_string() && tk.to_rust_string_lossy(scope) == "constructor" {
-                        continue;
-                    }
-                    if let Some(td) = call_method(
-                        scope,
+            for i in 0..tkeys.length() {
+                let Some(tk) = tkeys.get_index(scope, i) else {
+                    continue;
+                };
+                if tk.is_string() && tk.to_rust_string_lossy(scope) == "constructor" {
+                    continue;
+                }
+                if let Some(td) = call_method(
+                    scope,
+                    obj_ctor,
+                    "getOwnPropertyDescriptor",
+                    &[host_tpl_proto.into(), tk],
+                )
+                .filter(|v| v.is_object())
+                {
+                    v8::tc_scope!(let tc, scope);
+                    let _ = call_method(
+                        tc,
                         obj_ctor,
-                        "getOwnPropertyDescriptor",
-                        &[host_tpl_proto.into(), tk],
-                    )
-                    .filter(|v| v.is_object())
-                    {
+                        "defineProperty",
+                        &[child_proto.into(), tk, td],
+                    );
+                    if tc.has_caught() {
+                        tc.reset();
+                    }
+                }
+            }
+        }
+        let child_ctor = mk_ctor(scope, cb_illegal_ctor, "HTMLTemplateElement", 0, undef);
+        {
+            v8::tc_scope!(let tc, scope);
+            let ik = v8_str(tc, "_isChildRealmCtor");
+            let _ = child_ctor.define_own_property(
+                tc,
+                ik.into(),
+                tr.into(),
+                PropertyAttribute::READ_ONLY
+                    | PropertyAttribute::DONT_ENUM
+                    | PropertyAttribute::DONT_DELETE,
+            );
+            let ck = v8_str(tc, "constructor");
+            let _ = child_proto.define_own_property(
+                tc,
+                ck.into(),
+                child_ctor.into(),
+                PropertyAttribute::DONT_ENUM,
+            );
+            let pk = v8_str(tc, "prototype");
+            let _ = child_ctor.define_own_property(
+                tc,
+                pk.into(),
+                child_proto.into(),
+                PropertyAttribute::READ_ONLY
+                    | PropertyAttribute::DONT_ENUM
+                    | PropertyAttribute::DONT_DELETE,
+            );
+            let wk = v8_str(tc, "HTMLTemplateElement");
+            let _ = win.define_own_property(
+                tc,
+                wk.into(),
+                child_ctor.into(),
+                PropertyAttribute::DONT_ENUM,
+            );
+            if tc.has_caught() {
+                tc.reset();
+            }
+        }
+        if let Some(root) =
+            prop_obj(scope, win, "document").and_then(|d| prop_obj(scope, d, "_root"))
+            && prop_fn(scope, root, "querySelectorAll").is_some()
+        {
+            let sel = v8_str(scope, "template");
+            if let Some(tpls) =
+                call_method(scope, root, "querySelectorAll", &[sel.into()]).and_then(as_obj)
+            {
+                let len = get_prop(scope, tpls, "length")
+                    .and_then(|v| v.uint32_value(scope))
+                    .unwrap_or(0);
+                for i in 0..len {
+                    if let Some(el) = tpls.get_index(scope, i).and_then(as_obj) {
                         v8::tc_scope!(let tc, scope);
-                        let _ = call_method(
-                            tc,
-                            obj_ctor,
-                            "defineProperty",
-                            &[child_proto.into(), tk, td],
-                        );
+                        let _ = el.set_prototype(tc, child_proto.into());
                         if tc.has_caught() {
                             tc.reset();
-                        }
-                    }
-                }
-            }
-            let child_ctor = mk_ctor(scope, cb_illegal_ctor, "HTMLTemplateElement", 0, undef);
-            {
-                v8::tc_scope!(let tc, scope);
-                let ik = v8_str(tc, "_isChildRealmCtor");
-                let _ = child_ctor.define_own_property(
-                    tc,
-                    ik.into(),
-                    tr.into(),
-                    PropertyAttribute::READ_ONLY
-                        | PropertyAttribute::DONT_ENUM
-                        | PropertyAttribute::DONT_DELETE,
-                );
-                let ck = v8_str(tc, "constructor");
-                let _ = child_proto.define_own_property(
-                    tc,
-                    ck.into(),
-                    child_ctor.into(),
-                    PropertyAttribute::DONT_ENUM,
-                );
-                let pk = v8_str(tc, "prototype");
-                let _ = child_ctor.define_own_property(
-                    tc,
-                    pk.into(),
-                    child_proto.into(),
-                    PropertyAttribute::READ_ONLY
-                        | PropertyAttribute::DONT_ENUM
-                        | PropertyAttribute::DONT_DELETE,
-                );
-                let wk = v8_str(tc, "HTMLTemplateElement");
-                let _ = win.define_own_property(
-                    tc,
-                    wk.into(),
-                    child_ctor.into(),
-                    PropertyAttribute::DONT_ENUM,
-                );
-                if tc.has_caught() {
-                    tc.reset();
-                }
-            }
-            if let Some(root) =
-                prop_obj(scope, win, "document").and_then(|d| prop_obj(scope, d, "_root"))
-            {
-                if prop_fn(scope, root, "querySelectorAll").is_some() {
-                    let sel = v8_str(scope, "template");
-                    if let Some(tpls) =
-                        call_method(scope, root, "querySelectorAll", &[sel.into()]).and_then(as_obj)
-                    {
-                        let len = get_prop(scope, tpls, "length")
-                            .and_then(|v| v.uint32_value(scope))
-                            .unwrap_or(0);
-                        for i in 0..len {
-                            if let Some(el) = tpls.get_index(scope, i).and_then(as_obj) {
-                                v8::tc_scope!(let tc, scope);
-                                let _ = el.set_prototype(tc, child_proto.into());
-                                if tc.has_caught() {
-                                    tc.reset();
-                                }
-                            }
                         }
                     }
                 }

@@ -138,13 +138,12 @@ webidl_cb!(fn cb_as_signal_abort(scope, global, args) {
     loop {
         if let Some(deps) = prop_arr(scope, cur_src, "_depSignals") {
             for i in 0..deps.length() {
-                if let Some(dep) = idx_obj(scope, deps, i) {
-                    if !prop_bool(scope, dep, "_aborted") {
+                if let Some(dep) = idx_obj(scope, deps, i)
+                    && !prop_bool(scope, dep, "_aborted") {
                         set_prop_bool(scope, dep, "_aborted", true);
                         set_prop(scope, dep, "_reason", reason);
                         deps_to_fire.push(dep);
                     }
-                }
             }
         }
         if scan_idx >= deps_to_fire.len() {
@@ -184,15 +183,14 @@ fn new_realm_dom_exception<'s>(
     msg: &str,
     name: &str,
 ) -> Local<'s, v8::Value> {
-    if let Some(rw) = realm_win {
-        if !rw.strict_equals(global.into()) {
-            if let Some(ctor) = prop_fn(scope, rw, "DOMException") {
-                let mv = v8_str(scope, msg);
-                let nv = v8_str(scope, name);
-                if let Some(inst) = ctor.new_instance(scope, &[mv.into(), nv.into()]) {
-                    return inst.into();
-                }
-            }
+    if let Some(rw) = realm_win
+        && !rw.strict_equals(global.into())
+        && let Some(ctor) = prop_fn(scope, rw, "DOMException")
+    {
+        let mv = v8_str(scope, msg);
+        let nv = v8_str(scope, name);
+        if let Some(inst) = ctor.new_instance(scope, &[mv.into(), nv.into()]) {
+            return inst.into();
         }
     }
     new_dom_exception(scope, msg, name)
@@ -263,16 +261,16 @@ fn dispatch_trusted_abort(
     global: Local<'_, v8::Object>,
     target: Local<'_, v8::Object>,
 ) {
-    if let Some(ev_ctor_v) = get_prop(scope, global, "Event") {
-        if let Some(ev_ctor) = as_fn(ev_ctor_v) {
-            let ab = v8_str(scope, "abort");
-            if let Some(ev) = ev_ctor.new_instance(scope, &[ab.into()]) {
-                if let Some(st) = crate::native::event::state_of(scope, ev) {
-                    let tr = v8::Boolean::new(scope, true);
-                    let _ = st.set_index(scope, crate::native::event::S_TRUSTED, tr.into());
-                }
-                let _ = call_method(scope, target, "dispatchEvent", &[ev.into()]);
+    if let Some(ev_ctor_v) = get_prop(scope, global, "Event")
+        && let Some(ev_ctor) = as_fn(ev_ctor_v)
+    {
+        let ab = v8_str(scope, "abort");
+        if let Some(ev) = ev_ctor.new_instance(scope, &[ab.into()]) {
+            if let Some(st) = crate::native::event::state_of(scope, ev) {
+                let tr = v8::Boolean::new(scope, true);
+                let _ = st.set_index(scope, crate::native::event::S_TRUSTED, tr.into());
             }
+            let _ = call_method(scope, target, "dispatchEvent", &[ev.into()]);
         }
     }
 }
@@ -364,13 +362,12 @@ webidl_cb!(fn cb_as_static_timeout(scope, global, args, mut rv) {
                 let global = scope.get_current_context().global(scope);
                 if let Some(arr) = as_arr(args.data()) {
                     let rw = idx_obj(scope, arr, 1);
-                    if let Some(w) = rw {
-                        if !w.strict_equals(global.into())
+                    if let Some(w) = rw
+                        && !w.strict_equals(global.into())
                             && !crate::webidl::iframe::iframe_proxy::is_iframe_win_live(scope, w)
                         {
                             return;
                         }
-                    }
                     if let Some(ac) = idx_obj(scope, arr, 0) {
                         let err = new_realm_dom_exception(
                             scope,
@@ -396,8 +393,8 @@ webidl_cb!(fn cb_as_static_timeout(scope, global, args, mut rv) {
 webidl_cb!(fn cb_as_static_any(scope, global, args, mut rv) -> Option<()> {
     let signals_arg = args.get(0);
     let items: Vec<Local<'_, v8::Value>> = if signals_arg.boolean_value(scope) {
-        let v = super::blob_form::collect_iterable(scope, signals_arg)?;
-        v
+
+        super::blob_form::collect_iterable(scope, signals_arg)?
     } else {
         Vec::new()
     };
@@ -460,9 +457,9 @@ webidl_cb!(fn cb_abort_controller_ctor(scope, args, mut rv) {
     if let Some(gate) = read_slot_obj(scope, global, gate_slot) {
         set_prop_bool(scope, gate, "open", true);
     }
-    if let Some(as_ctor_v) = get_prop(scope, global, "AbortSignal") {
-        if let Some(as_ctor) = as_fn(as_ctor_v) {
-            if let Some(sig) = as_ctor.new_instance(scope, &[]) {
+    if let Some(as_ctor_v) = get_prop(scope, global, "AbortSignal")
+        && let Some(as_ctor) = as_fn(as_ctor_v)
+            && let Some(sig) = as_ctor.new_instance(scope, &[]) {
                 if let Some(rw) =
                     crate::webidl::iframe::iframe_win_native::current_realm_win(scope, global)
                 {
@@ -477,8 +474,6 @@ webidl_cb!(fn cb_abort_controller_ctor(scope, args, mut rv) {
                 let slot = crate::webidl::core::runtime_shims::ensure_lift_slot(scope, this);
                 set_prop(scope, slot, "signal", sig.into());
             }
-        }
-    }
     rv.set(this.into());
 });
 

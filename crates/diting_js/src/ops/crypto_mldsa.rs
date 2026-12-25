@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 
 use diting_ops::diting_op;
 
-use super::crypto_keccak::{shake128_sponge, shake256, shake256_sponge, KeccakSponge};
+use super::crypto_keccak::{KeccakSponge, shake128_sponge, shake256, shake256_sponge};
 use super::crypto_secret::crypto_err;
 
 const Q: i64 = 8_380_417;
@@ -124,21 +124,13 @@ fn mod_q(x: i64) -> i32 {
 #[inline]
 fn add_q(a: i32, b: i32) -> i32 {
     let s = a + b;
-    if s >= Q_I32 {
-        s - Q_I32
-    } else {
-        s
-    }
+    if s >= Q_I32 { s - Q_I32 } else { s }
 }
 
 #[inline]
 fn sub_q(a: i32, b: i32) -> i32 {
     let s = a - b;
-    if s < 0 {
-        s + Q_I32
-    } else {
-        s
-    }
+    if s < 0 { s + Q_I32 } else { s }
 }
 
 #[inline]
@@ -149,11 +141,7 @@ fn mul_q(a: i32, b: i32) -> i32 {
 #[inline]
 fn center_q(a: i32) -> i32 {
     let r = mod_q(i64::from(a));
-    if r > (Q_I32 - 1) / 2 {
-        r - Q_I32
-    } else {
-        r
-    }
+    if r > (Q_I32 - 1) / 2 { r - Q_I32 } else { r }
 }
 
 fn ntt(f: &Poly) -> Poly {

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use super::common::setup_runtime;
 use crate::runtime::JsRuntime;
-use crate::security::{has_valid_sri_metadata, verify_subresource_integrity, CspPolicyList};
+use crate::security::{CspPolicyList, has_valid_sri_metadata, verify_subresource_integrity};
 
 struct AllowPrivateNetGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
@@ -22,13 +22,15 @@ impl AllowPrivateNetGuard {
         let _lock = crate::PRIVATE_NET_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
         Self { _lock }
     }
 }
 impl Drop for AllowPrivateNetGuard {
     fn drop(&mut self) {
-        std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
     }
 }
 
@@ -312,7 +314,9 @@ async fn worklet_surfaces_csp_redirects_and_audioworklet_eval_tt() {
     let mut rt_aw_tt = setup_csp_runtime(
         "<html><body></body></html>",
         &base_url,
-        &["script-src 'self' 'unsafe-inline' 'unsafe-eval'; require-trusted-types-for 'script'; connect-src 'self'"],
+        &[
+            "script-src 'self' 'unsafe-inline' 'unsafe-eval'; require-trusted-types-for 'script'; connect-src 'self'",
+        ],
         &[],
         "",
         "",
@@ -480,7 +484,9 @@ async fn unified_javascript_url_navigation_csp_and_tt() {
     let mut rt_uh = setup_csp_runtime(
         "<html><body></body></html>",
         "https://app.example/",
-        &["script-src 'unsafe-hashes' 'sha256-l0Wxf12cHMZT6UQ2zsQ7AcFSb6Y198d37Ki8zWITecM=' 'sha256-N5bidCKdNO1nSPa1G7MdL6S7Y7MKZ7UMIS/40JBMSe4='"],
+        &[
+            "script-src 'unsafe-hashes' 'sha256-l0Wxf12cHMZT6UQ2zsQ7AcFSb6Y198d37Ki8zWITecM=' 'sha256-N5bidCKdNO1nSPa1G7MdL6S7Y7MKZ7UMIS/40JBMSe4='",
+        ],
         &[],
         "",
         "",
@@ -724,8 +730,8 @@ async fn frame_ancestors_reports_and_sri_base64_polish() {
     let _net_guard = AllowPrivateNetGuard::acquire();
 
     // 1. SRI malformed base64 skip + CORS gate metadata helper
-    use base64::engine::general_purpose::STANDARD;
     use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
     use sha2::{Digest, Sha256};
     let body = b"console.log(1);";
     let good_hash = format!("sha256-{}", STANDARD.encode(Sha256::digest(body)));
@@ -1002,9 +1008,11 @@ fn phase10c_csp3_trailing_dot_source_file_query_and_blob_self() {
     let blob_doc = Url::parse("blob:https://example.test:8443/uuid-1234").unwrap();
     let same_target = Url::parse("https://example.test:8443/ok.js").unwrap();
     let cross_target = Url::parse("https://evil.test/bad.js").unwrap();
-    assert!(b_csp
-        .check_policy_violations(Some(&blob_doc), "script-elem", &same_target)
-        .is_empty());
+    assert!(
+        b_csp
+            .check_policy_violations(Some(&blob_doc), "script-elem", &same_target)
+            .is_empty()
+    );
     let bvs = b_csp.check_policy_violations(Some(&blob_doc), "script-elem", &cross_target);
     assert_eq!(bvs.len(), 1);
     assert_eq!(bvs[0].effective_directive, "script-src-elem");
@@ -1013,9 +1021,9 @@ fn phase10c_csp3_trailing_dot_source_file_query_and_blob_self() {
 
 #[test]
 fn phase11c_csp3_prefetch_url_eval_hashes_subsumption_and_sri_policy() {
-    use crate::security::{sri_extra, subsumption, CspPolicyList, HashAlgo, ViolationCtx};
-    use base64::engine::general_purpose::{STANDARD, URL_SAFE};
+    use crate::security::{CspPolicyList, HashAlgo, ViolationCtx, sri_extra, subsumption};
     use base64::Engine as _;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE};
     use url::Url;
 
     let doc = Url::parse("https://app.example/page.html").unwrap();
@@ -1026,18 +1034,24 @@ fn phase11c_csp3_prefetch_url_eval_hashes_subsumption_and_sri_policy() {
     //    `prefetch-src` is ignored.
     let mut pf_no_def = CspPolicyList::default();
     pf_no_def.add_header_value("script-src 'none'");
-    assert!(pf_no_def
-        .check_prefetch_and_record(ViolationCtx::simple(Some(&doc), doc.as_str(), ""), &other));
+    assert!(
+        pf_no_def
+            .check_prefetch_and_record(ViolationCtx::simple(Some(&doc), doc.as_str(), ""), &other)
+    );
 
     let mut pf_any = CspPolicyList::default();
     pf_any.add_header_value("default-src 'none'; img-src https://cdn.example");
-    assert!(pf_any
-        .check_prefetch_and_record(ViolationCtx::simple(Some(&doc), doc.as_str(), ""), &other));
+    assert!(
+        pf_any
+            .check_prefetch_and_record(ViolationCtx::simple(Some(&doc), doc.as_str(), ""), &other)
+    );
 
     let mut pf_blk = CspPolicyList::default();
     pf_blk.add_header_value("default-src 'none'; prefetch-src https://cdn.example");
-    assert!(!pf_blk
-        .check_prefetch_and_record(ViolationCtx::simple(Some(&doc), doc.as_str(), ""), &other));
+    assert!(
+        !pf_blk
+            .check_prefetch_and_record(ViolationCtx::simple(Some(&doc), doc.as_str(), ""), &other)
+    );
 
     // 2. CSP3 `url-sha256` allow/block + `url_hash` & `eval_hash` on queued violations
     let url_b64url = URL_SAFE.encode(HashAlgo::Sha256.digest(script_u.as_str().as_bytes()));

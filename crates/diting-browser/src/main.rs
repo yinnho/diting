@@ -1,9 +1,9 @@
 use axum::{
+    Router,
     extract::{Json, Query},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{delete, get, post},
-    Router,
 };
 use serde::{Deserialize, Serialize};
 

@@ -8,8 +8,8 @@ use diting::diting_net::{CookieJar, HttpCache};
 // Re-exported here so product call sites (`crate::config::…`) are unchanged;
 // single implementation lives in diting::env_knobs.
 pub use diting::env_knobs::{
-    app_data_dir, ephemeral, js_stack_mb, proxy_from_env, resolve_proxy, should_auto_proxy,
-    standard_proxy_env, ProxySource,
+    ProxySource, app_data_dir, ephemeral, js_stack_mb, proxy_from_env, resolve_proxy,
+    should_auto_proxy, standard_proxy_env,
 };
 // Test-only re-export (parity with the pre-split `#[cfg(test)]` visibility):
 // product tests hold the lock when flipping DITING_EPHEMERAL.

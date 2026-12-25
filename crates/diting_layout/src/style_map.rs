@@ -5,14 +5,14 @@
 //! names the taffy style vocabulary and the text measure it asks for sizes.
 
 use diting_css::{
-    explicit_track_line_names, grid_layout_tracks, AlignContentMode, AlignMode, ComputedStyle,
-    Display as CssDisplay, FlexDirection as CssFlexDirection, FlexWrapMode, GridTrack, JustifyMode,
-    LaidTrack, MathNode, PositionMode, TextAlign,
+    AlignContentMode, AlignMode, ComputedStyle, Display as CssDisplay,
+    FlexDirection as CssFlexDirection, FlexWrapMode, GridTrack, JustifyMode, LaidTrack, MathNode,
+    PositionMode, TextAlign, explicit_track_line_names, grid_layout_tracks,
 };
 use diting_taffy::prelude::{
-    auto, fit_content, fr, length, line, minmax, percent, span, AlignContent, AlignItems,
-    AvailableSpace, Dimension, Display, FlexDirection, FlexWrap, JustifyContent, LengthPercentage,
-    LengthPercentageAuto, Position, Size, Style, TaffyAuto,
+    AlignContent, AlignItems, AvailableSpace, Dimension, Display, FlexDirection, FlexWrap,
+    JustifyContent, LengthPercentage, LengthPercentageAuto, Position, Size, Style, TaffyAuto, auto,
+    fit_content, fr, length, line, minmax, percent, span,
 };
 use diting_taffy::style::{
     GridAutoFlow, GridPlacement, GridTemplateComponent, GridTemplateRepetition, RepetitionCount,
@@ -21,7 +21,7 @@ use diting_taffy::style::{
 
 use crate::flow_tree::FlowTree as TaffyTree;
 use crate::text::FontBook;
-use crate::text_run::{leaf_descent, measure_text_leaf, run_tokens, shift_pad, TextLeaf};
+use crate::text_run::{TextLeaf, leaf_descent, measure_text_leaf, run_tokens, shift_pad};
 
 /// Map a CSS `Length` into taffy `LengthPercentage` (unset/keywords → `0`).
 pub(crate) fn lp_zero(v: Option<diting_css::Length>) -> LengthPercentage {
@@ -442,13 +442,13 @@ pub(crate) fn to_taffy_style(style: &ComputedStyle, pct_h_resolves: bool) -> Sty
     };
     if display == CssDisplay::Grid {
         if auto_repeat(style.grid_cols_specified.as_deref()) {
-            if let Some(css) = &style.grid_cols_specified {
-                if let Some(parts) = grid_layout_tracks(css) {
-                    s.grid_template_columns = parts_to_taffy(parts);
-                    // Taffy reads a repeat's own line names only while walking
-                    // one outer name set per template component.
-                    s.grid_template_column_names = vec![Vec::new(); s.grid_template_columns.len()];
-                }
+            if let Some(css) = &style.grid_cols_specified
+                && let Some(parts) = grid_layout_tracks(css)
+            {
+                s.grid_template_columns = parts_to_taffy(parts);
+                // Taffy reads a repeat's own line names only while walking
+                // one outer name set per template component.
+                s.grid_template_column_names = vec![Vec::new(); s.grid_template_columns.len()];
             }
         } else if let Some(cols) = &style.grid_template_columns {
             s.grid_template_columns = cols.iter().map(|t| to_grid_track(*t)).collect();
@@ -459,11 +459,11 @@ pub(crate) fn to_taffy_style(style: &ComputedStyle, pct_h_resolves: bool) -> Sty
             );
         }
         if auto_repeat(style.grid_rows_specified.as_deref()) {
-            if let Some(css) = &style.grid_rows_specified {
-                if let Some(parts) = grid_layout_tracks(css) {
-                    s.grid_template_rows = parts_to_taffy(parts);
-                    s.grid_template_row_names = vec![Vec::new(); s.grid_template_rows.len()];
-                }
+            if let Some(css) = &style.grid_rows_specified
+                && let Some(parts) = grid_layout_tracks(css)
+            {
+                s.grid_template_rows = parts_to_taffy(parts);
+                s.grid_template_row_names = vec![Vec::new(); s.grid_template_rows.len()];
             }
         } else if let Some(rows) = &style.grid_template_rows {
             s.grid_template_rows = rows.iter().map(|t| to_grid_track(*t)).collect();
@@ -473,10 +473,10 @@ pub(crate) fn to_taffy_style(style: &ComputedStyle, pct_h_resolves: bool) -> Sty
                 rows.len(),
             );
         }
-        if let Some(matrix) = &style.grid_template_areas {
-            if let Some(areas) = template_areas_from_matrix(matrix) {
-                s.grid_template_areas = Some(areas);
-            }
+        if let Some(matrix) = &style.grid_template_areas
+            && let Some(areas) = template_areas_from_matrix(matrix)
+        {
+            s.grid_template_areas = Some(areas);
         }
     }
     // Named-area placement: `grid-area: <name>` expands to the area's
@@ -558,28 +558,24 @@ pub(crate) fn to_taffy_style(style: &ComputedStyle, pct_h_resolves: bool) -> Sty
         width: lpa_clamp(style.max_width, extra_x),
         height: lpa_clamp(style.max_height, extra_y),
     };
-    if let Some(ar) = style.aspect_ratio {
-        if ar.is_finite() && ar > 0.0 {
-            s.aspect_ratio = Some(ar);
-            // CSS Sizing 4 §5.2: a definite width + aspect-ratio on a box with
-            // non-visible overflow (min-height: auto is 0) makes the block size
-            // definite so percentage-height descendants resolve against it.
-            if style.clips_descendants()
-                && matches!(style.height, None | Some(diting_css::Length::Auto))
-            {
-                if let Some(diting_css::Length::Px(w)) = style.width {
-                    let derived_h = if border_box {
-                        w / ar
-                    } else {
-                        w / ar
-                            + side_px(style.padding.top)
-                            + side_px(style.padding.bottom)
-                            + bt
-                            + bb
-                    };
-                    s.size.height = Dimension::length(derived_h);
-                }
-            }
+    if let Some(ar) = style.aspect_ratio
+        && ar.is_finite()
+        && ar > 0.0
+    {
+        s.aspect_ratio = Some(ar);
+        // CSS Sizing 4 §5.2: a definite width + aspect-ratio on a box with
+        // non-visible overflow (min-height: auto is 0) makes the block size
+        // definite so percentage-height descendants resolve against it.
+        if style.clips_descendants()
+            && matches!(style.height, None | Some(diting_css::Length::Auto))
+            && let Some(diting_css::Length::Px(w)) = style.width
+        {
+            let derived_h = if border_box {
+                w / ar
+            } else {
+                w / ar + side_px(style.padding.top) + side_px(style.padding.bottom) + bt + bb
+            };
+            s.size.height = Dimension::length(derived_h);
         }
     }
     // CSS 2.1 §9.4.1 / §8.3.1 & CSS Flexbox §4.5: non-visible overflow
@@ -833,17 +829,17 @@ fn grid_line(v: &Option<String>) -> GridPlacement<String> {
         return GridPlacement::Auto;
     }
     if let Some(rest) = v.strip_prefix("span ") {
-        if let Ok(n) = rest.parse::<u32>() {
-            if n > 0 {
-                return span(n.min(MAX_GRID_LINE as u32) as u16);
-            }
+        if let Ok(n) = rest.parse::<u32>()
+            && n > 0
+        {
+            return span(n.min(MAX_GRID_LINE as u32) as u16);
         }
         return GridPlacement::NamedSpan(rest.to_string(), 1);
     }
-    if let Ok(n) = v.parse::<i32>() {
-        if n != 0 {
-            return line(n.clamp(-MAX_GRID_LINE, MAX_GRID_LINE) as i16);
-        }
+    if let Ok(n) = v.parse::<i32>()
+        && n != 0
+    {
+        return line(n.clamp(-MAX_GRID_LINE, MAX_GRID_LINE) as i16);
     }
     GridPlacement::NamedLine(v.clone(), 1)
 }

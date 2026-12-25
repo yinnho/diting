@@ -54,7 +54,8 @@ async fn xhr_send_bypasses_page_fetch_wrapper() {
 #[tokio::test(flavor = "current_thread")]
 async fn sync_xhr_get_populates_status_and_body_inline() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -101,7 +102,8 @@ async fn sync_xhr_get_populates_status_and_body_inline() {
         )
         .await
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     assert_eq!(
         result.value.unwrap(),
@@ -128,7 +130,8 @@ async fn sync_xhr_get_populates_status_and_body_inline() {
 #[tokio::test(flavor = "current_thread")]
 async fn async_xhr_timeout_fires_events_on_hung_transport() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     // Accept the TCP connection but never write a byte — the request
     // hangs until the engine's 30s read timeout, which the 400ms
@@ -176,7 +179,8 @@ async fn async_xhr_timeout_fires_events_on_hung_transport() {
         )
         .await
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     let v = result.value.unwrap();
     assert_eq!(
@@ -205,7 +209,8 @@ async fn async_xhr_timeout_fires_events_on_hung_transport() {
 #[tokio::test(flavor = "current_thread")]
 async fn async_xhr_network_error_delivers_rs4_to_property_handlers_once() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     // Bind then drop: nothing listens, so the fetch rejects fast with a
     // connection error and the XHR walks the catch path.
@@ -237,7 +242,8 @@ async fn async_xhr_network_error_delivers_rs4_to_property_handlers_once() {
             )
             .await
             .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     let v = result.value.unwrap();
     assert_eq!(
@@ -271,7 +277,8 @@ async fn async_xhr_abort_fires_contract_and_resets_state() {
     // abort() lands. A bare never-accepting listener errors too fast in
     // some stacks to be a reliable in-flight fixture.
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
     let port = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port_now = l.local_addr().unwrap().port();
@@ -341,7 +348,8 @@ async fn async_xhr_abort_fires_contract_and_resets_state() {
     let status = v.get("status").and_then(|x| x.as_i64()).unwrap_or(-1);
     assert_eq!(rs, 0, "abort must reset readyState to 0 (UNSENT), got {rs}");
     assert_eq!(status, 0, "abort must zero status, got {status}");
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 }
 
 /// Reentrancy (the other half of moli's series): a NEW request issued
@@ -357,7 +365,8 @@ async fn async_xhr_abort_fires_contract_and_resets_state() {
 async fn async_xhr_reentrant_send_from_abort_handler_completes() {
     // Echo-ish server: any request gets an immediate 200.
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
     let port = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port_now = l.local_addr().unwrap().port();
@@ -429,14 +438,16 @@ async fn async_xhr_reentrant_send_from_abort_handler_completes() {
     );
     assert_eq!(v.get("body").and_then(|b| b.as_str()), Some("ok"), "{log}");
     assert_eq!(v.get("status").and_then(|x| x.as_i64()), Some(200), "{log}");
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 }
 
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "current_thread")]
 async fn async_xhr_client_blocked_fires_error_not_abort() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     let port = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -466,7 +477,8 @@ async fn async_xhr_client_blocked_fires_error_not_abort() {
             )
             .await
             .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     let v = result.value.unwrap();
     assert_eq!(
@@ -483,7 +495,8 @@ async fn async_xhr_client_blocked_fires_error_not_abort() {
 #[tokio::test(flavor = "current_thread")]
 async fn async_xhr_timeout_delivers_rs4_to_property_handlers() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -521,7 +534,8 @@ async fn async_xhr_timeout_delivers_rs4_to_property_handlers() {
             )
             .await
             .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     let v = result.value.unwrap();
     assert_eq!(
@@ -567,7 +581,8 @@ async fn sync_xhr_with_timeout_throws_invalid_access() {
 #[tokio::test(flavor = "current_thread")]
 async fn sync_xhr_post_body_roundtrip() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -626,7 +641,8 @@ async fn sync_xhr_post_body_roundtrip() {
         )
         .await
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     assert_eq!(
         result.value.unwrap(),
@@ -644,7 +660,8 @@ async fn sync_xhr_post_body_roundtrip() {
 #[tokio::test(flavor = "current_thread")]
 async fn sync_xhr_dead_endpoint_throws_network_error() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -669,7 +686,8 @@ async fn sync_xhr_dead_endpoint_throws_network_error() {
             )
             .await
             .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     // Chrome ground truth (headless, 2026-10-11): sync XHR network error
     // throws NetworkError, readyState already 4, status 0, empty body.
@@ -874,7 +892,8 @@ async fn xhr_async_data_url_fires_load() {
 #[tokio::test(flavor = "current_thread")]
 async fn xhr_binary_response_types_roundtrip_bytes() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -916,7 +935,8 @@ async fn xhr_binary_response_types_roundtrip_bytes() {
             true,
             true,
         ).await.unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     let png_magic = [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
     assert_eq!(
@@ -938,7 +958,8 @@ async fn xhr_binary_response_types_roundtrip_bytes() {
 #[tokio::test(flavor = "current_thread")]
 async fn xhr_open_normalizes_method_case() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -984,7 +1005,8 @@ async fn xhr_open_normalizes_method_case() {
         )
         .await
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     assert_eq!(result.value.unwrap(), serde_json::json!([200, 200, 200]));
     // What the wire actually saw: standard tokens uppercased, custom as-is.

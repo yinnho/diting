@@ -5,13 +5,13 @@
 use diting_cssparser::ToCss;
 use diting_html5ever::ns;
 use diting_selectors::matching::{
-    matches_selector_list, MatchingContext, MatchingForInvalidation, MatchingMode,
-    NeedsSelectorFlags,
+    MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags,
+    matches_selector_list,
 };
 use diting_selectors::parser::ParseRelative;
 use diting_selectors::{Element as _, SelectorList};
 
-use super::{parse_selector, DitingSelector, DomElement, StrictSelectorParser};
+use super::{DitingSelector, DomElement, StrictSelectorParser, parse_selector};
 use crate::tree::{DomTree, Node, NodeData, NodeId};
 
 /// Chrome's `:focus-visible` text-entry family: `<textarea>`, text-like `<input>`,
@@ -198,13 +198,12 @@ fn first_strong_rtl_subtree(tree: &DomTree, root: NodeId) -> Option<bool> {
                     {
                         return Visit::Skip;
                     }
-                    if let Some(d) = n.get_attribute("dir") {
-                        if d.eq_ignore_ascii_case("ltr")
+                    if let Some(d) = n.get_attribute("dir")
+                        && (d.eq_ignore_ascii_case("ltr")
                             || d.eq_ignore_ascii_case("rtl")
-                            || d.eq_ignore_ascii_case("auto")
-                        {
-                            return Visit::Skip;
-                        }
+                            || d.eq_ignore_ascii_case("auto"))
+                    {
+                        return Visit::Skip;
                     }
                     Visit::Descend(n.first_child)
                 }
@@ -865,24 +864,25 @@ fn rewrite_host_has_compound(comp: &str, changed: &mut bool, rec_depth: usize) -
             {
                 i += 1;
             }
-            if i < bytes.len() && bytes[i] == b'(' {
-                if let Some(close) = find_matching_paren(&comp[i + 1..]) {
-                    let head = &comp[start..i];
-                    let inner = &comp[i + 1..i + 1 + close];
-                    let hlow = head.to_ascii_lowercase();
-                    if rec_depth + 1 < MAX_HOST_HAS_REWRITE_DEPTH
-                        && matches!(hlow.as_str(), ":not" | ":is" | ":where")
-                        && inner.to_ascii_lowercase().contains(":host")
-                        && inner.to_ascii_lowercase().contains(":has(")
-                    {
-                        let rw = rewrite_host_has_list(inner, changed, rec_depth + 1);
-                        simples.push(format!("{head}({rw})"));
-                    } else {
-                        simples.push(comp[start..i + 1 + close + 1].to_string());
-                    }
-                    i = i + 1 + close + 1;
-                    continue;
+            if i < bytes.len()
+                && bytes[i] == b'('
+                && let Some(close) = find_matching_paren(&comp[i + 1..])
+            {
+                let head = &comp[start..i];
+                let inner = &comp[i + 1..i + 1 + close];
+                let hlow = head.to_ascii_lowercase();
+                if rec_depth + 1 < MAX_HOST_HAS_REWRITE_DEPTH
+                    && matches!(hlow.as_str(), ":not" | ":is" | ":where")
+                    && inner.to_ascii_lowercase().contains(":host")
+                    && inner.to_ascii_lowercase().contains(":has(")
+                {
+                    let rw = rewrite_host_has_list(inner, changed, rec_depth + 1);
+                    simples.push(format!("{head}({rw})"));
+                } else {
+                    simples.push(comp[start..i + 1 + close + 1].to_string());
                 }
+                i = i + 1 + close + 1;
+                continue;
             }
             simples.push(comp[start..i].to_string());
             continue;
@@ -1424,11 +1424,7 @@ fn eval_input_range_state(el: &DomElement<'_>) -> Option<bool> {
                 if ty == "range" {
                     let lo = min.unwrap_or(0.0);
                     let hi = max.unwrap_or(100.0);
-                    if hi < lo {
-                        lo
-                    } else {
-                        lo + (hi - lo) / 2.0
-                    }
+                    if hi < lo { lo } else { lo + (hi - lo) / 2.0 }
                 } else {
                     return None;
                 }

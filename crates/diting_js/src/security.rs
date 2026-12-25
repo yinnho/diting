@@ -11,12 +11,12 @@ pub mod subsumption;
 
 use std::collections::HashMap;
 
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use url::Url;
 
 pub use sri_extra::{
-    check_corp_headers, check_x_frame_options, has_valid_sri_metadata, is_valid_tt_policy_name,
-    strip_url_for_report, verify_subresource_integrity, HashAlgo,
+    HashAlgo, check_corp_headers, check_x_frame_options, has_valid_sri_metadata,
+    is_valid_tt_policy_name, strip_url_for_report, verify_subresource_integrity,
 };
 use sri_extra::{
     decode_hash_base64, default_port_for_scheme, has_invalid_directive_bytes, is_valid_scheme,
@@ -113,43 +113,42 @@ fn parse_source_expr(raw: &str) -> Option<SourceExpr> {
             return Some(SourceExpr::StrictDynamic);
         }
         // `default-src` / `script-src` / `style-src` check (omitting verbose comments for line budget).
-        if let Some(rest) = inner.get(6..) {
-            if inner[..6].eq_ignore_ascii_case("nonce-") && !rest.is_empty() {
-                return Some(SourceExpr::Nonce(rest.to_string()));
-            }
+        if let Some(rest) = inner.get(6..)
+            && inner[..6].eq_ignore_ascii_case("nonce-")
+            && !rest.is_empty()
+        {
+            return Some(SourceExpr::Nonce(rest.to_string()));
         }
-        if let Some(rest) = inner.get(7..) {
-            if inner[..7].eq_ignore_ascii_case("report-") {
-                if let Some(algo) = HashAlgo::from_prefix(rest) {
-                    return Some(SourceExpr::ReportHash(algo));
-                }
-            }
+        if let Some(rest) = inner.get(7..)
+            && inner[..7].eq_ignore_ascii_case("report-")
+            && let Some(algo) = HashAlgo::from_prefix(rest)
+        {
+            return Some(SourceExpr::ReportHash(algo));
         }
-        if let Some(rest) = inner.get(4..) {
-            if inner[..4].eq_ignore_ascii_case("url-") {
-                if let Some((alg_str, b64_part)) = rest.split_once('-') {
-                    if let Some(algo) = HashAlgo::from_prefix(alg_str) {
-                        if let Some(bytes) = decode_hash_base64(b64_part) {
-                            return Some(SourceExpr::UrlHash(algo, bytes));
-                        }
-                    }
-                }
-                return None;
+        if let Some(rest) = inner.get(4..)
+            && inner[..4].eq_ignore_ascii_case("url-")
+        {
+            if let Some((alg_str, b64_part)) = rest.split_once('-')
+                && let Some(algo) = HashAlgo::from_prefix(alg_str)
+                && let Some(bytes) = decode_hash_base64(b64_part)
+            {
+                return Some(SourceExpr::UrlHash(algo, bytes));
             }
+            return None;
         }
         if let Some((alg_str, b64_part)) = inner.split_once('-') {
             if alg_str.eq_ignore_ascii_case("ed25519") {
-                if let Some(bytes) = decode_hash_base64(b64_part) {
-                    if let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) {
-                        return Some(SourceExpr::Ed25519Key(arr));
-                    }
+                if let Some(bytes) = decode_hash_base64(b64_part)
+                    && let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice())
+                {
+                    return Some(SourceExpr::Ed25519Key(arr));
                 }
                 return None;
             }
-            if let Some(algo) = HashAlgo::from_prefix(alg_str) {
-                if let Some(bytes) = decode_hash_base64(b64_part) {
-                    return Some(SourceExpr::Hash(algo, bytes));
-                }
+            if let Some(algo) = HashAlgo::from_prefix(alg_str)
+                && let Some(bytes) = decode_hash_base64(b64_part)
+            {
+                return Some(SourceExpr::Hash(algo, bytes));
             }
         }
         return None;
@@ -370,18 +369,17 @@ fn source_matches_url(
             if !port_ok {
                 return false;
             }
-            if !is_redirect {
-                if let Some(p) = path {
-                    if !p.is_empty() {
-                        let tp = target.path();
-                        if p.ends_with('/') {
-                            if !tp.starts_with(p.as_str()) {
-                                return false;
-                            }
-                        } else if tp != p.as_str() {
-                            return false;
-                        }
+            if !is_redirect
+                && let Some(p) = path
+                && !p.is_empty()
+            {
+                let tp = target.path();
+                if p.ends_with('/') {
+                    if !tp.starts_with(p.as_str()) {
+                        return false;
                     }
+                } else if tp != p.as_str() {
+                    return false;
                 }
             }
             true
@@ -517,22 +515,20 @@ fn directive_allows_external(
     if kind != ExternalKind::Other && directive_allows_external_integrity(sources, integrity) {
         return true;
     }
-    if kind == ExternalKind::DynamicScript && target_url.scheme() == "data" {
-        if let Some(b64) = target_url
+    if kind == ExternalKind::DynamicScript
+        && target_url.scheme() == "data"
+        && let Some(b64) = target_url
             .as_str()
             .strip_prefix("data:text/javascript;base64,")
-        {
-            if let Ok(decoded) = STANDARD.decode(b64) {
-                if sources.iter().any(|s| match s {
-                    SourceExpr::Hash(algo, expected) => {
-                        algo.digest(&decoded).as_slice() == expected.as_slice()
-                    }
-                    _ => false,
-                }) {
-                    return true;
-                }
+        && let Ok(decoded) = STANDARD.decode(b64)
+        && sources.iter().any(|s| match s {
+            SourceExpr::Hash(algo, expected) => {
+                algo.digest(&decoded).as_slice() == expected.as_slice()
             }
-        }
+            _ => false,
+        })
+    {
+        return true;
     }
     // CSP3 url-hash: when a parseable `'url-sha*'` source is present in a script directive,
     // host/scheme allowlists are ignored and only matching url-hashes (or nonce/integrity) allow.
@@ -541,18 +537,18 @@ fn directive_allows_external(
             .iter()
             .any(|s| matches!(s, SourceExpr::UrlHash(_, _)));
     if has_url_hash {
-        if matches!(target_url.scheme(), "http" | "https") {
-            if let Some(raw_s) = raw_url_string {
-                let hash_s = raw_s.split('#').next().unwrap_or(raw_s);
-                let matched = sources.iter().any(|s| match s {
-                    SourceExpr::UrlHash(algo, expected) => {
-                        algo.digest(hash_s.as_bytes()).as_slice() == expected.as_slice()
-                    }
-                    _ => false,
-                });
-                if matched {
-                    return true;
+        if matches!(target_url.scheme(), "http" | "https")
+            && let Some(raw_s) = raw_url_string
+        {
+            let hash_s = raw_s.split('#').next().unwrap_or(raw_s);
+            let matched = sources.iter().any(|s| match s {
+                SourceExpr::UrlHash(algo, expected) => {
+                    algo.digest(hash_s.as_bytes()).as_slice() == expected.as_slice()
                 }
+                _ => false,
+            });
+            if matched {
+                return true;
             }
         }
         if sources

@@ -14,7 +14,7 @@ use serialize::{join_bg_pos_layers, normalize_css_prop_name, serialize_css_props
 
 use v8::{self, Local};
 
-use crate::arena::{get_arena_handle, set_arena_handle, ArenaHandle};
+use crate::arena::{ArenaHandle, get_arena_handle, set_arena_handle};
 use crate::realm_state::{ensure_realm_from_scope, realm_from_scope};
 
 use super::css_rules_keyframes::{
@@ -144,17 +144,19 @@ impl CssDeclState {
 
     fn effective_longhand(&self, k: &str) -> Option<(&str, bool)> {
         if let Some((idx, e)) = self.entries.iter().enumerate().find(|(_, e)| e.0 == k) {
-            if let Some((all_i, all_v, all_imp)) = self.all_fallback() {
-                if !is_all_excluded_prop(k) && idx < all_i && (!e.2 || all_imp) {
-                    return Some((all_v, all_imp));
-                }
+            if let Some((all_i, all_v, all_imp)) = self.all_fallback()
+                && !is_all_excluded_prop(k)
+                && idx < all_i
+                && (!e.2 || all_imp)
+            {
+                return Some((all_v, all_imp));
             }
             return Some((e.1.as_str(), e.2));
         }
-        if !is_all_excluded_prop(k) {
-            if let Some((_, all_v, all_imp)) = self.all_fallback() {
-                return Some((all_v, all_imp));
-            }
+        if !is_all_excluded_prop(k)
+            && let Some((_, all_v, all_imp)) = self.all_fallback()
+        {
+            return Some((all_v, all_imp));
         }
         None
     }
@@ -475,17 +477,17 @@ impl CssDeclState {
                         self.remove(lh);
                     }
                 }
-                if self.set_one_slot(&k_str, &canon_v, is_important, true, true) {
-                    if let Some(b) = base_url.filter(|b| !b.is_empty()) {
-                        if canon_v
-                            .as_bytes()
-                            .windows(4)
-                            .any(|w| w.eq_ignore_ascii_case(b"url("))
-                        {
-                            self.url_bases.insert(k_str.clone(), b.to_string());
-                        } else {
-                            self.url_bases.remove(&k_str);
-                        }
+                if self.set_one_slot(&k_str, &canon_v, is_important, true, true)
+                    && let Some(b) = base_url.filter(|b| !b.is_empty())
+                {
+                    if canon_v
+                        .as_bytes()
+                        .windows(4)
+                        .any(|w| w.eq_ignore_ascii_case(b"url("))
+                    {
+                        self.url_bases.insert(k_str.clone(), b.to_string());
+                    } else {
+                        self.url_bases.remove(&k_str);
                     }
                 }
             }
@@ -554,83 +556,87 @@ impl CssDeclState {
         if let Some(v) = self.get(k_str).filter(|v| !v.is_empty()) {
             return v.to_string();
         }
-        if k_str == "overflow" {
-            if let (Some((xs, px)), Some((ys, py))) = (
+        if k_str == "overflow"
+            && let (Some((xs, px)), Some((ys, py))) = (
                 self.effective_longhand("overflow-x"),
                 self.effective_longhand("overflow-y"),
-            ) {
-                if px == py && !xs.is_empty() && !ys.is_empty() {
-                    return if xs == ys {
-                        xs.to_string()
-                    } else {
-                        format!("{xs} {ys}")
-                    };
-                }
-            }
+            )
+            && px == py
+            && !xs.is_empty()
+            && !ys.is_empty()
+        {
+            return if xs == ys {
+                xs.to_string()
+            } else {
+                format!("{xs} {ys}")
+            };
         }
         if k_str == "background-position" {
             if let (Some((xs, px)), Some((ys, py))) = (
                 self.effective_longhand("background-position-x"),
                 self.effective_longhand("background-position-y"),
-            ) {
-                if px == py && !xs.is_empty() && !ys.is_empty() {
-                    let any_wide = is_css_wide_keyword(xs) || is_css_wide_keyword(ys);
-                    if !any_wide || xs == ys {
-                        return join_bg_pos_layers(xs, ys);
-                    }
-                    return String::new();
+            ) && px == py
+                && !xs.is_empty()
+                && !ys.is_empty()
+            {
+                let any_wide = is_css_wide_keyword(xs) || is_css_wide_keyword(ys);
+                if !any_wide || xs == ys {
+                    return join_bg_pos_layers(xs, ys);
                 }
+                return String::new();
             }
-            if let Some(bgs) = self.get("background") {
-                if let Some((bx, by)) = helpers::extract_bg_shorthand_position(bgs) {
-                    return join_bg_pos_layers(&bx, &by);
-                }
+            if let Some(bgs) = self.get("background")
+                && let Some((bx, by)) = helpers::extract_bg_shorthand_position(bgs)
+            {
+                return join_bg_pos_layers(&bx, &by);
             }
             return String::new();
         }
         if k_str == "background-position-x" || k_str == "background-position-y" {
-            if let Some(bgs) = self.get("background") {
-                if let Some((bx, by)) = helpers::extract_bg_shorthand_position(bgs) {
-                    return if k_str == "background-position-x" {
-                        bx
-                    } else {
-                        by
-                    };
-                }
+            if let Some(bgs) = self.get("background")
+                && let Some((bx, by)) = helpers::extract_bg_shorthand_position(bgs)
+            {
+                return if k_str == "background-position-x" {
+                    bx
+                } else {
+                    by
+                };
             }
             if let Some((v, _)) = self.effective_longhand(k_str) {
                 return v.to_string();
             }
             return String::new();
         }
-        if k_str == "flex" {
-            if let (Some((gs, pg)), Some((ss, ps)), Some((bs, pb))) = (
+        if k_str == "flex"
+            && let (Some((gs, pg)), Some((ss, ps)), Some((bs, pb))) = (
                 self.effective_longhand("flex-grow"),
                 self.effective_longhand("flex-shrink"),
                 self.effective_longhand("flex-basis"),
-            ) {
-                if pg == ps && pg == pb && !gs.is_empty() && !ss.is_empty() && !bs.is_empty() {
-                    let any_wide = is_css_wide_keyword(gs)
-                        || is_css_wide_keyword(ss)
-                        || is_css_wide_keyword(bs);
-                    if any_wide {
-                        return if gs == ss && ss == bs {
-                            gs.to_string()
-                        } else {
-                            String::new()
-                        };
-                    }
-                    return format!("{gs} {ss} {bs}");
-                }
+            )
+            && pg == ps
+            && pg == pb
+            && !gs.is_empty()
+            && !ss.is_empty()
+            && !bs.is_empty()
+        {
+            let any_wide =
+                is_css_wide_keyword(gs) || is_css_wide_keyword(ss) || is_css_wide_keyword(bs);
+            if any_wide {
+                return if gs == ss && ss == bs {
+                    gs.to_string()
+                } else {
+                    String::new()
+                };
             }
+            return format!("{gs} {ss} {bs}");
         }
         if let Some(val) =
             serialize::reconstruct_compound_shorthand(k_str, |lh| self.effective_longhand(lh))
         {
             return val;
         }
-        if let Some(lhs) = shorthand_longhands(k_str) {
-            if !matches!(
+        if let Some(lhs) = shorthand_longhands(k_str)
+            && !matches!(
                 k_str,
                 "overflow"
                     | "flex"
@@ -642,45 +648,45 @@ impl CssDeclState {
                     | "border-left"
                     | "outline"
                     | "list-style"
-            ) {
-                let mut vals: Vec<&str> = Vec::with_capacity(lhs.len());
-                let mut p0: Option<bool> = None;
-                for &lh in lhs {
-                    let Some((s, p)) = self.effective_longhand(lh).filter(|(s, _)| !s.is_empty())
-                    else {
-                        return String::new();
-                    };
-                    if let Some(first_p) = p0 {
-                        if p != first_p {
-                            return String::new();
-                        }
-                    } else {
-                        p0 = Some(p);
-                    }
-                    vals.push(s);
-                }
-                let any_wide = vals.iter().any(|v| is_css_wide_keyword(v));
-                if any_wide && !vals.iter().all(|v| v == &vals[0]) {
+            )
+        {
+            let mut vals: Vec<&str> = Vec::with_capacity(lhs.len());
+            let mut p0: Option<bool> = None;
+            for &lh in lhs {
+                let Some((s, p)) = self.effective_longhand(lh).filter(|(s, _)| !s.is_empty())
+                else {
                     return String::new();
+                };
+                if let Some(first_p) = p0 {
+                    if p != first_p {
+                        return String::new();
+                    }
+                } else {
+                    p0 = Some(p);
                 }
-                return reconstruct_box_shorthand(&vals);
+                vals.push(s);
             }
+            let any_wide = vals.iter().any(|v| is_css_wide_keyword(v));
+            if any_wide && !vals.iter().all(|v| v == &vals[0]) {
+                return String::new();
+            }
+            return reconstruct_box_shorthand(&vals);
         }
-        if !is_all_excluded_prop(k_str) {
-            if let Some((_, all_v, _)) = self.all_fallback() {
-                if k_str == "font" {
-                    let any_font_override = self
-                        .entries
-                        .iter()
-                        .any(|(ek, _, _)| ek.starts_with("font-") || ek == "line-height");
-                    return if any_font_override {
-                        String::new()
-                    } else {
-                        all_v.to_string()
-                    };
-                }
-                return all_v.to_string();
+        if !is_all_excluded_prop(k_str)
+            && let Some((_, all_v, _)) = self.all_fallback()
+        {
+            if k_str == "font" {
+                let any_font_override = self
+                    .entries
+                    .iter()
+                    .any(|(ek, _, _)| ek.starts_with("font-") || ek == "line-height");
+                return if any_font_override {
+                    String::new()
+                } else {
+                    all_v.to_string()
+                };
             }
+            return all_v.to_string();
         }
         String::new()
     }
@@ -785,43 +791,41 @@ pub(crate) fn css_decl_pull(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8
     };
     let pk_last = decl_priv(scope, PRIV_DECL_LAST);
     let last_v = raw.get_private(scope, pk_last);
-    if let Some((nid, _)) = crate::dom_wrapper::dom_node_nid_and_brand(scope, owner) {
-        if nid >= 0 {
-            if let Some(attr_opt) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
-                h.get_attribute_ns(nid, "", "style")
-            }) {
-                let unchanged = match (&attr_opt, last_v) {
-                    (None, None) => true,
-                    (None, Some(lv)) => lv.is_null_or_undefined(),
-                    (Some(cur), Some(lv)) if lv.is_string() => {
-                        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 256];
-                        Local::<v8::String>::try_from(lv)
-                            .ok()
-                            .is_some_and(|ls| ls.to_rust_cow_lossy(scope, &mut buf) == cur.as_str())
-                    }
-                    _ => false,
-                };
-                if unchanged {
-                    return;
-                }
-                let rk = decl_rule_kind(scope, raw);
-                let base_url = super::css_dom::decl_owner_base_uri(scope, owner);
-                let _ = with_decl_state_mut(scope, raw, |st| {
-                    st.parse_css_str(
-                        attr_opt.as_deref().unwrap_or(""),
-                        rk.as_deref(),
-                        false,
-                        base_url.as_deref(),
-                    );
-                });
-                let next_last: Local<v8::Value> = match attr_opt {
-                    Some(s) => v8_str(scope, &s).into(),
-                    None => v8::null(scope).into(),
-                };
-                let _ = raw.set_private(scope, pk_last, next_last);
-                return;
+    if let Some((nid, _)) = crate::dom_wrapper::dom_node_nid_and_brand(scope, owner)
+        && nid >= 0
+        && let Some(attr_opt) =
+            crate::dom_direct::with_dom_tree_ref(scope, |h| h.get_attribute_ns(nid, "", "style"))
+    {
+        let unchanged = match (&attr_opt, last_v) {
+            (None, None) => true,
+            (None, Some(lv)) => lv.is_null_or_undefined(),
+            (Some(cur), Some(lv)) if lv.is_string() => {
+                let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 256];
+                Local::<v8::String>::try_from(lv)
+                    .ok()
+                    .is_some_and(|ls| ls.to_rust_cow_lossy(scope, &mut buf) == cur.as_str())
             }
+            _ => false,
+        };
+        if unchanged {
+            return;
         }
+        let rk = decl_rule_kind(scope, raw);
+        let base_url = super::css_dom::decl_owner_base_uri(scope, owner);
+        let _ = with_decl_state_mut(scope, raw, |st| {
+            st.parse_css_str(
+                attr_opt.as_deref().unwrap_or(""),
+                rk.as_deref(),
+                false,
+                base_url.as_deref(),
+            );
+        });
+        let next_last: Local<v8::Value> = match attr_opt {
+            Some(s) => v8_str(scope, &s).into(),
+            None => v8::null(scope).into(),
+        };
+        let _ = raw.set_private(scope, pk_last, next_last);
+        return;
     }
     let nl = v8::null(scope);
     let sk = v8_str(scope, "style");
@@ -830,10 +834,10 @@ pub(crate) fn css_decl_pull(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8
     else {
         return;
     };
-    if let Some(last) = last_v {
-        if attr.strict_equals(last) {
-            return;
-        }
+    if let Some(last) = last_v
+        && attr.strict_equals(last)
+    {
+        return;
     }
     let rk = decl_rule_kind(scope, raw);
     let base_url = super::css_dom::decl_owner_base_uri(scope, owner);
@@ -862,15 +866,13 @@ fn css_decl_push(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) 
         if let Some(rule) = get_prop(scope, raw, "_parentRule")
             .filter(|v| !v.is_null_or_undefined())
             .and_then(as_obj)
-        {
-            if let Some(sheet) = get_prop(scope, rule, "parentStyleSheet")
+            && let Some(sheet) = get_prop(scope, rule, "parentStyleSheet")
                 .filter(|v| !v.is_null_or_undefined())
                 .and_then(as_obj)
-            {
-                let tr = v8::Boolean::new(scope, true);
-                install_hidden_val(scope, sheet, "_cssomEdited", tr.into());
-                let _ = call_method(scope, sheet, "_cssomChanged", &[]);
-            }
+        {
+            let tr = v8::Boolean::new(scope, true);
+            install_hidden_val(scope, sheet, "_cssomEdited", tr.into());
+            let _ = call_method(scope, sheet, "_cssomChanged", &[]);
         }
         return;
     };
@@ -975,10 +977,10 @@ pub(crate) fn create_decl_raw<'s>(
         let pk_last = decl_priv(scope, PRIV_DECL_LAST);
         let nl: Local<v8::Value> = v8::null(scope).into();
         let _ = raw.set_private(scope, pk_last, nl);
-        if let Some(owner_o) = as_obj(owner_v) {
-            if super::css_dom::owner_style_has_url(scope, owner_o) {
-                css_decl_pull(scope, raw);
-            }
+        if let Some(owner_o) = as_obj(owner_v)
+            && super::css_dom::owner_style_has_url(scope, owner_o)
+        {
+            css_decl_pull(scope, raw);
         }
     }
     Some(raw)
@@ -1055,13 +1057,14 @@ fn set_property_core(
     // Snapshot pre-change computed style before setting `transition*` so
     // an inline style change on the same tick can launch transitions against
     // the actual before-change values (CSS Transitions §3).
-    if !is_empty_remove && k_str.starts_with("transition") {
-        if let Some(owner) = decl_owner_obj(scope, raw) {
-            let global = scope.get_current_context().global(scope);
-            crate::webidl::anim::anim_transition::ensure_before_change_snapshot(
-                scope, global, owner, false,
-            );
-        }
+    if !is_empty_remove
+        && k_str.starts_with("transition")
+        && let Some(owner) = decl_owner_obj(scope, raw)
+    {
+        let global = scope.get_current_context().global(scope);
+        crate::webidl::anim::anim_transition::ensure_before_change_snapshot(
+            scope, global, owner, false,
+        );
     }
     let changed = if is_empty_remove {
         with_decl_state_mut(scope, raw, |st| {
@@ -1164,15 +1167,14 @@ fn set_property_core(
     };
     if changed {
         css_decl_push(scope, raw);
-        if k_str == "width" || k_str == "height" {
-            if let Some(owner) = decl_owner_obj(scope, raw) {
-                if get_prop(scope, owner, "_iframeDoc").is_some_and(|v| v.is_object()) {
-                    let global = scope.get_current_context().global(scope);
-                    crate::webidl::html::htmlelem_img_srcset::on_iframe_viewport_resized(
-                        scope, global, owner,
-                    );
-                }
-            }
+        if (k_str == "width" || k_str == "height")
+            && let Some(owner) = decl_owner_obj(scope, raw)
+            && get_prop(scope, owner, "_iframeDoc").is_some_and(|v| v.is_object())
+        {
+            let global = scope.get_current_context().global(scope);
+            crate::webidl::html::htmlelem_img_srcset::on_iframe_viewport_resized(
+                scope, global, owner,
+            );
         }
     }
 }
@@ -1277,18 +1279,16 @@ webidl_cb!(fn cb_css_decl_get_property_value(scope, args, mut rv) -> Option<()> 
     let raw_decl = require_css_decl(scope, global, this)?;
     css_decl_pull(scope, raw_decl);
     if !has_decl_state(scope, raw_decl) {
-        if this.is_proxy() {
-            if let Some(f) = prop_fn(scope, this, "getPropertyValue") {
+        if this.is_proxy()
+            && let Some(f) = prop_fn(scope, this, "getPropertyValue") {
                 let proto_fn = css_decl_proto(scope, global)
                     .and_then(|p| prop_fn(scope, p, "getPropertyValue"));
-                if proto_fn.is_none_or(|pf| !f.strict_equals(pf.into())) {
-                    if let Some(res) = f.call(scope, this.into(), &[args.get(0)]) {
+                if proto_fn.is_none_or(|pf| !f.strict_equals(pf.into()))
+                    && let Some(res) = f.call(scope, this.into(), &[args.get(0)]) {
                         rv.set(res);
                         return None;
                     }
-                }
             }
-        }
         rv.set(v8::String::empty(scope).into());
         return None;
     }
@@ -1326,11 +1326,10 @@ webidl_cb!(fn cb_css_decl_get_property_priority(scope, args, mut rv) {
     let name_raw = args.get(0).to_rust_string_lossy(scope);
     let k_str = normalize_css_prop_name(&name_raw, false);
     let is_imp = with_decl_state(scope, raw, |st| {
-        if let Some(lhs) = shorthand_longhands(&k_str) {
-            if lhs.iter().all(|lh| st.is_important(lh)) {
+        if let Some(lhs) = shorthand_longhands(&k_str)
+            && lhs.iter().all(|lh| st.is_important(lh)) {
                 return true;
             }
-        }
         st.is_important(&k_str)
     })
     .unwrap_or(false);
@@ -1374,13 +1373,12 @@ webidl_cb!(fn cb_css_decl_csstext_set(scope, global, args) -> Option<()> {
         val.to_rust_string_lossy(scope)
     };
     let rk = decl_rule_kind(scope, raw);
-    if text.to_ascii_lowercase().contains("transition") {
-        if let Some(owner) = decl_owner_obj(scope, raw) {
+    if text.to_ascii_lowercase().contains("transition")
+        && let Some(owner) = decl_owner_obj(scope, raw) {
             crate::webidl::anim::anim_transition::ensure_before_change_snapshot(
                 scope, global, owner, false,
             );
         }
-    }
     let cur_base =
         decl_owner_obj(scope, raw).and_then(|o| super::css_dom::decl_owner_base_uri(scope, o));
     let _ = with_decl_state_mut(scope, raw, |st| {

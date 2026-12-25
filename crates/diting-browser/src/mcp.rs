@@ -8,10 +8,10 @@
 //! Transport contract: newline-delimited JSON-RPC 2.0 on stdin/stdout.
 //! All tracing/diagnostics MUST go to stderr (wired in `main.rs`).
 
-use axum::{body::Body, Router};
+use axum::{Router, body::Body};
 use http::{Method, Request, StatusCode};
 use http_body_util::BodyExt;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tower::ServiceExt;
 

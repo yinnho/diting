@@ -166,19 +166,17 @@ webidl_cb!(fn cb_vcs_ctor(scope, args) {
     }
     if let Some(init) = as_obj(args.get(0)) {
         let fk = istr(scope, b"fullRange");
-        if let Some(v) = init.get(scope, fk.into()) {
-            if !v.is_null_or_undefined() {
+        if let Some(v) = init.get(scope, fk.into())
+            && !v.is_null_or_undefined() {
                 let bv: Local<v8::Value> = v8::Boolean::new(scope, v.boolean_value(scope)).into();
                 d.set(scope, fk.into(), bv);
             }
-        }
         for k in ["matrix", "primaries", "transfer"] {
             let ks = v8::String::new(scope, k).unwrap();
-            if let Some(v) = init.get(scope, ks.into()) {
-                if !v.is_null_or_undefined() {
+            if let Some(v) = init.get(scope, ks.into())
+                && !v.is_null_or_undefined() {
                     d.set(scope, ks.into(), v);
                 }
-            }
         }
     }
     priv_set(scope, args.this(), PRIV_VCS, d.into());
@@ -251,7 +249,9 @@ fn idb_u64(scope: &mut v8::PinScope<'_, '_>, v: Local<v8::Value>, m: &str) -> Op
     if n.is_nan() || !(0.0..=18446744073709551615.0).contains(&n) {
         fail(
             scope,
-            &format!("Failed to read the '{m}' property from 'IDBVersionChangeEventInit': Value is outside the 'unsigned long long' value range."),
+            &format!(
+                "Failed to read the '{m}' property from 'IDBVersionChangeEventInit': Value is outside the 'unsigned long long' value range."
+            ),
             Some("Failed to construct 'IDBVersionChangeEvent'"),
         );
         return None;
@@ -412,12 +412,11 @@ webidl_cb!(fn cb_interest_get(scope, args, mut rv) {
     }
     let id = av.to_rust_string_lossy(scope);
     if id.is_empty() {
-        if let Some(a) = priv_get(scope, this, PRIV_INTEREST_FOR) {
-            if !a.is_null() {
+        if let Some(a) = priv_get(scope, this, PRIV_INTEREST_FOR)
+            && !a.is_null() {
                 rv.set(a);
                 return;
             }
-        }
         rv.set_null();
         return;
     }
@@ -431,12 +430,11 @@ webidl_cb!(fn cb_interest_get(scope, args, mut rv) {
         let gebi_k = istr(scope, b"getElementById");
         if let Some(gebi) = r.get(scope, gebi_k.into()).and_then(as_fn) {
             let idv = v8::String::new(scope, &id).unwrap();
-            if let Some(hit) = gebi.call(scope, r.into(), &[idv.into()]) {
-                if !hit.is_null_or_undefined() {
+            if let Some(hit) = gebi.call(scope, r.into(), &[idv.into()])
+                && !hit.is_null_or_undefined() {
                     rv.set(hit);
                     return;
                 }
-            }
         }
     }
     rv.set_null();

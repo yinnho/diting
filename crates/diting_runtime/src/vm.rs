@@ -32,16 +32,16 @@ pub mod code_cache;
 mod entry;
 mod shared_isolate;
 pub use async_op::{
-    spawn_async_op, spawn_async_op_in_scope, spawn_async_op_v8, spawn_async_op_v8_in_scope,
-    wake_active_loop, wake_current_loop, AsyncOpOutcome, AsyncV8Value, Triplet,
+    AsyncOpOutcome, AsyncV8Value, Triplet, spawn_async_op, spawn_async_op_in_scope,
+    spawn_async_op_v8, spawn_async_op_v8_in_scope, wake_active_loop, wake_current_loop,
 };
 use bake::install_faces;
 pub use bake::{
-    create_snapshot, create_snapshot_with_hooks, SnapshotHook, BARE_CONTEXT_SNAPSHOT_INDEX,
+    BARE_CONTEXT_SNAPSHOT_INDEX, SnapshotHook, create_snapshot, create_snapshot_with_hooks,
 };
 use callbacks::{
-    allow_wasm_code_generation_callback, modify_code_generation_callback, InFunctionCtorSlot,
-    InternalCodegenBypassSlot, TrustedFunctionArgsSlot, WsIframeCspVerifiedSlot,
+    InFunctionCtorSlot, InternalCodegenBypassSlot, TrustedFunctionArgsSlot,
+    WsIframeCspVerifiedSlot, allow_wasm_code_generation_callback, modify_code_generation_callback,
 };
 pub use callbacks::{
     enqueue_current_microtask, is_cdp_bridge_privileged, is_in_function_ctor,
@@ -51,20 +51,21 @@ pub use callbacks::{
     without_cdp_bridge_privileged,
 };
 pub(crate) use callbacks::{promise_reject_callback, spawn_callback};
-pub use code_cache::{clear as clear_code_cache, stats as code_cache_stats, CodeCacheStats};
+pub use code_cache::{CodeCacheStats, clear as clear_code_cache, stats as code_cache_stats};
 pub use entry::LifecycleTarget;
 use entry::{
     deliver_batch, drive_side_es_modules_batch, eval_string_impl, execute_script_impl,
     read_rejection_handler,
 };
-pub use shared_isolate::{
-    active_op_state_fast, get_or_init_realm_attachment, inherit_realm_slots, isolate_identity,
-    realm_attachment_from_context, realm_attachment_from_scope, with_op_state,
-    with_op_state_from_scope, RealmAttachment, SharedIsolate, FOREGROUND_DRAIN_REALM_ID,
-};
 pub(crate) use shared_isolate::{
-    active_realm_slots, realm_slots_from_scope, ActiveRealmGuard, ActiveRealmSlot, RealmSlots,
-    RejectionState,
+    ActiveRealmGuard, ActiveRealmSlot, RealmSlots, RejectionState, active_realm_slots,
+    realm_slots_from_scope,
+};
+pub use shared_isolate::{
+    FOREGROUND_DRAIN_REALM_ID, RealmAttachment, SharedIsolate, active_op_state_fast,
+    get_or_init_realm_attachment, inherit_realm_slots, isolate_identity,
+    realm_attachment_from_context, realm_attachment_from_scope, with_op_state,
+    with_op_state_from_scope,
 };
 use std::cell::RefCell;
 use std::future::Future;
@@ -244,10 +245,8 @@ impl Drop for Vm {
     fn drop(&mut self) {
         let keep_isolate_alive = Rc::strong_count(&self.shared) > 1;
         let wedged = self.shared.borrow().is_wedged();
-        if wedged {
-            if let Some(ops) = self.ops.take() {
-                shared_isolate::leak_wedged(ops);
-            }
+        if wedged && let Some(ops) = self.ops.take() {
+            shared_isolate::leak_wedged(ops);
         }
         let mut shared = self.shared.borrow_mut();
         shared.teardown_context(
@@ -708,11 +707,13 @@ impl Vm {
         } = self;
         let context: &v8::Global<v8::Context> = context.as_ref().expect("Vm context is alive");
         let map = map.clone();
-        std::future::poll_fn(move |cx| loop {
-            match entry::poll_load_once(&mut load, shared, context, realm_slots, &map, cx) {
-                entry::LoadStep::Pending => return Poll::Pending,
-                entry::LoadStep::Progressed => {}
-                entry::LoadStep::Done(outcome) => return Poll::Ready(outcome),
+        std::future::poll_fn(move |cx| {
+            loop {
+                match entry::poll_load_once(&mut load, shared, context, realm_slots, &map, cx) {
+                    entry::LoadStep::Pending => return Poll::Pending,
+                    entry::LoadStep::Progressed => {}
+                    entry::LoadStep::Done(outcome) => return Poll::Ready(outcome),
+                }
             }
         })
         .await
@@ -977,12 +978,12 @@ impl Vm {
                         perform_current_microtask_checkpoint(scope);
                         if !scope.is_execution_terminating() {
                             let att = realm_slots.attachment.borrow().clone();
-                            if let Some(ref att) = att {
-                                if att.pump_native_turn(scope) {
-                                    delivered = Ok(true);
-                                    if !scope.is_execution_terminating() {
-                                        perform_current_microtask_checkpoint(scope);
-                                    }
+                            if let Some(ref att) = att
+                                && att.pump_native_turn(scope)
+                            {
+                                delivered = Ok(true);
+                                if !scope.is_execution_terminating() {
+                                    perform_current_microtask_checkpoint(scope);
                                 }
                             }
                         }
@@ -1037,12 +1038,12 @@ impl Vm {
                         perform_current_microtask_checkpoint(scope);
                         if !scope.is_execution_terminating() {
                             let att = realm_slots.attachment.borrow().clone();
-                            if let Some(ref att) = att {
-                                if att.pump_native_turn(scope) {
-                                    delivered = Ok(true);
-                                    if !scope.is_execution_terminating() {
-                                        perform_current_microtask_checkpoint(scope);
-                                    }
+                            if let Some(ref att) = att
+                                && att.pump_native_turn(scope)
+                            {
+                                delivered = Ok(true);
+                                if !scope.is_execution_terminating() {
+                                    perform_current_microtask_checkpoint(scope);
                                 }
                             }
                         }
@@ -1628,7 +1629,7 @@ mod tests {
 
 #[cfg(test)]
 mod shrink_tests {
-    use super::{ensure_v8, eval_string_impl, perform_current_microtask_checkpoint, Vm};
+    use super::{Vm, ensure_v8, eval_string_impl, perform_current_microtask_checkpoint};
 
     /// #276: shrink_heap is a full GC — it must not panic and the heap
     /// statistics must stay sane (used <= total) on a fresh realm.

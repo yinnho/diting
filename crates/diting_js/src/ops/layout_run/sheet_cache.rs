@@ -24,9 +24,9 @@ use std::sync::Arc;
 use diting_dom::{DomTree, NodeId};
 
 #[cfg(feature = "screenshot")]
-use super::super::state::{ParsedSheets, RegisteredPropEntry};
-#[cfg(feature = "screenshot")]
 use super::super::JsState;
+#[cfg(feature = "screenshot")]
+use super::super::state::{ParsedSheets, RegisteredPropEntry};
 #[cfg(feature = "screenshot")]
 use super::sheet_base_url;
 #[cfg(feature = "screenshot")]
@@ -123,12 +123,11 @@ pub(in crate::ops) fn collect_style_and_link_elements(dom: &DomTree) -> Vec<Node
         let Some(node) = view.get(nid) else {
             continue;
         };
-        if let Some(el) = node.as_element() {
-            if el.local.as_str().eq_ignore_ascii_case("style")
-                || el.local.as_str().eq_ignore_ascii_case("link")
-            {
-                out.push(nid);
-            }
+        if let Some(el) = node.as_element()
+            && (el.local.as_str().eq_ignore_ascii_case("style")
+                || el.local.as_str().eq_ignore_ascii_case("link"))
+        {
+            out.push(nid);
         }
         let mut child = node.last_child;
         let mut sibs = 0usize;
@@ -197,10 +196,10 @@ pub(in crate::ops) fn collect_light_sheets<'a>(
     // Collect valid top-level `<?xml-stylesheet ...?>` ProcessingInstructions.
     for child in dom.children(dom.document()) {
         let pi_css = dom.with_node(child, |n| {
-            if let diting_dom::NodeData::ProcessingInstruction { target, data } = &n.data {
-                if target == "xml-stylesheet" {
-                    return extract_valid_xml_stylesheet_data_css(data);
-                }
+            if let diting_dom::NodeData::ProcessingInstruction { target, data } = &n.data
+                && target == "xml-stylesheet"
+            {
+                return extract_valid_xml_stylesheet_data_css(data);
             }
             None
         });
@@ -392,7 +391,7 @@ pub(in crate::ops) fn hash_css_pieces(pieces: &[CssPiece<'_>], css_bytes: usize)
                 media,
                 base_url,
             } => {
-                if let Some(ref b) = base_url {
+                if let Some(b) = base_url {
                     h.write_u8(0xfe);
                     h.write(b.as_bytes());
                 }
@@ -445,15 +444,15 @@ fn media_prelude_is_clean(mq: &str) -> bool {
 
 #[cfg(feature = "screenshot")]
 fn scan_css_piece(body: &str, media: Option<&str>) -> PieceScan {
-    if let Some(mq) = media {
-        if !media_prelude_is_clean(mq) {
-            return PieceScan {
-                has_layer: false,
-                has_property: false,
-                has_group_at_rule: true,
-                clean_end: false,
-            };
-        }
+    if let Some(mq) = media
+        && !media_prelude_is_clean(mq)
+    {
+        return PieceScan {
+            has_layer: false,
+            has_property: false,
+            has_group_at_rule: true,
+            clean_end: false,
+        };
     }
     let bytes = body.as_bytes();
     let mut in_comment = false;
@@ -1083,17 +1082,16 @@ pub(in crate::ops) fn collect_shadow_groups(
     let mut edited_styles: HashMap<u32, String> = HashMap::new();
     for (k, v) in ext_map.iter() {
         if let Some(rest) = k.strip_prefix("\u{0}adopted_shadow:") {
-            if let Ok(hnid) = rest.parse::<u32>() {
-                if !v.is_empty() {
-                    adopted_shadow_by_host.insert(hnid, v.clone());
-                }
+            if let Ok(hnid) = rest.parse::<u32>()
+                && !v.is_empty()
+            {
+                adopted_shadow_by_host.insert(hnid, v.clone());
             }
-        } else if let Some(rest) = k.strip_prefix("\u{0}style:") {
-            if let Ok(snid) = rest.parse::<u32>() {
-                if let Some(ed) = v.strip_prefix('\u{2}') {
-                    edited_styles.insert(snid, ed.to_string());
-                }
-            }
+        } else if let Some(rest) = k.strip_prefix("\u{0}style:")
+            && let Ok(snid) = rest.parse::<u32>()
+            && let Some(ed) = v.strip_prefix('\u{2}')
+        {
+            edited_styles.insert(snid, ed.to_string());
         }
     }
     diting_layout::shadow_scoped_style_roots_with_edits(
@@ -1162,22 +1160,22 @@ pub(in crate::ops) fn collect_iframe_css(
                             (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
                                 .then(|| trimmed.to_string())
                         });
-                    if let Some(abs_url) = abs {
-                        if let Some(sheet_css) = ext_map.get(&abs_url) {
-                            css.push_str(sheet_css);
-                            css.push('\n');
-                        }
+                    if let Some(abs_url) = abs
+                        && let Some(sheet_css) = ext_map.get(&abs_url)
+                    {
+                        css.push_str(sheet_css);
+                        css.push('\n');
                     }
                 }
             }
             _ => {}
         }
     }
-    if let Some(adopted) = ext_map.get(&format!("\u{0}adopted_iframe:{}", root.raw())) {
-        if !adopted.is_empty() {
-            css.push_str(adopted);
-            css.push('\n');
-        }
+    if let Some(adopted) = ext_map.get(&format!("\u{0}adopted_iframe:{}", root.raw()))
+        && !adopted.is_empty()
+    {
+        css.push_str(adopted);
+        css.push('\n');
     }
     css
 }
@@ -1195,10 +1193,11 @@ fn extract_valid_xml_stylesheet_data_css(raw: &str) -> Option<String> {
             ty = Some(val);
         }
     }
-    if let Some(ref t) = ty {
-        if !t.is_empty() && !t.eq_ignore_ascii_case("text/css") {
-            return None;
-        }
+    if let Some(ref t) = ty
+        && !t.is_empty()
+        && !t.eq_ignore_ascii_case("text/css")
+    {
+        return None;
     }
     let h = href?;
     let rest = h.strip_prefix("data:")?;

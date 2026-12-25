@@ -15,8 +15,8 @@ use tokio::sync::oneshot;
 
 use super::super::commands::{LoginSnapshotData, SessionCommand};
 use super::super::state::{
-    DormantSession, SessionError, PER_SESSION_FLUSH_BUDGET, SESSION_TIMEOUT, SHUTDOWN_FLUSH_BUDGET,
-    SNAPSHOT_MAX_AGE_SECS,
+    DormantSession, PER_SESSION_FLUSH_BUDGET, SESSION_TIMEOUT, SHUTDOWN_FLUSH_BUDGET,
+    SNAPSHOT_MAX_AGE_SECS, SessionError,
 };
 use super::SessionManager;
 
@@ -112,13 +112,13 @@ fn prune_web_storage_largest_first(
             } else {
                 "session_storage"
             };
-            if let Some(map) = state.get_mut(field).and_then(Value::as_object_mut) {
-                if map.remove(key).is_some() {
-                    if is_local {
-                        ls_pruned += 1;
-                    } else {
-                        ss_pruned += 1;
-                    }
+            if let Some(map) = state.get_mut(field).and_then(Value::as_object_mut)
+                && map.remove(key).is_some()
+            {
+                if is_local {
+                    ls_pruned += 1;
+                } else {
+                    ss_pruned += 1;
                 }
             }
             idx += 1;
@@ -356,15 +356,15 @@ impl SessionManager {
 
         // Non-default dialog policy rides along (enqueue-ahead, same as the
         // viewport pin inside spawn_session).
-        if accept || prompt_text.is_some() {
-            if let Some(s) = self.sessions.get(session_id) {
-                let (tx, _rx) = oneshot::channel();
-                let _ = s.cmd_tx.try_send(SessionCommand::Dialog {
-                    action: if accept { "accept" } else { "dismiss" }.to_string(),
-                    prompt_text,
-                    reply: tx,
-                });
-            }
+        if (accept || prompt_text.is_some())
+            && let Some(s) = self.sessions.get(session_id)
+        {
+            let (tx, _rx) = oneshot::channel();
+            let _ = s.cmd_tx.try_send(SessionCommand::Dialog {
+                action: if accept { "accept" } else { "dismiss" }.to_string(),
+                prompt_text,
+                reply: tx,
+            });
         }
         tracing::info!(session = session_id, "session revived from snapshot");
         (true, false)
@@ -691,15 +691,15 @@ impl SessionManager {
     }
 
     pub(super) fn insert_dormant_bounded(&mut self, session_id: String, shell: DormantSession) {
-        if !self.dormant.contains_key(&session_id) && self.dormant.len() >= MAX_DORMANT_SESSIONS {
-            if let Some(oldest_id) = self
+        if !self.dormant.contains_key(&session_id)
+            && self.dormant.len() >= MAX_DORMANT_SESSIONS
+            && let Some(oldest_id) = self
                 .dormant
                 .iter()
                 .min_by_key(|(_, d)| d.last_active)
                 .map(|(id, _)| id.clone())
-            {
-                self.dormant.remove(&oldest_id);
-            }
+        {
+            self.dormant.remove(&oldest_id);
         }
         self.dormant.insert(session_id, shell);
     }
@@ -800,7 +800,7 @@ pub(crate) fn evict_dormant_for_account_best_effort(owner: &str, name: &str) {
     }
 }
 
-pub(crate) use crate::config::{eager_restore_mode, EagerRestoreMode};
+pub(crate) use crate::config::{EagerRestoreMode, eager_restore_mode};
 
 /// Test lock — parallel tests that flip `DITING_RESTORE_SESSIONS`
 /// hold this so they do not observe each other's env writes.
@@ -930,15 +930,15 @@ impl SessionManager {
         // enqueue-ahead pattern as the viewport pin inside create).
         let accept = data.dialog_policy == "accept";
         let prompt_text = data.dialog_prompt_text;
-        if accept || prompt_text.is_some() {
-            if let Some(s) = self.sessions.get(&new_id) {
-                let (tx, _rx) = oneshot::channel();
-                let _ = s.cmd_tx.try_send(SessionCommand::Dialog {
-                    action: if accept { "accept" } else { "dismiss" }.to_string(),
-                    prompt_text,
-                    reply: tx,
-                });
-            }
+        if (accept || prompt_text.is_some())
+            && let Some(s) = self.sessions.get(&new_id)
+        {
+            let (tx, _rx) = oneshot::channel();
+            let _ = s.cmd_tx.try_send(SessionCommand::Dialog {
+                action: if accept { "accept" } else { "dismiss" }.to_string(),
+                prompt_text,
+                reply: tx,
+            });
         }
 
         let mut resp = serde_json::json!({
@@ -1197,25 +1197,25 @@ mod restore_mode_tests {
         let _lock = RESTORE_SESSIONS_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        std::env::remove_var("DITING_RESTORE_SESSIONS");
+        crate::test_support::remove_env("DITING_RESTORE_SESSIONS");
         assert_eq!(eager_restore_mode(), EagerRestoreMode::All);
         for v in ["1", "true", "ON", "all", ""] {
-            std::env::set_var("DITING_RESTORE_SESSIONS", v);
+            crate::test_support::set_env("DITING_RESTORE_SESSIONS", v);
             assert_eq!(eager_restore_mode(), EagerRestoreMode::All, "{v:?}");
         }
         for v in ["0", "false", "OFF", "no"] {
-            std::env::set_var("DITING_RESTORE_SESSIONS", v);
+            crate::test_support::set_env("DITING_RESTORE_SESSIONS", v);
             assert_eq!(eager_restore_mode(), EagerRestoreMode::Off, "{v:?}");
         }
         for v in ["skip-keepalive", "non-keepalive", "NO-KEEPALIVE"] {
-            std::env::set_var("DITING_RESTORE_SESSIONS", v);
+            crate::test_support::set_env("DITING_RESTORE_SESSIONS", v);
             assert_eq!(
                 eager_restore_mode(),
                 EagerRestoreMode::SkipKeepalive,
                 "{v:?}"
             );
         }
-        std::env::remove_var("DITING_RESTORE_SESSIONS");
+        crate::test_support::remove_env("DITING_RESTORE_SESSIONS");
     }
 
     #[test]

@@ -11,8 +11,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use diting_ops::diting_op;
@@ -29,9 +29,9 @@ mod ws_h2;
 #[path = "ws_helpers.rs"]
 mod ws_helpers;
 use ws_helpers::{
-    b64_encode, classify_ip_address_space, handshake_lock_for, is_loopback_ws_host,
-    parse_proxy_endpoint, parse_ws_open_options, run_stream_mode_loop, send_proxy_connect,
-    strip_ws_userinfo, ws_basic_auth_header, AddressSpace, UpgradeHeaderCaser,
+    AddressSpace, UpgradeHeaderCaser, b64_encode, classify_ip_address_space, handshake_lock_for,
+    is_loopback_ws_host, parse_proxy_endpoint, parse_ws_open_options, run_stream_mode_loop,
+    send_proxy_connect, strip_ws_userinfo, ws_basic_auth_header,
 };
 
 /// Sockets a single page realm may hold. A page that leaks sockets (or
@@ -951,11 +951,10 @@ pub(crate) async fn op_ws_open_body(
         .as_ref()
         .is_some_and(|hc| hc.allow_private_network);
     let translated_url = translate_ws_url(&parsed);
-    if let Some(ref translated) = translated_url {
-        if let Err(e) = super::ops::validate_fetch_url_with_private(translated, allow_private_init)
-        {
-            return ws_error_json(&e);
-        }
+    if let Some(ref translated) = translated_url
+        && let Err(e) = super::ops::validate_fetch_url_with_private(translated, allow_private_init)
+    {
+        return ws_error_json(&e);
     }
 
     let open_opts = parse_ws_open_options(&protocols_json);
@@ -1063,19 +1062,18 @@ pub(crate) async fn op_ws_open_body(
         && !diting_net::env_allows_private_network()
         && !explicit_proxy
         && proxy_url.is_some()
+        && let Some(ref translated) = translated_url
     {
-        if let Some(ref translated) = translated_url {
-            match diting_net::client::ssrf::pre_vet_auto_proxy_host(translated, false).await {
-                diting_net::client::ssrf::AutoProxyVet::Blocked(reason) => {
-                    return ws_error_json(&reason);
-                }
-                diting_net::client::ssrf::AutoProxyVet::DeferredDns => {
-                    // Never tunnel an unvetted host through the unguarded auto-proxy;
-                    // drop proxy_url so the direct dialer runs post-DNS SSRF checks.
-                    proxy_url = None;
-                }
-                diting_net::client::ssrf::AutoProxyVet::Allowed => {}
+        match diting_net::client::ssrf::pre_vet_auto_proxy_host(translated, false).await {
+            diting_net::client::ssrf::AutoProxyVet::Blocked(reason) => {
+                return ws_error_json(&reason);
             }
+            diting_net::client::ssrf::AutoProxyVet::DeferredDns => {
+                // Never tunnel an unvetted host through the unguarded auto-proxy;
+                // drop proxy_url so the direct dialer runs post-DNS SSRF checks.
+                proxy_url = None;
+            }
+            diting_net::client::ssrf::AutoProxyVet::Allowed => {}
         }
     }
 
@@ -1104,10 +1102,10 @@ pub(crate) async fn op_ws_open_body(
     if !accept_language.is_empty() {
         builder = builder.header("Accept-Language", accept_language);
     }
-    if let Some(cookie_val) = diting_net::cookies::cookie_header_value(&cookie_header) {
-        if let Ok(hv) = http::HeaderValue::from_bytes(cookie_val.as_bytes()) {
-            builder = builder.header("Cookie", hv);
-        }
+    if let Some(cookie_val) = diting_net::cookies::cookie_header_value(&cookie_header)
+        && let Ok(hv) = http::HeaderValue::from_bytes(cookie_val.as_bytes())
+    {
+        builder = builder.header("Cookie", hv);
     }
     if !protocols.is_empty() {
         builder = builder.header("Sec-WebSocket-Protocol", protocols.join(", "));
@@ -1351,44 +1349,44 @@ pub(crate) async fn op_ws_next_message_body(gs_cell: SharedState, id: u64) -> St
 /// after `close`, so delivery is the one reliable sweep point).
 fn finish_event(gs: &mut super::ops::JsState, id: u32, ev: WsInbound) -> String {
     let json = ev.to_json();
-    if matches!(ev, WsInbound::Open { .. }) {
-        if let Some(sock) = gs.ws_registry.sockets.get(&id) {
-            let mut headers = HashMap::new();
-            headers.insert("upgrade".to_string(), "websocket".to_string());
-            // #97: the RFC 6455 handshake line every WS open provably sent
-            // — the one request-header fact the wire exchange guarantees.
-            let request_headers = HashMap::from([
-                ("upgrade".to_string(), "websocket".to_string()),
-                ("connection".to_string(), "Upgrade".to_string()),
-            ]);
-            gs.push_js_network_event(super::ops::JsNetworkEvent {
-                request_id: format!("ws-{id}"),
-                url: sock.url.clone(),
-                method: "GET".to_string(),
-                status: 101,
-                response_headers: headers,
-                request_headers,
-                body_size: 0,
-                timestamp: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs_f64(),
-                // The row is stamped at handshake completion (#229); the
-                // dispatch time is not plumbed through the WS face, so it
-                // reads as an instantaneous request (duration 0).
-                started: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs_f64(),
-                error: None,
-                failure: None,
-                // A WebSocket open never redirects — the upgrade is 101 or
-                // the open fails.
-                final_url: sock.url.clone(),
-                redirects: Vec::new(),
-                post_data: None,
-            });
-        }
+    if matches!(ev, WsInbound::Open { .. })
+        && let Some(sock) = gs.ws_registry.sockets.get(&id)
+    {
+        let mut headers = HashMap::new();
+        headers.insert("upgrade".to_string(), "websocket".to_string());
+        // #97: the RFC 6455 handshake line every WS open provably sent
+        // — the one request-header fact the wire exchange guarantees.
+        let request_headers = HashMap::from([
+            ("upgrade".to_string(), "websocket".to_string()),
+            ("connection".to_string(), "Upgrade".to_string()),
+        ]);
+        gs.push_js_network_event(super::ops::JsNetworkEvent {
+            request_id: format!("ws-{id}"),
+            url: sock.url.clone(),
+            method: "GET".to_string(),
+            status: 101,
+            response_headers: headers,
+            request_headers,
+            body_size: 0,
+            timestamp: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs_f64(),
+            // The row is stamped at handshake completion (#229); the
+            // dispatch time is not plumbed through the WS face, so it
+            // reads as an instantaneous request (duration 0).
+            started: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs_f64(),
+            error: None,
+            failure: None,
+            // A WebSocket open never redirects — the upgrade is 101 or
+            // the open fails.
+            final_url: sock.url.clone(),
+            redirects: Vec::new(),
+            post_data: None,
+        });
     }
     if matches!(ev, WsInbound::Close(..)) {
         gs.ws_registry.sockets.remove(&id);
@@ -1462,7 +1460,7 @@ pub(crate) fn op_ws_close(state: &OpState, id: u32, code: u16, #[string] reason:
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_proxy_endpoint, UpgradeHeaderCaser};
+    use super::{UpgradeHeaderCaser, parse_proxy_endpoint};
 
     #[test]
     fn parse_proxy_endpoint_handles_trailing_slash_and_credentials() {

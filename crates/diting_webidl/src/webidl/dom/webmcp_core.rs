@@ -16,17 +16,17 @@ use std::collections::HashSet;
 use v8::{self, Local};
 
 use super::{
-    active, add_ev_once, attach_noop_catch, ctors_arr, dex, emit_cdp_event, fail_dex, fail_range,
+    Arr, CTOR_ABORT_CTRL, CTOR_ABORT_SIG, CTOR_ET, CTOR_MC, CTOR_TOOL, FLAG_DETACHED,
+    FLAG_UNLOADED, MAX_TOOL_META_BYTES, MAX_TOOLS_PER_DOC, Obj, PRIV_DOC_MC, PRIV_MC_STATE,
+    PRIV_TOOL_DATA, REALM_CDP_INV, REALM_CDP_LAST, REALM_CDP_SEQ, REALM_LIVE, REC_ANNOTATIONS,
+    REC_CDP_SENT, REC_DESCRIPTION, REC_EXECUTE, REC_EXPOSED, REC_IS_DECL, REC_NAME,
+    REC_OUTPUT_SCHEMA, REC_SCHEMA, REC_STATE, REC_TITLE, ST_DOC, ST_FLAGS, ST_INCOMING, ST_MC,
+    ST_OUTGOING, ST_TOOLS, Scope, TD_ORIGIN, TD_OWNER, TD_REC, Val, WHAT_EXECUTE, active,
+    add_ev_once, attach_noop_catch, ctors_arr, dex, emit_cdp_event, fail_dex, fail_range,
     fail_type, fire_event, flag_has, flag_set, forms_d2, frame_el_of, frame_id_of,
     get_or_init_realm, get_realm, is_dom_exception_for_realm, later, mk_cb, need_mc_state,
     origin_of, p_resolve_noop, policy_ok, promise_resolve_val, rm_ev_tc, same_origin_docs,
     same_tree, schedule_microtask, settle_promise_in_realm, state_of_doc, tool_data_of, win_of_doc,
-    Arr, Obj, Scope, Val, CTOR_ABORT_CTRL, CTOR_ABORT_SIG, CTOR_ET, CTOR_MC, CTOR_TOOL,
-    FLAG_DETACHED, FLAG_UNLOADED, MAX_TOOLS_PER_DOC, MAX_TOOL_META_BYTES, PRIV_DOC_MC,
-    PRIV_MC_STATE, PRIV_TOOL_DATA, REALM_CDP_INV, REALM_CDP_LAST, REALM_CDP_SEQ, REALM_LIVE,
-    REC_ANNOTATIONS, REC_CDP_SENT, REC_DESCRIPTION, REC_EXECUTE, REC_EXPOSED, REC_IS_DECL,
-    REC_NAME, REC_OUTPUT_SCHEMA, REC_SCHEMA, REC_STATE, REC_TITLE, ST_DOC, ST_FLAGS, ST_INCOMING,
-    ST_MC, ST_OUTGOING, ST_TOOLS, TD_ORIGIN, TD_OWNER, TD_REC, WHAT_EXECUTE,
 };
 use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::core::dispatch::unwrap_platform_proxy;
@@ -290,22 +290,20 @@ pub(super) fn win_face_of<'s>(s: &mut Scope<'s, '_>, g: Obj<'_>, o: Arr<'_>) -> 
         return g_loc.into();
     };
     let fe = frame_el_of(s, doc);
-    if let Some(fe_obj) = fe {
-        if prop_bool(s, fe_obj, "_isAuxPopup") {
-            if let Some(ret) =
-                prop_obj(s, fe_obj, "_auxPopupReturn").or_else(|| prop_obj(s, fe_obj, "_iframeWin"))
-            {
-                return ret.into();
-            }
-        }
+    if let Some(fe_obj) = fe
+        && prop_bool(s, fe_obj, "_isAuxPopup")
+        && let Some(ret) =
+            prop_obj(s, fe_obj, "_auxPopupReturn").or_else(|| prop_obj(s, fe_obj, "_iframeWin"))
+    {
+        return ret.into();
     }
     let mut w: Val = prop_obj(s, doc, "defaultView").unwrap_or(g_loc).into();
     if let (Some(fe_obj), Some(face_fn)) = (fe, priv_get_fn(s, g, b"diting#g:frameWindowFace")) {
         v8::tc_scope!(let tc, s);
-        if let Some(res) = face_fn.call(tc, g.into(), &[fe_obj.into()]) {
-            if res.boolean_value(tc) {
-                w = res;
-            }
+        if let Some(res) = face_fn.call(tc, g.into(), &[fe_obj.into()])
+            && res.boolean_value(tc)
+        {
+            w = res;
         }
         if tc.has_caught() {
             tc.reset();
@@ -656,11 +654,11 @@ fn register_tool_inner<'s>(
         null_v,
     ];
     let ctx = v8::Array::new_with_elements(s, &ctx_elems);
-    if let Some(sig) = signal {
-        if let Some(early) = mk_cb(s, cb_reg_early_abort, 0, Some(ctx.into())) {
-            ctx.set_index(s, REG_EARLY_FN, early.into());
-            add_ev_once(s, sig, "abort", early);
-        }
+    if let Some(sig) = signal
+        && let Some(early) = mk_cb(s, cb_reg_early_abort, 0, Some(ctx.into()))
+    {
+        ctx.set_index(s, REG_EARLY_FN, early.into());
+        add_ev_once(s, sig, "abort", early);
     }
     let _ = schedule_microtask(s, cb_reg_microtask, Some(ctx.into()));
     Some(prom.into())
@@ -941,16 +939,17 @@ fn map_tool_error<'s>(
     err: Val<'_>,
     fallback: &str,
 ) -> Val<'s> {
-    if idx_bool(s, rec, REC_IS_DECL) && is_dom_exception_for_realm(s, g, Some(st), err) {
-        if let Some(eo) = as_obj(err) {
-            let ename = prop_str_lossy(s, eo, "name").unwrap_or_default();
-            if matches!(
-                ename.as_str(),
-                "DataError" | "AbortError" | "InvalidStateError" | "OperationError"
-            ) {
-                let emsg = prop_str_lossy(s, eo, "message").unwrap_or_default();
-                return dex(s, g, &emsg, &ename, Some(st));
-            }
+    if idx_bool(s, rec, REC_IS_DECL)
+        && is_dom_exception_for_realm(s, g, Some(st), err)
+        && let Some(eo) = as_obj(err)
+    {
+        let ename = prop_str_lossy(s, eo, "name").unwrap_or_default();
+        if matches!(
+            ename.as_str(),
+            "DataError" | "AbortError" | "InvalidStateError" | "OperationError"
+        ) {
+            let emsg = prop_str_lossy(s, eo, "message").unwrap_or_default();
+            return dex(s, g, &emsg, &ename, Some(st));
         }
     }
     dex(
@@ -1089,11 +1088,11 @@ fn execute_tool_inner<'s>(
         name_v,
     ];
     let inv = v8::Array::new_with_elements(s, &inv_elems);
-    if let Some(sig) = signal {
-        if let Some(on_ab) = mk_cb(s, cb_inv_on_abort, 0, Some(inv.into())) {
-            inv.set_index(s, INV_ON_ABORT, on_ab.into());
-            add_ev_once(s, sig, "abort", on_ab);
-        }
+    if let Some(sig) = signal
+        && let Some(on_ab) = mk_cb(s, cb_inv_on_abort, 0, Some(inv.into()))
+    {
+        inv.set_index(s, INV_ON_ABORT, on_ab.into());
+        add_ev_once(s, sig, "abort", on_ab);
     }
     if let Some(out_s) = idx_set(s, st, ST_OUTGOING) {
         let _ = out_s.add(s, inv.into());
@@ -1152,13 +1151,13 @@ fn execute_tool_inner<'s>(
         Some(name_v),
     );
     let ret_val = ret_opt.unwrap_or_else(|| v8::undefined(s).into());
-    if let Some(wrap_p) = promise_resolve_val(s, ret_val) {
-        if let (Some(ok), Some(err)) = (
+    if let Some(wrap_p) = promise_resolve_val(s, ret_val)
+        && let (Some(ok), Some(err)) = (
             mk_cb(s, cb_inv_fulfilled, 1, Some(inv.into())),
             mk_cb(s, cb_inv_rejected, 1, Some(inv.into())),
-        ) {
-            let _ = wrap_p.then2(s, ok, err);
-        }
+        )
+    {
+        let _ = wrap_p.then2(s, ok, err);
     }
     Some(prom.into())
 }
@@ -1172,10 +1171,10 @@ fn execute_tool_promise<'s>(
     opts_val: Val<'_>,
 ) -> Option<Val<'s>> {
     v8::tc_scope!(let tc, s);
-    if let Some(prom) = execute_tool_inner(tc, g, this, tool_val, input_val, opts_val) {
-        if !tc.has_caught() {
-            return Some(prom);
-        }
+    if let Some(prom) = execute_tool_inner(tc, g, this, tool_val, input_val, opts_val)
+        && !tc.has_caught()
+    {
+        return Some(prom);
     }
     let exc = tc.exception()?;
     tc.reset();
@@ -1200,12 +1199,11 @@ webidl_cb!(pub(super) fn cb_inv_cancel_later(scope, global, args) -> Option<()> 
     if let Some(ctrl) = idx_obj(scope, inv, INV_CTRL) {
         let _ = call_method(scope, ctrl, "abort", &[]);
     }
-    if let Some(tst) = idx_arr(scope, inv, INV_TST) {
-        if idx_obj(scope, tst, ST_DOC).is_some_and(|d| active(scope, d)) {
+    if let Some(tst) = idx_arr(scope, inv, INV_TST)
+        && idx_obj(scope, tst, ST_DOC).is_some_and(|d| active(scope, d)) {
             let tn = inv.get_index(scope, INV_NAME);
             fire_event(scope, global, tst, "ToolCancelEvent", "toolcancel", tn);
         }
-    }
 });
 
 webidl_cb!(pub(super) fn cb_inv_fulfilled(scope, global, args) -> Option<()> {
@@ -1252,13 +1250,13 @@ webidl_cb!(pub(super) fn cb_inv_rejected(scope, global, args) -> Option<()> {
 // ============================================================================
 
 fn seed_top_doc(s: &mut Scope<'_, '_>, g: Obj<'_>) {
-    if get_prop(s, g, "isSecureContext").is_none_or(|v| !v.is_false()) {
-        if let Some(doc) = prop_obj(s, g, "document") {
-            v8::tc_scope!(let tc, s);
-            let _ = for_doc(tc, g, doc);
-            if tc.has_caught() {
-                tc.reset();
-            }
+    if get_prop(s, g, "isSecureContext").is_none_or(|v| !v.is_false())
+        && let Some(doc) = prop_obj(s, g, "document")
+    {
+        v8::tc_scope!(let tc, s);
+        let _ = for_doc(tc, g, doc);
+        if tc.has_caught() {
+            tc.reset();
         }
     }
     let Some(live) = get_realm(s, g).and_then(|r| idx_set(s, r, REALM_LIVE)) else {
@@ -1266,10 +1264,10 @@ fn seed_top_doc(s: &mut Scope<'_, '_>, g: Obj<'_>) {
     };
     let snap = live.as_array(s);
     for i in 0..snap.length() {
-        if let Some(o) = idx_arr(s, snap, i) {
-            if idx_obj(s, o, ST_DOC).is_some_and(|d| active(s, d)) {
-                forms_d2::discover(s, g, o);
-            }
+        if let Some(o) = idx_arr(s, snap, i)
+            && idx_obj(s, o, ST_DOC).is_some_and(|d| active(s, d))
+        {
+            forms_d2::discover(s, g, o);
         }
     }
 }

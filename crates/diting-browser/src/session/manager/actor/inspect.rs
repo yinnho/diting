@@ -2,11 +2,11 @@
 //! storage, console, dialog, cookies, HAR, screenshot, wait, challenges,
 //! and verdict. Split out of `actor.rs`.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use super::super::super::record::RecordedAction;
-use super::super::super::state::{drain_console_publish, ConsoleFilter, SessionError};
+use super::super::super::state::{ConsoleFilter, SessionError, drain_console_publish};
 use super::SessionActor;
 
 impl SessionActor {
@@ -155,10 +155,10 @@ impl SessionActor {
             .cloned()
             .collect();
         let matched = messages.len();
-        if let Some(cap) = filter.limit {
-            if messages.len() > cap {
-                messages = messages.split_off(messages.len() - cap);
-            }
+        if let Some(cap) = filter.limit
+            && messages.len() > cap
+        {
+            messages = messages.split_off(messages.len() - cap);
         }
         let payload = serde_json::json!({
             "url": page.url(),
@@ -360,8 +360,8 @@ impl SessionActor {
     ) {
         use super::super::super::commands::PrintToPdfError;
         use crate::authoring::pages::{
-            jpeg_of, pdf_of_pages_with_layout, render_page_set_with, PageError, PageImage,
-            PageMode, PagePumpOptions, PdfPageLayout, MAX_PAGE_PIXELS,
+            MAX_PAGE_PIXELS, PageError, PageImage, PageMode, PagePumpOptions, PdfPageLayout,
+            jpeg_of, pdf_of_pages_with_layout, render_page_set_with,
         };
 
         self.drain_pending_navigation().await;

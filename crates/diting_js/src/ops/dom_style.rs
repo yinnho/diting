@@ -6,6 +6,7 @@ use std::collections::HashMap;
 #[cfg(feature = "screenshot")]
 use diting_dom::{DomTree, NodeId};
 
+use super::JsState;
 #[cfg(feature = "screenshot")]
 use super::cssom_value;
 #[cfg(feature = "screenshot")]
@@ -27,7 +28,6 @@ use super::layout_run::{
     is_element_scroller, is_in_viewport_fixed_subtree, is_viewport_fixed, parse_iframe_viewport,
     parse_iframe_viewport_opts, sticky_shifts,
 };
-use super::JsState;
 
 #[cfg(feature = "screenshot")]
 pub(super) fn border_sides_px(style: &diting_css::ComputedStyle) -> [f32; 4] {
@@ -269,22 +269,20 @@ pub(super) fn compute_client_offset_box(
         let op_pos = styles.get(&op_nid).and_then(|s| s.position);
         let is_static_body =
             is_body && matches!(op_pos, None | Some(diting_css::PositionMode::Static));
-        if !is_static_body {
-            if let Some([px, py, _, _]) = local_geom
+        if !is_static_body
+            && let Some([px, py, _, _]) = local_geom
                 .get(&op_nid)
                 .map(|(r, _)| *r)
                 .or_else(|| rects.get(&op_nid).copied())
-            {
-                let psh = shift_of(op_nid);
-                if is_body {
-                    ox = px + psh[0];
-                    oy = py + psh[1];
-                } else {
-                    let [pbt, _, _, pbl] =
-                        styles.get(&op_nid).map(border_sides_px).unwrap_or([0.0; 4]);
-                    ox = px + psh[0] + pbl;
-                    oy = py + psh[1] + pbt;
-                }
+        {
+            let psh = shift_of(op_nid);
+            if is_body {
+                ox = px + psh[0];
+                oy = py + psh[1];
+            } else {
+                let [pbt, _, _, pbl] = styles.get(&op_nid).map(border_sides_px).unwrap_or([0.0; 4]);
+                ox = px + psh[0] + pbl;
+                oy = py + psh[1] + pbt;
             }
         }
     }
@@ -329,27 +327,28 @@ pub(super) fn compute_scroll_extent(
         .and_then(|st| st.used_scrollbar)
         .filter(|_| !is_root)
         .unwrap_or_default();
-    if !is_root && is_text_clip_input(dom, nid) {
-        if let Some(st) = styles.get(&nid) {
-            let [pt, pr, pb, pl] = padding_sides_px(st);
-            let vertical = is_vertical_writing_mode(st);
-            let base_w = if vertical {
-                (ow - bl - br - reserved.left - reserved.right).max(0.0)
-            } else {
-                (ow - bl - br - pl - pr - reserved.left - reserved.right).max(0.0)
-            };
-            let base_h = if vertical {
-                (oh - bt - bb - pt - pb - reserved.top - reserved.bottom).max(0.0)
-            } else {
-                (oh - bt - bb - reserved.top - reserved.bottom).max(0.0)
-            };
-            let adv = input_value_advance_px(gs, dom, nid, root, st);
-            return if vertical {
-                Some((base_w, base_h.max(adv)))
-            } else {
-                Some((base_w.max(adv), base_h))
-            };
-        }
+    if !is_root
+        && is_text_clip_input(dom, nid)
+        && let Some(st) = styles.get(&nid)
+    {
+        let [pt, pr, pb, pl] = padding_sides_px(st);
+        let vertical = is_vertical_writing_mode(st);
+        let base_w = if vertical {
+            (ow - bl - br - reserved.left - reserved.right).max(0.0)
+        } else {
+            (ow - bl - br - pl - pr - reserved.left - reserved.right).max(0.0)
+        };
+        let base_h = if vertical {
+            (oh - bt - bb - pt - pb - reserved.top - reserved.bottom).max(0.0)
+        } else {
+            (oh - bt - bb - reserved.top - reserved.bottom).max(0.0)
+        };
+        let adv = input_value_advance_px(gs, dom, nid, root, st);
+        return if vertical {
+            Some((base_w, base_h.max(adv)))
+        } else {
+            Some((base_w.max(adv), base_h))
+        };
     }
     let origin_x = ox + bl + reserved.left;
     let origin_y = oy + bt + reserved.top;
@@ -745,21 +744,21 @@ pub(super) fn iframe_layout_rect_vals(
             let Some(cb) = next_cb else {
                 break;
             };
-            if Some(cb) != html_root && is_element_scroller(dom, &run.0, &run.2, cb) {
-                if let Some(o) = scrolls.get(&cb) {
-                    x -= o[0];
-                    y -= o[1];
-                }
+            if Some(cb) != html_root
+                && is_element_scroller(dom, &run.0, &run.2, cb)
+                && let Some(o) = scrolls.get(&cb)
+            {
+                x -= o[0];
+                y -= o[1];
             }
             cur = cb;
         }
-        if !fixed_to_vp {
-            if let Some(hr) = html_root {
-                if let Some(o) = scrolls.get(&hr) {
-                    x -= o[0];
-                    y -= o[1];
-                }
-            }
+        if !fixed_to_vp
+            && let Some(hr) = html_root
+            && let Some(o) = scrolls.get(&hr)
+        {
+            x -= o[0];
+            y -= o[1];
         }
     }
     Some([f64::from(x), f64::from(y), f64::from(w), f64::from(h)])
@@ -1048,13 +1047,12 @@ pub(super) fn client_offset_geom_vals(
             if !gated {
                 let mut cur = dom.get_node(id).and_then(|nd| nd.parent);
                 while let Some(anc) = cur {
-                    if let Some(o) = scrolls.get(&anc) {
-                        if (o[0] != 0.0 || o[1] != 0.0)
-                            && is_element_scroller(dom, &run.0, &run.2, anc)
-                        {
-                            sh[0] += o[0];
-                            sh[1] += o[1];
-                        }
+                    if let Some(o) = scrolls.get(&anc)
+                        && (o[0] != 0.0 || o[1] != 0.0)
+                        && is_element_scroller(dom, &run.0, &run.2, anc)
+                    {
+                        sh[0] += o[0];
+                        sh[1] += o[1];
                     }
                     cur = dom.get_node(anc).and_then(|nd| nd.parent);
                 }

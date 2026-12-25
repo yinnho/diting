@@ -24,7 +24,7 @@ curl -fsSL https://diting.aginx.net/install.sh -o install.sh && sh install.sh
 # 或预编译二进制：去 https://github.com/yinnho/diting/releases/latest
 # 选对应平台（macOS Apple Silicon arm64、Linux x64/arm64-musl、Windows x64），下载 -> 校验 sha256 -> 放进 PATH
 
-# 或源码（要求 Rust 1.101.0+，仓库根目录 `rust-toolchain.toml` 自动锁定）
+# 或源码（基于最新 Rust 1.101.0+ · Edition 2024，仓库根目录 `rust-toolchain.toml` 自动锁定）
 git clone https://github.com/yinnho/diting && cd diting && cargo build --release -p diting-browser --features stealth,screenshot
 ```
 

@@ -7,18 +7,18 @@
 
 use std::time::Duration;
 
-use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::Value;
 use v8::Local;
 
+use super::JsRuntime;
 use super::native_interact::{dispatch_native_event, mark_trusted};
 use super::native_mouse::{get_native_ctor, hit_target};
 use super::subresource_boot::{
     call_method, el_get_attr, el_has_attr, get_bool, get_obj, get_prop, get_str_opt, s_val,
     set_prop,
 };
-use super::JsRuntime;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeDragKind {
@@ -528,10 +528,10 @@ fn run_content_editable_drop(
     html_text: &str,
 ) {
     let has_html = !html_text.is_empty();
-    if let Some(bi) = make_drop_input_ev(scope, global, "beforeinput", plain_text, has_html, true) {
-        if !dispatch_native_event(scope, global, host, bi) {
-            return;
-        }
+    if let Some(bi) = make_drop_input_ev(scope, global, "beforeinput", plain_text, has_html, true)
+        && !dispatch_native_event(scope, global, host, bi)
+    {
+        return;
     }
     let sel = call_method(scope, global, "getSelection", &[])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok());
@@ -578,43 +578,41 @@ fn run_content_editable_drop(
                 }
             }
             let last_node = nodes.last().copied();
-            if !nodes.is_empty() {
-                if let Some(frag) = call_method(scope, doc, "createDocumentFragment", &[])
+            if !nodes.is_empty()
+                && let Some(frag) = call_method(scope, doc, "createDocumentFragment", &[])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                for n in &nodes {
+                    let _ = call_method(scope, frag, "appendChild", &[(*n).into()]);
+                }
+                let _ = call_method(scope, range, "insertNode", &[frag.into()]);
+            }
+            if let (Some(sel), Some(ln)) = (sel, last_node)
+                && let Some(parent) = get_obj(scope, ln, "parentNode")
+                && let Some(cn) = get_obj(scope, parent, "childNodes")
+            {
+                let len = get_prop(scope, cn, "length")
+                    .and_then(|v| v.uint32_value(scope))
+                    .unwrap_or(0);
+                let mut found_idx = len;
+                for i in 0..len {
+                    if cn
+                        .get_index(scope, i)
+                        .is_some_and(|c| c.same_value(ln.into()))
+                    {
+                        found_idx = i + 1;
+                        break;
+                    }
+                }
+                if let Some(nr) = call_method(scope, doc, "createRange", &[])
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 {
-                    for n in &nodes {
-                        let _ = call_method(scope, frag, "appendChild", &[(*n).into()]);
-                    }
-                    let _ = call_method(scope, range, "insertNode", &[frag.into()]);
-                }
-            }
-            if let (Some(sel), Some(ln)) = (sel, last_node) {
-                if let Some(parent) = get_obj(scope, ln, "parentNode") {
-                    if let Some(cn) = get_obj(scope, parent, "childNodes") {
-                        let len = get_prop(scope, cn, "length")
-                            .and_then(|v| v.uint32_value(scope))
-                            .unwrap_or(0);
-                        let mut found_idx = len;
-                        for i in 0..len {
-                            if cn
-                                .get_index(scope, i)
-                                .is_some_and(|c| c.same_value(ln.into()))
-                            {
-                                found_idx = i + 1;
-                                break;
-                            }
-                        }
-                        if let Some(nr) = call_method(scope, doc, "createRange", &[])
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        {
-                            let iv = v8::Integer::new(scope, found_idx as i32);
-                            let _ = call_method(scope, nr, "setStart", &[parent.into(), iv.into()]);
-                            let tv = v8::Boolean::new(scope, true);
-                            let _ = call_method(scope, nr, "collapse", &[tv.into()]);
-                            let _ = call_method(scope, sel, "removeAllRanges", &[]);
-                            let _ = call_method(scope, sel, "addRange", &[nr.into()]);
-                        }
-                    }
+                    let iv = v8::Integer::new(scope, found_idx as i32);
+                    let _ = call_method(scope, nr, "setStart", &[parent.into(), iv.into()]);
+                    let tv = v8::Boolean::new(scope, true);
+                    let _ = call_method(scope, nr, "collapse", &[tv.into()]);
+                    let _ = call_method(scope, sel, "removeAllRanges", &[]);
+                    let _ = call_method(scope, sel, "addRange", &[nr.into()]);
                 }
             }
         }
@@ -654,17 +652,16 @@ fn run_content_editable_drop(
             let nv = s_val(scope, &next_str);
             set_prop(scope, tn, "data", nv.into());
             let caret = so + ins_u16.len();
-            if let Some(sel) = sel {
-                if let Some(r1) = call_method(scope, doc, "createRange", &[])
+            if let Some(sel) = sel
+                && let Some(r1) = call_method(scope, doc, "createRange", &[])
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    let cv = v8::Integer::new(scope, caret as i32);
-                    let _ = call_method(scope, r1, "setStart", &[tn.into(), cv.into()]);
-                    let tv = v8::Boolean::new(scope, true);
-                    let _ = call_method(scope, r1, "collapse", &[tv.into()]);
-                    let _ = call_method(scope, sel, "removeAllRanges", &[]);
-                    let _ = call_method(scope, sel, "addRange", &[r1.into()]);
-                }
+            {
+                let cv = v8::Integer::new(scope, caret as i32);
+                let _ = call_method(scope, r1, "setStart", &[tn.into(), cv.into()]);
+                let tv = v8::Boolean::new(scope, true);
+                let _ = call_method(scope, r1, "collapse", &[tv.into()]);
+                let _ = call_method(scope, sel, "removeAllRanges", &[]);
+                let _ = call_method(scope, sel, "addRange", &[r1.into()]);
             }
         } else {
             let _ = call_method(scope, range, "deleteContents", &[]);
@@ -673,18 +670,17 @@ fn run_content_editable_drop(
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
                 let _ = call_method(scope, range, "insertNode", &[new_tn.into()]);
-                if let Some(sel) = sel {
-                    if let Some(r2) = call_method(scope, doc, "createRange", &[])
+                if let Some(sel) = sel
+                    && let Some(r2) = call_method(scope, doc, "createRange", &[])
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        let len = plain_text.encode_utf16().count() as i32;
-                        let lv = v8::Integer::new(scope, len);
-                        let _ = call_method(scope, r2, "setStart", &[new_tn.into(), lv.into()]);
-                        let tv = v8::Boolean::new(scope, true);
-                        let _ = call_method(scope, r2, "collapse", &[tv.into()]);
-                        let _ = call_method(scope, sel, "removeAllRanges", &[]);
-                        let _ = call_method(scope, sel, "addRange", &[r2.into()]);
-                    }
+                {
+                    let len = plain_text.encode_utf16().count() as i32;
+                    let lv = v8::Integer::new(scope, len);
+                    let _ = call_method(scope, r2, "setStart", &[new_tn.into(), lv.into()]);
+                    let tv = v8::Boolean::new(scope, true);
+                    let _ = call_method(scope, r2, "collapse", &[tv.into()]);
+                    let _ = call_method(scope, sel, "removeAllRanges", &[]);
+                    let _ = call_method(scope, sel, "addRange", &[r2.into()]);
                 }
             }
         }
@@ -723,16 +719,15 @@ impl JsRuntime {
 
             if kind == NativeDragKind::DragCancel {
                 if get_bool(tc, sess, "active") {
-                    if let Some(leave_t) = get_obj(tc, sess, "currentTarget") {
-                        if let Some(dt) =
+                    if let Some(leave_t) = get_obj(tc, sess, "currentTarget")
+                        && let Some(dt) =
                             build_data_transfer(tc, global, payload, "protected", "none", ea)
+                    {
+                        push_drag_view(tc, sess, dt);
+                        if let Some(ev) =
+                            make_drag_event(tc, global, "dragleave", x, y, modifiers, dt, false)
                         {
-                            push_drag_view(tc, sess, dt);
-                            if let Some(ev) =
-                                make_drag_event(tc, global, "dragleave", x, y, modifiers, dt, false)
-                            {
-                                let _ = dispatch_native_event(tc, global, leave_t, ev);
-                            }
+                            let _ = dispatch_native_event(tc, global, leave_t, ev);
                         }
                     }
                     disable_drag_session(tc, sess);

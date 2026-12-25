@@ -352,14 +352,13 @@ fn expand_cached_imports_for_style(
     }
     let mut parts: Vec<String> = Vec::new();
     for raw in extract_import_urls(css) {
-        if let Some(abs) = resolve_css_url_abs(scope, global, base_url, &raw) {
-            if let Some(body) = crate::document::ext_sheets(scope)
+        if let Some(abs) = resolve_css_url_abs(scope, global, base_url, &raw)
+            && let Some(body) = crate::document::ext_sheets(scope)
                 .and_then(|v| v.into_iter().find_map(|(k, b)| (k == abs).then_some(b)))
-            {
-                let sub = expand_cached_imports_for_style(scope, global, &body, &abs, depth + 1);
-                if !sub.is_empty() {
-                    parts.push(sub);
-                }
+        {
+            let sub = expand_cached_imports_for_style(scope, global, &body, &abs, depth + 1);
+            if !sub.is_empty() {
+                parts.push(sub);
             }
         }
     }
@@ -875,14 +874,13 @@ webidl_cb!(pub(super) fn cb_iframe_sheet_settled(scope, global, args) -> Option<
     }
     let rem = crate::webidl::core::v8_util::prop_i32(scope, state, "pending").unwrap_or(1) - 1;
     crate::webidl::core::v8_util::set_prop_i32(scope, state, "pending", rem);
-    if rem <= 0 {
-        if let Some(cb) = prop_fn(scope, state, "onDone") {
+    if rem <= 0
+        && let Some(cb) = prop_fn(scope, state, "onDone") {
             let undef: Local<v8::Value> = v8::undefined(scope).into();
             crate::webidl::fetch::blob_form::set_prop(scope, state, "onDone", undef);
             v8::tc_scope!(let tc, scope);
             let _ = cb.call(tc, global.into(), &[]);
         }
-    }
 });
 
 #[allow(clippy::too_many_arguments)] // Iframe stylesheet fetch queueing carries scope, global, frame, link, and CSP flags
@@ -968,14 +966,13 @@ webidl_cb!(pub(super) fn cb_iframe_pending_link_tick(scope, global, args) -> Opt
     crate::webidl::core::v8_util::set_prop_bool(scope, box_o, "done", true);
     let rem = crate::webidl::core::v8_util::prop_i32(scope, state, "pending").unwrap_or(1) - 1;
     crate::webidl::core::v8_util::set_prop_i32(scope, state, "pending", rem);
-    if rem <= 0 {
-        if let Some(cb) = prop_fn(scope, state, "onDone") {
+    if rem <= 0
+        && let Some(cb) = prop_fn(scope, state, "onDone") {
             let undef: Local<v8::Value> = v8::undefined(scope).into();
             crate::webidl::fetch::blob_form::set_prop(scope, state, "onDone", undef);
             v8::tc_scope!(let tc, scope);
             let _ = cb.call(tc, global.into(), &[]);
         }
-    }
 });
 
 /// Boot parser-discovered `<link rel="stylesheet">` elements inside an iframe
@@ -992,13 +989,12 @@ pub(crate) fn boot_iframe_stylesheets(
         return false;
     };
     let base = crate::webidl::iframe::iframe_scripts::iframe_doc_base_url(scope, global, doc);
-    if !base.is_empty() {
-        if let Some((rnid, _)) = crate::dom_wrapper::dom_node_nid_and_brand(scope, root) {
-            if rnid >= 0 {
-                let bk = format!("\u{0}iframe_base:{rnid}");
-                crate::document::ext_sheet_put(scope, &bk, &base);
-            }
-        }
+    if !base.is_empty()
+        && let Some((rnid, _)) = crate::dom_wrapper::dom_node_nid_and_brand(scope, root)
+        && rnid >= 0
+    {
+        let bk = format!("\u{0}iframe_base:{rnid}");
+        crate::document::ext_sheet_put(scope, &bk, &base);
     }
     let sel = v8_str(scope, "link[href]");
     let Some(list) = call_method(scope, root, "querySelectorAll", &[sel.into()]).and_then(as_obj)
@@ -1107,8 +1103,8 @@ webidl_cb!(pub(super) fn cb_css_res_settled(scope, global, args) -> Option<()> {
     let is_cors = crate::webidl::core::v8_util::idx_bool(scope, ctx, 4);
     let state = idx_obj(scope, ctx, 5)?;
     let parsed_opt = crate::webidl::core::v8_util::as_obj_or_parse_json(scope, args.get(0));
-    if origin_clean {
-        if let Some(parsed) = parsed_opt {
+    if origin_clean
+        && let Some(parsed) = parsed_opt {
             let cors_err = get_prop(scope, parsed, "corsError")
                 .is_some_and(|v| v.boolean_value(scope));
             let st = prop_f64(scope, parsed, "status").unwrap_or(0.0);
@@ -1131,17 +1127,15 @@ webidl_cb!(pub(super) fn cb_css_res_settled(scope, global, args) -> Option<()> {
                 }
             }
         }
-    }
     let rem = crate::webidl::core::v8_util::prop_i32(scope, state, "pending").unwrap_or(1) - 1;
     crate::webidl::core::v8_util::set_prop_i32(scope, state, "pending", rem);
-    if rem <= 0 {
-        if let Some(cb) = prop_fn(scope, state, "onDone") {
+    if rem <= 0
+        && let Some(cb) = prop_fn(scope, state, "onDone") {
             let undef: Local<v8::Value> = v8::undefined(scope).into();
             crate::webidl::fetch::blob_form::set_prop(scope, state, "onDone", undef);
             v8::tc_scope!(let tc, scope);
             let _ = cb.call(tc, global.into(), &[]);
         }
-    }
 });
 
 webidl_cb!(pub(super) fn cb_link_css_res_done(scope, global, args) -> Option<()> {

@@ -8,10 +8,10 @@
 #[cfg(feature = "screenshot")]
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::params::{number, optional_integer, optional_number, optional_string};
-use super::{ack, ok, page_of, Failure, Out, SharedHub};
+use super::{Failure, Out, SharedHub, ack, ok, page_of};
 
 #[cfg(feature = "screenshot")]
 static NEXT_FRAME_SESSION_ID: AtomicU64 = AtomicU64::new(0);
@@ -88,36 +88,34 @@ async fn start_screencast(
     };
 
     #[cfg(feature = "screenshot")]
-    if visible {
-        if let Ok(snap) =
+    if visible
+        && let Ok(snap) =
             super::screenshot::capture_viewport_rgba(hub.clone(), session, &mut out).await
-        {
-            if let Ok(data) = encode_frame(&snap.image, format, quality, max_width, max_height) {
-                let frame_sid = NEXT_FRAME_SESSION_ID.fetch_add(1, Ordering::Relaxed) + 1;
-                let ts = super::now_secs();
-                let guard = hub.lock().await;
-                super::deliver(
-                    &guard,
-                    &mut out,
-                    local,
-                    (local, level),
-                    "Page.screencastFrame",
-                    json!({
-                        "data": data,
-                        "metadata": {
-                            "offsetTop": 0,
-                            "pageScaleFactor": 1,
-                            "deviceWidth": snap.device_width,
-                            "deviceHeight": snap.device_height,
-                            "scrollOffsetX": snap.scroll_x,
-                            "scrollOffsetY": snap.scroll_y,
-                            "timestamp": ts,
-                        },
-                        "sessionId": frame_sid,
-                    }),
-                );
-            }
-        }
+        && let Ok(data) = encode_frame(&snap.image, format, quality, max_width, max_height)
+    {
+        let frame_sid = NEXT_FRAME_SESSION_ID.fetch_add(1, Ordering::Relaxed) + 1;
+        let ts = super::now_secs();
+        let guard = hub.lock().await;
+        super::deliver(
+            &guard,
+            &mut out,
+            local,
+            (local, level),
+            "Page.screencastFrame",
+            json!({
+                "data": data,
+                "metadata": {
+                    "offsetTop": 0,
+                    "pageScaleFactor": 1,
+                    "deviceWidth": snap.device_width,
+                    "deviceHeight": snap.device_height,
+                    "scrollOffsetX": snap.scroll_x,
+                    "scrollOffsetY": snap.scroll_y,
+                    "timestamp": ts,
+                },
+                "sessionId": frame_sid,
+            }),
+        );
     }
     #[cfg(not(feature = "screenshot"))]
     {
@@ -136,7 +134,7 @@ fn encode_frame(
     max_width: Option<i64>,
     max_height: Option<i64>,
 ) -> Result<String, String> {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     use diting::diting_layout::image::{encode_jpeg_rgb, encode_png_rgba};
 
     if image.width == 0 || image.height == 0 {
@@ -152,15 +150,17 @@ fn encode_frame(
     let src_w = image.width;
     let src_h = image.height;
     let mut scale = 1.0f64;
-    if let Some(mw) = max_width {
-        if mw > 0 && src_w as i64 > mw {
-            scale = scale.min(mw as f64 / src_w as f64);
-        }
+    if let Some(mw) = max_width
+        && mw > 0
+        && src_w as i64 > mw
+    {
+        scale = scale.min(mw as f64 / src_w as f64);
     }
-    if let Some(mh) = max_height {
-        if mh > 0 && src_h as i64 > mh {
-            scale = scale.min(mh as f64 / src_h as f64);
-        }
+    if let Some(mh) = max_height
+        && mh > 0
+        && src_h as i64 > mh
+    {
+        scale = scale.min(mh as f64 / src_h as f64);
     }
     let dst_w = ((src_w as f64 * scale).round() as u32).max(1);
     let dst_h = ((src_h as f64 * scale).round() as u32).max(1);

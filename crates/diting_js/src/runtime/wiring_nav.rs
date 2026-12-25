@@ -114,36 +114,35 @@ impl JsRuntime {
                         }
                     }
                 }
-                if pierce_shadow {
-                    if let Some(all) = qsa
+                if pierce_shadow
+                    && let Some(all) = qsa
                         .call(tc, r.into(), &[sel_all.into()])
                         .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
-                    {
-                        let len = v8::String::new(tc, "length")
-                            .and_then(|k| all.get(tc, k.into()))
-                            .and_then(|v| v.uint32_value(tc))
-                            .unwrap_or(0)
-                            .min(4000);
-                        for j in 0..len {
-                            let Some(el) = all
-                                .get_index(tc, j)
-                                .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
-                            else {
-                                continue;
-                            };
-                            let sr = el
-                                .get(tc, sr_priv_k.into())
-                                .filter(|v| v.is_object() && !v.is_null())
-                                .or_else(|| {
-                                    el.get(tc, sr_pub_k.into())
-                                        .filter(|v| v.is_object() && !v.is_null())
-                                })
-                                .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok());
-                            if let Some(sr) = sr {
-                                if !seen.iter().any(|s| s.strict_equals(sr.into())) {
-                                    roots.push_back(sr);
-                                }
-                            }
+                {
+                    let len = v8::String::new(tc, "length")
+                        .and_then(|k| all.get(tc, k.into()))
+                        .and_then(|v| v.uint32_value(tc))
+                        .unwrap_or(0)
+                        .min(4000);
+                    for j in 0..len {
+                        let Some(el) = all
+                            .get_index(tc, j)
+                            .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+                        else {
+                            continue;
+                        };
+                        let sr = el
+                            .get(tc, sr_priv_k.into())
+                            .filter(|v| v.is_object() && !v.is_null())
+                            .or_else(|| {
+                                el.get(tc, sr_pub_k.into())
+                                    .filter(|v| v.is_object() && !v.is_null())
+                            })
+                            .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok());
+                        if let Some(sr) = sr
+                            && !seen.iter().any(|s| s.strict_equals(sr.into()))
+                        {
+                            roots.push_back(sr);
                         }
                     }
                 }
@@ -309,20 +308,18 @@ impl JsRuntime {
             if let Some(hist) = v8::String::new(tc, "history")
                 .and_then(|k| g.get(tc, k.into()))
                 .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
-            {
-                if let Some(go_fn) = v8::String::new(tc, "go")
+                && let Some(go_fn) = v8::String::new(tc, "go")
                     .and_then(|k| hist.get(tc, k.into()))
                     .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
-                {
-                    let dv: v8::Local<v8::Value> = v8::Integer::new(tc, delta).into();
-                    let tag: v8::Local<v8::Value> = v8::String::new(tc, "__sync").unwrap().into();
-                    let _ = go_fn.call(tc, hist.into(), &[dv, tag]);
-                    if tc.has_caught() {
-                        tc.reset();
-                        return false;
-                    }
-                    return true;
+            {
+                let dv: v8::Local<v8::Value> = v8::Integer::new(tc, delta).into();
+                let tag: v8::Local<v8::Value> = v8::String::new(tc, "__sync").unwrap().into();
+                let _ = go_fn.call(tc, hist.into(), &[dv, tag]);
+                if tc.has_caught() {
+                    tc.reset();
+                    return false;
                 }
+                return true;
             }
             false
         })

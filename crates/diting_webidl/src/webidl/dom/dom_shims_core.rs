@@ -145,32 +145,28 @@ if nt == 3 || nt == 8 {
         node.get(scope, gank.into()).and_then(as_fn),
         node.get(scope, gak.into()).and_then(as_fn),
         el.get(scope, sak.into()).and_then(as_fn),
-    ) {
-        if let Some(names) = gan_f.call(scope, node.into(), &[]).and_then(as_arr) {
+    )
+        && let Some(names) = gan_f.call(scope, node.into(), &[]).and_then(as_arr) {
             for i in 0..names.length() {
                 let Some(nm) = names.get_index(scope, i) else {
                     continue;
                 };
-                if let Some(val) = ga_f.call(scope, node.into(), &[nm]) {
-                    if !val.is_null() {
+                if let Some(val) = ga_f.call(scope, node.into(), &[nm])
+                    && !val.is_null() {
                         let _ = sa_f.call(scope, el.into(), &[nm, val]);
                     }
-                }
             }
         }
-    }
     let sk = istr(scope, b"style");
     let ctk = istr(scope, b"cssText");
     if let (Some(src_st), Some(dst_st)) = (
         node.get(scope, sk.into()).and_then(as_obj),
         el.get(scope, sk.into()).and_then(as_obj),
-    ) {
-        if let Some(ct) = src_st.get(scope, ctk.into()) {
-            if ct.boolean_value(scope) {
+    )
+        && let Some(ct) = src_st.get(scope, ctk.into())
+            && ct.boolean_value(scope) {
                 dst_st.set(scope, ctk.into(), ct);
             }
-        }
-    }
     rv.set(el.into());
 });
 
@@ -205,21 +201,20 @@ webidl_cb!(fn cb_mirror_select_label(scope, args) -> Option<()> {
             .unwrap_or(0);
         let selk = istr(scope, b"selected");
         for i in 0..len {
-            if let Some(o) = idx_obj(scope, list, i) {
-                if o.get(scope, selk.into())
+            if let Some(o) = idx_obj(scope, list, i)
+                && o.get(scope, selk.into())
                     .map(|v| v.boolean_value(scope))
                     .unwrap_or(false)
                 {
                     chosen = Some(o);
                     break;
                 }
-            }
         }
         if chosen.is_none() && !sel_empty && len > 0 {
             let disk = istr(scope, b"disabled");
             for i in 0..len {
-                if let Some(o) = idx_obj(scope, list, i) {
-                    if !o
+                if let Some(o) = idx_obj(scope, list, i)
+                    && !o
                         .get(scope, disk.into())
                         .map(|v| v.boolean_value(scope))
                         .unwrap_or(false)
@@ -227,7 +222,6 @@ webidl_cb!(fn cb_mirror_select_label(scope, args) -> Option<()> {
                         chosen = Some(o);
                         break;
                     }
-                }
             }
         }
     }
@@ -385,10 +379,10 @@ pub(crate) fn sync_active_label_control(
             .filter(|v| v.is_string())
             .is_some_and(|v| v.to_rust_string_lossy(scope) == "label");
         if is_label {
-            if let Some(ctrl) = get_prop(scope, node, "control").and_then(as_obj) {
-                if let Some(cnid) = crate::dom_wrapper::dom_node_nid(scope, ctrl) {
-                    ctrl_nid = cnid;
-                }
+            if let Some(ctrl) = get_prop(scope, node, "control").and_then(as_obj)
+                && let Some(cnid) = crate::dom_wrapper::dom_node_nid(scope, ctrl)
+            {
+                ctrl_nid = cnid;
             }
             break;
         }
@@ -427,11 +421,10 @@ webidl_cb!(fn cb_hover_active_bridge(scope, args) -> Option<()> {
             d.set_hover(nid, on)
         }
     });
-    if is_active && on && !self_only {
-        if let Some(el) = next_obj {
+    if is_active && on && !self_only
+        && let Some(el) = next_obj {
             sync_active_label_control(scope, el);
         }
-    }
 });
 
 pub fn install_hover_bridges(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {

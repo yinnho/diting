@@ -1,9 +1,9 @@
 // Text-encoding bridges. The op macro is the only name this file takes
 // from the ops hub.
 use super::state::SharedState;
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use diting_ops::diting_op;
-use diting_runtime::op_glue::{v8_set_bool, v8_set_str, EncodeError, FromV8Arg, ToV8Object};
+use diting_runtime::op_glue::{EncodeError, FromV8Arg, ToV8Object, v8_set_bool, v8_set_str};
 use diting_runtime::state::OpState;
 
 const MAX_STREAM_TEXT_DECODERS: usize = 1024;
@@ -82,10 +82,10 @@ impl FromV8Arg for FormPairsArg {
         }
         if let Ok(s) = v8::Local::<v8::String>::try_from(val) {
             v8::tc_scope!(let tc, scope);
-            if let Some(parsed) = v8::json::parse(tc, s) {
-                if let Ok(arr) = v8::Local::<v8::Array>::try_from(parsed) {
-                    return Self(decode_pairs_arr(tc, arr));
-                }
+            if let Some(parsed) = v8::json::parse(tc, s)
+                && let Ok(arr) = v8::Local::<v8::Array>::try_from(parsed)
+            {
+                return Self(decode_pairs_arr(tc, arr));
             }
             if tc.has_caught() {
                 tc.reset();
@@ -181,10 +181,10 @@ pub(crate) fn op_text_decoder_stream(
     };
     let result = dec.decode(bytes, fatal, !stream);
     if stream && result.is_some() {
-        if map.len() >= MAX_STREAM_TEXT_DECODERS {
-            if let Some(&evict) = map.keys().next() {
-                map.remove(&evict);
-            }
+        if map.len() >= MAX_STREAM_TEXT_DECODERS
+            && let Some(&evict) = map.keys().next()
+        {
+            map.remove(&evict);
         }
         map.insert(id, dec);
     }

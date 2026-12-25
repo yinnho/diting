@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use super::common::setup_runtime;
-use crate::runtime::{enter_shared_isolate_scope, JsRuntime};
+use crate::runtime::{JsRuntime, enter_shared_isolate_scope};
 use crate::security::CspPolicyList;
 
 fn setup_csp_runtime(html: &str, url: &str, enforced: &[&str]) -> JsRuntime {

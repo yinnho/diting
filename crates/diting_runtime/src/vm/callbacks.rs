@@ -7,7 +7,7 @@ use std::rc::Rc;
 use crate::driver::AfterTicks;
 
 use super::async_op::Triplet;
-use super::shared_isolate::{active_realm_slots, realm_slots_from_scope, RealmSlots};
+use super::shared_isolate::{RealmSlots, active_realm_slots, realm_slots_from_scope};
 
 /// Isolate slot counter allowing internal engine shims (`script_prep_d1l`,
 /// `timer_belt_d1n`, `worker_*`) to invoke V8 `eval`/`Function` without

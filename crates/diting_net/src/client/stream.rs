@@ -3,14 +3,14 @@
 
 use std::collections::HashMap;
 
-use diting_wire::header::{HeaderMap, HeaderValue, USER_AGENT};
 use diting_wire::Method;
+use diting_wire::header::{HeaderMap, HeaderValue, USER_AGENT};
 use url::Url;
 
 use super::observer::RedirectHop;
 use super::ssrf;
 use super::transport::StreamFetchResponse;
-use super::{insert_header_map_overrides, validate_url, HttpClient, NetError};
+use super::{HttpClient, NetError, insert_header_map_overrides, validate_url};
 
 impl HttpClient {
     /// Streaming GET with unified per-hop SSRF validation, `CookieJar`

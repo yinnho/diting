@@ -175,15 +175,13 @@ pub(crate) fn worker_source_for<'s>(
             let r = make_source_res(scope, text_v.into(), null_v, null_v);
             return promise_resolve(scope, global, r.into());
         }
-        if let Some(bo) = prop_obj(scope, global, "__blobObjs") {
-            if let Some(obj) = prop_obj(scope, bo, &url) {
-                if let Some(tp) = call_method(scope, obj, "text", &[]) {
-                    if let Some(tpo) = as_obj(tp) {
-                        let f = mk_step_fn(scope, cb_async_step, "", 1, 0, null_v);
-                        return call_method(scope, tpo, "then", &[f.into()]);
-                    }
-                }
-            }
+        if let Some(bo) = prop_obj(scope, global, "__blobObjs")
+            && let Some(obj) = prop_obj(scope, bo, &url)
+            && let Some(tp) = call_method(scope, obj, "text", &[])
+            && let Some(tpo) = as_obj(tp)
+        {
+            let f = mk_step_fn(scope, cb_async_step, "", 1, 0, null_v);
+            return call_method(scope, tpo, "then", &[f.into()]);
         }
         let r = make_source_res(scope, null_v, null_v, null_v);
         return promise_resolve(scope, global, r.into());
@@ -302,22 +300,20 @@ pub(crate) fn worker_source_for<'s>(
         if let Some(prev) = prev_hint {
             set_prop(scope, global, "_initiatorHint", prev);
         }
-        if let Some(fp) = fp_opt {
-            if let Some(fpo) = as_obj(fp) {
-                let res_box = v8::Array::new(scope, 7);
-                res_box.set_index(scope, 0, av.into());
-                let f_text = mk_step_fn(scope, cb_async_step, "", 1, 1, res_box.into());
-                let f_ok = mk_step_fn(scope, cb_async_step, "", 1, 2, res_box.into());
-                let f_err = mk_step_fn(scope, cb_async_step, "", 1, 3, av.into());
-                if let Some(p1) = call_method(scope, fpo, "then", &[f_text.into()]) {
-                    if let Some(p1o) = as_obj(p1) {
-                        if let Some(p2) = call_method(scope, p1o, "then", &[f_ok.into()]) {
-                            if let Some(p2o) = as_obj(p2) {
-                                return call_method(scope, p2o, "catch", &[f_err.into()]);
-                            }
-                        }
-                    }
-                }
+        if let Some(fp) = fp_opt
+            && let Some(fpo) = as_obj(fp)
+        {
+            let res_box = v8::Array::new(scope, 7);
+            res_box.set_index(scope, 0, av.into());
+            let f_text = mk_step_fn(scope, cb_async_step, "", 1, 1, res_box.into());
+            let f_ok = mk_step_fn(scope, cb_async_step, "", 1, 2, res_box.into());
+            let f_err = mk_step_fn(scope, cb_async_step, "", 1, 3, av.into());
+            if let Some(p1) = call_method(scope, fpo, "then", &[f_text.into()])
+                && let Some(p1o) = as_obj(p1)
+                && let Some(p2) = call_method(scope, p1o, "then", &[f_ok.into()])
+                && let Some(p2o) = as_obj(p2)
+            {
+                return call_method(scope, p2o, "catch", &[f_err.into()]);
             }
         }
     }
@@ -382,17 +378,17 @@ fn preload_wave<'s>(
                 None
             };
             let mut stored_data = false;
-            if let Some(text_v) = decoded {
-                if text_v.is_string() {
-                    let text = text_v.to_rust_string_lossy(scope);
-                    set_prop(scope, imp_map, &u, text_v);
-                    for nested in extract_import_urls(&text) {
-                        let nv = v8_str(scope, &nested);
-                        let len = next_frontier.length();
-                        next_frontier.set_index(scope, len, nv.into());
-                    }
-                    stored_data = true;
+            if let Some(text_v) = decoded
+                && text_v.is_string()
+            {
+                let text = text_v.to_rust_string_lossy(scope);
+                set_prop(scope, imp_map, &u, text_v);
+                for nested in extract_import_urls(&text) {
+                    let nv = v8_str(scope, &nested);
+                    let len = next_frontier.length();
+                    next_frontier.set_index(scope, len, nv.into());
                 }
+                stored_data = true;
             }
             if !stored_data {
                 let null_v = v8::null(scope);
@@ -403,25 +399,20 @@ fn preload_wave<'s>(
             ctx.set_index(scope, 0, imp_map.into());
             ctx.set_index(scope, 1, uk.into());
             ctx.set_index(scope, 2, next_frontier.into());
-            if let Some(fp) = call_global(scope, global, "fetch", &[uk.into()]) {
-                if let Some(fpo) = as_obj(fp) {
-                    let f_chk = mk_step_fn(scope, cb_async_step, "", 1, 10, ctx.into());
-                    let f_store = mk_step_fn(scope, cb_async_step, "", 1, 11, ctx.into());
-                    let f_fail = mk_step_fn(scope, cb_async_step, "", 1, 12, ctx.into());
-                    if let Some(p1) = call_method(scope, fpo, "then", &[f_chk.into()]) {
-                        if let Some(p1o) = as_obj(p1) {
-                            if let Some(p2) = call_method(scope, p1o, "then", &[f_store.into()]) {
-                                if let Some(p2o) = as_obj(p2) {
-                                    if let Some(p3) =
-                                        call_method(scope, p2o, "catch", &[f_fail.into()])
-                                    {
-                                        promises.set_index(scope, pidx, p3);
-                                        pidx += 1;
-                                    }
-                                }
-                            }
-                        }
-                    }
+            if let Some(fp) = call_global(scope, global, "fetch", &[uk.into()])
+                && let Some(fpo) = as_obj(fp)
+            {
+                let f_chk = mk_step_fn(scope, cb_async_step, "", 1, 10, ctx.into());
+                let f_store = mk_step_fn(scope, cb_async_step, "", 1, 11, ctx.into());
+                let f_fail = mk_step_fn(scope, cb_async_step, "", 1, 12, ctx.into());
+                if let Some(p1) = call_method(scope, fpo, "then", &[f_chk.into()])
+                    && let Some(p1o) = as_obj(p1)
+                    && let Some(p2) = call_method(scope, p1o, "then", &[f_store.into()])
+                    && let Some(p2o) = as_obj(p2)
+                    && let Some(p3) = call_method(scope, p2o, "catch", &[f_fail.into()])
+                {
+                    promises.set_index(scope, pidx, p3);
+                    pidx += 1;
                 }
             }
         }
@@ -524,15 +515,14 @@ webidl_cb!(pub(crate) fn cb_async_step(scope, args, mut rv) -> Option<()> {
         }
         1 => {
             if let Some(r) = as_obj(args.get(0)) {
-                if let Some(ok_v) = get_prop(scope, r, "ok").filter(|v| !v.is_undefined()) {
-                    if !ok_v.boolean_value(scope) {
+                if let Some(ok_v) = get_prop(scope, r, "ok").filter(|v| !v.is_undefined())
+                    && !ok_v.boolean_value(scope) {
                         let status = prop_i32(scope, r, "status").unwrap_or(0);
                         let msg = v8_str(scope, &format!("HTTP {status}"));
                         let err = v8::Exception::error(scope, msg);
                         scope.throw_exception(err);
                         return None;
                     }
-                }
                 if let Some(res_box) = as_arr(payload) {
                     if let Some(r_url) = get_prop(scope, r, "__diting_raw_url")
                         .filter(|v| v.is_string() && v.boolean_value(scope))
@@ -661,12 +651,11 @@ webidl_cb!(pub(crate) fn cb_async_step(scope, args, mut rv) -> Option<()> {
             }
         }
         12 => {
-            if let Some(ctx) = as_arr(payload) {
-                if let (Some(imp_map), Some(uk)) = (idx_obj(scope, ctx, 0), ctx.get_index(scope, 1))
+            if let Some(ctx) = as_arr(payload)
+                && let (Some(imp_map), Some(uk)) = (idx_obj(scope, ctx, 0), ctx.get_index(scope, 1))
                 {
                     let _ = imp_map.set(scope, uk, null_v);
                 }
-            }
         }
         13 => {
             let wctx = as_arr(payload)?;
@@ -689,18 +678,16 @@ webidl_cb!(pub(crate) fn cb_async_step(scope, args, mut rv) -> Option<()> {
             let worker = idx_obj(scope, wctx, 1)?;
             if let Some(res) = as_obj(args.get(0)) {
                 super::worker_csp::copy_response_policy_meta(scope, res, worker);
-                if let Some(fu) = get_prop(scope, res, "fetchUrl") {
-                    if fu.boolean_value(scope) {
+                if let Some(fu) = get_prop(scope, res, "fetchUrl")
+                    && fu.boolean_value(scope) {
                         set_prop(scope, worker, "_url", fu);
                     }
-                }
-                if let Some(err) = get_prop(scope, res, "error") {
-                    if err.boolean_value(scope) {
+                if let Some(err) = get_prop(scope, res, "error")
+                    && err.boolean_value(scope) {
                         set_prop(scope, worker, "_fetchError", err);
                     }
-                }
-                if let Some(ct) = prop_str(scope, res, "contentType").filter(|s| !s.is_empty()) {
-                    if !is_worker_js_mime(&ct) {
+                if let Some(ct) = prop_str(scope, res, "contentType").filter(|s| !s.is_empty())
+                    && !is_worker_js_mime(&ct) {
                         let ms = v8_str(
                             scope,
                             &format!(
@@ -712,7 +699,6 @@ webidl_cb!(pub(crate) fn cb_async_step(scope, args, mut rv) -> Option<()> {
                         rv.set(null_v);
                         return None;
                     }
-                }
                 let code = get_prop(scope, res, "code").unwrap_or(null_v);
                 rv.set(code);
             }
@@ -728,12 +714,11 @@ webidl_cb!(pub(crate) fn cb_async_step(scope, args, mut rv) -> Option<()> {
                 return None;
             }
             let pp_opt = preload_worker_imports(scope, global, worker, code);
-            if let Some(pp) = pp_opt {
-                if let Some(ppo) = as_obj(pp) {
+            if let Some(pp) = pp_opt
+                && let Some(ppo) = as_obj(pp) {
                     let f_ret = mk_step_fn(scope, cb_async_step, "", 0, 23, code);
                     rv_opt(&mut rv, call_method(scope, ppo, "then", &[f_ret.into()]));
                 }
-            }
         }
         22 => {
             let wctx = as_arr(payload)?;

@@ -6,16 +6,16 @@ use std::collections::{HashMap, HashSet};
 
 use url::Url;
 
-use super::super::load::{decode_data_uri, subresource_allowed, SubresourceTransport};
+use super::super::Page;
+use super::super::load::{SubresourceTransport, decode_data_uri, subresource_allowed};
 use super::super::preload::ClassicFetchTask;
 use super::super::scripts_security::{
-    fetch_module_sources_wave, module_eval_budget_ms, resolve_module_specifier, ModuleFetchTask,
-    PrefetchedModule,
+    ModuleFetchTask, PrefetchedModule, fetch_module_sources_wave, module_eval_budget_ms,
+    resolve_module_specifier,
 };
-use super::super::Page;
 use super::{
-    helpers, rem_before_deadline, script_meta_for_decode, PostParseItem, ScriptInfo,
-    ASYNC_ONLY_GRACE,
+    ASYNC_ONLY_GRACE, PostParseItem, ScriptInfo, helpers, rem_before_deadline,
+    script_meta_for_decode,
 };
 
 pub(super) enum PlannedMod {
@@ -123,26 +123,26 @@ impl Page {
                     continue;
                 }
             }
-            if full_url.starts_with("data:") {
-                if let Some(body) = decode_data_uri(&full_url) {
-                    let content_type = full_url
-                        .strip_prefix("data:")
-                        .and_then(|s| s.split(',').next())
-                        .and_then(|m| m.split(';').next())
-                        .unwrap_or("")
-                        .to_string();
-                    module_sources.insert(
-                        full_url.clone(),
-                        Ok(PrefetchedModule {
-                            code: String::new(),
-                            raw_bytes: body,
-                            final_url: full_url,
-                            content_type,
-                            resp_referrer_policy: None,
-                        }),
-                    );
-                    continue;
-                }
+            if full_url.starts_with("data:")
+                && let Some(body) = decode_data_uri(&full_url)
+            {
+                let content_type = full_url
+                    .strip_prefix("data:")
+                    .and_then(|s| s.split(',').next())
+                    .and_then(|m| m.split(';').next())
+                    .unwrap_or("")
+                    .to_string();
+                module_sources.insert(
+                    full_url.clone(),
+                    Ok(PrefetchedModule {
+                        code: String::new(),
+                        raw_bytes: body,
+                        final_url: full_url,
+                        content_type,
+                        resp_referrer_policy: None,
+                    }),
+                );
+                continue;
             }
             if full_url.starts_with("http://") || full_url.starts_with("https://") {
                 let mod_rt =
@@ -839,12 +839,12 @@ impl Page {
             }
             return;
         }
-        if async_module_specs.is_empty() {
-            if let Some(js) = &self.js {
-                if !js.has_pending_dynamic_imports() && !js.has_pending_dynamic_scripts() {
-                    js.clear_pending_module_preloads();
-                }
-            }
+        if async_module_specs.is_empty()
+            && let Some(js) = &self.js
+            && !js.has_pending_dynamic_imports()
+            && !js.has_pending_dynamic_scripts()
+        {
+            js.clear_pending_module_preloads();
         }
 
         if !late_async_classic.is_empty() {
@@ -964,13 +964,12 @@ impl Page {
                                 continue;
                             }
                             self.set_script_ctx(1, &base, nonce.as_deref(), None);
-                            if let Some(js) = self.js.as_mut() {
-                                if let Err(e) = js
+                            if let Some(js) = self.js.as_mut()
+                                && let Err(e) = js
                                     .evaluate_loaded_module(*mid, budget, "Inline module")
                                     .await
-                                {
-                                    tracing::warn!("Inline ES module error: {}", e);
-                                }
+                            {
+                                tracing::warn!("Inline ES module error: {}", e);
                             }
                             self.set_script_ctx(0, "", None, None);
                         }

@@ -248,19 +248,19 @@ pub(crate) fn install_worker_csp_and_timers(
     let eff_ro = resp_csp_ro.to_string();
     let eff_ep = resp_ep.to_string();
     let eff_rt = resp_rt.to_string();
-    if !eff_csp.is_empty() || !eff_ro.is_empty() || !eff_ep.is_empty() || !eff_rt.is_empty() {
-        if let Some(ops) = prop_obj(scope, global, "_OPS") {
-            let a0 = v8_str(scope, &eff_csp);
-            let a1 = v8_str(scope, &eff_ro);
-            let a2 = v8_str(scope, &eff_ep);
-            let a3 = v8_str(scope, &eff_rt);
-            let _ = call_method(
-                scope,
-                ops,
-                "op_csp_add_header",
-                &[a0.into(), a1.into(), a2.into(), a3.into()],
-            );
-        }
+    if (!eff_csp.is_empty() || !eff_ro.is_empty() || !eff_ep.is_empty() || !eff_rt.is_empty())
+        && let Some(ops) = prop_obj(scope, global, "_OPS")
+    {
+        let a0 = v8_str(scope, &eff_csp);
+        let a1 = v8_str(scope, &eff_ro);
+        let a2 = v8_str(scope, &eff_ep);
+        let a3 = v8_str(scope, &eff_rt);
+        let _ = call_method(
+            scope,
+            ops,
+            "op_csp_add_header",
+            &[a0.into(), a1.into(), a2.into(), a3.into()],
+        );
     }
     super::worker_csp_hooks::install_dw_timers_and_fetch_native(scope, global);
 }
@@ -288,10 +288,10 @@ fn resolve_base_for_reports(base_url: &str) -> &str {
 }
 
 pub(crate) fn resolve_url_against(raw: &str, base: &str) -> Option<String> {
-    if let Ok(b) = url::Url::parse(base) {
-        if let Ok(u) = b.join(raw) {
-            return Some(u.into());
-        }
+    if let Ok(b) = url::Url::parse(base)
+        && let Ok(u) = b.join(raw)
+    {
+        return Some(u.into());
     }
     url::Url::parse(raw).ok().map(String::from)
 }
@@ -485,12 +485,11 @@ fn post_csp_report(
         if let Some(p_obj) = orig_fetch
             .call(tc, global.into(), &[ep_v.into(), init.into()])
             .and_then(as_obj)
+            && prop_fn(tc, p_obj, "catch").is_some()
         {
-            if prop_fn(tc, p_obj, "catch").is_some() {
-                let undef: Local<v8::Value> = v8::undefined(tc).into();
-                let noop = mk_fn(tc, cb_noop, "", 0, undef);
-                let _ = call_method(tc, p_obj, "catch", &[noop.into()]);
-            }
+            let undef: Local<v8::Value> = v8::undefined(tc).into();
+            let noop = mk_fn(tc, cb_noop, "", 0, undef);
+            let _ = call_method(tc, p_obj, "catch", &[noop.into()]);
         }
         if tc.has_caught() {
             tc.reset();

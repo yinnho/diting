@@ -29,8 +29,8 @@ use std::task::{Context, Poll};
 
 use super::load::RecursiveLoad;
 use super::map::{
-    module_map_from_scope, parse_import_attributes, safe_module_v8_str, DynImportEvaluation,
-    ModuleMap,
+    DynImportEvaluation, ModuleMap, module_map_from_scope, parse_import_attributes,
+    safe_module_v8_str,
 };
 use super::{ModuleError, ModuleEvalError, ModuleId, ModuleLoaderError};
 
@@ -65,16 +65,16 @@ fn import_module_dynamically_inner<'s, 'i>(
     specifier: v8::Local<'s, v8::String>,
     import_attributes: v8::Local<'s, v8::FixedArray>,
 ) -> Option<v8::Local<'s, v8::Promise>> {
-    if let Some(hook) = crate::hooks::runtime_hooks().and_then(|h| h.try_worker_dynamic_import) {
-        if let Some(p) = hook(
+    if let Some(hook) = crate::hooks::runtime_hooks().and_then(|h| h.try_worker_dynamic_import)
+        && let Some(p) = hook(
             scope,
             host_defined_options,
             resource_name,
             specifier,
             import_attributes,
-        ) {
-            return Some(p);
-        }
+        )
+    {
+        return Some(p);
     }
     let Some(map) = module_map_from_scope(scope) else {
         let resolver = v8::PromiseResolver::new(scope)?;
@@ -120,10 +120,10 @@ fn import_module_dynamically_inner<'s, 'i>(
                         }
                     }
                 }
-                if !ids.is_empty() {
-                    if let Some(found) = map.loader().options_for_script_ids(&ids) {
-                        return Some(found);
-                    }
+                if !ids.is_empty()
+                    && let Some(found) = map.loader().options_for_script_ids(&ids)
+                {
+                    return Some(found);
                 }
             }
             super::ScriptHostOptions::from_cped_v8(scope)
@@ -345,13 +345,12 @@ impl ModuleMap {
                             }
                             let state_resolver =
                                 self.dynamic_import_map.borrow().get(&load.id()).cloned();
-                            if let Some(resolver) = state_resolver {
-                                if self
+                            if let Some(resolver) = state_resolver
+                                && self
                                     .dynamic_import_module_evaluate(tc, root, load.id(), resolver)
                                     .is_err()
-                                {
-                                    break 'terminated true;
-                                }
+                            {
+                                break 'terminated true;
                             }
                             break;
                         }

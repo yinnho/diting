@@ -45,13 +45,13 @@ fn dispatch_simple_event(
     ev_type: &str,
 ) {
     v8::tc_scope!(let tc, scope);
-    if let Some(ev_ctor_v) = get_prop(tc, global, "Event") {
-        if let Some(ev_ctor) = as_fn(ev_ctor_v) {
-            let t = v8_str(tc, ev_type);
-            if let Some(ev) = ev_ctor.new_instance(tc, &[t.into()]) {
-                mark_event_trusted(tc, global, ev);
-                let _ = call_method(tc, target, "dispatchEvent", &[ev.into()]);
-            }
+    if let Some(ev_ctor_v) = get_prop(tc, global, "Event")
+        && let Some(ev_ctor) = as_fn(ev_ctor_v)
+    {
+        let t = v8_str(tc, ev_type);
+        if let Some(ev) = ev_ctor.new_instance(tc, &[t.into()]) {
+            mark_event_trusted(tc, global, ev);
+            let _ = call_method(tc, target, "dispatchEvent", &[ev.into()]);
         }
     }
     if tc.has_caught() {
@@ -149,13 +149,13 @@ fn sse_emit_cdp(
         .and_then(|j| call_method(tc, j, "stringify", &[payload.into()]))
         .and_then(as_str)
         .map(|s| s.to_rust_string_lossy(tc));
-    if let Some(js) = js_str {
-        if let Some(ops) = prop_obj(tc, global, "_OPS") {
-            let dl = v8_str(tc, "debug");
-            let msg = format!("\x00__diting_cdp_ev__:{js}");
-            let mv = v8_str(tc, &msg);
-            let _ = call_method(tc, ops, "op_console_msg", &[dl.into(), mv.into()]);
-        }
+    if let Some(js) = js_str
+        && let Some(ops) = prop_obj(tc, global, "_OPS")
+    {
+        let dl = v8_str(tc, "debug");
+        let msg = format!("\x00__diting_cdp_ev__:{js}");
+        let mv = v8_str(tc, &msg);
+        let _ = call_method(tc, ops, "op_console_msg", &[dl.into(), mv.into()]);
     }
     if tc.has_caught() {
         tc.reset();
@@ -482,12 +482,11 @@ webidl_cb!(pub(crate) fn cb_eventsource_ctor(scope, args, mut rv) {
                     .and_then(|v| v.int32_value(scope))
                     .unwrap_or(0);
                 if prop_i32(scope, es, "readyState") == Some(2) {
-                    if cid > 0 {
-                        if let Some(ops) = prop_obj(scope, global, "_OPS") {
+                    if cid > 0
+                        && let Some(ops) = prop_obj(scope, global, "_OPS") {
                             let iv = v8::Integer::new(scope, cid);
                             let _ = call_method(scope, ops, "op_sse_close", &[iv.into()]);
                         }
-                    }
                     return;
                 }
                 if cid <= 0 {
@@ -706,12 +705,11 @@ webidl_cb!(pub(crate) fn cb_eventsource_ctor(scope, args, mut rv) {
                     let z = v8::Integer::new(scope, 0);
                     set_prop(scope, ctx, "connId", z.into());
                     call_def(scope, global, es, "_sseId", z.into());
-                    if cid > 0 {
-                        if let Some(ops) = prop_obj(scope, global, "_OPS") {
+                    if cid > 0
+                        && let Some(ops) = prop_obj(scope, global, "_OPS") {
                             let iv = v8::Integer::new(scope, cid);
                             let _ = call_method(scope, ops, "op_sse_close", &[iv.into()]);
                         }
-                    }
                     if let Some(rc) = prop_fn(scope, ctx, "reconnect") {
                         let u = v8::undefined(scope);
                         let _ = rc.call(scope, u.into(), &[]);
@@ -732,12 +730,11 @@ webidl_cb!(pub(crate) fn cb_eventsource_ctor(scope, args, mut rv) {
                     let z = v8::Integer::new(scope, 0);
                     set_prop(scope, ctx, "connId", z.into());
                     call_def(scope, global, es, "_sseId", z.into());
-                    if cid > 0 {
-                        if let Some(ops) = prop_obj(scope, global, "_OPS") {
+                    if cid > 0
+                        && let Some(ops) = prop_obj(scope, global, "_OPS") {
                             let iv = v8::Integer::new(scope, cid);
                             let _ = call_method(scope, ops, "op_sse_close", &[iv.into()]);
                         }
-                    }
                     if fatal {
                         let two = v8::Integer::new(scope, 2);
                         call_def(scope, global, es, "_readyState", two.into());
@@ -783,8 +780,8 @@ webidl_cb!(pub(crate) fn cb_es_close(scope, global, args) {
         let req_id = prop_str_lossy(scope, this, "_sseReqId").unwrap_or_default();
         sse_emit_loading_failed(scope, global, &req_id, true, "net::ERR_ABORTED");
     }
-    if let Some(cid) = prop_i32(scope, this, "_sseId") {
-        if cid > 0 {
+    if let Some(cid) = prop_i32(scope, this, "_sseId")
+        && cid > 0 {
             let z = v8::Integer::new(scope, 0);
             call_def(scope, global, this, "_sseId", z.into());
             if let Some(ops) = prop_obj(scope, global, "_OPS") {
@@ -792,7 +789,6 @@ webidl_cb!(pub(crate) fn cb_es_close(scope, global, args) {
                 let _ = call_method(scope, ops, "op_sse_close", &[iv.into()]);
             }
         }
-    }
     if let Some(tid) = get_prop(scope, this, "_sseTimer").filter(|v| v.boolean_value(scope)) {
         let z = v8::Integer::new(scope, 0);
         call_def(scope, global, this, "_sseTimer", z.into());

@@ -95,14 +95,13 @@ impl DomTree {
 
         if let Some(source_sr) = self.shadow_root(source_node) {
             let flags = self.shadow_root_flags(source_sr);
-            if flags.clonable {
-                if let Some(info) = self.shadow_root_info(source_sr) {
-                    if let Ok(cloned_sr) = self.attach_shadow_root(cloned_node, info.mode) {
-                        self.set_shadow_root_flags(cloned_sr, flags);
-                        for child in self.children(source_sr).into_iter().rev() {
-                            stack.push((cloned_sr, child));
-                        }
-                    }
+            if flags.clonable
+                && let Some(info) = self.shadow_root_info(source_sr)
+                && let Ok(cloned_sr) = self.attach_shadow_root(cloned_node, info.mode)
+            {
+                self.set_shadow_root_flags(cloned_sr, flags);
+                for child in self.children(source_sr).into_iter().rev() {
+                    stack.push((cloned_sr, child));
                 }
             }
         }
@@ -202,14 +201,14 @@ impl DomTree {
                 }
             }
 
-            if let Some(src_sr) = source.shadow_root(src_id) {
-                if let Some(info) = source.shadow_root_info(src_sr) {
-                    let flags = source.shadow_root_flags(src_sr);
-                    if let Ok(dest_sr) = self.attach_shadow_root(new_id, info.mode) {
-                        self.set_shadow_root_flags(dest_sr, flags);
-                        for child_id in source.children(src_sr).into_iter().rev() {
-                            stack.push((Some(dest_sr), child_id));
-                        }
+            if let Some(src_sr) = source.shadow_root(src_id)
+                && let Some(info) = source.shadow_root_info(src_sr)
+            {
+                let flags = source.shadow_root_flags(src_sr);
+                if let Ok(dest_sr) = self.attach_shadow_root(new_id, info.mode) {
+                    self.set_shadow_root_flags(dest_sr, flags);
+                    for child_id in source.children(src_sr).into_iter().rev() {
+                        stack.push((Some(dest_sr), child_id));
                     }
                 }
             }

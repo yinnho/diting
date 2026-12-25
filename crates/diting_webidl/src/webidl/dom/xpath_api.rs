@@ -334,8 +334,8 @@ webidl_cb!(fn cb_xpath_res_iterate_next(scope, args, mut rv) -> Option<()> {
         .get(scope, ik.into())
         .and_then(|v| v.uint32_value(scope))
         .unwrap_or(0);
-    if let Some(arr) = s.get(scope, nk.into()).and_then(as_arr) {
-        if idx < arr.length() {
+    if let Some(arr) = s.get(scope, nk.into()).and_then(as_arr)
+        && idx < arr.length() {
             let next_i: Local<v8::Value> = v8::Integer::new_from_unsigned(scope, idx + 1).into();
             s.set(scope, ik.into(), next_i);
             if let Some(item) = arr.get_index(scope, idx) {
@@ -343,7 +343,6 @@ webidl_cb!(fn cb_xpath_res_iterate_next(scope, args, mut rv) -> Option<()> {
                 return None;
             }
         }
-    }
     rv.set_null();
 });
 
@@ -366,14 +365,12 @@ webidl_cb!(fn cb_xpath_res_snapshot_item(scope, args, mut rv) -> Option<()> {
     let i_f = unsigned_long(scope, args.get(0), pre)?;
     let i = i_f as u32;
     let nk = istr(scope, b"nodes");
-    if let Some(arr) = s.get(scope, nk.into()).and_then(as_arr) {
-        if i < arr.length() {
-            if let Some(item) = arr.get_index(scope, i) {
+    if let Some(arr) = s.get(scope, nk.into()).and_then(as_arr)
+        && i < arr.length()
+            && let Some(item) = arr.get_index(scope, i) {
                 rv.set(item);
                 return None;
             }
-        }
-    }
     rv.set_null();
 });
 

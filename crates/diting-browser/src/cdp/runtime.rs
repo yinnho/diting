@@ -70,19 +70,19 @@ use diting::diting_js::runtime::{EvalOutcome, ExceptionInfo, RemoteObjectInfo};
 use diting::diting_js::{
     NativeInputOp, NativeKeyEvent, NativeKeyKind, NativeMouseEvent, NativeMouseKind,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::Failure;
 use super::objects;
 use super::session_msg;
-use super::Failure;
 use crate::session::{
-    mouse_button_code, mouse_button_mask, send_command, CallOnRequest, HandleParts, SessionCommand,
+    CallOnRequest, HandleParts, SessionCommand, mouse_button_code, mouse_button_mask, send_command,
 };
 
 use super::params::{
-    integer, invalid, invalid_params, kinds, number, optional_boolean, optional_integer,
-    optional_number, optional_string, string, Kind,
+    Kind, integer, invalid, invalid_params, kinds, number, optional_boolean, optional_integer,
+    optional_number, optional_string, string,
 };
 
 /// Playwright's setContent matches `console.debug` only. `dialog` is a
@@ -216,14 +216,14 @@ pub(super) fn call_params(params: &Value) -> Result<CallArgs, Failure> {
         0 => {
             return Err(invalid(
                 "Either objectId or executionContextId or uniqueContextId must be specified",
-            ))
+            ));
         }
         // Chrome takes one of the three, never two.
         1 => {}
         _ => {
             return Err(invalid(
                 "ObjectId, executionContextId and uniqueContextId must mutually exclude each other",
-            ))
+            ));
         }
     }
     live_context(params, context, unique)?;
@@ -1016,10 +1016,10 @@ pub(super) async fn dom_run(
                 .map_err(|refusal| resolve_words(refusal, numbered))?;
             let found_outcome = take(found);
             let found = value_of(&found_outcome).map_err(words)?;
-            if let Some(context) = params.get("executionContextId").and_then(Value::as_i64) {
-                if !context_is_live(params, context) {
-                    return Err("Node with given id does not belong to the document".into());
-                }
+            if let Some(context) = params.get("executionContextId").and_then(Value::as_i64)
+                && !context_is_live(params, context)
+            {
+                return Err("Node with given id does not belong to the document".into());
             }
             let resolve_body = if let Some(wid) =
                 params.get("__ditingIsoWorldId").and_then(Value::as_i64)

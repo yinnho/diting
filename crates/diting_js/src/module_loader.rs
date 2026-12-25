@@ -3,12 +3,12 @@ use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
 use std::rc::Rc;
 
-use diting_runtime::modules::resolve_import;
 use diting_runtime::modules::ModuleLoadResponse;
 use diting_runtime::modules::ModuleLoader;
 use diting_runtime::modules::ModuleLoaderError;
 use diting_runtime::modules::ModuleSource;
 use diting_runtime::modules::RequestedModuleType;
+use diting_runtime::modules::resolve_import;
 use url::Url as ModuleSpecifier;
 
 use crate::import_map::ImportMap;
@@ -17,7 +17,7 @@ mod fetch;
 #[cfg(test)]
 use fetch::check_dynamic_module_security;
 use fetch::{
-    fetch_module_code, fetch_worker_module_code, is_module_url_blocked, WorkerFetchParams,
+    WorkerFetchParams, fetch_module_code, fetch_worker_module_code, is_module_url_blocked,
 };
 
 /// Dedicated Worker module-loading policy attached by `worker_thread.rs` so
@@ -89,13 +89,14 @@ impl ModuleCache {
         module_type: RequestedModuleType,
         entry: CachedModuleEntry,
     ) {
-        if let Some(ref rp) = entry.resp_referrer_policy {
-            if !rp.is_empty() && self.referrer_policies.len() < 2048 {
-                self.referrer_policies.insert(url.clone(), rp.clone());
-                if !entry.final_url.is_empty() && entry.final_url != url {
-                    self.referrer_policies
-                        .insert(entry.final_url.clone(), rp.clone());
-                }
+        if let Some(ref rp) = entry.resp_referrer_policy
+            && !rp.is_empty()
+            && self.referrer_policies.len() < 2048
+        {
+            self.referrer_policies.insert(url.clone(), rp.clone());
+            if !entry.final_url.is_empty() && entry.final_url != url {
+                self.referrer_policies
+                    .insert(entry.final_url.clone(), rp.clone());
             }
         }
         let key = (url, module_type);
@@ -350,14 +351,14 @@ impl DitingModuleLoader {
                 .borrow()
                 .as_ref()
                 .and_then(|res| res.as_ref().ok().cloned());
-            if let Some(entry) = ready_entry {
-                if !cache.ready.contains_key(&(url.clone(), js_ty)) {
-                    let fk = (entry.final_url.clone(), js_ty);
-                    if entry.final_url != url && !cache.ready.contains_key(&fk) {
-                        cache.insert_ready(entry.final_url.clone(), js_ty, entry.clone());
-                    }
-                    cache.insert_ready(url, js_ty, entry);
+            if let Some(entry) = ready_entry
+                && !cache.ready.contains_key(&(url.clone(), js_ty))
+            {
+                let fk = (entry.final_url.clone(), js_ty);
+                if entry.final_url != url && !cache.ready.contains_key(&fk) {
+                    cache.insert_ready(entry.final_url.clone(), js_ty, entry.clone());
                 }
+                cache.insert_ready(url, js_ty, entry);
             }
         }
     }
@@ -516,15 +517,15 @@ pub fn classify_script_attributes(
         "classic"
     };
 
-    if kind == "classic" {
-        if let (Some(for_val), Some(ev_val)) = (for_attr, event_attr) {
-            let for_trimmed = trim_html_ascii_whitespace(for_val);
-            let ev_trimmed = trim_html_ascii_whitespace(ev_val).to_ascii_lowercase();
-            if !for_trimmed.eq_ignore_ascii_case("window")
-                || !matches!(ev_trimmed.as_str(), "onload" | "onload()")
-            {
-                return "datablock";
-            }
+    if kind == "classic"
+        && let (Some(for_val), Some(ev_val)) = (for_attr, event_attr)
+    {
+        let for_trimmed = trim_html_ascii_whitespace(for_val);
+        let ev_trimmed = trim_html_ascii_whitespace(ev_val).to_ascii_lowercase();
+        if !for_trimmed.eq_ignore_ascii_case("window")
+            || !matches!(ev_trimmed.as_str(), "onload" | "onload()")
+        {
+            return "datablock";
         }
     }
     kind
@@ -1287,12 +1288,12 @@ impl ModuleLoader for DitingModuleLoader {
                                     },
                                 )
                                 .await;
-                                if let Ok(mut g) = pending_dyn_vs.lock() {
-                                    if !g.is_empty() {
-                                        let mut wcsp = worker_csp_rc.borrow_mut();
-                                        for v in g.drain(..) {
-                                            wcsp.push_violation(v);
-                                        }
+                                if let Ok(mut g) = pending_dyn_vs.lock()
+                                    && !g.is_empty()
+                                {
+                                    let mut wcsp = worker_csp_rc.borrow_mut();
+                                    for v in g.drain(..) {
+                                        wcsp.push_violation(v);
                                     }
                                 }
                                 guard.finish(&res);
@@ -1565,46 +1566,56 @@ mod tests {
             "same-origin".to_string(),
         );
         // CORP: same-origin blocks cross-origin JS, JSON, and CSS modules.
-        assert!(check_dynamic_module_security(
-            &corp_hdrs,
-            "https://evil.example",
-            &target,
-            RequestedModuleType::JavaScript
-        )
-        .is_err());
-        assert!(check_dynamic_module_security(
-            &corp_hdrs,
-            "https://victim.example",
-            &target,
-            RequestedModuleType::JavaScript
-        )
-        .is_ok());
+        assert!(
+            check_dynamic_module_security(
+                &corp_hdrs,
+                "https://evil.example",
+                &target,
+                RequestedModuleType::JavaScript
+            )
+            .is_err()
+        );
+        assert!(
+            check_dynamic_module_security(
+                &corp_hdrs,
+                "https://victim.example",
+                &target,
+                RequestedModuleType::JavaScript
+            )
+            .is_ok()
+        );
 
         // Cross-origin JSON / CSS modules require CORS ACAO even without CORP.
         let empty = HashMap::new();
-        assert!(check_dynamic_module_security(
-            &empty,
-            "https://evil.example",
-            &target,
-            RequestedModuleType::Json
-        )
-        .is_err());
-        assert!(check_dynamic_module_security(
-            &empty,
-            "https://evil.example",
-            &target,
-            RequestedModuleType::Css
-        )
-        .is_err());
+        assert!(
+            check_dynamic_module_security(
+                &empty,
+                "https://evil.example",
+                &target,
+                RequestedModuleType::Json
+            )
+            .is_err()
+        );
+        assert!(
+            check_dynamic_module_security(
+                &empty,
+                "https://evil.example",
+                &target,
+                RequestedModuleType::Css
+            )
+            .is_err()
+        );
         let mut allow_star = HashMap::new();
         allow_star.insert("access-control-allow-origin".to_string(), "*".to_string());
-        assert!(check_dynamic_module_security(
-            &allow_star,
-            "https://evil.example",
-            &target,
-            RequestedModuleType::Json
-        )
-        .is_ok());
+        assert!(
+            check_dynamic_module_security(
+                &allow_star,
+                "https://evil.example",
+                &target,
+                RequestedModuleType::Json
+            )
+            .is_ok()
+        );
 
         // ModuleCache::insert_ready bounds cached module count.
         let mut cache = ModuleCache::default();
@@ -1629,30 +1640,36 @@ mod tests {
         // 1. Cross-origin JavaScript modules now require CORS ACAO per WHATWG HTML §8.1.6.4.
         let target = ModuleSpecifier::parse("https://victim.example/mod.js").unwrap();
         let empty = HashMap::new();
-        assert!(check_dynamic_module_security(
-            &empty,
-            "https://evil.example",
-            &target,
-            RequestedModuleType::JavaScript
-        )
-        .is_err());
+        assert!(
+            check_dynamic_module_security(
+                &empty,
+                "https://evil.example",
+                &target,
+                RequestedModuleType::JavaScript
+            )
+            .is_err()
+        );
         let mut allow_star = HashMap::new();
         allow_star.insert("access-control-allow-origin".to_string(), "*".to_string());
-        assert!(check_dynamic_module_security(
-            &allow_star,
-            "https://evil.example",
-            &target,
-            RequestedModuleType::JavaScript
-        )
-        .is_ok());
+        assert!(
+            check_dynamic_module_security(
+                &allow_star,
+                "https://evil.example",
+                &target,
+                RequestedModuleType::JavaScript
+            )
+            .is_ok()
+        );
         // Same-origin JS module needs no ACAO.
-        assert!(check_dynamic_module_security(
-            &empty,
-            "https://victim.example",
-            &target,
-            RequestedModuleType::JavaScript
-        )
-        .is_ok());
+        assert!(
+            check_dynamic_module_security(
+                &empty,
+                "https://victim.example",
+                &target,
+                RequestedModuleType::JavaScript
+            )
+            .is_ok()
+        );
 
         // 2. DitingModuleLoader enforces blocked_urls and document CSP synchronously.
         let loader = DitingModuleLoader::new("https://app.example/");
@@ -1737,13 +1754,14 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let prev_priv = std::env::var_os("DITING_ALLOW_PRIVATE_NETWORK");
-        std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
         struct RestoreEnv(Option<std::ffi::OsString>);
         impl Drop for RestoreEnv {
             fn drop(&mut self) {
                 match self.0.take() {
-                    Some(v) => std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", v),
-                    None => std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK"),
+                    Some(v) => unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", v) },
+                    None => unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") },
                 }
             }
         }

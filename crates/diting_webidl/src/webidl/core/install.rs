@@ -7,8 +7,8 @@
 //! realm from the exact same static table.
 
 use super::desc::{
-    attr_flags, CtorKind, IfaceFlags, MemberDesc, MemberHandler, MemberKey, WebIdlRegistry,
-    WellKnownSymbol, WindowEntry,
+    CtorKind, IfaceFlags, MemberDesc, MemberHandler, MemberKey, WebIdlRegistry, WellKnownSymbol,
+    WindowEntry, attr_flags,
 };
 use super::dispatch::{
     cb_ctor, cb_getter, cb_illegal_ctor, cb_method, cb_setter, cb_static_get, cb_static_method,
@@ -267,10 +267,10 @@ pub fn install_segment(
         let t = ctor_tmpl(scope, ctor_cb, encode_ref(segment, ii as u32), ctor_arity);
         let nm = v8::String::new(scope, it.name).unwrap();
         t.set_class_name(nm);
-        if let Some(p) = it.parent {
-            if let Some(pt) = templates[p as usize] {
-                t.inherit(pt);
-            }
+        if let Some(p) = it.parent
+            && let Some(pt) = templates[p as usize]
+        {
+            t.inherit(pt);
         }
         let field_count = usize::from(it.internal_fields.max(1));
         let is_reserved_packed = |n: usize| {
@@ -332,18 +332,18 @@ pub fn install_segment(
         let f = tmpl
             .get_function(scope)
             .expect("webidl template instantiates");
-        if let Some(p) = it.parent {
-            if let Some(pf) = fns[p as usize] {
-                f.set_prototype(scope, pf.into());
-            }
+        if let Some(p) = it.parent
+            && let Some(pf) = fns[p as usize]
+        {
+            f.set_prototype(scope, pf.into());
         }
         if let Some(proto_obj) = f.get(scope, proto_key.into()).and_then(as_obj) {
             if it.flags.contains(IfaceFlags::ERROR_LIKE) {
                 let ek = istr(scope, b"Error");
-                if let Some(err) = global.get(scope, ek.into()).and_then(as_obj) {
-                    if let Some(ep) = err.get(scope, proto_key.into()) {
-                        proto_obj.set_prototype(scope, ep);
-                    }
+                if let Some(err) = global.get(scope, ek.into()).and_then(as_obj)
+                    && let Some(ep) = err.get(scope, proto_key.into())
+                {
+                    proto_obj.set_prototype(scope, ep);
                 }
             }
             // Wire prototype aliases so alias === target (exact same Function object).

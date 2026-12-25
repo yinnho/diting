@@ -798,17 +798,17 @@ pub(crate) fn with_computed_styles_map<R>(
     let real_layout = gs.layout_policy.uses_real_layout();
     if real_layout {
         let lc = gs.layout_cache.borrow();
-        if let Some((e, run)) = lc.as_ref() {
-            if *e == epoch {
-                return Some(f(dom, &run.2, base, (epoch, rev)));
-            }
+        if let Some((e, run)) = lc.as_ref()
+            && *e == epoch
+        {
+            return Some(f(dom, &run.2, base, (epoch, rev)));
         }
     }
     let sc = gs.style_cache.borrow();
-    if let Some((e, styles)) = sc.as_ref() {
-        if *e == epoch {
-            return Some(f(dom, styles, base, (epoch, rev)));
-        }
+    if let Some((e, styles)) = sc.as_ref()
+        && *e == epoch
+    {
+        return Some(f(dom, styles, base, (epoch, rev)));
     }
     None
 }
@@ -1525,7 +1525,7 @@ mod tests {
             .as_ref()
             .expect("sheet_parse_cache restored")
             .1
-             .0
+            .0
             .len();
         assert_eq!(
             gs.layout_cache
@@ -1533,7 +1533,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .1
-                 .2
+                .2
                 .get(&inner)
                 .and_then(|s| s.color),
             Some(diting_css::Color(9, 8, 7, 255))
@@ -1548,7 +1548,7 @@ mod tests {
             .as_ref()
             .expect("sheet_parse_cache restored")
             .1
-             .0
+            .0
             .len();
         assert_eq!(base_len_after_second, base_len_after_first);
         assert_eq!(
@@ -1557,7 +1557,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .1
-                 .2
+                .2
                 .get(&inner)
                 .and_then(|s| s.color),
             Some(diting_css::Color(9, 8, 7, 255))

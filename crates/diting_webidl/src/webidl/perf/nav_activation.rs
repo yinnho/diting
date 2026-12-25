@@ -136,10 +136,10 @@ pub(crate) fn nav_ensure_activation<'s>(
     slot: i32,
     state: Local<'s, v8::Array>,
 ) -> Local<'s, v8::Value> {
-    if let Some(existing) = state.get_index(scope, 18) {
-        if existing.is_object() {
-            return existing;
-        }
+    if let Some(existing) = state.get_index(scope, 18)
+        && existing.is_object()
+    {
+        return existing;
     }
     let mut nav_type = "push".to_string();
     let mut from_url: Option<String> = None;
@@ -238,17 +238,17 @@ pub(crate) fn nav_async_hist_traverse(
     let st_v = idx_obj(scope, stack, target_idx as u32)
         .and_then(|e| get_prop(scope, e, "state"))
         .unwrap_or_else(|| v8::null(scope).into());
-    if let (Some((_, state)), Some(from_entry)) = (nav_pair, from) {
-        if let Some(nav) = idx_obj(scope, state, 3) {
-            nav_entry_change(scope, global, nav, Some("traverse"), from_entry);
-        }
+    if let (Some((_, state)), Some(from_entry)) = (nav_pair, from)
+        && let Some(nav) = idx_obj(scope, state, 3)
+    {
+        nav_entry_change(scope, global, nav, Some("traverse"), from_entry);
     }
-    if hist_urls_hash_changed(&prev_url, &next_url) {
-        if let Some(doc) = prop_obj(scope, global, "document") {
-            crate::webidl::window::window_shims::loc_scroll_to_fragment_on(
-                scope, global, doc, &next_url, true,
-            );
-        }
+    if hist_urls_hash_changed(&prev_url, &next_url)
+        && let Some(doc) = prop_obj(scope, global, "document")
+    {
+        crate::webidl::window::window_shims::loc_scroll_to_fragment_on(
+            scope, global, doc, &next_url, true,
+        );
     }
     super::history_mo::hist_queue_popstate_and_hashchange(
         scope, global, st_v, &prev_url, &next_url,

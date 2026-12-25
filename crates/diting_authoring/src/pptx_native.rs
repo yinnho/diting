@@ -27,10 +27,10 @@ use std::collections::{BTreeSet, HashMap};
 
 use serde::Deserialize;
 
-use crate::ooxml::{pptx_package, A_NS, PPTX_SP_TREE_HEAD, P_NS, R_NS, XML_DECL};
+use crate::ooxml::{A_NS, P_NS, PPTX_SP_TREE_HEAD, R_NS, XML_DECL, pptx_package};
 use crate::pages::PageError;
 use diting::diting_browser::Page;
-use diting::diting_css::{parse_color, parse_linear_gradient, Color};
+use diting::diting_css::{Color, parse_color, parse_linear_gradient};
 
 /// Per-image body cap, matching the other pump fetch paths.
 const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
@@ -376,7 +376,7 @@ fn decode_data_uri(url: &str) -> Option<Vec<u8>> {
     if payload.len() > MAX_IMAGE_BYTES.saturating_mul(4) / 3 + 16 {
         return None;
     }
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     let bytes = STANDARD.decode(payload).ok()?;
     (bytes.len() <= MAX_IMAGE_BYTES).then_some(bytes)
 }
@@ -1325,7 +1325,7 @@ html,body{margin:0;padding:0}
     async fn deck_from_live_page() {
         // A real 1x1 PNG as a data: URI so the image path runs end-to-end.
         let png = crate::pages::png_of(1, 1, &[255, 0, 0, 255]).expect("png encode");
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
         let html: &'static str = Box::leak(
             DECK_HTML
                 .replace(

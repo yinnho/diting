@@ -3,7 +3,7 @@
 
 use url::Url;
 
-use super::{strip_url_for_report, CspViolation};
+use super::{CspViolation, strip_url_for_report};
 
 /// Resolve a named reporting endpoint from `Reporting-Endpoints` (RFC 8941) or
 /// legacy `Report-To` JSON group header.
@@ -42,10 +42,9 @@ pub(crate) fn resolve_report_to_endpoint(
                     .and_then(|a| a.first())
                     .and_then(|e| e.get("url"))
                     .and_then(|v| v.as_str())
+                    && let Some(u) = resolve(url_s)
                 {
-                    if let Some(u) = resolve(url_s) {
-                        return Some(u);
-                    }
+                    return Some(u);
                 }
             }
         }
@@ -69,33 +68,32 @@ pub(crate) fn build_frame_ancestors_report_posts(
         .unwrap_or_else(|| frame_url_str.to_string());
     let mut posts: Vec<(String, &'static str, String)> = Vec::new();
     for v in violations {
-        if let Some(ep_name) = v.report_to.as_deref().filter(|s| !s.is_empty()) {
-            if let Some(ep_url) =
+        if let Some(ep_name) = v.report_to.as_deref().filter(|s| !s.is_empty())
+            && let Some(ep_url) =
                 resolve_report_to_endpoint(ep_name, reporting_endpoints, report_to_hdr, frame_url)
-            {
-                let payload = serde_json::json!([{
-                    "age": 0,
-                    "type": "csp-violation",
-                    "url": doc_uri,
-                    "user_agent": "",
-                    "body": {
-                        "documentURL": doc_uri,
-                        "referrer": "",
-                        "blockedURL": doc_uri,
-                        "effectiveDirective": "frame-ancestors",
-                        "originalPolicy": v.original_policy,
-                        "sourceFile": serde_json::Value::Null,
-                        "sample": "",
-                        "disposition": disposition,
-                        "statusCode": status_code,
-                        "lineNumber": serde_json::Value::Null,
-                        "columnNumber": serde_json::Value::Null,
-                    }
-                }])
-                .to_string();
-                posts.push((ep_url, "application/reports+json", payload));
-                continue;
-            }
+        {
+            let payload = serde_json::json!([{
+                "age": 0,
+                "type": "csp-violation",
+                "url": doc_uri,
+                "user_agent": "",
+                "body": {
+                    "documentURL": doc_uri,
+                    "referrer": "",
+                    "blockedURL": doc_uri,
+                    "effectiveDirective": "frame-ancestors",
+                    "originalPolicy": v.original_policy,
+                    "sourceFile": serde_json::Value::Null,
+                    "sample": "",
+                    "disposition": disposition,
+                    "statusCode": status_code,
+                    "lineNumber": serde_json::Value::Null,
+                    "columnNumber": serde_json::Value::Null,
+                }
+            }])
+            .to_string();
+            posts.push((ep_url, "application/reports+json", payload));
+            continue;
         }
         if v.report_uris.is_empty() {
             continue;

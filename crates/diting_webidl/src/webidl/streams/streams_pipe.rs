@@ -248,14 +248,13 @@ fn pipe_finalize(
     release_pipe_locks(scope, global, pst);
 
     if let Some(res) = crate::webidl::core::v8_util::own_index(scope, pst, 14).and_then(as_resolver)
+        && res.get_promise(scope).state() == v8::PromiseState::Pending
     {
-        if res.get_promise(scope).state() == v8::PromiseState::Pending {
-            if is_error {
-                let _ = res.reject(scope, error);
-            } else {
-                let undef: Local<v8::Value> = v8::undefined(scope).into();
-                let _ = res.resolve(scope, undef);
-            }
+        if is_error {
+            let _ = res.reject(scope, error);
+        } else {
+            let undef: Local<v8::Value> = v8::undefined(scope).into();
+            let _ = res.resolve(scope, undef);
         }
     }
 }
@@ -290,22 +289,20 @@ fn pipe_do_shutdown_action<'s>(
         // overwrite the AbortSignal reason).
         if !prevent_abort
             && super::streams_ts::ws_state(scope, ws_rec) == super::streams_ts::WS_WRITABLE
-        {
-            if let Some(ap) = ws_abort_internal(scope, global, ws_rec, orig_err)
+            && let Some(ap) = ws_abort_internal(scope, global, ws_rec, orig_err)
                 .and_then(|v| p_to_promise(scope, Some(v)))
-            {
-                ap.mark_as_handled();
-                proms.push((0, ap));
-            }
+        {
+            ap.mark_as_handled();
+            proms.push((0, ap));
         }
         let rs_readable = !rs_has_error(scope, rec) && !idx_bool(scope, rec, 2);
-        if !prevent_cancel && rs_readable {
-            if let Some(cp) = rs_cancel_impl(scope, global, rec, orig_err)
+        if !prevent_cancel
+            && rs_readable
+            && let Some(cp) = rs_cancel_impl(scope, global, rec, orig_err)
                 .and_then(|v| p_to_promise(scope, Some(v)))
-            {
-                cp.mark_as_handled();
-                proms.push((1, cp));
-            }
+        {
+            cp.mark_as_handled();
+            proms.push((1, cp));
         }
         if proms.is_empty() {
             pipe_finalize(scope, global, pst, true, orig_err);
@@ -426,23 +423,22 @@ fn pipe_shutdown_with_action<'s>(
     let ws_writable = idx_arr(scope, pst, 5).is_some_and(|ws_rec| {
         !ws_has_error(scope, ws_rec) && !idx_bool(scope, ws_rec, 11) && !idx_bool(scope, ws_rec, 15)
     });
-    if ws_writable {
-        if let Some(cur_w) = pst
+    if ws_writable
+        && let Some(cur_w) = pst
             .get_index(scope, 13)
             .and_then(|v| Local::<v8::Promise>::try_from(v).ok())
-        {
-            let rest_cb = mk_pipe_cb(
-                scope,
-                6,
-                pst,
-                Some(v8::Integer::new(scope, action).into()),
-                Some(v8::Boolean::new(scope, is_error).into()),
-                Some(orig_err),
-                0,
-            );
-            attach_handled_then2(scope, cur_w, rest_cb, rest_cb);
-            return;
-        }
+    {
+        let rest_cb = mk_pipe_cb(
+            scope,
+            6,
+            pst,
+            Some(v8::Integer::new(scope, action).into()),
+            Some(v8::Boolean::new(scope, is_error).into()),
+            Some(orig_err),
+            0,
+        );
+        attach_handled_then2(scope, cur_w, rest_cb, rest_cb);
+        return;
     }
     pipe_do_shutdown_action(scope, global, pst, action, is_error, orig_err);
 }
@@ -467,23 +463,23 @@ fn pipe_pump_step(
             return;
         }
         // Wait for backpressure when dest desiredSize <= 0.
-        if let Some(ds) = ws_desired_size_raw(scope, ws_rec) {
-            if ds <= 0.0 {
-                let ready_p = idx_arr(scope, ws_rec, 9)
-                    .and_then(|b| b.get_index(scope, 0))
-                    .and_then(|v| Local::<v8::Promise>::try_from(v).ok())
-                    .or_else(|| {
-                        let rbox = mk_resolver_box(scope)?;
-                        ws_rec.set_index(scope, 9, rbox.into());
-                        rbox.get_index(scope, 0)
-                            .and_then(|v| Local::<v8::Promise>::try_from(v).ok())
-                    });
-                if let Some(rp) = ready_p {
-                    let resume_cb = mk_pipe_cb(scope, 0, pst, None, None, None, 0);
-                    let noop_cb = mk_pipe_cb(scope, 9, pst, None, None, None, 1);
-                    attach_handled_then2(scope, rp, resume_cb, noop_cb);
-                    return;
-                }
+        if let Some(ds) = ws_desired_size_raw(scope, ws_rec)
+            && ds <= 0.0
+        {
+            let ready_p = idx_arr(scope, ws_rec, 9)
+                .and_then(|b| b.get_index(scope, 0))
+                .and_then(|v| Local::<v8::Promise>::try_from(v).ok())
+                .or_else(|| {
+                    let rbox = mk_resolver_box(scope)?;
+                    ws_rec.set_index(scope, 9, rbox.into());
+                    rbox.get_index(scope, 0)
+                        .and_then(|v| Local::<v8::Promise>::try_from(v).ok())
+                });
+            if let Some(rp) = ready_p {
+                let resume_cb = mk_pipe_cb(scope, 0, pst, None, None, None, 0);
+                let noop_cb = mk_pipe_cb(scope, 9, pst, None, None, None, 1);
+                attach_handled_then2(scope, rp, resume_cb, noop_cb);
+                return;
             }
         }
 
@@ -792,14 +788,13 @@ pub(crate) fn handle_pipe_runtime_cb<'s>(
         }
         // 2: currentWrite settled -> clear pst[13] if still matching
         2 => {
-            if let Some(wp) = ctx.get_index(scope, 3) {
-                if pst
+            if let Some(wp) = ctx.get_index(scope, 3)
+                && pst
                     .get_index(scope, 13)
                     .is_some_and(|c| c.strict_equals(wp))
-                {
-                    let nv = v8::null(scope);
-                    pst.set_index(scope, 13, nv.into());
-                }
+            {
+                let nv = v8::null(scope);
+                pst.set_index(scope, 13, nv.into());
             }
         }
         // 3: source closed (extra0=false) or errored (extra0=true)
@@ -918,15 +913,11 @@ pub(crate) fn handle_tee_clone_step<'s>(
     let c1 = idx_obj(scope, ts, 1);
     let c2 = idx_obj(scope, ts, 2);
     if done {
-        if !canceled1 {
-            if let Some(c) = c1 {
-                let _ = call_method(scope, c, "close", &[]);
-            }
+        if !canceled1 && let Some(c) = c1 {
+            let _ = call_method(scope, c, "close", &[]);
         }
-        if !canceled2 {
-            if let Some(c) = c2 {
-                let _ = call_method(scope, c, "close", &[]);
-            }
+        if !canceled2 && let Some(c) = c2 {
+            let _ = call_method(scope, c, "close", &[]);
         }
         if !idx_bool(scope, ts, 12) {
             ts.set_index(scope, 12, v8::Boolean::new(scope, true).into());
@@ -960,10 +951,8 @@ pub(crate) fn handle_tee_clone_step<'s>(
                 Ok(None) => {}
                 Err(ex_opt) => {
                     let ex = ex_opt.unwrap_or_else(|| v8::undefined(scope).into());
-                    if !canceled1 {
-                        if let Some(c) = c1 {
-                            let _ = call_method(scope, c, "error", &[ex]);
-                        }
+                    if !canceled1 && let Some(c) = c1 {
+                        let _ = call_method(scope, c, "error", &[ex]);
                     }
                     if let Some(c) = c2 {
                         let _ = call_method(scope, c, "error", &[ex]);
@@ -982,22 +971,18 @@ pub(crate) fn handle_tee_clone_step<'s>(
             }
         }
     }
-    if !canceled1 {
-        if let Some(c) = c1 {
-            v8::tc_scope!(let tc, scope);
-            let _ = call_method(tc, c, "enqueue", &[val]);
-            if tc.has_caught() {
-                tc.reset();
-            }
+    if !canceled1 && let Some(c) = c1 {
+        v8::tc_scope!(let tc, scope);
+        let _ = call_method(tc, c, "enqueue", &[val]);
+        if tc.has_caught() {
+            tc.reset();
         }
     }
-    if !canceled2 {
-        if let Some(c) = c2 {
-            v8::tc_scope!(let tc, scope);
-            let _ = call_method(tc, c, "enqueue", &[val2]);
-            if tc.has_caught() {
-                tc.reset();
-            }
+    if !canceled2 && let Some(c) = c2 {
+        v8::tc_scope!(let tc, scope);
+        let _ = call_method(tc, c, "enqueue", &[val2]);
+        if tc.has_caught() {
+            tc.reset();
         }
     }
     if idx_bool(scope, ts, 18) {
@@ -1005,15 +990,11 @@ pub(crate) fn handle_tee_clone_step<'s>(
         let derr = ts
             .get_index(scope, 17)
             .unwrap_or_else(|| v8::undefined(scope).into());
-        if !canceled1 {
-            if let Some(c) = c1 {
-                let _ = call_method(scope, c, "error", &[derr]);
-            }
+        if !canceled1 && let Some(c) = c1 {
+            let _ = call_method(scope, c, "error", &[derr]);
         }
-        if !canceled2 {
-            if let Some(c) = c2 {
-                let _ = call_method(scope, c, "error", &[derr]);
-            }
+        if !canceled2 && let Some(c) = c2 {
+            let _ = call_method(scope, c, "error", &[derr]);
         }
         return None;
     }

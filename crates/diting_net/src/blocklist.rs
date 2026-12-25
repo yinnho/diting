@@ -114,28 +114,32 @@ mod tests {
 
     impl Drop for BlockTrackersGuard {
         fn drop(&mut self) {
-            std::env::remove_var("DITING_BLOCK_TRACKERS");
+            // SAFETY: serialized test-only process env mutation.
+            unsafe { std::env::remove_var("DITING_BLOCK_TRACKERS") };
         }
     }
 
     #[test]
     fn block_trackers_env_off_values_release_the_gate() {
         let _guard = BlockTrackersGuard;
-        std::env::remove_var("DITING_BLOCK_TRACKERS");
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::remove_var("DITING_BLOCK_TRACKERS") };
         assert!(
             block_trackers_from_env(),
             "unset keeps the documented stealth default"
         );
 
         for off in ["0", "false", "no", "off", " OFF ", "No"] {
-            std::env::set_var("DITING_BLOCK_TRACKERS", off);
+            // SAFETY: serialized test-only process env mutation.
+            unsafe { std::env::set_var("DITING_BLOCK_TRACKERS", off) };
             assert!(
                 !block_trackers_from_env(),
                 "value {off:?} must release the gate"
             );
         }
         for on in ["1", "yes", "true", "on"] {
-            std::env::set_var("DITING_BLOCK_TRACKERS", on);
+            // SAFETY: serialized test-only process env mutation.
+            unsafe { std::env::set_var("DITING_BLOCK_TRACKERS", on) };
             assert!(block_trackers_from_env(), "value {on:?} keeps blocking");
         }
     }

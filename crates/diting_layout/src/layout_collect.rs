@@ -9,17 +9,17 @@ use std::collections::HashMap;
 use diting_css::{ComputedStyle, Overflow};
 use diting_dom::tree::{DomTree, NodeId};
 
-use crate::collect::{self, collect, Xf, ZEscape};
+use crate::Rect;
+use crate::collect::{self, Xf, ZEscape, collect};
 use crate::float_lines;
 use crate::image::DecodedImage;
-use crate::layout_solve::{expand_wrapped_leaves, SolvedGeometry};
+use crate::layout_solve::{SolvedGeometry, expand_wrapped_leaves};
 use crate::paint_items::PaintItem;
 use crate::sticky::{LayoutCollect, StickySpan};
 use crate::style_map::side_px;
 use crate::text::FontBook;
 use crate::text_run::{clamp_corner_radii, font_context};
 use crate::text_src;
-use crate::Rect;
 
 /// css-overflow-3 §3.3 overflow propagation (blitz#880): overflow on the
 /// root element applies to the VIEWPORT itself; when that value is
@@ -758,9 +758,9 @@ pub fn layout_collect_with_images(
 #[cfg(test)]
 mod paint_recollect_tests {
     use super::layout_collect;
+    use crate::PaintItem;
     use crate::diting_fonts::font_book;
     use crate::layout_solve::layout_solve;
-    use crate::PaintItem;
     use diting_css::Length;
     use diting_dom::tree_sink::parse_html;
 

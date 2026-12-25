@@ -24,14 +24,14 @@ use crate::foreground::ForegroundEntry;
 use crate::inspector::InspectorBridge;
 use crate::modules::dynamic;
 use crate::modules::eval::PendingEvalTable;
-use crate::modules::map::{initialize_import_meta_object_callback, ModuleMap};
+use crate::modules::map::{ModuleMap, initialize_import_meta_object_callback};
 use crate::snapshot::{self, SnapshotError};
 use crate::state::OpState;
 
 use super::{
-    allow_wasm_code_generation_callback, ensure_v8, modify_code_generation_callback,
-    promise_reject_callback, InFunctionCtorSlot, InternalCodegenBypassSlot, IsolateEnterGuard,
-    TrustedFunctionArgsSlot, WsIframeCspVerifiedSlot,
+    InFunctionCtorSlot, InternalCodegenBypassSlot, IsolateEnterGuard, TrustedFunctionArgsSlot,
+    WsIframeCspVerifiedSlot, allow_wasm_code_generation_callback, ensure_v8,
+    modify_code_generation_callback, promise_reject_callback,
 };
 
 /// V8 heap threshold (16 MiB) above which disposing a context on a shared
@@ -1000,30 +1000,28 @@ impl SharedIsolate {
                     // disposes the isolate), preventing any `v8::External`
                     // use-after-free from deferred FinalizationRegistry tasks
                     // while freeing 100% of `OpState` (`JsState`/DOM/CSS) now.
-                    if keep_isolate_alive {
-                        if let Some(mut op_set) = ops.take() {
-                            if let Ok(mut st) = op_set.state().try_borrow_mut() {
-                                st.clear();
-                            }
-                            op_set.detach_state();
-                            let weak_id = *next_retired_op_id;
-                            *next_retired_op_id = next_retired_op_id.wrapping_add(1).max(1);
-                            let retired_ref = Rc::clone(retired_op_sets);
-                            let weak = v8::Weak::with_guaranteed_finalizer(
-                                cs,
-                                local_ctx,
-                                Box::new(move || {
-                                    crate::op_reg::guard_v8_boundary((), || {
-                                        drop(op_set);
-                                        if let Ok(mut map) = retired_ref.try_borrow_mut() {
-                                            map.remove(&weak_id);
-                                        }
-                                    });
-                                }),
-                            );
-                            if let Ok(mut map) = retired_op_sets.try_borrow_mut() {
-                                map.insert(weak_id, weak);
-                            }
+                    if keep_isolate_alive && let Some(mut op_set) = ops.take() {
+                        if let Ok(mut st) = op_set.state().try_borrow_mut() {
+                            st.clear();
+                        }
+                        op_set.detach_state();
+                        let weak_id = *next_retired_op_id;
+                        *next_retired_op_id = next_retired_op_id.wrapping_add(1).max(1);
+                        let retired_ref = Rc::clone(retired_op_sets);
+                        let weak = v8::Weak::with_guaranteed_finalizer(
+                            cs,
+                            local_ctx,
+                            Box::new(move || {
+                                crate::op_reg::guard_v8_boundary((), || {
+                                    drop(op_set);
+                                    if let Ok(mut map) = retired_ref.try_borrow_mut() {
+                                        map.remove(&weak_id);
+                                    }
+                                });
+                            }),
+                        );
+                        if let Ok(mut map) = retired_op_sets.try_borrow_mut() {
+                            map.insert(weak_id, weak);
                         }
                     }
                 }

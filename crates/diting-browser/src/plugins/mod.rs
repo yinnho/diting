@@ -49,11 +49,7 @@ fn allowlist_from_env() -> Option<HashSet<String>> {
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect();
-    if set.is_empty() {
-        None
-    } else {
-        Some(set)
-    }
+    if set.is_empty() { None } else { Some(set) }
 }
 
 /// Discover and validate plugins for this host instance. Fails fast on invalid

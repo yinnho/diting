@@ -6,7 +6,7 @@ use v8::{self, Local};
 
 use super::{as_arr, as_fn, as_map, as_obj, as_set, istr};
 use crate::webidl::finalize::finalize_window::{
-    alloc_patch_slot, make_native_fn, read_patch_slot, RawCb,
+    RawCb, alloc_patch_slot, make_native_fn, read_patch_slot,
 };
 
 /// Internalized `v8::Private` key for hidden per-object slots (invisible to JS,
@@ -884,10 +884,10 @@ pub(crate) fn snapshot_input_natives(
         "DataTransfer",
         "File",
     ] {
-        if let Some(v) = super::get_prop(tc, global, name) {
-            if !v.is_undefined() {
-                super::set_prop(tc, nat, name, v);
-            }
+        if let Some(v) = super::get_prop(tc, global, name)
+            && !v.is_undefined()
+        {
+            super::set_prop(tc, nat, name, v);
         }
     }
     let te_proto = super::prop_obj(tc, global, "TextEvent")
@@ -917,8 +917,7 @@ pub(crate) fn snapshot_input_natives(
         ] {
             if let Some(proto) =
                 super::prop_obj(tc, global, iface).and_then(|c| super::prop_obj(tc, c, "prototype"))
-            {
-                if let Some(setter) = super::call_method(
+                && let Some(setter) = super::call_method(
                     tc,
                     obj_ctor,
                     "getOwnPropertyDescriptor",
@@ -927,9 +926,8 @@ pub(crate) fn snapshot_input_natives(
                 .and_then(as_obj)
                 .and_then(|d| super::get_prop(tc, d, "set"))
                 .filter(|v| v.is_function())
-                {
-                    super::set_prop(tc, nat, slot, setter);
-                }
+            {
+                super::set_prop(tc, nat, slot, setter);
             }
         }
     }

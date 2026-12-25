@@ -65,17 +65,14 @@ pub(crate) fn op_register_property(
                 let gs = sh.borrow();
                 let doc_url = gs.document.url();
                 let base = url::Url::parse(&doc_url).ok()?;
-                if let Some(dom) = gs.dom.as_ref() {
-                    if let Ok(Some(base_el)) = dom.query_selector("base[href]") {
-                        if let Some(href) = dom
-                            .with_node(base_el, |n| n.get_attribute("href").map(str::to_string))
-                            .flatten()
-                        {
-                            if let Ok(joined) = base.join(href.trim()) {
-                                return Some(joined);
-                            }
-                        }
-                    }
+                if let Some(dom) = gs.dom.as_ref()
+                    && let Ok(Some(base_el)) = dom.query_selector("base[href]")
+                    && let Some(href) = dom
+                        .with_node(base_el, |n| n.get_attribute("href").map(str::to_string))
+                        .flatten()
+                    && let Ok(joined) = base.join(href.trim())
+                {
+                    return Some(joined);
                 }
                 Some(base)
             })

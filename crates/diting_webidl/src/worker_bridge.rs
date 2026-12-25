@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 
 use crate::worker_wire::WirePayload;
 
@@ -530,18 +530,18 @@ impl SharedBroadcastBus {
         let (tx, rx) = mpsc::sync_channel(MAX_CHANNEL_MESSAGES);
         let queued_bytes = Arc::new(AtomicUsize::new(0));
         let waker = Arc::new(Mutex::new(None));
-        if let Ok(mut subs) = self.subscribers.lock() {
-            if subs.len() < MAX_BC_SUBSCRIBERS {
-                subs.insert(
-                    realm_id,
-                    BroadcastSubscriber {
-                        tx,
-                        queued_bytes: queued_bytes.clone(),
-                        waker: waker.clone(),
-                        buckets: HashMap::new(),
-                    },
-                );
-            }
+        if let Ok(mut subs) = self.subscribers.lock()
+            && subs.len() < MAX_BC_SUBSCRIBERS
+        {
+            subs.insert(
+                realm_id,
+                BroadcastSubscriber {
+                    tx,
+                    queued_bytes: queued_bytes.clone(),
+                    waker: waker.clone(),
+                    buckets: HashMap::new(),
+                },
+            );
         }
         Arc::new(RealmBroadcastEndpoint {
             realm_id,
@@ -556,26 +556,23 @@ impl SharedBroadcastBus {
         if bucket_key.len() > MAX_BC_BUCKET_KEY_BYTES {
             return;
         }
-        if let Ok(mut subs) = self.subscribers.lock() {
-            if let Some(sub) = subs.get_mut(&realm_id) {
-                if sub.buckets.contains_key(bucket_key)
-                    || sub.buckets.len() < MAX_BC_BUCKETS_PER_REALM
-                {
-                    *sub.buckets.entry(bucket_key.to_string()).or_insert(0) += 1;
-                }
-            }
+        if let Ok(mut subs) = self.subscribers.lock()
+            && let Some(sub) = subs.get_mut(&realm_id)
+            && (sub.buckets.contains_key(bucket_key)
+                || sub.buckets.len() < MAX_BC_BUCKETS_PER_REALM)
+        {
+            *sub.buckets.entry(bucket_key.to_string()).or_insert(0) += 1;
         }
     }
 
     pub fn unsubscribe_bucket(&self, realm_id: u64, bucket_key: &str) {
-        if let Ok(mut subs) = self.subscribers.lock() {
-            if let Some(sub) = subs.get_mut(&realm_id) {
-                if let Some(cnt) = sub.buckets.get_mut(bucket_key) {
-                    *cnt = cnt.saturating_sub(1);
-                    if *cnt == 0 {
-                        sub.buckets.remove(bucket_key);
-                    }
-                }
+        if let Ok(mut subs) = self.subscribers.lock()
+            && let Some(sub) = subs.get_mut(&realm_id)
+            && let Some(cnt) = sub.buckets.get_mut(bucket_key)
+        {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                sub.buckets.remove(bucket_key);
             }
         }
     }
@@ -606,8 +603,9 @@ impl SharedBroadcastBus {
                 return;
             };
             subs.iter()
-                .filter(|(&rid, sub)| {
-                    rid != sender_realm_id && sub.buckets.get(bucket_key).copied().unwrap_or(0) > 0
+                .filter(|(rid, sub)| {
+                    **rid != sender_realm_id
+                        && sub.buckets.get(bucket_key).copied().unwrap_or(0) > 0
                 })
                 .map(|(_, sub)| {
                     let w = sub.waker.lock().ok().and_then(|g| g.clone());
@@ -883,10 +881,10 @@ impl RealmBridgeState {
     }
 
     pub fn register_child_worker(&self, ctrl: Arc<ThreadedWorkerControl>) {
-        if let Ok(mut g) = self.child_workers.lock() {
-            if g.contains_key(&ctrl.wid) || g.len() < MAX_CHILD_WORKERS_PER_REALM {
-                g.insert(ctrl.wid.clone(), ctrl);
-            }
+        if let Ok(mut g) = self.child_workers.lock()
+            && (g.contains_key(&ctrl.wid) || g.len() < MAX_CHILD_WORKERS_PER_REALM)
+        {
+            g.insert(ctrl.wid.clone(), ctrl);
         }
     }
 
@@ -1361,24 +1359,28 @@ mod tests {
             "https://a.test".to_string(),
             "https://a.test".to_string(),
         ));
-        assert!(reg
-            .get_for_context("blob:https://a.test/1", "https://a.test", "https://a.test")
-            .is_some());
+        assert!(
+            reg.get_for_context("blob:https://a.test/1", "https://a.test", "https://a.test")
+                .is_some()
+        );
 
         // Cross-origin and cross-partition callers are rejected for both get and remove.
-        assert!(reg
-            .get_for_context("blob:https://a.test/1", "https://b.test", "https://b.test")
-            .is_none());
-        assert!(reg
-            .get_for_context(
+        assert!(
+            reg.get_for_context("blob:https://a.test/1", "https://b.test", "https://b.test")
+                .is_none()
+        );
+        assert!(
+            reg.get_for_context(
                 "blob:https://a.test/1",
                 "https://a.test",
                 "https://other-top.test"
             )
-            .is_none());
-        assert!(reg
-            .get_for_context("blob:https://a.test/1", "null", "opaque:worker:1")
-            .is_none());
+            .is_none()
+        );
+        assert!(
+            reg.get_for_context("blob:https://a.test/1", "null", "opaque:worker:1")
+                .is_none()
+        );
         assert!(!reg.remove_for_context(
             "blob:https://a.test/1",
             "https://b.test",
@@ -1396,15 +1398,18 @@ mod tests {
             "null".to_string(),
             "opaque:worker:1".to_string(),
         ));
-        assert!(reg
-            .get_for_context("blob:null/opaque-1", "null", "opaque:worker:2")
-            .is_none());
-        assert!(reg
-            .get_for_context("blob:null/opaque-1", "null", "")
-            .is_none());
-        assert!(reg
-            .get_for_context("blob:null/opaque-1", "null", "opaque:worker:1")
-            .is_some());
+        assert!(
+            reg.get_for_context("blob:null/opaque-1", "null", "opaque:worker:2")
+                .is_none()
+        );
+        assert!(
+            reg.get_for_context("blob:null/opaque-1", "null", "")
+                .is_none()
+        );
+        assert!(
+            reg.get_for_context("blob:null/opaque-1", "null", "opaque:worker:1")
+                .is_some()
+        );
 
         // Same-origin + same-partition revoke succeeds.
         assert!(reg.remove_for_context(
@@ -1602,9 +1607,10 @@ mod tests {
             ));
         }
         assert_eq!(reg.len(), MAX_BLOB_ENTRIES);
-        assert!(reg
-            .get_for_context("blob:https://a.test/0", "https://a.test", "https://a.test")
-            .is_none());
+        assert!(
+            reg.get_for_context("blob:https://a.test/0", "https://a.test", "https://a.test")
+                .is_none()
+        );
 
         // Oversized BroadcastChannel bucket key (> 64 KiB) is dropped cleanly.
         let bus = SharedBroadcastBus::new();

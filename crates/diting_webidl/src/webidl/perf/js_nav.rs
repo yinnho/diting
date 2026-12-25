@@ -15,15 +15,15 @@ use v8::{Local, PropertyAttribute};
 use crate::webidl::dom::domcore_node::ops_obj;
 use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::{
-    alloc_patch_slot, make_native_fn, read_patch_slot, RawCb,
+    RawCb, alloc_patch_slot, make_native_fn, read_patch_slot,
 };
 use crate::webidl::security::csp_report::{
     check_element_csp_target, flush_csp_violations_with_target,
 };
 use crate::webidl::security::trusted_types::{
-    capture_js_callsite_raw, decode_js_url_body, eval_iframe_csp_action,
+    EvalDefaultPolicyResult, capture_js_callsite_raw, decode_js_url_body, eval_iframe_csp_action,
     invoke_default_policy_on_factory, invoke_default_policy_raw, queue_iframe_csp_violations,
-    record_tt_violation_with_callsite, tt_sink_flags, EvalDefaultPolicyResult,
+    record_tt_violation_with_callsite, tt_sink_flags,
 };
 use crate::webidl::worker::worker_core::call_method;
 
@@ -170,18 +170,18 @@ fn eval_in_current_window(
     if nav_seq_after != nav_seq_before {
         return;
     }
-    if let Some(html) = str_res {
-        if let Some(doc) = prop_obj(scope, global, "document") {
-            crate::webidl::dom::webmcp_api::on_iframe_doc_replaced(scope, global, doc);
-            crate::webidl::security::trusted_types::with_skip_attr_tt_check(|| {
-                v8::tc_scope!(let tc, scope);
-                let _ = call_method(tc, doc, "open", &[]);
-                let hv = v8_str(tc, &html);
-                let _ = call_method(tc, doc, "write", &[hv.into()]);
-                let _ = call_method(tc, doc, "close", &[]);
-                crate::webidl::core::v8_util::tc_reset_safe!(tc);
-            });
-        }
+    if let Some(html) = str_res
+        && let Some(doc) = prop_obj(scope, global, "document")
+    {
+        crate::webidl::dom::webmcp_api::on_iframe_doc_replaced(scope, global, doc);
+        crate::webidl::security::trusted_types::with_skip_attr_tt_check(|| {
+            v8::tc_scope!(let tc, scope);
+            let _ = call_method(tc, doc, "open", &[]);
+            let hv = v8_str(tc, &html);
+            let _ = call_method(tc, doc, "write", &[hv.into()]);
+            let _ = call_method(tc, doc, "close", &[]);
+            crate::webidl::core::v8_util::tc_reset_safe!(tc);
+        });
     }
 }
 
@@ -326,33 +326,32 @@ fn eval_in_iframe(
     } else {
         None
     };
-    if let Some(html) = str_res {
-        if let Some(d) = prop_obj(scope, iframe_el, "_iframeDoc")
+    if let Some(html) = str_res
+        && let Some(d) = prop_obj(scope, iframe_el, "_iframeDoc")
             .or_else(|| prop_obj(scope, iframe_el, "contentDocument"))
-        {
-            crate::webidl::dom::webmcp_api::on_iframe_doc_replaced(scope, global, d);
-            if preserved_csp.is_none() {
-                stamp_inherited_csp(scope, global, d);
-            }
-            v8::tc_scope!(let tc, scope);
-            crate::webidl::security::trusted_types::with_skip_attr_tt_check(|| {
-                let _ = call_method(tc, d, "open", &[]);
-                if let Some(pc) = preserved_csp {
-                    set_prop(tc, d, "__diting_iframeCsp", pc.into());
-                    if let Some(cw) = cwin {
-                        set_prop(tc, cw, "__diting_iframeCsp", pc.into());
-                    }
-                }
-                let hv = v8_str(tc, &html);
-                let _ = call_method(tc, d, "write", &[hv.into()]);
-                let _ = call_method(tc, d, "close", &[]);
-            });
-            crate::webidl::core::v8_util::tc_reset_safe!(tc);
+    {
+        crate::webidl::dom::webmcp_api::on_iframe_doc_replaced(scope, global, d);
+        if preserved_csp.is_none() {
+            stamp_inherited_csp(scope, global, d);
+        }
+        v8::tc_scope!(let tc, scope);
+        crate::webidl::security::trusted_types::with_skip_attr_tt_check(|| {
+            let _ = call_method(tc, d, "open", &[]);
             if let Some(pc) = preserved_csp {
                 set_prop(tc, d, "__diting_iframeCsp", pc.into());
-            } else {
-                stamp_inherited_csp(tc, global, d);
+                if let Some(cw) = cwin {
+                    set_prop(tc, cw, "__diting_iframeCsp", pc.into());
+                }
             }
+            let hv = v8_str(tc, &html);
+            let _ = call_method(tc, d, "write", &[hv.into()]);
+            let _ = call_method(tc, d, "close", &[]);
+        });
+        crate::webidl::core::v8_util::tc_reset_safe!(tc);
+        if let Some(pc) = preserved_csp {
+            set_prop(tc, d, "__diting_iframeCsp", pc.into());
+        } else {
+            stamp_inherited_csp(tc, global, d);
         }
     }
     if let Some(cw) = cwin {
@@ -362,12 +361,13 @@ fn eval_in_iframe(
             stamp_inherited_csp(scope, global, cw);
         }
     }
-    if !is_aux && is_connected(scope, iframe_el) {
-        if let Some(ev_ctor) = prop_fn(scope, global, "Event") {
-            let lv = v8_str(scope, "load");
-            if let Some(ev) = ev_ctor.new_instance(scope, &[lv.into()]) {
-                let _ = call_method(scope, iframe_el, "dispatchEvent", &[ev.into()]);
-            }
+    if !is_aux
+        && is_connected(scope, iframe_el)
+        && let Some(ev_ctor) = prop_fn(scope, global, "Event")
+    {
+        let lv = v8_str(scope, "load");
+        if let Some(ev) = ev_ctor.new_instance(scope, &[lv.into()]) {
+            let _ = call_method(scope, iframe_el, "dispatchEvent", &[ev.into()]);
         }
     }
 }
@@ -384,8 +384,8 @@ webidl_cb!(fn cb_js_nav_microtask(scope, global, args) -> Option<()> {
     let inc_win = idx_obj(scope, payload, 7);
     let expected_nav_seq = idx_u32(scope, payload, 8).unwrap_or(0);
 
-    if target_kind == TARGET_IFRAME {
-        if let Some(el) = target_obj {
+    if target_kind == TARGET_IFRAME
+        && let Some(el) = target_obj {
             let pk = v8_str(scope, "diting:pending_js_nav");
             let priv_k = v8::Private::for_api(scope, Some(pk));
             let _ = el.delete_private(scope, priv_k);
@@ -399,12 +399,10 @@ webidl_cb!(fn cb_js_nav_microtask(scope, global, args) -> Option<()> {
                 return None;
             }
         }
-    }
-    if let Some(el) = connected_el {
-        if !is_connected(scope, el) {
+    if let Some(el) = connected_el
+        && !is_connected(scope, el) {
             return None;
         }
-    }
     let trimmed = raw_url.trim_start_matches(|c: char| c <= '\u{0020}');
     let body = decode_js_url_body(trimmed)?;
 
@@ -446,11 +444,10 @@ webidl_cb!(fn cb_js_nav_microtask(scope, global, args) -> Option<()> {
                     r
                 }
             };
-            if let Some(el) = connected_el {
-                if !is_connected(scope, el) {
+            if let Some(el) = connected_el
+                && !is_connected(scope, el) {
                     return None;
                 }
-            }
             let record_iframe_tt = |scope: &mut v8::PinScope<'_, '_>| {
                 let r_opts = v8::Object::new(scope);
                 let tv = v8::Boolean::new(scope, true);
@@ -491,11 +488,10 @@ webidl_cb!(fn cb_js_nav_microtask(scope, global, args) -> Option<()> {
                 }
             }
         }
-        if let Some(el) = connected_el {
-            if !is_connected(scope, el) {
+        if let Some(el) = connected_el
+            && !is_connected(scope, el) {
                 return None;
             }
-        }
         // 2. Iframe CSP3 §4.2.2 inline `"navigation"` check.
         let full_sample = format!("javascript:{final_body}");
         let nav_opts = v8::Object::new(scope);
@@ -535,11 +531,10 @@ webidl_cb!(fn cb_js_nav_microtask(scope, global, args) -> Option<()> {
                 }
             };
             // Abort if the default policy removed the anchor/iframe element!
-            if let Some(el) = connected_el {
-                if !is_connected(scope, el) {
+            if let Some(el) = connected_el
+                && !is_connected(scope, el) {
                     return None;
                 }
-            }
             match outcome {
                 EvalDefaultPolicyResult::Allowed(new_body) => {
                     // W3C Trusted Types §4.2.1 Pre-Navigation Check: re-parse
@@ -579,11 +574,10 @@ webidl_cb!(fn cb_js_nav_microtask(scope, global, args) -> Option<()> {
             }
         }
 
-        if let Some(el) = connected_el {
-            if !is_connected(scope, el) {
+        if let Some(el) = connected_el
+            && !is_connected(scope, el) {
                 return None;
             }
-        }
 
         // 2. CSP3 §4.2.2 inline `"navigation"` check (`script-src-elem`, `'unsafe-hashes'`).
         let full_sample = format!("javascript:{final_body}");
@@ -616,15 +610,15 @@ webidl_cb!(fn cb_js_nav_microtask(scope, global, args) -> Option<()> {
     // 2b. Target browsing context's own CSP `"navigation"` check when the
     // initiator differs from the target (e.g., parent navigating child iframe
     // or opened popup to a `javascript:` URL).
-    if target_kind == TARGET_IFRAME {
-        if let Some(el) = target_obj {
+    if target_kind == TARGET_IFRAME
+        && let Some(el) = target_obj {
             let tgt_doc = prop_obj(scope, el, "_iframeDoc");
             let tgt_win = prop_obj(scope, el, "_iframeWin");
             let same_as_initiator = inc_win
                 .zip(tgt_win)
                 .is_some_and(|(iw, tw)| iw.strict_equals(tw.into()));
-            if !same_as_initiator {
-                if let Some(tgt_csp) = tgt_doc
+            if !same_as_initiator
+                && let Some(tgt_csp) = tgt_doc
                     .and_then(|d| prop_obj(scope, d, "__diting_iframeCsp"))
                     .or_else(|| tgt_win.and_then(|w| prop_obj(scope, w, "__diting_iframeCsp")))
                 {
@@ -655,9 +649,7 @@ webidl_cb!(fn cb_js_nav_microtask(scope, global, args) -> Option<()> {
                         }
                     }
                 }
-            }
         }
-    }
 
     // 3. Evaluate decoded script body in target browsing context.
     match target_kind {
@@ -744,16 +736,16 @@ fn resolve_named_iframe<'s>(
             .and_then(|v| Local::<v8::Map>::try_from(v).ok())
     {
         let nk = v8_str(scope, name);
-        if let Some(np) = np_map.get(scope, nk.into()).and_then(as_obj) {
-            if !prop_bool(scope, np, "closed") {
-                if let Some(aux) = prop_obj(scope, np, "_ditingAuxEl") {
-                    return Some(aux);
-                }
-                if let Some(aux) =
-                    crate::webidl::iframe::iframe_proxy::unwrap_window_proxy_el(scope, global, np)
-                {
-                    return Some(aux);
-                }
+        if let Some(np) = np_map.get(scope, nk.into()).and_then(as_obj)
+            && !prop_bool(scope, np, "closed")
+        {
+            if let Some(aux) = prop_obj(scope, np, "_ditingAuxEl") {
+                return Some(aux);
+            }
+            if let Some(aux) =
+                crate::webidl::iframe::iframe_proxy::unwrap_window_proxy_el(scope, global, np)
+            {
+                return Some(aux);
             }
         }
     }
@@ -762,8 +754,8 @@ fn resolve_named_iframe<'s>(
 
 webidl_cb!(fn cb_click_js_wrap(scope, global, args, mut rv) -> Option<()> {
     let orig = read_patch_slot(scope, args.data()).and_then(as_fn)?;
-    if let Some(target_el) = as_obj(args.get(0)) {
-        if let Some(anchor) = find_anchor_ancestor(scope, target_el) {
+    if let Some(target_el) = as_obj(args.get(0))
+        && let Some(anchor) = find_anchor_ancestor(scope, target_el) {
             let hk = v8_str(scope, "href");
             let href = call_method(scope, anchor, "getAttribute", &[hk.into()])
                 .filter(|v| v.is_string())
@@ -811,7 +803,6 @@ webidl_cb!(fn cb_click_js_wrap(scope, global, args, mut rv) -> Option<()> {
             }
             fire_anchor_ping(scope, global, anchor);
         }
-    }
     let fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
     rv_opt(&mut rv, orig.call(scope, args.this().into(), &fwd));
 });
@@ -968,8 +959,8 @@ webidl_cb!(fn cb_fire_anchor_ping_js(scope, global, args) -> Option<()> {
 
 webidl_cb!(fn cb_open_js_wrap(scope, global, args, mut rv) -> Option<()> {
     let orig = read_patch_slot(scope, args.data()).and_then(as_fn)?;
-    if args.length() >= 1 && !args.get(0).is_null_or_undefined() {
-        if let Some(s) = args.get(0).to_string(scope) {
+    if args.length() >= 1 && !args.get(0).is_null_or_undefined()
+        && let Some(s) = args.get(0).to_string(scope) {
             let raw = s.to_rust_string_lossy(scope);
             if is_js_url(&raw) {
                 let target = if args.length() >= 2 && !args.get(1).is_null_or_undefined() {
@@ -1034,7 +1025,6 @@ webidl_cb!(fn cb_open_js_wrap(scope, global, args, mut rv) -> Option<()> {
                 return None;
             }
         }
-    }
     let fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
     rv_opt(&mut rv, orig.call(scope, args.this().into(), &fwd));
 });
@@ -1084,8 +1074,8 @@ webidl_cb!(
         } else {
             String::new()
         };
-        if (init_s == "iframe" || init_s == "frame") && args.get(3).is_object() {
-            if let (Ok(parsed), Some(ops)) = (
+        if (init_s == "iframe" || init_s == "frame") && args.get(3).is_object()
+            && let (Ok(parsed), Some(ops)) = (
                 Local::<v8::Object>::try_from(args.get(3)),
                 ops_obj(scope, global),
             ) {
@@ -1099,8 +1089,8 @@ webidl_cb!(
                 let mut csp_ro = String::new();
                 let mut rep_ep = String::new();
                 let mut rep_to = String::new();
-                if let Some(hdrs) = prop_obj(scope, parsed, "headers") {
-                    if let Some(names) = hdrs.get_own_property_names(scope, Default::default()) {
+                if let Some(hdrs) = prop_obj(scope, parsed, "headers")
+                    && let Some(names) = hdrs.get_own_property_names(scope, Default::default()) {
                         for i in 0..names.length() {
                             let Some(k) = names.get_index(scope, i) else {
                                 continue;
@@ -1127,7 +1117,6 @@ webidl_cb!(
                             }
                         }
                     }
-                }
                 if !url_s.is_empty() && (!csp_ro.is_empty() || !rep_ep.is_empty() || !rep_to.is_empty())
                 {
                     let page_origin = prop_obj(scope, global, "location")
@@ -1158,7 +1147,6 @@ webidl_cb!(
                     );
                 }
             }
-        }
 
         let fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
         rv_opt(&mut rv, orig.call(scope, args.this().into(), &fwd));
@@ -1215,8 +1203,8 @@ webidl_cb!(fn cb_media_src_csp_microtask(scope, global, args) -> Option<()> {
     set_prop(scope, el, "_ditingMediaCspUrl", rv_s.into());
     set_prop(scope, el, "_ditingRtBooted", tv.into());
     let tag = prop_str(scope, el, "tagName").unwrap_or_default();
-    if tag.eq_ignore_ascii_case("SOURCE") {
-        if let Some(parent) = prop_obj(scope, el, "parentNode") {
+    if tag.eq_ignore_ascii_case("SOURCE")
+        && let Some(parent) = prop_obj(scope, el, "parentNode") {
             let ptag = prop_str(scope, parent, "tagName").unwrap_or_default();
             if ptag.eq_ignore_ascii_case("VIDEO") || ptag.eq_ignore_ascii_case("AUDIO") {
                 let psk = v8_str(scope, "src");
@@ -1229,16 +1217,14 @@ webidl_cb!(fn cb_media_src_csp_microtask(scope, global, args) -> Option<()> {
                 }
             }
         }
-    }
     let allowed = crate::webidl::security::csp_report::check_element_csp(scope, global, "media", &resolved, "");
-    if !allowed {
-        if let Some(ev_ctor) = prop_fn(scope, global, "Event") {
+    if !allowed
+        && let Some(ev_ctor) = prop_fn(scope, global, "Event") {
             let err_s = v8_str(scope, "error");
             if let Some(ev) = ev_ctor.new_instance(scope, &[err_s.into()]) {
                 let _ = call_method(scope, el, "dispatchEvent", &[ev.into()]);
             }
         }
-    }
 });
 
 pub(crate) fn schedule_media_src_csp(

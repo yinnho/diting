@@ -5,7 +5,7 @@
 
 use crate::color::parse_color;
 use crate::color_modern::ModernColor;
-use crate::geom::{parse_css_length, resolve_len, Color, FontCtx, Length};
+use crate::geom::{Color, FontCtx, Length, parse_css_length, resolve_len};
 use crate::len_parse::{css_len, split_sides};
 
 /// `background-clip` keyword (CSS Backgrounds 3). `None` = initial `border-box`.
@@ -318,11 +318,7 @@ fn snap_outline_px(v: f32) -> i64 {
     }
     let t = v.trunc() as i64;
     if t == 0 {
-        if v > 0.0 {
-            1
-        } else {
-            -1
-        }
+        if v > 0.0 { 1 } else { -1 }
     } else {
         t
     }
@@ -551,11 +547,7 @@ pub(crate) fn parse_text_decoration(v: &str, shorthand: bool) -> Option<TextDeco
             _ => return None,
         }
     }
-    if saw_line {
-        Some(out)
-    } else {
-        None
-    }
+    if saw_line { Some(out) } else { None }
 }
 
 /// What a border-style token means: not a style keyword at all, an explicit

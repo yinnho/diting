@@ -275,10 +275,13 @@ impl Page {
     /// to hard-code — the AginxOS report's P1 mismatch).
     #[cfg(feature = "screenshot")]
     pub fn effective_viewport(&self) -> (f32, f32) {
-        if let Some((w, h, _)) = self.viewport_override {
-            if w.is_finite() && w > 0.0 && h.is_finite() && h > 0.0 {
-                return (w, h);
-            }
+        if let Some((w, h, _)) = self.viewport_override
+            && w.is_finite()
+            && w > 0.0
+            && h.is_finite()
+            && h > 0.0
+        {
+            return (w, h);
         }
         if let Some(js) = &self.js {
             return js.with_state(|st| st.viewport);

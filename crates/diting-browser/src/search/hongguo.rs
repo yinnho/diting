@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 
 use super::{
-    get_direct_first, proxied_plain_client, RawSearchResult, SearchEngine, SearchEngineError,
-    SearchParams,
+    RawSearchResult, SearchEngine, SearchEngineError, SearchParams, get_direct_first,
+    proxied_plain_client,
 };
 
 // ---------------------------------------------------------------------------
@@ -297,10 +297,10 @@ impl SearchEngine for HongguoEngine {
                 }
             }
         }
-        if results.is_empty() {
-            if let Some(e) = first_err {
-                return Err(e);
-            }
+        if results.is_empty()
+            && let Some(e) = first_err
+        {
+            return Err(e);
         }
         Ok(results)
     }

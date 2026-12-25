@@ -147,10 +147,11 @@ pub(crate) fn parse_animation_shorthand(v: &str) -> Option<AnimationSpec> {
                         .next()
                         .is_some_and(|c| c.is_ascii_digit() || c == '.')
                     {
-                        if let Ok(n) = tok.parse::<f32>() {
-                            if n.is_finite() && n >= 0.0 {
-                                iterations = n;
-                            }
+                        if let Ok(n) = tok.parse::<f32>()
+                            && n.is_finite()
+                            && n >= 0.0
+                        {
+                            iterations = n;
                         }
                         continue;
                     }

@@ -423,8 +423,8 @@ webidl_cb!(fn cb_ed25519_dispatch(scope, args, mut rv) {
                         {
                             return Err(sc_dom_err(scope, global, "Invalid OKP JWK", "DataError"));
                         }
-                        if spec.is_ed {
-                            if let Some(av) =
+                        if spec.is_ed
+                            && let Some(av) =
                                 get_prop(scope, jwk, "alg").filter(|v| !v.is_undefined())
                             {
                                 let a = if av.is_string() {
@@ -441,9 +441,8 @@ webidl_cb!(fn cb_ed25519_dispatch(scope, args, mut rv) {
                                     ));
                                 }
                             }
-                        }
-                        if !usages.is_empty() {
-                            if let Some(uv) =
+                        if !usages.is_empty()
+                            && let Some(uv) =
                                 get_prop(scope, jwk, "use").filter(|v| !v.is_undefined())
                             {
                                 let want = if spec.is_ed { "sig" } else { "enc" };
@@ -456,7 +455,6 @@ webidl_cb!(fn cb_ed25519_dispatch(scope, args, mut rv) {
                                     ));
                                 }
                             }
-                        }
                         jwk_validate_common(scope, global, jwk, ext, &usages, None)?;
                         let xs = x_v.unwrap().to_rust_string_lossy(scope);
                         let pub_b = b64url_decode_strict(&xs).ok_or_else(|| {
@@ -886,8 +884,8 @@ webidl_cb!(fn cb_subtle_sleep_wrap(scope, args, mut rv) -> Option<()> {
             }
         }
         Ok(val) => {
-            if let Some(pctor) = prop_obj(scope, global, "Promise") {
-                if let Some(p) = call_method(scope, pctor, "resolve", &[val]).and_then(as_obj) {
+            if let Some(pctor) = prop_obj(scope, global, "Promise")
+                && let Some(p) = call_method(scope, pctor, "resolve", &[val]).and_then(as_obj) {
                     let on_ok = make_native_fn(scope, cb_subtle_sleep_then, "", 1, None).unwrap();
                     let on_err = make_native_fn(scope, cb_subtle_sleep_catch, "", 1, None).unwrap();
                     if let Some(chained) =
@@ -897,7 +895,6 @@ webidl_cb!(fn cb_subtle_sleep_wrap(scope, args, mut rv) -> Option<()> {
                         return None;
                     }
                 }
-            }
             rv.set(val);
         }
     }

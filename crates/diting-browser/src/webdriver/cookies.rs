@@ -1,14 +1,14 @@
 //! W3C WebDriver cookie endpoints split out of `webdriver.rs`.
 
+use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use axum::Json;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
-use crate::session::{send_command, SessionCommand};
+use crate::session::{SessionCommand, send_command};
 
-use super::{active_engine, eval_val, wd_err, wd_ok, WdHub};
+use super::{WdHub, active_engine, eval_val, wd_err, wd_ok};
 
 pub(super) async fn get_cookies(State(hub): State<WdHub>, Path(sid): Path<String>) -> Response {
     let engine = match active_engine(&hub, &sid).await {

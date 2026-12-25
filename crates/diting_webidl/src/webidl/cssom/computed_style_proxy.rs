@@ -20,7 +20,7 @@ use super::computed_style_norm::{cb_cs_px_set, cb_cs_readonly_throw, parse_canon
 use super::computed_style_tables::COMPUTED_PROPS_KEBAB;
 use crate::webidl::crypto::crypto_keys::{set_bool, set_str};
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 
 const PRIV_CS_CTX: &[u8] = b"diting#cs_ctx";
 const PRIV_CS_SHARED_HANDLER: &[u8] = b"diting#cs_shared_handler";
@@ -114,10 +114,10 @@ fn custom_props_array<'s>(
         let cur_ep = get_prop(scope, snapshot, "epoch")
             .and_then(|v| v.number_value(scope))
             .unwrap_or(-1.0);
-        if cur_ep == now {
-            if let Some(cached) = get_prop(scope, snapshot, "customKeys").and_then(as_arr) {
-                return Some(cached);
-            }
+        if cur_ep == now
+            && let Some(cached) = get_prop(scope, snapshot, "customKeys").and_then(as_arr)
+        {
+            return Some(cached);
         }
     }
     refresh_rendered_for_ctx(scope, global, ctx);
@@ -131,11 +131,12 @@ fn custom_props_array<'s>(
         let mut out_idx: u32 = 0;
         if let Some(names) = rend.get_own_property_names(scope, Default::default()) {
             for i in 0..names.length() {
-                if let Some(k) = names.get_index(scope, i) {
-                    if k.is_string() && k.to_rust_string_lossy(scope).starts_with("--") {
-                        arr.set_index(scope, out_idx, k);
-                        out_idx += 1;
-                    }
+                if let Some(k) = names.get_index(scope, i)
+                    && k.is_string()
+                    && k.to_rust_string_lossy(scope).starts_with("--")
+                {
+                    arr.set_index(scope, out_idx, k);
+                    out_idx += 1;
                 }
             }
         }
@@ -166,13 +167,12 @@ fn custom_props_array<'s>(
         let iv = v8::Integer::new_from_unsigned(tc, i);
         if let Some(pv) =
             call_method(tc, target, "item", &[iv.into()]).or_else(|| target.get_index(tc, i))
+            && pv.is_string()
         {
-            if pv.is_string() {
-                let s = pv.to_rust_string_lossy(tc);
-                if s.starts_with("--") && seen.insert(s) {
-                    arr.set_index(tc, out_idx, pv);
-                    out_idx += 1;
-                }
+            let s = pv.to_rust_string_lossy(tc);
+            if s.starts_with("--") && seen.insert(s) {
+                arr.set_index(tc, out_idx, pv);
+                out_idx += 1;
             }
         }
     }
@@ -572,13 +572,12 @@ webidl_cb!(pub(crate) fn cb_get_computed_style(scope, args, mut rv) {
     priv_set(scope, px_target, PRIV_CS_CTX, ctx.into());
     let handler = shared_cs_handler(scope, global);
     let px = crate::webidl::core::dispatch::new_platform_proxy(scope, px_target, handler);
-    if pseudo_opt.is_none() {
-        if let (Some(eo), Some(cs_obj)) = (as_obj(el), px.and_then(as_obj)) {
+    if pseudo_opt.is_none()
+        && let (Some(eo), Some(cs_obj)) = (as_obj(el), px.and_then(as_obj)) {
             crate::webidl::anim::anim_transition::on_computed_style_flush(
                 scope, global, eo, cs_obj,
             );
         }
-    }
     rv_opt(&mut rv, px);
 });
 

@@ -155,28 +155,28 @@ fn fold_line(
             continue;
         }
         // Candidate inline link `[label](dest)`.
-        if b == b'[' {
-            if let Some(parsed) = parse_inline_link(line, i) {
-                let url_trim = parsed.url.trim();
-                if !url_trim.is_empty() && !url_trim.starts_with('#') {
-                    let key = (url_trim.to_string(), parsed.title.clone());
-                    let id = *index.entry(key).or_insert_with(|| {
-                        let next_id = refs.len() + 1;
-                        refs.push(LinkReference {
-                            id: next_id,
-                            url: url_trim.to_string(),
-                            title: parsed.title.clone(),
-                        });
-                        next_id
+        if b == b'['
+            && let Some(parsed) = parse_inline_link(line, i)
+        {
+            let url_trim = parsed.url.trim();
+            if !url_trim.is_empty() && !url_trim.starts_with('#') {
+                let key = (url_trim.to_string(), parsed.title.clone());
+                let id = *index.entry(key).or_insert_with(|| {
+                    let next_id = refs.len() + 1;
+                    refs.push(LinkReference {
+                        id: next_id,
+                        url: url_trim.to_string(),
+                        title: parsed.title.clone(),
                     });
-                    out.push('[');
-                    out.push_str(parsed.label);
-                    out.push_str("][");
-                    out.push_str(&id.to_string());
-                    out.push(']');
-                    i = parsed.end;
-                    continue;
-                }
+                    next_id
+                });
+                out.push('[');
+                out.push_str(parsed.label);
+                out.push_str("][");
+                out.push_str(&id.to_string());
+                out.push(']');
+                i = parsed.end;
+                continue;
             }
         }
 
@@ -392,12 +392,16 @@ mod tests {
         );
         assert_eq!(cited.references[1].title.as_deref(), Some("Rust Lang"));
 
-        assert!(cited
-            .body
-            .contains("Read [Diting][1] and [again][1] plus [Rust][2]."));
-        assert!(cited
-            .body
-            .contains("![logo](https://diting.aginx.net/logo.png)"));
+        assert!(
+            cited
+                .body
+                .contains("Read [Diting][1] and [again][1] plus [Rust][2].")
+        );
+        assert!(
+            cited
+                .body
+                .contains("![logo](https://diting.aginx.net/logo.png)")
+        );
         assert!(cited.body.contains("[top](#top)"));
         assert!(cited.body.contains("`[code](https://no.fold)`"));
         assert!(cited.body.contains("[fenced](https://also-no.fold)"));
@@ -422,8 +426,10 @@ mod tests {
         let cited = fold_reference_links(input);
         assert_eq!(cited.references.len(), 1);
         assert_eq!(cited.references[0].url, "https://example.com/target");
-        assert!(cited
-            .body
-            .contains("[![badge](https://img.example/a.svg)][1]"));
+        assert!(
+            cited
+                .body
+                .contains("[![badge](https://img.example/a.svg)][1]")
+        );
     }
 }

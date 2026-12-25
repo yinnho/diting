@@ -29,7 +29,7 @@ mod svgutil;
 pub mod theme;
 pub mod workflow;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 fn hex(d: &[u8]) -> String {
@@ -184,19 +184,17 @@ pub fn render_with_quality(
             // Times ride the 0.05s grid but live as f32, whose f64 promotion
             // carries tail bits (0.9 → 0.89999997…); round through f64 so
             // the receipt reads the two decimals it was built from.
-            if motion {
-                if let Some(st) = &f.story {
-                    let j2 = |x: f32| (x as f64 * 100.0).round() / 100.0;
-                    v["story"] = json!({
-                        "duration": j2(st.duration),
-                        "beats": st.beats.iter().map(|b| json!({
-                            "id": b.id,
-                            "caption": b.caption,
-                            "at": j2(b.at),
-                            "dur": j2(b.dur),
-                        })).collect::<Vec<_>>(),
-                    });
-                }
+            if motion && let Some(st) = &f.story {
+                let j2 = |x: f32| (x as f64 * 100.0).round() / 100.0;
+                v["story"] = json!({
+                    "duration": j2(st.duration),
+                    "beats": st.beats.iter().map(|b| json!({
+                        "id": b.id,
+                        "caption": b.caption,
+                        "at": j2(b.at),
+                        "dur": j2(b.dur),
+                    })).collect::<Vec<_>>(),
+                });
             }
             if let Some(c) = &f.composition {
                 v["composition"] = c.report(quality);
@@ -254,12 +252,16 @@ mod tests {
         assert_eq!(r.receipt["diagrams"].as_array().unwrap().len(), 1);
         assert_eq!(r.receipt["diagnostics"].as_array().unwrap().len(), 0);
         let facts = r.receipt["diagrams"][0]["facts"].as_array().unwrap();
-        assert!(facts
-            .iter()
-            .any(|f| f.as_str().unwrap().contains("participants=3")));
-        assert!(facts
-            .iter()
-            .any(|f| f.as_str().unwrap().contains("messages=3")));
+        assert!(
+            facts
+                .iter()
+                .any(|f| f.as_str().unwrap().contains("participants=3"))
+        );
+        assert!(
+            facts
+                .iter()
+                .any(|f| f.as_str().unwrap().contains("messages=3"))
+        );
         // Structural assertion: the SVG carries the nodes and edges.
         assert!(r.html.contains("data-participant-id=\"redis\""));
         assert!(r.html.contains("data-from=\"api\" data-to=\"redis\""));
@@ -273,14 +275,18 @@ mod tests {
         // `participants` is a required field, so this dies at the JSON layer
         // with one parse diagnostic naming the field.
         assert_eq!(r.receipt["diagnostics"].as_array().unwrap().len(), 1);
-        assert!(r.receipt["diagnostics"][0]
-            .as_str()
-            .unwrap()
-            .contains("participants"));
-        assert!(r.receipt["diagnostics"][0]
-            .as_str()
-            .unwrap()
-            .contains("fence #1"));
+        assert!(
+            r.receipt["diagnostics"][0]
+                .as_str()
+                .unwrap()
+                .contains("participants")
+        );
+        assert!(
+            r.receipt["diagnostics"][0]
+                .as_str()
+                .unwrap()
+                .contains("fence #1")
+        );
         // Document still emits, with the fence as a code block.
         assert!(r.html.contains("language-archify"));
     }
@@ -294,15 +300,21 @@ mod tests {
         assert_eq!(a.receipt["diagnostics"].as_array().unwrap().len(), 0);
         assert_eq!(a.receipt["diagrams"][0]["type"], "workflow");
         let facts = a.receipt["diagrams"][0]["facts"].as_array().unwrap();
-        assert!(facts
-            .iter()
-            .any(|f| f.as_str().unwrap().contains("lanes=2")));
-        assert!(facts
-            .iter()
-            .any(|f| f.as_str().unwrap().contains("edges=2")));
-        assert!(facts
-            .iter()
-            .any(|f| f.as_str().unwrap().starts_with("viewBox=")));
+        assert!(
+            facts
+                .iter()
+                .any(|f| f.as_str().unwrap().contains("lanes=2"))
+        );
+        assert!(
+            facts
+                .iter()
+                .any(|f| f.as_str().unwrap().contains("edges=2"))
+        );
+        assert!(
+            facts
+                .iter()
+                .any(|f| f.as_str().unwrap().starts_with("viewBox="))
+        );
         // Structural assertions on the artifact itself.
         assert!(a.html.contains("data-diagram-type=\"workflow\""));
         assert!(a.html.contains("data-lane-id=\"ops\""));
@@ -319,15 +331,21 @@ mod tests {
         assert_eq!(a.receipt["diagnostics"].as_array().unwrap().len(), 0);
         assert_eq!(a.receipt["diagrams"][0]["type"], "dataflow");
         let facts = a.receipt["diagrams"][0]["facts"].as_array().unwrap();
-        assert!(facts
-            .iter()
-            .any(|f| f.as_str().unwrap().contains("stages=2")));
-        assert!(facts
-            .iter()
-            .any(|f| f.as_str().unwrap().contains("flows=1")));
-        assert!(facts
-            .iter()
-            .any(|f| f.as_str().unwrap().starts_with("viewBox=")));
+        assert!(
+            facts
+                .iter()
+                .any(|f| f.as_str().unwrap().contains("stages=2"))
+        );
+        assert!(
+            facts
+                .iter()
+                .any(|f| f.as_str().unwrap().contains("flows=1"))
+        );
+        assert!(
+            facts
+                .iter()
+                .any(|f| f.as_str().unwrap().starts_with("viewBox="))
+        );
         // Structural assertions on the artifact itself.
         assert!(a.html.contains("data-diagram-type=\"dataflow\""));
         assert!(a.html.contains("data-stage=\"0\""));
@@ -344,15 +362,21 @@ mod tests {
         assert_eq!(a.receipt["diagnostics"].as_array().unwrap().len(), 0);
         assert_eq!(a.receipt["diagrams"][0]["type"], "lifecycle");
         let facts = a.receipt["diagrams"][0]["facts"].as_array().unwrap();
-        assert!(facts
-            .iter()
-            .any(|f| f.as_str().unwrap().contains("states=2")));
-        assert!(facts
-            .iter()
-            .any(|f| f.as_str().unwrap().contains("transitions=1")));
-        assert!(facts
-            .iter()
-            .any(|f| f.as_str().unwrap().starts_with("viewBox=")));
+        assert!(
+            facts
+                .iter()
+                .any(|f| f.as_str().unwrap().contains("states=2"))
+        );
+        assert!(
+            facts
+                .iter()
+                .any(|f| f.as_str().unwrap().contains("transitions=1"))
+        );
+        assert!(
+            facts
+                .iter()
+                .any(|f| f.as_str().unwrap().starts_with("viewBox="))
+        );
         // Structural assertions on the artifact itself.
         assert!(a.html.contains("data-diagram-type=\"lifecycle\""));
         assert!(a.html.contains("data-band=\"phase\""));
@@ -370,18 +394,26 @@ mod tests {
         assert_eq!(a.receipt["diagnostics"].as_array().unwrap().len(), 0);
         assert_eq!(a.receipt["diagrams"][0]["type"], "architecture");
         let facts = a.receipt["diagrams"][0]["facts"].as_array().unwrap();
-        assert!(facts
-            .iter()
-            .any(|f| f.as_str().unwrap().contains("components=2")));
-        assert!(facts
-            .iter()
-            .any(|f| f.as_str().unwrap().contains("boundaries=1")));
-        assert!(facts
-            .iter()
-            .any(|f| f.as_str().unwrap().contains("connections=1")));
-        assert!(facts
-            .iter()
-            .any(|f| f.as_str().unwrap().starts_with("viewBox=")));
+        assert!(
+            facts
+                .iter()
+                .any(|f| f.as_str().unwrap().contains("components=2"))
+        );
+        assert!(
+            facts
+                .iter()
+                .any(|f| f.as_str().unwrap().contains("boundaries=1"))
+        );
+        assert!(
+            facts
+                .iter()
+                .any(|f| f.as_str().unwrap().contains("connections=1"))
+        );
+        assert!(
+            facts
+                .iter()
+                .any(|f| f.as_str().unwrap().starts_with("viewBox="))
+        );
         // Structural assertions on the artifact itself.
         assert!(a.html.contains("data-diagram-type=\"architecture\""));
         assert!(a.html.contains("data-boundary-label=\"VPC\""));
@@ -400,11 +432,14 @@ mod tests {
         assert_eq!(views[0]["label"], "Both");
         assert_eq!(views[0]["nodes"][1], "b");
         // The artifact carries the same tabs (id + label in the strip).
-        assert!(r
-            .html
-            .contains("data-view-id=\"v\" aria-selected=\"false\">Both</button>"));
+        assert!(
+            r.html
+                .contains("data-view-id=\"v\" aria-selected=\"false\">Both</button>")
+        );
         // Without views the receipt key stays absent.
-        let plain = render("# T\n\n```archify\n{\"sequence\":{\"title\":\"Ping\",\"participants\":[{\"id\":\"a\",\"type\":\"frontend\",\"label\":\"A\"},{\"id\":\"b\",\"type\":\"backend\",\"label\":\"B\"}],\"messages\":[{\"from\":\"a\",\"to\":\"b\",\"label\":\"ping\"}]}}\n```\n");
+        let plain = render(
+            "# T\n\n```archify\n{\"sequence\":{\"title\":\"Ping\",\"participants\":[{\"id\":\"a\",\"type\":\"frontend\",\"label\":\"A\"},{\"id\":\"b\",\"type\":\"backend\",\"label\":\"B\"}],\"messages\":[{\"from\":\"a\",\"to\":\"b\",\"label\":\"ping\"}]}}\n```\n",
+        );
         assert!(plain.receipt["diagrams"][0].get("views").is_none());
     }
 
@@ -423,10 +458,11 @@ mod tests {
         );
         assert!(moved.html.contains("<div class=\"agx-motion\">"));
         assert!(moved.html.contains("@keyframes agx-rise"));
-        assert!(moved.receipt["checks"].as_array().unwrap().iter().any(|c| c
-            .as_str()
-            .unwrap_or("")
-            .contains("entrance motion baked in")));
+        assert!(moved.receipt["checks"].as_array().unwrap().iter().any(|c| {
+            c.as_str()
+                .unwrap_or("")
+                .contains("entrance motion baked in")
+        }));
         assert!(!statik.html.contains("agx-motion"));
     }
 
@@ -446,11 +482,13 @@ mod tests {
         assert!(story["duration"].as_f64().unwrap() > 0.0);
         assert!(beats[0]["caption"].as_str().unwrap().contains("GET /x"));
         // The check line names the shared clock.
-        assert!(moved.receipt["checks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|c| c.as_str().unwrap_or("").contains("flow story baked in")));
+        assert!(
+            moved.receipt["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c.as_str().unwrap_or("").contains("flow story baked in"))
+        );
     }
 
     #[test]
@@ -463,13 +501,16 @@ mod tests {
         assert_eq!(light.receipt["theme"], "light");
         assert_eq!(dark.receipt["theme"], "dark");
         // The shell carries the theme as provenance and bakes its colors.
-        assert!(dark
-            .html
-            .contains("<html data-theme=\"dark\" data-preset=\"classic\">"));
+        assert!(
+            dark.html
+                .contains("<html data-theme=\"dark\" data-preset=\"classic\">")
+        );
         assert!(dark.html.contains("background:#09090b"));
-        assert!(light
-            .html
-            .contains("<html data-theme=\"light\" data-preset=\"classic\">"));
+        assert!(
+            light
+                .html
+                .contains("<html data-theme=\"light\" data-preset=\"classic\">")
+        );
         assert!(light.html.contains("background:#ffffff"));
         // Diagram ink follows the theme, not just the prose shell.
         assert!(dark.html.contains("#f4f4f5"), "dark ink must appear in SVG");
@@ -500,9 +541,10 @@ mod tests {
         assert_eq!(classic.receipt["preset"], "classic");
         assert_eq!(flow.receipt["preset"], "signal-flow");
         assert_eq!(flow.receipt["theme"], "dark");
-        assert!(flow
-            .html
-            .contains("<html data-theme=\"dark\" data-preset=\"signal-flow\">"));
+        assert!(
+            flow.html
+                .contains("<html data-theme=\"dark\" data-preset=\"signal-flow\">")
+        );
         // The preset palette really flows into the SVG.
         assert!(flow.html.contains(theme::SIGNAL_FLOW_DARK.ink));
         assert!(!flow.html.contains(theme::DARK.ink));

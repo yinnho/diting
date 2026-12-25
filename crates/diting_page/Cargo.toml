@@ -2,7 +2,7 @@
 name = "diting_page"
 version.workspace = true
 rust-version.workspace = true
-edition = "2021"
+edition.workspace = true
 description = "Diting engine: the Page API (navigate/settle/context/lifecycle) over the JS runtime and network. Re-exported as diting::diting_browser."
 license = "Apache-2.0"
 repository = "https://github.com/yinnho/diting"

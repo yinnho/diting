@@ -10,10 +10,10 @@ use std::time::Duration;
 use serde_json::{Map, Value};
 use v8::Local;
 
+use super::JsRuntime;
 use super::subresource_boot::{
     call_method, el_get_attr, el_has_attr, get_bool, get_fn, get_obj, get_prop, get_str_opt, s_val,
 };
-use super::JsRuntime;
 
 const INTERACTIVE_SELECTOR: &str = r#"a, button, input, select, textarea, [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="switch"], [role="tab"], [role="menuitem"], [role="combobox"], [role="textbox"], [onclick], [tabindex]"#;
 const MAX_STATE_ELEMENTS: usize = 2000;
@@ -183,10 +183,10 @@ fn is_interactive_el(
             return true;
         }
     }
-    if let Some(nid) = node_nid(scope, el) {
-        if click_nids.contains(&nid) {
-            return true;
-        }
+    if let Some(nid) = node_nid(scope, el)
+        && click_nids.contains(&nid)
+    {
+        return true;
     }
     false
 }
@@ -220,20 +220,20 @@ fn is_visibly_interactive(
     if ow == 0.0 && oh == 0.0 && box_w <= 0.0 && box_h <= 0.0 {
         return false;
     }
-    if let Some(cs) = cs {
-        if box_w <= 1.0 && box_h <= 1.0 {
-            let overflow = get_str_opt(scope, cs, "overflow").unwrap_or_default();
-            let clip_path = get_str_opt(scope, cs, "clipPath").unwrap_or_default();
-            let clip = get_str_opt(scope, cs, "clip").unwrap_or_default();
-            let clipped =
-                overflow == "hidden" || clip_path.contains("inset(50%") || clip.contains('0');
-            let tag = get_str_opt(scope, el, "tagName")
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let tabindex = el_get_attr(scope, el, "tabindex").unwrap_or_default();
-            if clipped && (tabindex == "-1" || tag == "span" || tag == "div") {
-                return false;
-            }
+    if let Some(cs) = cs
+        && box_w <= 1.0
+        && box_h <= 1.0
+    {
+        let overflow = get_str_opt(scope, cs, "overflow").unwrap_or_default();
+        let clip_path = get_str_opt(scope, cs, "clipPath").unwrap_or_default();
+        let clip = get_str_opt(scope, cs, "clip").unwrap_or_default();
+        let clipped = overflow == "hidden" || clip_path.contains("inset(50%") || clip.contains('0');
+        let tag = get_str_opt(scope, el, "tagName")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let tabindex = el_get_attr(scope, el, "tabindex").unwrap_or_default();
+        if clipped && (tabindex == "-1" || tag == "span" || tag == "div") {
+            return false;
         }
     }
     true
@@ -397,47 +397,46 @@ fn walk_element<'s>(
                 d
             }
         };
-        if let Some(idoc) = idoc {
-            if is_same_origin_frame(scope, &ctx.top_href, &ctx.top_origin, el, idoc)
-                && pos.depth < MAX_NEST_DEPTH
-            {
-                let (ir_left, ir_top) = call_method(scope, el, "getBoundingClientRect", &[])
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    .map(|r| {
-                        (
-                            get_prop(scope, r, "left")
-                                .and_then(|v| v.number_value(scope))
-                                .unwrap_or(0.0),
-                            get_prop(scope, r, "top")
-                                .and_then(|v| v.number_value(scope))
-                                .unwrap_or(0.0),
-                        )
-                    })
-                    .unwrap_or((0.0, 0.0));
-                let px_prop = |scope: &mut v8::PinScope<'_, '_>, k: &str| {
-                    cs.and_then(|c| get_str_opt(scope, c, k))
-                        .map(|s| parse_js_px(&s))
-                        .unwrap_or(0.0)
-                };
-                let bl = px_prop(scope, "borderLeftWidth");
-                let bt = px_prop(scope, "borderTopWidth");
-                let pl = px_prop(scope, "paddingLeft");
-                let pt = px_prop(scope, "paddingTop");
-                let mut next_fp = frame_path.to_vec();
-                next_fp.push(node_desc(scope, el));
-                walk_root(
-                    scope,
-                    ctx,
-                    idoc,
-                    &next_fp,
-                    shadow_path,
-                    WalkPos {
-                        ox: pos.ox + ir_left + bl + pl,
-                        oy: pos.oy + ir_top + bt + pt,
-                        depth: pos.depth + 1,
-                    },
-                );
-            }
+        if let Some(idoc) = idoc
+            && is_same_origin_frame(scope, &ctx.top_href, &ctx.top_origin, el, idoc)
+            && pos.depth < MAX_NEST_DEPTH
+        {
+            let (ir_left, ir_top) = call_method(scope, el, "getBoundingClientRect", &[])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .map(|r| {
+                    (
+                        get_prop(scope, r, "left")
+                            .and_then(|v| v.number_value(scope))
+                            .unwrap_or(0.0),
+                        get_prop(scope, r, "top")
+                            .and_then(|v| v.number_value(scope))
+                            .unwrap_or(0.0),
+                    )
+                })
+                .unwrap_or((0.0, 0.0));
+            let px_prop = |scope: &mut v8::PinScope<'_, '_>, k: &str| {
+                cs.and_then(|c| get_str_opt(scope, c, k))
+                    .map(|s| parse_js_px(&s))
+                    .unwrap_or(0.0)
+            };
+            let bl = px_prop(scope, "borderLeftWidth");
+            let bt = px_prop(scope, "borderTopWidth");
+            let pl = px_prop(scope, "paddingLeft");
+            let pt = px_prop(scope, "paddingTop");
+            let mut next_fp = frame_path.to_vec();
+            next_fp.push(node_desc(scope, el));
+            walk_root(
+                scope,
+                ctx,
+                idoc,
+                &next_fp,
+                shadow_path,
+                WalkPos {
+                    ox: pos.ox + ir_left + bl + pl,
+                    oy: pos.oy + ir_top + bt + pt,
+                    depth: pos.depth + 1,
+                },
+            );
         }
         return;
     }
@@ -452,23 +451,23 @@ fn walk_element<'s>(
             r
         }
     };
-    if let Some(sr) = sr {
-        if pos.depth < MAX_NEST_DEPTH {
-            let mut next_sp = shadow_path.to_vec();
-            next_sp.push(node_desc(scope, el));
-            walk_root(
-                scope,
-                ctx,
-                sr,
-                frame_path,
-                &next_sp,
-                WalkPos {
-                    depth: pos.depth + 1,
-                    ..pos
-                },
-            );
-            return;
-        }
+    if let Some(sr) = sr
+        && pos.depth < MAX_NEST_DEPTH
+    {
+        let mut next_sp = shadow_path.to_vec();
+        next_sp.push(node_desc(scope, el));
+        walk_root(
+            scope,
+            ctx,
+            sr,
+            frame_path,
+            &next_sp,
+            WalkPos {
+                depth: pos.depth + 1,
+                ..pos
+            },
+        );
+        return;
     }
 
     if tag == "slot" {
@@ -544,10 +543,10 @@ fn snapshot_name(
     if !acc_name.is_empty() {
         return take100(&acc_name);
     }
-    if tag == "input" {
-        if let Some(nm) = el_get_attr(scope, el, "name").filter(|s| !s.is_empty()) {
-            return take100(&nm);
-        }
+    if tag == "input"
+        && let Some(nm) = el_get_attr(scope, el, "name").filter(|s| !s.is_empty())
+    {
+        return take100(&nm);
     }
     if !text.is_empty() {
         return take100(text);
@@ -577,26 +576,22 @@ impl JsRuntime {
                 .unwrap_or_else(|| "null".to_string());
 
             let mut click_nids: HashSet<u64> = HashSet::new();
-            if let Some(reg) = get_obj(tc, global, "_eventRegistry") {
-                if let Some(keys) =
+            if let Some(reg) = get_obj(tc, global, "_eventRegistry")
+                && let Some(keys) =
                     reg.get_own_property_names(tc, v8::GetPropertyNamesArgs::default())
-                {
-                    for i in 0..keys.length() {
-                        if let Some(k) = keys.get_index(tc, i) {
-                            if let Some(rec) = reg
-                                .get(tc, k)
-                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                            {
-                                let has_click = get_obj(tc, rec, "click")
-                                    .and_then(|a| get_prop(tc, a, "length"))
-                                    .and_then(|v| v.uint32_value(tc))
-                                    .is_some_and(|n| n > 0);
-                                if has_click {
-                                    if let Ok(nid) = k.to_rust_string_lossy(tc).parse::<u64>() {
-                                        click_nids.insert(nid);
-                                    }
-                                }
-                            }
+            {
+                for i in 0..keys.length() {
+                    if let Some(k) = keys.get_index(tc, i)
+                        && let Some(rec) = reg
+                            .get(tc, k)
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        let has_click = get_obj(tc, rec, "click")
+                            .and_then(|a| get_prop(tc, a, "length"))
+                            .and_then(|v| v.uint32_value(tc))
+                            .is_some_and(|n| n > 0);
+                        if has_click && let Ok(nid) = k.to_rust_string_lossy(tc).parse::<u64>() {
+                            click_nids.insert(nid);
                         }
                     }
                 }
@@ -731,29 +726,28 @@ impl JsRuntime {
                     let sel_idx = get_prop(tc, el, "selectedIndex")
                         .and_then(|v| v.int32_value(tc))
                         .unwrap_or(-1);
-                    if sel_idx >= 0 {
-                        if let Some(opt) = get_obj(tc, el, "options")
+                    if sel_idx >= 0
+                        && let Some(opt) = get_obj(tc, el, "options")
                             .and_then(|opts| opts.get_index(tc, sel_idx as u32))
                             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        {
-                            let opt_val = el_get_attr(tc, opt, "value")
-                                .or_else(|| get_str_opt(tc, opt, "textContent"))
-                                .unwrap_or_default();
-                            let opt_text: String = get_str_opt(tc, opt, "label")
-                                .filter(|s| !s.is_empty())
-                                .or_else(|| {
-                                    get_str_opt(tc, opt, "textContent").filter(|s| !s.is_empty())
-                                })
-                                .unwrap_or_else(|| opt_val.clone())
-                                .trim()
-                                .chars()
-                                .take(80)
-                                .collect();
-                            let clipped_val: String = opt_val.trim().chars().take(40).collect();
-                            attrs.insert("selected".into(), Value::String(clipped_val));
-                            if !opt_text.is_empty() {
-                                info.insert("selectedText".into(), Value::String(opt_text));
-                            }
+                    {
+                        let opt_val = el_get_attr(tc, opt, "value")
+                            .or_else(|| get_str_opt(tc, opt, "textContent"))
+                            .unwrap_or_default();
+                        let opt_text: String = get_str_opt(tc, opt, "label")
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                get_str_opt(tc, opt, "textContent").filter(|s| !s.is_empty())
+                            })
+                            .unwrap_or_else(|| opt_val.clone())
+                            .trim()
+                            .chars()
+                            .take(80)
+                            .collect();
+                        let clipped_val: String = opt_val.trim().chars().take(40).collect();
+                        attrs.insert("selected".into(), Value::String(clipped_val));
+                        if !opt_text.is_empty() {
+                            info.insert("selectedText".into(), Value::String(opt_text));
                         }
                     }
                 }

@@ -16,6 +16,7 @@ use diting_css::{
 use diting_dom::tree::{DomTree, NodeId};
 use diting_taffy::prelude::{AvailableSpace, Dimension, LengthPercentageAuto, Size};
 
+use crate::Rect;
 use crate::abs_rects;
 use crate::composed::render_children;
 use crate::float_flow;
@@ -24,8 +25,7 @@ use crate::flow_tree::FlowTree as TaffyTree;
 use crate::replaced::{bust_subtree_cache, taffy_depth};
 use crate::style_map::side_px;
 use crate::text::{self, FontBook};
-use crate::text_run::{run_tokens, TextLeaf};
-use crate::Rect;
+use crate::text_run::{TextLeaf, run_tokens};
 
 /// A re-solve inside one of `layout_solve_rooted`'s passes failed; the
 /// solve answers [`SolvedGeometry::aborted`].
@@ -252,17 +252,19 @@ pub(crate) fn harvest_static_positions(
                                 Some(CssFlexDirection::Column)
                                     | Some(CssFlexDirection::ColumnReverse)
                             );
-                            if column && x_auto {
-                                if let Some(mode) = style.align_self {
-                                    let free = cw - m.left - m.right - crect.width;
-                                    entry.0 = ox + m.left + mode.static_offset(free);
-                                }
+                            if column
+                                && x_auto
+                                && let Some(mode) = style.align_self
+                            {
+                                let free = cw - m.left - m.right - crect.width;
+                                entry.0 = ox + m.left + mode.static_offset(free);
                             }
-                            if !column && y_auto {
-                                if let Some(mode) = style.align_self {
-                                    let free = ch - m.top - m.bottom - crect.height;
-                                    entry.1 = oy + m.top + mode.static_offset(free);
-                                }
+                            if !column
+                                && y_auto
+                                && let Some(mode) = style.align_self
+                            {
+                                let free = ch - m.top - m.bottom - crect.height;
+                                entry.1 = oy + m.top + mode.static_offset(free);
                             }
                         }
                     }
@@ -495,10 +497,10 @@ pub(crate) fn continue_floats(
                     // cur's taffy box shares the float's taffy parent — both
                     // sit inside the same synthetic 8b/8c/8d row, whose
                     // contents the float already excludes. Stop climbing.
-                    if let Some(&cnid) = dom_of.get(&cur) {
-                        if taffy_tree.parent(cnid) == float_taffy_parent {
-                            break;
-                        }
+                    if let Some(&cnid) = dom_of.get(&cur)
+                        && taffy_tree.parent(cnid) == float_taffy_parent
+                    {
+                        break;
                     }
                     let siblings = tree.children(cur);
                     // Floats displace only content that FOLLOWS them in
@@ -586,27 +588,27 @@ pub(crate) fn continue_floats(
                                 let want_right = fr.x + fr.width;
                                 let inset = (want_right - sr.x).max(0.0);
                                 let avail = (sr.width - inset).max(0.0);
-                                if avail < sr.width - 0.5 {
-                                    if let Ok(mut st) = taffy_tree.style(snid).cloned() {
-                                        st.max_size.width =
-                                            LengthPercentageAuto::length(avail.max(0.0));
-                                        let _ = taffy_tree.set_style(snid, st);
-                                        changed = true;
-                                    }
+                                if avail < sr.width - 0.5
+                                    && let Ok(mut st) = taffy_tree.style(snid).cloned()
+                                {
+                                    st.max_size.width =
+                                        LengthPercentageAuto::length(avail.max(0.0));
+                                    let _ = taffy_tree.set_style(snid, st);
+                                    changed = true;
                                 }
                             }
                             diting_css::FloatSide::Right => {
                                 let float_left = fr.x;
                                 let inset = (sr.x + sr.width - float_left).max(0.0);
                                 let avail = (sr.width - inset).max(0.0);
-                                if avail < sr.width - 0.5 {
-                                    if let Ok(mut st) = taffy_tree.style(snid).cloned() {
-                                        st.margin.left = LengthPercentageAuto::length(fr.x - sr.x);
-                                        st.max_size.width =
-                                            LengthPercentageAuto::length(avail.max(0.0));
-                                        let _ = taffy_tree.set_style(snid, st);
-                                        changed = true;
-                                    }
+                                if avail < sr.width - 0.5
+                                    && let Ok(mut st) = taffy_tree.style(snid).cloned()
+                                {
+                                    st.margin.left = LengthPercentageAuto::length(fr.x - sr.x);
+                                    st.max_size.width =
+                                        LengthPercentageAuto::length(avail.max(0.0));
+                                    let _ = taffy_tree.set_style(snid, st);
+                                    changed = true;
                                 }
                             }
                         }
@@ -1228,44 +1230,42 @@ pub(crate) fn repair_wrap_host_intrinsics(
                         *widest_float = widest_float.max(outer);
                         return;
                     }
-                    if let Some(dom) = dom_of(node) {
-                        if let Some(st) = styles.get(&dom) {
-                            let display = st.display.unwrap_or(CssDisplay::Block);
-                            if matches!(
-                                display,
-                                CssDisplay::InlineBlock | CssDisplay::Flex | CssDisplay::Grid
-                            ) {
-                                let margins = side_px(st.margin.left) + side_px(st.margin.right);
-                                let pb = side_px(st.padding.left)
-                                    + side_px(st.padding.right)
-                                    + if st.border_style.is_some() {
-                                        side_px(st.border_width.left)
-                                            + side_px(st.border_width.right)
-                                    } else {
-                                        0.0
-                                    };
-                                let border_box =
-                                    matches!(st.box_sizing, Some(diting_css::BoxSizing::BorderBox));
-                                let (pref, min_w) = match st.width {
-                                    Some(diting_css::Length::Px(w)) => {
-                                        let border = if border_box { w } else { w + pb };
-                                        (border, border)
-                                    }
-                                    _ => {
-                                        let (mx, lw) =
-                                            runs_under(taffy_tree, node, fonts, depth + 1);
-                                        (mx + pb, lw + pb)
-                                    }
+                    if let Some(dom) = dom_of(node)
+                        && let Some(st) = styles.get(&dom)
+                    {
+                        let display = st.display.unwrap_or(CssDisplay::Block);
+                        if matches!(
+                            display,
+                            CssDisplay::InlineBlock | CssDisplay::Flex | CssDisplay::Grid
+                        ) {
+                            let margins = side_px(st.margin.left) + side_px(st.margin.right);
+                            let pb = side_px(st.padding.left)
+                                + side_px(st.padding.right)
+                                + if st.border_style.is_some() {
+                                    side_px(st.border_width.left) + side_px(st.border_width.right)
+                                } else {
+                                    0.0
                                 };
-                                *text_max += pref + margins;
-                                *longest_word = longest_word.max(min_w + margins);
-                                return;
-                            }
-                            if matches!(display, CssDisplay::Block) {
-                                // Plain block: Chrome's shrink-to-fit ignores
-                                // it (auto width fills the host → circular).
-                                return;
-                            }
+                            let border_box =
+                                matches!(st.box_sizing, Some(diting_css::BoxSizing::BorderBox));
+                            let (pref, min_w) = match st.width {
+                                Some(diting_css::Length::Px(w)) => {
+                                    let border = if border_box { w } else { w + pb };
+                                    (border, border)
+                                }
+                                _ => {
+                                    let (mx, lw) = runs_under(taffy_tree, node, fonts, depth + 1);
+                                    (mx + pb, lw + pb)
+                                }
+                            };
+                            *text_max += pref + margins;
+                            *longest_word = longest_word.max(min_w + margins);
+                            return;
+                        }
+                        if matches!(display, CssDisplay::Block) {
+                            // Plain block: Chrome's shrink-to-fit ignores
+                            // it (auto width fills the host → circular).
+                            return;
                         }
                     }
                     for c in taffy_tree.children(node).unwrap_or_default() {

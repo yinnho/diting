@@ -185,24 +185,22 @@ pub(crate) fn try_select_ask_for_reset_large(
                 });
             }
         }
-    } else if sel.is_empty() && display_size <= 1 {
-        if let Some(fid) = first_en_nid {
-            if let Some(first_en) = as_obj(crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(
-                scope, global, fid,
-            )) {
-                let tr = v8::Boolean::new(scope, true);
-                let sk = v8_str(scope, "_selected");
-                let _ = call_global(
-                    scope,
-                    global,
-                    "__def",
-                    &[first_en.into(), sk.into(), tr.into()],
-                );
-                crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
-                    d.set_live_checked(fid, true)
-                });
-            }
-        }
+    } else if sel.is_empty()
+        && display_size <= 1
+        && let Some(fid) = first_en_nid
+        && let Some(first_en) = as_obj(crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(
+            scope, global, fid,
+        ))
+    {
+        let tr = v8::Boolean::new(scope, true);
+        let sk = v8_str(scope, "_selected");
+        let _ = call_global(
+            scope,
+            global,
+            "__def",
+            &[first_en.into(), sk.into(), tr.into()],
+        );
+        crate::dom_direct::mutate_dom_and_invalidate(scope, |d| d.set_live_checked(fid, true));
     }
     let _ = call_global(scope, global, "_mirrorSelectLabel", &[select_el.into()]);
     crate::webidl::core::bootstrap::bump_mutation_epoch(scope, global);

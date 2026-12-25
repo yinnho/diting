@@ -159,11 +159,7 @@ pub(crate) fn cpt_answer(input: &str) -> &'static str {
         let fam = codec_family(c);
         !fam.is_empty() && ok.contains(&fam)
     });
-    if all_ok {
-        "probably"
-    } else {
-        ""
-    }
+    if all_ok { "probably" } else { "" }
 }
 
 pub(crate) fn mse_is_type_supported(input: &str) -> bool {

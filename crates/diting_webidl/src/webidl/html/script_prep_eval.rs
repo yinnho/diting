@@ -324,10 +324,10 @@ pub fn has_pending_written_defer_scripts(
         return false;
     };
     for i in 0..q.length() {
-        if let Some(item) = q.get_index(scope, i).and_then(as_obj) {
-            if !prop_bool(scope, item, "ready") {
-                return true;
-            }
+        if let Some(item) = q.get_index(scope, i).and_then(as_obj)
+            && !prop_bool(scope, item, "ready")
+        {
+            return true;
         }
     }
     false

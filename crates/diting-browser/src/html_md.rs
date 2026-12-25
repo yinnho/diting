@@ -6,12 +6,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::dom_query::{self, attr, text_joined, DomTree, NodeData, NodeId};
-use diting::diting_dom::tree::Node;
+use crate::dom_query::{self, DomTree, NodeData, NodeId, attr, text_joined};
 use diting::diting_dom::DomReadView;
+use diting::diting_dom::tree::Node;
 use diting_html2md::{
-    full_markdown_len_upper_bound, has_main_landmark, parse_srcset, prune_boilerplate,
-    resource_url_attributes, should_keep_pruned, Converter, Dom, NodeKind, Options, Pruned,
+    Converter, Dom, NodeKind, Options, Pruned, full_markdown_len_upper_bound, has_main_landmark,
+    parse_srcset, prune_boilerplate, resource_url_attributes, should_keep_pruned,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -92,19 +92,16 @@ pub fn parse_main_html(html: &str) -> String {
 /// Resolve the document's effective base URL per HTML5 §4.2.3 (first
 /// `<base href>` in `<head>`, resolved against `fallback_base`).
 pub(crate) fn effective_document_base(doc: &DomTree, fallback_base: Option<&Url>) -> Option<Url> {
-    if let Ok(Some(el)) = doc.query_selector("head base[href], base[href]") {
-        if let Some(raw) = attr(doc, el, "href")
+    if let Ok(Some(el)) = doc.query_selector("head base[href], base[href]")
+        && let Some(raw) = attr(doc, el, "href")
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
-            if let Some(resolved) = fallback_base
-                .and_then(|b| b.join(raw).ok())
-                .or_else(|| Url::parse(raw).ok())
-            {
-                return Some(resolved);
-            }
-        }
+        && let Some(resolved) = fallback_base
+            .and_then(|b| b.join(raw).ok())
+            .or_else(|| Url::parse(raw).ok())
+    {
+        return Some(resolved);
     }
     fallback_base.cloned()
 }
@@ -475,10 +472,10 @@ impl Dom for StaticDom<'_> {
     }
 
     fn attribute(&self, id: Self::NodeId, name: &str) -> Option<&str> {
-        if let Some(static_key) = static_url_attr_key(name) {
-            if let Some(resolved) = self.resolved_urls.get(&(id, static_key)) {
-                return Some(resolved.as_str());
-            }
+        if let Some(static_key) = static_url_attr_key(name)
+            && let Some(resolved) = self.resolved_urls.get(&(id, static_key))
+        {
+            return Some(resolved.as_str());
         }
         self.view.get(id)?.get_attribute(name)
     }
@@ -491,10 +488,10 @@ fn is_non_rendered_element(tag: &str, el: &Node) -> bool {
     if matches!(tag, "head" | "script" | "style" | "noscript" | "template") {
         return true;
     }
-    if let Some(h) = el.get_attribute("hidden") {
-        if !h.trim().eq_ignore_ascii_case("until-found") {
-            return true;
-        }
+    if let Some(h) = el.get_attribute("hidden")
+        && !h.trim().eq_ignore_ascii_case("until-found")
+    {
+        return true;
     }
     if tag == "dialog" && el.get_attribute("open").is_none() {
         return true;
@@ -663,10 +660,10 @@ fn has_ancestor_tag_in_view(
         let Some(node) = view.get(id) else {
             break;
         };
-        if let Some(name) = node.as_element() {
-            if tags.contains(&name.local.as_ref()) {
-                return true;
-            }
+        if let Some(name) = node.as_element()
+            && tags.contains(&name.local.as_ref())
+        {
+            return true;
         }
         cur = node.parent;
     }

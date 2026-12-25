@@ -11,12 +11,12 @@ use diting_css::{
 use diting_dom::tree::{DomTree, NodeId};
 use diting_taffy::prelude::{Dimension, LengthPercentage, Position, Size, Style};
 
+use crate::Rect;
 use crate::flow_tree::FlowTree as TaffyTree;
 use crate::image::{self, DecodedImage};
 use crate::style_map::side_px;
 use crate::svg;
-use crate::text_run::{selected_option_label, TextLeaf};
-use crate::Rect;
+use crate::text_run::{TextLeaf, selected_option_label};
 
 /// Tags whose layout box is a replaced leaf: intrinsic size + aspect ratio,
 /// no children in the layout tree. `input`/`textarea` join the img/canvas

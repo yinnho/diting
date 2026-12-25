@@ -9,7 +9,7 @@ use url::Url;
 
 use super::metadata::ResourceType;
 use super::transport::FetchPipelineSpec;
-use super::{validate_url, HttpClient, Response};
+use super::{HttpClient, Response, validate_url};
 use crate::WireResponseMeta;
 
 impl HttpClient {

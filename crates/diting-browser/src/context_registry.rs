@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use diting::diting_net::{CookieJar, HttpCache};
 use diting::SharedOriginContext;
+use diting::diting_net::{CookieJar, HttpCache};
 
 /// One isolated browser context owning its cookie jar, HTTP cache, shared
 /// origin context (blobs/broadcast/OPFS/locks/SharedWorkers), optional proxy

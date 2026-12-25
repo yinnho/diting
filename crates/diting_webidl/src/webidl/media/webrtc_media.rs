@@ -432,18 +432,17 @@ webidl_cb!(fn cb_html_unsafe(scope, global, args, mut rv) -> Option<()> {
             let s = if a0.is_null_or_undefined() {
                 v8_str(scope, "")
             } else {
-                let js_s = a0.to_string(scope)?;
-                js_s
+
+                a0.to_string(scope)?
             };
-            if let Some(dp_ctor) = prop_fn(scope, global, "DOMParser") {
-                if let Some(dp) = dp_ctor.new_instance(scope, &[]) {
+            if let Some(dp_ctor) = prop_fn(scope, global, "DOMParser")
+                && let Some(dp) = dp_ctor.new_instance(scope, &[]) {
                     priv_set_bool(scope, global, b"diting#g:parseHtmlUnsafe", true);
                     let mime = v8_str(scope, "text/html");
                     let doc = call_method(scope, dp, "parseFromString", &[s.into(), mime.into()]);
                     priv_set_bool(scope, global, b"diting#g:parseHtmlUnsafe", false);
                     rv_opt(&mut rv, doc);
                 }
-            }
         }
         _ => {}
     }
@@ -531,12 +530,12 @@ webidl_cb!(fn cb_ssu_ctor(scope, args, mut rv) -> Option<()> {
     )
     .and_then(as_obj)?;
     let text_v = if args.length() > 0 && !args.get(0).is_undefined() {
-        let s = to_string_strict(
+
+        to_string_strict(
             scope,
             args.get(0),
             "Failed to construct 'SpeechSynthesisUtterance': ",
-        )?;
-        s
+        )?
     } else {
         v8_str(scope, "")
     };
@@ -682,10 +681,10 @@ fn clone_req_without_signal<'s>(
         let nv: Local<v8::Value> = v8::null(scope).into();
         set_prop(scope, init, "signal", nv);
         v8::tc_scope!(let tc, scope);
-        if let Some(cloned) = rc.new_instance(tc, &[req.into(), init.into()]) {
-            if !tc.has_caught() {
-                return cloned;
-            }
+        if let Some(cloned) = rc.new_instance(tc, &[req.into(), init.into()])
+            && !tc.has_caught()
+        {
+            return cloned;
         }
     }
     req
@@ -695,14 +694,14 @@ fn clone_resp<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     res: Local<'s, v8::Value>,
 ) -> Local<'s, v8::Value> {
-    if let Some(ro) = as_obj(res) {
-        if get_prop(scope, ro, "clone").is_some_and(|v| v.is_function()) {
-            v8::tc_scope!(let tc, scope);
-            if let Some(c) = call_method(tc, ro, "clone", &[]) {
-                if !tc.has_caught() {
-                    return c;
-                }
-            }
+    if let Some(ro) = as_obj(res)
+        && get_prop(scope, ro, "clone").is_some_and(|v| v.is_function())
+    {
+        v8::tc_scope!(let tc, scope);
+        if let Some(c) = call_method(tc, ro, "clone", &[])
+            && !tc.has_caught()
+        {
+            return c;
         }
     }
     res
@@ -743,12 +742,11 @@ webidl_cb!(fn cb_cache_method(scope, args, mut rv) -> Option<()> {
             let val = if let Some(qreq) = normalize_req(scope, global, args.get(0)) {
                 let mut found: Option<Local<v8::Value>> = None;
                 for (_, sreq, sres) in cache_entries_list(scope, entries) {
-                    if let Some(sres_obj) = as_obj(sres) {
-                        if cache_item_matches(scope, qreq, sreq, sres_obj, &opts) {
+                    if let Some(sres_obj) = as_obj(sres)
+                        && cache_item_matches(scope, qreq, sreq, sres_obj, &opts) {
                             found = Some(clone_resp(scope, sres));
                             break;
                         }
-                    }
                 }
                 found.unwrap_or_else(|| v8::undefined(scope).into())
             } else {
@@ -770,13 +768,12 @@ webidl_cb!(fn cb_cache_method(scope, args, mut rv) -> Option<()> {
                 }
             } else if let Some(qreq) = normalize_req(scope, global, req_arg) {
                 for (_, sreq, sres) in cache_entries_list(scope, entries) {
-                    if let Some(sres_obj) = as_obj(sres) {
-                        if cache_item_matches(scope, qreq, sreq, sres_obj, &opts) {
+                    if let Some(sres_obj) = as_obj(sres)
+                        && cache_item_matches(scope, qreq, sreq, sres_obj, &opts) {
                             let c = clone_resp(scope, sres);
                             arr.set_index(scope, oi, c);
                             oi += 1;
                         }
-                    }
                 }
             }
             rv_opt(&mut rv, promise_resolve(scope, global, arr.into()));
@@ -862,13 +859,12 @@ webidl_cb!(fn cb_cache_method(scope, args, mut rv) -> Option<()> {
                 }
             } else if let Some(qreq) = normalize_req(scope, global, req_arg) {
                 for (_, sreq, sres) in cache_entries_list(scope, entries) {
-                    if let Some(sres_obj) = as_obj(sres) {
-                        if cache_item_matches(scope, qreq, sreq, sres_obj, &opts) {
+                    if let Some(sres_obj) = as_obj(sres)
+                        && cache_item_matches(scope, qreq, sreq, sres_obj, &opts) {
                             let cloned_req = clone_req_without_signal(scope, global, sreq);
                             out.set_index(scope, oi, cloned_req.into());
                             oi += 1;
                         }
-                    }
                 }
             }
             rv_opt(&mut rv, promise_resolve(scope, global, out.into()));
@@ -923,18 +919,16 @@ webidl_cb!(fn cb_caches_method(scope, args, mut rv) -> Option<()> {
                             .is_some_and(|k| k.to_rust_string_lossy(scope) == *cn),
                         None => true,
                     };
-                    if cname_ok {
-                        if let Some(entries) = idx_arr(scope, flat, i + 1) {
+                    if cname_ok
+                        && let Some(entries) = idx_arr(scope, flat, i + 1) {
                             for (_, sreq, sres) in cache_entries_list(scope, entries) {
-                                if let Some(sres_obj) = as_obj(sres) {
-                                    if cache_item_matches(scope, qreq, sreq, sres_obj, &opts) {
+                                if let Some(sres_obj) = as_obj(sres)
+                                    && cache_item_matches(scope, qreq, sreq, sres_obj, &opts) {
                                         found = Some(clone_resp(scope, sres));
                                         break;
                                     }
-                                }
                             }
                         }
-                    }
                     if found.is_some() {
                         break;
                     }
@@ -1008,87 +1002,82 @@ pub(crate) fn install_webrtc_media(
     if let (Some(et_proto), Some(oc)) = (
         prop_obj(scope, global, "EventTarget").and_then(|c| get_prop(scope, c, "prototype")),
         prop_obj(scope, global, "Object"),
-    ) {
-        if let Some(p) = call_method(scope, oc, "create", &[et_proto]).and_then(as_obj) {
-            let add_g = |sc: &mut v8::PinScope<'_, '_>, name: &str, gop: i32, sop: Option<i32>| {
-                let gov = v8::Integer::new(sc, gop);
-                if let Some(gf) = make_native_fn(sc, cb_mst_member, name, 0, Some(gov.into())) {
-                    let sf = sop.and_then(|so| {
-                        let sov = v8::Integer::new(sc, so);
-                        make_native_fn(sc, cb_mst_member, name, 1, Some(sov.into()))
-                    });
-                    def_acc_on(sc, global, p, name, gf, sf);
-                }
-            };
-            let add_on = |sc: &mut v8::PinScope<'_, '_>, name: &str, idx: i32| {
-                let gop = v8::Integer::new(sc, idx * 2);
-                let sop = v8::Integer::new(sc, idx * 2 + 1);
-                if let (Some(gf), Some(sf)) = (
-                    make_native_fn(sc, cb_mst_on_acc, "", 0, Some(gop.into())),
-                    make_native_fn(sc, cb_mst_on_acc, "", 1, Some(sop.into())),
-                ) {
-                    def_acc_on(sc, global, p, name, gf, Some(sf));
-                }
-            };
-            let add_fn = |sc: &mut v8::PinScope<'_, '_>, name: &str, len: i32, op: i32| {
-                let ov = v8::Integer::new(sc, op);
-                if let Some(f) = make_native_fn(sc, cb_mst_member, name, len, Some(ov.into())) {
-                    let _ = call_global(sc, global, "_markNative", &[f.into()]);
-                    let k = v8_str(sc, name);
-                    let _ = p.define_own_property(sc, k.into(), f.into(), PropertyAttribute::NONE);
-                }
-            };
-            add_g(scope, "kind", 0, None);
-            add_g(scope, "id", 1, None);
-            add_g(scope, "label", 2, None);
-            add_g(scope, "enabled", 3, Some(4));
-            add_g(scope, "muted", 5, None);
-            add_on(scope, "onmute", 0);
-            add_on(scope, "onunmute", 1);
-            add_g(scope, "readyState", 6, None);
-            add_on(scope, "onended", 2);
-            add_g(scope, "stats", 7, None);
-            add_g(scope, "contentHint", 8, Some(9));
-            add_fn(scope, "applyConstraints", 1, 10);
-            add_fn(scope, "clone", 0, 11);
-            add_fn(scope, "getCapabilities", 0, 12);
-            add_fn(scope, "getConstraints", 0, 13);
-            add_fn(scope, "getSettings", 0, 14);
-            add_fn(scope, "stop", 0, 15);
-            add_on(scope, "oncapturehandlechange", 3);
-            add_fn(scope, "getCaptureHandle", 0, 16);
-
-            let mst_ctor =
-                v8::Function::builder_raw(crate::webidl::core::v8_util::cb_illegal_ctor_named)
-                    .data(crate::webidl::core::v8_util::istr(scope, b"MediaStreamTrack").into())
-                    .length(0)
-                    .build(scope);
-            if let Some(ctor) = mst_ctor {
-                let nk = v8_str(scope, "name");
-                let nv = v8_str(scope, "MediaStreamTrack");
-                let _ = ctor.define_own_property(
-                    scope,
-                    nk.into(),
-                    nv.into(),
-                    PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
-                );
-                set_prop(scope, ctor.into(), "prototype", p.into());
-                let ck = v8_str(scope, "constructor");
-                let _ = p.define_own_property(
-                    scope,
-                    ck.into(),
-                    ctor.into(),
-                    PropertyAttribute::DONT_ENUM,
-                );
-                let gk = v8_str(scope, "MediaStreamTrack");
-                let _ = global.define_own_property(
-                    scope,
-                    gk.into(),
-                    ctor.into(),
-                    PropertyAttribute::DONT_ENUM,
-                );
-                let _ = call_global(scope, global, "_markNative", &[ctor.into()]);
+    ) && let Some(p) = call_method(scope, oc, "create", &[et_proto]).and_then(as_obj)
+    {
+        let add_g = |sc: &mut v8::PinScope<'_, '_>, name: &str, gop: i32, sop: Option<i32>| {
+            let gov = v8::Integer::new(sc, gop);
+            if let Some(gf) = make_native_fn(sc, cb_mst_member, name, 0, Some(gov.into())) {
+                let sf = sop.and_then(|so| {
+                    let sov = v8::Integer::new(sc, so);
+                    make_native_fn(sc, cb_mst_member, name, 1, Some(sov.into()))
+                });
+                def_acc_on(sc, global, p, name, gf, sf);
             }
+        };
+        let add_on = |sc: &mut v8::PinScope<'_, '_>, name: &str, idx: i32| {
+            let gop = v8::Integer::new(sc, idx * 2);
+            let sop = v8::Integer::new(sc, idx * 2 + 1);
+            if let (Some(gf), Some(sf)) = (
+                make_native_fn(sc, cb_mst_on_acc, "", 0, Some(gop.into())),
+                make_native_fn(sc, cb_mst_on_acc, "", 1, Some(sop.into())),
+            ) {
+                def_acc_on(sc, global, p, name, gf, Some(sf));
+            }
+        };
+        let add_fn = |sc: &mut v8::PinScope<'_, '_>, name: &str, len: i32, op: i32| {
+            let ov = v8::Integer::new(sc, op);
+            if let Some(f) = make_native_fn(sc, cb_mst_member, name, len, Some(ov.into())) {
+                let _ = call_global(sc, global, "_markNative", &[f.into()]);
+                let k = v8_str(sc, name);
+                let _ = p.define_own_property(sc, k.into(), f.into(), PropertyAttribute::NONE);
+            }
+        };
+        add_g(scope, "kind", 0, None);
+        add_g(scope, "id", 1, None);
+        add_g(scope, "label", 2, None);
+        add_g(scope, "enabled", 3, Some(4));
+        add_g(scope, "muted", 5, None);
+        add_on(scope, "onmute", 0);
+        add_on(scope, "onunmute", 1);
+        add_g(scope, "readyState", 6, None);
+        add_on(scope, "onended", 2);
+        add_g(scope, "stats", 7, None);
+        add_g(scope, "contentHint", 8, Some(9));
+        add_fn(scope, "applyConstraints", 1, 10);
+        add_fn(scope, "clone", 0, 11);
+        add_fn(scope, "getCapabilities", 0, 12);
+        add_fn(scope, "getConstraints", 0, 13);
+        add_fn(scope, "getSettings", 0, 14);
+        add_fn(scope, "stop", 0, 15);
+        add_on(scope, "oncapturehandlechange", 3);
+        add_fn(scope, "getCaptureHandle", 0, 16);
+
+        let mst_ctor =
+            v8::Function::builder_raw(crate::webidl::core::v8_util::cb_illegal_ctor_named)
+                .data(crate::webidl::core::v8_util::istr(scope, b"MediaStreamTrack").into())
+                .length(0)
+                .build(scope);
+        if let Some(ctor) = mst_ctor {
+            let nk = v8_str(scope, "name");
+            let nv = v8_str(scope, "MediaStreamTrack");
+            let _ = ctor.define_own_property(
+                scope,
+                nk.into(),
+                nv.into(),
+                PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
+            );
+            set_prop(scope, ctor.into(), "prototype", p.into());
+            let ck = v8_str(scope, "constructor");
+            let _ =
+                p.define_own_property(scope, ck.into(), ctor.into(), PropertyAttribute::DONT_ENUM);
+            let gk = v8_str(scope, "MediaStreamTrack");
+            let _ = global.define_own_property(
+                scope,
+                gk.into(),
+                ctor.into(),
+                PropertyAttribute::DONT_ENUM,
+            );
+            let _ = call_global(scope, global, "_markNative", &[ctor.into()]);
         }
     }
 }
@@ -1107,15 +1096,15 @@ pub(crate) fn install_webrtc_tail(scope: &mut v8::PinScope<'_, '_>, global: Loca
             }
         }
     }
-    if let Some(doc_ctor) = prop_obj(scope, global, "Document") {
-        if !get_prop(scope, doc_ctor, "parseHTMLUnsafe").is_some_and(|v| v.is_function()) {
-            let ov = v8::Integer::new(scope, 2);
-            if let Some(f) =
-                make_native_fn(scope, cb_html_unsafe, "parseHTMLUnsafe", 1, Some(ov.into()))
-            {
-                let _ = call_global(scope, global, "_markNative", &[f.into()]);
-                set_prop(scope, doc_ctor, "parseHTMLUnsafe", f.into());
-            }
+    if let Some(doc_ctor) = prop_obj(scope, global, "Document")
+        && !get_prop(scope, doc_ctor, "parseHTMLUnsafe").is_some_and(|v| v.is_function())
+    {
+        let ov = v8::Integer::new(scope, 2);
+        if let Some(f) =
+            make_native_fn(scope, cb_html_unsafe, "parseHTMLUnsafe", 1, Some(ov.into()))
+        {
+            let _ = call_global(scope, global, "_markNative", &[f.into()]);
+            set_prop(scope, doc_ctor, "parseHTMLUnsafe", f.into());
         }
     }
 

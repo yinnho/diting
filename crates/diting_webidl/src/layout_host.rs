@@ -407,7 +407,7 @@ pub trait LayoutStyleHost {
     fn is_scroll_container(&self, nid: i32, iframe_vp: &str) -> bool;
     fn scrollbar_hit(&self, nid: i32, x: f32, y: f32, ivp: &str) -> Option<(u8, f64)>;
     fn text_elem_rects(&self, is_text: bool, nid: i32, from: u32, to: u32)
-        -> Option<Vec<[f64; 4]>>;
+    -> Option<Vec<[f64; 4]>>;
     fn paint_order(&self) -> Vec<i32>;
     fn event_offset(&self, nid: i32, px: f32, py: f32) -> Option<[f64; 2]>;
     fn observer_geom_stamp(&self) -> String;
@@ -476,8 +476,8 @@ pub(crate) fn with_layout_host<R>(
         .and_then(|st| st.layout_host.borrow().clone())
         .or_else(|| {
             let st = crate::realm_state::realm_from_scope(scope)?;
-            let h = st.layout_host.borrow().clone();
-            h
+
+            st.layout_host.borrow().clone()
         })?;
     Some(f(host.as_ref()))
 }

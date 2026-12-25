@@ -395,7 +395,7 @@ fn first_pass_corpus_bytes_are_frozen() {
     let drift: Vec<String> = computed
         .iter()
         .zip(FROZEN.iter())
-        .filter(|((_, hash), &(_, frozen))| hash.as_str() != frozen)
+        .filter(|((_, hash), (_, frozen))| hash.as_str() != *frozen)
         .map(|((name, hash), _)| format!("(\"{name}\", \"{hash}\"),"))
         .collect();
     assert!(
@@ -436,7 +436,7 @@ fn dark_corpus_bytes_are_frozen_and_distinct() {
     let drift: Vec<String> = computed
         .iter()
         .zip(FROZEN_DARK.iter())
-        .filter(|((_, hash), &(_, frozen))| hash.as_str() != frozen)
+        .filter(|((_, hash), (_, frozen))| hash.as_str() != *frozen)
         .map(|((name, hash), _)| format!("(\"{name}\", \"{hash}\"),"))
         .collect();
     assert!(
@@ -463,7 +463,7 @@ fn preset_corpus_bytes_are_frozen_and_distinct() {
     let drift: Vec<String> = computed
         .iter()
         .zip(FROZEN_PRESET.iter())
-        .filter(|((_, _, hash), &(_, frozen))| hash.as_str() != frozen)
+        .filter(|((_, _, hash), (_, frozen))| hash.as_str() != *frozen)
         .map(|((key, _, hash), _)| format!("(\"{key}\", \"{hash}\"),"))
         .collect();
     assert!(

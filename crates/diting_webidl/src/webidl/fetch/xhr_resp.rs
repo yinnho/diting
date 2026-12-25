@@ -6,7 +6,7 @@ use super::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 use super::xhr::{
     clear_timeout_timer, fire_xhr_event, fire_xhr_progress_event, lift_slot, set_ready_state,
 };
-use super::xhr_gate::{abort_xhr_controller, set_xhr_response_value, XhrResponseData};
+use super::xhr_gate::{XhrResponseData, abort_xhr_controller, set_xhr_response_value};
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, idx_f64, idx_i32, idx_obj, idx_str_lossy, prop_bool, prop_fn, prop_i32,
@@ -155,15 +155,12 @@ webidl_cb!(pub(crate) fn cb_xhr_resp_then(scope, args, mut rv) -> Option<()> {
             }
         }
         let cl_k = v8_str(scope, "content-length");
-        if !has_encoding {
-            if let Some(clv) = call_method(scope, hdrs, "get", &[cl_k.into()])
+        if !has_encoding
+            && let Some(clv) = call_method(scope, hdrs, "get", &[cl_k.into()])
                 .filter(|v| !v.is_null_or_undefined())
-            {
-                if let Some(n) = parse_identical_content_length(&clv.to_rust_string_lossy(scope)) {
+                && let Some(n) = parse_identical_content_length(&clv.to_rust_string_lossy(scope)) {
                     cl_val = n as f64;
                 }
-            }
-        }
     }
     {
         let saved_inc = get_prop(scope, bag, "incumbentWin")
@@ -188,8 +185,7 @@ webidl_cb!(pub(crate) fn cb_xhr_resp_then(scope, args, mut rv) -> Option<()> {
     // fire as chunks arrive with growing `responseText`.
     if let Some(body_stream) = prop_obj(scope, resp, "body")
         .filter(|b| prop_fn(scope, *b, "getReader").is_some())
-    {
-        if let Some(reader) = call_method(scope, body_stream, "getReader", &[]).and_then(as_obj) {
+        && let Some(reader) = call_method(scope, body_stream, "getReader", &[]).and_then(as_obj) {
             let scfg = v8::Array::new(scope, 11);
             scfg.set_index(scope, 0, xhr.into());
             scfg.set_index(scope, 1, bag.into());
@@ -213,7 +209,6 @@ webidl_cb!(pub(crate) fn cb_xhr_resp_then(scope, args, mut rv) -> Option<()> {
             rv_opt(&mut rv, xhr_stream_pump_next(scope, reader, scfg));
             return None;
         }
-    }
 
     let ab_p = call_method(scope, resp, "arrayBuffer", &[]).and_then(as_obj)?;
     let bcfg = v8::Array::new(scope, 5);
@@ -232,16 +227,15 @@ webidl_cb!(pub(crate) fn cb_xhr_resp_then(scope, args, mut rv) -> Option<()> {
 
 fn cancel_reader_quiet(scope: &mut v8::PinScope<'_, '_>, reader: Local<'_, v8::Object>) {
     v8::tc_scope!(let tc, scope);
-    if let Some(cp) = call_method(tc, reader, "cancel", &[]).and_then(as_obj) {
-        if let Some(noop) = v8::Function::builder(
+    if let Some(cp) = call_method(tc, reader, "cancel", &[]).and_then(as_obj)
+        && let Some(noop) = v8::Function::builder(
             |_: &mut v8::PinScope<'_, '_>,
              _: v8::FunctionCallbackArguments<'_>,
              _: v8::ReturnValue<'_>| {},
         )
         .build(tc)
-        {
-            let _ = call_method(tc, cp, "catch", &[noop.into()]);
-        }
+    {
+        let _ = call_method(tc, cp, "catch", &[noop.into()]);
     }
     if tc.has_caught() {
         tc.reset();
@@ -375,8 +369,8 @@ webidl_cb!(pub(crate) fn cb_xhr_stream_step(scope, args, mut rv) -> Option<()> {
     let status_cur = prop_i32(scope, xs, "status").unwrap_or(0);
 
     if !done {
-        if let Some(chunk_v) = get_prop(scope, res, "value") {
-            if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(chunk_v) {
+        if let Some(chunk_v) = get_prop(scope, res, "value")
+            && let Ok(view) = Local::<v8::ArrayBufferView>::try_from(chunk_v) {
                 let n = view.byte_length();
                 if n > 0 {
                     let idx = chunks.length();
@@ -389,14 +383,13 @@ webidl_cb!(pub(crate) fn cb_xhr_stream_step(scope, args, mut rv) -> Option<()> {
                     emitted_any = true;
 
                     let rtype_cur = prop_str_lossy(scope, xs, "responseType").unwrap_or_default();
-                    if rtype_cur.is_empty() || rtype_cur == "text" {
-                        if let Some(text) =
+                    if (rtype_cur.is_empty() || rtype_cur == "text")
+                        && let Some(text) =
                             xhr_stream_decode_chunk(scope, global, scfg, bag, &ctype, chunk_v)
                         {
                             set_prop(scope, xs, "responseText", text.into());
                             set_prop(scope, xs, "response", text.into());
                         }
-                    }
                     let (total_bytes, length_computable) =
                         if cl_hdr > 0.0 && status_cur != 204 && loaded_bytes <= cl_hdr {
                             (cl_hdr, true)
@@ -431,7 +424,6 @@ webidl_cb!(pub(crate) fn cb_xhr_stream_step(scope, args, mut rv) -> Option<()> {
                     }
                 }
             }
-        }
         if prop_bool(scope, bag, "aborted") || prop_i32(scope, bag, "seq") != Some(expected_seq) {
             cancel_reader_quiet(scope, reader);
             return None;
@@ -1011,13 +1003,12 @@ pub(crate) fn patch_xhr_and_formdata_idl(
     }
 
     // 3. Request -> Function.prototype constructor chain + Request.length === 1.
-    if let Some(req_ctor) = prop_obj(scope, global, "Request") {
-        if let Some(fn_proto) =
+    if let Some(req_ctor) = prop_obj(scope, global, "Request")
+        && let Some(fn_proto) =
             prop_obj(scope, global, "Function").and_then(|f| get_prop(scope, f, "prototype"))
-        {
-            v8::tc_scope!(let tc, scope);
-            let _ = req_ctor.set_prototype(tc, fn_proto);
-        }
+    {
+        v8::tc_scope!(let tc, scope);
+        let _ = req_ctor.set_prototype(tc, fn_proto);
     }
 
     // 4. FormData: length=0, non-writable prototype, [Symbol.iterator] === entries, append/set length=2.

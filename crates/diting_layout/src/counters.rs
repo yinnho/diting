@@ -9,9 +9,9 @@ use super::flow_tree::FlowTree as TaffyTree;
 use diting_css::ComputedStyle;
 use diting_dom::tree::{DomTree, NodeId};
 
-use super::text_ctx::resolve_text_context;
-use super::text_run::{build_word_leaves, TextLeaf};
 use super::FontBook;
+use super::text_ctx::resolve_text_context;
+use super::text_run::{TextLeaf, build_word_leaves};
 
 /// Chrome's UA sheet gives `q::before/::after` the `open-quote`/`close-quote`
 /// keywords, which resolve through auto quote nesting: even depth uses double

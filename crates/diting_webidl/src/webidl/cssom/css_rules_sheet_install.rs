@@ -93,43 +93,41 @@ pub fn install_css_rules(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
         if let (Some(c), Some(p)) = (
             prop_obj(scope, global, child),
             prop_obj(scope, global, parent),
+        ) && let (Some(cp), Some(pp)) = (
+            prop_obj(scope, c, "prototype"),
+            prop_obj(scope, p, "prototype"),
         ) {
-            if let (Some(cp), Some(pp)) = (
-                prop_obj(scope, c, "prototype"),
-                prop_obj(scope, p, "prototype"),
-            ) {
-                let cur = cp.get_prototype(scope);
-                if !cur.is_some_and(|x| x.same_value(pp.into())) {
-                    let _ = cp.set_prototype(scope, pp.into());
-                }
-                let cur_ctor = c.get_prototype(scope);
-                if !cur_ctor.is_some_and(|x| x.same_value(p.into())) {
-                    let _ = c.set_prototype(scope, p.into());
-                }
+            let cur = cp.get_prototype(scope);
+            if !cur.is_some_and(|x| x.same_value(pp.into())) {
+                let _ = cp.set_prototype(scope, pp.into());
+            }
+            let cur_ctor = c.get_prototype(scope);
+            if !cur_ctor.is_some_and(|x| x.same_value(p.into())) {
+                let _ = c.set_prototype(scope, p.into());
             }
         }
     }
 
     // 2. CSSRule constants + core accessors
-    if let Some(r_ctor) = prop_obj(scope, global, "CSSRule") {
-        if let Some(r_proto) = prop_obj(scope, r_ctor, "prototype") {
-            for &(cname, val) in RULE_CONSTS {
-                let k = v8_str(scope, cname);
-                let vv = v8::Integer::new(scope, val);
-                let mut d1 = v8::PropertyDescriptor::new_from_value_writable(vv.into(), false);
-                d1.set_enumerable(true);
-                d1.set_configurable(true);
-                let _ = r_ctor.define_property(scope, k.into(), &d1);
-                let mut d2 = v8::PropertyDescriptor::new_from_value_writable(vv.into(), false);
-                d2.set_enumerable(true);
-                d2.set_configurable(true);
-                let _ = r_proto.define_property(scope, k.into(), &d2);
-            }
-            def_acc(scope, global, "CSSRule", "type", slot, 0, None);
-            def_acc(scope, global, "CSSRule", "cssText", slot, 1, Some(0));
-            def_acc(scope, global, "CSSRule", "parentRule", slot, 2, None);
-            def_acc(scope, global, "CSSRule", "parentStyleSheet", slot, 3, None);
+    if let Some(r_ctor) = prop_obj(scope, global, "CSSRule")
+        && let Some(r_proto) = prop_obj(scope, r_ctor, "prototype")
+    {
+        for &(cname, val) in RULE_CONSTS {
+            let k = v8_str(scope, cname);
+            let vv = v8::Integer::new(scope, val);
+            let mut d1 = v8::PropertyDescriptor::new_from_value_writable(vv.into(), false);
+            d1.set_enumerable(true);
+            d1.set_configurable(true);
+            let _ = r_ctor.define_property(scope, k.into(), &d1);
+            let mut d2 = v8::PropertyDescriptor::new_from_value_writable(vv.into(), false);
+            d2.set_enumerable(true);
+            d2.set_configurable(true);
+            let _ = r_proto.define_property(scope, k.into(), &d2);
         }
+        def_acc(scope, global, "CSSRule", "type", slot, 0, None);
+        def_acc(scope, global, "CSSRule", "cssText", slot, 1, Some(0));
+        def_acc(scope, global, "CSSRule", "parentRule", slot, 2, None);
+        def_acc(scope, global, "CSSRule", "parentStyleSheet", slot, 3, None);
     }
 
     // 3. Grouping / Style / Keyframes rules

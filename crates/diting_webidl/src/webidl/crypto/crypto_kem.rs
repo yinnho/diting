@@ -7,9 +7,9 @@ use super::crypto_asym::{
     ec_material, ec_usages_for, kem_ct_len, kem_pub_len, rsa_face, rsa_material,
 };
 use super::crypto_keys::{
-    as_resolver, bytes_to_ab, call_op_raw, err_msg_string, key_material, key_usages_vec,
-    known_algo_name, make_key, normalize_algo, require_crypto_key, sc_dom_err, sc_reject,
-    sc_resolve, sc_type_err, set_str, to_bytes_vec, KNOWN_USAGES,
+    KNOWN_USAGES, as_resolver, bytes_to_ab, call_op_raw, err_msg_string, key_material,
+    key_usages_vec, known_algo_name, make_key, normalize_algo, require_crypto_key, sc_dom_err,
+    sc_reject, sc_resolve, sc_type_err, set_str, to_bytes_vec,
 };
 use super::crypto_subtle::{attach_then, call_self_method, cb_fwd_resolve};
 use crate::webidl::core::v8_util::{as_arr, as_obj, idx_str_lossy, prop_bool, prop_obj, webidl_cb};

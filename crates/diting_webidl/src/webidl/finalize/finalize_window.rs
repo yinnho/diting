@@ -4,7 +4,7 @@
 //! - `window_extras.js`, `window_accessors.js`, `native_final_sweep.js`
 
 use super::finalize_core::{
-    get_own_desc, get_proto, is_configurable, obj_helpers, own_prop_names, ObjHelpers,
+    ObjHelpers, get_own_desc, get_proto, is_configurable, obj_helpers, own_prop_names,
 };
 use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::core::v8_helpers::{priv_set_fn, rv_opt};
@@ -109,10 +109,8 @@ pub(crate) fn read_patch_slot<'s>(
     }
     let idx = idx_val.uint32_value(scope)?;
     let has_child = crate::dom_wrapper::has_child_iframes(scope);
-    if !has_child {
-        if let Some(hit) = crate::dom_wrapper::cached_patch_slot(scope, idx as usize) {
-            return Some(hit);
-        }
+    if !has_child && let Some(hit) = crate::dom_wrapper::cached_patch_slot(scope, idx as usize) {
+        return Some(hit);
     }
     let global = scope.get_current_context().global(scope);
     // Child iframe realms allocate their own `PRIV_PATCH_SLOTS` starting at 0;
@@ -121,10 +119,11 @@ pub(crate) fn read_patch_slot<'s>(
     let is_child_realm = has_child
         && crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
             .is_some();
-    if has_child && !is_child_realm {
-        if let Some(hit) = crate::dom_wrapper::cached_patch_slot(scope, idx as usize) {
-            return Some(hit);
-        }
+    if has_child
+        && !is_child_realm
+        && let Some(hit) = crate::dom_wrapper::cached_patch_slot(scope, idx as usize)
+    {
+        return Some(hit);
     }
     let arr = as_arr(priv_get(scope, global, PRIV_PATCH_SLOTS)?)?;
     let val = arr.get_index(scope, idx)?;
@@ -280,12 +279,11 @@ pub(crate) fn mark_native(
 
 webidl_cb!(pub(crate) fn cb_const_getter(scope, args, mut rv) {
     let d = args.data();
-    if d.is_int32() {
-        if let Some(v) = read_patch_slot(scope, d) {
+    if d.is_int32()
+        && let Some(v) = read_patch_slot(scope, d) {
             rv.set(v);
             return;
         }
-    }
     rv.set(d);
 });
 
@@ -388,11 +386,11 @@ pub fn apply_window_extras(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
     if let (Some(holder), Some((_, win_proto))) = (
         priv_get_obj(scope, global, b"diting#g:namedHolder"),
         get_proto(scope, global, "Window"),
-    ) {
-        if !holder.strict_equals(global.into()) && !win_proto.strict_equals(holder.into()) {
-            v8::tc_scope!(let tc, scope);
-            let _ = holder.set_prototype(tc, win_proto.into());
-        }
+    ) && !holder.strict_equals(global.into())
+        && !win_proto.strict_equals(holder.into())
+    {
+        v8::tc_scope!(let tc, scope);
+        let _ = holder.set_prototype(tc, win_proto.into());
     }
 
     // 2. `location` own layout.
@@ -423,17 +421,17 @@ pub fn apply_window_extras(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
                     saved.insert(k_str.clone(), d);
                 }
             }
-            if !saved.contains_key("valueOf") {
-                if let Some((_, obj_proto)) = get_proto(scope, global, "Object") {
-                    let vk = istr(scope, b"valueOf");
-                    if let Some(vof) = obj_proto.get(scope, vk.into()) {
-                        let d = v8::Object::new(scope);
-                        d.set(scope, k_val.into(), vof);
-                        d.set(scope, k_writ.into(), v_false);
-                        d.set(scope, k_enum.into(), v_false);
-                        d.set(scope, k_conf.into(), v_false);
-                        saved.insert("valueOf".to_string(), d);
-                    }
+            if !saved.contains_key("valueOf")
+                && let Some((_, obj_proto)) = get_proto(scope, global, "Object")
+            {
+                let vk = istr(scope, b"valueOf");
+                if let Some(vof) = obj_proto.get(scope, vk.into()) {
+                    let d = v8::Object::new(scope);
+                    d.set(scope, k_val.into(), vof);
+                    d.set(scope, k_writ.into(), v_false);
+                    d.set(scope, k_enum.into(), v_false);
+                    d.set(scope, k_conf.into(), v_false);
+                    saved.insert("valueOf".to_string(), d);
                 }
             }
             if !saved.contains_key("ancestorOrigins") {
@@ -524,13 +522,12 @@ pub fn apply_window_extras(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
 
     // 3. Delete own globalThis[Symbol.toStringTag] when Window.prototype carries it.
     let tk: Local<Name> = tag_sym.into();
-    if let Some((_, win_proto)) = get_proto(scope, global, "Window") {
-        if get_own_desc(scope, &h, global, tk).is_some()
-            && get_own_desc(scope, &h, win_proto, tk).is_some()
-        {
-            v8::tc_scope!(let tc, scope);
-            let _ = global.delete(tc, tk.into());
-        }
+    if let Some((_, win_proto)) = get_proto(scope, global, "Window")
+        && get_own_desc(scope, &h, global, tk).is_some()
+        && get_own_desc(scope, &h, win_proto, tk).is_some()
+    {
+        v8::tc_scope!(let tc, scope);
+        let _ = global.delete(tc, tk.into());
     }
 
     // 4. `console` Chrome own layout.
@@ -639,17 +636,16 @@ fn apply_accessor_face<'s>(
     can_swap: bool,
 ) -> Local<'s, v8::Function> {
     let want_s = v8::String::new(scope, want).unwrap();
-    if let Some(had) = priv_get(scope, f.into(), PRIV_NATIVE_GIVEN) {
-        if !had.is_undefined() {
-            if had.strict_equals(want_s.into()) || !can_swap {
-                return f;
-            }
-            let slot_idx = alloc_patch_slot(scope, global, f.into());
-            if let Some(wrapped) =
-                make_native_fn(scope, cb_win_acc_forward, want, len, Some(slot_idx))
-            {
-                f = wrapped;
-            }
+    if let Some(had) = priv_get(scope, f.into(), PRIV_NATIVE_GIVEN)
+        && !had.is_undefined()
+    {
+        if had.strict_equals(want_s.into()) || !can_swap {
+            return f;
+        }
+        let slot_idx = alloc_patch_slot(scope, global, f.into());
+        if let Some(wrapped) = make_native_fn(scope, cb_win_acc_forward, want, len, Some(slot_idx))
+        {
+            f = wrapped;
         }
     }
     let k_name = istr(scope, b"name");
@@ -863,11 +859,11 @@ pub fn apply_native_final_sweep(scope: &mut v8::PinScope<'_, '_>, global: Local<
                     .and_then(as_str)
                     .map(|st| st.to_rust_string_lossy(tc))
             };
-            if let Some(s) = s {
-                if !s.contains("[native code]") {
-                    v8::tc_scope!(let tc, scope);
-                    let _ = mark_fn.call(tc, global.into(), &[fn_v.into()]);
-                }
+            if let Some(s) = s
+                && !s.contains("[native code]")
+            {
+                v8::tc_scope!(let tc, scope);
+                let _ = mark_fn.call(tc, global.into(), &[fn_v.into()]);
             }
         };
 
@@ -919,10 +915,10 @@ pub fn apply_native_final_sweep(scope: &mut v8::PinScope<'_, '_>, global: Local<
         }
         if let Some(fv) = d.get(scope, k_val.into()).and_then(as_fn) {
             fix_and_mark(scope, fv, &k);
-            if k.as_bytes().first().is_some_and(|b| b.is_ascii_uppercase()) {
-                if let Some(proto) = fv.get(scope, k_proto.into()).and_then(as_obj) {
-                    sweep_obj(scope, proto, &k);
-                }
+            if k.as_bytes().first().is_some_and(|b| b.is_ascii_uppercase())
+                && let Some(proto) = fv.get(scope, k_proto.into()).and_then(as_obj)
+            {
+                sweep_obj(scope, proto, &k);
             }
         }
     }

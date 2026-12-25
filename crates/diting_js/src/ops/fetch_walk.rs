@@ -7,25 +7,25 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use super::FETCH_REDIRECT_LIMIT;
 use super::cors::{
     combined_cors_header_value, cors_preflight, cors_response_allows,
     cors_unsafe_request_header_names, is_cors_safelisted_method, request_origin,
 };
 use super::fetch_gate::validate_fetch_url_with_private;
 use super::fetch_intercept::{
-    apply_page_hop_defaults, filter_hop_custom_headers, maybe_intercept_redirect_hop,
-    prune_redirect_headers, RedirectInterceptState,
+    RedirectInterceptState, apply_page_hop_defaults, filter_hop_custom_headers,
+    maybe_intercept_redirect_hop, prune_redirect_headers,
 };
 use super::fetch_ops::fetch_ops_preload::{
-    attach_hop_headers_to_req, check_manual_redirect_gate, populate_browser_hop_headers,
-    tao_hop_allows_ex, InFlightEntryGuard,
+    InFlightEntryGuard, attach_hop_headers_to_req, check_manual_redirect_gate,
+    populate_browser_hop_headers, tao_hop_allows_ex,
 };
-use super::fetch_walk_finalize::{finalize_fetch_walk_response, TerminalWalkState};
+use super::fetch_walk_finalize::{TerminalWalkState, finalize_fetch_walk_response};
 use super::referrer::last_valid_referrer_token;
-use super::FETCH_REDIRECT_LIMIT;
 use diting_net::cache_fetch::{
-    apply_request_cache_headers, effective_cache_mode, FetchCacheEntry, FetchCacheLookup,
-    FetchCacheStore,
+    FetchCacheEntry, FetchCacheLookup, FetchCacheStore, apply_request_cache_headers,
+    effective_cache_mode,
 };
 use url::Url;
 
@@ -269,21 +269,21 @@ pub(crate) async fn fetch_url_walk(
 
     // Passive on_request observers (upstream #408): fire with the request as
     // the script shaped it, once, before the first hop goes out.
-    if let Some(cbs) = callbacks.as_ref() {
-        if cbs.has_request_callbacks().await {
-            let sent_headers: HashMap<String, String> = custom_headers
-                .iter()
-                .map(|(k, v)| (k.to_lowercase(), v.clone()))
-                .collect();
-            let info = diting_net::RequestInfo {
-                url: url::Url::parse(&current_url)
-                    .unwrap_or_else(|_| url::Url::parse("about:blank").unwrap()),
-                method: current_method.to_string(),
-                headers: sent_headers,
-                resource_type: diting_net::ResourceType::Fetch,
-            };
-            cbs.fire_request(&info).await;
-        }
+    if let Some(cbs) = callbacks.as_ref()
+        && cbs.has_request_callbacks().await
+    {
+        let sent_headers: HashMap<String, String> = custom_headers
+            .iter()
+            .map(|(k, v)| (k.to_lowercase(), v.clone()))
+            .collect();
+        let info = diting_net::RequestInfo {
+            url: url::Url::parse(&current_url)
+                .unwrap_or_else(|_| url::Url::parse("about:blank").unwrap()),
+            method: current_method.to_string(),
+            headers: sent_headers,
+            resource_type: diting_net::ResourceType::Fetch,
+        };
+        cbs.fire_request(&info).await;
     }
 
     let eff_cache_mode = effective_cache_mode(&deps.cache_mode, &custom_headers).to_string();
@@ -309,11 +309,11 @@ pub(crate) async fn fetch_url_walk(
                         ever_crossed_site = true;
                         break;
                     }
-                    if let Ok(anc_u) = Url::parse(anc) {
-                        if !diting_net::site::is_same_site(&anc_u, &parsed_cur) {
-                            ever_crossed_site = true;
-                            break;
-                        }
+                    if let Ok(anc_u) = Url::parse(anc)
+                        && !diting_net::site::is_same_site(&anc_u, &parsed_cur)
+                    {
+                        ever_crossed_site = true;
+                        break;
                     }
                 }
             }
@@ -338,29 +338,24 @@ pub(crate) async fn fetch_url_walk(
             && !current_is_cross_origin
             && !strip_credentials
             && explicit_basic_auth.is_none()
-        {
-            if let Some((u, p)) =
+            && let Some((u, p)) =
                 super::fetch_auth::lookup_basic_auth(&deps.basic_auth_store, &current_url)
-            {
-                hop_headers.insert(
-                    "Authorization".to_string(),
-                    super::fetch_auth::encode_basic_header(&u, &p),
-                );
-                used_cached_auth = true;
-            }
+        {
+            hop_headers.insert(
+                "Authorization".to_string(),
+                super::fetch_auth::encode_basic_header(&u, &p),
+            );
+            used_cached_auth = true;
         }
         let mut hop_cookie_header: Option<diting_net::wire::header::HeaderValue> = None;
-        if credentials_allowed {
-            if let Some(ref jar) = cookie_jar {
-                if let Ok(parsed_url) = url::Url::parse(&current_url) {
-                    let send_ctx = diting_net::cookies::SendContext::subresource(ever_crossed_site);
-                    let cookie_header = jar.get_cookie_header_for(&parsed_url, &send_ctx);
-                    if let Some(cookie_val) =
-                        diting_net::cookies::cookie_header_value(&cookie_header)
-                    {
-                        hop_cookie_header = Some(cookie_val);
-                    }
-                }
+        if credentials_allowed
+            && let Some(ref jar) = cookie_jar
+            && let Ok(parsed_url) = url::Url::parse(&current_url)
+        {
+            let send_ctx = diting_net::cookies::SendContext::subresource(ever_crossed_site);
+            let cookie_header = jar.get_cookie_header_for(&parsed_url, &send_ctx);
+            if let Some(cookie_val) = diting_net::cookies::cookie_header_value(&cookie_header) {
+                hop_cookie_header = Some(cookie_val);
             }
         }
         let hop_cookie_fp = diting_net::cache_policy::cookie_fingerprint_bytes(
@@ -664,45 +659,42 @@ pub(crate) async fn fetch_url_walk(
                     }
                     // RFC 9110 §15.5.22: retry HTTP 421 Misdirected Request once
                     // on a genuinely new non-coalesced connection when the body is replayable.
-                    if let Ok(ref r) = resp_res {
-                        if r.status().as_u16() == 421 && !deps.is_stream_upload {
-                            let rc = fresh_retry_client().await;
-                            resp_res = build_retry_req(&rc, true, None).send().await;
-                        }
+                    if let Ok(ref r) = resp_res
+                        && r.status().as_u16() == 421
+                        && !deps.is_stream_upload
+                    {
+                        let rc = fresh_retry_client().await;
+                        resp_res = build_retry_req(&rc, true, None).send().await;
                     }
                     // RFC 7617 / XHR §4.5.1: transparently answer an HTTP 401 Basic
                     // challenge once when explicit XHR credentials or cached session
                     // credentials are available and no explicit Authorization header
                     // was supplied by the caller.
-                    if let Ok(ref r) = resp_res {
-                        if r.status().as_u16() == 401
-                            && !deps.is_stream_upload
-                            && credentials_allowed
-                            && !current_is_cross_origin
-                            && !strip_credentials
-                            && !has_explicit_auth
-                            && super::fetch_auth::has_basic_challenge(r.headers())
-                        {
-                            if let Some((u, p)) = explicit_basic_auth.clone().or_else(|| {
-                                super::fetch_auth::lookup_basic_auth(
-                                    &deps.basic_auth_store,
-                                    &current_url,
-                                )
-                            }) {
-                                super::fetch_auth::store_basic_auth(
-                                    &deps.basic_auth_store,
-                                    &current_url,
-                                    &u,
-                                    &p,
-                                );
-                                let auth_hdr = super::fetch_auth::encode_basic_header(&u, &p);
-                                final_hop_headers
-                                    .insert("Authorization".to_string(), auth_hdr.clone());
-                                let rc = fresh_retry_client().await;
-                                resp_res =
-                                    build_retry_req(&rc, false, Some(&auth_hdr)).send().await;
-                            }
-                        }
+                    if let Ok(ref r) = resp_res
+                        && r.status().as_u16() == 401
+                        && !deps.is_stream_upload
+                        && credentials_allowed
+                        && !current_is_cross_origin
+                        && !strip_credentials
+                        && !has_explicit_auth
+                        && super::fetch_auth::has_basic_challenge(r.headers())
+                        && let Some((u, p)) = explicit_basic_auth.clone().or_else(|| {
+                            super::fetch_auth::lookup_basic_auth(
+                                &deps.basic_auth_store,
+                                &current_url,
+                            )
+                        })
+                    {
+                        super::fetch_auth::store_basic_auth(
+                            &deps.basic_auth_store,
+                            &current_url,
+                            &u,
+                            &p,
+                        );
+                        let auth_hdr = super::fetch_auth::encode_basic_header(&u, &p);
+                        final_hop_headers.insert("Authorization".to_string(), auth_hdr.clone());
+                        let rc = fresh_retry_client().await;
+                        resp_res = build_retry_req(&rc, false, Some(&auth_hdr)).send().await;
                     }
                     let resp = match resp_res {
                         Ok(r) => r,
@@ -720,24 +712,15 @@ pub(crate) async fn fetch_url_walk(
                     };
                     drop(_in_flight);
                     live_first_interim_at = live_interim_slot.lock().ok().and_then(|g| *g);
-                    if credentials_allowed {
-                        if let Some(ref jar) = cookie_jar {
-                            if let Ok(parsed_url) = url::Url::parse(&current_url) {
-                                let send_ctx = diting_net::cookies::SendContext::subresource(
-                                    ever_crossed_site,
-                                );
-                                for val in
-                                    resp.headers().get_all(diting_net::wire::header::SET_COOKIE)
-                                {
-                                    if let Ok(s) = std::str::from_utf8(val.as_bytes()) {
-                                        jar.set_cookie_in_context(
-                                            s,
-                                            &parsed_url,
-                                            &send_ctx,
-                                            "http",
-                                        );
-                                    }
-                                }
+                    if credentials_allowed
+                        && let Some(ref jar) = cookie_jar
+                        && let Ok(parsed_url) = url::Url::parse(&current_url)
+                    {
+                        let send_ctx =
+                            diting_net::cookies::SendContext::subresource(ever_crossed_site);
+                        for val in resp.headers().get_all(diting_net::wire::header::SET_COOKIE) {
+                            if let Ok(s) = std::str::from_utf8(val.as_bytes()) {
+                                jar.set_cookie_in_context(s, &parsed_url, &send_ctx, "http");
                             }
                         }
                     }
@@ -1027,10 +1010,10 @@ pub(crate) async fn fetch_url_walk(
         }
         // Fetch §4.4 step 13: apply the redirect response's Referrer-Policy
         // header (if any valid token is present) to subsequent hops.
-        if let Some(rp_hdr) = hop_resp_headers.get("referrer-policy") {
-            if let Some(new_pol) = last_valid_referrer_token(rp_hdr) {
-                referrer_policy = new_pol;
-            }
+        if let Some(rp_hdr) = hop_resp_headers.get("referrer-policy")
+            && let Some(new_pol) = last_valid_referrer_token(rp_hdr)
+        {
+            referrer_policy = new_pol;
         }
 
         redirect_chain.push(raw_next_url);

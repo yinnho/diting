@@ -2,10 +2,10 @@
 //! Replaces `crates/diting_js/js/timer_belt.js` (together with `timer_wheel_d1n.rs`).
 
 use super::timer_wheel::{
-    mt_arm, mt_qlen, now_ms, run_as_macrotask, sc_bool, sc_f64, sc_idx_i32, sc_set_bool,
-    sc_set_f64, sc_set_idx_i32, schedule_after, st_arr, st_obj, st_vec, timer_align,
-    timer_arm_next, timer_pop, SC_TIMER_NESTING, ST_CLEARED, ST_FETCH_REPORTED, ST_FETCH_RING,
-    ST_HEAP, ST_INTERVALS, ST_MT_QUEUE, ST_NOOP, ST_SCALARS, ST_SLOW_RING,
+    SC_TIMER_NESTING, ST_CLEARED, ST_FETCH_REPORTED, ST_FETCH_RING, ST_HEAP, ST_INTERVALS,
+    ST_MT_QUEUE, ST_NOOP, ST_SCALARS, ST_SLOW_RING, mt_arm, mt_qlen, now_ms, run_as_macrotask,
+    sc_bool, sc_f64, sc_idx_i32, sc_set_bool, sc_set_f64, sc_set_idx_i32, schedule_after, st_arr,
+    st_obj, st_vec, timer_align, timer_arm_next, timer_pop,
 };
 use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::core::v8_helpers::rv_opt;
@@ -133,58 +133,58 @@ fn recover_mt_termination_in(
         mt_arm(scope, global, slot_v, st);
     }
     sc_set_bool(scope, sc, "timerPatrol", false);
-    if let Some(heap) = st_vec(scope, st, ST_HEAP) {
-        if heap.length() > 0 {
-            sc_set_f64(scope, sc, "timerArmed", f64::INFINITY);
-            let now = now_ms(scope, global);
-            while let Some(top) = idx_obj(scope, heap, 0) {
-                if scope.is_execution_terminating() {
-                    return;
-                }
-                let ed = prop_f64(scope, top, "d").unwrap_or(f64::INFINITY);
-                if ed > now {
-                    break;
-                }
-                let Some(e) = timer_pop(scope, heap) else {
-                    break;
-                };
-                let rd = sc_f64(scope, sc, "wheelRecoverDelivers") + 1.0;
-                sc_set_f64(scope, sc, "wheelRecoverDelivers", rd);
-                let (caught, can_cont) = {
-                    v8::tc_scope!(let tc, scope);
-                    if let Some(fv) = e.get_index(tc, 3) {
-                        if let Some(f) = as_fn(fv) {
-                            let _ = f.call(tc, global.into(), &[]);
-                        } else if let Some(fcfg) = as_arr(fv) {
-                            fire_tb_timer(tc, global, fcfg);
-                        }
-                    }
-                    let cc = tc.can_continue();
-                    let ex = if tc.has_caught() {
-                        let ex = tc.exception();
-                        tc.reset();
-                        ex
-                    } else {
-                        None
-                    };
-                    (ex, cc)
-                };
-                if !can_cont || scope.is_execution_terminating() {
-                    return;
-                }
-                if let Some(err) = caught {
-                    let t = sc_f64(scope, sc, "wheelThrows") + 1.0;
-                    sc_set_f64(scope, sc, "wheelThrows", t);
-                    let _ = crate::webidl::core::v8_util::priv_call(
-                        scope,
-                        global,
-                        b"diting#g:reportUncaughtError",
-                        &[err],
-                    );
-                }
+    if let Some(heap) = st_vec(scope, st, ST_HEAP)
+        && heap.length() > 0
+    {
+        sc_set_f64(scope, sc, "timerArmed", f64::INFINITY);
+        let now = now_ms(scope, global);
+        while let Some(top) = idx_obj(scope, heap, 0) {
+            if scope.is_execution_terminating() {
+                return;
             }
-            timer_arm_next(scope, global, slot_v, st);
+            let ed = prop_f64(scope, top, "d").unwrap_or(f64::INFINITY);
+            if ed > now {
+                break;
+            }
+            let Some(e) = timer_pop(scope, heap) else {
+                break;
+            };
+            let rd = sc_f64(scope, sc, "wheelRecoverDelivers") + 1.0;
+            sc_set_f64(scope, sc, "wheelRecoverDelivers", rd);
+            let (caught, can_cont) = {
+                v8::tc_scope!(let tc, scope);
+                if let Some(fv) = e.get_index(tc, 3) {
+                    if let Some(f) = as_fn(fv) {
+                        let _ = f.call(tc, global.into(), &[]);
+                    } else if let Some(fcfg) = as_arr(fv) {
+                        fire_tb_timer(tc, global, fcfg);
+                    }
+                }
+                let cc = tc.can_continue();
+                let ex = if tc.has_caught() {
+                    let ex = tc.exception();
+                    tc.reset();
+                    ex
+                } else {
+                    None
+                };
+                (ex, cc)
+            };
+            if !can_cont || scope.is_execution_terminating() {
+                return;
+            }
+            if let Some(err) = caught {
+                let t = sc_f64(scope, sc, "wheelThrows") + 1.0;
+                sc_set_f64(scope, sc, "wheelThrows", t);
+                let _ = crate::webidl::core::v8_util::priv_call(
+                    scope,
+                    global,
+                    b"diting#g:reportUncaughtError",
+                    &[err],
+                );
+            }
         }
+        timer_arm_next(scope, global, slot_v, st);
     }
 }
 
@@ -673,10 +673,11 @@ pub(crate) fn run_tb_payload(
         if !active {
             return;
         }
-    } else if let Some(cl) = idx_set(scope, st, ST_CLEARED) {
-        if cl.size() > 0 && cl.delete(scope, id_v).unwrap_or(false) {
-            return;
-        }
+    } else if let Some(cl) = idx_set(scope, st, ST_CLEARED)
+        && cl.size() > 0
+        && cl.delete(scope, id_v).unwrap_or(false)
+    {
+        return;
     }
     let extra_opt = cfg
         .get_index(scope, 5)
@@ -937,11 +938,10 @@ webidl_cb!(fn cb_tb_timer_api(scope, global, args, mut rv) -> Option<()> {
             let was_iv = st_obj(scope, st, ST_INTERVALS)
                 .and_then(|ivs| call_method(scope, ivs, "delete", &[id_v.into()]))
                 .is_some_and(|v| v.boolean_value(scope));
-            if !was_iv && id_f <= sc_f64(scope, sc, "tid") {
-                if let Some(cl) = st_obj(scope, st, ST_CLEARED) {
+            if !was_iv && id_f <= sc_f64(scope, sc, "tid")
+                && let Some(cl) = st_obj(scope, st, ST_CLEARED) {
                     let _ = call_method(scope, cl, "add", &[id_v.into()]);
                 }
-            }
             if let Some(heap) = st_vec(scope, st, ST_HEAP) {
                 let len_before = heap.length();
                 super::timer_wheel::prune_cleared_timer_heap_top(scope, st, heap);
@@ -1272,10 +1272,8 @@ pub fn install_timer_belt(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
         );
     }
     let has_qm = prop_bool(scope, global, "queueMicrotask");
-    if !has_qm {
-        if let Some(qm) = make_native_fn(scope, cb_tb_queue_mt, "queueMicrotask", 1, None) {
-            set_prop(scope, global, "queueMicrotask", qm.into());
-        }
+    if !has_qm && let Some(qm) = make_native_fn(scope, cb_tb_queue_mt, "queueMicrotask", 1, None) {
+        set_prop(scope, global, "queueMicrotask", qm.into());
     }
     if let Some(qm) = get_prop(scope, global, "queueMicrotask") {
         let _ =

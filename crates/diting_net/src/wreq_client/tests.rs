@@ -17,7 +17,8 @@ async fn wreq_ssrf_guard_resolver_blocks_loopback_resolution() {
     use diting_wire::dns::Resolve as _;
 
     let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     let guarded =
         crate::client::SsrfGuardResolver::new(Arc::new(std::sync::atomic::AtomicBool::new(false)));
@@ -105,7 +106,9 @@ fn chrome157_preset_pins_h2_and_sigalg_face() {
         .expect("157 raw sigalg prefs");
     assert_eq!(
         &prefs[1..],
-        &[0x0904, 0x0905, 0x0906, 0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601][..],
+        &[
+            0x0904, 0x0905, 0x0906, 0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601
+        ][..],
         "mldsa44/65/87 lead, then the 8 classics"
     );
     assert_eq!(prefs.len(), 12);
@@ -161,9 +164,9 @@ async fn gzip_fixture() -> u16 {
                 let mut buf = [0u8; 1024];
                 let _ = stream.read(&mut buf).await;
                 let head = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-encoding: gzip\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                        GZIP_BODY.len()
-                    );
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-encoding: gzip\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    GZIP_BODY.len()
+                );
                 let _ = stream.write_all(head.as_bytes()).await;
                 let _ = stream.write_all(GZIP_BODY).await;
             });
@@ -181,12 +184,14 @@ async fn gzip_fixture() -> u16 {
 #[allow(clippy::await_holding_lock)] // the env guard must span the fixture — that's the serialization
 async fn stealth_client_decodes_gzip_response() {
     let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
     let port = gzip_fixture().await;
     let client = StealthHttpClient::new(Arc::new(CookieJar::new()));
     let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
     let result = client.fetch(&url).await;
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
     let resp = result.unwrap();
     assert_eq!(resp.text(), PLAIN_BODY, "gzip body must be decompressed");
 }
@@ -196,7 +201,8 @@ async fn stealth_client_decodes_gzip_response() {
 #[allow(clippy::await_holding_lock)] // the env guard must span the fetch — that's the serialization
 async fn stealth_fetch_rejects_loopback() {
     let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
     let client = StealthHttpClient::new(Arc::new(CookieJar::new()));
     let url = Url::parse("http://127.0.0.1:1/").unwrap();
     assert!(
@@ -212,16 +218,20 @@ async fn stealth_fetch_rejects_loopback() {
 #[test]
 fn stealth_client_block_trackers_defaults_on_env_releases() {
     let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::remove_var("DITING_BLOCK_TRACKERS");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_BLOCK_TRACKERS") };
     let client = StealthHttpClient::new(Arc::new(CookieJar::new()));
     assert!(
         client.block_trackers,
         "stealth blocks trackers as documented"
     );
 
-    std::env::set_var("DITING_BLOCK_TRACKERS", "0");
+    // SAFETY: serialized test-only process env mutation.
+
+    unsafe { std::env::set_var("DITING_BLOCK_TRACKERS", "0") };
     let client = StealthHttpClient::new(Arc::new(CookieJar::new()));
-    std::env::remove_var("DITING_BLOCK_TRACKERS");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_BLOCK_TRACKERS") };
     assert!(!client.block_trackers, "env=0 unwelds tracker blocking");
 }
 
@@ -255,12 +265,14 @@ async fn probe_blocklist_gate_live() {
     );
 
     let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_BLOCK_TRACKERS", "0");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_BLOCK_TRACKERS", "0") };
     let released = StealthHttpClient::new(Arc::new(CookieJar::new()))
         .fetch(&url)
         .await
         .expect("released gate should reach the origin");
-    std::env::remove_var("DITING_BLOCK_TRACKERS");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_BLOCK_TRACKERS") };
     assert_ne!(released.status, 0, "env=0 must let the request leave");
 }
 
@@ -271,7 +283,8 @@ async fn probe_blocklist_gate_live() {
 #[tokio::test]
 async fn stealth_fetch_honors_context_private_flag() {
     let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
     let (port, _heads) = head_recording_fixture().await;
     let client = StealthHttpClient::new(Arc::new(CookieJar::new()));
     client
@@ -297,7 +310,8 @@ async fn stealth_fetch_honors_context_private_flag() {
 #[allow(clippy::await_holding_lock)] // env-lock guard spans the fetch, same as above
 async fn connect_timeout_caps_syn_sent() {
     let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
     let client = StealthHttpClient::new(Arc::new(CookieJar::new()));
     client
         .allow_private_network
@@ -307,9 +321,9 @@ async fn connect_timeout_caps_syn_sent() {
     let outcome = client.fetch(&url).await;
     let elapsed = started.elapsed();
     assert!(
-            elapsed < std::time::Duration::from_secs(35),
-            "dial to a blackholed 10/8 address must fail within connect_timeout's 10s window (plus slack), took {elapsed:?}"
-        );
+        elapsed < std::time::Duration::from_secs(35),
+        "dial to a blackholed 10/8 address must fail within connect_timeout's 10s window (plus slack), took {elapsed:?}"
+    );
     // Either shape is acceptable — an Err, or the engine's 0-status
     // empty-response convention for failed dials. What is NOT
     // acceptable is silence for 75s, which the elapsed bound above
@@ -329,7 +343,8 @@ async fn connect_timeout_caps_syn_sent() {
 #[tokio::test]
 async fn stealth_subresource_carries_trimmed_referrer() {
     let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
     let (port, heads) = head_recording_fixture().await;
     let client = StealthHttpClient::new(Arc::new(CookieJar::new()));
     client
@@ -350,7 +365,8 @@ async fn stealth_subresource_carries_trimmed_referrer() {
             .await,
         client.fetch(&bare).await,
     ];
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
     for r in results {
         assert_eq!(r.expect("fixture fetch").status, 200);
     }
@@ -403,10 +419,10 @@ async fn head_recording_fixture() -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
                 h.lock().unwrap().push(head);
                 let body = "<!DOCTYPE html><html><body><p>ok</p></body></html>";
                 let resp = format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
                 let _ = stream.write_all(resp.as_bytes()).await;
             });
         }
@@ -481,7 +497,8 @@ async fn method_recording_fixture() -> (u16, Arc<std::sync::Mutex<Vec<String>>>)
 #[tokio::test]
 async fn stealth_post_rides_method_body_and_content_type() {
     let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
     let (port, log) = method_recording_fixture().await;
     let client = StealthHttpClient::new(Arc::new(CookieJar::new()));
     client
@@ -499,7 +516,8 @@ async fn stealth_post_rides_method_body_and_content_type() {
             true,
         )
         .await;
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
     assert_eq!(result.expect("fixture POST").status, 200);
     let log = log.lock().unwrap();
     let req = log
@@ -524,7 +542,8 @@ async fn stealth_post_rides_method_body_and_content_type() {
 #[tokio::test]
 async fn stealth_post_redirect_downgrades_301_preserves_307() {
     let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
     let (port, log) = method_recording_fixture().await;
     let client = StealthHttpClient::new(Arc::new(CookieJar::new()));
     client
@@ -554,7 +573,8 @@ async fn stealth_post_redirect_downgrades_301_preserves_307() {
             true,
         )
         .await;
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
     assert_eq!(r1.expect("301 walk").status, 200);
     assert_eq!(r2.expect("307 walk").status, 200);
 
@@ -597,7 +617,8 @@ async fn stealth_post_redirect_downgrades_301_preserves_307() {
 async fn scripted_request_headers_ride_and_credentials_gate_cookies() {
     use std::collections::HashMap;
     let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
     let (port, log) = method_recording_fixture().await;
     let jar = Arc::new(CookieJar::new());
     let client = StealthHttpClient::new(jar.clone());
@@ -637,7 +658,8 @@ async fn scripted_request_headers_ride_and_credentials_gate_cookies() {
             false,
         )
         .await;
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
     assert_eq!(include.expect("headered POST").status, 200);
     assert_eq!(omit.expect("omitted-credentials POST").status, 200);
 
@@ -676,7 +698,8 @@ async fn scripted_request_headers_ride_and_credentials_gate_cookies() {
 #[tokio::test]
 async fn stealth_fetch_metadata_matches_resource_class() {
     let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
     let (port, log) = method_recording_fixture().await;
     let client = StealthHttpClient::new(Arc::new(CookieJar::new()));
     client
@@ -694,7 +717,8 @@ async fn stealth_fetch_metadata_matches_resource_class() {
         .fetch_subresource(&mk("img"), Some(doc.as_str()))
         .await
         .expect("image subresource");
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     let log = log.lock().unwrap();
     let wire = |path: &str| {
@@ -754,7 +778,8 @@ async fn stealth_fetch_metadata_matches_resource_class() {
 #[tokio::test]
 async fn credentials_policy_gates_response_set_cookie_absorption() {
     let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
     let (port, _log) = method_recording_fixture().await;
     let jar = Arc::new(CookieJar::new());
     let client = StealthHttpClient::new(jar.clone());
@@ -798,7 +823,8 @@ async fn credentials_policy_gates_response_set_cookie_absorption() {
         visible.contains("sid_from_response=1"),
         "credentials:'include' must absorb the response Set-Cookie: {visible}"
     );
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 }
 
 // set_extra_headers must reach the wire per-request, and an extras
@@ -808,7 +834,8 @@ async fn credentials_policy_gates_response_set_cookie_absorption() {
 #[tokio::test]
 async fn set_extra_headers_reach_the_wire() {
     let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
     let (port, heads) = head_recording_fixture().await;
     let client = StealthHttpClient::new(Arc::new(CookieJar::new()));
     client
@@ -823,7 +850,8 @@ async fn set_extra_headers_reach_the_wire() {
         .await;
     let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
     let result = client.fetch(&url).await;
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
     let resp = result.expect("fixture fetch");
     assert_eq!(resp.status, 200);
     let heads = heads.lock().unwrap();
@@ -1033,7 +1061,8 @@ async fn scripted_initiator_enforces_cross_site_samesite_without_synthesizing_re
     let _guard = crate::PRIVATE_NET_ENV_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
     let (port, log) = method_recording_fixture().await;
     let jar = Arc::new(CookieJar::new());
     let target = Url::parse(&format!("http://127.0.0.1:{port}/echo")).unwrap();
@@ -1056,7 +1085,8 @@ async fn scripted_initiator_enforces_cross_site_samesite_without_synthesizing_re
             true,
         )
         .await;
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
     assert_eq!(resp.expect("cross-site scripted GET").status, 200);
 
     let log = log.lock().unwrap_or_else(|e| e.into_inner());

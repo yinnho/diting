@@ -51,10 +51,10 @@ fn walk_find_tag_depth<'s>(
         if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
             break;
         }
-        if let Some(ch) = idx_obj(scope, children, i) {
-            if let Some(found) = walk_find_tag_depth(scope, ch, tag, depth + 1) {
-                return Some(found);
-            }
+        if let Some(ch) = idx_obj(scope, children, i)
+            && let Some(found) = walk_find_tag_depth(scope, ch, tag, depth + 1)
+        {
+            return Some(found);
         }
     }
     None
@@ -142,10 +142,10 @@ fn walk_find_id_depth<'s>(
         if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
             break;
         }
-        if let Some(ch) = idx_obj(scope, children, i) {
-            if let Some(found) = walk_find_id_depth(scope, ch, needle, depth + 1) {
-                return Some(found);
-            }
+        if let Some(ch) = idx_obj(scope, children, i)
+            && let Some(found) = walk_find_id_depth(scope, ch, needle, depth + 1)
+        {
+            return Some(found);
         }
     }
     None
@@ -210,14 +210,12 @@ webidl_cb!(fn cb_dp_loc_set(scope, args) {
 // styleSheets helper: kind 0 = item() -> null, kind 1 = iterator() -> { next() { done: true } }, kind 2 = next()
 webidl_cb!(pub(crate) fn cb_dp_ss_helper(scope, args, mut rv) {
     if let Some(arr) = as_arr(args.data()) {
-        if let Some(idx) = args.get(0).uint32_value(scope) {
-            if idx < arr.length() {
-                if let Some(v) = arr.get_index(scope, idx) {
+        if let Some(idx) = args.get(0).uint32_value(scope)
+            && idx < arr.length()
+                && let Some(v) = arr.get_index(scope, idx) {
                     rv.set(v);
                     return;
                 }
-            }
-        }
         rv.set_null();
         return;
     }
@@ -619,12 +617,11 @@ webidl_cb!(fn cb_dp_doc_method(scope, global, args, mut rv) -> Option<()> {
         }
         // 14: createRange
         14 => {
-            if let Some(rc) = prop_fn(scope, global, "Range") {
-                if let Some(r) = rc.new_instance(scope, &[]) {
+            if let Some(rc) = prop_fn(scope, global, "Range")
+                && let Some(r) = rc.new_instance(scope, &[]) {
                     super::range::latch_range_realm_from_doc(scope, global, r, args.this().into());
                     rv.set(r.into());
                 }
-            }
         }
         // 15: createCDATASection
         15 => {
@@ -647,8 +644,7 @@ webidl_cb!(fn cb_dp_doc_method(scope, global, args, mut rv) -> Option<()> {
             }
             if let Some(nid_i) =
                 crate::dom_direct::with_dom_tree_ref(scope, |h| h.create_cdata_section(&s))
-            {
-                if let Some(cd) = super::dom_wrap_sel::mint_cdata(scope, global, nid_i) {
+                && let Some(cd) = super::dom_wrap_sel::mint_cdata(scope, global, nid_i) {
                     let cset = priv_get_set(scope, global, b"diting#g:cdataNids").unwrap_or_else(|| {
                         let s = v8::Set::new(scope);
                         priv_set(scope, global, b"diting#g:cdataNids",
@@ -662,7 +658,6 @@ webidl_cb!(fn cb_dp_doc_method(scope, global, args, mut rv) -> Option<()> {
                     crate::webidl::core::v8_util::owner_doc_set(scope, global, cd.into(), args.this().into());
                     rv.set(cd.into());
                 }
-            }
         }
         // 16: createProcessingInstruction
         16 => {
@@ -671,15 +666,14 @@ webidl_cb!(fn cb_dp_doc_method(scope, global, args, mut rv) -> Option<()> {
             let data_s = sv.to_rust_string_lossy(scope);
             if let Some(nid_i) = crate::dom_direct::with_dom_tree_ref(scope, |d| {
                 d.create_processing_instruction(&target_s, &data_s)
-            }) {
-                if let Some(pi) =
+            })
+                && let Some(pi) =
                     super::dom_wrap_sel::mint_pi(scope, global, nid_i, tv.into())
                 {
                     crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, pi);
                     crate::webidl::core::v8_util::owner_doc_set(scope, global, pi.into(), args.this().into());
                     rv.set(pi.into());
                 }
-            }
         }
         // 17: adoptNode
         17 => {
@@ -803,8 +797,8 @@ webidl_cb!(fn cb_dp_doc_method(scope, global, args, mut rv) -> Option<()> {
         // 21: cloneNode
         21 => {
             let deep = args.get(0).boolean_value(scope);
-            if let Some(dp_ctor) = prop_fn(scope, global, "DOMParser") {
-                if let Some(dp) = dp_ctor.new_instance(scope, &[]) {
+            if let Some(dp_ctor) = prop_fn(scope, global, "DOMParser")
+                && let Some(dp) = dp_ctor.new_instance(scope, &[]) {
                     let oh = if deep {
                         let body_html = root
                             .and_then(|r| get_prop(scope, r, "outerHTML"))
@@ -841,7 +835,6 @@ webidl_cb!(fn cb_dp_doc_method(scope, global, args, mut rv) -> Option<()> {
                         rv.set(res);
                     }
                 }
-            }
         }
         // 22: contains
         22 => {
@@ -1044,8 +1037,8 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
                 else {
                     return;
                 };
-                if let Some([dn, dp, ds]) = res.dt {
-                    if let Some(impl_obj) = prop_obj(scope, global, "document")
+                if let Some([dn, dp, ds]) = res.dt
+                    && let Some(impl_obj) = prop_obj(scope, global, "document")
                         .and_then(|d| get_prop(scope, d, "implementation"))
                         .and_then(as_obj)
                     {
@@ -1059,7 +1052,6 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
                             &[n0.into(), n1.into(), n2.into()],
                         );
                     }
-                }
                 wrapped
             }
             Some(Err(err_txt)) => {
@@ -1104,8 +1096,8 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
         .flatten()
         {
             is_quirks = meta.quirks;
-            if let Some([dt0, dt1, dt2]) = meta.dt {
-                if let Some(impl_obj) = prop_obj(scope, global, "document")
+            if let Some([dt0, dt1, dt2]) = meta.dt
+                && let Some(impl_obj) = prop_obj(scope, global, "document")
                     .and_then(|d| get_prop(scope, d, "implementation"))
                     .and_then(as_obj)
                 {
@@ -1114,7 +1106,6 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
                     let n2: Local<v8::Value> = v8_str(scope, &dt2).into();
                     parsed_dt = call_method(scope, impl_obj, "createDocumentType", &[n0, n1, n2]);
                 }
-            }
         }
         html_root
     };

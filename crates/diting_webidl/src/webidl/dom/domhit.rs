@@ -87,8 +87,8 @@ fn hit_universe<'s>(
             continue;
         };
         let mut root = crate::dom_wrapper::wrapper_get(scope, root_nid);
-        if root.is_none() {
-            if let Some(r) = super::dom_wrap_sel::mint_shadow_root(
+        if root.is_none()
+            && let Some(r) = super::dom_wrap_sel::mint_shadow_root(
                 scope,
                 global,
                 root_nid,
@@ -98,12 +98,12 @@ fn hit_universe<'s>(
                 false,
                 false,
                 false,
-            ) {
-                crate::dom_wrapper::wrapper_insert_strong(scope, root_nid, r);
-                let srk = v8_str(scope, "_shadowRoot");
-                let _ = call_global(scope, global, "__def", &[cur.into(), srk.into(), r.into()]);
-                root = Some(r);
-            }
+            )
+        {
+            crate::dom_wrapper::wrapper_insert_strong(scope, root_nid, r);
+            let srk = v8_str(scope, "_shadowRoot");
+            let _ = call_global(scope, global, "__def", &[cur.into(), srk.into(), r.into()]);
+            root = Some(r);
         }
         if let Some(r) = root {
             let sub = {
@@ -193,13 +193,12 @@ fn active_modal_dialogs<'s>(
     };
     let ok = v8_str(scope, "open");
     for i in 0..arr.length() {
-        if let Some(dlg) = idx_obj(scope, arr, i) {
-            if prop_bool(scope, dlg, "isConnected")
-                && call_method(scope, dlg, "hasAttribute", &[ok.into()])
-                    .is_some_and(|v| v.boolean_value(scope))
-            {
-                out.push(dlg);
-            }
+        if let Some(dlg) = idx_obj(scope, arr, i)
+            && prop_bool(scope, dlg, "isConnected")
+            && call_method(scope, dlg, "hasAttribute", &[ok.into()])
+                .is_some_and(|v| v.boolean_value(scope))
+        {
+            out.push(dlg);
         }
     }
     out
@@ -294,8 +293,8 @@ webidl_cb!(pub(crate) fn cb_hit_candidates(scope, args, mut rv) {
     }
 
     // Fast path: native Rust hit-test op
-    if main_doc {
-        if let Some(ops) = prop_obj(scope, global, "_OPS") {
+    if main_doc
+        && let Some(ops) = prop_obj(scope, global, "_OPS") {
             let nx = v8::Number::new(scope, x);
             let ny = v8::Number::new(scope, y);
             let plural = v8::Boolean::new(scope, args.get(2).boolean_value(scope));
@@ -304,28 +303,24 @@ webidl_cb!(pub(crate) fn cb_hit_candidates(scope, args, mut rv) {
                 ops,
                 "op_hit_test_point",
                 &[nx.into(), ny.into(), plural.into()],
-            ) {
-                if !res.is_null() {
-                    if let Some(ids) = as_arr(res) {
+            )
+                && !res.is_null()
+                    && let Some(ids) = as_arr(res) {
                         let len = ids.length();
                         let mut wrapped = Vec::with_capacity(len as usize);
                         for i in 0..len {
-                            if let Some(idv) = ids.get_index(scope, i) {
-                                if let Some(el) =
+                            if let Some(idv) = ids.get_index(scope, i)
+                                && let Some(el) =
                                     crate::webidl::dom::dom_wrap_sel::wrap_el_val_fast(scope, global, idv)
                                 {
                                     wrapped.push(el);
                                 }
-                            }
                         }
                         let out = filter_inert_and_order_modals(scope, global, wrapped);
                         rv.set(out.into());
                         return;
                     }
-                }
-            }
         }
-    }
 
     let (sx, sy) = if main_doc {
         let sx = prop_f64(scope, global, "scrollX")
@@ -359,8 +354,8 @@ webidl_cb!(pub(crate) fn cb_hit_candidates(scope, args, mut rv) {
     let cache_arr = read_slot_arr(scope, global, slot);
 
     let mut reuse_entries: Option<Local<v8::Array>> = None;
-    if let Some(ca) = cache_arr {
-        if let Some(cobj) = idx_obj(scope, ca, 0) {
+    if let Some(ca) = cache_arr
+        && let Some(cobj) = idx_obj(scope, ca, 0) {
             let same = get_prop(scope, cobj, "doc").is_some_and(|v| v.strict_equals(this.into()))
                 && prop_f64(scope, cobj, "epoch") == Some(epoch)
                 && prop_f64(scope, cobj, "sx") == Some(sx)
@@ -371,7 +366,6 @@ webidl_cb!(pub(crate) fn cb_hit_candidates(scope, args, mut rv) {
                 reuse_entries = prop_arr(scope, cobj, "entries");
             }
         }
-    }
 
     let entries = if let Some(e) = reuse_entries {
         e
@@ -451,16 +445,15 @@ webidl_cb!(pub(crate) fn cb_hit_candidates(scope, args, mut rv) {
         let rt = idx_f64(scope, entries, ei + 1).unwrap_or(0.0);
         let rr = idx_f64(scope, entries, ei + 2).unwrap_or(0.0);
         let rb = idx_f64(scope, entries, ei + 3).unwrap_or(0.0);
-        if x >= rl && x < rr && y >= rt && y < rb {
-            if let Some(el) = idx_obj(scope, entries, ei + 4) {
+        if x >= rl && x < rr && y >= rt && y < rb
+            && let Some(el) = idx_obj(scope, entries, ei + 4) {
                 let mut outside = false;
                 let nid_val = crate::dom_wrapper::dom_node_nid_opt(scope, el);
                 if nid_val.is_some_and(|v| !v.is_undefined()) {
                     let nid = nid_val.and_then(|v| v.int32_value(scope)).unwrap_or(0);
                     if let Some(g) =
                         crate::layout_host::with_layout_host_ref(scope, |h| h.local_geom(nid, None)).flatten()
-                    {
-                        if g[5] != 0.0 || g[6] != 0.0 {
+                        && (g[5] != 0.0 || g[6] != 0.0) {
                             let det = g[4] * g[7] - g[5] * g[6];
                             if det != 0.0 {
                                 let lx = (g[7] * (gx - g[8]) - g[6] * (gy - g[9])) / det;
@@ -474,14 +467,12 @@ webidl_cb!(pub(crate) fn cb_hit_candidates(scope, args, mut rv) {
                                 }
                             }
                         }
-                    }
                 }
                 if !outside {
                     let nid = nid_val.and_then(|v| v.int32_value(scope)).unwrap_or(0);
                     cands.push((el, 0, nid));
                 }
             }
-        }
         ei += 5;
     }
 

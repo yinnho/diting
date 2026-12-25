@@ -7,12 +7,12 @@ use std::collections::HashSet;
 
 use diting_css::{TextDecorations, WhiteSpace};
 
+use crate::FontBook;
 use crate::paint_items::PaintItem;
 use crate::text::{
-    baseline_offset, greedy_wrap, last_line_offset, tokens_of, truncate_tokens, HanSlot, PdfGlyph,
-    ScaledMetrics, Token,
+    HanSlot, PdfGlyph, ScaledMetrics, Token, baseline_offset, greedy_wrap, last_line_offset,
+    tokens_of, truncate_tokens,
 };
-use crate::FontBook;
 
 /// One vectorizable text run for the PDF text layer (vector-text batch):
 /// shaped glyphs in absolute page px plus the decoration strokes, in the

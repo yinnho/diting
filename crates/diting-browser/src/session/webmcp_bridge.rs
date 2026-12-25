@@ -3,7 +3,7 @@
 
 use serde_json::Value;
 
-use super::{send_command, SessionCommand, SessionError};
+use super::{SessionCommand, SessionError, send_command};
 
 /// Hidden privileged WebMCP bridge handle installed on the page realm.
 pub(crate) const WEBMCP_HANDLE: &str = "globalThis.__diting_webmcp";

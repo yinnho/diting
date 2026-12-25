@@ -7,7 +7,7 @@ use url::Url;
 
 use super::sri_extra::{default_port_for_scheme, has_invalid_directive_bytes};
 use super::{
-    parse_source_expr, HashAlgo, HostPattern, PortPattern, SourceExpr, TrustedTypesDirective,
+    HashAlgo, HostPattern, PortPattern, SourceExpr, TrustedTypesDirective, parse_source_expr,
 };
 
 /// Validate an `<iframe csp="...">` attribute value per W3C CSP Embedded Enforcement §3.1.
@@ -851,8 +851,8 @@ pub fn cascade_required_csp(
 /// `metaPolicies` from `<meta http-equiv="Content-Security-Policy">`) against an
 /// inline/external/eval/base-uri action and return JSON `{ blocked, violations }`.
 pub fn check_iframe_csp_json(payload_json: &str) -> String {
-    use base64::engine::general_purpose::STANDARD;
     use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
 
     let Ok(v) = serde_json::from_str::<serde_json::Value>(payload_json) else {
         return String::new();

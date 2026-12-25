@@ -72,7 +72,8 @@ pub fn render_cover(input: &CoverInput) -> String {
         (
             format!(
                 "<div style='position:absolute;inset:0;display:flex;flex-direction:column;justify-content:center;align-items:center;padding:0 120px;box-sizing:border-box;text-align:center'>{}</div>",
-                inner_text(title, body, subtitle, footer, theme).replace("font-size:64px", "font-size:88px")
+                inner_text(title, body, subtitle, footer, theme)
+                    .replace("font-size:64px", "font-size:88px")
             ),
             format!(
                 "<div style='position:absolute;left:-80px;top:240px;font-size:900px;line-height:1;color:{};opacity:.08;font-weight:800;user-select:none'>」</div>",
@@ -87,7 +88,10 @@ pub fn render_cover(input: &CoverInput) -> String {
             bottom - top
         );
         (
-            format!("<div style=\"{band_css}\">{}</div>", inner_text(title, body, subtitle, footer, theme)),
+            format!(
+                "<div style=\"{band_css}\">{}</div>",
+                inner_text(title, body, subtitle, footer, theme)
+            ),
             // Flank texture: a quiet oversized glyph of the palette, one per
             // side, clipped by overflow — cover art without an image asset.
             format!(
@@ -99,7 +103,10 @@ pub fn render_cover(input: &CoverInput) -> String {
                 format!(
                     "<div style='position:absolute;left:0;right:0;top:{top:.0}px;height:{:.0}px;border:3px dashed {};box-sizing:border-box;pointer-events:none'></div>\
                      <div style='position:absolute;left:16px;top:{top:.0}px;font:22px sans-serif;color:{};background:{};padding:2px 10px'>2.35:1 crop — keep text inside</div>",
-                    bottom - top, theme.danger, theme.danger, theme.page_bg
+                    bottom - top,
+                    theme.danger,
+                    theme.danger,
+                    theme.page_bg
                 )
             } else {
                 String::new()

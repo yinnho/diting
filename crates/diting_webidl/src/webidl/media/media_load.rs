@@ -79,10 +79,10 @@ fn resolve_media_url(
     raw: &str,
 ) -> Option<String> {
     let base = base_href(scope, global);
-    if let Ok(b) = url::Url::parse(&base) {
-        if let Ok(u) = b.join(raw) {
-            return Some(u.into());
-        }
+    if let Ok(b) = url::Url::parse(&base)
+        && let Ok(u) = b.join(raw)
+    {
+        return Some(u.into());
     }
     url::Url::parse(raw).ok().map(String::from)
 }
@@ -151,12 +151,11 @@ webidl_cb!(fn cb_media_err_prop_get(scope, args, mut rv) {
         throw_type_error(scope, "Illegal invocation");
         return;
     }
-    if let Some(v) = get_prop(scope, this, "_mediaError") {
-        if !v.is_undefined() {
+    if let Some(v) = get_prop(scope, this, "_mediaError")
+        && !v.is_undefined() {
             rv.set(v);
             return;
         }
-    }
     rv.set_null();
 });
 
@@ -194,10 +193,10 @@ fn parse_vtt_cues<'s>(scope: &mut v8::PinScope<'s, '_>, text: &str) -> Local<'s,
 }
 
 pub(crate) fn next_media_gen(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> f64 {
-    let gen = get_num(scope, el, "_mediaMetaToken").unwrap_or(0.0) + 1.0;
-    let gv = v8::Number::new(scope, gen);
+    let load_gen = get_num(scope, el, "_mediaMetaToken").unwrap_or(0.0) + 1.0;
+    let gv = v8::Number::new(scope, load_gen);
     def_own_hidden(scope, el, "_mediaMetaToken", gv.into());
-    gen
+    load_gen
 }
 
 #[allow(clippy::too_many_arguments)] // internal media load completion state across V8 scope
@@ -205,14 +204,14 @@ fn finish_media_load(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
-    gen: f64,
+    load_gen: f64,
     tag: &str,
     url: &str,
     ok: bool,
     body_text: Option<&str>,
     body_b64: Option<&str>,
 ) {
-    if get_num(scope, el, "_mediaMetaToken") != Some(gen) {
+    if get_num(scope, el, "_mediaMetaToken") != Some(load_gen) {
         return;
     }
     if tag == "track" {
@@ -236,10 +235,10 @@ fn finish_media_load(
             let tt_obj = get_prop(scope, el_raw, "_trackObj")
                 .and_then(as_obj)
                 .or_else(|| ensure_track_element_track(scope, global, el).and_then(as_obj));
-            if let Some(tt_obj) = tt_obj {
-                if let Some(st) = priv_get(scope, tt_obj, PRIV_TEXT_TRACK).and_then(as_arr) {
-                    st.set_index(scope, 2, cues.into());
-                }
+            if let Some(tt_obj) = tt_obj
+                && let Some(st) = priv_get(scope, tt_obj, PRIV_TEXT_TRACK).and_then(as_arr)
+            {
+                st.set_index(scope, 2, cues.into());
             }
             dispatch_simple_ev(scope, global, el, "load");
         } else {
@@ -256,17 +255,16 @@ fn finish_media_load(
         let uv = v8_str(scope, url);
         def_own_hidden(scope, el, "_mediaError", nul);
         def_own_hidden(scope, el, "_mediaCurrentSrc", uv.into());
-        if let Some(b64) = body_b64.filter(|s| !s.is_empty()) {
-            if let Some(bytes) = crate::webidl::core::b64::decode_std_lenient_pad(b64) {
-                if let Some(meta) = crate::media_probe::probe_media_header(&bytes) {
-                    let wv = v8::Integer::new_from_unsigned(scope, meta.width);
-                    let hv = v8::Integer::new_from_unsigned(scope, meta.height);
-                    let dv = v8::Number::new(scope, meta.duration_secs.unwrap_or(f64::INFINITY));
-                    def_own_hidden(scope, el, "_videoW", wv.into());
-                    def_own_hidden(scope, el, "_videoH", hv.into());
-                    def_own_hidden(scope, el, "_mediaDuration", dv.into());
-                }
-            }
+        if let Some(b64) = body_b64.filter(|s| !s.is_empty())
+            && let Some(bytes) = crate::webidl::core::b64::decode_std_lenient_pad(b64)
+            && let Some(meta) = crate::media_probe::probe_media_header(&bytes)
+        {
+            let wv = v8::Integer::new_from_unsigned(scope, meta.width);
+            let hv = v8::Integer::new_from_unsigned(scope, meta.height);
+            let dv = v8::Number::new(scope, meta.duration_secs.unwrap_or(f64::INFINITY));
+            def_own_hidden(scope, el, "_videoW", wv.into());
+            def_own_hidden(scope, el, "_videoH", hv.into());
+            def_own_hidden(scope, el, "_mediaDuration", dv.into());
         }
         let bf = v8::Boolean::new(scope, false);
         def_own_hidden(scope, el, "_mediaStalled", bf.into());
@@ -304,8 +302,8 @@ fn finish_media_load(
 webidl_cb!(fn cb_media_stall_timer(scope, global, args) -> Option<()> {
     let data = as_arr(args.data())?;
     let el = idx_obj(scope, data, 0)?;
-    let gen = idx_f64(scope, data, 1).unwrap_or(-1.0);
-    if get_num(scope, el, "_mediaMetaToken") != Some(gen) {
+    let load_gen = idx_f64(scope, data, 1).unwrap_or(-1.0);
+    if get_num(scope, el, "_mediaMetaToken") != Some(load_gen) {
         return None;
     }
     let ns = get_num(scope, el, "_mediaNetworkState").map(|n| n as i32).unwrap_or(0);
@@ -322,8 +320,8 @@ webidl_cb!(fn cb_media_stall_timer(scope, global, args) -> Option<()> {
 webidl_cb!(fn cb_media_format_fail(scope, global, args) -> Option<()> {
     let data = as_arr(args.data())?;
     let el = idx_obj(scope, data, 0)?;
-    let gen = idx_f64(scope, data, 1).unwrap_or(-1.0);
-    if get_num(scope, el, "_mediaMetaToken") != Some(gen) {
+    let load_gen = idx_f64(scope, data, 1).unwrap_or(-1.0);
+    if get_num(scope, el, "_mediaMetaToken") != Some(load_gen) {
         return None;
     }
     let err = make_media_error(scope, global, 4, "MEDIA_ELEMENT_ERROR: Format error");
@@ -339,7 +337,7 @@ fn fail_media_async(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
-    gen: f64,
+    load_gen: f64,
 ) {
     let i3 = v8::Integer::new(scope, 3);
     let z0 = v8::Integer::new(scope, 0);
@@ -347,7 +345,7 @@ fn fail_media_async(
     def_own_hidden(scope, el, "_mediaReadyState", z0.into());
     let data = v8::Array::new(scope, 2);
     data.set_index(scope, 0, el.into());
-    data.set_index(scope, 1, v8::Number::new(scope, gen).into());
+    data.set_index(scope, 1, v8::Number::new(scope, load_gen).into());
     let Some(cb) = make_native_fn(scope, cb_media_format_fail, "", 0, Some(data.into())) else {
         return;
     };
@@ -452,12 +450,12 @@ fn launch_media_fetch(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
-    gen: f64,
+    load_gen: f64,
     tag: &str,
     resolved: &str,
 ) {
     let ast = v8::Array::new(scope, 6);
-    let gen_v = v8::Number::new(scope, gen);
+    let gen_v = v8::Number::new(scope, load_gen);
     let tag_v = v8_str(scope, tag);
     let url_v = v8_str(scope, resolved);
     ast.set_index(scope, ML_EL, el.into());
@@ -472,34 +470,32 @@ fn launch_media_fetch(
         .and_then(|n| prop_obj(scope, n, "serviceWorker"))
         .and_then(|sw| get_prop(scope, sw, "controller"))
         .is_some_and(|c| !c.is_null_or_undefined());
-    if has_sw_ctrl {
-        if let Some(fetch_fn) = prop_fn(scope, global, "fetch") {
-            let init = v8::Object::new(scope);
-            let tv = v8::Boolean::new(scope, true);
-            let mode = istr(scope, b"no-cors");
-            let creds = istr(scope, b"same-origin");
-            set_prop(scope, init, "__diting_sw_only", tv.into());
-            set_prop(scope, init, "mode", mode.into());
-            set_prop(scope, init, "credentials", creds.into());
-            let uv = v8_str(scope, resolved);
-            let pr_opt = {
-                v8::tc_scope!(let tc, scope);
-                let p = fetch_fn
-                    .call(tc, global.into(), &[uv.into(), init.into()])
-                    .and_then(|v| Local::<v8::Promise>::try_from(v).ok());
-                if tc.has_caught() {
-                    tc.reset();
-                    None
-                } else {
-                    p
-                }
-            };
-            if let (Some(pr), Some(ok_cb), Some(err_cb)) =
-                (pr_opt, mk_step_cb(scope, ast, 0), mk_step_cb(scope, ast, 2))
-            {
-                let _ = pr.then2(scope, ok_cb, err_cb);
-                return;
+    if has_sw_ctrl && let Some(fetch_fn) = prop_fn(scope, global, "fetch") {
+        let init = v8::Object::new(scope);
+        let tv = v8::Boolean::new(scope, true);
+        let mode = istr(scope, b"no-cors");
+        let creds = istr(scope, b"same-origin");
+        set_prop(scope, init, "__diting_sw_only", tv.into());
+        set_prop(scope, init, "mode", mode.into());
+        set_prop(scope, init, "credentials", creds.into());
+        let uv = v8_str(scope, resolved);
+        let pr_opt = {
+            v8::tc_scope!(let tc, scope);
+            let p = fetch_fn
+                .call(tc, global.into(), &[uv.into(), init.into()])
+                .and_then(|v| Local::<v8::Promise>::try_from(v).ok());
+            if tc.has_caught() {
+                tc.reset();
+                None
+            } else {
+                p
             }
+        };
+        if let (Some(pr), Some(ok_cb), Some(err_cb)) =
+            (pr_opt, mk_step_cb(scope, ast, 0), mk_step_cb(scope, ast, 2))
+        {
+            let _ = pr.then2(scope, ok_cb, err_cb);
+            return;
         }
     }
     start_direct_media_fetch(scope, global, ast, tag, resolved);
@@ -524,7 +520,7 @@ webidl_cb!(fn cb_media_async_step(scope, global, args) -> Option<()> {
     let ast = idx_arr(scope, cfg, 0)?;
     let phase = idx_i32(scope, cfg, 1).unwrap_or(-1);
     let el = idx_obj(scope, ast, ML_EL)?;
-    let gen = idx_f64(scope, ast, ML_GEN).unwrap_or(-1.0);
+    let load_gen = idx_f64(scope, ast, ML_GEN).unwrap_or(-1.0);
     let tag = idx_str_lossy(scope, ast, ML_TAG).unwrap_or_else(|| "video".to_string());
     let resolved = idx_str_lossy(scope, ast, ML_URL).unwrap_or_default();
     let (rt, dest) = media_rt_and_dest(&tag);
@@ -537,7 +533,7 @@ webidl_cb!(fn cb_media_async_step(scope, global, args) -> Option<()> {
                 return None;
             }
             let Some(resp_obj) = as_obj(resp_v) else {
-                finish_media_load(scope, global, el, gen, &tag, &resolved, false, None, None);
+                finish_media_load(scope, global, el, load_gen, &tag, &resolved, false, None, None);
                 return None;
             };
             ast.set_index(scope, ML_SW_RESP, resp_obj.into());
@@ -559,7 +555,7 @@ webidl_cb!(fn cb_media_async_step(scope, global, args) -> Option<()> {
             ) {
                 let _ = pr.then2(scope, ok_cb, err_cb);
             } else {
-                finish_media_load(scope, global, el, gen, &tag, &resolved, false, None, None);
+                finish_media_load(scope, global, el, load_gen, &tag, &resolved, false, None, None);
             }
         }
         1 => {
@@ -574,8 +570,8 @@ webidl_cb!(fn cb_media_async_step(scope, global, args) -> Option<()> {
                 .filter(|&s| s > 0.0)
                 .unwrap_or(200.0);
             let sw_hdrs = v8::Object::new(scope);
-            if let Some(hdrs_obj) = sw_resp.and_then(|r| prop_obj(scope, r, "headers")) {
-                if let Some(collector) =
+            if let Some(hdrs_obj) = sw_resp.and_then(|r| prop_obj(scope, r, "headers"))
+                && let Some(collector) =
                     make_native_fn(scope, cb_media_hdr_collect, "", 2, Some(sw_hdrs.into()))
                 {
                     v8::tc_scope!(let tc, scope);
@@ -584,7 +580,6 @@ webidl_cb!(fn cb_media_async_step(scope, global, args) -> Option<()> {
                         tc.reset();
                     }
                 }
-            }
             let meta = v8::Object::new(scope);
             let rt_v = v8_str(scope, rt);
             let dest_v = v8_str(scope, dest);
@@ -617,7 +612,7 @@ webidl_cb!(fn cb_media_async_step(scope, global, args) -> Option<()> {
                     scope,
                     global,
                     el,
-                    gen,
+                    load_gen,
                     &tag,
                     &resolved,
                     ok,
@@ -643,7 +638,7 @@ webidl_cb!(fn cb_media_async_step(scope, global, args) -> Option<()> {
             ) {
                 let _ = pr.then2(scope, next_cb, next_cb);
             } else {
-                finish_media_load(scope, global, el, gen, &tag, &resolved, false, None, None);
+                finish_media_load(scope, global, el, load_gen, &tag, &resolved, false, None, None);
             }
         }
         3 => {
@@ -657,7 +652,7 @@ webidl_cb!(fn cb_media_async_step(scope, global, args) -> Option<()> {
                 scope,
                 global,
                 el,
-                gen,
+                load_gen,
                 &tag,
                 &resolved,
                 ok,
@@ -688,7 +683,7 @@ webidl_cb!(fn cb_media_async_step(scope, global, args) -> Option<()> {
                     scope,
                     global,
                     el,
-                    gen,
+                    load_gen,
                     &tag,
                     &resolved,
                     ok,
@@ -696,11 +691,11 @@ webidl_cb!(fn cb_media_async_step(scope, global, args) -> Option<()> {
                     body_b64.as_deref(),
                 );
             } else {
-                finish_media_load(scope, global, el, gen, &tag, &resolved, false, None, None);
+                finish_media_load(scope, global, el, load_gen, &tag, &resolved, false, None, None);
             }
         }
         _ => {
-            finish_media_load(scope, global, el, gen, &tag, &resolved, false, None, None);
+            finish_media_load(scope, global, el, load_gen, &tag, &resolved, false, None, None);
         }
     }
 });
@@ -753,10 +748,10 @@ pub(crate) fn start_media_load(
     }
     let nul: Local<v8::Value> = v8::null(scope).into();
     def_own_hidden(scope, el, "_mediaError", nul);
-    let gen = next_media_gen(scope, el);
+    let load_gen = next_media_gen(scope, el);
     let Some(resolved) = resolve_media_url(scope, global, &raw) else {
         sync_media_dom_state(scope, el);
-        fail_media_async(scope, global, el, gen);
+        fail_media_async(scope, global, el, load_gen);
         return;
     };
     let is_http = resolved
@@ -767,7 +762,7 @@ pub(crate) fn start_media_load(
             .is_some_and(|p| p.eq_ignore_ascii_case("https:"));
     if !is_http {
         sync_media_dom_state(scope, el);
-        fail_media_async(scope, global, el, gen);
+        fail_media_async(scope, global, el, load_gen);
         return;
     }
     let i2 = v8::Integer::new(scope, 2);
@@ -783,7 +778,7 @@ pub(crate) fn start_media_load(
     // pending without progressing (HTML §4.8.11.5).
     let sdata = v8::Array::new(scope, 2);
     sdata.set_index(scope, 0, el.into());
-    sdata.set_index(scope, 1, v8::Number::new(scope, gen).into());
+    sdata.set_index(scope, 1, v8::Number::new(scope, load_gen).into());
     if let Some(scb) = make_native_fn(scope, cb_media_stall_timer, "", 0, Some(sdata.into())) {
         let ms = v8::Integer::new(scope, 750);
         let _ = crate::webidl::fetch::blob_form::call_global(
@@ -793,7 +788,7 @@ pub(crate) fn start_media_load(
             &[scb.into(), ms.into()],
         );
     }
-    launch_media_fetch(scope, global, el, gen, tag_norm, &resolved);
+    launch_media_fetch(scope, global, el, load_gen, tag_norm, &resolved);
 }
 
 /// Start loading a `<track src="...">` WebVTT file if the track is `default` or
@@ -838,10 +833,10 @@ pub(crate) fn maybe_start_track_load(
     }
     let rv = v8_str(scope, &resolved);
     def_own_hidden(scope, el_raw, "_trackLoadedUrl", rv.into());
-    let gen = next_media_gen(scope, el);
+    let load_gen = next_media_gen(scope, el);
     let i1 = v8::Integer::new(scope, 1);
     def_own_hidden(scope, el, "_trackReadyState", i1.into());
-    launch_media_fetch(scope, global, el, gen, "track", &resolved);
+    launch_media_fetch(scope, global, el, load_gen, "track", &resolved);
 }
 
 /// Mint or return the `TextTrack` associated with an `HTMLTrackElement`.
@@ -851,10 +846,10 @@ pub(crate) fn ensure_track_element_track<'s>(
     el: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Value>> {
     let el_raw = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, el).unwrap_or(el);
-    if let Some(existing) = get_prop(scope, el_raw, "_trackObj") {
-        if !existing.is_null_or_undefined() {
-            return Some(existing);
-        }
+    if let Some(existing) = get_prop(scope, el_raw, "_trackObj")
+        && !existing.is_null_or_undefined()
+    {
+        return Some(existing);
     }
     let tp = proto_of(scope, global, "TextTrack")?;
     let tt = v8::Object::with_prototype_and_properties(scope, tp.into(), &[], &[]);
@@ -898,11 +893,10 @@ webidl_cb!(fn cb_track_mode_set(scope, global, args) {
     }
     let mode_v = v8_str(scope, &new_mode);
     st.set_index(scope, 1, mode_v.into());
-    if new_mode == "hidden" || new_mode == "showing" {
-        if let Some(el) = idx_obj(scope, st, 0) {
+    if (new_mode == "hidden" || new_mode == "showing")
+        && let Some(el) = idx_obj(scope, st, 0) {
             maybe_start_track_load(scope, global, el);
         }
-    }
 });
 
 webidl_cb!(fn cb_track_cues_get(scope, args, mut rv) {
@@ -969,12 +963,12 @@ pub(crate) fn install_media_load(scope: &mut v8::PinScope<'_, '_>, global: Local
         }
     }
 
-    if let Some(med_proto) = proto_of(scope, global, "HTMLMediaElement") {
-        if let Some(gf) = make_native_fn(scope, cb_media_err_prop_get, "get error", 0, None) {
-            mark_native(scope, global, gf.into());
-            let k: Local<Name> = istr(scope, b"error").into();
-            define_accessor(scope, med_proto, k, Some(gf), None);
-        }
+    if let Some(med_proto) = proto_of(scope, global, "HTMLMediaElement")
+        && let Some(gf) = make_native_fn(scope, cb_media_err_prop_get, "get error", 0, None)
+    {
+        mark_native(scope, global, gf.into());
+        let k: Local<Name> = istr(scope, b"error").into();
+        define_accessor(scope, med_proto, k, Some(gf), None);
     }
 
     if let Some(tt_proto) = proto_of(scope, global, "TextTrack") {
@@ -999,28 +993,21 @@ pub(crate) fn install_media_load(scope: &mut v8::PinScope<'_, '_>, global: Local
         }
     }
 
-    if let Some(tr_proto) = proto_of(scope, global, "HTMLTrackElement") {
-        if let Some(h) = obj_helpers(scope, global) {
-            if let Some(d_obj) = get_own_desc(scope, &h, tr_proto, "src") {
-                if let (Some(og), Some(os)) =
-                    (prop_fn(scope, d_obj, "get"), prop_fn(scope, d_obj, "set"))
-                {
-                    let enum_b = prop_bool(scope, d_obj, "enumerable");
-                    let slot = alloc_patch_slot(scope, global, os.into());
-                    let smi = v8::Integer::new(scope, slot);
-                    if let Some(ws) =
-                        make_native_fn(scope, cb_track_src_set, "set src", 1, Some(smi.into()))
-                    {
-                        mark_native(scope, global, ws.into());
-                        let mut desc =
-                            v8::PropertyDescriptor::new_from_get_set(og.into(), ws.into());
-                        desc.set_enumerable(enum_b);
-                        desc.set_configurable(true);
-                        let k = istr(scope, b"src");
-                        let _ = tr_proto.define_property(scope, k.into(), &desc);
-                    }
-                }
-            }
+    if let Some(tr_proto) = proto_of(scope, global, "HTMLTrackElement")
+        && let Some(h) = obj_helpers(scope, global)
+        && let Some(d_obj) = get_own_desc(scope, &h, tr_proto, "src")
+        && let (Some(og), Some(os)) = (prop_fn(scope, d_obj, "get"), prop_fn(scope, d_obj, "set"))
+    {
+        let enum_b = prop_bool(scope, d_obj, "enumerable");
+        let slot = alloc_patch_slot(scope, global, os.into());
+        let smi = v8::Integer::new(scope, slot);
+        if let Some(ws) = make_native_fn(scope, cb_track_src_set, "set src", 1, Some(smi.into())) {
+            mark_native(scope, global, ws.into());
+            let mut desc = v8::PropertyDescriptor::new_from_get_set(og.into(), ws.into());
+            desc.set_enumerable(enum_b);
+            desc.set_configurable(true);
+            let k = istr(scope, b"src");
+            let _ = tr_proto.define_property(scope, k.into(), &desc);
         }
     }
 }

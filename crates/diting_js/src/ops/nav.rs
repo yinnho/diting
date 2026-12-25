@@ -5,8 +5,8 @@ use std::sync::{LazyLock, Mutex};
 use diting_ops::diting_op;
 use diting_runtime::state::OpState;
 
-use super::state::StoredSwRegistration;
 use super::SharedState;
+use super::state::StoredSwRegistration;
 
 #[diting_op]
 pub(super) fn op_navigate(
@@ -236,8 +236,13 @@ pub(super) fn op_sw_store_reg(
     {
         return;
     }
-    let [resp_csp, resp_csp_ro, resp_reporting_endpoints, resp_report_to, resp_referrer_policy] =
-        parse_sw_resp_headers_json(resp_headers_json);
+    let [
+        resp_csp,
+        resp_csp_ro,
+        resp_reporting_endpoints,
+        resp_report_to,
+        resp_referrer_policy,
+    ] = parse_sw_resp_headers_json(resp_headers_json);
     let mut regs = gs.sw_registrations.borrow_mut();
     let existing_len = regs
         .iter()
@@ -349,18 +354,17 @@ pub(super) fn op_sw_lookup_for_url(state: &OpState, #[string] target_url: &str) 
             best = Some(r.clone());
         }
     }
-    if let Some(part) = gs.storage_partition.as_deref().filter(|s| !s.is_empty()) {
-        if let Ok(map) = SHARED_SW_REGS.lock() {
-            if let Some(list) = map.entries.get(part) {
-                for r in list {
-                    if sw_scope_matches_url(&r.scope_url, target_url)
-                        && best
-                            .as_ref()
-                            .is_none_or(|b| r.scope_url.len() > b.scope_url.len())
-                    {
-                        best = Some(r.clone());
-                    }
-                }
+    if let Some(part) = gs.storage_partition.as_deref().filter(|s| !s.is_empty())
+        && let Ok(map) = SHARED_SW_REGS.lock()
+        && let Some(list) = map.entries.get(part)
+    {
+        for r in list {
+            if sw_scope_matches_url(&r.scope_url, target_url)
+                && best
+                    .as_ref()
+                    .is_none_or(|b| r.scope_url.len() > b.scope_url.len())
+            {
+                best = Some(r.clone());
             }
         }
     }

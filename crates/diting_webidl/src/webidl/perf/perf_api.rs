@@ -7,8 +7,8 @@
 //! carries zero own properties.
 
 use super::perf_entries::{
-    bump_dropped_count, install_perf_entries, mint_mark, mint_measure, mint_nav, mint_paint,
-    mint_resource, mk_op, parse_mark_options, read_op_st, read_st, ST_PERF_INIT, ST_PERF_LAST,
+    ST_PERF_INIT, ST_PERF_LAST, bump_dropped_count, install_perf_entries, mint_mark, mint_measure,
+    mint_nav, mint_paint, mint_resource, mk_op, parse_mark_options, read_op_st, read_st,
 };
 use super::perf_observer::{parse_measure_args, po_emit, sort_entries_by_start};
 use crate::webidl::core::v8_helpers::rv_opt;
@@ -124,14 +124,12 @@ fn perf_now(
         .and_then(|s| get_prop(scope, s, "_lastNow"))
         .and_then(|v| v.number_value(scope))
         .unwrap_or_else(|| idx_f64(scope, st, ST_PERF_LAST).unwrap_or(f64::NEG_INFINITY));
-    if is_main_perf {
-        if let Some(rust_last) =
+    if is_main_perf
+        && let Some(rust_last) =
             crate::realm_state::with_active_realm_ref(scope, |rs| rs.perf_last_now.get())
-        {
-            if rust_last > last {
-                last = rust_last;
-            }
-        }
+        && rust_last > last
+    {
+        last = rust_last;
     }
     if ms < last {
         ms = last;
@@ -724,12 +722,11 @@ webidl_cb!(fn cb_perf_acc(scope, global, args, mut rv) {
                 prop_obj(scope, global, "EventCounts")
                     .and_then(|c| get_prop(scope, c, "prototype")),
                 prop_obj(scope, global, "Object"),
-            ) {
-                if let Some(ec) = call_method(scope, oc, "create", &[ec_proto]) {
+            )
+                && let Some(ec) = call_method(scope, oc, "create", &[ec_proto]) {
                     set_prop(scope, ps, "_evtCounts", ec);
                     rv.set(ec);
                 }
-            }
         }
         _ => {}
     }
@@ -743,11 +740,10 @@ webidl_cb!(fn cb_perf_method(scope, global, args, mut rv) -> Option<()> {
         8 => Some("setResourceTimingBufferSize"),
         _ => None,
     };
-    if let Some(mth) = arity_mth {
-        if !crate::webidl::finalize::finalize_ladders::check_min_args(scope, args.length(), 1, "Performance", mth) {
+    if let Some(mth) = arity_mth
+        && !crate::webidl::finalize::finalize_ladders::check_min_args(scope, args.length(), 1, "Performance", mth) {
             return None;
         }
-    }
     let this = args.this();
     if !is_instance_of_global(scope, global, this.into(), "Performance") {
         throw_type_err(scope, "Illegal invocation");
@@ -1370,10 +1366,9 @@ pub(crate) fn stamp_page_lifecycle_timing(
             if let Some(st) = global
                 .get_private(scope, pk)
                 .and_then(|sl| read_st(scope, global, sl))
+                && let Some(nav_e) = nav_timing(scope, global, st, perf, ps)
             {
-                if let Some(nav_e) = nav_timing(scope, global, st, perf, ps) {
-                    po_emit(scope, global, st, nav_e);
-                }
+                po_emit(scope, global, st, nav_e);
             }
         }
         _ => {}
@@ -1464,14 +1459,13 @@ webidl_cb!(fn cb_popups_set(scope, global, args) {
     let val = args.get(0);
     let sym = priv_sym(scope, "diting#popups_val");
     let _ = global.set_private(scope, sym, val);
-    if val.is_object() {
-        if let Some(resolver) = v8::PromiseResolver::new(scope) {
+    if val.is_object()
+        && let Some(resolver) = v8::PromiseResolver::new(scope) {
             let _ = resolver.resolve(scope, v8::undefined(scope).into());
             if let Some(cb) = make_native_fn(scope, cb_popups_wrap_open, "", 0, None) {
                 let _ = resolver.get_promise(scope).then(scope, cb);
             }
         }
-    }
 });
 
 webidl_cb!(fn cb_popups_wrap_open(scope) {

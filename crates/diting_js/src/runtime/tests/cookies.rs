@@ -7,7 +7,8 @@ use super::common::{setup_runtime, setup_runtime_with_cookies};
 #[tokio::test(flavor = "current_thread")]
 async fn sync_xhr_set_cookie_reaches_jar() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -39,7 +40,8 @@ async fn sync_xhr_set_cookie_reaches_jar() {
         )
         .await
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     assert_eq!(
         result.value.unwrap(),
@@ -61,7 +63,8 @@ async fn sync_xhr_set_cookie_reaches_jar() {
 #[tokio::test(flavor = "current_thread")]
 async fn scripted_fetch_event_carries_wire_cookie_header() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -110,7 +113,8 @@ async fn scripted_fetch_event_carries_wire_cookie_header() {
         )
         .await
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     assert_eq!(
         result.value.unwrap(),
@@ -197,12 +201,13 @@ fn test_document_cookie_delete_via_max_age() {
     let (mut rt, jar) = setup_runtime_with_cookies("<html><body></body></html>");
     let url = url::Url::parse("http://example.com/test").unwrap();
     rt.evaluate("document.cookie = 'temp=val; Path=/'").unwrap();
-    assert!(rt
-        .evaluate("document.cookie")
-        .unwrap()
-        .as_str()
-        .unwrap()
-        .contains("temp=val"));
+    assert!(
+        rt.evaluate("document.cookie")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("temp=val")
+    );
     rt.evaluate("document.cookie = 'temp=; Max-Age=0'").unwrap();
     let result = rt.evaluate("document.cookie").unwrap();
     assert!(
@@ -385,7 +390,8 @@ fn test_document_cookie_no_jar_returns_empty() {
 #[tokio::test(flavor = "current_thread")]
 async fn iframe_load_sends_cookies_cross_origin() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     use std::io::{Read, Write};
     fn read_request(stream: &mut std::net::TcpStream) -> String {
@@ -446,7 +452,8 @@ async fn iframe_load_sends_cookies_cross_origin() {
             true,
             true,
         ).await.unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     assert_eq!(result.value.unwrap(), serde_json::json!("loaded"));
     let seen = cookie_rx
@@ -473,11 +480,13 @@ async fn test_dynamic_cross_origin_script_sends_and_stores_cookies() {
     struct PrivateNetGuard(std::sync::MutexGuard<'static, ()>);
     impl Drop for PrivateNetGuard {
         fn drop(&mut self) {
-            std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+            // SAFETY: serialized test-only process env mutation.
+            unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
         }
     }
     let guard = PrivateNetGuard(crate::PRIVATE_NET_ENV_LOCK.lock().unwrap());
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     // Owns the page origin's port (nothing serves it — the runtime's
     // document is injected locally; binding keeps the OS from reusing it).

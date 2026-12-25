@@ -12,9 +12,9 @@ use diting_css::ParsedRule;
 use diting_dom::DomTree;
 
 #[cfg(feature = "screenshot")]
-use super::layout_run::sheet_cache;
-#[cfg(feature = "screenshot")]
 use super::JsState;
+#[cfg(feature = "screenshot")]
+use super::layout_run::sheet_cache;
 
 #[cfg(feature = "screenshot")]
 fn has_pseudo_element_selector(t: &str) -> bool {

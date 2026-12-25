@@ -29,15 +29,15 @@ pub use document::{
 };
 pub use dom_core::DomCore;
 pub use realm_state::{
-    attach_realm_state, set_disable_css_ref, set_document_ref, set_dom_core, set_dom_core_ref,
-    set_dom_tree, set_dom_tree_ref, set_layout_host, set_realm_shared, WebidlRealmState,
+    WebidlRealmState, attach_realm_state, set_disable_css_ref, set_document_ref, set_dom_core,
+    set_dom_core_ref, set_dom_tree, set_dom_tree_ref, set_layout_host, set_realm_shared,
 };
 pub use vm_bridge::{SettleStateSnapshot, VmWebidlExt};
-pub use webidl::core::v8_util::{ops_obj, PRIV_OPS};
-pub use webidl::perf::perf_entries::{stamp_navigation_network_timing, NavigationNetworkTiming};
+pub use webidl::core::v8_util::{PRIV_OPS, ops_obj};
+pub use webidl::perf::perf_entries::{NavigationNetworkTiming, stamp_navigation_network_timing};
 pub use webidl::perf::perf_rt::parse_server_timing_header;
 pub use webidl::perf::screen_cdp::update_visual_viewport_pinch;
-pub use webidl::security::{lookup_blob_csp_snapshot, parse_reporting_endpoints, BlobCspSnapshot};
+pub use webidl::security::{BlobCspSnapshot, lookup_blob_csp_snapshot, parse_reporting_endpoints};
 
 /// Read a hidden `v8::Private` internal slot on `global` (invisible to JS,
 /// snapshot-safe, replaces `globalThis.__diting_*` Rust-to-Rust globals).

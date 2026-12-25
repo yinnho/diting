@@ -193,10 +193,12 @@ mod tests {
             Some(CaptchaType::SliderCaptcha)
         ));
         // An ordinary page stays clean.
-        assert!(detect_captcha_type(
-            "https://shop.example.net/page/list.htm",
-            Some(r#"<html><title>An Ordinary Shop</title></html>"#)
-        )
-        .is_none());
+        assert!(
+            detect_captcha_type(
+                "https://shop.example.net/page/list.htm",
+                Some(r#"<html><title>An Ordinary Shop</title></html>"#)
+            )
+            .is_none()
+        );
     }
 }

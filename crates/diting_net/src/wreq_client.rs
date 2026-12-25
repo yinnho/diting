@@ -11,10 +11,10 @@ use std::sync::{Arc, Mutex};
 
 use url::Url;
 
+use crate::WireResponseMeta;
 use crate::client::transport::FetchPipelineSpec;
 use crate::client::{HttpClient, NetError, ResourceType, Response};
 use crate::cookies::CookieJar;
-use crate::WireResponseMeta;
 
 #[path = "wreq_client_profile.rs"]
 pub(crate) mod wreq_client_profile;
@@ -22,8 +22,8 @@ pub(crate) mod wreq_client_profile;
 #[cfg(test)]
 use wreq_client_profile::fingerprint_family_version;
 pub use wreq_client_profile::{
-    chrome_client_builder, emulation_os_for_ua, parse_tls_fingerprint, ua_browser_version,
-    warn_on_ua_tls_mismatch, CLAIMED_CHROME_MAJOR, DEFAULT_TLS_FINGERPRINT, STEALTH_USER_AGENT,
+    CLAIMED_CHROME_MAJOR, DEFAULT_TLS_FINGERPRINT, STEALTH_USER_AGENT, chrome_client_builder,
+    emulation_os_for_ua, parse_tls_fingerprint, ua_browser_version, warn_on_ua_tls_mismatch,
 };
 
 /// Stealth-configured [`HttpClient`] facade preserving the ergonomic
@@ -631,10 +631,12 @@ mod pool_tests {
             diting_profiles::Platform::MacOS
         );
         let prev = std::env::var_os("DITING_UA");
-        std::env::remove_var("DITING_UA");
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::remove_var("DITING_UA") };
         let resolved = wreq_client_profile::effective_env_ua();
         if let Some(v) = prev {
-            std::env::set_var("DITING_UA", v);
+            // SAFETY: serialized test-only process env mutation.
+            unsafe { std::env::set_var("DITING_UA", v) };
         }
         assert_eq!(resolved, default_ua);
         assert_eq!(

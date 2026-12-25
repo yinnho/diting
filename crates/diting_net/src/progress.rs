@@ -7,8 +7,8 @@
 //! wraps each fetch in [`track_response_start`]; both transports call
 //! [`mark_response_started`] when headers arrive.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 tokio::task_local! {
     static RESPONSE_STARTED: Arc<AtomicBool>;

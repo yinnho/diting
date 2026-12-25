@@ -12,8 +12,8 @@ pub use export::{
     DomExportOptions, EmbeddedDoc, EmbeddedDocProvider, ExportResult, FrameInlineMode,
 };
 pub use tree::{
-    is_valid_custom_element_name, is_valid_shadow_host_local_name, AttachShadowError, DomReadView,
-    DomTree, NodeData, NodeId, ShadowRootFlags, ShadowRootMode,
+    AttachShadowError, DomReadView, DomTree, NodeData, NodeId, ShadowRootFlags, ShadowRootMode,
+    is_valid_custom_element_name, is_valid_shadow_host_local_name,
 };
 pub use tree_sink::{
     parse_fragment, parse_fragment_with_context, parse_fragment_with_options,
@@ -21,8 +21,8 @@ pub use tree_sink::{
     parse_html_with_options, parse_template_fragment, parse_template_fragment_without_dsd,
 };
 pub use xml_parse::{
-    collect_in_scope_xml_ns, parse_xml, parse_xml_fragment_strict, parse_xml_strict,
-    parse_xml_with_error_doc, XmlParseError, XML_PARSERERROR_NS,
+    XML_PARSERERROR_NS, XmlParseError, collect_in_scope_xml_ns, parse_xml,
+    parse_xml_fragment_strict, parse_xml_strict, parse_xml_with_error_doc,
 };
 
 #[cfg(test)]

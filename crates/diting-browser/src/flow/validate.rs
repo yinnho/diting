@@ -1,6 +1,6 @@
 //! Security and input-size guards for flow navigation and session creation.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const MAX_FLOW_COOKIES: usize = 512;
 const MAX_FLOW_COOKIE_BYTES: usize = 8192;
@@ -35,10 +35,9 @@ pub(super) async fn validate_create_inputs(
         .get("url")
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
+        && let Err(reason) = validate_nav_guards(u, "create.url").await
     {
-        if let Err(reason) = validate_nav_guards(u, "create.url").await {
-            return Err(fail(reason));
-        }
+        return Err(fail(reason));
     }
     let cookies: Vec<String> = c
         .get("cookies")
@@ -59,15 +58,14 @@ pub(super) async fn validate_create_inputs(
         ));
     }
     let storage = c.get("storage").filter(|v| v.is_object()).cloned();
-    if let Some(ref st) = storage {
-        if serde_json::to_string(st)
+    if let Some(ref st) = storage
+        && serde_json::to_string(st)
             .map(|s| s.len() > MAX_FLOW_STORAGE_BYTES)
             .unwrap_or(true)
-        {
-            return Err(fail(
-                "create.storage exceeds maximum allowed size".to_string(),
-            ));
-        }
+    {
+        return Err(fail(
+            "create.storage exceeds maximum allowed size".to_string(),
+        ));
     }
     Ok((cookies, storage))
 }

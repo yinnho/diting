@@ -143,13 +143,11 @@ webidl_cb!(fn cb_crypto_get_random_values(scope, global, args, mut rv) -> Option
         view_obj.get(scope, bk.into()),
         view_obj.get(scope, bok.into()),
         view_obj.get(scope, blk.into()),
-    ) {
-        if let Some(u8v) = u8c.new_instance(scope, &[buf, bo, bl]) {
-            if let Some(sf) = u8v.get(scope, sk.into()).and_then(as_fn) {
+    )
+        && let Some(u8v) = u8c.new_instance(scope, &[buf, bo, bl])
+            && let Some(sf) = u8v.get(scope, sk.into()).and_then(as_fn) {
                 let _ = sf.call(scope, u8v.into(), &[bytes_v]);
             }
-        }
-    }
     rv.set(arr_val);
 });
 
@@ -210,14 +208,12 @@ pub fn install_crypto_fallback(scope: &mut v8::PinScope<'_, '_>, global: Local<v
 webidl_cb!(fn cb_math_el_class(scope, global, args, mut rv) {
     let cell_slot = args.data().int32_value(scope).unwrap_or(-1);
     let cell = read_slot_arr(scope, global, cell_slot);
-if let Some(c) = cell {
-        if let Some(cached) = c.get_index(scope, 0) {
-            if cached.is_function() {
+if let Some(c) = cell
+        && let Some(cached) = c.get_index(scope, 0)
+            && cached.is_function() {
                 rv.set(cached);
                 return;
             }
-        }
-    }
     let mk = istr(scope, b"MathMLElement");
     let ek = istr(scope, b"Element");
     let m_ctor = global.get(scope, mk.into()).filter(|v| v.is_function());
@@ -310,14 +306,12 @@ fn wire_tag_map(
         if let Some(existing) = map_get
             .call(scope, map.into(), &[ts.into()])
             .and_then(as_obj)
-        {
-            if existing
+            && existing
                 .get(scope, pk.into())
                 .map(|p| p.strict_equals(c_proto.into()))
                 .unwrap_or(false)
-            {
-                continue;
-            }
+        {
+            continue;
         }
         let _ = map_set.call(scope, map.into(), &[ts.into(), c_ctor.into()]);
     }
@@ -482,8 +476,8 @@ webidl_cb!(fn cb_speech_ev_ctor(scope, args, mut rv) -> Option<()> {
         return None;
     }
     let global = scope.get_current_context().global(scope);
-    if let Some(iuf) = priv_get_fn(scope, global, b"diting#g:isUtterance") {
-        if !iuf
+    if let Some(iuf) = priv_get_fn(scope, global, b"diting#g:isUtterance")
+        && !iuf
             .call(scope, global.into(), &[utt])
             .map(|v| v.boolean_value(scope))
             .unwrap_or(false)
@@ -496,7 +490,6 @@ webidl_cb!(fn cb_speech_ev_ctor(scope, args, mut rv) -> Option<()> {
             );
             return None;
         }
-    }
     let err_val: Local<v8::Value> = if with_error {
         let ek = istr(scope, b"error");
         let ev = init.get(scope, ek.into())?;
@@ -684,17 +677,16 @@ pub fn install_speech_gaps(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
         ev_proto,
         ev_parent,
         false,
-    ) {
-        if let Some(err_proto) = proto_of(scope, global, "SpeechSynthesisErrorEvent") {
-            let _ = build_ev(
-                scope,
-                global,
-                "SpeechSynthesisErrorEvent",
-                err_proto,
-                ev_ctor,
-                true,
-            );
-        }
+    ) && let Some(err_proto) = proto_of(scope, global, "SpeechSynthesisErrorEvent")
+    {
+        let _ = build_ev(
+            scope,
+            global,
+            "SpeechSynthesisErrorEvent",
+            err_proto,
+            ev_ctor,
+            true,
+        );
     }
 }
 

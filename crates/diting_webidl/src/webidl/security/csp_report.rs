@@ -19,9 +19,10 @@ use crate::webidl::core::v8_util::{
 use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_core::obj_helpers;
 use crate::webidl::finalize::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
+    RawCb, alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot,
 };
 use crate::webidl::worker::worker_core::call_method;
+pub use extra::{BlobCspSnapshot, lookup_blob_csp_snapshot, parse_reporting_endpoints};
 pub(crate) use extra::{
     append_iframe_meta_csp, capture_blob_csp_for_url, check_iframe_script_attr_csp,
     check_iframe_subresource_csp, check_iframe_timer_csp, check_iframe_wasm_eval_csp,
@@ -29,7 +30,6 @@ pub(crate) use extra::{
     copy_cloned_cssom_descendants, init_iframe_csp_for_el,
     is_same_doc_fragment_nav as is_same_doc_fragment_nav_pub, scan_shadow_root_csp,
 };
-pub use extra::{lookup_blob_csp_snapshot, parse_reporting_endpoints, BlobCspSnapshot};
 use v8::{Local, Name, PropertyAttribute};
 
 const PRIV_CSP_BODY: &str = "diting:csp_report_body";
@@ -327,12 +327,10 @@ pub(crate) fn parse_reporting_endpoints_and_report_to(
                     .and_then(as_obj)
                     .map(|e| str_prop(tc, e, "url"))
                     .filter(|s| !s.is_empty())
-                {
-                    if let Ok(u) = url::Url::parse(&url_s)
+                    && let Ok(u) = url::Url::parse(&url_s)
                         .or_else(|_| url::Url::parse(base_s).and_then(|b| b.join(&url_s)))
-                    {
-                        map.insert(grp_name, u.to_string());
-                    }
+                {
+                    map.insert(grp_name, u.to_string());
                 }
             }
         }
@@ -1178,9 +1176,9 @@ webidl_cb!(fn cb_csp_load_iframe_src(scope, global, args) -> Option<()> {
         global.into(),
         &[args.get(0), args.get(1), args.get(2)],
     );
-    if is_local {
-        if let Some(el) = as_obj(el_val) {
-            if let Some(ser) = prop_obj(scope, global, "_OPS")
+    if is_local
+        && let Some(el) = as_obj(el_val)
+            && let Some(ser) = prop_obj(scope, global, "_OPS")
                 .and_then(|ops| call_method(scope, ops, "op_csp_get_serialized", &[]))
                 .and_then(as_obj)
                 .and_then(|obj| get_prop(scope, obj, "csp"))
@@ -1198,8 +1196,6 @@ webidl_cb!(fn cb_csp_load_iframe_src(scope, global, args) -> Option<()> {
                     }
                 }
             }
-        }
-    }
 });
 
 webidl_cb!(fn cb_iframe_blocked_load(scope, args) -> Option<()> {
@@ -1412,22 +1408,20 @@ pub(super) fn is_caller_in_xo_child(
         return true;
     }
     if let Some(inc) = crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, cur_global)
+        && crate::webidl::iframe::iframe_context::is_win_xo_or_sb(scope, inc)
     {
-        if crate::webidl::iframe::iframe_context::is_win_xo_or_sb(scope, inc) {
-            return true;
-        }
+        return true;
     }
-    if crate::realm_state::has_xo_child_script_ids(scope) {
-        if let Some(trace) = v8::StackTrace::current_stack_trace(scope, 32) {
-            let count = trace.get_frame_count().min(32);
-            for i in 0..count {
-                if let Some(frame) = trace.get_frame(scope, i) {
-                    if let Ok(sid) = i32::try_from(frame.get_script_id()) {
-                        if crate::realm_state::is_xo_child_script_id(scope, sid) {
-                            return true;
-                        }
-                    }
-                }
+    if crate::realm_state::has_xo_child_script_ids(scope)
+        && let Some(trace) = v8::StackTrace::current_stack_trace(scope, 32)
+    {
+        let count = trace.get_frame_count().min(32);
+        for i in 0..count {
+            if let Some(frame) = trace.get_frame(scope, i)
+                && let Ok(sid) = i32::try_from(frame.get_script_id())
+                && crate::realm_state::is_xo_child_script_id(scope, sid)
+            {
+                return true;
             }
         }
     }

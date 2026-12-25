@@ -4,9 +4,9 @@
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{as_arr, as_fn, as_map, as_obj, istr as dp_istr, webidl_cb};
 use crate::webidl::core::value_families::define_method_on;
-use crate::webidl::finalize::finalize_core::{get_own_desc, get_proto, ObjHelpers};
+use crate::webidl::finalize::finalize_core::{ObjHelpers, get_own_desc, get_proto};
 use crate::webidl::finalize::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
+    RawCb, alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot,
 };
 use v8::{Local, Name};
 
@@ -44,18 +44,18 @@ pub(crate) fn nl_resolve_entry_slow<'s>(
 ) -> Option<Local<'s, v8::Value>> {
     const NL_FAST_CACHE_CAP: usize = 256;
     let use_overflow = fast_cache.size() >= NL_FAST_CACHE_CAP;
-    if use_overflow {
-        if let (Some(po), Some(ks)) = (
+    if use_overflow
+        && let (Some(po), Some(ks)) = (
             as_obj(proto),
             data.get_index(scope, 4)
                 .and_then(|v| Local::<v8::String>::try_from(v).ok()),
-        ) {
-            let pk = v8::Private::for_api(scope, Some(ks));
-            if let Some(hit) = po.get_private(scope, pk) {
-                if !hit.is_undefined() {
-                    return Some(hit);
-                }
-            }
+        )
+    {
+        let pk = v8::Private::for_api(scope, Some(ks));
+        if let Some(hit) = po.get_private(scope, pk)
+            && !hit.is_undefined()
+        {
+            return Some(hit);
         }
     }
     let base_entry = data.get_index(scope, 0)?;
@@ -67,11 +67,11 @@ pub(crate) fn nl_resolve_entry_slow<'s>(
         if p.is_null() || p.strict_equals(np) {
             break;
         }
-        if let Some(entry) = table.get(scope, p) {
-            if !entry.is_undefined() {
-                found = Some(entry);
-                break;
-            }
+        if let Some(entry) = table.get(scope, p)
+            && !entry.is_undefined()
+        {
+            found = Some(entry);
+            break;
         }
         let Some(po) = as_obj(p) else {
             break;
@@ -129,10 +129,10 @@ fn nl_resolve_entry<'s>(
         return data.get_index(scope, 0);
     }
     let fast_cache = as_map(data.get_index(scope, 2)?)?;
-    if let Some(hit) = fast_cache.get(scope, proto) {
-        if !hit.is_undefined() {
-            return Some(hit);
-        }
+    if let Some(hit) = fast_cache.get(scope, proto)
+        && !hit.is_undefined()
+    {
+        return Some(hit);
     }
     nl_resolve_entry_slow(scope, data, fast_cache, proto)
 }
@@ -140,13 +140,12 @@ fn nl_resolve_entry<'s>(
 webidl_cb!(pub(super) fn cb_nodelevel_get(scope, args, mut rv) -> Option<()> {
     let this = args.this();
     let data_v = args.data();
-    if data_v.is_int32() {
-        if let Some(packed) = data_v.int32_value(scope) {
+    if data_v.is_int32()
+        && let Some(packed) = data_v.int32_value(scope) {
             let tag = packed >> 20;
-            if tag > 0 {
-                if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand(scope, this)
-                {
-                    if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
+            if tag > 0
+                && let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand(scope, this)
+                    && (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
                         if tag == 1 {
                             rv.set_int32(1);
                             return None;
@@ -156,10 +155,7 @@ webidl_cb!(pub(super) fn cb_nodelevel_get(scope, args, mut rv) -> Option<()> {
                         );
                         return None;
                     }
-                }
-            }
         }
-    }
     let global = scope.get_current_context().global(scope);
     let data = read_nl_slot(scope, global, data_v)?;
     let entry = nl_resolve_entry(scope, data, this)?;
@@ -177,12 +173,12 @@ webidl_cb!(pub(super) fn cb_nodelevel_get(scope, args, mut rv) -> Option<()> {
 webidl_cb!(pub(super) fn cb_nodelevel_set(scope, args) -> Option<()> {
     let this = args.this();
     let data_v = args.data();
-    if data_v.is_int32() {
-        if let Some(packed) = data_v.int32_value(scope) {
+    if data_v.is_int32()
+        && let Some(packed) = data_v.int32_value(scope) {
             let tag = packed >> 20;
-            if tag > 0 {
-                if let Some(brand) = crate::dom_wrapper::dom_node_brand(scope, this) {
-                    if (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
+            if tag > 0
+                && let Some(brand) = crate::dom_wrapper::dom_node_brand(scope, this)
+                    && (brand & crate::dom_wrapper::DOM_BRAND_ELEMENT) != 0 {
                         if tag == 15 {
                             crate::webidl::dom::domcore_node::node_text_content_set_impl(
                                 scope,
@@ -192,10 +188,7 @@ webidl_cb!(pub(super) fn cb_nodelevel_set(scope, args) -> Option<()> {
                         }
                         return None;
                     }
-                }
-            }
         }
-    }
     let global = scope.get_current_context().global(scope);
     let data = read_nl_slot(scope, global, data_v)?;
     let entry = nl_resolve_entry(scope, data, this)?;
@@ -223,8 +216,8 @@ webidl_cb!(pub(super) fn cb_nodelevel_set(scope, args) -> Option<()> {
 webidl_cb!(pub(super) fn cb_nodelevel_method(scope, args, mut rv) -> Option<()> {
     let this = args.this();
     let data_v = args.data();
-    if data_v.is_int32() {
-        if let Some(packed) = data_v.int32_value(scope) {
+    if data_v.is_int32()
+        && let Some(packed) = data_v.int32_value(scope) {
             let tag = packed >> 20;
             if tag == 14
                 && crate::dom_wrapper::dom_node_brand(scope, this)
@@ -237,7 +230,6 @@ webidl_cb!(pub(super) fn cb_nodelevel_method(scope, args, mut rv) -> Option<()> 
                 return None;
             }
         }
-    }
     let global = scope.get_current_context().global(scope);
     let data = read_nl_slot(scope, global, data_v)?;
     let entry = nl_resolve_entry(scope, data, this)?;
@@ -275,12 +267,10 @@ fn nl_extract_entry<'s>(
     let Some(fv) = desc.get(scope, fk.into()).filter(|v| v.is_function()) else {
         return v8::Boolean::new(scope, false).into();
     };
-    if allow_tag {
-        if let Some(fo) = as_obj(fv) {
-            let pk = crate::webidl::dom::domcore_node::nl_tag_priv_key(scope);
-            if let Some(tv) = fo.get_private(scope, pk).filter(|v| v.is_int32()) {
-                return tv;
-            }
+    if allow_tag && let Some(fo) = as_obj(fv) {
+        let pk = crate::webidl::dom::domcore_node::nl_tag_priv_key(scope);
+        if let Some(tv) = fo.get_private(scope, pk).filter(|v| v.is_int32()) {
+            return tv;
         }
     }
     fv
@@ -307,14 +297,13 @@ fn nl_build_slot<'s>(
     arr.set_index(scope, 3, np.into());
     arr.set_index(scope, 4, ov_key.into());
     let slot = alloc_patch_slot(scope, global, arr.into());
-    if base_entry.is_int32() {
-        if let (Some(tag), Some(slot_idx)) =
+    if base_entry.is_int32()
+        && let (Some(tag), Some(slot_idx)) =
             (base_entry.int32_value(scope), slot.int32_value(scope))
-        {
-            if (1..=31).contains(&tag) && (0..=0xF_FFFF).contains(&slot_idx) {
-                return Some(v8::Integer::new(scope, (tag << 20) | slot_idx).into());
-            }
-        }
+        && (1..=31).contains(&tag)
+        && (0..=0xF_FFFF).contains(&slot_idx)
+    {
+        return Some(v8::Integer::new(scope, (tag << 20) | slot_idx).into());
     }
     Some(slot)
 }

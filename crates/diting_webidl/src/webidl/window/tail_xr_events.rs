@@ -119,21 +119,19 @@ webidl_cb!(fn cb_um_set_constraints(scope, args) {
         );
         return;
     }
-    if idx >= 2 {
-        if let Some(obj) = as_obj(c) {
+    if idx >= 2
+        && let Some(obj) = as_obj(c) {
             for key in ["video", "audio"] {
-                if let Some(v) = get_prop(scope, obj, key) {
-                    if !v.is_undefined() && !v.is_null() && !v.is_object() {
+                if let Some(v) = get_prop(scope, obj, key)
+                    && !v.is_undefined() && !v.is_null() && !v.is_object() {
                         fail(
                             scope,
                             &format!("Failed to execute 'setConstraints' on 'HTMLUserMediaElement': Failed to read the '{key}' property from 'HTMLMediaStreamConstraints': The provided value is not of type 'MediaTrackConstraintSet'."),
                         );
                         return;
                     }
-                }
             }
         }
-    }
 });
 
 webidl_cb!(fn cb_unminted_illegal(scope) {
@@ -155,23 +153,71 @@ webidl_cb!(fn cb_unminted_reject(scope, global, args, mut rv) {
 // Compact declarative specs: (iface, seat_plus_ctor, space-separated tagged members).
 // Prefix tags: r: ro, w: rw, m<len>: sync illegal method, p<len>: rejecting promise method.
 const UNMINTED_SPECS: &[(&str, bool, &str)] = &[
-    ("TimelineTriggerRange", true, "r:timeline r:activationRangeStart r:activationRangeEnd r:activeRangeStart r:activeRangeEnd"),
+    (
+        "TimelineTriggerRange",
+        true,
+        "r:timeline r:activationRangeStart r:activationRangeEnd r:activeRangeStart r:activeRangeEnd",
+    ),
     ("XRFrame", false, "r:detectedPlanes"),
     ("XRLayerEvent", true, "r:layer"),
     ("XRRenderState", false, "r:layers"),
     ("XRSubImage", true, "r:viewport"),
-    ("XRSession", false, "r:maxRenderLayers p0:initiateRoomCapture"),
+    (
+        "XRSession",
+        false,
+        "r:maxRenderLayers p0:initiateRoomCapture",
+    ),
     ("XRCubeLayer", true, "w:space w:orientation w:onredraw"),
-    ("XRQuadLayer", true, "w:space w:transform w:width w:height w:onredraw"),
-    ("XRCylinderLayer", true, "w:space w:transform w:radius w:centralAngle w:aspectRatio w:onredraw"),
-    ("XRPlane", true, "r:planeSpace r:polygon r:orientation r:lastChangedTime r:semanticLabel"),
-    ("XRPlaneSet", true, "r:size m0:entries m1:forEach m1:has m0:keys m0:values"),
-    ("XRProjectionLayer", true, "r:textureWidth r:textureHeight r:textureArrayLength r:ignoreDepthValues w:fixedFoveation w:deltaPose"),
-    ("XRCompositionLayer", true, "r:layout w:blendTextureSourceAlpha w:forceMonoPresentation w:opacity r:mipLevels r:needsRedraw m0:destroy"),
-    ("XREquirectLayer", true, "w:space w:transform w:radius w:centralHorizontalAngle w:upperVerticalAngle w:lowerVerticalAngle w:onredraw"),
-    ("XRWebGLBinding", false, "r:nativeProjectionScaleFactor r:usesDepthValues m1:createCubeLayer m1:createCylinderLayer m1:createEquirectLayer m0:createProjectionLayer m1:createQuadLayer m2:getSubImage m2:getViewSubImage"),
-    ("XRWebGLSubImage", true, "r:colorTexture r:depthStencilTexture r:motionVectorTexture r:imageIndex r:colorTextureWidth r:colorTextureHeight r:depthStencilTextureWidth r:depthStencilTextureHeight r:motionVectorTextureWidth r:motionVectorTextureHeight"),
-    ("LanguageModel", true, "r:contextUsage r:contextWindow w:oncontextoverflow p1:append p0:clone m0:destroy p1:measureContextUsage p1:prompt m1:promptStreaming"),
+    (
+        "XRQuadLayer",
+        true,
+        "w:space w:transform w:width w:height w:onredraw",
+    ),
+    (
+        "XRCylinderLayer",
+        true,
+        "w:space w:transform w:radius w:centralAngle w:aspectRatio w:onredraw",
+    ),
+    (
+        "XRPlane",
+        true,
+        "r:planeSpace r:polygon r:orientation r:lastChangedTime r:semanticLabel",
+    ),
+    (
+        "XRPlaneSet",
+        true,
+        "r:size m0:entries m1:forEach m1:has m0:keys m0:values",
+    ),
+    (
+        "XRProjectionLayer",
+        true,
+        "r:textureWidth r:textureHeight r:textureArrayLength r:ignoreDepthValues w:fixedFoveation w:deltaPose",
+    ),
+    (
+        "XRCompositionLayer",
+        true,
+        "r:layout w:blendTextureSourceAlpha w:forceMonoPresentation w:opacity r:mipLevels r:needsRedraw m0:destroy",
+    ),
+    (
+        "XREquirectLayer",
+        true,
+        "w:space w:transform w:radius w:centralHorizontalAngle w:upperVerticalAngle w:lowerVerticalAngle w:onredraw",
+    ),
+    (
+        "XRWebGLBinding",
+        false,
+        "r:nativeProjectionScaleFactor r:usesDepthValues m1:createCubeLayer m1:createCylinderLayer m1:createEquirectLayer m0:createProjectionLayer m1:createQuadLayer m2:getSubImage m2:getViewSubImage",
+    ),
+    (
+        "XRWebGLSubImage",
+        true,
+        "r:colorTexture r:depthStencilTexture r:motionVectorTexture r:imageIndex r:colorTextureWidth r:colorTextureHeight r:depthStencilTextureWidth r:depthStencilTextureHeight r:motionVectorTextureWidth r:motionVectorTextureHeight",
+    ),
+    (
+        "LanguageModel",
+        true,
+        "r:contextUsage r:contextWindow w:oncontextoverflow p1:append p0:clone m0:destroy p1:measureContextUsage p1:prompt m1:promptStreaming",
+    ),
     ("NavigationPrecommitController", false, "m1:addHandler"),
 ];
 
@@ -193,8 +239,8 @@ webidl_cb!(fn cb_paint_event_ctor(scope, global, args, mut rv) -> Option<()> {
     let type_s = if t_arg.is_null_or_undefined() {
         v8_str(scope, "null")
     } else {
-        let s = t_arg.to_string(scope)?;
-        s
+
+        t_arg.to_string(scope)?
     };
     let inst = reflect_construct(scope, global, "Event", &[type_s.into()], args.new_target())?;
     let arr = v8::Array::new(scope, 0);
@@ -328,18 +374,18 @@ pub(crate) fn install_tail_xr_events(scope: &mut v8::PinScope<'_, '_>, global: L
         }
     }
     let d3 = v8::Integer::new(scope, 3);
-    if let Some(img_ctor) = make_ctor(scope, cb_um_ctor, "ElementImage", 0, Some(d3.into())) {
-        if let Some(ip) = get_obj(scope, img_ctor.into(), "prototype") {
-            ensure_to_string_tag(scope, ip, "ElementImage");
-            let gk = v8_str(scope, "ElementImage");
-            let _ = global.define_own_property(
-                scope,
-                gk.into(),
-                img_ctor.into(),
-                PropertyAttribute::DONT_ENUM,
-            );
-            def_method_if_missing(scope, ip, "close", 0, cb_unminted_illegal, None);
-            seat_proto_str(scope, ip, "close constructor");
-        }
+    if let Some(img_ctor) = make_ctor(scope, cb_um_ctor, "ElementImage", 0, Some(d3.into()))
+        && let Some(ip) = get_obj(scope, img_ctor.into(), "prototype")
+    {
+        ensure_to_string_tag(scope, ip, "ElementImage");
+        let gk = v8_str(scope, "ElementImage");
+        let _ = global.define_own_property(
+            scope,
+            gk.into(),
+            img_ctor.into(),
+            PropertyAttribute::DONT_ENUM,
+        );
+        def_method_if_missing(scope, ip, "close", 0, cb_unminted_illegal, None);
+        seat_proto_str(scope, ip, "close constructor");
     }
 }

@@ -46,17 +46,21 @@ async fn dom_tree_query_mutate_css_and_snapshot() {
         .run("DOM.getAttributes", json!({ "nodeId": btn_id }), on)
         .await;
     let attr_list = attrs["attributes"].as_array().unwrap();
-    assert!(attr_list
-        .windows(2)
-        .any(|w| w[0] == "data-k" && w[1] == "v1"));
+    assert!(
+        attr_list
+            .windows(2)
+            .any(|w| w[0] == "data-k" && w[1] == "v1")
+    );
 
     let html = client
         .run("DOM.getOuterHTML", json!({ "nodeId": btn_id }), on)
         .await;
-    assert!(html["outerHTML"]
-        .as_str()
-        .unwrap()
-        .contains("data-k=\"v1\""));
+    assert!(
+        html["outerHTML"]
+            .as_str()
+            .unwrap()
+            .contains("data-k=\"v1\"")
+    );
 
     let resolved = client
         .run("DOM.resolveNode", json!({ "nodeId": btn_id }), on)
@@ -71,9 +75,11 @@ async fn dom_tree_query_mutate_css_and_snapshot() {
         )
         .await;
     let style_arr = css["computedStyle"].as_array().unwrap();
-    assert!(style_arr
-        .iter()
-        .any(|p| p["name"] == "color" && p["value"].as_str().unwrap().contains("10")));
+    assert!(
+        style_arr
+            .iter()
+            .any(|p| p["name"] == "color" && p["value"].as_str().unwrap().contains("10"))
+    );
 
     let search = client
         .run("DOM.performSearch", json!({ "query": "h1" }), on)
@@ -188,12 +194,14 @@ async fn runtime_properties_binding_compile_and_page_extras() {
         )
         .await;
     let list = props["result"].as_array().unwrap();
-    assert!(list
-        .iter()
-        .any(|p| p["name"] == "a" && p["value"]["value"] == 42));
-    assert!(list
-        .iter()
-        .any(|p| p["name"] == "b" && p["value"]["value"] == "hi"));
+    assert!(
+        list.iter()
+            .any(|p| p["name"] == "a" && p["value"]["value"] == 42)
+    );
+    assert!(
+        list.iter()
+            .any(|p| p["name"] == "b" && p["value"]["value"] == "hi")
+    );
 
     // Runtime.addBinding + Runtime.bindingCalled
     client
@@ -253,11 +261,13 @@ async fn runtime_properties_binding_compile_and_page_extras() {
             on,
         )
         .await;
-    assert!(got["cookies"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|c| c["name"] == "sid" && c["value"] == "xyz"));
+    assert!(
+        got["cookies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "sid" && c["value"] == "xyz")
+    );
     client
         .run("Network.clearBrowserCookies", json!({}), on)
         .await;
@@ -273,17 +283,21 @@ async fn runtime_properties_binding_compile_and_page_extras() {
     // Performance.getMetrics & Schema.getDomains & Page.getResourceTree
     client.run("Performance.enable", json!({}), on).await;
     let perf = client.run("Performance.getMetrics", json!({}), on).await;
-    assert!(perf["metrics"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|m| m["name"] == "Nodes"));
+    assert!(
+        perf["metrics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["name"] == "Nodes")
+    );
     let schema = client.run("Schema.getDomains", json!({}), on).await;
-    assert!(schema["domains"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|d| d["name"] == "Accessibility"));
+    assert!(
+        schema["domains"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["name"] == "Accessibility")
+    );
     let res_tree = client.run("Page.getResourceTree", json!({}), on).await;
     assert_eq!(res_tree["frameTree"]["frame"]["id"], target);
 }

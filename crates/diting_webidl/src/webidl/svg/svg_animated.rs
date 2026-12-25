@@ -21,7 +21,7 @@ use super::svg_values::{
 };
 use crate::webidl::crypto::crypto_keys::{set_bool, set_str};
 use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_anim_dual_get, cb_mk_anim_length, cb_mk_anim_par, cb_mk_anim_simple, cb_anim_num_get,
@@ -226,12 +226,12 @@ fn anim_num_read(
         return get_num(scope, bag, "v").unwrap_or(0.0);
     };
     let pair = get_num(scope, bag, "pair").map(|n| n as i32);
-    if let Some(el_bag) = svg_bag_get(scope, global, el.into()) {
-        if let Some(ov_arr) = prop_arr(scope, el_bag, "sdOv") {
-            let idx = if pair == Some(1) { 1 } else { 0 };
-            if let Some(ov_v) = idx_f64(scope, ov_arr, idx) {
-                return ov_v;
-            }
+    if let Some(el_bag) = svg_bag_get(scope, global, el.into())
+        && let Some(ov_arr) = prop_arr(scope, el_bag, "sdOv")
+    {
+        let idx = if pair == Some(1) { 1 } else { 0 };
+        if let Some(ov_v) = idx_f64(scope, ov_arr, idx) {
+            return ov_v;
         }
     }
     let def = get_num(scope, bag, "def").unwrap_or(0.0);
@@ -241,12 +241,11 @@ fn anim_num_read(
     };
     let pct_div = prop_bool(scope, bag, "pctDiv");
     let trimmed = a.trim();
-    if pct_div {
-        if let Some(num_p) = trimmed.strip_suffix('%') {
-            if let Some(v) = parse_svg_num(num_p.trim_end()) {
-                return v / 100.0;
-            }
-        }
+    if pct_div
+        && let Some(num_p) = trimmed.strip_suffix('%')
+        && let Some(v) = parse_svg_num(num_p.trim_end())
+    {
+        return v / 100.0;
     }
     if let Some(p_idx) = pair {
         let mut it = trimmed
@@ -277,13 +276,11 @@ webidl_cb!(fn cb_anim_num_set(scope, args) -> Option<()> {
     if let Some(el) = get_prop(scope, bag, "el")
         .filter(|v| !v.is_null_or_undefined())
         .and_then(as_obj)
-    {
-        if !attr.is_empty() {
+        && !attr.is_empty() {
             let s = fmt_num(scope, nv);
             el_set_attr(scope, el, &attr, &s);
             return None;
         }
-    }
     set_num(scope, bag, "v", nv);
 });
 
@@ -368,10 +365,10 @@ fn anim_enum_read<'s>(
             };
             return v8::Integer::new(scope, code).into();
         }
-        if let Some(custom_fn) = as_fn(custom_v) {
-            if let Some(res) = custom_fn.call(scope, global.into(), &[el.into()]) {
-                return res;
-            }
+        if let Some(custom_fn) = as_fn(custom_v)
+            && let Some(res) = custom_fn.call(scope, global.into(), &[el.into()])
+        {
+            return res;
         }
     }
     let attr = prop_to_str(scope, bag, "attr").unwrap_or_default();
@@ -383,13 +380,12 @@ fn anim_enum_read<'s>(
         .and_then(as_obj)
     {
         let ak = v8_str(scope, &a);
-        if kw.has_own_property(scope, ak.into()).unwrap_or(false) {
-            if let Some(v) = kw
+        if kw.has_own_property(scope, ak.into()).unwrap_or(false)
+            && let Some(v) = kw
                 .get(scope, ak.into())
                 .filter(|x| !x.is_null_or_undefined())
-            {
-                return v;
-            }
+        {
+            return v;
         }
     }
     v8::Integer::new(scope, def).into()
@@ -427,20 +423,20 @@ webidl_cb!(fn cb_anim_enum_set(scope, args) -> Option<()> {
     let has_custom = get_prop(scope, bag, "custom")
         .map(|v| !v.is_null_or_undefined())
         .unwrap_or(false);
-    if !has_custom {
-        if let (Some(el), Some(kw)) = (
+    if !has_custom
+        && let (Some(el), Some(kw)) = (
             get_prop(scope, bag, "el")
                 .filter(|v| !v.is_null_or_undefined())
                 .and_then(as_obj),
             get_prop(scope, bag, "kw")
                 .filter(|v| !v.is_null_or_undefined())
                 .and_then(as_obj),
-        ) {
-            if let Some(names) = kw.get_own_property_names(scope, Default::default()) {
+        )
+            && let Some(names) = kw.get_own_property_names(scope, Default::default()) {
                 for i in 0..names.length() {
-                    if let Some(k) = names.get_index(scope, i) {
-                        if let Some(kv) = kw.get(scope, k).and_then(|x| x.number_value(scope)) {
-                            if kv == nv {
+                    if let Some(k) = names.get_index(scope, i)
+                        && let Some(kv) = kw.get(scope, k).and_then(|x| x.number_value(scope))
+                            && kv == nv {
                                 let attr = prop_to_str(scope, bag, "attr").unwrap_or_default();
                                 if let Some(ks) = k.to_string(scope) {
                                     let k_str = ks.to_rust_string_lossy(scope);
@@ -448,12 +444,8 @@ webidl_cb!(fn cb_anim_enum_set(scope, args) -> Option<()> {
                                     return None;
                                 }
                             }
-                        }
-                    }
                 }
             }
-        }
-    }
     set_num(scope, bag, "ov", nv);
 });
 
@@ -504,10 +496,10 @@ fn anim_str_read(
     if let Some(a) = el_get_attr(scope, el, &attr) {
         return a;
     }
-    if attr == "href" {
-        if let Some(xa) = el_get_attr_ns(scope, el, "http://www.w3.org/1999/xlink", "href") {
-            return xa;
-        }
+    if attr == "href"
+        && let Some(xa) = el_get_attr_ns(scope, el, "http://www.w3.org/1999/xlink", "href")
+    {
+        return xa;
     }
     String::new()
 }
@@ -526,12 +518,10 @@ webidl_cb!(fn cb_anim_str_set(scope, args) -> Option<()> {
     if let Some(el) = get_prop(scope, bag, "el")
         .filter(|v| !v.is_null_or_undefined())
         .and_then(as_obj)
-    {
-        if !attr.is_empty() {
+        && !attr.is_empty() {
             el_set_attr(scope, el, &attr, &s);
             return None;
         }
-    }
     set_str(scope, bag, "v", &s);
 });
 

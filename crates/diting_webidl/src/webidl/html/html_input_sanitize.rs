@@ -124,13 +124,12 @@ fn classify_user_number_edit(raw: &str) -> (String, bool) {
     if parse_html_float(no_plus).is_some() {
         return (no_plus.to_string(), false);
     }
-    if let Some(before_dot) = no_plus.strip_suffix('.') {
-        if !before_dot.contains('.')
-            && !before_dot.contains(['e', 'E'])
-            && parse_html_float(before_dot).is_some()
-        {
-            return (before_dot.to_string(), false);
-        }
+    if let Some(before_dot) = no_plus.strip_suffix('.')
+        && !before_dot.contains('.')
+        && !before_dot.contains(['e', 'E'])
+        && parse_html_float(before_dot).is_some()
+    {
+        return (before_dot.to_string(), false);
     }
     (String::new(), true)
 }
@@ -313,19 +312,20 @@ pub(crate) fn sanitize_input_on_type_change(
         crate::webidl::dom::dom_wrap_sel::sel_end_set(scope, el, 0);
         crate::webidl::dom::dom_wrap_sel::sel_dir_set(scope, el, "none");
         let _ = call_global(scope, global, "_ns_mirrorSelection", &[el.into()]);
-    } else if prev_sel && now_sel {
-        if let Some(clean) = final_val_for_sel {
-            let len = clean.encode_utf16().count() as u32;
-            let s = crate::webidl::dom::dom_wrap_sel::sel_start_get(scope, el)
-                .unwrap_or(0)
-                .min(len);
-            let e = crate::webidl::dom::dom_wrap_sel::sel_end_get(scope, el)
-                .unwrap_or(0)
-                .min(len);
-            crate::webidl::dom::dom_wrap_sel::sel_start_set(scope, el, s);
-            crate::webidl::dom::dom_wrap_sel::sel_end_set(scope, el, e);
-            let _ = call_global(scope, global, "_ns_mirrorSelection", &[el.into()]);
-        }
+    } else if prev_sel
+        && now_sel
+        && let Some(clean) = final_val_for_sel
+    {
+        let len = clean.encode_utf16().count() as u32;
+        let s = crate::webidl::dom::dom_wrap_sel::sel_start_get(scope, el)
+            .unwrap_or(0)
+            .min(len);
+        let e = crate::webidl::dom::dom_wrap_sel::sel_end_get(scope, el)
+            .unwrap_or(0)
+            .min(len);
+        crate::webidl::dom::dom_wrap_sel::sel_start_set(scope, el, s);
+        crate::webidl::dom::dom_wrap_sel::sel_end_set(scope, el, e);
+        let _ = call_global(scope, global, "_ns_mirrorSelection", &[el.into()]);
     }
 }
 
@@ -445,15 +445,14 @@ pub(crate) fn set_input_files_value<'s>(
             if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
                 break;
             }
-            if let Some(item) = vo.get_index(scope, i) {
-                if file_is_fn
-                    && crate::webidl::core::value_families::is_instance_of_global(
-                        scope, global, item, "File",
-                    )
-                {
-                    out.set_index(scope, k, item);
-                    k += 1;
-                }
+            if let Some(item) = vo.get_index(scope, i)
+                && file_is_fn
+                && crate::webidl::core::value_families::is_instance_of_global(
+                    scope, global, item, "File",
+                )
+            {
+                out.set_index(scope, k, item);
+                k += 1;
             }
         }
     } else if let Some(names) = vo.get_own_property_names(scope, Default::default()) {
@@ -474,15 +473,14 @@ pub(crate) fn set_input_files_value<'s>(
             if scope.is_execution_terminating() {
                 break;
             }
-            if let Some(item) = vo.get_index(scope, idx) {
-                if file_is_fn
-                    && crate::webidl::core::value_families::is_instance_of_global(
-                        scope, global, item, "File",
-                    )
-                {
-                    out.set_index(scope, k, item);
-                    k += 1;
-                }
+            if let Some(item) = vo.get_index(scope, idx)
+                && file_is_fn
+                && crate::webidl::core::value_families::is_instance_of_global(
+                    scope, global, item, "File",
+                )
+            {
+                out.set_index(scope, k, item);
+                k += 1;
             }
         }
     }
@@ -724,10 +722,9 @@ pub(crate) fn resolve_control_form_owner<'s>(
             let id_v = v8_str(scope, &form_id);
             if let Some(found) =
                 call_method(scope, root, "getElementById", &[id_v.into()]).and_then(as_obj)
+                && is_html_form(scope, found)
             {
-                if is_html_form(scope, found) {
-                    return found.into();
-                }
+                return found.into();
             }
             return v8::null(scope).into();
         }
@@ -856,18 +853,16 @@ fn trim_html_ascii_ws(s: &str) -> &str {
 fn sanitize_email_single(part: &str) -> String {
     let no_nl = strip_newlines(part);
     let trimmed = trim_html_ascii_ws(&no_nl);
-    if let Some((local, domain)) = trimmed.split_once('@') {
-        if !domain.is_empty()
-            && !domain.contains('@')
-            && !domain.is_ascii()
-            && !domain.bytes().any(|b| {
-                b <= 0x20 || matches!(b, b'%' | b'/' | b'?' | b'#' | b'\\' | b':' | b'[' | b']')
-            })
-        {
-            if let Ok(url::Host::Domain(ascii_dom)) = url::Host::parse(domain) {
-                return format!("{local}@{ascii_dom}");
-            }
-        }
+    if let Some((local, domain)) = trimmed.split_once('@')
+        && !domain.is_empty()
+        && !domain.contains('@')
+        && !domain.is_ascii()
+        && !domain.bytes().any(|b| {
+            b <= 0x20 || matches!(b, b'%' | b'/' | b'?' | b'#' | b'\\' | b':' | b'[' | b']')
+        })
+        && let Ok(url::Host::Domain(ascii_dom)) = url::Host::parse(domain)
+    {
+        return format!("{local}@{ascii_dom}");
     }
     trimmed.to_string()
 }
@@ -1035,11 +1030,7 @@ pub(crate) fn sanitize_input_value_mode(
             } else {
                 false
             };
-            if ok {
-                raw.to_string()
-            } else {
-                String::new()
-            }
+            if ok { raw.to_string() } else { String::new() }
         }
         "date" | "month" | "week" | "datetime-local" => {
             let ts = v8_str(scope, eff_type);

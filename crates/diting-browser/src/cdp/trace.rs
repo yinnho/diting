@@ -8,10 +8,10 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::params::optional_string;
-use super::{deliver, ok, Failure, Out, SharedHub};
+use super::{Failure, Out, SharedHub, deliver, ok};
 
 static PROFILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -42,21 +42,19 @@ impl Recording {
 }
 
 fn wants_cpu_profiler(params: &Value) -> bool {
-    if let Some(cats) = params.get("categories").and_then(Value::as_str) {
-        if cats.contains("v8.cpu_profiler") {
-            return true;
-        }
+    if let Some(cats) = params.get("categories").and_then(Value::as_str)
+        && cats.contains("v8.cpu_profiler")
+    {
+        return true;
     }
-    if let Some(tc) = params.get("traceConfig").and_then(Value::as_object) {
-        if let Some(inc) = tc.get("includedCategories").and_then(Value::as_array) {
-            if inc
-                .iter()
-                .filter_map(Value::as_str)
-                .any(|c| c.contains("v8.cpu_profiler"))
-            {
-                return true;
-            }
-        }
+    if let Some(tc) = params.get("traceConfig").and_then(Value::as_object)
+        && let Some(inc) = tc.get("includedCategories").and_then(Value::as_array)
+        && inc
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|c| c.contains("v8.cpu_profiler"))
+    {
+        return true;
     }
     false
 }
@@ -172,17 +170,16 @@ pub(super) async fn maybe_harvest_page_profiler(hub: &SharedHub, target_id: &str
     }
     if let Some(res) =
         super::inspector_v8::call_target_raw(hub, target_id, "Profiler.stop", json!({})).await
+        && let Some(profile) = res.get("profile")
     {
-        if let Some(profile) = res.get("profile") {
-            let evs = cpu_profile_to_trace_events(profile, 1);
-            if !evs.is_empty() {
-                let mut guard = hub.lock().await;
-                if let Some(rec) = guard.recording.as_mut() {
-                    const MAX_CAPTURED_PROFILES: usize = 256;
-                    let room = MAX_CAPTURED_PROFILES.saturating_sub(rec.captured_profiles.len());
-                    if room > 0 {
-                        rec.captured_profiles.extend(evs.into_iter().take(room));
-                    }
+        let evs = cpu_profile_to_trace_events(profile, 1);
+        if !evs.is_empty() {
+            let mut guard = hub.lock().await;
+            if let Some(rec) = guard.recording.as_mut() {
+                const MAX_CAPTURED_PROFILES: usize = 256;
+                let room = MAX_CAPTURED_PROFILES.saturating_sub(rec.captured_profiles.len());
+                if room > 0 {
+                    rec.captured_profiles.extend(evs.into_iter().take(room));
                 }
             }
         }
@@ -291,24 +288,21 @@ pub(super) async fn handle(
                     json!({}),
                 )
                 .await
+                    && let Some(profile) = res.get("profile")
                 {
-                    if let Some(profile) = res.get("profile") {
-                        harvested.extend(cpu_profile_to_trace_events(profile, (idx + 1) as u64));
-                    }
+                    harvested.extend(cpu_profile_to_trace_events(profile, (idx + 1) as u64));
                 }
             }
             if was_cpu_profiler {
                 let worker_raw = diting::diting_js::stop_and_harvest_worker_cpu_profiles().await;
                 for (w_idx, raw_json) in worker_raw.iter().enumerate() {
-                    if let Ok(parsed) = serde_json::from_str::<Value>(raw_json) {
-                        if let Some(profile) = parsed
+                    if let Ok(parsed) = serde_json::from_str::<Value>(raw_json)
+                        && let Some(profile) = parsed
                             .get("result")
                             .and_then(|r| r.get("profile"))
                             .or_else(|| parsed.get("profile"))
-                        {
-                            harvested
-                                .extend(cpu_profile_to_trace_events(profile, 100 + w_idx as u64));
-                        }
+                    {
+                        harvested.extend(cpu_profile_to_trace_events(profile, 100 + w_idx as u64));
                     }
                 }
             }

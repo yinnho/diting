@@ -1,7 +1,7 @@
 use crate::output::Output;
 use icu_properties::{
-    props::{GeneralCategory, GeneralCategoryGroup},
     CodePointMapData,
+    props::{GeneralCategory, GeneralCategoryGroup},
 };
 
 // Formatting is delayed until visible content arrives. This keeps whitespace

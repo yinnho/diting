@@ -8,11 +8,11 @@
 //! registered, `invokeTool` starts an invocation through the page's own
 //! `executeTool` path and answers its id, `cancelInvocation` aborts one.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::params::{invalid_params, optional_string, string};
-use super::{event, ok, page_of, Failure, Out, SharedHub};
-use crate::session::{send_command, SessionCommand};
+use super::{Failure, Out, SharedHub, event, ok, page_of};
+use crate::session::{SessionCommand, send_command};
 
 pub(super) fn is_handled(method: &str) -> bool {
     matches!(
@@ -36,10 +36,10 @@ pub(super) fn name_frames(params: &mut Value, target: &str) {
 }
 
 fn fix(value: &mut Value, target: &str) {
-    if let Some(slot) = value.get_mut("frameId") {
-        if slot.as_str() == Some("") {
-            *slot = json!(target);
-        }
+    if let Some(slot) = value.get_mut("frameId")
+        && slot.as_str() == Some("")
+    {
+        *slot = json!(target);
     }
 }
 
@@ -81,12 +81,12 @@ pub(super) async fn handle_page(
             let mut out = Out::default();
             if !already {
                 let script = crate::session::webmcp_bridge::list_tools_script(false);
-                if let Ok(Value::Array(tools)) = eval(&hub, session, script).await {
-                    if !tools.is_empty() {
-                        let mut added = json!({ "tools": tools });
-                        name_frames(&mut added, &target);
-                        out.frames.push(event(on, "WebMCP.toolsAdded", added));
-                    }
+                if let Ok(Value::Array(tools)) = eval(&hub, session, script).await
+                    && !tools.is_empty()
+                {
+                    let mut added = json!({ "tools": tools });
+                    name_frames(&mut added, &target);
+                    out.frames.push(event(on, "WebMCP.toolsAdded", added));
                 }
             }
             out.frames.push(ok(id, on, json!({})));

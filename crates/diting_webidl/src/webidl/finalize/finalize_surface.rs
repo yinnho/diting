@@ -9,7 +9,7 @@ use super::finalize_window::{cb_const_getter, define_accessor, make_native_fn};
 use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
-    as_fn, as_obj, istr, priv_get_obj, priv_set, webidl_cb, PRIV_TOM_STATE,
+    PRIV_TOM_STATE, as_fn, as_obj, istr, priv_get_obj, priv_set, webidl_cb,
 };
 use crate::webidl::fetch::blob_form::get_prop;
 use v8::{Local, Name, PropertyAttribute};
@@ -292,11 +292,11 @@ fn relocate_window_proto_members(
     let k_val = istr(scope, b"value");
     for k_str in ["addEventListener", "removeEventListener", "dispatchEvent"] {
         let kn: Local<Name> = v8::String::new(scope, k_str).unwrap().into();
-        if let Some(d) = get_own_desc(scope, h, global, kn) {
-            if let Some(fv) = d.get(scope, k_val.into()).filter(|v| v.is_function()) {
-                let _ = global.delete(scope, kn.into());
-                let _ = p1.define_own_property(scope, kn, fv, PropertyAttribute::NONE);
-            }
+        if let Some(d) = get_own_desc(scope, h, global, kn)
+            && let Some(fv) = d.get(scope, k_val.into()).filter(|v| v.is_function())
+        {
+            let _ = global.delete(scope, kn.into());
+            let _ = p1.define_own_property(scope, kn, fv, PropertyAttribute::NONE);
         }
     }
     let ck: Local<Name> = istr(scope, b"constructor").into();
@@ -318,10 +318,10 @@ fn relocate_window_proto_members(
         if !has_ael {
             for k_str in ["addEventListener", "removeEventListener", "dispatchEvent"] {
                 let kn: Local<Name> = v8::String::new(scope, k_str).unwrap().into();
-                if let Some(d) = get_own_desc(scope, h, p1, kn) {
-                    if let Some(fv) = d.get(scope, k_val.into()) {
-                        let _ = ip.define_own_property(scope, kn, fv, PropertyAttribute::NONE);
-                    }
+                if let Some(d) = get_own_desc(scope, h, p1, kn)
+                    && let Some(fv) = d.get(scope, k_val.into())
+                {
+                    let _ = ip.define_own_property(scope, kn, fv, PropertyAttribute::NONE);
                 }
             }
         }
@@ -593,11 +593,12 @@ pub fn apply_global_surface(
                 }
             }
         }
-        if ok && !cur.is_function() {
-            if let Some(obj) = as_obj(cur) {
-                v8::tc_scope!(let tc, scope);
-                let _ = obj.set_prototype(tc, c_proto.into());
-            }
+        if ok
+            && !cur.is_function()
+            && let Some(obj) = as_obj(cur)
+        {
+            v8::tc_scope!(let tc, scope);
+            let _ = obj.set_prototype(tc, c_proto.into());
         }
     }
 }

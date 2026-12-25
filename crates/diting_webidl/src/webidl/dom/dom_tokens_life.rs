@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use v8::{self, Local, Name};
 
 use super::dom_shims_core::install_hidden_val;
-use crate::arena::{get_arena_handle, set_arena_handle, ArenaHandle};
+use crate::arena::{ArenaHandle, get_arena_handle, set_arena_handle};
 use crate::dom_wrapper::{
     drain_pending_gc, wrapper_demote_nids, wrapper_demote_subtree_if_iframes, wrapper_get_fast,
     wrapper_is_in_live_iframe, wrapper_promote_nids, wrapper_promote_subtree,
@@ -103,12 +103,11 @@ fn dtl_read_raw_attr(
     el: Local<'_, v8::Object>,
     attr: &str,
 ) -> String {
-    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) {
-        if let Some(opt) =
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el)
+        && let Some(opt) =
             crate::dom_direct::with_dom_tree_ref(scope, |d| d.get_attribute(nid, attr))
-        {
-            return opt.unwrap_or_default();
-        }
+    {
+        return opt.unwrap_or_default();
     }
     let attr_v = v8_str(scope, attr);
     call_method(scope, el, "getAttribute", &[attr_v.into()])
@@ -282,12 +281,10 @@ webidl_cb!(fn cb_dtl_ctor(scope, args, mut rv) {
     }
     if let Some(handler) = read_patch_slot(scope, global, handler_slot)
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if let Some(proxy) = crate::webidl::core::dispatch::new_platform_proxy(scope, this, handler) {
+        && let Some(proxy) = crate::webidl::core::dispatch::new_platform_proxy(scope, this, handler) {
             rv.set(proxy.into());
             return;
         }
-    }
     rv.set(this.into());
 });
 
@@ -317,11 +314,10 @@ webidl_cb!(fn cb_dtl_write(scope, args) -> Option<()> {
         if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
             break;
         }
-        if let Some(v) = arr.get_index(scope, i) {
-            if let Some(s) = v.to_string(scope) {
+        if let Some(v) = arr.get_index(scope, i)
+            && let Some(s) = v.to_string(scope) {
                 toks.push(s.to_rust_string_lossy(scope));
             }
-        }
     }
     dtl_write_tokens(scope, el, &attr, &toks);
 });
@@ -678,12 +674,11 @@ pub fn install_domtokenlist(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
 // ============================================================================
 
 webidl_cb!(fn cb_cache_live(scope, args, mut rv) {
-    if let Some(nid) = args.get(0).int32_value(scope) {
-        if let Some(w) = wrapper_get_fast(scope, nid) {
+    if let Some(nid) = args.get(0).int32_value(scope)
+        && let Some(w) = wrapper_get_fast(scope, nid) {
             rv.set(w.into());
             return;
         }
-    }
     rv.set_null();
 });
 
@@ -908,9 +903,9 @@ pub(crate) fn try_append_child_detached_packed(
     cbrand: i32,
 ) -> bool {
     use crate::dom_wrapper::{
-        detached_append_realm_ready, dom_brand_tag_id, DOM_BRAND_COMMENT, DOM_BRAND_ELEMENT,
-        DOM_BRAND_FRAGMENT, DOM_BRAND_SHADOW_ROOT, DOM_BRAND_TEXT, HTML_TAG_FORM, HTML_TAG_INPUT,
-        HTML_TAG_SCRIPT, HTML_TAG_SELECT, HTML_TAG_STYLE, HTML_TAG_TEMPLATE,
+        DOM_BRAND_COMMENT, DOM_BRAND_ELEMENT, DOM_BRAND_FRAGMENT, DOM_BRAND_SHADOW_ROOT,
+        DOM_BRAND_TEXT, HTML_TAG_FORM, HTML_TAG_INPUT, HTML_TAG_SCRIPT, HTML_TAG_SELECT,
+        HTML_TAG_STYLE, HTML_TAG_TEMPLATE, detached_append_realm_ready, dom_brand_tag_id,
     };
     if pnid < 0 || cnid < 0 || pnid == cnid {
         return false;

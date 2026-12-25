@@ -117,7 +117,8 @@ mod tests {
         let _guard = crate::PRIVATE_NET_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
         assert!(validate_fetch_url(&url::Url::parse("http://localhost./").unwrap()).is_err());
         assert!(validate_fetch_url(&url::Url::parse("http://sub.localhost./").unwrap()).is_err());
     }

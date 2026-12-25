@@ -856,16 +856,16 @@ fn extend_dom_stable_for_delayed_shell(
         *latched_win = None;
         return Some(win);
     }
-    if latched_win.is_none() {
-        if let Some(next_ms) = ms_to_next_timeout {
-            let total_due_ms = elapsed_ms.saturating_add(next_ms);
-            if next_ms > win && total_due_ms <= MAX_DELAYED_SHELL_TIMER_MS {
-                let needed = quiet_elapsed_ms
-                    .saturating_add(next_ms)
-                    .saturating_add(300)
-                    .min(MAX_DELAYED_SHELL_WIN_MS);
-                *latched_win = Some(needed);
-            }
+    if latched_win.is_none()
+        && let Some(next_ms) = ms_to_next_timeout
+    {
+        let total_due_ms = elapsed_ms.saturating_add(next_ms);
+        if next_ms > win && total_due_ms <= MAX_DELAYED_SHELL_TIMER_MS {
+            let needed = quiet_elapsed_ms
+                .saturating_add(next_ms)
+                .saturating_add(300)
+                .min(MAX_DELAYED_SHELL_WIN_MS);
+            *latched_win = Some(needed);
         }
     }
     Some(latched_win.map_or(win, |l| win.max(l)))

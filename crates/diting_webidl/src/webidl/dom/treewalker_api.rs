@@ -121,15 +121,14 @@ fn node_verdict(
     if let Some(fo) = as_obj(filter) {
         if let Some(cw) =
             crate::webidl::iframe::iframe_context::object_iframe_win(scope, global, fo)
+            && !crate::webidl::dom::events_handlers::iframe_win_is_fully_active(scope, global, cw)
         {
-            if !crate::webidl::dom::events_handlers::iframe_win_is_fully_active(scope, global, cw) {
-                let _ = state.set(scope, ifk.into(), fl.into());
-                crate::webidl::core::convert::throw_type_error(
-                    scope,
-                    "Cannot invoke NodeFilter from a detached browsing context",
-                );
-                return None;
-            }
+            let _ = state.set(scope, ifk.into(), fl.into());
+            crate::webidl::core::convert::throw_type_error(
+                scope,
+                "Cannot invoke NodeFilter from a detached browsing context",
+            );
+            return None;
         }
         cb_ctx = crate::webidl::iframe::iframe_context::object_realm_context(scope, global, fo)
             .filter(|c| *c != scope.get_current_context());
@@ -345,12 +344,11 @@ webidl_cb!(fn cb_tw_traverse_children(scope, args, mut rv) {
             rv.set(node.into());
             return;
         }
-        if v == 3 {
-            if let Some(child) = prop_node(scope, node, edge) {
+        if v == 3
+            && let Some(child) = prop_node(scope, node, edge) {
                 node_opt = Some(child);
                 continue;
             }
-        }
         node_opt = loop {
             if let Some(sib) = prop_node(scope, node, step) {
                 break Some(sib);
@@ -1010,15 +1008,15 @@ pub fn install_treewalker_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
         if let Some(prev) = old_nf {
             for &k in NODE_FILTER_CONSTS {
                 let ks = v8::String::new(scope, k).unwrap();
-                if let Some(v) = prev.get(scope, ks.into()) {
-                    if v.is_number() {
-                        let _ = nf_obj.define_own_property(
-                            scope,
-                            ks.into(),
-                            v,
-                            PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_DELETE,
-                        );
-                    }
+                if let Some(v) = prev.get(scope, ks.into())
+                    && v.is_number()
+                {
+                    let _ = nf_obj.define_own_property(
+                        scope,
+                        ks.into(),
+                        v,
+                        PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_DELETE,
+                    );
                 }
             }
         }

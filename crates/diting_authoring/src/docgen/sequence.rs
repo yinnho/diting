@@ -12,9 +12,9 @@
 //! explicit triangles, not `<marker>` references, for the same reason.
 
 use super::sigil;
-use super::spec::{text_units, SequenceSpec};
-use super::svgutil::{esc, fitted_font, TEXT_WIDTH_FACTOR};
-use super::theme::{variant_style_with, Theme};
+use super::spec::{SequenceSpec, text_units};
+use super::svgutil::{TEXT_WIDTH_FACTOR, esc, fitted_font};
+use super::theme::{Theme, variant_style_with};
 
 // Tenths of a pixel. PX = /10.
 const TOP_Y: i32 = 720;
@@ -99,16 +99,16 @@ pub fn render_sequence(
                 LABEL_MIN / 10
             ));
         }
-        if let Some(sub) = &p.sublabel {
-            if overflows_at_minimum(sub, available, SUBLABEL_MIN) {
-                problems.push(format!(
+        if let Some(sub) = &p.sublabel
+            && overflows_at_minimum(sub, available, SUBLABEL_MIN)
+        {
+            problems.push(format!(
                     "participant \"{}\" sublabel \"{}\" cannot fit the {}px box at the {}px minimum — shorten it",
                     p.id,
                     sub,
                     PARTICIPANT_W / 10,
                     SUBLABEL_MIN / 10
                 ));
-            }
         }
     }
     if !problems.is_empty() {

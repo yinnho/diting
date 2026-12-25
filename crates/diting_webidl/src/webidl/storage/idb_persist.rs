@@ -12,8 +12,8 @@ use crate::webidl::core::v8_util::{as_arr, idx_arr, idx_bool, idx_f64, idx_str_l
 use crate::webidl::fetch::blob_form::{call_global, v8_str};
 use crate::webidl::fetch::fetch_helpers::{decode_base64_clean, encode_base64};
 use crate::worker_wire::{
-    deserialize_storage_payload, make_wtf16, read_wtf16, serialize_for_storage, TypedArrayKind,
-    WireNode, WirePayload, WireVal,
+    TypedArrayKind, WireNode, WirePayload, WireVal, deserialize_storage_payload, make_wtf16,
+    read_wtf16, serialize_for_storage,
 };
 
 fn arr_def(
@@ -650,14 +650,13 @@ fn tuple_to_wire_node(
             let mut entries = Vec::new();
             if let Some(pairs) = idx_arr(scope, node, 1) {
                 for i in 0..pairs.length() {
-                    if let Some(p) = idx_arr(scope, pairs, i) {
-                        if let (Some(kn), Some(vn)) = (p.get_index(scope, 0), p.get_index(scope, 1))
-                        {
-                            entries.push((
-                                tuple_to_wire_val(scope, global, kn),
-                                tuple_to_wire_val(scope, global, vn),
-                            ));
-                        }
+                    if let Some(p) = idx_arr(scope, pairs, i)
+                        && let (Some(kn), Some(vn)) = (p.get_index(scope, 0), p.get_index(scope, 1))
+                    {
+                        entries.push((
+                            tuple_to_wire_val(scope, global, kn),
+                            tuple_to_wire_val(scope, global, vn),
+                        ));
                     }
                 }
             }
@@ -679,18 +678,17 @@ fn tuple_to_wire_node(
             let mut entries = Vec::new();
             if let Some(props) = idx_arr(scope, node, 2) {
                 for i in 0..props.length() {
-                    if let Some(p) = idx_arr(scope, props, i) {
-                        if let (Some(k), Some(vn)) = (p.get_index(scope, 0), p.get_index(scope, 1))
-                        {
-                            let ks = k.to_string(scope).unwrap_or_else(|| v8_str(scope, ""));
-                            let k_str = ks.to_rust_string_lossy(scope);
-                            let ek = if let Ok(idx_n) = k_str.parse::<u32>() {
-                                WireVal::Number(idx_n as f64)
-                            } else {
-                                WireVal::Str(read_wtf16(scope, ks))
-                            };
-                            entries.push((ek, tuple_to_wire_val(scope, global, vn)));
-                        }
+                    if let Some(p) = idx_arr(scope, props, i)
+                        && let (Some(k), Some(vn)) = (p.get_index(scope, 0), p.get_index(scope, 1))
+                    {
+                        let ks = k.to_string(scope).unwrap_or_else(|| v8_str(scope, ""));
+                        let k_str = ks.to_rust_string_lossy(scope);
+                        let ek = if let Ok(idx_n) = k_str.parse::<u32>() {
+                            WireVal::Number(idx_n as f64)
+                        } else {
+                            WireVal::Str(read_wtf16(scope, ks))
+                        };
+                        entries.push((ek, tuple_to_wire_val(scope, global, vn)));
                     }
                 }
             }
@@ -700,16 +698,11 @@ fn tuple_to_wire_node(
             let mut props = Vec::new();
             if let Some(arr) = idx_arr(scope, node, 1) {
                 for i in 0..arr.length() {
-                    if let Some(p) = idx_arr(scope, arr, i) {
-                        if let (Some(k), Some(vn)) = (p.get_index(scope, 0), p.get_index(scope, 1))
-                        {
-                            if let Some(ks) = k.to_string(scope) {
-                                props.push((
-                                    read_wtf16(scope, ks),
-                                    tuple_to_wire_val(scope, global, vn),
-                                ));
-                            }
-                        }
+                    if let Some(p) = idx_arr(scope, arr, i)
+                        && let (Some(k), Some(vn)) = (p.get_index(scope, 0), p.get_index(scope, 1))
+                        && let Some(ks) = k.to_string(scope)
+                    {
+                        props.push((read_wtf16(scope, ks), tuple_to_wire_val(scope, global, vn)));
                     }
                 }
             }

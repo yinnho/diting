@@ -11,7 +11,7 @@ use crate::webidl::core::v8_util::{
     as_arr, as_fn, idx_obj, idx_u32, istr, owner_doc_get, priv_delete, priv_get, priv_get_fn,
     priv_get_set, priv_set, webidl_cb,
 };
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 use crate::webidl::window::tail_chrome157::make_ctor;
 use crate::webidl::window::tail_dom_canvas::{define_accessor, proto_of};
 use v8::{Local, Name, PropertyAttribute};
@@ -128,12 +128,11 @@ webidl_cb!(fn cb_nodelist_item(scope, args, mut rv) -> Option<()> {
     }
     let idx_f = crate::webidl::core::convert::unsigned_long(scope, args.get(0), pre)?;
     let idx = idx_f as u32;
-if let Some(v) = args.this().get_index(scope, idx) {
-        if !v.is_null_or_undefined() {
+if let Some(v) = args.this().get_index(scope, idx)
+        && !v.is_null_or_undefined() {
             rv.set(v);
             return None;
         }
-    }
     rv.set_null();
 });
 
@@ -280,24 +279,22 @@ if let Some(owner) = this
             .unwrap_or_else(|| v8::undefined(scope).into());
         let gnsk = istr(scope, b"getAttributeNS");
         if let Some(gf) = owner.get(scope, gnsk.into()).and_then(as_fn) {
-            if let Some(v) = gf.call(scope, owner.into(), &[ns_v, ln_v]) {
-                if !v.is_null() {
+            if let Some(v) = gf.call(scope, owner.into(), &[ns_v, ln_v])
+                && !v.is_null() {
                     rv.set(v);
                     return;
                 }
-            }
         } else {
             let gak = istr(scope, b"getAttribute");
             if let Some(gf) = owner.get(scope, gak.into()).and_then(as_fn) {
                 let nm = this
                     .get(scope, nk.into())
                     .unwrap_or_else(|| v8::undefined(scope).into());
-                if let Some(v) = gf.call(scope, owner.into(), &[nm]) {
-                    if !v.is_null() {
+                if let Some(v) = gf.call(scope, owner.into(), &[nm])
+                    && !v.is_null() {
                         rv.set(v);
                         return;
                     }
-                }
             }
         }
     }
@@ -359,12 +356,11 @@ webidl_cb!(fn cb_attr_owner_doc(scope, global, args, mut rv) {
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
         let odk = istr(scope, b"ownerDocument");
-        if let Some(doc) = owner.get(scope, odk.into()) {
-            if !doc.is_null_or_undefined() {
+        if let Some(doc) = owner.get(scope, odk.into())
+            && !doc.is_null_or_undefined() {
                 rv.set(doc);
                 return;
             }
-        }
     }
     if let Some(doc) = owner_doc_get(scope, this.into()).filter(|v| !v.is_null_or_undefined()) {
         rv.set(doc);
@@ -598,20 +594,19 @@ fn details_get_attr(
 }
 
 fn details_has_open(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>) -> bool {
-    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el).filter(|&n| n >= 0) {
-        if let Some(has) =
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el).filter(|&n| n >= 0)
+        && let Some(has) =
             crate::dom_direct::with_dom_tree_ref(scope, |h| h.has_attribute_ns(nid, "", "open"))
-        {
-            return has;
-        }
+    {
+        return has;
     }
     let hk = istr(scope, b"hasAttributeNS");
     let ok = istr(scope, b"open");
     let nl = v8::null(scope);
-    if let Some(f) = el.get(scope, hk.into()).and_then(as_fn) {
-        if let Some(v) = f.call(scope, el.into(), &[nl.into(), ok.into()]) {
-            return v.boolean_value(scope);
-        }
+    if let Some(f) = el.get(scope, hk.into()).and_then(as_fn)
+        && let Some(v) = f.call(scope, el.into(), &[nl.into(), ok.into()])
+    {
+        return v.boolean_value(scope);
     }
     let hk2 = istr(scope, b"hasAttribute");
     el.get(scope, hk2.into())
@@ -650,10 +645,10 @@ fn details_collect_open_in_root<'s>(
             .and_then(|v| v.uint32_value(scope))
             .unwrap_or(0);
         for i in 0..len {
-            if let Some(el) = idx_obj(scope, list, i) {
-                if details_is_html_details(scope, el) {
-                    out.push(el);
-                }
+            if let Some(el) = idx_obj(scope, list, i)
+                && details_is_html_details(scope, el)
+            {
+                out.push(el);
             }
         }
     }
@@ -793,23 +788,22 @@ pub(crate) fn on_details_inserted_batch(
         if self_is_open_details {
             inserted_open.push(node);
         }
-        if has_elem_kids {
-            if let Some(list) = node
+        if has_elem_kids
+            && let Some(list) = node
                 .get(scope, qak.into())
                 .and_then(as_fn)
                 .and_then(|f| f.call(scope, node.into(), &[sel.into()]))
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let len = list
-                    .get(scope, lk.into())
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
-                for i in 0..len {
-                    if let Some(el) = idx_obj(scope, list, i) {
-                        if details_is_html_details(scope, el) {
-                            inserted_open.push(el);
-                        }
-                    }
+        {
+            let len = list
+                .get(scope, lk.into())
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0);
+            for i in 0..len {
+                if let Some(el) = idx_obj(scope, list, i)
+                    && details_is_html_details(scope, el)
+                {
+                    inserted_open.push(el);
                 }
             }
         }
@@ -917,9 +911,8 @@ webidl_cb!(fn cb_summary_activation(scope, args, mut rv) {
             .get(scope, ntk.into())
             .and_then(|v| v.int32_value(scope))
             == Some(1)
-        {
-            if let Some(mf) = node.get(scope, mk.into()).and_then(as_fn) {
-                if mf
+            && let Some(mf) = node.get(scope, mk.into()).and_then(as_fn)
+                && mf
                     .call(scope, node.into(), &[inter.into()])
                     .map(|v| v.boolean_value(scope))
                     .unwrap_or(false)
@@ -927,8 +920,6 @@ webidl_cb!(fn cb_summary_activation(scope, args, mut rv) {
                     rv.set_bool(false);
                     return;
                 }
-            }
-        }
         let Some(next) = node.get(scope, pk.into()) else {
             break;
         };
@@ -964,8 +955,8 @@ webidl_cb!(fn cb_summary_activation(scope, args, mut rv) {
             .and_then(|v| v.uint32_value(scope))
             .unwrap_or(0);
         for i in 0..len {
-            if let Some(c) = idx_obj(scope, kids, i) {
-                if c.get(scope, lnk.into())
+            if let Some(c) = idx_obj(scope, kids, i)
+                && c.get(scope, lnk.into())
                     .map(|v| v.is_string() && v.to_rust_string_lossy(scope) == "summary")
                     .unwrap_or(false)
                 {
@@ -975,7 +966,6 @@ webidl_cb!(fn cb_summary_activation(scope, args, mut rv) {
                     }
                     break;
                 }
-            }
         }
     }
     let ok = istr(scope, b"open");

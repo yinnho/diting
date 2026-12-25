@@ -6,7 +6,7 @@
 //! OpenCode, Windsurf, VS Code, or Codex CLI without clobbering existing
 //! servers or settings.
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -706,13 +706,15 @@ mod tests {
     fn merge_json_rejects_malformed_or_non_object_files() {
         assert!(merge_json_config(Some("{broken"), Client::Cursor, "diting", false).is_err());
         assert!(merge_json_config(Some("[1, 2, 3]"), Client::Cursor, "diting", false).is_err());
-        assert!(merge_json_config(
-            Some(r#"{"mcpServers": "nope"}"#),
-            Client::Cursor,
-            "diting",
-            false
-        )
-        .is_err());
+        assert!(
+            merge_json_config(
+                Some(r#"{"mcpServers": "nope"}"#),
+                Client::Cursor,
+                "diting",
+                false
+            )
+            .is_err()
+        );
     }
 
     #[test]

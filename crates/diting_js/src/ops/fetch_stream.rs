@@ -2,10 +2,10 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use diting_runtime::state::OpState;
 
 use super::fetch_ops::{
@@ -66,15 +66,13 @@ pub(crate) fn tag_row_sec_fetch_dest(state: &OpState, request_id: &str, dest: Op
         .iter_mut()
         .rev()
         .find(|r| r.request_id == request_id)
-    {
-        if !row
+        && !row
             .request_headers
             .keys()
             .any(|k| k.eq_ignore_ascii_case("sec-fetch-dest"))
-        {
-            row.request_headers
-                .insert("sec-fetch-dest".to_string(), dest.to_string());
-        }
+    {
+        row.request_headers
+            .insert("sec-fetch-dest".to_string(), dest.to_string());
     }
 }
 
@@ -429,8 +427,8 @@ pub(crate) async fn handle_stream_op(
             let op_state = state.borrow();
             let shared = op_state.borrow::<SharedState>();
             let gs = shared.borrow();
-            let out = gs.fetch_streams.borrow_mut().remove(&sid);
-            out
+
+            gs.fetch_streams.borrow_mut().remove(&sid)
         };
         if let Some(stream) = stream_opt {
             let _ = stream.aborted.send(true);
@@ -464,8 +462,8 @@ pub(crate) async fn handle_stream_op(
             let op_state = state.borrow();
             let shared = op_state.borrow::<SharedState>();
             let gs = shared.borrow();
-            let out = gs.fetch_streams.borrow().get(&sid).cloned();
-            out
+
+            gs.fetch_streams.borrow().get(&sid).cloned()
         };
         let Some(stream) = stream_opt else {
             return Ok(done_reply());
@@ -503,8 +501,8 @@ pub(crate) async fn handle_stream_op(
         let op_state = state.borrow();
         let shared = op_state.borrow::<SharedState>();
         let gs = shared.borrow();
-        let out = gs.fetch_streams.borrow().get(&sid).cloned();
-        out
+
+        gs.fetch_streams.borrow().get(&sid).cloned()
     };
     let Some(stream) = stream_opt else {
         return Ok(done_reply());
@@ -644,25 +642,25 @@ async fn finalize_completed_stream(
     remove_stream(state, sid);
     let bytes = stream.bytes.lock().await;
     let total_len = stream.received_bytes.load(Ordering::Acquire);
-    if let (Some(cache_arc), Some(meta)) = (&stream.http_cache, &stream.cache_meta) {
-        if bytes.len() == total_len {
-            cache_arc.store_fetch(diting_net::FetchCacheStore {
-                origin: &meta.origin,
-                url: &meta.url,
-                cookie_fp: meta.cookie_fp,
-                method: &stream.method,
-                effective_mode: &meta.effective_mode,
-                status: stream.status,
-                status_text: &meta.status_text,
-                resp_headers: &stream.response_headers,
-                req_headers: &meta.req_headers,
-                body: &bytes,
-                encoded_body_size: total_len,
-                content_encoding: &meta.content_encoding,
-                tao_passed: meta.tao_passed,
-                next_hop_protocol: &meta.next_hop_protocol,
-            });
-        }
+    if let (Some(cache_arc), Some(meta)) = (&stream.http_cache, &stream.cache_meta)
+        && bytes.len() == total_len
+    {
+        cache_arc.store_fetch(diting_net::FetchCacheStore {
+            origin: &meta.origin,
+            url: &meta.url,
+            cookie_fp: meta.cookie_fp,
+            method: &stream.method,
+            effective_mode: &meta.effective_mode,
+            status: stream.status,
+            status_text: &meta.status_text,
+            resp_headers: &stream.response_headers,
+            req_headers: &meta.req_headers,
+            body: &bytes,
+            encoded_body_size: total_len,
+            content_encoding: &meta.content_encoding,
+            tao_passed: meta.tao_passed,
+            next_hop_protocol: &meta.next_hop_protocol,
+        });
     }
     if !stream.recorded.swap(true, Ordering::AcqRel) {
         let stored_text = diting_net::decode_devtools_body(

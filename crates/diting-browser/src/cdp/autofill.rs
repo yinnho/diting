@@ -1,11 +1,11 @@
 //! `Autofill.trigger` credit-card form detection, live value assignment,
 //! `:autofill` pseudo-class state, and Chromium-ordered trusted event dispatch.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::params::{integer, invalid};
-use super::{page_of, Failure, SharedHub};
-use crate::session::{send_command, SessionCommand};
+use super::{Failure, SharedHub, page_of};
+use crate::session::{SessionCommand, send_command};
 
 const MAX_AUTOFILL_CARD_JSON_BYTES: usize = 64 * 1024;
 

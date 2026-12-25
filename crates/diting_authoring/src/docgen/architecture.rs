@@ -20,14 +20,14 @@ use std::collections::HashMap;
 
 use super::graph::{Rect, RouteRepair};
 use super::grid::{
-    audit_composition, cmp_edge_key, edge_name, grid_col_xs, index_by_id, open_svg,
-    opt_label_width, push_edge_label_box, push_edge_path, push_node_box, push_node_legend_row,
-    route_grid_edges, Bounds, GridEdgeSpec, GridRouteConfig, NodeStyle, PlacedEdge,
-    KIND_LEGEND_CATALOG, LABEL_MIN, LABEL_PREFERRED, SUB_MIN, SUB_PREFERRED,
+    Bounds, GridEdgeSpec, GridRouteConfig, KIND_LEGEND_CATALOG, LABEL_MIN, LABEL_PREFERRED,
+    NodeStyle, PlacedEdge, SUB_MIN, SUB_PREFERRED, audit_composition, cmp_edge_key, edge_name,
+    grid_col_xs, index_by_id, open_svg, opt_label_width, push_edge_label_box, push_edge_path,
+    push_node_box, push_node_legend_row, route_grid_edges,
 };
 use super::spec::{ArchBoundary, ArchComponent, ArchConnection, ArchLayout, ArchitectureSpec};
 use super::svgutil::{esc, fitted_font};
-use super::theme::{variant_style, Theme};
+use super::theme::{Theme, variant_style};
 use super::tx;
 
 // ---------------------------------------------------------------------------

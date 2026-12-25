@@ -7,7 +7,7 @@ name = "diting-browser"
 # 没人发现（8b5fa03 才追平）。
 version.workspace = true
 rust-version.workspace = true
-edition = "2021"
+edition.workspace = true
 authors = ["OpenCarrier Team"]
 description = "Pure server-side browser engine with built-in V8. HTTP API for scraping, search, and interactive browsing. No Chromium required."
 license = "Apache-2.0"

@@ -10,7 +10,7 @@ use crate::animation::parse_keyframes_body;
 use crate::layers;
 use crate::media::{media_query_applies_with, parse_px};
 use crate::nesting;
-use crate::parsed_decl::{parse_declaration_block, ParsedDecl, ParsedDeclBlock};
+use crate::parsed_decl::{ParsedDecl, ParsedDeclBlock, parse_declaration_block};
 use crate::props;
 use crate::scope;
 use crate::supports_cond::supports_condition_applies;
@@ -527,15 +527,14 @@ fn parse_stylesheet_with_containers(
             if let Some(at) = trimmed.strip_prefix('@') {
                 if let Some(p) = at_rule_prelude(at, "layer") {
                     layers::declare_list(p);
-                } else if depth == 0 {
-                    if let Some(p) = at_rule_prelude(at, "namespace") {
-                        if let Some((pfx, uri)) = parse_sheet_namespace(p) {
-                            if pfx.is_empty() {
-                                ns_default = Some(uri);
-                            } else {
-                                ns_prefixes.push((pfx, uri));
-                            }
-                        }
+                } else if depth == 0
+                    && let Some(p) = at_rule_prelude(at, "namespace")
+                    && let Some((pfx, uri)) = parse_sheet_namespace(p)
+                {
+                    if pfx.is_empty() {
+                        ns_default = Some(uri);
+                    } else {
+                        ns_prefixes.push((pfx, uri));
                     }
                 }
             }
@@ -744,10 +743,10 @@ fn parse_container_rule(
 ) {
     let prelude = prelude.trim();
     let (name, cond_text) = split_container_prelude(prelude);
-    if let Some(text) = cond_text {
-        if parse_container_condition(text).is_none() {
-            return;
-        }
+    if let Some(text) = cond_text
+        && parse_container_condition(text).is_none()
+    {
+        return;
     }
     let mut nested = Vec::new();
     // v1: @keyframes inside a container body is dropped (rare in practice;

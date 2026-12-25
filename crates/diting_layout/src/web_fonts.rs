@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use diting_css::{ComputedStyle, FontStyle};
 use diting_dom::tree::{DomTree, NodeId};
+use diting_swash::FontRef;
 use diting_swash::proxy::MetricsProxy;
 use diting_swash::shape::ShapeContext;
-use diting_swash::FontRef;
 
 /// Decoded/validated font payload.
 #[derive(Clone, Debug)]
@@ -226,10 +226,10 @@ pub fn resolve_local_font(name: &str) -> Option<DecodedFont> {
         _ => &[],
     };
     for path in candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            if let Some(dec) = decode_font_bytes(&bytes) {
-                return Some(dec);
-            }
+        if let Ok(bytes) = std::fs::read(path)
+            && let Some(dec) = decode_font_bytes(&bytes)
+        {
+            return Some(dec);
         }
     }
     // Minimal Linux/container environments often ship without desktop font
@@ -250,8 +250,8 @@ pub fn resolve_local_font(name: &str) -> Option<DecodedFont> {
 // ---------------------------------------------------------------------------
 
 pub use diting_css::font_face::{
-    eval_simple_calc, parse_stretch_range, parse_style_range, parse_unicode_ranges,
-    parse_weight_range, FontFaceStyle as WebFontStyle,
+    FontFaceStyle as WebFontStyle, eval_simple_calc, parse_stretch_range, parse_style_range,
+    parse_unicode_ranges, parse_weight_range,
 };
 
 #[derive(Debug, Clone)]
@@ -283,11 +283,7 @@ fn stretch_score(range: (f32, f32), req: f32) -> (u8, i32) {
     let dist_lo = ((req - hi).abs() * 100.0).round() as i32;
     let dist_hi = ((lo - req).abs() * 100.0).round() as i32;
     if req <= 100.0 {
-        if hi < req {
-            (1, dist_lo)
-        } else {
-            (2, dist_hi)
-        }
+        if hi < req { (1, dist_lo) } else { (2, dist_hi) }
     } else if lo > req {
         (1, dist_hi)
     } else {
@@ -358,11 +354,7 @@ fn weight_score(range: (f32, f32), req: f32) -> (u8, i32) {
             (3, d_above)
         }
     } else if req < 400.0 {
-        if hi < req {
-            (1, d_below)
-        } else {
-            (2, d_above)
-        }
+        if hi < req { (1, d_below) } else { (2, d_above) }
     } else if lo > req {
         (1, d_above)
     } else {
@@ -578,14 +570,14 @@ pub(crate) fn try_advance_width(text: &str, font_size: f32) -> Option<f32> {
         let mut cur_idx: Option<usize> = None;
         let mut seg_start = 0usize;
         let flush = |face_idx: usize, seg: &str, total: &mut f32| {
-            if let Some(bytes) = bound[face_idx].bytes.as_deref() {
-                if let Some(font) = FontRef::from_index(bytes, 0) {
-                    WEB_SHAPE_CTX.with_borrow_mut(|ctx| {
-                        let mut shaper = ctx.builder(font).size(font_size).build();
-                        shaper.add_str(seg);
-                        shaper.shape_with(|cluster| *total += cluster.advance());
-                    });
-                }
+            if let Some(bytes) = bound[face_idx].bytes.as_deref()
+                && let Some(font) = FontRef::from_index(bytes, 0)
+            {
+                WEB_SHAPE_CTX.with_borrow_mut(|ctx| {
+                    let mut shaper = ctx.builder(font).size(font_size).build();
+                    shaper.add_str(seg);
+                    shaper.shape_with(|cluster| *total += cluster.advance());
+                });
             }
         };
         for (byte_i, ch) in text.char_indices() {
@@ -622,15 +614,15 @@ pub(crate) fn try_metrics(font_size: f32) -> Option<(f32, f32)> {
     }
     CURRENT_BOUND.with_borrow(|bound| {
         for face in bound.iter() {
-            if let Some(bytes) = face.bytes.as_deref() {
-                if let Some(font) = FontRef::from_index(bytes, 0) {
-                    let m = MetricsProxy::from_font(&font).materialize_metrics(&font, &[]);
-                    if m.units_per_em > 0 {
-                        let scale = font_size / m.units_per_em as f32;
-                        let asc = m.ascent * scale;
-                        let desc = m.descent.abs() * scale;
-                        return Some((asc, asc + desc));
-                    }
+            if let Some(bytes) = face.bytes.as_deref()
+                && let Some(font) = FontRef::from_index(bytes, 0)
+            {
+                let m = MetricsProxy::from_font(&font).materialize_metrics(&font, &[]);
+                if m.units_per_em > 0 {
+                    let scale = font_size / m.units_per_em as f32;
+                    let asc = m.ascent * scale;
+                    let desc = m.descent.abs() * scale;
+                    return Some((asc, asc + desc));
                 }
             }
         }

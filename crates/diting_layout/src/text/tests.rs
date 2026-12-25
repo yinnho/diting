@@ -622,11 +622,17 @@ fn line_clamp_bake_keeps_n_lines_and_flags_marker() {
     // Exactly-N wrapped lines: no clamp (takumi #1965's exactly-fits edge).
     let n = lines.len() as u32;
     assert!(
-        line_clamp_bake(&tokens, n, wrap_at, ws, 16.0, false, &fonts, false, 0.0, None).is_none()
+        line_clamp_bake(
+            &tokens, n, wrap_at, ws, 16.0, false, &fonts, false, 0.0, None
+        )
+        .is_none()
     );
     // Generous clamp: no clamp.
     assert!(
-        line_clamp_bake(&tokens, 100, wrap_at, ws, 16.0, false, &fonts, false, 0.0, None).is_none()
+        line_clamp_bake(
+            &tokens, 100, wrap_at, ws, 16.0, false, &fonts, false, 0.0, None
+        )
+        .is_none()
     );
 
     let (baked, baked_text) = line_clamp_bake(

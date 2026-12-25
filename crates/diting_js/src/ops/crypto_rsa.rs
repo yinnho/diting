@@ -627,26 +627,30 @@ mod tests {
 
         // Excessive RSA-PSS salt_len must fail cleanly on sign and return false on verify.
         let dummy = vec![0x01u8; 64];
-        assert!(rsa_pss_sign(
-            "SHA-256",
-            &dummy,
-            &[0x01, 0x00, 0x01],
-            &dummy,
-            &dummy,
-            &dummy,
-            b"hi",
-            (MAX_RSA_INT_SIG_BYTES as u32) + 1
-        )
-        .is_err());
-        assert!(!rsa_pss_verify(
-            "SHA-256",
-            &dummy,
-            &[0x01, 0x00, 0x01],
-            &dummy,
-            b"hi",
-            (MAX_RSA_INT_SIG_BYTES as u32) + 1
-        )
-        .unwrap());
+        assert!(
+            rsa_pss_sign(
+                "SHA-256",
+                &dummy,
+                &[0x01, 0x00, 0x01],
+                &dummy,
+                &dummy,
+                &dummy,
+                b"hi",
+                (MAX_RSA_INT_SIG_BYTES as u32) + 1
+            )
+            .is_err()
+        );
+        assert!(
+            !rsa_pss_verify(
+                "SHA-256",
+                &dummy,
+                &[0x01, 0x00, 0x01],
+                &dummy,
+                b"hi",
+                (MAX_RSA_INT_SIG_BYTES as u32) + 1
+            )
+            .unwrap()
+        );
     }
 
     #[test]

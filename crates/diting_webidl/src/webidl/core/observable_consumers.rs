@@ -13,7 +13,7 @@ use super::v8_util::{
     as_arr, as_fn, as_obj, idx_f64, idx_i32, promise_reject as reject_promise, prop_obj, webidl_cb,
 };
 use crate::webidl::fetch::blob_form::{call_method, get_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 use crate::webidl::iframe::iframe_nav::active_incumbent_window;
 
 crate::webidl::core::v8_util::ext_refs!(pub(crate) EXTERNAL_REFS =>
@@ -103,20 +103,18 @@ webidl_cb!(fn cb_deferred_reject_reason(scope, args) {
 });
 
 webidl_cb!(fn cb_toarray_next(scope, args) {
-    if let Some(st) = as_arr(args.data()) {
-        if let Some(vals) = arr_arr(scope, st, 1) {
+    if let Some(st) = as_arr(args.data())
+        && let Some(vals) = arr_arr(scope, st, 1) {
             let len = vals.length();
             vals.set_index(scope, len, args.get(0));
         }
-    }
 });
 
 webidl_cb!(fn cb_toarray_complete(scope, args) {
-    if let Some(st) = as_arr(args.data()) {
-        if let (Some(pair), Some(vals)) = (arr_arr(scope, st, 0), arr_arr(scope, st, 1)) {
+    if let Some(st) = as_arr(args.data())
+        && let (Some(pair), Some(vals)) = (arr_arr(scope, st, 0), arr_arr(scope, st, 1)) {
             settle_deferred(scope, pair, 0, vals.into());
         }
-    }
 });
 
 webidl_cb!(fn cb_last_next(scope, args) {
@@ -127,8 +125,8 @@ webidl_cb!(fn cb_last_next(scope, args) {
 });
 
 webidl_cb!(fn cb_last_complete(scope, args) {
-    if let Some(st) = as_arr(args.data()) {
-        if let Some(pair) = arr_arr(scope, st, 0) {
+    if let Some(st) = as_arr(args.data())
+        && let Some(pair) = arr_arr(scope, st, 0) {
             if arr_bool(scope, st, 1) {
                 let v = st
                     .get_index(scope, 2)
@@ -139,7 +137,6 @@ webidl_cb!(fn cb_last_complete(scope, args) {
                 settle_deferred(scope, pair, 1, e);
             }
         }
-    }
 });
 
 webidl_cb!(fn cb_first_next(scope, args) {
@@ -154,12 +151,11 @@ webidl_cb!(fn cb_first_next(scope, args) {
 });
 
 webidl_cb!(fn cb_first_complete(scope, args) {
-    if let Some(st) = as_arr(args.data()) {
-        if let Some(pair) = arr_arr(scope, st, 0) {
+    if let Some(st) = as_arr(args.data())
+        && let Some(pair) = arr_arr(scope, st, 0) {
             let e = mk_range_err(scope, "No values in Observable");
             settle_deferred(scope, pair, 1, e);
         }
-    }
 });
 
 webidl_cb!(fn cb_foreach_next(scope, args) -> Option<()> {
@@ -186,12 +182,11 @@ webidl_cb!(fn cb_foreach_next(scope, args) -> Option<()> {
 });
 
 webidl_cb!(fn cb_foreach_complete(scope, args) {
-    if let Some(st) = as_arr(args.data()) {
-        if let Some(pair) = arr_arr(scope, st, 0) {
+    if let Some(st) = as_arr(args.data())
+        && let Some(pair) = arr_arr(scope, st, 0) {
             let undef: Local<v8::Value> = v8::undefined(scope).into();
             settle_deferred(scope, pair, 0, undef);
         }
-    }
 });
 
 webidl_cb!(fn cb_pred_next(scope, args) -> Option<()> {
@@ -318,13 +313,12 @@ webidl_cb!(fn cb_consumer_simple(scope, global, args, mut rv) -> Option<()> {
             return None;
         }
     };
-    if let Some(sig) = sig_opt {
-        if is_signal_aborted(scope, sig) {
+    if let Some(sig) = sig_opt
+        && is_signal_aborted(scope, sig) {
             let reason = signal_reason(scope, sig);
             rv_opt(&mut rv, reject_promise(scope, global, reason));
             return None;
         }
-    }
     let (prom, pair) = new_deferred(scope, global)?;
     let inc = active_incumbent_window(scope, global);
     let ef = mk_cb(scope, cb_deferred_reject, 1, Some(pair.into()));
@@ -358,11 +352,10 @@ webidl_cb!(fn cb_consumer_simple(scope, global, args, mut rv) -> Option<()> {
         };
         let io = make_internal_observer(scope, nf, ef, cf, inc);
         subscribe_internal(scope, global, src_st, io, sig_opt);
-        if let Some(osig) = sig_opt {
-            if let Some(ab) = mk_cb(scope, cb_deferred_reject_reason, 1, Some(pair.into())) {
+        if let Some(osig) = sig_opt
+            && let Some(ab) = mk_cb(scope, cb_deferred_reject_reason, 1, Some(pair.into())) {
                 let _ = add_abort_algo(scope, osig, ab);
             }
-        }
     }
     rv.set(prom);
 });
@@ -396,13 +389,12 @@ webidl_cb!(fn cb_consumer_foreach(scope, global, args, mut rv) -> Option<()> {
             return None;
         }
     };
-    if let Some(sig) = sig_opt {
-        if is_signal_aborted(scope, sig) {
+    if let Some(sig) = sig_opt
+        && is_signal_aborted(scope, sig) {
             let reason = signal_reason(scope, sig);
             rv_opt(&mut rv, reject_promise(scope, global, reason));
             return None;
         }
-    }
     let (Some((prom, pair)), Some(ac)) = (
         new_deferred(scope, global),
         new_abort_controller(scope, global),
@@ -464,13 +456,12 @@ webidl_cb!(fn cb_consumer_pred(scope, global, args, mut rv) -> Option<()> {
             return None;
         }
     };
-    if let Some(sig) = sig_opt {
-        if is_signal_aborted(scope, sig) {
+    if let Some(sig) = sig_opt
+        && is_signal_aborted(scope, sig) {
             let reason = signal_reason(scope, sig);
             rv_opt(&mut rv, reject_promise(scope, global, reason));
             return None;
         }
-    }
     let (Some((prom, pair)), Some(ac)) = (
         new_deferred(scope, global),
         new_abort_controller(scope, global),
@@ -528,13 +519,12 @@ webidl_cb!(fn cb_consumer_reduce(scope, global, args, mut rv) -> Option<()> {
             return None;
         }
     };
-    if let Some(sig) = sig_opt {
-        if is_signal_aborted(scope, sig) {
+    if let Some(sig) = sig_opt
+        && is_signal_aborted(scope, sig) {
             let reason = signal_reason(scope, sig);
             rv_opt(&mut rv, reject_promise(scope, global, reason));
             return None;
         }
-    }
     let (Some((prom, pair)), Some(ac)) = (
         new_deferred(scope, global),
         new_abort_controller(scope, global),

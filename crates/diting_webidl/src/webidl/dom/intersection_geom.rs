@@ -197,10 +197,12 @@ pub(crate) fn implicit_root_viewport(
 ) -> (f64, f64) {
     if let Some(Some((vw, vh))) =
         crate::layout_host::with_layout_host(scope, |h| h.implicit_root_viewport())
+        && vw.is_finite()
+        && vw > 0.0
+        && vh.is_finite()
+        && vh > 0.0
     {
-        if vw.is_finite() && vw > 0.0 && vh.is_finite() && vh > 0.0 {
-            return (vw, vh);
-        }
+        return (vw, vh);
     }
     let dk = v8::String::new(scope, "document").unwrap();
     let dek = v8::String::new(scope, "documentElement").unwrap();
@@ -326,10 +328,9 @@ pub(crate) fn flat_tree_parent<'s>(
     if let Some(slot) = node
         .get(scope, ask.into())
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        && !slot.strict_equals(node.into())
     {
-        if !slot.strict_equals(node.into()) {
-            return Some(slot);
-        }
+        return Some(slot);
     }
     let pnk = v8::String::new(scope, "parentNode").unwrap();
     let pn = node
@@ -360,10 +361,10 @@ pub(crate) fn is_target_in_active_document(
     scope: &mut v8::PinScope<'_, '_>,
     el: Local<'_, v8::Object>,
 ) -> bool {
-    if let Some(nid) = super::domcore_node::nid_i32(scope, el) {
-        if crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(nid)) == Some(true) {
-            return true;
-        }
+    if let Some(nid) = super::domcore_node::nid_i32(scope, el)
+        && crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(nid)) == Some(true)
+    {
+        return true;
     }
     let conn_k = v8::String::new(scope, "isConnected").unwrap();
     let is_conn = el
@@ -378,10 +379,10 @@ pub(crate) fn is_target_in_active_document(
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
     {
         let dvk = v8::String::new(scope, "defaultView").unwrap();
-        if let Some(dv) = doc.get(scope, dvk.into()) {
-            if dv.is_null() {
-                return false;
-            }
+        if let Some(dv) = doc.get(scope, dvk.into())
+            && dv.is_null()
+        {
+            return false;
         }
     }
     true
@@ -417,7 +418,7 @@ pub(crate) fn snap_margin_collapse(lo: f64, hi: f64) -> (f64, f64) {
 }
 
 pub(crate) use super::intersection_root::{
-    build_root_clip_context, RootClipContext, RootKind, TargetGeom,
+    RootClipContext, RootKind, TargetGeom, build_root_clip_context,
 };
 
 pub(crate) fn evaluate_target_intersection(
@@ -549,37 +550,35 @@ pub(crate) fn evaluate_target_intersection(
     let mut ix1 = (rx + rw).min(root_ctx.clip_x1);
     let mut iy1 = (ry + rh).min(root_ctx.clip_y1);
 
-    if let Some(ref cp_raw) = tstyle.clip_path {
-        if let Some((px0, py0, px1, py1)) =
+    if let Some(ref cp_raw) = tstyle.clip_path
+        && let Some((px0, py0, px1, py1)) =
             super::intersection_proj::parse_clip_path_bbox_for_el(scope, to, cp_raw, rx, ry, rw, rh)
-        {
-            ix0 = ix0.max(px0);
-            iy0 = iy0.max(py0);
-            ix1 = ix1.min(px1);
-            iy1 = iy1.min(py1);
-        }
+    {
+        ix0 = ix0.max(px0);
+        iy0 = iy0.max(py0);
+        ix1 = ix1.min(px1);
+        iy1 = iy1.min(py1);
     }
 
-    if !tstyle.pos_fixed || root_ctx.root_el.is_some() {
-        if let Some(first_anc) =
+    if (!tstyle.pos_fixed || root_ctx.root_el.is_some())
+        && let Some(first_anc) =
             super::intersection_root::containing_block_parent(scope, global, to)
-        {
-            match cache.eval_ancestor_chain_clip(
-                scope,
-                global,
-                first_anc,
-                root_ctx.root_el,
-                &root_ctx.scroll_margin,
-            ) {
-                None => {
-                    ix1 = ix0 - 1.0;
-                }
-                Some((ax0, ay0, ax1, ay1)) => {
-                    ix0 = ix0.max(ax0);
-                    iy0 = iy0.max(ay0);
-                    ix1 = ix1.min(ax1);
-                    iy1 = iy1.min(ay1);
-                }
+    {
+        match cache.eval_ancestor_chain_clip(
+            scope,
+            global,
+            first_anc,
+            root_ctx.root_el,
+            &root_ctx.scroll_margin,
+        ) {
+            None => {
+                ix1 = ix0 - 1.0;
+            }
+            Some((ax0, ay0, ax1, ay1)) => {
+                ix0 = ix0.max(ax0);
+                iy0 = iy0.max(ay0);
+                ix1 = ix1.min(ax1);
+                iy1 = iy1.min(ay1);
             }
         }
     }
@@ -784,20 +783,15 @@ pub(crate) fn accum_css_zoom(
         };
         if let Some(cs) = call_global(scope, global, "getComputedStyle", &[node.into()])
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            && let Ok(n) = cs_str(scope, cs, "zoom").trim().parse::<f64>()
+            && n.is_finite()
+            && n > 0.0
         {
-            if let Ok(n) = cs_str(scope, cs, "zoom").trim().parse::<f64>() {
-                if n.is_finite() && n > 0.0 {
-                    z *= n;
-                }
-            }
+            z *= n;
         }
         cur = flat_tree_parent(scope, node);
     }
-    if z.is_finite() && z > 0.0 {
-        z
-    } else {
-        1.0
-    }
+    if z.is_finite() && z > 0.0 { z } else { 1.0 }
 }
 
 pub(crate) fn query_local_geom_full(
@@ -1070,10 +1064,9 @@ fn mk_frozen_ro_size<'s>(
     }
     if let Some(obj_c) =
         get_prop(scope, global, "Object").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        && let Some(frozen) = call_method(scope, obj_c, "freeze", &[arr.into()])
     {
-        if let Some(frozen) = call_method(scope, obj_c, "freeze", &[arr.into()]) {
-            return frozen;
-        }
+        return frozen;
     }
     arr.into()
 }
@@ -1101,12 +1094,12 @@ pub(crate) fn is_resize_target_changed(
         "device-pixel-content-box" => format!("d:{}x{}", m.dp_inl, m.dp_blk),
         _ => format!("c:{:.4}x{:.4}", m.c_inl, m.c_blk),
     };
-    if let Some(map) = sent.and_then(as_map) {
-        if let Some(prev) = map.get(scope, target.into()) {
-            if prev.is_string() && prev.to_rust_string_lossy(scope) == key {
-                return false;
-            }
-        }
+    if let Some(map) = sent.and_then(as_map)
+        && let Some(prev) = map.get(scope, target.into())
+        && prev.is_string()
+        && prev.to_rust_string_lossy(scope) == key
+    {
+        return false;
     }
     true
 }
@@ -1133,10 +1126,11 @@ pub(crate) fn build_resize_entry<'s>(
         _ => format!("c:{:.4}x{:.4}", m.c_inl, m.c_blk),
     };
     if let Some(map) = sent.and_then(as_map) {
-        if let Some(prev) = map.get(scope, target.into()) {
-            if prev.is_string() && prev.to_rust_string_lossy(scope) == key {
-                return None;
-            }
+        if let Some(prev) = map.get(scope, target.into())
+            && prev.is_string()
+            && prev.to_rust_string_lossy(scope) == key
+        {
+            return None;
         }
         let ks = v8_str(scope, &key);
         let _ = map.set(scope, target.into(), ks.into());
@@ -1270,16 +1264,16 @@ pub(crate) fn expand_for_filter_css(
     }
     let (mut x0, mut y0, mut x1, mut y1) = base;
     let mut changed = false;
-    if let Some(args) = super::intersection_proj::extract_fn_args(filter_raw, "blur") {
-        if let Some(r) = super::intersection_proj::parse_len_pct(args, 0.0) {
-            let pad = (r.abs() * 3.0).max(0.0);
-            if pad > 0.0 {
-                x0 -= pad;
-                y0 -= pad;
-                x1 += pad;
-                y1 += pad;
-                changed = true;
-            }
+    if let Some(args) = super::intersection_proj::extract_fn_args(filter_raw, "blur")
+        && let Some(r) = super::intersection_proj::parse_len_pct(args, 0.0)
+    {
+        let pad = (r.abs() * 3.0).max(0.0);
+        if pad > 0.0 {
+            x0 -= pad;
+            y0 -= pad;
+            x1 += pad;
+            y1 += pad;
+            changed = true;
         }
     }
     if let Some(args) = super::intersection_proj::extract_fn_args(filter_raw, "drop-shadow") {

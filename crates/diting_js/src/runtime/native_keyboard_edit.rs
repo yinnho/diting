@@ -227,21 +227,21 @@ pub(super) fn handle_text_control_caret_key(
     } else {
         None
     };
-    if let Some(nsl) = want_sl {
-        if (nsl - sl).abs() > 0.5 {
-            let nsl_v = v8::Number::new(scope, nsl);
-            set_prop(scope, active, "scrollLeft", nsl_v.into());
-            if num_p(scope, active, "scrollLeft") == sl {
-                if let Some(ctor) = get_fn(scope, global, "Event") {
-                    let init = v8::Object::new(scope);
-                    let fv = v8::Boolean::new(scope, false);
-                    set_prop(scope, init, "bubbles", fv.into());
-                    let sn = s_val(scope, "scroll");
-                    if let Some(ev) = ctor.new_instance(scope, &[sn.into(), init.into()]) {
-                        let ev = mark_trusted(scope, global, ev);
-                        let _ = dispatch_native_event(scope, global, active, ev);
-                    }
-                }
+    if let Some(nsl) = want_sl
+        && (nsl - sl).abs() > 0.5
+    {
+        let nsl_v = v8::Number::new(scope, nsl);
+        set_prop(scope, active, "scrollLeft", nsl_v.into());
+        if num_p(scope, active, "scrollLeft") == sl
+            && let Some(ctor) = get_fn(scope, global, "Event")
+        {
+            let init = v8::Object::new(scope);
+            let fv = v8::Boolean::new(scope, false);
+            set_prop(scope, init, "bubbles", fv.into());
+            let sn = s_val(scope, "scroll");
+            if let Some(ev) = ctor.new_instance(scope, &[sn.into(), init.into()]) {
+                let ev = mark_trusted(scope, global, ev);
+                let _ = dispatch_native_event(scope, global, active, ev);
             }
         }
     }
@@ -574,23 +574,22 @@ pub(super) fn handle_contenteditable_delete(
         }
     }
 
-    if mutated {
-        if let Some(in_ctor) = get_native_ctor(scope, global, "InputEvent")
+    if mutated
+        && let Some(in_ctor) = get_native_ctor(scope, global, "InputEvent")
             .or_else(|| get_native_ctor(scope, global, "Event"))
-        {
-            let kv = s_val(scope, "input");
-            let init = v8::Object::new(scope);
-            let tv = v8::Boolean::new(scope, true);
-            let fv = v8::Boolean::new(scope, false);
-            let itv = s_val(scope, input_type);
-            set_prop(scope, init, "bubbles", tv.into());
-            set_prop(scope, init, "cancelable", fv.into());
-            set_prop(scope, init, "composed", tv.into());
-            set_prop(scope, init, "inputType", itv.into());
-            if let Some(ev) = in_ctor.new_instance(scope, &[kv.into(), init.into()]) {
-                let ev = mark_trusted(scope, global, ev);
-                let _ = dispatch_native_event(scope, global, el, ev);
-            }
+    {
+        let kv = s_val(scope, "input");
+        let init = v8::Object::new(scope);
+        let tv = v8::Boolean::new(scope, true);
+        let fv = v8::Boolean::new(scope, false);
+        let itv = s_val(scope, input_type);
+        set_prop(scope, init, "bubbles", tv.into());
+        set_prop(scope, init, "cancelable", fv.into());
+        set_prop(scope, init, "composed", tv.into());
+        set_prop(scope, init, "inputType", itv.into());
+        if let Some(ev) = in_ctor.new_instance(scope, &[kv.into(), init.into()]) {
+            let ev = mark_trusted(scope, global, ev);
+            let _ = dispatch_native_event(scope, global, el, ev);
         }
     }
     mutated

@@ -208,14 +208,13 @@ webidl_cb!(pub(crate) fn cb_node_lookup_ns_uri(scope, args, mut rv) {
                 .filter(|v| v.is_string())
                 .and_then(|v| v.to_string(scope))
                 .is_some_and(|s| &s.to_rust_string_lossy(scope) == p);
-            if np_match {
-                if let Some(ns) =
+            if np_match
+                && let Some(ns) =
                     get_prop(scope, node, "namespaceURI").filter(|v| v.boolean_value(scope))
                 {
                     rv.set(ns);
                     return;
                 }
-            }
             let ak = v8_str(scope, &format!("xmlns:{p}"));
             if let Some(attr_v) =
                 call_method(scope, node, "getAttribute", &[ak.into()]).filter(|v| !v.is_null())
@@ -229,14 +228,13 @@ webidl_cb!(pub(crate) fn cb_node_lookup_ns_uri(scope, args, mut rv) {
             }
         } else {
             let p_is_null = get_prop(scope, node, "prefix").is_some_and(|v| v.is_null());
-            if p_is_null {
-                if let Some(ns) =
+            if p_is_null
+                && let Some(ns) =
                     get_prop(scope, node, "namespaceURI").filter(|v| v.boolean_value(scope))
                 {
                     rv.set(ns);
                     return;
                 }
-            }
             let ak = v8_str(scope, "xmlns");
             if let Some(def_ns) =
                 call_method(scope, node, "getAttribute", &[ak.into()]).filter(|v| !v.is_null())
@@ -288,14 +286,13 @@ webidl_cb!(pub(crate) fn cb_node_lookup_prefix(scope, args, mut rv) {
         if prop_i32(scope, node, "nodeType") != Some(1) {
             break;
         }
-        if get_prop(scope, node, "namespaceURI").is_some_and(|v| v.strict_equals(ns_v)) {
-            if let Some(p) =
+        if get_prop(scope, node, "namespaceURI").is_some_and(|v| v.strict_equals(ns_v))
+            && let Some(p) =
                 get_prop(scope, node, "prefix").filter(|v| v.is_string() && v.boolean_value(scope))
             {
                 rv.set(p);
                 return;
             }
-        }
         if let Some(attrs) = prop_obj(scope, node, "attributes") {
             for attr in collect_array_like(scope, attrs) {
                 let an = get_prop(scope, attr, "name")
@@ -312,12 +309,11 @@ webidl_cb!(pub(crate) fn cb_node_lookup_prefix(scope, args, mut rv) {
                         get_prop(scope, attr, "nodeValue").filter(|v| v.boolean_value(scope))
                     })
                     .unwrap_or_else(|| v8_str(scope, "").into());
-                if let Some(pfx) = an.strip_prefix("xmlns:") {
-                    if av.strict_equals(ns_v) {
+                if let Some(pfx) = an.strip_prefix("xmlns:")
+                    && av.strict_equals(ns_v) {
                         rv.set(v8_str(scope, pfx).into());
                         return;
                     }
-                }
             }
         }
         cur =

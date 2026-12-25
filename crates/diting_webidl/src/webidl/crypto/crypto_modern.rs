@@ -11,10 +11,10 @@ use v8::Local;
 
 use crate::webidl::core::v8_util::{prop_obj, set_prop_f64};
 use crate::webidl::crypto::crypto_keys::{
-    bytes_to_ab, bytes_to_b64url_str, call_op_raw, check_key_usages, check_usage_strings,
-    enforce_int_member, enforce_opt_ulong, is_shared_buf, key_material, key_raw_bytes, make_key,
-    require_base_key, require_buf_arg, require_buffer_member, sc_dom_err, sc_type_err, set_bool,
-    set_str, set_u8a, to_bytes_vec, OCTET, ULONG,
+    OCTET, ULONG, bytes_to_ab, bytes_to_b64url_str, call_op_raw, check_key_usages,
+    check_usage_strings, enforce_int_member, enforce_opt_ulong, is_shared_buf, key_material,
+    key_raw_bytes, make_key, require_base_key, require_buf_arg, require_buffer_member, sc_dom_err,
+    sc_type_err, set_bool, set_str, set_u8a, to_bytes_vec,
 };
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
 use crate::webidl::fetch::fetch_helpers::{read_bytes_from_val, vec_to_u8_array};

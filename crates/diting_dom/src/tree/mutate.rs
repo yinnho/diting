@@ -47,10 +47,10 @@ fn link_child_at_end(
         child.prev_sibling = old_last;
         child.next_sibling = None;
     }
-    if let Some(old_last_id) = old_last {
-        if let Some(Some(old_last_node)) = inner.nodes.get_mut(old_last_id.index()) {
-            old_last_node.next_sibling = Some(child_id);
-        }
+    if let Some(old_last_id) = old_last
+        && let Some(Some(old_last_node)) = inner.nodes.get_mut(old_last_id.index())
+    {
+        old_last_node.next_sibling = Some(child_id);
     }
     if let Some(Some(parent)) = inner.nodes.get_mut(parent_id.index()) {
         if parent.first_child.is_none() {
@@ -213,10 +213,10 @@ impl DomTree {
             node.prev_sibling = Some(new_sibling_id);
         }
 
-        if let Some(prev) = prev_id {
-            if let Some(Some(node)) = inner.nodes.get_mut(prev.index()) {
-                node.next_sibling = Some(new_sibling_id);
-            }
+        if let Some(prev) = prev_id
+            && let Some(Some(node)) = inner.nodes.get_mut(prev.index())
+        {
+            node.next_sibling = Some(new_sibling_id);
         }
         if let Some(Some(parent)) = inner.nodes.get_mut(parent_id.index()) {
             if prev_id.is_none() {
@@ -270,28 +270,28 @@ impl DomTree {
             };
         let detach_anc = parent_id.map(|pid| super::style_epoch::ancestor_info_inner(&inner, pid));
 
-        if let Some(prev) = prev_id {
-            if let Some(Some(node)) = inner.nodes.get_mut(prev.index()) {
-                node.next_sibling = next_id;
-            }
+        if let Some(prev) = prev_id
+            && let Some(Some(node)) = inner.nodes.get_mut(prev.index())
+        {
+            node.next_sibling = next_id;
         }
 
-        if let Some(next) = next_id {
-            if let Some(Some(node)) = inner.nodes.get_mut(next.index()) {
-                node.prev_sibling = prev_id;
-            }
+        if let Some(next) = next_id
+            && let Some(Some(node)) = inner.nodes.get_mut(next.index())
+        {
+            node.prev_sibling = prev_id;
         }
 
-        if let Some(parent_id) = parent_id {
-            if let Some(Some(parent)) = inner.nodes.get_mut(parent_id.index()) {
-                if prev_id.is_none() {
-                    parent.first_child = next_id;
-                }
-                if next_id.is_none() {
-                    parent.last_child = prev_id;
-                }
-                parent.child_count = parent.child_count.saturating_sub(1);
+        if let Some(parent_id) = parent_id
+            && let Some(Some(parent)) = inner.nodes.get_mut(parent_id.index())
+        {
+            if prev_id.is_none() {
+                parent.first_child = next_id;
             }
+            if next_id.is_none() {
+                parent.last_child = prev_id;
+            }
+            parent.child_count = parent.child_count.saturating_sub(1);
         }
 
         if let Some(Some(node)) = inner.nodes.get_mut(node_id.index()) {
@@ -317,10 +317,10 @@ impl DomTree {
                 let mut dead: Vec<(NodeId, NodeId)> = Vec::new();
                 let mut stack = vec![node_id];
                 while let Some(cur) = stack.pop() {
-                    if let Some(&form) = inner.parser_form_owners.get(&cur) {
-                        if Self::root_of_inner(&inner, form) != node_id {
-                            dead.push((cur, form));
-                        }
+                    if let Some(&form) = inner.parser_form_owners.get(&cur)
+                        && Self::root_of_inner(&inner, form) != node_id
+                    {
+                        dead.push((cur, form));
                     }
                     if let Some(ctrls) = inner.parser_form_by_form.get(&cur) {
                         for &ctrl in ctrls {
@@ -353,16 +353,16 @@ impl DomTree {
                     }
                 }
             }
-            if let Some(anc) = detach_anc {
-                if anc.connected {
-                    inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
-                    inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
-                    super::style_epoch::on_connected_subtree_detached(
-                        &mut inner,
-                        node_id,
-                        anc.inside_style,
-                    );
-                }
+            if let Some(anc) = detach_anc
+                && anc.connected
+            {
+                inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
+                inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
+                super::style_epoch::on_connected_subtree_detached(
+                    &mut inner,
+                    node_id,
+                    anc.inside_style,
+                );
             }
             if inner.match_cache.is_some() {
                 if super::state::state_anchor_within(&inner, node_id) {
@@ -386,16 +386,16 @@ impl DomTree {
             let descendants = self.descendants(node_id);
             let inner = self.inner.borrow();
             let mut ids: Vec<(NodeId, String)> = Vec::new();
-            if let Some(Some(node)) = inner.nodes.get(node_id.index()) {
-                if let Some(id_val) = node.get_attribute_ns("", "id") {
-                    ids.push((node_id, id_val.to_string()));
-                }
+            if let Some(Some(node)) = inner.nodes.get(node_id.index())
+                && let Some(id_val) = node.get_attribute_ns("", "id")
+            {
+                ids.push((node_id, id_val.to_string()));
             }
             for desc_id in &descendants {
-                if let Some(Some(node)) = inner.nodes.get(desc_id.index()) {
-                    if let Some(id_val) = node.get_attribute_ns("", "id") {
-                        ids.push((*desc_id, id_val.to_string()));
-                    }
+                if let Some(Some(node)) = inner.nodes.get(desc_id.index())
+                    && let Some(id_val) = node.get_attribute_ns("", "id")
+                {
+                    ids.push((*desc_id, id_val.to_string()));
                 }
             }
             ids
@@ -491,10 +491,10 @@ impl DomTree {
 
         let mut ids_to_remove: Vec<(NodeId, String)> = Vec::new();
         for &id in &nodes_to_remove {
-            if let Some(Some(node)) = inner.nodes.get(id.index()) {
-                if let Some(id_val) = node.get_attribute_ns("", "id") {
-                    ids_to_remove.push((id, id_val.to_string()));
-                }
+            if let Some(Some(node)) = inner.nodes.get(id.index())
+                && let Some(id_val) = node.get_attribute_ns("", "id")
+            {
+                ids_to_remove.push((id, id_val.to_string()));
             }
         }
 
@@ -529,10 +529,10 @@ impl DomTree {
                     } => *template_contents,
                     _ => None,
                 });
-            if let Some(contents_id) = owned_contents {
-                if inner.template_hosts_by_contents.get(&contents_id) == Some(&id) {
-                    inner.template_hosts_by_contents.remove(&contents_id);
-                }
+            if let Some(contents_id) = owned_contents
+                && inner.template_hosts_by_contents.get(&contents_id) == Some(&id)
+            {
+                inner.template_hosts_by_contents.remove(&contents_id);
             }
         }
 
@@ -584,12 +584,12 @@ impl DomTree {
                 inner.form_associated_elements.remove(&id);
                 inner.hidden_nonces.remove(&id);
                 if !inner.parser_form_owners.is_empty() {
-                    if let Some(form) = inner.parser_form_owners.remove(&id) {
-                        if let Some(vec) = inner.parser_form_by_form.get_mut(&form) {
-                            vec.retain(|&c| c != id);
-                            if vec.is_empty() {
-                                inner.parser_form_by_form.remove(&form);
-                            }
+                    if let Some(form) = inner.parser_form_owners.remove(&id)
+                        && let Some(vec) = inner.parser_form_by_form.get_mut(&form)
+                    {
+                        vec.retain(|&c| c != id);
+                        if vec.is_empty() {
+                            inner.parser_form_by_form.remove(&form);
                         }
                     }
                     if let Some(ctrls) = inner.parser_form_by_form.remove(&id) {
@@ -710,15 +710,15 @@ impl DomTree {
 
         // Unlink from old detached parent if reparenting.
         if let Some(op) = old_parent {
-            if let Some(prev) = old_prev {
-                if let Some(Some(n)) = inner.nodes.get_mut(prev.index()) {
-                    n.next_sibling = old_next;
-                }
+            if let Some(prev) = old_prev
+                && let Some(Some(n)) = inner.nodes.get_mut(prev.index())
+            {
+                n.next_sibling = old_next;
             }
-            if let Some(next) = old_next {
-                if let Some(Some(n)) = inner.nodes.get_mut(next.index()) {
-                    n.prev_sibling = old_prev;
-                }
+            if let Some(next) = old_next
+                && let Some(Some(n)) = inner.nodes.get_mut(next.index())
+            {
+                n.prev_sibling = old_prev;
             }
             if let Some(Some(opn)) = inner.nodes.get_mut(op.index()) {
                 if old_prev.is_none() {
@@ -797,10 +797,10 @@ impl DomTree {
         }
 
         // Link `old_last <-> first_k` and update `parent_id` endpoints + count.
-        if let Some(ol) = old_last {
-            if let Some(Some(ol_node)) = inner.nodes.get_mut(ol.index()) {
-                ol_node.next_sibling = Some(first_k);
-            }
+        if let Some(ol) = old_last
+            && let Some(Some(ol_node)) = inner.nodes.get_mut(ol.index())
+        {
+            ol_node.next_sibling = Some(first_k);
         }
         if let Some(Some(fk_node)) = inner.nodes.get_mut(first_k.index()) {
             fk_node.prev_sibling = old_last;
@@ -948,11 +948,11 @@ impl DomTree {
                 return None;
             }
             if !text.is_empty() && !is_live(first_cid.raw() as i32) {
-                if let Some(Some(n)) = inner.nodes.get_mut(first_cid.index()) {
-                    if let super::NodeData::Text { contents } = &mut n.data {
-                        contents.clear();
-                        contents.push_str(text);
-                    }
+                if let Some(Some(n)) = inner.nodes.get_mut(first_cid.index())
+                    && let super::NodeData::Text { contents } = &mut n.data
+                {
+                    contents.clear();
+                    contents.push_str(text);
                 }
                 if connected {
                     inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);

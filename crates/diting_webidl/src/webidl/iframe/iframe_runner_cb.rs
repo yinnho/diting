@@ -56,8 +56,8 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
         let win = prop_obj(scope, el, "_iframeWin");
         let (Some(doc), Some(win)) = (doc, win) else {
             let mut scheduled = false;
-            if let Some(pctor) = prop_obj(scope, global, "Promise") {
-                if let Some(p) = call_method(scope, pctor, "resolve", &[]).and_then(as_obj) {
+            if let Some(pctor) = prop_obj(scope, global, "Promise")
+                && let Some(p) = call_method(scope, pctor, "resolve", &[]).and_then(as_obj) {
                     let fctx = v8::Array::new(scope, 4);
                     let k0 = v8::Integer::new(scope, 0);
                     fctx.set_index(scope, 0, k0.into());
@@ -67,7 +67,6 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
                     let f = mk_fn(scope, cb_run_srcdoc_cb, "", 0, fctx.into());
                     scheduled = call_method(scope, p, "then", &[f.into()]).is_some();
                 }
-            }
             if !scheduled {
                 end_srcdoc_inflight(scope, global, Some(guard));
             }
@@ -203,11 +202,10 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
         sctx.set_index(scope, 1, rctx.into());
         let step_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 0, sctx.into());
         let mut scheduled = false;
-        if let Some(pctor) = prop_obj(scope, global, "Promise") {
-            if let Some(p) = call_method(scope, pctor, "resolve", &[]).and_then(as_obj) {
+        if let Some(pctor) = prop_obj(scope, global, "Promise")
+            && let Some(p) = call_method(scope, pctor, "resolve", &[]).and_then(as_obj) {
                 scheduled = call_method(scope, p, "then", &[step_fn.into()]).is_some();
             }
-        }
         if !scheduled {
             end_srcdoc_inflight(scope, global, Some(guard));
         }
@@ -260,8 +258,7 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
                     crate::webidl::worker::service_worker_fetch::sw_entry_for_element_or_incumbent(
                         scope, global, None,
                     )
-                {
-                    if let Some(sw_p) =
+                    && let Some(sw_p) =
                         crate::webidl::worker::service_worker_fetch::try_dispatch_sw_for_op_fetch(
                             scope, global, sw_entry, &abs_s, "GET", &mode_s, "script", false,
                             false, &cid,
@@ -270,7 +267,6 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
                         rv.set(sw_p);
                         return None;
                     }
-                }
                 if let Some(res) = call_method(
                     scope,
                     ops,
@@ -428,8 +424,8 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
         4 => {
             let rctx = idx_arr(scope, ctx, 1)?;
             let s_el = idx_obj(scope, ctx, 2)?;
-            if let (Some(el), Some(seq)) = (idx_obj(scope, rctx, 2), rctx.get_index(scope, 3)) {
-                if is_seq_live(scope, el, seq)
+            if let (Some(el), Some(seq)) = (idx_obj(scope, rctx, 2), rctx.get_index(scope, 3))
+                && is_seq_live(scope, el, seq)
                     && !isc::is_script_moved_from_prep_doc(scope, global, s_el, None)
                 {
                     if let Some(doc) = idx_obj(scope, rctx, 4) {
@@ -456,19 +452,16 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
                         dispatch_script_event(scope, global, s_el, "error");
                     }
                 }
-            }
         }
         // 8: iframe `<script type="module">` settled successfully -> fire 'load'
         8 => {
             let fire_load = idx_bool(scope, ctx, 3);
             let doc = idx_obj(scope, ctx, 2);
-            if fire_load {
-                if let Some(s) = idx_obj(scope, ctx, 1) {
-                    if !isc::is_script_moved_from_prep_doc(scope, global, s, doc) {
+            if fire_load
+                && let Some(s) = idx_obj(scope, ctx, 1)
+                    && !isc::is_script_moved_from_prep_doc(scope, global, s, doc) {
                         dispatch_script_event(scope, global, s, "load");
                     }
-                }
-            }
         }
         // 9: iframe `<script type="module">` rejected -> report uncaught error on iframe window
         9 => {
@@ -492,11 +485,10 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
             if let Some(w) = win {
                 isc::report_iframe_uncaught_error(scope, global, w, err);
             }
-            if fire_load {
-                if let Some(s) = s_el {
+            if fire_load
+                && let Some(s) = s_el {
                     dispatch_script_event(scope, global, s, "load");
                 }
-            }
         }
         // 10/11: dynamic iframe `<script src>` fetch resolved / failed
         10 | 11 => {
@@ -531,8 +523,8 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
                 idx_obj(scope, ctx, 1),
                 idx_obj(scope, ctx, 2),
                 ctx.get_index(scope, 3),
-            ) {
-                if is_seq_live(scope, el, seq) {
+            )
+                && is_seq_live(scope, el, seq) {
                     let target = idx_str_lossy(scope, ctx, 4).unwrap_or_default();
                     if !target.is_empty() {
                         super::iframe_nav::frame_loc_navigate(
@@ -544,12 +536,11 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
                         );
                     }
                 }
-            }
         }
         // 14: iframe subresource load barrier safety timeout
         14 => {
-            if let Some(bctx) = idx_arr(scope, ctx, 1) {
-                if !idx_bool(scope, bctx, 2) {
+            if let Some(bctx) = idx_arr(scope, ctx, 1)
+                && !idx_bool(scope, bctx, 2) {
                     bctx.set_index(scope, 2, v8::Boolean::new(scope, true).into());
                     let guard = idx_arr(scope, bctx, 5);
                     if let (Some(el), Some(seq)) =
@@ -560,7 +551,6 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
                         end_srcdoc_inflight(scope, global, guard);
                     }
                 }
-            }
         }
         _ => {}
     }

@@ -130,10 +130,9 @@ pub fn select_profile() -> &'static BrowserProfile {
         .as_deref()
         .map(str::trim)
         .and_then(|s| s.parse::<usize>().ok())
+        && idx < PROFILES.len()
     {
-        if idx < PROFILES.len() {
-            return &PROFILES[idx];
-        }
+        return &PROFILES[idx];
     }
     if env_enabled("DITING_ROTATE_PROFILE") {
         return random_profile();

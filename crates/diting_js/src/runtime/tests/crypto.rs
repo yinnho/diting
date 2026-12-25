@@ -436,7 +436,9 @@ async fn test_webcrypto_ecdsa_roundtrips() {
     let value = result.value.take().unwrap();
     assert_eq!(
         value[0],
-        serde_json::json!(["public", "ECDSA", "P-256", "verify", true, "private", "sign"])
+        serde_json::json!([
+            "public", "ECDSA", "P-256", "verify", true, "private", "sign"
+        ])
     );
     assert_eq!(value[1], 64, "P-256 P1363 signature must be 64 bytes");
     assert_eq!(value[2], true, "generated key verifies its own signature");

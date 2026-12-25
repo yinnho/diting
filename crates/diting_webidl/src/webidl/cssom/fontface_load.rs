@@ -1,7 +1,7 @@
 //! Native `FontFace` async loader and `FontFaceSet` sync helpers (replaces
 //! `FONT_HELPERS_JS` `v8::Script::compile` in `fontface_api.rs`).
 
-use super::fontface_api::{call_font_validate, PRIV_FF_ST};
+use super::fontface_api::{PRIV_FF_ST, call_font_validate};
 use crate::webidl::core::convert::new_dom_exception;
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, as_set, idx_arr, idx_i32, idx_obj, idx_str_lossy, idx_u32, istr,
@@ -149,13 +149,13 @@ pub(crate) fn sync_ffs_native(scope: &mut v8::PinScope<'_, '_>, ffs_st: Local<'_
 
 pub(crate) fn sync_owners_native(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Object>) {
     v8::tc_scope!(let tc, scope);
-    if let Some(owners_v) = get_prop(tc, st, "owners") {
-        if let Some(set) = as_set(owners_v) {
-            let arr = set.as_array(tc);
-            for i in 0..arr.length() {
-                if let Some(ffs_st) = idx_obj(tc, arr, i) {
-                    sync_ffs_native(tc, ffs_st);
-                }
+    if let Some(owners_v) = get_prop(tc, st, "owners")
+        && let Some(set) = as_set(owners_v)
+    {
+        let arr = set.as_array(tc);
+        for i in 0..arr.length() {
+            if let Some(ffs_st) = idx_obj(tc, arr, i) {
+                sync_ffs_native(tc, ffs_st);
             }
         }
     }
@@ -344,12 +344,12 @@ pub(super) fn check_font_face_csp(
     st: Local<'_, v8::Object>,
     font_url: &str,
 ) -> bool {
-    if let Some(doc) = font_owner_doc(scope, global, st) {
-        if prop_obj(scope, doc, "_iframeEl").is_some() {
-            return crate::webidl::security::csp_report::check_iframe_subresource_csp(
-                scope, global, doc, None, "font", font_url,
-            );
-        }
+    if let Some(doc) = font_owner_doc(scope, global, st)
+        && prop_obj(scope, doc, "_iframeEl").is_some()
+    {
+        return crate::webidl::security::csp_report::check_iframe_subresource_csp(
+            scope, global, doc, None, "font", font_url,
+        );
     }
     let Some(ops) = prop_obj(scope, global, "_OPS") else {
         return true;
@@ -378,20 +378,15 @@ fn start_fallback_fetch(
         crate::webidl::worker::service_worker_fetch::sw_entry_for_element_or_incumbent(
             scope, global, None,
         )
-    {
-        if let Some(sw_pr) =
+        && let Some(sw_pr) =
             crate::webidl::worker::service_worker_fetch::try_dispatch_sw_for_op_fetch(
                 scope, global, sw_entry, resolved, "GET", "cors", "font", false, false, &cid,
             )
             .and_then(|v| Local::<v8::Promise>::try_from(v).ok())
-        {
-            if let (Some(ok_cb), Some(err_cb)) =
-                (mk_step_cb(scope, ast, 4), mk_step_cb(scope, ast, 5))
-            {
-                let _ = sw_pr.then2(scope, ok_cb, err_cb);
-                return;
-            }
-        }
+        && let (Some(ok_cb), Some(err_cb)) = (mk_step_cb(scope, ast, 4), mk_step_cb(scope, ast, 5))
+    {
+        let _ = sw_pr.then2(scope, ok_cb, err_cb);
+        return;
     }
     let has_ops = prop_obj(scope, global, "_OPS")
         .and_then(|o| prop_fn(scope, o, "op_fetch_url"))
@@ -665,8 +660,8 @@ webidl_cb!(fn cb_ff_async_step(scope, global, args) -> Option<()> {
                 .filter(|&s| s > 0.0)
                 .unwrap_or(200.0);
             let sw_hdrs = v8::Object::new(scope);
-            if let Some(hdrs_obj) = sw_resp.and_then(|r| prop_obj(scope, r, "headers")) {
-                if let Some(collector) =
+            if let Some(hdrs_obj) = sw_resp.and_then(|r| prop_obj(scope, r, "headers"))
+                && let Some(collector) =
                     make_native_fn(scope, cb_ff_hdr_collect, "", 2, Some(sw_hdrs.into()))
                 {
                     v8::tc_scope!(let tc, scope);
@@ -675,7 +670,6 @@ webidl_cb!(fn cb_ff_async_step(scope, global, args) -> Option<()> {
                         tc.reset();
                     }
                 }
-            }
             let meta = v8::Object::new(scope);
             let font_s = istr(scope, b"Font");
             let status_v = v8::Number::new(scope, status);
@@ -730,14 +724,12 @@ webidl_cb!(fn cb_ff_async_step(scope, global, args) -> Option<()> {
             let status = idx_obj(scope, ast, AST_SW_RESP)
                 .and_then(|r| prop_f64(scope, r, "status"))
                 .unwrap_or(0.0);
-            if (200.0..300.0).contains(&status) {
-                if let Some(b64) = idx_str_lossy(scope, ast, AST_SW_B64) {
-                    if call_font_validate(scope, global, face_id, &b64) {
+            if (200.0..300.0).contains(&status)
+                && let Some(b64) = idx_str_lossy(scope, ast, AST_SW_B64)
+                    && call_font_validate(scope, global, face_id, &b64) {
                         finish_loaded(scope, global, face, st);
                         return None;
                     }
-                }
-            }
             advance_source_loop(scope, global, ast, cur_idx + 1);
         }
         4 => {
@@ -757,17 +749,15 @@ webidl_cb!(fn cb_ff_async_step(scope, global, args) -> Option<()> {
             if let Some(parsed) = parsed_opt {
                 record_font_rt(scope, global, ast, st, &resolved, parsed.into());
                 let status = prop_f64(scope, parsed, "status").unwrap_or(0.0);
-                if (200.0..300.0).contains(&status) {
-                    if let Some(b64_v) = get_prop(scope, parsed, "bodyBase64") {
-                        if b64_v.is_string() {
+                if (200.0..300.0).contains(&status)
+                    && let Some(b64_v) = get_prop(scope, parsed, "bodyBase64")
+                        && b64_v.is_string() {
                             let b64 = b64_v.to_rust_string_lossy(scope);
                             if call_font_validate(scope, global, face_id, &b64) {
                                 finish_loaded(scope, global, face, st);
                                 return None;
                             }
                         }
-                    }
-                }
             } else {
                 let fail_o = v8::Object::new(scope);
                 let zv = v8::Integer::new(scope, 0);

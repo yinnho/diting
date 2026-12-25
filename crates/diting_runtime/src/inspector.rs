@@ -9,7 +9,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use v8::inspector::{
@@ -211,10 +211,10 @@ pub(crate) struct InspectorShared {
 }
 
 fn split_session_prefix(raw: &str) -> (&str, &str) {
-    if let Some(rest) = raw.strip_prefix("\x00S:") {
-        if let Some((sid, body)) = rest.split_once('\n') {
-            return (sid, body);
-        }
+    if let Some(rest) = raw.strip_prefix("\x00S:")
+        && let Some((sid, body)) = rest.split_once('\n')
+    {
+        return (sid, body);
     }
     ("default", raw)
 }
@@ -309,10 +309,10 @@ impl InspectorShared {
             return None;
         }
         let map_key = (context_group_id, session_key.to_string());
-        if let Ok(map) = self.sessions.lock() {
-            if let Some(sb) = map.get(&map_key) {
-                return Some((&*sb.0) as *const V8InspectorSession);
-            }
+        if let Ok(map) = self.sessions.lock()
+            && let Some(sb) = map.get(&map_key)
+        {
+            return Some((&*sb.0) as *const V8InspectorSession);
         }
         // SAFETY: `insp_ptr` points to the Box-allocated `V8Inspector` owned by
         // `InspectorBridge` on this isolate thread.

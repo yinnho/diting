@@ -563,11 +563,10 @@ fn schedule_smooth_scroll(
         .data(st.into())
         .constructor_behavior(v8::ConstructorBehavior::Throw)
         .build(scope)
+        && call_global(scope, global, "requestAnimationFrame", &[cb.into()]).is_none()
     {
-        if call_global(scope, global, "requestAnimationFrame", &[cb.into()]).is_none() {
-            let ms = v8::Integer::new(scope, 16);
-            let _ = call_global(scope, global, "setTimeout", &[cb.into(), ms.into()]);
-        }
+        let ms = v8::Integer::new(scope, 16);
+        let _ = call_global(scope, global, "setTimeout", &[cb.into(), ms.into()]);
     }
 }
 
@@ -655,11 +654,7 @@ webidl_cb!(pub(crate) fn cb_smooth_scroll_tick(scope, args) -> Option<()> {
 
 fn snap_near_int(v: f64) -> f64 {
     let r = v.round();
-    if (v - r).abs() <= 1e-3 {
-        r
-    } else {
-        v
-    }
+    if (v - r).abs() <= 1e-3 { r } else { v }
 }
 
 pub(crate) fn perform_scroll_to_coords_ex<'s>(
@@ -940,10 +935,10 @@ fn resolve_scroll_box_sides(
                     .unwrap_or_default()
             };
             let sh = gpv(sc, base);
-            if !sh.is_empty() {
-                if let Some(s4) = expand_4_sides(&sh) {
-                    *out = s4;
-                }
+            if !sh.is_empty()
+                && let Some(s4) = expand_4_sides(&sh)
+            {
+                *out = s4;
             }
             for i in 0..4 {
                 let v = gpv(sc, kebab_sides[i]);
@@ -989,12 +984,11 @@ fn resolve_scroll_box_sides(
                     v8::tc_scope!(let tc, scope);
                     call_method(tc, el, "matches", &[sel]).is_some_and(|v| v.boolean_value(tc))
                 };
-                if matched {
-                    if let Some(st) = get_prop(scope, rule, "style")
+                if matched
+                    && let Some(st) = get_prop(scope, rule, "style")
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        read_decl(scope, st, &mut vals);
-                    }
+                {
+                    read_decl(scope, st, &mut vals);
                 }
             }
         }
@@ -1387,17 +1381,16 @@ webidl_cb!(pub(crate) fn cb_el_scroll_into_view(scope, args, mut rv) {
         }
     }
 
-    if !scrolled_nearest && !is_iframe_doc_fast(scope, global, root) {
-        if let Some(trect) = rect_quad(scope, this) {
+    if !scrolled_nearest && !is_iframe_doc_fast(scope, global, root)
+        && let Some(trect) = rect_quad(scope, this) {
             crate::webidl::perf::screen_cdp::scroll_visual_viewport_to_rect(
                 scope, global, trect, &block, &inline,
             );
         }
-    }
 
-    if container == "all" && !scrolled_nearest {
-        if let Some(odoc) = owner_doc {
-            if let Some(trect) = rect_quad(scope, this) {
+    if container == "all" && !scrolled_nearest
+        && let Some(odoc) = owner_doc
+            && let Some(trect) = rect_quad(scope, this) {
                 cross_frame::propagate_scroll_into_view_to_parent(
                     scope,
                     global,
@@ -1412,8 +1405,6 @@ webidl_cb!(pub(crate) fn cb_el_scroll_into_view(scope, args, mut rv) {
                     &mut smooth_count,
                 );
             }
-        }
-    }
 
     crate::webidl::html::htmlelem_img_srcset::trigger_lazy_imgs_in_view(scope, global, this);
     if smooth_count == 0 {

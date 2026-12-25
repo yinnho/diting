@@ -200,10 +200,10 @@ fn vf_reject<'s>(
     global: Local<'_, v8::Object>,
     err: Local<'s, v8::Value>,
 ) -> Local<'s, v8::Value> {
-    if let Some(pctor) = prop_obj(scope, global, "Promise") {
-        if let Some(p) = call_method(scope, pctor, "reject", &[err]) {
-            return p;
-        }
+    if let Some(pctor) = prop_obj(scope, global, "Promise")
+        && let Some(p) = call_method(scope, pctor, "reject", &[err])
+    {
+        return p;
     }
     err
 }
@@ -679,8 +679,7 @@ webidl_cb!(fn cb_vf_ctor(scope, args, mut rv) {
             let s2d = v8_str(scope, "2d");
             if let Some(ctx) =
                 call_method(scope, img_obj, "getContext", &[s2d.into()]).and_then(as_obj)
-            {
-                if get_prop(scope, ctx, "getImageData").is_some_and(|v| v.is_function()) {
+                && get_prop(scope, ctx, "getImageData").is_some_and(|v| v.is_function()) {
                     let z = v8::Integer::new(scope, 0);
                     let wc = v8::Integer::new_from_unsigned(scope, cw);
                     let hc = v8::Integer::new_from_unsigned(scope, ch);
@@ -691,9 +690,8 @@ webidl_cb!(fn cb_vf_ctor(scope, args, mut rv) {
                         &[z.into(), z.into(), wc.into(), hc.into()],
                     )
                     .and_then(as_obj)
-                    {
-                        if let Some(d_val) = get_prop(scope, idata, "data") {
-                            if let Some(rgba) = vf_view_bytes(d_val) {
+                        && let Some(d_val) = get_prop(scope, idata, "data")
+                            && let Some(rgba) = vf_view_bytes(d_val) {
                                 let px = ((cw as usize) * (ch as usize)).min(rgba.len() / 4);
                                 for i in 0..px {
                                     bgra[i * 4] = rgba[i * 4 + 2];
@@ -702,10 +700,7 @@ webidl_cb!(fn cb_vf_ctor(scope, args, mut rv) {
                                     bgra[i * 4 + 3] = rgba[i * 4 + 3];
                                 }
                             }
-                        }
-                    }
                 }
-            }
         }
         bytes = vf_make_u8(scope, &bgra);
     }
@@ -713,8 +708,7 @@ webidl_cb!(fn cb_vf_ctor(scope, args, mut rv) {
     if let Some(rv_val) = opts
         .and_then(|o| get_prop(scope, o, "rotation"))
         .filter(|v| !v.is_undefined())
-    {
-        if let Some(n) = rv_val.to_number(scope).map(|x| x.value().trunc()) {
+        && let Some(n) = rv_val.to_number(scope).map(|x| x.value().trunc()) {
             let mut best = 0i32;
             for k in [0i32, 90, 180, 270] {
                 if (k as f64 - n).abs() <= (best as f64 - n).abs() {
@@ -723,7 +717,6 @@ webidl_cb!(fn cb_vf_ctor(scope, args, mut rv) {
             }
             rot = best;
         }
-    }
     if let Some(fv) = opts
         .and_then(|o| get_prop(scope, o, "flip"))
         .filter(|v| !v.is_undefined())
@@ -1043,8 +1036,8 @@ webidl_cb!(fn cb_vf_method(scope, args, mut rv) -> Option<()> {
             } else if let Ok(sab) = Local::<v8::SharedArrayBuffer>::try_from(dst) {
                 (sab.byte_length(), dst, 0usize)
             } else if let Ok(v) = Local::<v8::ArrayBufferView>::try_from(dst) {
-                if let Some(ab) = v.buffer(scope) {
-                    if ab.was_detached() {
+                if let Some(ab) = v.buffer(scope)
+                    && ab.was_detached() {
                         let msg = v8_str(
                             scope,
                             "Failed to execute 'copyTo' on 'VideoFrame': Cannot copy to a detached ArrayBuffer.",
@@ -1053,7 +1046,6 @@ webidl_cb!(fn cb_vf_method(scope, args, mut rv) -> Option<()> {
                         rv.set(vf_reject(scope, global, err));
                         return None;
                     }
-                }
                 let bv = as_obj(dst)
                     .and_then(|o| get_prop(scope, o, "buffer"))
                     .unwrap_or(dst);
@@ -1105,8 +1097,8 @@ webidl_cb!(fn cb_vf_method(scope, args, mut rv) -> Option<()> {
                 item.set_index(scope, 2, vn.into());
                 parr.set_index(scope, i as u32, item.into());
             }
-            if let Some(pctor) = prop_obj(scope, global, "Promise") {
-                if let Some(pr) = call_method(scope, pctor, "resolve", &[]).and_then(as_obj) {
+            if let Some(pctor) = prop_obj(scope, global, "Promise")
+                && let Some(pr) = call_method(scope, pctor, "resolve", &[]).and_then(as_obj) {
                     let ctx = v8::Array::new(scope, 3);
                     ctx.set_index(scope, 0, out.into());
                     ctx.set_index(scope, 1, src);
@@ -1114,7 +1106,6 @@ webidl_cb!(fn cb_vf_method(scope, args, mut rv) -> Option<()> {
                     let cb = mk_fn(scope, cb_vf_copy_then, "", 0, ctx.into());
                     rv_opt(&mut rv, call_method(scope, pr, "then", &[cb.into()]));
                 }
-            }
         }
         // 4: close()
         4 => {

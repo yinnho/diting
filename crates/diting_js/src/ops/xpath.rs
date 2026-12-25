@@ -10,10 +10,10 @@ use std::collections::HashMap;
 use diting_dom::NodeId;
 use diting_ops::diting_op;
 use diting_runtime::state::OpState;
-use diting_xpath::{evaluate_parsed_snapshot_xpath, parse, NamespaceResolver, SnapshotValue};
+use diting_xpath::{NamespaceResolver, SnapshotValue, evaluate_parsed_snapshot_xpath, parse};
 
 use super::SharedState;
-use crate::xpath_eval::{build_snapshot, BackRef};
+use crate::xpath_eval::{BackRef, build_snapshot};
 
 /// Records every prefix the parser asks about, answering with a dummy
 /// namespace so parse completes; the real resolutions come back from JS.
@@ -163,8 +163,8 @@ fn validate_xpath_complexity(expr: &str) -> Result<(), &'static str> {
 }
 
 use diting_runtime::op_glue::{
-    v8_set_bool, v8_set_f64, v8_set_str, v8_set_u32, v8_set_val, v8_str_array, EncodeError,
-    ToV8Object,
+    EncodeError, ToV8Object, v8_set_bool, v8_set_f64, v8_set_str, v8_set_u32, v8_set_val,
+    v8_str_array,
 };
 
 pub(super) enum XPathPrefixesReply {

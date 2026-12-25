@@ -12,9 +12,9 @@ use crate::webidl::core::v8_util::{
 use v8::{self, FunctionCallbackArguments, Local};
 
 use super::streams_core::{
-    ctrl_close_impl, ctrl_enqueue_impl, ctrl_error_impl, illegal_ctor_throw,
+    PRIV_RS_AUX, ctrl_close_impl, ctrl_enqueue_impl, ctrl_error_impl, illegal_ctor_throw,
     init_reader_closed_resolver, mk_iter_res, rs_desired_size, rs_finalize_close, rs_from_aux,
-    rs_pull_if_needed, rs_rec, rs_rec_priv, PRIV_RS_AUX,
+    rs_pull_if_needed, rs_rec, rs_rec_priv,
 };
 use super::streams_qs::{
     construct_view, p_reject_native, p_to_promise, transfer_array_buffer,
@@ -191,15 +191,13 @@ fn deliver_detached_pull_into(
     {
         return;
     }
-    if let Some(pending) = idx_arr(scope, rec, 6) {
-        if pending.length() > 0 {
-            if let Some(w) =
-                crate::webidl::core::v8_util::arr_shift_own(scope, pending).and_then(as_arr)
-            {
-                settle_pending_read_ok(scope, w, chunk, false);
-                return;
-            }
-        }
+    if let Some(pending) = idx_arr(scope, rec, 6)
+        && pending.length() > 0
+        && let Some(w) =
+            crate::webidl::core::v8_util::arr_shift_own(scope, pending).and_then(as_arr)
+    {
+        settle_pending_read_ok(scope, w, chunk, false);
+        return;
     }
     if let Some(q) = idx_arr(scope, rec, 1) {
         let len = q.length();
@@ -247,10 +245,10 @@ fn commit_pull_into_descriptor(
 
     if reader_type == 1 {
         // autoAllocate descriptor for a default reader.
-        if bytes_filled > 0 {
-            if let Some(u8v) = v8::Uint8Array::new(scope, ab, byte_offset, bytes_filled) {
-                ctrl_enqueue_impl(scope, rec, u8v.into());
-            }
+        if bytes_filled > 0
+            && let Some(u8v) = v8::Uint8Array::new(scope, ab, byte_offset, bytes_filled)
+        {
+            ctrl_enqueue_impl(scope, rec, u8v.into());
         }
         return;
     }
@@ -278,22 +276,21 @@ fn commit_pull_into_descriptor(
         for (i, &b) in rem_bytes.iter().enumerate() {
             rbs[i].set(b);
         }
-        if let Some(rem_u8) = v8::Uint8Array::new(scope, rem_ab, 0, rem_len) {
-            if !try_fill_byob_from_enqueue(scope, global, rec, rem_u8.into()) {
-                if let Some(q) = idx_arr(scope, rec, 1) {
-                    let _ = call_method(scope, q.into(), "unshift", &[rem_u8.into()]);
-                    if let Some(qs) = idx_arr(scope, rec, 14) {
-                        let rsz = v8::Number::new(scope, rem_len as f64);
-                        let _ = call_method(scope, qs.into(), "unshift", &[rsz.into()]);
-                    }
-                    let cur = idx_f64(scope, rec, 15).unwrap_or(0.0);
-                    rec.set_index(
-                        scope,
-                        15,
-                        v8::Number::new(scope, cur + rem_len as f64).into(),
-                    );
-                }
+        if let Some(rem_u8) = v8::Uint8Array::new(scope, rem_ab, 0, rem_len)
+            && !try_fill_byob_from_enqueue(scope, global, rec, rem_u8.into())
+            && let Some(q) = idx_arr(scope, rec, 1)
+        {
+            let _ = call_method(scope, q.into(), "unshift", &[rem_u8.into()]);
+            if let Some(qs) = idx_arr(scope, rec, 14) {
+                let rsz = v8::Number::new(scope, rem_len as f64);
+                let _ = call_method(scope, qs.into(), "unshift", &[rsz.into()]);
             }
+            let cur = idx_f64(scope, rec, 15).unwrap_or(0.0);
+            rec.set_index(
+                scope,
+                15,
+                v8::Number::new(scope, cur + rem_len as f64).into(),
+            );
         }
     }
     let view_val = construct_view(
@@ -426,20 +423,20 @@ pub(crate) fn try_fill_byob_from_enqueue(
         for (i, &b) in rem.iter().enumerate() {
             rbs[i].set(b);
         }
-        if let Some(rem_u8) = v8::Uint8Array::new(scope, rem_ab, 0, rem.len()) {
-            if let Some(q) = idx_arr(scope, rec, 1) {
-                let len = q.length();
-                q.set_index(scope, len, rem_u8.into());
-                if let Some(qs) = idx_arr(scope, rec, 14) {
-                    qs.set_index(scope, len, v8::Number::new(scope, rem.len() as f64).into());
-                }
-                let cur_tot = idx_f64(scope, rec, 15).unwrap_or(0.0);
-                rec.set_index(
-                    scope,
-                    15,
-                    v8::Number::new(scope, cur_tot + rem.len() as f64).into(),
-                );
+        if let Some(rem_u8) = v8::Uint8Array::new(scope, rem_ab, 0, rem.len())
+            && let Some(q) = idx_arr(scope, rec, 1)
+        {
+            let len = q.length();
+            q.set_index(scope, len, rem_u8.into());
+            if let Some(qs) = idx_arr(scope, rec, 14) {
+                qs.set_index(scope, len, v8::Number::new(scope, rem.len() as f64).into());
             }
+            let cur_tot = idx_f64(scope, rec, 15).unwrap_or(0.0);
+            rec.set_index(
+                scope,
+                15,
+                v8::Number::new(scope, cur_tot + rem.len() as f64).into(),
+            );
         }
     }
     rs_pull_if_needed(scope, global, rec);
@@ -555,7 +552,10 @@ pub(crate) fn byob_reader_read<'s>(
         return p_reject_native(scope, v8::Exception::type_error(scope, msg)).map(Into::into);
     }
     let Some(ab) = view.buffer(scope) else {
-        let msg = v8_str(scope, "Failed to execute 'read' on 'ReadableStreamBYOBReader': view has no transferable ArrayBuffer");
+        let msg = v8_str(
+            scope,
+            "Failed to execute 'read' on 'ReadableStreamBYOBReader': view has no transferable ArrayBuffer",
+        );
         return p_reject_native(scope, v8::Exception::type_error(scope, msg)).map(Into::into);
     };
     if ab.was_detached() {
@@ -623,7 +623,10 @@ pub(crate) fn byob_reader_read<'s>(
                     Err(ex) => return p_reject_native(scope, ex).map(Into::into),
                 };
                 if !num.is_finite() || num < 0.0 || num > 9_007_199_254_740_991.0 {
-                    let msg = v8_str(scope, "Failed to execute 'read' on 'ReadableStreamBYOBReader': min is out of range");
+                    let msg = v8_str(
+                        scope,
+                        "Failed to execute 'read' on 'ReadableStreamBYOBReader': min is out of range",
+                    );
                     return p_reject_native(scope, v8::Exception::type_error(scope, msg))
                         .map(Into::into);
                 }

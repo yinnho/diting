@@ -323,16 +323,20 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn stealth_context_block_trackers_honors_env_release() {
         let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-        std::env::remove_var("DITING_BLOCK_TRACKERS");
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::remove_var("DITING_BLOCK_TRACKERS") };
         let ctx = BrowserContext::with_full_options("t".to_string(), None, true, None);
         assert!(
             ctx.http_client.block_trackers,
             "stealth default blocks trackers"
         );
 
-        std::env::set_var("DITING_BLOCK_TRACKERS", "0");
+        // SAFETY: serialized test-only process env mutation.
+
+        unsafe { std::env::set_var("DITING_BLOCK_TRACKERS", "0") };
         let ctx = BrowserContext::with_full_options("t".to_string(), None, true, None);
-        std::env::remove_var("DITING_BLOCK_TRACKERS");
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::remove_var("DITING_BLOCK_TRACKERS") };
         assert!(
             !ctx.http_client.block_trackers,
             "env=0 unwelds tracker blocking"

@@ -9,8 +9,8 @@
 use v8::Local;
 
 use super::event_target::{
-    current_incumbent, current_iso_world, flag, list, private, receiver, s, store, E_CAPTURE, E_CB,
-    E_ONCE, E_ON_PROP, E_PASSIVE, E_REMOVED, E_WORLD,
+    E_CAPTURE, E_CB, E_ON_PROP, E_ONCE, E_PASSIVE, E_REMOVED, E_WORLD, current_incumbent,
+    current_iso_world, flag, list, private, receiver, s, store,
 };
 
 pub(super) fn order_map<'a>(
@@ -66,19 +66,19 @@ pub(crate) fn sync_on_handler_listener<'a>(
             if let Some(e) = l
                 .get_index(scope, i)
                 .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                && flag(scope, e, E_ON_PROP)
+                && !flag(scope, e, E_REMOVED)
             {
-                if flag(scope, e, E_ON_PROP) && !flag(scope, e, E_REMOVED) {
-                    e.set_index(scope, E_CB, stored);
-                    e.set_index(scope, E_WORLD, world.into());
-                    return;
-                }
+                e.set_index(scope, E_CB, stored);
+                e.set_index(scope, E_WORLD, world.into());
+                return;
             }
         }
-        if let Some(om) = order_map(scope, target, true) {
-            if !om.has(scope, ty.into()).unwrap_or(false) {
-                let tv = v8::Boolean::new(scope, true);
-                let _ = om.set(scope, ty.into(), tv.into());
-            }
+        if let Some(om) = order_map(scope, target, true)
+            && !om.has(scope, ty.into()).unwrap_or(false)
+        {
+            let tv = v8::Boolean::new(scope, true);
+            let _ = om.set(scope, ty.into(), tv.into());
         }
         let f = v8::Boolean::new(scope, false);
         let t = v8::Boolean::new(scope, true);
@@ -112,13 +112,13 @@ pub(crate) fn sync_on_handler_listener<'a>(
             let Some(x) = l.get_index(scope, i) else {
                 continue;
             };
-            if let Ok(e) = Local::<v8::Array>::try_from(x) {
-                if flag(scope, e, E_ON_PROP) {
-                    let t = v8::Boolean::new(scope, true);
-                    e.set_index(scope, E_REMOVED, t.into());
-                    removed_any = true;
-                    continue;
-                }
+            if let Ok(e) = Local::<v8::Array>::try_from(x)
+                && flag(scope, e, E_ON_PROP)
+            {
+                let t = v8::Boolean::new(scope, true);
+                e.set_index(scope, E_REMOVED, t.into());
+                removed_any = true;
+                continue;
             }
             keep.set_index(scope, n, x);
             n += 1;
@@ -243,15 +243,12 @@ crate::webidl::core::v8_util::webidl_cb!(pub(super) fn get_listeners(scope, args
                 if is_internal_listener(scope, orig_cb) {
                     continue;
                 }
-                if let Ok(cb_obj) = Local::<v8::Object>::try_from(orig_cb) {
-                    if cb_obj.has_own_property(scope, k_unw.into()) == Some(true) {
-                        if let Some(inner) = cb_obj.get(scope, k_unw.into()) {
-                            if inner.is_object() {
+                if let Ok(cb_obj) = Local::<v8::Object>::try_from(orig_cb)
+                    && cb_obj.has_own_property(scope, k_unw.into()) == Some(true)
+                        && let Some(inner) = cb_obj.get(scope, k_unw.into())
+                            && inner.is_object() {
                                 orig_cb = inner;
                             }
-                        }
-                    }
-                }
                 if is_internal_listener(scope, orig_cb) {
                     continue;
                 }

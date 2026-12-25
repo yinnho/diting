@@ -59,12 +59,11 @@ fn frs_read_bytes<'s>(
         scope.throw_exception(te);
         return None;
     }
-    if let Some(bo) = as_obj(blob_val) {
-        if let Some(b) =
+    if let Some(bo) = as_obj(blob_val)
+        && let Some(b) =
             get_prop(scope, bo, "_bytes").and_then(|v| Local::<v8::Uint8Array>::try_from(v).ok())
-        {
-            return Some(b);
-        }
+    {
+        return Some(b);
     }
     let ab = v8::ArrayBuffer::new(scope, 0);
     v8::Uint8Array::new(scope, ab, 0, 0)
@@ -266,14 +265,13 @@ webidl_cb!(fn cb_worker_raf(scope, global, args, mut rv) -> Option<()> {
     let _ = pack.set_index(scope, 2, cb.into());
     let fire = mk_fn(scope, cb_worker_raf_fire, "", 0, pack.into());
     let ms16 = v8::Integer::new(scope, 16);
-    if let Some(tid) = st_fn.call(scope, surf.into(), &[fire.into(), ms16.into()]) {
-        if let Some(map) = st
+    if let Some(tid) = st_fn.call(scope, surf.into(), &[fire.into(), ms16.into()])
+        && let Some(map) = st
             .get_index(scope, 3)
             .and_then(|v| Local::<v8::Map>::try_from(v).ok())
         {
             let _ = map.set(scope, id_v.into(), tid);
         }
-    }
     rv.set(id_v.into());
 });
 
@@ -390,12 +388,11 @@ pub(crate) fn make_opaque_indexed_db<'s>(
     set_prop(scope, opaque_idb, "open", f_open.into());
     set_prop(scope, opaque_idb, "deleteDatabase", f_del.into());
     set_prop(scope, opaque_idb, "databases", f_dbs.into());
-    if let Some(oidb) = orig_idb {
-        if let Some(cmp) = prop_fn(scope, oidb, "cmp") {
-            if let Some(bound) = call_method(scope, cmp.into(), "bind", &[oidb.into()]) {
-                set_prop(scope, opaque_idb, "cmp", bound);
-            }
-        }
+    if let Some(oidb) = orig_idb
+        && let Some(cmp) = prop_fn(scope, oidb, "cmp")
+        && let Some(bound) = call_method(scope, cmp.into(), "bind", &[oidb.into()])
+    {
+        set_prop(scope, opaque_idb, "cmp", bound);
     }
     opaque_idb
 }
@@ -432,10 +429,10 @@ pub(crate) fn close_worker_owned_ports(
     let empty = v8::Array::new(scope, 0);
     set_prop(scope, owner, "_ownedPorts", empty.into());
     for i in 0..list.length() {
-        if let Some(p) = idx_obj(scope, list, i) {
-            if !crate::webidl::streams::message_port::is_port_neutered(scope, global, p) {
-                crate::webidl::streams::message_port::close_port_internal(scope, global, p);
-            }
+        if let Some(p) = idx_obj(scope, list, i)
+            && !crate::webidl::streams::message_port::is_port_neutered(scope, global, p)
+        {
+            crate::webidl::streams::message_port::close_port_internal(scope, global, p);
         }
     }
 }
@@ -465,10 +462,10 @@ pub(crate) fn is_uncloneable_platform_obj(
         "PerformanceObserver",
         "PerformanceObserverEntryList",
     ] {
-        if let Some(c) = super::clone_helpers::sc_intrinsic_obj(scope, global, ctor_name) {
-            if value.instance_of(scope, c).unwrap_or(false) {
-                return true;
-            }
+        if let Some(c) = super::clone_helpers::sc_intrinsic_obj(scope, global, ctor_name)
+            && value.instance_of(scope, c).unwrap_or(false)
+        {
+            return true;
         }
     }
     let sym_tag = v8::Symbol::get_to_string_tag(scope);
@@ -695,38 +692,21 @@ pub fn start_dedicated_worker_cdp_eval(
         return Ok(Ok(out.to_rust_string_lossy(tc)));
     }
     let res = eval_res.unwrap_or_else(|| v8::undefined(tc).into());
-    if await_promise {
-        if let Some(ro) = as_obj(res) {
-            if prop_fn(tc, ro, "then").is_some() {
-                if let Some(prom_ctor) = prop_obj(tc, global, "Promise") {
-                    if let Some(p_obj) =
-                        call_method(tc, prom_ctor, "resolve", &[res]).and_then(as_obj)
-                    {
-                        let on_ok = crate::webidl::dom::dom_wrap_sel::mk_fn(
-                            tc,
-                            cb_cdp_eval_pack_ok,
-                            "",
-                            1,
-                            state.into(),
-                        );
-                        let on_err = crate::webidl::dom::dom_wrap_sel::mk_fn(
-                            tc,
-                            cb_cdp_eval_pack_err,
-                            "",
-                            1,
-                            state.into(),
-                        );
-                        if let Some(chained) =
-                            call_method(tc, p_obj, "then", &[on_ok.into(), on_err.into()])
-                        {
-                            if let Ok(prom) = Local::<v8::Promise>::try_from(chained) {
-                                return Ok(Err(v8::Global::new(tc, prom)));
-                            }
-                            return Ok(Ok(chained.to_rust_string_lossy(tc)));
-                        }
-                    }
-                }
+    if await_promise
+        && let Some(ro) = as_obj(res)
+        && prop_fn(tc, ro, "then").is_some()
+        && let Some(prom_ctor) = prop_obj(tc, global, "Promise")
+        && let Some(p_obj) = call_method(tc, prom_ctor, "resolve", &[res]).and_then(as_obj)
+    {
+        let on_ok =
+            crate::webidl::dom::dom_wrap_sel::mk_fn(tc, cb_cdp_eval_pack_ok, "", 1, state.into());
+        let on_err =
+            crate::webidl::dom::dom_wrap_sel::mk_fn(tc, cb_cdp_eval_pack_err, "", 1, state.into());
+        if let Some(chained) = call_method(tc, p_obj, "then", &[on_ok.into(), on_err.into()]) {
+            if let Ok(prom) = Local::<v8::Promise>::try_from(chained) {
+                return Ok(Err(v8::Global::new(tc, prom)));
             }
+            return Ok(Ok(chained.to_rust_string_lossy(tc)));
         }
     }
     let out = cdp_pack_ok(tc, state, res);

@@ -197,29 +197,25 @@ webidl_cb!(fn cb_store_dynamic_get(scope, args, mut rv) -> Option<()> {
         3 => {
             if let Some(ov) =
                 priv_get(scope, global, b"diting#g:platform_override")
-            {
-                if ov.boolean_value(scope) {
+                && ov.boolean_value(scope) {
                     rv.set(ov);
                     return None;
                 }
-            }
             rv_opt(&mut rv, call_global(scope, global, "__ditingPlatformFromUA", &[]));
         }
         4 => {
-            if let Some(ua) = priv_get(scope, global, b"diting#g:ua") {
-                if ua.boolean_value(scope) {
+            if let Some(ua) = priv_get(scope, global, b"diting#g:ua")
+                && ua.boolean_value(scope) {
                     rv.set(ua);
                     return None;
                 }
-            }
             rv.set(v8_str(scope, DEFAULT_UA).into());
         }
         5 => {
-            if let Some(list_v) = call_global(scope, global, "__ditingLangList", &[]) {
-                if let Some(arr) = as_arr(list_v) {
+            if let Some(list_v) = call_global(scope, global, "__ditingLangList", &[])
+                && let Some(arr) = as_arr(list_v) {
                     rv_opt(&mut rv, arr.get_index(scope, 0));
                 }
-            }
         }
         6 => {
             let st = get_slot(scope, global, slot).and_then(as_arr)?;
@@ -242,11 +238,10 @@ webidl_cb!(fn cb_store_dynamic_get(scope, args, mut rv) -> Option<()> {
                     let sv = v8_str(scope, s);
                     copy.set_index(scope, i as u32, sv.into());
                 }
-                if let Some(obj_ctor) = prop_obj(scope, global, "Object") {
-                    if let Some(freeze) = prop_fn(scope, obj_ctor, "freeze") {
+                if let Some(obj_ctor) = prop_obj(scope, global, "Object")
+                    && let Some(freeze) = prop_fn(scope, obj_ctor, "freeze") {
                         let _ = freeze.call(scope, obj_ctor.into(), &[copy.into()]);
                     }
-                }
                 let kv = v8_str(scope, &key);
                 st.set_index(scope, ST_LANGS_KEY, kv.into());
                 st.set_index(scope, ST_LANGS_VAL, copy.into());
@@ -434,16 +429,13 @@ webidl_cb!(fn cb_nav_method(scope, args, mut rv) {
             crate::webidl::security::csp_report::flush_csp_violations(scope, global);
             let nv: Local<v8::Value> = v8::null(scope).into();
             set_prop(scope, global, "_initiatorHint", nv);
-            if let Some(fp) = fp_opt {
-                if let Some(p) = promise_resolve(scope, global, fp) {
-                    if let Some(po) = as_obj(p) {
-                        if let Some(cf) = prop_fn(scope, po, "catch") {
+            if let Some(fp) = fp_opt
+                && let Some(p) = promise_resolve(scope, global, fp)
+                    && let Some(po) = as_obj(p)
+                        && let Some(cf) = prop_fn(scope, po, "catch") {
                             let noop = mk_fn(scope, crate::webidl::core::v8_util::cb_noop, "", 0, 0);
                             let _ = cf.call(scope, po.into(), &[noop.into()]);
                         }
-                    }
-                }
-            }
             rv.set_bool(true);
         }
         3 | 11 => {

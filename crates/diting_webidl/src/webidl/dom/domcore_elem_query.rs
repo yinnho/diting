@@ -170,10 +170,10 @@ pub(crate) fn frag_query_selector<'s>(
     if hit.boolean_value(scope) {
         return Some(r.into());
     }
-    if let Some(res) = call_method(scope, r, "querySelector", &[sel]) {
-        if res.boolean_value(scope) {
-            return Some(res);
-        }
+    if let Some(res) = call_method(scope, r, "querySelector", &[sel])
+        && res.boolean_value(scope)
+    {
+        return Some(res);
     }
     Some(v8::null(scope).into())
 }
@@ -224,14 +224,14 @@ pub(crate) fn query_selector_on<'s>(
 ) -> Option<Local<'s, v8::Value>> {
     let sel_s = sel.to_string(scope)?;
     let sel_trim = sel_s.to_rust_string_lossy(scope);
-    if sel_trim.trim() == ":target" {
-        if let Some(idoc) = iframe_doc_for_node(scope, this) {
-            return Some(
-                find_iframe_target_elem(scope, idoc, this)
-                    .map(Into::into)
-                    .unwrap_or_else(|| v8::null(scope).into()),
-            );
-        }
+    if sel_trim.trim() == ":target"
+        && let Some(idoc) = iframe_doc_for_node(scope, this)
+    {
+        return Some(
+            find_iframe_target_elem(scope, idoc, this)
+                .map(Into::into)
+                .unwrap_or_else(|| v8::null(scope).into()),
+        );
     }
     let Some(root_i32) = root_nid.int32_value(scope) else {
         return Some(v8::null(scope).into());
@@ -275,14 +275,14 @@ pub(crate) fn query_selector_all_on<'s>(
 ) -> Option<Local<'s, v8::Value>> {
     let sel_s = sel.to_string(scope)?;
     let sel_trim = sel_s.to_rust_string_lossy(scope);
-    if sel_trim.trim() == ":target" {
-        if let Some(idoc) = iframe_doc_for_node(scope, this) {
-            let out = v8::Array::new(scope, 0);
-            if let Some(hit) = find_iframe_target_elem(scope, idoc, this) {
-                out.set_index(scope, 0, hit.into());
-            }
-            return make_static_nodelist(scope, global, out);
+    if sel_trim.trim() == ":target"
+        && let Some(idoc) = iframe_doc_for_node(scope, this)
+    {
+        let out = v8::Array::new(scope, 0);
+        if let Some(hit) = find_iframe_target_elem(scope, idoc, this) {
+            out.set_index(scope, 0, hit.into());
         }
+        return make_static_nodelist(scope, global, out);
     }
     let Some(root_i32) = root_nid.int32_value(scope) else {
         let empty = v8::Array::new(scope, 0);
@@ -332,12 +332,11 @@ pub(crate) fn query_selector_all_on<'s>(
 
 #[inline]
 fn receiver_node_type_fast(scope: &mut v8::PinScope<'_, '_>, this: Local<'_, v8::Object>) -> i32 {
-    if let Some(id) = nid_i32(scope, this).filter(|&n| n >= 0) {
-        if let Some(t) =
+    if let Some(id) = nid_i32(scope, this).filter(|&n| n >= 0)
+        && let Some(t) =
             crate::dom_direct::with_dom_tree(scope, |h| h.node_type(id)).filter(|&t| t > 0)
-        {
-            return t;
-        }
+    {
+        return t;
     }
     get_prop(scope, this, "nodeType")
         .and_then(|v| v.int32_value(scope))
@@ -529,53 +528,51 @@ pub(crate) fn el_matches_entry(
     let s_arg = args.get(0);
     let nid = nid_val(scope, this);
     let mut cached_str: Option<(Local<v8::String>, String)> = None;
-    if s_arg.is_string() {
-        if let Some(s_v8) = s_arg.to_string(scope) {
-            let s_rust = s_v8.to_rust_string_lossy(scope);
-            let st = s_rust.trim();
-            if st == ":root"
-                && get_prop(scope, this, "_isIframeDocRoot").is_some_and(|v| v.boolean_value(scope))
-            {
-                rv.set_bool(true);
-                return;
-            }
-            if st == ":target" {
-                if let Some(idoc) = iframe_doc_for_node(scope, this) {
-                    let matched = find_iframe_target_elem(scope, idoc, idoc)
-                        .is_some_and(|hit| hit.strict_equals(this.into()));
-                    rv.set_bool(matched);
-                    return;
-                }
-            }
-            if st == ":valid" || st == ":invalid" {
-                if let Some(matched) =
-                    crate::webidl::html::htmlelem_img_win::eval_valid_invalid_pseudo(
-                        scope,
-                        this,
-                        st == ":valid",
-                    )
-                {
-                    rv.set_bool(matched);
-                    return;
-                }
-            }
-            if s_rust.contains(":popover-open") {
-                let showing = get_prop(scope, this, "_popoverState")
-                    .and_then(|v| v.to_string(scope))
-                    .is_some_and(|x| x.to_rust_string_lossy(scope) == "showing");
-                let rest = s_rust.replace(":popover-open", "");
-                let trimmed = rest.trim();
-                if trimmed.is_empty() {
-                    rv.set_bool(showing);
-                    return;
-                }
-                if let Some(r) = eval_matches_selector(scope, this, nid, trimmed) {
-                    rv.set_bool(showing && r);
-                }
-                return;
-            }
-            cached_str = Some((s_v8, s_rust));
+    if s_arg.is_string()
+        && let Some(s_v8) = s_arg.to_string(scope)
+    {
+        let s_rust = s_v8.to_rust_string_lossy(scope);
+        let st = s_rust.trim();
+        if st == ":root"
+            && get_prop(scope, this, "_isIframeDocRoot").is_some_and(|v| v.boolean_value(scope))
+        {
+            rv.set_bool(true);
+            return;
         }
+        if st == ":target"
+            && let Some(idoc) = iframe_doc_for_node(scope, this)
+        {
+            let matched = find_iframe_target_elem(scope, idoc, idoc)
+                .is_some_and(|hit| hit.strict_equals(this.into()));
+            rv.set_bool(matched);
+            return;
+        }
+        if (st == ":valid" || st == ":invalid")
+            && let Some(matched) = crate::webidl::html::htmlelem_img_win::eval_valid_invalid_pseudo(
+                scope,
+                this,
+                st == ":valid",
+            )
+        {
+            rv.set_bool(matched);
+            return;
+        }
+        if s_rust.contains(":popover-open") {
+            let showing = get_prop(scope, this, "_popoverState")
+                .and_then(|v| v.to_string(scope))
+                .is_some_and(|x| x.to_rust_string_lossy(scope) == "showing");
+            let rest = s_rust.replace(":popover-open", "");
+            let trimmed = rest.trim();
+            if trimmed.is_empty() {
+                rv.set_bool(showing);
+                return;
+            }
+            if let Some(r) = eval_matches_selector(scope, this, nid, trimmed) {
+                rv.set_bool(showing && r);
+            }
+            return;
+        }
+        cached_str = Some((s_v8, s_rust));
     }
     let (_, s_rust) = match cached_str {
         Some(pair) => pair,
@@ -606,8 +603,8 @@ webidl_cb!(fn cb_el_closest(scope, args, mut rv) -> Option<()> {
     }
     let s_arg = args.get(0);
     let mut cached_str: Option<(Local<v8::String>, String)> = None;
-    if s_arg.is_string() {
-        if let Some(s_v8) = s_arg.to_string(scope) {
+    if s_arg.is_string()
+        && let Some(s_v8) = s_arg.to_string(scope) {
             let s_rust = s_v8.to_rust_string_lossy(scope);
             let st = s_rust.trim();
             if s_rust.contains(":popover-open")
@@ -641,7 +638,6 @@ webidl_cb!(fn cb_el_closest(scope, args, mut rv) -> Option<()> {
             }
             cached_str = Some((s_v8, s_rust));
         }
-    }
     let (_, s_rust) = match cached_str {
         Some(pair) => pair,
         None => {
@@ -652,8 +648,8 @@ webidl_cb!(fn cb_el_closest(scope, args, mut rv) -> Option<()> {
     };
     let global = scope.get_current_context().global(scope);
     let nid = nid_val(scope, this);
-    if let Some(id) = nid.int32_value(scope) {
-        if let Some(res) = crate::dom_direct::with_dom_tree(scope, |h| h.closest_selector(id, &s_rust)) {
+    if let Some(id) = nid.int32_value(scope)
+        && let Some(res) = crate::dom_direct::with_dom_tree(scope, |h| h.closest_selector(id, &s_rust)) {
             match res {
                 Ok(hit) if hit >= 0 => rv.set(wrap_nid_fast(scope, global, hit)),
                 Ok(_) => rv.set_null(),
@@ -661,7 +657,6 @@ webidl_cb!(fn cb_el_closest(scope, args, mut rv) -> Option<()> {
             }
             return None;
         }
-    }
     rv.set_null();
 });
 
@@ -1014,12 +1009,11 @@ webidl_cb!(pub(crate) fn cb_resolve_inline_handler(scope, args, mut rv) {
             def_own_hidden(scope, el, "__inlineHandlerCache", o.into());
             o
         });
-    if cache.has_own_property(scope, name_nm).unwrap_or(false) {
-        if let Some(hit) = cache.get(scope, name_v) {
+    if cache.has_own_property(scope, name_nm).unwrap_or(false)
+        && let Some(hit) = cache.get(scope, name_v) {
             rv.set(hit);
             return;
         }
-    }
     let src = if get_prop(scope, el, "getAttribute").is_some_and(|v| v.is_function()) {
         call_method(scope, el, "getAttribute", &[name_v]).filter(|v| v.boolean_value(scope))
     } else {
@@ -1198,12 +1192,11 @@ pub(crate) fn invalidate_inline_handler(
     {
         let _ = cache.delete(scope, ks.into());
     }
-    if was_present {
-        if let Some(store) =
+    if was_present
+        && let Some(store) =
             get_prop(scope, el, "__onHandlers").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            let _ = store.delete(scope, ks.into());
-        }
+    {
+        let _ = store.delete(scope, ks.into());
     }
     crate::webidl::html::htmlelem_img_win::sync_body_frameset_inline_handler(
         scope,

@@ -15,8 +15,8 @@ use std::rc::Rc;
 use v8::{Local, PropertyAttribute};
 
 use diting_runtime::modules::{
-    apply_redirect_fragment, decode_utf8_bom_only, eval_synthetic_default, is_valid_json_mime,
-    ChildEvalOutcome, ChildModuleGraph, RequestedModuleType,
+    ChildEvalOutcome, ChildModuleGraph, RequestedModuleType, apply_redirect_fragment,
+    decode_utf8_bom_only, eval_synthetic_default, is_valid_json_mime,
 };
 
 use super::worker_classic::extract_data_url_mime;
@@ -30,7 +30,7 @@ use crate::webidl::crypto::crypto_keys::b64_decode_std;
 use crate::webidl::dom::domcore_node::ops_obj;
 use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_core::obj_helpers;
-use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, define_accessor, make_native_fn};
 use crate::webidl::html::script_prep::decode_data_text_url_rust;
 use crate::webidl::security::csp_report::flush_csp_violations;
 use crate::webidl::security::trusted_types::priv_key;
@@ -542,10 +542,9 @@ fn ensure_audio_worklet_realm(
         .and_then(|v| v.number_value(scope))
         .map(|n| n as u64)
         .filter(|&n| n > 0)
+        && reg.borrow().audio_worklets.contains_key(&id)
     {
-        if reg.borrow().audio_worklets.contains_key(&id) {
-            return Some(id);
-        }
+        return Some(id);
     }
     let aw_id = {
         let mut borrow = reg.borrow_mut();
@@ -715,10 +714,10 @@ fn evaluate_audio_worklet_job(
         ChildModuleGraph::instantiate_and_evaluate(wscope, root_mod, aw_resolve_cb)
     {
         let po_l = Local::new(wscope, po_g);
-        if let Ok(prom) = Local::<v8::Promise>::try_from(po_l) {
-            if let Some(noop) = make_native_fn(wscope, cb_aw_noop, "", 0, None) {
-                let _ = prom.catch(wscope, noop);
-            }
+        if let Ok(prom) = Local::<v8::Promise>::try_from(po_l)
+            && let Some(noop) = make_native_fn(wscope, cb_aw_noop, "", 0, None)
+        {
+            let _ = prom.catch(wscope, noop);
         }
     }
 }
@@ -1227,10 +1226,10 @@ pub(crate) fn install_worklets(scope: &mut v8::PinScope<'_, '_>, global: Local<'
         if let Some(css) = prop_obj(scope, global, "CSS") {
             for name in ["animationWorklet", "layoutWorklet"] {
                 let k = v8_str(scope, name);
-                if css.has_own_property(scope, k.into()) != Some(true) {
-                    if let Some(inst) = obj_create_proto(scope, wp) {
-                        set_prop(scope, css, name, inst.into());
-                    }
+                if css.has_own_property(scope, k.into()) != Some(true)
+                    && let Some(inst) = obj_create_proto(scope, wp)
+                {
+                    set_prop(scope, css, name, inst.into());
                 }
             }
         }

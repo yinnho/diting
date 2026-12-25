@@ -1,13 +1,13 @@
 //! CSS Cascade `revert` / `revert-layer` resolution, font-size pre-pass with
 //! revert support, and post-animation `var()` declaration re-application.
 
+use crate::ParsedRule;
 use crate::cascade::{CascadeCandidate, SHADOW_ENCAPSULATED_SPEC_BIT};
 use crate::computed::ComputedStyle;
-use crate::geom::{CssLength, FontCtx, DEFAULT_ROOT_FONT_SIZE};
+use crate::geom::{CssLength, DEFAULT_ROOT_FONT_SIZE, FontCtx};
 use crate::layers;
 use crate::len_parse::parse_font_size_len;
-use crate::parsed_decl::{parse_declaration_block, CssWideKeyword, ParsedDeclBlock};
-use crate::ParsedRule;
+use crate::parsed_decl::{CssWideKeyword, ParsedDeclBlock, parse_declaration_block};
 
 pub(crate) fn parse_font_size_with_math(raw: &str, parent_fonts: &FontCtx) -> Option<CssLength> {
     if let Some(d) = parse_font_size_len(raw) {
@@ -16,10 +16,10 @@ pub(crate) fn parse_font_size_with_math(raw: &str, parent_fonts: &FontCtx) -> Op
     let t = raw.trim();
     if let Some(crate::geom::Length::Px(px)) =
         crate::calc::eval_math_call_with(t, parent_fonts, Some(parent_fonts.own))
+        && px.is_finite()
+        && px >= 0.0
     {
-        if px.is_finite() && px >= 0.0 {
-            return Some(CssLength::Px(px));
-        }
+        return Some(CssLength::Px(px));
     }
     None
 }

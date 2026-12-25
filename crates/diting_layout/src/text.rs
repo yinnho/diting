@@ -23,12 +23,12 @@
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
 #[cfg(test)]
-use std::sync::{atomic::Ordering, Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::Ordering};
 
 use super::face_bytes::FaceBytes;
+use diting_swash::FontRef;
 use diting_swash::proxy::MetricsProxy;
 use diting_swash::shape::ShapeContext;
-use diting_swash::FontRef;
 
 /// Which face a text segment shapes in: the primary bundle pair (weight
 /// selected by `bold`), the bundled monospace face (single-weight, like the
@@ -270,16 +270,14 @@ impl FontBook {
             return None;
         }
         let (reg_m, bold_m, mono_m) = self.ascii_masks();
-        if mono {
-            if let Some(mm) = mono_m {
-                if text
-                    .as_bytes()
-                    .iter()
-                    .all(|&b| (mm[(b >> 6) as usize] & (1u64 << (b & 63))) != 0)
-                {
-                    return self.mono.as_deref();
-                }
-            }
+        if mono
+            && let Some(mm) = mono_m
+            && text
+                .as_bytes()
+                .iter()
+                .all(|&b| (mm[(b >> 6) as usize] & (1u64 << (b & 63))) != 0)
+        {
+            return self.mono.as_deref();
         }
         let pm = if bold { bold_m } else { reg_m };
         if text
@@ -336,11 +334,7 @@ impl FontBook {
     }
 
     fn face(&self, bold: bool) -> &[u8] {
-        if bold {
-            &self.bold
-        } else {
-            &self.regular
-        }
+        if bold { &self.bold } else { &self.regular }
     }
 
     fn face_bytes(&self, sel: FaceSel, bold: bool) -> &[u8] {
@@ -398,20 +392,20 @@ impl FontBook {
             if covers(mono_face, ch) {
                 return FaceSel::Mono;
             }
-            if let Some(slot) = han {
-                if han::is_han_ideograph(ch) {
-                    if self.primary_slot == Some(slot) && covers(primary, ch) {
-                        return FaceSel::Primary;
-                    }
-                    for (i, f) in fallbacks.iter().enumerate() {
-                        if self.fallback_slots.get(i) == Some(&Some(slot)) && covers(*f, ch) {
-                            return FaceSel::Fallback(i);
-                        }
-                    }
-                    // No same-slot face covers this ideograph: fall through
-                    // to the plain cascade (a ja page without a ja face
-                    // renders SC glyphs — today's behavior).
+            if let Some(slot) = han
+                && han::is_han_ideograph(ch)
+            {
+                if self.primary_slot == Some(slot) && covers(primary, ch) {
+                    return FaceSel::Primary;
                 }
+                for (i, f) in fallbacks.iter().enumerate() {
+                    if self.fallback_slots.get(i) == Some(&Some(slot)) && covers(*f, ch) {
+                        return FaceSel::Fallback(i);
+                    }
+                }
+                // No same-slot face covers this ideograph: fall through
+                // to the plain cascade (a ja page without a ja face
+                // renders SC glyphs — today's behavior).
             }
             if covers(primary, ch) {
                 return FaceSel::Primary;
@@ -499,15 +493,15 @@ impl FontBook {
         let flags: u8 =
             u8::from(bold) | (u8::from(mono) << 1) | (han.map_or(0, |h| (h as u8 + 1) << 2));
         let fs_bits = font_size.to_bits();
-        if cacheable {
-            if let Some(hit) = ADVANCE_CACHE.with(|c| {
+        if cacheable
+            && let Some(hit) = ADVANCE_CACHE.with(|c| {
                 c.borrow()
                     .get(&(self.fingerprint, fs_bits, flags))
                     .and_then(|bucket| bucket.get(text))
                     .copied()
-            }) {
-                return hit;
-            }
+            })
+        {
+            return hit;
         }
         let mut total = 0.0f32;
         if let Some(bytes) = self.ascii_single_face(text, bold, mono) {
@@ -712,9 +706,9 @@ impl FontBook {
 }
 
 mod raster;
-pub use raster::{clear_raster_cache, TextRaster};
 #[cfg(test)]
-use raster::{colorize, RasterCache, RASTER_CACHE_MAX, SWASH_PANIC_FALLBACKS};
+use raster::{RASTER_CACHE_MAX, RasterCache, SWASH_PANIC_FALLBACKS, colorize};
+pub use raster::{TextRaster, clear_raster_cache};
 
 // The token/wrap family lives in `text/wrap.rs` — batch 202 split this
 // pure-function block out so the file rides back under the layering
@@ -722,8 +716,8 @@ use raster::{colorize, RasterCache, RASTER_CACHE_MAX, SWASH_PANIC_FALLBACKS};
 // `text::Token` / `super::text::greedy_wrap` path working unchanged.
 mod wrap;
 
-pub(crate) use wrap::{caps_case_runs, line_clamp_bake, truncate_tokens, SMALL_CAPS_RATIO};
-pub use wrap::{greedy_wrap, greedy_wrap_by, last_line_offset, tokens_of, Token, WrapLine};
+pub(crate) use wrap::{SMALL_CAPS_RATIO, caps_case_runs, line_clamp_bake, truncate_tokens};
+pub use wrap::{Token, WrapLine, greedy_wrap, greedy_wrap_by, last_line_offset, tokens_of};
 
 /// 批240 / blitz#924: `text-transform` case mapping, Chrome-grounded via a
 /// headless probe table (2026-09-28). Uppercase/lowercase use the full
@@ -790,7 +784,7 @@ fn text_transform_ideographic_ish(c: char) -> bool {
 // The Han-unification slot model (#139): lang → slot, slot → face routing.
 mod han;
 
-pub use han::{face_han_slot, han_slot_for_lang, is_han_ideograph, HanSlot};
+pub use han::{HanSlot, face_han_slot, han_slot_for_lang, is_han_ideograph};
 
 // The colocated contract suite (batch 219: moved out with the file riding
 // the god-file ratchet cap — the layering audit exempts tests.rs).

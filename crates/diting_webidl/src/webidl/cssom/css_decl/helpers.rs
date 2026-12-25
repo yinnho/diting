@@ -780,13 +780,16 @@ pub(crate) fn canonicalize_font_shorthand(trimmed: &str) -> String {
             if i < si && tok.eq_ignore_ascii_case("normal") {
                 continue;
             }
-            if i == si && tok.contains('/') && !tok.starts_with('/') && !tok.ends_with('/') {
-                if let Some((sz, lh)) = tok.split_once('/') {
-                    out.push(sz.to_string());
-                    out.push("/".to_string());
-                    out.push(lh.to_string());
-                    continue;
-                }
+            if i == si
+                && tok.contains('/')
+                && !tok.starts_with('/')
+                && !tok.ends_with('/')
+                && let Some((sz, lh)) = tok.split_once('/')
+            {
+                out.push(sz.to_string());
+                out.push("/".to_string());
+                out.push(lh.to_string());
+                continue;
             }
         }
         out.push(tok);
@@ -948,22 +951,21 @@ pub(crate) fn canonicalize_specified_color(raw: &str) -> Option<String> {
         .strip_prefix("rgb(")
         .or_else(|| low.strip_prefix("rgba("))
         .and_then(|r| r.strip_suffix(')'))
+        && rest.contains(',')
     {
-        if rest.contains(',') {
-            if rest.contains('/') {
-                return None;
-            }
-            let toks: Vec<&str> = rest
-                .split(|c: char| c == ',' || c.is_whitespace())
-                .filter(|s| !s.is_empty())
-                .collect();
-            if toks.len() != 3 && toks.len() != 4 {
-                return None;
-            }
-            let pct_count = toks[..3].iter().filter(|t| t.ends_with('%')).count();
-            if pct_count != 0 && pct_count != 3 {
-                return None;
-            }
+        if rest.contains('/') {
+            return None;
+        }
+        let toks: Vec<&str> = rest
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if toks.len() != 3 && toks.len() != 4 {
+            return None;
+        }
+        let pct_count = toks[..3].iter().filter(|t| t.ends_with('%')).count();
+        if pct_count != 0 && pct_count != 3 {
+            return None;
         }
     }
     if low.starts_with("oklch(") {
@@ -1058,12 +1060,12 @@ pub(crate) fn unescape_css_token(raw: &str) -> String {
         if next.is_ascii_hexdigit() {
             let mut hex = String::with_capacity(6);
             for _ in 0..6 {
-                if let Some(&h) = chars.peek() {
-                    if h.is_ascii_hexdigit() {
-                        hex.push(h);
-                        chars.next();
-                        continue;
-                    }
+                if let Some(&h) = chars.peek()
+                    && h.is_ascii_hexdigit()
+                {
+                    hex.push(h);
+                    chars.next();
+                    continue;
                 }
                 break;
             }
@@ -1175,11 +1177,7 @@ pub(crate) fn make_rule_decl<'s>(
                 let is_constructed = prop_obj(scope, parent_rule, "parentStyleSheet")
                     .and_then(|s| get_prop(scope, s, "_constructed"))
                     .is_some_and(|v| v.boolean_value(scope));
-                if is_constructed {
-                    "style"
-                } else {
-                    "style-ext"
-                }
+                if is_constructed { "style" } else { "style-ext" }
             }
             "CSSPageRule" => "page",
             "CSSKeyframeRule" => "keyframe",
@@ -1396,28 +1394,28 @@ pub(crate) fn trim_outer_comments_and_ws(s: &str) -> &str {
     }
     loop {
         let t = cur.trim_end();
-        if let Some(before_end) = t.strip_suffix("*/") {
-            if let Some(open) = before_end.rfind("/*") {
-                let prefix = &before_end[..open];
-                let mut q = 0u8;
-                let mut esc = false;
-                for &b in prefix.as_bytes() {
-                    if esc {
-                        esc = false;
-                    } else if q != 0 {
-                        if b == b'\\' {
-                            esc = true;
-                        } else if b == q {
-                            q = 0;
-                        }
-                    } else if b == b'"' || b == b'\'' {
-                        q = b;
+        if let Some(before_end) = t.strip_suffix("*/")
+            && let Some(open) = before_end.rfind("/*")
+        {
+            let prefix = &before_end[..open];
+            let mut q = 0u8;
+            let mut esc = false;
+            for &b in prefix.as_bytes() {
+                if esc {
+                    esc = false;
+                } else if q != 0 {
+                    if b == b'\\' {
+                        esc = true;
+                    } else if b == q {
+                        q = 0;
                     }
+                } else if b == b'"' || b == b'\'' {
+                    q = b;
                 }
-                if q == 0 {
-                    cur = prefix.trim_end();
-                    continue;
-                }
+            }
+            if q == 0 {
+                cur = prefix.trim_end();
+                continue;
             }
         }
         return t;

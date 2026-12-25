@@ -158,15 +158,14 @@ webidl_cb!(pub(crate) fn cb_node_clone_node(scope, args, mut rv) -> Option<()> {
                             cur.into(),
                             src_doc,
                         );
-                        if deep {
-                            if let Some(cn) = get_prop(scope, cur, "childNodes")
+                        if deep
+                            && let Some(cn) = get_prop(scope, cur, "childNodes")
                                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                             {
                                 for ch in collect_array_like(scope, cn) {
                                     stk.push(ch);
                                 }
                             }
-                        }
                     }
                 }
             }
@@ -193,12 +192,12 @@ webidl_cb!(pub(crate) fn cb_node_clone_node(scope, args, mut rv) -> Option<()> {
         let dst_tpl = get_prop(scope, dst, "localName")
             .and_then(|v| v.to_string(scope))
             .is_some_and(|s| s.to_rust_string_lossy(scope) == "template");
-        if src_tpl && dst_tpl {
-            if let (Some(sc), Some(dc)) = (
+        if src_tpl && dst_tpl
+            && let (Some(sc), Some(dc)) = (
                 get_prop(scope, src, "content").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
                 get_prop(scope, dst, "content").and_then(|v| Local::<v8::Object>::try_from(v).ok()),
-            ) {
-                if let Some(tk) = get_prop(scope, sc, "childNodes")
+            )
+                && let Some(tk) = get_prop(scope, sc, "childNodes")
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 {
                     for kid in collect_array_like(scope, tk) {
@@ -212,8 +211,6 @@ webidl_cb!(pub(crate) fn cb_node_clone_node(scope, args, mut rv) -> Option<()> {
                         }
                     }
                 }
-            }
-        }
         if let Some(kids) =
             get_prop(scope, src, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
@@ -232,10 +229,10 @@ webidl_cb!(pub(crate) fn cb_node_clone_node(scope, args, mut rv) -> Option<()> {
 });
 
 fn node_root_f64<'s>(scope: &mut v8::PinScope<'s, '_>, nv: Local<'s, v8::Value>) -> Option<f64> {
-    if let Some(id) = nv.int32_value(scope).filter(|&x| x >= 0) {
-        if let Some(r) = crate::dom_direct::with_dom_tree_ref(scope, |h| h.node_root(id) as f64) {
-            return Some(r);
-        }
+    if let Some(id) = nv.int32_value(scope).filter(|&x| x >= 0)
+        && let Some(r) = crate::dom_direct::with_dom_tree_ref(scope, |h| h.node_root(id) as f64)
+    {
+        return Some(r);
     }
     if !crate::webidl::core::bootstrap::check_dom_numeric_arg_val(scope, nv) {
         return None;
@@ -296,8 +293,8 @@ webidl_cb!(pub(crate) fn cb_node_compare_doc_pos(scope, global, args, mut rv) ->
                 .is_some_and(|v| v.boolean_value(sc))
                 .then_some(d)
         }
-        if let (Some(d1), Some(d2)) = (idoc_of(scope, this), idoc_of(scope, other)) {
-            if d1.strict_equals(d2.into()) {
+        if let (Some(d1), Some(d2)) = (idoc_of(scope, this), idoc_of(scope, other))
+            && d1.strict_equals(d2.into()) {
                 let dt_opt = get_prop(scope, d1, "_doctype");
                 if dt_opt.is_some_and(|dt| dt.strict_equals(this.into())) {
                     rv.set_int32(4);
@@ -308,7 +305,6 @@ webidl_cb!(pub(crate) fn cb_node_compare_doc_pos(scope, global, args, mut rv) ->
                     return None;
                 }
             }
-        }
         let f1 = n1.number_value(scope).unwrap_or(0.0);
         let f2 = n2.number_value(scope).unwrap_or(0.0);
         let dir = if f1 < f2 { 4 } else { 2 };
@@ -365,11 +361,11 @@ fn preserve_cdata_wrappers_in_clone(
             let s_nid = nid_val(scope, sc);
             if cdata_set.has(scope, s_nid).unwrap_or(false) {
                 let d_nid = nid_val(scope, dc);
-                if let Some(d_nid_i) = d_nid.int32_value(scope) {
-                    if let Some(cd) = super::dom_wrap_sel::mint_cdata(scope, global, d_nid_i) {
-                        crate::dom_wrapper::wrapper_birth(scope, d_nid_i, cd);
-                        let _ = cdata_set.add(scope, d_nid);
-                    }
+                if let Some(d_nid_i) = d_nid.int32_value(scope)
+                    && let Some(cd) = super::dom_wrap_sel::mint_cdata(scope, global, d_nid_i)
+                {
+                    crate::dom_wrapper::wrapper_birth(scope, d_nid_i, cd);
+                    let _ = cdata_set.add(scope, d_nid);
                 }
             } else if get_prop(scope, sc, "nodeType").and_then(|v| v.int32_value(scope)) == Some(1)
             {

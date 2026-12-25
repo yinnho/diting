@@ -141,7 +141,7 @@ fn workflow_dir_lists_and_resolves_disk_flows() {
     let _guard = crate::test_support::workflow_dir_env_guard();
     let dir = std::env::temp_dir().join(format!("diting-flow-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
-    std::env::set_var("DITING_WORKFLOW_DIR", &dir);
+    crate::test_support::set_env("DITING_WORKFLOW_DIR", &dir);
     fs::create_dir_all(dir.join("my-own")).unwrap();
     fs::write(
         dir.join("my-own").join("flow.json"),
@@ -416,7 +416,9 @@ async fn run_flow_http_step_multipart_uploads() {
     // pinned on the body itself: boundary markers wrap a well-formed part.
     let body = hit.splitn(4, ' ').nth(3).unwrap_or("");
     assert!(body.starts_with("--diting-flow-"), "body: {body:?}");
-    assert!(body.contains("Content-Disposition: form-data; name=\"media\"; filename=\"cover.png\""));
+    assert!(
+        body.contains("Content-Disposition: form-data; name=\"media\"; filename=\"cover.png\"")
+    );
     assert!(body.contains("Content-Type: image/png"));
     // Decoded part content ("aGVsbG8=" = "hello") and the closing
     // boundary marker (hex suffix is time-derived).
@@ -784,22 +786,28 @@ fn validate_control_flow_catches_bad_shapes() {
         { "id": "a", "op": "eval", "args": { "script": "1" } },
         { "id": "a", "op": "eval", "args": { "script": "1" } },
     ]);
-    assert!(validate_control_flow(dup.as_array().unwrap())
-        .unwrap_err()
-        .contains("duplicate"));
+    assert!(
+        validate_control_flow(dup.as_array().unwrap())
+            .unwrap_err()
+            .contains("duplicate")
+    );
 
     let badis = json!([
         { "id": "a", "op": "eval", "args": { "script": "1" } },
         { "op": "branch", "args": { "when": { "var": "n", "is": "mystery" }, "goto": "a" } },
     ]);
-    assert!(validate_control_flow(badis.as_array().unwrap())
-        .unwrap_err()
-        .contains("when.is"));
+    assert!(
+        validate_control_flow(badis.as_array().unwrap())
+            .unwrap_err()
+            .contains("when.is")
+    );
 
     let nogoto = json!([ { "op": "branch", "args": { "when": { "var": "n", "is": "truthy" } } } ]);
-    assert!(validate_control_flow(nogoto.as_array().unwrap())
-        .unwrap_err()
-        .contains("goto"));
+    assert!(
+        validate_control_flow(nogoto.as_array().unwrap())
+            .unwrap_err()
+            .contains("goto")
+    );
 }
 
 /// A backward branch loop that converges: eval bumps a counter, branch
@@ -1055,7 +1063,7 @@ fn resolve_flow_doc_bundles_recipes_from_disk() {
             .replace("::", "-")
     ));
     let _ = fs::remove_dir_all(&dir);
-    std::env::set_var("DITING_WORKFLOW_DIR", &dir);
+    crate::test_support::set_env("DITING_WORKFLOW_DIR", &dir);
     fs::create_dir_all(dir.join("my-own").join("recipes")).unwrap();
     fs::write(
         dir.join("my-own").join("flow.json"),
@@ -1203,8 +1211,8 @@ fn parse_whisper_segments_parses_the_stable_shape() {
 }
 
 #[tokio::test]
-async fn round34_transcript_rejects_flag_and_protocol_injection_and_http_guards_multipart_and_scheme(
-) {
+async fn round34_transcript_rejects_flag_and_protocol_injection_and_http_guards_multipart_and_scheme()
+ {
     let vars = Map::new();
     for bad_input in [
         "-f",

@@ -8,7 +8,7 @@ use crate::float_flow;
 use crate::flow_tree::FlowTree as TaffyTree;
 use crate::text::FontBook;
 use crate::text_run::{
-    br_strut_leaf, build_word_leaves, pin_leaf_widths, run_wrapper_style, TextLeaf,
+    TextLeaf, br_strut_leaf, build_word_leaves, pin_leaf_widths, run_wrapper_style,
 };
 use crate::text_src;
 
@@ -44,8 +44,7 @@ fn flush_pre_line(
             })
             .collect();
         if let RunSeg::Text(_, fs, bold, color, lh, deco, vs, mono, wsp, w, sc, han) = &take_segs[0]
-        {
-            if let Ok(leaf) = taffy_tree.new_leaf_with_context(
+            && let Ok(leaf) = taffy_tree.new_leaf_with_context(
                 float_flow::run_style(),
                 TextLeaf::Run {
                     text,
@@ -67,10 +66,10 @@ fn flush_pre_line(
                     han: *han,
                     clip_src: take_nodes.first().copied(),
                 },
-            ) {
-                text_src::register(leaf, text_src::seg_ranges(&take_nodes, &seg_lens));
-                direct.push(leaf);
-            }
+            )
+        {
+            text_src::register(leaf, text_src::seg_ranges(&take_nodes, &seg_lens));
+            direct.push(leaf);
         }
         return;
     }
@@ -120,61 +119,61 @@ pub(crate) fn flush_pre_multiline_run(
             RunSeg::Text(t, fs, bold, color, lh, deco, vs, mono, wsp, w, sc, han) => {
                 let node_opt = pending_it.next();
                 let norm = t.replace("\r\n", "\n").replace('\r', "\n");
-                if line_segs.is_empty() {
-                    if let Some(last_nl) = norm.rfind('\n') {
-                        let prefix = &norm[..last_nl];
-                        let tail = &norm[last_nl + 1..];
-                        if !prefix.is_empty() {
-                            if let Some(n) = node_opt {
-                                line_nodes.push(n);
-                            }
-                            line_segs.push(RunSeg::Text(
-                                prefix.to_string(),
-                                fs,
-                                bold,
-                                color,
-                                lh,
-                                deco,
-                                vs,
-                                mono,
-                                wsp,
-                                w,
-                                sc,
-                                han,
-                            ));
-                            flush_pre_line(
-                                &mut line_segs,
-                                &mut line_nodes,
-                                ws,
-                                fonts,
-                                direct,
-                                taffy_tree,
-                                run_wrappers,
-                            );
-                        } else if let Some(strut) = br_strut_leaf(taffy_tree, lh) {
-                            direct.push(strut);
+                if line_segs.is_empty()
+                    && let Some(last_nl) = norm.rfind('\n')
+                {
+                    let prefix = &norm[..last_nl];
+                    let tail = &norm[last_nl + 1..];
+                    if !prefix.is_empty() {
+                        if let Some(n) = node_opt {
+                            line_nodes.push(n);
                         }
-                        if !tail.is_empty() {
-                            if let Some(n) = node_opt {
-                                line_nodes.push(n);
-                            }
-                            line_segs.push(RunSeg::Text(
-                                tail.to_string(),
-                                fs,
-                                bold,
-                                color,
-                                lh,
-                                deco,
-                                vs,
-                                mono,
-                                wsp,
-                                w,
-                                sc,
-                                han,
-                            ));
-                        }
-                        continue;
+                        line_segs.push(RunSeg::Text(
+                            prefix.to_string(),
+                            fs,
+                            bold,
+                            color,
+                            lh,
+                            deco,
+                            vs,
+                            mono,
+                            wsp,
+                            w,
+                            sc,
+                            han,
+                        ));
+                        flush_pre_line(
+                            &mut line_segs,
+                            &mut line_nodes,
+                            ws,
+                            fonts,
+                            direct,
+                            taffy_tree,
+                            run_wrappers,
+                        );
+                    } else if let Some(strut) = br_strut_leaf(taffy_tree, lh) {
+                        direct.push(strut);
                     }
+                    if !tail.is_empty() {
+                        if let Some(n) = node_opt {
+                            line_nodes.push(n);
+                        }
+                        line_segs.push(RunSeg::Text(
+                            tail.to_string(),
+                            fs,
+                            bold,
+                            color,
+                            lh,
+                            deco,
+                            vs,
+                            mono,
+                            wsp,
+                            w,
+                            sc,
+                            han,
+                        ));
+                    }
+                    continue;
                 }
                 let mut parts = norm.split('\n').peekable();
                 while let Some(part) = parts.next() {

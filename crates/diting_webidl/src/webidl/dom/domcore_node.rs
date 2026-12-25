@@ -8,10 +8,10 @@ mod nl_fast;
 
 use crate::webidl::core::v8_util::{priv_get_arr, priv_set, set_prop_bool, webidl_cb};
 pub(crate) use hotpath::{
-    elem_tag_name_v8_fast, exec_node_getter_fast, exec_node_getter_fast_lazy,
-    exec_node_method_fast, foreign_doc_state, init_foreign_doc_state, main_doc_connected_fast,
-    nl_tag_priv_key, raise_foreign_doc_state, v8_text_str, wrap_elem_fast_i32,
-    FOREIGN_DOC_DETACHED, FOREIGN_DOC_NATIVE, FOREIGN_DOC_NONE,
+    FOREIGN_DOC_DETACHED, FOREIGN_DOC_NATIVE, FOREIGN_DOC_NONE, elem_tag_name_v8_fast,
+    exec_node_getter_fast, exec_node_getter_fast_lazy, exec_node_method_fast, foreign_doc_state,
+    init_foreign_doc_state, main_doc_connected_fast, nl_tag_priv_key, raise_foreign_doc_state,
+    v8_text_str, wrap_elem_fast_i32,
 };
 use hotpath::{
     host_or_prop_node_type, node_child_nodes_get_impl, node_is_connected_get_impl,
@@ -56,12 +56,11 @@ fn resolve_node_realm_window<'s>(
     {
         return Some(w);
     }
-    if let Some(d) = as_obj(get_prop(scope, receiver, "ownerDocument")) {
-        if let Some(w) =
+    if let Some(d) = as_obj(get_prop(scope, receiver, "ownerDocument"))
+        && let Some(w) =
             as_obj(get_prop(scope, d, "defaultView")).or_else(|| as_obj(get_prop(scope, d, "_win")))
-        {
-            return Some(w);
-        }
+    {
+        return Some(w);
     }
     None
 }
@@ -89,13 +88,13 @@ pub(crate) fn throw_type_in_node_realm(
     receiver: Local<'_, v8::Object>,
     msg: &str,
 ) {
-    if let Some(win) = resolve_node_realm_window(scope, receiver) {
-        if let Some(te) = get_prop(scope, win, "TypeError").filter(|v| v.is_object()) {
-            let mv = v8_str(scope, msg);
-            if let Some(ex) = construct_realm_ctor(scope, te, &[mv.into()]) {
-                scope.throw_exception(ex);
-                return;
-            }
+    if let Some(win) = resolve_node_realm_window(scope, receiver)
+        && let Some(te) = get_prop(scope, win, "TypeError").filter(|v| v.is_object())
+    {
+        let mv = v8_str(scope, msg);
+        if let Some(ex) = construct_realm_ctor(scope, te, &[mv.into()]) {
+            scope.throw_exception(ex);
+            return;
         }
     }
     svg_throw_type(scope, msg);
@@ -107,14 +106,14 @@ pub(crate) fn throw_dom_in_node_realm(
     msg: &str,
     name: &str,
 ) {
-    if let Some(w) = resolve_node_realm_window(scope, receiver) {
-        if let Some(ctor) = get_prop(scope, w, "DOMException").filter(|v| v.is_object()) {
-            let mv = v8_str(scope, msg);
-            let nv = v8_str(scope, name);
-            if let Some(ex) = construct_realm_ctor(scope, ctor, &[mv.into(), nv.into()]) {
-                scope.throw_exception(ex);
-                return;
-            }
+    if let Some(w) = resolve_node_realm_window(scope, receiver)
+        && let Some(ctor) = get_prop(scope, w, "DOMException").filter(|v| v.is_object())
+    {
+        let mv = v8_str(scope, msg);
+        let nv = v8_str(scope, name);
+        if let Some(ex) = construct_realm_ctor(scope, ctor, &[mv.into(), nv.into()]) {
+            scope.throw_exception(ex);
+            return;
         }
     }
     svg_throw_dom(scope, msg, name);
@@ -847,14 +846,12 @@ webidl_cb!(fn cb_node_base_uri_get(scope, global, args, mut rv) {
         rv.set(compute_doc_base_uri(tc, global, dd).into());
         return;
     }
-    if let Some(od) = resolve_foreign_owner_doc(tc, global, args.this()) {
-        if get_prop(tc, od, "_iframeEl").is_some_and(|v| !v.is_undefined()) {
-            if let Some(bu) = get_prop(tc, od, "baseURI").filter(|v| v.is_string()) {
+    if let Some(od) = resolve_foreign_owner_doc(tc, global, args.this())
+        && get_prop(tc, od, "_iframeEl").is_some_and(|v| !v.is_undefined())
+            && let Some(bu) = get_prop(tc, od, "baseURI").filter(|v| v.is_string()) {
                 rv.set(bu);
                 return;
             }
-        }
-    }
     let base =
         crate::layout_host::with_layout_host_ref(tc, |h| h.document_base_url()).filter(|s| !s.is_empty());
     let v = if let Some(s) = base {
@@ -1065,14 +1062,13 @@ pub(crate) fn node_text_content_set_impl(
     if let Some(sv) = val_sv {
         let mut s_buf = [MaybeUninit::<u8>::uninit(); 256];
         let s_cow = sv.to_rust_cow_lossy(scope, &mut s_buf);
-        if !s_cow.is_empty() {
-            if let Some(id) =
+        if !s_cow.is_empty()
+            && let Some(id) =
                 crate::dom_direct::with_dom_tree_ref(scope, |h| h.create_text_node(&s_cow))
-            {
-                let tn: Local<v8::Value> = v8::Integer::new(scope, id).into();
-                let _ = call_global(scope, global, "_scanAppend", &[nid, tn, bt.into()]);
-                added.set_index(scope, 0, tn);
-            }
+        {
+            let tn: Local<v8::Value> = v8::Integer::new(scope, id).into();
+            let _ = call_global(scope, global, "_scanAppend", &[nid, tn, bt.into()]);
+            added.set_index(scope, 0, tn);
         }
     }
     let mo_k = istr(scope, b"__moCount");

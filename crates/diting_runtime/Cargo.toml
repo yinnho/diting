@@ -2,7 +2,7 @@
 name = "diting_runtime"
 version = "0.1.0"
 rust-version.workspace = true
-edition = "2021"
+edition.workspace = true
 description = "The Diting JS runtime crate: the event loop, op-settlement pipeline, and promise table we own — the deno_core retirement campaign (docs/diting_runtime认领计划_20261017.md)."
 license = "Apache-2.0"
 repository = "https://github.com/yinnho/diting"

@@ -23,7 +23,7 @@
 //! rates everything as errors — so `render_markdown(quality:"showcase")`
 //! is the delivery gate an agent checks before shipping a document.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::graph::{Pt, Rect};
 use super::tx;
@@ -377,18 +377,18 @@ pub fn audit(scene: &AuditScene) -> Composition {
                         b: r[1],
                         horizontal: r[0].1 == r[1].1,
                     };
-                    if let Some(hit) = ls.axis_overlap(&rs) {
-                        if longest.is_none_or(|best| hit.0 > best.0) {
-                            longest = Some(hit);
-                        }
+                    if let Some(hit) = ls.axis_overlap(&rs)
+                        && longest.is_none_or(|best| hit.0 > best.0)
+                    {
+                        longest = Some(hit);
                     }
                 }
             }
-            if let Some((len, from, to)) = longest {
-                if len >= CORRIDOR_MIN_OVERLAP {
-                    out.corridors
-                        .push((left.name.clone(), right.name.clone(), len, from, to));
-                }
+            if let Some((len, from, to)) = longest
+                && len >= CORRIDOR_MIN_OVERLAP
+            {
+                out.corridors
+                    .push((left.name.clone(), right.name.clone(), len, from, to));
             }
         }
     }
@@ -502,15 +502,16 @@ pub fn audit(scene: &AuditScene) -> Composition {
     }
 
     // Desktop readability.
-    if let Some(r) = &scene.readability {
-        if r.view_box_w > 0 && r.min_label_font > 0 {
-            let projected = if r.view_box_w <= READER_WIDTH {
-                r.min_label_font
-            } else {
-                r.min_label_font * READER_WIDTH / r.view_box_w
-            };
-            out.readability = Some((r.min_label_font, projected, projected < MIN_PROJECTED_FONT));
-        }
+    if let Some(r) = &scene.readability
+        && r.view_box_w > 0
+        && r.min_label_font > 0
+    {
+        let projected = if r.view_box_w <= READER_WIDTH {
+            r.min_label_font
+        } else {
+            r.min_label_font * READER_WIDTH / r.view_box_w
+        };
+        out.readability = Some((r.min_label_font, projected, projected < MIN_PROJECTED_FONT));
     }
     out
 }
@@ -625,20 +626,20 @@ impl Composition {
                 error_like,
             );
         }
-        if self.readability_is_hit() {
-            if let Some((font, projected, _)) = self.readability {
-                warn(
-                    "composition/desktop-readability",
-                    format!(
-                        "node text projects to {}px at the {}px reader width (floor {}px)",
-                        tx(projected),
-                        tx(READER_WIDTH),
-                        tx(MIN_PROJECTED_FONT)
-                    ),
-                    error_like,
-                );
-                let _ = font;
-            }
+        if self.readability_is_hit()
+            && let Some((font, projected, _)) = self.readability
+        {
+            warn(
+                "composition/desktop-readability",
+                format!(
+                    "node text projects to {}px at the {}px reader width (floor {}px)",
+                    tx(projected),
+                    tx(READER_WIDTH),
+                    tx(MIN_PROJECTED_FONT)
+                ),
+                error_like,
+            );
+            let _ = font;
         }
         let m = &self.metrics;
         let metrics = json!({

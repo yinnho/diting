@@ -444,12 +444,11 @@ pub fn full_markdown_len_upper_bound<D: Dom + ?Sized>(dom: &D, root: D::NodeId) 
                 }
                 if matches!(tag, "td" | "th") {
                     for span_attr in ["colspan", "rowspan"] {
-                        if let Some(sv) = dom.attribute(node, span_attr) {
-                            if let Ok(n) = sv.trim().parse::<usize>() {
-                                if n > 2 {
-                                    upper = upper.saturating_add(n.min(1000).saturating_mul(4));
-                                }
-                            }
+                        if let Some(sv) = dom.attribute(node, span_attr)
+                            && let Ok(n) = sv.trim().parse::<usize>()
+                            && n > 2
+                        {
+                            upper = upper.saturating_add(n.min(1000).saturating_mul(4));
                         }
                     }
                 }

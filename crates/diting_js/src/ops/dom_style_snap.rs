@@ -21,13 +21,13 @@ use self::unmodeled_var::push_json_kv;
 #[cfg(feature = "screenshot")]
 use self::unmodeled_var::{cond_prop_bit, populate_unmodeled_var_props};
 #[cfg(feature = "screenshot")]
+use super::JsState;
+#[cfg(feature = "screenshot")]
 use super::cssom_value::{self, cb_inline_for, computed_style_value};
 #[cfg(feature = "screenshot")]
 use super::layout_run::{ensure_layout_run_needed, ensure_styles_needed};
 #[cfg(all(test, feature = "screenshot"))]
 use super::state::CachedUnmodeledVarRule;
-#[cfg(feature = "screenshot")]
-use super::JsState;
 
 #[cfg(all(test, feature = "screenshot"))]
 fn cached_unmodeled_var_rules(gs: &JsState) -> Option<Arc<Vec<CachedUnmodeledVarRule>>> {
@@ -208,21 +208,19 @@ fn with_style_for_custom<R>(
     ensure_styles_needed(gs, dom, epoch, Some(nid));
     let vp = gs.viewport;
     let layout_guard = gs.layout_cache.borrow();
-    if let Some((e, run)) = layout_guard.as_ref() {
-        if *e == epoch {
-            if let Some(s) = run.2.get(&nid) {
-                return Some(f(s, vp, false));
-            }
-        }
+    if let Some((e, run)) = layout_guard.as_ref()
+        && *e == epoch
+        && let Some(s) = run.2.get(&nid)
+    {
+        return Some(f(s, vp, false));
     }
     drop(layout_guard);
     let style_guard = gs.style_cache.borrow();
-    if let Some((e, styles)) = style_guard.as_ref() {
-        if *e == epoch {
-            if let Some(s) = styles.get(&nid) {
-                return Some(f(s, vp, false));
-            }
-        }
+    if let Some((e, styles)) = style_guard.as_ref()
+        && *e == epoch
+        && let Some(s) = styles.get(&nid)
+    {
+        return Some(f(s, vp, false));
     }
     None
 }
@@ -582,11 +580,11 @@ fn collect_computed_style_entries(
                     out.push((prop.to_string(), rows.clone()));
                     continue;
                 }
-            } else if prop == "grid-template-columns" {
-                if let Some((_, cols)) = grid_tracks.as_ref() {
-                    out.push((prop.to_string(), cols.clone()));
-                    continue;
-                }
+            } else if prop == "grid-template-columns"
+                && let Some((_, cols)) = grid_tracks.as_ref()
+            {
+                out.push((prop.to_string(), cols.clone()));
+                continue;
             }
         }
         if let Some(v) = computed_style_value(&target, prop, tag, cb_uz) {
@@ -615,50 +613,45 @@ fn collect_computed_style_entries(
     }
 
     if pseudo_kind == 0 {
-        if let Some(tr) = target.transition.as_ref() {
-            if tr.duration.max(0.0) + tr.delay > 0.0 {
-                let fctx = diting_css::FontCtx {
-                    own: target.font_size.unwrap_or(16.0),
-                    root: 16.0,
-                    viewport_w: viewport.0,
-                    viewport_h: viewport.1,
-                };
-                match tr.property.as_deref() {
-                    Some(p) if p.starts_with("--") => {
-                        let _props_guard = enter_session_props(gs, is_iframe_node);
-                        if let Some(v) =
-                            resolve_custom_prop_value(&target.custom, p, &fctx, is_iframe_node)
-                        {
-                            out.push((p.to_string(), v));
-                        }
+        if let Some(tr) = target.transition.as_ref()
+            && tr.duration.max(0.0) + tr.delay > 0.0
+        {
+            let fctx = diting_css::FontCtx {
+                own: target.font_size.unwrap_or(16.0),
+                root: 16.0,
+                viewport_w: viewport.0,
+                viewport_h: viewport.1,
+            };
+            match tr.property.as_deref() {
+                Some(p) if p.starts_with("--") => {
+                    let _props_guard = enter_session_props(gs, is_iframe_node);
+                    if let Some(v) =
+                        resolve_custom_prop_value(&target.custom, p, &fctx, is_iframe_node)
+                    {
+                        out.push((p.to_string(), v));
                     }
-                    None => {
-                        let _props_guard = enter_session_props(gs, is_iframe_node);
-                        let mut emitted_tr: HashSet<String> = HashSet::new();
-                        for p in diting_css::props::registered_prop_names() {
-                            if p.starts_with("--") {
-                                if let Some(v) = resolve_custom_prop_value(
-                                    &target.custom,
-                                    &p,
-                                    &fctx,
-                                    is_iframe_node,
-                                ) {
-                                    if emitted_tr.insert(p.clone()) {
-                                        out.push((p, v));
-                                    }
-                                }
-                            }
-                        }
-                        if tr.behavior_allow_discrete && target.custom.len() <= 64 {
-                            for (k, v) in target.custom.iter() {
-                                if !emitted_tr.contains(k.as_str()) {
-                                    out.push((k.clone(), v.clone()));
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
                 }
+                None => {
+                    let _props_guard = enter_session_props(gs, is_iframe_node);
+                    let mut emitted_tr: HashSet<String> = HashSet::new();
+                    for p in diting_css::props::registered_prop_names() {
+                        if p.starts_with("--")
+                            && let Some(v) =
+                                resolve_custom_prop_value(&target.custom, &p, &fctx, is_iframe_node)
+                            && emitted_tr.insert(p.clone())
+                        {
+                            out.push((p, v));
+                        }
+                    }
+                    if tr.behavior_allow_discrete && target.custom.len() <= 64 {
+                        for (k, v) in target.custom.iter() {
+                            if !emitted_tr.contains(k.as_str()) {
+                                out.push((k.clone(), v.clone()));
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         if let Some(used) = used {
@@ -738,53 +731,13 @@ pub(super) fn computed_style_snapshot_entries(
     ensure_computed_style_caches(gs, dom, nid, epoch, effective_style_only);
     if gs.layout_policy.uses_real_layout() {
         let guard = gs.layout_cache.borrow();
-        if let Some((e, r)) = guard.as_ref() {
-            if *e == epoch {
-                let (rects, _, styles, _, local_geom, _, _) = r;
-                if let Some(s) = styles.get(&nid) {
-                    let inputs = compute_layout_inputs(
-                        dom,
-                        rects,
-                        styles,
-                        local_geom,
-                        nid,
-                        s,
-                        pseudo_kind,
-                        vp,
-                    );
-                    return Some(collect_computed_style_entries(
-                        gs,
-                        dom,
-                        nid,
-                        s,
-                        cssom_tag,
-                        pseudo_kind,
-                        pseudo_raw,
-                        false,
-                        epoch,
-                        vp,
-                        inputs,
-                    ));
-                }
-            }
-        }
-        drop(guard);
-    }
-    let guard = gs.style_cache.borrow();
-    if let Some((e, styles)) = guard.as_ref() {
-        if *e == epoch {
+        if let Some((e, r)) = guard.as_ref()
+            && *e == epoch
+        {
+            let (rects, _, styles, _, local_geom, _, _) = r;
             if let Some(s) = styles.get(&nid) {
-                let extras =
-                    cssom_value::compute_style_only_extras(dom, styles, nid, s, pseudo_kind);
-                let inputs = LayoutInputs {
-                    cb: None,
-                    cb_block: None,
-                    origin_box: None,
-                    placed: None,
-                    sticky_port: vp,
-                    extras,
-                    pseudo_host_cb: None,
-                };
+                let inputs =
+                    compute_layout_inputs(dom, rects, styles, local_geom, nid, s, pseudo_kind, vp);
                 return Some(collect_computed_style_entries(
                     gs,
                     dom,
@@ -800,6 +753,36 @@ pub(super) fn computed_style_snapshot_entries(
                 ));
             }
         }
+        drop(guard);
+    }
+    let guard = gs.style_cache.borrow();
+    if let Some((e, styles)) = guard.as_ref()
+        && *e == epoch
+        && let Some(s) = styles.get(&nid)
+    {
+        let extras = cssom_value::compute_style_only_extras(dom, styles, nid, s, pseudo_kind);
+        let inputs = LayoutInputs {
+            cb: None,
+            cb_block: None,
+            origin_box: None,
+            placed: None,
+            sticky_port: vp,
+            extras,
+            pseudo_host_cb: None,
+        };
+        return Some(collect_computed_style_entries(
+            gs,
+            dom,
+            nid,
+            s,
+            cssom_tag,
+            pseudo_kind,
+            pseudo_raw,
+            false,
+            epoch,
+            vp,
+            inputs,
+        ));
     }
     None
 }
@@ -893,23 +876,22 @@ fn resolve_single_prop_from_style(
             };
         }
         if prop == "transform-origin" {
-            if let Some(lr) = &layout_refs {
-                if let Some(origin_box) = lr
+            if let Some(lr) = &layout_refs
+                && let Some(origin_box) = lr
                     .local_geom
                     .get(&nid)
                     .map(|(b, _)| (b[2] * inv_z, b[3] * inv_z))
-                {
-                    let used = cssom_value::used_geometry(
-                        &target,
-                        None,
-                        None,
-                        Some(origin_box),
-                        None,
-                        (0.0, 0.0),
-                    );
-                    if let Some(origin) = used.transform_origin {
-                        return origin;
-                    }
+            {
+                let used = cssom_value::used_geometry(
+                    &target,
+                    None,
+                    None,
+                    Some(origin_box),
+                    None,
+                    (0.0, 0.0),
+                );
+                if let Some(origin) = used.transform_origin {
+                    return origin;
                 }
             }
         } else if matches!(prop, "left" | "top" | "right" | "bottom") {
@@ -1022,23 +1004,21 @@ fn resolve_single_prop_from_style(
             | "margin-left"
             | "width"
             | "height"
+    ) && let Some(ov) = super::cssom_used::resolve_single_extra_prop(
+        dom,
+        layout_refs.as_ref().map(|lr| lr.rects),
+        all_styles,
+        layout_refs.as_ref().map(|lr| lr.local_geom),
+        nid,
+        s,
+        &target,
+        tag,
+        pseudo_kind,
+        vp,
+        inv_z,
+        prop,
     ) {
-        if let Some(ov) = super::cssom_used::resolve_single_extra_prop(
-            dom,
-            layout_refs.as_ref().map(|lr| lr.rects),
-            all_styles,
-            layout_refs.as_ref().map(|lr| lr.local_geom),
-            nid,
-            s,
-            &target,
-            tag,
-            pseudo_kind,
-            vp,
-            inv_z,
-            prop,
-        ) {
-            return ov;
-        }
+        return ov;
     }
     let has_box = pseudo_kind != 0 || super::cssom_used::element_has_box(dom, all_styles, nid, s);
     let cb_uz = if has_box && is_cb_prop && style_needs_cb_inline(&target) {
@@ -1119,35 +1099,10 @@ pub(super) fn computed_style_prop_str(
     ensure_computed_style_caches(gs, dom, nid, epoch, effective_style_only);
     if gs.layout_policy.uses_real_layout() {
         let guard = gs.layout_cache.borrow();
-        if let Some((e, r)) = guard.as_ref() {
-            if *e == epoch {
-                let (rects, _, styles, _, local_geom, _, _) = r;
-                if let Some(s) = styles.get(&nid) {
-                    return resolve_single_prop_from_style(
-                        gs,
-                        dom,
-                        nid,
-                        &prop,
-                        s,
-                        pseudo_kind,
-                        pseudo_raw,
-                        epoch,
-                        vp,
-                        Some(LayoutRefs {
-                            rects,
-                            styles,
-                            local_geom,
-                        }),
-                        Some(styles),
-                    );
-                }
-            }
-        }
-        drop(guard);
-    }
-    let guard = gs.style_cache.borrow();
-    if let Some((e, styles)) = guard.as_ref() {
-        if *e == epoch {
+        if let Some((e, r)) = guard.as_ref()
+            && *e == epoch
+        {
+            let (rects, _, styles, _, local_geom, _, _) = r;
             if let Some(s) = styles.get(&nid) {
                 return resolve_single_prop_from_style(
                     gs,
@@ -1159,11 +1114,35 @@ pub(super) fn computed_style_prop_str(
                     pseudo_raw,
                     epoch,
                     vp,
-                    None,
+                    Some(LayoutRefs {
+                        rects,
+                        styles,
+                        local_geom,
+                    }),
                     Some(styles),
                 );
             }
         }
+        drop(guard);
+    }
+    let guard = gs.style_cache.borrow();
+    if let Some((e, styles)) = guard.as_ref()
+        && *e == epoch
+        && let Some(s) = styles.get(&nid)
+    {
+        return resolve_single_prop_from_style(
+            gs,
+            dom,
+            nid,
+            &prop,
+            s,
+            pseudo_kind,
+            pseudo_raw,
+            epoch,
+            vp,
+            None,
+            Some(styles),
+        );
     }
     String::new()
 }
@@ -1225,21 +1204,19 @@ pub(super) fn inner_text_style_typed(
             }
         };
     let layout_guard = gs.layout_cache.borrow();
-    if let Some((e, run)) = layout_guard.as_ref() {
-        if *e == epoch {
-            if let Some(style) = run.2.get(&nid) {
-                return Some(build(style));
-            }
-        }
+    if let Some((e, run)) = layout_guard.as_ref()
+        && *e == epoch
+        && let Some(style) = run.2.get(&nid)
+    {
+        return Some(build(style));
     }
     drop(layout_guard);
     let style_guard = gs.style_cache.borrow();
-    if let Some((e, styles)) = style_guard.as_ref() {
-        if *e == epoch {
-            if let Some(style) = styles.get(&nid) {
-                return Some(build(style));
-            }
-        }
+    if let Some((e, styles)) = style_guard.as_ref()
+        && *e == epoch
+        && let Some(style) = styles.get(&nid)
+    {
+        return Some(build(style));
     }
     None
 }

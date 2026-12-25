@@ -74,12 +74,11 @@ pub(super) fn collect_interactive_raw(
     if let Some(map_val) = parsed
         .as_object_mut()
         .and_then(|obj| obj.remove("index_map"))
+        && let Some(map_obj) = map_val.as_object()
     {
-        if let Some(map_obj) = map_val.as_object() {
-            for (k, v) in map_obj {
-                if let (Ok(idx), Some(nid)) = (k.parse::<usize>(), v.as_u64()) {
-                    nids.insert(idx, nid);
-                }
+        for (k, v) in map_obj {
+            if let (Ok(idx), Some(nid)) = (k.parse::<usize>(), v.as_u64()) {
+                nids.insert(idx, nid);
             }
         }
     }
@@ -213,9 +212,9 @@ pub(crate) fn extract_indexed_state(
 }
 
 pub(super) use super::interact_actions::wait;
+#[cfg(test)]
+pub(super) use super::interact_actions::{XorShift64, humanized_drag_plan};
 pub(crate) use super::interact_actions::{
     click_by_index, click_xy, drag_xy, input_by_index, mouse_button_code, mouse_button_mask,
     set_files_by_selector,
 };
-#[cfg(test)]
-pub(super) use super::interact_actions::{humanized_drag_plan, XorShift64};

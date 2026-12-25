@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::captcha::{captcha_ladder, captcha_policy, CaptchaPolicy};
+use super::captcha::{CaptchaPolicy, captcha_ladder, captcha_policy};
 
 /// Process-global counters for CAPTCHA-suspend share and bing_news dual-path
 /// fail rate (REQ observability). Exposed on `/engines` and `/doctor`.

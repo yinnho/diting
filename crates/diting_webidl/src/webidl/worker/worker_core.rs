@@ -8,13 +8,13 @@
 //! - `globalThis.Worker` (extends `EventTarget`, `__acc` `onmessage`/`onerror`)
 
 use super::worker_classic::{
-    attach_worker_timers, cb_worker_proto_get, cb_worker_timer_bridge, define_readonly_self,
-    report_worker_exception, stamp_err_loc, ClassicEvalResult,
+    ClassicEvalResult, attach_worker_timers, cb_worker_proto_get, cb_worker_timer_bridge,
+    define_readonly_self, report_worker_exception, stamp_err_loc,
 };
 use super::worker_loader::{cb_async_step, cb_worker_helper, worker_source_for};
 use super::worker_module_eval::{cb_worker_mod_step, eval_script_in_worker_context};
 use super::worker_module_v8::{
-    register_worker_classic_context, start_worker_module, WorkerModKind,
+    WorkerModKind, register_worker_classic_context, start_worker_module,
 };
 use super::worker_net::{
     attach_worker_network_wrappers, close_worker_owned_ports, record_worker_owned_ports,
@@ -27,7 +27,7 @@ use super::worker_scope::{
 pub(crate) use crate::webidl::core::v8_util::{pack_data, unpack_op, unpack_slot};
 use crate::webidl::dom::dom_shims_core::install_hidden_val as def_hidden_prop;
 use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static WORKER_WID_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -160,12 +160,11 @@ pub(crate) fn context_partition_key_for_win(
     let wp_priv = v8::Private::for_api(scope, Some(wp_pk));
     if explicit_win.is_none() {
         let read_wp = |sc: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>| {
-            if obj.has_private(sc, wp_priv) == Some(true) {
-                if let Some(arr) = obj.get_private(sc, wp_priv).and_then(as_arr) {
-                    if let (Some(o), Some(p)) = (arr.get_index(sc, 0), arr.get_index(sc, 1)) {
-                        return Some((o.to_rust_string_lossy(sc), p.to_rust_string_lossy(sc)));
-                    }
-                }
+            if obj.has_private(sc, wp_priv) == Some(true)
+                && let Some(arr) = obj.get_private(sc, wp_priv).and_then(as_arr)
+                && let (Some(o), Some(p)) = (arr.get_index(sc, 0), arr.get_index(sc, 1))
+            {
+                return Some((o.to_rust_string_lossy(sc), p.to_rust_string_lossy(sc)));
             }
             None
         };
@@ -175,10 +174,9 @@ pub(crate) fn context_partition_key_for_win(
         if let Some(ws) = prop_obj(scope, global, "__ditingWinSlot")
             .and_then(|s| prop_obj(scope, s, "self"))
             .filter(|o| !o.strict_equals(global.into()))
+            && let Some(pair) = read_wp(scope, ws)
         {
-            if let Some(pair) = read_wp(scope, ws) {
-                return pair;
-            }
+            return pair;
         }
         let sw_pk = v8::String::new_from_one_byte(
             scope,
@@ -189,10 +187,10 @@ pub(crate) fn context_partition_key_for_win(
         let sw_priv = v8::Private::for_api(scope, Some(sw_pk));
         if let Some(sw_inst) = global.get_private(scope, sw_priv).and_then(as_obj) {
             for k in ["scope", "wself"] {
-                if let Some(ws) = prop_obj(scope, sw_inst, k) {
-                    if let Some(pair) = read_wp(scope, ws) {
-                        return pair;
-                    }
+                if let Some(ws) = prop_obj(scope, sw_inst, k)
+                    && let Some(pair) = read_wp(scope, ws)
+                {
+                    return pair;
                 }
             }
         }
@@ -307,26 +305,25 @@ pub(crate) fn resolve_import_url(
 
     if let Some(ref wu) = worker_url {
         let lower = wu.to_ascii_lowercase();
-        if !lower.starts_with("blob:") && !lower.starts_with("data:") {
-            if let Some(href) = try_resolve_url(scope, global, raw, wu) {
-                return href;
-            }
+        if !lower.starts_with("blob:")
+            && !lower.starts_with("data:")
+            && let Some(href) = try_resolve_url(scope, global, raw, wu)
+        {
+            return href;
         }
     }
     if let Some(href) = try_resolve_url(scope, global, raw, &page_href) {
         return href;
     }
-    if let Some(ref wu) = worker_url {
-        if let Some(rest) = wu
+    if let Some(ref wu) = worker_url
+        && let Some(rest) = wu
             .strip_prefix("blob:")
             .or_else(|| wu.strip_prefix("BLOB:"))
-        {
-            if let Ok(parsed) = url::Url::parse(rest) {
-                let origin_base = format!("{}/", parsed.origin().ascii_serialization());
-                if let Some(href) = try_resolve_url(scope, global, raw, &origin_base) {
-                    return href;
-                }
-            }
+        && let Ok(parsed) = url::Url::parse(rest)
+    {
+        let origin_base = format!("{}/", parsed.origin().ascii_serialization());
+        if let Some(href) = try_resolve_url(scope, global, raw, &origin_base) {
+            return href;
         }
     }
     raw.to_string()
@@ -629,18 +626,18 @@ pub(crate) fn drain_worker_pending_messages<'s>(
             let Some(mv) = call_method(scope, pend.into(), "shift", &[]) else {
                 break;
             };
-            if let Some(m) = as_obj(mv) {
-                if !prop_bool(scope, m, "delivered") {
-                    set_prop(scope, m, "delivered", t.into());
-                    if code_ok {
-                        let data = get_prop(scope, m, "data")
-                            .unwrap_or_else(|| v8::undefined(scope).into());
-                        let ports = get_prop(scope, m, "ports")
-                            .unwrap_or_else(|| v8::Array::new(scope, 0).into());
-                        run_worker_message(scope, global, slot, worker, data, ports);
-                    } else {
-                        fire_worker_bootstrap_error(scope, global, worker);
-                    }
+            if let Some(m) = as_obj(mv)
+                && !prop_bool(scope, m, "delivered")
+            {
+                set_prop(scope, m, "delivered", t.into());
+                if code_ok {
+                    let data =
+                        get_prop(scope, m, "data").unwrap_or_else(|| v8::undefined(scope).into());
+                    let ports = get_prop(scope, m, "ports")
+                        .unwrap_or_else(|| v8::Array::new(scope, 0).into());
+                    run_worker_message(scope, global, slot, worker, data, ports);
+                } else {
+                    fire_worker_bootstrap_error(scope, global, worker);
                 }
             }
         }
@@ -679,10 +676,10 @@ fn dispatch_worker_self_event<'s>(
             st.set_index(scope, crate::native::event::S_TARGET, wself.into());
             st.set_index(scope, crate::native::event::S_CURRENT, wself.into());
         }
-        if let Some(ty) = prop_str(scope, ev_obj, "type") {
-            if let Some(on_fn) = prop_fn(scope, wself_raw, &format!("on{ty}")) {
-                let _ = on_fn.call(scope, wself.into(), &[ev]);
-            }
+        if let Some(ty) = prop_str(scope, ev_obj, "type")
+            && let Some(on_fn) = prop_fn(scope, wself_raw, &format!("on{ty}"))
+        {
+            let _ = on_fn.call(scope, wself.into(), &[ev]);
         }
     }
     let res = call_method(scope, et_inst, "dispatchEvent", &[ev])
@@ -851,22 +848,18 @@ webidl_cb!(fn cb_worker_ctor(scope, args, mut rv) -> Option<()> {
     set_prop(scope, src_opts, "workerType", ty_v.into());
     set_prop(scope, src_opts, "credentials", cr_v.into());
     set_prop_str(scope, src_opts, "destination", "worker");
-    if let Some(p0) = worker_source_for(scope, global, init_url_v.into(), Some(src_opts.into())) {
-        if let Some(p0o) = as_obj(p0) {
+    if let Some(p0) = worker_source_for(scope, global, init_url_v.into(), Some(src_opts.into()))
+        && let Some(p0o) = as_obj(p0) {
             let f1 = mk_step_fn(scope, cb_async_step, "", 1, 20, wctx.into());
             let f2 = mk_step_fn(scope, cb_async_step, "", 1, 21, wctx.into());
             let f3 = mk_step_fn(scope, cb_async_step, "", 1, 22, wctx.into());
-            if let Some(p1) = call_method(scope, p0o, "then", &[f1.into()]) {
-                if let Some(p1o) = as_obj(p1) {
-                    if let Some(p2) = call_method(scope, p1o, "then", &[f2.into()]) {
-                        if let Some(p2o) = as_obj(p2) {
+            if let Some(p1) = call_method(scope, p0o, "then", &[f1.into()])
+                && let Some(p1o) = as_obj(p1)
+                    && let Some(p2) = call_method(scope, p1o, "then", &[f2.into()])
+                        && let Some(p2o) = as_obj(p2) {
                             let _ = call_method(scope, p2o, "then", &[f3.into()]);
                         }
-                    }
-                }
-            }
         }
-    }
 
     let _ = call_global(scope, global, "__hideOwn", &[worker.into()]);
     rv.set(worker.into());
@@ -1012,9 +1005,9 @@ webidl_cb!(fn cb_worker_self_fn(scope, args, mut rv) -> Option<()> {
                     Ok(cloned_opt)
                 }
             };
-            if let Ok(Some((cloned, tx_ports))) = clone_exc {
-                if let Some(me_ctor) = prop_fn(scope, global, "MessageEvent") {
-                    if !prop_bool(scope, worker, "_terminated") {
+            if let Ok(Some((cloned, tx_ports))) = clone_exc
+                && let Some(me_ctor) = prop_fn(scope, global, "MessageEvent")
+                    && !prop_bool(scope, worker, "_terminated") {
                         let init = v8::Object::new(scope);
                         if cloned.is_undefined() {
                             set_prop_bool(scope, init, "__rawUndefinedData", true);
@@ -1051,8 +1044,6 @@ webidl_cb!(fn cb_worker_self_fn(scope, args, mut rv) -> Option<()> {
                             }
                         }
                     }
-                }
-            }
             if let Some((ws, prev)) = prev_self {
                 set_prop(scope, ws, "self", prev);
             }
@@ -1107,29 +1098,29 @@ pub fn install_worker(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
     {
         let wname = v8_str(scope, "Worker");
         w_ctor.set_name(wname);
-        if let Some(et) = prop_obj(scope, global, "EventTarget") {
-            if let (Some(et_proto), Some(w_proto)) = (
+        if let Some(et) = prop_obj(scope, global, "EventTarget")
+            && let (Some(et_proto), Some(w_proto)) = (
                 get_prop(scope, et, "prototype"),
                 prop_obj(scope, w_ctor.into(), "prototype"),
-            ) {
-                let _ = w_proto.set_prototype(scope, et_proto);
-                let _ = w_ctor.set_prototype(scope, et.into());
+            )
+        {
+            let _ = w_proto.set_prototype(scope, et_proto);
+            let _ = w_ctor.set_prototype(scope, et.into());
 
-                let f_pm = mk_fn(
-                    scope,
-                    cb_worker_method,
-                    "postMessage",
-                    1,
-                    pack_data(slot, 0),
-                );
-                let f_term = mk_fn(scope, cb_worker_method, "terminate", 0, pack_data(slot, 1));
-                for (name, f) in [("postMessage", f_pm), ("terminate", f_term)] {
-                    let k = v8_str(scope, name);
-                    let mut desc = v8::PropertyDescriptor::new_from_value_writable(f.into(), true);
-                    desc.set_configurable(true);
-                    desc.set_enumerable(false);
-                    let _ = w_proto.define_property(scope, k.into(), &desc);
-                }
+            let f_pm = mk_fn(
+                scope,
+                cb_worker_method,
+                "postMessage",
+                1,
+                pack_data(slot, 0),
+            );
+            let f_term = mk_fn(scope, cb_worker_method, "terminate", 0, pack_data(slot, 1));
+            for (name, f) in [("postMessage", f_pm), ("terminate", f_term)] {
+                let k = v8_str(scope, name);
+                let mut desc = v8::PropertyDescriptor::new_from_value_writable(f.into(), true);
+                desc.set_configurable(true);
+                desc.set_enumerable(false);
+                let _ = w_proto.define_property(scope, k.into(), &desc);
             }
         }
         set_prop(scope, global, "Worker", w_ctor.into());

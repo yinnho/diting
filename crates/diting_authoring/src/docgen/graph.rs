@@ -50,11 +50,7 @@ const ESCALATE_BISECT: usize = 24;
 pub type Pt = (i32, i32);
 
 fn coord(p: Pt, axis: usize) -> i32 {
-    if axis == 0 {
-        p.0
-    } else {
-        p.1
-    }
+    if axis == 0 { p.0 } else { p.1 }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1143,12 +1139,12 @@ fn escalate_outside_right(
             }
         }
         for placed in scene.placed {
-            if let Some(other) = &placed.label {
-                if rects_overlap(rect, other, LABEL_TOLERANCE) {
-                    let deficit = other.right() - 20 - rect.x;
-                    if deficit > 0 {
-                        min_x = min_x.max(base_x + deficit * 2);
-                    }
+            if let Some(other) = &placed.label
+                && rects_overlap(rect, other, LABEL_TOLERANCE)
+            {
+                let deficit = other.right() - 20 - rect.x;
+                if deficit > 0 {
+                    min_x = min_x.max(base_x + deficit * 2);
                 }
             }
             for v in placed.points.windows(2) {

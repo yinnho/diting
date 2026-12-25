@@ -20,11 +20,12 @@ use super::common::setup_runtime;
 #[tokio::test(flavor = "current_thread")]
 async fn wpt_phase9d_resource_timing_initiator_url_router_and_304() {
     use std::io::{Read, Write};
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -180,7 +181,8 @@ async fn wpt_phase9d_fetch_cache_manual_redirect_streaming_and_idl() {
     use std::sync::Arc;
 
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -352,7 +354,8 @@ async fn wpt_phase9d_xhr_forbidden_charset_blob_loadstart_and_idl() {
     use std::sync::Arc;
 
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -693,7 +696,8 @@ async fn wpt_phase9d_websockets_and_ws_stream() {
     use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -712,20 +716,17 @@ async fn wpt_phase9d_websockets_and_ws_stream() {
                 #[allow(clippy::result_large_err)] // tungstenite accept_hdr_async ErrorResponse
                 let cb = |req: &Request, mut resp: Response| {
                     path = req.uri().path().to_string();
-                    if let Some(a) = req.headers().get("authorization") {
-                        if let Ok(s) = a.to_str() {
-                            auth_log.lock().unwrap().push(s.to_string());
-                        }
+                    if let Some(a) = req.headers().get("authorization")
+                        && let Ok(s) = a.to_str()
+                    {
+                        auth_log.lock().unwrap().push(s.to_string());
                     }
-                    if let Some(p) = req.headers().get("sec-websocket-protocol") {
-                        if let Ok(s) = p.to_str() {
-                            if let Some(first) = s.split(',').next() {
-                                resp.headers_mut().insert(
-                                    "sec-websocket-protocol",
-                                    first.trim().parse().unwrap(),
-                                );
-                            }
-                        }
+                    if let Some(p) = req.headers().get("sec-websocket-protocol")
+                        && let Ok(s) = p.to_str()
+                        && let Some(first) = s.split(',').next()
+                    {
+                        resp.headers_mut()
+                            .insert("sec-websocket-protocol", first.trim().parse().unwrap());
                     }
                     Ok(resp)
                 };

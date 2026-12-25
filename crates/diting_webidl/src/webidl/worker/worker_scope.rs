@@ -236,38 +236,37 @@ pub(crate) fn build_worker_surface<'s>(
         .chain(SURFACE_COPIES_EXTRA)
     {
         let kv = v8_str(scope, k);
-        if global.has(scope, kv.into()) == Some(true) {
-            if let Some(v) = global.get(scope, kv.into()) {
-                let _ =
-                    surf.define_own_property(scope, kv.into(), v, v8::PropertyAttribute::DONT_ENUM);
-            }
+        if global.has(scope, kv.into()) == Some(true)
+            && let Some(v) = global.get(scope, kv.into())
+        {
+            let _ = surf.define_own_property(scope, kv.into(), v, v8::PropertyAttribute::DONT_ENUM);
         }
     }
-    if kind == "service" {
-        if let Some(orig_url) = prop_obj(scope, global, "URL") {
-            let ctor_fn = v8::Function::builder_raw(cb_sw_url_ctor)
-                .data(orig_url.into())
-                .length(1)
-                .build(scope);
-            if let Some(sw_url) = ctor_fn {
-                let name_s = v8_str(scope, "URL");
-                sw_url.set_name(name_s);
-                if let Some(up) = get_prop(scope, orig_url, "prototype") {
-                    set_prop(scope, sw_url.into(), "prototype", up);
-                }
-                for st_m in ["canParse", "parse"] {
-                    if let Some(mf) = get_prop(scope, orig_url, st_m) {
-                        set_prop(scope, sw_url.into(), st_m, mf);
-                    }
-                }
-                let uk = v8_str(scope, "URL");
-                let _ = surf.define_own_property(
-                    scope,
-                    uk.into(),
-                    sw_url.into(),
-                    v8::PropertyAttribute::DONT_ENUM,
-                );
+    if kind == "service"
+        && let Some(orig_url) = prop_obj(scope, global, "URL")
+    {
+        let ctor_fn = v8::Function::builder_raw(cb_sw_url_ctor)
+            .data(orig_url.into())
+            .length(1)
+            .build(scope);
+        if let Some(sw_url) = ctor_fn {
+            let name_s = v8_str(scope, "URL");
+            sw_url.set_name(name_s);
+            if let Some(up) = get_prop(scope, orig_url, "prototype") {
+                set_prop(scope, sw_url.into(), "prototype", up);
             }
+            for st_m in ["canParse", "parse"] {
+                if let Some(mf) = get_prop(scope, orig_url, st_m) {
+                    set_prop(scope, sw_url.into(), st_m, mf);
+                }
+            }
+            let uk = v8_str(scope, "URL");
+            let _ = surf.define_own_property(
+                scope,
+                uk.into(),
+                sw_url.into(),
+                v8::PropertyAttribute::DONT_ENUM,
+            );
         }
     }
     // Give each worker scope its own isolated TrustedTypePolicyFactory instance

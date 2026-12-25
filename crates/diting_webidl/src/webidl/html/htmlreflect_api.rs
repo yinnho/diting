@@ -8,17 +8,17 @@
 
 use super::htmlelement_api::{get_own_desc, has_own, reseat_proto};
 use super::htmlreflect_impl::{
-    call_m, cb_hr_call, cb_hr_get, cb_hr_set, hr_priv, impl_call_tag, impl_get_tag, impl_set_tag,
-    PRIV_HR_TC_GET, PRIV_HR_TC_SET, PRIV_HR_TOK,
+    PRIV_HR_TC_GET, PRIV_HR_TC_SET, PRIV_HR_TOK, call_m, cb_hr_call, cb_hr_get, cb_hr_set, hr_priv,
+    impl_call_tag, impl_get_tag, impl_set_tag,
 };
 use super::reflect::{
-    install_host_reflector, ConstGetterVal, ReflectEntry, ReflectIfacePlan, WrapConv,
+    ConstGetterVal, ReflectEntry, ReflectIfacePlan, WrapConv, install_host_reflector,
 };
 use crate::webidl::core::convert::dom_string;
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{priv_get_arr, priv_set};
 use crate::webidl::core::value_families::define_method_on;
-use crate::webidl::finalize::finalize_core::{obj_helpers, ObjHelpers};
+use crate::webidl::finalize::finalize_core::{ObjHelpers, obj_helpers};
 use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn};
 use v8::{Local, Name, PropertyAttribute};
 
@@ -120,12 +120,11 @@ webidl_cb!(fn cb_tok_get(scope, global, args, mut rv) -> Option<()> {
             m
         }
     };
-    if let Some(t) = map.get(scope, attr_v) {
-        if !t.is_undefined() {
+    if let Some(t) = map.get(scope, attr_v)
+        && !t.is_undefined() {
             rv.set(t);
             return None;
         }
-    }
     let dk = istr(scope, b"DOMTokenList");
     let ctor = global.get(scope, dk.into()).and_then(as_fn)?;
     let inst = if !has_sup {
@@ -340,18 +339,18 @@ pub fn install_htmlreflect_api(
     );
     let mut native_len = 0u32;
 
-    if let Some(np) = get_proto(scope, global, "Node") {
-        if let Some(d) = get_own_desc(scope, &h, np, "textContent") {
-            let gk = istr(scope, b"get");
-            let sk = istr(scope, b"set");
-            if let Some(g) = d.get(scope, gk.into()) {
-                let pk = hr_priv(scope, PRIV_HR_TC_GET);
-                let _ = global.set_private(scope, pk, g);
-            }
-            if let Some(s) = d.get(scope, sk.into()) {
-                let pk = hr_priv(scope, PRIV_HR_TC_SET);
-                let _ = global.set_private(scope, pk, s);
-            }
+    if let Some(np) = get_proto(scope, global, "Node")
+        && let Some(d) = get_own_desc(scope, &h, np, "textContent")
+    {
+        let gk = istr(scope, b"get");
+        let sk = istr(scope, b"set");
+        if let Some(g) = d.get(scope, gk.into()) {
+            let pk = hr_priv(scope, PRIV_HR_TC_GET);
+            let _ = global.set_private(scope, pk, g);
+        }
+        if let Some(s) = d.get(scope, sk.into()) {
+            let pk = hr_priv(scope, PRIV_HR_TC_SET);
+            let _ = global.set_private(scope, pk, s);
         }
     }
 

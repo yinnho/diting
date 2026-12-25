@@ -6,7 +6,7 @@
 /// overflow (Chrome overflows; it never shrinks the atoms to fit).
 #[test]
 fn nowrap_pins_atomic_inlines_to_one_line() {
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = |ws: &str| {
@@ -71,7 +71,7 @@ fn nowrap_pins_atomic_inlines_to_one_line() {
 /// measured at the bare label advance (~19px) and the ink clipped.
 #[test]
 fn button_intrinsic_width_carries_ua_chrome() {
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><head><style>body { margin: 0; }</style></head><body>
@@ -120,7 +120,7 @@ fn button_intrinsic_width_carries_ua_chrome() {
 #[test]
 fn outside_list_markers_paint_outside_the_border_box() {
     use crate::PaintItem;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body style="margin:0">
@@ -299,7 +299,7 @@ fn text_align_last_moves_only_the_last_line_ink() {
 #[test]
 fn text_align_last_resolves_onto_the_run_item() {
     use crate::PaintItem;
-    use diting_css::{parse_stylesheet_for, CssMediaType, TextAlign};
+    use diting_css::{CssMediaType, TextAlign, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body style="margin:0">
@@ -368,7 +368,7 @@ fn text_align_last_resolves_onto_the_run_item() {
 #[test]
 fn clip_text_inline_span_wraps_with_gradient() {
     use crate::PaintItem;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body style="margin:0">
@@ -452,7 +452,7 @@ fn clip_text_inline_span_wraps_with_gradient() {
 #[test]
 fn box_decoration_clone_restarts_gradient_per_line() {
     use crate::PaintItem;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = |bdb: &str| {
@@ -555,7 +555,7 @@ fn box_decoration_clone_restarts_gradient_per_line() {
 #[test]
 fn clip_text_pierces_nested_runs_decoration_stays_solid() {
     use crate::PaintItem;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body style="margin:0">
@@ -613,7 +613,7 @@ L1-direct <span id="s1">S1-span <span id="s2">S2-deep</span></span>
 #[test]
 fn clip_text_decoration_pierces_with_gradient() {
     use crate::PaintItem;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body style="margin:0">
@@ -689,7 +689,7 @@ fn clip_text_decoration_pierces_with_gradient() {
 /// parent's non-inherited `display: flex` down.
 #[test]
 fn css_wide_keyword_matrix_matches_chrome() {
-    use diting_css::{parse_stylesheet_for, Color, CssMediaType, Display};
+    use diting_css::{Color, CssMediaType, Display, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><head><style>

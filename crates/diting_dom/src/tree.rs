@@ -537,8 +537,8 @@ mod style_epoch;
 mod text;
 mod walk;
 pub use shadow::{
-    is_valid_custom_element_name, is_valid_shadow_host_local_name, AttachShadowError, ShadowRoot,
-    ShadowRootFlags, ShadowRootMode,
+    AttachShadowError, ShadowRoot, ShadowRootFlags, ShadowRootMode, is_valid_custom_element_name,
+    is_valid_shadow_host_local_name,
 };
 
 impl DomTree {
@@ -1006,26 +1006,24 @@ impl DomTree {
         };
         let id = NodeId::from_slot(slot, inner.generations[slot as usize]);
 
-        if let NodeData::Element { ref name, .. } = data {
-            if name.local.as_str() == "base" {
-                inner.base_ever = true;
-            }
+        if let NodeData::Element { ref name, .. } = data
+            && name.local.as_str() == "base"
+        {
+            inner.base_ever = true;
         }
-        if let NodeData::Element { ref attrs, .. } = data {
-            if let Some(id_attr) = attrs
+        if let NodeData::Element { ref attrs, .. } = data
+            && let Some(id_attr) = attrs
                 .iter()
                 .find(|a| a.name.ns.is_empty() && a.name.local.as_str() == "id")
-            {
-                if !id_attr.value.is_empty() {
-                    if let Some(&existing) = inner.id_index.get(&id_attr.value) {
-                        if existing != id {
-                            inner.id_index.remove(&id_attr.value);
-                            inner.dup_ids.insert(id_attr.value.clone());
-                        }
-                    } else if !inner.dup_ids.contains(&id_attr.value) {
-                        inner.id_index.insert(id_attr.value.clone(), id);
-                    }
+            && !id_attr.value.is_empty()
+        {
+            if let Some(&existing) = inner.id_index.get(&id_attr.value) {
+                if existing != id {
+                    inner.id_index.remove(&id_attr.value);
+                    inner.dup_ids.insert(id_attr.value.clone());
                 }
+            } else if !inner.dup_ids.contains(&id_attr.value) {
+                inner.id_index.insert(id_attr.value.clone(), id);
             }
         }
 
@@ -1250,13 +1248,12 @@ impl DomReadView<'_> {
                 break;
             }
             if let Some(cn) = self.get(cand) {
-                if let Some(cel) = cn.as_element() {
-                    if cel.ns.as_str() == "http://www.w3.org/1999/xhtml"
-                        && cel.local.as_str() == "slot"
-                        && cn.get_attribute("name").unwrap_or("") == name
-                    {
-                        return Some(Vec::new());
-                    }
+                if let Some(cel) = cn.as_element()
+                    && cel.ns.as_str() == "http://www.w3.org/1999/xhtml"
+                    && cel.local.as_str() == "slot"
+                    && cn.get_attribute("name").unwrap_or("") == name
+                {
+                    return Some(Vec::new());
                 }
                 let mut kids = Vec::new();
                 let mut c = cn.first_child;

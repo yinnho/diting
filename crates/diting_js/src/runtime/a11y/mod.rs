@@ -9,13 +9,13 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use v8::Local;
 
+use super::JsRuntime;
 use super::subresource_boot::{
     call_method, el_get_attr, el_has_attr, get_bool, get_obj, get_prop, get_str_opt, s_val,
 };
-use super::JsRuntime;
 
 const MAX_AX_NODES: usize = 16_384;
 const MAX_AX_DEPTH: usize = 256;
@@ -68,11 +68,11 @@ mod dom_role;
 pub(crate) use accname::compute_accessible_name;
 pub(crate) use dom_role::compute_role;
 
-use accname::{resolve_by_ids, NameEnv};
+use accname::{NameEnv, resolve_by_ids};
 use dom_role::{
-    compute_ancestor_state, effective_visibility, flat_children, get_style, is_content_vis_hidden,
-    is_display_none_self, is_inert_self, is_skip_tag, node_type, norm_ascii, tag_upper,
-    AncestorState,
+    AncestorState, compute_ancestor_state, effective_visibility, flat_children, get_style,
+    is_content_vis_hidden, is_display_none_self, is_inert_self, is_skip_tag, node_type, norm_ascii,
+    tag_upper,
 };
 
 fn compute_properties(
@@ -171,10 +171,10 @@ fn compute_properties(
     if let Some(ap) = el_get_attr(scope, el, "aria-pressed") {
         props.push(json!({ "name": "pressed", "value": { "type": "tristate", "value": ap } }));
     }
-    if let Some(ai) = el_get_attr(scope, el, "aria-invalid") {
-        if ai != "false" {
-            props.push(json!({ "name": "invalid", "value": { "type": "token", "value": ai } }));
-        }
+    if let Some(ai) = el_get_attr(scope, el, "aria-invalid")
+        && ai != "false"
+    {
+        props.push(json!({ "name": "invalid", "value": { "type": "token", "value": ai } }));
     }
     if role == "link" && el_has_attr(scope, el, "href") {
         let url = get_str_opt(scope, el, "href")
@@ -216,17 +216,16 @@ fn compute_value(
         let idx = get_prop(scope, el, "selectedIndex")
             .and_then(|v| v.int32_value(scope))
             .unwrap_or(-1);
-        if idx >= 0 {
-            if let Some(opt) = get_obj(scope, el, "options")
+        if idx >= 0
+            && let Some(opt) = get_obj(scope, el, "options")
                 .and_then(|opts| opts.get_index(scope, idx as u32))
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let v = get_str_opt(scope, opt, "textContent")
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| get_str_opt(scope, opt, "value"))
-                    .unwrap_or_default();
-                return Some(v);
-            }
+        {
+            let v = get_str_opt(scope, opt, "textContent")
+                .filter(|s| !s.is_empty())
+                .or_else(|| get_str_opt(scope, opt, "value"))
+                .unwrap_or_default();
+            return Some(v);
         }
         return Some(get_str_opt(scope, el, "value").unwrap_or_default());
     }
@@ -291,13 +290,12 @@ impl<'s> AxBuilder<'s> {
     }
 
     fn final_dom_next(&self, scope: &mut v8::PinScope<'_, '_>) -> i64 {
-        if let Some(dom) = self.cdp_dom {
-            if let Some(n) = get_obj(scope, dom, "reg")
+        if let Some(dom) = self.cdp_dom
+            && let Some(n) = get_obj(scope, dom, "reg")
                 .and_then(|reg| get_prop(scope, reg, "backendNext"))
                 .and_then(|v| v.integer_value(scope))
-            {
-                return n;
-            }
+        {
+            return n;
         }
         self.next_fallback_id
     }
@@ -572,10 +570,11 @@ impl<'s> AxBuilder<'s> {
             nodes_budget: 0,
         };
         let mut desc = resolve_by_ids(scope, &mut desc_env, node, "aria-describedby");
-        if desc.is_empty() && nm_src != "title" {
-            if let Some(ttl) = el_get_attr(scope, node, "title") {
-                desc = norm_ascii(&ttl);
-            }
+        if desc.is_empty()
+            && nm_src != "title"
+            && let Some(ttl) = el_get_attr(scope, node, "title")
+        {
+            desc = norm_ascii(&ttl);
         }
         if !desc.is_empty() {
             obj.insert(

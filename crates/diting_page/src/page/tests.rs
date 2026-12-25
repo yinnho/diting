@@ -8,14 +8,16 @@ use super::*;
 pub(super) struct NetGuard(std::sync::MutexGuard<'static, ()>);
 impl Drop for NetGuard {
     fn drop(&mut self) {
-        std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
     }
 }
 pub(super) fn net_test_guard() -> NetGuard {
     let guard = crate::PRIVATE_NET_ENV_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
     NetGuard(guard)
 }
 
@@ -27,7 +29,8 @@ pub(super) fn net_test_guard() -> NetGuard {
 struct NavChainGuard(std::sync::MutexGuard<'static, ()>);
 impl Drop for NavChainGuard {
     fn drop(&mut self) {
-        std::env::remove_var("DITING_NAV_CHAIN_LIMIT");
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::remove_var("DITING_NAV_CHAIN_LIMIT") };
     }
 }
 static NAV_CHAIN_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -43,7 +46,8 @@ fn nav_chain_guard() -> NavChainGuard {
 struct BusyLimitGuard(std::sync::MutexGuard<'static, ()>);
 impl Drop for BusyLimitGuard {
     fn drop(&mut self) {
-        std::env::remove_var("DITING_JS_BUSY_LIMIT_SECS");
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::remove_var("DITING_JS_BUSY_LIMIT_SECS") };
     }
 }
 static BUSY_LIMIT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -51,7 +55,8 @@ fn busy_limit_guard(secs: &str) -> BusyLimitGuard {
     let guard = BUSY_LIMIT_ENV_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    std::env::set_var("DITING_JS_BUSY_LIMIT_SECS", secs);
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_JS_BUSY_LIMIT_SECS", secs) };
     BusyLimitGuard(guard)
 }
 
@@ -62,7 +67,8 @@ fn busy_limit_guard(secs: &str) -> BusyLimitGuard {
 struct SheetBudgetGuard(std::sync::MutexGuard<'static, ()>);
 impl Drop for SheetBudgetGuard {
     fn drop(&mut self) {
-        std::env::remove_var("DITING_STYLESHEET_TIMEOUT_MS");
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::remove_var("DITING_STYLESHEET_TIMEOUT_MS") };
     }
 }
 static SHEET_BUDGET_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -70,7 +76,8 @@ fn sheet_budget_guard(ms: &str) -> SheetBudgetGuard {
     let guard = SHEET_BUDGET_ENV_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    std::env::set_var("DITING_STYLESHEET_TIMEOUT_MS", ms);
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_STYLESHEET_TIMEOUT_MS", ms) };
     SheetBudgetGuard(guard)
 }
 
@@ -1102,11 +1109,12 @@ async fn js_triggered_navigation_chain_lands_on_final_page() {
         .unwrap();
     assert_eq!(p.url_string(), format!("http://127.0.0.1:{port}/b"));
     assert_eq!(p.title(), "B-Landed");
-    assert!(p
-        .evaluate("window.__here")
-        .as_str()
-        .unwrap()
-        .ends_with("/b"));
+    assert!(
+        p.evaluate("window.__here")
+            .as_str()
+            .unwrap()
+            .ends_with("/b")
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1559,7 +1567,8 @@ async fn nav_chain_limit_env_unblocks_long_chains() {
             let _ = stream.flush();
         }
     });
-    std::env::set_var("DITING_NAV_CHAIN_LIMIT", "12");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_NAV_CHAIN_LIMIT", "12") };
     let mut p = test_page();
     let res = p.navigate(&format!("http://127.0.0.1:{port}/hop0")).await;
     res.unwrap();
@@ -1689,10 +1698,11 @@ async fn subresources_recorded_as_network_events() {
         );
     }
     // request_id is page-id scoped.
-    assert!(p
-        .network_events
-        .iter()
-        .all(|e| e.request_id.starts_with("page-test.")));
+    assert!(
+        p.network_events
+            .iter()
+            .all(|e| e.request_id.starts_with("page-test."))
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -3674,10 +3684,11 @@ async fn network_rows_attribute_to_navigation_generation() {
     // …and the outgoing document's rows — its document fetch and its
     // script-initiated /api call — carried into the CDP buffer keep
     // their own generation.
-    assert!(p
-        .carried_network_events
-        .iter()
-        .any(|e| e.url.ends_with("/one") && e.nav == first));
+    assert!(
+        p.carried_network_events
+            .iter()
+            .any(|e| e.url.ends_with("/one") && e.nav == first)
+    );
     assert!(
         p.carried_network_events
             .iter()
@@ -4047,7 +4058,8 @@ async fn later_base_element_does_not_rebase_an_earlier_import_map() {
 struct ScriptDeadlineGuard(std::sync::MutexGuard<'static, ()>);
 impl Drop for ScriptDeadlineGuard {
     fn drop(&mut self) {
-        std::env::remove_var("DITING_SCRIPT_DEADLINE_MS");
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::remove_var("DITING_SCRIPT_DEADLINE_MS") };
     }
 }
 static SCRIPT_DEADLINE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -4055,7 +4067,8 @@ fn script_deadline_guard(ms: &str) -> ScriptDeadlineGuard {
     let guard = SCRIPT_DEADLINE_ENV_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    std::env::set_var("DITING_SCRIPT_DEADLINE_MS", ms);
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_SCRIPT_DEADLINE_MS", ms) };
     ScriptDeadlineGuard(guard)
 }
 
@@ -4064,7 +4077,8 @@ fn script_deadline_guard(ms: &str) -> ScriptDeadlineGuard {
 struct ModuleEvalGuard(std::sync::MutexGuard<'static, ()>);
 impl Drop for ModuleEvalGuard {
     fn drop(&mut self) {
-        std::env::remove_var("DITING_MODULE_EVAL_TIMEOUT_MS");
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::remove_var("DITING_MODULE_EVAL_TIMEOUT_MS") };
     }
 }
 static MODULE_EVAL_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -4072,7 +4086,8 @@ fn module_eval_guard(ms: &str) -> ModuleEvalGuard {
     let guard = MODULE_EVAL_ENV_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    std::env::set_var("DITING_MODULE_EVAL_TIMEOUT_MS", ms);
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_MODULE_EVAL_TIMEOUT_MS", ms) };
     ModuleEvalGuard(guard)
 }
 
@@ -4439,8 +4454,8 @@ async fn round48_slow_but_live_module_script_outlives_the_fetch_deadline() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn round48_trickling_module_script_yields_before_nav_deadline_so_arrived_modules_and_load_run(
-) {
+async fn round48_trickling_module_script_yields_before_nav_deadline_so_arrived_modules_and_load_run()
+ {
     let _net = net_test_guard();
     let _deadline = script_deadline_guard("500");
     let trickle = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -5802,8 +5817,8 @@ async fn round20_interleaved_defer_and_module_import_meta_resolve_json_css_and_r
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn round20_history_replace_state_structured_clone_location_replace_meta_refresh_and_prefetch_reuse(
-) {
+async fn round20_history_replace_state_structured_clone_location_replace_meta_refresh_and_prefetch_reuse()
+ {
     let _g = net_test_guard();
     let doc_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let doc_hits_srv = doc_hits.clone();
@@ -5832,7 +5847,9 @@ async fn round20_history_replace_state_structured_clone_location_replace_meta_re
                     "/a" => "<html><body>Doc A</body></html>",
                     "/b" => "<html><body>Doc B</body></html>",
                     "/c" => "<html><body>Doc C</body></html>",
-                    "/meta" => "<html><head><meta http-equiv='refresh' content='0; url=/meta-dest'></head><body></body></html>",
+                    "/meta" => {
+                        "<html><head><meta http-equiv='refresh' content='0; url=/meta-dest'></head><body></body></html>"
+                    }
                     "/meta-dest" => "<html><body>Meta Dest</body></html>",
                     _ => "<html><body>Other</body></html>",
                 };
@@ -6139,8 +6156,8 @@ async fn round23_structured_clone_messageport_transfer_broadcast_channel_shared_
 
 #[tokio::test(flavor = "current_thread")]
 async fn round23_csp_sri_corp_and_frame_ancestors_enforcement() {
-    use base64::engine::general_purpose::STANDARD as B64;
     use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as B64;
     use sha2::{Digest, Sha256, Sha384};
 
     let _g = net_test_guard();
@@ -6834,13 +6851,17 @@ async fn round49_fetch_request_ids_unique_across_realms_and_total_body_cap_evict
         (
             "/p1",
             200,
-            format!("<html><body><script>fetch('/f1').then(r => r.text());</script>{big_a}</body></html>"),
+            format!(
+                "<html><body><script>fetch('/f1').then(r => r.text());</script>{big_a}</body></html>"
+            ),
         ),
         ("/f1", 200, "one".into()),
         (
             "/p2",
             200,
-            format!("<html><body><script>fetch('/f2').then(r => r.text());</script>{big_b}</body></html>"),
+            format!(
+                "<html><body><script>fetch('/f2').then(r => r.text());</script>{big_b}</body></html>"
+            ),
         ),
         ("/f2", 200, "two".into()),
     ]);
@@ -6876,7 +6897,8 @@ async fn round49_fetch_request_ids_unique_across_realms_and_total_body_cap_evict
     // Total-byte cap evicts older retained response bodies without requiring
     // entry count to reach 128.
     let saved = std::env::var_os("DITING_NETWORK_BODY_BUFFER_TOTAL_BYTES");
-    std::env::set_var("DITING_NETWORK_BODY_BUFFER_TOTAL_BYTES", "6000");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_NETWORK_BODY_BUFFER_TOTAL_BYTES", "6000") };
     let r1 = p.record_network_event_with_body(
         "http://example.test/1",
         "GET",
@@ -6897,8 +6919,8 @@ async fn round49_fetch_request_ids_unique_across_realms_and_total_body_cap_evict
         big_b.as_bytes(),
     );
     match saved {
-        Some(v) => std::env::set_var("DITING_NETWORK_BODY_BUFFER_TOTAL_BYTES", v),
-        None => std::env::remove_var("DITING_NETWORK_BODY_BUFFER_TOTAL_BYTES"),
+        Some(v) => unsafe { std::env::set_var("DITING_NETWORK_BODY_BUFFER_TOTAL_BYTES", v) },
+        None => unsafe { std::env::remove_var("DITING_NETWORK_BODY_BUFFER_TOTAL_BYTES") },
     }
     assert!(
         p.get_response_body(&r1).is_none(),
@@ -7571,8 +7593,8 @@ fn default_script_deadline_scales_adaptively_with_nav_budget() {
 
 #[tokio::test]
 async fn disable_css_skips_parser_and_dynamic_stylesheets_and_dcl_honors_explicit_wait() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let css_hits = Arc::new(AtomicUsize::new(0));

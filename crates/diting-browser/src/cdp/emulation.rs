@@ -66,16 +66,16 @@
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
-use crate::session::{send_command, EmulateOp, PageOp, SessionCommand};
+use crate::session::{EmulateOp, PageOp, SessionCommand, send_command};
 
+use super::Failure;
 use super::params::{
-    boolean, integer, invalid, invalid_params, kinds, number, object, optional, optional_boolean,
-    optional_integer, optional_number, optional_string, string, texts, Kind,
+    Kind, boolean, integer, invalid, invalid_params, kinds, number, object, optional,
+    optional_boolean, optional_integer, optional_number, optional_string, string, texts,
 };
 use super::runtime::no_such_flag;
-use super::Failure;
 
 const METRICS: &str = "Emulation.setDeviceMetricsOverride";
 /// Chrome's bound on the pixel sizes `setDeviceMetricsOverride` takes.
@@ -596,25 +596,25 @@ fn device_metrics_op(params: &Value) -> Result<EmulateOp, Failure> {
     if ratio > 16.0 {
         return Err(invalid("deviceScaleFactor must not exceed 16"));
     }
-    if let Some(scale) = scale {
-        if !(scale > 0.0 && scale <= 10.0) {
-            return Err(invalid("scale must be positive, not greater than 10"));
-        }
+    if let Some(scale) = scale
+        && !(scale > 0.0 && scale <= 10.0)
+    {
+        return Err(invalid("scale must be positive, not greater than 10"));
     }
-    if let Some((kind, _)) = orientation {
-        if !matches!(
+    if let Some((kind, _)) = orientation
+        && !matches!(
             kind,
             "portraitPrimary" | "portraitSecondary" | "landscapePrimary" | "landscapeSecondary"
-        ) {
-            return Err(invalid("Invalid screen orientation type value"));
-        }
+        )
+    {
+        return Err(invalid("Invalid screen orientation type value"));
     }
-    if let Some((_, angle)) = orientation {
-        if !(0..360).contains(&angle) {
-            return Err(invalid(
-                "Screen orientation angle must be non-negative, less than 360",
-            ));
-        }
+    if let Some((_, angle)) = orientation
+        && !(0..360).contains(&angle)
+    {
+        return Err(invalid(
+            "Screen orientation angle must be non-negative, less than 360",
+        ));
     }
     // Chrome reads a 0 side as "the window's"; this engine has no window.
     if width == 0 || height == 0 {
@@ -622,12 +622,12 @@ fn device_metrics_op(params: &Value) -> Result<EmulateOp, Failure> {
             "{METRICS}: a width or height of 0 (follow the window) is not supported, send the size"
         )));
     }
-    if let Some(scale) = scale {
-        if scale != 1.0 {
-            return Err(Failure::from(format!(
-                "{METRICS}: scale {scale} is not supported, screenshots are not rescaled"
-            )));
-        }
+    if let Some(scale) = scale
+        && scale != 1.0
+    {
+        return Err(Failure::from(format!(
+            "{METRICS}: scale {scale} is not supported, screenshots are not rescaled"
+        )));
     }
 
     let orientation = orientation.map(|(kind, angle)| match kind {

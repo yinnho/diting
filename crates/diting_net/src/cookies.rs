@@ -3,14 +3,14 @@ use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use url::Url;
 
 mod parse;
+#[cfg(test)]
+use parse::{MAX_COOKIE_ATTR_BYTES, parse_http_date};
 use parse::{
-    cookie_prefix_ok, domain_matches, has_cookie_ctl, is_trustworthy_origin,
+    ParsedCookieAttrs, cookie_prefix_ok, domain_matches, has_cookie_ctl, is_trustworthy_origin,
     nameless_prefix_forbidden, normalize_same_site, parse_cookie_attrs, path_matches,
-    resolve_cookie_domain, trim_cookie_ows, ParsedCookieAttrs,
+    resolve_cookie_domain, trim_cookie_ows,
 };
 pub use parse::{default_cookie_path, http_date};
-#[cfg(test)]
-use parse::{parse_http_date, MAX_COOKIE_ATTR_BYTES};
 
 /// Maximum outbound `Cookie:` header length serialized by a single request
 /// (prevents a compromised subdomain from triggering permanent HTTP 431 DoS).
@@ -46,10 +46,10 @@ pub fn cookie_header_value(raw: &str) -> Option<diting_wire::header::HeaderValue
     if raw.is_empty() {
         return None;
     }
-    if !has_cookie_ctl(raw) {
-        if let Ok(val) = diting_wire::header::HeaderValue::from_bytes(raw.as_bytes()) {
-            return Some(val);
-        }
+    if !has_cookie_ctl(raw)
+        && let Ok(val) = diting_wire::header::HeaderValue::from_bytes(raw.as_bytes())
+    {
+        return Some(val);
     }
     let filtered: String = raw
         .split("; ")
@@ -554,10 +554,12 @@ impl CookieJar {
         if same_site == "None" && !secure {
             return;
         }
-        if let Some(ctx) = ctx {
-            if ctx.cross_site && !ctx.top_level_navigation && same_site != "None" {
-                return;
-            }
+        if let Some(ctx) = ctx
+            && ctx.cross_site
+            && !ctx.top_level_navigation
+            && same_site != "None"
+        {
+            return;
         }
 
         // Validate Domain against the response origin (RFC 6265): an unrelated
@@ -597,45 +599,43 @@ impl CookieJar {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        if let Some(exp) = expires {
-            if exp <= now {
-                // An expired Set-Cookie is a deletion of the matching
-                // (name, path) entry, not a no-op.
-                let mut cookies = self.jar_write();
-                if !trustworthy
-                    && has_conflicting_secure_cookie(
-                        &cookies, &domain, host_only, &name, &path, now,
-                    )
-                {
-                    return;
-                }
-                if let Some(domain_cookies) = cookies.get_mut(&domain) {
-                    domain_cookies.remove(&(name.clone(), path.clone()));
-                    if domain_cookies.is_empty() {
-                        cookies.remove(&domain);
-                    }
-                }
-                drop(cookies);
-                self.record_trace(
-                    source,
-                    url.as_str(),
-                    &CookieEntry {
-                        name: name.clone(),
-                        value: String::new(),
-                        path: path.clone(),
-                        domain: domain.clone(),
-                        host_only,
-                        secure,
-                        http_only,
-                        expires,
-                        expires_f64: None,
-                        same_site: same_site.clone(),
-                        creation_seq: 0,
-                    },
-                    true,
-                );
+        if let Some(exp) = expires
+            && exp <= now
+        {
+            // An expired Set-Cookie is a deletion of the matching
+            // (name, path) entry, not a no-op.
+            let mut cookies = self.jar_write();
+            if !trustworthy
+                && has_conflicting_secure_cookie(&cookies, &domain, host_only, &name, &path, now)
+            {
                 return;
             }
+            if let Some(domain_cookies) = cookies.get_mut(&domain) {
+                domain_cookies.remove(&(name.clone(), path.clone()));
+                if domain_cookies.is_empty() {
+                    cookies.remove(&domain);
+                }
+            }
+            drop(cookies);
+            self.record_trace(
+                source,
+                url.as_str(),
+                &CookieEntry {
+                    name: name.clone(),
+                    value: String::new(),
+                    path: path.clone(),
+                    domain: domain.clone(),
+                    host_only,
+                    secure,
+                    http_only,
+                    expires,
+                    expires_f64: None,
+                    same_site: same_site.clone(),
+                    creation_seq: 0,
+                },
+                true,
+            );
+            return;
         }
 
         let mut entry = CookieEntry {
@@ -709,10 +709,10 @@ impl CookieJar {
                 if entry.host_only && !host.eq_ignore_ascii_case(domain) {
                     continue;
                 }
-                if let Some(exp) = entry.expires {
-                    if exp <= now {
-                        continue;
-                    }
+                if let Some(exp) = entry.expires
+                    && exp <= now
+                {
+                    continue;
                 }
                 if entry.secure && !is_secure {
                     continue;
@@ -752,10 +752,10 @@ impl CookieJar {
                 if entry.host_only && !host.eq_ignore_ascii_case(domain) {
                     continue;
                 }
-                if let Some(exp) = entry.expires {
-                    if exp <= now {
-                        continue;
-                    }
+                if let Some(exp) = entry.expires
+                    && exp <= now
+                {
+                    continue;
                 }
                 if entry.secure && !is_secure {
                     continue;
@@ -1051,10 +1051,10 @@ impl CookieJar {
                 if entry.host_only && !host.eq_ignore_ascii_case(domain) {
                     continue;
                 }
-                if let Some(exp) = entry.expires {
-                    if exp <= now {
-                        continue;
-                    }
+                if let Some(exp) = entry.expires
+                    && exp <= now
+                {
+                    continue;
                 }
                 if entry.secure && !is_secure {
                     continue;
@@ -1172,50 +1172,48 @@ impl CookieJar {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        if let Some(exp) = expires {
-            if exp <= now {
-                let mut cookies = self.jar_write();
-                if cookies
-                    .get(&domain)
-                    .and_then(|dc| dc.get(&(name.clone(), path.clone())))
-                    .is_some_and(|e| e.http_only)
-                {
-                    return;
-                }
-                if !trustworthy
-                    && has_conflicting_secure_cookie(
-                        &cookies, &domain, host_only, &name, &path, now,
-                    )
-                {
-                    return;
-                }
-                if let Some(domain_cookies) = cookies.get_mut(&domain) {
-                    domain_cookies.remove(&(name.clone(), path.clone()));
-                    if domain_cookies.is_empty() {
-                        cookies.remove(&domain);
-                    }
-                }
-                drop(cookies);
-                self.record_trace(
-                    "js",
-                    url.as_str(),
-                    &CookieEntry {
-                        name: name.clone(),
-                        value: String::new(),
-                        path: path.clone(),
-                        domain: domain.clone(),
-                        host_only,
-                        secure,
-                        http_only: false,
-                        expires,
-                        expires_f64: None,
-                        same_site: same_site.clone(),
-                        creation_seq: 0,
-                    },
-                    true,
-                );
+        if let Some(exp) = expires
+            && exp <= now
+        {
+            let mut cookies = self.jar_write();
+            if cookies
+                .get(&domain)
+                .and_then(|dc| dc.get(&(name.clone(), path.clone())))
+                .is_some_and(|e| e.http_only)
+            {
                 return;
             }
+            if !trustworthy
+                && has_conflicting_secure_cookie(&cookies, &domain, host_only, &name, &path, now)
+            {
+                return;
+            }
+            if let Some(domain_cookies) = cookies.get_mut(&domain) {
+                domain_cookies.remove(&(name.clone(), path.clone()));
+                if domain_cookies.is_empty() {
+                    cookies.remove(&domain);
+                }
+            }
+            drop(cookies);
+            self.record_trace(
+                "js",
+                url.as_str(),
+                &CookieEntry {
+                    name: name.clone(),
+                    value: String::new(),
+                    path: path.clone(),
+                    domain: domain.clone(),
+                    host_only,
+                    secure,
+                    http_only: false,
+                    expires,
+                    expires_f64: None,
+                    same_site: same_site.clone(),
+                    creation_seq: 0,
+                },
+                true,
+            );
+            return;
         }
 
         let mut entry = CookieEntry {
@@ -1298,10 +1296,10 @@ impl CookieJar {
         let mut all: Vec<CookieInfo> = Vec::new();
         for domain_cookies in cookies.values() {
             for entry in domain_cookies.values() {
-                if let Some(exp) = entry.expires {
-                    if exp <= now {
-                        continue;
-                    }
+                if let Some(exp) = entry.expires
+                    && exp <= now
+                {
+                    continue;
                 }
                 all.push(CookieInfo {
                     name: entry.name.clone(),

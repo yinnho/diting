@@ -3,13 +3,13 @@
 
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use http_body_util::{BodyExt, Empty, Limited};
-use hyper::body::Bytes;
 use hyper::Request;
+use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, BufReader};
@@ -19,8 +19,8 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use super::manifest::{
-    default_plugin_data_root, route_matches, ActivationMode, LoadedPluginSpec, PluginRoute,
-    PROTOCOL_VERSION,
+    ActivationMode, LoadedPluginSpec, PROTOCOL_VERSION, PluginRoute, default_plugin_data_root,
+    route_matches,
 };
 
 pub const HDR_PLUGIN_TOKEN: &str = "x-diting-plugin-token";
@@ -231,14 +231,14 @@ impl PluginManager {
 
     pub async fn start_eager(self: &Arc<Self>) {
         for slot in &self.slots {
-            if slot.spec.manifest.activation == ActivationMode::Eager {
-                if let Err(err) = self.ensure_running(slot).await {
-                    tracing::error!(
-                        plugin = %slot.spec.manifest.id,
-                        error = %err,
-                        "eager plugin failed to start"
-                    );
-                }
+            if slot.spec.manifest.activation == ActivationMode::Eager
+                && let Err(err) = self.ensure_running(slot).await
+            {
+                tracing::error!(
+                    plugin = %slot.spec.manifest.id,
+                    error = %err,
+                    "eager plugin failed to start"
+                );
             }
         }
         if self
@@ -483,19 +483,18 @@ impl PluginManager {
                     &*st,
                     SlotState::Running { last_used, .. } if now.duration_since(*last_used) >= idle_limit
                 );
-            if should_stop {
-                if let SlotState::Running { port, child, .. } =
+            if should_stop
+                && let SlotState::Running { port, child, .. } =
                     std::mem::replace(&mut *st, SlotState::Idle)
-                {
-                    // Reset spawn-window budget on clean idle reap so repeated
-                    // normal on-demand cold starts within 60s are never counted
-                    // as crashes.
-                    slot.restart_times.lock().await.clear();
-                    drop(st);
-                    tracing::info!(plugin = %slot.spec.manifest.id, "stopping idle on-demand plugin");
-                    if let Some(status) = stop_child(port, &slot.plugin_token, child).await {
-                        slot.record_exit_status(status).await;
-                    }
+            {
+                // Reset spawn-window budget on clean idle reap so repeated
+                // normal on-demand cold starts within 60s are never counted
+                // as crashes.
+                slot.restart_times.lock().await.clear();
+                drop(st);
+                tracing::info!(plugin = %slot.spec.manifest.id, "stopping idle on-demand plugin");
+                if let Some(status) = stop_child(port, &slot.plugin_token, child).await {
+                    slot.record_exit_status(status).await;
                 }
             }
         }
@@ -507,10 +506,10 @@ impl PluginManager {
                 let mut st = slot.state.lock().await;
                 std::mem::replace(&mut *st, SlotState::Idle)
             };
-            if let SlotState::Running { port, child, .. } = taken {
-                if let Some(status) = stop_child(port, &slot.plugin_token, child).await {
-                    slot.record_exit_status(status).await;
-                }
+            if let SlotState::Running { port, child, .. } = taken
+                && let Some(status) = stop_child(port, &slot.plugin_token, child).await
+            {
+                slot.record_exit_status(status).await;
             }
         }
     }

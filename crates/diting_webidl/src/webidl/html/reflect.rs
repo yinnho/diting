@@ -6,7 +6,7 @@
 //! both JS `tagName`/`getAttribute`/`hasAttribute` round-trips and cross-crate
 //! reverse-registration bridges.
 
-use super::reflect_elem_specs::{find_elem_spec, ELEM_REFLECT_SPECS};
+use super::reflect_elem_specs::{ELEM_REFLECT_SPECS, find_elem_spec};
 use crate::webidl::core::v8_util::{as_obj, as_str, istr, webidl_cb};
 use crate::webidl::finalize::finalize_core::ObjHelpers;
 use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn};
@@ -235,31 +235,31 @@ pub(crate) fn doc_prop(
 ) -> String {
     let odk = istr(scope, b"ownerDocument");
     let key = v8::String::new(scope, prop).unwrap();
-    if let Some(doc) = this.get(scope, odk.into()).and_then(as_obj) {
-        if let Some(s) = doc.get(scope, key.into()).and_then(as_str) {
-            let out = s.to_rust_string_lossy(scope);
-            if !out.is_empty() {
-                return out;
-            }
+    if let Some(doc) = this.get(scope, odk.into()).and_then(as_obj)
+        && let Some(s) = doc.get(scope, key.into()).and_then(as_str)
+    {
+        let out = s.to_rust_string_lossy(scope);
+        if !out.is_empty() {
+            return out;
         }
     }
     let global = scope.get_current_context().global(scope);
     let dk = istr(scope, b"document");
-    if let Some(doc) = global.get(scope, dk.into()).and_then(as_obj) {
-        if let Some(s) = doc.get(scope, key.into()).and_then(as_str) {
-            let out = s.to_rust_string_lossy(scope);
-            if !out.is_empty() {
-                return out;
-            }
+    if let Some(doc) = global.get(scope, dk.into()).and_then(as_obj)
+        && let Some(s) = doc.get(scope, key.into()).and_then(as_str)
+    {
+        let out = s.to_rust_string_lossy(scope);
+        if !out.is_empty() {
+            return out;
         }
     }
     if prop == "baseURI" {
         let lk = istr(scope, b"location");
         let hk = istr(scope, b"href");
-        if let Some(loc) = global.get(scope, lk.into()).and_then(as_obj) {
-            if let Some(s) = loc.get(scope, hk.into()).and_then(as_str) {
-                return s.to_rust_string_lossy(scope);
-            }
+        if let Some(loc) = global.get(scope, lk.into()).and_then(as_obj)
+            && let Some(s) = loc.get(scope, hk.into()).and_then(as_str)
+        {
+            return s.to_rust_string_lossy(scope);
         }
     }
     String::new()
@@ -345,11 +345,7 @@ fn button_auto_type(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>) -
         .and_then(as_obj)
         .and_then(|p| p.get(scope, lnk.into()))
         .is_some_and(|v| v.is_string() && v.to_rust_string_lossy(scope) == "select");
-    if in_select {
-        "button"
-    } else {
-        "submit"
-    }
+    if in_select { "button" } else { "submit" }
 }
 
 fn reflect_eval_get<'s>(
@@ -360,12 +356,12 @@ fn reflect_eval_get<'s>(
 ) -> Local<'s, v8::Value> {
     match spec.kind {
         ReflectKind::String | ReflectKind::StringNte => {
-            if attr.is_some() {
-                if let Some(raw_v) = crate::webidl::dom::domcore_elem_attr::get_raw_attr_surrogate(
+            if attr.is_some()
+                && let Some(raw_v) = crate::webidl::dom::domcore_elem_attr::get_raw_attr_surrogate(
                     scope, this, spec.attr,
-                ) {
-                    return raw_v;
-                }
+                )
+            {
+                return raw_v;
             }
             let out = attr.as_deref().unwrap_or(spec.default);
             v8::String::new(scope, out).unwrap().into()

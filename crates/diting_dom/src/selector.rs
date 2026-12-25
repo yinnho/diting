@@ -1,5 +1,5 @@
 use diting_cssparser::ToCss;
-use diting_html5ever::{ns, LocalName, Namespace};
+use diting_html5ever::{LocalName, Namespace, ns};
 use diting_selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
 use diting_selectors::matching::{ElementSelectorFlags, MatchingContext};
 use diting_selectors::parser::{self, ParseRelative, SelectorParseErrorKind};
@@ -1473,7 +1473,7 @@ mod shadow_match;
 pub(crate) use dirty::MatchDirty;
 pub(crate) use match_index::MatchCacheBox;
 pub use match_index::RuleMatchSets;
-pub use query::{clear_thread_selector_cache, parse_selector, CompiledSelector};
+pub use query::{CompiledSelector, clear_thread_selector_cache, parse_selector};
 pub(crate) use selector_pseudo::is_text_entry_node;
 pub use selector_pseudo::{
     parse_and_serialize_cssom_selector, parse_and_serialize_cssom_selector_with_ns,

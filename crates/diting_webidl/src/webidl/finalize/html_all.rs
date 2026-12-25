@@ -96,10 +96,10 @@ fn all_doc_of<'s>(
     global: Local<'_, v8::Object>,
     this: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    if let Some(o) = as_obj(this) {
-        if let Some(doc) = priv_get_obj(scope, o, PRIV_ALL_DOC) {
-            return Some(doc);
-        }
+    if let Some(o) = as_obj(this)
+        && let Some(doc) = priv_get_obj(scope, o, PRIV_ALL_DOC)
+    {
+        return Some(doc);
     }
     let dk = istr(scope, b"document");
     as_obj(global.get(scope, dk.into())?)
@@ -120,10 +120,10 @@ fn direct_doc_source(scope: &mut v8::PinScope<'_, '_>, doc: Local<'_, v8::Object
         if root_v.is_null() {
             return DocAllSource::Empty;
         }
-        if let Some(root_obj) = as_obj(root_v) {
-            if let Some(nid) = dom_node_nid(scope, root_obj).filter(|&n| n >= 0) {
-                return DocAllSource::TreeRoot(nid);
-            }
+        if let Some(root_obj) = as_obj(root_v)
+            && let Some(nid) = dom_node_nid(scope, root_obj).filter(|&n| n >= 0)
+        {
+            return DocAllSource::TreeRoot(nid);
         }
         return DocAllSource::Foreign;
     }
@@ -311,10 +311,10 @@ fn doc_all_supported_names(
     match direct_doc_source(scope, doc) {
         DocAllSource::Empty => return Vec::new(),
         DocAllSource::TreeRoot(root_nid) => {
-            if parser_script_filter(scope, global).is_none() {
-                if let Some(names) = with_dom_tree_ref(scope, |d| d.all_supported_names(root_nid)) {
-                    return names;
-                }
+            if parser_script_filter(scope, global).is_none()
+                && let Some(names) = with_dom_tree_ref(scope, |d| d.all_supported_names(root_nid))
+            {
+                return names;
             }
         }
         DocAllSource::Foreign => {}
@@ -332,10 +332,9 @@ fn doc_all_supported_names(
             .filter(|v| v.is_string())
             .map(|v| v.to_rust_string_lossy(scope))
             .filter(|s| !s.is_empty())
+            && seen.insert(id.clone())
         {
-            if seen.insert(id.clone()) {
-                out.push(id);
-            }
+            out.push(id);
         }
         let local = get_prop(scope, el, "localName")
             .filter(|v| v.is_string())
@@ -344,16 +343,15 @@ fn doc_all_supported_names(
         let is_html = get_prop(scope, el, "namespaceURI")
             .filter(|v| v.is_string())
             .is_some_and(|v| v.to_rust_string_lossy(scope) == "http://www.w3.org/1999/xhtml");
-        if is_html && is_html_all_named_tag(&local) {
-            if let Some(nm) = call_method(scope, el, "getAttribute", &[nmk.into()])
+        if is_html
+            && is_html_all_named_tag(&local)
+            && let Some(nm) = call_method(scope, el, "getAttribute", &[nmk.into()])
                 .filter(|v| v.is_string())
                 .map(|v| v.to_rust_string_lossy(scope))
                 .filter(|s| !s.is_empty())
-            {
-                if seen.insert(nm.clone()) {
-                    out.push(nm);
-                }
-            }
+            && seen.insert(nm.clone())
+        {
+            out.push(nm);
         }
     }
     out
@@ -406,18 +404,18 @@ fn all_call_cb(
                 let dk = istr(rscope, b"document");
                 global.get(rscope, dk.into()).and_then(as_obj)
             });
-            if let Some(doc) = doc {
-                if let Some(hit) = eval_all_item(rscope, global, doc, arg0) {
-                    let out = if let Some(pair) = mem_pair {
-                        crate::webidl::core::world_membrane::wrap_for_world_pair_arr(
-                            rscope, global, pair, hit,
-                        )
-                    } else {
-                        hit
-                    };
-                    rv.set(out);
-                    return true;
-                }
+            if let Some(doc) = doc
+                && let Some(hit) = eval_all_item(rscope, global, doc, arg0)
+            {
+                let out = if let Some(pair) = mem_pair {
+                    crate::webidl::core::world_membrane::wrap_for_world_pair_arr(
+                        rscope, global, pair, hit,
+                    )
+                } else {
+                    hit
+                };
+                rv.set(out);
+                return true;
             }
             false
         });
@@ -435,12 +433,12 @@ fn with_all_holder_realm<R>(
     f: impl for<'s> FnOnce(&mut v8::PinScope<'s, '_>, Local<'s, v8::Object>) -> R,
 ) -> R {
     let cur_ctx = scope.get_current_context();
-    if let Some(owner_ctx) = holder.get_creation_context(scope) {
-        if owner_ctx != cur_ctx {
-            let cscope = &mut v8::ContextScope::new(scope, owner_ctx);
-            let global = owner_ctx.global(cscope);
-            return f(cscope, global);
-        }
+    if let Some(owner_ctx) = holder.get_creation_context(scope)
+        && owner_ctx != cur_ctx
+    {
+        let cscope = &mut v8::ContextScope::new(scope, owner_ctx);
+        let global = owner_ctx.global(cscope);
+        return f(cscope, global);
     }
     let global = cur_ctx.global(scope);
     f(scope, global)
@@ -677,13 +675,12 @@ webidl_cb!(pub(crate) fn cb_doc_all_get(scope, global, args, mut rv) -> Option<(
         rv.set(cached);
         return None;
     }
-    if let Some(proto) = st.get_index(scope, 1) {
-        if let Some(new_all) = make_html_all_instance(scope, proto, Some(this)) {
+    if let Some(proto) = st.get_index(scope, 1)
+        && let Some(new_all) = make_html_all_instance(scope, proto, Some(this)) {
             priv_set(scope, this, PRIV_DOC_ALL, new_all.into());
             rv.set(new_all.into());
             return None;
         }
-    }
     rv_opt(&mut rv, st.get_index(scope, 0));
 });
 
@@ -702,12 +699,11 @@ webidl_cb!(pub(crate) fn cb_all_item(scope, args, mut rv) -> Option<()> {
     }
     let this = args.this();
     let global = scope.get_current_context().global(scope);
-    if let Some(doc) = all_doc_of(scope, global, this.into()) {
-        if let Some(hit) = eval_all_item(scope, global, doc, args.get(0)) {
+    if let Some(doc) = all_doc_of(scope, global, this.into())
+        && let Some(hit) = eval_all_item(scope, global, doc, args.get(0)) {
             rv.set(wrap_if_all_membrane(scope, global, this, hit));
             return None;
         }
-    }
     rv.set_null();
 });
 
@@ -724,12 +720,11 @@ webidl_cb!(pub(crate) fn cb_all_named_item(scope, args, mut rv) -> Option<()> {
     let want = n_str.to_rust_string_lossy(scope);
     let this = args.this();
     let global = scope.get_current_context().global(scope);
-    if let Some(doc) = all_doc_of(scope, global, this.into()) {
-        if let Some(hit) = doc_all_named(scope, global, doc, &want) {
+    if let Some(doc) = all_doc_of(scope, global, this.into())
+        && let Some(hit) = doc_all_named(scope, global, doc, &want) {
             rv.set(wrap_if_all_membrane(scope, global, this, hit));
             return None;
         }
-    }
     rv.set_null();
 });
 
@@ -757,18 +752,17 @@ webidl_cb!(pub(crate) fn cb_install_all(scope, global, _args) -> Option<()> {
 
     // constructor last.
     let ck: Local<Name> = istr(scope, b"constructor").into();
-    if let Some(cd) = get_own_desc(scope, &h, p, ck) {
-        if is_configurable(scope, cd) {
+    if let Some(cd) = get_own_desc(scope, &h, p, ck)
+        && is_configurable(scope, cd) {
             v8::tc_scope!(let tc, scope);
             let _ = p.delete(tc, ck.into());
             let _ = h
                 .def
                 .call(tc, h.object.into(), &[p.into(), ck.into(), cd.into()]);
         }
-    }
 
-    if let Some((_, doc_p)) = get_proto(scope, global, "Document") {
-        if let Some(ag) = make_native_fn(scope, cb_doc_all_get, "get all", 0, None) {
+    if let Some((_, doc_p)) = get_proto(scope, global, "Document")
+        && let Some(ag) = make_native_fn(scope, cb_doc_all_get, "get all", 0, None) {
             let ak: Local<Name> = istr(scope, b"all").into();
             define_accessor(scope, &h, doc_p, ak, Some(ag), None, true, true);
             let nm = own_prop_names(scope, &h, doc_p);
@@ -778,8 +772,8 @@ webidl_cb!(pub(crate) fn cb_install_all(scope, global, _args) -> Option<()> {
                         continue;
                     }
                     let tk: Local<Name> = v8::String::new(scope, n).unwrap().into();
-                    if let Some(td) = get_own_desc(scope, &h, doc_p, tk) {
-                        if is_configurable(scope, td) {
+                    if let Some(td) = get_own_desc(scope, &h, doc_p, tk)
+                        && is_configurable(scope, td) {
                             v8::tc_scope!(let tc, scope);
                             let _ = doc_p.delete(tc, tk.into());
                             let _ = h.def.call(
@@ -788,9 +782,7 @@ webidl_cb!(pub(crate) fn cb_install_all(scope, global, _args) -> Option<()> {
                                 &[doc_p.into(), tk.into(), td.into()],
                             );
                         }
-                    }
                 }
             }
         }
-    }
 });

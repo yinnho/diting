@@ -275,37 +275,41 @@ pub(crate) fn parse_init(
         };
     }
     // sequence leg: object/function with a callable @@iterator
-    if init.is_object() || init.is_function() {
-        if let Ok(obj) = Local::<v8::Object>::try_from(init) {
-            let sym = v8::Symbol::get_iterator(scope);
-            if let Some(it) = obj.get(scope, sym.into()) {
-                if it.is_function() {
-                    let items = super::convert::sequence(scope, init, ctx)?;
-                    if items.len() != 6 && items.len() != 16 {
-                        throw_type(scope, "The sequence must contain 6 elements for a 2D matrix or 16 elements for a 3D matrix.", ctx);
-                        return None;
-                    }
-                    let mut m = mm::id16();
-                    if items.len() == 6 {
-                        const SLOTS6: [usize; 6] = [0, 1, 4, 5, 12, 13];
-                        for (k, slot) in SLOTS6.iter().enumerate() {
-                            m[*slot] = num(scope, items[k], ctx)?;
-                        }
-                        return Some((m, true));
-                    }
-                    for k in 0..16 {
-                        m[k] = num(scope, items[k], ctx)?;
-                    }
-                    return Some((m, false));
-                }
+    if (init.is_object() || init.is_function())
+        && let Ok(obj) = Local::<v8::Object>::try_from(init)
+    {
+        let sym = v8::Symbol::get_iterator(scope);
+        if let Some(it) = obj.get(scope, sym.into())
+            && it.is_function()
+        {
+            let items = super::convert::sequence(scope, init, ctx)?;
+            if items.len() != 6 && items.len() != 16 {
+                throw_type(
+                    scope,
+                    "The sequence must contain 6 elements for a 2D matrix or 16 elements for a 3D matrix.",
+                    ctx,
+                );
+                return None;
             }
-            // copy-ctor leg: object with a numeric m11
-            let k11 = v8::String::new(scope, "m11").unwrap();
-            if let Some(m11) = obj.get(scope, k11.into()) {
-                if m11.is_number() {
-                    return read_matrix_init(scope, obj, ctx);
+            let mut m = mm::id16();
+            if items.len() == 6 {
+                const SLOTS6: [usize; 6] = [0, 1, 4, 5, 12, 13];
+                for (k, slot) in SLOTS6.iter().enumerate() {
+                    m[*slot] = num(scope, items[k], ctx)?;
                 }
+                return Some((m, true));
             }
+            for k in 0..16 {
+                m[k] = num(scope, items[k], ctx)?;
+            }
+            return Some((m, false));
+        }
+        // copy-ctor leg: object with a numeric m11
+        let k11 = v8::String::new(scope, "m11").unwrap();
+        if let Some(m11) = obj.get(scope, k11.into())
+            && m11.is_number()
+        {
+            return read_matrix_init(scope, obj, ctx);
         }
     }
     let s = num2str(scope, init, ctx)?;

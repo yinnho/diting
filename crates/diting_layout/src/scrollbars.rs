@@ -231,11 +231,7 @@ fn plan_axes(
     if !px_or_none(&style.padding.bottom) {
         u.bottom = 0.0;
     }
-    if u.is_empty() {
-        None
-    } else {
-        Some(u)
-    }
+    if u.is_empty() { None } else { Some(u) }
 }
 
 fn plan_for(
@@ -481,33 +477,32 @@ pub(crate) fn detect(
         let (ox, oy) = viewport_overflow(tree, styles, root, |b| has_box(styles, b));
         let forced = viewport_forced();
         let u = plan_axes(root_style, ox, oy, forced, false).unwrap_or_default();
-        if let Some(icb) = solved.icb_node {
-            if let Ok(l) = solved.taffy_tree.layout(icb) {
-                let body_prop = tree
-                    .children(root)
-                    .into_iter()
-                    .find(|c| {
-                        tree.with_node(*c, |n| {
-                            n.as_element()
-                                .is_some_and(|e| (*e.local).eq_ignore_ascii_case("body"))
-                        })
-                        .unwrap_or(false)
+        if let Some(icb) = solved.icb_node
+            && let Ok(l) = solved.taffy_tree.layout(icb)
+        {
+            let body_prop = tree
+                .children(root)
+                .into_iter()
+                .find(|c| {
+                    tree.with_node(*c, |n| {
+                        n.as_element()
+                            .is_some_and(|e| (*e.local).eq_ignore_ascii_case("body"))
                     })
-                    .filter(|b| {
-                        crate::layout_collect::body_overflow_propagates(tree, styles, *b, |x| {
-                            has_box(styles, x)
-                        })
-                    });
-                let transparent = [Some(root), body_prop];
-                let ext = measure(solved, styles, icb, &transparent);
-                let need_v = oy == Overflow::Auto && ext.bottom > l.size.height - u.bottom + EPS;
-                let need_h = ox == Overflow::Auto && ext.right > l.size.width - u.right + EPS;
-                let new = (need_h && !forced.0, need_v && !forced.1);
-                if new.0 || new.1 {
-                    FORCED
-                        .with(|f| f.borrow_mut().viewport = (forced.0 || new.0, forced.1 || new.1));
-                    out.viewport_changed = true;
-                }
+                    .unwrap_or(false)
+                })
+                .filter(|b| {
+                    crate::layout_collect::body_overflow_propagates(tree, styles, *b, |x| {
+                        has_box(styles, x)
+                    })
+                });
+            let transparent = [Some(root), body_prop];
+            let ext = measure(solved, styles, icb, &transparent);
+            let need_v = oy == Overflow::Auto && ext.bottom > l.size.height - u.bottom + EPS;
+            let need_h = ox == Overflow::Auto && ext.right > l.size.width - u.right + EPS;
+            let new = (need_h && !forced.0, need_v && !forced.1);
+            if new.0 || new.1 {
+                FORCED.with(|f| f.borrow_mut().viewport = (forced.0 || new.0, forced.1 || new.1));
+                out.viewport_changed = true;
             }
         }
     }
@@ -657,33 +652,31 @@ impl SolvedGeometry {
                     found = true;
                 }
             }
-            if found {
-                if let Some(s) = styles.get_mut(&dom_id) {
-                    let bline = s.border_style.is_some();
-                    let bl = if bline {
-                        side_px(s.border_width.left)
-                    } else {
-                        0.0
-                    };
-                    let bt = if bline {
-                        side_px(s.border_width.top)
-                    } else {
-                        0.0
-                    };
-                    let u = s.used_scrollbar.unwrap_or_default();
-                    let ext = [
-                        (max_r - bl - u.left).max(0.0),
-                        (max_b - bt - u.top).max(0.0),
-                    ];
-                    if let Some(pp) = s.pseudos.as_mut() {
-                        pp.overflow_extent = Some(ext);
-                    } else {
-                        s.pseudos = Some(Box::new(diting_css::PseudoPair {
-                            before: None,
-                            after: None,
-                            overflow_extent: Some(ext),
-                        }));
-                    }
+            if found && let Some(s) = styles.get_mut(&dom_id) {
+                let bline = s.border_style.is_some();
+                let bl = if bline {
+                    side_px(s.border_width.left)
+                } else {
+                    0.0
+                };
+                let bt = if bline {
+                    side_px(s.border_width.top)
+                } else {
+                    0.0
+                };
+                let u = s.used_scrollbar.unwrap_or_default();
+                let ext = [
+                    (max_r - bl - u.left).max(0.0),
+                    (max_b - bt - u.top).max(0.0),
+                ];
+                if let Some(pp) = s.pseudos.as_mut() {
+                    pp.overflow_extent = Some(ext);
+                } else {
+                    s.pseudos = Some(Box::new(diting_css::PseudoPair {
+                        before: None,
+                        after: None,
+                        overflow_extent: Some(ext),
+                    }));
                 }
             }
         }

@@ -28,26 +28,26 @@ use super::super::commands::{
     ScrollDirection, SessionClickResponse, SessionCommand, SessionEvent, SessionNavResponse,
 };
 use super::super::interact::{
-    click_by_index, click_xy, drag_xy, extract_indexed_state, input_by_index,
-    set_files_by_selector, ElementRefMeta,
+    ElementRefMeta, click_by_index, click_xy, drag_xy, extract_indexed_state, input_by_index,
+    set_files_by_selector,
 };
 use super::super::record::RecordedAction;
 use super::super::snapshot::extract_snapshot;
-use super::super::state::{drain_console_publish, publish_network, NavFrameShared};
-use crate::runtime_pool::{with_active_session, SessionLaunch, WorkerTaskContext};
+use super::super::state::{NavFrameShared, drain_console_publish, publish_network};
+use crate::runtime_pool::{SessionLaunch, WorkerTaskContext, with_active_session};
 
 use helpers::{
-    classify_idle_shrink, parse_storage_seed, trim_recorder, truncate_recorded_html,
-    IdleShrinkTrigger, WorkerActiveSessionReg,
+    IdleShrinkTrigger, WorkerActiveSessionReg, classify_idle_shrink, parse_storage_seed,
+    trim_recorder, truncate_recorded_html,
 };
 #[cfg(test)]
 use helpers::{
-    recorded_action_bytes, MAX_RECORDED_SET_CONTENT_BYTES, MAX_RECORDER_BYTES, MAX_RECORDER_ENTRIES,
+    MAX_RECORDED_SET_CONTENT_BYTES, MAX_RECORDER_BYTES, MAX_RECORDER_ENTRIES, recorded_action_bytes,
 };
 #[cfg(feature = "screenshot")]
 use helpers::{
-    should_release_layout_parse, should_release_layout_run, TIER2_LONG_ASYNC_RECENT_SOLVE_SECS,
-    TIER2_QUIET_WAIT_SECS,
+    TIER2_LONG_ASYNC_RECENT_SOLVE_SECS, TIER2_QUIET_WAIT_SECS, should_release_layout_parse,
+    should_release_layout_run,
 };
 
 /// Evict the cached default-path viewport PNG after this many idle seconds
@@ -891,11 +891,10 @@ pub(crate) async fn run_session_actor_task(
                     // submit / link click / location / history), and finished
                     // network rows right at the command boundary so polling
                     // clients cannot starve the idle pump arm.
-                    if actor.cache_disabled {
-                        if let Some(js) = actor.page.inner.js.as_ref() {
+                    if actor.cache_disabled
+                        && let Some(js) = actor.page.inner.js.as_ref() {
                             js.set_cache_disabled(true);
                         }
-                    }
                     actor.post_command_flush().await;
                     actor.sync_isolate_handle();
                     if passive_read {
@@ -1079,7 +1078,7 @@ impl SessionActor {
         // the nav layer. pages_loaded stays put —
         // nothing walked the network, so the page
         // budget doesn't spend here.
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
         let html_bytes = html.len();
         let url = format!("data:text/html;base64,{}", STANDARD.encode(html.as_bytes()));
         let user = page.inner.user_preload_scripts().to_vec();

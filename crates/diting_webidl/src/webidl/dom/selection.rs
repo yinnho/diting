@@ -173,19 +173,21 @@ pub(crate) fn get_sel_composed<'s>(
     let mut en = idx_obj(scope, arr, 2)?;
     let mut eo = idx_u32(scope, arr, 3).unwrap_or(0);
     let mut updated = false;
-    if let Some(sroot) = idx_obj(scope, arr, 4) {
-        if !sel_in_doc(scope, sel, sn.into()) && sel_in_doc(scope, sel, sroot.into()) {
-            sn = sroot;
-            so = 0;
-            updated = true;
-        }
+    if let Some(sroot) = idx_obj(scope, arr, 4)
+        && !sel_in_doc(scope, sel, sn.into())
+        && sel_in_doc(scope, sel, sroot.into())
+    {
+        sn = sroot;
+        so = 0;
+        updated = true;
     }
-    if let Some(eroot) = idx_obj(scope, arr, 5) {
-        if !sel_in_doc(scope, sel, en.into()) && sel_in_doc(scope, sel, eroot.into()) {
-            en = eroot;
-            eo = 0;
-            updated = true;
-        }
+    if let Some(eroot) = idx_obj(scope, arr, 5)
+        && !sel_in_doc(scope, sel, en.into())
+        && sel_in_doc(scope, sel, eroot.into())
+    {
+        en = eroot;
+        eo = 0;
+        updated = true;
     }
     if updated {
         arr.set_index(scope, 0, sn.into());
@@ -257,21 +259,21 @@ pub(crate) fn sync_selection_range_boundary(
         (false, Some((sn, so, _, _))) => Some((sn, so)),
         _ => prev_other_opt.map(|o| (o, prev_other_o)),
     };
-    if let Some((other_n, other_o)) = other_opt {
-        if rng_root_nid(scope, global, new_n) != rng_root_nid(scope, global, other_n) {
-            if is_start {
-                if shadow_including_cmp(scope, global, new_n, new_o, other_n, other_o) <= 0 {
-                    set_sel_composed(scope, sel, new_n, new_o, other_n, other_o);
-                } else {
-                    set_sel_composed(scope, sel, new_n, new_o, new_n, new_o);
-                }
-            } else if shadow_including_cmp(scope, global, other_n, other_o, new_n, new_o) <= 0 {
-                set_sel_composed(scope, sel, other_n, other_o, new_n, new_o);
+    if let Some((other_n, other_o)) = other_opt
+        && rng_root_nid(scope, global, new_n) != rng_root_nid(scope, global, other_n)
+    {
+        if is_start {
+            if shadow_including_cmp(scope, global, new_n, new_o, other_n, other_o) <= 0 {
+                set_sel_composed(scope, sel, new_n, new_o, other_n, other_o);
             } else {
                 set_sel_composed(scope, sel, new_n, new_o, new_n, new_o);
             }
-            return;
+        } else if shadow_including_cmp(scope, global, other_n, other_o, new_n, new_o) <= 0 {
+            set_sel_composed(scope, sel, other_n, other_o, new_n, new_o);
+        } else {
+            set_sel_composed(scope, sel, new_n, new_o, new_n, new_o);
         }
+        return;
     }
     clear_sel_composed(scope, sel);
 }
@@ -337,10 +339,8 @@ fn sel_set_range(
         if let Some(sc) = prop_obj(scope, ro, "_sc") {
             in_shadow |= super::event_hooks::is_in_shadow_tree(scope, sc);
         }
-        if !in_shadow {
-            if let Some(ec) = prop_obj(scope, ro, "_ec") {
-                in_shadow |= super::event_hooks::is_in_shadow_tree(scope, ec);
-            }
+        if !in_shadow && let Some(ec) = prop_obj(scope, ro, "_ec") {
+            in_shadow |= super::event_hooks::is_in_shadow_tree(scope, ec);
         }
     }
     let spk = sel_shadow_flag_priv(scope);
@@ -557,8 +557,8 @@ webidl_cb!(fn cb_selection_method(scope, global, args, mut rv) -> Option<()> {
         15 => Some(("containsNode", 1)),
         _ => None,
     };
-    if let Some((mth, min_args)) = arity_spec {
-        if !crate::webidl::finalize::finalize_ladders::check_min_args(
+    if let Some((mth, min_args)) = arity_spec
+        && !crate::webidl::finalize::finalize_ladders::check_min_args(
             scope,
             args.length(),
             min_args,
@@ -567,7 +567,6 @@ webidl_cb!(fn cb_selection_method(scope, global, args, mut rv) -> Option<()> {
         ) {
             return None;
         }
-    }
     if op >= 2 && !sel_chk(scope, global, this) {
         return None;
     }
@@ -596,9 +595,9 @@ webidl_cb!(fn cb_selection_method(scope, global, args, mut rv) -> Option<()> {
                     );
                     return None;
                 }
-                if let Some(opt_obj) = as_obj(options) {
-                    if let Some(sr) = get_prop(scope, opt_obj, "shadowRoots") {
-                        if !sr.is_undefined() {
+                if let Some(opt_obj) = as_obj(options)
+                    && let Some(sr) = get_prop(scope, opt_obj, "shadowRoots")
+                        && !sr.is_undefined() {
                             let is_iter = if let Some(sro) = as_obj(sr) {
                                 let sym: Local<v8::Name> = v8::Symbol::get_iterator(scope).into();
                                 sro.get(scope, sym.into())
@@ -628,8 +627,6 @@ webidl_cb!(fn cb_selection_method(scope, global, args, mut rv) -> Option<()> {
                                 }
                             }
                         }
-                    }
-                }
             }
             let (sc_n, sc_o, ec_n, ec_o) = if let Some(comp) = get_sel_composed(scope, this) {
                 comp
@@ -1026,8 +1023,8 @@ webidl_cb!(fn cb_selection_method(scope, global, args, mut rv) -> Option<()> {
                 if ln == "input" || ln == "textarea" {
                     let s_opt = super::dom_wrap_sel::sel_start_get(scope, ae);
                     let e_opt = super::dom_wrap_sel::sel_end_get(scope, ae);
-                    if let (Some(s), Some(e)) = (s_opt, e_opt) {
-                        if e > s {
+                    if let (Some(s), Some(e)) = (s_opt, e_opt)
+                        && e > s {
                             let full =
                                 crate::webidl::html::html_input_sanitize::raw_edit_val(scope, ae)
                                     .unwrap_or_else(|| {
@@ -1045,7 +1042,6 @@ webidl_cb!(fn cb_selection_method(scope, global, args, mut rv) -> Option<()> {
                                 return None;
                             }
                         }
-                    }
                 }
             }
             let Some(r) = prop_obj(scope, this, "_range") else {
@@ -1062,32 +1058,31 @@ webidl_cb!(fn cb_selection_method(scope, global, args, mut rv) -> Option<()> {
             let alter = if args.get(0).is_undefined() {
                 String::new()
             } else {
-                let s = crate::webidl::core::convert::dom_string(scope, args.get(0), PRE)?;
-                s
+
+                crate::webidl::core::convert::dom_string(scope, args.get(0), PRE)?
             };
             let dir = if args.get(1).is_undefined() {
                 String::new()
             } else {
-                let s = crate::webidl::core::convert::dom_string(scope, args.get(1), PRE)?;
-                s
+
+                crate::webidl::core::convert::dom_string(scope, args.get(1), PRE)?
             };
             let gran = if args.get(2).is_undefined() {
                 String::new()
             } else {
-                let s = crate::webidl::core::convert::dom_string(scope, args.get(2), PRE)?;
-                s
+
+                crate::webidl::core::convert::dom_string(scope, args.get(2), PRE)?
             };
             let alter_lc = alter.to_ascii_lowercase();
             let dir_lc = dir.to_ascii_lowercase();
             let gran_lc = gran.to_ascii_lowercase();
-            if let Some((fn_v, fo_v)) = sel_anchor_or_focus(scope, this, true) {
-                if let Some(fn_obj) = as_obj(fn_v) {
+            if let Some((fn_v, fo_v)) = sel_anchor_or_focus(scope, this, true)
+                && let Some(fn_obj) = as_obj(fn_v) {
                     let cur_off = fo_v.uint32_value(scope).unwrap_or(0);
                     super::range::sel_modify_impl(
                         scope, global, this, fn_obj, cur_off, &alter_lc, &dir_lc, &gran_lc,
                     );
                 }
-            }
         }
         _ => {}
     }
@@ -1101,10 +1096,10 @@ fn selection_for<'s>(
     let Some(doc) = as_obj(doc_val) else {
         return v8::null(scope).into();
     };
-    if let Some(existing) = get_prop(scope, doc, "_selection") {
-        if existing.boolean_value(scope) {
-            return existing;
-        }
+    if let Some(existing) = get_prop(scope, doc, "_selection")
+        && existing.boolean_value(scope)
+    {
+        return existing;
     }
     if let Some(inst) = mint_selection(scope, global, doc.into()) {
         set_prop(scope, doc, "_selection", inst.into());

@@ -21,16 +21,16 @@ use diting_taffy::style::{
     AlignSelf, BoxGenerationMode, BoxSizing, Contain, ContainingBlockClaims, Dimension, Direction,
     LengthPercentageAuto, Overflow, Position,
 };
+use diting_taffy::{AvailableSpace, FlexWrap};
 use diting_taffy::{
+    BlockContext, Cache, CacheTree, CoreStyle, DetailedGridInfo, DetailedLayoutInfo, Display,
+    FlexboxItemStyle, Layout, LayoutBlockContainer, LayoutContainingBlock, LayoutFlexboxContainer,
+    LayoutGridContainer, LayoutInput, LayoutOutput, LayoutPartialTree, NodeId, Point, Rect,
+    RoundTree, RunMode, Size, Style, TaffyError, TraversePartialTree, TraverseTree,
     compute_block_layout, compute_cached_layout, compute_flexbox_layout, compute_grid_layout,
     compute_hidden_layout, compute_leaf_layout, compute_oof_layout, compute_root_layout,
-    round_layout, BlockContext, Cache, CacheTree, CoreStyle, DetailedGridInfo, DetailedLayoutInfo,
-    Display, FlexboxItemStyle, Layout, LayoutBlockContainer, LayoutContainingBlock,
-    LayoutFlexboxContainer, LayoutGridContainer, LayoutInput, LayoutOutput, LayoutPartialTree,
-    NodeId, Point, Rect, RoundTree, RunMode, Size, Style, TaffyError, TraversePartialTree,
-    TraverseTree,
+    round_layout,
 };
-use diting_taffy::{AvailableSpace, FlexWrap};
 use std::collections::HashSet;
 
 type Res<T> = Result<T, TaffyError>;
@@ -467,11 +467,7 @@ impl<C> FlowTree<C> {
         if text.contains('.') {
             text = text.trim_end_matches('0').trim_end_matches('.').to_string();
         }
-        if neg {
-            format!("-{text}")
-        } else {
-            text
-        }
+        if neg { format!("-{text}") } else { text }
     }
 
     /// Layout relative to the parent (rounded when rounding is on).

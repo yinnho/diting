@@ -218,9 +218,10 @@ fn account_mutate_is_field_scoped_and_creates_rows() {
     // An unparsable stored record degrades to a fresh skeleton instead of
     // failing the whole mutation (a corrupt row must not wedge field writes).
     s.save_account("o", "broken", "not json").unwrap();
-    assert!(s
-        .mutate_account("o", "broken", |rec| rec["k"] = serde_json::json!(1))
-        .is_ok());
+    assert!(
+        s.mutate_account("o", "broken", |rec| rec["k"] = serde_json::json!(1))
+            .is_ok()
+    );
     let (text, _) = s.load_account("o", "broken").unwrap().unwrap();
     assert!(text.contains("\"k\":1"), "got {text}");
 }
@@ -235,20 +236,20 @@ struct SavedEnv(&'static str, Option<std::ffi::OsString>);
 impl SavedEnv {
     fn pin(k: &'static str, v: &str) -> Self {
         let prev = std::env::var_os(k);
-        std::env::set_var(k, v);
+        crate::test_support::set_env(k, v);
         SavedEnv(k, prev)
     }
     fn unset(k: &'static str) -> Self {
         let prev = std::env::var_os(k);
-        std::env::remove_var(k);
+        crate::test_support::remove_env(k);
         SavedEnv(k, prev)
     }
 }
 impl Drop for SavedEnv {
     fn drop(&mut self) {
         match self.1.take() {
-            Some(v) => std::env::set_var(self.0, v),
-            None => std::env::remove_var(self.0),
+            Some(v) => crate::test_support::set_env(self.0, v),
+            None => crate::test_support::remove_env(self.0),
         }
     }
 }
@@ -274,13 +275,13 @@ fn db_path_honors_ephemeral_and_isolation_dirs() {
     let _pin_storage = SavedEnv::pin("DITING_STORAGE_DIR", iso.to_str().unwrap());
     assert_eq!(db_path(), iso.join("cache.db"));
 
-    std::env::remove_var("DITING_STORAGE_DIR");
+    crate::test_support::remove_env("DITING_STORAGE_DIR");
     let cookies = base.join("cookies");
     let _pin_cookie = SavedEnv::pin("DITING_COOKIE_STORE_DIR", cookies.to_str().unwrap());
     assert_eq!(db_path(), cookies.join("cache.db"));
 
-    std::env::set_var("DITING_STORE_PATH", "/definitely/pinned.db");
-    std::env::set_var("DITING_EPHEMERAL", "1");
+    crate::test_support::set_env("DITING_STORE_PATH", "/definitely/pinned.db");
+    crate::test_support::set_env("DITING_EPHEMERAL", "1");
     assert_eq!(
         db_path(),
         std::path::PathBuf::from(":memory:"),
@@ -308,13 +309,14 @@ fn round49_section_for_hit_is_owner_scoped() {
         .as_deref(),
         Some("Secret Heading")
     );
-    assert!(st
-        .section_for_hit(
+    assert!(
+        st.section_for_hit(
             REST_OWNER,
             "https://docs.example.test/page",
             &["confidential_token"]
         )
-        .is_none());
+        .is_none()
+    );
 }
 
 #[test]
@@ -444,12 +446,14 @@ fn enforce_retention_bounds_caps_pages_bytes_and_searches_with_incremental_vacuu
     );
 
     // Newest page survives and stays searchable via FTS; oldest is gone.
-    assert!(st
-        .section_for_hit("owner", "https://ret.example.test/page-9", &["token_9"])
-        .is_some());
-    assert!(st
-        .section_for_hit("owner", "https://ret.example.test/page-0", &["token_0"])
-        .is_none());
+    assert!(
+        st.section_for_hit("owner", "https://ret.example.test/page-9", &["token_9"])
+            .is_some()
+    );
+    assert!(
+        st.section_for_hit("owner", "https://ret.example.test/page-0", &["token_0"])
+            .is_none()
+    );
     st.shrink_memory()
         .expect("shrink_memory with incremental_vacuum must succeed");
 

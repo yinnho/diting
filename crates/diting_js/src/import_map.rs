@@ -26,12 +26,12 @@ pub(super) fn op_add_import_map(
         Ok(map) => map,
         Err(error) => return error,
     };
-    let result = match import_map.try_borrow_mut() {
+
+    match import_map.try_borrow_mut() {
         Ok(mut current) => {
             current.merge(parsed);
             String::new()
         }
         Err(_) => "Import map is already borrowed".to_string(),
-    };
-    result
+    }
 }

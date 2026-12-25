@@ -7,8 +7,8 @@
 //! of a wrapped inline element come out of the exact geometry on screen — no
 //! second layout model.
 
-use super::text::{self, FontBook, Token};
 use super::PaintItem;
+use super::text::{self, FontBook, Token};
 use diting_css::WhiteSpace;
 use diting_dom::tree::NodeId;
 

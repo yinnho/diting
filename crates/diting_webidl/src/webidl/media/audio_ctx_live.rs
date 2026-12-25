@@ -27,13 +27,11 @@ webidl_cb!(pub(crate) fn cb_ac_ctor(scope, global, args, mut rv) -> Option<()> {
     let this = as_obj(self_v)?;
     init_base_audio_ctx(scope, global, this);
     if let Some(b) = ctx_bag(scope, this.into()) {
-        if let Some(opt) = as_obj(args.get(0)) {
-            if let Some(sr) = get_prop(scope, opt, "sampleRate") {
-                if sr.boolean_value(scope) {
+        if let Some(opt) = as_obj(args.get(0))
+            && let Some(sr) = get_prop(scope, opt, "sampleRate")
+                && sr.boolean_value(scope) {
                     set_prop(scope, b, "sampleRate", sr);
                 }
-            }
-        }
         let bl_k = v8_str(scope, "audioBaseLatency");
         let bl = call_global(scope, global, "_fp", &[bl_k.into()])
             .unwrap_or_else(|| v8::Number::new(scope, 0.005).into());
@@ -120,8 +118,8 @@ webidl_cb!(pub(crate) fn cb_ac_acc_method(scope, global, args, mut rv) {
                     .and_then(|c| get_prop(scope, c, "prototype"))
                     .and_then(as_obj),
                 prop_fn(scope, global, "MediaStream"),
-            ) {
-                if let (Some(track), Some(stream)) = (
+            )
+                && let (Some(track), Some(stream)) = (
                     object_create(scope, mst_proto),
                     ms_ctor.new_instance(scope, &[]),
                 ) {
@@ -138,7 +136,6 @@ webidl_cb!(pub(crate) fn cb_ac_acc_method(scope, global, args, mut rv) {
                         rv.set(n.into());
                     }
                 }
-            }
         }
         7 => {
             if !crate::webidl::finalize::finalize_ladders::check_min_args(
@@ -339,8 +336,8 @@ webidl_cb!(pub(crate) fn cb_oac_ctor_method(scope, global, args, mut rv) -> Opti
                 .unwrap_or_else(|| v8::Number::new(scope, 44100.0).into());
             let buf_v = call_method(scope, this, "createBuffer", &[nc, blen, bsr])?;
             let has_graph = prop_bool(scope, b, "__graph") || prop_bool(scope, b, "__toDest");
-            if has_graph {
-                if let Some(buf) = as_obj(buf_v) {
+            if has_graph
+                && let Some(buf) = as_obj(buf_v) {
                     v8::tc_scope!(let tc, scope);
                     let z = v8::Integer::new(tc, 0);
                     if let Some(ch0) =
@@ -430,7 +427,6 @@ webidl_cb!(pub(crate) fn cb_oac_ctor_method(scope, global, args, mut rv) -> Opti
                         tc.reset();
                     }
                 }
-            }
             let len_frames = blen.uint32_value(scope).unwrap_or(128);
             let sr_val = bsr.number_value(scope).unwrap_or(44100.0);
             let num_quanta = len_frames.div_ceil(128).max(1);
@@ -443,13 +439,10 @@ webidl_cb!(pub(crate) fn cb_oac_ctor_method(scope, global, args, mut rv) -> Opti
             mcfg.set_index(scope, 1, this.into());
             mcfg.set_index(scope, 2, buf_v);
             if let Some(cb) = make_native_fn(scope, cb_ctx_statechange_mt, "", 0, Some(mcfg.into()))
-            {
-                if let Some(pc) = prop_obj(scope, global, "Promise") {
-                    if let Some(p) = call_method(scope, pc, "resolve", &[]).and_then(as_obj) {
+                && let Some(pc) = prop_obj(scope, global, "Promise")
+                    && let Some(p) = call_method(scope, pc, "resolve", &[]).and_then(as_obj) {
                         rv_opt(&mut rv, call_method(scope, p, "then", &[cb.into()]));
                     }
-                }
-            }
         }
         6 => {
             // suspend(time)

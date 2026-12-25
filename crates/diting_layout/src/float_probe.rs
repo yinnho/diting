@@ -152,9 +152,9 @@ fn float_context_slots_give_chromes_line_offsets() {
 // --- Probe 3: our own tree, so the text node receives taffy's BlockContext ---
 
 use diting_taffy::{
-    compute_block_layout, compute_cached_layout, compute_leaf_layout, compute_root_layout, Cache,
-    CacheTree, Layout, LayoutBlockContainer, LayoutInput, LayoutOutput, LayoutPartialTree, NodeId,
-    TraversePartialTree,
+    Cache, CacheTree, Layout, LayoutBlockContainer, LayoutInput, LayoutOutput, LayoutPartialTree,
+    NodeId, TraversePartialTree, compute_block_layout, compute_cached_layout, compute_leaf_layout,
+    compute_root_layout,
 };
 
 enum Kind {
@@ -187,11 +187,7 @@ impl N {
     }
     fn at(&self, id: NodeId) -> &N {
         let i = usize::from(id);
-        if i == usize::MAX {
-            self
-        } else {
-            &self.kids[i]
-        }
+        if i == usize::MAX { self } else { &self.kids[i] }
     }
     fn at_mut(&mut self, id: NodeId) -> &mut N {
         let i = usize::from(id);

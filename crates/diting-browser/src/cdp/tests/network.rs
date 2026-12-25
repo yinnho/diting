@@ -103,7 +103,7 @@ async fn site_mismatch() -> impl axum::response::IntoResponse {
 
 /// A 1×1 png.
 static PIXEL: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     STANDARD
         .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==")
         .expect("1x1 png")
@@ -491,10 +491,12 @@ async fn a_response_body_is_what_the_page_kept_worded_as_chrome_words_it() {
         )
         .await;
     assert_eq!(png["base64Encoded"], true);
-    assert!(png["body"]
-        .as_str()
-        .unwrap_or("")
-        .starts_with("iVBORw0KGgo"));
+    assert!(
+        png["body"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("iVBORw0KGgo")
+    );
 }
 
 #[tokio::test]

@@ -213,11 +213,9 @@ fn strip_tags_with_body(html: &str, drop_tags: &[&[u8]]) -> String {
                         Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r')
                     )
             });
-            if matched {
-                if let Some(pos) = find_close_tag(&lower, i) {
-                    i = pos;
-                    continue;
-                }
+            if matched && let Some(pos) = find_close_tag(&lower, i) {
+                i = pos;
+                continue;
             }
         }
         let ch = html[i..].chars().next().unwrap_or('\u{FFFD}');
@@ -417,10 +415,11 @@ fn collect_ld_json_media(
                         push_val(v, push);
                     }
                 }
-                if in_img_prop && !map.contains_key("contentUrl") {
-                    if let Some(v) = map.get("url") {
-                        push_val(v, push);
-                    }
+                if in_img_prop
+                    && !map.contains_key("contentUrl")
+                    && let Some(v) = map.get("url")
+                {
+                    push_val(v, push);
                 }
             }
             if map.contains_key("@type") || map.contains_key("@context") {
@@ -455,7 +454,7 @@ fn collect_media(html: &str, base_url: Option<&url::Url>) -> Vec<String> {
 /// Single-pass media collector over a pre-parsed [`DomTree`] (eliminates 6×
 /// `query_selector_all` full-tree scans and a duplicate HTML5 parse).
 fn collect_media_dom(doc: &crate::dom_query::DomTree, base_url: Option<&url::Url>) -> Vec<String> {
-    use crate::dom_query::{attr, NodeId};
+    use crate::dom_query::{NodeId, attr};
     let eff_base = crate::html_md::effective_document_base(doc, base_url);
     let push_resolved = |raw: &str, out: &mut Vec<String>| {
         let trimmed = raw.trim();
@@ -475,8 +474,8 @@ fn collect_media_dom(doc: &crate::dom_query::DomTree, base_url: Option<&url::Url
     };
     let take_largest_candidate = |el: NodeId, attrs: &[&str], out: &mut Vec<String>| {
         for a in attrs {
-            if let Some(v) = attr(doc, el, a) {
-                if let Some(best) = diting_html2md::parse_srcset(&v)
+            if let Some(v) = attr(doc, el, a)
+                && let Some(best) = diting_html2md::parse_srcset(&v)
                     .into_iter()
                     .filter(|c| !c.url.is_empty() && !c.url.starts_with("data:"))
                     .max_by(|l, r| {
@@ -485,9 +484,8 @@ fn collect_media_dom(doc: &crate::dom_query::DomTree, base_url: Option<&url::Url
                         };
                         score(l).total_cmp(&score(r))
                     })
-                {
-                    push_resolved(best.url, out);
-                }
+            {
+                push_resolved(best.url, out);
             }
         }
     };
@@ -510,7 +508,7 @@ fn collect_media_dom(doc: &crate::dom_query::DomTree, base_url: Option<&url::Url
             "meta" => {
                 let prop = attr(doc, el, "property").unwrap_or_default();
                 let name = attr(doc, el, "name").unwrap_or_default();
-                if matches!(
+                if (matches!(
                     prop.as_str(),
                     "og:image"
                         | "og:image:url"
@@ -525,10 +523,9 @@ fn collect_media_dom(doc: &crate::dom_query::DomTree, base_url: Option<&url::Url
                 ) || matches!(
                     name.as_str(),
                     "og:image" | "twitter:image" | "twitter:image:src"
-                ) {
-                    if let Some(c) = attr(doc, el, "content") {
-                        push_resolved(&c, &mut meta_urls);
-                    }
+                )) && let Some(c) = attr(doc, el, "content")
+                {
+                    push_resolved(&c, &mut meta_urls);
                 }
             }
             "link" => {
@@ -699,11 +696,11 @@ pub(crate) fn has_embedded_same_origin_iframe(html: &str, page_url: &url::Url) -
             {
                 continue;
             }
-            if let Ok(resolved) = base.join(raw_src) {
-                if matches!(resolved.scheme(), "http" | "https") && resolved.origin() == page_origin
-                {
-                    return true;
-                }
+            if let Ok(resolved) = base.join(raw_src)
+                && matches!(resolved.scheme(), "http" | "https")
+                && resolved.origin() == page_origin
+            {
+                return true;
             }
         }
     }
@@ -956,17 +953,16 @@ async fn http_fetch_inner(
             proxy_client.fetch(&parsed),
         )
         .await
+            && presp.status == 200
         {
-            if presp.status == 200 {
-                crate::server::route_fallback::note_proxy_hosts(
-                    std::iter::once(parsed.as_str())
-                        .chain(presp.redirected_from.iter().map(url::Url::as_str))
-                        .chain(std::iter::once(presp.url.as_str())),
-                    false,
-                );
-                resp = presp;
-                proxy_rescued = true;
-            }
+            crate::server::route_fallback::note_proxy_hosts(
+                std::iter::once(parsed.as_str())
+                    .chain(presp.redirected_from.iter().map(url::Url::as_str))
+                    .chain(std::iter::once(presp.url.as_str())),
+                false,
+            );
+            resp = presp;
+            proxy_rescued = true;
         }
     }
 
@@ -1379,11 +1375,13 @@ pub async fn smart_fetch(mut req: crate::FetchRequest) -> Result<FetchResponse, 
         // inside `diting_net::hedge::record_hop_outcome` (never overwrite a
         // hedged proxy win with `note_direct(true)` here). Only record a hard
         // direct-leg failure / timeout so Tier 2 starts proxy-first.
-        if proxy_url.is_some() && pure_direct && tier1_res.is_err() {
-            if let Some(host) = diting::route_table::host_of(&req.url) {
-                diting::route_table::note_direct(&host, false);
-                diting::route_table::note_proxy_pending(&host);
-            }
+        if proxy_url.is_some()
+            && pure_direct
+            && tier1_res.is_err()
+            && let Some(host) = diting::route_table::host_of(&req.url)
+        {
+            diting::route_table::note_direct(&host, false);
+            diting::route_table::note_proxy_pending(&host);
         }
 
         match tier1_res {

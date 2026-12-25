@@ -3,8 +3,8 @@
 //! `diting_net::hedge`.
 
 use super::browser::inject_cookies;
-use crate::browser::Browser;
 use crate::FetchRequest;
+use crate::browser::Browser;
 use anyhow::Result;
 
 pub(super) const FETCH_NAV_TIMEOUT_MS: u64 = diting::env_knobs::DEFAULT_FETCH_NAV_TIMEOUT_MS;
@@ -44,10 +44,8 @@ pub(super) fn starve_bail_ms(env: Option<&str>) -> u64 {
 }
 
 pub(super) fn note_direct_navigation_outcome(url: &str, was_direct: bool, ok: bool) {
-    if was_direct {
-        if let Some(host) = diting::route_table::host_of(url) {
-            diting::route_table::note_direct(&host, ok);
-        }
+    if was_direct && let Some(host) = diting::route_table::host_of(url) {
+        diting::route_table::note_direct(&host, ok);
     }
 }
 
@@ -177,12 +175,12 @@ pub(super) async fn proxy_retry_pair(
     } else {
         diting::diting_browser::lifecycle::WaitUntil::Load
     };
-    if let Err(e) = page2.goto_with_wait(&req.url, nav_wait).await {
-        if !e.to_string().contains("document committed") {
-            return Err(anyhow::anyhow!(
-                "{cause}; proxy retry failed to navigate: {e}"
-            ));
-        }
+    if let Err(e) = page2.goto_with_wait(&req.url, nav_wait).await
+        && !e.to_string().contains("document committed")
+    {
+        return Err(anyhow::anyhow!(
+            "{cause}; proxy retry failed to navigate: {e}"
+        ));
     }
     let landed = page2.url();
     let chain = page2.inner.navigation_record().redirect_chain;
@@ -218,8 +216,9 @@ pub(super) async fn wait_for_load_or_deadline(
 #[cfg(test)]
 mod tests {
     use super::{
-        effective_nav_ceiling_ms, fetch_nav_ceiling_ms, nav_deadline_hit_before_commit,
-        navigation_uses_direct, remote_resource_state, starve_bail_ms, RemoteResourceState,
+        RemoteResourceState, effective_nav_ceiling_ms, fetch_nav_ceiling_ms,
+        nav_deadline_hit_before_commit, navigation_uses_direct, remote_resource_state,
+        starve_bail_ms,
     };
     use crate::browser::Browser;
 

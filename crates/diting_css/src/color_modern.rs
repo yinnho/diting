@@ -268,11 +268,7 @@ fn gamma_decode(x: f32, g: f32) -> f32 {
 }
 
 fn none0(x: f32) -> f32 {
-    if x.is_nan() {
-        0.0
-    } else {
-        x
-    }
+    if x.is_nan() { 0.0 } else { x }
 }
 
 /// Channels of `col` -> XYZ D65.
@@ -1217,11 +1213,7 @@ fn num6(x: f32) -> String {
     let decimals = 5i32.saturating_sub(mag).clamp(0, 6) as usize;
     let s = format!("{:.*}", decimals, x);
     let s = s.trim_end_matches('0').trim_end_matches('.');
-    if s.is_empty() {
-        "0".into()
-    } else {
-        s.into()
-    }
+    if s.is_empty() { "0".into() } else { s.into() }
 }
 
 /// Whether the authored syntax is a modern colour function (its computed
@@ -1264,16 +1256,17 @@ fn parse_with_scheme_depth(
     }
     let trimmed = v.trim();
     let lower = trimmed.to_ascii_lowercase();
-    if let Some(open) = lower.find('(') {
-        if lower[..open].trim() == "light-dark" && trimmed.ends_with(')') {
-            let close = trimmed.len() - 1;
-            let branches = split_commas(&trimmed[open + 1..close]);
-            if branches.len() == 2 {
-                let branch = branches[if ld { 1 } else { 0 }].trim();
-                return parse_with_scheme_depth(branch, ld, depth + 1);
-            }
-            return None;
+    if let Some(open) = lower.find('(')
+        && lower[..open].trim() == "light-dark"
+        && trimmed.ends_with(')')
+    {
+        let close = trimmed.len() - 1;
+        let branches = split_commas(&trimmed[open + 1..close]);
+        if branches.len() == 2 {
+            let branch = branches[if ld { 1 } else { 0 }].trim();
+            return parse_with_scheme_depth(branch, ld, depth + 1);
         }
+        return None;
     }
     let col = parse_col_depth(trimmed, ld, depth)?;
     let modern = is_modern(trimmed).then_some(ModernColor {

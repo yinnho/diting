@@ -274,10 +274,12 @@ async fn subresource_pauses_and_continue() {
         pause["params"]["resourceType"], "Script",
         "the parser-loaded script paused at the transport: {pause}"
     );
-    assert!(pause["params"]["request"]["url"]
-        .as_str()
-        .unwrap()
-        .ends_with("/script.js"));
+    assert!(
+        pause["params"]["request"]["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/script.js")
+    );
     assert!(
         !pause["params"]["networkId"]
             .as_str()

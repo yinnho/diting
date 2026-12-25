@@ -164,11 +164,7 @@ pub(super) fn shadow_corner_radius(radii: [(f32, f32); 4], qx: f64, qy: f64) -> 
         3
     };
     let mean = (f64::from(radii[i].0) + f64::from(radii[i].1)) / 2.0;
-    if mean.is_finite() {
-        mean.max(0.0)
-    } else {
-        0.0
-    }
+    if mean.is_finite() { mean.max(0.0) } else { 0.0 }
 }
 
 /// LOCAL-space border-ring containment (affine residuals batch): inside the

@@ -147,15 +147,15 @@ fn inner_text_display_impl(
         return Some(s.to_rust_string_lossy(scope));
     }
     let hk = v8_str(scope, "hidden");
-    if let Some(hv) = call_method(scope, el, "getAttribute", &[hk.into()]) {
-        if !hv.is_null_or_undefined() {
-            return Some("none".to_string());
-        }
+    if let Some(hv) = call_method(scope, el, "getAttribute", &[hk.into()])
+        && !hv.is_null_or_undefined()
+    {
+        return Some("none".to_string());
     }
-    if let Some(cs) = it_cascade_typed(scope, el) {
-        if let Some(d) = cs.display {
-            return Some(d);
-        }
+    if let Some(cs) = it_cascade_typed(scope, el)
+        && let Some(d) = cs.display
+    {
+        return Some(d);
     }
     None
 }
@@ -412,16 +412,16 @@ fn inner_text_collect_rec(
         .map(|v| v.to_rust_string_lossy(scope));
     if display.is_none() {
         let hk = v8_str(scope, "hidden");
-        if let Some(hv) = call_method(scope, node, "getAttribute", &[hk.into()]) {
-            if !hv.is_null_or_undefined() {
-                display = Some("none".to_string());
-            }
+        if let Some(hv) = call_method(scope, node, "getAttribute", &[hk.into()])
+            && !hv.is_null_or_undefined()
+        {
+            display = Some("none".to_string());
         }
     }
-    if display.is_none() {
-        if let Some(d) = cs.as_ref().and_then(|c| c.display.clone()) {
-            display = Some(d);
-        }
+    if display.is_none()
+        && let Some(d) = cs.as_ref().and_then(|c| c.display.clone())
+    {
+        display = Some(d);
     }
     if display.as_deref() == Some("none") {
         return;
@@ -493,10 +493,10 @@ fn inner_text_collect_rec(
         set_prop(scope, st, "preNl", tr.into());
         set_prop(scope, st, "pre", tr.into());
     }
-    if let Some(ref tt_s) = tt {
-        if !tt_s.is_empty() {
-            set_prop_str(scope, st, "tt", tt_s);
-        }
+    if let Some(ref tt_s) = tt
+        && !tt_s.is_empty()
+    {
+        set_prop_str(scope, st, "tt", tt_s);
     }
 
     if blockish && !cell {

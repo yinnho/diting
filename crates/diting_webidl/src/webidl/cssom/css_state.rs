@@ -544,10 +544,10 @@ pub(crate) fn get_or_build_import_sheet<'s>(
             }
         }
     }
-    if let Some(cached) = get_prop(scope, d, "importSheet") {
-        if cached.is_object() {
-            return cached;
-        }
+    if let Some(cached) = get_prop(scope, d, "importSheet")
+        && cached.is_object()
+    {
+        return cached;
     }
     let shared_media = match prop_obj(scope, d, "mediaObj") {
         Some(mo) => mo,
@@ -561,43 +561,38 @@ pub(crate) fn get_or_build_import_sheet<'s>(
     let parent_sheet = get_prop(scope, d, "sheet").unwrap_or_else(|| v8::null(scope).into());
     let raw_href = prop_str_lossy(scope, d, "href").unwrap_or_default();
     let abs_href = resolve_import_abs_url(scope, global, parent_sheet, &raw_href);
-    if let Some(ctor) = prop_fn(scope, global, "CSSStyleSheet") {
-        if let Some(imp_sheet) = ctor.new_instance(scope, &[]) {
-            let fl = v8::Boolean::new(scope, false);
-            let ck = v8_str(scope, "_constructed");
-            let _ = imp_sheet.define_own_property(
-                scope,
-                ck.into(),
-                fl.into(),
-                v8::PropertyAttribute::DONT_ENUM,
-            );
-            let href_v = v8_str(scope, &abs_href);
-            super::cssom_sheets::set_sheet_import_links(
-                scope,
-                global,
-                imp_sheet,
-                parent_sheet,
-                href_v.into(),
-                shared_media.into(),
-            );
-            if let Some(cs) = Some(crate::webidl::core::runtime_shims::ensure_lift_slot(
-                scope, imp_sheet,
-            )) {
-                set_prop(scope, cs, "ownerRule", rule_this.into());
-            }
-            if let Some(css_body) = lookup_import_css_body(scope, global, &abs_href) {
-                let parsed = super::css_rules::parse_rule_list(
-                    scope,
-                    global,
-                    slot,
-                    &css_body,
-                    imp_sheet.into(),
-                );
-                super::css_rules::set_sheet_rules(scope, global, slot, imp_sheet, parsed);
-            }
-            set_prop(scope, d, "importSheet", imp_sheet.into());
-            return imp_sheet.into();
+    if let Some(ctor) = prop_fn(scope, global, "CSSStyleSheet")
+        && let Some(imp_sheet) = ctor.new_instance(scope, &[])
+    {
+        let fl = v8::Boolean::new(scope, false);
+        let ck = v8_str(scope, "_constructed");
+        let _ = imp_sheet.define_own_property(
+            scope,
+            ck.into(),
+            fl.into(),
+            v8::PropertyAttribute::DONT_ENUM,
+        );
+        let href_v = v8_str(scope, &abs_href);
+        super::cssom_sheets::set_sheet_import_links(
+            scope,
+            global,
+            imp_sheet,
+            parent_sheet,
+            href_v.into(),
+            shared_media.into(),
+        );
+        if let Some(cs) = Some(crate::webidl::core::runtime_shims::ensure_lift_slot(
+            scope, imp_sheet,
+        )) {
+            set_prop(scope, cs, "ownerRule", rule_this.into());
         }
+        if let Some(css_body) = lookup_import_css_body(scope, global, &abs_href) {
+            let parsed =
+                super::css_rules::parse_rule_list(scope, global, slot, &css_body, imp_sheet.into());
+            super::css_rules::set_sheet_rules(scope, global, slot, imp_sheet, parsed);
+        }
+        set_prop(scope, d, "importSheet", imp_sheet.into());
+        return imp_sheet.into();
     }
     v8::null(scope).into()
 }

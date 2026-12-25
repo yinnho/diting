@@ -12,7 +12,8 @@ use super::common::setup_runtime;
 #[tokio::test(flavor = "current_thread")]
 async fn fetch_honors_document_referrer_policy() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     // /probe answers with the request's Referer header value, "(none)"
     // when the header is absent.
@@ -167,7 +168,8 @@ async fn fetch_honors_document_referrer_policy() {
         )
         .await
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     assert_eq!(
         result.value.unwrap(),
@@ -185,7 +187,8 @@ async fn fetch_honors_document_referrer_policy() {
 #[tokio::test(flavor = "current_thread")]
 async fn test_intercept_url_rewrite_is_revalidated_against_ssrf() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     let mut rt = setup_runtime("<html><body></body></html>");
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
@@ -236,7 +239,8 @@ async fn test_intercept_url_rewrite_is_revalidated_against_ssrf() {
 #[tokio::test(flavor = "current_thread")]
 async fn ssrf_blocked_fetch_records_status_zero_event_with_reason() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     let mut rt = setup_runtime("<html><body></body></html>");
     let result = rt
@@ -285,7 +289,8 @@ async fn ssrf_blocked_fetch_records_status_zero_event_with_reason() {
 #[tokio::test(flavor = "current_thread")]
 async fn cors_refused_fetch_records_status_zero_event_with_reason() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -355,7 +360,8 @@ async fn cors_refused_fetch_records_status_zero_event_with_reason() {
 #[tokio::test(flavor = "current_thread")]
 async fn preflight_without_allow_methods_blocks_the_actual_request() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -446,7 +452,8 @@ async fn preflight_without_allow_methods_blocks_the_actual_request() {
 #[tokio::test(flavor = "current_thread")]
 async fn preflight_that_allows_the_method_lets_the_request_through() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -525,7 +532,8 @@ async fn preflight_that_allows_the_method_lets_the_request_through() {
 #[tokio::test(flavor = "current_thread")]
 async fn same_origin_redirect_keeps_scripted_credentials() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -627,7 +635,8 @@ async fn same_origin_redirect_keeps_scripted_credentials() {
 #[tokio::test(flavor = "current_thread")]
 async fn cross_origin_redirect_strips_scripted_credentials() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener_a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port_a = listener_a.local_addr().unwrap().port();
@@ -758,7 +767,8 @@ async fn cross_origin_redirect_strips_scripted_credentials() {
 #[tokio::test(flavor = "current_thread")]
 async fn cross_origin_redirect_without_acao_is_blocked() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -828,7 +838,8 @@ async fn cross_origin_redirect_without_acao_is_blocked() {
 #[tokio::test(flavor = "current_thread")]
 async fn redirect_downgrade_drops_body_headers() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -931,7 +942,8 @@ async fn redirect_downgrade_drops_body_headers() {
 #[tokio::test(flavor = "current_thread")]
 async fn send_beacon_relative_url_posts_with_text_plain() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1008,7 +1020,8 @@ async fn send_beacon_relative_url_posts_with_text_plain() {
 #[tokio::test(flavor = "current_thread")]
 async fn send_beacon_body_type_to_content_type_map() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1119,7 +1132,8 @@ async fn send_beacon_invalid_url_returns_false() {
 #[tokio::test(flavor = "current_thread")]
 async fn preflight_http_status_reported_before_origin() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1190,7 +1204,8 @@ async fn preflight_http_status_reported_before_origin() {
 #[tokio::test(flavor = "current_thread")]
 async fn same_origin_credentialed_fetch_redirected_cross_origin_names_bounce_host() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
     use std::io::{Read, Write};
 
     // Deny host: 200, no CORS headers.
@@ -1283,7 +1298,8 @@ async fn same_origin_credentialed_fetch_redirected_cross_origin_names_bounce_hos
         )
         .await
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     let got = result
         .value
@@ -1465,7 +1481,8 @@ fn last_valid_referrer_token_parsing() {
 #[tokio::test(flavor = "current_thread")]
 async fn fetch_referrer_policy_reaches_the_wire() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();

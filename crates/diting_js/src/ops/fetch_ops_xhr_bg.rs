@@ -6,17 +6,17 @@
 //! is blocked in a synchronous JS long task (WHATWG XHR §4.6.3).
 
 #[cfg(feature = "screenshot")]
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::super::fetch_intercept::run_sync_walk_with_intercept;
 use super::super::fetch_types::{FetchOpPayload, FetchOpResponse};
-use super::super::fetch_walk::{fetch_url_walk, FetchFailure, FetchWalkDeps, FetchWalkOutcome};
+use super::super::fetch_walk::{FetchFailure, FetchWalkDeps, FetchWalkOutcome, fetch_url_walk};
 use super::super::state::SharedState;
 use super::{
-    push_fetch_settlement, record_failed_fetch, record_fetch_network_event, rekey_js_network_row,
-    replay_fetch_failures, FetchSettlement,
+    FetchSettlement, push_fetch_settlement, record_failed_fetch, record_fetch_network_event,
+    rekey_js_network_row, replay_fetch_failures,
 };
 use diting_runtime::state::OpState;
 
@@ -132,23 +132,22 @@ pub(crate) fn spawn_bg_fetch_walk(
 fn record_bg_csp_violation(state: &Rc<RefCell<OpState>>, deps: &FetchWalkDeps) {
     if let (Some(blocked_s), Some(kind)) =
         (deps.csp_blocked_url.as_deref(), deps.csp_kind.as_deref())
+        && let Ok(target_u) = url::Url::parse(blocked_s)
     {
-        if let Ok(target_u) = url::Url::parse(blocked_s) {
-            let shared = state.borrow().borrow::<SharedState>().clone();
-            let gs = shared.borrow();
-            let doc_url_s = gs.document.url();
-            let doc_ref_s = gs.document.referrer();
-            let doc_u = url::Url::parse(&doc_url_s).ok();
-            let ctx = crate::security::ViolationCtx::simple(doc_u.as_ref(), &doc_url_s, &doc_ref_s);
-            let orig_u = url::Url::parse(&deps.url).ok();
-            let _ = gs.csp.borrow_mut().check_url_redirect_with_orig(
-                ctx,
-                kind,
-                &target_u,
-                orig_u.as_ref(),
-                deps.csp_nonce.as_deref(),
-            );
-        }
+        let shared = state.borrow().borrow::<SharedState>().clone();
+        let gs = shared.borrow();
+        let doc_url_s = gs.document.url();
+        let doc_ref_s = gs.document.referrer();
+        let doc_u = url::Url::parse(&doc_url_s).ok();
+        let ctx = crate::security::ViolationCtx::simple(doc_u.as_ref(), &doc_url_s, &doc_ref_s);
+        let orig_u = url::Url::parse(&deps.url).ok();
+        let _ = gs.csp.borrow_mut().check_url_redirect_with_orig(
+            ctx,
+            kind,
+            &target_u,
+            orig_u.as_ref(),
+            deps.csp_nonce.as_deref(),
+        );
     }
 }
 
@@ -207,22 +206,18 @@ pub(crate) async fn finish_timed_xhr_walk(
             rekey_js_network_row(&state.borrow(), &request_id, pre);
         }
         #[cfg(feature = "screenshot")]
-        if is_image_dest && outcome.resp.status == 200 {
-            if let Some(b64) = outcome.resp.body_base64.as_deref() {
-                if !b64.is_empty() && b64.len() <= 3 * 1024 * 1024 {
-                    if let Ok(bytes) = BASE64.decode(b64.as_bytes()) {
-                        if !bytes.is_empty() && bytes.len() <= 2 * 1024 * 1024 {
-                            let shared = state.borrow().borrow::<SharedState>().clone();
-                            let mut gs = shared.borrow_mut();
-                            super::super::storage::store_image_bytes(
-                                &mut gs,
-                                ev.url.clone(),
-                                bytes,
-                            );
-                        }
-                    }
-                }
-            }
+        if is_image_dest
+            && outcome.resp.status == 200
+            && let Some(b64) = outcome.resp.body_base64.as_deref()
+            && !b64.is_empty()
+            && b64.len() <= 3 * 1024 * 1024
+            && let Ok(bytes) = BASE64.decode(b64.as_bytes())
+            && !bytes.is_empty()
+            && bytes.len() <= 2 * 1024 * 1024
+        {
+            let shared = state.borrow().borrow::<SharedState>().clone();
+            let mut gs = shared.borrow_mut();
+            super::super::storage::store_image_bytes(&mut gs, ev.url.clone(), bytes);
         }
         #[cfg(not(feature = "screenshot"))]
         let _ = is_image_dest;

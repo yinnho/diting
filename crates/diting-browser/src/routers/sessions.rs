@@ -7,7 +7,7 @@ use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
 
 use crate::session;
-use crate::{account, flow, AppError};
+use crate::{AppError, account, flow};
 
 pub(crate) use super::sessions_accounts_qr::{
     account_delete_handler, account_import_browser_handler, account_login_handler,

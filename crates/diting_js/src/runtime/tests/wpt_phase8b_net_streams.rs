@@ -103,12 +103,13 @@ async fn dialog_hook_form_planned_nav_and_proxy_ownkeys() {
 #[allow(clippy::await_holding_lock)]
 #[tokio::test(flavor = "current_thread")]
 async fn wire_headers_reason_phrase_compression_dup_cl_and_rt_meta() {
-    use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
     use flate2::Compression;
+    use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
     use std::io::{Read, Write};
 
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -353,7 +354,8 @@ async fn wire_headers_reason_phrase_compression_dup_cl_and_rt_meta() {
         )
         .await
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     let v = result.value.unwrap();
     assert_eq!(v["headerKeysLower"], serde_json::json!(["x-custom-mixed"]));

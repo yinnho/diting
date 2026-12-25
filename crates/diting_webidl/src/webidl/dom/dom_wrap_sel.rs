@@ -10,7 +10,7 @@ use v8::{self, Local};
 
 use super::dom_shims_core::install_hidden_val;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 use crate::webidl::window::tail_chrome157::make_ctor;
 use crate::webidl::window::tail_dom_canvas::{alloc_patch_slot, define_accessor};
 
@@ -127,12 +127,12 @@ crate::webidl::core::v8_util::ext_refs!(=>
 // ============================================================================
 
 use crate::dom_wrapper::{
-    alloc_dom_node_from_ctor, alloc_dom_node_from_template, build_dom_obj_template,
-    cached_html_tag_template, dom_brand_with_tag, dom_node_nid_val, known_html_tag_id,
-    reset_cached_main_doc_info, store_html_tag_template, wrapper_birth, wrapper_get_fast,
-    wrapper_insert_weak, DOM_BRAND_CDATA, DOM_BRAND_COMMENT, DOM_BRAND_DOCTYPE, DOM_BRAND_DOCUMENT,
-    DOM_BRAND_ELEMENT, DOM_BRAND_FRAGMENT, DOM_BRAND_HTML, DOM_BRAND_MATHML, DOM_BRAND_PI,
-    DOM_BRAND_SHADOW_ROOT, DOM_BRAND_SVG, DOM_BRAND_TEXT, HTML_TAG_FORM, HTML_TAG_SELECT,
+    DOM_BRAND_CDATA, DOM_BRAND_COMMENT, DOM_BRAND_DOCTYPE, DOM_BRAND_DOCUMENT, DOM_BRAND_ELEMENT,
+    DOM_BRAND_FRAGMENT, DOM_BRAND_HTML, DOM_BRAND_MATHML, DOM_BRAND_PI, DOM_BRAND_SHADOW_ROOT,
+    DOM_BRAND_SVG, DOM_BRAND_TEXT, HTML_TAG_FORM, HTML_TAG_SELECT, alloc_dom_node_from_ctor,
+    alloc_dom_node_from_template, build_dom_obj_template, cached_html_tag_template,
+    dom_brand_with_tag, dom_node_nid_val, known_html_tag_id, reset_cached_main_doc_info,
+    store_html_tag_template, wrapper_birth, wrapper_get_fast, wrapper_insert_weak,
 };
 use crate::layout_host::DomWrapMeta;
 use crate::webidl::core::v8_util::{istr, read_slot_obj, webidl_cb};
@@ -186,10 +186,10 @@ pub(crate) fn is_main_document_fast(
     doc: Local<'_, v8::Object>,
 ) -> bool {
     let doc = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, doc).unwrap_or(doc);
-    if let Some(cached) = cached_main_document(scope, global) {
-        if cached.strict_equals(doc.into()) {
-            return true;
-        }
+    if let Some(cached) = cached_main_document(scope, global)
+        && cached.strict_equals(doc.into())
+    {
+        return true;
     }
     get_key(scope, global, b"document").is_some_and(|d| d.strict_equals(doc.into()))
 }
@@ -204,21 +204,20 @@ fn alloc_leaf_dom_packed<'s>(
     nid: i32,
     brand: i32,
 ) -> Option<Local<'s, v8::Object>> {
-    if let Some(tmpl) = crate::dom_wrapper::cached_leaf_dom_template(scope, cache_slot) {
-        if let Some(obj) = alloc_dom_node_from_template(scope, tmpl, nid, brand) {
-            return Some(obj);
-        }
+    if let Some(tmpl) = crate::dom_wrapper::cached_leaf_dom_template(scope, cache_slot)
+        && let Some(obj) = alloc_dom_node_from_template(scope, tmpl, nid, brand)
+    {
+        return Some(obj);
     }
     let ctor = intrinsic_dom_ctor(scope, global, leaf_idx, ctor_name)?;
     let ctor_obj: Local<v8::Object> = ctor.into();
     if let Some(proto) =
         get_key(scope, ctor_obj, b"prototype").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        && let Some((tmpl, alloc_fn)) = build_dom_obj_template(scope, proto)
     {
-        if let Some((tmpl, alloc_fn)) = build_dom_obj_template(scope, proto) {
-            crate::dom_wrapper::store_leaf_dom_template(scope, cache_slot, tmpl, alloc_fn);
-            if let Some(obj) = alloc_dom_node_from_template(scope, tmpl, nid, brand) {
-                return Some(obj);
-            }
+        crate::dom_wrapper::store_leaf_dom_template(scope, cache_slot, tmpl, alloc_fn);
+        if let Some(obj) = alloc_dom_node_from_template(scope, tmpl, nid, brand) {
+            return Some(obj);
         }
     }
     alloc_dom_node_from_ctor(scope, ctor_obj, nid, brand)
@@ -391,13 +390,11 @@ fn resolve_html_ctor_for_tag<'s>(
     if ln != "form" {
         if let Some(html_map) =
             get_key(scope, state, b"htmlTags").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-        {
-            if let Some(c) = html_map
+            && let Some(c) = html_map
                 .get(scope, lnv)
                 .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-            {
-                return c;
-            }
+        {
+            return c;
         }
     } else if let Some(hf) = priv_get(scope, global, b"diting#g:domNative")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -406,12 +403,12 @@ fn resolve_html_ctor_for_tag<'s>(
     {
         return hf;
     }
-    if allow_unknown_upper && ln.bytes().any(|b| b.is_ascii_uppercase()) {
-        if let Some(unk) = get_key(scope, global, b"HTMLUnknownElement")
+    if allow_unknown_upper
+        && ln.bytes().any(|b| b.is_ascii_uppercase())
+        && let Some(unk) = get_key(scope, global, b"HTMLUnknownElement")
             .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-        {
-            return unk;
-        }
+    {
+        return unk;
     }
     html_elem_fallback_ctor(scope, global)
 }
@@ -444,13 +441,11 @@ fn element_class_for_meta<'s>(
             let lnv = istr_or_v8(scope, ln);
             if let Some(svg_map) =
                 get_key(scope, state, b"svgTags").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-            {
-                if let Some(c) = svg_map
+                && let Some(c) = svg_map
                     .get(scope, lnv.into())
                     .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-                {
-                    return c;
-                }
+            {
+                return c;
             }
         }
         return priv_get(scope, global, b"diting#g:domNative")
@@ -466,10 +461,9 @@ fn element_class_for_meta<'s>(
         }
         if let Some(mfn) = priv_get(scope, global, b"diting#g:mathElementClass")
             .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            && let Some(res) = mfn.call(scope, global.into(), &[])
         {
-            if let Some(res) = mfn.call(scope, global.into(), &[]) {
-                return res;
-            }
+            return res;
         }
     }
     intrinsic_dom_ctor(scope, global, 10, "Element")
@@ -509,26 +503,22 @@ fn maybe_proxy_form<'s>(
         .and_then(|dn| get_key(scope, dn, b"HTMLFormElement"))
         .map(|hf| hf.strict_equals(ctor))
         .unwrap_or(false);
-    if is_form {
-        if let Some(handler) = get_key(scope, global, b"_formNamedProxy")
+    if is_form
+        && let Some(handler) = get_key(scope, global, b"_formNamedProxy")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if let Some(p) = crate::webidl::core::dispatch::new_platform_proxy(scope, el, handler) {
-                return p.into();
-            }
-        }
+        && let Some(p) = crate::webidl::core::dispatch::new_platform_proxy(scope, el, handler)
+    {
+        return p.into();
     }
     let is_select = get_key(scope, global, b"HTMLSelectElement")
         .map(|hs| hs.strict_equals(ctor))
         .unwrap_or(false);
-    if is_select {
-        if let Some(handler) = get_key(scope, global, b"_selectIndexedProxy")
+    if is_select
+        && let Some(handler) = get_key(scope, global, b"_selectIndexedProxy")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if let Some(p) = crate::webidl::core::dispatch::new_platform_proxy(scope, el, handler) {
-                return p.into();
-            }
-        }
+        && let Some(p) = crate::webidl::core::dispatch::new_platform_proxy(scope, el, handler)
+    {
+        return p.into();
     }
     el.into()
 }
@@ -569,11 +559,13 @@ fn wrap_elem_from_meta<'s>(
         } else {
             0
         };
-        if tag_id != 0 && tag_id != HTML_TAG_FORM && tag_id != HTML_TAG_SELECT {
-            if let Some(tmpl) = cached_html_tag_template(scope, tag_id) {
-                let brand = dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, tag_id);
-                return alloc_dom_node_from_template(scope, tmpl, nid_i32, brand);
-            }
+        if tag_id != 0
+            && tag_id != HTML_TAG_FORM
+            && tag_id != HTML_TAG_SELECT
+            && let Some(tmpl) = cached_html_tag_template(scope, tag_id)
+        {
+            let brand = dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, tag_id);
+            return alloc_dom_node_from_template(scope, tmpl, nid_i32, brand);
         }
         let ctor_v = element_class_for_meta(scope, global, state, meta);
         let ctor_obj = Local::<v8::Object>::try_from(ctor_v).ok()?;
@@ -727,13 +719,15 @@ fn wrap_new_html_elem_with_state<'s>(
     } else {
         0
     };
-    if tag_id != 0 && tag_id != HTML_TAG_FORM && tag_id != HTML_TAG_SELECT {
-        if let Some(tmpl) = cached_html_tag_template(scope, tag_id) {
-            let brand = dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, tag_id);
-            let el = alloc_dom_node_from_template(scope, tmpl, nid_i32, brand)?;
-            wrapper_insert_weak(scope, nid_i32, el);
-            return Some(el.into());
-        }
+    if tag_id != 0
+        && tag_id != HTML_TAG_FORM
+        && tag_id != HTML_TAG_SELECT
+        && let Some(tmpl) = cached_html_tag_template(scope, tag_id)
+    {
+        let brand = dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, tag_id);
+        let el = alloc_dom_node_from_template(scope, tmpl, nid_i32, brand)?;
+        wrapper_insert_weak(scope, nid_i32, el);
+        return Some(el.into());
     }
     let ctor_v = resolve_html_ctor_for_tag(scope, global, state, lower_tag, lower_v, true);
     let ctor_obj = Local::<v8::Object>::try_from(ctor_v).ok()?;
@@ -847,13 +841,15 @@ pub(crate) fn wrap_new_html_elem_direct_ex<'s>(
     } else {
         0
     };
-    if tag_id != 0 && tag_id != HTML_TAG_FORM && tag_id != HTML_TAG_SELECT {
-        if let Some(tmpl) = cached_html_tag_template(scope, tag_id) {
-            let brand = dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, tag_id);
-            if let Some(el) = alloc_dom_node_from_template(scope, tmpl, nid_i32, brand) {
-                wrapper_insert_weak(scope, nid_i32, el);
-                return el.into();
-            }
+    if tag_id != 0
+        && tag_id != HTML_TAG_FORM
+        && tag_id != HTML_TAG_SELECT
+        && let Some(tmpl) = cached_html_tag_template(scope, tag_id)
+    {
+        let brand = dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, tag_id);
+        if let Some(el) = alloc_dom_node_from_template(scope, tmpl, nid_i32, brand) {
+            wrapper_insert_weak(scope, nid_i32, el);
+            return el.into();
         }
     }
     let ws_pk = wrap_state_priv_key(scope);
@@ -931,12 +927,11 @@ webidl_cb!(fn cb_doc_get(scope, args, mut rv) {
         rv.set_null();
         return;
     };
-    if let Some(doc) = get_key(scope, state, b"doc") {
-        if !doc.is_null_or_undefined() && doc.boolean_value(scope) {
+    if let Some(doc) = get_key(scope, state, b"doc")
+        && !doc.is_null_or_undefined() && doc.boolean_value(scope) {
             rv.set(doc);
             return;
         }
-    }
     let doc_res: Option<Local<v8::Value>> = {
         v8::tc_scope!(let tc, scope);
         let nid = crate::dom_direct::with_dom_tree_ref(tc, |h| h.document_node_id()).unwrap_or(-1);
@@ -974,8 +969,8 @@ webidl_cb!(fn cb_doc_get(scope, args, mut rv) {
                                 )
                                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                             });
-                        if let Some(desc_obj) = ld {
-                            if let Some(obj_ctor) = get_prop(tc, global, "Object")
+                        if let Some(desc_obj) = ld
+                            && let Some(obj_ctor) = get_prop(tc, global, "Object")
                                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                             {
                                 let def = v8::Object::new(tc);
@@ -996,7 +991,6 @@ webidl_cb!(fn cb_doc_get(scope, args, mut rv) {
                                     &[doc_obj.into(), loc_k.into(), def.into()],
                                 );
                             }
-                        }
                         if tc.has_caught() {
                             tc.reset();
                         }
@@ -1076,11 +1070,7 @@ fn days_in_month(y: i32, m: i32) -> i32 {
 fn iso_weeks_in_year(y: i32) -> i32 {
     let p =
         |yy: i32| (yy + yy.div_euclid(4) - yy.div_euclid(100) + yy.div_euclid(400)).rem_euclid(7);
-    if p(y) == 4 || p(y - 1) == 3 {
-        53
-    } else {
-        52
-    }
+    if p(y) == 4 || p(y - 1) == 3 { 53 } else { 52 }
 }
 
 fn norm_time(h: &str, m: &str, s: Option<&str>, frac: Option<&str>) -> String {

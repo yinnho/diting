@@ -6,8 +6,8 @@ use v8::Local;
 use diting_runtime::modules::{ChildEvalOutcome, ChildModuleGraph, RequestedModuleType};
 
 use super::service_worker::{
-    cb_sw_clients_fn, cb_sw_wself_fn, clear_inflight_register, mk_ctx_fn, RE_REG_OBJ, RE_SCOPE,
-    RE_SCRIPT_URL, RE_WSELF,
+    RE_REG_OBJ, RE_SCOPE, RE_SCRIPT_URL, RE_WSELF, cb_sw_clients_fn, cb_sw_wself_fn,
+    clear_inflight_register, mk_ctx_fn,
 };
 use super::service_worker_fetch::finalize_sw_registration;
 
@@ -241,10 +241,10 @@ fn setup_sw_context_and_wself<'s>(
     );
     set_prop(scope, wself_template, "addEventListener", f_add.into());
     set_prop(scope, wself_template, "removeEventListener", f_rem.into());
-    if let Some(dis_fn) = prop_obj(scope, et, "dispatchEvent") {
-        if let Some(bound) = call_method(scope, dis_fn, "bind", &[et.into()]) {
-            set_prop(scope, wself_template, "dispatchEvent", bound);
-        }
+    if let Some(dis_fn) = prop_obj(scope, et, "dispatchEvent")
+        && let Some(bound) = call_method(scope, dis_fn, "bind", &[et.into()])
+    {
+        set_prop(scope, wself_template, "dispatchEvent", bound);
     }
     super::worker_csp::install_worker_csp_checker(scope, global, wself_template, shim, Some(et));
     super::worker_classic::attach_worker_timers(scope, global, wself_template, shim, et, None, -1);
@@ -274,11 +274,11 @@ fn setup_sw_context_and_wself<'s>(
             let prev = map.remove(&scope_str);
             if map.len() >= MAX_SW_CONTEXTS {
                 // Evict one inactive context if the realm hit the cap.
-                if let Some(evict_key) = map.keys().next().cloned() {
-                    if let Some(evicted) = map.remove(&evict_key) {
-                        dispose_for_context(scope, &evicted);
-                        Local::new(scope, &evicted).clear_all_slots();
-                    }
+                if let Some(evict_key) = map.keys().next().cloned()
+                    && let Some(evicted) = map.remove(&evict_key)
+                {
+                    dispose_for_context(scope, &evicted);
+                    Local::new(scope, &evicted).clear_all_slots();
                 }
             }
             map.insert(scope_str.clone(), wctx_g.clone());

@@ -68,10 +68,9 @@ fn collect_option_text_depth(
         if nt == 3 {
             if let Some(dv) =
                 get_prop(scope, child, "data").or_else(|| get_prop(scope, child, "nodeValue"))
+                && !dv.is_null_or_undefined()
             {
-                if !dv.is_null_or_undefined() {
-                    out.push_str(&dv.to_rust_string_lossy(scope));
-                }
+                out.push_str(&dv.to_rust_string_lossy(scope));
             }
         } else if nt == 1 {
             let ln = prop_str_lossy(scope, child, "localName").unwrap_or_default();
@@ -175,15 +174,15 @@ pub(crate) fn eval_select_options<'s>(
 }
 
 fn option_raw_selected(scope: &mut v8::PinScope<'_, '_>, opt: Local<'_, v8::Object>) -> bool {
-    if let Some(s) = get_prop(scope, opt, "_selected") {
-        if !s.is_undefined() {
-            return s.boolean_value(scope);
-        }
+    if let Some(s) = get_prop(scope, opt, "_selected")
+        && !s.is_undefined()
+    {
+        return s.boolean_value(scope);
     }
-    if let Some(s) = get_prop(scope, opt, "_initSelected") {
-        if !s.is_undefined() {
-            return s.boolean_value(scope);
-        }
+    if let Some(s) = get_prop(scope, opt, "_initSelected")
+        && !s.is_undefined()
+    {
+        return s.boolean_value(scope);
     }
     let sk = v8_str(scope, "selected");
     call_method(scope, opt, "hasAttribute", &[sk.into()]).is_some_and(|v| v.boolean_value(scope))
@@ -210,10 +209,11 @@ pub(crate) fn eval_select_selected_options<'s>(
         } else if sel.is_empty() && !opts.is_empty() {
             let sel_empty = get_prop(scope, select_el, "_selEmpty").is_some_and(|v| v.is_true());
             let sz = prop_i32(scope, select_el, "size").unwrap_or(0);
-            if !sel_empty && sz <= 1 {
-                if let Some(&first_en) = opts.iter().find(|&&o| !is_option_disabled(scope, o)) {
-                    sel.push(first_en);
-                }
+            if !sel_empty
+                && sz <= 1
+                && let Some(&first_en) = opts.iter().find(|&&o| !is_option_disabled(scope, o))
+            {
+                sel.push(first_en);
             }
         }
     }
@@ -509,14 +509,14 @@ fn sync_select_after_add(
                 let len = prop_u32(scope, sibs, "length").unwrap_or(0);
                 let fl = v8::Boolean::new(scope, false);
                 for i in 0..len {
-                    if let Some(s) = idx_obj(scope, sibs, i) {
-                        if !s.strict_equals(item_obj.into()) {
-                            set_prop(scope, s, "_selected", fl.into());
-                            if let Some(snid) = crate::dom_wrapper::dom_node_nid(scope, s) {
-                                crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
-                                    d.set_live_checked(snid, false)
-                                });
-                            }
+                    if let Some(s) = idx_obj(scope, sibs, i)
+                        && !s.strict_equals(item_obj.into())
+                    {
+                        set_prop(scope, s, "_selected", fl.into());
+                        if let Some(snid) = crate::dom_wrapper::dom_node_nid(scope, s) {
+                            crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
+                                d.set_live_checked(snid, false)
+                            });
                         }
                     }
                 }
@@ -584,10 +584,10 @@ webidl_cb!(pub(crate) fn cb_select_opt_acc(scope, global, args, mut rv) -> Optio
                 );
                 return None;
             }
-            if let Some(item_obj) = as_obj(item) {
-                if item_obj.strict_equals(this.into())
+            if let Some(item_obj) = as_obj(item)
+                && (item_obj.strict_equals(this.into())
                     || call_method(scope, item_obj, "contains", &[this.into()])
-                        .is_some_and(|v| v.boolean_value(scope))
+                        .is_some_and(|v| v.boolean_value(scope)))
                 {
                     throw_dom_exception(
                         scope,
@@ -596,7 +596,6 @@ webidl_cb!(pub(crate) fn cb_select_opt_acc(scope, global, args, mut rv) -> Optio
                     );
                     return None;
                 }
-            }
             if before.is_null() || before.is_undefined() {
                 let _ = call_method(scope, this, "appendChild", &[item]);
                 sync_select_after_add(scope, global, this, item);
@@ -709,12 +708,11 @@ webidl_cb!(pub(crate) fn cb_select_opt_acc(scope, global, args, mut rv) -> Optio
         }
         5 => {
             let sel = eval_select_selected_options(scope, this);
-            if let Some(&first_sel) = sel.first() {
-                if let Some(val) = get_prop(scope, first_sel, "value") {
+            if let Some(&first_sel) = sel.first()
+                && let Some(val) = get_prop(scope, first_sel, "value") {
                     rv.set(val);
                     return None;
                 }
-            }
             rv.set(v8_str(scope, "").into());
         }
         6 => {
@@ -751,12 +749,11 @@ webidl_cb!(pub(crate) fn cb_select_opt_acc(scope, global, args, mut rv) -> Optio
         9 => {
             let nl = v8::null(scope);
             let vk = v8_str(scope, "value");
-            if let Some(a) = call_method(scope, this, "getAttributeNS", &[nl.into(), vk.into()]) {
-                if !a.is_null() {
+            if let Some(a) = call_method(scope, this, "getAttributeNS", &[nl.into(), vk.into()])
+                && !a.is_null() {
                     rv.set(a);
                     return None;
                 }
-            }
             let txt = option_text_content(scope, this);
             rv.set(v8_str(scope, &txt).into());
         }
@@ -799,8 +796,8 @@ webidl_cb!(pub(crate) fn cb_select_opt_acc(scope, global, args, mut rv) -> Optio
                 .filter(|&a| a >= 0)
                 .map(|a| crate::webidl::dom::dom_wrap_sel::wrap_nid_fast(scope, global, a))
                 .and_then(as_obj);
-            if v {
-                if let Some(p) = sel_parent {
+            if v
+                && let Some(p) = sel_parent {
                     let mk = v8_str(scope, "multiple");
                     let mult = call_method(scope, p, "hasAttribute", &[mk.into()])
                         .map(|x| x.boolean_value(scope))
@@ -813,8 +810,8 @@ webidl_cb!(pub(crate) fn cb_select_opt_acc(scope, global, args, mut rv) -> Optio
                             let len = prop_u32(scope, sibs, "length").unwrap_or(0);
                             let fl = v8::Boolean::new(scope, false);
                             for i in 0..len {
-                                if let Some(s) = idx_obj(scope, sibs, i) {
-                                    if !s.strict_equals(this.into()) {
+                                if let Some(s) = idx_obj(scope, sibs, i)
+                                    && !s.strict_equals(this.into()) {
                                         set_prop(scope, s, "_selected", fl.into());
                                         if let Some(snid) = crate::dom_wrapper::dom_node_nid(scope, s) {
                                             crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
@@ -822,12 +819,10 @@ webidl_cb!(pub(crate) fn cb_select_opt_acc(scope, global, args, mut rv) -> Optio
                                             });
                                         }
                                     }
-                                }
                             }
                         }
                     }
                 }
-            }
             let sk = v8_str(scope, "_selected");
             let bv = v8::Boolean::new(scope, v);
             let _ = call_global(scope, global, "__def", &[this.into(), sk.into(), bv.into()]);
@@ -864,12 +859,11 @@ webidl_cb!(pub(crate) fn cb_select_opt_acc(scope, global, args, mut rv) -> Optio
         }
         16 => {
             const PRIV_DL_OPTS: &[u8] = b"diting:datalist_options";
-            if let Some(cached) = priv_get(scope, this, PRIV_DL_OPTS) {
-                if cached.is_object() {
+            if let Some(cached) = priv_get(scope, this, PRIV_DL_OPTS)
+                && cached.is_object() {
                     rv.set(cached);
                     return None;
                 }
-            }
             let empty = v8::Array::new(scope, 0);
             let kind = v8_str(scope, "collection");
             let ok = v8_str(scope, "option");
@@ -886,12 +880,11 @@ webidl_cb!(pub(crate) fn cb_select_opt_acc(scope, global, args, mut rv) -> Optio
         17 => {
             let nl = v8::null(scope);
             let lk = v8_str(scope, "label");
-            if let Some(a) = call_method(scope, this, "getAttributeNS", &[nl.into(), lk.into()]) {
-                if !a.is_null() {
+            if let Some(a) = call_method(scope, this, "getAttributeNS", &[nl.into(), lk.into()])
+                && !a.is_null() {
                     rv.set(a);
                     return None;
                 }
-            }
             let txt = option_text_content(scope, this);
             rv.set(v8_str(scope, &txt).into());
         }
@@ -1117,14 +1110,14 @@ webidl_cb!(pub(crate) fn cb_text_sel_acc(scope, global, args, mut rv) -> Option<
             let raw_s = if args.get(0).is_null() || args.get(0).is_undefined() {
                 0
             } else {
-                let u = args.get(0).uint32_value(scope)?;
-                u
+
+                args.get(0).uint32_value(scope)?
             };
             let raw_e = if args.get(1).is_null() || args.get(1).is_undefined() {
                 0
             } else {
-                let u = args.get(1).uint32_value(scope)?;
-                u
+
+                args.get(1).uint32_value(scope)?
             };
             let ds_raw = if args.length() >= 3 && !args.get(2).is_undefined() {
                 let js_s = args.get(2).to_string(scope)?;
@@ -1181,14 +1174,14 @@ webidl_cb!(pub(crate) fn cb_text_sel_acc(scope, global, args, mut rv) -> Option<
             let raw_start = if args.get(1).is_undefined() {
                 prop_u32(scope, this, "selectionStart").unwrap_or(0)
             } else {
-                let u = args.get(1).uint32_value(scope)?;
-                u
+
+                args.get(1).uint32_value(scope)?
             };
             let raw_end = if args.get(2).is_undefined() {
                 prop_u32(scope, this, "selectionEnd").unwrap_or(0)
             } else {
-                let u = args.get(2).uint32_value(scope)?;
-                u
+
+                args.get(2).uint32_value(scope)?
             };
             let mode = if args.length() >= 4 && !args.get(3).is_undefined() {
                 let ms = args.get(3).to_string(scope)?;

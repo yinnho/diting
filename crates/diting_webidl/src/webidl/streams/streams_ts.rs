@@ -5,8 +5,8 @@ use v8::{self, FunctionCallbackArguments, Local};
 
 use super::streams_byob::invalidate_byob_request;
 use super::streams_core::{
-    capture_stream_incumbent, cb_stream_runtime_cb, mk_iter_res, restore_stream_incumbent, st_ctor,
-    swap_stream_incumbent, ws_stream_rec, PRIV_TS_PAIR,
+    PRIV_TS_PAIR, capture_stream_incumbent, cb_stream_runtime_cb, mk_iter_res,
+    restore_stream_incumbent, st_ctor, swap_stream_incumbent, ws_stream_rec,
 };
 use super::streams_qs::{
     convert_queuing_strategy_idl, def_data_prop, extract_high_water_mark, null_proto_obj,
@@ -46,18 +46,16 @@ pub(crate) fn settle_any_box_ok(
     box_arr: Local<'_, v8::Array>,
     val: Option<Local<'_, v8::Value>>,
 ) {
-    if box_arr.length() == 2 {
-        if let Some(slot1) =
+    if box_arr.length() == 2
+        && let Some(slot1) =
             crate::webidl::core::v8_util::own_index(scope, box_arr, 1).filter(|v| !v.is_function())
-        {
-            if let Some(resolver) = as_resolver(slot1) {
-                if resolver.get_promise(scope).state() == v8::PromiseState::Pending {
-                    let v = val.unwrap_or_else(|| v8::undefined(scope).into());
-                    let _ = resolver.resolve(scope, v);
-                }
-                return;
-            }
+        && let Some(resolver) = as_resolver(slot1)
+    {
+        if resolver.get_promise(scope).state() == v8::PromiseState::Pending {
+            let v = val.unwrap_or_else(|| v8::undefined(scope).into());
+            let _ = resolver.resolve(scope, v);
         }
+        return;
     }
     settle_box_ok(scope, box_arr, val);
 }
@@ -69,25 +67,22 @@ pub(crate) fn settle_any_box_err(
     err: Local<'_, v8::Value>,
     mark_handled: bool,
 ) {
-    if mark_handled {
-        if let Some(p) = box_arr
+    if mark_handled
+        && let Some(p) = box_arr
             .get_index(scope, 0)
             .and_then(|v| Local::<v8::Promise>::try_from(v).ok())
-        {
-            p.mark_as_handled();
-        }
+    {
+        p.mark_as_handled();
     }
-    if box_arr.length() == 2 {
-        if let Some(slot1) =
+    if box_arr.length() == 2
+        && let Some(slot1) =
             crate::webidl::core::v8_util::own_index(scope, box_arr, 1).filter(|v| !v.is_function())
-        {
-            if let Some(resolver) = as_resolver(slot1) {
-                if resolver.get_promise(scope).state() == v8::PromiseState::Pending {
-                    let _ = resolver.reject(scope, err);
-                }
-                return;
-            }
+        && let Some(resolver) = as_resolver(slot1)
+    {
+        if resolver.get_promise(scope).state() == v8::PromiseState::Pending {
+            let _ = resolver.reject(scope, err);
         }
+        return;
     }
     settle_box_err(scope, box_arr, err, mark_handled);
 }
@@ -151,11 +146,10 @@ pub(crate) fn settle_pending_byob_on_cancel(
         if let Some(res) = idx_arr(scope, byob_q, i)
             .and_then(|d| crate::webidl::core::v8_util::own_index(scope, d, 8))
             .and_then(as_resolver)
+            && res.get_promise(scope).state() == v8::PromiseState::Pending
         {
-            if res.get_promise(scope).state() == v8::PromiseState::Pending {
-                let item = mk_iter_res(scope, undef, true);
-                let _ = res.resolve(scope, item.into());
-            }
+            let item = mk_iter_res(scope, undef, true);
+            let _ = res.resolve(scope, item.into());
         }
     }
 }
@@ -178,10 +172,9 @@ pub(crate) fn reject_pending_byob(
         if let Some(res) = idx_arr(scope, byob_q, i)
             .and_then(|d| crate::webidl::core::v8_util::own_index(scope, d, 8))
             .and_then(as_resolver)
+            && res.get_promise(scope).state() == v8::PromiseState::Pending
         {
-            if res.get_promise(scope).state() == v8::PromiseState::Pending {
-                let _ = res.reject(scope, err);
-            }
+            let _ = res.reject(scope, err);
         }
     }
 }
@@ -206,10 +199,9 @@ pub(crate) fn release_pending_byob_on_release_lock(
         if let Some(desc) = idx_arr(scope, byob_q, i) {
             if let Some(res) =
                 crate::webidl::core::v8_util::own_index(scope, desc, 8).and_then(as_resolver)
+                && res.get_promise(scope).state() == v8::PromiseState::Pending
             {
-                if res.get_promise(scope).state() == v8::PromiseState::Pending {
-                    let _ = res.reject(scope, err);
-                }
+                let _ = res.reject(scope, err);
             }
             desc.set_index(scope, 8, nv.into());
         }
@@ -399,10 +391,8 @@ pub(crate) fn ts_set_backpressure(
 ) {
     if bp {
         let already = rc_box.get_index(scope, 3).is_some_and(|v| v.is_array());
-        if !already {
-            if let Some(bp_box) = mk_resolver_box(scope) {
-                rc_box.set_index(scope, 3, bp_box.into());
-            }
+        if !already && let Some(bp_box) = mk_resolver_box(scope) {
+            rc_box.set_index(scope, 3, bp_box.into());
         }
     } else if let Some(bp_box) = idx_arr(scope, rc_box, 3) {
         let nv = v8::null(scope);
@@ -475,12 +465,10 @@ fn ts_perform_transform<'s>(
         scope.throw_exception(e);
         return None;
     }
-    if used_identity {
-        if let Some(rc) = get_rc(scope) {
-            let ds = prop_f64(scope, rc, "desiredSize").unwrap_or(1.0);
-            if ds <= 0.0 {
-                ts_set_backpressure(scope, global, rc_box, true);
-            }
+    if used_identity && let Some(rc) = get_rc(scope) {
+        let ds = prop_f64(scope, rc, "desiredSize").unwrap_or(1.0);
+        if ds <= 0.0 {
+            ts_set_backpressure(scope, global, rc_box, true);
         }
     }
     if let Some(ret) = tf_ret {
@@ -538,20 +526,18 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
                     }
                 };
                 if let Some(ex) = caught {
-                    if !was_errored {
-                        if let Some((_, rs_rec)) =
+                    if !was_errored
+                        && let Some((_, rs_rec)) =
                             super::streams_core::rs_from_aux(scope, global, slot, rc)
-                        {
-                            if rs_has_error(scope, rs_rec) {
-                                let stored = rs_rec.get_index(scope, 3).unwrap_or(ex);
-                                if let Some(ws_rec) = ts_get_ws_rec(scope, global, rc_box) {
-                                    ws_start_erroring(scope, ws_rec, ex);
-                                }
-                                ts_reject_backpressure(scope, rc_box, stored);
-                                scope.throw_exception(stored);
-                                return None;
-                            }
+                        && rs_has_error(scope, rs_rec)
+                    {
+                        let stored = rs_rec.get_index(scope, 3).unwrap_or(ex);
+                        if let Some(ws_rec) = ts_get_ws_rec(scope, global, rc_box) {
+                            ws_start_erroring(scope, ws_rec, ex);
                         }
+                        ts_reject_backpressure(scope, rc_box, stored);
+                        scope.throw_exception(stored);
+                        return None;
                     }
                     scope.throw_exception(ex);
                     return None;
@@ -567,22 +553,21 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
         2 => {
             let fin_box = idx_arr(scope, ctx, 3);
             let slot = idx_i32(scope, rc_box, 2).unwrap_or(-1);
-            if let Some(rc) = get_rc(scope, rc_box) {
-                if let Some((_, rs_rec)) = super::streams_core::rs_from_aux(scope, global, slot, rc)
-                {
-                    if rs_has_error(scope, rs_rec) {
-                        let err = rs_rec
-                            .get_index(scope, 3)
-                            .unwrap_or_else(|| v8::undefined(scope).into());
-                        if let Some(fb) = fin_box {
-                            settle_any_box_err(scope, fb, err, false);
-                        } else {
-                            scope.throw_exception(err);
-                        }
-                        return None;
+            if let Some(rc) = get_rc(scope, rc_box)
+                && let Some((_, rs_rec)) = super::streams_core::rs_from_aux(scope, global, slot, rc)
+            {
+                if rs_has_error(scope, rs_rec) {
+                    let err = rs_rec
+                        .get_index(scope, 3)
+                        .unwrap_or_else(|| v8::undefined(scope).into());
+                    if let Some(fb) = fin_box {
+                        settle_any_box_err(scope, fb, err, false);
+                    } else {
+                        scope.throw_exception(err);
                     }
-                    ctrl_close_impl(scope, rs_rec);
+                    return None;
                 }
+                ctrl_close_impl(scope, rs_rec);
             }
             if let Some(fb) = fin_box {
                 settle_any_box_ok(scope, fb, None);
@@ -721,11 +706,10 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
         // 9: controller.terminate()
         9 => {
             let slot = idx_i32(scope, rc_box, 2).unwrap_or(-1);
-            if let Some(rc) = get_rc(scope, rc_box) {
-                if let Some((_, rs_rec)) = super::streams_core::rs_from_aux(scope, global, slot, rc)
-                {
-                    ctrl_close_impl(scope, rs_rec);
-                }
+            if let Some(rc) = get_rc(scope, rc_box)
+                && let Some((_, rs_rec)) = super::streams_core::rs_from_aux(scope, global, slot, rc)
+            {
+                ctrl_close_impl(scope, rs_rec);
             }
             if let Some(ws_rec) = ts_get_ws_rec(scope, global, rc_box) {
                 let msg = v8_str(scope, "TransformStream has been terminated");
@@ -799,14 +783,14 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
         }
         // 11: resume delayed transform after backpressure relieved
         11 => {
-            if let Some(ws_rec) = ts_get_ws_rec(scope, global, rc_box) {
-                if ws_has_error(scope, ws_rec) {
-                    let err = ws_rec
-                        .get_index(scope, 4)
-                        .unwrap_or_else(|| v8::undefined(scope).into());
-                    scope.throw_exception(err);
-                    return None;
-                }
+            if let Some(ws_rec) = ts_get_ws_rec(scope, global, rc_box)
+                && ws_has_error(scope, ws_rec)
+            {
+                let err = ws_rec
+                    .get_index(scope, 4)
+                    .unwrap_or_else(|| v8::undefined(scope).into());
+                scope.throw_exception(err);
+                return None;
             }
             let tf = idx_obj(scope, ctx, 3);
             let ctrl = ctx
@@ -881,18 +865,17 @@ pub(crate) fn handle_ts_runtime_cb<'s>(
             let slot = idx_i32(scope, rc_box, 2).unwrap_or(-1);
             if let Some(rc) = get_rc(scope, rc_box) {
                 if let Some((_, rs_rec)) = super::streams_core::rs_from_aux(scope, global, slot, rc)
+                    && rs_has_error(scope, rs_rec)
                 {
-                    if rs_has_error(scope, rs_rec) {
-                        let err = rs_rec
-                            .get_index(scope, 3)
-                            .unwrap_or_else(|| v8::undefined(scope).into());
-                        if let Some(fb) = fin_box {
-                            settle_any_box_err(scope, fb, err, false);
-                        } else {
-                            scope.throw_exception(err);
-                        }
-                        return None;
+                    let err = rs_rec
+                        .get_index(scope, 3)
+                        .unwrap_or_else(|| v8::undefined(scope).into());
+                    if let Some(fb) = fin_box {
+                        settle_any_box_err(scope, fb, err, false);
+                    } else {
+                        scope.throw_exception(err);
                     }
+                    return None;
                 }
                 let _ = call_method(scope, rc, "error", &[reason]);
             }

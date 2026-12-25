@@ -6,10 +6,10 @@ use diting_css::{ComputedStyle, FontStyle, Length};
 use diting_dom::tree::{DomTree, NodeId};
 
 use super::{
-    apply, attr_f, mul, parse_path, parse_transform, scale_of, SvgOp, TextAnchor, IDENTITY,
+    IDENTITY, SvgOp, TextAnchor, apply, attr_f, mul, parse_path, parse_transform, scale_of,
 };
 #[cfg(test)]
-use super::{parse_svg_attr_len, SvgAttrLen};
+use super::{SvgAttrLen, parse_svg_attr_len};
 use crate::FontBook;
 
 /// Strip at most one trailing ASCII-case-insensitive `"px"` suffix.
@@ -391,10 +391,9 @@ fn svg_font_family(
         if let Some(attr) = tree
             .with_node(nid, |n| n.get_attribute("font-family").map(str::to_string))
             .flatten()
+            && !attr.trim().is_empty()
         {
-            if !attr.trim().is_empty() {
-                return Some(attr);
-            }
+            return Some(attr);
         }
         cur = tree.with_node(nid, |n| n.parent).flatten();
     }
@@ -631,10 +630,8 @@ pub(super) fn layout_svg_text(
             _ => {}
         }
     }
-    if rotated {
-        if let Some(loc) = acc_local {
-            node_local.insert(id, (loc, *m));
-        }
+    if rotated && let Some(loc) = acc_local {
+        node_local.insert(id, (loc, *m));
     }
     acc_mapped
 }
@@ -672,11 +669,7 @@ pub(super) fn normalized_diag(w: f32, h: f32) -> f32 {
         return 0.0;
     }
     let d = w.hypot(h) / std::f32::consts::SQRT_2;
-    if d.is_finite() {
-        d
-    } else {
-        0.0
-    }
+    if d.is_finite() { d } else { 0.0 }
 }
 
 #[cfg(test)]

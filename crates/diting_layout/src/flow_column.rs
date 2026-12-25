@@ -8,7 +8,7 @@ use diting_css::{ComputedStyle, WhiteSpace};
 use diting_dom::tree::{DomTree, NodeId};
 
 use crate::composed::render_children;
-use crate::element_build::{build_flow_children, flush_run_into, RunOwner, RunSeg};
+use crate::element_build::{RunOwner, RunSeg, build_flow_children, flush_run_into};
 use crate::flow_tree::FlowTree as TaffyTree;
 use crate::image::DecodedImage;
 use crate::table::TableBuildMeta;

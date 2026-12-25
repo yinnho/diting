@@ -19,7 +19,7 @@ use precomputed_hash::PrecomputedHash;
 use super::super::bloom::AncestorBloom;
 use super::super::djb2_hash;
 use super::super::rule_compile::{
-    compile_rule, selector_crosses_shadow, selector_has_part, CompiledRule, RuleKey,
+    CompiledRule, RuleKey, compile_rule, selector_crosses_shadow, selector_has_part,
 };
 use super::super::rule_deps::{RuleDepTables, RuleDepTablesBuilder};
 use super::super::{DitingSelector, DomElement};
@@ -93,27 +93,25 @@ impl RuleBuckets {
             candidates.extend(self.unkeyed.iter().map(|&r| r as usize));
         }
         if is_root && !self.root_only.is_empty() {
-            if !need_sort {
-                if let Some(&last) = candidates.last() {
-                    if (self.root_only[0] as usize) <= last {
-                        need_sort = true;
-                    }
-                }
+            if !need_sort
+                && let Some(&last) = candidates.last()
+                && (self.root_only[0] as usize) <= last
+            {
+                need_sort = true;
             }
             candidates.extend(self.root_only.iter().map(|&r| r as usize));
         }
         let mut probe = |bucket: &FxHashMap<String, Vec<u32>>, key: &str| {
-            if let Some(rules) = bucket.get(key) {
-                if !rules.is_empty() {
-                    if !need_sort {
-                        if let Some(&last) = candidates.last() {
-                            if (rules[0] as usize) <= last {
-                                need_sort = true;
-                            }
-                        }
-                    }
-                    candidates.extend(rules.iter().map(|&r| r as usize));
+            if let Some(rules) = bucket.get(key)
+                && !rules.is_empty()
+            {
+                if !need_sort
+                    && let Some(&last) = candidates.last()
+                    && (rules[0] as usize) <= last
+                {
+                    need_sort = true;
                 }
+                candidates.extend(rules.iter().map(|&r| r as usize));
             }
         };
         if local.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -121,15 +119,15 @@ impl RuleBuckets {
         } else {
             probe(&self.by_tag, local);
         }
-        if !self.by_attr.is_empty() {
-            if let Some(attrs) = node.attrs() {
-                for attr in attrs {
-                    let aname = attr.name.local.as_str();
-                    if aname.bytes().any(|b| b.is_ascii_uppercase()) {
-                        probe(&self.by_attr, &aname.to_ascii_lowercase());
-                    } else {
-                        probe(&self.by_attr, aname);
-                    }
+        if !self.by_attr.is_empty()
+            && let Some(attrs) = node.attrs()
+        {
+            for attr in attrs {
+                let aname = attr.name.local.as_str();
+                if aname.bytes().any(|b| b.is_ascii_uppercase()) {
+                    probe(&self.by_attr, &aname.to_ascii_lowercase());
+                } else {
+                    probe(&self.by_attr, aname);
                 }
             }
         }
@@ -538,16 +536,16 @@ impl DomTree {
             let element = DomElement::new(self, desc_id);
             for &ri in &candidates {
                 let rh = &index.rule_hashes[ri];
-                if let Some(list) = index.rules[ri].plain.as_ref() {
-                    if let Some(spec) = matched_selector_specificity(
+                if let Some(list) = index.rules[ri].plain.as_ref()
+                    && let Some(spec) = matched_selector_specificity(
                         list,
                         &rh.plain,
                         element,
                         &mut context,
                         in_shadow_from_outer_doc,
-                    ) {
-                        hits.entry(ri).or_default().push((desc_id.index(), spec));
-                    }
+                    )
+                {
+                    hits.entry(ri).or_default().push((desc_id.index(), spec));
                 }
                 if let Some(routing) = index.rules[ri].routing.as_ref() {
                     let slots = [
@@ -555,17 +553,16 @@ impl DomTree {
                         (routing.after.as_ref(), rh.after.as_slice()),
                     ];
                     for (slot, (list, hashes)) in slots.into_iter().enumerate() {
-                        if let Some(list) = list {
-                            if let Some(spec) = matched_selector_specificity(
+                        if let Some(list) = list
+                            && let Some(spec) = matched_selector_specificity(
                                 list,
                                 hashes,
                                 element,
                                 &mut context,
                                 in_shadow_from_outer_doc,
-                            ) {
-                                pseudo_hits.entry(ri).or_default()[slot]
-                                    .push((desc_id.index(), spec));
-                            }
+                            )
+                        {
+                            pseudo_hits.entry(ri).or_default()[slot].push((desc_id.index(), spec));
                         }
                     }
                 }
@@ -607,16 +604,14 @@ pub(in crate::selector) fn matched_selector_specificity(
         if best.is_some_and(|b| spec <= b) {
             continue;
         }
-        if !bloom.any_anc_hashes.is_empty() {
-            if let Some(bf) = context.bloom_filter {
-                if !bloom
-                    .any_anc_hashes
-                    .iter()
-                    .any(|&h| bf.might_contain_hash(h))
-                {
-                    continue;
-                }
-            }
+        if !bloom.any_anc_hashes.is_empty()
+            && let Some(bf) = context.bloom_filter
+            && !bloom
+                .any_anc_hashes
+                .iter()
+                .any(|&h| bf.might_contain_hash(h))
+        {
+            continue;
         }
         let anc_opt = (!selector_crosses_shadow(selector)).then_some(&bloom.ancestor);
         if diting_selectors::matching::matches_selector(selector, 0, anc_opt, element, context) {
@@ -654,10 +649,10 @@ fn rightmost_bloom_hash(selector: &Selector<DitingSelector>, quirks: bool) -> Op
             )),
             _ => None,
         };
-        if let Some((rank, h)) = cand {
-            if best.is_none_or(|(br, _)| rank > br) {
-                best = Some((rank, h));
-            }
+        if let Some((rank, h)) = cand
+            && best.is_none_or(|(br, _)| rank > br)
+        {
+            best = Some((rank, h));
         }
     }
     best.map(|(_, h)| h)

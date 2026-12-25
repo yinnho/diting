@@ -168,12 +168,12 @@ impl DomTree {
             explicit: explicit_shadow_roots,
         };
         let mut initial = self.child_work(self.content_source(node_id));
-        if !self.is_shadow_root(node_id) {
-            if let Some(sr) = self.shadow_root_to_serialize(node_id, Some(&opts)) {
-                initial.push(SerializeWork::CloseTag("template".to_string()));
-                initial.extend(self.child_work(sr));
-                initial.push(SerializeWork::OpenShadowTemplate(sr));
-            }
+        if !self.is_shadow_root(node_id)
+            && let Some(sr) = self.shadow_root_to_serialize(node_id, Some(&opts))
+        {
+            initial.push(SerializeWork::CloseTag("template".to_string()));
+            initial.extend(self.child_work(sr));
+            initial.push(SerializeWork::OpenShadowTemplate(sr));
         }
         self.serialize_worklist(initial, Some(&opts), &mut buf);
         buf
@@ -306,11 +306,11 @@ impl DomTree {
                         buf.push_str(tag);
                         for attr in attrs {
                             buf.push(' ');
-                            if let Some(prefix) = &attr.name.prefix {
-                                if !prefix.is_empty() {
-                                    buf.push_str(prefix);
-                                    buf.push(':');
-                                }
+                            if let Some(prefix) = &attr.name.prefix
+                                && !prefix.is_empty()
+                            {
+                                buf.push_str(prefix);
+                                buf.push(':');
                             }
                             buf.push_str(attr.name.local.as_str());
                             buf.push_str("=\"");
@@ -506,10 +506,10 @@ impl DomTree {
                     let candidate = map.get(&el_ns).and_then(|v| v.last()).cloned();
                     if let Some(cp) = candidate {
                         qualified_name = format!("{cp}:{el_local}");
-                        if let Some(ref ldn) = local_default_ns {
-                            if ldn != XML_NS {
-                                next_default_ns = (!ldn.is_empty()).then(|| ldn.clone());
-                            }
+                        if let Some(ref ldn) = local_default_ns
+                            && ldn != XML_NS
+                        {
+                            next_default_ns = (!ldn.is_empty()).then(|| ldn.clone());
                         }
                         buf.push('<');
                         buf.push_str(&qualified_name);

@@ -1,10 +1,9 @@
 //! Native WebIDL `SpeechRecognition` API & installer (Phase C3b).
 
 use super::speech_types::{
-    cb_cce_ctor, cb_cce_get, cb_sg_ctor, cb_sg_src_get, cb_sg_src_set, cb_sg_weight_get,
+    PRIV_SGL, cb_cce_ctor, cb_cce_get, cb_sg_ctor, cb_sg_src_get, cb_sg_src_set, cb_sg_weight_get,
     cb_sg_weight_set, cb_sgl_add_str, cb_sgl_add_uri, cb_sgl_ctor, cb_sgl_item, cb_sgl_len_get,
     cb_sre_ctor, cb_sre_get, cb_sree_ctor, cb_sree_get, rejected_promise, resolved_promise,
-    PRIV_SGL,
 };
 use crate::webidl::core::convert::{
     boolean, dom_string, fail, illegal_invocation, new_dom_exception, sequence,
@@ -287,11 +286,10 @@ webidl_cb!(fn cb_sr_stop_or_abort(scope, args) {
     }
     let global = scope.get_current_context().global(scope);
     let tk = istr(scope, b"timer");
-    if let Some(tid) = st.get(scope, tk.into()) {
-        if !tid.is_null() && !tid.is_undefined() {
+    if let Some(tid) = st.get(scope, tk.into())
+        && !tid.is_null() && !tid.is_undefined() {
             let _ = call_method(scope, global, "clearTimeout", &[tid]);
         }
-    }
     let pair = v8::Array::new(scope, 2);
     pair.set_index(scope, 0, this.into());
     pair.set_index(scope, 1, st.into());

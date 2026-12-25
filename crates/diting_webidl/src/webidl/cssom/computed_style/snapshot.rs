@@ -99,20 +99,19 @@ pub(super) fn try_fast_prop_lookup(
         && !kebab.starts_with("--")
         && !kebab.starts_with('_')
         && kebab.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
-    if direct_ok && pseudo_ref.is_none() {
-        if let Some((nid, arg2_base)) = el_nid_and_arg2(scope, global, el, None) {
-            if cs_elem_snapshot_definitely_empty(scope, nid) {
-                let prop_arg2 = build_prop_arg2(kebab, &arg2_base, !need_layout);
-                if let Some(val) = crate::layout_host::with_layout_host(scope, |h| {
-                    h.computed_style_prop(nid as i32, &prop_arg2)
-                }) {
-                    if !val.is_empty() {
-                        return FastPropOutcome::Hit(val);
-                    }
-                }
-                return FastPropOutcome::NeedsRefresh;
-            }
+    if direct_ok
+        && pseudo_ref.is_none()
+        && let Some((nid, arg2_base)) = el_nid_and_arg2(scope, global, el, None)
+        && cs_elem_snapshot_definitely_empty(scope, nid)
+    {
+        let prop_arg2 = build_prop_arg2(kebab, &arg2_base, !need_layout);
+        if let Some(val) = crate::layout_host::with_layout_host(scope, |h| {
+            h.computed_style_prop(nid as i32, &prop_arg2)
+        }) && !val.is_empty()
+        {
+            return FastPropOutcome::Hit(val);
         }
+        return FastPropOutcome::NeedsRefresh;
     }
     let now = current_snapshot_epoch(scope, global);
     let cur_ep = get_prop(scope, snapshot, "epoch")
@@ -128,26 +127,23 @@ pub(super) fn try_fast_prop_lookup(
             };
         }
     }
-    if direct_ok {
-        if let Some((nid, arg2_base)) = el_nid_and_arg2(scope, global, el, pseudo_ref) {
-            let prop_arg2 = build_prop_arg2(kebab, &arg2_base, !need_layout);
-            if let Some(val) = crate::layout_host::with_layout_host(scope, |h| {
-                h.computed_style_prop(nid as i32, &prop_arg2)
-            }) {
-                if !val.is_empty() {
-                    if cur_ep != now && cur_ep >= 0.0 {
-                        let nul = v8::null(scope);
-                        let neg1 = v8::Number::new(scope, -1.0);
-                        let f = v8::Boolean::new(scope, false);
-                        set_prop(scope, snapshot, "epoch", neg1.into());
-                        set_prop(scope, snapshot, "rendered", nul.into());
-                        set_prop(scope, snapshot, "customAll", f.into());
-                        set_prop(scope, snapshot, "customKeys", nul.into());
-                        set_prop(scope, snapshot, "hasLayout", f.into());
-                    }
-                    return FastPropOutcome::Hit(val);
-                }
+    if direct_ok && let Some((nid, arg2_base)) = el_nid_and_arg2(scope, global, el, pseudo_ref) {
+        let prop_arg2 = build_prop_arg2(kebab, &arg2_base, !need_layout);
+        if let Some(val) = crate::layout_host::with_layout_host(scope, |h| {
+            h.computed_style_prop(nid as i32, &prop_arg2)
+        }) && !val.is_empty()
+        {
+            if cur_ep != now && cur_ep >= 0.0 {
+                let nul = v8::null(scope);
+                let neg1 = v8::Number::new(scope, -1.0);
+                let f = v8::Boolean::new(scope, false);
+                set_prop(scope, snapshot, "epoch", neg1.into());
+                set_prop(scope, snapshot, "rendered", nul.into());
+                set_prop(scope, snapshot, "customAll", f.into());
+                set_prop(scope, snapshot, "customKeys", nul.into());
+                set_prop(scope, snapshot, "hasLayout", f.into());
             }
+            return FastPropOutcome::Hit(val);
         }
     }
     FastPropOutcome::NeedsRefresh

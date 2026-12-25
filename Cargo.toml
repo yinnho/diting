@@ -10,6 +10,7 @@
 # ops / runtime 的 0.1.0 纯内部号没人消费，留在原地。
 version = "0.18.5"
 rust-version = "1.101"
+edition = "2024"
 
 [workspace]
 members = ["crates/diting-browser", "crates/diting", "crates/diting_authoring",

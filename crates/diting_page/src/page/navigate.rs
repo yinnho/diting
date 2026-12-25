@@ -4,7 +4,7 @@
 //! (ARCHITECTURE.md P2 batch 3); behavior unchanged. This module names the
 //! page helpers a navigation calls.
 
-use diting_dom::{parse_html, DomTree};
+use diting_dom::{DomTree, parse_html};
 use url::Url;
 
 use super::{Page, PageError};
@@ -93,14 +93,14 @@ impl Page {
 
     fn take_pending_navigation_with_mode(&mut self) -> Option<(String, String, String)> {
         let (url, mut method, body) = self.take_pending_navigation()?;
-        if method == "GET" {
-            if let Some(js) = self.js.as_mut() {
-                match js.take_nav_mode() {
-                    "reload" => method = "GET_RELOAD".to_string(),
-                    "replace" => method = "GET_REPLACE".to_string(),
-                    "push" => method = "GET_PUSH".to_string(),
-                    _ => {}
-                }
+        if method == "GET"
+            && let Some(js) = self.js.as_mut()
+        {
+            match js.take_nav_mode() {
+                "reload" => method = "GET_RELOAD".to_string(),
+                "replace" => method = "GET_REPLACE".to_string(),
+                "push" => method = "GET_PUSH".to_string(),
+                _ => {}
             }
         }
         Some((url, method, body))
@@ -443,21 +443,20 @@ impl Page {
             if let Some((ref target_url, _, _)) = next_hop {
                 let _ = self.sync_virtual_url_for_pending(target_url);
             }
-            if next_hop.is_none() && wait_until != crate::lifecycle::WaitUntil::DomContentLoaded {
-                if let Some((delay_secs, meta_target)) = self.pending_meta_refresh_redirect() {
-                    if !visited_client_urls.contains(&meta_target) {
-                        if delay_secs > 0.0 {
-                            let wait_ms = ((delay_secs * 1000.0) as u64).min(1_000);
-                            if wait_ms > 0 {
-                                self.settle(wait_ms).await;
-                            }
-                            next_hop = self.take_pending_navigation_with_mode();
-                        }
-                        if next_hop.is_none() {
-                            next_hop =
-                                Some((meta_target, "GET_REPLACE".to_string(), String::new()));
-                        }
+            if next_hop.is_none()
+                && wait_until != crate::lifecycle::WaitUntil::DomContentLoaded
+                && let Some((delay_secs, meta_target)) = self.pending_meta_refresh_redirect()
+                && !visited_client_urls.contains(&meta_target)
+            {
+                if delay_secs > 0.0 {
+                    let wait_ms = ((delay_secs * 1000.0) as u64).min(1_000);
+                    if wait_ms > 0 {
+                        self.settle(wait_ms).await;
                     }
+                    next_hop = self.take_pending_navigation_with_mode();
+                }
+                if next_hop.is_none() {
+                    next_hop = Some((meta_target, "GET_REPLACE".to_string(), String::new()));
                 }
             }
             if let Some((next_url, next_method, next_body)) = next_hop {

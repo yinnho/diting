@@ -31,14 +31,14 @@ mod tests;
 
 pub use dual_path::{get_api_direct_first_if, get_direct_first, get_direct_first_if};
 pub use obs::search_obs_snapshot;
-pub use validate::classify_rejected_body;
 #[cfg(test)]
 pub use validate::BodyRejectClass;
+pub use validate::classify_rejected_body;
 
 use captcha::{
-    bing_news_enabled, captcha_policy, captcha_suspend_duration, disabled_engines, CaptchaPolicy,
+    CaptchaPolicy, bing_news_enabled, captcha_policy, captcha_suspend_duration, disabled_engines,
 };
-use obs::{obs_inc, SEARCH_OBS};
+use obs::{SEARCH_OBS, obs_inc};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -350,11 +350,11 @@ impl SearchEngineRegistry {
         let mut state = self.state.write().await;
         let now = std::time::Instant::now();
         state.retain(|_, s| {
-            if let Some(resume_at) = s.resume_at {
-                if resume_at <= now {
-                    s.resume_at = None;
-                    s.captcha_count = 0;
-                }
+            if let Some(resume_at) = s.resume_at
+                && resume_at <= now
+            {
+                s.resume_at = None;
+                s.captcha_count = 0;
             }
             s.resume_at.is_some() || s.captcha_count > 0
         });
@@ -535,12 +535,11 @@ pub async fn native_search(
                 // Check suspension inside the task.
                 {
                     let s = state.read().await;
-                    if let Some(es) = s.get(&name) {
-                        if let Some(resume_at) = es.resume_at {
-                            if std::time::Instant::now() < resume_at {
-                                return (name, Err(SearchEngineError::Suspended));
-                            }
-                        }
+                    if let Some(es) = s.get(&name)
+                        && let Some(resume_at) = es.resume_at
+                        && std::time::Instant::now() < resume_at
+                    {
+                        return (name, Err(SearchEngineError::Suspended));
                     }
                 }
 
@@ -1076,7 +1075,7 @@ fn cached_search_client_with_profile(
     profile: diting::diting_net::client::pool::ClientTlsProfile,
 ) -> diting::diting_net::wire::Client {
     use diting::diting_net::client::pool::{
-        get_or_build_with_fallback, ClientPoolRoute, ClientPoolSpec,
+        ClientPoolRoute, ClientPoolSpec, get_or_build_with_fallback,
     };
     let route = match proxy_url {
         Some(proxy) => ClientPoolRoute::Proxied(proxy.to_string()),
@@ -1217,12 +1216,12 @@ const MAX_SEARCH_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 pub(super) async fn read_search_bytes(
     mut resp: diting::diting_net::wire::Response,
 ) -> Result<Vec<u8>, SearchEngineError> {
-    if let Some(cl) = resp.content_length() {
-        if cl > MAX_SEARCH_RESPONSE_BYTES as u64 {
-            return Err(SearchEngineError::Transient(format!(
-                "response body exceeded {MAX_SEARCH_RESPONSE_BYTES} bytes"
-            )));
-        }
+    if let Some(cl) = resp.content_length()
+        && cl > MAX_SEARCH_RESPONSE_BYTES as u64
+    {
+        return Err(SearchEngineError::Transient(format!(
+            "response body exceeded {MAX_SEARCH_RESPONSE_BYTES} bytes"
+        )));
     }
     let init_cap = resp
         .content_length()

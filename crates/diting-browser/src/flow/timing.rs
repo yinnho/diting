@@ -1,6 +1,6 @@
 //! Receipt timing: wall clock, per-step breakdown, live-QR pointer.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// Step start offsets (ms since the run began) recorded by the executor:
 /// (pc, step id or op, start_ms). Durations are the gaps between starts, so a

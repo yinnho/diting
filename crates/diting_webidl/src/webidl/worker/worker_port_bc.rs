@@ -7,15 +7,15 @@
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, idx_arr, idx_bool, idx_obj, priv_get_map, priv_set, prop_i32, set_prop_i32,
 };
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use v8::Local;
 
 use crate::webidl::fetch::blob_form::get_prop;
 use crate::worker_bridge::{
-    with_realm_bridge, BroadcastPacket, CrossThreadPortEndpoint, CrossThreadPortPacket,
+    BroadcastPacket, CrossThreadPortEndpoint, CrossThreadPortPacket, with_realm_bridge,
 };
-use crate::worker_wire::{deserialize_wire_value, serialize_wire_value, WirePayload};
+use crate::worker_wire::{WirePayload, deserialize_wire_value, serialize_wire_value};
 
 fn port_bridge_priv_key<'s>(scope: &mut v8::PinScope<'s, '_>) -> Local<'s, v8::Private> {
     let k = v8::String::new_from_one_byte(
@@ -192,18 +192,18 @@ pub(crate) fn bridge_ports_for_cross_thread_transfer<'s>(
 
         // Case A: Port currently entangled locally (or already closed/unentangled).
         let (local_peer_ep, transferred_ep) = CrossThreadPortEndpoint::new_entangled_pair();
-        if !queued.is_empty() {
-            if let Ok(mut iq) = transferred_ep.initial_queue.lock() {
-                let mut iq_bytes = 0usize;
-                for m in queued
-                    .into_iter()
-                    .take(crate::worker_bridge::MAX_INITIAL_PORT_QUEUE)
-                {
-                    let mb = m.approx_bytes();
-                    if iq_bytes.saturating_add(mb) <= crate::worker_bridge::MAX_CHANNEL_BYTES {
-                        iq_bytes = iq_bytes.saturating_add(mb);
-                        iq.push(m);
-                    }
+        if !queued.is_empty()
+            && let Ok(mut iq) = transferred_ep.initial_queue.lock()
+        {
+            let mut iq_bytes = 0usize;
+            for m in queued
+                .into_iter()
+                .take(crate::worker_bridge::MAX_INITIAL_PORT_QUEUE)
+            {
+                let mb = m.approx_bytes();
+                if iq_bytes.saturating_add(mb) <= crate::worker_bridge::MAX_CHANNEL_BYTES {
+                    iq_bytes = iq_bytes.saturating_add(mb);
+                    iq.push(m);
                 }
             }
         }
@@ -281,10 +281,8 @@ pub(crate) fn try_remote_port_post_message<'s>(
         return true;
     };
     let is_closed = idx_bool(scope, rec, 5);
-    if !is_closed {
-        if let Some(ep) = with_realm_bridge(scope, |b| b.get_remote_port(id)).flatten() {
-            let _ = ep.send_message(payload);
-        }
+    if !is_closed && let Some(ep) = with_realm_bridge(scope, |b| b.get_remote_port(id)).flatten() {
+        let _ = ep.send_message(payload);
     }
     true
 }

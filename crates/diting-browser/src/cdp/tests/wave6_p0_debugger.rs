@@ -496,9 +496,11 @@ async fn p0_11a_dom_debugger_get_event_listeners() {
         .as_array()
         .unwrap()
         .clone();
-    assert!(ungrouped_list
-        .iter()
-        .all(|l| l.get("handler").is_none() && l.get("originalHandler").is_none()));
+    assert!(
+        ungrouped_list
+            .iter()
+            .all(|l| l.get("handler").is_none() && l.get("originalHandler").is_none())
+    );
 
     // Numeric type names follow registration order (remove + re-add moves to end).
     let et_oid = client

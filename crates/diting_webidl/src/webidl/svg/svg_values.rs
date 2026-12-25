@@ -10,7 +10,7 @@ use super::svg_lists::{len_list_set_tok, len_list_toks, num_list_set_tok, num_li
 use crate::webidl::core::convert::new_dom_exception;
 use crate::webidl::crypto::crypto_keys::{set_bool, set_str};
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 
 pub(crate) use super::svg_geom::{
     install_svg_point_illegal_ctor, mk_svg_matrix, mk_svg_par, mk_svg_point, mk_svg_rect,
@@ -224,14 +224,14 @@ pub(crate) fn throw_dom_in_realm(
             })
         })
         .and_then(as_obj);
-    if let Some(w) = win {
-        if let Some(ctor) = prop_fn(scope, w, "DOMException") {
-            let mv = v8_str(scope, msg);
-            let nv = v8_str(scope, name);
-            if let Some(ex) = ctor.new_instance(scope, &[mv.into(), nv.into()]) {
-                scope.throw_exception(ex.into());
-                return;
-            }
+    if let Some(w) = win
+        && let Some(ctor) = prop_fn(scope, w, "DOMException")
+    {
+        let mv = v8_str(scope, msg);
+        let nv = v8_str(scope, name);
+        if let Some(ex) = ctor.new_instance(scope, &[mv.into(), nv.into()]) {
+            scope.throw_exception(ex.into());
+            return;
         }
     }
     svg_throw_dom(scope, msg, name);
@@ -253,13 +253,13 @@ pub(crate) fn throw_type_in_realm(
             })
         })
         .and_then(as_obj);
-    if let Some(w) = win {
-        if let Some(ctor) = prop_fn(scope, w, "TypeError") {
-            let mv = v8_str(scope, msg);
-            if let Some(ex) = ctor.new_instance(scope, &[mv.into()]) {
-                scope.throw_exception(ex.into());
-                return;
-            }
+    if let Some(w) = win
+        && let Some(ctor) = prop_fn(scope, w, "TypeError")
+    {
+        let mv = v8_str(scope, msg);
+        if let Some(ex) = ctor.new_instance(scope, &[mv.into()]) {
+            scope.throw_exception(ex.into());
+            return;
         }
     }
     svg_throw_type(scope, msg);

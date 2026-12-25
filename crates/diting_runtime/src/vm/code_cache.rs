@@ -283,39 +283,38 @@ fn compile_classic_with_cache<'s>(
         guard.get(&key)
     };
 
-    if let Some(bytes) = cached_bytes {
-        if bytes.len() <= i32::MAX as usize {
-            // SAFETY INVARIANT: `CachedData::new(&bytes)` holds a non-owning raw
-            // pointer into `bytes` (`BufferNotOwned`), and `Source` erases `'a`
-            // in rusty_v8. Keeping `source` strictly inside this inner block
-            // guarantees `source` (and its `CachedData`) drops before `bytes`.
-            let (compiled, rejected) = {
-                let cd = v8::script_compiler::CachedData::new(&bytes);
-                let mut source =
-                    v8::script_compiler::Source::new_with_cached_data(code_v8, origin, cd);
-                let compiled = v8::script_compiler::compile(
-                    scope,
-                    &mut source,
-                    v8::script_compiler::CompileOptions::ConsumeCodeCache,
-                    v8::script_compiler::NoCacheReason::NoReason,
-                );
-                let rejected = source.get_cached_data().is_some_and(|d| d.rejected());
-                (compiled, rejected)
-            };
-            drop(bytes);
+    if let Some(bytes) = cached_bytes
+        && bytes.len() <= i32::MAX as usize
+    {
+        // SAFETY INVARIANT: `CachedData::new(&bytes)` holds a non-owning raw
+        // pointer into `bytes` (`BufferNotOwned`), and `Source` erases `'a`
+        // in rusty_v8. Keeping `source` strictly inside this inner block
+        // guarantees `source` (and its `CachedData`) drops before `bytes`.
+        let (compiled, rejected) = {
+            let cd = v8::script_compiler::CachedData::new(&bytes);
+            let mut source = v8::script_compiler::Source::new_with_cached_data(code_v8, origin, cd);
+            let compiled = v8::script_compiler::compile(
+                scope,
+                &mut source,
+                v8::script_compiler::CompileOptions::ConsumeCodeCache,
+                v8::script_compiler::NoCacheReason::NoReason,
+            );
+            let rejected = source.get_cached_data().is_some_and(|d| d.rejected());
+            (compiled, rejected)
+        };
+        drop(bytes);
 
-            if rejected {
-                let fresh = compiled
-                    .as_ref()
-                    .and_then(|s| s.get_unbound_script(scope).create_code_cache())
-                    .map(|cd| cd.to_vec());
-                let mut guard = cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.record_rejection(&key, fresh);
-            }
-            return compiled;
+        if rejected {
+            let fresh = compiled
+                .as_ref()
+                .and_then(|s| s.get_unbound_script(scope).create_code_cache())
+                .map(|cd| cd.to_vec());
+            let mut guard = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.record_rejection(&key, fresh);
         }
+        return compiled;
     }
 
     let mut source = v8::script_compiler::Source::new(code_v8, origin);
@@ -355,38 +354,38 @@ fn compile_module_with_cache<'s>(
         guard.get(&key)
     };
 
-    if let Some(bytes) = cached_bytes {
-        if bytes.len() <= i32::MAX as usize {
-            // SAFETY INVARIANT: `source` (owning the non-owning `CachedData`)
-            // drops at the end of this block strictly before `bytes` drops.
-            let (compiled, rejected) = {
-                let cd = v8::script_compiler::CachedData::new(&bytes);
-                let mut source =
-                    v8::script_compiler::Source::new_with_cached_data(code_v8, Some(origin), cd);
-                let compiled = v8::script_compiler::compile_module2(
-                    scope,
-                    &mut source,
-                    v8::script_compiler::CompileOptions::ConsumeCodeCache,
-                    v8::script_compiler::NoCacheReason::NoReason,
-                );
-                let rejected = source.get_cached_data().is_some_and(|d| d.rejected());
-                (compiled, rejected)
-            };
-            drop(bytes);
+    if let Some(bytes) = cached_bytes
+        && bytes.len() <= i32::MAX as usize
+    {
+        // SAFETY INVARIANT: `source` (owning the non-owning `CachedData`)
+        // drops at the end of this block strictly before `bytes` drops.
+        let (compiled, rejected) = {
+            let cd = v8::script_compiler::CachedData::new(&bytes);
+            let mut source =
+                v8::script_compiler::Source::new_with_cached_data(code_v8, Some(origin), cd);
+            let compiled = v8::script_compiler::compile_module2(
+                scope,
+                &mut source,
+                v8::script_compiler::CompileOptions::ConsumeCodeCache,
+                v8::script_compiler::NoCacheReason::NoReason,
+            );
+            let rejected = source.get_cached_data().is_some_and(|d| d.rejected());
+            (compiled, rejected)
+        };
+        drop(bytes);
 
-            if rejected {
-                let fresh = compiled
-                    .as_ref()
-                    .filter(|m| m.is_source_text_module())
-                    .and_then(|m| m.get_unbound_module_script(scope).create_code_cache())
-                    .map(|cd| cd.to_vec());
-                let mut guard = cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.record_rejection(&key, fresh);
-            }
-            return compiled;
+        if rejected {
+            let fresh = compiled
+                .as_ref()
+                .filter(|m| m.is_source_text_module())
+                .and_then(|m| m.get_unbound_module_script(scope).create_code_cache())
+                .map(|cd| cd.to_vec());
+            let mut guard = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.record_rejection(&key, fresh);
         }
+        return compiled;
     }
 
     let mut source = v8::script_compiler::Source::new(code_v8, Some(origin));
@@ -396,17 +395,16 @@ fn compile_module_with_cache<'s>(
         v8::script_compiler::CompileOptions::NoCompileOptions,
         v8::script_compiler::NoCacheReason::NoReason,
     )?;
-    if compiled.is_source_text_module() {
-        if let Some(cd) = compiled
+    if compiled.is_source_text_module()
+        && let Some(cd) = compiled
             .get_unbound_module_script(scope)
             .create_code_cache()
-        {
-            let vec = cd.to_vec();
-            let mut guard = cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.insert(key, vec);
-        }
+    {
+        let vec = cd.to_vec();
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(key, vec);
     }
     Some(compiled)
 }

@@ -489,10 +489,10 @@ fn walk_list_by_depth<'s>(
         let Some(c_obj) = idx_obj(scope, children, i) else {
             continue;
         };
-        if let Some(b) = gbox(scope, c_obj.into()) {
-            if box_matches(b, r, enclosure) {
-                out.push(c_obj);
-            }
+        if let Some(b) = gbox(scope, c_obj.into())
+            && box_matches(b, r, enclosure)
+        {
+            out.push(c_obj);
         }
         walk_list_by_depth(scope, c_obj, r, enclosure, out, depth + 1);
     }
@@ -553,15 +553,15 @@ pub(crate) fn install_svg_root_proto(
             None,
             None,
         );
-        if let Some(vbd) = vb_desc.filter(|v| !v.is_undefined()) {
-            if let Some(obj_ctor) = prop_obj(scope, global, "Object") {
-                let _ = crate::webidl::fetch::blob_form::call_method(
-                    scope,
-                    obj_ctor,
-                    "defineProperty",
-                    &[sp.into(), vb_k.into(), vbd],
-                );
-            }
+        if let Some(vbd) = vb_desc.filter(|v| !v.is_undefined())
+            && let Some(obj_ctor) = prop_obj(scope, global, "Object")
+        {
+            let _ = crate::webidl::fetch::blob_form::call_method(
+                scope,
+                obj_ctor,
+                "defineProperty",
+                &[sp.into(), vb_k.into(), vbd],
+            );
         }
         svg_dacc(
             scope,

@@ -10,11 +10,11 @@
 
 use diting::diting_browser::page::NetworkEvent;
 use diting::diting_net::NetFailure;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::params::string;
-use super::{loader_of, page_of, session_msg, to_sessions, Failure, Hub, Out, PageSlot, SharedHub};
-use crate::session::{send_command, SessionCommand};
+use super::{Failure, Hub, Out, PageSlot, SharedHub, loader_of, page_of, session_msg, to_sessions};
+use crate::session::{SessionCommand, send_command};
 
 /// Chrome's resource types; what the engine calls anything else is `Other`.
 const TYPES: &[&str] = &[
@@ -257,14 +257,13 @@ pub(super) fn network_frames(
             });
             if is_sse {
                 kind = "EventSource";
-            } else if let Ok(mut q) = page.pending_xhr_hints.lock() {
-                if let Some(pos) = q
+            } else if let Ok(mut q) = page.pending_xhr_hints.lock()
+                && let Some(pos) = q
                     .iter()
                     .position(|(u, m)| u == &row.url && m.eq_ignore_ascii_case(&row.method))
-                {
-                    q.remove(pos);
-                    kind = "XHR";
-                }
+            {
+                q.remove(pos);
+                kind = "XHR";
             }
         }
         // Only the loader's committed main-document row carries
@@ -434,19 +433,19 @@ pub(super) fn network_frames(
             let extra_headers = extra_request_headers(hop_url, hop_req_hdrs, already_announced);
             let assoc_cookies = associated_cookies_json(hub, page, hop_url);
             let has_redirect = redirect_info.is_some();
-            if let Some((_, hop_status, ref hop_headers)) = redirect_info {
-                if hop_idx.saturating_sub(1) >= resp_extra_count {
-                    send(
-                        "Network.responseReceivedExtraInfo",
-                        json!({
-                            "requestId": wire_id,
-                            "blockedCookies": [],
-                            "headers": hop_headers,
-                            "statusCode": hop_status,
-                            "resourceIPAddressSpace": "Local",
-                        }),
-                    );
-                }
+            if let Some((_, hop_status, ref hop_headers)) = redirect_info
+                && hop_idx.saturating_sub(1) >= resp_extra_count
+            {
+                send(
+                    "Network.responseReceivedExtraInfo",
+                    json!({
+                        "requestId": wire_id,
+                        "blockedCookies": [],
+                        "headers": hop_headers,
+                        "statusCode": hop_status,
+                        "resourceIPAddressSpace": "Local",
+                    }),
+                );
             }
             if hop_idx >= req_sent_count {
                 let mut req_obj = json!({
@@ -459,11 +458,10 @@ pub(super) fn network_frames(
                 });
                 if !hop_method.eq_ignore_ascii_case("GET")
                     && !hop_method.eq_ignore_ascii_case("HEAD")
+                    && let Some(pd) = hop_pd.filter(|s| !s.is_empty())
                 {
-                    if let Some(pd) = hop_pd.filter(|s| !s.is_empty()) {
-                        req_obj["hasPostData"] = json!(true);
-                        req_obj["postData"] = json!(pd);
-                    }
+                    req_obj["hasPostData"] = json!(true);
+                    req_obj["postData"] = json!(pd);
                 }
                 let mut frame = json!({
                     "requestId": wire_id,
@@ -623,10 +621,11 @@ pub(super) fn network_frames(
             );
         }
         for slot in hub.sessions.values() {
-            if slot.on(target) && slot.network_on {
-                if let Ok(mut seen) = slot.network_seen_ids.lock() {
-                    seen.insert(wire_id.to_string());
-                }
+            if slot.on(target)
+                && slot.network_on
+                && let Ok(mut seen) = slot.network_seen_ids.lock()
+            {
+                seen.insert(wire_id.to_string());
             }
         }
         let mut resp_frame = json!({
@@ -968,18 +967,16 @@ pub(super) fn extra_request_headers(
         });
     }
     let has_host = map.keys().any(|k| k.eq_ignore_ascii_case("host"));
-    if !has_host {
-        if let Ok(parsed) = url::Url::parse(hop_url) {
-            if matches!(parsed.scheme(), "http" | "https") {
-                if let Some(host) = parsed.host_str() {
-                    let authority = match parsed.port() {
-                        Some(port) => format!("{host}:{port}"),
-                        None => host.to_string(),
-                    };
-                    map.insert("Host".to_string(), Value::String(authority));
-                }
-            }
-        }
+    if !has_host
+        && let Ok(parsed) = url::Url::parse(hop_url)
+        && matches!(parsed.scheme(), "http" | "https")
+        && let Some(host) = parsed.host_str()
+    {
+        let authority = match parsed.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        };
+        map.insert("Host".to_string(), Value::String(authority));
     }
     let has_accept_encoding = map
         .keys()

@@ -196,12 +196,11 @@ pub(crate) fn header_ci(
             continue;
         };
         let ks = k.to_rust_string_lossy(scope);
-        if ks.to_ascii_lowercase() == want_lower {
-            if let Some(v) = hdrs.get(scope, k) {
-                if !v.is_null_or_undefined() {
-                    return Some(v.to_rust_string_lossy(scope));
-                }
-            }
+        if ks.to_ascii_lowercase() == want_lower
+            && let Some(v) = hdrs.get(scope, k)
+            && !v.is_null_or_undefined()
+        {
+            return Some(v.to_rust_string_lossy(scope));
         }
     }
     None
@@ -242,15 +241,14 @@ webidl_cb!(fn cb_xhr_ctor(scope, args) -> Option<()> {
         prop_obj(scope, global, "XMLHttpRequestUpload")
             .and_then(|c| get_prop(scope, c, "prototype")),
         prop_obj(scope, global, "Object"),
-    ) {
-        if let Some(u) = call_method(scope, oc, "create", &[u_proto]) {
+    )
+        && let Some(u) = call_method(scope, oc, "create", &[u_proto]) {
             if let Some(uo) = as_obj(u) {
                 let up_key = xhr_upload_brand_key(scope);
                 let _ = uo.set_private(scope, up_key, t.into());
             }
             set_prop(scope, xs, "upload", u);
         }
-    }
 
     let bag = v8::Object::new(scope);
     set_prop_str(scope, bag, "method", "GET");
@@ -289,8 +287,8 @@ webidl_cb!(fn cb_xhr_method(scope, global, args, mut rv) -> Option<()> {
         4 => Some(("overrideMimeType", 1)),
         _ => None,
     };
-    if let Some((mth, min_args)) = arity_spec {
-        if !crate::webidl::finalize::finalize_ladders::check_min_args(
+    if let Some((mth, min_args)) = arity_spec
+        && !crate::webidl::finalize::finalize_ladders::check_min_args(
             scope,
             args.length(),
             min_args,
@@ -299,7 +297,6 @@ webidl_cb!(fn cb_xhr_method(scope, global, args, mut rv) -> Option<()> {
         ) {
             return None;
         }
-    }
     let this = args.this();
     let Some(bag) = xhr_bag(scope, this) else {
         crate::webidl::core::convert::throw_type_error(scope, "Illegal invocation");
@@ -325,12 +322,11 @@ webidl_cb!(fn cb_xhr_method(scope, global, args, mut rv) -> Option<()> {
             }
             let name_s = args.get(0).to_string(scope)?;
             let want = name_s.to_rust_string_lossy(scope).to_ascii_lowercase();
-            if let Some(rh) = prop_obj(scope, bag, "responseHeaders") {
-                if let Some(val) = header_ci(scope, rh, &want) {
+            if let Some(rh) = prop_obj(scope, bag, "responseHeaders")
+                && let Some(val) = header_ci(scope, rh, &want) {
                     rv.set(v8_str(scope, &val).into());
                     return None;
                 }
-            }
             rv.set_null();
         }
         3 => {
@@ -422,11 +418,10 @@ webidl_cb!(fn cb_xhr_method(scope, global, args, mut rv) -> Option<()> {
                 if let Some(uc) = prop_fn(tc, global, "URL") {
                     let uv = v8_str(tc, &url);
                     let bv = v8_str(tc, &base_s);
-                    if let Some(u) = uc.new_instance(tc, &[uv.into(), bv.into()]) {
-                        if let Some(href) = get_prop(tc, u, "href") {
+                    if let Some(u) = uc.new_instance(tc, &[uv.into(), bv.into()])
+                        && let Some(href) = get_prop(tc, u, "href") {
                             url = href.to_rust_string_lossy(tc);
                         }
-                    }
                 }
             }
 
@@ -470,13 +465,11 @@ webidl_cb!(fn cb_xhr_method(scope, global, args, mut rv) -> Option<()> {
                     || url.starts_with("data:")
                     || url.starts_with("blob:")
                     || csp_blocked)
-            {
-                if let Some(ops) = ops_opt {
+                && let Some(ops) = ops_opt {
                     crate::webidl::worker::worker_csp::report_doc_csp_report_only(
                         scope, global, ops, "connect", &url,
                     );
                 }
-            }
             let cur_seq = prop_i32(scope, bag, "seq").unwrap_or(0);
             let seq_v = v8::Integer::new(scope, cur_seq);
             if csp_blocked {
@@ -554,15 +547,13 @@ webidl_cb!(fn cb_xhr_method(scope, global, args, mut rv) -> Option<()> {
             if prop_bool(scope, bag, "aborted") || prop_i32(scope, bag, "seq") != Some(cur_seq) {
                 return None;
             }
-            if upload_active {
-                if let Some(total) = upload_total {
-                    if !dispatch_xhr_upload_events(scope, global, this, bag, total)
-                        || prop_i32(scope, bag, "seq") != Some(cur_seq)
+            if upload_active
+                && let Some(total) = upload_total
+                    && (!dispatch_xhr_upload_events(scope, global, this, bag, total)
+                        || prop_i32(scope, bag, "seq") != Some(cur_seq))
                     {
                         return None;
                     }
-                }
-            }
 
             let timeout = prop_f64(scope, this, "timeout").unwrap_or(0.0);
             let send_t0 = perf_now(scope, global);
@@ -653,13 +644,12 @@ webidl_cb!(fn cb_xhr_method(scope, global, args, mut rv) -> Option<()> {
                 if let (Some(on_then), Some(on_catch)) = (
                     make_native_fn(scope, cb_xhr_resp_then, "", 1, Some(rcfg.into())),
                     make_native_fn(scope, cb_xhr_resp_catch, "", 1, Some(ccfg.into())),
-                ) {
-                    if let Some(p2) =
+                )
+                    && let Some(p2) =
                         call_method(scope, del_obj, "then", &[on_then.into()]).and_then(as_obj)
                     {
                         let _ = call_method(scope, p2, "catch", &[on_catch.into()]);
                     }
-                }
             }
         }
         6 => {
@@ -945,23 +935,22 @@ pub fn install_xhr(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Objec
             if let (Some(gf), Some(sf)) = (
                 make_native_fn(scope, cb_xhr_method, &gn, 0, Some(ug)),
                 make_native_fn(scope, cb_xhr_method, &sn, 1, Some(us)),
-            ) {
-                if let Some(oc) = prop_obj(scope, global, "Object") {
-                    let desc = v8::Object::new(scope);
-                    let ev = v8::Boolean::new(scope, enumerable);
-                    let t = v8::Boolean::new(scope, true);
-                    set_prop(scope, desc, "get", gf.into());
-                    set_prop(scope, desc, "set", sf.into());
-                    set_prop(scope, desc, "enumerable", ev.into());
-                    set_prop(scope, desc, "configurable", t.into());
-                    let uk = v8_str(scope, prop_name);
-                    let _ = call_method(
-                        scope,
-                        oc,
-                        "defineProperty",
-                        &[proto.into(), uk.into(), desc.into()],
-                    );
-                }
+            ) && let Some(oc) = prop_obj(scope, global, "Object")
+            {
+                let desc = v8::Object::new(scope);
+                let ev = v8::Boolean::new(scope, enumerable);
+                let t = v8::Boolean::new(scope, true);
+                set_prop(scope, desc, "get", gf.into());
+                set_prop(scope, desc, "set", sf.into());
+                set_prop(scope, desc, "enumerable", ev.into());
+                set_prop(scope, desc, "configurable", t.into());
+                let uk = v8_str(scope, prop_name);
+                let _ = call_method(
+                    scope,
+                    oc,
+                    "defineProperty",
+                    &[proto.into(), uk.into(), desc.into()],
+                );
             }
         }
         for (prop_name, g_op) in [

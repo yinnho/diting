@@ -12,7 +12,7 @@ use crate::webidl::fetch::blob_form::{
     call_global, call_method, def_named_accessor, get_prop, has_symbol_iterator, set_prop, v8_str,
 };
 use crate::webidl::finalize::finalize_core::obj_helpers;
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 use crate::webidl::html::htmlelement_api::get_own_desc;
 use crate::webidl::window::tail_chrome157::make_ctor;
 use crate::webidl::window::tail_dom_canvas::{
@@ -160,14 +160,12 @@ webidl_cb!(fn cb_ei_set_validity(scope, global, args) -> Option<()> {
                     .to_string(scope)
                     .map(|s| s.to_rust_string_lossy(scope))
                     .unwrap_or_default();
-                if ks != "valid" {
-                    if let Some(v) = flags.get(scope, k) {
-                        if v.boolean_value(scope) {
+                if ks != "valid"
+                    && let Some(v) = flags.get(scope, k)
+                        && v.boolean_value(scope) {
                             bad = true;
                             break;
                         }
-                    }
-                }
             }
         }
     }
@@ -300,12 +298,10 @@ webidl_cb!(fn cb_ei_labels_get(scope, global, args, mut rv) {
     if let Some(el) = ei_state(scope, global, wm_slot, args.this())
         .and_then(|st| get_prop(scope, st, "_el"))
         .and_then(as_obj)
-    {
-        if let Some(nl) = crate::webidl::window::face::face_labels(scope, global, el) {
+        && let Some(nl) = crate::webidl::window::face::face_labels(scope, global, el) {
             rv.set(nl);
             return;
         }
-    }
     let empty = v8::Array::new(scope, 0);
     rv_opt(&mut rv, call_global(scope, global, "_nodeList", &[empty.into()]));
 });
@@ -338,14 +334,11 @@ webidl_cb!(fn cb_ei_aria_str_get(scope, args, mut rv) {
     if let Some(s) = ei_state(scope, global, wm_slot, args.this())
         .and_then(|st| get_prop(scope, st, "_aria"))
         .and_then(as_obj)
-    {
-        if let Some(val) = get_prop(scope, s, name) {
-            if !val.is_undefined() {
+        && let Some(val) = get_prop(scope, s, name)
+            && !val.is_undefined() {
                 rv.set(val);
                 return;
             }
-        }
-    }
     rv.set_null();
 });
 
@@ -396,18 +389,16 @@ webidl_cb!(fn cb_ei_aria_ref_get(scope, args, mut rv) {
             rv.set_null();
             return;
         }
-        if let Some(obj) = as_obj(val) {
-            if let Some(sliced) = call_method(scope, obj, "slice", &[]) {
-                if let Some(oc) = prop_obj(scope, global, "Object") {
-                    if let Some(frozen) = call_method(scope, oc, "freeze", &[sliced]) {
+        if let Some(obj) = as_obj(val)
+            && let Some(sliced) = call_method(scope, obj, "slice", &[]) {
+                if let Some(oc) = prop_obj(scope, global, "Object")
+                    && let Some(frozen) = call_method(scope, oc, "freeze", &[sliced]) {
                         rv.set(frozen);
                         return;
                     }
-                }
                 rv.set(sliced);
                 return;
             }
-        }
         rv.set_null();
         return;
     }
@@ -626,23 +617,20 @@ webidl_cb!(fn cb_media_loading_set(scope, args) {
 
 pub fn install_media_late(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     // 1. MediaRecorder.isTypeSupported
-    if let Some(mr_v) = get_prop(scope, global, "MediaRecorder") {
-        if mr_v.is_function() {
-            if let Some(mr_obj) = as_obj(mr_v) {
-                let k = v8_str(scope, "isTypeSupported");
-                if mr_obj.has_own_property(scope, k.into()) != Some(true) {
-                    if let Some(f) =
-                        make_native_fn(scope, cb_mr_is_type_supported, "isTypeSupported", 1, None)
-                    {
-                        let mut desc =
-                            v8::PropertyDescriptor::new_from_value_writable(f.into(), true);
-                        desc.set_enumerable(true);
-                        desc.set_configurable(true);
-                        let _ = mr_obj.define_property(scope, k.into(), &desc);
-                        mark_native(scope, global, f.into());
-                    }
-                }
-            }
+    if let Some(mr_v) = get_prop(scope, global, "MediaRecorder")
+        && mr_v.is_function()
+        && let Some(mr_obj) = as_obj(mr_v)
+    {
+        let k = v8_str(scope, "isTypeSupported");
+        if mr_obj.has_own_property(scope, k.into()) != Some(true)
+            && let Some(f) =
+                make_native_fn(scope, cb_mr_is_type_supported, "isTypeSupported", 1, None)
+        {
+            let mut desc = v8::PropertyDescriptor::new_from_value_writable(f.into(), true);
+            desc.set_enumerable(true);
+            desc.set_configurable(true);
+            let _ = mr_obj.define_property(scope, k.into(), &desc);
+            mark_native(scope, global, f.into());
         }
     }
 
@@ -721,10 +709,10 @@ pub fn install_media_late(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
                 ) {
                     let mut all_names: Vec<String> = Vec::with_capacity(names.length() as usize);
                     for i in 0..names.length() {
-                        if let Some(nv) = names.get_index(scope, i) {
-                            if let Some(ns) = nv.to_string(scope) {
-                                all_names.push(ns.to_rust_string_lossy(scope));
-                            }
+                        if let Some(nv) = names.get_index(scope, i)
+                            && let Some(ns) = nv.to_string(scope)
+                        {
+                            all_names.push(ns.to_rust_string_lossy(scope));
                         }
                     }
                     if let Some(at) = all_names.iter().position(|n| n == "play") {
@@ -736,10 +724,10 @@ pub fn install_media_late(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
                         if let Some(obj_ctor) = prop_obj(scope, global, "Object") {
                             let mut saved: Vec<(String, Local<'_, v8::Object>)> = Vec::new();
                             for n in &tail {
-                                if let Some(desc_obj) = get_own_desc(scope, &h, med_proto, n) {
-                                    if prop_bool(scope, desc_obj, "configurable") {
-                                        saved.push((n.clone(), desc_obj));
-                                    }
+                                if let Some(desc_obj) = get_own_desc(scope, &h, med_proto, n)
+                                    && prop_bool(scope, desc_obj, "configurable")
+                                {
+                                    saved.push((n.clone(), desc_obj));
                                 }
                             }
                             for (n, _) in &saved {

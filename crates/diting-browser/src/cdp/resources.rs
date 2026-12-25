@@ -2,13 +2,13 @@
 //! `Page.searchInResource` (searching original response bytes for HTML/CSS/JS).
 
 use base64::Engine as _;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashSet;
 
 use super::params::{optional_boolean, string};
 use super::runtime::{engine_failure, side_value, value_of, words};
-use super::{frame_of, page_of, session_msg, Failure, SharedHub};
-use crate::session::{send_command, SessionCommand};
+use super::{Failure, SharedHub, frame_of, page_of, session_msg};
+use crate::session::{SessionCommand, send_command};
 
 fn strip_mime_params(raw: &str) -> &str {
     raw.split(';').next().unwrap_or("").trim()
@@ -122,14 +122,14 @@ pub(super) async fn get_resource_tree(
             .and_then(|c| c.get("mimeType"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        if let Some((cdp_type, cdp_mime)) = classify_resource(rt, mime, url) {
-            if seen.insert(url.to_string()) {
-                resources.push(json!({
-                    "url": url,
-                    "type": cdp_type,
-                    "mimeType": cdp_mime,
-                }));
-            }
+        if let Some((cdp_type, cdp_mime)) = classify_resource(rt, mime, url)
+            && seen.insert(url.to_string())
+        {
+            resources.push(json!({
+                "url": url,
+                "type": cdp_type,
+                "mimeType": cdp_mime,
+            }));
         }
     }
 
@@ -161,10 +161,10 @@ pub(super) async fn get_resource_tree(
 
     if let Ok(Value::Array(dom_items)) = value_of(&outcome) {
         for item in dom_items {
-            if let Some(u) = item.get("url").and_then(Value::as_str) {
-                if seen.insert(u.to_string()) {
-                    resources.push(item);
-                }
+            if let Some(u) = item.get("url").and_then(Value::as_str)
+                && seen.insert(u.to_string())
+            {
+                resources.push(item);
             }
         }
     }

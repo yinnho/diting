@@ -434,10 +434,10 @@ fn shadow_host_of_obj<'s>(
     if !dom_has_shadow_roots(scope) {
         return None;
     }
-    if super::domcore_node::is_native_shadow_root(scope, global, obj.into()) {
-        if let Some(h) = prop_obj(scope, obj, "_host") {
-            return Some(h);
-        }
+    if super::domcore_node::is_native_shadow_root(scope, global, obj.into())
+        && let Some(h) = prop_obj(scope, obj, "_host")
+    {
+        return Some(h);
     }
     let nid = super::domcore_node::nid_i32(scope, obj)?;
     let host_nid = crate::dom_direct::with_dom_tree_ref(scope, |h| h.shadow_host_of(nid))?;
@@ -590,13 +590,12 @@ pub(crate) fn is_default_passive_target(
     if nt == 1 {
         let doc_opt = prop_obj(scope, target, "ownerDocument")
             .or_else(|| prop_obj(scope, global, "document"));
-        if let Some(doc) = doc_opt {
-            if get_prop(scope, doc, "documentElement")
+        if let Some(doc) = doc_opt
+            && (get_prop(scope, doc, "documentElement")
                 .is_some_and(|de| de.strict_equals(target.into()))
-                || get_prop(scope, doc, "body").is_some_and(|b| b.strict_equals(target.into()))
-            {
-                return true;
-            }
+                || get_prop(scope, doc, "body").is_some_and(|b| b.strict_equals(target.into())))
+        {
+            return true;
         }
     }
     false
@@ -732,12 +731,10 @@ webidl_cb!(fn cb_eh_parent(scope, args, mut rv) {
 
     if let Some(p) =
         priv_get_val(scope, target, crate::webidl::storage::idb_keys::PRIV_ET_PARENT)
-    {
-        if p.boolean_value(scope) {
+        && p.boolean_value(scope) {
             rv.set(p);
             return;
         }
-    }
     let Some(arr) = read_arr(scope, global, slot) else {
         rv.set_null();
         return;
@@ -759,8 +756,8 @@ webidl_cb!(fn cb_eh_parent(scope, args, mut rv) {
     // DOM §2.9 & Moli `build_propagation_path`).
     if let Some(nid) = super::domcore_node::nid_i32(scope, tobj) {
         let nt = prop_i32(scope, tobj, "nodeType").unwrap_or(0);
-        if nt == 1 || nt == 3 {
-            if let Some(slot_nid) =
+        if (nt == 1 || nt == 3)
+            && let Some(slot_nid) =
                 crate::dom_direct::with_dom_tree_ref(scope, |d| d.assigned_slot(nid))
                     .filter(|&id| id >= 0)
             {
@@ -770,15 +767,13 @@ webidl_cb!(fn cb_eh_parent(scope, args, mut rv) {
                     return;
                 }
             }
-        }
     }
     // 2. Ordinary tree parent.
-    if let Some(pn) = get_prop(scope, tobj, "parentNode") {
-        if pn.boolean_value(scope) {
+    if let Some(pn) = get_prop(scope, tobj, "parentNode")
+        && pn.boolean_value(scope) {
             rv.set(pn);
             return;
         }
-    }
     // 3. ShadowRoot -> host crossing gated by `event.composed` or light-tree
     // containment of `orig_target` (slotted light child exiting back to host).
     if let Some(host) = shadow_host_of_obj(scope, global, tobj) {
@@ -789,12 +784,11 @@ webidl_cb!(fn cb_eh_parent(scope, args, mut rv) {
             rv.set(host.into());
             return;
         }
-        if let Some(orig_obj) = as_obj(orig_target) {
-            if light_tree_contains(scope, host, orig_obj) {
+        if let Some(orig_obj) = as_obj(orig_target)
+            && light_tree_contains(scope, host, orig_obj) {
                 rv.set(host.into());
                 return;
             }
-        }
         rv.set_null();
         return;
     }
@@ -812,8 +806,8 @@ webidl_cb!(fn cb_eh_parent(scope, args, mut rv) {
         && get_prop(scope, tobj, "_iframeEl").is_some_and(|v| !v.is_undefined())
     {
         if !is_load && doc_is_fully_active(scope, global, tobj) {
-            if let Some(el) = prop_obj(scope, tobj, "_iframeEl") {
-                if let Some(w) = prop_obj(scope, el, "_iframeWin") {
+            if let Some(el) = prop_obj(scope, tobj, "_iframeEl")
+                && let Some(w) = prop_obj(scope, el, "_iframeWin") {
                     let et = crate::webidl::iframe::iframe_proxy::event_target_for_iframe_win(
                         scope, global, w,
                     );
@@ -822,13 +816,11 @@ webidl_cb!(fn cb_eh_parent(scope, args, mut rv) {
                         return;
                     }
                 }
-            }
-            if let Some(dv) = get_prop(scope, tobj, "defaultView") {
-                if dv.boolean_value(scope) && !dv.strict_equals(global.into()) {
+            if let Some(dv) = get_prop(scope, tobj, "defaultView")
+                && dv.boolean_value(scope) && !dv.strict_equals(global.into()) {
                     rv.set(dv);
                     return;
                 }
-            }
         }
         rv.set_null();
         return;
@@ -890,11 +882,10 @@ webidl_cb!(fn cb_eh_handler(scope, args, mut rv) -> Option<()> {
                 None
             }
         };
-        if let Some(hv) = h {
-            if hv.is_function() {
+        if let Some(hv) = h
+            && hv.is_function() {
                 rv.set(hv);
             }
-        }
         return None;
     }
     let is_node = read_arr(scope, global, slot)
@@ -906,31 +897,26 @@ webidl_cb!(fn cb_eh_handler(scope, args, mut rv) -> Option<()> {
         // of invoking `target[key]` so author-defined property getters on
         // `on*` are never triggered during native event dispatch.
         let ks = v8_str(scope, &key);
-        if let Some(store) = prop_obj(scope, target, "__onHandlers") {
-            if store.has_own_property(scope, ks.into()) == Some(true) {
-                if let Some(hv) = store.get(scope, ks.into()) {
-                    if hv.is_function() {
+        if let Some(store) = prop_obj(scope, target, "__onHandlers")
+            && store.has_own_property(scope, ks.into()) == Some(true)
+                && let Some(hv) = store.get(scope, ks.into())
+                    && hv.is_function() {
                         rv.set(hv);
                         return None;
                     }
-                }
-            }
-        }
         if prop_i32(scope, target, "nodeType") == Some(1) {
             let active_doc = prop_obj(scope, target, "ownerDocument")
                 .is_none_or(|od| doc_is_fully_active(scope, global, od));
-            if active_doc {
-                if let Some(inline) = priv_call(
+            if active_doc
+                && let Some(inline) = priv_call(
                     scope,
                     global,
                     b"diting#g:resolveInlineHandler",
                     &[target.into(), ks.into()],
-                ) {
-                    if inline.is_function() {
+                )
+                    && inline.is_function() {
                         rv.set(inline);
                     }
-                }
-            }
         }
         return None;
     }
@@ -949,11 +935,10 @@ webidl_cb!(fn cb_eh_handler(scope, args, mut rv) -> Option<()> {
             return None;
         }
     }
-    if let Some(hv) = get_prop(scope, target, &key) {
-        if hv.is_function() && is_handler_slot(scope, global, target, &key) {
+    if let Some(hv) = get_prop(scope, target, &key)
+        && hv.is_function() && is_handler_slot(scope, global, target, &key) {
             rv.set(hv);
         }
-    }
 });
 
 webidl_cb!(fn cb_eh_origin(scope, args) -> Option<()> {
@@ -974,13 +959,11 @@ webidl_cb!(fn cb_eh_origin(scope, args) -> Option<()> {
                     global,
                     "_pendingPageshowLifecycle",
                 ));
-        if set_doc_target {
-            if let Some(doc) = get_prop(scope, global, "document") {
-                if let Some(ev_st) = crate::native::event::state_of(scope, ev) {
+        if set_doc_target
+            && let Some(doc) = get_prop(scope, global, "document")
+                && let Some(ev_st) = crate::native::event::state_of(scope, ev) {
                     ev_st.set_index(scope, crate::native::event::S_TARGET, doc);
                 }
-            }
-        }
         if ev_type == "hashchange" || ev_type == "popstate" {
             crate::webidl::html::html_dialog::expand_details_for_fragment(scope, global);
         }
@@ -1075,8 +1058,8 @@ webidl_cb!(fn cb_eh_act_post(scope, args, mut rv) -> Option<()> {
     if ty == "click" {
         super::event_subclasses::pop_active_dispatch_ev(scope, global);
     }
-    if let Some(tobj) = as_obj(target) {
-        if let Some(iwin) = iframe_win_for_target(scope, global, tobj) {
+    if let Some(tobj) = as_obj(target)
+        && let Some(iwin) = iframe_win_for_target(scope, global, tobj) {
             let sk_s = v8_str(scope, "diting#iframe-ev-stack");
             let sk = v8::Private::for_api(scope, Some(sk_s));
             if let Some(stack) = iwin.get_private(scope, sk).and_then(as_arr) {
@@ -1090,7 +1073,6 @@ webidl_cb!(fn cb_eh_act_post(scope, args, mut rv) -> Option<()> {
                 }
             }
         }
-    }
     let flip = args.get(2);
     if ty == "click" {
         if as_obj(target).is_some_and(|tobj| prop_bool(scope, tobj, "_ditingClickInProgress")) {
@@ -1244,23 +1226,23 @@ pub fn install_event_hooks(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
         let _ = register.call(scope, undef, &[hooks.into()]);
     }
 
-    if let (Some(nc), Some(oc)) = (as_obj(node_c), prop_obj(scope, global, "Object")) {
-        if let Some(nproto) = prop_obj(scope, nc, "prototype") {
-            for m in ["addEventListener", "removeEventListener", "dispatchEvent"] {
-                let mk = v8_str(scope, m);
-                let is_cfg = call_method(
-                    scope,
-                    oc,
-                    "getOwnPropertyDescriptor",
-                    &[nproto.into(), mk.into()],
-                )
-                .and_then(as_obj)
-                .and_then(|d| get_prop(scope, d, "configurable"))
-                .is_some_and(|v| v.boolean_value(scope));
-                if is_cfg {
-                    v8::tc_scope!(let tc, scope);
-                    nproto.delete(tc, mk.into());
-                }
+    if let (Some(nc), Some(oc)) = (as_obj(node_c), prop_obj(scope, global, "Object"))
+        && let Some(nproto) = prop_obj(scope, nc, "prototype")
+    {
+        for m in ["addEventListener", "removeEventListener", "dispatchEvent"] {
+            let mk = v8_str(scope, m);
+            let is_cfg = call_method(
+                scope,
+                oc,
+                "getOwnPropertyDescriptor",
+                &[nproto.into(), mk.into()],
+            )
+            .and_then(as_obj)
+            .and_then(|d| get_prop(scope, d, "configurable"))
+            .is_some_and(|v| v.boolean_value(scope));
+            if is_cfg {
+                v8::tc_scope!(let tc, scope);
+                nproto.delete(tc, mk.into());
             }
         }
     }

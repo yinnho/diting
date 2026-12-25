@@ -150,9 +150,11 @@ mod tests {
             results[0].url,
             "https://developer.mozilla.org/en-US/docs/Learn_web_development/Core/CSS_layout/Flexbox"
         );
-        assert!(results[0]
-            .snippet
-            .starts_with("Flexbox is a one-dimensional"));
+        assert!(
+            results[0]
+                .snippet
+                .starts_with("Flexbox is a one-dimensional")
+        );
         // Score = N - position over the RAW item count (3 incl. the skipped).
         assert_eq!(results[0].score, 3.0);
         assert!(results[0].score > results[1].score);

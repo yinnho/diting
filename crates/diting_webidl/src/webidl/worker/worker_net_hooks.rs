@@ -194,8 +194,8 @@ webidl_cb!(fn cb_worker_fetch(scope, global, args, mut rv) -> Option<()> {
     let init = args.get(1);
     let mut target = input;
     let is_req = orig_req.is_some_and(|c| is_instance_of_ctor(scope, input, c.into()));
-    if !is_req {
-        if let Some(uc) = url_ctor {
+    if !is_req
+        && let Some(uc) = url_ctor {
             let wb = worker_base(scope, surf);
             if !wb.is_empty() {
                 let resolved: Result<Local<v8::Value>, Local<v8::Value>> = {
@@ -225,13 +225,11 @@ webidl_cb!(fn cb_worker_fetch(scope, global, args, mut rv) -> Option<()> {
                 }
             }
         }
-    }
     let next = v8::Object::new(scope);
-    if init.boolean_value(scope) {
-        if let Some(obj_ctor) = prop_obj(scope, global, "Object") {
+    if init.boolean_value(scope)
+        && let Some(obj_ctor) = prop_obj(scope, global, "Object") {
             let _ = call_method(scope, obj_ctor, "assign", &[next.into(), init]);
         }
-    }
     crate::webidl::core::v8_util::set_priv_bool(scope, next, crate::webidl::core::v8_util::PRIV_FETCH_SKIP_DOC_CSP, true);
     if !wid.is_empty() {
         let wv = v8_str(scope, &wid);
@@ -297,11 +295,10 @@ webidl_cb!(fn cb_worker_fetch(scope, global, args, mut rv) -> Option<()> {
             }
         } else {
             let h = v8::Object::new(scope);
-            if let Some(bh) = base_h {
-                if let Some(obj_ctor) = prop_obj(scope, global, "Object") {
+            if let Some(bh) = base_h
+                && let Some(obj_ctor) = prop_obj(scope, global, "Object") {
                     let _ = call_method(scope, obj_ctor, "assign", &[h.into(), bh]);
                 }
-            }
             set_prop(scope, h, "__diting_worker_wid", wv.into());
             set_prop(scope, next, "headers", h.into());
         }
@@ -354,8 +351,8 @@ webidl_cb!(fn cb_worker_xhr_send(scope, global, args, mut rv) -> Option<()> {
     let surf = idx_obj(scope, pack, 0)?;
     let orig_send = idx_fn(scope, pack, 1)?;
     let this = args.this();
-    if let Some(u) = prop_str(scope, this, "__diting_xhrUrl").filter(|s| !s.is_empty()) {
-        if !check_surf_worker_csp(scope, surf, "connect", &u) {
+    if let Some(u) = prop_str(scope, this, "__diting_xhrUrl").filter(|s| !s.is_empty())
+        && !check_surf_worker_csp(scope, surf, "connect", &u) {
             let is_sync = get_prop(scope, this, "__diting_xhrAsync")
                 .is_some_and(|v| v.is_boolean() && !v.boolean_value(scope));
             if is_sync {
@@ -373,7 +370,6 @@ webidl_cb!(fn cb_worker_xhr_send(scope, global, args, mut rv) -> Option<()> {
             }
             return None;
         }
-    }
     let mut fwd = Vec::with_capacity(args.length() as usize);
     for i in 0..args.length() {
         fwd.push(args.get(i));
@@ -465,41 +461,40 @@ fn install_worker_xhr(
         return;
     };
     if let Some(orig_proto) = get_prop(scope, orig_xhr.into(), "prototype").and_then(as_obj) {
-        if let Some(reflect) = prop_obj(scope, global, "Reflect") {
-            if let Some(keys) =
+        if let Some(reflect) = prop_obj(scope, global, "Reflect")
+            && let Some(keys) =
                 call_method(scope, reflect, "ownKeys", &[orig_proto.into()]).and_then(as_arr)
-            {
-                let tr = v8::Boolean::new(scope, true);
-                for i in 0..keys.length() {
-                    let Some(k) = keys.get_index(scope, i) else {
+        {
+            let tr = v8::Boolean::new(scope, true);
+            for i in 0..keys.length() {
+                let Some(k) = keys.get_index(scope, i) else {
+                    continue;
+                };
+                if k.is_string() {
+                    let ks = k.to_rust_string_lossy(scope);
+                    if ks == "responseXML" || ks == "constructor" {
                         continue;
-                    };
-                    if k.is_string() {
-                        let ks = k.to_rust_string_lossy(scope);
-                        if ks == "responseXML" || ks == "constructor" {
-                            continue;
-                        }
                     }
-                    let Some(desc) = call_method(
-                        scope,
-                        obj_ctor,
-                        "getOwnPropertyDescriptor",
-                        &[orig_proto.into(), k],
-                    )
-                    .and_then(as_obj) else {
-                        continue;
-                    };
-                    set_prop(scope, desc, "configurable", tr.into());
-                    v8::tc_scope!(let tc, scope);
-                    let _ = call_method(
-                        tc,
-                        obj_ctor,
-                        "defineProperty",
-                        &[worker_proto.into(), k, desc.into()],
-                    );
-                    if tc.has_caught() {
-                        tc.reset();
-                    }
+                }
+                let Some(desc) = call_method(
+                    scope,
+                    obj_ctor,
+                    "getOwnPropertyDescriptor",
+                    &[orig_proto.into(), k],
+                )
+                .and_then(as_obj) else {
+                    continue;
+                };
+                set_prop(scope, desc, "configurable", tr.into());
+                v8::tc_scope!(let tc, scope);
+                let _ = call_method(
+                    tc,
+                    obj_ctor,
+                    "defineProperty",
+                    &[worker_proto.into(), k, desc.into()],
+                );
+                if tc.has_caught() {
+                    tc.reset();
                 }
             }
         }
@@ -541,20 +536,19 @@ fn install_worker_xhr(
             &[orig_proto.into(), type_k.into()],
         )
         .and_then(as_obj)
+            && let (Some(tg), Some(ts)) = (prop_fn(scope, td, "get"), prop_fn(scope, td, "set"))
         {
-            if let (Some(tg), Some(ts)) = (prop_fn(scope, td, "get"), prop_fn(scope, td, "set")) {
-                let pair = v8::Array::new(scope, 2);
-                let _ = pair.set_index(scope, 0, tg.into());
-                let _ = pair.set_index(scope, 1, ts.into());
-                def_acc_data(
-                    scope,
-                    worker_proto,
-                    "responseType",
-                    cb_worker_xhr_response_type_get,
-                    Some(cb_worker_xhr_response_type_set),
-                    Some(pair.into()),
-                );
-            }
+            let pair = v8::Array::new(scope, 2);
+            let _ = pair.set_index(scope, 0, tg.into());
+            let _ = pair.set_index(scope, 1, ts.into());
+            def_acc_data(
+                scope,
+                worker_proto,
+                "responseType",
+                cb_worker_xhr_response_type_get,
+                Some(cb_worker_xhr_response_type_set),
+                Some(pair.into()),
+            );
         }
     }
     let pack = v8::Array::new(scope, 2);
@@ -680,12 +674,11 @@ webidl_cb!(fn cb_worker_nested_ctor(scope, global, args, mut rv) -> Option<()> {
             .is_some_and(|n| n != 0);
         if !is_tt_url && !tt_active {
             let wb = worker_base(scope, surf);
-            if !wb.is_empty() {
-                if let Some(uc) = url_ctor {
+            if !wb.is_empty()
+                && let Some(uc) = url_ctor {
                     let resolved = resolve_against_worker(scope, surf, Some(uc), fwd[0]);
                     fwd[0] = v8_str(scope, &resolved).into();
                 }
-            }
         }
     }
     let child_val = reflect_construct(scope, global, orig_worker, &fwd, nt)?;
@@ -697,15 +690,14 @@ webidl_cb!(fn cb_worker_nested_ctor(scope, global, args, mut rv) -> Option<()> {
         });
         let idx = list.length();
         let _ = list.set_index(scope, idx, child_val);
-        if prop_bool(scope, own, "_terminated") || prop_bool(scope, own, "_closed") {
-            if let Some(co) = as_obj(child_val) {
+        if (prop_bool(scope, own, "_terminated") || prop_bool(scope, own, "_closed"))
+            && let Some(co) = as_obj(child_val) {
                 v8::tc_scope!(let tc, scope);
                 let _ = call_method(tc, co, "terminate", &[]);
                 if tc.has_caught() {
                     tc.reset();
                 }
             }
-        }
     }
     rv.set(child_val);
 });
@@ -779,16 +771,16 @@ pub(crate) fn attach_worker_network_wrappers_native(
             wire_wrapped_ctor_proto(scope, wrapped, proto, req_c);
             // Only rewrite `Request.prototype.constructor` in an isolated dedicated
             // worker isolate (never mutate the main Window's shared Request.prototype).
-            if surf.strict_equals(global.into()) {
-                if let Some(proto_o) = as_obj(proto) {
-                    let ck = v8_str(scope, "constructor");
-                    let _ = proto_o.define_own_property(
-                        scope,
-                        ck.into(),
-                        wrapped.into(),
-                        PropertyAttribute::DONT_ENUM,
-                    );
-                }
+            if surf.strict_equals(global.into())
+                && let Some(proto_o) = as_obj(proto)
+            {
+                let ck = v8_str(scope, "constructor");
+                let _ = proto_o.define_own_property(
+                    scope,
+                    ck.into(),
+                    wrapped.into(),
+                    PropertyAttribute::DONT_ENUM,
+                );
             }
         }
         let rk = v8_str(scope, "Request");
@@ -845,18 +837,18 @@ pub(crate) fn attach_worker_network_wrappers_native(
         }
         for c_name in ["CONNECTING", "OPEN", "CLOSING", "CLOSED"] {
             let ck = v8_str(scope, c_name);
-            if ow.has(scope, ck.into()).unwrap_or(false) {
-                if let Some(cv) = get_prop(scope, ow.into(), c_name) {
-                    v8::tc_scope!(let tc, scope);
-                    let _ = wrapped.define_own_property(
-                        tc,
-                        ck.into(),
-                        cv,
-                        PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_DELETE,
-                    );
-                    if tc.has_caught() {
-                        tc.reset();
-                    }
+            if ow.has(scope, ck.into()).unwrap_or(false)
+                && let Some(cv) = get_prop(scope, ow.into(), c_name)
+            {
+                v8::tc_scope!(let tc, scope);
+                let _ = wrapped.define_own_property(
+                    tc,
+                    ck.into(),
+                    cv,
+                    PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_DELETE,
+                );
+                if tc.has_caught() {
+                    tc.reset();
                 }
             }
         }
@@ -898,13 +890,12 @@ fn throw_worker_type_error(
     msg: &str,
 ) {
     let m = v8_str(scope, msg);
-    if let Some(wg) = wg_opt {
-        if let Some(te_ctor) = prop_fn(scope, wg, "TypeError") {
-            if let Some(err) = te_ctor.new_instance(scope, &[m.into()]) {
-                scope.throw_exception(err.into());
-                return;
-            }
-        }
+    if let Some(wg) = wg_opt
+        && let Some(te_ctor) = prop_fn(scope, wg, "TypeError")
+        && let Some(err) = te_ctor.new_instance(scope, &[m.into()])
+    {
+        scope.throw_exception(err.into());
+        return;
     }
     let te = v8::Exception::type_error(scope, m);
     scope.throw_exception(te);
@@ -975,13 +966,12 @@ webidl_cb!(fn cb_bw_ctor_proxy(scope, global, args, mut rv) -> Option<()> {
     };
     match outcome {
         Ok(Some(res)) => {
-            if let Some(inst) = as_obj(res) {
-                if let Some(local_proto) =
+            if let Some(inst) = as_obj(res)
+                && let Some(local_proto) =
                     prop_obj(scope, global, &iface).and_then(|c| get_prop(scope, c, "prototype"))
                 {
                     let _ = inst.set_prototype(scope, local_proto);
                 }
-            }
             rv.set(res);
         }
         Ok(None) => {}
@@ -1084,156 +1074,147 @@ pub(crate) fn localize_bare_worker_xhr_ifaces<'s>(
     // 1. Localize XMLHttpRequestEventTarget prototype accessors onto a worker-owned proto.
     let mut new_xhret_proto: Option<Local<v8::Object>> = None;
     let mut new_xhret_ctor: Option<Local<v8::Function>> = None;
-    if let Some(orig_et_ctor) = prop_fn(scope, wg, "XMLHttpRequestEventTarget") {
-        if let Some(orig_et_proto) =
+    if let Some(orig_et_ctor) = prop_fn(scope, wg, "XMLHttpRequestEventTarget")
+        && let Some(orig_et_proto) =
             get_prop(scope, orig_et_ctor.into(), "prototype").and_then(as_obj)
+    {
+        let parent_proto = orig_et_proto.get_prototype(scope).unwrap_or(obj_proto);
+        if let Some(local_proto) =
+            call_method(scope, obj_ctor, "create", &[parent_proto]).and_then(as_obj)
         {
-            let parent_proto = orig_et_proto.get_prototype(scope).unwrap_or(obj_proto);
-            if let Some(local_proto) =
-                call_method(scope, obj_ctor, "create", &[parent_proto]).and_then(as_obj)
-            {
-                wrap_proto_accessors_in_realm(scope, wg, local_proto, orig_et_proto);
-                let local_ctor = mk_ctor(
-                    scope,
-                    cb_bw_illegal_ctor,
-                    "XMLHttpRequestEventTarget",
-                    0,
-                    wg.into(),
-                );
-                let ck = v8_str(scope, "constructor");
-                let _ = local_proto.define_own_property(
-                    scope,
-                    ck.into(),
-                    local_ctor.into(),
-                    PropertyAttribute::DONT_ENUM,
-                );
-                wire_wrapped_ctor_proto(scope, local_ctor, local_proto.into(), orig_et_ctor);
-                set_prop(scope, wg, "XMLHttpRequestEventTarget", local_ctor.into());
-                new_xhret_proto = Some(local_proto);
-                new_xhret_ctor = Some(local_ctor);
-            }
+            wrap_proto_accessors_in_realm(scope, wg, local_proto, orig_et_proto);
+            let local_ctor = mk_ctor(
+                scope,
+                cb_bw_illegal_ctor,
+                "XMLHttpRequestEventTarget",
+                0,
+                wg.into(),
+            );
+            let ck = v8_str(scope, "constructor");
+            let _ = local_proto.define_own_property(
+                scope,
+                ck.into(),
+                local_ctor.into(),
+                PropertyAttribute::DONT_ENUM,
+            );
+            wire_wrapped_ctor_proto(scope, local_ctor, local_proto.into(), orig_et_ctor);
+            set_prop(scope, wg, "XMLHttpRequestEventTarget", local_ctor.into());
+            new_xhret_proto = Some(local_proto);
+            new_xhret_ctor = Some(local_ctor);
         }
     }
 
     // 1b. Localize XMLHttpRequestUpload so its ctor and prototype inherit from
     // the worker-owned XMLHttpRequestEventTarget.
-    if let (Some(et_proto), Some(et_ctor)) = (new_xhret_proto, new_xhret_ctor) {
-        if let Some(orig_up_ctor) = prop_fn(scope, wg, "XMLHttpRequestUpload") {
-            if let Some(orig_up_proto) =
-                get_prop(scope, orig_up_ctor.into(), "prototype").and_then(as_obj)
-            {
-                if let Some(local_proto) =
-                    call_method(scope, obj_ctor, "create", &[et_proto.into()]).and_then(as_obj)
-                {
-                    wrap_proto_accessors_in_realm(scope, wg, local_proto, orig_up_proto);
-                    let local_ctor = mk_ctor(
-                        scope,
-                        cb_bw_illegal_ctor,
-                        "XMLHttpRequestUpload",
-                        0,
-                        wg.into(),
-                    );
-                    let ck = v8_str(scope, "constructor");
-                    let _ = local_proto.define_own_property(
-                        scope,
-                        ck.into(),
-                        local_ctor.into(),
-                        PropertyAttribute::DONT_ENUM,
-                    );
-                    let pk = v8_str(scope, "prototype");
-                    let _ = local_ctor.define_own_property(
-                        scope,
-                        pk.into(),
-                        local_proto.into(),
-                        PropertyAttribute::READ_ONLY
-                            | PropertyAttribute::DONT_ENUM
-                            | PropertyAttribute::DONT_DELETE,
-                    );
-                    let _ = local_ctor.set_prototype(scope, et_ctor.into());
-                    set_prop(scope, wg, "XMLHttpRequestUpload", local_ctor.into());
-                }
-            }
-        }
+    if let (Some(et_proto), Some(et_ctor)) = (new_xhret_proto, new_xhret_ctor)
+        && let Some(orig_up_ctor) = prop_fn(scope, wg, "XMLHttpRequestUpload")
+        && let Some(orig_up_proto) =
+            get_prop(scope, orig_up_ctor.into(), "prototype").and_then(as_obj)
+        && let Some(local_proto) =
+            call_method(scope, obj_ctor, "create", &[et_proto.into()]).and_then(as_obj)
+    {
+        wrap_proto_accessors_in_realm(scope, wg, local_proto, orig_up_proto);
+        let local_ctor = mk_ctor(
+            scope,
+            cb_bw_illegal_ctor,
+            "XMLHttpRequestUpload",
+            0,
+            wg.into(),
+        );
+        let ck = v8_str(scope, "constructor");
+        let _ = local_proto.define_own_property(
+            scope,
+            ck.into(),
+            local_ctor.into(),
+            PropertyAttribute::DONT_ENUM,
+        );
+        let pk = v8_str(scope, "prototype");
+        let _ = local_ctor.define_own_property(
+            scope,
+            pk.into(),
+            local_proto.into(),
+            PropertyAttribute::READ_ONLY
+                | PropertyAttribute::DONT_ENUM
+                | PropertyAttribute::DONT_DELETE,
+        );
+        let _ = local_ctor.set_prototype(scope, et_ctor.into());
+        set_prop(scope, wg, "XMLHttpRequestUpload", local_ctor.into());
     }
 
     // 2. Localize XMLHttpRequest.prototype (already worker-owned via `install_worker_xhr`).
-    if let Some(xhr_ctor) = prop_obj(scope, wg, "XMLHttpRequest") {
-        if let Some(xhr_proto) = get_prop(scope, xhr_ctor, "prototype").and_then(as_obj) {
-            if let Some(etp) = new_xhret_proto {
-                let _ = xhr_proto.set_prototype(scope, etp.into());
-                if let Some(et_ctor) = prop_obj(scope, wg, "XMLHttpRequestEventTarget") {
-                    let _ = xhr_ctor.set_prototype(scope, et_ctor.into());
-                }
+    if let Some(xhr_ctor) = prop_obj(scope, wg, "XMLHttpRequest")
+        && let Some(xhr_proto) = get_prop(scope, xhr_ctor, "prototype").and_then(as_obj)
+    {
+        if let Some(etp) = new_xhret_proto {
+            let _ = xhr_proto.set_prototype(scope, etp.into());
+            if let Some(et_ctor) = prop_obj(scope, wg, "XMLHttpRequestEventTarget") {
+                let _ = xhr_ctor.set_prototype(scope, et_ctor.into());
             }
-            wrap_proto_accessors_in_realm(scope, wg, xhr_proto, xhr_proto);
         }
+        wrap_proto_accessors_in_realm(scope, wg, xhr_proto, xhr_proto);
     }
 
     // 3. Localize ProgressEvent.prototype accessors.
-    if let Some(orig_pe_ctor) = prop_fn(scope, wg, "ProgressEvent") {
-        if let Some(orig_pe_proto) =
+    if let Some(orig_pe_ctor) = prop_fn(scope, wg, "ProgressEvent")
+        && let Some(orig_pe_proto) =
             get_prop(scope, orig_pe_ctor.into(), "prototype").and_then(as_obj)
+    {
+        let parent_proto = orig_pe_proto.get_prototype(scope).unwrap_or(obj_proto);
+        if let Some(local_proto) =
+            call_method(scope, obj_ctor, "create", &[parent_proto]).and_then(as_obj)
         {
-            let parent_proto = orig_pe_proto.get_prototype(scope).unwrap_or(obj_proto);
-            if let Some(local_proto) =
-                call_method(scope, obj_ctor, "create", &[parent_proto]).and_then(as_obj)
-            {
-                wrap_proto_accessors_in_realm(scope, wg, local_proto, orig_pe_proto);
-                let ppack = v8::Array::new(scope, 3);
-                let _ = ppack.set_index(scope, 0, orig_pe_ctor.into());
-                let pnm = v8_str(scope, "ProgressEvent");
-                let _ = ppack.set_index(scope, 1, pnm.into());
-                let _ = ppack.set_index(scope, 2, wg.into());
-                let local_ctor = mk_ctor(scope, cb_bw_ctor_proxy, "ProgressEvent", 1, ppack.into());
-                let ck = v8_str(scope, "constructor");
-                let _ = local_proto.define_own_property(
-                    scope,
-                    ck.into(),
-                    local_ctor.into(),
-                    PropertyAttribute::DONT_ENUM,
-                );
-                wire_wrapped_ctor_proto(scope, local_ctor, local_proto.into(), orig_pe_ctor);
-                set_prop(scope, wg, "ProgressEvent", local_ctor.into());
-            }
+            wrap_proto_accessors_in_realm(scope, wg, local_proto, orig_pe_proto);
+            let ppack = v8::Array::new(scope, 3);
+            let _ = ppack.set_index(scope, 0, orig_pe_ctor.into());
+            let pnm = v8_str(scope, "ProgressEvent");
+            let _ = ppack.set_index(scope, 1, pnm.into());
+            let _ = ppack.set_index(scope, 2, wg.into());
+            let local_ctor = mk_ctor(scope, cb_bw_ctor_proxy, "ProgressEvent", 1, ppack.into());
+            let ck = v8_str(scope, "constructor");
+            let _ = local_proto.define_own_property(
+                scope,
+                ck.into(),
+                local_ctor.into(),
+                PropertyAttribute::DONT_ENUM,
+            );
+            wire_wrapped_ctor_proto(scope, local_ctor, local_proto.into(), orig_pe_ctor);
+            set_prop(scope, wg, "ProgressEvent", local_ctor.into());
         }
     }
 
     // 4. Localize FormData so its constructor & prototype link to worker intrinsics.
-    if let Some(orig_fd_ctor) = prop_fn(scope, wg, "FormData") {
-        if let Some(orig_fd_proto) =
+    if let Some(orig_fd_ctor) = prop_fn(scope, wg, "FormData")
+        && let Some(orig_fd_proto) =
             get_prop(scope, orig_fd_ctor.into(), "prototype").and_then(as_obj)
-        {
-            if let Some(local_proto) =
-                call_method(scope, obj_ctor, "create", &[obj_proto]).and_then(as_obj)
-            {
-                wrap_proto_accessors_in_realm(scope, wg, local_proto, orig_fd_proto);
-                let fpack = v8::Array::new(scope, 3);
-                let _ = fpack.set_index(scope, 0, orig_fd_ctor.into());
-                let fnm = v8_str(scope, "FormData");
-                let _ = fpack.set_index(scope, 1, fnm.into());
-                let _ = fpack.set_index(scope, 2, wg.into());
-                let local_ctor = mk_ctor(scope, cb_bw_ctor_proxy, "FormData", 0, fpack.into());
-                let ck = v8_str(scope, "constructor");
-                let _ = local_proto.define_own_property(
-                    scope,
-                    ck.into(),
-                    local_ctor.into(),
-                    PropertyAttribute::DONT_ENUM,
-                );
-                let pk = v8_str(scope, "prototype");
-                let _ = local_ctor.define_own_property(
-                    scope,
-                    pk.into(),
-                    local_proto.into(),
-                    PropertyAttribute::READ_ONLY
-                        | PropertyAttribute::DONT_ENUM
-                        | PropertyAttribute::DONT_DELETE,
-                );
-                if let Some(fp) = fn_proto {
-                    let _ = local_ctor.set_prototype(scope, fp);
-                }
-                set_prop(scope, wg, "FormData", local_ctor.into());
-            }
+        && let Some(local_proto) =
+            call_method(scope, obj_ctor, "create", &[obj_proto]).and_then(as_obj)
+    {
+        wrap_proto_accessors_in_realm(scope, wg, local_proto, orig_fd_proto);
+        let fpack = v8::Array::new(scope, 3);
+        let _ = fpack.set_index(scope, 0, orig_fd_ctor.into());
+        let fnm = v8_str(scope, "FormData");
+        let _ = fpack.set_index(scope, 1, fnm.into());
+        let _ = fpack.set_index(scope, 2, wg.into());
+        let local_ctor = mk_ctor(scope, cb_bw_ctor_proxy, "FormData", 0, fpack.into());
+        let ck = v8_str(scope, "constructor");
+        let _ = local_proto.define_own_property(
+            scope,
+            ck.into(),
+            local_ctor.into(),
+            PropertyAttribute::DONT_ENUM,
+        );
+        let pk = v8_str(scope, "prototype");
+        let _ = local_ctor.define_own_property(
+            scope,
+            pk.into(),
+            local_proto.into(),
+            PropertyAttribute::READ_ONLY
+                | PropertyAttribute::DONT_ENUM
+                | PropertyAttribute::DONT_DELETE,
+        );
+        if let Some(fp) = fn_proto {
+            let _ = local_ctor.set_prototype(scope, fp);
         }
+        set_prop(scope, wg, "FormData", local_ctor.into());
     }
 }

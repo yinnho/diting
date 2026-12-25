@@ -174,10 +174,10 @@ pub(crate) fn post_remove_scan_reactions_ex(
         is_elem_known,
     );
     crate::webidl::window::face::sync_face_after_dom_mutation(scope, global, node_w);
-    if (bits & 0x8000) != 0 {
-        if let Some(no) = as_obj(node_w) {
-            super::dom_shims_events::on_details_inserted_subtree(scope, global, no, false);
-        }
+    if (bits & 0x8000) != 0
+        && let Some(no) = as_obj(node_w)
+    {
+        super::dom_shims_events::on_details_inserted_subtree(scope, global, no, false);
     }
 }
 
@@ -344,48 +344,46 @@ pub(crate) fn post_insert_scan_reactions_ex_opts(
     run_details: bool,
 ) {
     if scan_v.is_int32() && scan_v.int32_value(scope) == Some(0) {
-        if has_iframe_docs_fast(scope, global) && in_iframe_doc_root(scope, node_w) {
-            if let Some(no) = as_obj(node_w) {
-                let nid = nid_val(scope, no);
-                let k_f = istr(scope, b"f");
-                let undef: Local<v8::Value> = v8::undefined(scope).into();
-                if let Some(sub) =
-                    super::dom_tokens_life::run_scan_op(scope, global, 3, nid, undef, false, None)
-                        .and_then(as_obj)
+        if has_iframe_docs_fast(scope, global)
+            && in_iframe_doc_root(scope, node_w)
+            && let Some(no) = as_obj(node_w)
+        {
+            let nid = nid_val(scope, no);
+            let k_f = istr(scope, b"f");
+            let undef: Local<v8::Value> = v8::undefined(scope).into();
+            if let Some(sub) =
+                super::dom_tokens_life::run_scan_op(scope, global, 3, nid, undef, false, None)
+                    .and_then(as_obj)
+            {
+                if sub
+                    .get(scope, k_f.into())
+                    .and_then(as_arr)
+                    .is_some_and(|a| a.length() > 0)
                 {
-                    if sub
-                        .get(scope, k_f.into())
-                        .and_then(as_arr)
-                        .is_some_and(|a| a.length() > 0)
-                    {
-                        register_iframes_in_host(scope, global, node_w, sub.into());
-                    }
-                    let sub_bits = scan_bits_of(scope, sub).unwrap_or(0);
-                    if (sub_bits & 0x008) != 0 {
-                        prepare_iframe_inserted_scripts(scope, global, sub);
-                    }
-                    if (sub_bits & 0x030) != 0 {
-                        super::domhit_prep::prepare_inserted_subtree_direct(
-                            scope,
-                            global,
-                            node_w,
-                            sub,
-                            (sub_bits & 0x030) | 0x001,
-                            None,
-                            is_elem_known,
-                        );
-                    }
+                    register_iframes_in_host(scope, global, node_w, sub.into());
                 }
-            }
-        }
-        if ce_ever_fast(scope, global) {
-            if let Some(no) = as_obj(node_w) {
-                if crate::webidl::window::face::is_foreign_doc_connected(scope, global, no) {
-                    crate::webidl::window::face::connect_upgraded_ces_in_foreign_doc(
-                        scope, global, no,
+                let sub_bits = scan_bits_of(scope, sub).unwrap_or(0);
+                if (sub_bits & 0x008) != 0 {
+                    prepare_iframe_inserted_scripts(scope, global, sub);
+                }
+                if (sub_bits & 0x030) != 0 {
+                    super::domhit_prep::prepare_inserted_subtree_direct(
+                        scope,
+                        global,
+                        node_w,
+                        sub,
+                        (sub_bits & 0x030) | 0x001,
+                        None,
+                        is_elem_known,
                     );
                 }
             }
+        }
+        if ce_ever_fast(scope, global)
+            && let Some(no) = as_obj(node_w)
+            && crate::webidl::window::face::is_foreign_doc_connected(scope, global, no)
+        {
+            crate::webidl::window::face::connect_upgraded_ces_in_foreign_doc(scope, global, no);
         }
         crate::webidl::window::face::sync_face_after_dom_mutation(scope, global, node_w);
         return;
@@ -421,37 +419,36 @@ pub(crate) fn post_insert_scan_reactions_ex_opts(
     } else if (bits & 0x001) == 0
         && has_iframe_docs_fast(scope, global)
         && in_iframe_doc_root(scope, node_w)
+        && let Some(no) = as_obj(node_w)
     {
-        if let Some(no) = as_obj(node_w) {
-            let nid = nid_val(scope, no);
-            let k_f = istr(scope, b"f");
-            let undef: Local<v8::Value> = v8::undefined(scope).into();
-            if let Some(sub) =
-                super::dom_tokens_life::run_scan_op(scope, global, 3, nid, undef, false, None)
-                    .and_then(as_obj)
+        let nid = nid_val(scope, no);
+        let k_f = istr(scope, b"f");
+        let undef: Local<v8::Value> = v8::undefined(scope).into();
+        if let Some(sub) =
+            super::dom_tokens_life::run_scan_op(scope, global, 3, nid, undef, false, None)
+                .and_then(as_obj)
+        {
+            if sub
+                .get(scope, k_f.into())
+                .and_then(as_arr)
+                .is_some_and(|a| a.length() > 0)
             {
-                if sub
-                    .get(scope, k_f.into())
-                    .and_then(as_arr)
-                    .is_some_and(|a| a.length() > 0)
-                {
-                    register_iframes_in_host(scope, global, node_w, sub.into());
-                }
-                let sub_bits = scan_bits_of(scope, sub).unwrap_or(0);
-                if (sub_bits & 0x008) != 0 {
-                    prepare_iframe_inserted_scripts(scope, global, sub);
-                }
-                if (sub_bits & 0x030) != 0 {
-                    super::domhit_prep::prepare_inserted_subtree_direct(
-                        scope,
-                        global,
-                        node_w,
-                        sub,
-                        (sub_bits & 0x030) | 0x001,
-                        None,
-                        is_elem_known,
-                    );
-                }
+                register_iframes_in_host(scope, global, node_w, sub.into());
+            }
+            let sub_bits = scan_bits_of(scope, sub).unwrap_or(0);
+            if (sub_bits & 0x008) != 0 {
+                prepare_iframe_inserted_scripts(scope, global, sub);
+            }
+            if (sub_bits & 0x030) != 0 {
+                super::domhit_prep::prepare_inserted_subtree_direct(
+                    scope,
+                    global,
+                    node_w,
+                    sub,
+                    (sub_bits & 0x030) | 0x001,
+                    None,
+                    is_elem_known,
+                );
             }
         }
     }
@@ -471,18 +468,20 @@ pub(crate) fn post_insert_scan_reactions_ex_opts(
         anim_st,
         is_elem_known,
     );
-    if (bits & 0x001) == 0 && (bits & 0x020) == 0 && ce_ever_fast(scope, global) {
-        if let Some(no) = as_obj(node_w) {
-            if crate::webidl::window::face::is_foreign_doc_connected(scope, global, no) {
-                crate::webidl::window::face::connect_upgraded_ces_in_foreign_doc(scope, global, no);
-            }
-        }
+    if (bits & 0x001) == 0
+        && (bits & 0x020) == 0
+        && ce_ever_fast(scope, global)
+        && let Some(no) = as_obj(node_w)
+        && crate::webidl::window::face::is_foreign_doc_connected(scope, global, no)
+    {
+        crate::webidl::window::face::connect_upgraded_ces_in_foreign_doc(scope, global, no);
     }
     crate::webidl::window::face::sync_face_after_dom_mutation(scope, global, node_w);
-    if run_details && (bits & 0x8000) != 0 {
-        if let Some(no) = as_obj(node_w) {
-            super::dom_shims_events::on_details_inserted_subtree(scope, global, no, false);
-        }
+    if run_details
+        && (bits & 0x8000) != 0
+        && let Some(no) = as_obj(node_w)
+    {
+        super::dom_shims_events::on_details_inserted_subtree(scope, global, no, false);
     }
 }
 

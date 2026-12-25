@@ -118,14 +118,12 @@ webidl_cb!(fn cb_body_to_u8(scope, args, mut rv) -> Option<()> {
         rv.set(vec_to_u8_array(scope, &tmp).into());
         return None;
     }
-    if let Some(obj) = as_obj(body) {
-        if let Some(b) = get_prop(scope, obj, "_bytes") {
-            if b.is_uint8_array() {
+    if let Some(obj) = as_obj(body)
+        && let Some(b) = get_prop(scope, obj, "_bytes")
+            && b.is_uint8_array() {
                 rv.set(b);
                 return None;
             }
-        }
-    }
     let s = body.to_rust_string_lossy(scope);
     rv.set(vec_to_u8_array(scope, s.as_bytes()).into());
 });
@@ -169,11 +167,11 @@ webidl_cb!(fn cb_wasm_then_source(scope, global, args, mut rv) -> Option<()> {
         .get_index(scope, 1)
         .unwrap_or_else(|| v8::undefined(scope).into());
     let resp = args.get(0);
-    if let Some(ro) = as_obj(resp) {
-        if get_prop(scope, ro, "arrayBuffer").is_some_and(|v| v.is_function()) {
-            if let Some(ab_p) = call_method(scope, ro, "arrayBuffer", &[]) {
-                if let Some(pctor) = prop_obj(scope, global, "Promise") {
-                    if let Some(p) = call_method(scope, pctor, "resolve", &[ab_p]).and_then(as_obj)
+    if let Some(ro) = as_obj(resp)
+        && get_prop(scope, ro, "arrayBuffer").is_some_and(|v| v.is_function())
+            && let Some(ab_p) = call_method(scope, ro, "arrayBuffer", &[])
+                && let Some(pctor) = prop_obj(scope, global, "Promise")
+                    && let Some(p) = call_method(scope, pctor, "resolve", &[ab_p]).and_then(as_obj)
                     {
                         let cb = mk_fn(scope, cb_wasm_then_ab, "", 1, imports);
                         if let Some(res) = call_method(scope, p, "then", &[cb.into()]) {
@@ -181,20 +179,14 @@ webidl_cb!(fn cb_wasm_then_source(scope, global, args, mut rv) -> Option<()> {
                             return None;
                         }
                     }
-                }
-            }
-        }
-    }
     let wa = prop_obj(scope, global, "WebAssembly")?;
     if let Some(native) = read_arr(scope, global, slot)
         .and_then(|a| a.get_index(scope, 0))
         .and_then(as_fn)
-    {
-        if let Some(res) = native.call(scope, wa.into(), &[resp, imports]) {
+        && let Some(res) = native.call(scope, wa.into(), &[resp, imports]) {
             rv.set(res);
             return None;
         }
-    }
     rv_opt(&mut rv, call_method(scope, wa, "instantiate", &[resp, imports]));
 });
 
@@ -453,8 +445,8 @@ webidl_cb!(fn cb_record_fetch_timing(scope, global, args) -> Option<()> {
     let headers = parsed
         .and_then(|p| get_prop(scope, p, "headers"))
         .and_then(as_obj);
-    if let Some(h) = headers {
-        if let Some(ct) = get_prop(scope, h, "content-type")
+    if let Some(h) = headers
+        && let Some(ct) = get_prop(scope, h, "content-type")
             .filter(|v| v.boolean_value(scope))
             .or_else(|| get_prop(scope, h, "Content-Type").filter(|v| v.boolean_value(scope)))
         {
@@ -462,7 +454,6 @@ webidl_cb!(fn cb_record_fetch_timing(scope, global, args) -> Option<()> {
             let first = cts.split(';').next().unwrap_or("").trim();
             set_prop_str(scope, o, "contentType", first);
         }
-    }
 
     let mut body_size = 0usize;
     if let Some(p) = parsed {
@@ -486,8 +477,8 @@ webidl_cb!(fn cb_record_fetch_timing(scope, global, args) -> Option<()> {
     let mut xfer = 0usize;
     if body_size > 0 {
         let mut hb = 0usize;
-        if let Some(h) = headers {
-            if let Some(names) =
+        if let Some(h) = headers
+            && let Some(names) =
                 h.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
             {
                 for i in 0..names.length() {
@@ -501,7 +492,6 @@ webidl_cb!(fn cb_record_fetch_timing(scope, global, args) -> Option<()> {
                     }
                 }
             }
-        }
         xfer = body_size + hb;
     }
     let bsv = v8::Number::new(scope, body_size as f64);
@@ -510,17 +500,15 @@ webidl_cb!(fn cb_record_fetch_timing(scope, global, args) -> Option<()> {
     set_prop(scope, o, "decodedBodySize", bsv.into());
     set_prop(scope, o, "transferSize", xv.into());
 
-    if let Some(op) = opts {
-        if let Some(names) = op.get_own_property_names(scope, v8::GetPropertyNamesArgs::default()) {
+    if let Some(op) = opts
+        && let Some(names) = op.get_own_property_names(scope, v8::GetPropertyNamesArgs::default()) {
             for i in 0..names.length() {
-                if let Some(k) = names.get_index(scope, i) {
-                    if let Some(v) = op.get(scope, k) {
+                if let Some(k) = names.get_index(scope, i)
+                    && let Some(v) = op.get(scope, k) {
                         o.set(scope, k, v);
                     }
-                }
             }
         }
-    }
     let _ = call_method(scope, perf, "_recordResource", &[o.into()]);
 });
 
@@ -777,68 +765,68 @@ pub(crate) fn serialize_formdata_multipart(
     base_boundary: &str,
 ) -> (Vec<u8>, String) {
     let mut parts: Vec<MultipartPart> = Vec::new();
-    if let Some(fd_obj) = as_obj(fd_val) {
-        if let Some(it) = call_method(scope, fd_obj, "entries", &[]).and_then(as_obj) {
-            const MAX_MP_PARTS: usize = 65_536;
-            const MAX_MP_BYTES: usize = 128 * 1024 * 1024;
-            let mut mp_bytes = 0usize;
-            while let Some(step) = call_method(scope, it, "next", &[]).and_then(as_obj) {
-                if parts.len() >= MAX_MP_PARTS
-                    || mp_bytes > MAX_MP_BYTES
-                    || ((parts.len() & 0x3ff) == 0 && scope.is_execution_terminating())
-                {
-                    break;
-                }
-                if prop_bool(scope, step, "done") {
-                    break;
-                }
-                let Some(pair) = prop_arr(scope, step, "value") else {
-                    continue;
-                };
-                let raw_k = idx_str_lossy(scope, pair, 0).unwrap_or_default();
-                let norm_k = normalize_multipart_newlines(&raw_k);
-                let escaped_name = escape_multipart_name(norm_k.as_bytes());
-                let v = pair
-                    .get_index(scope, 1)
-                    .unwrap_or_else(|| v8::undefined(scope).into());
-                let blob_pair = as_obj(v).and_then(|vo| {
-                    let bb = get_prop(scope, vo, "_bytes")
-                        .filter(|b| b.is_uint8_array())
-                        .map(|b| read_bytes_from_val(scope, b))?;
-                    Some((vo, bb))
+    if let Some(fd_obj) = as_obj(fd_val)
+        && let Some(it) = call_method(scope, fd_obj, "entries", &[]).and_then(as_obj)
+    {
+        const MAX_MP_PARTS: usize = 65_536;
+        const MAX_MP_BYTES: usize = 128 * 1024 * 1024;
+        let mut mp_bytes = 0usize;
+        while let Some(step) = call_method(scope, it, "next", &[]).and_then(as_obj) {
+            if parts.len() >= MAX_MP_PARTS
+                || mp_bytes > MAX_MP_BYTES
+                || ((parts.len() & 0x3ff) == 0 && scope.is_execution_terminating())
+            {
+                break;
+            }
+            if prop_bool(scope, step, "done") {
+                break;
+            }
+            let Some(pair) = prop_arr(scope, step, "value") else {
+                continue;
+            };
+            let raw_k = idx_str_lossy(scope, pair, 0).unwrap_or_default();
+            let norm_k = normalize_multipart_newlines(&raw_k);
+            let escaped_name = escape_multipart_name(norm_k.as_bytes());
+            let v = pair
+                .get_index(scope, 1)
+                .unwrap_or_else(|| v8::undefined(scope).into());
+            let blob_pair = as_obj(v).and_then(|vo| {
+                let bb = get_prop(scope, vo, "_bytes")
+                    .filter(|b| b.is_uint8_array())
+                    .map(|b| read_bytes_from_val(scope, b))?;
+                Some((vo, bb))
+            });
+            if let Some((vo, bb)) = blob_pair {
+                // Per HTML multipart serialization, filenames are escaped
+                // without normalizing bare \n or \r to \r\n first.
+                let fname = get_prop(scope, vo, "name")
+                    .filter(|x| !x.is_null_or_undefined())
+                    .map(|x| x.to_rust_string_lossy(scope))
+                    .unwrap_or_else(|| "blob".to_string());
+                let escaped_filename = escape_multipart_name(fname.as_bytes());
+                let ftype = get_prop(scope, vo, "type")
+                    .filter(|x| x.boolean_value(scope))
+                    .map(|x| x.to_rust_string_lossy(scope))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "application/octet-stream".to_string());
+                mp_bytes = mp_bytes.saturating_add(bb.len());
+                parts.push(MultipartPart {
+                    escaped_name,
+                    value: MultipartPartVal::Blob {
+                        escaped_filename,
+                        content_type: ftype,
+                        bytes: bb,
+                    },
                 });
-                if let Some((vo, bb)) = blob_pair {
-                    // Per HTML multipart serialization, filenames are escaped
-                    // without normalizing bare \n or \r to \r\n first.
-                    let fname = get_prop(scope, vo, "name")
-                        .filter(|x| !x.is_null_or_undefined())
-                        .map(|x| x.to_rust_string_lossy(scope))
-                        .unwrap_or_else(|| "blob".to_string());
-                    let escaped_filename = escape_multipart_name(fname.as_bytes());
-                    let ftype = get_prop(scope, vo, "type")
-                        .filter(|x| x.boolean_value(scope))
-                        .map(|x| x.to_rust_string_lossy(scope))
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "application/octet-stream".to_string());
-                    mp_bytes = mp_bytes.saturating_add(bb.len());
-                    parts.push(MultipartPart {
-                        escaped_name,
-                        value: MultipartPartVal::Blob {
-                            escaped_filename,
-                            content_type: ftype,
-                            bytes: bb,
-                        },
-                    });
-                } else {
-                    let vs = v.to_rust_string_lossy(scope);
-                    let norm_v = normalize_multipart_newlines(&vs);
-                    let tb = norm_v.into_bytes();
-                    mp_bytes = mp_bytes.saturating_add(tb.len());
-                    parts.push(MultipartPart {
-                        escaped_name,
-                        value: MultipartPartVal::Text(tb),
-                    });
-                }
+            } else {
+                let vs = v.to_rust_string_lossy(scope);
+                let norm_v = normalize_multipart_newlines(&vs);
+                let tb = norm_v.into_bytes();
+                mp_bytes = mp_bytes.saturating_add(tb.len());
+                parts.push(MultipartPart {
+                    escaped_name,
+                    value: MultipartPartVal::Text(tb),
+                });
             }
         }
     }

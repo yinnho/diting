@@ -95,10 +95,8 @@ pub fn build_browser_with_jar(
     if let Some(fp) = tls_fingerprint {
         builder = builder.tls_fingerprint(fp);
     }
-    if use_proxy {
-        if let Some(proxy) = crate::config::proxy_from_env() {
-            builder = builder.proxy(&proxy);
-        }
+    if use_proxy && let Some(proxy) = crate::config::proxy_from_env() {
+        builder = builder.proxy(&proxy);
     }
     Ok(builder.build()?)
 }
@@ -129,10 +127,8 @@ pub fn build_browser_for_account(
     if let Some(fp) = tls_fingerprint {
         builder = builder.tls_fingerprint(fp);
     }
-    if use_proxy {
-        if let Some(proxy) = crate::config::proxy_from_env() {
-            builder = builder.proxy(&proxy);
-        }
+    if use_proxy && let Some(proxy) = crate::config::proxy_from_env() {
+        builder = builder.proxy(&proxy);
     }
     Ok(builder.build()?)
 }
@@ -163,10 +159,8 @@ pub fn build_browser_for_context(
         if let Some(bypass) = proxy_bypass_list.filter(|s| !s.trim().is_empty()) {
             builder = builder.proxy_bypass_list(bypass);
         }
-    } else if use_proxy {
-        if let Some(proxy) = crate::config::proxy_from_env() {
-            builder = builder.proxy(&proxy);
-        }
+    } else if use_proxy && let Some(proxy) = crate::config::proxy_from_env() {
+        builder = builder.proxy(&proxy);
     }
     Ok(builder.build()?)
 }
@@ -469,7 +463,7 @@ where
                 other => {
                     return Err(serde::de::Error::custom(format!(
                         "cookie entries must be strings or objects, got: {other}"
-                    )))
+                    )));
                 }
             };
             Ok(full)

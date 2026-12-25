@@ -106,12 +106,11 @@ fn resolve_url_str(
 }
 
 fn current_url_str(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> String {
-    if let Some(vu) = get_prop(scope, global, "__virtualUrl") {
-        if vu.boolean_value(scope) {
-            if let Some(s) = vu.to_string(scope) {
-                return s.to_rust_string_lossy(scope);
-            }
-        }
+    if let Some(vu) = get_prop(scope, global, "__virtualUrl")
+        && vu.boolean_value(scope)
+        && let Some(s) = vu.to_string(scope)
+    {
+        return s.to_rust_string_lossy(scope);
     }
     crate::document::document_url(scope)
         .filter(|s| !s.is_empty())
@@ -130,10 +129,10 @@ fn loc_parts_url<'s>(
             .filter(|v| v.is_string())
             .and_then(|v| v.to_string(scope))
             .map(|s| s.to_rust_string_lossy(scope));
-        if prev_k.as_deref() == Some(href.as_str()) {
-            if let Some(u) = get_prop(scope, m, "u") {
-                return u;
-            }
+        if prev_k.as_deref() == Some(href.as_str())
+            && let Some(u) = get_prop(scope, m, "u")
+        {
+            return u;
         }
         let parsed: Local<'s, v8::Value> = {
             v8::tc_scope!(let tc, scope);
@@ -168,17 +167,17 @@ fn loc_navigate_op(
     };
     let r_v = v8_str(scope, &resolved);
     set_prop(scope, global, "__virtualUrl", r_v.into());
-    if let Some(ops_v) = get_prop(scope, global, "_OPS") {
-        if let Some(ops) = as_obj(ops_v) {
-            let get_s = v8_str(scope, "GET");
-            let empty_s = v8_str(scope, "");
-            let _ = call_method(
-                scope,
-                ops,
-                "op_navigate",
-                &[r_v.into(), get_s.into(), empty_s.into()],
-            );
-        }
+    if let Some(ops_v) = get_prop(scope, global, "_OPS")
+        && let Some(ops) = as_obj(ops_v)
+    {
+        let get_s = v8_str(scope, "GET");
+        let empty_s = v8_str(scope, "");
+        let _ = call_method(
+            scope,
+            ops,
+            "op_navigate",
+            &[r_v.into(), get_s.into(), empty_s.into()],
+        );
     }
 }
 
@@ -223,12 +222,11 @@ webidl_cb!(fn cb_loc_part_get(scope, global, args, mut rv) {
         return;
     };
     let u = loc_parts_url(scope, global, memo_slot);
-    if let Some(u_obj) = as_obj(u) {
-        if let Some(v) = get_prop(scope, u_obj, prop) {
+    if let Some(u_obj) = as_obj(u)
+        && let Some(v) = get_prop(scope, u_obj, prop) {
             rv.set(v);
             return;
         }
-    }
     rv.set(v8_str(scope, fallback).into());
 });
 
@@ -361,10 +359,10 @@ fn call_console_error(
     arg: Local<'_, v8::Value>,
 ) {
     v8::tc_scope!(let tc, scope);
-    if let Some(c_v) = get_prop(tc, global, "console") {
-        if let Some(c_obj) = as_obj(c_v) {
-            let _ = call_method(tc, c_obj, "error", &[arg]);
-        }
+    if let Some(c_v) = get_prop(tc, global, "console")
+        && let Some(c_obj) = as_obj(c_v)
+    {
+        let _ = call_method(tc, c_obj, "error", &[arg]);
     }
     if tc.has_caught() {
         tc.reset();
@@ -433,8 +431,8 @@ webidl_cb!(fn cb_report_uncaught(scope, global, args) {
             _ => get_prop(tc, global, "onerror"),
         }
     };
-    if let Some(oe) = onerr_v {
-        if let Some(oe_fn) = as_fn(oe) {
+    if let Some(oe) = onerr_v
+        && let Some(oe_fn) = as_fn(oe) {
             v8::tc_scope!(let tc2, tc);
             let m_v = v8_str(tc2, &message);
             let s_v = v8_str(tc2, &source);
@@ -455,13 +453,12 @@ webidl_cb!(fn cb_report_uncaught(scope, global, args) {
                 tc2.reset();
             }
         }
-    }
 
     // 2. ErrorEvent('error', ...)
     {
         v8::tc_scope!(let tc2, tc);
-        if let Some(ee_ctor_v) = get_prop(tc2, global, "ErrorEvent") {
-            if let Some(ee_ctor) = as_fn(ee_ctor_v) {
+        if let Some(ee_ctor_v) = get_prop(tc2, global, "ErrorEvent")
+            && let Some(ee_ctor) = as_fn(ee_ctor_v) {
                 let ev_name = v8_str(tc2, "error");
                 let init = v8::Object::new(tc2);
                 let m_v = v8_str(tc2, &message);
@@ -482,7 +479,6 @@ webidl_cb!(fn cb_report_uncaught(scope, global, args) {
                     let _ = call_method(tc2, global, "dispatchEvent", &[ev.into()]);
                 }
             }
-        }
         if tc2.has_caught() {
             tc2.reset();
         }
@@ -536,16 +532,14 @@ webidl_cb!(fn cb_report_uncaught(scope, global, args) {
         set_prop_str(tc2, payload, "method", "Runtime.exceptionThrown");
         set_prop(tc2, payload, "params", params.into());
 
-        if let Some(js) = json_stringify(tc2, global, payload.into()) {
-            if let Some(ops_v) = get_prop(tc2, global, "_OPS") {
-                if let Some(ops) = as_obj(ops_v) {
+        if let Some(js) = json_stringify(tc2, global, payload.into())
+            && let Some(ops_v) = get_prop(tc2, global, "_OPS")
+                && let Some(ops) = as_obj(ops_v) {
                     let lvl = v8_str(tc2, "debug");
                     let body = format!("\x00__diting_cdp_ev__:{js}");
                     let body_v = v8_str(tc2, &body);
                     let _ = call_method(tc2, ops, "op_console_msg", &[lvl.into(), body_v.into()]);
                 }
-            }
-        }
         if tc2.has_caught() {
             tc2.reset();
         }
@@ -655,14 +649,13 @@ webidl_cb!(fn cb_report_uncaught_error(scope, global, args) {
     };
     let mut line: i32 = line_arg;
     let mut col: i32 = col_arg;
-    if source.is_empty() || line == 0 || col == 0 {
-        if let Some(stack) = err_obj
+    if (source.is_empty() || line == 0 || col == 0)
+        && let Some(stack) = err_obj
             .and_then(|o| get_prop(scope, o, "stack"))
             .filter(|v| v.boolean_value(scope))
             .and_then(|v| v.to_string(scope))
             .map(|s| s.to_rust_string_lossy(scope))
-        {
-            if let Some((u, l, c)) = parse_first_stack_frame(&stack) {
+            && let Some((u, l, c)) = parse_first_stack_frame(&stack) {
                 if source.is_empty() {
                     source = u;
                 }
@@ -673,8 +666,6 @@ webidl_cb!(fn cb_report_uncaught_error(scope, global, args) {
                     col = c;
                 }
             }
-        }
-    }
     let m_v = v8_str(scope, &message);
     let s_v = v8_str(scope, &source);
     let l_v = v8::Integer::new(scope, line);

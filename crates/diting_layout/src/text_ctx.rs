@@ -197,11 +197,11 @@ fn resolve_upward(
             }
             // Any `vertical-align: sub|super` seen on a strict descendant
             // resolves against the nearest ancestor carrying `font_size`.
-            if pending_sub_super_mult != 0.0 {
-                if let Some(fs) = s.font_size {
-                    valign_shift += pending_sub_super_mult * fs;
-                    pending_sub_super_mult = 0.0;
-                }
+            if pending_sub_super_mult != 0.0
+                && let Some(fs) = s.font_size
+            {
+                valign_shift += pending_sub_super_mult * fs;
+                pending_sub_super_mult = 0.0;
             }
             if font_size.is_none() {
                 font_size = s.font_size;

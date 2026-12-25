@@ -197,8 +197,8 @@ webidl_cb!(fn cb_te_encode(scope, global, args, mut rv) -> Option<()> {
     let units = if args.length() == 0 || args.get(0).is_undefined() {
         Vec::new()
     } else {
-        let u = read_u16_units(scope, args.get(0))?;
-        u
+
+        read_u16_units(scope, args.get(0))?
     };
     let bytes = encode_utf8_from_utf16(&units);
     rv.set(vec_to_u8_array(scope, &bytes).into());
@@ -528,13 +528,11 @@ webidl_cb!(fn cb_tes_transformer(scope, args) -> Option<()> {
     let pend_box = idx_arr(scope, ctx, 2)?;
     if is_flush {
         let ctrl = as_obj(args.get(0))?;
-        if let Some(pv) = pend_box.get_index(scope, 0) {
-            if pv.boolean_value(scope) {
-                if let Some(encoded) = call_method(scope, enc, "encode", &[pv]) {
+        if let Some(pv) = pend_box.get_index(scope, 0)
+            && pv.boolean_value(scope)
+                && let Some(encoded) = call_method(scope, enc, "encode", &[pv]) {
                     let _ = call_method(scope, ctrl, "enqueue", &[encoded]);
                 }
-            }
-        }
         return None;
     }
     let ctrl = as_obj(args.get(1))?;
@@ -547,13 +545,12 @@ webidl_cb!(fn cb_tes_transformer(scope, args) -> Option<()> {
     units.extend_from_slice(&chunk_units);
     let emp = v8_str(scope, "");
     pend_box.set_index(scope, 0, emp.into());
-    if let Some(&last) = units.last() {
-        if (0xD800..0xDC00).contains(&last) {
+    if let Some(&last) = units.last()
+        && (0xD800..0xDC00).contains(&last) {
             let p_str = u16_to_v8_str(scope, &[last]);
             pend_box.set_index(scope, 0, p_str.into());
             units.pop();
         }
-    }
     if !units.is_empty() {
         let s = u16_to_v8_str(scope, &units);
         if let Some(encoded) = call_method(scope, enc, "encode", &[s.into()]) {
@@ -625,20 +622,18 @@ webidl_cb!(fn cb_tds_transformer(scope, args) -> Option<()> {
     let dec = idx_obj(scope, ctx, 1)?;
     if is_flush {
         let ctrl = as_obj(args.get(0))?;
-        if let Some(out) = call_method(scope, dec, "decode", &[]) {
-            if out.boolean_value(scope) {
+        if let Some(out) = call_method(scope, dec, "decode", &[])
+            && out.boolean_value(scope) {
                 let _ = call_method(scope, ctrl, "enqueue", &[out]);
             }
-        }
     } else {
         let ctrl = as_obj(args.get(1))?;
         let opts = v8::Object::new(scope);
         set_prop_bool(scope, opts, "stream", true);
-        if let Some(out) = call_method(scope, dec, "decode", &[args.get(0), opts.into()]) {
-            if out.boolean_value(scope) {
+        if let Some(out) = call_method(scope, dec, "decode", &[args.get(0), opts.into()])
+            && out.boolean_value(scope) {
                 let _ = call_method(scope, ctrl, "enqueue", &[out]);
             }
-        }
     }
 });
 

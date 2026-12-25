@@ -10,14 +10,14 @@ use crate::webidl::core::v8_util::{
 use v8::Local;
 
 use super::htmlelem_core::{
-    build_elem_sub_ctor, cb_anchor_part_get, cb_anchor_part_set, cb_elem_sheet_get,
+    ANCHOR_PARTS, build_elem_sub_ctor, cb_anchor_part_get, cb_anchor_part_set, cb_elem_sheet_get,
     cb_html_interface_fn, cb_html_sub_ctor, cb_htmlelement_ctor, cb_img_src_set, cb_media_src_set,
     cb_resolved_href_get, cb_resolved_src_get, cb_script_src_set, cb_simple_attr_set,
-    def_own_hidden, html_interface_impl, ANCHOR_PARTS,
+    def_own_hidden, html_interface_impl,
 };
 use crate::webidl::crypto::crypto_keys::{set_bool, set_str};
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{alloc_patch_slot, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, alloc_patch_slot};
 use crate::webidl::svg::svg_values::{svg_dacc, svg_dmth, svg_proto, svg_throw_type};
 
 /// HTML §4.12.3: appropriate template contents owner document.
@@ -38,24 +38,23 @@ pub(crate) fn appropriate_template_owner_doc<'s>(
     {
         return inert;
     }
-    if let Some(doc_ctor) = prop_fn(scope, global, "Document") {
-        if let Some(inert) = doc_ctor.new_instance(scope, &[]) {
-            let src_ct =
-                prop_str(scope, doc, "contentType").unwrap_or_else(|| "text/html".to_string());
-            let ct_s = if src_ct.is_empty() {
-                "text/html"
-            } else {
-                src_ct.as_str()
-            };
-            let ct = v8_str(scope, ct_s);
-            let bt = v8::Boolean::new(scope, true);
-            def_own_hidden(scope, inert, "_contentType", ct.into());
-            def_own_hidden(scope, inert, "_isInertTemplateDoc", bt.into());
-            def_own_hidden(scope, inert, "_templateParentDoc", doc.into());
-            def_own_hidden(scope, doc, "_inertTemplateDoc", inert.into());
-            crate::webidl::dom::domcore_node_tree::mark_foreign_doc_active(scope, global);
-            return inert;
-        }
+    if let Some(doc_ctor) = prop_fn(scope, global, "Document")
+        && let Some(inert) = doc_ctor.new_instance(scope, &[])
+    {
+        let src_ct = prop_str(scope, doc, "contentType").unwrap_or_else(|| "text/html".to_string());
+        let ct_s = if src_ct.is_empty() {
+            "text/html"
+        } else {
+            src_ct.as_str()
+        };
+        let ct = v8_str(scope, ct_s);
+        let bt = v8::Boolean::new(scope, true);
+        def_own_hidden(scope, inert, "_contentType", ct.into());
+        def_own_hidden(scope, inert, "_isInertTemplateDoc", bt.into());
+        def_own_hidden(scope, inert, "_templateParentDoc", doc.into());
+        def_own_hidden(scope, doc, "_inertTemplateDoc", inert.into());
+        crate::webidl::dom::domcore_node_tree::mark_foreign_doc_active(scope, global);
+        return inert;
     }
     doc
 }
@@ -110,15 +109,14 @@ webidl_cb!(pub(crate) fn cb_template_content_get(scope, args, mut rv) -> Option<
         rv.set(tc);
         return None;
     }
-    if let Some(doc) = prop_obj(scope, global, "document") {
-        if let Some(frag) = call_method(scope, doc, "createDocumentFragment", &[]) {
+    if let Some(doc) = prop_obj(scope, global, "document")
+        && let Some(frag) = call_method(scope, doc, "createDocumentFragment", &[]) {
             if let Some(fo) = as_obj(frag) {
                 assign_template_content_owner(scope, global, this, fo);
             }
             def_own_hidden(scope, this, "_templateContent", frag);
             rv.set(frag);
         }
-    }
 });
 
 fn slot_walk<'s>(
@@ -155,21 +153,19 @@ fn slot_walk_depth<'s>(
     if let Some(ids) = raw {
         if !ids.is_empty() {
             kid_nids.extend(ids.into_iter().take(100_000));
-        } else if flatten {
-            if let Some(cn) = prop_obj(scope, el, "childNodes") {
-                const MAX_SLOT_FALLBACK_KIDS: u32 = 100_000;
-                let len = prop_u32(scope, cn, "length")
-                    .unwrap_or(0)
-                    .min(MAX_SLOT_FALLBACK_KIDS);
-                for i in 0..len {
-                    if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
-                        break;
-                    }
-                    if let Some(co) = idx_obj(scope, cn, i) {
-                        if let Some(kn) = crate::dom_wrapper::dom_node_nid(scope, co) {
-                            kid_nids.push(kn);
-                        }
-                    }
+        } else if flatten && let Some(cn) = prop_obj(scope, el, "childNodes") {
+            const MAX_SLOT_FALLBACK_KIDS: u32 = 100_000;
+            let len = prop_u32(scope, cn, "length")
+                .unwrap_or(0)
+                .min(MAX_SLOT_FALLBACK_KIDS);
+            for i in 0..len {
+                if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+                    break;
+                }
+                if let Some(co) = idx_obj(scope, cn, i)
+                    && let Some(kn) = crate::dom_wrapper::dom_node_nid(scope, co)
+                {
+                    kid_nids.push(kn);
                 }
             }
         }
@@ -257,11 +253,10 @@ webidl_cb!(pub(crate) fn cb_slot_assigned_elements(scope, args, mut rv) -> Optio
     let nodes = call_method(scope, args.this(), "assignedNodes", &[args.get(0)]).and_then(as_arr)?;
     let mut els = Vec::new();
     for i in 0..nodes.length() {
-        if let Some(no) = idx_obj(scope, nodes, i) {
-            if prop_i32(scope, no, "nodeType") == Some(1) {
+        if let Some(no) = idx_obj(scope, nodes, i)
+            && prop_i32(scope, no, "nodeType") == Some(1) {
                 els.push(no);
             }
-        }
     }
     let arr = v8::Array::new(scope, els.len() as i32);
     for (i, e) in els.into_iter().enumerate() {
@@ -278,11 +273,10 @@ webidl_cb!(pub(crate) fn cb_text_content_get(scope, args, mut rv) {
             for i in 0..len {
                 if let Some(ch) = idx_obj(scope, cn, i) {
                     let nt = prop_i32(scope, ch, "nodeType").unwrap_or(0);
-                    if nt == 3 || nt == 4 {
-                        if let Some(d) = get_prop(scope, ch, "data").filter(|v| v.is_string()) {
+                    if (nt == 3 || nt == 4)
+                        && let Some(d) = get_prop(scope, ch, "data").filter(|v| v.is_string()) {
                             out.push_str(&d.to_rust_string_lossy(scope));
                         }
-                    }
                 }
             }
         }

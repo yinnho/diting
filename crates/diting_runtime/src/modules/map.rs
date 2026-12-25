@@ -380,10 +380,9 @@ impl ModuleMap {
                 if let Some(&dep_id) = data
                     .by_name
                     .get(&(req.resolved.to_string(), req.module_type))
+                    && !visited.contains(&dep_id)
                 {
-                    if !visited.contains(&dep_id) {
-                        stack.push(dep_id);
-                    }
+                    stack.push(dep_id);
                 }
             }
         }
@@ -876,10 +875,9 @@ fn initialize_import_meta_object_callback_inner(
     v8::callback_scope!(unsafe scope, context);
     if let Some(init_meta) =
         crate::hooks::runtime_hooks().and_then(|h| h.try_init_worker_import_meta)
+        && init_meta(scope, context, module, meta)
     {
-        if init_meta(scope, context, module, meta) {
-            return;
-        }
+        return;
     }
     let Some(module_map) = module_map_from_context(context, scope) else {
         return;
@@ -915,10 +913,9 @@ fn initialize_import_meta_object_callback_inner(
         .length(1)
         .constructor_behavior(v8::ConstructorBehavior::Throw)
         .build(scope)
+        && let Some(fn_name) = v8::String::new(scope, "resolve")
     {
-        if let Some(fn_name) = v8::String::new(scope, "resolve") {
-            resolve_fn.set_name(fn_name);
-            meta.create_data_property(scope, fn_name.into(), resolve_fn.into());
-        }
+        resolve_fn.set_name(fn_name);
+        meta.create_data_property(scope, fn_name.into(), resolve_fn.into());
     }
 }

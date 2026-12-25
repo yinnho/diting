@@ -3,7 +3,7 @@
 //! Records hits when observed document, subresource, or script-initiated
 //! requests match armed URL / status / optional body substring rules.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const MAX_HITS: usize = 256;
 
@@ -61,15 +61,15 @@ impl NetWatchRule {
     }
 
     fn status_and_body_match(&self, status: u16, body: Option<&[u8]>) -> bool {
-        if let Some(min) = self.status_min {
-            if status < min {
-                return false;
-            }
+        if let Some(min) = self.status_min
+            && status < min
+        {
+            return false;
         }
-        if let Some(max) = self.status_max {
-            if status > max {
-                return false;
-            }
+        if let Some(max) = self.status_max
+            && status > max
+        {
+            return false;
         }
         if let Some(ref needle) = self.body_contains {
             let Some(bytes) = body else {

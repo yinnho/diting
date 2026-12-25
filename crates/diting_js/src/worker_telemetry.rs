@@ -130,11 +130,10 @@ impl WorkerTelemetryInner {
             || (self.response_body_bytes > MAX_WORKER_RESPONSE_BODY_BYTES
                 && self.response_body_order.len() > 1)
         {
-            if let Some(old) = self.response_body_order.pop_front() {
-                if let Some(rem) = self.response_bodies.remove(&old) {
-                    self.response_body_bytes =
-                        self.response_body_bytes.saturating_sub(rem.body.len());
-                }
+            if let Some(old) = self.response_body_order.pop_front()
+                && let Some(rem) = self.response_bodies.remove(&old)
+            {
+                self.response_body_bytes = self.response_body_bytes.saturating_sub(rem.body.len());
             }
         }
     }
@@ -221,10 +220,10 @@ pub(crate) static LIVE_SUPERVISORS: Mutex<Vec<std::sync::Weak<JsWorkerSupervisor
     Mutex::new(Vec::new());
 
 pub(crate) fn record_harvested_worker_profile(p_json: String) {
-    if let Ok(mut h) = HARVESTED_WORKER_PROFILES.lock() {
-        if h.len() < MAX_HARVESTED_PROFILES {
-            h.push(p_json);
-        }
+    if let Ok(mut h) = HARVESTED_WORKER_PROFILES.lock()
+        && h.len() < MAX_HARVESTED_PROFILES
+    {
+        h.push(p_json);
     }
 }
 

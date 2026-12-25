@@ -4,8 +4,8 @@
 //! `workflow.rs`; this module turns the already-measured scene into markup.
 
 use super::super::grid::{
-    open_svg, push_edge_label, push_edge_path, push_node_box, push_node_legend_swatch, NodeStyle,
-    PlacedEdge, KIND_LEGEND_CATALOG,
+    KIND_LEGEND_CATALOG, NodeStyle, PlacedEdge, open_svg, push_edge_label, push_edge_path,
+    push_node_box, push_node_legend_swatch,
 };
 use super::super::svgutil::esc;
 use super::super::theme::variant_style_with;

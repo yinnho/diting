@@ -3,11 +3,11 @@
 
 use std::collections::HashMap;
 
-use diting_runtime::op_glue::{
-    v8_set_bool, v8_set_f64, v8_set_str, v8_set_u32, v8_set_val, v8_str_array, v8_str_map_obj,
-    EncodeError, FromV8Arg, ToV8Object,
-};
 use diting_runtime::AsyncV8Value;
+use diting_runtime::op_glue::{
+    EncodeError, FromV8Arg, ToV8Object, v8_set_bool, v8_set_f64, v8_set_str, v8_set_u32,
+    v8_set_val, v8_str_array, v8_str_map_obj,
+};
 
 const MAX_SW_HEADERS_JSON_BYTES: usize = 256 * 1024;
 const MAX_SW_HEADERS: usize = 256;
@@ -69,34 +69,34 @@ fn decode_headers_obj(
         };
         let ks = k.to_rust_string_lossy(scope);
         if ks.eq_ignore_ascii_case("__diting_sw_status") {
-            if let Some(n) = v.number_value(scope) {
-                if n.is_finite() && (0.0..=65535.0).contains(&n) {
-                    out.sw_status = Some(n as u16);
-                }
+            if let Some(n) = v.number_value(scope)
+                && n.is_finite()
+                && (0.0..=65535.0).contains(&n)
+            {
+                out.sw_status = Some(n as u16);
             }
             continue;
         }
         if ks.eq_ignore_ascii_case("__diting_sw_headers") {
-            if let Ok(ho) = v8::Local::<v8::Object>::try_from(v) {
-                if let Some(hkeys) =
+            if let Ok(ho) = v8::Local::<v8::Object>::try_from(v)
+                && let Some(hkeys) =
                     ho.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
-                {
-                    let hlen = (hkeys.length() as usize).min(MAX_SW_HEADERS);
-                    for j in 0..hlen {
-                        let Some(hk) = hkeys.get_index(scope, j as u32) else {
-                            continue;
-                        };
-                        let Some(hv) = ho.get(scope, hk) else {
-                            continue;
-                        };
-                        if !hv.is_string() {
-                            continue;
-                        }
-                        let hks = hk.to_rust_string_lossy(scope);
-                        let hvs = hv.to_rust_string_lossy(scope);
-                        if hks.len() <= 256 && hvs.len() <= MAX_SW_HEADER_VAL_BYTES {
-                            out.sw_headers.insert(hks.to_ascii_lowercase(), hvs);
-                        }
+            {
+                let hlen = (hkeys.length() as usize).min(MAX_SW_HEADERS);
+                for j in 0..hlen {
+                    let Some(hk) = hkeys.get_index(scope, j as u32) else {
+                        continue;
+                    };
+                    let Some(hv) = ho.get(scope, hk) else {
+                        continue;
+                    };
+                    if !hv.is_string() {
+                        continue;
+                    }
+                    let hks = hk.to_rust_string_lossy(scope);
+                    let hvs = hv.to_rust_string_lossy(scope);
+                    if hks.len() <= 256 && hvs.len() <= MAX_SW_HEADER_VAL_BYTES {
+                        out.sw_headers.insert(hks.to_ascii_lowercase(), hvs);
                     }
                 }
             }
@@ -107,10 +107,10 @@ fn decode_headers_obj(
                 out.sw_hop = parse_sw_hop_obj(scope, hop_obj);
             } else if let Ok(hop_s) = v8::Local::<v8::String>::try_from(v) {
                 v8::tc_scope!(let tc, scope);
-                if let Some(parsed) = v8::json::parse(tc, hop_s) {
-                    if let Ok(hop_obj) = v8::Local::<v8::Object>::try_from(parsed) {
-                        out.sw_hop = parse_sw_hop_obj(tc, hop_obj);
-                    }
+                if let Some(parsed) = v8::json::parse(tc, hop_s)
+                    && let Ok(hop_obj) = v8::Local::<v8::Object>::try_from(parsed)
+                {
+                    out.sw_hop = parse_sw_hop_obj(tc, hop_obj);
                 }
                 if tc.has_caught() {
                     tc.reset();
@@ -136,15 +136,15 @@ impl FromV8Arg for FetchHeadersArg {
                 return Self::default();
             }
             v8::tc_scope!(let tc, scope);
-            if let Some(parsed) = v8::json::parse(tc, s) {
-                if let Ok(obj) = v8::Local::<v8::Object>::try_from(parsed) {
-                    let mut arg = decode_headers_obj(tc, obj);
-                    if byte_len > MAX_SW_HEADERS_JSON_BYTES {
-                        arg.sw_status = None;
-                        arg.sw_headers.clear();
-                    }
-                    return arg;
+            if let Some(parsed) = v8::json::parse(tc, s)
+                && let Ok(obj) = v8::Local::<v8::Object>::try_from(parsed)
+            {
+                let mut arg = decode_headers_obj(tc, obj);
+                if byte_len > MAX_SW_HEADERS_JSON_BYTES {
+                    arg.sw_status = None;
+                    arg.sw_headers.clear();
                 }
+                return arg;
             }
             if tc.has_caught() {
                 tc.reset();

@@ -1,8 +1,8 @@
 //! Web Animations `Animation` state machine, timers, replace-state sweep,
 //! and deferred-promise helpers (Phase C3c-3).
 
-use super::anim_effect::{actx_obj, pnow, PRIV_ANIM_EFF, PRIV_ANIM_SLOT, PRIV_ANIM_TL};
-use super::anim_math::{compute_timing_progress, ends_of, Timing};
+use super::anim_effect::{PRIV_ANIM_EFF, PRIV_ANIM_SLOT, PRIV_ANIM_TL, actx_obj, pnow};
+use super::anim_math::{Timing, compute_timing_progress, ends_of};
 use crate::webidl::core::convert::new_dom_exception;
 use crate::webidl::core::v8_util::{
     as_arr, as_fn, as_obj, idx_arr, idx_fn, idx_obj, istr, priv_get_val_obj, priv_set_val,
@@ -152,10 +152,8 @@ fn ensure_pending_ready(
         .and_then(|d| d.get(scope, sk.into()))
         .map(|v| v.boolean_value(scope))
         .unwrap_or(true);
-    if settled {
-        if let Some(nd) = make_deferred(scope, actx, false) {
-            a.set(scope, rk.into(), nd.into());
-        }
+    if settled && let Some(nd) = make_deferred(scope, actx, false) {
+        a.set(scope, rk.into(), nd.into());
     }
 }
 
@@ -257,10 +255,10 @@ pub(crate) fn play_state_of(
     }
     let end = eff_end(scope, actx, a);
     let er = eff_rate(scope, a);
-    if let Some(c) = cur {
-        if (er > 0.0 && c >= end) || (er < 0.0 && c <= 0.0) {
-            return "finished";
-        }
+    if let Some(c) = cur
+        && ((er > 0.0 && c >= end) || (er < 0.0 && c <= 0.0))
+    {
+        return "finished";
     }
     "running"
 }
@@ -367,10 +365,11 @@ fn run_task(scope: &mut v8::PinScope<'_, '_>, actx: Local<v8::Array>, a: Local<v
         if let Some(pr) = get_f(scope, a, "pendingRate") {
             set_opt_f(scope, a, "rate", Some(pr));
             set_null(scope, a, "pendingRate");
-            if let Some(c) = cur {
-                if get_f(scope, a, "hold").is_none() && pr != 0.0 {
-                    set_opt_f(scope, a, "startTime", Some(t - c / pr));
-                }
+            if let Some(c) = cur
+                && get_f(scope, a, "hold").is_none()
+                && pr != 0.0
+            {
+                set_opt_f(scope, a, "startTime", Some(t - c / pr));
             }
         }
     }
@@ -655,11 +654,10 @@ pub(crate) fn anim_changed(
         && get_f(scope, a, "startTime").is_some()
         && rate != 0.0
         && play_state_of(scope, actx, a) != "finished"
+        && let (Some(t), Some(h)) = (tl_now(scope, actx, a), get_f(scope, a, "hold"))
     {
-        if let (Some(t), Some(h)) = (tl_now(scope, actx, a), get_f(scope, a, "hold")) {
-            set_opt_f(scope, a, "startTime", Some(t - h / rate));
-            set_null(scope, a, "hold");
-        }
+        set_opt_f(scope, a, "startTime", Some(t - h / rate));
+        set_null(scope, a, "hold");
     }
     let ps = play_state_of(scope, actx, a);
     let fnk = istr(scope, b"finishNotified");
@@ -794,10 +792,8 @@ pub(crate) fn do_play(
         .and_then(|d| d.get(scope, sk.into()))
         .map(|v| v.boolean_value(scope))
         .unwrap_or(false);
-    if fin_settled {
-        if let Some(nd) = make_deferred(scope, actx, false) {
-            a.set(scope, fk.into(), nd.into());
-        }
+    if fin_settled && let Some(nd) = make_deferred(scope, actx, false) {
+        a.set(scope, fk.into(), nd.into());
     }
     let fnk = istr(scope, b"finishNotified");
     let fv: Local<v8::Value> = v8::Boolean::new(scope, false).into();
@@ -978,15 +974,15 @@ pub(crate) fn make_animation<'s>(
 
     priv_set_val(scope, self_v, PRIV_ANIM_SLOT, a.into());
 
-    if !effect.is_null_or_undefined() {
-        if let Some(es) = priv_get_val_obj(scope, effect, PRIV_ANIM_EFF) {
-            let ak = istr(scope, b"animation");
-            if let Some(old_a) = es.get(scope, ak.into()).and_then(as_obj) {
-                set_null(scope, old_a, "effect");
-                anim_changed(scope, actx, old_a);
-            }
-            es.set(scope, ak.into(), a.into());
+    if !effect.is_null_or_undefined()
+        && let Some(es) = priv_get_val_obj(scope, effect, PRIV_ANIM_EFF)
+    {
+        let ak = istr(scope, b"animation");
+        if let Some(old_a) = es.get(scope, ak.into()).and_then(as_obj) {
+            set_null(scope, old_a, "effect");
+            anim_changed(scope, actx, old_a);
         }
+        es.set(scope, ak.into(), a.into());
     }
     Some(self_v)
 }

@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 use diting::diting_browser::page::{NetworkEvent, StoredResponseBody};
 
@@ -214,11 +214,12 @@ pub fn compact_events(events: &[NetworkEvent], include_headers: bool) -> Vec<Val
                 row["final_url"] = json!(strip_url_userinfo(&e.final_url));
             }
             if !e.redirects.is_empty() {
-                row["redirects"] = json!(e
-                    .redirects
-                    .iter()
-                    .map(|h| json!({ "url": strip_url_userinfo(&h.url), "status": h.status }))
-                    .collect::<Vec<_>>());
+                row["redirects"] = json!(
+                    e.redirects
+                        .iter()
+                        .map(|h| json!({ "url": strip_url_userinfo(&h.url), "status": h.status }))
+                        .collect::<Vec<_>>()
+                );
             }
             if let Some(kind) = challenge_kind(&e.url) {
                 row["challenge"] = json!(kind);
@@ -378,17 +379,17 @@ pub fn media_from_bodies(
                 break;
             }
             let safe_url = strip_url_userinfo(&url);
-            if seen.insert(safe_url.clone()) {
-                if let Some(kind) = media_kind(&safe_url, None) {
-                    out.push(json!({
-                        "url": safe_url,
-                        "kind": kind,
-                        "status": e.status,
-                        "mime": "",
-                        "type": e.resource_type,
-                        "via": "body",
-                    }));
-                }
+            if seen.insert(safe_url.clone())
+                && let Some(kind) = media_kind(&safe_url, None)
+            {
+                out.push(json!({
+                    "url": safe_url,
+                    "kind": kind,
+                    "status": e.status,
+                    "mime": "",
+                    "type": e.resource_type,
+                    "via": "body",
+                }));
             }
         }
     }
@@ -501,13 +502,13 @@ pub fn har_log(
             let mut content = Map::new();
             content.insert("size".into(), json!(e.body_size));
             content.insert("mimeType".into(), json!(mime));
-            if let Some(body) = body_of(&e.request_id) {
-                if total_body_bytes.saturating_add(body.body.len()) <= MAX_HAR_TOTAL_BODY_BYTES {
-                    total_body_bytes = total_body_bytes.saturating_add(body.body.len());
-                    content.insert("text".into(), json!(body.body));
-                    if body.base64_encoded {
-                        content.insert("encoding".into(), json!("base64"));
-                    }
+            if let Some(body) = body_of(&e.request_id)
+                && total_body_bytes.saturating_add(body.body.len()) <= MAX_HAR_TOTAL_BODY_BYTES
+            {
+                total_body_bytes = total_body_bytes.saturating_add(body.body.len());
+                content.insert("text".into(), json!(body.body));
+                if body.base64_encoded {
+                    content.insert("encoding".into(), json!("base64"));
                 }
             }
             let redirect_url = e
@@ -556,11 +557,12 @@ pub fn har_log(
             // invisible in spec fields alone. Custom `_`-prefixed fields are
             // the HAR-sanctioned extension point.
             if !e.redirects.is_empty() {
-                entry["_redirects"] = json!(e
-                    .redirects
-                    .iter()
-                    .map(|h| json!({ "url": strip_url_userinfo(&h.url), "status": h.status }))
-                    .collect::<Vec<_>>());
+                entry["_redirects"] = json!(
+                    e.redirects
+                        .iter()
+                        .map(|h| json!({ "url": strip_url_userinfo(&h.url), "status": h.status }))
+                        .collect::<Vec<_>>()
+                );
                 if !e.final_url.is_empty() && e.final_url != e.url {
                     entry["_finalUrl"] = json!(strip_url_userinfo(&e.final_url));
                 }

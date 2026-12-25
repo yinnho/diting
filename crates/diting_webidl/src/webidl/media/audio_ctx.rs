@@ -74,12 +74,11 @@ pub(crate) fn ctx_set_state(
     let k0 = v8::Integer::new(scope, 0);
     cfg.set_index(scope, 0, k0.into());
     cfg.set_index(scope, 1, ctx.into());
-    if let Some(cb) = make_native_fn(scope, cb_ctx_statechange_mt, "", 0, Some(cfg.into())) {
-        if let Some(pc) = prop_obj(scope, global, "Promise") {
-            if let Some(p) = call_method(scope, pc, "resolve", &[]).and_then(as_obj) {
-                let _ = call_method(scope, p, "then", &[cb.into()]);
-            }
-        }
+    if let Some(cb) = make_native_fn(scope, cb_ctx_statechange_mt, "", 0, Some(cfg.into()))
+        && let Some(pc) = prop_obj(scope, global, "Promise")
+        && let Some(p) = call_method(scope, pc, "resolve", &[]).and_then(as_obj)
+    {
+        let _ = call_method(scope, p, "then", &[cb.into()]);
     }
 }
 
@@ -613,11 +612,10 @@ webidl_cb!(pub(crate) fn cb_bac_method(scope, global, args, mut rv) {
                 this,
                 "createBuffer",
                 &[v2.into(), v44.into(), v44.into()],
-            ) {
-                if let Some(pc) = prop_obj(scope, global, "Promise") {
+            )
+                && let Some(pc) = prop_obj(scope, global, "Promise") {
                     rv_opt(&mut rv, call_method(scope, pc, "resolve", &[buf]));
                 }
-            }
         }
         _ => {}
     }

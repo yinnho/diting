@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use super::{ensure_embedder_initialized, snapshot_bytes, ISOLATE_CONSTRUCT_LOCK};
+use super::{ISOLATE_CONSTRUCT_LOCK, ensure_embedder_initialized, snapshot_bytes};
 
 thread_local! {
     static THREAD_SHARED_ISOLATE: RefCell<Option<Rc<RefCell<diting_runtime::SharedIsolate>>>> =
@@ -67,10 +67,10 @@ pub(crate) fn mark_current_shared_isolate_wedged() {
             Ok(guard) => guard.as_ref().map(Rc::clone),
             Err(_) => None,
         };
-        if let Some(shared) = shared {
-            if let Ok(mut iso) = shared.try_borrow_mut() {
-                iso.mark_wedged();
-            }
+        if let Some(shared) = shared
+            && let Ok(mut iso) = shared.try_borrow_mut()
+        {
+            iso.mark_wedged();
         }
     });
 }
@@ -86,10 +86,10 @@ pub fn cancel_current_shared_isolate_termination() {
             Ok(guard) => guard.as_ref().map(Rc::clone),
             Err(_) => None,
         };
-        if let Some(shared) = shared {
-            if let Ok(mut iso) = shared.try_borrow_mut() {
-                iso.cancel_terminate_execution();
-            }
+        if let Some(shared) = shared
+            && let Ok(mut iso) = shared.try_borrow_mut()
+        {
+            iso.cancel_terminate_execution();
         }
     });
 }

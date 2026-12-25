@@ -6,14 +6,14 @@ use crate::webidl::core::v8_helpers::rv_opt;
 use std::cell::Cell;
 use v8::{Local, PropertyAttribute};
 
-use super::canvas2d_elem::parse_css_color;
-pub(crate) use super::canvas2d_raster::{c2d_set_pixel, c2d_state, init_c2d_state, js_round};
-use super::canvas2d_raster::{
-    each_span, ensure_p2d, extract_subs, inv_pt, mk_mat_arr, mul_mat, read_mat, stamp_seg, tp_pt,
-    write_mat, MAX_C2D_BYTES,
-};
 use super::canvas_api::PRIV_C2D_ATTR;
 use super::canvas_font::PRIV_C2D_FONT;
+use super::canvas2d_elem::parse_css_color;
+use super::canvas2d_raster::{
+    MAX_C2D_BYTES, each_span, ensure_p2d, extract_subs, inv_pt, mk_mat_arr, mul_mat, read_mat,
+    stamp_seg, tp_pt, write_mat,
+};
+pub(crate) use super::canvas2d_raster::{c2d_set_pixel, c2d_state, init_c2d_state, js_round};
 use crate::webidl::core::convert::{throw_dom_exception, throw_type_error};
 use crate::webidl::core::v8_util::{
     as_obj, priv_get, priv_get_obj, priv_set, prop_arr, prop_bool, prop_f64, prop_fn, prop_i32,
@@ -68,11 +68,10 @@ webidl_cb!(fn cb_c2d_path_fwd(scope, args) -> Option<()> {
     let st = c2d_state(scope, global, args.this())?;
     if op == 0 {
         // beginPath()
-        if let Some(ctor) = prop_fn(scope, global, "Path2D") {
-            if let Some(p) = ctor.new_instance(scope, &[]) {
+        if let Some(ctor) = prop_fn(scope, global, "Path2D")
+            && let Some(p) = ctor.new_instance(scope, &[]) {
                 set_prop(scope, st, "p2d", p.into());
             }
-        }
         return None;
     }
     let p2d = ensure_p2d(scope, global, st)?;
@@ -97,8 +96,8 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
         ("resetTransform", 0), ("getTransform", 0), ("fill", 0), ("stroke", 0), ("clip", 0),
         ("isPointInPath", 2), ("isPointInStroke", 2), ("save", 0), ("restore", 0),
     ];
-    if let Some(&(mname, min_args)) = DRAW_ARITY.get(op as usize) {
-        if min_args > 0
+    if let Some(&(mname, min_args)) = DRAW_ARITY.get(op as usize)
+        && min_args > 0
             && !crate::webidl::finalize::finalize_ladders::check_min_args(
                 scope,
                 args.length(),
@@ -109,7 +108,6 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
         {
             return None;
         }
-    }
     let global = scope.get_current_context().global(scope);
     let this = args.this();
 
@@ -168,12 +166,11 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
         };
         let wv = v8::Number::new(scope, wu as f64);
         let hv = v8::Number::new(scope, hu as f64);
-        if let Some(id_ctor) = prop_fn(scope, global, "ImageData") {
-            if let Some(inst) = id_ctor.new_instance(scope, &[wv.into(), hv.into()]) {
+        if let Some(id_ctor) = prop_fn(scope, global, "ImageData")
+            && let Some(inst) = id_ctor.new_instance(scope, &[wv.into(), hv.into()]) {
                 rv.set(inst.into());
                 return None;
             }
-        }
         let ab = v8::ArrayBuffer::new(scope, blen);
         if let Some(data) = v8::Uint8ClampedArray::new(scope, ab, 0, blen) {
             let out = v8::Object::new(scope);
@@ -304,11 +301,10 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                 for py in ry.max(0)..h.min(ry.saturating_add(rhi)) {
                     for px in rx.max(0)..w.min(rx.saturating_add(rwi)) {
                         let pix = (py as usize) * (w as usize) + (px as usize);
-                        if let Some(cm) = cstore.as_deref().map(|v| &**v) {
-                            if pix >= cm.len() || cm[pix].get() == 0 {
+                        if let Some(cm) = cstore.as_deref().map(|v| &**v)
+                            && (pix >= cm.len() || cm[pix].get() == 0) {
                                 continue;
                             }
-                        }
                         let idx = pix * 4;
                         if idx + 3 < store.len() {
                             store[idx].set(0);
@@ -328,11 +324,10 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                 each_span(&[poly], false, w, h, |py, px0, px1| {
                     for px in px0..px1 {
                         let pix = (py as usize) * (w as usize) + (px as usize);
-                        if let Some(cm) = cstore.as_deref().map(|v| &**v) {
-                            if pix >= cm.len() || cm[pix].get() == 0 {
+                        if let Some(cm) = cstore.as_deref().map(|v| &**v)
+                            && (pix >= cm.len() || cm[pix].get() == 0) {
                                 continue;
                             }
-                        }
                         let idx = pix * 4;
                         if idx + 3 < store.len() {
                             store[idx].set(0);
@@ -475,14 +470,13 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                 let wv = v8::Number::new(scope, rw as f64);
                 let hv = v8::Number::new(scope, rh as f64);
                 let global = scope.get_current_context().global(scope);
-                if let Some(id_ctor) = prop_fn(scope, global, "ImageData") {
-                    if let Some(inst) =
+                if let Some(id_ctor) = prop_fn(scope, global, "ImageData")
+                    && let Some(inst) =
                         id_ctor.new_instance(scope, &[data.into(), wv.into(), hv.into()])
                     {
                         rv.set(inst.into());
                         return None;
                     }
-                }
                 let out = v8::Object::new(scope);
                 set_prop(scope, out, "data", data.into());
                 set_prop(scope, out, "width", wv.into());

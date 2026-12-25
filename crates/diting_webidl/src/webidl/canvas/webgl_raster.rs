@@ -8,8 +8,8 @@ use std::cell::Cell;
 use v8::Local;
 
 use super::webgl_fb::{
-    active_fb, context_has_alpha, f_to_u8, read_color_mask, read_viewport, scissor_bounds_top_down,
-    PRIV_GL_BUF_DATA, PRIV_GL_PROG_COLOR, PRIV_GL_PROG_GRAD, PRIV_GL_PROG_UNIS,
+    PRIV_GL_BUF_DATA, PRIV_GL_PROG_COLOR, PRIV_GL_PROG_GRAD, PRIV_GL_PROG_UNIS, active_fb,
+    context_has_alpha, f_to_u8, read_color_mask, read_viewport, scissor_bounds_top_down,
 };
 use crate::webidl::core::v8_util::{
     as_obj, idx_f64, idx_obj, priv_get_val, priv_get_val_obj, prop_arr, prop_bool, prop_i32,
@@ -59,27 +59,15 @@ impl AttribData {
             ]),
             0x1401 => {
                 let v = f32::from(self.bytes[off]);
-                if self.norm {
-                    v / 255.0
-                } else {
-                    v
-                }
+                if self.norm { v / 255.0 } else { v }
             }
             0x1400 => {
                 let v = f32::from(self.bytes[off] as i8);
-                if self.norm {
-                    (v / 127.0).max(-1.0)
-                } else {
-                    v
-                }
+                if self.norm { (v / 127.0).max(-1.0) } else { v }
             }
             0x1403 => {
                 let v = f32::from(u16::from_le_bytes([self.bytes[off], self.bytes[off + 1]]));
-                if self.norm {
-                    v / 65535.0
-                } else {
-                    v
-                }
+                if self.norm { v / 65535.0 } else { v }
             }
             0x1402 => {
                 let v = f32::from(i16::from_le_bytes([self.bytes[off], self.bytes[off + 1]]));
@@ -137,20 +125,19 @@ fn active_draw_color(
         }
         has_grad = priv_get_val(scope, prog.into(), PRIV_GL_PROG_GRAD)
             .is_some_and(|v| v.boolean_value(scope));
-        if let Some(unis) = priv_get_val_obj(scope, prog.into(), PRIV_GL_PROG_UNIS) {
-            if let Some(uname) = prop_str_lossy(scope, unis, "__lastColorName") {
-                if let Some(uarr) = prop_arr(scope, unis, &uname) {
-                    let len = uarr.length();
-                    if len >= 3 {
-                        for (i, slot) in color.iter_mut().take(len as usize).enumerate() {
-                            if let Some(n) = idx_f64(scope, uarr, i as u32) {
-                                *slot = (n as f32).clamp(0.0, 1.0);
-                            }
-                        }
-                        if len == 3 {
-                            color[3] = 1.0;
-                        }
+        if let Some(unis) = priv_get_val_obj(scope, prog.into(), PRIV_GL_PROG_UNIS)
+            && let Some(uname) = prop_str_lossy(scope, unis, "__lastColorName")
+            && let Some(uarr) = prop_arr(scope, unis, &uname)
+        {
+            let len = uarr.length();
+            if len >= 3 {
+                for (i, slot) in color.iter_mut().take(len as usize).enumerate() {
+                    if let Some(n) = idx_f64(scope, uarr, i as u32) {
+                        *slot = (n as f32).clamp(0.0, 1.0);
                     }
+                }
+                if len == 3 {
+                    color[3] = 1.0;
                 }
             }
         }
@@ -614,37 +601,35 @@ pub(crate) fn op_read_pixels(
     };
 
     let is_u8_view = dst_val.is_uint8_array() || dst_val.is_uint8_clamped_array();
-    if is_u8_view {
-        if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(dst_val) {
-            let byte_off = view.byte_offset();
-            let byte_len = view.byte_length().min(max_elems);
-            if let Some(dst_ab) = view.buffer(scope) {
-                let dst_store = dst_ab.get_backing_store();
-                if let Some((fb_w, fb_h, fb_ab)) = fb_opt {
-                    let fb_store = fb_ab.get_backing_store();
-                    let mut out_i = 0usize;
-                    'outer: for row in 0..rh {
-                        let gy = ry.saturating_add(row);
-                        for col in 0..rw {
-                            let gx = rx.saturating_add(col);
-                            let px = sample_rgba(&fb_store, fb_w, fb_h, gx, gy);
-                            for c in 0..comps {
-                                if out_i >= byte_len || byte_off + out_i >= dst_store.len() {
-                                    break 'outer;
-                                }
-                                let byte = if format == 0x1906 { px[3] } else { px[c] };
-                                dst_store[byte_off + out_i].set(byte);
-                                out_i += 1;
+    if is_u8_view && let Ok(view) = Local::<v8::ArrayBufferView>::try_from(dst_val) {
+        let byte_off = view.byte_offset();
+        let byte_len = view.byte_length().min(max_elems);
+        if let Some(dst_ab) = view.buffer(scope) {
+            let dst_store = dst_ab.get_backing_store();
+            if let Some((fb_w, fb_h, fb_ab)) = fb_opt {
+                let fb_store = fb_ab.get_backing_store();
+                let mut out_i = 0usize;
+                'outer: for row in 0..rh {
+                    let gy = ry.saturating_add(row);
+                    for col in 0..rw {
+                        let gx = rx.saturating_add(col);
+                        let px = sample_rgba(&fb_store, fb_w, fb_h, gx, gy);
+                        for c in 0..comps {
+                            if out_i >= byte_len || byte_off + out_i >= dst_store.len() {
+                                break 'outer;
                             }
+                            let byte = if format == 0x1906 { px[3] } else { px[c] };
+                            dst_store[byte_off + out_i].set(byte);
+                            out_i += 1;
                         }
                     }
-                } else {
-                    for i in 0..byte_len.min(dst_store.len().saturating_sub(byte_off)) {
-                        dst_store[byte_off + i].set(0);
-                    }
                 }
-                return;
+            } else {
+                for i in 0..byte_len.min(dst_store.len().saturating_sub(byte_off)) {
+                    dst_store[byte_off + i].set(0);
+                }
             }
+            return;
         }
     }
 

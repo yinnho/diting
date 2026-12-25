@@ -6,9 +6,9 @@
 use v8::Local;
 
 use super::service_worker::{
+    RE_REG_OBJ, RE_SCOPE, RE_SW_OBJ, RE_UNREGISTERED, ST_CONTROLLER, ST_INTERNAL_DEPTH,
     def_own_val, doc_href_and_origin, ensure_sw_state, find_matching_reg_entry,
     make_sw_client_obj_for, make_worker_sw_container, peek_sw_state, sync_sw_from_host, url_origin,
-    RE_REG_OBJ, RE_SCOPE, RE_SW_OBJ, RE_UNREGISTERED, ST_CONTROLLER, ST_INTERNAL_DEPTH,
 };
 use crate::webidl::core::v8_util::{
     as_arr, as_fn, idx_arr, idx_bool, idx_fn, idx_i32, idx_obj, idx_str_lossy, priv_get, priv_set,
@@ -77,8 +77,8 @@ webidl_cb!(fn cb_iframe_nav_proxy_get(scope, global, args, mut rv) -> Option<()>
         &[top_nav.into(), prop, top_nav.into()],
     )?;
     let fn_ty = crate::webidl::core::v8_util::istr(scope, b"function");
-    if val.is_function() && val.type_of(scope).strict_equals(fn_ty.into()) {
-        if let Some(f) = as_fn(val) {
+    if val.is_function() && val.type_of(scope).strict_equals(fn_ty.into())
+        && let Some(f) = as_fn(val) {
             let mpack = v8::Array::new(scope, 3);
             let _ = mpack.set_index(scope, 0, f.into());
             let _ = mpack.set_index(scope, 1, top_nav.into());
@@ -92,7 +92,6 @@ webidl_cb!(fn cb_iframe_nav_proxy_get(scope, global, args, mut rv) -> Option<()>
             rv.set(wrapped.into());
             return None;
         }
-    }
     rv.set(val);
 });
 
@@ -165,10 +164,10 @@ pub(crate) fn find_active_sw_entry_for_url<'s>(
     if !is_http {
         return None;
     }
-    if let Some(st) = peek_sw_state(scope, global) {
-        if idx_i32(scope, st, ST_INTERNAL_DEPTH).unwrap_or(0) > 0 {
-            return None;
-        }
+    if let Some(st) = peek_sw_state(scope, global)
+        && idx_i32(scope, st, ST_INTERNAL_DEPTH).unwrap_or(0) > 0
+    {
+        return None;
     }
     let flags = ops_obj(scope, global)
         .and_then(|ops| call_method(scope, ops, "op_sw_state_flags", &[]))
@@ -181,12 +180,11 @@ pub(crate) fn find_active_sw_entry_for_url<'s>(
         let g = scope.get_current_context().global(scope);
         sync_sw_from_host(scope, g);
     }
-    if let Some(st) = peek_sw_state(scope, global) {
-        if let Some(entry) = find_matching_reg_entry(scope, global, st, url) {
-            if is_sw_entry_active(scope, entry) {
-                return Some(entry);
-            }
-        }
+    if let Some(st) = peek_sw_state(scope, global)
+        && let Some(entry) = find_matching_reg_entry(scope, global, st, url)
+        && is_sw_entry_active(scope, entry)
+    {
+        return Some(entry);
     }
     // Cross-origin navigable lookup against the shared storage-partition SW
     // store (e.g. a cross-origin iframe controlled by an active SW registered
@@ -213,10 +211,10 @@ pub(crate) fn find_active_sw_entry_for_url<'s>(
         });
     let key_s = format!("{sc}\0{su}\0{}", cd.len());
     let kv = v8_str(scope, &key_s);
-    if let Some(existing) = cache.get(scope, kv.into()).and_then(as_arr) {
-        if is_sw_entry_active(scope, existing) {
-            return Some(existing);
-        }
+    if let Some(existing) = cache.get(scope, kv.into()).and_then(as_arr)
+        && is_sw_entry_active(scope, existing)
+    {
+        return Some(existing);
     }
     let g = scope.get_current_context().global(scope);
     let hdrs = super::service_worker_fetch::decode_sw_resp_headers(scope, tup);
@@ -491,10 +489,10 @@ pub(crate) fn sw_entry_for_element_or_incumbent<'s>(
     global: Local<'_, v8::Object>,
     el_opt: Option<Local<'_, v8::Object>>,
 ) -> Option<(Local<'s, v8::Array>, String)> {
-    if let Some(st) = peek_sw_state(scope, global) {
-        if idx_i32(scope, st, ST_INTERNAL_DEPTH).unwrap_or(0) > 0 {
-            return None;
-        }
+    if let Some(st) = peek_sw_state(scope, global)
+        && idx_i32(scope, st, ST_INTERNAL_DEPTH).unwrap_or(0) > 0
+    {
+        return None;
     }
     let flags = ops_obj(scope, global)
         .and_then(|ops| call_method(scope, ops, "op_sw_state_flags", &[]))

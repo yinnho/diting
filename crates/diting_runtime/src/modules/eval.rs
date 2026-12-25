@@ -26,8 +26,8 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
-use super::map::{module_map_from_scope, ModuleMap};
 use super::ModuleId;
+use super::map::{ModuleMap, module_map_from_scope};
 
 /// Why a module evaluation failed. `Threw` carries the exception's
 /// message (the host's error face is message-shaped today); `Terminated`
@@ -414,20 +414,20 @@ impl ModuleMap {
                 (state, still_pending)
             };
             self.pending_mod_evaluation.set(still_pending);
-            if let Some(mut state) = state {
-                if let Some(sender) = state.sender.take() {
-                    match promise.state() {
-                        v8::PromiseState::Fulfilled => sender.send(Ok(())),
-                        v8::PromiseState::Rejected => {
-                            let result = promise.result(tc);
-                            report_module_uncaught_error(tc, result, &state.url);
-                            let msg = value_to_message(tc, result);
-                            sender.send(Err(ModuleEvalError::Threw(msg)));
-                        }
-                        v8::PromiseState::Pending => {
-                            // Nothing to report and no way to be woken — the
-                            // sender drop is the terminated signal.
-                        }
+            if let Some(mut state) = state
+                && let Some(sender) = state.sender.take()
+            {
+                match promise.state() {
+                    v8::PromiseState::Fulfilled => sender.send(Ok(())),
+                    v8::PromiseState::Rejected => {
+                        let result = promise.result(tc);
+                        report_module_uncaught_error(tc, result, &state.url);
+                        let msg = value_to_message(tc, result);
+                        sender.send(Err(ModuleEvalError::Threw(msg)));
+                    }
+                    v8::PromiseState::Pending => {
+                        // Nothing to report and no way to be woken — the
+                        // sender drop is the terminated signal.
                     }
                 }
             }

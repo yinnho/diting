@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use diting_selectors::parser::{self, SelectorList};
 
 use super::rule_deps::{RuleDepFlags, RuleDeps};
-use super::{decode_ns_selector, parse_selector, parse_selector_with_ns, DitingSelector};
+use super::{DitingSelector, decode_ns_selector, parse_selector, parse_selector_with_ns};
 use crate::split_top_level_commas;
 
 /// One rule's quirks-independent compiled selector state: the plain list,
@@ -144,10 +144,10 @@ fn normalize_pseudo_base(base: &str) -> String {
 fn strip_valid_unboxed_pseudo_element(part: &str) -> Option<&str> {
     let lower = part.to_ascii_lowercase();
     for legacy in [":first-line", ":first-letter"] {
-        if let Some(rest) = lower.strip_suffix(legacy) {
-            if !rest.ends_with(':') {
-                return part.get(..rest.len());
-            }
+        if let Some(rest) = lower.strip_suffix(legacy)
+            && !rest.ends_with(':')
+        {
+            return part.get(..rest.len());
         }
     }
     let dc = super::selector_pseudo::find_last_top_level_double_colon(part)?;
@@ -464,10 +464,10 @@ pub(super) fn rightmost_key(selector: &parser::Selector<DitingSelector>) -> Opti
             ))),
             _ => None,
         };
-        if let Some(key) = key {
-            if best.as_ref().is_none_or(|b| key.rank() > b.rank()) {
-                best = Some(key);
-            }
+        if let Some(key) = key
+            && best.as_ref().is_none_or(|b| key.rank() > b.rank())
+        {
+            best = Some(key);
         }
     }
     best

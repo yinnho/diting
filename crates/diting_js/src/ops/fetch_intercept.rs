@@ -7,14 +7,14 @@
 
 use std::collections::HashMap;
 
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use tokio::sync::mpsc::Sender;
 
 use super::cors::request_origin;
 use super::fetch_gate::{gate_failure, validate_fetch_url};
 use super::fetch_types::FetchOpResponse;
 use super::fetch_walk::{FetchFailure, FetchNetworkEvent, FetchWalkOutcome};
-use super::state::{InterceptResolution, InterceptedRequest, INTERCEPT_RESOLUTION_TIMEOUT_MS};
+use super::state::{INTERCEPT_RESOLUTION_TIMEOUT_MS, InterceptResolution, InterceptedRequest};
 
 pub(crate) fn is_upload_header(lower: &str) -> bool {
     matches!(
@@ -229,10 +229,10 @@ pub(crate) async fn apply_redirect_hop_interception(
                 }
                 *current_url = u;
             }
-            if let Some(m) = new_method {
-                if let Ok(parsed_m) = m.parse::<diting_net::wire::Method>() {
-                    *current_method = parsed_m;
-                }
+            if let Some(m) = new_method
+                && let Ok(parsed_m) = m.parse::<diting_net::wire::Method>()
+            {
+                *current_method = parsed_m;
             }
             if let Some(b) = new_body {
                 *current_body = b;

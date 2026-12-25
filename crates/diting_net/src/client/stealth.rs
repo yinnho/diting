@@ -8,7 +8,7 @@ use diting_wire::Method;
 use url::Url;
 
 use super::transport::FetchPipelineSpec;
-use super::{validate_url, CallbackRegistry, HttpClient, NetError, ResourceType, Response};
+use super::{CallbackRegistry, HttpClient, NetError, ResourceType, Response, validate_url};
 
 impl HttpClient {
     /// Fetch a Document with optional `Fetch.continueRequest` overrides.

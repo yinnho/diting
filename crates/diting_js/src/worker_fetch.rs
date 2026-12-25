@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 const MAX_SYNC_IMPORT_THREADS: usize = 16;
@@ -28,15 +28,15 @@ impl Drop for SyncImportThreadGuard {
     }
 }
 
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use diting_net::ResourceType;
 use diting_webidl::webidl::worker_runtime::SyncImportFetcher;
 use diting_webidl::worker_bridge::{WorkerSpawnSpec, WorkerTopScriptTiming};
 
 use crate::module_loader::is_javascript_mime_essence;
 use crate::ops::{
-    fetch_body_byte_limit, validate_fetch_url, InterceptResolution, InterceptedRequest,
-    JsNetworkEvent, StoredNetworkResponseBody, INTERCEPT_RESOLUTION_TIMEOUT_MS,
+    INTERCEPT_RESOLUTION_TIMEOUT_MS, InterceptResolution, InterceptedRequest, JsNetworkEvent,
+    StoredNetworkResponseBody, fetch_body_byte_limit, validate_fetch_url,
 };
 use crate::worker_thread::{JsWorkerSupervisor, JsWorkerSupervisorHandle, ParentEnvSnapshot};
 
@@ -295,114 +295,110 @@ pub(crate) async fn fetch_worker_http_script(
     let req_seq = worker_seq_base + seq_counter.fetch_add(1, Ordering::Relaxed);
 
     let mut effective_req_url = req_url.to_string();
-    if env.intercept_enabled {
-        if let Some(ref tx) = env.intercept_tx {
-            let (res_tx, res_rx) = tokio::sync::oneshot::channel();
-            let mut ireq_headers = HashMap::new();
-            ireq_headers.insert("__diting_worker_wid".to_string(), wid.to_string());
-            let timeout_ms = INTERCEPT_RESOLUTION_TIMEOUT_MS.load(Ordering::Relaxed);
-            let ireq = InterceptedRequest {
-                url: req_url.to_string(),
-                method: "GET".to_string(),
-                headers: ireq_headers,
-                post_data: None,
-                resource_type: "Script".to_string(),
-                request_id: format!("fetch-{req_seq}"),
-                initial_url: Some(req_url.to_string()),
-                redirect_hops: Vec::new(),
-                response_status: None,
-                response_headers: None,
-                response_body: None,
-                resolver: res_tx,
-            };
-            if tx.try_send(ireq).is_ok() {
-                if let Ok(Ok(resolution)) =
-                    tokio::time::timeout(Duration::from_millis(timeout_ms), res_rx).await
-                {
-                    match resolution {
-                        InterceptResolution::Fail { reason } => {
-                            let err_msg = format!("Intercepted and failed: {reason:?}");
-                            record_worker_script_telemetry(
-                                sup,
-                                wid,
-                                req_seq,
-                                req_url,
-                                req_url,
-                                0,
-                                HashMap::new(),
-                                &[],
-                                started,
-                                Some(err_msg.clone()),
-                            );
-                            return Err(err_msg);
+    if env.intercept_enabled
+        && let Some(ref tx) = env.intercept_tx
+    {
+        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+        let mut ireq_headers = HashMap::new();
+        ireq_headers.insert("__diting_worker_wid".to_string(), wid.to_string());
+        let timeout_ms = INTERCEPT_RESOLUTION_TIMEOUT_MS.load(Ordering::Relaxed);
+        let ireq = InterceptedRequest {
+            url: req_url.to_string(),
+            method: "GET".to_string(),
+            headers: ireq_headers,
+            post_data: None,
+            resource_type: "Script".to_string(),
+            request_id: format!("fetch-{req_seq}"),
+            initial_url: Some(req_url.to_string()),
+            redirect_hops: Vec::new(),
+            response_status: None,
+            response_headers: None,
+            response_body: None,
+            resolver: res_tx,
+        };
+        if tx.try_send(ireq).is_ok()
+            && let Ok(Ok(resolution)) =
+                tokio::time::timeout(Duration::from_millis(timeout_ms), res_rx).await
+        {
+            match resolution {
+                InterceptResolution::Fail { reason } => {
+                    let err_msg = format!("Intercepted and failed: {reason:?}");
+                    record_worker_script_telemetry(
+                        sup,
+                        wid,
+                        req_seq,
+                        req_url,
+                        req_url,
+                        0,
+                        HashMap::new(),
+                        &[],
+                        started,
+                        Some(err_msg.clone()),
+                    );
+                    return Err(err_msg);
+                }
+                InterceptResolution::Fulfill {
+                    status,
+                    headers,
+                    body,
+                } => {
+                    let hdr_map: HashMap<String, String> = headers
+                        .into_iter()
+                        .map(|(k, v)| (k.to_ascii_lowercase(), v))
+                        .collect();
+                    record_worker_script_telemetry(
+                        sup,
+                        wid,
+                        req_seq,
+                        req_url,
+                        req_url,
+                        status,
+                        hdr_map.clone(),
+                        &body,
+                        started,
+                        None,
+                    );
+                    if !(200..300).contains(&status) {
+                        return Err(format!("Worker script HTTP {status}"));
+                    }
+                    if let Some(init_orig) = corp_initiator.filter(|s| !s.is_empty())
+                        && let Ok(fu) = url::Url::parse(req_url)
+                    {
+                        crate::security::check_corp_headers(&hdr_map, init_orig, &fu)?;
+                    }
+                    let ct = header_ci(&hdr_map, "content-type").unwrap_or_default();
+                    let nosniff = has_nosniff(&hdr_map);
+                    if require_js_mime_strict {
+                        if !is_javascript_mime_essence(&ct) {
+                            return Err(format!("Invalid module worker MIME: {ct}"));
                         }
-                        InterceptResolution::Fulfill {
-                            status,
-                            headers,
-                            body,
-                        } => {
-                            let hdr_map: HashMap<String, String> = headers
-                                .into_iter()
-                                .map(|(k, v)| (k.to_ascii_lowercase(), v))
-                                .collect();
-                            record_worker_script_telemetry(
-                                sup,
-                                wid,
-                                req_seq,
-                                req_url,
-                                req_url,
-                                status,
-                                hdr_map.clone(),
-                                &body,
-                                started,
-                                None,
-                            );
-                            if !(200..300).contains(&status) {
-                                return Err(format!("Worker script HTTP {status}"));
-                            }
-                            if let Some(init_orig) = corp_initiator.filter(|s| !s.is_empty()) {
-                                if let Ok(fu) = url::Url::parse(req_url) {
-                                    crate::security::check_corp_headers(&hdr_map, init_orig, &fu)?;
-                                }
-                            }
-                            let ct = header_ci(&hdr_map, "content-type").unwrap_or_default();
-                            let nosniff = has_nosniff(&hdr_map);
-                            if require_js_mime_strict {
-                                if !is_javascript_mime_essence(&ct) {
-                                    return Err(format!("Invalid module worker MIME: {ct}"));
-                                }
-                            } else if (!ct.trim().is_empty() && !is_javascript_mime_essence(&ct))
-                                || (nosniff && !is_javascript_mime_essence(&ct))
-                            {
-                                return Err(format!("Invalid worker script MIME: {ct}"));
-                            }
-                            let code = decode_worker_script_utf8(&body);
-                            return Ok(ResolvedTopScript {
-                                code,
-                                effective_url: req_url.to_string(),
-                                resp_csp: header_ci(&hdr_map, "content-security-policy"),
-                                resp_csp_report_only: header_ci(
-                                    &hdr_map,
-                                    "content-security-policy-report-only",
-                                ),
-                                resp_reporting_endpoints: header_ci(
-                                    &hdr_map,
-                                    "reporting-endpoints",
-                                ),
-                                resp_report_to: header_ci(&hdr_map, "report-to"),
-                                resp_referrer_policy: header_ci(&hdr_map, "referrer-policy"),
-                                resp_coep: header_ci(&hdr_map, "cross-origin-embedder-policy"),
-                                timing: None,
-                            });
-                        }
-                        InterceptResolution::Continue { url, .. } => {
-                            if let Some(u) = url.filter(|s| !s.is_empty()) {
-                                effective_req_url = u;
-                            }
-                        }
-                        InterceptResolution::Auth { .. } => {}
+                    } else if (!ct.trim().is_empty() && !is_javascript_mime_essence(&ct))
+                        || (nosniff && !is_javascript_mime_essence(&ct))
+                    {
+                        return Err(format!("Invalid worker script MIME: {ct}"));
+                    }
+                    let code = decode_worker_script_utf8(&body);
+                    return Ok(ResolvedTopScript {
+                        code,
+                        effective_url: req_url.to_string(),
+                        resp_csp: header_ci(&hdr_map, "content-security-policy"),
+                        resp_csp_report_only: header_ci(
+                            &hdr_map,
+                            "content-security-policy-report-only",
+                        ),
+                        resp_reporting_endpoints: header_ci(&hdr_map, "reporting-endpoints"),
+                        resp_report_to: header_ci(&hdr_map, "report-to"),
+                        resp_referrer_policy: header_ci(&hdr_map, "referrer-policy"),
+                        resp_coep: header_ci(&hdr_map, "cross-origin-embedder-policy"),
+                        timing: None,
+                    });
+                }
+                InterceptResolution::Continue { url, .. } => {
+                    if let Some(u) = url.filter(|s| !s.is_empty()) {
+                        effective_req_url = u;
                     }
                 }
+                InterceptResolution::Auth { .. } => {}
             }
         }
     }
@@ -484,16 +480,14 @@ pub(crate) async fn fetch_worker_http_script(
         let was_redirected = !resp.redirected_from.is_empty()
             || !resp.redirect_hops.is_empty()
             || resp.url.as_str() != target_url.as_str();
-        if was_redirected {
-            if let Some(rcsp) = redirect_csp.as_deref_mut() {
-                if !resp
-                    .redirect_hops
-                    .last()
-                    .is_some_and(|h| h.url == resp.url.as_str())
-                {
-                    rcsp.check_redirect_target(sup, resp.url.as_str())?;
-                }
-            }
+        if was_redirected
+            && let Some(rcsp) = redirect_csp.as_deref_mut()
+            && !resp
+                .redirect_hops
+                .last()
+                .is_some_and(|h| h.url == resp.url.as_str())
+        {
+            rcsp.check_redirect_target(sup, resp.url.as_str())?;
         }
         ensure_same_origin(same_origin_caller, resp.url.as_str())?;
         if is_url_blocked(resp.url.as_str(), &env.blocked_urls) {
@@ -543,14 +537,11 @@ pub(crate) async fn fetch_worker_http_script(
             if hop_cross_site {
                 ever_crossed_site = true;
             }
-            if send_cookies {
-                if let Some(ref jar) = env.cookie_jar {
-                    let send_ctx = diting_net::cookies::SendContext::subresource(ever_crossed_site);
-                    let cookie_hdr = jar.get_cookie_header_for(&cur_url, &send_ctx);
-                    if let Some(cookie_val) = diting_net::cookies::cookie_header_value(&cookie_hdr)
-                    {
-                        req_builder = req_builder.header("Cookie", cookie_val);
-                    }
+            if send_cookies && let Some(ref jar) = env.cookie_jar {
+                let send_ctx = diting_net::cookies::SendContext::subresource(ever_crossed_site);
+                let cookie_hdr = jar.get_cookie_header_for(&cur_url, &send_ctx);
+                if let Some(cookie_val) = diting_net::cookies::cookie_header_value(&cookie_hdr) {
+                    req_builder = req_builder.header("Cookie", cookie_val);
                 }
             }
             let mut resp = req_builder.send().await.map_err(|e| {
@@ -570,30 +561,29 @@ pub(crate) async fn fetch_worker_http_script(
                 msg
             })?;
             let status = resp.status().as_u16();
-            if diting_net::is_redirect_status(status) {
-                if let Some(loc_str) = resp
+            if diting_net::is_redirect_status(status)
+                && let Some(loc_str) = resp
                     .headers()
                     .get(diting_net::wire::header::LOCATION)
                     .and_then(|v| v.to_str().ok())
-                {
-                    hop_idx += 1;
-                    if hop_idx > 20 {
-                        return Err("Too many worker script redirects".to_string());
-                    }
-                    let next_u = cur_url
-                        .join(loc_str)
-                        .map_err(|e| format!("Invalid worker redirect Location: {e}"))?;
-                    validate_fetch_url(&next_u)?;
-                    if is_url_blocked(next_u.as_str(), &env.blocked_urls) {
-                        return Err("Blocked by URL blocklist".to_string());
-                    }
-                    if let Some(rcsp) = redirect_csp.as_deref_mut() {
-                        rcsp.check_redirect_target(sup, next_u.as_str())?;
-                    }
-                    ensure_same_origin(same_origin_caller, next_u.as_str())?;
-                    cur_url = next_u;
-                    continue;
+            {
+                hop_idx += 1;
+                if hop_idx > 20 {
+                    return Err("Too many worker script redirects".to_string());
                 }
+                let next_u = cur_url
+                    .join(loc_str)
+                    .map_err(|e| format!("Invalid worker redirect Location: {e}"))?;
+                validate_fetch_url(&next_u)?;
+                if is_url_blocked(next_u.as_str(), &env.blocked_urls) {
+                    return Err("Blocked by URL blocklist".to_string());
+                }
+                if let Some(rcsp) = redirect_csp.as_deref_mut() {
+                    rcsp.check_redirect_target(sup, next_u.as_str())?;
+                }
+                ensure_same_origin(same_origin_caller, next_u.as_str())?;
+                cur_url = next_u;
+                continue;
             }
             if let Err(layers) = diting_net::validate_content_encoding_layers(resp.headers()) {
                 return Err(format!(
@@ -605,10 +595,9 @@ pub(crate) async fn fetch_worker_http_script(
                 .get(diting_net::wire::header::CONTENT_LENGTH)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.trim().parse::<usize>().ok())
+                && len > limit
             {
-                if len > limit {
-                    return Err("Worker script exceeded fetch body limit".to_string());
-                }
+                return Err("Worker script exceeded fetch body limit".to_string());
             }
             let final_u = cur_url.to_string();
             let mut hmap = HashMap::new();
@@ -693,10 +682,10 @@ pub(crate) async fn fetch_worker_http_script(
     if !(200..300).contains(&status) {
         return Err(format!("Worker script HTTP {status}"));
     }
-    if let Some(init_orig) = corp_initiator.filter(|s| !s.is_empty()) {
-        if let Ok(fu) = url::Url::parse(&raw_final_url) {
-            crate::security::check_corp_headers(&hdr_map, init_orig, &fu)?;
-        }
+    if let Some(init_orig) = corp_initiator.filter(|s| !s.is_empty())
+        && let Ok(fu) = url::Url::parse(&raw_final_url)
+    {
+        crate::security::check_corp_headers(&hdr_map, init_orig, &fu)?;
     }
     let nosniff = has_nosniff(&hdr_map);
     if require_js_mime_strict {
@@ -956,11 +945,11 @@ pub(crate) fn build_sync_import_fetcher(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_url_blocked, resolve_top_level_worker_script, WorkerRedirectCsp};
+    use super::{WorkerRedirectCsp, is_url_blocked, resolve_top_level_worker_script};
     use crate::worker_thread::{JsWorkerSupervisor, ParentEnvSnapshot};
     use diting_webidl::worker_bridge::{SharedOriginContext, WorkerNavigatorInit, WorkerSpawnSpec};
-    use std::sync::atomic::AtomicU64;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
 
     #[test]
     fn round54_is_url_blocked_handles_repeated_suffix_glob() {

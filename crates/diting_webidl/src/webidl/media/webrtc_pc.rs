@@ -95,136 +95,136 @@ fn rtc_norm_config<'s>(
     let mut rmp = "require";
     let ice_out = v8::Array::new(scope, 0);
 
-    if !cfg_val.is_null_or_undefined() {
-        if let Some(cfg) = as_obj(cfg_val) {
-            if let Some(bp) = get_prop(scope, cfg, "bundlePolicy").filter(|v| v.is_string()) {
-                let s = bp.to_rust_string_lossy(scope);
-                match s.as_str() {
-                    "balanced" => bundle = "balanced",
-                    "max-compat" => bundle = "max-compat",
-                    "max-bundle" => bundle = "max-bundle",
-                    _ => {}
-                }
+    if !cfg_val.is_null_or_undefined()
+        && let Some(cfg) = as_obj(cfg_val)
+    {
+        if let Some(bp) = get_prop(scope, cfg, "bundlePolicy").filter(|v| v.is_string()) {
+            let s = bp.to_rust_string_lossy(scope);
+            match s.as_str() {
+                "balanced" => bundle = "balanced",
+                "max-compat" => bundle = "max-compat",
+                "max-bundle" => bundle = "max-bundle",
+                _ => {}
             }
-            if let Some(ev) =
-                get_prop(scope, cfg, "encodedInsertableStreams").filter(|v| v.is_boolean())
-            {
-                eis = ev.boolean_value(scope);
+        }
+        if let Some(ev) =
+            get_prop(scope, cfg, "encodedInsertableStreams").filter(|v| v.is_boolean())
+        {
+            eis = ev.boolean_value(scope);
+        }
+        if let Some(pv) = get_prop(scope, cfg, "iceCandidatePoolSize")
+            .filter(|v| v.is_number())
+            .and_then(|v| v.number_value(scope))
+            && pv.is_finite()
+            && pv.fract() == 0.0
+            && pv >= 0.0
+        {
+            pool = pv as i32;
+        }
+        if get_prop(scope, cfg, "iceTransportPolicy")
+            .filter(|v| v.is_string())
+            .is_some_and(|v| v.to_rust_string_lossy(scope) == "relay")
+        {
+            itp = "relay";
+        }
+        if get_prop(scope, cfg, "rtcpMuxPolicy")
+            .filter(|v| v.is_string())
+            .is_some_and(|v| v.to_rust_string_lossy(scope) == "negotiate")
+        {
+            rmp = "negotiate";
+        }
+        if let Some(servers) = prop_arr(scope, cfg, "iceServers") {
+            const MAX_ICE_SERVERS: u32 = 1_024;
+            const MAX_ICE_URLS: u32 = 1_024;
+            if servers.length() > MAX_ICE_SERVERS {
+                throw_dom_exc(
+                    scope,
+                    global,
+                    "Failed to execute 'setConfiguration' on 'RTCPeerConnection': Too many ICE servers.",
+                    "SyntaxError",
+                );
+                return None;
             }
-            if let Some(pv) = get_prop(scope, cfg, "iceCandidatePoolSize")
-                .filter(|v| v.is_number())
-                .and_then(|v| v.number_value(scope))
-            {
-                if pv.is_finite() && pv.fract() == 0.0 && pv >= 0.0 {
-                    pool = pv as i32;
-                }
-            }
-            if get_prop(scope, cfg, "iceTransportPolicy")
-                .filter(|v| v.is_string())
-                .is_some_and(|v| v.to_rust_string_lossy(scope) == "relay")
-            {
-                itp = "relay";
-            }
-            if get_prop(scope, cfg, "rtcpMuxPolicy")
-                .filter(|v| v.is_string())
-                .is_some_and(|v| v.to_rust_string_lossy(scope) == "negotiate")
-            {
-                rmp = "negotiate";
-            }
-            if let Some(servers) = prop_arr(scope, cfg, "iceServers") {
-                const MAX_ICE_SERVERS: u32 = 1_024;
-                const MAX_ICE_URLS: u32 = 1_024;
-                if servers.length() > MAX_ICE_SERVERS {
-                    throw_dom_exc(
-                        scope,
-                        global,
-                        "Failed to execute 'setConfiguration' on 'RTCPeerConnection': Too many ICE servers.",
-                        "SyntaxError",
-                    );
-                    return None;
-                }
-                let url_ctor = prop_fn(scope, global, "URL");
-                for i in 0..servers.length() {
-                    let s_opt = idx_obj(scope, servers, i);
-                    let urls_arr = v8::Array::new(scope, 0);
-                    let mut ulen = 0u32;
-                    if let Some(s_obj) = s_opt {
-                        if let Some(u_raw) =
-                            get_prop(scope, s_obj, "urls").filter(|v| !v.is_null_or_undefined())
-                        {
-                            if let Some(ua) = as_arr(u_raw) {
-                                if ua.length() > MAX_ICE_URLS {
-                                    throw_dom_exc(
-                                        scope,
-                                        global,
-                                        "Failed to execute 'setConfiguration' on 'RTCPeerConnection': Too many ICE server URLs.",
-                                        "SyntaxError",
-                                    );
-                                    return None;
-                                }
-                                for j in 0..ua.length() {
-                                    if let Some(item) = ua.get_index(scope, j) {
-                                        urls_arr.set_index(scope, ulen, item);
-                                        ulen += 1;
-                                    }
-                                }
-                            } else {
-                                urls_arr.set_index(scope, 0, u_raw);
-                                ulen = 1;
-                            }
-                        }
-                    }
-                    for j in 0..ulen {
-                        let Some(uv) = urls_arr.get_index(scope, j) else {
-                            continue;
-                        };
-                        let u_str = uv.to_rust_string_lossy(scope);
-                        let ok = {
-                            v8::tc_scope!(let tc, scope);
-                            let usv = v8_str(tc, &u_str);
-                            let base = v8_str(tc, "http://example.invalid");
-                            url_ctor
-                                .and_then(|uc| uc.new_instance(tc, &[usv.into(), base.into()]))
-                                .and_then(|uo| get_prop(tc, uo, "protocol"))
-                                .filter(|_| !tc.has_caught())
-                                .is_some_and(|pv| {
-                                    let proto = pv.to_rust_string_lossy(tc);
-                                    let valid_p = matches!(
-                                        proto.as_str(),
-                                        "stun:" | "stuns:" | "turn:" | "turns:"
-                                    );
-                                    let before_qh = u_str.split(['?', '#']).next().unwrap_or("");
-                                    valid_p && before_qh.len() > proto.len()
-                                })
-                        };
-                        if !ok {
+            let url_ctor = prop_fn(scope, global, "URL");
+            for i in 0..servers.length() {
+                let s_opt = idx_obj(scope, servers, i);
+                let urls_arr = v8::Array::new(scope, 0);
+                let mut ulen = 0u32;
+                if let Some(s_obj) = s_opt
+                    && let Some(u_raw) =
+                        get_prop(scope, s_obj, "urls").filter(|v| !v.is_null_or_undefined())
+                {
+                    if let Some(ua) = as_arr(u_raw) {
+                        if ua.length() > MAX_ICE_URLS {
                             throw_dom_exc(
                                 scope,
                                 global,
-                                "Failed to execute 'setConfiguration' on 'RTCPeerConnection': The given configuration has a syntax error.",
+                                "Failed to execute 'setConfiguration' on 'RTCPeerConnection': Too many ICE server URLs.",
                                 "SyntaxError",
                             );
                             return None;
                         }
+                        for j in 0..ua.length() {
+                            if let Some(item) = ua.get_index(scope, j) {
+                                urls_arr.set_index(scope, ulen, item);
+                                ulen += 1;
+                            }
+                        }
+                    } else {
+                        urls_arr.set_index(scope, 0, u_raw);
+                        ulen = 1;
                     }
-                    let entry = v8::Object::new(scope);
-                    let cred = s_opt
-                        .and_then(|o| get_prop(scope, o, "credential"))
-                        .filter(|v| !v.is_undefined())
-                        .map(|v| v.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
-                    let user = s_opt
-                        .and_then(|o| get_prop(scope, o, "username"))
-                        .filter(|v| !v.is_undefined())
-                        .map(|v| v.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
-                    let cv = v8_str(scope, &cred);
-                    let unv = v8_str(scope, &user);
-                    set_prop(scope, entry, "credential", cv.into());
-                    set_prop(scope, entry, "urls", urls_arr.into());
-                    set_prop(scope, entry, "username", unv.into());
-                    ice_out.set_index(scope, i, entry.into());
                 }
+                for j in 0..ulen {
+                    let Some(uv) = urls_arr.get_index(scope, j) else {
+                        continue;
+                    };
+                    let u_str = uv.to_rust_string_lossy(scope);
+                    let ok = {
+                        v8::tc_scope!(let tc, scope);
+                        let usv = v8_str(tc, &u_str);
+                        let base = v8_str(tc, "http://example.invalid");
+                        url_ctor
+                            .and_then(|uc| uc.new_instance(tc, &[usv.into(), base.into()]))
+                            .and_then(|uo| get_prop(tc, uo, "protocol"))
+                            .filter(|_| !tc.has_caught())
+                            .is_some_and(|pv| {
+                                let proto = pv.to_rust_string_lossy(tc);
+                                let valid_p = matches!(
+                                    proto.as_str(),
+                                    "stun:" | "stuns:" | "turn:" | "turns:"
+                                );
+                                let before_qh = u_str.split(['?', '#']).next().unwrap_or("");
+                                valid_p && before_qh.len() > proto.len()
+                            })
+                    };
+                    if !ok {
+                        throw_dom_exc(
+                            scope,
+                            global,
+                            "Failed to execute 'setConfiguration' on 'RTCPeerConnection': The given configuration has a syntax error.",
+                            "SyntaxError",
+                        );
+                        return None;
+                    }
+                }
+                let entry = v8::Object::new(scope);
+                let cred = s_opt
+                    .and_then(|o| get_prop(scope, o, "credential"))
+                    .filter(|v| !v.is_undefined())
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                let user = s_opt
+                    .and_then(|o| get_prop(scope, o, "username"))
+                    .filter(|v| !v.is_undefined())
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                let cv = v8_str(scope, &cred);
+                let unv = v8_str(scope, &user);
+                set_prop(scope, entry, "credential", cv.into());
+                set_prop(scope, entry, "urls", urls_arr.into());
+                set_prop(scope, entry, "username", unv.into());
+                ice_out.set_index(scope, i, entry.into());
             }
         }
     }
@@ -486,8 +486,8 @@ webidl_cb!(fn cb_pc_method(scope, global, args, mut rv) -> Option<()> {
         18 => Some("addTransceiver"),
         _ => None,
     };
-    if let Some(mname) = min_name {
-        if !crate::webidl::finalize::finalize_ladders::check_min_args(
+    if let Some(mname) = min_name
+        && !crate::webidl::finalize::finalize_ladders::check_min_args(
             scope,
             args.length(),
             1,
@@ -496,7 +496,6 @@ webidl_cb!(fn cb_pc_method(scope, global, args, mut rv) -> Option<()> {
         ) {
             return None;
         }
-    }
     let ps = lift_slot(scope, global, this)?;
     let closed = prop_bool(scope, ps, "__closed");
     let rtc = match prop_obj(scope, ps, "__rtc") {
@@ -576,13 +575,12 @@ webidl_cb!(fn cb_pc_method(scope, global, args, mut rv) -> Option<()> {
             }
             set_gather_state(scope, global, this, rtc, "gathering");
             let undef: Local<v8::Value> = v8::undefined(scope).into();
-            if let Some(p) = promise_resolve(scope, global, undef).and_then(as_obj) {
-                if let Some(cb) =
+            if let Some(p) = promise_resolve(scope, global, undef).and_then(as_obj)
+                && let Some(cb) =
                     make_native_fn(scope, cb_pc_gather_microtask, "", 0, Some(this.into()))
                 {
                     rv_opt(&mut rv, call_method(scope, p, "then", &[cb.into()]));
                 }
-            }
         }
         3 => {
             // setRemoteDescription(desc)
@@ -759,8 +757,8 @@ webidl_cb!(fn cb_pc_method(scope, global, args, mut rv) -> Option<()> {
                 for k in ["bundlePolicy", "rtcpMuxPolicy", "encodedInsertableStreams"] {
                     let dv = get_prop(scope, d, k);
                     let ov = get_prop(scope, o, k);
-                    if let (Some(dv), Some(ov)) = (dv, ov) {
-                        if !dv.strict_equals(ov) {
+                    if let (Some(dv), Some(ov)) = (dv, ov)
+                        && !dv.strict_equals(ov) {
                             throw_dom_exc(
                                 scope,
                                 global,
@@ -769,7 +767,6 @@ webidl_cb!(fn cb_pc_method(scope, global, args, mut rv) -> Option<()> {
                             );
                             return None;
                         }
-                    }
                 }
             }
             set_prop(scope, rtc, "cfg", d.into());
@@ -789,8 +786,8 @@ webidl_cb!(fn cb_pc_method(scope, global, args, mut rv) -> Option<()> {
         15 => {
             // addStream
             let st = args.get(0);
-            if st.boolean_value(scope) {
-                if let Some(arr) = prop_arr(scope, rtc, "lstreams") {
+            if st.boolean_value(scope)
+                && let Some(arr) = prop_arr(scope, rtc, "lstreams") {
                     let mut has = false;
                     for i in 0..arr.length() {
                         if arr.get_index(scope, i).is_some_and(|v| v.strict_equals(st)) {
@@ -803,7 +800,6 @@ webidl_cb!(fn cb_pc_method(scope, global, args, mut rv) -> Option<()> {
                         arr.set_index(scope, l, st);
                     }
                 }
-            }
         }
         16 => {
             // removeStream
@@ -1049,14 +1045,13 @@ webidl_cb!(fn cb_pc_method(scope, global, args, mut rv) -> Option<()> {
             let mut owned = false;
             if let Some(senders) = prop_arr(scope, rtc, "senders") {
                 for i in 0..senders.length() {
-                    if let Some(s) = idx_obj(scope, senders, i) {
-                        if get_prop(scope, s, "track")
+                    if let Some(s) = idx_obj(scope, senders, i)
+                        && get_prop(scope, s, "track")
                             .is_some_and(|tv| tv.strict_equals(track.into()))
                         {
                             owned = true;
                             break;
                         }
-                    }
                 }
             }
             if !owned {
@@ -1204,19 +1199,18 @@ pub(crate) fn install_rtc_peer_connection(
             &[p.into(), nk_s.into()],
         )
         .and_then(as_obj)
+            && prop_bool(scope, desc, "configurable")
         {
-            if prop_bool(scope, desc, "configurable") {
-                {
-                    v8::tc_scope!(let tc, scope);
-                    p.delete(tc, nk_s.into());
-                }
-                let _ = call_method(
-                    scope,
-                    oc,
-                    "defineProperty",
-                    &[p.into(), nk_s.into(), desc.into()],
-                );
+            {
+                v8::tc_scope!(let tc, scope);
+                p.delete(tc, nk_s.into());
             }
+            let _ = call_method(
+                scope,
+                oc,
+                "defineProperty",
+                &[p.into(), nk_s.into(), desc.into()],
+            );
         }
     }
 

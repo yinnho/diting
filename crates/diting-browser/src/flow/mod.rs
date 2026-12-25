@@ -19,12 +19,12 @@
 //! workflow by dropping a file into that directory (or
 //! `DITING_WORKFLOW_DIR`); `/doctor` reports the resolved path.
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
 use crate::session::{
-    send_command, wait_cooperative, ScrollDirection, SessionCommand, SessionError, SessionManager,
-    SESSIONS,
+    SESSIONS, ScrollDirection, SessionCommand, SessionError, SessionManager, send_command,
+    wait_cooperative,
 };
 use tokio::sync::oneshot;
 
@@ -39,10 +39,10 @@ pub use resolve::{
     legacy_cwd_workflow_active, provision_workflow_dir, resolve_flow_doc, workflow_dir,
 };
 pub use subst::substitute;
-use subst::{estimate_value_bytes, lookup_path, MAX_FLOW_VARS_BYTES};
+use subst::{MAX_FLOW_VARS_BYTES, estimate_value_bytes, lookup_path};
 mod timing;
-use condition::{eval_condition, js_truthy, CONDITION_OPS};
-use timing::{with_timing, StepStarts};
+use condition::{CONDITION_OPS, eval_condition, js_truthy};
+use timing::{StepStarts, with_timing};
 mod transcript;
 mod validate;
 use transcript::{exec_transcript_audio_step, exec_transcript_frames_step};
@@ -315,9 +315,12 @@ async fn exec_step(
         }
         "set_content" => {
             let html = str_arg(a, "html", op)?;
-            mgr.send(sid, |reply| C::SetContent { html: html.clone(), reply })
-                .await
-                .map_err(|e| e.to_string())
+            mgr.send(sid, |reply| C::SetContent {
+                html: html.clone(),
+                reply,
+            })
+            .await
+            .map_err(|e| e.to_string())
         }
         "click" => {
             let index = u64_arg(a, "index", op)? as usize;
@@ -330,14 +333,24 @@ async fn exec_step(
         "click_xy" => {
             let x = a.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let y = a.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let button = a.get("button").and_then(|v| v.as_str()).unwrap_or("left").to_string();
+            let button = a
+                .get("button")
+                .and_then(|v| v.as_str())
+                .unwrap_or("left")
+                .to_string();
             let click_count = a
                 .get("click_count")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(1)
                 .min(u64::from(u32::MAX)) as u32;
             let text = mgr
-                .send(sid, |reply| C::ClickXY { x, y, button, click_count, reply })
+                .send(sid, |reply| C::ClickXY {
+                    x,
+                    y,
+                    button,
+                    click_count,
+                    reply,
+                })
                 .await
                 .map_err(|e| e.to_string())?;
             serde_json::from_str(&text).map_err(|e| e.to_string())
@@ -373,9 +386,14 @@ async fn exec_step(
             let index = u64_arg(a, "index", op)? as usize;
             let text = str_arg(a, "text", op)?;
             let full_events = a.get("events").and_then(|v| v.as_str()) == Some("full");
-            mgr.send(sid, |reply| C::Input { index, text: text.clone(), full_events, reply })
-                .await
-                .map_err(|e| e.to_string())
+            mgr.send(sid, |reply| C::Input {
+                index,
+                text: text.clone(),
+                full_events,
+                reply,
+            })
+            .await
+            .map_err(|e| e.to_string())
         }
         "set_files" => {
             // Selector optional (#239): absent = feed the PENDING FILE
@@ -403,7 +421,7 @@ async fn exec_step(
                     _ => {
                         return Err(format!(
                             "set_files: file {i} ({name:?}) has no content_base64 — supply it, e.g. via a {{{{var}}}} (the recorded export carries names only)"
-                        ))
+                        ));
                     }
                 }
             }
@@ -426,7 +444,11 @@ async fn exec_step(
                 .unwrap_or(3)
                 .min(u64::from(u32::MAX)) as u32;
             let ok = mgr
-                .send(sid, |reply| C::Scroll { direction, amount, reply })
+                .send(sid, |reply| C::Scroll {
+                    direction,
+                    amount,
+                    reply,
+                })
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(json!({ "scrolled": ok }))
@@ -436,14 +458,24 @@ async fn exec_step(
             // Flow eval steps ride the default await budget; a flow needing a
             // longer one passes `timeout_ms` (same clamp as the HTTP face).
             let timeout_ms = a.get("timeout_ms").and_then(|v| v.as_u64());
-            mgr.send(sid, |reply| C::Eval { script: script.clone(), timeout_ms, reply })
-                .await
-                .map_err(|e| e.to_string())
+            mgr.send(sid, |reply| C::Eval {
+                script: script.clone(),
+                timeout_ms,
+                reply,
+            })
+            .await
+            .map_err(|e| e.to_string())
         }
         "wait" => {
             let selector = a.get("selector").and_then(|v| v.as_str()).map(String::from);
-            let predicate = a.get("predicate").and_then(|v| v.as_str()).map(String::from);
-            let timeout_ms = a.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(10_000);
+            let predicate = a
+                .get("predicate")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let timeout_ms = a
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(10_000);
             if selector.is_none() && predicate.is_none() {
                 return Err("wait: pass selector or predicate".into());
             }
@@ -490,7 +522,7 @@ async fn exec_step(
                         return Err(format!(
                             "unknown preload recipe '{name}' (not built-in and not bundled \
                              in this flow package — add recipes/{name}.js next to flow.json)"
-                        ))
+                        ));
                     }
                 };
                 scripts.push(src);
@@ -500,7 +532,10 @@ async fn exec_step(
                     scripts.push(s.to_string());
                 }
             }
-            let apply_now = a.get("apply_now").and_then(|v| v.as_bool()).unwrap_or(false);
+            let apply_now = a
+                .get("apply_now")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let resp = mgr
                 .send(sid, |reply| C::SetPreload {
                     scripts: scripts.clone(),
@@ -530,9 +565,15 @@ async fn exec_step(
                 .send(sid, |reply| C::Screenshot {
                     width: opt_u32(a, "width"),
                     height: opt_u32(a, "height"),
-                    full_page: a.get("full_page").and_then(|v| v.as_bool()).unwrap_or(false),
+                    full_page: a
+                        .get("full_page")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
                     selector: a.get("selector").and_then(|v| v.as_str()).map(String::from),
-                    selector_all: a.get("selector_all").and_then(|v| v.as_bool()).unwrap_or(false),
+                    selector_all: a
+                        .get("selector_all")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
                     dpr: a.get("dpr").and_then(|v| v.as_f64()).map(|v| v as f32),
                     reply,
                 })
@@ -604,7 +645,7 @@ async fn run_expect(
         other => {
             return Err(format!(
                 "unknown check {other:?} (url_contains | selector | text_contains | eval_truthy)"
-            ))
+            ));
         }
     };
     let v = mgr
@@ -845,7 +886,7 @@ async fn run_flow_inner(
                 "steps_done": 0,
                 "saved": {},
                 "hint": "fix the control flow (step ids / branch gotos / when shapes) — no step ran",
-            })
+            });
         }
     };
     // Execution budget: a branch loop re-runs steps, so steps.len() no longer
@@ -880,7 +921,7 @@ async fn run_flow_inner(
                         "steps_done": 0,
                         "saved": {},
                         "hint": "pass the missing var via vars",
-                    })
+                    });
                 }
             };
             let (cookies, storage) = match validate_create_inputs(&c).await {
@@ -921,7 +962,7 @@ async fn run_flow_inner(
                             "steps_done": 0,
                             "saved": {},
                             "hint": "use 1-64 chars of [a-zA-Z0-9_-] for create.account",
-                        })
+                        });
                     }
                 },
                 None => None,
@@ -1048,7 +1089,7 @@ async fn run_flow_inner(
                         &last_url,
                         executed,
                     )
-                    .await
+                    .await;
                 }
             };
             let goto = args
@@ -1092,7 +1133,7 @@ async fn run_flow_inner(
                         &last_url,
                         executed,
                     )
-                    .await
+                    .await;
                 }
             }
         }
@@ -1121,7 +1162,7 @@ async fn run_flow_inner(
                         &last_url,
                         executed,
                     )
-                    .await
+                    .await;
                 }
             };
             exec_step(&mut mgr, &sid, &op, &args, &bundled).await
@@ -1129,13 +1170,13 @@ async fn run_flow_inner(
         let result = match result {
             Ok(v) => v,
             Err(e) => {
-                return fail_receipt(&mut mgr, &sid, pc, raw, e, saved, &last_url, executed).await
+                return fail_receipt(&mut mgr, &sid, pc, raw, e, saved, &last_url, executed).await;
             }
         };
-        if let Some(u) = result.get("url").and_then(|v| v.as_str()) {
-            if !u.is_empty() {
-                last_url = json!(u);
-            }
+        if let Some(u) = result.get("url").and_then(|v| v.as_str())
+            && !u.is_empty()
+        {
+            last_url = json!(u);
         }
         if let Some(expect) = raw.get("expect") {
             for (check, spec) in expect.as_object().into_iter().flatten() {

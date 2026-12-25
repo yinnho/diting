@@ -184,10 +184,10 @@ pub(crate) fn is_explicit_tz_date_str(raw: &str) -> bool {
         if time_part.ends_with(['Z', 'z']) {
             return true;
         }
-        if let Some(sign_pos) = time_part.rfind(['+', '-']) {
-            if is_numeric_tz_offset(&time_part[sign_pos..]) {
-                return true;
-            }
+        if let Some(sign_pos) = time_part.rfind(['+', '-'])
+            && is_numeric_tz_offset(&time_part[sign_pos..])
+        {
+            return true;
         }
     }
     for tok in stripped.split(|c: char| c.is_whitespace()) {
@@ -199,13 +199,13 @@ pub(crate) fn is_explicit_tz_date_str(raw: &str) -> bool {
         }
         // Handle time-attached numeric offset like `00:00:00-0100` or `00:00-01:00`
         // or `00:00:00.000-0100`, without matching date hyphens like `Jan-02-2024`.
-        if tok.contains(':') {
-            if let Some(sign_pos) = tok.rfind(['+', '-']) {
-                let prefix = &tok[..sign_pos];
-                let suffix = &tok[sign_pos..];
-                if prefix.contains(':') && is_numeric_tz_offset(suffix) {
-                    return true;
-                }
+        if tok.contains(':')
+            && let Some(sign_pos) = tok.rfind(['+', '-'])
+        {
+            let prefix = &tok[..sign_pos];
+            let suffix = &tok[sign_pos..];
+            if prefix.contains(':') && is_numeric_tz_offset(suffix) {
+                return true;
             }
         }
         let up = tok.to_ascii_uppercase();
@@ -227,10 +227,11 @@ pub(crate) fn is_explicit_tz_date_str(raw: &str) -> bool {
             return true;
         }
         // Handle GMT+0530 / UTC-04:00 attached forms.
-        if let Some(rest) = up.strip_prefix("GMT").or_else(|| up.strip_prefix("UTC")) {
-            if !rest.is_empty() && (is_numeric_tz_offset(rest) || rest.starts_with(['+', '-'])) {
-                return true;
-            }
+        if let Some(rest) = up.strip_prefix("GMT").or_else(|| up.strip_prefix("UTC"))
+            && !rest.is_empty()
+            && (is_numeric_tz_offset(rest) || rest.starts_with(['+', '-']))
+        {
+            return true;
         }
     }
     false
@@ -324,11 +325,10 @@ webidl_cb!(
         } else {
             val
         };
-        if !key.is_symbol() {
-            if let Some(rec) = idx_obj(scope, ctx, 3) {
+        if !key.is_symbol()
+            && let Some(rec) = idx_obj(scope, ctx, 3) {
                 let _ = rec.set(scope, key, out_val);
             }
-        }
         rv.set(out_val);
     }
 );
@@ -362,12 +362,11 @@ webidl_cb!(
                     let n = tags.length();
                     tags.set_index(scope, n, val);
                 }
-            } else if !val.is_undefined() {
-                if let Some(hb) = idx_arr(scope, ctx, 2) {
+            } else if !val.is_undefined()
+                && let Some(hb) = idx_arr(scope, ctx, 2) {
                     let tv = v8::Boolean::new(scope, true);
                     hb.set_index(scope, 0, tv.into());
                 }
-            }
         }
         rv.set(val);
     }
@@ -468,24 +467,21 @@ pub(crate) fn wrap_tz_options_proxy<'s>(
 }
 
 pub(crate) fn format_gmt_offset(raw: &str) -> String {
-    if let Some(rest) = raw.strip_prefix("GMT") {
-        if let Some(sign) = rest.chars().next() {
-            if sign == '+' || sign == '-' {
-                let tail = &rest[1..];
-                if let Some((h, m)) = tail.split_once(':') {
-                    if (h.len() == 1 || h.len() == 2)
-                        && h.bytes().all(|b| b.is_ascii_digit())
-                        && m.len() == 2
-                        && m.bytes().all(|b| b.is_ascii_digit())
-                    {
-                        return format!("GMT{sign}{h:0>2}{m}");
-                    }
-                } else if (tail.len() == 1 || tail.len() == 2)
-                    && tail.bytes().all(|b| b.is_ascii_digit())
-                {
-                    return format!("GMT{sign}{tail:0>2}00");
-                }
+    if let Some(rest) = raw.strip_prefix("GMT")
+        && let Some(sign) = rest.chars().next()
+        && (sign == '+' || sign == '-')
+    {
+        let tail = &rest[1..];
+        if let Some((h, m)) = tail.split_once(':') {
+            if (h.len() == 1 || h.len() == 2)
+                && h.bytes().all(|b| b.is_ascii_digit())
+                && m.len() == 2
+                && m.bytes().all(|b| b.is_ascii_digit())
+            {
+                return format!("GMT{sign}{h:0>2}{m}");
             }
+        } else if (tail.len() == 1 || tail.len() == 2) && tail.bytes().all(|b| b.is_ascii_digit()) {
+            return format!("GMT{sign}{tail:0>2}00");
         }
     }
     raw.to_string()
@@ -559,19 +555,17 @@ pub(crate) fn format_zoned_with(
     set_prop_str(scope, opts2, "timeZoneName", "long");
     let ui_v = v8_str(scope, ui_lang);
     let mut tz_name = tz.to_string();
-    if let Some(dtf2) = orig_dtf.new_instance(scope, &[ui_v.into(), opts2.into()]) {
-        if let Some(p2v) = call_method(scope, dtf2, "formatToParts", &[date.into()]) {
-            if let Some(p2) = as_arr(p2v) {
-                for i in 0..p2.length() {
-                    if let Some(p) = idx_obj(scope, p2, i) {
-                        if prop_str_lossy(scope, p, "type") == Some("timeZoneName".to_string()) {
-                            if let Some(val) = get_prop(scope, p, "value") {
-                                tz_name = val.to_rust_string_lossy(scope);
-                                break;
-                            }
-                        }
-                    }
-                }
+    if let Some(dtf2) = orig_dtf.new_instance(scope, &[ui_v.into(), opts2.into()])
+        && let Some(p2v) = call_method(scope, dtf2, "formatToParts", &[date.into()])
+        && let Some(p2) = as_arr(p2v)
+    {
+        for i in 0..p2.length() {
+            if let Some(p) = idx_obj(scope, p2, i)
+                && prop_str_lossy(scope, p, "type") == Some("timeZoneName".to_string())
+                && let Some(val) = get_prop(scope, p, "value")
+            {
+                tz_name = val.to_rust_string_lossy(scope);
+                break;
             }
         }
     }

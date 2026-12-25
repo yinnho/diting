@@ -131,6 +131,6 @@ fn incbin_items(sym: &str, path: &std::path::Path, len: usize, digest: u64) -> S
         )
     };
     format!(
-        "std::arch::global_asm!({asm:?});\nextern \"C\" {{\n    static {sym}: [u8; {len}];\n}}\n"
+        "std::arch::global_asm!({asm:?});\nunsafe extern \"C\" {{\n    static {sym}: [u8; {len}];\n}}\n"
     )
 }

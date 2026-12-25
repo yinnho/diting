@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::PoisonError;
 
 use diting_ops::diting_op;
-use diting_runtime::op_glue::{v8_str_map_obj, EncodeError, FromV8Arg, ToV8Object};
+use diting_runtime::op_glue::{EncodeError, FromV8Arg, ToV8Object, v8_str_map_obj};
 use diting_runtime::state::OpState;
 
 use crate::storage_disk::{maybe_prune_storage_dirs, read_storage_entries, write_storage_entries};
@@ -139,11 +139,11 @@ fn resolve_cookie_url_with_site(
                 same_site = false;
                 break;
             }
-            if let Ok(anc_u) = url::Url::parse(anc) {
-                if !diting_net::site::is_same_site(&anc_u, &cand) {
-                    same_site = false;
-                    break;
-                }
+            if let Ok(anc_u) = url::Url::parse(anc)
+                && !diting_net::site::is_same_site(&anc_u, &cand)
+            {
+                same_site = false;
+                break;
             }
         }
     }
@@ -1024,10 +1024,10 @@ impl FromV8Arg for StorageWrite {
                 return StorageWrite::Invalid;
             }
             v8::tc_scope!(let tc, scope);
-            if let Some(parsed) = v8::json::parse(tc, s) {
-                if let Ok(obj) = v8::Local::<v8::Object>::try_from(parsed) {
-                    return decode_storage_write_obj(tc, obj);
-                }
+            if let Some(parsed) = v8::json::parse(tc, s)
+                && let Ok(obj) = v8::Local::<v8::Object>::try_from(parsed)
+            {
+                return decode_storage_write_obj(tc, obj);
             }
             if tc.has_caught() {
                 tc.reset();
@@ -1311,7 +1311,7 @@ pub(crate) fn reset_local_storage_for_tests() {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_storage_write, StorageWrite};
+    use super::{StorageWrite, apply_storage_write};
     use std::collections::HashMap;
 
     #[test]
@@ -1373,7 +1373,7 @@ mod tests {
 
     #[test]
     fn round49_storage_key_blocks_cross_site_spoofing_and_enforces_quota() {
-        use super::{storage_key_allowed_for_doc, MAX_ORIGIN_STORAGE_BYTES};
+        use super::{MAX_ORIGIN_STORAGE_BYTES, storage_key_allowed_for_doc};
 
         // Same-site & partitioned-under-self keys are allowed.
         assert!(storage_key_allowed_for_doc(
@@ -1456,7 +1456,7 @@ mod tests {
 
     #[test]
     fn origin_storage_cache_caps_origins_with_lru_and_protects_active_origin() {
-        use super::{OriginStorageCache, MAX_ORIGIN_STORAGE_BYTES, MAX_STORAGE_ORIGINS};
+        use super::{MAX_ORIGIN_STORAGE_BYTES, MAX_STORAGE_ORIGINS, OriginStorageCache};
 
         let mut cache = OriginStorageCache::with_limits(4, 1024 * 1024);
         for i in 0..4 {
@@ -1514,7 +1514,7 @@ mod tests {
     #[cfg(feature = "screenshot")]
     #[test]
     fn store_image_bytes_enforces_total_byte_and_entry_caps() {
-        use super::{store_image_bytes_with_limits, JsState};
+        use super::{JsState, store_image_bytes_with_limits};
 
         let mut gs = JsState::new();
         let cap_bytes = 1024 * 1024;
@@ -1567,23 +1567,27 @@ mod tests {
             );
         }
         assert_eq!(gs_small.image_bytes.borrow().len(), 3);
-        assert!(!gs_small
-            .image_bytes
-            .borrow()
-            .contains_key("https://cdn.example/s0.png"));
-        assert!(gs_small
-            .image_bytes
-            .borrow()
-            .contains_key("https://cdn.example/s4.png"));
+        assert!(
+            !gs_small
+                .image_bytes
+                .borrow()
+                .contains_key("https://cdn.example/s0.png")
+        );
+        assert!(
+            gs_small
+                .image_bytes
+                .borrow()
+                .contains_key("https://cdn.example/s4.png")
+        );
     }
 
     #[test]
     fn flush_and_evict_idle_storage_persists_disk_backed_and_preserves_ephemeral_and_partitions() {
         use super::{
+            IDB_STORAGE, IDB_STORAGE_LOADED, LOCAL_STORAGE, LOCAL_STORAGE_LOADED,
             clear_storage_partition, flush_and_evict_idle_storage, idb_load_locked,
             idb_storage_file, mark_idb_dirty, mark_storage_dirty, storage_file,
-            storage_load_locked, IDB_STORAGE, IDB_STORAGE_LOADED, LOCAL_STORAGE,
-            LOCAL_STORAGE_LOADED,
+            storage_load_locked,
         };
         use std::sync::PoisonError;
 
@@ -1595,12 +1599,12 @@ mod tests {
         impl Drop for EnvGuard {
             fn drop(&mut self) {
                 match &self.prev_dir {
-                    Some(v) => std::env::set_var("DITING_STORAGE_DIR", v),
-                    None => std::env::remove_var("DITING_STORAGE_DIR"),
+                    Some(v) => unsafe { std::env::set_var("DITING_STORAGE_DIR", v) },
+                    None => unsafe { std::env::remove_var("DITING_STORAGE_DIR") },
                 }
                 match &self.prev_eph {
-                    Some(v) => std::env::set_var("DITING_EPHEMERAL", v),
-                    None => std::env::remove_var("DITING_EPHEMERAL"),
+                    Some(v) => unsafe { std::env::set_var("DITING_EPHEMERAL", v) },
+                    None => unsafe { std::env::remove_var("DITING_EPHEMERAL") },
                 }
                 let _ = std::fs::remove_dir_all(&self.temp_dir);
             }
@@ -1618,8 +1622,10 @@ mod tests {
             prev_eph: std::env::var_os("DITING_EPHEMERAL"),
             temp_dir: temp_dir.clone(),
         };
-        std::env::remove_var("DITING_EPHEMERAL");
-        std::env::set_var("DITING_STORAGE_DIR", &temp_dir);
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::remove_var("DITING_EPHEMERAL") };
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::set_var("DITING_STORAGE_DIR", &temp_dir) };
 
         let origin = "https://idle-evict-disk.example";
         let part_key = "cdp:ctx:test::https://idle-evict-disk.example";
@@ -1651,12 +1657,16 @@ mod tests {
         // RAM + *_LOADED, and preserves partitioned incognito entries.
         flush_and_evict_idle_storage();
 
-        assert!(std::fs::read_to_string(&ls_path)
-            .expect("flushed localStorage file")
-            .contains("\"tok\":\"persisted\""));
-        assert!(std::fs::read_to_string(&idb_path)
-            .expect("flushed idb file")
-            .contains("\"db1\":\"v1\""));
+        assert!(
+            std::fs::read_to_string(&ls_path)
+                .expect("flushed localStorage file")
+                .contains("\"tok\":\"persisted\"")
+        );
+        assert!(
+            std::fs::read_to_string(&idb_path)
+                .expect("flushed idb file")
+                .contains("\"db1\":\"v1\"")
+        );
         {
             let map = LOCAL_STORAGE.lock().unwrap_or_else(PoisonError::into_inner);
             assert!(!map.contains_key(origin), "idle disk-backed origin evicted");
@@ -1665,18 +1675,24 @@ mod tests {
                 "partitioned entry must survive idle flush"
             );
         }
-        assert!(!LOCAL_STORAGE_LOADED
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(origin));
-        assert!(!IDB_STORAGE
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains_key(origin));
-        assert!(!IDB_STORAGE_LOADED
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(origin));
+        assert!(
+            !LOCAL_STORAGE_LOADED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(origin)
+        );
+        assert!(
+            !IDB_STORAGE
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(origin)
+        );
+        assert!(
+            !IDB_STORAGE_LOADED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains(origin)
+        );
 
         // Subsequent access lazily reloads both from disk.
         storage_load_locked(origin);
@@ -1703,7 +1719,8 @@ mod tests {
         // Under DITING_EPHEMERAL=1 (no disk backing), idle flush must not discard
         // non-empty in-memory storage, while dropping empty buckets and clearing
         // disk-probe sets.
-        std::env::set_var("DITING_EPHEMERAL", "1");
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::set_var("DITING_EPHEMERAL", "1") };
         let eph_origin = "https://idle-evict-ephemeral.example";
         let empty_eph_origin = "https://idle-evict-ephemeral-empty.example";
         {
@@ -1761,7 +1778,7 @@ mod tests {
     #[test]
     fn per_origin_epoch_isolation_partition_lru_and_pending_evicted_ryow() {
         use super::{
-            OriginStorageCache, LOCAL_STORAGE, LOCAL_STORAGE_LOADED, MAX_STORAGE_ORIGINS,
+            LOCAL_STORAGE, LOCAL_STORAGE_LOADED, MAX_STORAGE_ORIGINS, OriginStorageCache,
             PENDING_EVICTED_LOCAL,
         };
 
@@ -1837,8 +1854,10 @@ mod tests {
         std::fs::create_dir_all(&temp_dir).unwrap();
         let prev_dir = std::env::var_os("DITING_STORAGE_DIR");
         let prev_eph = std::env::var_os("DITING_EPHEMERAL");
-        std::env::remove_var("DITING_EPHEMERAL");
-        std::env::set_var("DITING_STORAGE_DIR", &temp_dir);
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::remove_var("DITING_EPHEMERAL") };
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::set_var("DITING_STORAGE_DIR", &temp_dir) };
 
         let origin = "https://pending-ryow-wave2.example";
         let ls_path = storage_file(origin).expect("disk-backed path");
@@ -1899,12 +1918,12 @@ mod tests {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&ls_path);
         match prev_dir {
-            Some(v) => std::env::set_var("DITING_STORAGE_DIR", v),
-            None => std::env::remove_var("DITING_STORAGE_DIR"),
+            Some(v) => unsafe { std::env::set_var("DITING_STORAGE_DIR", v) },
+            None => unsafe { std::env::remove_var("DITING_STORAGE_DIR") },
         }
         match prev_eph {
-            Some(v) => std::env::set_var("DITING_EPHEMERAL", v),
-            None => std::env::remove_var("DITING_EPHEMERAL"),
+            Some(v) => unsafe { std::env::set_var("DITING_EPHEMERAL", v) },
+            None => unsafe { std::env::remove_var("DITING_EPHEMERAL") },
         }
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

@@ -6,14 +6,14 @@ use v8::Local;
 use super::crypto_asym::{ec_material, rsa_material};
 pub(crate) use super::crypto_import_export::{cb_sc_digest, cb_sc_export_key, cb_sc_import_key};
 use super::crypto_keys::{
-    bytes_to_ab, call_op_raw, enforce_int_member, enforce_opt_ulong, err_msg_string, is_crypto_key,
-    is_dom_exception, is_shared_buf, key_material, key_raw_bytes, normalize_for,
-    off_thread_promise, require_base_key, require_buf_arg, require_buffer_member,
-    require_hash_param, sc_dom_err, sc_resolve, sc_type_err, to_bytes_vec, CIPHER_ALGS, OCTET,
-    ULONG, WRAP_ALGS,
+    CIPHER_ALGS, OCTET, ULONG, WRAP_ALGS, bytes_to_ab, call_op_raw, enforce_int_member,
+    enforce_opt_ulong, err_msg_string, is_crypto_key, is_dom_exception, is_shared_buf,
+    key_material, key_raw_bytes, normalize_for, off_thread_promise, require_base_key,
+    require_buf_arg, require_buffer_member, require_hash_param, sc_dom_err, sc_resolve,
+    sc_type_err, to_bytes_vec,
 };
 use super::crypto_subtle::crypto_modern::{
-    argon2_derive_bits, argon2_params, is_argon2, modern_aead_cipher, Argon2Parsed,
+    Argon2Parsed, argon2_derive_bits, argon2_params, is_argon2, modern_aead_cipher,
 };
 use crate::webidl::canvas::canvas2d_elem::get_ops_obj;
 use crate::webidl::core::v8_util::{as_obj, prop_obj, prop_str_lossy};
@@ -428,11 +428,7 @@ pub(crate) fn subtle_cipher<'s>(
     via_wrap: bool,
 ) -> Result<SyncOrAsync<'s>, Local<'s, v8::Value>> {
     let cipher_op = if via_wrap {
-        if encrypt {
-            "wrapKey"
-        } else {
-            "unwrapKey"
-        }
+        if encrypt { "wrapKey" } else { "unwrapKey" }
     } else if encrypt {
         "encrypt"
     } else {

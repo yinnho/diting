@@ -534,13 +534,13 @@ fn unescape_pseudo_ident(raw: &str) -> Option<String> {
                 let mut val = 0u32;
                 let mut digits = 0;
                 while digits < 6 {
-                    if let Some(&h) = chars.peek() {
-                        if let Some(d) = h.to_digit(16) {
-                            val = (val << 4) | d;
-                            digits += 1;
-                            chars.next();
-                            continue;
-                        }
+                    if let Some(&h) = chars.peek()
+                        && let Some(d) = h.to_digit(16)
+                    {
+                        val = (val << 4) | d;
+                        digits += 1;
+                        chars.next();
+                        continue;
                     }
                     break;
                 }
@@ -640,10 +640,9 @@ pub(crate) fn normalize_pseudo_elt(
                 | "view-transition-image-pair"
                 | "view-transition-old"
                 | "view-transition-new"
-        ) {
-            if let Some(id) = unescape_pseudo_ident(arg) {
-                return Ok(Some(format!("::{fn_name}({id})")));
-            }
+        ) && let Some(id) = unescape_pseudo_ident(arg)
+        {
+            return Ok(Some(format!("::{fn_name}({id})")));
         }
         if fn_name == "picker" && rest.ends_with(')') && arg.eq_ignore_ascii_case("select") {
             return Ok(Some("::picker(select)".to_string()));
@@ -721,23 +720,21 @@ pub(crate) fn is_empty_computed_style(
         }
         return doc_opt.is_some_and(|doc| is_in_hidden_iframe(scope, doc));
     }
-    if let Some(doc) = doc_opt {
-        if get_prop(scope, doc, "defaultView").is_some_and(|v| !v.is_null_or_undefined()) {
-            let doc_root = get_prop(scope, doc, "documentElement");
-            if doc_root.is_some_and(|dr| dr.strict_equals(el)) {
-                return is_in_hidden_iframe(scope, doc);
+    if let Some(doc) = doc_opt
+        && get_prop(scope, doc, "defaultView").is_some_and(|v| !v.is_null_or_undefined())
+    {
+        let doc_root = get_prop(scope, doc, "documentElement");
+        if doc_root.is_some_and(|dr| dr.strict_equals(el)) {
+            return is_in_hidden_iframe(scope, doc);
+        }
+        if let Some(contains) = get_prop(scope, doc, "contains")
+            && contains.is_function()
+            && call_method(scope, doc, "contains", &[el]).is_some_and(|v| v.boolean_value(scope))
+        {
+            if is_outside_flat_tree(scope, eo) {
+                return true;
             }
-            if let Some(contains) = get_prop(scope, doc, "contains") {
-                if contains.is_function()
-                    && call_method(scope, doc, "contains", &[el])
-                        .is_some_and(|v| v.boolean_value(scope))
-                {
-                    if is_outside_flat_tree(scope, eo) {
-                        return true;
-                    }
-                    return is_in_hidden_iframe(scope, doc);
-                }
-            }
+            return is_in_hidden_iframe(scope, doc);
         }
     }
     true
@@ -794,16 +791,14 @@ fn is_in_hidden_iframe(scope: &mut v8::PinScope<'_, '_>, doc: v8::Local<'_, v8::
             let Some(e) = cur_el else {
                 break;
             };
-            if let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(scope, e) {
-                if let Some(nid_i) = nid_v.int32_value(scope) {
-                    if let Some(disp) = crate::layout_host::with_layout_host_ref(scope, |h| {
-                        h.computed_style_prop(nid_i, "display|style_only")
-                    }) {
-                        if disp.eq_ignore_ascii_case("none") {
-                            return true;
-                        }
-                    }
-                }
+            if let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(scope, e)
+                && let Some(nid_i) = nid_v.int32_value(scope)
+                && let Some(disp) = crate::layout_host::with_layout_host_ref(scope, |h| {
+                    h.computed_style_prop(nid_i, "display|style_only")
+                })
+                && disp.eq_ignore_ascii_case("none")
+            {
+                return true;
             }
             cur_el = get_prop(scope, e, "parentElement")
                 .filter(|v| v.is_object() && !v.is_null())

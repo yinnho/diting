@@ -10,7 +10,7 @@ use crate::webidl::core::v8_util::{
     set_prop_i32, set_prop_str, webidl_cb,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use v8::{Local, PropertyAttribute};
 
 use super::worker_classic::{
@@ -23,16 +23,16 @@ use super::worker_net::{
     attach_worker_extra_surface, attach_worker_network_wrappers, close_worker_owned_ports,
     record_worker_owned_ports, terminate_child_workers,
 };
-use super::worker_scope::{ensure_worker_ifaces, WORKER_MAIN_ONLY};
+use super::worker_scope::{WORKER_MAIN_ONLY, ensure_worker_ifaces};
 use super::worker_threaded::{priv_key, snapshot_local_blob_fallback};
 use crate::webidl::core::convert::{new_dom_exception, throw_type_error};
 use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::make_native_fn;
 use crate::worker_bridge::{
-    blob_registry_get_for_context, release_bytes, try_reserve_bytes, with_realm_bridge, RealmWaker,
-    WorkerNavigatorInit, WorkerOutboundEvent, MAX_CHANNEL_BYTES,
+    MAX_CHANNEL_BYTES, RealmWaker, WorkerNavigatorInit, WorkerOutboundEvent,
+    blob_registry_get_for_context, release_bytes, try_reserve_bytes, with_realm_bridge,
 };
-use crate::worker_wire::{deserialize_wire_value, serialize_wire_value, WirePayload};
+use crate::worker_wire::{WirePayload, deserialize_wire_value, serialize_wire_value};
 use diting_runtime::modules::is_javascript_mime_essence as is_worker_js_mime;
 
 pub type SyncImportFetcher =
@@ -311,17 +311,15 @@ fn resolve_worker_import_script_url(
     if let Some(href) = try_parse(scope, raw, Some(worker_url)) {
         return Some(href);
     }
-    if raw.starts_with('/') {
-        if let Some(rest) = worker_url
+    if raw.starts_with('/')
+        && let Some(rest) = worker_url
             .strip_prefix("blob:")
             .or_else(|| worker_url.strip_prefix("BLOB:"))
-        {
-            if let Ok(parsed) = url::Url::parse(rest) {
-                let origin_base = format!("{}/", parsed.origin().ascii_serialization());
-                if let Some(href) = try_parse(scope, raw, Some(&origin_base)) {
-                    return Some(href);
-                }
-            }
+        && let Ok(parsed) = url::Url::parse(rest)
+    {
+        let origin_base = format!("{}/", parsed.origin().ascii_serialization());
+        if let Some(href) = try_parse(scope, raw, Some(&origin_base)) {
+            return Some(href);
         }
     }
     None
@@ -371,36 +369,36 @@ fn throw_worker_dom_exception_at_callsite(
     name: &str,
 ) {
     let exc = new_dom_exception(scope, message, name);
-    if let Some(err_obj) = as_obj(exc) {
-        if let Some(trace) = v8::StackTrace::current_stack_trace(scope, 8) {
-            let count = trace.get_frame_count().min(8);
-            for i in 0..count {
-                let Some(frame) = trace.get_frame(scope, i) else {
-                    continue;
-                };
-                let line = frame.get_line_number() as i32;
-                if line <= 0 {
-                    continue;
-                }
-                let script = frame
-                    .get_script_name_or_source_url(scope)
-                    .or_else(|| frame.get_script_name(scope))
-                    .map(|s| s.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
-                if script.is_empty() || script == "<anonymous>" || script == "undefined" {
-                    continue;
-                }
-                let fk = priv_key(scope, "diting#err_file");
-                let lk = priv_key(scope, "diting#err_line");
-                let ck = priv_key(scope, "diting#err_col");
-                let uv = v8_str(scope, &script);
-                let lv = v8::Integer::new(scope, line);
-                let cv = v8::Integer::new(scope, (frame.get_column() as i32).max(1));
-                let _ = err_obj.set_private(scope, fk, uv.into());
-                let _ = err_obj.set_private(scope, lk, lv.into());
-                let _ = err_obj.set_private(scope, ck, cv.into());
-                break;
+    if let Some(err_obj) = as_obj(exc)
+        && let Some(trace) = v8::StackTrace::current_stack_trace(scope, 8)
+    {
+        let count = trace.get_frame_count().min(8);
+        for i in 0..count {
+            let Some(frame) = trace.get_frame(scope, i) else {
+                continue;
+            };
+            let line = frame.get_line_number() as i32;
+            if line <= 0 {
+                continue;
             }
+            let script = frame
+                .get_script_name_or_source_url(scope)
+                .or_else(|| frame.get_script_name(scope))
+                .map(|s| s.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            if script.is_empty() || script == "<anonymous>" || script == "undefined" {
+                continue;
+            }
+            let fk = priv_key(scope, "diting#err_file");
+            let lk = priv_key(scope, "diting#err_line");
+            let ck = priv_key(scope, "diting#err_col");
+            let uv = v8_str(scope, &script);
+            let lv = v8::Integer::new(scope, line);
+            let cv = v8::Integer::new(scope, (frame.get_column() as i32).max(1));
+            let _ = err_obj.set_private(scope, fk, uv.into());
+            let _ = err_obj.set_private(scope, lk, lv.into());
+            let _ = err_obj.set_private(scope, ck, cv.into());
+            break;
         }
     }
     scope.throw_exception(exc);
@@ -529,8 +527,8 @@ webidl_cb!(pub(crate) fn cb_threaded_import_scripts(scope, args) -> Option<()> {
             return None;
         }
         let low_final = final_url.to_ascii_lowercase();
-        if low_final.starts_with("http:") || low_final.starts_with("https:") {
-            if let Some(perf) = prop_obj(scope, global, "performance") {
+        if (low_final.starts_with("http:") || low_final.starts_with("https:"))
+            && let Some(perf) = prop_obj(scope, global, "performance") {
                 let end_t = call_method(scope, perf, "now", &[])
                     .and_then(|v| v.number_value(scope))
                     .unwrap_or(start_t);
@@ -547,7 +545,6 @@ webidl_cb!(pub(crate) fn cb_threaded_import_scripts(scope, args) -> Option<()> {
                 v8::tc_scope!(let tc, scope);
                 let _ = call_method(tc, perf, "_recordResource", &[rec.into()]);
             }
-        }
         let muted_errors = (low_final.starts_with("http:") || low_final.starts_with("https:"))
             && (worker_origin == "null"
                 || (!worker_origin.is_empty()
@@ -599,11 +596,10 @@ webidl_cb!(pub(crate) fn cb_threaded_import_scripts(scope, args) -> Option<()> {
             if compiled.is_none() || tc.has_caught() {
                 let ex = tc.exception();
                 let msg = tc.message();
-                if !muted_errors {
-                    if let Some(e) = ex {
+                if !muted_errors
+                    && let Some(e) = ex {
                         stamp_direct_script_err_loc(tc, e, msg, &final_url);
                     }
-                }
                 tc.reset();
                 if muted_errors {
                     (true, None)
@@ -1012,14 +1008,12 @@ pub fn dress_dedicated_worker_global_scope(
                     set_prop(scope, dwgs_p, "close", cl_fn.into());
                 }
             }
-            if let Some(wgs_c) = prop_obj(scope, bag, "WorkerGlobalScope") {
-                if let Some(wgs_p) = prop_obj(scope, wgs_c, "prototype") {
-                    if let Some(imp_fn) =
-                        make_native_fn(scope, cb_threaded_import_scripts, "importScripts", 0, None)
-                    {
-                        set_prop(scope, wgs_p, "importScripts", imp_fn.into());
-                    }
-                }
+            if let Some(wgs_c) = prop_obj(scope, bag, "WorkerGlobalScope")
+                && let Some(wgs_p) = prop_obj(scope, wgs_c, "prototype")
+                && let Some(imp_fn) =
+                    make_native_fn(scope, cb_threaded_import_scripts, "importScripts", 0, None)
+            {
+                set_prop(scope, wgs_p, "importScripts", imp_fn.into());
             }
         }
     }
@@ -1052,15 +1046,13 @@ pub fn dress_dedicated_worker_global_scope(
             PropertyAttribute::READ_ONLY,
         );
     }
-    if init.cross_origin_isolated {
-        if let Some(sab) =
+    if init.cross_origin_isolated
+        && let Some(sab) =
             crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:origSAB")
                 .filter(|v| v.is_function())
-        {
-            let sab_k = v8_str(scope, "SharedArrayBuffer");
-            let _ =
-                global.define_own_property(scope, sab_k.into(), sab, PropertyAttribute::DONT_ENUM);
-        }
+    {
+        let sab_k = v8_str(scope, "SharedArrayBuffer");
+        let _ = global.define_own_property(scope, sab_k.into(), sab, PropertyAttribute::DONT_ENUM);
     }
     if let Some(seed) = init.navigator.fp_seed {
         let sv = v8::Integer::new(scope, seed);
@@ -1136,14 +1128,13 @@ pub fn dress_dedicated_worker_global_scope(
         }
         let nak = v8_str(scope, "NavigatorUAData");
         let _ = global.delete(scope, nak.into());
-    } else if resolved_origin == "null" {
-        if let Some(wnav_p) = ifaces
+    } else if resolved_origin == "null"
+        && let Some(wnav_p) = ifaces
             .and_then(|b| get_prop(scope, b, "_wnavProto"))
             .and_then(as_obj)
-        {
-            let sk = v8_str(scope, "serviceWorker");
-            let _ = wnav_p.delete(scope, sk.into());
-        }
+    {
+        let sk = v8_str(scope, "serviceWorker");
+        let _ = wnav_p.delete(scope, sk.into());
     }
     stamp_worker_priv_state(scope, wnav, "diting#wnav", wnav_state);
     set_prop(scope, global, "navigator", wnav.into());
@@ -1254,10 +1245,10 @@ pub fn eval_dedicated_classic_top_level(
             Some(&origin),
         );
         if s.is_none() || tc.has_caught() {
-            if !tc.has_terminated() {
-                if let Some(ex) = tc.exception() {
-                    log_console_error(tc, global, ex);
-                }
+            if !tc.has_terminated()
+                && let Some(ex) = tc.exception()
+            {
+                log_console_error(tc, global, ex);
             }
             tc.reset();
             None

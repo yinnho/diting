@@ -23,17 +23,17 @@ use crate::image::DecodedImage;
 use crate::pseudo::append_pseudo_leaves;
 use crate::replaced::{build_replaced_leaf, is_replaced_tag, pct_height_resolves};
 use crate::style_map::{resolve_sizing_keywords, to_taffy_style};
-use crate::table::{build_table, TableBuildMeta};
+use crate::table::{TableBuildMeta, build_table};
 use crate::text::{self, FontBook};
 use crate::text_ctx::{
-    resolve_text_context, resolve_text_context_for_children_of, ResolvedTextCtx,
+    ResolvedTextCtx, resolve_text_context, resolve_text_context_for_children_of,
 };
 use crate::text_run::{
-    blockifies_for_block_child, br_strut_leaf_dir, build_word_leaves,
+    TextLeaf, blockifies_for_block_child, br_strut_leaf_dir, build_word_leaves,
     collapse_adjacent_sibling_margins, empty_inline_anchor, fix_flex_basis_carry, font_context,
     ifc_white_space, is_alignment_promote, leaf_descent, pin_leaf_widths, run_wrapper_style,
     run_wrapper_style_dir, stretch_block_children_in_aligned_parent, take_shy_run_leaf,
-    unwrap_inline_run_wrappers, ws_rank, TextLeaf,
+    unwrap_inline_run_wrappers, ws_rank,
 };
 use crate::text_src::{self, collapse_run_whitespace, trim_run_edge_whitespace};
 
@@ -403,19 +403,17 @@ pub(crate) fn flush_run_into(
                 !matches!(s, RunSeg::Text(t, .., w, _, _) if t.trim().is_empty() && !w.preserves_spaces() && !w.preserves_newlines())
             })
             .collect();
-        if float_host || float_flow::in_env() {
-            if let [RunSeg::Nodes(children)] = &content_segs[..] {
-                if children.len() == 1
-                    && matches!(
-                        taffy_tree.get_node_context(children[0]),
-                        Some(TextLeaf::Run { ws, .. })
-                            if float_host || ws.no_soft_wrap() || ws.preserves_newlines()
-                    )
-                {
-                    direct.push(children[0]);
-                    return;
-                }
-            }
+        if (float_host || float_flow::in_env())
+            && let [RunSeg::Nodes(children)] = &content_segs[..]
+            && children.len() == 1
+            && matches!(
+                taffy_tree.get_node_context(children[0]),
+                Some(TextLeaf::Run { ws, .. })
+                    if float_host || ws.no_soft_wrap() || ws.preserves_newlines()
+            )
+        {
+            direct.push(children[0]);
+            return;
         }
     }
     // #158: the container's own white-space seeds the fold; segment values
@@ -1337,14 +1335,12 @@ pub(crate) fn build_normal_sibling(
             flattened,
             run_wrappers,
             meta,
+        ) && let Ok(wrapper) = taffy_tree.new_with_children(
+            run_wrapper_style(ifc_white_space(tree, styles, child, false)),
+            &[sub],
         ) {
-            if let Ok(wrapper) = taffy_tree.new_with_children(
-                run_wrapper_style(ifc_white_space(tree, styles, child, false)),
-                &[sub],
-            ) {
-                run_wrappers.insert(wrapper);
-                direct.push(wrapper);
-            }
+            run_wrappers.insert(wrapper);
+            direct.push(wrapper);
         }
         return;
     }

@@ -272,15 +272,15 @@ fn squeeze(s: &str) -> String {
             }
             continue;
         }
-        if let Some(first) = trimmed_start.chars().next() {
-            if first == '`' || first == '~' {
-                let run = trimmed_start.chars().take_while(|&c| c == first).count();
-                if run >= 3 {
-                    in_fence = Some((first, run));
-                    out.push(trimmed_start.trim_end().to_string());
-                    blank_run = 0;
-                    continue;
-                }
+        if let Some(first) = trimmed_start.chars().next()
+            && (first == '`' || first == '~')
+        {
+            let run = trimmed_start.chars().take_while(|&c| c == first).count();
+            if run >= 3 {
+                in_fence = Some((first, run));
+                out.push(trimmed_start.trim_end().to_string());
+                blank_run = 0;
+                continue;
             }
         }
         if trimmed_start.is_empty() {

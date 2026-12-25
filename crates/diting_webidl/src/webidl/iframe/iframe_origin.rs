@@ -73,12 +73,11 @@ fn is_same_origin_with_host_depth(
         el_attr_native(scope, el, "srcdoc").is_some() || url_inherits_parent_origin(&frame_url)
     };
     if inherits_parent_origin {
-        if depth < 16 {
-            if let Some(pfe) = parent_frame_el(scope, el) {
-                if !pfe.strict_equals(el.into()) {
-                    return is_same_origin_with_host_depth(scope, global, pfe, depth + 1);
-                }
-            }
+        if depth < 16
+            && let Some(pfe) = parent_frame_el(scope, el)
+            && !pfe.strict_equals(el.into())
+        {
+            return is_same_origin_with_host_depth(scope, global, pfe, depth + 1);
         }
         return true;
     }
@@ -227,15 +226,12 @@ pub(crate) fn is_same_origin_frame(
         .as_bytes()
         .get(..5)
         .is_some_and(|p| p.eq_ignore_ascii_case(b"blob:"))
+        && let Some(blob_part) = prop_str(scope, el, "_blobCreatorPart").filter(|s| !s.is_empty())
     {
-        if let Some(blob_part) = prop_str(scope, el, "_blobCreatorPart").filter(|s| !s.is_empty()) {
-            let (_, caller_part) =
-                crate::webidl::worker::worker_core::context_partition_key_for_win(
-                    scope, global, inc,
-                );
-            if caller_part == blob_part {
-                return true;
-            }
+        let (_, caller_part) =
+            crate::webidl::worker::worker_core::context_partition_key_for_win(scope, global, inc);
+        if caller_part == blob_part {
+            return true;
         }
     }
     if caller_origin.is_empty() || caller_origin == "null" {

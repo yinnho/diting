@@ -20,7 +20,7 @@ use super::v8_util::{
 };
 use crate::webidl::dom::events_handlers::iframe_win_is_fully_active;
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 use crate::webidl::iframe::iframe_nav::{
     active_incumbent_window, restore_incumbent_window, swap_incumbent_window,
 };
@@ -217,13 +217,12 @@ pub(crate) fn obs_proto_for_win<'s>(
     let target = win
         .filter(|v| !v.is_null_or_undefined() && !v.strict_equals(global.into()))
         .and_then(as_obj);
-    if let Some(w_obj) = target {
-        if let Some(p) = prop_obj(scope, w_obj, "Observable")
+    if let Some(w_obj) = target
+        && let Some(p) = prop_obj(scope, w_obj, "Observable")
             .and_then(|c| get_prop(scope, c, "prototype"))
             .and_then(as_obj)
-        {
-            return Some(p);
-        }
+    {
+        return Some(p);
     }
     prop_obj(scope, global, "Observable")
         .and_then(|c| get_prop(scope, c, "prototype"))
@@ -253,10 +252,10 @@ fn parse_error_location(stack: &str) -> Option<(String, i32, i32)> {
         };
         let mut parts = rest.rsplitn(3, ':');
         let (col_s, line_s, file_s) = (parts.next()?, parts.next()?, parts.next()?);
-        if let (Ok(ln), Ok(col)) = (line_s.parse::<i32>(), col_s.parse::<i32>()) {
-            if ln > 0 {
-                return Some((file_s.to_string(), ln, col));
-            }
+        if let (Ok(ln), Ok(col)) = (line_s.parse::<i32>(), col_s.parse::<i32>())
+            && ln > 0
+        {
+            return Some((file_s.to_string(), ln, col));
         }
     }
     None
@@ -311,21 +310,21 @@ pub(crate) fn report_observable_error(
         (full, loc.0, loc.1, loc.2)
     };
 
-    if lineno == 0 {
-        if let Some(st) = v8::StackTrace::current_stack_trace(scope, 10) {
-            for i in 0..st.get_frame_count() {
-                if let Some(frame) = st.get_frame(scope, i) {
-                    let ln = frame.get_line_number() as i32;
-                    let col = frame.get_column() as i32;
-                    if ln > 0 {
-                        lineno = ln;
-                        colno = if col > 0 { col } else { 1 };
-                        filename = frame
-                            .get_script_name(scope)
-                            .map(|s| s.to_rust_string_lossy(scope))
-                            .unwrap_or_default();
-                        break;
-                    }
+    if lineno == 0
+        && let Some(st) = v8::StackTrace::current_stack_trace(scope, 10)
+    {
+        for i in 0..st.get_frame_count() {
+            if let Some(frame) = st.get_frame(scope, i) {
+                let ln = frame.get_line_number() as i32;
+                let col = frame.get_column() as i32;
+                if ln > 0 {
+                    lineno = ln;
+                    colno = if col > 0 { col } else { 1 };
+                    filename = frame
+                        .get_script_name(scope)
+                        .map(|s| s.to_rust_string_lossy(scope))
+                        .unwrap_or_default();
+                    break;
                 }
             }
         }
@@ -513,13 +512,12 @@ webidl_cb!(fn cb_as_signal_abort_ext(scope, global, args) {
     loop {
         if let Some(deps) = prop_arr(scope, cur_src, "_depSignals") {
             for i in 0..deps.length() {
-                if let Some(dep) = arr_obj(scope, deps, i) {
-                    if !prop_bool(scope, dep, "_aborted") {
+                if let Some(dep) = arr_obj(scope, deps, i)
+                    && !prop_bool(scope, dep, "_aborted") {
                         set_prop(scope, dep, "_aborted", tr);
                         set_prop(scope, dep, "_reason", reason);
                         deps_to_fire.push(dep);
                     }
-                }
             }
         }
         if scan_idx >= deps_to_fire.len() {
@@ -614,11 +612,11 @@ pub(crate) fn sub_add_teardown_fn(
         let undef: Local<v8::Value> = v8::undefined(scope).into();
         v8::tc_scope!(let tc, scope);
         let _ = fn_val.call(tc, undef, &[]);
-        if tc.has_caught() {
-            if let Some(ex) = tc.exception() {
-                tc.reset();
-                report_observable_error(tc, global, ow, ex);
-            }
+        if tc.has_caught()
+            && let Some(ex) = tc.exception()
+        {
+            tc.reset();
+            report_observable_error(tc, global, ow, ex);
         }
     }
 }
@@ -635,13 +633,12 @@ pub(crate) fn close_subscription(
     let fv: Local<v8::Value> = v8::Boolean::new(scope, false).into();
     st.set_index(scope, SUB_ACTIVE, fv);
 
-    if let Some(obs_st) = arr_arr(scope, st, SUB_OBS_STATE) {
-        if obs_st
+    if let Some(obs_st) = arr_arr(scope, st, SUB_OBS_STATE)
+        && obs_st
             .get_index(scope, OBS_ACTIVE_SUB)
             .is_some_and(|v| v.strict_equals(st.into()))
-        {
-            obs_st.set_index(scope, OBS_ACTIVE_SUB, v8::null(scope).into());
-        }
+    {
+        obs_st.set_index(scope, OBS_ACTIVE_SUB, v8::null(scope).into());
     }
     if let Some(obs_list) = arr_arr(scope, st, SUB_OBSERVERS) {
         for i in 0..obs_list.length() {
@@ -676,11 +673,11 @@ pub(crate) fn close_subscription(
         for f in list.into_iter().rev() {
             v8::tc_scope!(let tc, scope);
             let _ = f.call(tc, undef, &[]);
-            if tc.has_caught() {
-                if let Some(ex) = tc.exception() {
-                    tc.reset();
-                    report_observable_error(tc, global, ow, ex);
-                }
+            if tc.has_caught()
+                && let Some(ex) = tc.exception()
+            {
+                tc.reset();
+                report_observable_error(tc, global, ow, ex);
             }
         }
     }
@@ -711,10 +708,10 @@ fn invoke_io_callback(
     let inc = io
         .get_index(scope, IO_INCUMBENT)
         .filter(|v| !v.is_null_or_undefined());
-    if let Some(inc_v) = inc {
-        if !is_owner_live(scope, global, Some(inc_v)) {
-            return;
-        }
+    if let Some(inc_v) = inc
+        && !is_owner_live(scope, global, Some(inc_v))
+    {
+        return;
     }
     let Some(func) = arr_fn(scope, io, slot) else {
         if let Some(err) = report_missing_err {
@@ -964,12 +961,11 @@ webidl_cb!(fn cb_sub_abort_unsubscribe(scope, args) -> Option<()> {
     if let Some(obs_list) = arr_arr(scope, sub_st, SUB_OBSERVERS) {
         let next_list = v8::Array::new(scope, 0);
         for i in 0..obs_list.length() {
-            if let Some(item) = obs_list.get_index(scope, i) {
-                if !item.strict_equals(io.into()) {
+            if let Some(item) = obs_list.get_index(scope, i)
+                && !item.strict_equals(io.into()) {
                     next_list.set_index(scope, remaining, item);
                     remaining += 1;
                 }
-            }
         }
         sub_st.set_index(scope, SUB_OBSERVERS, next_list.into());
     }
@@ -1010,21 +1006,21 @@ pub(crate) fn subscribe_internal(
         .filter(|&sig| is_signal_aborted(scope, sig))
         .map(|sig| signal_reason(scope, sig));
 
-    if let Some(active_st) = arr_arr(scope, obs_state, OBS_ACTIVE_SUB) {
-        if sub_is_active(scope, active_st) {
-            if pre_aborted.is_some() {
-                io.set_index(scope, IO_ACTIVE, v8::Boolean::new(scope, false).into());
-                return;
-            }
-            if let Some(obs_list) = arr_arr(scope, active_st, SUB_OBSERVERS) {
-                let len = obs_list.length();
-                obs_list.set_index(scope, len, io.into());
-            }
-            if let Some(sig) = options_signal {
-                attach_io_signal(scope, active_st, io, sig);
-            }
+    if let Some(active_st) = arr_arr(scope, obs_state, OBS_ACTIVE_SUB)
+        && sub_is_active(scope, active_st)
+    {
+        if pre_aborted.is_some() {
+            io.set_index(scope, IO_ACTIVE, v8::Boolean::new(scope, false).into());
             return;
         }
+        if let Some(obs_list) = arr_arr(scope, active_st, SUB_OBSERVERS) {
+            let len = obs_list.length();
+            obs_list.set_index(scope, len, io.into());
+        }
+        if let Some(sig) = options_signal {
+            attach_io_signal(scope, active_st, io, sig);
+        }
+        return;
     }
 
     let Some((sub_obj, sub_st)) = create_subscriber(scope, global, obs_state, ow, pre_aborted)
@@ -1054,11 +1050,11 @@ pub(crate) fn subscribe_internal(
                 let undef: Local<v8::Value> = v8::undefined(scope).into();
                 v8::tc_scope!(let tc, scope);
                 let _ = cb.call(tc, undef, &[sub_obj.into()]);
-                if tc.has_caught() {
-                    if let Some(ex) = tc.exception() {
-                        tc.reset();
-                        subscriber_error(tc, global, sub_st, ex);
-                    }
+                if tc.has_caught()
+                    && let Some(ex) = tc.exception()
+                {
+                    tc.reset();
+                    subscriber_error(tc, global, sub_st, ex);
                 }
             }
         }
@@ -1195,16 +1191,11 @@ pub fn install_observable(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
     if let Some(as_proto) = prop_obj(scope, global, "AbortSignal")
         .and_then(|c| get_prop(scope, c, "prototype"))
         .and_then(as_obj)
+        && let Some(f) = make_native_fn(scope, cb_as_signal_abort_ext, "_signalAbort", 1, None)
     {
-        if let Some(f) = make_native_fn(scope, cb_as_signal_abort_ext, "_signalAbort", 1, None) {
-            let k = v8_str(scope, "_signalAbort");
-            let _ = as_proto.define_own_property(
-                scope,
-                k.into(),
-                f.into(),
-                PropertyAttribute::DONT_ENUM,
-            );
-        }
+        let k = v8_str(scope, "_signalAbort");
+        let _ =
+            as_proto.define_own_property(scope, k.into(), f.into(), PropertyAttribute::DONT_ENUM);
     }
 
     let _cb_d_0: v8::Local<v8::Value> = super::v8_util::istr(scope, b"Subscriber").into();

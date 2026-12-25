@@ -9,16 +9,16 @@ use crate::webidl::core::v8_util::{
 use v8::{self, FunctionCallbackArguments, Local};
 
 use super::streams_core::{
-    capture_stream_incumbent, cb_stream_runtime_cb, illegal_ctor_throw, restore_stream_incumbent,
-    swap_stream_incumbent, ts_pair_of, ws_stream_rec, PRIV_WS_REC,
+    PRIV_WS_REC, capture_stream_incumbent, cb_stream_runtime_cb, illegal_ctor_throw,
+    restore_stream_incumbent, swap_stream_incumbent, ts_pair_of, ws_stream_rec,
 };
 use super::streams_qs::{
     compute_chunk_size, convert_queuing_strategy_idl, extract_high_water_mark, null_proto_obj,
     p_reject_native, p_resolve_then2, p_then2, p_to_promise,
 };
 use super::streams_ts::{
-    cb_ts_ctor, mk_resolver_box, settle_any_box_err, settle_any_box_ok, ws_state, WS_CLOSED,
-    WS_ERRORED, WS_ERRORING, WS_WRITABLE,
+    WS_CLOSED, WS_ERRORED, WS_ERRORING, WS_WRITABLE, cb_ts_ctor, mk_resolver_box,
+    settle_any_box_err, settle_any_box_ok, ws_state,
 };
 use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::dom::dom_wrap_sel::{def_acc_data, mk_ctor, mk_fn};
@@ -83,11 +83,11 @@ fn ws_ensure_ready_rejected(
     if !has_writer {
         return;
     }
-    if let Some(rbox) = idx_arr(scope, ws_rec, 9) {
-        if box_is_pending(scope, rbox) {
-            settle_any_box_err(scope, rbox, err, true);
-            return;
-        }
+    if let Some(rbox) = idx_arr(scope, ws_rec, 9)
+        && box_is_pending(scope, rbox)
+    {
+        settle_any_box_err(scope, rbox, err, true);
+        return;
     }
     if let Some(rbox) = mk_resolver_box(scope) {
         settle_any_box_err(scope, rbox, err, true);
@@ -1247,36 +1247,34 @@ pub(crate) fn install_writable_transform<'s>(
         .unwrap_or(false)
     {
         let ctor = mk_ctor(scope, cb_ts_ctor, "TransformStream", 0, slot_v);
-        if !is_host {
-            if let Some(proto) = prop_obj(scope, ctor.into(), "prototype") {
-                let d0: Local<v8::Value> = v8::Integer::new(scope, 0).into();
-                let d1: Local<v8::Value> = v8::Integer::new(scope, 1).into();
-                def_acc_data(
-                    scope,
-                    proto,
-                    "readable",
-                    cb_ts_child_prop_get,
-                    None,
-                    Some(d0),
-                );
-                def_acc_data(
-                    scope,
-                    proto,
-                    "writable",
-                    cb_ts_child_prop_get,
-                    None,
-                    Some(d1),
-                );
-                let tag_sym = v8::Symbol::get_to_string_tag(scope);
-                let tag_val = v8_str(scope, "TransformStream");
-                let _ = proto.define_own_property(
-                    scope,
-                    tag_sym.into(),
-                    tag_val.into(),
-                    v8::PropertyAttribute::READ_ONLY | v8::PropertyAttribute::DONT_ENUM,
-                );
-                let _ = call_global(scope, host_global, "_markNativeProto", &[proto.into()]);
-            }
+        if !is_host && let Some(proto) = prop_obj(scope, ctor.into(), "prototype") {
+            let d0: Local<v8::Value> = v8::Integer::new(scope, 0).into();
+            let d1: Local<v8::Value> = v8::Integer::new(scope, 1).into();
+            def_acc_data(
+                scope,
+                proto,
+                "readable",
+                cb_ts_child_prop_get,
+                None,
+                Some(d0),
+            );
+            def_acc_data(
+                scope,
+                proto,
+                "writable",
+                cb_ts_child_prop_get,
+                None,
+                Some(d1),
+            );
+            let tag_sym = v8::Symbol::get_to_string_tag(scope);
+            let tag_val = v8_str(scope, "TransformStream");
+            let _ = proto.define_own_property(
+                scope,
+                tag_sym.into(),
+                tag_val.into(),
+                v8::PropertyAttribute::READ_ONLY | v8::PropertyAttribute::DONT_ENUM,
+            );
+            let _ = call_global(scope, host_global, "_markNativeProto", &[proto.into()]);
         }
         super::streams_qs::seal_ctor_proto(scope, target_global, ctor.into());
         set_prop(scope, target_global, "TransformStream", ctor.into());

@@ -9,12 +9,12 @@ use crate::webidl::core::v8_util::{
 use v8::{FunctionCallbackArguments, Local, Name, PropertyAttribute, ReturnValue};
 
 use super::domcore_node::{
-    foreign_doc_state, has_proto_fast, is_native_shadow_root, nid_val, wrap_node, FOREIGN_DOC_NONE,
+    FOREIGN_DOC_NONE, foreign_doc_state, has_proto_fast, is_native_shadow_root, nid_val, wrap_node,
 };
 use super::domcore_node_tree::collect_array_like;
 use crate::dom_wrapper::{
-    dom_node_brand, dom_node_nid, drain_pending_gc, wrapper_promote_nids, DOM_BRAND_ELEMENT,
-    DOM_BRAND_FRAGMENT, DOM_BRAND_SHADOW_ROOT,
+    DOM_BRAND_ELEMENT, DOM_BRAND_FRAGMENT, DOM_BRAND_SHADOW_ROOT, dom_node_brand, dom_node_nid,
+    drain_pending_gc, wrapper_promote_nids,
 };
 use crate::layout_host::DomScanPayload;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
@@ -46,17 +46,14 @@ pub(crate) fn is_dom_node(
     {
         return true;
     }
-    if let Some(od) = prop_obj(scope, obj, "ownerDocument") {
-        if let Some(win) = get_prop(scope, od, "_win")
+    if let Some(od) = prop_obj(scope, obj, "ownerDocument")
+        && let Some(win) = get_prop(scope, od, "_win")
             .or_else(|| get_prop(scope, od, "defaultView"))
             .and_then(as_obj)
-        {
-            if let Some(node_ctor) = prop_obj(scope, win, "Node") {
-                if obj.instance_of(scope, node_ctor).unwrap_or(false) {
-                    return true;
-                }
-            }
-        }
+        && let Some(node_ctor) = prop_obj(scope, win, "Node")
+        && obj.instance_of(scope, node_ctor).unwrap_or(false)
+    {
+        return true;
     }
     false
 }
@@ -107,14 +104,14 @@ pub(crate) fn req_dom_node_arg_fast<'s>(
     ep: Option<Local<'_, v8::Value>>,
     mth: &str,
 ) -> Option<(Local<'s, v8::Object>, bool)> {
-    if args.length() >= 1 {
-        if let Some(obj) = as_obj(args.get(0)) {
-            if let Some(brand) = dom_node_brand(scope, obj) {
-                return Some((obj, (brand & DOM_BRAND_ELEMENT) != 0));
-            }
-            if ep.is_some_and(|p| has_proto_fast(scope, obj, p)) {
-                return Some((obj, true));
-            }
+    if args.length() >= 1
+        && let Some(obj) = as_obj(args.get(0))
+    {
+        if let Some(brand) = dom_node_brand(scope, obj) {
+            return Some((obj, (brand & DOM_BRAND_ELEMENT) != 0));
+        }
+        if ep.is_some_and(|p| has_proto_fast(scope, obj, p)) {
+            return Some((obj, true));
         }
     }
     req_dom_node_arg(scope, global, args, 0, "Node", mth).map(|c| (c, false))
@@ -235,22 +232,22 @@ pub(crate) fn is_host_including_inclusive_ancestor(
         return true;
     }
     let nnid = nid_val(scope, node);
-    if let Some(n_i) = nnid.int32_value(scope).filter(|&i| i >= 0) {
-        if let Some(p_i) = dom_node_nid(scope, parent).filter(|&i| i >= 0) {
-            if p_i == n_i {
-                return true;
-            }
-            if let Some((is_anc, _)) =
-                crate::dom_direct::with_dom_tree_ref(scope, |h| h.probe_pre_insert(p_i, n_i))
-                    .flatten()
-                    .or_else(|| {
-                        crate::webidl::html::reflect::probe_dom_pre_insert(
-                            scope, p_i as u32, n_i as u32,
-                        )
-                    })
-            {
-                return is_anc;
-            }
+    if let Some(n_i) = nnid.int32_value(scope).filter(|&i| i >= 0)
+        && let Some(p_i) = dom_node_nid(scope, parent).filter(|&i| i >= 0)
+    {
+        if p_i == n_i {
+            return true;
+        }
+        if let Some((is_anc, _)) =
+            crate::dom_direct::with_dom_tree_ref(scope, |h| h.probe_pre_insert(p_i, n_i))
+                .flatten()
+                .or_else(|| {
+                    crate::webidl::html::reflect::probe_dom_pre_insert(
+                        scope, p_i as u32, n_i as u32,
+                    )
+                })
+        {
+            return is_anc;
         }
     }
     let mut cur = Some(parent);
@@ -404,19 +401,18 @@ pub(crate) fn validate_fragment_for_doc(
                     );
                     return false;
                 }
-                if dkt == 10 {
-                    if let Some(rp) = ref_pos {
-                        if (!is_replace && idx >= rp) || (is_replace && idx > rp) {
-                            svg_throw_dom(
-                                scope,
-                                &format!(
-                                    "Failed to execute '{mth}' on 'Node': A DocumentType cannot follow an Element."
-                                ),
-                                "HierarchyRequestError",
-                            );
-                            return false;
-                        }
-                    }
+                if dkt == 10
+                    && let Some(rp) = ref_pos
+                    && ((!is_replace && idx >= rp) || (is_replace && idx > rp))
+                {
+                    svg_throw_dom(
+                        scope,
+                        &format!(
+                            "Failed to execute '{mth}' on 'Node': A DocumentType cannot follow an Element."
+                        ),
+                        "HierarchyRequestError",
+                    );
+                    return false;
                 }
             }
             if frag_dts == 1 {
@@ -559,15 +555,13 @@ fn collect_subtree_nonces<'s>(
         if visited > 4096 {
             break;
         }
-        if prop_i32(scope, el, "nodeType") == Some(1) {
-            if let Some(val) = call_method(scope, el, "getAttribute", &[nk.into()])
+        if prop_i32(scope, el, "nodeType") == Some(1)
+            && let Some(val) = call_method(scope, el, "getAttribute", &[nk.into()])
                 .filter(|v| v.is_string())
                 .map(|v| v.to_rust_string_lossy(scope))
-            {
-                if !val.is_empty() {
-                    out.push((el, val));
-                }
-            }
+            && !val.is_empty()
+        {
+            out.push((el, val));
         }
         if let Some(ch) = prop_obj(scope, el, "childNodes") {
             for k in collect_array_like(scope, ch) {
@@ -788,10 +782,10 @@ pub(crate) fn perform_atomic_move_before<'s>(
             }
         }
     }
-    if let Some(sc) = as_obj(sv) {
-        if let Some(nd) = get_prop(scope, sc, "nd") {
-            let _ = call_global(scope, global, "_namedDelta", &[nd]);
-        }
+    if let Some(sc) = as_obj(sv)
+        && let Some(nd) = get_prop(scope, sc, "nd")
+    {
+        let _ = call_global(scope, global, "_namedDelta", &[nd]);
     }
     if prop_bool(scope, global, "__moCount") {
         let cl = v8_str(scope, "childList");
@@ -840,11 +834,11 @@ pub(crate) fn perform_atomic_move_before<'s>(
         );
     }
     crate::webidl::window::face::sync_face_after_dom_mutation(scope, global, node.into());
-    if let Some(op) = old_parent {
-        if !op.strict_equals(parent.into()) {
-            queue_slotchange_if_fallback_slot(scope, global, op);
-            queue_slotchange_if_fallback_slot(scope, global, parent);
-        }
+    if let Some(op) = old_parent
+        && !op.strict_equals(parent.into())
+    {
+        queue_slotchange_if_fallback_slot(scope, global, op);
+        queue_slotchange_if_fallback_slot(scope, global, parent);
     }
     if let Some(f_el) = moved_focused {
         schedule_move_before_focus_fixup(scope, global, f_el);
@@ -938,8 +932,8 @@ webidl_cb!(
             if visited > 16_384 || ((visited & 0x3ff) == 0 && scope.is_execution_terminating()) {
                 break;
             }
-            if doc_changed {
-                if let Some(sr) = get_prop(scope, cur, "_shadowRoot")
+            if doc_changed
+                && let Some(sr) = get_prop(scope, cur, "_shadowRoot")
                     .filter(|v| v.is_object() && !v.is_null())
                     .and_then(as_obj)
                 {
@@ -950,20 +944,18 @@ webidl_cb!(
                     }
                     stack.push(sr);
                 }
-            }
             let is_html_tpl = prop_i32(scope, cur, "nodeType") == Some(1)
                 && prop_str_lossy(scope, cur, "localName").as_deref() == Some("template")
                 && prop_str_lossy(scope, cur, "namespaceURI").as_deref()
                     == Some("http://www.w3.org/1999/xhtml");
-            if is_html_tpl {
-                if let Some(content) = get_prop(scope, cur, "content")
+            if is_html_tpl
+                && let Some(content) = get_prop(scope, cur, "content")
                     .filter(|v| v.is_object() && !v.is_null())
                     .and_then(as_obj)
                 {
                     let _ = crate::webidl::window::face::adopt_node_impl(scope, global, tpl_doc, content.into());
                     stack.push(content);
                 }
-            }
             if let Some(cn) = prop_obj(scope, cur, "childNodes") {
                 for ch in collect_array_like(scope, cn) {
                     stack.push(ch);
@@ -994,14 +986,14 @@ fn throw_dom_in_receiver_realm(
             .and_then(as_obj)
             .filter(|w| !w.strict_equals(global.into()))
     });
-    if let Some(win) = realm_win {
-        if let Some(de_ctor) = prop_fn(scope, win, "DOMException") {
-            let m = v8_str(scope, msg);
-            let n = v8_str(scope, name);
-            if let Some(ex) = de_ctor.new_instance(scope, &[m.into(), n.into()]) {
-                scope.throw_exception(ex.into());
-                return;
-            }
+    if let Some(win) = realm_win
+        && let Some(de_ctor) = prop_fn(scope, win, "DOMException")
+    {
+        let m = v8_str(scope, msg);
+        let n = v8_str(scope, name);
+        if let Some(ex) = de_ctor.new_instance(scope, &[m.into(), n.into()]) {
+            scope.throw_exception(ex.into());
+            return;
         }
     }
     svg_throw_dom(scope, msg, name);
@@ -1013,27 +1005,25 @@ fn composed_root_obj<'s>(
 ) -> Local<'s, v8::Object> {
     let mut cur = start;
     for _ in 0..4096 {
-        if let Some(p) = prop_obj(scope, cur, "parentNode") {
-            if !p.strict_equals(cur.into()) {
-                cur = p;
-                continue;
-            }
+        if let Some(p) = prop_obj(scope, cur, "parentNode")
+            && !p.strict_equals(cur.into())
+        {
+            cur = p;
+            continue;
         }
-        if prop_i32(scope, cur, "nodeType") == Some(11) {
-            if let Some(h) = prop_obj(scope, cur, "host") {
-                if !h.strict_equals(cur.into()) {
-                    cur = h;
-                    continue;
-                }
-            }
+        if prop_i32(scope, cur, "nodeType") == Some(11)
+            && let Some(h) = prop_obj(scope, cur, "host")
+            && !h.strict_equals(cur.into())
+        {
+            cur = h;
+            continue;
         }
-        if prop_bool(scope, cur, "_isIframeDocRoot") {
-            if let Some(od) = get_prop(scope, cur, "_ownerDoc")
+        if prop_bool(scope, cur, "_isIframeDocRoot")
+            && let Some(od) = get_prop(scope, cur, "_ownerDoc")
                 .or_else(|| get_prop(scope, cur, "ownerDocument"))
                 .and_then(as_obj)
-            {
-                return od;
-            }
+        {
+            return od;
         }
         break;
     }
@@ -1163,15 +1153,14 @@ webidl_cb!(fn cb_move_before_v2(scope, global, args) -> Option<()> {
     {
         // `_IframeDocument` has no native `_nid`; detach from old parent and link
         // directly under the iframe document via `_isIframeDocRoot` + `_ownerDoc`.
-        if let Some(old_p) = prop_obj(scope, node, "parentNode") {
-            if !old_p.strict_equals(this.into()) {
+        if let Some(old_p) = prop_obj(scope, node, "parentNode")
+            && !old_p.strict_equals(this.into()) {
                 let tr_v = v8::Boolean::new(scope, true);
                 let fl_v = v8::Boolean::new(scope, false);
                 priv_set(scope, global, b"diting#g:inMoveBefore", tr_v.into());
                 let _ = call_method(scope, old_p, "removeChild", &[node.into()]);
                 priv_set(scope, global, b"diting#g:inMoveBefore", fl_v.into());
             }
-        }
         crate::dom_wrapper::set_iframe_doc_root_flag(scope, node, true);
         set_prop(scope, node, "_ownerDoc", this.into());
         super::domcore_node::raise_foreign_doc_state(
@@ -1255,17 +1244,16 @@ pub(crate) fn install_domcore_overrides(
     if let Some(fp) = prop_obj(scope, global, "HTMLFormElement")
         .and_then(|c| get_prop(scope, c, "prototype"))
         .and_then(as_obj)
-    {
-        if let Some(f) = make_native_fn(
+        && let Some(f) = make_native_fn(
             scope,
             crate::webidl::html::forms_act::cb_form_reset_v2,
             "reset",
             0,
             None,
-        ) {
-            let k: Local<Name> = v8_str(scope, "reset").into();
-            let _ = fp.define_own_property(scope, k, f.into(), PropertyAttribute::NONE);
-        }
+        )
+    {
+        let k: Local<Name> = v8_str(scope, "reset").into();
+        let _ = fp.define_own_property(scope, k, f.into(), PropertyAttribute::NONE);
     }
 }
 
@@ -1286,10 +1274,10 @@ pub(crate) fn set_scan_els_flag(
     };
     let bv = v8::Boolean::new(scope, val);
     for i in 0..arr.length() {
-        if let Some(nv) = arr.get_index(scope, i) {
-            if let Some(el) = as_obj(wrap_node(scope, global, nv)) {
-                set_prop(scope, el, prop, bv.into());
-            }
+        if let Some(nv) = arr.get_index(scope, i)
+            && let Some(el) = as_obj(wrap_node(scope, global, nv))
+        {
+            set_prop(scope, el, prop, bv.into());
         }
     }
 }
@@ -1326,10 +1314,10 @@ pub(crate) fn finish_fragment_insert_reactions<'s>(
         }
         need_sel_reset |= scan_has_bit(scope, scan_v, 0x800);
         need_base_sync |= scan_has_bit(scope, scan_v, 0x1000);
-        if scan_has_bit(scope, scan_v, 0x8000) {
-            if let Some(k_o) = as_obj(k_v) {
-                details_batch.push(k_o);
-            }
+        if scan_has_bit(scope, scan_v, 0x8000)
+            && let Some(k_o) = as_obj(k_v)
+        {
+            details_batch.push(k_o);
         }
         if let Some(k_o) = as_obj(k_v) {
             run_pre_script_exec_hooks(scope, global, this, k_o, scan_v);
@@ -1337,14 +1325,11 @@ pub(crate) fn finish_fragment_insert_reactions<'s>(
         super::domcore_scan::post_insert_scan_reactions_ex_opts(
             scope, global, sr_arr, k_v, scan_v, k_is_elem, false,
         );
-        if k_is_elem {
-            if let Some(k_o) = as_obj(k_v) {
-                if super::domcore_node::is_input_elem_fast(scope, global, k_o) {
-                    crate::webidl::html::forms_act::enforce_radio_group_exclusivity_on_insert(
-                        scope, k_o,
-                    );
-                }
-            }
+        if k_is_elem
+            && let Some(k_o) = as_obj(k_v)
+            && super::domcore_node::is_input_elem_fast(scope, global, k_o)
+        {
+            crate::webidl::html::forms_act::enforce_radio_group_exclusivity_on_insert(scope, k_o);
         }
         run_post_scan_csp_and_prefetch(scope, global, k_v, scan_v);
     }

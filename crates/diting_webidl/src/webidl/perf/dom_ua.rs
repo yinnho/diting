@@ -158,10 +158,10 @@ fn topmost_open_closeable<'s>(
     let all = call_method(scope, doc, "querySelectorAll", &[sel.into()]).and_then(as_obj)?;
     let len = prop_u32(scope, all, "length").unwrap_or(0);
     for i in (0..len).rev() {
-        if let Some(item) = all.get_index(scope, i).and_then(as_obj) {
-            if prop_bool(scope, item, "isConnected") {
-                return Some(item);
-            }
+        if let Some(item) = all.get_index(scope, i).and_then(as_obj)
+            && prop_bool(scope, item, "isConnected")
+        {
+            return Some(item);
         }
     }
     None
@@ -492,14 +492,12 @@ pub fn install_ua_helpers(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Ob
 // ============================================================================
 
 fn js_math_random(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> f64 {
-    if let Some(m) = get_prop(scope, global, "Math") {
-        if let Some(m_obj) = as_obj(m) {
-            if let Some(r) = call_method(scope, m_obj, "random", &[]) {
-                if let Some(n) = r.number_value(scope) {
-                    return n;
-                }
-            }
-        }
+    if let Some(m) = get_prop(scope, global, "Math")
+        && let Some(m_obj) = as_obj(m)
+        && let Some(r) = call_method(scope, m_obj, "random", &[])
+        && let Some(n) = r.number_value(scope)
+    {
+        return n;
     }
     0.0
 }
@@ -666,29 +664,26 @@ fn current_blob_owner_id(
     global: Local<'_, v8::Object>,
 ) -> String {
     let wid_pk = crate::webidl::core::v8_util::priv_key(scope, "diting:worker_wid");
-    if global.has_private(scope, wid_pk) == Some(true) {
-        if let Some(wid) = global
+    if global.has_private(scope, wid_pk) == Some(true)
+        && let Some(wid) = global
             .get_private(scope, wid_pk)
             .filter(|v| v.is_string())
             .map(|v| v.to_rust_string_lossy(scope))
-        {
-            if !wid.is_empty() {
-                return format!("worker:{wid}");
-            }
-        }
+        && !wid.is_empty()
+    {
+        return format!("worker:{wid}");
     }
     let inc = crate::webidl::iframe::iframe_win_native::current_realm_win(scope, global)
         .or_else(|| crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global));
     if let Some(w) = inc.filter(|w| !w.strict_equals(global.into())) {
         let oid_pk = crate::webidl::core::v8_util::priv_key(scope, "diting:blob_owner_id");
-        if w.has_private(scope, oid_pk) == Some(true) {
-            if let Some(existing) = w
+        if w.has_private(scope, oid_pk) == Some(true)
+            && let Some(existing) = w
                 .get_private(scope, oid_pk)
                 .filter(|v| v.is_string())
                 .map(|v| v.to_rust_string_lossy(scope))
-            {
-                return existing;
-            }
+        {
+            return existing;
         }
         static IFRAME_BLOB_OWNER_SEQ: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(1);
@@ -721,12 +716,12 @@ pub(crate) fn revoke_blobs_for_window(
         return;
     };
     let revoked = crate::worker_bridge::blob_registry_remove_by_owner(scope, &oid);
-    if !revoked.is_empty() {
-        if let Some(objs) = prop_obj(scope, global, "__blobObjs") {
-            for u in &revoked {
-                let uk = v8_str(scope, u);
-                let _ = objs.delete(scope, uk.into());
-            }
+    if !revoked.is_empty()
+        && let Some(objs) = prop_obj(scope, global, "__blobObjs")
+    {
+        for u in &revoked {
+            let uk = v8_str(scope, u);
+            let _ = objs.delete(scope, uk.into());
         }
     }
 }
@@ -755,16 +750,14 @@ webidl_cb!(fn cb_revoke_object_url(scope, global, args) {
         }
     }
     if allowed_local {
-        if let Some(s) = get_prop(scope, global, "__blobObjs") {
-            if let Some(obj) = as_obj(s) {
+        if let Some(s) = get_prop(scope, global, "__blobObjs")
+            && let Some(obj) = as_obj(s) {
                 del_prop(scope, obj, url);
             }
-        }
-        if let Some(s) = get_prop(scope, global, "__mediaSources") {
-            if let Some(obj) = as_obj(s) {
+        if let Some(s) = get_prop(scope, global, "__mediaSources")
+            && let Some(obj) = as_obj(s) {
                 del_prop(scope, obj, url);
             }
-        }
     }
 });
 
@@ -795,8 +788,8 @@ webidl_cb!(fn cb_fs_writer_write(scope, global, args) {
     let this = args.this();
     let url = prop_str(scope, this, "_fsUrl").unwrap_or_default();
     let blob_val = args.get(0);
-    if !url.is_empty() {
-        if let Some(blob_obj) = as_obj(blob_val) {
+    if !url.is_empty()
+        && let Some(blob_obj) = as_obj(blob_val) {
             let (caller_origin, caller_part) = blob_caller_context(scope, global);
             if let Some(objs) = prop_obj(scope, global, "__blobObjs") {
                 let uk = v8_str(scope, &url);
@@ -813,7 +806,6 @@ webidl_cb!(fn cb_fs_writer_write(scope, global, args) {
                 &caller_part,
             );
         }
-    }
     if let Some(cb) = make_native_fn(scope, cb_fs_writer_fire_end, "", 0, Some(this.into())) {
         let _ = crate::webidl::fetch::blob_form::call_global(
             scope,
@@ -934,16 +926,14 @@ pub fn install_blob_urls(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
         let obj = v8::Object::new(scope);
         set_prop(scope, global, "__blobObjs", obj.into());
     }
-    if let Some(url_v) = get_prop(scope, global, "URL") {
-        if let Some(url_obj) = as_obj(url_v) {
-            if let Some(f) = make_native_fn(scope, cb_create_object_url, "createObjectURL", 1, None)
-            {
-                set_prop(scope, url_obj, "createObjectURL", f.into());
-            }
-            if let Some(f) = make_native_fn(scope, cb_revoke_object_url, "revokeObjectURL", 1, None)
-            {
-                set_prop(scope, url_obj, "revokeObjectURL", f.into());
-            }
+    if let Some(url_v) = get_prop(scope, global, "URL")
+        && let Some(url_obj) = as_obj(url_v)
+    {
+        if let Some(f) = make_native_fn(scope, cb_create_object_url, "createObjectURL", 1, None) {
+            set_prop(scope, url_obj, "createObjectURL", f.into());
+        }
+        if let Some(f) = make_native_fn(scope, cb_revoke_object_url, "revokeObjectURL", 1, None) {
+            set_prop(scope, url_obj, "revokeObjectURL", f.into());
         }
     }
     if let Some(f) = make_native_fn(

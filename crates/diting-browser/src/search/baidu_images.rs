@@ -78,12 +78,11 @@ impl SearchEngine for BaiduImagesEngine {
 /// get a working direct link when one exists.
 fn pick_image_url(item: &serde_json::Value) -> Option<String> {
     for key in ["objURL", "middleURL", "thumbURL", "hoverURL"] {
-        if let Some(u) = item.get(key).and_then(|v| v.as_str()) {
-            if (u.starts_with("http://") || u.starts_with("https://"))
-                && !u.contains("baidu.com/link")
-            {
-                return Some(u.to_string());
-            }
+        if let Some(u) = item.get(key).and_then(|v| v.as_str())
+            && (u.starts_with("http://") || u.starts_with("https://"))
+            && !u.contains("baidu.com/link")
+        {
+            return Some(u.to_string());
         }
     }
     None

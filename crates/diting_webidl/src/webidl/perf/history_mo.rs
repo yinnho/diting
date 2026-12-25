@@ -612,13 +612,12 @@ webidl_cb!(fn cb_hist_go(scope, global, args) -> Option<()> {
     let st_v = idx_obj(scope, stack, next as u32)
         .and_then(|e| get_prop(scope, e, "state"))
         .unwrap_or_else(|| v8::null(scope).into());
-    if super::nav_activation::hist_urls_hash_changed(&prev_url, &next_url) {
-        if let Some(doc) = prop_obj(scope, global, "document") {
+    if super::nav_activation::hist_urls_hash_changed(&prev_url, &next_url)
+        && let Some(doc) = prop_obj(scope, global, "document") {
             crate::webidl::window::window_shims::loc_scroll_to_fragment_on(
                 scope, global, doc, &next_url, true,
             );
         }
-    }
     hist_fire_popstate(scope, global, st_v);
     hist_queue_hashchange(scope, global, &prev_url, &next_url);
 });
@@ -922,13 +921,12 @@ webidl_cb!(fn cb_mo_disconnect(scope, global, args) -> Option<()> {
         let _ = by_id.delete(scope, moid);
     }
     crate::webidl::dom::intersection_api::observer_cache::mo_full_set_update(scope, global, moid, false);
-    if let Some(moid_u) = moid.uint32_value(scope) {
-        if let Some(cnt_i) = crate::dom_core::with_dom_core_ref(scope, |c| c.mo_disconnect(moid_u))
+    if let Some(moid_u) = moid.uint32_value(scope)
+        && let Some(cnt_i) = crate::dom_core::with_dom_core_ref(scope, |c| c.mo_disconnect(moid_u))
         {
             let cnt: Local<v8::Value> = v8::Integer::new(scope, cnt_i).into();
             set_prop(scope, global, "__moCount", cnt);
         }
-    }
 });
 
 webidl_cb!(fn cb_mo_take_records(scope, global, args, mut rv) {

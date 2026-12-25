@@ -13,7 +13,7 @@
 //! between the two doors.
 
 use axum::extract::Request;
-use axum::http::{header::AUTHORIZATION, StatusCode};
+use axum::http::{StatusCode, header::AUTHORIZATION};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 

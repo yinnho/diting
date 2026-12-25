@@ -371,10 +371,10 @@ pub(crate) fn p_to_promise<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     val: Option<Local<'s, v8::Value>>,
 ) -> Option<Local<'s, v8::Promise>> {
-    if let Some(v) = val {
-        if let Ok(pr) = Local::<v8::Promise>::try_from(v) {
-            return Some(pr);
-        }
+    if let Some(v) = val
+        && let Ok(pr) = Local::<v8::Promise>::try_from(v)
+    {
+        return Some(pr);
     }
     let resolver = v8::PromiseResolver::new(scope)?;
     let v = val.unwrap_or_else(|| v8::undefined(scope).into());
@@ -450,13 +450,12 @@ pub(crate) fn settle_box_err(
         let undef: Local<v8::Value> = v8::undefined(scope).into();
         let _ = rej.call(scope, undef, &[err]);
     }
-    if mark_handled {
-        if let Some(pr) = pbox
+    if mark_handled
+        && let Some(pr) = pbox
             .get_index(scope, 0)
             .and_then(|v| Local::<v8::Promise>::try_from(v).ok())
-        {
-            pr.mark_as_handled();
-        }
+    {
+        pr.mark_as_handled();
     }
 }
 
@@ -600,15 +599,11 @@ fn tee_error_branches(
     use crate::webidl::fetch::blob_form::call_method;
     let canceled1 = idx_bool(scope, ts, 5);
     let canceled2 = idx_bool(scope, ts, 6);
-    if !canceled1 {
-        if let Some(c) = idx_obj(scope, ts, 1) {
-            let _ = call_method(scope, c, "error", &[err]);
-        }
+    if !canceled1 && let Some(c) = idx_obj(scope, ts, 1) {
+        let _ = call_method(scope, c, "error", &[err]);
     }
-    if !canceled2 {
-        if let Some(c) = idx_obj(scope, ts, 2) {
-            let _ = call_method(scope, c, "error", &[err]);
-        }
+    if !canceled2 && let Some(c) = idx_obj(scope, ts, 2) {
+        let _ = call_method(scope, c, "error", &[err]);
     }
     if (!canceled1 || !canceled2) && !idx_bool(scope, ts, 12) {
         let tv = v8::Boolean::new(scope, true);
@@ -660,56 +655,48 @@ pub(crate) fn handle_tee_runtime_cb<'s>(
                     (canceled1, c1, canceled2, c2)
                 };
                 for (canceled, ctrl_opt) in [(canceled1, c1), (canceled2, c2)] {
-                    if !canceled {
-                        if let Some(c) = ctrl_opt {
-                            v8::tc_scope!(let tc, scope);
-                            let _ = call_method(tc, c, "close", &[]);
+                    if !canceled && let Some(c) = ctrl_opt {
+                        v8::tc_scope!(let tc, scope);
+                        let _ = call_method(tc, c, "close", &[]);
+                        if tc.has_caught() {
+                            tc.reset();
+                        }
+                    }
+                }
+                if is_byob_pull {
+                    if !for_c && let Some(c) = for_ctrl {
+                        v8::tc_scope!(let tc, scope);
+                        if let Some(br) = prop_obj(tc, c, "byobRequest") {
+                            if val.is_array_buffer_view() {
+                                let _ = call_method(tc, br, "respondWithNewView", &[val]);
+                            } else {
+                                let z = v8::Integer::new(tc, 0);
+                                let _ = call_method(tc, br, "respond", &[z.into()]);
+                            }
                             if tc.has_caught() {
                                 tc.reset();
                             }
                         }
                     }
-                }
-                if is_byob_pull {
-                    if !for_c {
-                        if let Some(c) = for_ctrl {
-                            v8::tc_scope!(let tc, scope);
-                            if let Some(br) = prop_obj(tc, c, "byobRequest") {
-                                if val.is_array_buffer_view() {
-                                    let _ = call_method(tc, br, "respondWithNewView", &[val]);
-                                } else {
-                                    let z = v8::Integer::new(tc, 0);
-                                    let _ = call_method(tc, br, "respond", &[z.into()]);
-                                }
-                                if tc.has_caught() {
-                                    tc.reset();
-                                }
+                    if !oth_c && let Some(c) = oth_ctrl {
+                        v8::tc_scope!(let tc, scope);
+                        if let Some(br) = prop_obj(tc, c, "byobRequest") {
+                            let z = v8::Integer::new(tc, 0);
+                            let _ = call_method(tc, br, "respond", &[z.into()]);
+                            if tc.has_caught() {
+                                tc.reset();
                             }
                         }
                     }
-                    if !oth_c {
-                        if let Some(c) = oth_ctrl {
+                } else {
+                    for (canceled, ctrl_opt) in [(canceled1, c1), (canceled2, c2)] {
+                        if !canceled && let Some(c) = ctrl_opt {
                             v8::tc_scope!(let tc, scope);
                             if let Some(br) = prop_obj(tc, c, "byobRequest") {
                                 let z = v8::Integer::new(tc, 0);
                                 let _ = call_method(tc, br, "respond", &[z.into()]);
                                 if tc.has_caught() {
                                     tc.reset();
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    for (canceled, ctrl_opt) in [(canceled1, c1), (canceled2, c2)] {
-                        if !canceled {
-                            if let Some(c) = ctrl_opt {
-                                v8::tc_scope!(let tc, scope);
-                                if let Some(br) = prop_obj(tc, c, "byobRequest") {
-                                    let z = v8::Integer::new(tc, 0);
-                                    let _ = call_method(tc, br, "respond", &[z.into()]);
-                                    if tc.has_caught() {
-                                        tc.reset();
-                                    }
                                 }
                             }
                         }
@@ -738,26 +725,22 @@ pub(crate) fn handle_tee_runtime_cb<'s>(
                     } else {
                         val
                     };
-                    if !for_c {
-                        if let Some(c) = for_ctrl {
-                            v8::tc_scope!(let tc, scope);
-                            if let Some(br) = prop_obj(tc, c, "byobRequest") {
-                                let _ = call_method(tc, br, "respondWithNewView", &[val]);
-                            } else {
-                                let _ = call_method(tc, c, "enqueue", &[val]);
-                            }
-                            if tc.has_caught() {
-                                tc.reset();
-                            }
+                    if !for_c && let Some(c) = for_ctrl {
+                        v8::tc_scope!(let tc, scope);
+                        if let Some(br) = prop_obj(tc, c, "byobRequest") {
+                            let _ = call_method(tc, br, "respondWithNewView", &[val]);
+                        } else {
+                            let _ = call_method(tc, c, "enqueue", &[val]);
+                        }
+                        if tc.has_caught() {
+                            tc.reset();
                         }
                     }
-                    if !oth_c {
-                        if let Some(c) = oth_ctrl {
-                            v8::tc_scope!(let tc, scope);
-                            let _ = call_method(tc, c, "enqueue", &[cloned_other]);
-                            if tc.has_caught() {
-                                tc.reset();
-                            }
+                    if !oth_c && let Some(c) = oth_ctrl {
+                        v8::tc_scope!(let tc, scope);
+                        let _ = call_method(tc, c, "enqueue", &[cloned_other]);
+                        if tc.has_caught() {
+                            tc.reset();
                         }
                     }
                 } else {
@@ -766,22 +749,18 @@ pub(crate) fn handle_tee_runtime_cb<'s>(
                     } else {
                         val
                     };
-                    if !canceled1 {
-                        if let Some(c) = c1 {
-                            v8::tc_scope!(let tc, scope);
-                            let _ = call_method(tc, c, "enqueue", &[val]);
-                            if tc.has_caught() {
-                                tc.reset();
-                            }
+                    if !canceled1 && let Some(c) = c1 {
+                        v8::tc_scope!(let tc, scope);
+                        let _ = call_method(tc, c, "enqueue", &[val]);
+                        if tc.has_caught() {
+                            tc.reset();
                         }
                     }
-                    if !canceled2 {
-                        if let Some(c) = c2 {
-                            v8::tc_scope!(let tc, scope);
-                            let _ = call_method(tc, c, "enqueue", &[val2]);
-                            if tc.has_caught() {
-                                tc.reset();
-                            }
+                    if !canceled2 && let Some(c) = c2 {
+                        v8::tc_scope!(let tc, scope);
+                        let _ = call_method(tc, c, "enqueue", &[val2]);
+                        if tc.has_caught() {
+                            tc.reset();
                         }
                     }
                 }

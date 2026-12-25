@@ -65,12 +65,11 @@ pub(crate) fn is_script_moved_from_prep_doc(
     let prep_doc = get_prop(scope, script, "_ditingPrepDoc")
         .filter(|v| v.is_object() && !v.is_null())
         .or_else(|| expected_doc_opt.map(Local::<v8::Value>::from));
-    if let Some(pd) = prep_doc {
-        if let Some(cur) = node_owning_doc(scope, global, script) {
-            if !cur.strict_equals(pd) {
-                return true;
-            }
-        }
+    if let Some(pd) = prep_doc
+        && let Some(cur) = node_owning_doc(scope, global, script)
+        && !cur.strict_equals(pd)
+    {
+        return true;
     }
     false
 }
@@ -126,23 +125,22 @@ pub(crate) fn mark_subtree_moved_between_docs(
                 if already_bound {
                     set_prop(scope, cur, "_ditingMovedDoc", tr.into());
                 }
-            } else if ln.eq_ignore_ascii_case("template") {
-                if let Some(content) = prop_obj(scope, cur, "content") {
-                    let nd_loc = Local::new(scope, new_doc);
-                    let new_tpl_doc =
-                        crate::webidl::html::htmlelem_sub::appropriate_template_owner_doc(
-                            scope, global, nd_loc,
-                        );
-                    let cur_tpl_doc = node_owning_doc(scope, global, content).unwrap_or(old_doc);
-                    if !cur_tpl_doc.strict_equals(new_tpl_doc.into()) {
-                        mark_subtree_moved_between_docs(
-                            scope,
-                            global,
-                            content,
-                            cur_tpl_doc,
-                            new_tpl_doc,
-                        );
-                    }
+            } else if ln.eq_ignore_ascii_case("template")
+                && let Some(content) = prop_obj(scope, cur, "content")
+            {
+                let nd_loc = Local::new(scope, new_doc);
+                let new_tpl_doc = crate::webidl::html::htmlelem_sub::appropriate_template_owner_doc(
+                    scope, global, nd_loc,
+                );
+                let cur_tpl_doc = node_owning_doc(scope, global, content).unwrap_or(old_doc);
+                if !cur_tpl_doc.strict_equals(new_tpl_doc.into()) {
+                    mark_subtree_moved_between_docs(
+                        scope,
+                        global,
+                        content,
+                        cur_tpl_doc,
+                        new_tpl_doc,
+                    );
                 }
             }
         }
@@ -208,10 +206,9 @@ pub(crate) fn report_iframe_uncaught_error(
                 tc2,
                 win_et.into(),
                 &[msg_v.into(), file_v.into(), z.into(), z.into(), err],
-            ) {
-                if ret.is_true() {
-                    handled = true;
-                }
+            ) && ret.is_true()
+            {
+                handled = true;
             }
             if tc2.has_caught() {
                 tc2.reset();
@@ -561,11 +558,10 @@ pub(crate) fn handle_dyn_iframe_script_fetch(
             idx_obj(scope, ctx, 1),
             ctx.get_index(scope, 2),
             idx_obj(scope, ctx, 3),
-        ) {
-            if is_live(scope, el, seq) && !is_script_moved_from_prep_doc(scope, global, s_el, None)
-            {
-                dispatch_script_event(scope, global, s_el, "error");
-            }
+        ) && is_live(scope, el, seq)
+            && !is_script_moved_from_prep_doc(scope, global, s_el, None)
+        {
+            dispatch_script_event(scope, global, s_el, "error");
         }
         return;
     }
@@ -775,10 +771,10 @@ pub(crate) fn script_child_text_content(
         for i in 0..len {
             if let Some(ch) = idx_obj(scope, cn, i) {
                 let nt = prop_i32(scope, ch, "nodeType").unwrap_or(0);
-                if nt == 3 || nt == 4 {
-                    if let Some(d) = get_prop(scope, ch, "data").filter(|v| v.is_string()) {
-                        out.push_str(&d.to_rust_string_lossy(scope));
-                    }
+                if (nt == 3 || nt == 4)
+                    && let Some(d) = get_prop(scope, ch, "data").filter(|v| v.is_string())
+                {
+                    out.push_str(&d.to_rust_string_lossy(scope));
                 }
             }
         }
@@ -931,37 +927,35 @@ pub(crate) fn decode_script_body_with_fallback_charset<'s>(
         && !fallback_cs.eq_ignore_ascii_case("utf-8")
         && !fallback_cs.eq_ignore_ascii_case("utf8")
         && !ct_has_charset(&resp_ct)
-    {
-        if let Some(b64) = get_prop(scope, parsed, "bodyBase64")
+        && let Some(b64) = get_prop(scope, parsed, "bodyBase64")
             .filter(|v| v.is_string() && v.boolean_value(scope))
-        {
-            let bytes = crate::webidl::fetch::fetch_helpers::decode_base64_clean(
-                &b64.to_rust_string_lossy(scope),
-            );
-            let eff_enc = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-                "utf-8"
-            } else if bytes.starts_with(&[0xFE, 0xFF]) {
-                "utf-16be"
-            } else if bytes.starts_with(&[0xFF, 0xFE]) {
-                "utf-16le"
-            } else {
-                fallback_cs
-            };
-            if let Some(td_ctor) = prop_fn(scope, global, "TextDecoder") {
-                v8::tc_scope!(let tc, scope);
-                let label = v8_str(tc, eff_enc);
-                if let Some(td) = td_ctor.new_instance(tc, &[label.into()]) {
-                    let ab = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
-                    let ab_v = v8::ArrayBuffer::with_backing_store(tc, &ab);
-                    let len = ab_v.byte_length();
-                    if let Some(u8a) = v8::Uint8Array::new(tc, ab_v, 0, len) {
-                        if let Some(out) = call_method(tc, td, "decode", &[u8a.into()]) {
-                            if !tc.has_caught() {
-                                return out;
-                            }
-                            tc.reset();
-                        }
+    {
+        let bytes = crate::webidl::fetch::fetch_helpers::decode_base64_clean(
+            &b64.to_rust_string_lossy(scope),
+        );
+        let eff_enc = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            "utf-8"
+        } else if bytes.starts_with(&[0xFE, 0xFF]) {
+            "utf-16be"
+        } else if bytes.starts_with(&[0xFF, 0xFE]) {
+            "utf-16le"
+        } else {
+            fallback_cs
+        };
+        if let Some(td_ctor) = prop_fn(scope, global, "TextDecoder") {
+            v8::tc_scope!(let tc, scope);
+            let label = v8_str(tc, eff_enc);
+            if let Some(td) = td_ctor.new_instance(tc, &[label.into()]) {
+                let ab = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+                let ab_v = v8::ArrayBuffer::with_backing_store(tc, &ab);
+                let len = ab_v.byte_length();
+                if let Some(u8a) = v8::Uint8Array::new(tc, ab_v, 0, len)
+                    && let Some(out) = call_method(tc, td, "decode", &[u8a.into()])
+                {
+                    if !tc.has_caught() {
+                        return out;
                     }
+                    tc.reset();
                 }
             }
         }

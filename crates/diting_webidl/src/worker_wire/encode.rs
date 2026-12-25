@@ -6,10 +6,10 @@ use v8::{Local, ValueDeserializerHelper, ValueSerializerHelper};
 use super::decode::decode_payload;
 use super::extra::{parse_transfer_list, read_image_bitmap_rgba};
 use super::{
-    copy_ab_bytes, get_ctor, get_ctor_obj, read_wtf16, throw_range_err, NodeId,
+    MAX_IN_REALM_DEPTH, MAX_WIRE_BYTES, MAX_WIRE_DEPTH, MAX_WIRE_NODES, NodeId,
     ScDeserializerDelegate, ScSabSerializerDelegate, ScSerializerDelegate, TypedArrayKind,
-    WireNode, WirePayload, WireVal, MAX_IN_REALM_DEPTH, MAX_WIRE_BYTES, MAX_WIRE_DEPTH,
-    MAX_WIRE_NODES,
+    WireNode, WirePayload, WireVal, copy_ab_bytes, get_ctor, get_ctor_obj, read_wtf16,
+    throw_range_err,
 };
 use crate::webidl::core::convert::throw_dom_exception;
 use crate::webidl::core::v8_util::{as_fn, as_obj, priv_get_obj, prop_bool, prop_f64, prop_u32};
@@ -18,7 +18,7 @@ use crate::webidl::storage::opfs;
 use crate::webidl::streams::message_port;
 use crate::webidl::streams::streams_core::{rs_rec_priv, ts_pair_of, ws_stream_rec};
 use crate::webidl::worker::clone_helpers::{
-    neuter_image_bitmap, neuter_offscreen_canvas, PRIV_IB_DETACHED,
+    PRIV_IB_DETACHED, neuter_image_bitmap, neuter_offscreen_canvas,
 };
 use crate::webidl::worker::worker_net;
 
@@ -340,61 +340,58 @@ impl<'s> WireEncoder<'s> {
         if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(val) {
             let is_sab_backed =
                 get_prop(scope, obj, "buffer").is_some_and(|b| b.is_shared_array_buffer());
-            if !is_sab_backed {
-                if let Some(ab) = view.buffer(scope) {
-                    let resizable = self.mode != EncodeMode::Storage && is_ab_resizable(scope, ab);
-                    if resizable {
-                        if ab.was_detached() {
-                            throw_dom_exception(
-                                scope,
-                                &format!(
-                                    "Failed to execute '{}': An ArrayBuffer is detached and could not be cloned.",
-                                    self.api
-                                ),
-                                "DataCloneError",
-                            );
-                            return Err(());
-                        }
-                        let ctx = scope.get_current_context();
-                        let ser = v8::ValueSerializer::new(scope, Box::new(ScSerializerDelegate));
-                        ser.write_header();
-                        ser.transfer_array_buffer(0, ab);
-                        ser.write_value(ctx, val).ok_or(())?;
-                        let v8_bytes: Arc<[u8]> = ser.release().into();
-                        let buf_node = self.encode_ab(scope, ab, seen).ok_or(())?;
-                        let id = self
-                            .alloc_and_mark(
-                                scope,
-                                seen,
-                                val,
-                                WireNode::ResizableView { buf_node, v8_bytes },
-                            )
-                            .ok_or(())?;
-                        return Ok(Some(WireVal::Node(id)));
+            if !is_sab_backed && let Some(ab) = view.buffer(scope) {
+                let resizable = self.mode != EncodeMode::Storage && is_ab_resizable(scope, ab);
+                if resizable {
+                    if ab.was_detached() {
+                        throw_dom_exception(
+                            scope,
+                            &format!(
+                                "Failed to execute '{}': An ArrayBuffer is detached and could not be cloned.",
+                                self.api
+                            ),
+                            "DataCloneError",
+                        );
+                        return Err(());
                     }
-                    let off = view.byte_offset();
-                    let blen = view.byte_length();
+                    let ctx = scope.get_current_context();
+                    let ser = v8::ValueSerializer::new(scope, Box::new(ScSerializerDelegate));
+                    ser.write_header();
+                    ser.transfer_array_buffer(0, ab);
+                    ser.write_value(ctx, val).ok_or(())?;
+                    let v8_bytes: Arc<[u8]> = ser.release().into();
                     let buf_node = self.encode_ab(scope, ab, seen).ok_or(())?;
-                    let node = if val.is_data_view() {
-                        WireNode::DataView {
-                            buf_node,
-                            byte_offset: off,
-                            byte_len: blen,
-                        }
-                    } else {
-                        let kind =
-                            Self::detect_typed_array_kind(val).unwrap_or(TypedArrayKind::Uint8);
-                        let bpe = kind.bytes_per_element();
-                        WireNode::TypedArray {
-                            kind,
-                            buf_node,
-                            byte_offset: off,
-                            elem_len: blen / bpe,
-                        }
-                    };
-                    let id = self.alloc_and_mark(scope, seen, val, node).ok_or(())?;
+                    let id = self
+                        .alloc_and_mark(
+                            scope,
+                            seen,
+                            val,
+                            WireNode::ResizableView { buf_node, v8_bytes },
+                        )
+                        .ok_or(())?;
                     return Ok(Some(WireVal::Node(id)));
                 }
+                let off = view.byte_offset();
+                let blen = view.byte_length();
+                let buf_node = self.encode_ab(scope, ab, seen).ok_or(())?;
+                let node = if val.is_data_view() {
+                    WireNode::DataView {
+                        buf_node,
+                        byte_offset: off,
+                        byte_len: blen,
+                    }
+                } else {
+                    let kind = Self::detect_typed_array_kind(val).unwrap_or(TypedArrayKind::Uint8);
+                    let bpe = kind.bytes_per_element();
+                    WireNode::TypedArray {
+                        kind,
+                        buf_node,
+                        byte_offset: off,
+                        elem_len: blen / bpe,
+                    }
+                };
+                let id = self.alloc_and_mark(scope, seen, val, node).ok_or(())?;
+                return Ok(Some(WireVal::Node(id)));
             }
 
             // SharedArrayBuffer-backed view
@@ -796,15 +793,14 @@ impl<'s> WireEncoder<'s> {
         }
 
         // CrossIsolate WebAssembly.Module & CryptoKey
-        if self.mode == EncodeMode::CrossIsolate {
-            if let Some(extra_node) =
+        if self.mode == EncodeMode::CrossIsolate
+            && let Some(extra_node) =
                 super::extra::try_encode_wasm_or_cryptokey(scope, global, val, obj)
-            {
-                let id = self
-                    .alloc_and_mark(scope, seen, val, extra_node)
-                    .ok_or(())?;
-                return Ok(Some(WireVal::Node(id)));
-            }
+        {
+            let id = self
+                .alloc_and_mark(scope, seen, val, extra_node)
+                .ok_or(())?;
+            return Ok(Some(WireVal::Node(id)));
         }
 
         // In-realm WebAssembly.Module (cloneable within the same agent cluster)
@@ -817,17 +813,16 @@ impl<'s> WireEncoder<'s> {
         // In-realm custom clone hooks (e.g. CryptoKey)
         if self.mode == EncodeMode::InRealm {
             let sym_tag = v8::Symbol::get_to_string_tag(scope);
-            if let Some(tag_v) = obj.get(scope, sym_tag.into()).filter(|v| v.is_string()) {
-                if let Some(hooks) = priv_get_obj(scope, global, b"diting#g:clone_hooks") {
-                    if let Some(hook) = hooks.get(scope, tag_v).and_then(as_fn) {
-                        let tmp_seen = v8::Map::new(scope);
-                        let cloned_v = hook
-                            .call(scope, hooks.into(), &[val, tmp_seen.into()])
-                            .ok_or(())?;
-                        let id = self.push_opaque(scope, seen, val, cloned_v).ok_or(())?;
-                        return Ok(Some(WireVal::Node(id)));
-                    }
-                }
+            if let Some(tag_v) = obj.get(scope, sym_tag.into()).filter(|v| v.is_string())
+                && let Some(hooks) = priv_get_obj(scope, global, b"diting#g:clone_hooks")
+                && let Some(hook) = hooks.get(scope, tag_v).and_then(as_fn)
+            {
+                let tmp_seen = v8::Map::new(scope);
+                let cloned_v = hook
+                    .call(scope, hooks.into(), &[val, tmp_seen.into()])
+                    .ok_or(())?;
+                let id = self.push_opaque(scope, seen, val, cloned_v).ok_or(())?;
+                return Ok(Some(WireVal::Node(id)));
             }
         }
 

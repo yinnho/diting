@@ -340,10 +340,10 @@ pub fn apply_demote_own(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obje
                 None
             };
             if has_val && !val.map(|v| v.is_function()).unwrap_or(false) {
-                if let Some(slot_obj) = call_lift_slot(scope, global, obj.into()) {
-                    if let Some(v) = val {
-                        let _ = slot_obj.set(scope, k_str.into(), v);
-                    }
+                if let Some(slot_obj) = call_lift_slot(scope, global, obj.into())
+                    && let Some(v) = val
+                {
+                    let _ = slot_obj.set(scope, k_str.into(), v);
                 }
                 let gname = format!("get {name}");
                 let get = make_native_fn(scope, cb_demote_get, &gname, 0, Some(k_str.into()));
@@ -365,21 +365,18 @@ pub fn apply_demote_own(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obje
             v8::tc_scope!(let tc, scope);
             let _ = obj.delete(tc, k.into());
         }
-        if let Some(syms_v) = h.gops.call(scope, h.object.into(), &[obj.into()]) {
-            if let Some(arr) = as_arr(syms_v) {
-                for i in 0..arr.length() {
-                    if let Some(sv) = arr.get_index(scope, i) {
-                        if let Ok(sym) = Local::<Name>::try_from(sv) {
-                            if let Some(d) = get_own_desc(scope, &h, obj, sym) {
-                                if is_configurable(scope, d)
-                                    && proto.has_own_property(scope, sym).unwrap_or(false)
-                                {
-                                    v8::tc_scope!(let tc, scope);
-                                    let _ = obj.delete(tc, sym.into());
-                                }
-                            }
-                        }
-                    }
+        if let Some(syms_v) = h.gops.call(scope, h.object.into(), &[obj.into()])
+            && let Some(arr) = as_arr(syms_v)
+        {
+            for i in 0..arr.length() {
+                if let Some(sv) = arr.get_index(scope, i)
+                    && let Ok(sym) = Local::<Name>::try_from(sv)
+                    && let Some(d) = get_own_desc(scope, &h, obj, sym)
+                    && is_configurable(scope, d)
+                    && proto.has_own_property(scope, sym).unwrap_or(false)
+                {
+                    v8::tc_scope!(let tc, scope);
+                    let _ = obj.delete(tc, sym.into());
                 }
             }
         }

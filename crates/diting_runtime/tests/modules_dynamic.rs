@@ -66,10 +66,10 @@ fn drive_until(vm: &mut Vm, expr: &str, want: &str) {
     // 那只是"还没 settle"，吞掉继续泵。
     for _ in 0..100 {
         vm.poll().unwrap();
-        if let Ok(v) = vm.eval_string(expr) {
-            if v == want {
-                return;
-            }
+        if let Ok(v) = vm.eval_string(expr)
+            && v == want
+        {
+            return;
         }
     }
     panic!("dynamic import never settled: {expr} != {want}");

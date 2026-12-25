@@ -136,10 +136,8 @@ pub(crate) fn subtree_style_stats(inner: &DomTreeInner, root: NodeId) -> Subtree
         if is_stylesheet_element(node) {
             stylesheet_elem_count += 1;
         }
-        if has_shadow {
-            if let Some(&sr) = inner.shadow_roots_by_host.get(&id) {
-                stack.push(sr);
-            }
+        if has_shadow && let Some(&sr) = inner.shadow_roots_by_host.get(&id) {
+            stack.push(sr);
         }
         let mut child = node.first_child;
         let mut kid_steps = 0usize;
@@ -196,10 +194,10 @@ pub(crate) fn on_connected_subtree_detached(
 
 #[cfg(test)]
 mod tests {
-    use diting_html5ever::{local_name, ns, LocalName, QualName};
+    use diting_html5ever::{LocalName, QualName, local_name, ns};
 
     use crate::tree::Attribute;
-    use crate::{parse_html, DomTree, NodeData, NodeId, ShadowRootMode};
+    use crate::{DomTree, NodeData, NodeId, ShadowRootMode, parse_html};
 
     fn make_elem(tree: &DomTree, tag: &str, attrs: Vec<(&str, &str)>) -> NodeId {
         let converted = attrs

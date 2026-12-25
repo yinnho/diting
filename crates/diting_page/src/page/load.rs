@@ -4,8 +4,8 @@
 //! allowed; `file` only when the page itself came from `file:`.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use url::Url;
 
@@ -427,21 +427,21 @@ fn wrap_imported_css(body: &str, modifiers: &str) -> String {
                 format!("@media {mq} {{\n@layer {{\n{body}\n}}\n}}")
             };
         }
-        if orig_after.starts_with('(') {
-            if let Some(close) = orig_after.find(')') {
-                let layer_name = orig_after[1..close].trim();
-                let mq = orig_after[close + 1..].trim();
-                let layered = if layer_name.is_empty() {
-                    format!("@layer {{\n{body}\n}}")
-                } else {
-                    format!("@layer {layer_name} {{\n{body}\n}}")
-                };
-                return if mq.is_empty() {
-                    layered
-                } else {
-                    format!("@media {mq} {{\n{layered}\n}}")
-                };
-            }
+        if orig_after.starts_with('(')
+            && let Some(close) = orig_after.find(')')
+        {
+            let layer_name = orig_after[1..close].trim();
+            let mq = orig_after[close + 1..].trim();
+            let layered = if layer_name.is_empty() {
+                format!("@layer {{\n{body}\n}}")
+            } else {
+                format!("@layer {layer_name} {{\n{body}\n}}")
+            };
+            return if mq.is_empty() {
+                layered
+            } else {
+                format!("@media {mq} {{\n{layered}\n}}")
+            };
         }
     }
     format!("@media {m} {{\n{body}\n}}")
@@ -461,10 +461,10 @@ fn import_media_query(modifiers: &str) -> &str {
         if after_kw.starts_with(char::is_whitespace) {
             return orig_after.trim();
         }
-        if orig_after.starts_with('(') {
-            if let Some(close) = orig_after.find(')') {
-                return orig_after[close + 1..].trim();
-            }
+        if orig_after.starts_with('(')
+            && let Some(close) = orig_after.find(')')
+        {
+            return orig_after[close + 1..].trim();
         }
     }
     m
@@ -512,40 +512,38 @@ pub(super) fn build_rt_record(
         .is_some_and(|u| matches!(u.scheme(), "data" | "blob"));
     let mut tao_passed = true;
     let mut any_cross_origin = false;
-    if !is_data {
-        if let Some(d_url) = doc_url {
-            // Check every redirect hop's TAO when cross-origin.
-            for (idx, hop) in resp.redirect_hops.iter().enumerate() {
-                let hop_from = resp
-                    .redirected_from
-                    .get(idx)
-                    .cloned()
-                    .or_else(|| Url::parse(&hop.url).ok());
-                let hop_cross = hop_from
-                    .as_ref()
-                    .is_some_and(|u| u.origin() != d_url.origin());
-                if hop_cross {
-                    any_cross_origin = true;
-                    let hop_tao = hop
-                        .headers
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("timing-allow-origin"))
-                        .map(|(_, v)| v.as_str());
-                    if !hop_tao.is_some_and(|v| tao_allows_origin(v, &doc_origin)) {
-                        tao_passed = false;
-                    }
-                }
-            }
-            let req_cross = req_parsed
+    if !is_data && let Some(d_url) = doc_url {
+        // Check every redirect hop's TAO when cross-origin.
+        for (idx, hop) in resp.redirect_hops.iter().enumerate() {
+            let hop_from = resp
+                .redirected_from
+                .get(idx)
+                .cloned()
+                .or_else(|| Url::parse(&hop.url).ok());
+            let hop_cross = hop_from
                 .as_ref()
                 .is_some_and(|u| u.origin() != d_url.origin());
-            let final_cross = resp.url.origin() != d_url.origin();
-            if req_cross || final_cross {
+            if hop_cross {
                 any_cross_origin = true;
-                let final_tao = resp.header("timing-allow-origin");
-                if !final_tao.is_some_and(|v| tao_allows_origin(v, &doc_origin)) {
+                let hop_tao = hop
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("timing-allow-origin"))
+                    .map(|(_, v)| v.as_str());
+                if !hop_tao.is_some_and(|v| tao_allows_origin(v, &doc_origin)) {
                     tao_passed = false;
                 }
+            }
+        }
+        let req_cross = req_parsed
+            .as_ref()
+            .is_some_and(|u| u.origin() != d_url.origin());
+        let final_cross = resp.url.origin() != d_url.origin();
+        if req_cross || final_cross {
+            any_cross_origin = true;
+            let final_tao = resp.header("timing-allow-origin");
+            if !final_tao.is_some_and(|v| tao_allows_origin(v, &doc_origin)) {
+                tao_passed = false;
             }
         }
     }
@@ -709,13 +707,12 @@ pub(super) fn expand_css_imports<'a>(
                 {
                     continue;
                 }
-                if let Some(csp) = ctx.doc_csp.as_deref() {
-                    if !csp.is_empty()
-                        && !csp.allows_external_style(Some(&ctx.doc_url), &resolved, None)
-                    {
-                        tracing::info!("Blocked CSS @import by CSP: {}", resolved_str);
-                        continue;
-                    }
+                if let Some(csp) = ctx.doc_csp.as_deref()
+                    && !csp.is_empty()
+                    && !csp.allows_external_style(Some(&ctx.doc_url), &resolved, None)
+                {
+                    tracing::info!("Blocked CSS @import by CSP: {}", resolved_str);
+                    continue;
                 }
                 if ctx.import_count.fetch_add(1, Ordering::Relaxed) >= MAX_TOTAL_CSS_IMPORTS {
                     continue;
@@ -794,17 +791,17 @@ pub(super) fn expand_css_imports<'a>(
                         let imp_dur_ms = imp_t0.elapsed().as_secs_f64() * 1000.0;
                         let child_origin_clean = parent_origin_clean
                             && response_is_same_origin_chain(&resp, Some(resolved), &ctx.doc_url);
-                        if let Some(log) = ctx.imported_log.as_ref() {
-                            if let Ok(mut guard) = log.lock() {
-                                guard.push(ImportedCssEntry {
-                                    url: resolved_str.clone(),
-                                    response: resp.clone(),
-                                    start_ms: imp_start_ms,
-                                    dur_ms: imp_dur_ms,
-                                    render_blocking: child_rb,
-                                    parent_origin_clean,
-                                });
-                            }
+                        if let Some(log) = ctx.imported_log.as_ref()
+                            && let Ok(mut guard) = log.lock()
+                        {
+                            guard.push(ImportedCssEntry {
+                                url: resolved_str.clone(),
+                                response: resp.clone(),
+                                start_ms: imp_start_ms,
+                                dur_ms: imp_dur_ms,
+                                render_blocking: child_rb,
+                                parent_origin_clean,
+                            });
                         }
                         if super::scripts_security::subresource_passes_corp_and_sri(
                             &resp,
@@ -971,18 +968,15 @@ pub(super) fn collect_parser_media_resources(
             {
                 continue;
             }
-            if tag == "source" {
-                if let Some(pid) = node.parent {
-                    if let Some(parent) = dom.get_node(pid) {
-                        if parent
-                            .get_attribute("src")
-                            .map(str::trim)
-                            .is_some_and(|s| !s.is_empty())
-                        {
-                            continue;
-                        }
-                    }
-                }
+            if tag == "source"
+                && let Some(pid) = node.parent
+                && let Some(parent) = dom.get_node(pid)
+                && parent
+                    .get_attribute("src")
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+            {
+                continue;
             }
             let Some(raw) = node.get_attribute("src").map(str::trim) else {
                 continue;

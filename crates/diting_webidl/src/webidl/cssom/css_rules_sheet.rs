@@ -2,10 +2,9 @@
 //! installer for `css_rules.rs`.
 
 use super::css_rules::{
-    as_rule_list, build_rule, call_method, css_priv, detach_rule_tree, get_rec, make_media_list,
-    normalize_media_query, notify_sheet_changed, parse_rule_list, set_sheet_rules,
-    sync_rule_list_wrapper_from, unpack_op, unpack_slot, PRIV_MEDIALIST_ITEMS,
-    PRIV_RULELIST_BACKING,
+    PRIV_MEDIALIST_ITEMS, PRIV_RULELIST_BACKING, as_rule_list, build_rule, call_method, css_priv,
+    detach_rule_tree, get_rec, make_media_list, normalize_media_query, notify_sheet_changed,
+    parse_rule_list, set_sheet_rules, sync_rule_list_wrapper_from, unpack_op, unpack_slot,
 };
 use super::css_rules_parse::{
     cs_validate_descriptor, is_cs_ident, parse_media_query_list, scan_css, split_top,
@@ -74,24 +73,24 @@ pub(crate) fn collect_sheet_ns_table(
 ) -> diting_dom::selector::NsTable {
     let mut default_ns: Option<String> = None;
     let mut prefixes: Vec<(String, String)> = Vec::new();
-    if let Some(sh) = as_obj(sheet_v) {
-        if let Some(rules) = prop_arr(scope, sh, "_rules") {
-            let len = rules.length().min(4096);
-            for i in 0..len {
-                let Some(r) = rules.get_index(scope, i) else {
-                    continue;
-                };
-                let Some(d) = get_rec(scope, global, slot, r) else {
-                    continue;
-                };
-                if prop_str_lossy(scope, d, "kind").as_deref() == Some("namespace") {
-                    let pfx = prop_str_lossy(scope, d, "prefix").unwrap_or_default();
-                    let uri = prop_str_lossy(scope, d, "uri").unwrap_or_default();
-                    if pfx.is_empty() {
-                        default_ns = Some(uri);
-                    } else {
-                        prefixes.push((pfx, uri));
-                    }
+    if let Some(sh) = as_obj(sheet_v)
+        && let Some(rules) = prop_arr(scope, sh, "_rules")
+    {
+        let len = rules.length().min(4096);
+        for i in 0..len {
+            let Some(r) = rules.get_index(scope, i) else {
+                continue;
+            };
+            let Some(d) = get_rec(scope, global, slot, r) else {
+                continue;
+            };
+            if prop_str_lossy(scope, d, "kind").as_deref() == Some("namespace") {
+                let pfx = prop_str_lossy(scope, d, "prefix").unwrap_or_default();
+                let uri = prop_str_lossy(scope, d, "uri").unwrap_or_default();
+                if pfx.is_empty() {
+                    default_ns = Some(uri);
+                } else {
+                    prefixes.push((pfx, uri));
                 }
             }
         }
@@ -199,14 +198,13 @@ webidl_cb!(pub(crate) fn cb_cs_set(scope, args) {
     let Some(&kebab) = CS_KEBABS.get((op - 2) as usize) else {
         return;
     };
-    if cs_validate_descriptor(kebab, &raw) {
-        if let Some(st) = prop_obj(scope, d, "style") {
+    if cs_validate_descriptor(kebab, &raw)
+        && let Some(st) = prop_obj(scope, d, "style") {
             let kv = v8_str(scope, kebab);
             let vv = v8_str(scope, &raw);
             let _ = call_method(scope, st, "setProperty", &[kv.into(), vv.into()]);
             notify_sheet_changed(scope, d);
         }
-    }
 });
 
 const PRIV_HAS_IMP_NS: &str = "diting:sheet_has_imp_ns";
@@ -328,8 +326,7 @@ webidl_cb!(pub(crate) fn cb_sheet_method(scope, args, mut rv) -> Option<()> {
             if let Some(parent_sh) = get_prop(scope, this, "parentStyleSheet")
                 .filter(|v| v.is_object() && !v.is_null())
                 .and_then(as_obj)
-            {
-                if !parent_sh.strict_equals(this.into()) {
+                && !parent_sh.strict_equals(this.into()) {
                     let tr = v8::Boolean::new(scope, true);
                     crate::webidl::dom::dom_shims_core::install_hidden_val(
                         scope,
@@ -339,7 +336,6 @@ webidl_cb!(pub(crate) fn cb_sheet_method(scope, args, mut rv) -> Option<()> {
                     );
                     let _ = call_method(scope, parent_sh, "_cssomChanged", &[]);
                 }
-            }
             sync_sheet_cascade_notify(scope, global, this);
             if let Some(key) = sheet_owner_ext_key(scope, this) {
                 let is_disabled = prop_bool(scope, this, "disabled");
@@ -381,8 +377,8 @@ webidl_cb!(pub(crate) fn cb_sheet_method(scope, args, mut rv) -> Option<()> {
             let idx = if args.get(1).is_undefined() {
                 0u32
             } else {
-                let v = args.get(1).uint32_value(scope)?;
-                v
+
+                args.get(1).uint32_value(scope)?
             };
             let len = rules.length();
             if idx > len {
@@ -498,8 +494,7 @@ webidl_cb!(pub(crate) fn cb_sheet_method(scope, args, mut rv) -> Option<()> {
                         if let Some(d) = rules
                             .get_index(scope, i)
                             .and_then(|x| get_rec(scope, global, slot, x))
-                        {
-                            if get_prop(scope, d, "kind")
+                            && get_prop(scope, d, "kind")
                                 .is_some_and(|v| v.to_rust_string_lossy(scope) == "namespace")
                             {
                                 let p = prop_str_lossy(scope, d, "prefix").unwrap_or_default();
@@ -507,7 +502,6 @@ webidl_cb!(pub(crate) fn cb_sheet_method(scope, args, mut rv) -> Option<()> {
                                     declared_ns.push(p);
                                 }
                             }
-                        }
                     }
                     if has_undeclared_ns_prefix(&sel, &declared_ns) {
                         throw_dom_exception(
@@ -800,14 +794,12 @@ webidl_cb!(pub(crate) fn cb_list_op(scope, args, mut rv) -> Option<()> {
             return None;
         }
         let idx = args.get(0).uint32_value(scope)?;
-        if let Some(arr) = as_arr(Local::<v8::Value>::from(this)) {
-            if idx < arr.length() {
-                if let Some(v) = arr.get_index(scope, idx) {
+        if let Some(arr) = as_arr(Local::<v8::Value>::from(this))
+            && idx < arr.length()
+                && let Some(v) = arr.get_index(scope, idx) {
                     rv.set(v);
                     return None;
                 }
-            }
-        }
         rv.set_null();
         return None;
     }
@@ -828,12 +820,11 @@ webidl_cb!(pub(crate) fn cb_list_op(scope, args, mut rv) -> Option<()> {
             return None;
         }
         let k = args.get(0).uint32_value(scope)?;
-        if k < arr.length() {
-            if let Some(v) = arr.get_index(scope, k) {
+        if k < arr.length()
+            && let Some(v) = arr.get_index(scope, k) {
                 rv.set(v);
                 return None;
             }
-        }
         rv.set_null();
     }
 });
@@ -857,14 +848,12 @@ webidl_cb!(pub(crate) fn cb_media_list_op(scope, args, mut rv) -> Option<()> {
                 return None;
             }
             let idx = args.get(0).uint32_value(scope).unwrap_or(u32::MAX);
-            if idx < items.length() {
-                if let Some(v) = items.get_index(scope, idx) {
-                    if !v.is_null_or_undefined() {
+            if idx < items.length()
+                && let Some(v) = items.get_index(scope, idx)
+                    && !v.is_null_or_undefined() {
                         rv.set(v);
                         return None;
                     }
-                }
-            }
             rv.set_null();
         }
         2 => {

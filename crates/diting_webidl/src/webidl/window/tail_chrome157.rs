@@ -16,7 +16,7 @@ use crate::webidl::core::v8_util::{
 };
 use crate::webidl::core::value_families::is_instance_of_global;
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 use v8::{Local, Name, PropertyAttribute};
 
 const PRIV_WT_DG: &[u8] = b"diting#wt_dg";
@@ -259,8 +259,8 @@ webidl_cb!(fn cb_tt_create_policy(scope, global, args, mut rv) -> Option<()> {
         });
     let is_dup = names_set.has(scope, name_s.into()).unwrap_or(false);
 
-    if let Some(ops) = crate::webidl::core::v8_util::ops_obj(scope, global) {
-        if let Some(chk_fn) = get_fn(scope, ops, "op_csp_tt_policy_check") {
+    if let Some(ops) = crate::webidl::core::v8_util::ops_obj(scope, global)
+        && let Some(chk_fn) = get_fn(scope, ops, "op_csp_tt_policy_check") {
             let framed = crate::webidl::security::csp_report::format_callsite_sample(scope, &name_rust);
             let fv = v8_str(scope, &framed);
             let dv = v8::Boolean::new(scope, is_dup);
@@ -278,7 +278,6 @@ webidl_cb!(fn cb_tt_create_policy(scope, global, args, mut rv) -> Option<()> {
                 return None;
             }
         }
-    }
 
     let o = proto_of(scope, global, "TrustedTypePolicy").and_then(|pp| obj_create_proto(scope, pp))?;
     let rec = v8::Object::new(scope);
@@ -393,35 +392,31 @@ pub(crate) fn resolve_stream_parser_options<'s>(
     global: Local<'_, v8::Object>,
     opt: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
-    if let Some(o) = as_obj(opt) {
-        if let Some(inner) =
+    if let Some(o) = as_obj(opt)
+        && let Some(inner) =
             crate::webidl::core::v8_util::priv_get(scope, o, b"diting#ttParserOpts")
-        {
-            return Some(inner);
-        }
+    {
+        return Some(inner);
     }
     if let Some(dp) = get_prop(scope, global, "trustedTypes")
         .and_then(as_obj)
         .and_then(|tt| get_prop(scope, tt, "defaultPolicy"))
         .and_then(as_obj)
-    {
-        if priv_get_obj(scope, dp, PRIV_TT_POLICY)
+        && priv_get_obj(scope, dp, PRIV_TT_POLICY)
             .and_then(|r| get_fn(scope, r, "parse"))
             .is_some()
+    {
+        let res = crate::webidl::core::value_families::call_method(
+            scope,
+            dp,
+            "createParserOptions",
+            &[opt],
+        )?;
+        if let Some(ro) = as_obj(res)
+            && let Some(inner) =
+                crate::webidl::core::v8_util::priv_get(scope, ro, b"diting#ttParserOpts")
         {
-            let res = crate::webidl::core::value_families::call_method(
-                scope,
-                dp,
-                "createParserOptions",
-                &[opt],
-            )?;
-            if let Some(ro) = as_obj(res) {
-                if let Some(inner) =
-                    crate::webidl::core::v8_util::priv_get(scope, ro, b"diting#ttParserOpts")
-                {
-                    return Some(inner);
-                }
-            }
+            return Some(inner);
         }
     }
     Some(opt)
@@ -578,35 +573,29 @@ pub(crate) fn install_tail_chrome157(scope: &mut v8::PinScope<'_, '_>, global: L
     if let (Some(p), Some(_)) = (
         proto_of(scope, global, "MediaStreamTrackProcessor"),
         proto_of(scope, global, "MediaStreamTrack"),
-    ) {
-        if let Some(ctor) = make_ctor(scope, cb_mstp_ctor, "MediaStreamTrackProcessor", 1, None) {
-            set_prop(scope, ctor.into(), "prototype", p.into());
-            let (ck, gk) = (
-                v8_str(scope, "constructor"),
-                v8_str(scope, "MediaStreamTrackProcessor"),
-            );
-            let _ =
-                p.define_own_property(scope, ck.into(), ctor.into(), PropertyAttribute::DONT_ENUM);
-            let _ = global.define_own_property(
+    ) && let Some(ctor) = make_ctor(scope, cb_mstp_ctor, "MediaStreamTrackProcessor", 1, None)
+    {
+        set_prop(scope, ctor.into(), "prototype", p.into());
+        let (ck, gk) = (
+            v8_str(scope, "constructor"),
+            v8_str(scope, "MediaStreamTrackProcessor"),
+        );
+        let _ = p.define_own_property(scope, ck.into(), ctor.into(), PropertyAttribute::DONT_ENUM);
+        let _ =
+            global.define_own_property(scope, gk.into(), ctor.into(), PropertyAttribute::DONT_ENUM);
+        for (prop, key) in [
+            ("readable", "readable"),
+            ("totalFrames", "total"),
+            ("discardedFrames", "discarded"),
+        ] {
+            def_priv_ro(
                 scope,
-                gk.into(),
-                ctor.into(),
-                PropertyAttribute::DONT_ENUM,
+                p,
+                prop,
+                PRIV_MSTP_STR,
+                key,
+                Some("MediaStreamTrackProcessor"),
             );
-            for (prop, key) in [
-                ("readable", "readable"),
-                ("totalFrames", "total"),
-                ("discardedFrames", "discarded"),
-            ] {
-                def_priv_ro(
-                    scope,
-                    p,
-                    prop,
-                    PRIV_MSTP_STR,
-                    key,
-                    Some("MediaStreamTrackProcessor"),
-                );
-            }
         }
     }
 

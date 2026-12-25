@@ -31,12 +31,11 @@ webidl_cb!(pub(crate) fn cb_doc_create_leaf(scope, args, mut rv) -> Option<()> {
         3 => Some(("createProcessingInstruction", 2)),
         _ => None,
     };
-    if let Some((mth, min_args)) = req_spec {
-        if !crate::webidl::finalize::finalize_ladders::check_min_args(scope, args.length(), min_args, "Document", mth)
+    if let Some((mth, min_args)) = req_spec
+        && !crate::webidl::finalize::finalize_ladders::check_min_args(scope, args.length(), min_args, "Document", mth)
         {
             return None;
         }
-    }
     let global = scope.get_current_context().global(scope);
     let this_doc = args.this();
     let set_owner = |scope: &mut v8::PinScope<'_, '_>, node: Local<'_, v8::Value>| {
@@ -50,26 +49,22 @@ webidl_cb!(pub(crate) fn cb_doc_create_leaf(scope, args, mut rv) -> Option<()> {
             let ts = args.get(0).to_string(scope)?;
             let s = ts.to_rust_string_lossy(scope);
             if let Some(nid_i) = crate::dom_direct::with_dom_tree(scope, |h| h.create_text_node(&s))
-            {
-                if let Some(inst) = super::dom_wrap_sel::mint_text(scope, global, nid_i) {
+                && let Some(inst) = super::dom_wrap_sel::mint_text(scope, global, nid_i) {
                     crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, inst);
                     set_owner(scope, inst.into());
                     rv.set(inst.into());
                 }
-            }
         }
         1 => {
             let ts = args.get(0).to_string(scope)?;
             let s = ts.to_rust_string_lossy(scope);
             if let Some(nid_i) =
                 crate::dom_direct::with_dom_tree(scope, |h| h.create_comment_node(&s))
-            {
-                if let Some(inst) = super::dom_wrap_sel::mint_comment(scope, global, nid_i) {
+                && let Some(inst) = super::dom_wrap_sel::mint_comment(scope, global, nid_i) {
                     crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, inst);
                     set_owner(scope, inst.into());
                     rv.set(inst.into());
                 }
-            }
         }
         2 => {
             let ct = get_prop(scope, this_doc, "contentType")
@@ -97,8 +92,7 @@ webidl_cb!(pub(crate) fn cb_doc_create_leaf(scope, args, mut rv) -> Option<()> {
             }
             if let Some(nid_i) =
                 crate::dom_direct::with_dom_tree(scope, |h| h.create_cdata_section(&s))
-            {
-                if let Some(inst) = super::dom_wrap_sel::mint_cdata(scope, global, nid_i) {
+                && let Some(inst) = super::dom_wrap_sel::mint_cdata(scope, global, nid_i) {
                     crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, inst);
                     let cset = priv_get(scope, global, b"diting#g:cdataNids")
                         .and_then(|v| Local::<v8::Set>::try_from(v).ok())
@@ -112,7 +106,6 @@ webidl_cb!(pub(crate) fn cb_doc_create_leaf(scope, args, mut rv) -> Option<()> {
                     set_owner(scope, inst.into());
                     rv.set(inst.into());
                 }
-            }
         }
         3 => {
             let tgt_js = args.get(0).to_string(scope)?;
@@ -137,27 +130,24 @@ webidl_cb!(pub(crate) fn cb_doc_create_leaf(scope, args, mut rv) -> Option<()> {
             let dat_s = dat_js.to_rust_string_lossy(scope);
             if let Some(nid_i) = crate::dom_direct::with_dom_tree_ref(scope, |d| {
                 d.create_processing_instruction(&tgt_s, &dat_s)
-            }) {
-                if let Some(inst) =
+            })
+                && let Some(inst) =
                     super::dom_wrap_sel::mint_pi(scope, global, nid_i, tgt_js.into())
                 {
                     crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, inst);
                     set_owner(scope, inst.into());
                     rv.set(inst.into());
                 }
-            }
         }
         _ => {
             if let Some(nid_i) =
                 crate::dom_direct::with_dom_tree(scope, |h| h.create_document_fragment())
-            {
-                if let Some(frag) = super::dom_wrap_sel::mint_doc_fragment(scope, global, nid_i)
+                && let Some(frag) = super::dom_wrap_sel::mint_doc_fragment(scope, global, nid_i)
                 {
                     crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, frag);
                     set_owner(scope, frag.into());
                     rv.set(frag.into());
                 }
-            }
         }
     }
 });
@@ -245,15 +235,13 @@ webidl_cb!(pub(crate) fn cb_doc_create_range(scope, global, args, mut rv) {
     let this = args.this();
     if let Some(rc) =
         get_prop(scope, global, "Range").and_then(|v| Local::<v8::Function>::try_from(v).ok())
-    {
-        if let Some(r) = rc.new_instance(scope, &[]) {
+        && let Some(r) = rc.new_instance(scope, &[]) {
             set_prop(scope, r, "_sc", this.into());
             set_prop(scope, r, "_ec", this.into());
             super::range::latch_range_realm_from_doc(scope, global, r, this.into());
             super::range::register_live_range_node(scope, global, r, this.into());
             rv.set(r.into());
         }
-    }
 });
 
 webidl_cb!(pub(crate) fn cb_doc_get_selection(scope, args, mut rv) {
@@ -447,22 +435,22 @@ webidl_cb!(pub(crate) fn cb_doc_impl_mth(scope, args, mut rv) -> Option<()> {
             let pub_s = if args.get(1).is_undefined() {
                 v8_str(scope, "")
             } else {
-                let s = args.get(1).to_string(scope)?;
-                s
+
+                args.get(1).to_string(scope)?
             };
             let sys_s = if args.get(2).is_undefined() {
                 v8_str(scope, "")
             } else {
-                let s = args.get(2).to_string(scope)?;
-                s
+
+                args.get(2).to_string(scope)?
             };
             let name_s = ns_js.to_rust_string_lossy(scope);
             let pub_rs = pub_s.to_rust_string_lossy(scope);
             let sys_rs = sys_s.to_rust_string_lossy(scope);
             if let Some(nid_i) = crate::dom_direct::with_dom_tree_ref(scope, |d| {
                 d.create_doctype(&name_s, &pub_rs, &sys_rs)
-            }) {
-                if let Some(dt) = super::dom_wrap_sel::mint_doctype(
+            })
+                && let Some(dt) = super::dom_wrap_sel::mint_doctype(
                     scope,
                     global,
                     nid_i,
@@ -477,7 +465,6 @@ webidl_cb!(pub(crate) fn cb_doc_impl_mth(scope, args, mut rv) -> Option<()> {
                     }
                     rv.set(dt.into());
                 }
-            }
         }
         _ => rv.set_bool(true),
     }

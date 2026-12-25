@@ -76,12 +76,11 @@ pub fn decide_route(url: &str) -> RouteDecision {
 /// a proxied initiating document (`RouteDecision::Proxy`).
 pub fn decide_route_with_initiator(url: &str, initiator_url: Option<&str>) -> RouteDecision {
     let decision = decide_route(url);
-    if decision == RouteDecision::Race {
-        if let Some(init) = initiator_url.filter(|s| !s.is_empty()) {
-            if decide_route(init) == RouteDecision::Proxy {
-                return RouteDecision::Proxy;
-            }
-        }
+    if decision == RouteDecision::Race
+        && let Some(init) = initiator_url.filter(|s| !s.is_empty())
+        && decide_route(init) == RouteDecision::Proxy
+    {
+        return RouteDecision::Proxy;
     }
     decision
 }

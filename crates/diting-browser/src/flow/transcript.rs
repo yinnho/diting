@@ -6,7 +6,7 @@
 //! without an engine rebuild.
 
 use super::{str_arg, substitute};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -218,12 +218,12 @@ fn resolve_local_media_file(input: &str, op: &str) -> Result<PathBuf, String> {
     };
     let canonical = std::fs::canonicalize(Path::new(input))
         .map_err(|e| format!("{op}: cannot resolve local media file {input:?}: {e}"))?;
-    if let Some(ref root) = root_canon {
-        if !canonical.starts_with(root) {
-            return Err(format!(
-                "{op}: input path escapes DITING_MEDIA_DIR confinement"
-            ));
-        }
+    if let Some(ref root) = root_canon
+        && !canonical.starts_with(root)
+    {
+        return Err(format!(
+            "{op}: input path escapes DITING_MEDIA_DIR confinement"
+        ));
     }
     let meta = std::fs::symlink_metadata(&canonical)
         .map_err(|e| format!("{op}: cannot stat local media file {input:?}: {e}"))?;

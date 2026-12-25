@@ -2,9 +2,9 @@
 //! `PerformanceObserverEntryList`, and `PerformanceObserver` (`performance.js` part 1b).
 
 use super::perf_entries::{
-    get_dropped_count, is_window_global, mk_op, object_create_proto, read_op_st, read_st,
-    throw_illegal_ctor, throw_type_err, RESERVED_TIMING_ATTRS, ST_PO_KICK_FN, ST_PO_LIVE,
-    ST_PO_SCHED, ST_SUPPORTED_TYPES, SUPPORTED_ENTRY_TYPES,
+    RESERVED_TIMING_ATTRS, ST_PO_KICK_FN, ST_PO_LIVE, ST_PO_SCHED, ST_SUPPORTED_TYPES,
+    SUPPORTED_ENTRY_TYPES, get_dropped_count, is_window_global, mk_op, object_create_proto,
+    read_op_st, read_st, throw_illegal_ctor, throw_type_err,
 };
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
@@ -55,10 +55,10 @@ fn schedule_po_kick(
     };
     if get_prop(scope, global, "queueMicrotask").is_some_and(|v| v.is_function()) {
         let _ = call_global(scope, global, "queueMicrotask", &[kick]);
-    } else if let Some(p_ctor) = prop_obj(scope, global, "Promise") {
-        if let Some(p) = call_method(scope, p_ctor, "resolve", &[]).and_then(as_obj) {
-            let _ = call_method(scope, p, "then", &[kick]);
-        }
+    } else if let Some(p_ctor) = prop_obj(scope, global, "Promise")
+        && let Some(p) = call_method(scope, p_ctor, "resolve", &[]).and_then(as_obj)
+    {
+        let _ = call_method(scope, p, "then", &[kick]);
     }
 }
 
@@ -453,15 +453,14 @@ webidl_cb!(fn cb_child_po_ctor(scope, global, args, mut rv) -> Option<()> {
         "construct",
         &[parent_po.into(), fwd.into(), parent_po.into()],
     ) {
-        if let (Some(cp), Some(obs_o)) = (child_proxy, as_obj(res)) {
-            if let (Some(rec), Some(cperf)) = (
+        if let (Some(cp), Some(obs_o)) = (child_proxy, as_obj(res))
+            && let (Some(rec), Some(cperf)) = (
                 priv_get_obj(scope, obs_o, PRIV_PO_REC),
                 prop_obj(scope, cp, "performance"),
             ) {
                 let eff_perf = priv_get_obj(scope, cperf, b"diting#rawPerf").unwrap_or(cperf);
                 set_prop(scope, rec, "targetPerf", eff_perf.into());
             }
-        }
         rv.set(res);
     }
 });
@@ -684,8 +683,8 @@ webidl_cb!(fn cb_po_ctor_method(scope, global, args, mut rv) -> Option<()> {
                     live.set_index(scope, ll, this.into());
                 }
             }
-            if has_t && prop_bool(scope, opts, "buffered") {
-                if let Some(ref want_t) = single_type {
+            if has_t && prop_bool(scope, opts, "buffered")
+                && let Some(ref want_t) = single_type {
                     let target_perf = prop_obj(scope, rec, "targetPerf")
                         .or_else(|| prop_obj(scope, global, "performance"));
                     if let Some(perf) = target_perf {
@@ -693,8 +692,7 @@ webidl_cb!(fn cb_po_ctor_method(scope, global, args, mut rv) -> Option<()> {
                         if let Some(existing) =
                             call_method(scope, perf, "getEntriesByType", &[wt_v.into()])
                                 .and_then(as_arr)
-                        {
-                            if let Some(q) = prop_arr(scope, rec, "queue") {
+                            && let Some(q) = prop_arr(scope, rec, "queue") {
                                 for j in 0..existing.length() {
                                     if let Some(entry) = existing.get_index(scope, j) {
                                         let ql = q.length();
@@ -709,10 +707,8 @@ webidl_cb!(fn cb_po_ctor_method(scope, global, args, mut rv) -> Option<()> {
                                     schedule_po_kick(scope, global, st);
                                 }
                             }
-                        }
                     }
                 }
-            }
         }
         2 => {
             // disconnect()

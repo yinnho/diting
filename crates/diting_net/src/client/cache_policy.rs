@@ -143,18 +143,17 @@ pub fn parse_response_cache_policy(
                     store = false;
                 } else if d_name.eq_ignore_ascii_case("no-cache") {
                     requires_validation = true;
-                } else if d_name.eq_ignore_ascii_case("max-age") {
-                    if let Some(raw) = d_val {
-                        let parsed = unquote_param(raw).and_then(|u| u.parse::<u64>().ok());
-                        let secs = if shared_cache {
-                            Some(parsed.unwrap_or(0))
-                        } else {
-                            parsed
-                        };
-                        if let Some(secs) = secs {
-                            max_age_secs =
-                                Some(max_age_secs.map_or(secs, |prev: u64| prev.min(secs)));
-                        }
+                } else if d_name.eq_ignore_ascii_case("max-age")
+                    && let Some(raw) = d_val
+                {
+                    let parsed = unquote_param(raw).and_then(|u| u.parse::<u64>().ok());
+                    let secs = if shared_cache {
+                        Some(parsed.unwrap_or(0))
+                    } else {
+                        parsed
+                    };
+                    if let Some(secs) = secs {
+                        max_age_secs = Some(max_age_secs.map_or(secs, |prev: u64| prev.min(secs)));
                     }
                 }
             }

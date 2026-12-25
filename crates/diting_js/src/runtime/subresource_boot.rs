@@ -432,32 +432,31 @@ fn cb_subres_done_inner(
     let is_cors = (flags & FLAG_IS_CORS) != 0;
 
     let parsed_opt = as_obj_or_parse_json(scope, args.get(0));
-    if let Some(parsed) = parsed_opt {
-        if let Some(final_url) = get_str_opt(scope, parsed, "url") {
-            if !final_url.is_empty() && final_url != url {
-                let redir_kind = format!("{csp}:redirect");
-                if !check_element_csp(scope, global, &redir_kind, &final_url) {
-                    if !is_poster {
-                        dispatch_simple_event(scope, global, err_tgt, "error");
-                    }
-                    return;
-                }
+    if let Some(parsed) = parsed_opt
+        && let Some(final_url) = get_str_opt(scope, parsed, "url")
+        && !final_url.is_empty()
+        && final_url != url
+    {
+        let redir_kind = format!("{csp}:redirect");
+        if !check_element_csp(scope, global, &redir_kind, &final_url) {
+            if !is_poster {
+                dispatch_simple_event(scope, global, err_tgt, "error");
             }
+            return;
         }
     }
     let ok = parsed_opt
         .and_then(|p| get_prop(scope, p, "status"))
         .and_then(|v| v.int32_value(scope))
         .is_some_and(|st| (200..=299).contains(&st));
-    if let Some(parsed) = parsed_opt {
-        if !is_cors {
-            if let Ok(u) = url::Url::parse(&url) {
-                let u_orig = u.origin().ascii_serialization();
-                if u_orig != page_origin {
-                    let tv = v8::Boolean::new(scope, true);
-                    set_prop(scope, parsed, "isOpaqueNoCors", tv.into());
-                }
-            }
+    if let Some(parsed) = parsed_opt
+        && !is_cors
+        && let Ok(u) = url::Url::parse(&url)
+    {
+        let u_orig = u.origin().ascii_serialization();
+        if u_orig != page_origin {
+            let tv = v8::Boolean::new(scope, true);
+            set_prop(scope, parsed, "isOpaqueNoCors", tv.into());
         }
     }
     if let Some(rec_fn) = get_fn(scope, global, "__recordFetchTiming") {
@@ -477,72 +476,69 @@ fn cb_subres_done_inner(
         }
         if let Some(img_map) = diting_webidl::global_priv_get(scope, global, b"diting#g:imgState")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            if let Some(st) = call_method(scope, img_map, "get", &[el.into()])
+            && let Some(st) = call_method(scope, img_map, "get", &[el.into()])
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let ok_v = v8::Boolean::new(scope, ok);
-                set_prop(scope, st, "complete", ok_v.into());
-                if ok {
-                    let mut img_dims: Option<(f64, f64)> = None;
-                    if let Some(b64_v) = parsed_opt
-                        .and_then(|p| get_prop(scope, p, "bodyBase64"))
-                        .filter(|v| v.is_string() && v.boolean_value(scope))
+        {
+            let ok_v = v8::Boolean::new(scope, ok);
+            set_prop(scope, st, "complete", ok_v.into());
+            if ok {
+                let mut img_dims: Option<(f64, f64)> = None;
+                if let Some(b64_v) = parsed_opt
+                    .and_then(|p| get_prop(scope, p, "bodyBase64"))
+                    .filter(|v| v.is_string() && v.boolean_value(scope))
+                    && let Some(ops) = diting_webidl::ops_obj(scope, global)
+                {
+                    v8::tc_scope!(let tc, scope);
+                    if let Some(info) = call_method(tc, ops, "op_image_info", &[b64_v])
+                        .and_then(|v| as_obj_or_parse_json(tc, v))
                     {
-                        if let Some(ops) = diting_webidl::ops_obj(scope, global) {
-                            v8::tc_scope!(let tc, scope);
-                            if let Some(info) = call_method(tc, ops, "op_image_info", &[b64_v])
-                                .and_then(|v| as_obj_or_parse_json(tc, v))
-                            {
-                                let w = get_prop(tc, info, "width")
-                                    .and_then(|v| v.number_value(tc))
-                                    .unwrap_or(0.0);
-                                if w > 0.0 {
-                                    let h = get_prop(tc, info, "height")
-                                        .and_then(|v| v.number_value(tc))
-                                        .unwrap_or(0.0);
-                                    let wv = v8::Number::new(tc, w);
-                                    let hv = v8::Number::new(tc, h);
-                                    set_prop(tc, st, "naturalWidth", wv.into());
-                                    set_prop(tc, st, "naturalHeight", hv.into());
-                                    img_dims = Some((w, h));
-                                }
-                            }
-                            if tc.has_caught() {
-                                tc.reset();
-                            }
+                        let w = get_prop(tc, info, "width")
+                            .and_then(|v| v.number_value(tc))
+                            .unwrap_or(0.0);
+                        if w > 0.0 {
+                            let h = get_prop(tc, info, "height")
+                                .and_then(|v| v.number_value(tc))
+                                .unwrap_or(0.0);
+                            let wv = v8::Number::new(tc, w);
+                            let hv = v8::Number::new(tc, h);
+                            set_prop(tc, st, "naturalWidth", wv.into());
+                            set_prop(tc, st, "naturalHeight", hv.into());
+                            img_dims = Some((w, h));
                         }
                     }
-                    let has_no_store = parsed_opt
-                        .and_then(|p| get_obj(scope, p, "headers"))
-                        .is_some_and(|hdrs| {
-                            hdrs.get_own_property_names(scope, Default::default())
-                                .is_some_and(|names| {
-                                    (0..names.length()).any(|i| {
-                                        names.get_index(scope, i).is_some_and(|k| {
-                                            k.to_rust_string_lossy(scope)
-                                                .eq_ignore_ascii_case("cache-control")
-                                                && hdrs.get(scope, k).is_some_and(|v| {
-                                                    v.to_rust_string_lossy(scope)
-                                                        .to_ascii_lowercase()
-                                                        .contains("no-store")
-                                                })
-                                        })
+                    if tc.has_caught() {
+                        tc.reset();
+                    }
+                }
+                let has_no_store = parsed_opt
+                    .and_then(|p| get_obj(scope, p, "headers"))
+                    .is_some_and(|hdrs| {
+                        hdrs.get_own_property_names(scope, Default::default())
+                            .is_some_and(|names| {
+                                (0..names.length()).any(|i| {
+                                    names.get_index(scope, i).is_some_and(|k| {
+                                        k.to_rust_string_lossy(scope)
+                                            .eq_ignore_ascii_case("cache-control")
+                                            && hdrs.get(scope, k).is_some_and(|v| {
+                                                v.to_rust_string_lossy(scope)
+                                                    .to_ascii_lowercase()
+                                                    .contains("no-store")
+                                            })
                                     })
                                 })
-                        });
-                    if !has_no_store {
-                        let cors_key = match el_get_attr(scope, el, "crossorigin").as_deref() {
-                            Some(v) if v.trim().eq_ignore_ascii_case("use-credentials") => {
-                                "use-credentials"
-                            }
-                            Some(_) => "anonymous",
-                            None => "no-cors",
-                        };
-                        diting_webidl::record_main_doc_avail_image(
-                            scope, global, &url, cors_key, img_dims,
-                        );
-                    }
+                            })
+                    });
+                if !has_no_store {
+                    let cors_key = match el_get_attr(scope, el, "crossorigin").as_deref() {
+                        Some(v) if v.trim().eq_ignore_ascii_case("use-credentials") => {
+                            "use-credentials"
+                        }
+                        Some(_) => "anonymous",
+                        None => "no-cors",
+                    };
+                    diting_webidl::record_main_doc_avail_image(
+                        scope, global, &url, cors_key, img_dims,
+                    );
                 }
             }
         }
@@ -663,15 +659,12 @@ impl JsRuntime {
                     else {
                         continue;
                     };
-                    if has_shadow {
-                        if let Some(sr) =
+                    if has_shadow
+                        && let Some(sr) =
                             get_obj(tc, el, "_shadowRoot").or_else(|| get_obj(tc, el, "shadowRoot"))
-                        {
-                            if !seen.has(tc, sr.into()).unwrap_or(false) {
+                            && !seen.has(tc, sr.into()).unwrap_or(false) {
                                 roots.push_back(sr);
                             }
-                        }
-                    }
                     if is_rt_booted(tc, el) {
                         continue;
                     }
@@ -688,8 +681,8 @@ impl JsRuntime {
                         if loading == "lazy" {
                             continue;
                         }
-                        if let Some(raw) = pick_img_url(tc, global, el) {
-                            if let Some(u) = resolve_subres_url(&raw, base_parsed.as_ref()) {
+                        if let Some(raw) = pick_img_url(tc, global, el)
+                            && let Some(u) = resolve_subres_url(&raw, base_parsed.as_ref()) {
                                 items.push(SubresItem {
                                     el,
                                     err_target: el,
@@ -702,15 +695,14 @@ impl JsRuntime {
                                     csp_only: false,
                                 });
                             }
-                        }
                     } else if tag == "input"
                         && el_get_attr(tc, el, "type")
                             .unwrap_or_default()
                             .trim()
                             .eq_ignore_ascii_case("image")
                     {
-                        if let Some(raw) = el_get_attr(tc, el, "src") {
-                            if let Some(u) = resolve_subres_url(&raw, base_parsed.as_ref()) {
+                        if let Some(raw) = el_get_attr(tc, el, "src")
+                            && let Some(u) = resolve_subres_url(&raw, base_parsed.as_ref()) {
                                 items.push(SubresItem {
                                     el,
                                     err_target: el,
@@ -723,7 +715,6 @@ impl JsRuntime {
                                     csp_only: false,
                                 });
                             }
-                        }
                     } else if tag == "audio" {
                         let own_src = el_get_attr(tc, el, "src").filter(|s| !s.is_empty());
                         let mut asrc: Option<Local<'_, v8::Object>> = None;
@@ -736,8 +727,8 @@ impl JsRuntime {
                             asrc.filter(|s| !is_rt_booted(tc, *s))
                                 .and_then(|s| el_get_attr(tc, s, "src"))
                         };
-                        if let Some(raw) = au {
-                            if let Some(u) = resolve_subres_url(&raw, base_parsed.as_ref()) {
+                        if let Some(raw) = au
+                            && let Some(u) = resolve_subres_url(&raw, base_parsed.as_ref()) {
                                 let err_target = if own_src.is_none() {
                                     asrc.unwrap_or(el)
                                 } else {
@@ -755,10 +746,9 @@ impl JsRuntime {
                                     csp_only: false,
                                 });
                             }
-                        }
                     } else if tag == "video" {
-                        if let Some(raw_p) = el_get_attr(tc, el, "poster") {
-                            if let Some(pu) = resolve_subres_url(&raw_p, base_parsed.as_ref()) {
+                        if let Some(raw_p) = el_get_attr(tc, el, "poster")
+                            && let Some(pu) = resolve_subres_url(&raw_p, base_parsed.as_ref()) {
                                 items.push(SubresItem {
                                     el,
                                     err_target: el,
@@ -771,7 +761,6 @@ impl JsRuntime {
                                     csp_only: false,
                                 });
                             }
-                        }
                         let own_src = el_get_attr(tc, el, "src").filter(|s| !s.is_empty());
                         let mut vsrc: Option<Local<'_, v8::Object>> = None;
                         let vu = if own_src.is_some() {
@@ -783,8 +772,8 @@ impl JsRuntime {
                             vsrc.filter(|s| !is_rt_booted(tc, *s))
                                 .and_then(|s| el_get_attr(tc, s, "src"))
                         };
-                        if let Some(raw) = vu {
-                            if let Some(u) = resolve_subres_url(&raw, base_parsed.as_ref()) {
+                        if let Some(raw) = vu
+                            && let Some(u) = resolve_subres_url(&raw, base_parsed.as_ref()) {
                                 let v_preload = el_get_attr(tc, el, "preload")
                                     .unwrap_or_default()
                                     .trim()
@@ -819,10 +808,9 @@ impl JsRuntime {
                                     csp_only: !v_auto_fetch,
                                 });
                             }
-                        }
                     } else if tag == "track" {
-                        if let Some(raw) = el_get_attr(tc, el, "src") {
-                            if let Some(u) = resolve_subres_url(&raw, base_parsed.as_ref()) {
+                        if let Some(raw) = el_get_attr(tc, el, "src")
+                            && let Some(u) = resolve_subres_url(&raw, base_parsed.as_ref()) {
                                 items.push(SubresItem {
                                     el,
                                     err_target: el,
@@ -835,10 +823,9 @@ impl JsRuntime {
                                     csp_only: false,
                                 });
                             }
-                        }
                     } else if tag == "embed" {
-                        if let Some(raw) = el_get_attr(tc, el, "src") {
-                            if resolve_subres_url(&raw, base_parsed.as_ref()).is_some() {
+                        if let Some(raw) = el_get_attr(tc, el, "src")
+                            && resolve_subres_url(&raw, base_parsed.as_ref()).is_some() {
                                 let ty = el_get_attr(tc, el, "type")
                                     .unwrap_or_default()
                                     .trim()
@@ -869,10 +856,9 @@ impl JsRuntime {
                                     });
                                 }
                             }
-                        }
                     } else if tag == "object" {
-                        if let Some(raw) = el_get_attr(tc, el, "data") {
-                            if resolve_subres_url(&raw, base_parsed.as_ref()).is_some() {
+                        if let Some(raw) = el_get_attr(tc, el, "data")
+                            && resolve_subres_url(&raw, base_parsed.as_ref()).is_some() {
                                 let ty = el_get_attr(tc, el, "type")
                                     .unwrap_or_default()
                                     .trim()
@@ -903,13 +889,12 @@ impl JsRuntime {
                                     });
                                 }
                             }
-                        }
                     } else if tag == "image" && ns == "http://www.w3.org/2000/svg" {
                         let raw = el_get_attr(tc, el, "href")
                             .filter(|s| !s.is_empty())
                             .or_else(|| el_get_attr(tc, el, "xlink:href"));
-                        if let Some(raw) = raw {
-                            if let Some(u) = resolve_subres_url(&raw, base_parsed.as_ref()) {
+                        if let Some(raw) = raw
+                            && let Some(u) = resolve_subres_url(&raw, base_parsed.as_ref()) {
                                 items.push(SubresItem {
                                     el,
                                     err_target: el,
@@ -922,13 +907,12 @@ impl JsRuntime {
                                     csp_only: false,
                                 });
                             }
-                        }
                     } else if tag == "use" && ns == "http://www.w3.org/2000/svg" {
                         let raw = el_get_attr(tc, el, "href")
                             .filter(|s| !s.is_empty())
                             .or_else(|| el_get_attr(tc, el, "xlink:href"));
-                        if let Some(raw) = raw.filter(|s| !s.trim().starts_with('#')) {
-                            if let Some(u) = resolve_subres_url(&raw, base_parsed.as_ref()) {
+                        if let Some(raw) = raw.filter(|s| !s.trim().starts_with('#'))
+                            && let Some(u) = resolve_subres_url(&raw, base_parsed.as_ref()) {
                                 let clean_u = url::Url::parse(&u)
                                     .map(|mut parsed| {
                                         parsed.set_fragment(None);
@@ -947,10 +931,9 @@ impl JsRuntime {
                                     csp_only: false,
                                 });
                             }
-                        }
                     } else if tag == "body" {
-                        if let Some(raw) = el_get_attr(tc, el, "background") {
-                            if let Some(u) = resolve_subres_url(&raw, base_parsed.as_ref()) {
+                        if let Some(raw) = el_get_attr(tc, el, "background")
+                            && let Some(u) = resolve_subres_url(&raw, base_parsed.as_ref()) {
                                 items.push(SubresItem {
                                     el,
                                     err_target: el,
@@ -963,16 +946,15 @@ impl JsRuntime {
                                     csp_only: false,
                                 });
                             }
-                        }
                     } else if tag == "link" {
                         let rel = el_get_attr(tc, el, "rel")
                             .unwrap_or_default()
                             .to_ascii_lowercase();
                         let is_prefetch = rel.split_ascii_whitespace().any(|t| t == "prefetch");
                         let is_manifest = rel.split_ascii_whitespace().any(|t| t == "manifest");
-                        if is_prefetch || is_manifest {
-                            if let Some(raw) = el_get_attr(tc, el, "href") {
-                                if let Some(u) = resolve_subres_url(&raw, base_parsed.as_ref()) {
+                        if (is_prefetch || is_manifest)
+                            && let Some(raw) = el_get_attr(tc, el, "href")
+                                && let Some(u) = resolve_subres_url(&raw, base_parsed.as_ref()) {
                                     items.push(SubresItem {
                                         el,
                                         err_target: el,
@@ -985,8 +967,6 @@ impl JsRuntime {
                                         csp_only: false,
                                     });
                                 }
-                            }
-                        }
                     }
                 }
             }
@@ -1015,18 +995,15 @@ impl JsRuntime {
                 }
                 let scheme_low = it.url.get(..6).unwrap_or(&it.url).to_ascii_lowercase();
                 if scheme_low.starts_with("data:") || scheme_low.starts_with("blob:") {
-                    if is_img {
-                        if let Some(img_map) =
+                    if is_img
+                        && let Some(img_map) =
                             diting_webidl::global_priv_get(tc, global, b"diting#g:imgState")
                                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        {
-                            if let Some(st) = call_method(tc, img_map, "get", &[it.el.into()])
+                            && let Some(st) = call_method(tc, img_map, "get", &[it.el.into()])
                                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                             {
                                 set_prop(tc, st, "complete", tv.into());
                             }
-                        }
-                    }
                     if !is_poster {
                         let ev0 = if is_media { "loadeddata" } else { "load" };
                         schedule_microtask_event(tc, global, it.el, ev0);
@@ -1077,8 +1054,8 @@ impl JsRuntime {
                 let flv = v8::Integer::new_from_unsigned(tc, flags);
                 ctx.set_index(tc, 11, flv.into());
 
-                if let Some(p_ctor) = promise_ctor {
-                    if let (Some(p0), Some(cb_start), Some(cb_done), Some(cb_fail)) = (
+                if let Some(p_ctor) = promise_ctor
+                    && let (Some(p0), Some(cb_start), Some(cb_done), Some(cb_fail)) = (
                         call_method(tc, p_ctor, "resolve", &[])
                             .and_then(|v| Local::<v8::Object>::try_from(v).ok()),
                         v8::Function::builder(cb_subres_start)
@@ -1090,19 +1067,15 @@ impl JsRuntime {
                         v8::Function::builder(cb_subres_fail)
                             .data(ctx.into())
                             .build(tc),
-                    ) {
-                        if let Some(p1) = call_method(tc, p0, "then", &[cb_start.into()])
+                    )
+                        && let Some(p1) = call_method(tc, p0, "then", &[cb_start.into()])
                             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        {
-                            if call_method(tc, p1, "then", &[cb_done.into(), cb_fail.into()])
+                            && call_method(tc, p1, "then", &[cb_done.into(), cb_fail.into()])
                                 .is_some()
                                 && delays_load
                             {
                                 adjust_inflight_parser_subres(tc, global, 1);
                             }
-                        }
-                    }
-                }
             }
             // CSS Fonts 4 §4.4 & CSS Images / SVG2: trigger demand-loading for
             // parser-loaded `@font-face` rules and matched CSS image/SVG URLs.

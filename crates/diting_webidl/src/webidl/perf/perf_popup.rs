@@ -134,10 +134,10 @@ fn sync_same_origin_popup_handle(
             "clearTimeout",
             "clearInterval",
         ] {
-            if let Some(mfn) = prop_fn(tc, iwin, mname) {
-                if let Some(bound) = call_method(tc, mfn.into(), "bind", &[iwin.into()]) {
-                    set_prop(tc, h, mname, bound);
-                }
+            if let Some(mfn) = prop_fn(tc, iwin, mname)
+                && let Some(bound) = call_method(tc, mfn.into(), "bind", &[iwin.into()])
+            {
+                set_prop(tc, h, mname, bound);
             }
         }
         for cname in [
@@ -309,8 +309,8 @@ webidl_cb!(fn cb_popup_op(scope, global, args, mut rv) -> Option<()> {
             if let Some(marks) = idx_arr(scope, pst, PST_MARKS) {
                 let mut o = 0u32;
                 for i in 0..marks.length() {
-                    if let Some(m) = idx_obj(scope, marks, i) {
-                        if get_prop(scope, m, "name")
+                    if let Some(m) = idx_obj(scope, marks, i)
+                        && get_prop(scope, m, "name")
                             .map(|v| v.to_rust_string_lossy(scope))
                             .as_deref()
                             == Some(want.as_str())
@@ -318,7 +318,6 @@ webidl_cb!(fn cb_popup_op(scope, global, args, mut rv) -> Option<()> {
                             out.set_index(scope, o, m.into());
                             o += 1;
                         }
-                    }
                 }
             }
             rv.set(out.into());
@@ -364,15 +363,12 @@ webidl_cb!(fn cb_popup_op(scope, global, args, mut rv) -> Option<()> {
             }
         }
         11 => {
-            if let Some(resp) = as_obj(args.get(0)) {
-                if let Some(tp) = call_method(scope, resp, "text", &[])
+            if let Some(resp) = as_obj(args.get(0))
+                && let Some(tp) = call_method(scope, resp, "text", &[])
                     .and_then(|v| Local::<v8::Promise>::try_from(v).ok())
-                {
-                    if let Some(noop) = mk_popup_cb(scope, pst, 12, "", 0) {
+                    && let Some(noop) = mk_popup_cb(scope, pst, 12, "", 0) {
                         rv_opt(&mut rv, tp.catch(scope, noop));
                     }
-                }
-            }
         }
         12 => {}
         13 => {
@@ -520,8 +516,8 @@ webidl_cb!(fn cb_popup_op(scope, global, args, mut rv) -> Option<()> {
         }
         19 => {
             // `h.__ditingJsNav(raw)` for `popupHandle.location.href = "javascript:..."`
-            if let Some(aux_el) = idx_obj(scope, pst, PST_AUX_EL) {
-                if let Some(raw_s) = args.get(0).to_string(scope) {
+            if let Some(aux_el) = idx_obj(scope, pst, PST_AUX_EL)
+                && let Some(raw_s) = args.get(0).to_string(scope) {
                     let raw = raw_s.to_rust_string_lossy(scope);
                     crate::webidl::perf::js_nav::queue_js_nav(
                         scope,
@@ -532,7 +528,6 @@ webidl_cb!(fn cb_popup_op(scope, global, args, mut rv) -> Option<()> {
                         Some(aux_el),
                     );
                 }
-            }
         }
         20 => {
             // `aux_el` finished loading a same-origin popup document.
@@ -621,14 +616,13 @@ webidl_cb!(fn cb_popup_op(scope, global, args, mut rv) -> Option<()> {
             for i in 0..args.length() {
                 fwd.push(args.get(i));
             }
-            if h_opt.is_some_and(|h| prop_bool(scope, h, "__ditingSkipCdpOpen")) {
-                if let Some(iwin) = idx_obj(scope, pst, PST_AUX_EL)
+            if h_opt.is_some_and(|h| prop_bool(scope, h, "__ditingSkipCdpOpen"))
+                && let Some(iwin) = idx_obj(scope, pst, PST_AUX_EL)
                     .and_then(|el| prop_obj(scope, el, "_iframeWin"))
                 {
                     let _ = call_method(scope, iwin, "postMessage", &fwd);
                     return None;
                 }
-            }
             if let Some(orig_pm) = h_opt.and_then(|h| {
                 crate::webidl::core::v8_util::priv_get_fn(scope, h, b"diting#origPopupPostMsg")
             }) {
@@ -738,21 +732,20 @@ pub(crate) fn open_local_iframe_popup<'s>(
         None,
         None,
     )?;
-    if let Some(idoc) = prop_obj(scope, aux_el, "_iframeDoc") {
-        if !base_url.is_empty() && base_url != "about:blank" {
-            let bv = v8_str(scope, base_url);
-            crate::webidl::html::htmlelem_core::def_own_hidden(
-                scope,
-                idoc,
-                "_fallbackBaseUrl",
-                bv.into(),
-            );
-        }
+    if let Some(idoc) = prop_obj(scope, aux_el, "_iframeDoc")
+        && !base_url.is_empty()
+        && base_url != "about:blank"
+    {
+        let bv = v8_str(scope, base_url);
+        crate::webidl::html::htmlelem_core::def_own_hidden(
+            scope,
+            idoc,
+            "_fallbackBaseUrl",
+            bv.into(),
+        );
     }
-    if !noopener {
-        if let Some(iwin) = prop_obj(scope, aux_el, "_iframeWin") {
-            set_prop(scope, iwin, "opener", opener.into());
-        }
+    if !noopener && let Some(iwin) = prop_obj(scope, aux_el, "_iframeWin") {
+        set_prop(scope, iwin, "opener", opener.into());
     }
     let low = trimmed.to_ascii_lowercase();
     if low.starts_with("blob:") || low.starts_with("data:") {
@@ -869,12 +862,10 @@ pub(crate) fn create_aux_popup_window_with_opener<'s>(
                     let iv = v8::Integer::new_from_unsigned(tc, i);
                     if let Some(kv) =
                         call_method(tc, src_ss, "key", &[iv.into()]).filter(|v| v.is_string())
-                    {
-                        if let Some(vv) =
+                        && let Some(vv) =
                             call_method(tc, src_ss, "getItem", &[kv]).filter(|v| v.is_string())
-                        {
-                            let _ = call_method(tc, dst_ss, "setItem", &[kv, vv]);
-                        }
+                    {
+                        let _ = call_method(tc, dst_ss, "setItem", &[kv, vv]);
                     }
                 }
             }
@@ -979,11 +970,10 @@ webidl_cb!(fn cb_popup_open_wrap(scope, global, args, mut rv) -> Option<()> {
                     set_prop(tc, iwin, "self", h.into());
                     set_prop(tc, iwin, "window", h.into());
                     for mname in ["eval", "setTimeout", "setInterval", "clearTimeout", "clearInterval"] {
-                        if let Some(mfn) = prop_fn(tc, iwin, mname) {
-                            if let Some(bound) = call_method(tc, mfn.into(), "bind", &[iwin.into()]) {
+                        if let Some(mfn) = prop_fn(tc, iwin, mname)
+                            && let Some(bound) = call_method(tc, mfn.into(), "bind", &[iwin.into()]) {
                                 set_prop(tc, h, mname, bound);
                             }
-                        }
                     }
                 }
                 if nav_low.starts_with("blob:") || nav_low.starts_with("data:") {
@@ -1160,11 +1150,10 @@ webidl_cb!(fn cb_popup_open_wrap(scope, global, args, mut rv) -> Option<()> {
                 set_prop(tc, iwin, "self", h.into());
                 set_prop(tc, iwin, "window", h.into());
                 for mname in ["eval", "setTimeout", "setInterval", "clearTimeout", "clearInterval"] {
-                    if let Some(mfn) = prop_fn(tc, iwin, mname) {
-                        if let Some(bound) = call_method(tc, mfn.into(), "bind", &[iwin.into()]) {
+                    if let Some(mfn) = prop_fn(tc, iwin, mname)
+                        && let Some(bound) = call_method(tc, mfn.into(), "bind", &[iwin.into()]) {
                             set_prop(tc, h, mname, bound);
                         }
-                    }
                 }
                 for cname in ["SharedWorker", "Worker", "BroadcastChannel", "MessageChannel"] {
                     if let Some(cval) = get_prop(tc, iwin, cname) {

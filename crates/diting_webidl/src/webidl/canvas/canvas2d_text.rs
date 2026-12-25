@@ -5,9 +5,9 @@ use crate::webidl::core::v8_helpers::rv_opt;
 use std::sync::OnceLock;
 use v8::{FunctionCallbackArguments, Local, PropertyAttribute};
 
+use super::canvas_font::PRIV_C2D_FONT;
 use super::canvas2d_draw::{c2d_set_pixel, c2d_state, js_round};
 use super::canvas2d_elem::{get_ops_obj, parse_css_color};
-use super::canvas_font::PRIV_C2D_FONT;
 use crate::webidl::core::value_families::{build_iface, seal_iface};
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, v8_str};
 use crate::webidl::finalize::finalize_window::make_native_fn;
@@ -229,18 +229,19 @@ fn parse_fallback_font_str(font_str: &str) -> ParsedFallbackFont {
                 let word_end =
                     j == bytes.len() || !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_');
                 let ul = unit.to_ascii_lowercase();
-                if word_end && matches!(ul.as_str(), "px" | "pt" | "em" | "rem" | "%") {
-                    if let Ok(num) = font_str[start..ustart].parse::<f64>() {
-                        let unit_static = match ul.as_str() {
-                            "px" => "px",
-                            "pt" => "pt",
-                            "em" => "em",
-                            "rem" => "rem",
-                            _ => "%",
-                        };
-                        size_hit = Some((start, j, num, unit_static));
-                        break;
-                    }
+                if word_end
+                    && matches!(ul.as_str(), "px" | "pt" | "em" | "rem" | "%")
+                    && let Ok(num) = font_str[start..ustart].parse::<f64>()
+                {
+                    let unit_static = match ul.as_str() {
+                        "px" => "px",
+                        "pt" => "pt",
+                        "em" => "em",
+                        "rem" => "rem",
+                        _ => "%",
+                    };
+                    size_hit = Some((start, j, num, unit_static));
+                    break;
                 }
             }
         }
@@ -304,11 +305,12 @@ fn parse_fallback_font_str(font_str: &str) -> ParsedFallbackFont {
     let small_caps = words.contains(&"small-caps");
     let mut wv = 0;
     for w in &words {
-        if w.len() == 3 && w.bytes().all(|b| b.is_ascii_digit()) {
-            if let Ok(n) = w.parse::<i32>() {
-                wv = n;
-                break;
-            }
+        if w.len() == 3
+            && w.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(n) = w.parse::<i32>()
+        {
+            wv = n;
+            break;
         }
     }
     let ital_tok = words.contains(&"italic") || words.contains(&"oblique");
@@ -439,10 +441,10 @@ fn parse_px_size(font_s: &str) -> i32 {
                     j += 1;
                 }
             }
-            if font_s[j..].starts_with("px") {
-                if let Ok(v) = font_s[i..j].parse::<f64>() {
-                    return js_round(v) as i32;
-                }
+            if font_s[j..].starts_with("px")
+                && let Ok(v) = font_s[i..j].parse::<f64>()
+            {
+                return js_round(v) as i32;
             }
         }
     }
@@ -485,102 +487,102 @@ fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArgum
     // Try real glyph raster via `_OPS.op_canvas_text` when screenshot feature is present.
     let ops_opt = get_ops_obj(scope, global);
 
-    if let Some(ops) = ops_opt {
-        if get_prop(scope, ops, "op_canvas_text").is_some_and(|v| v.is_function()) {
-            let is_bold = font_s.contains("bold")
-                || font_s.contains("600")
-                || font_s.contains("700")
-                || font_s.contains("800")
-                || font_s.contains("900");
-            let fl = font_s.to_ascii_lowercase();
-            let is_mono = fl.contains("mono") || fl.contains("courier") || fl.contains("consol");
-            let rgba_ab = v8::ArrayBuffer::new(scope, 4);
+    if let Some(ops) = ops_opt
+        && get_prop(scope, ops, "op_canvas_text").is_some_and(|v| v.is_function())
+    {
+        let is_bold = font_s.contains("bold")
+            || font_s.contains("600")
+            || font_s.contains("700")
+            || font_s.contains("800")
+            || font_s.contains("900");
+        let fl = font_s.to_ascii_lowercase();
+        let is_mono = fl.contains("mono") || fl.contains("courier") || fl.contains("consol");
+        let rgba_ab = v8::ArrayBuffer::new(scope, 4);
+        {
+            let bs = rgba_ab.get_backing_store();
+            bs[0].set(r);
+            bs[1].set(g);
+            bs[2].set(b);
+            bs[3].set(a);
+        }
+        let Some(rgba_u8) = v8::Uint8Array::new(scope, rgba_ab, 0, 4) else {
+            return;
+        };
+        let fs_v = v8::Integer::new(scope, font_size);
+        let bd_v = v8::Boolean::new(scope, is_bold);
+        let mn_v = v8::Boolean::new(scope, is_mono);
+        let tile_opt = {
+            v8::tc_scope!(let tc, scope);
+            call_method(
+                tc,
+                ops,
+                "op_canvas_text",
+                &[
+                    t_v8.into(),
+                    fs_v.into(),
+                    bd_v.into(),
+                    mn_v.into(),
+                    rgba_u8.into(),
+                ],
+            )
+            .filter(|_| !tc.has_caught())
+            .and_then(as_obj)
+        };
+        if let Some(tile) = tile_opt {
+            let tw = prop_i32(scope, tile, "width").unwrap_or(0);
+            let th = prop_i32(scope, tile, "height").unwrap_or(0);
+            let tbl = prop_f64(scope, tile, "baseline").unwrap_or(0.0);
+            if tw > 0
+                && th > 0
+                && let Some(td_view) = get_prop(scope, tile, "data")
+                    .and_then(|v| Local::<v8::ArrayBufferView>::try_from(v).ok())
             {
-                let bs = rgba_ab.get_backing_store();
-                bs[0].set(r);
-                bs[1].set(g);
-                bs[2].set(b);
-                bs[3].set(a);
-            }
-            let Some(rgba_u8) = v8::Uint8Array::new(scope, rgba_ab, 0, 4) else {
-                return;
-            };
-            let fs_v = v8::Integer::new(scope, font_size);
-            let bd_v = v8::Boolean::new(scope, is_bold);
-            let mn_v = v8::Boolean::new(scope, is_mono);
-            let tile_opt = {
-                v8::tc_scope!(let tc, scope);
-                call_method(
-                    tc,
-                    ops,
-                    "op_canvas_text",
-                    &[
-                        t_v8.into(),
-                        fs_v.into(),
-                        bd_v.into(),
-                        mn_v.into(),
-                        rgba_u8.into(),
-                    ],
-                )
-                .filter(|_| !tc.has_caught())
-                .and_then(as_obj)
-            };
-            if let Some(tile) = tile_opt {
-                let tw = prop_i32(scope, tile, "width").unwrap_or(0);
-                let th = prop_i32(scope, tile, "height").unwrap_or(0);
-                let tbl = prop_f64(scope, tile, "baseline").unwrap_or(0.0);
-                if tw > 0 && th > 0 {
-                    if let Some(td_view) = get_prop(scope, tile, "data")
-                        .and_then(|v| Local::<v8::ArrayBufferView>::try_from(v).ok())
-                    {
-                        let mut td = vec![0u8; td_view.byte_length()];
-                        td_view.copy_contents(&mut td);
-                        let bl = prop_str_lossy(scope, this, "textBaseline").unwrap_or_default();
-                        let top = match bl.as_str() {
-                            "top" | "hanging" => y,
-                            "middle" => y - th as f64 / 2.0,
-                            "bottom" | "ideographic" => y - th as f64,
-                            _ => y - tbl,
-                        };
-                        let al = prop_str_lossy(scope, this, "textAlign").unwrap_or_default();
-                        let left = match al.as_str() {
-                            "center" => x - tw as f64 / 2.0,
-                            "right" | "end" => x - tw as f64,
-                            _ => x,
-                        };
-                        let x0 = js_round(left) as i64;
-                        let y0 = js_round(top) as i64;
-                        let store = ab.get_backing_store();
-                        let cstore = clip_ab.as_ref().map(|c| c.get_backing_store());
-                        for ty in 0..th {
-                            let py = y0.saturating_add(ty as i64);
-                            if py < 0 || py >= h as i64 {
-                                continue;
-                            }
-                            for tx in 0..tw {
-                                let px_i = x0.saturating_add(tx as i64);
-                                if px_i < 0 || px_i >= w as i64 {
-                                    continue;
-                                }
-                                let si = ((ty * tw + tx) * 4) as usize;
-                                if si + 3 < td.len() && td[si + 3] != 0 {
-                                    c2d_set_pixel(
-                                        &store,
-                                        cstore.as_deref().map(|v| &**v),
-                                        w,
-                                        h,
-                                        g_alpha,
-                                        px_i as i32,
-                                        py as i32,
-                                        [td[si], td[si + 1], td[si + 2], td[si + 3]],
-                                    );
-                                }
-                            }
+                let mut td = vec![0u8; td_view.byte_length()];
+                td_view.copy_contents(&mut td);
+                let bl = prop_str_lossy(scope, this, "textBaseline").unwrap_or_default();
+                let top = match bl.as_str() {
+                    "top" | "hanging" => y,
+                    "middle" => y - th as f64 / 2.0,
+                    "bottom" | "ideographic" => y - th as f64,
+                    _ => y - tbl,
+                };
+                let al = prop_str_lossy(scope, this, "textAlign").unwrap_or_default();
+                let left = match al.as_str() {
+                    "center" => x - tw as f64 / 2.0,
+                    "right" | "end" => x - tw as f64,
+                    _ => x,
+                };
+                let x0 = js_round(left) as i64;
+                let y0 = js_round(top) as i64;
+                let store = ab.get_backing_store();
+                let cstore = clip_ab.as_ref().map(|c| c.get_backing_store());
+                for ty in 0..th {
+                    let py = y0.saturating_add(ty as i64);
+                    if py < 0 || py >= h as i64 {
+                        continue;
+                    }
+                    for tx in 0..tw {
+                        let px_i = x0.saturating_add(tx as i64);
+                        if px_i < 0 || px_i >= w as i64 {
+                            continue;
+                        }
+                        let si = ((ty * tw + tx) * 4) as usize;
+                        if si + 3 < td.len() && td[si + 3] != 0 {
+                            c2d_set_pixel(
+                                &store,
+                                cstore.as_deref().map(|v| &**v),
+                                w,
+                                h,
+                                g_alpha,
+                                px_i as i32,
+                                py as i32,
+                                [td[si], td[si + 1], td[si + 2], td[si + 3]],
+                            );
                         }
                     }
                 }
-                return;
             }
+            return;
         }
     }
 

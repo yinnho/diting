@@ -88,7 +88,11 @@ fn workflow_check() -> Check {
 /// explains itself.
 fn robots_check() -> Check {
     if crate::config::honor_robots() {
-        check(Status::Ok, "robots", "HONOR_ROBOTS set — /fetch, /screenshot and /download check robots.txt (operator opt-in)")
+        check(
+            Status::Ok,
+            "robots",
+            "HONOR_ROBOTS set — /fetch, /screenshot and /download check robots.txt (operator opt-in)",
+        )
     } else {
         check(
             Status::Ok,
@@ -400,17 +404,17 @@ mod tests {
             let c = checks.iter().find(|c| c.name == "cookie jar").unwrap();
             (c.status, c.detail.clone())
         };
-        std::env::remove_var("DITING_EPHEMERAL");
-        std::env::set_var("DITING_STORE", "0");
+        crate::test_support::remove_env("DITING_EPHEMERAL");
+        crate::test_support::set_env("DITING_STORE", "0");
         let (st, detail) = jar(&env_checks());
         assert_eq!(st, Status::Warn);
         assert!(detail.contains("DITING_EPHEMERAL=1"), "{detail}");
-        std::env::set_var("DITING_EPHEMERAL", "1");
+        crate::test_support::set_env("DITING_EPHEMERAL", "1");
         let (st, detail) = jar(&env_checks());
         assert_eq!(st, Status::Info);
         assert!(detail.starts_with("in memory"), "{detail}");
-        std::env::remove_var("DITING_STORE");
-        std::env::remove_var("DITING_EPHEMERAL");
+        crate::test_support::remove_env("DITING_STORE");
+        crate::test_support::remove_env("DITING_EPHEMERAL");
         let (st, detail) = jar(&env_checks());
         assert_eq!(st, Status::Info);
         assert!(detail.ends_with("(shared jar)"), "{detail}");

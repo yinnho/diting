@@ -189,12 +189,12 @@ pub(crate) fn collect_cascaded_custom(
         if !killed[i] {
             let lid = custom_layer_key_id(lk);
             let stack = out.entry(name).or_default();
-            if let Some(last) = stack.last_mut() {
-                if last.0 == lid {
-                    last.1 = val;
-                    last.2 = base;
-                    continue;
-                }
+            if let Some(last) = stack.last_mut()
+                && last.0 == lid
+            {
+                last.1 = val;
+                last.2 = base;
+                continue;
             }
             stack.push((lid, val, base));
         }
@@ -497,65 +497,65 @@ pub(crate) fn detect_unit_cycles(
     if raw_custom.is_empty() {
         return res;
     }
-    if let Some(d) = fs_win {
-        if d.has_var {
-            let units = if is_root {
-                FONT_UNITS_ROOT
-            } else {
-                FONT_UNITS_NON_ROOT
-            };
-            let mut cycle_memo = HashMap::new();
-            let mut token_memo = HashMap::new();
-            let mut steps = 0usize;
-            for dep in extract_var_refs(&d.value) {
-                let mut visiting = Vec::new();
-                let mut saw_cycle = false;
-                if trace_prop_unit_cycle(
-                    &dep,
-                    units,
-                    raw_custom,
-                    parent_custom,
-                    &mut visiting,
-                    &mut cycle_memo,
-                    &mut token_memo,
-                    &mut res.cyclic_custom_props,
-                    0,
-                    &mut steps,
-                    &mut saw_cycle,
-                ) {
-                    res.font_size_cyclic = true;
-                }
+    if let Some(d) = fs_win
+        && d.has_var
+    {
+        let units = if is_root {
+            FONT_UNITS_ROOT
+        } else {
+            FONT_UNITS_NON_ROOT
+        };
+        let mut cycle_memo = HashMap::new();
+        let mut token_memo = HashMap::new();
+        let mut steps = 0usize;
+        for dep in extract_var_refs(&d.value) {
+            let mut visiting = Vec::new();
+            let mut saw_cycle = false;
+            if trace_prop_unit_cycle(
+                &dep,
+                units,
+                raw_custom,
+                parent_custom,
+                &mut visiting,
+                &mut cycle_memo,
+                &mut token_memo,
+                &mut res.cyclic_custom_props,
+                0,
+                &mut steps,
+                &mut saw_cycle,
+            ) {
+                res.font_size_cyclic = true;
             }
         }
     }
-    if let Some(d) = lh_win {
-        if d.has_var {
-            let units = if is_root {
-                LH_UNITS_ROOT
-            } else {
-                LH_UNITS_NON_ROOT
-            };
-            let mut cycle_memo = HashMap::new();
-            let mut token_memo = HashMap::new();
-            let mut steps = 0usize;
-            for dep in extract_var_refs(&d.value) {
-                let mut visiting = Vec::new();
-                let mut saw_cycle = false;
-                if trace_prop_unit_cycle(
-                    &dep,
-                    units,
-                    raw_custom,
-                    parent_custom,
-                    &mut visiting,
-                    &mut cycle_memo,
-                    &mut token_memo,
-                    &mut res.cyclic_custom_props,
-                    0,
-                    &mut steps,
-                    &mut saw_cycle,
-                ) {
-                    res.line_height_cyclic = true;
-                }
+    if let Some(d) = lh_win
+        && d.has_var
+    {
+        let units = if is_root {
+            LH_UNITS_ROOT
+        } else {
+            LH_UNITS_NON_ROOT
+        };
+        let mut cycle_memo = HashMap::new();
+        let mut token_memo = HashMap::new();
+        let mut steps = 0usize;
+        for dep in extract_var_refs(&d.value) {
+            let mut visiting = Vec::new();
+            let mut saw_cycle = false;
+            if trace_prop_unit_cycle(
+                &dep,
+                units,
+                raw_custom,
+                parent_custom,
+                &mut visiting,
+                &mut cycle_memo,
+                &mut token_memo,
+                &mut res.cyclic_custom_props,
+                0,
+                &mut steps,
+                &mut saw_cycle,
+            ) {
+                res.line_height_cyclic = true;
             }
         }
     }
@@ -612,10 +612,11 @@ pub(crate) fn precompute_line_height_px(
             return (p >= 0.0).then_some(p / 100.0 * fonts.own);
         }
     }
-    if let Ok(f) = t.parse::<f32>() {
-        if f.is_finite() && f >= 0.0 {
-            return Some(f * fonts.own);
-        }
+    if let Ok(f) = t.parse::<f32>()
+        && f.is_finite()
+        && f >= 0.0
+    {
+        return Some(f * fonts.own);
     }
     parent_lh
 }

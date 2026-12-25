@@ -16,9 +16,9 @@ use crate::webidl::dom::dom_wrap_sel::mk_fn;
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
 use crate::webidl::streams::message_port;
 use crate::webidl::streams::streams_core::{
-    rs_rec_priv, streams_slot_of, ts_pair_of, ws_stream_rec, PRIV_TS_PAIR,
+    PRIV_TS_PAIR, rs_rec_priv, streams_slot_of, ts_pair_of, ws_stream_rec,
 };
-use crate::webidl::streams::streams_pipe::{rs_pipe_to_start, PipeOptions};
+use crate::webidl::streams::streams_pipe::{PipeOptions, rs_pipe_to_start};
 use crate::webidl::streams::streams_qs::{def_data_prop, null_proto_obj, p_reject_native};
 use crate::webidl::streams::streams_ts::{mk_resolver_box, settle_any_box_err, settle_any_box_ok};
 use crate::webidl::worker::clone_helpers::sc_intrinsic_fn;
@@ -272,11 +272,10 @@ webidl_cb!(fn cb_xrt_r_cancel(scope, args, mut rv) -> Option<()> {
     };
     let res = pack_and_post_message_handling_error(scope, port, "error", Some(reason));
     let _ = call_method(scope, port, "close", &[]);
-    if let Err(ex) = res {
-        if let Some(p) = p_reject_native(scope, ex) {
+    if let Err(ex) = res
+        && let Some(p) = p_reject_native(scope, ex) {
             rv.set(p.into());
         }
-    }
 });
 
 pub(super) fn setup_cross_realm_transform_readable<'s>(
@@ -422,8 +421,8 @@ webidl_cb!(fn cb_xrt_w_write_after_bp(scope, args, mut rv) -> Option<()> {
 webidl_cb!(fn cb_xrt_w_write(scope, args, mut rv) -> Option<()> {
     let st = as_arr(args.data())?;
     let chunk = args.get(0);
-    if let Some(bp_box) = idx_arr(scope, st, 2) {
-        if let Some(prom) = bp_box
+    if let Some(bp_box) = idx_arr(scope, st, 2)
+        && let Some(prom) = bp_box
             .get_index(scope, 0)
             .and_then(|v| Local::<v8::Promise>::try_from(v).ok())
         {
@@ -436,7 +435,6 @@ webidl_cb!(fn cb_xrt_w_write(scope, args, mut rv) -> Option<()> {
                 return None;
             }
         }
-    }
     if let Some(p) = xrt_writable_do_write(scope, st, chunk) {
         rv.set(p);
     }
@@ -470,11 +468,10 @@ webidl_cb!(fn cb_xrt_w_abort(scope, args, mut rv) -> Option<()> {
     };
     let res = pack_and_post_message_handling_error(scope, port, "error", Some(reason));
     let _ = call_method(scope, port, "close", &[]);
-    if let Err(ex) = res {
-        if let Some(p) = p_reject_native(scope, ex) {
+    if let Err(ex) = res
+        && let Some(p) = p_reject_native(scope, ex) {
             rv.set(p.into());
         }
-    }
 });
 
 pub(super) fn setup_cross_realm_transform_writable<'s>(

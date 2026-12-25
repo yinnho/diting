@@ -294,10 +294,9 @@ impl Page {
             } else {
                 if !self.session_storage.contains_key(&origin)
                     && self.session_storage.len() >= MAX_SESSION_STORAGE_ORIGINS
+                    && let Some(evict) = self.session_storage.keys().next().cloned()
                 {
-                    if let Some(evict) = self.session_storage.keys().next().cloned() {
-                        self.session_storage.remove(&evict);
-                    }
+                    self.session_storage.remove(&evict);
                 }
                 self.session_storage.insert(origin, store);
             }
@@ -317,10 +316,10 @@ impl Page {
         let Some(cur_origin) = js.location_origin() else {
             return;
         };
-        if let Some(entries) = self.session_storage.get(&cur_origin) {
-            if !entries.is_empty() {
-                js.restore_session_storage(&cur_origin, entries);
-            }
+        if let Some(entries) = self.session_storage.get(&cur_origin)
+            && !entries.is_empty()
+        {
+            js.restore_session_storage(&cur_origin, entries);
         }
     }
 

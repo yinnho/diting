@@ -388,10 +388,10 @@ pub(crate) fn radio_group_members<'s>(
     {
         let len = prop_u32(scope, list, "length").unwrap_or(0);
         for i in 0..len {
-            if let Some(r) = idx_obj(scope, list, i) {
-                if matches_group(scope, r) {
-                    out.push(r);
-                }
+            if let Some(r) = idx_obj(scope, list, i)
+                && matches_group(scope, r)
+            {
+                out.push(r);
             }
         }
     }
@@ -497,35 +497,33 @@ fn compute_validity<'s>(
             let placeholder = !elem_has(scope, el, "multiple") && (sz.is_nan() || sz <= 1.0);
             if sel.is_empty() {
                 out.value_missing = true;
-            } else if placeholder {
-                if let Some(&first_opt) = opts.first() {
-                    // HTML §4.10.7: placeholder label option must not have an
-                    // `<optgroup>` ancestor between it and the `<select>`.
-                    let mut inside_optgroup = false;
-                    let mut cur = prop_obj(scope, first_opt, "parentNode");
-                    for _ in 0..256 {
-                        let Some(p) = cur else {
-                            break;
-                        };
-                        if p.strict_equals(el.into()) {
-                            break;
-                        }
-                        if elem_local_name(scope, p) == "optgroup" {
-                            inside_optgroup = true;
-                            break;
-                        }
-                        cur = prop_obj(scope, p, "parentNode");
+            } else if placeholder && let Some(&first_opt) = opts.first() {
+                // HTML §4.10.7: placeholder label option must not have an
+                // `<optgroup>` ancestor between it and the `<select>`.
+                let mut inside_optgroup = false;
+                let mut cur = prop_obj(scope, first_opt, "parentNode");
+                for _ in 0..256 {
+                    let Some(p) = cur else {
+                        break;
+                    };
+                    if p.strict_equals(el.into()) {
+                        break;
                     }
-                    let first_empty = prop_str_lossy(scope, first_opt, "value")
-                        .unwrap_or_default()
-                        .is_empty();
-                    if !inside_optgroup
-                        && first_empty
-                        && sel.len() == 1
-                        && sel[0].strict_equals(first_opt.into())
-                    {
-                        out.value_missing = true;
+                    if elem_local_name(scope, p) == "optgroup" {
+                        inside_optgroup = true;
+                        break;
                     }
+                    cur = prop_obj(scope, p, "parentNode");
+                }
+                let first_empty = prop_str_lossy(scope, first_opt, "value")
+                    .unwrap_or_default()
+                    .is_empty();
+                if !inside_optgroup
+                    && first_empty
+                    && sel.len() == 1
+                    && sel[0].strict_equals(first_opt.into())
+                {
+                    out.value_missing = true;
                 }
             }
         }
@@ -600,57 +598,55 @@ fn compute_validity<'s>(
             } else {
                 out.type_mismatch = !is_valid_email(v.trim());
             }
-        } else if t == "url" {
-            if let Some(uc) = prop_fn(scope, global, "URL") {
-                let vv = v8_str(scope, &v);
-                v8::tc_scope!(let tc, scope);
-                if uc.new_instance(tc, &[vv.into()]).is_none() {
-                    tc.reset();
-                    out.type_mismatch = true;
-                }
+        } else if t == "url"
+            && let Some(uc) = prop_fn(scope, global, "URL")
+        {
+            let vv = v8_str(scope, &v);
+            v8::tc_scope!(let tc, scope);
+            if uc.new_instance(tc, &[vv.into()]).is_none() {
+                tc.reset();
+                out.type_mismatch = true;
             }
         }
         if matches!(
             t.as_str(),
             "text" | "search" | "tel" | "url" | "email" | "password"
         ) && elem_has(scope, el, "pattern")
-        {
-            if let (Some(pat), Some(re_ctor)) = (
+            && let (Some(pat), Some(re_ctor)) = (
                 elem_attr(scope, el, "pattern"),
                 prop_fn(scope, global, "RegExp"),
-            ) {
-                let raw_pat = v8_str(scope, &pat);
-                let full = v8_str(scope, &format!("^(?:{pat})$"));
-                let flg = v8_str(scope, "v");
-                v8::tc_scope!(let tc, scope);
-                if re_ctor
-                    .new_instance(tc, &[raw_pat.into(), flg.into()])
-                    .is_some()
-                {
-                    if let Some(re) = re_ctor.new_instance(tc, &[full.into(), flg.into()]) {
-                        if t == "email" && elem_has(tc, el, "multiple") {
-                            let mut mismatch = false;
-                            for part in v.split(',') {
-                                let pv =
-                                    v8_str(tc, part.trim_matches([' ', '\t', '\n', '\x0c', '\r']));
-                                if let Some(m) = call_method(tc, re, "test", &[pv.into()]) {
-                                    if !m.boolean_value(tc) {
-                                        mismatch = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            out.pattern_mismatch = mismatch;
-                        } else {
-                            let vv = v8_str(tc, &v);
-                            if let Some(m) = call_method(tc, re, "test", &[vv.into()]) {
-                                out.pattern_mismatch = !m.boolean_value(tc);
+            )
+        {
+            let raw_pat = v8_str(scope, &pat);
+            let full = v8_str(scope, &format!("^(?:{pat})$"));
+            let flg = v8_str(scope, "v");
+            v8::tc_scope!(let tc, scope);
+            if re_ctor
+                .new_instance(tc, &[raw_pat.into(), flg.into()])
+                .is_some()
+            {
+                if let Some(re) = re_ctor.new_instance(tc, &[full.into(), flg.into()]) {
+                    if t == "email" && elem_has(tc, el, "multiple") {
+                        let mut mismatch = false;
+                        for part in v.split(',') {
+                            let pv = v8_str(tc, part.trim_matches([' ', '\t', '\n', '\x0c', '\r']));
+                            if let Some(m) = call_method(tc, re, "test", &[pv.into()])
+                                && !m.boolean_value(tc)
+                            {
+                                mismatch = true;
+                                break;
                             }
                         }
+                        out.pattern_mismatch = mismatch;
+                    } else {
+                        let vv = v8_str(tc, &v);
+                        if let Some(m) = call_method(tc, re, "test", &[vv.into()]) {
+                            out.pattern_mismatch = !m.boolean_value(tc);
+                        }
                     }
-                } else {
-                    tc.reset();
                 }
+            } else {
+                tc.reset();
             }
         }
         if matches!(
@@ -869,37 +865,35 @@ fn validation_message<'s>(
             format!("Value must be {d} or earlier.")
         };
     }
-    if f.step_mismatch {
-        if let Some((step, base)) = step_info(scope, el, &t) {
-            let val = prop_str_lossy(scope, el, "value").unwrap_or_default();
-            let x = parse_range_val(&t, &val);
-            let lo = base + ((x - base) / step).floor() * step;
-            let hi = lo + step;
-            let fmt_step_val = |sc: &mut v8::PinScope<'_, '_>, v_num: f64| -> String {
-                if matches!(
-                    t.as_str(),
-                    "date" | "month" | "week" | "time" | "datetime-local"
-                ) {
-                    let ts = v8_str(sc, &t);
-                    let nv = v8::Number::new(sc, v_num);
-                    if let Some(s) =
-                        call_global(sc, global, "_inputFormatNumber", &[ts.into(), nv.into()])
-                    {
-                        return s.to_rust_string_lossy(sc);
-                    }
+    if f.step_mismatch
+        && let Some((step, base)) = step_info(scope, el, &t)
+    {
+        let val = prop_str_lossy(scope, el, "value").unwrap_or_default();
+        let x = parse_range_val(&t, &val);
+        let lo = base + ((x - base) / step).floor() * step;
+        let hi = lo + step;
+        let fmt_step_val = |sc: &mut v8::PinScope<'_, '_>, v_num: f64| -> String {
+            if matches!(
+                t.as_str(),
+                "date" | "month" | "week" | "time" | "datetime-local"
+            ) {
+                let ts = v8_str(sc, &t);
+                let nv = v8::Number::new(sc, v_num);
+                if let Some(s) =
+                    call_global(sc, global, "_inputFormatNumber", &[ts.into(), nv.into()])
+                {
+                    return s.to_rust_string_lossy(sc);
                 }
-                fmt_num(v_num)
-            };
-            let los = fmt_step_val(scope, lo);
-            let his = fmt_step_val(scope, hi);
-            return if zh {
-                format!("请输入有效值。两个最接近的有效值分别为{los}和{his}。")
-            } else {
-                format!(
-                    "Please enter a valid value. The two nearest valid values are {los} and {his}."
-                )
-            };
-        }
+            }
+            fmt_num(v_num)
+        };
+        let los = fmt_step_val(scope, lo);
+        let his = fmt_step_val(scope, hi);
+        return if zh {
+            format!("请输入有效值。两个最接近的有效值分别为{los}和{his}。")
+        } else {
+            format!("Please enter a valid value. The two nearest valid values are {los} and {his}.")
+        };
     }
     String::new()
 }
@@ -964,13 +958,12 @@ fn form_check(
             first = Some(el);
         }
     }
-    if report {
-        if let Some(el) = first {
-            if get_prop(scope, el, "focus").is_some_and(|v| v.is_function()) {
-                v8::tc_scope!(let tc, scope);
-                let _ = call_method(tc, el, "focus", &[]);
-            }
-        }
+    if report
+        && let Some(el) = first
+        && get_prop(scope, el, "focus").is_some_and(|v| v.is_function())
+    {
+        v8::tc_scope!(let tc, scope);
+        let _ = call_method(tc, el, "focus", &[]);
     }
     bad.is_empty()
 }

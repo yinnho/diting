@@ -8,30 +8,30 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use diting_ops::diting_op;
 use diting_runtime::op_glue::{to_string, v8_val_to_string_map};
 use diting_runtime::op_reg::OpDecl;
 use diting_runtime::state::OpState;
 use url::Url;
 
+use super::SharedState;
 use super::cors::{combined_cors_header_value, cors_response_allows};
 use super::fetch_client::select_request_client;
 use super::fetch_gate::validate_fetch_url;
-use super::fetch_ops::{FetchCredentials, FETCH_REDIRECT_LIMIT};
+use super::fetch_ops::{FETCH_REDIRECT_LIMIT, FetchCredentials};
 use super::referrer::fetch_referer;
 use super::security_types::{
     CspDocRoReply, CspFetchReply, CspPolicyReply, CspPolicyViolationItem, CspSerializedObj,
     CspViolationObj, DocRoTargetInput, PolicyCheckInput, ReportHashPost, ServerTimingEntry,
 };
-use super::SharedState;
 use crate::security::frame_report::{
     build_frame_ancestors_report_posts, resolve_report_to_endpoint,
 };
 use crate::security::{
-    check_x_frame_options, has_valid_sri_metadata, sri_extra, verify_subresource_integrity,
-    CspPolicyList, CspViolation, ViolationCtx,
+    CspPolicyList, CspViolation, ViolationCtx, check_x_frame_options, has_valid_sri_metadata,
+    sri_extra, verify_subresource_integrity,
 };
 
 const MAX_CSP_META_BYTES: usize = 64 * 1024;
@@ -255,22 +255,20 @@ pub(super) fn op_csp_check_element(
         Some(k) => (k, true),
         None => (kind.as_str(), false),
     };
-    if is_redirect {
-        if let Some(rest) = actual_val.strip_prefix("__orig_url__") {
-            let (orig_s, nonce_s) = match rest.split_once('\0') {
-                Some((o, n)) => (o, n),
-                None => (rest, ""),
-            };
-            let orig_url = Url::parse(orig_s).ok();
-            let nonce_opt = (!nonce_s.is_empty()).then_some(nonce_s);
-            return csp.check_url_redirect_with_orig(
-                ctx,
-                base_kind,
-                &target,
-                orig_url.as_ref(),
-                nonce_opt,
-            );
-        }
+    if is_redirect && let Some(rest) = actual_val.strip_prefix("__orig_url__") {
+        let (orig_s, nonce_s) = match rest.split_once('\0') {
+            Some((o, n)) => (o, n),
+            None => (rest, ""),
+        };
+        let orig_url = Url::parse(orig_s).ok();
+        let nonce_opt = (!nonce_s.is_empty()).then_some(nonce_s);
+        return csp.check_url_redirect_with_orig(
+            ctx,
+            base_kind,
+            &target,
+            orig_url.as_ref(),
+            nonce_opt,
+        );
     }
     let nonce_opt = (!actual_val.is_empty()).then_some(actual_val);
     csp.check_url_and_record(ctx, base_kind, &target, nonce_opt, is_redirect)
@@ -281,14 +279,13 @@ pub(super) fn op_csp_check_element(
 pub(super) fn op_csp_take_violations(state: &OpState) -> Vec<CspViolationObj> {
     let shared = state.borrow::<SharedState>().clone();
     let gs = shared.borrow();
-    let out = gs
-        .csp
+
+    gs.csp
         .borrow_mut()
         .take_violations()
         .into_iter()
         .map(CspViolationObj)
-        .collect();
-    out
+        .collect()
 }
 
 /// Bitmask: bit 0 = needs eval gate, bit 1 = require-trusted-types-for 'script'
@@ -1134,17 +1131,15 @@ async fn op_csp_fetch_url_body(
                 effective_origin != "null" && cur_origin == effective_origin
             }
         };
-        if send_creds {
-            if let Some(jar) = cookie_jar.as_ref() {
-                let is_cross_site = match doc_url.as_ref() {
-                    Some(du) => !diting_net::site::is_same_site(du, &current_url),
-                    None => effective_origin == "null" || cur_origin != effective_origin,
-                };
-                let send_ctx = diting_net::cookies::SendContext::subresource(is_cross_site);
-                let cookie_hdr = jar.get_cookie_header_for(&current_url, &send_ctx);
-                if !cookie_hdr.is_empty() {
-                    req = req.header("Cookie", cookie_hdr);
-                }
+        if send_creds && let Some(jar) = cookie_jar.as_ref() {
+            let is_cross_site = match doc_url.as_ref() {
+                Some(du) => !diting_net::site::is_same_site(du, &current_url),
+                None => effective_origin == "null" || cur_origin != effective_origin,
+            };
+            let send_ctx = diting_net::cookies::SendContext::subresource(is_cross_site);
+            let cookie_hdr = jar.get_cookie_header_for(&current_url, &send_ctx);
+            if !cookie_hdr.is_empty() {
+                req = req.header("Cookie", cookie_hdr);
             }
         }
 
@@ -1156,7 +1151,7 @@ async fn op_csp_fetch_url_body(
                     0,
                     &format!("Network error: {e}"),
                     current_url.as_str(),
-                )
+                );
             }
         };
         let status = resp.status().as_u16();
@@ -1165,56 +1160,56 @@ async fn op_csp_fetch_url_body(
         let acao = combined_cors_header_value(resp.headers(), "access-control-allow-origin");
         let acac = combined_cors_header_value(resp.headers(), "access-control-allow-credentials");
 
-        if diting_net::is_redirect_status(status) {
-            if let Some(loc) = resp_headers.get("location").filter(|s| !s.is_empty()) {
-                if cors_tainted && !cors_response_allows(creds, &effective_origin, &acao, &acac) {
-                    return fail_reply(false, 0, "CORS error on redirect", current_url.as_str());
-                }
-                let Ok(next_url) = current_url.join(loc) else {
-                    return fail_reply(false, 0, "Invalid redirect Location", current_url.as_str());
+        if diting_net::is_redirect_status(status)
+            && let Some(loc) = resp_headers.get("location").filter(|s| !s.is_empty())
+        {
+            if cors_tainted && !cors_response_allows(creds, &effective_origin, &acao, &acac) {
+                return fail_reply(false, 0, "CORS error on redirect", current_url.as_str());
+            }
+            let Ok(next_url) = current_url.join(loc) else {
+                return fail_reply(false, 0, "Invalid redirect Location", current_url.as_str());
+            };
+            if !next_url.username().is_empty() || next_url.password().is_some() {
+                return fail_reply(
+                    false,
+                    0,
+                    "CORS redirect contains credentials",
+                    next_url.as_str(),
+                );
+            }
+            if !csp_kind.is_empty() {
+                let allowed = {
+                    let st = state.borrow();
+                    let shared = st.borrow::<SharedState>().clone();
+                    let gs = shared.borrow();
+                    if gs.csp.borrow().is_empty() {
+                        true
+                    } else {
+                        let ctx =
+                            ViolationCtx::simple(doc_url.as_ref(), &doc_url_str, &doc_referrer);
+                        gs.csp
+                            .borrow_mut()
+                            .check_url_and_record(ctx, &csp_kind, &next_url, None, true)
+                    }
                 };
-                if !next_url.username().is_empty() || next_url.password().is_some() {
+                if !allowed {
                     return fail_reply(
-                        false,
+                        true,
                         0,
-                        "CORS redirect contains credentials",
+                        "Redirect blocked by Content Security Policy",
                         next_url.as_str(),
                     );
                 }
-                if !csp_kind.is_empty() {
-                    let allowed = {
-                        let st = state.borrow();
-                        let shared = st.borrow::<SharedState>().clone();
-                        let gs = shared.borrow();
-                        if gs.csp.borrow().is_empty() {
-                            true
-                        } else {
-                            let ctx =
-                                ViolationCtx::simple(doc_url.as_ref(), &doc_url_str, &doc_referrer);
-                            gs.csp
-                                .borrow_mut()
-                                .check_url_and_record(ctx, &csp_kind, &next_url, None, true)
-                        }
-                    };
-                    if !allowed {
-                        return fail_reply(
-                            true,
-                            0,
-                            "Redirect blocked by Content Security Policy",
-                            next_url.as_str(),
-                        );
-                    }
-                }
-                let next_origin = next_url.origin().ascii_serialization();
-                if next_origin != cur_origin {
-                    if cors_tainted && next_origin != effective_origin {
-                        effective_origin = "null".to_string();
-                    }
-                    cors_tainted = true;
-                }
-                current_url = next_url;
-                continue;
             }
+            let next_origin = next_url.origin().ascii_serialization();
+            if next_origin != cur_origin {
+                if cors_tainted && next_origin != effective_origin {
+                    effective_origin = "null".to_string();
+                }
+                cors_tainted = true;
+            }
+            current_url = next_url;
+            continue;
         }
 
         if cors_tainted && !cors_response_allows(creds, &effective_origin, &acao, &acac) {
@@ -1254,7 +1249,7 @@ async fn op_csp_fetch_url_body(
                         status,
                         &format!("Body read error: {e}"),
                         current_url.as_str(),
-                    )
+                    );
                 }
             }
         }

@@ -63,12 +63,12 @@ pub(crate) fn element_scroll_extent(
             max_h = max_h.max((y + h - oy).max(0.0));
         }
     }
-    if let Some(st) = styles.get(&nid) {
-        if st.direction == Some(diting_css::TextDirection::Rtl) {
-            let [_, br, _, bl] = border_px(st);
-            let u = st.used_scrollbar.unwrap_or_default();
-            max_w = ow.max(max_w - (bl + u.left) + br + u.right);
-        }
+    if let Some(st) = styles.get(&nid)
+        && st.direction == Some(diting_css::TextDirection::Rtl)
+    {
+        let [_, br, _, bl] = border_px(st);
+        let u = st.used_scrollbar.unwrap_or_default();
+        max_w = ow.max(max_w - (bl + u.left) + br + u.right);
     }
     Some((max_w, max_h))
 }

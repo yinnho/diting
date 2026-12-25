@@ -351,15 +351,15 @@ pub(crate) fn font_context(
     let mut current = Some(id);
     while let Some(nid) = current {
         if let Some(style) = styles.get(&nid) {
-            if font_size.is_none() {
-                if let Some(fs) = style.font_size {
-                    font_size = Some(fs);
-                }
+            if font_size.is_none()
+                && let Some(fs) = style.font_size
+            {
+                font_size = Some(fs);
             }
-            if bold.is_none() {
-                if let Some(fw) = style.font_weight {
-                    bold = Some(fw >= 600);
-                }
+            if bold.is_none()
+                && let Some(fw) = style.font_weight
+            {
+                bold = Some(fw >= 600);
             }
             if lh_spec.is_none() {
                 lh_spec = style.line_height;

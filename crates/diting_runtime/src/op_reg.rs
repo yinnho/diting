@@ -337,11 +337,11 @@ pub fn guard_v8_fn<F>(
         };
         eprintln!("[diting-ffi-panic] V8 callback panicked: {msg}");
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if !scope.is_execution_terminating() {
-                if let Some(s) = v8::String::new(scope, &format!("Internal engine error: {msg}")) {
-                    let err = v8::Exception::error(scope, s);
-                    scope.throw_exception(err);
-                }
+            if !scope.is_execution_terminating()
+                && let Some(s) = v8::String::new(scope, &format!("Internal engine error: {msg}"))
+            {
+                let err = v8::Exception::error(scope, s);
+                scope.throw_exception(err);
             }
         }));
     }

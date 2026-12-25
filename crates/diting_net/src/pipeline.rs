@@ -14,8 +14,8 @@ use tokio::sync::RwLock;
 use url::Url;
 
 use crate::client::{
-    validate_url, wants_international_language, NetError, RedirectHop, ResourceType, Response,
-    INTERNATIONAL_LANGUAGE,
+    INTERNATIONAL_LANGUAGE, NetError, RedirectHop, ResourceType, Response, validate_url,
+    wants_international_language,
 };
 use crate::cookies::{CookieJar, SendContext};
 
@@ -118,10 +118,11 @@ where
             Ok((outcome.value, outcome.via_proxy))
         }
         Err(e) => {
-            if via_proxy && (e.is_proxy_connect() || e.is_connect()) {
-                if let Some(h) = url.host_str() {
-                    diting_env::route_table::note_proxy_fail(h);
-                }
+            if via_proxy
+                && (e.is_proxy_connect() || e.is_connect())
+                && let Some(h) = url.host_str()
+            {
+                diting_env::route_table::note_proxy_fail(h);
             }
             Err(e)
         }
@@ -152,10 +153,11 @@ fn backup_body_acceptable(
 fn maybe_demote_throttled_direct(url: &Url, elapsed_ms: u64, byte_len: usize) {
     // If a direct body took >= 6s at < 50 KB/s average throughput when a proxy
     // is available, clear the cached Direct win so subsequent requests hedge.
-    if elapsed_ms >= 6_000 && (byte_len as u64).saturating_mul(1_000) / elapsed_ms < 50_000 {
-        if let Some(h) = url.host_str() {
-            diting_env::route_table::clear_direct_win(h);
-        }
+    if elapsed_ms >= 6_000
+        && (byte_len as u64).saturating_mul(1_000) / elapsed_ms < 50_000
+        && let Some(h) = url.host_str()
+    {
+        diting_env::route_table::clear_direct_win(h);
     }
 }
 
@@ -218,10 +220,10 @@ pub(crate) async fn read_response_body_capped(
             max: MAX_CONTENT_ENCODING_LAYERS,
         });
     }
-    if let Some(cl) = resp.content_length() {
-        if cl > max_bytes as u64 {
-            return Err(BodyReadError::TooLarge { limit: max_bytes });
-        }
+    if let Some(cl) = resp.content_length()
+        && cl > max_bytes as u64
+    {
+        return Err(BodyReadError::TooLarge { limit: max_bytes });
     }
     let init_cap = resp
         .content_length()
@@ -303,10 +305,11 @@ where
                 Err(BodyReadError::ExcessiveContentEncoding { layers, max })
             }
             Err(BodyReadError::Transport(e)) => {
-                if !via_proxy && has_auto_proxy {
-                    if let Some(h) = url.host_str() {
-                        diting_env::route_table::note_direct(h, false);
-                    }
+                if !via_proxy
+                    && has_auto_proxy
+                    && let Some(h) = url.host_str()
+                {
+                    diting_env::route_table::note_direct(h, false);
                 }
                 Err(BodyReadError::Transport(e))
             }
@@ -416,15 +419,15 @@ where
 pub(crate) fn redact_proxy_url(raw: &str) -> String {
     // Only trust `Url::parse` when `://` is present; otherwise `user:pass@host:port`
     // parses as scheme `user:` with opaque path `pass@host:port` and empty username/password.
-    if raw.contains("://") {
-        if let Ok(mut parsed) = Url::parse(raw) {
-            if !parsed.username().is_empty() || parsed.password().is_some() {
-                let _ = parsed.set_username("***");
-                let _ = parsed.set_password(None);
-                return parsed.to_string();
-            }
-            return raw.to_string();
+    if raw.contains("://")
+        && let Ok(mut parsed) = Url::parse(raw)
+    {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let _ = parsed.set_username("***");
+            let _ = parsed.set_password(None);
+            return parsed.to_string();
         }
+        return raw.to_string();
     }
     if let Some(scheme_end) = raw.find("://") {
         let after_scheme = &raw[scheme_end + 3..];
@@ -457,10 +460,10 @@ fn scrub_one_proxy(mut text: String, proxy: &str) -> String {
         }
         if proxy.contains("://") {
             if let Ok(parsed) = Url::parse(proxy) {
-                if let Some(pw) = parsed.password().filter(|p| !p.is_empty()) {
-                    if text.contains(pw) {
-                        text = text.replace(pw, "***");
-                    }
+                if let Some(pw) = parsed.password().filter(|p| !p.is_empty())
+                    && text.contains(pw)
+                {
+                    text = text.replace(pw, "***");
                 }
                 let user = parsed.username();
                 if !user.is_empty() && text.contains(user) {

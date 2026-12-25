@@ -2,7 +2,7 @@
 name = "diting_js"
 version.workspace = true
 rust-version.workspace = true
-edition = "2021"
+edition.workspace = true
 description = "Diting engine: V8 runtime, ops, the snapshot (js/ + build.rs), WebSocket transport."
 license = "Apache-2.0"
 repository = "https://github.com/yinnho/diting"

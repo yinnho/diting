@@ -146,12 +146,10 @@ webidl_cb!(fn cb_media_prop_get(scope, args, mut rv) {
             if let Some(ms) = get_prop(scope, this, "_mediaSource")
                 .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
                 .and_then(as_obj)
-            {
-                if let Some(d) = get_prop(scope, ms, "duration") {
+                && let Some(d) = get_prop(scope, ms, "duration") {
                     rv.set(d);
                     return;
                 }
-            }
             rv.set_double(f64::NAN);
         }
         3 => {
@@ -394,17 +392,15 @@ pub(crate) fn find_media_source_child_src(
         let is_source = get_prop(scope, child, "tagName")
             .and_then(|v| v.to_string(scope))
             .is_some_and(|s| s.to_rust_string_lossy(scope).eq_ignore_ascii_case("SOURCE"));
-        if is_source {
-            if let Some(src) = el_get_attr(scope, child, "src") {
-                let trimmed = src.trim();
-                if !trimmed.is_empty() {
-                    let type_ok = el_get_attr(scope, child, "type")
-                        .map(|t| t.trim().to_string())
-                        .filter(|t| !t.is_empty())
-                        .is_none_or(|t| !crate::webidl::media::mp4_scan::cpt_answer(&t).is_empty());
-                    if type_ok {
-                        return Some(trimmed.to_string());
-                    }
+        if is_source && let Some(src) = el_get_attr(scope, child, "src") {
+            let trimmed = src.trim();
+            if !trimmed.is_empty() {
+                let type_ok = el_get_attr(scope, child, "type")
+                    .map(|t| t.trim().to_string())
+                    .filter(|t| !t.is_empty())
+                    .is_none_or(|t| !crate::webidl::media::mp4_scan::cpt_answer(&t).is_empty());
+                if type_ok {
+                    return Some(trimmed.to_string());
                 }
             }
         }

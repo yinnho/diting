@@ -13,11 +13,11 @@ use crate::webidl::core::v8_util::{
 use crate::webidl::core::value_families::{
     build_iface, is_instance_of_global, parse_optional_dict, seal_iface,
 };
-use crate::webidl::dom::intersection_api::observer_cache::{is_node_in_other_doc, RoPassCache};
+use crate::webidl::dom::intersection_api::observer_cache::{RoPassCache, is_node_in_other_doc};
 use crate::webidl::fetch::blob_form::{call_method, get_prop, v8_str};
 use crate::webidl::finalize::finalize_core::obj_helpers;
 use crate::webidl::finalize::finalize_window::{
-    define_accessor as define_win_acc, make_native_fn, RawCb,
+    RawCb, define_accessor as define_win_acc, make_native_fn,
 };
 use crate::webidl::window::tail_chrome157::make_ctor;
 use v8::{Local, Name, PropertyAttribute};
@@ -252,10 +252,10 @@ fn ensure_ro_mo_wired(
     if let Some(top_doc) = prop_obj(scope, global, "document") {
         wire_ro_mo_on_doc(scope, global, ctx, top_doc);
     }
-    if let Some(target) = target_opt {
-        if let Some(tdoc) = prop_obj(scope, target, "ownerDocument") {
-            wire_ro_mo_on_doc(scope, global, ctx, tdoc);
-        }
+    if let Some(target) = target_opt
+        && let Some(tdoc) = prop_obj(scope, target, "ownerDocument")
+    {
+        wire_ro_mo_on_doc(scope, global, ctx, tdoc);
     }
 }
 

@@ -65,26 +65,26 @@ fn eval_supports(condition: &str, depth: u32) -> Option<bool> {
     //   checked against `supports::pseudo_known`.
     let probe = condition.trim();
     if let Some(rest) = strip_prefix_ci(probe, "selector(") {
-        if let Some(inner) = rest.strip_suffix(')') {
-            if balanced_inner_is_whole(&probe[8..]) {
-                let inner = inner.trim();
-                if diting_dom::selector::supports_selector(inner) {
-                    return Some(true);
-                }
-                if let Some(pseudo) = inner.strip_prefix(':') {
-                    let is_bare_pseudo = !pseudo.contains('(')
-                        && !pseudo.contains(')')
-                        && !pseudo.bytes().any(|b| {
-                            b.is_ascii_whitespace()
-                                || matches!(b, b',' | b'>' | b'+' | b'~' | b'[' | b'.' | b'#')
-                        });
-                    if is_bare_pseudo {
-                        let name = pseudo.trim_start_matches(':').to_ascii_lowercase();
-                        return Some(supports::pseudo_known(&name));
-                    }
-                }
-                return Some(false);
+        if let Some(inner) = rest.strip_suffix(')')
+            && balanced_inner_is_whole(&probe[8..])
+        {
+            let inner = inner.trim();
+            if diting_dom::selector::supports_selector(inner) {
+                return Some(true);
             }
+            if let Some(pseudo) = inner.strip_prefix(':') {
+                let is_bare_pseudo = !pseudo.contains('(')
+                    && !pseudo.contains(')')
+                    && !pseudo.bytes().any(|b| {
+                        b.is_ascii_whitespace()
+                            || matches!(b, b',' | b'>' | b'+' | b'~' | b'[' | b'.' | b'#')
+                    });
+                if is_bare_pseudo {
+                    let name = pseudo.trim_start_matches(':').to_ascii_lowercase();
+                    return Some(supports::pseudo_known(&name));
+                }
+            }
+            return Some(false);
         }
         return Some(false);
     }

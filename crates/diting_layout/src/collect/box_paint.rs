@@ -5,13 +5,13 @@
 use diting_css::{ComputedStyle, ObjectFit, ObjectPositionPart, TextDirection};
 use diting_dom::tree::NodeId;
 
-use super::{with_alpha, Ctx, Out, Xf};
+use super::{Ctx, Out, Xf, with_alpha};
+use crate::Rect;
 use crate::paint_items::{FormRun, FormWidget, PaintItem, TextGradient};
 use crate::replaced::object_paint_rect;
 use crate::style_map::side_px;
 use crate::svg;
 use crate::text_run::{color_context, font_context, form_control_run};
-use crate::Rect;
 
 /// Shared surface paint for both element boxes and pseudo-element boxes:
 /// backdrop-filter, outer box-shadows, background-color, linear-gradient

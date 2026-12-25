@@ -2,7 +2,7 @@ use crate::output::Output;
 use crate::structure::{is_block, is_structural_block, owns_boundaries};
 use crate::table::Table;
 use crate::visibility::nonrendered_serialized_state;
-use crate::writer::{longest_run, Style, Writer};
+use crate::writer::{Style, Writer, longest_run};
 use crate::{Dom, NodeKind, Options};
 use std::collections::HashSet;
 
@@ -426,40 +426,40 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                         matches!(self.dom.node_kind(c), NodeKind::Text(t) if t.trim().is_empty())
                             || matches!(self.dom.node_kind(c), NodeKind::Other)
                     });
-                if !skip_bare_hash_table_toggle {
-                    if let Some(href) = crate::media::link_href(self.dom, node) {
-                        let remaining = self.options.max_depth - depth;
-                        if !self.writer().in_link()
-                            && !self.writer().is_link_card()
-                            && !self.writer().is_heading()
-                            && !self.writer().has_enclosing_styles()
-                            && subtree_is_block_card_link(
-                                self.dom,
-                                node,
-                                remaining,
-                                &self.anchor_targets,
-                            )
-                        {
-                            self.serial += 1;
-                            let serial = self.serial;
-                            let title = self.dom.attribute(node, "title");
-                            self.writers.push(Writer::new_link_card());
-                            self.tasks.push(Task::EndLinkCard {
-                                serial,
-                                href,
-                                title,
-                            });
-                        } else {
-                            self.serial += 1;
-                            let serial = self.serial;
-                            let style = Style::Link {
-                                serial,
-                                href,
-                                title: self.dom.attribute(node, "title"),
-                            };
-                            if self.writer().push_style(style) {
-                                self.tasks.push(Task::EndLink(serial));
-                            }
+                if !skip_bare_hash_table_toggle
+                    && let Some(href) = crate::media::link_href(self.dom, node)
+                {
+                    let remaining = self.options.max_depth - depth;
+                    if !self.writer().in_link()
+                        && !self.writer().is_link_card()
+                        && !self.writer().is_heading()
+                        && !self.writer().has_enclosing_styles()
+                        && subtree_is_block_card_link(
+                            self.dom,
+                            node,
+                            remaining,
+                            &self.anchor_targets,
+                        )
+                    {
+                        self.serial += 1;
+                        let serial = self.serial;
+                        let title = self.dom.attribute(node, "title");
+                        self.writers.push(Writer::new_link_card());
+                        self.tasks.push(Task::EndLinkCard {
+                            serial,
+                            href,
+                            title,
+                        });
+                    } else {
+                        self.serial += 1;
+                        let serial = self.serial;
+                        let style = Style::Link {
+                            serial,
+                            href,
+                            title: self.dom.attribute(node, "title"),
+                        };
+                        if self.writer().push_style(style) {
+                            self.tasks.push(Task::EndLink(serial));
                         }
                     }
                 }
@@ -557,22 +557,22 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                     self.tasks.push(Task::Boundary);
                 } else {
                     let remaining = self.options.max_depth - depth;
-                    if self.aria_hidden_depth == 0 {
-                        if let Some(label) = accessible_label_for_aria_hidden_heading(
+                    if self.aria_hidden_depth == 0
+                        && let Some(label) = accessible_label_for_aria_hidden_heading(
                             self.dom,
                             node,
                             remaining,
                             &self.anchor_targets,
-                        ) {
-                            self.capture();
-                            self.writer().heading();
-                            self.heading_depth += 1;
-                            self.emit_own_targets(node);
-                            self.writer().text(&label);
-                            self.tasks
-                                .push(Task::EndHeading((tag.as_bytes()[1] - b'0') as usize));
-                            return;
-                        }
+                        )
+                    {
+                        self.capture();
+                        self.writer().heading();
+                        self.heading_depth += 1;
+                        self.emit_own_targets(node);
+                        self.writer().text(&label);
+                        self.tasks
+                            .push(Task::EndHeading((tag.as_bytes()[1] - b'0') as usize));
+                        return;
                     }
                     if subtree_has_nested_heading(self.dom, node, remaining) {
                         self.writer().boundary(2);
@@ -623,18 +623,17 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                     return;
                 }
                 self.emit_own_targets(node);
-                if !complex_table {
-                    if let Some(mut table) =
+                if !complex_table
+                    && let Some(mut table) =
                         Table::from_dom(self.dom, node, depth, self.options.max_depth)
-                    {
-                        let captions = table.take_captions();
-                        self.tables.push(table);
-                        self.tasks.push(Task::TableCell);
-                        for caption in captions.into_iter().rev() {
-                            self.tasks.push(Task::Visit(caption.node, caption.depth));
-                        }
-                        return;
+                {
+                    let captions = table.take_captions();
+                    self.tables.push(table);
+                    self.tasks.push(Task::TableCell);
+                    for caption in captions.into_iter().rev() {
+                        self.tasks.push(Task::Visit(caption.node, caption.depth));
                     }
+                    return;
                 }
                 if structural_table
                     && crate::html_fallback::has_cells(
@@ -687,14 +686,13 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
         let allow_link_fallback = tag == "a"
             && crate::media::link_href(self.dom, node)
                 .is_some_and(|href| !href.trim().starts_with('#'));
-        if !skip_heading_permalink_fallback && (self.aria_hidden_depth == 0 || allow_link_fallback)
-        {
-            if let Some(label) =
+        if !skip_heading_permalink_fallback
+            && (self.aria_hidden_depth == 0 || allow_link_fallback)
+            && let Some(label) =
                 crate::content::fallback_text(self.dom, node, self.options.max_depth - depth)
-            {
-                let before = self.writer().content_mark();
-                self.tasks.push(Task::Fallback(label, before));
-            }
+        {
+            let before = self.writer().content_mark();
+            self.tasks.push(Task::Fallback(label, before));
         }
         self.children(node, depth + 1);
     }

@@ -10,8 +10,8 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use diting_ops::diting_op;
 use diting_runtime::state::OpState;
@@ -710,25 +710,25 @@ pub(crate) async fn op_sse_open_body(
                                 headers: new_headers,
                                 ..
                             }) => {
-                                if let Some(u) = new_url {
-                                    if let Ok(parsed_new) = url::Url::parse(&u) {
-                                        if super::ops::validate_fetch_url_with_private(
-                                            &parsed_new,
-                                            allow_priv,
+                                if let Some(u) = new_url
+                                    && let Ok(parsed_new) = url::Url::parse(&u)
+                                {
+                                    if super::ops::validate_fetch_url_with_private(
+                                        &parsed_new,
+                                        allow_priv,
+                                    )
+                                    .is_err()
+                                    {
+                                        let _ = send_inbound(
+                                            &in_tx,
+                                            &inbound_bytes_task,
+                                            &mut abort_rx,
+                                            SseInbound::Error { fatal: true },
                                         )
-                                        .is_err()
-                                        {
-                                            let _ = send_inbound(
-                                                &in_tx,
-                                                &inbound_bytes_task,
-                                                &mut abort_rx,
-                                                SseInbound::Error { fatal: true },
-                                            )
-                                            .await;
-                                            return;
-                                        }
-                                        cur_url = parsed_new;
+                                        .await;
+                                        return;
                                     }
+                                    cur_url = parsed_new;
                                 }
                                 if let Some(h) = new_headers {
                                     intercept_hdr_override = Some(h);
@@ -790,12 +790,12 @@ pub(crate) async fn op_sse_open_body(
                         .await;
                         return;
                     }
-                    if with_credentials || same_origin {
-                        if let Some(jar) = cookie_jar.as_ref() {
-                            for val in r.headers().get_all(diting_net::wire::header::SET_COOKIE) {
-                                if let Ok(s) = std::str::from_utf8(val.as_bytes()) {
-                                    jar.set_cookie_in_context(s, &cur_url, &send_ctx, "sse");
-                                }
+                    if (with_credentials || same_origin)
+                        && let Some(jar) = cookie_jar.as_ref()
+                    {
+                        for val in r.headers().get_all(diting_net::wire::header::SET_COOKIE) {
+                            if let Ok(s) = std::str::from_utf8(val.as_bytes()) {
+                                jar.set_cookie_in_context(s, &cur_url, &send_ctx, "sse");
                             }
                         }
                     }
@@ -876,12 +876,12 @@ pub(crate) async fn op_sse_open_body(
                     .await;
                     return;
                 }
-                if with_credentials || same_origin {
-                    if let Some(jar) = cookie_jar.as_ref() {
-                        for val in r.headers().get_all(diting_net::wire::header::SET_COOKIE) {
-                            if let Ok(s) = std::str::from_utf8(val.as_bytes()) {
-                                jar.set_cookie_in_context(s, &cur_url, &send_ctx, "sse");
-                            }
+                if (with_credentials || same_origin)
+                    && let Some(jar) = cookie_jar.as_ref()
+                {
+                    for val in r.headers().get_all(diting_net::wire::header::SET_COOKIE) {
+                        if let Ok(s) = std::str::from_utf8(val.as_bytes()) {
+                            jar.set_cookie_in_context(s, &cur_url, &send_ctx, "sse");
                         }
                     }
                 }
@@ -1000,22 +1000,19 @@ pub(crate) async fn op_sse_next_body(gs_cell: SharedState, id: u64) -> String {
     .await;
     match next {
         Some(ev) => {
-            if let SseInbound::CspBlocked { ref next_url } = ev {
-                if let Ok(target) = url::Url::parse(next_url) {
-                    let gs = gs_cell.borrow();
-                    let doc_url_s = gs.document.url();
-                    let doc_ref_s = gs.document.referrer();
-                    let doc_u = url::Url::parse(&doc_url_s).ok();
-                    let ctx = crate::security::ViolationCtx::simple(
-                        doc_u.as_ref(),
-                        &doc_url_s,
-                        &doc_ref_s,
-                    );
-                    let _ = gs
-                        .csp
-                        .borrow_mut()
-                        .check_url_and_record(ctx, "connect", &target, None, true);
-                }
+            if let SseInbound::CspBlocked { ref next_url } = ev
+                && let Ok(target) = url::Url::parse(next_url)
+            {
+                let gs = gs_cell.borrow();
+                let doc_url_s = gs.document.url();
+                let doc_ref_s = gs.document.referrer();
+                let doc_u = url::Url::parse(&doc_url_s).ok();
+                let ctx =
+                    crate::security::ViolationCtx::simple(doc_u.as_ref(), &doc_url_s, &doc_ref_s);
+                let _ = gs
+                    .csp
+                    .borrow_mut()
+                    .check_url_and_record(ctx, "connect", &target, None, true);
             }
             let bytes = ev.payload_bytes();
             if bytes > 0 {
@@ -1036,10 +1033,10 @@ pub(crate) async fn op_sse_next_body(gs_cell: SharedState, id: u64) -> String {
 pub(crate) fn op_sse_close(state: &OpState, id: u32) {
     let gs = state.borrow::<SharedState>().clone();
     let conn = gs.borrow_mut().sse_registry.conns.remove(&id);
-    if let Some(mut conn) = conn {
-        if let Some(tx) = conn.abort_tx.take() {
-            let _ = tx.send(());
-        }
+    if let Some(mut conn) = conn
+        && let Some(tx) = conn.abort_tx.take()
+    {
+        let _ = tx.send(());
     }
 }
 

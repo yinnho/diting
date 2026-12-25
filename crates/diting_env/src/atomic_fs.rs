@@ -112,13 +112,13 @@ pub fn ensure_private_file_no_symlink(path: &Path) -> io::Result<()> {
 /// 4. Writes all bytes, enforces `0o600` via `fchmod`, closes, and atomically
 ///    renames onto `path` (cleaning up the temp file on any error).
 pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("refusing to write through symlink: {}", path.display()),
-            ));
-        }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to write through symlink: {}", path.display()),
+        ));
     }
 
     let parent = path
@@ -244,10 +244,10 @@ impl StorageRoot {
     /// Persistent path for `proxy-rules.json` (explicit `DITING_PROXY_RULES`
     /// file path takes precedence; otherwise under the active data directory).
     pub fn proxy_rules_path(&self) -> Option<PathBuf> {
-        if let Some(trimmed) = crate::env_knobs::proxy_rules_env() {
-            if !trimmed.starts_with('[') {
-                return Some(PathBuf::from(trimmed));
-            }
+        if let Some(trimmed) = crate::env_knobs::proxy_rules_env()
+            && !trimmed.starts_with('[')
+        {
+            return Some(PathBuf::from(trimmed));
         }
         if self.is_ephemeral() {
             return None;

@@ -16,7 +16,7 @@ use super::htmlelem_media_img::{base64_encode_u8, dispatch_simple_ev};
 use crate::webidl::crypto::crypto_keys::set_bool;
 use crate::webidl::dom::dom_shims_core::install_hidden_val;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{make_native_fn, mark_native, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn, mark_native};
 use crate::webidl::svg::svg_values::{
     el_get_attr, el_set_attr, get_num, set_num, svg_dacc, svg_proto, svg_throw_type,
 };
@@ -127,15 +127,12 @@ fn response_has_no_store(scope: &mut v8::PinScope<'_, '_>, parsed: Local<'_, v8:
         };
         if k.to_rust_string_lossy(scope)
             .eq_ignore_ascii_case("cache-control")
+            && let Some(v) = hdrs.get(scope, k).filter(|v| v.is_string())
+            && v.to_rust_string_lossy(scope)
+                .to_ascii_lowercase()
+                .contains("no-store")
         {
-            if let Some(v) = hdrs.get(scope, k).filter(|v| v.is_string()) {
-                if v.to_rust_string_lossy(scope)
-                    .to_ascii_lowercase()
-                    .contains("no-store")
-                {
-                    return true;
-                }
-            }
+            return true;
         }
     }
     false
@@ -146,13 +143,13 @@ fn notify_img_barrier(
     global: Local<'_, v8::Object>,
     img: Local<'_, v8::Object>,
 ) {
-    if let Some(cb_v) = priv_get(scope, img, PRIV_IMG_BARRIER_CB) {
-        if let Ok(cb) = Local::<v8::Function>::try_from(cb_v) {
-            let undef: Local<v8::Value> = v8::undefined(scope).into();
-            priv_set(scope, img, PRIV_IMG_BARRIER_CB, undef);
-            v8::tc_scope!(let tc, scope);
-            let _ = cb.call(tc, global.into(), &[]);
-        }
+    if let Some(cb_v) = priv_get(scope, img, PRIV_IMG_BARRIER_CB)
+        && let Ok(cb) = Local::<v8::Function>::try_from(cb_v)
+    {
+        let undef: Local<v8::Value> = v8::undefined(scope).into();
+        priv_set(scope, img, PRIV_IMG_BARRIER_CB, undef);
+        v8::tc_scope!(let tc, scope);
+        let _ = cb.call(tc, global.into(), &[]);
     }
 }
 
@@ -182,13 +179,13 @@ fn dec_doc_inflight_img(
     }
     let next = (prop_i32(scope, doc, "_ditingInflightImgs").unwrap_or(1) - 1).max(0);
     set_prop_i32(scope, doc, "_ditingInflightImgs", next);
-    if next == 0 {
-        if let Some(cb) = prop_fn(scope, doc, "_ditingImgDoneCb") {
-            let undef: Local<v8::Value> = v8::undefined(scope).into();
-            set_prop(scope, doc, "_ditingImgDoneCb", undef);
-            v8::tc_scope!(let tc, scope);
-            let _ = cb.call(tc, global.into(), &[]);
-        }
+    if next == 0
+        && let Some(cb) = prop_fn(scope, doc, "_ditingImgDoneCb")
+    {
+        let undef: Local<v8::Value> = v8::undefined(scope).into();
+        set_prop(scope, doc, "_ditingImgDoneCb", undef);
+        v8::tc_scope!(let tc, scope);
+        let _ = cb.call(tc, global.into(), &[]);
     }
 }
 
@@ -619,8 +616,8 @@ webidl_cb!(pub(crate) fn cb_img_fetch_start(scope, args, mut rv) -> Option<()> {
     // HTML §4.8.4.3.5 step 8: consult the initiating Document's list of
     // available images before starting a new fetch (reusing an available image
     // resolves immediately without creating a duplicate Resource Timing entry).
-    if let Some(od) = owner_doc {
-        if let Some((cached_dims, cached_tainted)) =
+    if let Some(od) = owner_doc
+        && let Some((cached_dims, cached_tainted)) =
             lookup_doc_avail_image(scope, od, &full_url_s, cors_key)
         {
             set_bool(scope, st, "tainted", cached_tainted);
@@ -628,14 +625,12 @@ webidl_cb!(pub(crate) fn cb_img_fetch_start(scope, args, mut rv) -> Option<()> {
             rv.set(v8_str(scope, "__diting_csp_blocked").into());
             return None;
         }
-    }
 
-    if let Some(od) = owner_doc {
-        if prop_obj(scope, od, "_iframeEl").is_some() {
+    if let Some(od) = owner_doc
+        && prop_obj(scope, od, "_iframeEl").is_some() {
             ctx.set_index(scope, 12, v8::Boolean::new(scope, true).into());
             inc_doc_inflight_img(scope, od);
         }
-    }
 
     if let Some((sw_entry, cid)) =
         crate::webidl::worker::service_worker_fetch::sw_entry_for_element_or_incumbent(
@@ -643,8 +638,7 @@ webidl_cb!(pub(crate) fn cb_img_fetch_start(scope, args, mut rv) -> Option<()> {
             global,
             Some(img),
         )
-    {
-        if let Some(sw_p) =
+        && let Some(sw_p) =
             crate::webidl::worker::service_worker_fetch::try_dispatch_sw_for_op_fetch(
                 scope,
                 global,
@@ -661,7 +655,6 @@ webidl_cb!(pub(crate) fn cb_img_fetch_start(scope, args, mut rv) -> Option<()> {
             rv.set(sw_p);
             return None;
         }
-    }
     let ops = prop_obj(scope, global, "_OPS")?;
     let get_s = v8_str(scope, "GET");
     let hdr_s = v8_str(
@@ -699,11 +692,10 @@ webidl_cb!(pub(crate) fn cb_img_fetch_ok(scope, args) -> Option<()> {
     let ctx = as_arr(args.data())?;
     let img = idx_obj(scope, ctx, 0)?;
     let st = idx_obj(scope, ctx, 1)?;
-    if let Some(raw_str) = args.get(0).to_string(scope) {
-        if raw_str.to_rust_string_lossy(scope) == "__diting_csp_blocked" {
+    if let Some(raw_str) = args.get(0).to_string(scope)
+        && raw_str.to_rust_string_lossy(scope) == "__diting_csp_blocked" {
             return None;
         }
-    }
     let req_seq = idx_f64(scope, ctx, 6).unwrap_or(0.0);
     let cur_seq = get_num(scope, st, "_seq").unwrap_or(0.0);
     let global = scope.get_current_context().global(scope);
@@ -777,28 +769,25 @@ webidl_cb!(pub(crate) fn cb_img_fetch_ok(scope, args) -> Option<()> {
         let mut dims = dims_from_b64(scope, global, &body_b64);
         if let Some((w, h)) = dims {
             set_img_natural_ratio(scope, st, (w > 0.0 && h > 0.0).then_some(w / h));
-        } else if !body_b64.is_empty() {
-            if let Ok(raw) = base64::Engine::decode(
+        } else if !body_b64.is_empty()
+            && let Ok(raw) = base64::Engine::decode(
                 &base64::engine::general_purpose::STANDARD,
                 body_b64.as_bytes(),
-            ) {
-                if let Some((w, h, ratio)) = parse_svg_intrinsic_info(&raw) {
+            )
+                && let Some((w, h, ratio)) = parse_svg_intrinsic_info(&raw) {
                     set_img_natural_ratio(scope, st, ratio);
                     dims = Some((w, h));
                 }
-            }
-        }
         set_bool(scope, st, "tainted", tainted);
         if let (Some(od), Some(full_url_s), Some(parsed)) = (
             idx_obj(scope, ctx, 10),
             idx_str_lossy(scope, ctx, 2),
             parsed_obj,
-        ) {
-            if !response_has_no_store(scope, parsed) {
+        )
+            && !response_has_no_store(scope, parsed) {
                 let cors_key = idx_str_lossy(scope, ctx, 11).unwrap_or_else(|| "no-cors".to_string());
                 record_doc_avail_image_ex(scope, od, &full_url_s, &cors_key, dims, tainted);
             }
-        }
         img_succeed(scope, global, img, st, dims);
     } else {
         img_fail(scope, global, img, st);
@@ -814,11 +803,10 @@ webidl_cb!(pub(crate) fn cb_img_fetch_err(scope, args) -> Option<()> {
     let st = idx_obj(scope, ctx, 1)?;
     let global = scope.get_current_context().global(scope);
     img_fail(scope, global, img, st);
-    if idx_bool(scope, ctx, 12) {
-        if let Some(od) = idx_obj(scope, ctx, 10) {
+    if idx_bool(scope, ctx, 12)
+        && let Some(od) = idx_obj(scope, ctx, 10) {
             dec_doc_inflight_img(scope, global, od);
         }
-    }
 });
 
 // data = [img, st]
@@ -1028,16 +1016,14 @@ webidl_cb!(pub(crate) fn cb_image_ctor(scope, args, mut rv) -> Option<()> {
     let w_arg = args.get(0);
     let h_arg = args.get(1);
     let st = attach_img_state_impl(scope, global, img, w_arg, h_arg)?;
-    if !w_arg.is_undefined() {
-        if let Some(u) = prop_u32(scope, st, "w") {
+    if !w_arg.is_undefined()
+        && let Some(u) = prop_u32(scope, st, "w") {
             el_set_attr(scope, img, "width", &u.to_string());
         }
-    }
-    if !h_arg.is_undefined() {
-        if let Some(u) = prop_u32(scope, st, "h") {
+    if !h_arg.is_undefined()
+        && let Some(u) = prop_u32(scope, st, "h") {
             el_set_attr(scope, img, "height", &u.to_string());
         }
-    }
     rv.set(img.into());
 });
 
@@ -1091,15 +1077,15 @@ fn body_window_inline<'s>(
         let is_body = get_prop(scope, body, "localName")
             .and_then(|v| v.to_string(scope))
             .is_some_and(|s| matches!(s.to_rust_string_lossy(scope).as_str(), "body" | "frameset"));
-        if is_body {
-            if let Some(res) = priv_call(
+        if is_body
+            && let Some(res) = priv_call(
                 scope,
                 global,
                 b"diting#g:resolveInlineHandler",
                 &[body.into(), key],
-            ) {
-                return res;
-            }
+            )
+        {
+            return res;
         }
     }
     v8::null(scope).into()
@@ -1169,16 +1155,13 @@ webidl_cb!(pub(crate) fn cb_body_win_on_get(scope, global, args, mut rv) {
         rv.set_null();
         return;
     }
-    if let Ok(key_nm) = Local::<Name>::try_from(key_v) {
-        if let Some(store) = prop_obj(scope, global, "__windowOnHandlers") {
-            if store.has_own_property(scope, key_nm).unwrap_or(false) {
-                if let Some(hit) = store.get(scope, key_v) {
+    if let Ok(key_nm) = Local::<Name>::try_from(key_v)
+        && let Some(store) = prop_obj(scope, global, "__windowOnHandlers")
+            && store.has_own_property(scope, key_nm).unwrap_or(false)
+                && let Some(hit) = store.get(scope, key_v) {
                     rv.set(hit);
                     return;
                 }
-            }
-        }
-    }
     rv.set(body_window_inline(scope, global, key_v));
 });
 
@@ -1188,16 +1171,13 @@ webidl_cb!(pub(crate) fn cb_plain_win_on_get(scope, global, args, mut rv) {
         rv.set_null();
         return;
     }
-    if let Ok(key_nm) = Local::<Name>::try_from(key_v) {
-        if let Some(store) = prop_obj(scope, global, "__windowOnHandlers") {
-            if store.has_own_property(scope, key_nm).unwrap_or(false) {
-                if let Some(hit) = store.get(scope, key_v) {
+    if let Ok(key_nm) = Local::<Name>::try_from(key_v)
+        && let Some(store) = prop_obj(scope, global, "__windowOnHandlers")
+            && store.has_own_property(scope, key_nm).unwrap_or(false)
+                && let Some(hit) = store.get(scope, key_v) {
                     rv.set(hit);
                     return;
                 }
-            }
-        }
-    }
     rv.set_null();
 });
 
@@ -1312,20 +1292,19 @@ pub(crate) fn install_image_audio_and_body_win(
         }
     }
 
-    if get_prop(scope, global, "Audio").is_none_or(|v| v.is_undefined()) {
-        if let Some(aud_c) = v8::Function::builder_raw(cb_audio_ctor)
+    if get_prop(scope, global, "Audio").is_none_or(|v| v.is_undefined())
+        && let Some(aud_c) = v8::Function::builder_raw(cb_audio_ctor)
             .length(0)
             .build(scope)
-        {
-            let nm = v8_str(scope, "Audio");
-            aud_c.set_name(nm);
-            mark_native(scope, global, aud_c);
-            if let Some((_, aud_p)) = svg_proto(scope, global, "HTMLAudioElement") {
-                let co: Local<v8::Object> = aud_c.into();
-                set_prop(scope, co, "prototype", aud_p.into());
-            }
-            set_prop(scope, global, "Audio", aud_c.into());
+    {
+        let nm = v8_str(scope, "Audio");
+        aud_c.set_name(nm);
+        mark_native(scope, global, aud_c);
+        if let Some((_, aud_p)) = svg_proto(scope, global, "HTMLAudioElement") {
+            let co: Local<v8::Object> = aud_c.into();
+            set_prop(scope, co, "prototype", aud_p.into());
         }
+        set_prop(scope, global, "Audio", aud_c.into());
     }
 
     // Body-Window reflecting on* cluster
@@ -1393,15 +1372,15 @@ pub(crate) fn eval_valid_invalid_pseudo(
         if let Some(lo) = list {
             let len = prop_u32(scope, lo, "length").unwrap_or(0);
             for i in 0..len {
-                if let Some(ctrl) = idx_obj(scope, lo, i) {
-                    if prop_bool(scope, ctrl, "willValidate") {
-                        let ok = prop_obj(scope, ctrl, "validity")
-                            .and_then(|vs| get_prop(scope, vs, "valid"))
-                            .is_some_and(|v| v.boolean_value(scope));
-                        if !ok {
-                            all_valid = false;
-                            break;
-                        }
+                if let Some(ctrl) = idx_obj(scope, lo, i)
+                    && prop_bool(scope, ctrl, "willValidate")
+                {
+                    let ok = prop_obj(scope, ctrl, "validity")
+                        .and_then(|vs| get_prop(scope, vs, "valid"))
+                        .is_some_and(|v| v.boolean_value(scope));
+                    if !ok {
+                        all_valid = false;
+                        break;
                     }
                 }
             }

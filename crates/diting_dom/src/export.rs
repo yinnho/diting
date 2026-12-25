@@ -189,183 +189,148 @@ impl DomTree {
                         && html_ns
                         && (tag == "iframe" || tag == "frame")
                         && frame_depth < opts.max_frame_depth
+                        && let Some(emb) = frames.and_then(|p| p.iframe_document(node_id))
+                        && visited_docs.insert(emb.doc_node)
                     {
-                        if let Some(emb) = frames.and_then(|p| p.iframe_document(node_id)) {
-                            if visited_docs.insert(emb.doc_node) {
-                                inlined_frames += 1;
-                                match opts.frame_inline_mode {
-                                    FrameInlineMode::Div => {
-                                        if push_str_capped(
-                                            "<div data-diting-frame-url=\"",
-                                            &mut buf,
-                                            opts.max_bytes,
-                                        ) || escape_attr_capped(
-                                            &emb.base_url,
-                                            &mut buf,
-                                            opts.max_bytes,
-                                        ) || push_str_capped("\">", &mut buf, opts.max_bytes)
+                        inlined_frames += 1;
+                        match opts.frame_inline_mode {
+                            FrameInlineMode::Div => {
+                                if push_str_capped(
+                                    "<div data-diting-frame-url=\"",
+                                    &mut buf,
+                                    opts.max_bytes,
+                                ) || escape_attr_capped(&emb.base_url, &mut buf, opts.max_bytes)
+                                    || push_str_capped("\">", &mut buf, opts.max_bytes)
+                                {
+                                    visited_docs.remove(&emb.doc_node);
+                                    truncated = true;
+                                    break;
+                                }
+                                stack.push(ExportWork::LeaveFrame(emb.doc_node));
+                                stack.push(ExportWork::CloseTag("div".to_string()));
+                                for c in self.children(emb.doc_node).into_iter().rev() {
+                                    stack.push(ExportWork::Node {
+                                        id: c,
+                                        frame_depth: frame_depth + 1,
+                                    });
+                                }
+                                continue;
+                            }
+                            FrameInlineMode::Srcdoc => {
+                                let rem_bytes = opts.max_bytes.saturating_sub(buf.len());
+                                let mut child_opts = opts.clone();
+                                child_opts.max_bytes = rem_bytes;
+                                let child_res = self.export_subdocument(
+                                    emb.doc_node,
+                                    &child_opts,
+                                    frames,
+                                    frame_depth + 1,
+                                    &mut visited_docs,
+                                );
+                                inlined_frames += child_res.inlined_frames;
+                                let mut hit_cap = push_str_capped("<", &mut buf, opts.max_bytes)
+                                    || push_str_capped(tag, &mut buf, opts.max_bytes);
+                                if !hit_cap {
+                                    for attr in attrs {
+                                        let local = attr.name.local.as_str();
+                                        if attr.name.prefix.is_none()
+                                            && (local.eq_ignore_ascii_case("srcdoc")
+                                                || local.eq_ignore_ascii_case("data-frame-url"))
                                         {
-                                            visited_docs.remove(&emb.doc_node);
-                                            truncated = true;
+                                            continue;
+                                        }
+                                        if push_str_capped(" ", &mut buf, opts.max_bytes) {
+                                            hit_cap = true;
                                             break;
                                         }
-                                        stack.push(ExportWork::LeaveFrame(emb.doc_node));
-                                        stack.push(ExportWork::CloseTag("div".to_string()));
-                                        for c in self.children(emb.doc_node).into_iter().rev() {
-                                            stack.push(ExportWork::Node {
-                                                id: c,
-                                                frame_depth: frame_depth + 1,
-                                            });
+                                        if let Some(prefix) = &attr.name.prefix
+                                            && !prefix.is_empty()
+                                            && (push_str_capped(prefix, &mut buf, opts.max_bytes)
+                                                || push_str_capped(":", &mut buf, opts.max_bytes))
+                                        {
+                                            hit_cap = true;
+                                            break;
                                         }
-                                        continue;
-                                    }
-                                    FrameInlineMode::Srcdoc => {
-                                        let rem_bytes = opts.max_bytes.saturating_sub(buf.len());
-                                        let mut child_opts = opts.clone();
-                                        child_opts.max_bytes = rem_bytes;
-                                        let child_res = self.export_subdocument(
-                                            emb.doc_node,
-                                            &child_opts,
-                                            frames,
-                                            frame_depth + 1,
-                                            &mut visited_docs,
-                                        );
-                                        inlined_frames += child_res.inlined_frames;
-                                        let mut hit_cap =
-                                            push_str_capped("<", &mut buf, opts.max_bytes)
-                                                || push_str_capped(tag, &mut buf, opts.max_bytes);
-                                        if !hit_cap {
-                                            for attr in attrs {
-                                                let local = attr.name.local.as_str();
-                                                if attr.name.prefix.is_none()
-                                                    && (local.eq_ignore_ascii_case("srcdoc")
-                                                        || local
-                                                            .eq_ignore_ascii_case("data-frame-url"))
-                                                {
-                                                    continue;
-                                                }
-                                                if push_str_capped(" ", &mut buf, opts.max_bytes) {
-                                                    hit_cap = true;
-                                                    break;
-                                                }
-                                                if let Some(prefix) = &attr.name.prefix {
-                                                    if !prefix.is_empty()
-                                                        && (push_str_capped(
-                                                            prefix,
-                                                            &mut buf,
-                                                            opts.max_bytes,
-                                                        ) || push_str_capped(
-                                                            ":",
-                                                            &mut buf,
-                                                            opts.max_bytes,
-                                                        ))
-                                                    {
-                                                        hit_cap = true;
-                                                        break;
-                                                    }
-                                                }
-                                                if push_str_capped(local, &mut buf, opts.max_bytes)
-                                                    || push_str_capped(
-                                                        "=\"",
-                                                        &mut buf,
-                                                        opts.max_bytes,
-                                                    )
-                                                    || escape_attr_capped(
-                                                        &attr.value,
-                                                        &mut buf,
-                                                        opts.max_bytes,
-                                                    )
-                                                    || push_str_capped(
-                                                        "\"",
-                                                        &mut buf,
-                                                        opts.max_bytes,
-                                                    )
-                                                {
-                                                    hit_cap = true;
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                        if !hit_cap {
-                                            hit_cap = push_str_capped(
-                                                " srcdoc=\"",
+                                        if push_str_capped(local, &mut buf, opts.max_bytes)
+                                            || push_str_capped("=\"", &mut buf, opts.max_bytes)
+                                            || escape_attr_capped(
+                                                &attr.value,
                                                 &mut buf,
                                                 opts.max_bytes,
-                                            ) || escape_srcdoc_capped(
+                                            )
+                                            || push_str_capped("\"", &mut buf, opts.max_bytes)
+                                        {
+                                            hit_cap = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if !hit_cap {
+                                    hit_cap =
+                                        push_str_capped(" srcdoc=\"", &mut buf, opts.max_bytes)
+                                            || escape_srcdoc_capped(
                                                 &child_res.html,
                                                 &mut buf,
                                                 opts.max_bytes,
-                                            ) || push_str_capped(
+                                            )
+                                            || push_str_capped(
                                                 "\" data-frame-url=\"",
                                                 &mut buf,
                                                 opts.max_bytes,
-                                            ) || escape_attr_capped(
+                                            )
+                                            || escape_attr_capped(
                                                 &emb.base_url,
                                                 &mut buf,
                                                 opts.max_bytes,
                                             );
-                                        }
-                                        let mut fallback_truncated = false;
+                                }
+                                let mut fallback_truncated = false;
+                                if !hit_cap {
+                                    if is_void_element(tag) {
+                                        hit_cap = push_str_capped("\">", &mut buf, opts.max_bytes);
+                                    } else {
+                                        hit_cap = push_str_capped("\">", &mut buf, opts.max_bytes);
                                         if !hit_cap {
-                                            if is_void_element(tag) {
-                                                hit_cap = push_str_capped(
-                                                    "\">",
+                                            let fb_rem = opts.max_bytes.saturating_sub(buf.len());
+                                            let mut fb_opts = opts.clone();
+                                            fb_opts.frame_inline_mode = FrameInlineMode::Div;
+                                            fb_opts.max_bytes = fb_rem;
+                                            let fb_res = self.export_subdocument(
+                                                emb.doc_node,
+                                                &fb_opts,
+                                                frames,
+                                                frame_depth + 1,
+                                                &mut visited_docs,
+                                            );
+                                            fallback_truncated = fb_res.truncated;
+                                            hit_cap =
+                                                push_iframe_fallback_capped(
+                                                    &fb_res.html,
                                                     &mut buf,
                                                     opts.max_bytes,
-                                                );
-                                            } else {
-                                                hit_cap = push_str_capped(
-                                                    "\">",
+                                                ) || push_str_capped(
+                                                    "</",
                                                     &mut buf,
                                                     opts.max_bytes,
-                                                );
-                                                if !hit_cap {
-                                                    let fb_rem =
-                                                        opts.max_bytes.saturating_sub(buf.len());
-                                                    let mut fb_opts = opts.clone();
-                                                    fb_opts.frame_inline_mode =
-                                                        FrameInlineMode::Div;
-                                                    fb_opts.max_bytes = fb_rem;
-                                                    let fb_res = self.export_subdocument(
-                                                        emb.doc_node,
-                                                        &fb_opts,
-                                                        frames,
-                                                        frame_depth + 1,
-                                                        &mut visited_docs,
-                                                    );
-                                                    fallback_truncated = fb_res.truncated;
-                                                    hit_cap = push_iframe_fallback_capped(
-                                                        &fb_res.html,
-                                                        &mut buf,
-                                                        opts.max_bytes,
-                                                    ) || push_str_capped(
-                                                        "</",
-                                                        &mut buf,
-                                                        opts.max_bytes,
-                                                    ) || push_str_capped(
-                                                        tag,
-                                                        &mut buf,
-                                                        opts.max_bytes,
-                                                    ) || push_str_capped(
+                                                ) || push_str_capped(tag, &mut buf, opts.max_bytes)
+                                                    || push_str_capped(
                                                         ">",
                                                         &mut buf,
                                                         opts.max_bytes,
                                                     );
-                                                }
-                                            }
                                         }
-                                        visited_docs.remove(&emb.doc_node);
-                                        if hit_cap
-                                            || child_res.truncated
-                                            || fallback_truncated
-                                            || buf.len() >= opts.max_bytes
-                                        {
-                                            truncated = true;
-                                            break;
-                                        }
-                                        continue;
                                     }
                                 }
+                                visited_docs.remove(&emb.doc_node);
+                                if hit_cap
+                                    || child_res.truncated
+                                    || fallback_truncated
+                                    || buf.len() >= opts.max_bytes
+                                {
+                                    truncated = true;
+                                    break;
+                                }
+                                continue;
                             }
                         }
                     }
@@ -378,14 +343,13 @@ impl DomTree {
                                 hit_cap = true;
                                 break;
                             }
-                            if let Some(prefix) = &attr.name.prefix {
-                                if !prefix.is_empty()
-                                    && (push_str_capped(prefix, &mut buf, opts.max_bytes)
-                                        || push_str_capped(":", &mut buf, opts.max_bytes))
-                                {
-                                    hit_cap = true;
-                                    break;
-                                }
+                            if let Some(prefix) = &attr.name.prefix
+                                && !prefix.is_empty()
+                                && (push_str_capped(prefix, &mut buf, opts.max_bytes)
+                                    || push_str_capped(":", &mut buf, opts.max_bytes))
+                            {
+                                hit_cap = true;
+                                break;
                             }
                             if push_str_capped(attr.name.local.as_str(), &mut buf, opts.max_bytes)
                                 || push_str_capped("=\"", &mut buf, opts.max_bytes)
@@ -713,7 +677,7 @@ mod tests {
 
     #[test]
     fn inlines_iframe_subdocument_with_base_url_and_guards_cycles() {
-        use diting_html5ever::{ns, LocalName, QualName};
+        use diting_html5ever::{LocalName, QualName, ns};
         let tree =
             parse_html(r#"<!doctype html><html><body><iframe id="f"></iframe></body></html>"#);
         let iframe_id = tree.get_element_by_id("f").unwrap();
@@ -772,7 +736,7 @@ mod tests {
 
     #[test]
     fn srcdoc_mode_flattens_nested_iframe_fallback_without_premature_close() {
-        use diting_html5ever::{ns, LocalName, QualName};
+        use diting_html5ever::{LocalName, QualName, ns};
         let tree =
             parse_html(r#"<!doctype html><html><body><iframe id="outer"></iframe></body></html>"#);
         let outer_if = tree.get_element_by_id("outer").unwrap();
@@ -860,7 +824,7 @@ mod tests {
 
     #[test]
     fn round59_export_enforces_max_bytes_inside_text_attrs_and_srcdoc() {
-        use diting_html5ever::{ns, LocalName, QualName};
+        use diting_html5ever::{LocalName, QualName, ns};
         // 1. Oversized text node with multi-byte UTF-8 and HTML-escaped chars
         //    must never exceed max_bytes.
         let big_text = format!(

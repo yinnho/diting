@@ -419,12 +419,12 @@ impl LayoutStyleHost for JsLayoutStyleHost {
             {
                 return Some(res);
             }
-            let out = gs.style_cache.borrow().as_ref().and_then(|(e, styles)| {
+
+            gs.style_cache.borrow().as_ref().and_then(|(e, styles)| {
                 (*e == epoch)
                     .then(|| styles.get(&id).map(extract))
                     .flatten()
-            });
-            out
+            })
         }
         #[cfg(not(feature = "screenshot"))]
         {
@@ -912,7 +912,9 @@ mod tests {
         let v = res.value.unwrap();
         assert_eq!(
             v["starts"],
-            serde_json::json!(["k1", "k2", "k2b", "k3", "k3", "klong", "kadA", "kadB", "kinline"]),
+            serde_json::json!([
+                "k1", "k2", "k2b", "k3", "k3", "klong", "kadA", "kadB", "kinline"
+            ]),
             "all dynamic stylesheet, characterData, CSSOM, adoptedStyleSheets swap, and inline animation starts must fire: {v}"
         );
         assert_eq!(

@@ -21,9 +21,9 @@ use std::collections::HashMap;
 
 use diting_dom::{DomTree, NodeData, NodeId};
 
+use super::JsState;
 use super::dom_style::style_property_map;
 use super::layout_run::ensure_layout_run;
-use super::JsState;
 
 /// Extract the effective inline `style="display: ..."` value (lowercased,
 /// stripped of `!important`) for `nid`, if an explicit `display` declaration is
@@ -130,10 +130,8 @@ fn is_effectively_display_none(
     nid: NodeId,
     live_inline: bool,
 ) -> bool {
-    if live_inline {
-        if let Some(d) = inline_display_override(dom, nid) {
-            return d == "none";
-        }
+    if live_inline && let Some(d) = inline_display_override(dom, nid) {
+        return d == "none";
     }
     match styles.get(&nid) {
         Some(s) => s.display == Some(diting_css::Display::None),
@@ -147,10 +145,8 @@ fn is_effectively_display_contents(
     nid: NodeId,
     live_inline: bool,
 ) -> bool {
-    if live_inline {
-        if let Some(d) = inline_display_override(dom, nid) {
-            return d == "contents";
-        }
+    if live_inline && let Some(d) = inline_display_override(dom, nid) {
+        return d == "contents";
     }
     match styles.get(&nid) {
         Some(s) => s.display_contents,
@@ -610,10 +606,10 @@ fn classify_mock_box_width_inline(
             Some("right") => ":fr",
             _ => "",
         };
-        if let Some(d) = clean("display") {
-            if d.starts_with("inline") || d == "contents" || d == "none" {
-                return format!("shrink{float_suffix}");
-            }
+        if let Some(d) = clean("display")
+            && (d.starts_with("inline") || d == "contents" || d == "none")
+        {
+            return format!("shrink{float_suffix}");
         }
         let is_oof = matches!(clean("position").as_deref(), Some("absolute" | "fixed"));
         let width_auto = matches!(clean("width").as_deref(), None | Some("" | "auto"));
@@ -644,10 +640,8 @@ fn is_inline_level_child(
     live_inline: bool,
 ) -> bool {
     use diting_css::{Display, FloatSide};
-    if live_inline {
-        if let Some(d) = inline_display_override(dom, nid) {
-            return d.starts_with("inline");
-        }
+    if live_inline && let Some(d) = inline_display_override(dom, nid) {
+        return d.starts_with("inline");
     }
     if let Some(s) = styles.get(&nid) {
         return matches!(s.display, Some(Display::Inline | Display::InlineBlock))
@@ -714,10 +708,11 @@ fn classify_mock_box_width_base(
     {
         return "shrink".into();
     }
-    if let Some(Length::Px(px)) = style.width {
-        if px > 0.0 && px.is_finite() {
-            return format!("{px}");
-        }
+    if let Some(Length::Px(px)) = style.width
+        && px > 0.0
+        && px.is_finite()
+    {
+        return format!("{px}");
     }
     if should_size_flex_row_by_content(dom, styles, nid, style, live_inline) {
         let w = intrinsic_horizontal_flex_width(dom, styles, nid, live_inline, 0);
@@ -901,17 +896,15 @@ fn effective_position(
     live_inline: bool,
 ) -> Option<diting_css::PositionMode> {
     use diting_css::PositionMode;
-    if live_inline {
-        if let Some(p) = inline_position_override(dom, nid) {
-            return match p.as_str() {
-                "static" => Some(PositionMode::Static),
-                "relative" => Some(PositionMode::Relative),
-                "absolute" => Some(PositionMode::Absolute),
-                "fixed" => Some(PositionMode::Fixed),
-                "sticky" => Some(PositionMode::Sticky),
-                _ => None,
-            };
-        }
+    if live_inline && let Some(p) = inline_position_override(dom, nid) {
+        return match p.as_str() {
+            "static" => Some(PositionMode::Static),
+            "relative" => Some(PositionMode::Relative),
+            "absolute" => Some(PositionMode::Absolute),
+            "fixed" => Some(PositionMode::Fixed),
+            "sticky" => Some(PositionMode::Sticky),
+            _ => None,
+        };
     }
     styles.get(&nid).and_then(|s| s.position)
 }

@@ -186,10 +186,10 @@ pub fn resolve_flow_doc(flow: Option<Value>, name: Option<&str>) -> Result<Value
         // such name). Local disk is the user's own package — reading it is
         // the same trust level as reading flow.json itself.
         let bundled = load_bundled_recipes(&wf_root, &wf_root.join(name).join("recipes"));
-        if !bundled.is_empty() {
-            if let Some(obj) = doc.as_object_mut() {
-                obj.insert("__bundled_recipes".into(), Value::Object(bundled));
-            }
+        if !bundled.is_empty()
+            && let Some(obj) = doc.as_object_mut()
+        {
+            obj.insert("__bundled_recipes".into(), Value::Object(bundled));
         }
         return Ok(doc);
     }

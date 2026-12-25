@@ -5,9 +5,9 @@
 
 #[allow(unused_imports)]
 use crate::webidl::{
-    attr_flags as F, GlobalSurfaceSpec, NamedLenSpec, PropListSpec, ShapeIfaceSpec, ShapeKind as K,
-    ShapeMemberSpec, SurfaceFinalize, SymAddSpec, SymAddVal as V, SymIfaceSpec, ThrowCtorSpec,
-    WellKnownSymbol as W,
+    GlobalSurfaceSpec, NamedLenSpec, PropListSpec, ShapeIfaceSpec, ShapeKind as K, ShapeMemberSpec,
+    SurfaceFinalize, SymAddSpec, SymAddVal as V, SymIfaceSpec, ThrowCtorSpec, WellKnownSymbol as W,
+    attr_flags as F,
 };
 
 const fn tc(name: &'static str, len: u8, msg: &'static str) -> ThrowCtorSpec {

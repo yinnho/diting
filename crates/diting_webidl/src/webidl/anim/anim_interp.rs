@@ -7,12 +7,12 @@ use crate::webidl::core::v8_util::{
 };
 use v8::{Local, Name};
 
-use super::anim_effect::{pnow, PRIV_ANIM_SLOT};
-use super::anim_math::{compute_timing_progress, ease, Timing};
+use super::anim_effect::{PRIV_ANIM_SLOT, pnow};
+use super::anim_math::{Timing, compute_timing_progress, ease};
 use super::anim_state::{anim_current_time, eff_slot_of, get_f, get_str_opt, is_relevant};
 use super::anim_val::{
-    anim_accumulate_iters, anim_compose, anim_lerp, format_computed_anim_val, parse_atom_for_type,
-    parse_color_rgba, parse_for_syntax, parse_length_px, split_num_unit, AnimVal,
+    AnimVal, anim_accumulate_iters, anim_compose, anim_lerp, format_computed_anim_val,
+    parse_atom_for_type, parse_color_rgba, parse_for_syntax, parse_length_px, split_num_unit,
 };
 use crate::webidl::core::convert::illegal_invocation;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
@@ -426,28 +426,25 @@ pub(super) fn read_el_font_ctx(
             .ok()
             .filter(|v| v.is_finite() && *v > 0.0)
     };
-    if let Some(nid) = el_nid(scope, el) {
-        if let Some(fs) = crate::layout_host::with_layout_host(scope, |h| {
+    if let Some(nid) = el_nid(scope, el)
+        && let Some(fs) = crate::layout_host::with_layout_host(scope, |h| {
             h.computed_style_prop(nid, "font-size|style_only")
         })
         .and_then(|s| parse_px(&s))
-        {
-            ctx.own = fs;
-        }
+    {
+        ctx.own = fs;
     }
     if let Some(root_nid) = get_prop(scope, global, "document")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|d| get_prop(scope, d, "documentElement"))
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|r| el_nid(scope, r))
-    {
-        if let Some(rfs) = crate::layout_host::with_layout_host(scope, |h| {
+        && let Some(rfs) = crate::layout_host::with_layout_host(scope, |h| {
             h.computed_style_prop(root_nid, "font-size|style_only")
         })
         .and_then(|s| parse_px(&s))
-        {
-            ctx.root = rfs;
-        }
+    {
+        ctx.root = rfs;
     }
     if let Some(vw) = get_prop(scope, global, "innerWidth")
         .and_then(|v| v.number_value(scope))
@@ -752,10 +749,10 @@ pub(super) fn sample_waapi_prop_inner(
         let composed_kfs: Vec<(f64, AnimVal, String)> = parsed_kfs
             .into_iter()
             .map(|(off, mut val, eas, comp)| {
-                if iter_count > 0 {
-                    if let Some(ref end_v) = end_kf_val {
-                        val = anim_accumulate_iters(&val, end_v, iter_count);
-                    }
+                if iter_count > 0
+                    && let Some(ref end_v) = end_kf_val
+                {
+                    val = anim_accumulate_iters(&val, end_v, iter_count);
                 }
                 let final_v = match comp.as_str() {
                     "add" => anim_compose(&underlying_av, &val, true),

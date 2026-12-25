@@ -16,7 +16,7 @@ use diting_selectors::{Element, SelectorList};
 
 use super::bloom::AncestorBloom;
 use super::match_index::RuleBuckets;
-use super::rule_compile::{rightmost_key, selector_crosses_shadow, RuleKey};
+use super::rule_compile::{RuleKey, rightmost_key, selector_crosses_shadow};
 use super::{DitingSelector, DitingSelectorParser, DomElement};
 use crate::tree::{DomTree, NodeId};
 use diting_html5ever::ns;
@@ -451,18 +451,17 @@ impl DomTree {
         // In quirks mode `#id` matches ASCII-case-insensitively, so skip too.
         if !self.is_quirks()
             && (root == self.document() || self.ancestors(root).contains(&self.document()))
+            && let Some(id) = simple_id_selector(selector)
         {
-            if let Some(id) = simple_id_selector(selector) {
-                match self.get_element_by_id(id) {
-                    // querySelector matches strict descendants of root only, so the
-                    // indexed element must have root among its ancestors.
-                    Some(nid) if self.ancestors(nid).contains(&root) => return Ok(Some(nid)),
-                    // No element in the main document has this id: cannot match.
-                    None => return Ok(None),
-                    // Indexed (first) element is not under a scoped root; a later
-                    // duplicate could still be a descendant, so fall through to scan.
-                    Some(_) => {}
-                }
+            match self.get_element_by_id(id) {
+                // querySelector matches strict descendants of root only, so the
+                // indexed element must have root among its ancestors.
+                Some(nid) if self.ancestors(nid).contains(&root) => return Ok(Some(nid)),
+                // No element in the main document has this id: cannot match.
+                None => return Ok(None),
+                // Indexed (first) element is not under a scoped root; a later
+                // duplicate could still be a descendant, so fall through to scan.
+                Some(_) => {}
             }
         }
         let Some(selector_list) = parse_dom_query_selector(selector)? else {
@@ -680,12 +679,11 @@ impl DomTree {
         if !index.root_only.is_empty()
             && raw_parent.is_some_and(|p| self.with_node(p, |pn| pn.is_document()).unwrap_or(false))
         {
-            if !need_sort {
-                if let Some(&last) = candidates.last() {
-                    if (index.root_only[0] as usize) <= last {
-                        need_sort = true;
-                    }
-                }
+            if !need_sort
+                && let Some(&last) = candidates.last()
+                && (index.root_only[0] as usize) <= last
+            {
+                need_sort = true;
             }
             candidates.extend(index.root_only.iter().map(|&r| r as usize));
         }

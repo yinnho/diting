@@ -34,50 +34,47 @@ fn collect_submit_entries<'s>(
     el: Local<'_, v8::Object>,
     sub_obj: Option<Local<'_, v8::Object>>,
 ) -> Vec<SubmitEntry<'s>> {
-    if let Some(fd_ctor) = prop_fn(scope, global, "FormData") {
-        if crate::webidl::core::value_families::is_instance_of_global(
+    if let Some(fd_ctor) = prop_fn(scope, global, "FormData")
+        && crate::webidl::core::value_families::is_instance_of_global(
             scope,
             global,
             el.into(),
             "HTMLFormElement",
-        ) {
-            let mut argv: Vec<Local<v8::Value>> = vec![el.into()];
-            if let Some(so) = sub_obj {
-                argv.push(so.into());
-            }
-            let sk_name = v8_str(scope, "__diting_form_submitting");
-            let sub_key = v8::Private::for_api(scope, Some(sk_name));
-            let bt = v8::Boolean::new(scope, true);
-            let bf = v8::Boolean::new(scope, false);
-            let _ = el.set_private(scope, sub_key, bt.into());
-            v8::tc_scope!(let tc, scope);
-            let fd_res = fd_ctor.new_instance(tc, &argv);
-            let _ = el.set_private(tc, sub_key, bf.into());
-            if let Some(fd_obj) = fd_res {
-                let mut entries = Vec::new();
-                if let Some(pairs) =
-                    crate::webidl::fetch::form_data::form_data_entries_v8(tc, fd_obj)
-                {
-                    for (k_s, val_v) in pairs {
-                        if crate::webidl::core::value_families::is_instance_of_global(
-                            tc, global, val_v, "File",
-                        ) {
-                            if let Some(fo) = as_obj(val_v) {
-                                entries.push(SubmitEntry::File(k_s, fo));
-                                continue;
-                            }
-                        }
-                        let val_s = val_v
-                            .to_string(tc)
-                            .map(|s| s.to_rust_string_lossy(tc))
-                            .unwrap_or_default();
-                        entries.push(SubmitEntry::Text(k_s, val_s));
+        )
+    {
+        let mut argv: Vec<Local<v8::Value>> = vec![el.into()];
+        if let Some(so) = sub_obj {
+            argv.push(so.into());
+        }
+        let sk_name = v8_str(scope, "__diting_form_submitting");
+        let sub_key = v8::Private::for_api(scope, Some(sk_name));
+        let bt = v8::Boolean::new(scope, true);
+        let bf = v8::Boolean::new(scope, false);
+        let _ = el.set_private(scope, sub_key, bt.into());
+        v8::tc_scope!(let tc, scope);
+        let fd_res = fd_ctor.new_instance(tc, &argv);
+        let _ = el.set_private(tc, sub_key, bf.into());
+        if let Some(fd_obj) = fd_res {
+            let mut entries = Vec::new();
+            if let Some(pairs) = crate::webidl::fetch::form_data::form_data_entries_v8(tc, fd_obj) {
+                for (k_s, val_v) in pairs {
+                    if crate::webidl::core::value_families::is_instance_of_global(
+                        tc, global, val_v, "File",
+                    ) && let Some(fo) = as_obj(val_v)
+                    {
+                        entries.push(SubmitEntry::File(k_s, fo));
+                        continue;
                     }
+                    let val_s = val_v
+                        .to_string(tc)
+                        .map(|s| s.to_rust_string_lossy(tc))
+                        .unwrap_or_default();
+                    entries.push(SubmitEntry::Text(k_s, val_s));
                 }
-                return entries;
-            } else {
-                tc.reset();
             }
+            return entries;
+        } else {
+            tc.reset();
         }
     }
     let fields: Local<v8::Object> =
@@ -420,30 +417,30 @@ pub(crate) fn navigate_form_submit(
         if !form_can_navigate(scope, el) {
             return;
         }
-        if let Some(dialog) = find_ancestor_dialog(scope, el) {
-            if el_has_attr(scope, dialog, "open") {
-                let ret_val: Local<v8::Value> = if let Some(so) = sub_obj {
-                    let is_img = get_prop(scope, so, "localName")
-                        .and_then(|v| v.to_string(scope))
-                        .is_some_and(|s| s.to_rust_string_lossy(scope) == "input")
-                        && el_get_attr(scope, so, "type")
-                            .is_some_and(|t| t.eq_ignore_ascii_case("image"));
-                    if is_img {
-                        get_prop(scope, so, "_ditingLastClickXY")
-                            .filter(|v| v.is_string())
-                            .unwrap_or_else(|| v8_str(scope, "0,0").into())
-                    } else if el_has_attr(scope, so, "value") {
-                        get_prop(scope, so, "value")
-                            .filter(|v| !v.is_undefined())
-                            .unwrap_or_else(|| v8_str(scope, "").into())
-                    } else {
-                        v8::undefined(scope).into()
-                    }
+        if let Some(dialog) = find_ancestor_dialog(scope, el)
+            && el_has_attr(scope, dialog, "open")
+        {
+            let ret_val: Local<v8::Value> = if let Some(so) = sub_obj {
+                let is_img = get_prop(scope, so, "localName")
+                    .and_then(|v| v.to_string(scope))
+                    .is_some_and(|s| s.to_rust_string_lossy(scope) == "input")
+                    && el_get_attr(scope, so, "type")
+                        .is_some_and(|t| t.eq_ignore_ascii_case("image"));
+                if is_img {
+                    get_prop(scope, so, "_ditingLastClickXY")
+                        .filter(|v| v.is_string())
+                        .unwrap_or_else(|| v8_str(scope, "0,0").into())
+                } else if el_has_attr(scope, so, "value") {
+                    get_prop(scope, so, "value")
+                        .filter(|v| !v.is_undefined())
+                        .unwrap_or_else(|| v8_str(scope, "").into())
                 } else {
-                    v8_str(scope, "").into()
-                };
-                super::html_dialog::dialog_close_from_form(scope, global, dialog, ret_val);
-            }
+                    v8::undefined(scope).into()
+                }
+            } else {
+                v8_str(scope, "").into()
+            };
+            super::html_dialog::dialog_close_from_form(scope, global, dialog, ret_val);
         }
         return;
     }
@@ -479,15 +476,13 @@ pub(crate) fn navigate_form_submit(
     }
     if iframe_target.is_none()
         && (target_trim.is_empty() || target_trim.eq_ignore_ascii_case("_self"))
-    {
-        if let Some(fe) = prop_obj(scope, el, "ownerDocument")
+        && let Some(fe) = prop_obj(scope, el, "ownerDocument")
             .and_then(|d| get_prop(scope, d, "defaultView"))
             .and_then(as_obj)
             .and_then(|w| get_prop(scope, w, "frameElement"))
             .and_then(as_obj)
-        {
-            iframe_target = Some(fe);
-        }
+    {
+        iframe_target = Some(fe);
     }
     let action = if let Some(so) = sub_obj.filter(|so| el_has_attr(scope, *so, "formaction")) {
         el_get_attr(scope, so, "formaction").unwrap_or_default()
@@ -584,33 +579,32 @@ pub(crate) fn navigate_form_submit(
                     {
                         let len = prop_u32(scope, list, "length").unwrap_or(0);
                         for i in 0..len {
-                            if let Some(f) = idx_obj(scope, list, i) {
-                                if el_get_attr(scope, f, "name").as_deref() == Some(ttrim) {
-                                    found_named = Some(f);
-                                    break;
-                                }
+                            if let Some(f) = idx_obj(scope, list, i)
+                                && el_get_attr(scope, f, "name").as_deref() == Some(ttrim)
+                            {
+                                found_named = Some(f);
+                                break;
                             }
                         }
                     }
                 }
-                if found_named.is_none() {
-                    if let Some(np_map) = crate::webidl::core::v8_util::priv_get(
+                if found_named.is_none()
+                    && let Some(np_map) = crate::webidl::core::v8_util::priv_get(
                         scope,
                         global,
                         b"diting#g:namedPopups",
                     )
                     .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+                {
+                    let nk = v8_str(scope, ttrim);
+                    if let Some(np) = np_map.get(scope, nk.into()).and_then(as_obj)
+                        && !prop_bool(scope, np, "closed")
                     {
-                        let nk = v8_str(scope, ttrim);
-                        if let Some(np) = np_map.get(scope, nk.into()).and_then(as_obj) {
-                            if !prop_bool(scope, np, "closed") {
-                                found_named = prop_obj(scope, np, "_ditingAuxEl").or_else(|| {
-                                    crate::webidl::iframe::iframe_proxy::unwrap_window_proxy_el(
-                                        scope, global, np,
-                                    )
-                                });
-                            }
-                        }
+                        found_named = prop_obj(scope, np, "_ditingAuxEl").or_else(|| {
+                            crate::webidl::iframe::iframe_proxy::unwrap_window_proxy_el(
+                                scope, global, np,
+                            )
+                        });
                     }
                 }
                 if let Some(fe) = found_named {
@@ -752,8 +746,8 @@ pub(crate) fn navigate_form_submit(
             );
             return;
         }
-        if let Some(tname) = popup_target {
-            if submit_form_post_to_popup(
+        if let Some(tname) = popup_target
+            && submit_form_post_to_popup(
                 scope,
                 global,
                 el,
@@ -761,9 +755,9 @@ pub(crate) fn navigate_form_submit(
                 &target_url,
                 &format!("POST_MULTIPART:{boundary}"),
                 &b64_str,
-            ) {
-                return;
-            }
+            )
+        {
+            return;
         }
         let tu = v8_str(scope, &target_url);
         let md = v8_str(scope, &format!("POST_MULTIPART:{boundary}"));
@@ -909,10 +903,10 @@ pub(crate) fn navigate_form_submit(
             );
             return;
         }
-        if let Some(tname) = popup_target {
-            if submit_form_post_to_popup(scope, global, el, &tname, &target_url, "POST", &encoded) {
-                return;
-            }
+        if let Some(tname) = popup_target
+            && submit_form_post_to_popup(scope, global, el, &tname, &target_url, "POST", &encoded)
+        {
+            return;
         }
         let tu = v8_str(scope, &target_url);
         let md = v8_str(scope, "POST");
@@ -1153,8 +1147,8 @@ webidl_cb!(pub(crate) fn cb_form_request_submit(scope, args) {
         let valid = call_global(tc, global, "__interactiveValidate", &[this.into(), sub])
             .map(|v| v.boolean_value(tc))
             .unwrap_or(true);
-        if !tc.has_caught() && valid {
-            if let Some(se_ctor) = prop_fn(tc, global, "SubmitEvent") {
+        if !tc.has_caught() && valid
+            && let Some(se_ctor) = prop_fn(tc, global, "SubmitEvent") {
                 let init = v8::Object::new(tc);
                 set_bool(tc, init, "bubbles", true);
                 set_bool(tc, init, "cancelable", true);
@@ -1176,7 +1170,6 @@ webidl_cb!(pub(crate) fn cb_form_request_submit(scope, args) {
                         .unwrap_or(true);
                 }
             }
-        }
         let ex = if tc.has_caught() {
             let e = tc.exception();
             tc.reset();

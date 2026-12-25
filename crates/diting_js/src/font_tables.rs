@@ -159,7 +159,7 @@ pub(crate) fn lookup(table: &str, key: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{cache, data, decoded_block, hex, index, lookup, BLOCK_CACHE_CAPACITY};
+    use super::{BLOCK_CACHE_CAPACITY, cache, data, decoded_block, hex, index, lookup};
     use sha2::{Digest, Sha256};
 
     #[test]
@@ -177,11 +177,12 @@ mod tests {
         let ix = index();
         assert!(!ix.blocks.is_empty());
         assert!(ix.blocks.iter().all(|b| b.ulen > 0 && b.clen > 0));
-        assert!(ix
-            .tables
-            .values()
-            .flat_map(|t| t.values())
-            .all(|e| e.b < ix.blocks.len()));
+        assert!(
+            ix.tables
+                .values()
+                .flat_map(|t| t.values())
+                .all(|e| e.b < ix.blocks.len())
+        );
     }
 
     #[test]

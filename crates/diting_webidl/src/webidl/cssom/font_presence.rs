@@ -145,12 +145,12 @@ fn raw_style_attr_fast(
     _global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> Option<String> {
-    if let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(scope, el) {
-        if let Some(attr_opt) = nid_v.int32_value(scope).and_then(|id| {
+    if let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(scope, el)
+        && let Some(attr_opt) = nid_v.int32_value(scope).and_then(|id| {
             crate::dom_direct::with_dom_tree(scope, |h| h.get_attribute(id, "style"))
-        }) {
-            return attr_opt.filter(|s| !s.is_empty());
-        }
+        })
+    {
+        return attr_opt.filter(|s| !s.is_empty());
     }
     if !get_prop(scope, el, "getAttribute").is_some_and(|v| v.is_function()) {
         return None;
@@ -178,10 +178,10 @@ pub(crate) fn clean_f32_coord(v: f64) -> f64 {
     let mut cur = std::io::Cursor::new(&mut buf[..]);
     if write!(cur, "{}", v as f32).is_ok() {
         let n = cur.position() as usize;
-        if let Ok(s) = std::str::from_utf8(&buf[..n]) {
-            if let Ok(parsed) = s.parse::<f64>() {
-                return parsed;
-            }
+        if let Ok(s) = std::str::from_utf8(&buf[..n])
+            && let Ok(parsed) = s.parse::<f64>()
+        {
+            return parsed;
         }
     }
     v
@@ -301,11 +301,11 @@ pub(crate) fn font_box_wh(
             }
             continue;
         }
-        if chosen.is_none() {
-            if let Some(f) = installed_font_factor_rust(plat, n) {
-                chosen = Some(f);
-                break;
-            }
+        if chosen.is_none()
+            && let Some(f) = installed_font_factor_rust(plat, n)
+        {
+            chosen = Some(f);
+            break;
         }
     }
     let gen_name = generic.unwrap_or_else(|| {
@@ -396,48 +396,41 @@ fn iframe_viewport_wh<'s>(
     global: Local<'_, v8::Object>,
     el: Local<'s, v8::Object>,
 ) -> (f64, f64) {
-    if let Some(doc) = iframe_doc_impl(scope, global, el) {
-        if let Some(ifr) =
+    if let Some(doc) = iframe_doc_impl(scope, global, el)
+        && let Some(ifr) =
             get_prop(scope, doc, "_iframeEl").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        && let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(scope, ifr)
+    {
+        let nid = nid_v.int32_value(scope).unwrap_or(0);
+        v8::tc_scope!(let tc, scope);
+        let wh_opt = crate::layout_host::with_layout_host(tc, |h| h.layout_rect(nid, None))
+            .flatten()
+            .map(|r| (clean_f32_coord(r[2]), clean_f32_coord(r[3])));
+        if let Some((a2, a3)) = wh_opt
+            && a2 > 0.0
+            && a3 > 0.0
+            && let Some(cs) = call_global(tc, global, "getComputedStyle", &[ifr.into()])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
-            if let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(scope, ifr) {
-                let nid = nid_v.int32_value(scope).unwrap_or(0);
-                v8::tc_scope!(let tc, scope);
-                let wh_opt = crate::layout_host::with_layout_host(tc, |h| h.layout_rect(nid, None))
-                    .flatten()
-                    .map(|r| (clean_f32_coord(r[2]), clean_f32_coord(r[3])));
-                if let Some((a2, a3)) = wh_opt {
-                    if a2 > 0.0 && a3 > 0.0 {
-                        if let Some(cs) = call_global(tc, global, "getComputedStyle", &[ifr.into()])
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        {
-                            let px_of = |sc: &mut v8::PinScope<'_, '_>, k: &str| {
-                                let s = get_prop(sc, cs, k)
-                                    .map(|v| v.to_rust_string_lossy(sc))
-                                    .unwrap_or_default();
-                                let n = parse_js_float_prefix(&s);
-                                if n.is_finite() {
-                                    n
-                                } else {
-                                    0.0
-                                }
-                            };
-                            let w = a2
-                                - px_of(tc, "borderLeftWidth")
-                                - px_of(tc, "borderRightWidth")
-                                - px_of(tc, "paddingLeft")
-                                - px_of(tc, "paddingRight");
-                            let h = a3
-                                - px_of(tc, "borderTopWidth")
-                                - px_of(tc, "borderBottomWidth")
-                                - px_of(tc, "paddingTop")
-                                - px_of(tc, "paddingBottom");
-                            if w > 0.0 && h > 0.0 {
-                                return (w, h);
-                            }
-                        }
-                    }
-                }
+            let px_of = |sc: &mut v8::PinScope<'_, '_>, k: &str| {
+                let s = get_prop(sc, cs, k)
+                    .map(|v| v.to_rust_string_lossy(sc))
+                    .unwrap_or_default();
+                let n = parse_js_float_prefix(&s);
+                if n.is_finite() { n } else { 0.0 }
+            };
+            let w = a2
+                - px_of(tc, "borderLeftWidth")
+                - px_of(tc, "borderRightWidth")
+                - px_of(tc, "paddingLeft")
+                - px_of(tc, "paddingRight");
+            let h = a3
+                - px_of(tc, "borderTopWidth")
+                - px_of(tc, "borderBottomWidth")
+                - px_of(tc, "paddingTop")
+                - px_of(tc, "paddingBottom");
+            if w > 0.0 && h > 0.0 {
+                return (w, h);
             }
         }
     }
@@ -690,10 +683,9 @@ pub(crate) fn display_none_rust(
     let nid = nid_v.int32_value(tc).unwrap_or(0);
     if let Some(disp) = crate::layout_host::with_layout_host(tc, |h| {
         h.computed_style_prop(nid, "display|style_only")
-    }) {
-        if !disp.is_empty() {
-            return disp == "none";
-        }
+    }) && !disp.is_empty()
+    {
+        return disp == "none";
     }
     inline_style_display_is_none(tc, global, el)
 }
@@ -747,12 +739,11 @@ webidl_cb!(fn cb_offset_parent(scope, args, mut rv) {
         (!d.is_empty() || !p.is_empty()).then_some((d, p))
     };
     let self_nid = nid_v.int32_value(tc).unwrap_or(0);
-    if let Some((disp, pos)) = read_disp_pos(tc, self_nid) {
-        if disp == "none" || pos == "fixed" {
+    if let Some((disp, pos)) = read_disp_pos(tc, self_nid)
+        && (disp == "none" || pos == "fixed") {
             rv.set_null();
             return;
         }
-    }
     let mut cur =
         get_prop(tc, el, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
     while let Some(p) = cur {

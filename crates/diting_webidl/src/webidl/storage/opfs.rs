@@ -19,7 +19,7 @@ use v8::{self, Local, PropertyAttribute};
 use super::storage_api::storage_origin;
 use crate::webidl::core::convert::new_dom_exception;
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 use crate::webidl::window::tail_dom_canvas::{alloc_patch_slot, proto_of, read_patch_slot};
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -210,16 +210,16 @@ fn u8_bytes_from_v8(
     if let Some(bytes) = crate::webidl::core::v8_util::bytes_from_buffer_source(val) {
         return Some(bytes);
     }
-    if let Some(obj) = as_obj(val) {
-        if let Some(bv) = get_prop(scope, obj, "_bytes") {
-            // Blob/File `_bytes` is a direct buffer source; never recurse on
-            // arbitrary cyclic `{ _bytes: self }` objects.
-            if let Some(bytes) = crate::webidl::core::v8_util::bytes_from_buffer_source(bv) {
-                return Some(bytes);
-            }
-            if bv.is_string() {
-                return Some(bv.to_rust_string_lossy(scope).into_bytes());
-            }
+    if let Some(obj) = as_obj(val)
+        && let Some(bv) = get_prop(scope, obj, "_bytes")
+    {
+        // Blob/File `_bytes` is a direct buffer source; never recurse on
+        // arbitrary cyclic `{ _bytes: self }` objects.
+        if let Some(bytes) = crate::webidl::core::v8_util::bytes_from_buffer_source(bv) {
+            return Some(bytes);
+        }
+        if bv.is_string() {
+            return Some(bv.to_rust_string_lossy(scope).into_bytes());
         }
     }
     None
@@ -292,8 +292,8 @@ webidl_cb!(fn cb_fs_iter_next(scope, args, mut rv) {
     let idx = prop_u32(scope, this, "_idx").unwrap_or(0);
     let items = prop_arr(scope, this, "_items");
     let res = v8::Object::new(scope);
-    if let Some(arr) = items {
-        if idx < arr.length() {
+    if let Some(arr) = items
+        && idx < arr.length() {
             let next_i = v8::Integer::new_from_unsigned(scope, idx + 1);
             set_prop(scope, this, "_idx", next_i.into());
             let val = arr
@@ -305,7 +305,6 @@ webidl_cb!(fn cb_fs_iter_next(scope, args, mut rv) {
             rv_opt(&mut rv, p_resolve(scope, res.into()));
             return;
         }
-    }
     let tru = v8::Boolean::new(scope, true);
     let undef = v8::undefined(scope);
     set_prop(scope, res, "value", undef.into());
@@ -679,8 +678,8 @@ webidl_cb!(fn cb_fs_dir_method(scope, args, mut rv) {
                         let s = v.to_rust_string_lossy(scope);
                         if !s.is_empty() && s.starts_with(&prefix) {
                             let rest = &s[prefix.len()..];
-                            if !rest.is_empty() && !rest.contains('/') {
-                                if let Some(h) = mint_handle(
+                            if !rest.is_empty() && !rest.contains('/')
+                                && let Some(h) = mint_handle(
                                     scope,
                                     global,
                                     "FileSystemDirectoryHandle",
@@ -690,7 +689,6 @@ webidl_cb!(fn cb_fs_dir_method(scope, args, mut rv) {
                                 ) {
                                     entries.push((rest.to_string(), h.into()));
                                 }
-                            }
                         }
                     }
                 }
@@ -701,8 +699,8 @@ webidl_cb!(fn cb_fs_dir_method(scope, args, mut rv) {
                         let s = k.to_rust_string_lossy(scope);
                         if s.starts_with(&prefix) {
                             let rest = &s[prefix.len()..];
-                            if !rest.is_empty() && !rest.contains('/') {
-                                if let Some(h) = mint_handle(
+                            if !rest.is_empty() && !rest.contains('/')
+                                && let Some(h) = mint_handle(
                                     scope,
                                     global,
                                     "FileSystemFileHandle",
@@ -712,7 +710,6 @@ webidl_cb!(fn cb_fs_dir_method(scope, args, mut rv) {
                                 ) {
                                     entries.push((rest.to_string(), h.into()));
                                 }
-                            }
                         }
                     }
                     i += 2;
@@ -890,8 +887,8 @@ webidl_cb!(fn cb_fs_writable_method(scope, args, mut rv) -> Option<()> {
             let mut data_val = arg;
             let mut opt_pos: Option<usize> = None;
             let mut opt_size: Option<usize> = None;
-            if let Some(o) = as_obj(arg) {
-                if let Some(tv) = get_prop(scope, o, "type").filter(|v| v.is_string()) {
+            if let Some(o) = as_obj(arg)
+                && let Some(tv) = get_prop(scope, o, "type").filter(|v| v.is_string()) {
                     let ts = tv.to_rust_string_lossy(scope);
                     if matches!(ts.as_str(), "write" | "seek" | "truncate") {
                         mode = ts;
@@ -906,7 +903,6 @@ webidl_cb!(fn cb_fs_writable_method(scope, args, mut rv) -> Option<()> {
                         }
                     }
                 }
-            }
             const MAX_OPFS_FILE_BYTES: usize = 64 * 1024 * 1024;
             match mode.as_str() {
                 "seek" => {

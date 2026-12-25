@@ -6,9 +6,9 @@
 use std::time::{Duration, Instant};
 
 use diting::diting_js::runtime::{
-    EvalInput, EvalOutcome, JsRuntime, ObjectIdState, RemoteObjectInfo, BAD_CALL_ARGUMENT,
+    BAD_CALL_ARGUMENT, EvalInput, EvalOutcome, JsRuntime, ObjectIdState, RemoteObjectInfo,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use super::super::super::commands::{CallOnRequest, HandleParts, NativeInputReply, RemoteReply};
@@ -209,10 +209,10 @@ impl SessionActor {
         {
             Err(err) => Err(err),
             Ok(mut outcome) => {
-                if state == 2 {
-                    if let Some(exc) = outcome.exception.as_mut() {
-                        exc.in_promise = true;
-                    }
+                if state == 2
+                    && let Some(exc) = outcome.exception.as_mut()
+                {
+                    exc.in_promise = true;
                 }
                 finalize_outcome(js, outcome, return_by_value)
             }
@@ -445,15 +445,13 @@ impl SessionActor {
                             dead = Some(word.to_string());
                             break;
                         }
-                    } else if argument.get("value").is_none() {
-                        if let Some(text) =
+                    } else if argument.get("value").is_none()
+                        && let Some(text) =
                             argument.get("unserializableValue").and_then(Value::as_str)
-                        {
-                            if !is_valid_unserializable_value(text) {
-                                dead = Some(BAD_CALL_ARGUMENT.to_string());
-                                break;
-                            }
-                        }
+                        && !is_valid_unserializable_value(text)
+                    {
+                        dead = Some(BAD_CALL_ARGUMENT.to_string());
+                        break;
                     }
                 }
                 if let Some(dead) = dead {
@@ -641,10 +639,8 @@ fn settle_by_value(js: &mut JsRuntime, outcome: &mut EvalOutcome) -> Result<(), 
     match info.js_type.as_str() {
         "object" | "function" if info.subtype.as_deref() != Some("null") => {}
         "symbol" => {
-            if rejected {
-                if let Some(id) = &info.object_id {
-                    js.release_object(id);
-                }
+            if rejected && let Some(id) = &info.object_id {
+                js.release_object(id);
             }
             return Err("Object couldn't be returned by value".to_string());
         }

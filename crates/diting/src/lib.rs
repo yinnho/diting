@@ -19,7 +19,7 @@ pub use diting_env::{
 };
 pub use diting_js;
 pub use diting_js::{
-    whatwg_url_origin, whatwg_url_origin_str, SharedIsolateScope, SharedOriginContext,
+    SharedIsolateScope, SharedOriginContext, whatwg_url_origin, whatwg_url_origin_str,
 };
 #[cfg(feature = "screenshot")]
 pub use diting_layout;

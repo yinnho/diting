@@ -12,7 +12,7 @@ use std::sync::{LazyLock, Mutex};
 use crate::webidl::core::convert::{throw_dom_exception, throw_type_error};
 use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_core::{get_own_desc, obj_helpers};
-use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, define_accessor, make_native_fn};
 use crate::webidl::window::tail_chrome157::make_ctor;
 use crate::webidl::worker::worker_core::call_method;
 use v8::{Local, Name, PropertyAttribute};
@@ -146,16 +146,15 @@ pub(crate) fn capture_blob_csp_for_url(
         return;
     }
     let mut snap = BlobCspSnapshot::default();
-    if let Some(ops) = prop_obj(scope, global, "_OPS") {
-        if let Some(to) = prop_fn(scope, ops, "op_csp_get_serialized")
+    if let Some(ops) = prop_obj(scope, global, "_OPS")
+        && let Some(to) = prop_fn(scope, ops, "op_csp_get_serialized")
             .and_then(|f| f.call(scope, ops.into(), &[]))
             .and_then(as_obj)
-        {
-            snap.csp = truthy_str(scope, to, "csp");
-            snap.csp_ro = truthy_str(scope, to, "cspRo");
-            snap.ep = truthy_str(scope, to, "ep");
-            snap.rt = truthy_str(scope, to, "rt");
-        }
+    {
+        snap.csp = truthy_str(scope, to, "csp");
+        snap.csp_ro = truthy_str(scope, to, "cspRo");
+        snap.ep = truthy_str(scope, to, "ep");
+        snap.rt = truthy_str(scope, to, "rt");
     }
     snap.doc_url = prop_obj(scope, global, "location")
         .map(|l| truthy_str(scope, l, "href"))
@@ -250,14 +249,13 @@ fn dispatch_iframe_spv(
 }
 
 webidl_cb!(fn cb_dispatch_iframe_spv_microtask(scope, global, args) {
-    if let Some(arr) = as_arr(args.data()) {
-        if let Some(v) = idx_obj(scope, arr, 3) {
+    if let Some(arr) = as_arr(args.data())
+        && let Some(v) = idx_obj(scope, arr, 3) {
             let d0 = idx_obj(scope, arr, 0);
             let w0 = idx_obj(scope, arr, 1);
             let t0 = idx_obj(scope, arr, 2);
             dispatch_iframe_spv(scope, global, d0, w0, t0, v);
         }
-    }
 });
 
 pub(super) fn queue_iframe_spvs(
@@ -403,12 +401,11 @@ webidl_cb!(fn cb_flush_iframe_spvs(scope, global, args) -> Option<()> {
     }
     if let Some(spvs) = idx_arr(scope, pack, 3) {
         for i in 0..spvs.length() {
-            if let Some(pair) = idx_arr(scope, spvs, i) {
-                if let Some(v) = idx_obj(scope, pair, 1) {
+            if let Some(pair) = idx_arr(scope, spvs, i)
+                && let Some(v) = idx_obj(scope, pair, 1) {
                     let tgt = idx_obj(scope, pair, 0);
                     dispatch_iframe_spv(scope, global, doc, win, tgt, v);
                 }
-            }
         }
     }
 });
@@ -581,19 +578,18 @@ fn setup_iframe_csp_on_srcdoc<'s>(
                 {
                     push_inh_meta(&mp);
                 }
-            } else if src_is_top {
-                if let Some(to) = prop_fn(tc, ops, "op_csp_get_serialized")
+            } else if src_is_top
+                && let Some(to) = prop_fn(tc, ops, "op_csp_get_serialized")
                     .and_then(|f| f.call(tc, ops.into(), &[]))
                     .and_then(as_obj)
-                {
-                    join_comma(&mut csp, &truthy_str(tc, to, "csp"));
-                    join_comma(&mut csp_ro, &truthy_str(tc, to, "cspRo"));
-                    if ep.is_empty() {
-                        ep = truthy_str(tc, to, "ep");
-                    }
-                    if rt.is_empty() {
-                        rt = truthy_str(tc, to, "rt");
-                    }
+            {
+                join_comma(&mut csp, &truthy_str(tc, to, "csp"));
+                join_comma(&mut csp_ro, &truthy_str(tc, to, "cspRo"));
+                if ep.is_empty() {
+                    ep = truthy_str(tc, to, "ep");
+                }
+                if rt.is_empty() {
+                    rt = truthy_str(tc, to, "rt");
                 }
             }
         }
@@ -738,26 +734,27 @@ fn setup_iframe_csp_on_srcdoc<'s>(
             let loc_k: Local<Name> = v8_str(itc, "location").into();
             if let Some(ld) = get_own_desc(itc, &h, win, loc_k) {
                 let vk = v8_str(itc, "value");
-                if prop_bool(itc, ld, "configurable") && ld.has(itc, vk.into()) == Some(true) {
-                    if let Some(loc_obj) = prop_obj(itc, ld, "value") {
-                        let holder = v8::Array::new(itc, 1);
-                        holder.set_index(itc, 0, loc_obj.into());
-                        let gf = make_native_fn(
-                            itc,
-                            cb_iframe_loc_get,
-                            "get location",
-                            0,
-                            Some(holder.into()),
-                        );
-                        let sf = make_native_fn(
-                            itc,
-                            cb_iframe_loc_set,
-                            "set location",
-                            1,
-                            Some(holder.into()),
-                        );
-                        define_accessor(itc, &h, win, loc_k, gf, sf, true, true);
-                    }
+                if prop_bool(itc, ld, "configurable")
+                    && ld.has(itc, vk.into()) == Some(true)
+                    && let Some(loc_obj) = prop_obj(itc, ld, "value")
+                {
+                    let holder = v8::Array::new(itc, 1);
+                    holder.set_index(itc, 0, loc_obj.into());
+                    let gf = make_native_fn(
+                        itc,
+                        cb_iframe_loc_get,
+                        "get location",
+                        0,
+                        Some(holder.into()),
+                    );
+                    let sf = make_native_fn(
+                        itc,
+                        cb_iframe_loc_set,
+                        "set location",
+                        1,
+                        Some(holder.into()),
+                    );
+                    define_accessor(itc, &h, win, loc_k, gf, sf, true, true);
                 }
             }
             if !fname.is_empty() {
@@ -770,13 +767,12 @@ fn setup_iframe_csp_on_srcdoc<'s>(
                             && prop_obj(itc, d, "get")
                                 .is_some_and(|g| prop_bool(itc, g, "_ditingNamedFrame"))
                     });
-                    if can_def {
-                        if let Some(g) =
+                    if can_def
+                        && let Some(g) =
                             make_native_fn(itc, cb_named_frame_get, "", 0, Some(el.into()))
-                        {
-                            set_prop_bool(itc, g.into(), "_ditingNamedFrame", true);
-                            define_accessor(itc, &h, pwin, fk, Some(g), None, false, true);
-                        }
+                    {
+                        set_prop_bool(itc, g.into(), "_ditingNamedFrame", true);
+                        define_accessor(itc, &h, pwin, fk, Some(g), None, false, true);
                     }
                 }
             }
@@ -789,12 +785,12 @@ fn setup_iframe_csp_on_srcdoc<'s>(
     // Stamp iframe CSP metadata onto isolated TrustedTypePolicyFactory.
     {
         v8::tc_scope!(let itc, tc);
-        if let Some(ftt) = prop_obj(itc, win, "trustedTypes") {
-            if !get_prop(itc, global, "trustedTypes").is_some_and(|gtt| ftt.strict_equals(gtt)) {
-                def_hidden_rw(itc, ftt, "__diting_iframeCsp", iframe_csp.into());
-                def_hidden_rw(itc, ftt, "__diting_iframeDoc", doc.into());
-                def_hidden_rw(itc, ftt, "__diting_iframeWin", win.into());
-            }
+        if let Some(ftt) = prop_obj(itc, win, "trustedTypes")
+            && !get_prop(itc, global, "trustedTypes").is_some_and(|gtt| ftt.strict_equals(gtt))
+        {
+            def_hidden_rw(itc, ftt, "__diting_iframeCsp", iframe_csp.into());
+            def_hidden_rw(itc, ftt, "__diting_iframeDoc", doc.into());
+            def_hidden_rw(itc, ftt, "__diting_iframeWin", win.into());
         }
         if itc.has_caught() {
             itc.reset();
@@ -852,11 +848,11 @@ fn setup_iframe_csp_on_srcdoc<'s>(
         set_prop_str(tc, p, "kind", "sandbox-check");
         eval_iframe_csp_action(tc, global, ops, Some(iframe_csp), Some(doc), p.into()).blocked
     };
-    if sandbox_blocks {
-        if let Some(r) = root.filter(|r| prop_fn(tc, *r, "querySelectorAll").is_some()) {
-            for s in qsa_objs(tc, r, "script") {
-                set_prop_bool(tc, s, "_ditingIframeScriptStarted", true);
-            }
+    if sandbox_blocks
+        && let Some(r) = root.filter(|r| prop_fn(tc, *r, "querySelectorAll").is_some())
+    {
+        for s in qsa_objs(tc, r, "script") {
+            set_prop_bool(tc, s, "_ditingIframeScriptStarted", true);
         }
     }
 
@@ -901,107 +897,95 @@ fn setup_iframe_csp_on_srcdoc<'s>(
             .unwrap_or_default()
     };
 
-    if !sandbox_blocks {
-        if let Some(r) = root.filter(|r| prop_fn(tc, *r, "querySelectorAll").is_some()) {
-            for s in qsa_objs(tc, r, "script") {
-                if prop_bool(tc, s, "_ditingIframeScriptStarted") {
-                    continue;
-                }
-                let ty = elem_attr_str(tc, s, "type").trim().to_ascii_lowercase();
-                if !ty.is_empty()
-                    && !matches!(
-                        ty.as_str(),
-                        "text/javascript"
-                            | "module"
-                            | "application/javascript"
-                            | "application/ecmascript"
-                            | "importmap"
-                    )
-                {
-                    continue;
-                }
-                let raw_src_attr = [elem_attr_str(tc, s, "src"), elem_attr_str(tc, s, "href")]
-                    .into_iter()
-                    .find(|x| !x.is_empty())
-                    .unwrap_or_else(|| {
-                        let (ns, hk) = (
-                            v8_str(tc, "http://www.w3.org/1999/xlink"),
-                            v8_str(tc, "href"),
-                        );
-                        call_method(tc, s, "getAttributeNS", &[ns.into(), hk.into()])
-                            .filter(|v| v.boolean_value(tc))
-                            .and_then(|v| v.to_string(tc))
-                            .map(|v| v.to_rust_string_lossy(tc))
-                            .unwrap_or_default()
-                    });
-                let (raw_trimmed, nonce) = (raw_src_attr.trim(), nonce_of(tc, s));
-                if !raw_trimmed.is_empty() {
-                    let p = v8::Object::new(tc);
-                    set_prop_str(tc, p, "kind", "script");
-                    set_prop_str(tc, p, "targetUrl", &resolve_url_str(raw_trimmed, &base_uri));
-                    set_prop_str(tc, p, "rawSrc", &raw_src_attr);
-                    set_prop_str(tc, p, "nonce", &nonce);
-                    let integ = elem_attr_str(tc, s, "integrity");
-                    set_prop_str(tc, p, "integrity", &integ);
-                    set_prop_bool(tc, p, "isInline", false);
-                    let chk = eval_iframe_csp_action(
-                        tc,
-                        global,
-                        ops,
-                        Some(iframe_csp),
-                        Some(doc),
-                        p.into(),
-                    );
-                    push_deferred_spvs(tc, deferred_spvs, s, chk.violations);
-                    if chk.blocked {
-                        set_prop_bool(tc, s, "_ditingIframeScriptStarted", true);
-                        let el_len = deferred_errs.length();
-                        deferred_errs.set_index(tc, el_len, s.into());
-                    }
-                } else {
-                    let txt = truthy_str(tc, s, "textContent");
-                    if txt.is_empty() {
-                        continue;
-                    }
-                    let p = v8::Object::new(tc);
-                    set_prop_str(tc, p, "kind", "script");
-                    set_prop_bool(tc, p, "isInline", true);
-                    set_prop_str(tc, p, "inlineCode", &txt);
-                    set_prop_str(tc, p, "nonce", &nonce);
-                    let chk = eval_iframe_csp_action(
-                        tc,
-                        global,
-                        ops,
-                        Some(iframe_csp),
-                        Some(doc),
-                        p.into(),
-                    );
-                    push_deferred_spvs(tc, deferred_spvs, s, chk.violations);
-                    if chk.blocked {
-                        set_prop_bool(tc, s, "_ditingIframeScriptStarted", true);
-                    }
-                }
+    if !sandbox_blocks
+        && let Some(r) = root.filter(|r| prop_fn(tc, *r, "querySelectorAll").is_some())
+    {
+        for s in qsa_objs(tc, r, "script") {
+            if prop_bool(tc, s, "_ditingIframeScriptStarted") {
+                continue;
             }
-            for st in qsa_objs(tc, r, "style") {
-                let txt = truthy_str(tc, st, "textContent");
+            let ty = elem_attr_str(tc, s, "type").trim().to_ascii_lowercase();
+            if !ty.is_empty()
+                && !matches!(
+                    ty.as_str(),
+                    "text/javascript"
+                        | "module"
+                        | "application/javascript"
+                        | "application/ecmascript"
+                        | "importmap"
+                )
+            {
+                continue;
+            }
+            let raw_src_attr = [elem_attr_str(tc, s, "src"), elem_attr_str(tc, s, "href")]
+                .into_iter()
+                .find(|x| !x.is_empty())
+                .unwrap_or_else(|| {
+                    let (ns, hk) = (
+                        v8_str(tc, "http://www.w3.org/1999/xlink"),
+                        v8_str(tc, "href"),
+                    );
+                    call_method(tc, s, "getAttributeNS", &[ns.into(), hk.into()])
+                        .filter(|v| v.boolean_value(tc))
+                        .and_then(|v| v.to_string(tc))
+                        .map(|v| v.to_rust_string_lossy(tc))
+                        .unwrap_or_default()
+                });
+            let (raw_trimmed, nonce) = (raw_src_attr.trim(), nonce_of(tc, s));
+            if !raw_trimmed.is_empty() {
+                let p = v8::Object::new(tc);
+                set_prop_str(tc, p, "kind", "script");
+                set_prop_str(tc, p, "targetUrl", &resolve_url_str(raw_trimmed, &base_uri));
+                set_prop_str(tc, p, "rawSrc", &raw_src_attr);
+                set_prop_str(tc, p, "nonce", &nonce);
+                let integ = elem_attr_str(tc, s, "integrity");
+                set_prop_str(tc, p, "integrity", &integ);
+                set_prop_bool(tc, p, "isInline", false);
+                let chk =
+                    eval_iframe_csp_action(tc, global, ops, Some(iframe_csp), Some(doc), p.into());
+                push_deferred_spvs(tc, deferred_spvs, s, chk.violations);
+                if chk.blocked {
+                    set_prop_bool(tc, s, "_ditingIframeScriptStarted", true);
+                    let el_len = deferred_errs.length();
+                    deferred_errs.set_index(tc, el_len, s.into());
+                }
+            } else {
+                let txt = truthy_str(tc, s, "textContent");
                 if txt.is_empty() {
                     continue;
                 }
                 let p = v8::Object::new(tc);
-                set_prop_str(tc, p, "kind", "style");
+                set_prop_str(tc, p, "kind", "script");
                 set_prop_bool(tc, p, "isInline", true);
                 set_prop_str(tc, p, "inlineCode", &txt);
-                let st_nonce = nonce_of(tc, st);
-                set_prop_str(tc, p, "nonce", &st_nonce);
+                set_prop_str(tc, p, "nonce", &nonce);
                 let chk =
                     eval_iframe_csp_action(tc, global, ops, Some(iframe_csp), Some(doc), p.into());
-                push_deferred_spvs(tc, deferred_spvs, st, chk.violations);
+                push_deferred_spvs(tc, deferred_spvs, s, chk.violations);
                 if chk.blocked {
-                    v8::tc_scope!(let itc, tc);
-                    set_prop_str(itc, st, "textContent", "");
-                    if itc.has_caught() {
-                        itc.reset();
-                    }
+                    set_prop_bool(tc, s, "_ditingIframeScriptStarted", true);
+                }
+            }
+        }
+        for st in qsa_objs(tc, r, "style") {
+            let txt = truthy_str(tc, st, "textContent");
+            if txt.is_empty() {
+                continue;
+            }
+            let p = v8::Object::new(tc);
+            set_prop_str(tc, p, "kind", "style");
+            set_prop_bool(tc, p, "isInline", true);
+            set_prop_str(tc, p, "inlineCode", &txt);
+            let st_nonce = nonce_of(tc, st);
+            set_prop_str(tc, p, "nonce", &st_nonce);
+            let chk =
+                eval_iframe_csp_action(tc, global, ops, Some(iframe_csp), Some(doc), p.into());
+            push_deferred_spvs(tc, deferred_spvs, st, chk.violations);
+            if chk.blocked {
+                v8::tc_scope!(let itc, tc);
+                set_prop_str(itc, st, "textContent", "");
+                if itc.has_caught() {
+                    itc.reset();
                 }
             }
         }
@@ -1160,10 +1144,9 @@ pub(crate) fn append_iframe_meta_csp(
             .get_index(scope, i)
             .filter(|v| v.is_string())
             .map(|v| v.to_rust_string_lossy(scope))
+            && s == trimmed
         {
-            if s == trimmed {
-                return;
-            }
+            return;
         }
     }
     let idx = mp_arr.length();

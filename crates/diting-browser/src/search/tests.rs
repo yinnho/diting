@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use super::captcha::{captcha_backoff, captcha_suspend_duration};
 use super::dual_path::{
-    direct_skip_remaining, note_direct_outcome, DirectFailState, DIRECT_FAILS_CAP,
-    DIRECT_FAIL_THRESHOLD, DIRECT_SKIP_SECS,
+    DIRECT_FAIL_THRESHOLD, DIRECT_FAILS_CAP, DIRECT_SKIP_SECS, DirectFailState,
+    direct_skip_remaining, note_direct_outcome,
 };
 use super::merge_results_with_time;
 use super::validate::looks_like_bing_news_url;

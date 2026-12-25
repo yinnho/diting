@@ -11,9 +11,9 @@ use v8::{self, Local};
 
 use super::nav_activation::{nav_ensure_activation, nav_entry_visible};
 use super::nav_core::{
-    nav_cur_url, nav_current_entry, nav_entry_change, nav_entry_url, nav_history, nav_loc_href,
-    nav_meta_of, nav_mk_entry, nav_push_or_replace, nav_res_obj, nav_run_clean,
-    nav_schedule_async_traverse, NavDestInfo,
+    NavDestInfo, nav_cur_url, nav_current_entry, nav_entry_change, nav_entry_url, nav_history,
+    nav_loc_href, nav_meta_of, nav_mk_entry, nav_push_or_replace, nav_res_obj, nav_run_clean,
+    nav_schedule_async_traverse,
 };
 use crate::webidl::core::convert::{throw_dom_exception, throw_type_error};
 use crate::webidl::dom::dom_wrap_sel::{def_acc_data, mk_fn};
@@ -157,13 +157,12 @@ webidl_cb!(fn cb_nav_on_set(scope, args) -> Option<()> {
 
 webidl_cb!(pub(crate) fn cb_nav_entries(scope, args, mut rv) -> Option<()> {
     // Special case: used as deferred Promise executor when data is an Array starting with 7!
-    if let Some(cap) = as_arr(args.data()) {
-        if idx_i32(scope, cap, 0) == Some(7) {
+    if let Some(cap) = as_arr(args.data())
+        && idx_i32(scope, cap, 0) == Some(7) {
             cap.set_index(scope, 1, args.get(0));
             cap.set_index(scope, 2, args.get(1));
             return None;
         }
-    }
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     let state = read_arr(scope, global, slot)?;
@@ -316,8 +315,8 @@ webidl_cb!(fn cb_nav_reload(scope, args, mut rv) -> Option<()> {
         opts,
         dest_info,
         |sc, intercepted| {
-            if !opt_state.is_undefined() {
-                if let Some(h) = nav_history(sc, global) {
+            if !opt_state.is_undefined()
+                && let Some(h) = nav_history(sc, global) {
                     let idx = prop_u32(sc, h, "index").unwrap_or(0);
                     if let Some(cur) = prop_arr(sc, h, "stack")
                         .and_then(|s| s.get_index(sc, idx))
@@ -327,12 +326,10 @@ webidl_cb!(fn cb_nav_reload(scope, args, mut rv) -> Option<()> {
                         set_prop(sc, m, "state", opt_state);
                     }
                 }
-            }
-            if !intercepted {
-                if let Some(loc) = prop_obj(sc, global, "location") {
+            if !intercepted
+                && let Some(loc) = prop_obj(sc, global, "location") {
                     let _ = call_method(sc, loc, "reload", &[]);
                 }
-            }
         },
     ) {
         rv.set(nav_res_obj(scope, res).into());
@@ -401,10 +398,8 @@ fn nav_traverse<'s>(
                 let delta = v8::Integer::new(sc, idx - cur_idx);
                 let _ = go.call(sc, hist, &[delta.into()]);
             }
-            if !cross {
-                if let Some(nav) = idx_obj(sc, state, 3) {
-                    nav_entry_change(sc, global, nav, Some("traverse"), from);
-                }
+            if !cross && let Some(nav) = idx_obj(sc, state, 3) {
+                nav_entry_change(sc, global, nav, Some("traverse"), from);
             }
         },
     )?;
@@ -554,8 +549,8 @@ webidl_cb!(fn cb_nav_hist_wrap(scope, args, mut rv) -> Option<()> {
     let nl = idx_i32(scope, state, 4).unwrap_or(0);
     let nel = idx_i32(scope, state, 5).unwrap_or(0);
     let is_frame_recv = crate::webidl::iframe::iframe_nav::frame_hist_state(scope, args.this()).is_some();
-    if !is_frame_recv && nl != 0 {
-        if let Some(nav) = idx_obj(scope, state, 3) {
+    if !is_frame_recv && nl != 0
+        && let Some(nav) = idx_obj(scope, state, 3) {
             let allowed = super::nav_core::dispatch_history_navigate_event(
                 scope,
                 global,
@@ -568,7 +563,6 @@ webidl_cb!(fn cb_nav_hist_wrap(scope, args, mut rv) -> Option<()> {
                 return None;
             }
         }
-    }
     if !is_frame_recv {
         let _ = nav_ensure_activation(scope, global, slot, state);
     }
@@ -580,8 +574,8 @@ webidl_cb!(fn cb_nav_hist_wrap(scope, args, mut rv) -> Option<()> {
     let orig_idx = if is_replace { 8 } else { 7 };
     let orig = idx_fn(scope, state, orig_idx)?;
     let r = crate::webidl::finalize::finalize_ladders::call_forwarded(scope, orig, args.this().into(), &args)?;
-    if let Some(from_entry) = from {
-        if let Some(nav) = idx_obj(scope, state, 3) {
+    if let Some(from_entry) = from
+        && let Some(nav) = idx_obj(scope, state, 3) {
             nav_entry_change(
                 scope,
                 global,
@@ -590,7 +584,6 @@ webidl_cb!(fn cb_nav_hist_wrap(scope, args, mut rv) -> Option<()> {
                 from_entry,
             );
         }
-    }
     rv.set(r);
 });
 

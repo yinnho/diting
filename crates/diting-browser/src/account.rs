@@ -91,16 +91,15 @@ impl LiveJarCache {
             *ts = tick;
             return existing.clone();
         }
-        if self.entries.len() >= max {
-            if let Some(victim) = self
+        if self.entries.len() >= max
+            && let Some(victim) = self
                 .entries
                 .iter()
                 .filter(|(_, (j, _))| Arc::strong_count(j) == 1)
                 .min_by_key(|(_, (_, ts))| *ts)
                 .map(|(k, _)| k.clone())
-            {
-                self.entries.remove(&victim);
-            }
+        {
+            self.entries.remove(&victim);
         }
         self.entries.insert(key, (jar.clone(), tick));
         jar
@@ -127,10 +126,10 @@ pub fn jar_for(owner: &str, name: &str) -> Arc<CookieJar> {
         return jar;
     }
     let jar = Arc::new(CookieJar::new());
-    if let Some((text, _)) = crate::store::load_account(owner, name) {
-        if let Ok(record) = serde_json::from_str::<serde_json::Value>(&text) {
-            seed_jar_from_record(&jar, &record);
-        }
+    if let Some((text, _)) = crate::store::load_account(owner, name)
+        && let Ok(record) = serde_json::from_str::<serde_json::Value>(&text)
+    {
+        seed_jar_from_record(&jar, &record);
     }
     LIVE_JARS
         .lock()
@@ -152,14 +151,12 @@ fn seed_jar_from_record(jar: &CookieJar, record: &serde_json::Value) {
         })
         .unwrap_or_default();
     seed_jar(jar, &cookies);
-    if let Some(raw_v2) = record.get("cookies_v2") {
-        if let Ok(v2) =
+    if let Some(raw_v2) = record.get("cookies_v2")
+        && let Ok(v2) =
             serde_json::from_value::<Vec<diting::diting_net::cookies::CookieInfo>>(raw_v2.clone())
-        {
-            if !v2.is_empty() {
-                jar.set_cookies_from_cdp_checked(v2);
-            }
-        }
+        && !v2.is_empty()
+    {
+        jar.set_cookies_from_cdp_checked(v2);
     }
 }
 
@@ -566,14 +563,12 @@ pub fn persona_for(owner: &str, name: &str, ua_hint: Option<&str>) -> Persona {
     // Fast path: a stored coherent persona needs no write at all — every
     // session create runs this, and an unconditional RMW would take the
     // store lock each time for nothing.
-    if let Some((text, _)) = load(owner, name) {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-            if let Some(p) = read_persona(&v) {
-                if coerce_ua_to_tls(&p.user_agent) == p.user_agent {
-                    return p;
-                }
-            }
-        }
+    if let Some((text, _)) = load(owner, name)
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
+        && let Some(p) = read_persona(&v)
+        && coerce_ua_to_tls(&p.user_agent) == p.user_agent
+    {
+        return p;
     }
     // Teach/normalize through the atomic field mutation: load→decide→save
     // under one store lock, so the per-command cookie write-back
@@ -1011,33 +1006,33 @@ pub async fn login(
         let expires_in_secs = crate::session::SESSIONS.lock().await.expires_in_secs(&sid);
 
         let mut logged_in = None;
-        if let Some(pred) = predicate {
-            if needs.is_empty() {
-                let timeout = timeout_ms.clamp(1_000, 120_000);
-                let pred = pred.to_string();
-                if let Ok(payload) =
-                    crate::session::wait_cooperative(&sid, None, Some(pred), timeout).await
+        if let Some(pred) = predicate
+            && needs.is_empty()
+        {
+            let timeout = timeout_ms.clamp(1_000, 120_000);
+            let pred = pred.to_string();
+            if let Ok(payload) =
+                crate::session::wait_cooperative(&sid, None, Some(pred), timeout).await
+            {
+                let elapsed_ms = serde_json::from_str::<serde_json::Value>(&payload)
+                    .ok()
+                    .and_then(|v| v["elapsed_ms"].as_u64())
+                    .unwrap_or(0);
+                let success_url = match crate::session::send_command(&sid, |reply| {
+                    crate::session::SessionCommand::Url { reply }
+                })
+                .await
                 {
-                    let elapsed_ms = serde_json::from_str::<serde_json::Value>(&payload)
-                        .ok()
-                        .and_then(|v| v["elapsed_ms"].as_u64())
-                        .unwrap_or(0);
-                    let success_url = match crate::session::send_command(&sid, |reply| {
-                        crate::session::SessionCommand::Url { reply }
-                    })
-                    .await
-                    {
-                        Ok(u) => u,
-                        Err(e) => {
-                            crate::session::SESSIONS.lock().await.close(&sid);
-                            return Err(e.to_string());
-                        }
-                    };
-                    crate::session::SESSIONS.lock().await.close(&sid);
-                    logged_in = Some((success_url, elapsed_ms));
-                }
-                // Wait Err (timeout): fall through with the session open.
+                    Ok(u) => u,
+                    Err(e) => {
+                        crate::session::SESSIONS.lock().await.close(&sid);
+                        return Err(e.to_string());
+                    }
+                };
+                crate::session::SESSIONS.lock().await.close(&sid);
+                logged_in = Some((success_url, elapsed_ms));
             }
+            // Wait Err (timeout): fall through with the session open.
         }
 
         match logged_in {

@@ -501,11 +501,7 @@ pub(crate) fn wrap_int(n: f64, bits: u32, signed: bool) -> f64 {
     }
     let m = (1u64 << bits) as f64;
     let t = ((n.trunc() % m) + m) % m;
-    if signed && t >= m / 2.0 {
-        t - m
-    } else {
-        t
-    }
+    if signed && t >= m / 2.0 { t - m } else { t }
 }
 
 fn num_or_throw(scope: &mut v8::PinScope<'_, '_>, v: Local<v8::Value>, pre: &str) -> Option<f64> {
@@ -548,10 +544,10 @@ pub(crate) fn conv_window<'s>(
     }
     if let Some(o) = as_obj(v) {
         let wk = istr(scope, b"window");
-        if let Some(w) = o.get(scope, wk.into()) {
-            if w.strict_equals(v) {
-                return Some(v);
-            }
+        if let Some(w) = o.get(scope, wk.into())
+            && w.strict_equals(v)
+        {
+            return Some(v);
         }
     }
     fail(scope, "Failed to convert value to 'Window'.", Some(pre));

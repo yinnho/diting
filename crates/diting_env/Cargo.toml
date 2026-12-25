@@ -2,7 +2,7 @@
 name = "diting_env"
 version.workspace = true
 rust-version.workspace = true
-edition = "2021"
+edition.workspace = true
 description = "Diting engine leaf: DITING_* runtime knobs and the claimed Chrome target (chrome-target.toml)."
 license = "Apache-2.0"
 repository = "https://github.com/yinnho/diting"

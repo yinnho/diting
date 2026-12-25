@@ -6,11 +6,11 @@ use v8::{self, Local};
 
 use crate::layout_host::RegisteredPropReply;
 use crate::webidl::core::v8_util::{
-    as_fn, as_obj, object_create, priv_set, prop_fn, prop_obj, set_prop_str, PRIV_TOM_STATE,
+    PRIV_TOM_STATE, as_fn, as_obj, object_create, priv_set, prop_fn, prop_obj, set_prop_str,
 };
 use crate::webidl::dom::event_hooks::is_instance_of_ctor;
 use crate::webidl::fetch::blob_form::{call_method, get_prop, v8_str};
-use diting_css::props_syntax::{parse_single_ident, parse_syntax, Alt};
+use diting_css::props_syntax::{Alt, parse_single_ident, parse_syntax};
 
 /// Create a `CSSStyleValue` (or subclass: `CSSUnparsedValue`, `CSSImageValue`,
 /// `CSSTransformValue`) backed by the real global prototype and `PRIV_TOM_STATE`
@@ -294,10 +294,10 @@ fn reify_typed_atom<'s>(
             new_unit_val(scope, global, num, unit)
         }
         "length-percentage" => {
-            if let Some((num, unit)) = parse_css_unit_val(t) {
-                if unit_matches_type("length-percentage", unit) {
-                    return new_unit_val(scope, global, num, unit);
-                }
+            if let Some((num, unit)) = parse_css_unit_val(t)
+                && unit_matches_type("length-percentage", unit)
+            {
+                return new_unit_val(scope, global, num, unit);
             }
             if t.len() >= 6 && t.as_bytes()[..5].eq_ignore_ascii_case(b"calc(") && t.ends_with(')')
             {
@@ -486,12 +486,11 @@ pub(crate) fn reify_prop_values<'s>(
             }
         })
         .flatten();
-        if let Some(syn) = reg_syntax {
-            if let Some(Some(alts)) = parse_syntax(&syn) {
-                if let Some(vals) = reify_custom_computed_with_alts(scope, global, &alts, &raw) {
-                    return vals;
-                }
-            }
+        if let Some(syn) = reg_syntax
+            && let Some(Some(alts)) = parse_syntax(&syn)
+            && let Some(vals) = reify_custom_computed_with_alts(scope, global, &alts, &raw)
+        {
+            return vals;
         }
         return mk_style_value(scope, global, "CSSUnparsedValue", &raw)
             .into_iter()
@@ -505,10 +504,10 @@ pub(crate) fn reify_prop_values<'s>(
             if let Some(uv) = new_unit_val(scope, global, num, unit) {
                 return vec![uv];
             }
-        } else if is_css_keyword(trimmed) {
-            if let Some(kv) = new_keyword_val(scope, global, trimmed) {
-                return vec![kv];
-            }
+        } else if is_css_keyword(trimmed)
+            && let Some(kv) = new_keyword_val(scope, global, trimmed)
+        {
+            return vec![kv];
         }
     }
     mk_style_value(scope, global, "CSSStyleValue", &raw)
@@ -522,10 +521,10 @@ pub(crate) fn array_to_iterator<'s>(
     arr: Local<'s, v8::Array>,
 ) -> Local<'s, v8::Value> {
     let iter_sym = v8::Symbol::get_iterator(scope);
-    if let Some(iter_fn) = arr.get(scope, iter_sym.into()).and_then(as_fn) {
-        if let Some(it) = iter_fn.call(scope, arr.into(), &[]) {
-            return it;
-        }
+    if let Some(iter_fn) = arr.get(scope, iter_sym.into()).and_then(as_fn)
+        && let Some(it) = iter_fn.call(scope, arr.into(), &[])
+    {
+        return it;
     }
     arr.into()
 }

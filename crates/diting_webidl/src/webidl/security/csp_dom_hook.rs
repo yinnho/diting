@@ -20,16 +20,16 @@ use std::cell::Cell;
 
 use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_core::{get_own_desc, obj_helpers};
-use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, define_accessor, make_native_fn};
 use crate::webidl::security::csp_report::set_priv;
 use crate::webidl::worker::worker_core::call_method;
 use v8::{Local, Name};
 
 use super::fetch_hook::{
-    call_orig_fetch_simple, cb_op_fetch_url_sync_wrap, cb_scan_prefetch_subtree, def_hidden_ro,
-    elem_attr_str, elem_has_attr, elem_tag_lower, is_http_url, mk_rt_fn, nonce_of, op_check_el,
-    parse_reporting_endpoints, post_json_report, qsa_objs, resolve_url_str, truthy_str,
-    val_or_empty_str, SimpleFetchReq,
+    SimpleFetchReq, call_orig_fetch_simple, cb_op_fetch_url_sync_wrap, cb_scan_prefetch_subtree,
+    def_hidden_ro, elem_attr_str, elem_has_attr, elem_tag_lower, is_http_url, mk_rt_fn, nonce_of,
+    op_check_el, parse_reporting_endpoints, post_json_report, qsa_objs, resolve_url_str,
+    truthy_str, val_or_empty_str,
 };
 
 const PRIV_DOM_HOOK_STATE: &str = "diting:extra_csp_dom_state";
@@ -147,9 +147,8 @@ webidl_cb!(fn cb_element_sheet_wrap(scope, global, args, mut rv) -> Option<()> {
     if let Some(el) = as_obj(args.get(0)) {
         if !prop_bool(scope, el, "_ditingStyleCspChecked")
             && truthy_str(scope, el, "tagName").eq_ignore_ascii_case("style")
-        {
-            if let Some(ops) = prop_obj(scope, global, "_OPS") {
-                if has_doc_csp(scope, ops) {
+            && let Some(ops) = prop_obj(scope, global, "_OPS")
+                && has_doc_csp(scope, ops) {
                     let nonce_s = prop_str(scope, el, "nonce")
                         .filter(|s| !s.is_empty())
                         .unwrap_or_default();
@@ -166,8 +165,6 @@ webidl_cb!(fn cb_element_sheet_wrap(scope, global, args, mut rv) -> Option<()> {
                     );
                     flush_csp_for_el(scope, global, &[]);
                 }
-            }
-        }
         if prop_bool(scope, el, "_ditingCspBlockedStyle") {
             rv.set_null();
             return None;
@@ -197,25 +194,22 @@ webidl_cb!(fn cb_allows_inline_wrap(scope, global, args, mut rv) -> Option<()> {
     };
     let src_str = val_or_empty_str(scope, source_v);
 
-    if kind_s == "style" {
-        if let Some(swept) = idx_map(scope, state, IDX_SWEPT_STYLE_RESULTS) {
+    if kind_s == "style"
+        && let Some(swept) = idx_map(scope, state, IDX_SWEPT_STYLE_RESULTS) {
             let sk = v8_str(scope, &src_str);
             if let Some(q) = swept.get(scope, sk.into()).and_then(as_arr).filter(|a| a.length() > 0)
-            {
-                if let Some(prev_ok) = call_method(scope, q.into(), "shift", &[]) {
+                && let Some(prev_ok) = call_method(scope, q.into(), "shift", &[]) {
                     if q.length() == 0 {
                         let _ = swept.delete(scope, sk.into());
                     }
                     rv.set(prev_ok);
                     return None;
                 }
-            }
         }
-    }
 
     let mut matched: Option<Local<v8::Object>> = None;
-    if kind_s == "style" || kind_s == "script" {
-        if let Some(doc) = prop_obj(scope, global, "document") {
+    if (kind_s == "style" || kind_s == "script")
+        && let Some(doc) = prop_obj(scope, global, "document") {
             v8::tc_scope!(let tc, scope);
             let flag = if kind_s == "style" {
                 "_ditingStyleCspChecked"
@@ -268,7 +262,6 @@ webidl_cb!(fn cb_allows_inline_wrap(scope, global, args, mut rv) -> Option<()> {
             }
             crate::webidl::core::v8_util::tc_reset_safe!(tc);
         }
-    }
 
     let eff_kind = if kind_s == "script"
         && matched.is_some_and(|m| prop_bool(scope, m, "_ditingNonParserScript"))
@@ -288,8 +281,8 @@ webidl_cb!(fn cb_allows_inline_wrap(scope, global, args, mut rv) -> Option<()> {
             set_prop_bool(tc, m, "_ditingCspBlockedStyle", true);
         }
         priv_set(tc, global, b"diting#g:nextSpvTarget", m.into());
-        if kind_s == "style" {
-            if let Some(loc_v) =
+        if kind_s == "style"
+            && let Some(loc_v) =
                 priv_get_obj(tc, global, b"diting#g:parserStylePos")
                     .and_then(|pm| {
                 let nid = crate::dom_wrapper::dom_node_nid(tc, m).filter(|&n| n != 0)?;
@@ -298,7 +291,6 @@ webidl_cb!(fn cb_allows_inline_wrap(scope, global, args, mut rv) -> Option<()> {
             }) {
                 priv_set(tc, global, b"diting#g:nextSpvLoc", loc_v);
             }
-        }
         crate::webidl::core::v8_util::tc_reset_safe!(tc);
     }
     rv.set(ok_val);
@@ -313,11 +305,9 @@ webidl_cb!(fn cb_allows_url_wrap(scope, args, mut rv) -> Option<()> {
     if kind_v.is_string()
         && kind_v.to_rust_string_lossy(scope) == "style"
         && url_v.boolean_value(scope)
-    {
-        if let (Some(set), Some(us)) = (idx_set(scope, cfg, 2), url_v.to_string(scope)) {
+        && let (Some(set), Some(us)) = (idx_set(scope, cfg, 2), url_v.to_string(scope)) {
             let _ = set.add(scope, us.into());
         }
-    }
     rv_opt(&mut rv, orig.call(scope, ops.into(), &[kind_v, url_v, extra_v]));
 });
 
@@ -423,8 +413,7 @@ webidl_cb!(fn cb_set_attribute_wrap(scope, global, args, mut rv) -> Option<()> {
                 .and_then(as_obj)
                 .or_else(|| prop_obj(scope, this, "ownerDocument"))
                 .filter(|d| prop_obj(scope, *d, "_iframeEl").is_some())
-            {
-                if let Some(val_v8) = args.get(1).to_string(scope) {
+                && let Some(val_v8) = args.get(1).to_string(scope) {
                     let val_s = val_v8.to_rust_string_lossy(scope);
                     let _ = crate::webidl::security::csp_report::check_iframe_script_attr_csp(
                         scope,
@@ -434,9 +423,8 @@ webidl_cb!(fn cb_set_attribute_wrap(scope, global, args, mut rv) -> Option<()> {
                         &val_s,
                     );
                 }
-            }
-        } else if let Some(ops) = idx_obj(scope, state, IDX_OPS) {
-            if has_doc_csp(scope, ops) {
+        } else if let Some(ops) = idx_obj(scope, state, IDX_OPS)
+            && has_doc_csp(scope, ops) {
                 let Some(val_v8) = args.get(1).to_string(scope) else {
                     priv_set(scope, global, b"diting#g:nextSpvTarget", prev_tgt);
                     return None;
@@ -457,15 +445,13 @@ webidl_cb!(fn cb_set_attribute_wrap(scope, global, args, mut rv) -> Option<()> {
                 } else {
                     true
                 };
-                if !ok {
-                    if let Some(m) = idx_map(tc, state, IDX_CHECKED_HANDLER_SAMPLES) {
+                if !ok
+                    && let Some(m) = idx_map(tc, state, IDX_CHECKED_HANDLER_SAMPLES) {
                         let fv = v8::Boolean::new(tc, false);
                         let _ = m.set(tc, val_v8.into(), fv.into());
                     }
-                }
                 crate::webidl::core::v8_util::tc_reset_safe!(tc);
             }
-        }
     }
 
     let _sg = is_style.then(|| {
@@ -530,41 +516,39 @@ fn check_style_attr_on_el(
         return;
     }
     if from_parser {
-        if let Some(ps) = priv_get_obj(scope, global, b"diting#g:parserStyledNids") {
-            if let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(scope, el) {
-                if !set_contains_val(scope, ps, nid_v) {
-                    return;
-                }
-            }
+        if let Some(ps) = priv_get_obj(scope, global, b"diting#g:parserStyledNids")
+            && let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(scope, el)
+            && !set_contains_val(scope, ps, nid_v)
+        {
+            return;
         }
-        if let Some(doc) = prop_obj(scope, global, "document") {
-            if prop_obj(scope, doc, "documentElement").is_some_and(|de| de.strict_equals(el.into()))
-            {
-                let mut mc = String::new();
-                for m in qsa_objs(scope, doc, "meta[http-equiv]") {
-                    if elem_attr_str(scope, m, "http-equiv")
-                        .trim()
-                        .eq_ignore_ascii_case("content-security-policy")
-                    {
-                        let c = elem_attr_str(scope, m, "content");
-                        let ct = c.trim();
-                        if !ct.is_empty() {
-                            if !mc.is_empty() {
-                                mc.push_str(", ");
-                            }
-                            mc.push_str(ct);
+        if let Some(doc) = prop_obj(scope, global, "document")
+            && prop_obj(scope, doc, "documentElement").is_some_and(|de| de.strict_equals(el.into()))
+        {
+            let mut mc = String::new();
+            for m in qsa_objs(scope, doc, "meta[http-equiv]") {
+                if elem_attr_str(scope, m, "http-equiv")
+                    .trim()
+                    .eq_ignore_ascii_case("content-security-policy")
+                {
+                    let c = elem_attr_str(scope, m, "content");
+                    let ct = c.trim();
+                    if !ct.is_empty() {
+                        if !mc.is_empty() {
+                            mc.push_str(", ");
                         }
+                        mc.push_str(ct);
                     }
                 }
-                let ser_csp = prop_fn(scope, ops, "op_csp_get_serialized")
-                    .and_then(|f| f.call(scope, ops.into(), &[]))
-                    .and_then(as_obj)
-                    .map(|obj| truthy_str(scope, obj, "csp").trim().to_string())
-                    .unwrap_or_default();
-                if !mc.is_empty() && ser_csp == mc {
-                    set_prop_bool(scope, el, "_ditingStyleAttrChecked", true);
-                    return;
-                }
+            }
+            let ser_csp = prop_fn(scope, ops, "op_csp_get_serialized")
+                .and_then(|f| f.call(scope, ops.into(), &[]))
+                .and_then(as_obj)
+                .map(|obj| truthy_str(scope, obj, "csp").trim().to_string())
+                .unwrap_or_default();
+            if !mc.is_empty() && ser_csp == mc {
+                set_prop_bool(scope, el, "_ditingStyleAttrChecked", true);
+                return;
             }
         }
     }
@@ -594,13 +578,11 @@ fn check_style_attr_on_el(
     }
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     priv_set(scope, global, b"diting#g:nextSpvTarget", undef);
-    if !ok {
-        if let Some(orig_sa) = idx_fn(scope, state, IDX_ORIG_SET_ATTR) {
-            v8::tc_scope!(let tc, scope);
-            let (sk, emp) = (v8_str(tc, "style"), v8_str(tc, ""));
-            let _ = orig_sa.call(tc, el.into(), &[sk.into(), emp.into()]);
-            crate::webidl::core::v8_util::tc_reset_safe!(tc);
-        }
+    if !ok && let Some(orig_sa) = idx_fn(scope, state, IDX_ORIG_SET_ATTR) {
+        v8::tc_scope!(let tc, scope);
+        let (sk, emp) = (v8_str(tc, "style"), v8_str(tc, ""));
+        let _ = orig_sa.call(tc, el.into(), &[sk.into(), emp.into()]);
+        crate::webidl::core::v8_util::tc_reset_safe!(tc);
     }
 }
 
@@ -621,10 +603,9 @@ fn check_object_redirect_hops(
                 .filter(|v| v.is_string())
                 .map(|v| v.to_rust_string_lossy(scope))
                 .filter(|s| !s.is_empty() && s != abs_url)
+                && !hops.contains(&s)
             {
-                if !hops.contains(&s) {
-                    hops.push(s);
-                }
+                hops.push(s);
             }
         }
     }
@@ -692,10 +673,8 @@ pub(crate) fn check_object_or_embed_fetch_response(
         flush_csp_for_el(tc, global, &[el.into()]);
         crate::webidl::core::v8_util::tc_reset_safe!(tc);
     }
-    if allowed {
-        if let Some(p) = parsed {
-            allowed = check_object_redirect_hops(scope, global, ops, el, abs_url, p);
-        }
+    if allowed && let Some(p) = parsed {
+        allowed = check_object_redirect_hops(scope, global, ops, el, abs_url, p);
     }
     allowed
 }
@@ -784,12 +763,12 @@ fn check_object_or_embed_el(
     cfg.set_index(scope, 0, ops.into());
     cfg.set_index(scope, 1, el.into());
     cfg.set_index(scope, 2, uv.into());
-    if let Some(then_cb) = mk_rt_fn(scope, cb_obj_redirect_then, cfg.into(), 1) {
-        if let Some(p2) = call_method(scope, p, "then", &[then_cb.into()]).and_then(as_obj) {
-            let undef: Local<v8::Value> = v8::undefined(scope).into();
-            if let Some(noop) = mk_rt_fn(scope, cb_noop, undef, 0) {
-                let _ = call_method(scope, p2, "catch", &[noop.into()]);
-            }
+    if let Some(then_cb) = mk_rt_fn(scope, cb_obj_redirect_then, cfg.into(), 1)
+        && let Some(p2) = call_method(scope, p, "then", &[then_cb.into()]).and_then(as_obj)
+    {
+        let undef: Local<v8::Value> = v8::undefined(scope).into();
+        if let Some(noop) = mk_rt_fn(scope, cb_noop, undef, 0) {
+            let _ = call_method(scope, p2, "catch", &[noop.into()]);
         }
     }
 }
@@ -1155,38 +1134,36 @@ pub(super) fn install_extra_csp_dom_hooks<'s>(
         );
         if let Some(h) = obj_helpers(scope, global) {
             let ct_name: Local<Name> = v8_str(scope, "cssText").into();
-            if let Some(desc) = get_own_desc(scope, &h, css_proto, ct_name) {
-                if let Some(orig_set) = prop_fn(scope, desc, "set") {
-                    if let Some(new_set) = make_native_fn(
-                        scope,
-                        cb_cssom_css_text_set,
-                        "set cssText",
-                        1,
-                        Some(orig_set.into()),
-                    ) {
-                        let orig_get = prop_fn(scope, desc, "get");
-                        let enum_b = prop_bool(scope, desc, "enumerable");
-                        let conf_b = prop_bool(scope, desc, "configurable");
-                        define_accessor(
-                            scope,
-                            &h,
-                            css_proto,
-                            ct_name,
-                            orig_get,
-                            Some(new_set),
-                            enum_b,
-                            conf_b,
-                        );
-                    }
-                }
+            if let Some(desc) = get_own_desc(scope, &h, css_proto, ct_name)
+                && let Some(orig_set) = prop_fn(scope, desc, "set")
+                && let Some(new_set) = make_native_fn(
+                    scope,
+                    cb_cssom_css_text_set,
+                    "set cssText",
+                    1,
+                    Some(orig_set.into()),
+                )
+            {
+                let orig_get = prop_fn(scope, desc, "get");
+                let enum_b = prop_bool(scope, desc, "enumerable");
+                let conf_b = prop_bool(scope, desc, "configurable");
+                define_accessor(
+                    scope,
+                    &h,
+                    css_proto,
+                    ct_name,
+                    orig_get,
+                    Some(new_set),
+                    enum_b,
+                    conf_b,
+                );
             }
         }
         for m in ["setProperty", "removeProperty"] {
-            if let Some(om) = prop_fn(scope, css_proto, m) {
-                if let Some(wm) = make_native_fn(scope, cb_cssom_method_wrap, m, 0, Some(om.into()))
-                {
-                    set_prop(scope, css_proto, m, wm.into());
-                }
+            if let Some(om) = prop_fn(scope, css_proto, m)
+                && let Some(wm) = make_native_fn(scope, cb_cssom_method_wrap, m, 0, Some(om.into()))
+            {
+                set_prop(scope, css_proto, m, wm.into());
             }
         }
     }
@@ -1210,38 +1187,35 @@ pub(super) fn install_extra_csp_dom_hooks<'s>(
     }
     if let Some(el_proto) =
         prop_obj(scope, global, "Element").and_then(|c| prop_obj(scope, c, "prototype"))
+        && let Some(orig) = prop_fn(scope, el_proto, "setAttribute")
     {
-        if let Some(orig) = prop_fn(scope, el_proto, "setAttribute") {
-            state.set_index(scope, IDX_ORIG_SET_ATTR, orig.into());
-            if !prop_bool(scope, orig.into(), "__ditingCspWrapped") {
-                wrap_obj_fn(
-                    scope,
-                    el_proto,
-                    "setAttribute",
-                    "__ditingCspWrapped",
-                    cb_set_attribute_wrap,
-                    2,
-                    state.into(),
-                );
-            }
+        state.set_index(scope, IDX_ORIG_SET_ATTR, orig.into());
+        if !prop_bool(scope, orig.into(), "__ditingCspWrapped") {
+            wrap_obj_fn(
+                scope,
+                el_proto,
+                "setAttribute",
+                "__ditingCspWrapped",
+                cb_set_attribute_wrap,
+                2,
+                state.into(),
+            );
         }
     }
     if let Some(node_proto) =
         prop_obj(scope, global, "Node").and_then(|c| prop_obj(scope, c, "prototype"))
-    {
-        if let Some(orig) = prop_fn(scope, node_proto, "cloneNode")
+        && let Some(orig) = prop_fn(scope, node_proto, "cloneNode")
             .filter(|f| !prop_bool(scope, (*f).into(), "__ditingCspCloneWrapped"))
-        {
-            wrap_obj_fn(
-                scope,
-                node_proto,
-                "cloneNode",
-                "__ditingCspCloneWrapped",
-                cb_clone_node_wrap,
-                1,
-                orig.into(),
-            );
-        }
+    {
+        wrap_obj_fn(
+            scope,
+            node_proto,
+            "cloneNode",
+            "__ditingCspCloneWrapped",
+            cb_clone_node_wrap,
+            1,
+            orig.into(),
+        );
     }
 
     if let Some(f) = make_native_fn(
@@ -1294,19 +1268,18 @@ pub(super) fn install_extra_csp_dom_hooks<'s>(
     }
     if let Some(doc) = prop_obj(scope, global, "document")
         .filter(|d| prop_fn(scope, *d, "addEventListener").is_some())
+        && let Some(dcl_cb) = mk_rt_fn(scope, cb_dcl_sweep, state.into(), 0)
     {
-        if let Some(dcl_cb) = mk_rt_fn(scope, cb_dcl_sweep, state.into(), 0) {
-            let opts = v8::Object::new(scope);
-            set_prop_bool(scope, opts, "capture", true);
-            set_prop_bool(scope, opts, "once", true);
-            let ev_name = v8_str(scope, "DOMContentLoaded");
-            let _ = call_method(
-                scope,
-                doc,
-                "addEventListener",
-                &[ev_name.into(), dcl_cb.into(), opts.into()],
-            );
-        }
+        let opts = v8::Object::new(scope);
+        set_prop_bool(scope, opts, "capture", true);
+        set_prop_bool(scope, opts, "once", true);
+        let ev_name = v8_str(scope, "DOMContentLoaded");
+        let _ = call_method(
+            scope,
+            doc,
+            "addEventListener",
+            &[ev_name.into(), dcl_cb.into(), opts.into()],
+        );
     }
 }
 
@@ -1380,48 +1353,49 @@ pub(super) fn send_iframe_net_report(
         truthy_str(tc, v, "reportTo"),
         ic.map(|c| truthy_str(tc, c, "ep")).unwrap_or_default(),
     );
-    if !report_to.is_empty() && !ic_ep.is_empty() {
-        if let Some(ep_url) = parse_reporting_endpoints(&ic_ep, &base).get(&report_to) {
-            let ua = prop_obj(tc, global, "navigator")
-                .map(|n| truthy_str(tc, n, "userAgent"))
-                .unwrap_or_default();
-            let doc_uri = truthy_str(tc, v, "documentURI");
-            let body = v8::Object::new(tc);
-            copy_str_fields(
-                tc,
-                v,
-                body,
-                &[
-                    ("documentURL", "documentURI"),
-                    ("referrer", "referrer"),
-                    ("blockedURL", "blockedURI"),
-                    ("effectiveDirective", "effectiveDirective"),
-                    ("originalPolicy", "originalPolicy"),
-                    ("sourceFile", "sourceFile"),
-                    ("sample", "sample"),
-                ],
-            );
-            set_prop_str(tc, body, "disposition", disp_s);
-            for (k, def) in [("statusCode", 200), ("lineNumber", 0), ("columnNumber", 0)] {
-                let nv = num_or_default(tc, v, k, def);
-                set_prop(tc, body, k, nv);
-            }
-            let entry = v8::Object::new(tc);
-            set_prop_i32(tc, entry, "age", 0);
-            set_prop_str(tc, entry, "type", "csp-violation");
-            set_prop_str(
-                tc,
-                entry,
-                "url",
-                if !doc_uri.is_empty() { &doc_uri } else { &base },
-            );
-            set_prop_str(tc, entry, "user_agent", &ua);
-            set_prop(tc, entry, "body", body.into());
-            let arr = v8::Array::new(tc, 1);
-            arr.set_index(tc, 0, entry.into());
-            post_json_report(tc, global, ep_url, arr.into());
-            return;
+    if !report_to.is_empty()
+        && !ic_ep.is_empty()
+        && let Some(ep_url) = parse_reporting_endpoints(&ic_ep, &base).get(&report_to)
+    {
+        let ua = prop_obj(tc, global, "navigator")
+            .map(|n| truthy_str(tc, n, "userAgent"))
+            .unwrap_or_default();
+        let doc_uri = truthy_str(tc, v, "documentURI");
+        let body = v8::Object::new(tc);
+        copy_str_fields(
+            tc,
+            v,
+            body,
+            &[
+                ("documentURL", "documentURI"),
+                ("referrer", "referrer"),
+                ("blockedURL", "blockedURI"),
+                ("effectiveDirective", "effectiveDirective"),
+                ("originalPolicy", "originalPolicy"),
+                ("sourceFile", "sourceFile"),
+                ("sample", "sample"),
+            ],
+        );
+        set_prop_str(tc, body, "disposition", disp_s);
+        for (k, def) in [("statusCode", 200), ("lineNumber", 0), ("columnNumber", 0)] {
+            let nv = num_or_default(tc, v, k, def);
+            set_prop(tc, body, k, nv);
         }
+        let entry = v8::Object::new(tc);
+        set_prop_i32(tc, entry, "age", 0);
+        set_prop_str(tc, entry, "type", "csp-violation");
+        set_prop_str(
+            tc,
+            entry,
+            "url",
+            if !doc_uri.is_empty() { &doc_uri } else { &base },
+        );
+        set_prop_str(tc, entry, "user_agent", &ua);
+        set_prop(tc, entry, "body", body.into());
+        let arr = v8::Array::new(tc, 1);
+        arr.set_index(tc, 0, entry.into());
+        post_json_report(tc, global, ep_url, arr.into());
+        return;
     }
 
     if let Some(uris) = prop_arr(tc, v, "reportUris").filter(|a| a.length() > 0 && !base.is_empty())

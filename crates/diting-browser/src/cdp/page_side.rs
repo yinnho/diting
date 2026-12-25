@@ -3,9 +3,9 @@
 //! them, and the lifecycle a `document.write` rewrite fires. Split from
 //! cdp/mod.rs when it crossed the god-file cap; behavior unchanged.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
-use super::{lifecycle, loader_of, now_secs, runtime, to_sessions, Hub, Out};
+use super::{Hub, Out, lifecycle, loader_of, now_secs, runtime, to_sessions};
 
 /// Sentinel prefix used by `Runtime.addBinding` to ship binding calls through
 /// the engine's existing console drain with zero extra `EvalRemote` calls.
@@ -180,183 +180,181 @@ fn emit_internal_console(
         return true;
     }
     if let Some(rest) = text.strip_prefix(CDP_EVENT_PREFIX) {
-        if let Ok(payload) = serde_json::from_str::<Value>(rest) {
-            if let (Some(method), Some(mut params)) = (
+        if let Ok(payload) = serde_json::from_str::<Value>(rest)
+            && let (Some(method), Some(mut params)) = (
                 payload.get("method").and_then(Value::as_str),
                 payload.get("params").cloned(),
-            ) {
-                if let Some(next_id) = params
-                    .as_object_mut()
-                    .and_then(|o| o.remove("__next"))
-                    .and_then(|v| v.as_i64())
-                {
-                    if let Some(page) = hub.pages.get_mut(target) {
-                        if next_id > page.dom_next {
-                            page.dom_next = next_id;
-                        }
-                    }
-                }
-                if method == "__diting_dom_storage" {
-                    super::dom_storage::handle_storage_mutation(hub, local, target, &params, out);
-                    return true;
-                }
-                if super::popup::maybe_handle(hub, target, method, &params) {
-                    return true;
-                }
-                if method == "__diting_ws_cdata" {
-                    let node_id = params.get("nodeId").and_then(Value::as_i64).unwrap_or(0);
-                    let parent_id = params
-                        .get("parentNodeId")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0);
-                    let prev_id = params
-                        .get("previousNodeId")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0);
-                    let cdata = params
-                        .get("characterData")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    let was_ws = params
-                        .get("wasWs")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let is_ws = params.get("isWs").and_then(Value::as_bool).unwrap_or(false);
-                    let node_desc = params.get("node").cloned().unwrap_or(Value::Null);
-                    let sids: Option<Vec<String>> =
-                        params.get("__sids").and_then(Value::as_array).map(|a| {
-                            a.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_string)
-                                .collect()
-                        });
-                    let par_sids: Option<Vec<String>> =
-                        params.get("__parSids").and_then(Value::as_array).map(|a| {
-                            a.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_string)
-                                .collect()
-                        });
-                    let targets: Vec<(u64, Option<String>, bool, String)> = hub
-                        .sessions
-                        .values()
-                        .filter(|slot| slot.on(target) && slot.dom_on)
-                        .map(|slot| {
-                            (
-                                slot.client,
-                                hub.level(Some(&slot.id)),
-                                slot.dom_whitespace == Some(true),
-                                format!("{}:{}", slot.id, slot.dom_gen),
-                            )
-                        })
-                        .collect();
-                    for (client, level, all_ws, skey) in targets {
-                        let has_node = sids.as_ref().is_none_or(|v| v.contains(&skey));
-                        let has_par = par_sids.as_ref().is_none_or(|v| v.contains(&skey));
-                        if all_ws {
-                            if !has_node {
-                                continue;
-                            }
-                            super::deliver(
-                                hub,
-                                out,
-                                local,
-                                (client, level),
-                                "DOM.characterDataModified",
-                                json!({ "nodeId": node_id, "characterData": cdata }),
-                            );
-                        } else if was_ws && !is_ws && parent_id > 0 && !node_desc.is_null() {
-                            if !has_par {
-                                continue;
-                            }
-                            super::deliver(
-                                hub,
-                                out,
-                                local,
-                                (client, level),
-                                "DOM.childNodeInserted",
-                                json!({ "parentNodeId": parent_id, "previousNodeId": prev_id, "node": node_desc }),
-                            );
-                        } else if !was_ws && is_ws && parent_id > 0 && node_id > 0 {
-                            if !has_node {
-                                continue;
-                            }
-                            super::deliver(
-                                hub,
-                                out,
-                                local,
-                                (client, level),
-                                "DOM.childNodeRemoved",
-                                json!({ "parentNodeId": parent_id, "nodeId": node_id }),
-                            );
-                        } else if !was_ws && !is_ws {
-                            if !has_node {
-                                continue;
-                            }
-                            super::deliver(
-                                hub,
-                                out,
-                                local,
-                                (client, level),
-                                "DOM.characterDataModified",
-                                json!({ "nodeId": node_id, "characterData": cdata }),
-                            );
-                        }
-                    }
-                    return true;
-                }
-                let sids_filter: Option<Vec<String>> = params
-                    .as_object_mut()
-                    .and_then(|o| o.remove("__sids"))
-                    .and_then(|v| v.as_array().cloned())
-                    .map(|a| {
+            )
+        {
+            if let Some(next_id) = params
+                .as_object_mut()
+                .and_then(|o| o.remove("__next"))
+                .and_then(|v| v.as_i64())
+                && let Some(page) = hub.pages.get_mut(target)
+                && next_id > page.dom_next
+            {
+                page.dom_next = next_id;
+            }
+            if method == "__diting_dom_storage" {
+                super::dom_storage::handle_storage_mutation(hub, local, target, &params, out);
+                return true;
+            }
+            if super::popup::maybe_handle(hub, target, method, &params) {
+                return true;
+            }
+            if method == "__diting_ws_cdata" {
+                let node_id = params.get("nodeId").and_then(Value::as_i64).unwrap_or(0);
+                let parent_id = params
+                    .get("parentNodeId")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let prev_id = params
+                    .get("previousNodeId")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let cdata = params
+                    .get("characterData")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let was_ws = params
+                    .get("wasWs")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let is_ws = params.get("isWs").and_then(Value::as_bool).unwrap_or(false);
+                let node_desc = params.get("node").cloned().unwrap_or(Value::Null);
+                let sids: Option<Vec<String>> =
+                    params.get("__sids").and_then(Value::as_array).map(|a| {
                         a.iter()
                             .filter_map(Value::as_str)
                             .map(str::to_string)
                             .collect()
                     });
-                if method.starts_with("WebMCP.") {
-                    super::webmcp::name_frames(&mut params, target);
-                }
-                if method == "Page.frameRequestedNavigation" && params.get("frameId").is_none() {
-                    params["frameId"] = json!(target);
-                }
-                if !is_allowed_console_cdp_event(method) {
-                    return true;
-                }
-                to_sessions(
-                    hub,
-                    out,
-                    local,
-                    target,
-                    |slot| {
-                        let domain_ok = if method.starts_with("Page.") {
-                            slot.page_on
-                        } else if method.starts_with("Network.") {
-                            slot.network_on
-                        } else if method.starts_with("Runtime.") {
-                            slot.runtime_on
-                        } else if method.starts_with("WebMCP.") {
-                            slot.webmcp_on
-                        } else if method.starts_with("DOM.") {
-                            slot.dom_on
-                        } else {
-                            false
-                        };
-                        if !domain_ok {
-                            return false;
+                let par_sids: Option<Vec<String>> =
+                    params.get("__parSids").and_then(Value::as_array).map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    });
+                let targets: Vec<(u64, Option<String>, bool, String)> = hub
+                    .sessions
+                    .values()
+                    .filter(|slot| slot.on(target) && slot.dom_on)
+                    .map(|slot| {
+                        (
+                            slot.client,
+                            hub.level(Some(&slot.id)),
+                            slot.dom_whitespace == Some(true),
+                            format!("{}:{}", slot.id, slot.dom_gen),
+                        )
+                    })
+                    .collect();
+                for (client, level, all_ws, skey) in targets {
+                    let has_node = sids.as_ref().is_none_or(|v| v.contains(&skey));
+                    let has_par = par_sids.as_ref().is_none_or(|v| v.contains(&skey));
+                    if all_ws {
+                        if !has_node {
+                            continue;
                         }
-                        if let Some(ref sids) = sids_filter {
-                            let skey = format!("{}:{}", slot.id, slot.dom_gen);
-                            return sids.contains(&skey);
+                        super::deliver(
+                            hub,
+                            out,
+                            local,
+                            (client, level),
+                            "DOM.characterDataModified",
+                            json!({ "nodeId": node_id, "characterData": cdata }),
+                        );
+                    } else if was_ws && !is_ws && parent_id > 0 && !node_desc.is_null() {
+                        if !has_par {
+                            continue;
                         }
-                        true
-                    },
-                    method,
-                    || params.clone(),
-                );
+                        super::deliver(
+                            hub,
+                            out,
+                            local,
+                            (client, level),
+                            "DOM.childNodeInserted",
+                            json!({ "parentNodeId": parent_id, "previousNodeId": prev_id, "node": node_desc }),
+                        );
+                    } else if !was_ws && is_ws && parent_id > 0 && node_id > 0 {
+                        if !has_node {
+                            continue;
+                        }
+                        super::deliver(
+                            hub,
+                            out,
+                            local,
+                            (client, level),
+                            "DOM.childNodeRemoved",
+                            json!({ "parentNodeId": parent_id, "nodeId": node_id }),
+                        );
+                    } else if !was_ws && !is_ws {
+                        if !has_node {
+                            continue;
+                        }
+                        super::deliver(
+                            hub,
+                            out,
+                            local,
+                            (client, level),
+                            "DOM.characterDataModified",
+                            json!({ "nodeId": node_id, "characterData": cdata }),
+                        );
+                    }
+                }
+                return true;
             }
+            let sids_filter: Option<Vec<String>> = params
+                .as_object_mut()
+                .and_then(|o| o.remove("__sids"))
+                .and_then(|v| v.as_array().cloned())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                });
+            if method.starts_with("WebMCP.") {
+                super::webmcp::name_frames(&mut params, target);
+            }
+            if method == "Page.frameRequestedNavigation" && params.get("frameId").is_none() {
+                params["frameId"] = json!(target);
+            }
+            if !is_allowed_console_cdp_event(method) {
+                return true;
+            }
+            to_sessions(
+                hub,
+                out,
+                local,
+                target,
+                |slot| {
+                    let domain_ok = if method.starts_with("Page.") {
+                        slot.page_on
+                    } else if method.starts_with("Network.") {
+                        slot.network_on
+                    } else if method.starts_with("Runtime.") {
+                        slot.runtime_on
+                    } else if method.starts_with("WebMCP.") {
+                        slot.webmcp_on
+                    } else if method.starts_with("DOM.") {
+                        slot.dom_on
+                    } else {
+                        false
+                    };
+                    if !domain_ok {
+                        return false;
+                    }
+                    if let Some(ref sids) = sids_filter {
+                        let skey = format!("{}:{}", slot.id, slot.dom_gen);
+                        return sids.contains(&skey);
+                    }
+                    true
+                },
+                method,
+                || params.clone(),
+            );
         }
         return true;
     }

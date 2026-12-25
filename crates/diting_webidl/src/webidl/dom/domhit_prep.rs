@@ -142,15 +142,14 @@ webidl_cb!(fn cb_style_load_timer(scope, global, args) -> Option<()> {
                     }
                     false
                 });
-            if style_mentions_font {
-                if let Some(owner_doc) = prop_obj(scope, el, "ownerDocument")
+            if style_mentions_font
+                && let Some(owner_doc) = prop_obj(scope, el, "ownerDocument")
                     .or_else(|| prop_obj(scope, global, "document"))
                 {
                     crate::webidl::cssom::fontfaceset_api::trigger_demand_font_loads_for_doc(
                         scope, global, owner_doc,
                     );
                 }
-            }
         }
         fire_link_event(scope, global, el, if allowed { "load" } else { "error" });
     }
@@ -234,39 +233,36 @@ fn prepare_styles_in(
             .filter(|v| v.is_string())
             .map(|v| v.to_rust_string_lossy(scope))
             .filter(|s| !s.is_empty())
+            && !crate::document::has_ext_sheet(scope, "\u{0}pref_title")
         {
-            if !crate::document::has_ext_sheet(scope, "\u{0}pref_title") {
-                crate::document::ext_sheet_put(scope, "\u{0}pref_title", &title_s);
-            }
+            crate::document::ext_sheet_put(scope, "\u{0}pref_title", &title_s);
         }
-        if !prop_bool(scope, el, "_ditingStyleCspChecked") {
-            if let Some(ops) = prop_obj(scope, global, "_OPS") {
-                if call_method(scope, ops, "op_csp_has_policies", &[])
-                    .is_some_and(|v| v.boolean_value(scope))
-                {
-                    let nonce_s = prop_str(scope, el, "nonce")
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| {
-                            let nk = v8_str(scope, "nonce");
-                            call_method(scope, el, "getAttribute", &[nk.into()])
-                                .filter(|v| v.is_string())
-                                .map(|v| v.to_rust_string_lossy(scope))
-                        })
-                        .unwrap_or_default();
-                    let nonce = v8_str(scope, &nonce_s);
-                    let txt = get_prop(scope, el, "textContent")
+        if !prop_bool(scope, el, "_ditingStyleCspChecked")
+            && let Some(ops) = prop_obj(scope, global, "_OPS")
+            && call_method(scope, ops, "op_csp_has_policies", &[])
+                .is_some_and(|v| v.boolean_value(scope))
+        {
+            let nonce_s = prop_str(scope, el, "nonce")
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let nk = v8_str(scope, "nonce");
+                    call_method(scope, el, "getAttribute", &[nk.into()])
                         .filter(|v| v.is_string())
-                        .unwrap_or_else(|| v8_str(scope, "").into());
-                    let kv = v8_str(scope, "style");
-                    let _ = call_method(
-                        scope,
-                        ops,
-                        "op_csp_allows_inline",
-                        &[kv.into(), nonce.into(), txt],
-                    );
-                    flush_csp_violations(scope, global);
-                }
-            }
+                        .map(|v| v.to_rust_string_lossy(scope))
+                })
+                .unwrap_or_default();
+            let nonce = v8_str(scope, &nonce_s);
+            let txt = get_prop(scope, el, "textContent")
+                .filter(|v| v.is_string())
+                .unwrap_or_else(|| v8_str(scope, "").into());
+            let kv = v8_str(scope, "style");
+            let _ = call_method(
+                scope,
+                ops,
+                "op_csp_allows_inline",
+                &[kv.into(), nonce.into(), txt],
+            );
+            flush_csp_violations(scope, global);
         }
         let cb = mk_fn(scope, cb_style_load_timer, "", 0, el.into());
         schedule_zero_timeout(scope, global, cb);
@@ -468,41 +464,39 @@ fn prepare_stylesheet_link(
     let load_gen = bump_link_load_gen(scope, link);
     set_prop_bool(scope, link, "_ditingIframeSheetBooted", true);
 
-    if !is_icon {
-        if let Some(bodies) = call_global(scope, global, "_extSheetBodies", &[]).and_then(as_obj) {
-            let ak = v8_str(scope, &abs);
-            if let Some(cached_body) = bodies
-                .get(scope, ak.into())
-                .filter(|v| !v.is_null_or_undefined())
-            {
-                if is_sheet {
-                    let bs = cached_body.to_rust_string_lossy(scope);
-                    if bs.to_ascii_lowercase().contains("@font-face") {
-                        if let Some(owner_doc) =
-                            owner_doc_opt.or_else(|| prop_obj(scope, global, "document"))
-                        {
-                            let is_uninit_iframe = prop_obj(scope, owner_doc, "_iframeEl")
-                                .is_some()
-                                && prop_obj(scope, owner_doc, "__diting_iframeCsp").is_none();
-                            if !is_uninit_iframe {
-                                crate::webidl::cssom::fontfaceset_api::trigger_demand_font_loads_for_doc(
-                                    scope, global, owner_doc,
-                                );
-                            }
-                        }
+    if !is_icon
+        && let Some(bodies) = call_global(scope, global, "_extSheetBodies", &[]).and_then(as_obj)
+    {
+        let ak = v8_str(scope, &abs);
+        if let Some(cached_body) = bodies
+            .get(scope, ak.into())
+            .filter(|v| !v.is_null_or_undefined())
+        {
+            if is_sheet {
+                let bs = cached_body.to_rust_string_lossy(scope);
+                if bs.to_ascii_lowercase().contains("@font-face")
+                    && let Some(owner_doc) =
+                        owner_doc_opt.or_else(|| prop_obj(scope, global, "document"))
+                {
+                    let is_uninit_iframe = prop_obj(scope, owner_doc, "_iframeEl").is_some()
+                        && prop_obj(scope, owner_doc, "__diting_iframeCsp").is_none();
+                    if !is_uninit_iframe {
+                        crate::webidl::cssom::fontfaceset_api::trigger_demand_font_loads_for_doc(
+                            scope, global, owner_doc,
+                        );
                     }
                 }
-                schedule_link_event(scope, global, link, "load", Some(load_gen));
-                return;
             }
-            let rk = v8_str(scope, &format!("\u{0}rejected_sheet:{abs}"));
-            if bodies
-                .get(scope, rk.into())
-                .is_some_and(|v| !v.is_null_or_undefined())
-            {
-                schedule_link_event(scope, global, link, "error", Some(load_gen));
-                return;
-            }
+            schedule_link_event(scope, global, link, "load", Some(load_gen));
+            return;
+        }
+        let rk = v8_str(scope, &format!("\u{0}rejected_sheet:{abs}"));
+        if bodies
+            .get(scope, rk.into())
+            .is_some_and(|v| !v.is_null_or_undefined())
+        {
+            schedule_link_event(scope, global, link, "error", Some(load_gen));
+            return;
         }
     }
     let csp_kind = if is_icon {
@@ -1097,16 +1091,14 @@ webidl_cb!(fn cb_prepare_inserted_subtree(scope, args) -> Option<()> {
             let _ = call_global(scope, global, "__prepareInsertedScript", &[script.into()]);
         }
     }
-    if let Some(l_arr) = prop_arr(scope, scan, "l") {
-        if l_arr.length() > 0 {
+    if let Some(l_arr) = prop_arr(scope, scan, "l")
+        && l_arr.length() > 0 {
             prepare_stylesheet_links_in(scope, global, root, conn, l_arr.into(), false);
         }
-    }
-    if let Some(y_arr) = prop_arr(scope, scan, "y") {
-        if y_arr.length() > 0 {
+    if let Some(y_arr) = prop_arr(scope, scan, "y")
+        && y_arr.length() > 0 {
             prepare_styles_in(scope, global, root, conn, y_arr.into());
         }
-    }
     let _ = call_global(scope, global, "_scheduleAnimationCheck", &[root, tv.into()]);
 });
 

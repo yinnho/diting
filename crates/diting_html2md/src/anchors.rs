@@ -30,15 +30,13 @@ impl Targets {
         }) {
             targets.push(id);
         }
-        if dom.node_kind(node) == NodeKind::Element("a") {
-            if let Some(name) = dom
+        if dom.node_kind(node) == NodeKind::Element("a")
+            && let Some(name) = dom
                 .attribute(node, "name")
                 .filter(|name| self.referenced.contains(*name) && !self.ids.contains(*name))
-            {
-                if !targets.contains(&name) {
-                    targets.push(name);
-                }
-            }
+            && !targets.contains(&name)
+        {
+            targets.push(name);
         }
         targets
     }
@@ -52,23 +50,22 @@ pub(crate) fn referenced<D: Dom + ?Sized>(dom: &D, root: D::NodeId, limit: usize
     let mut headers = HashSet::new();
     let fragment_links = dom.may_have_fragment_links();
     walk(dom, root, limit, |node| {
-        if fragment_links {
-            if let Some(fragment) = dom
+        if fragment_links
+            && let Some(fragment) = dom
                 .attribute(node, "href")
                 .and_then(|href| href.strip_prefix('#'))
                 .filter(|fragment| !fragment.is_empty())
-            {
-                fragments.push(fragment);
-            }
+        {
+            fragments.push(fragment);
         }
-        if matches!(dom.node_kind(node), NodeKind::Element("td" | "th")) {
-            if let Some(value) = dom.attribute(node, "headers") {
-                headers.extend(
-                    value
-                        .split(crate::writer::is_space)
-                        .filter(|id| !id.is_empty()),
-                );
-            }
+        if matches!(dom.node_kind(node), NodeKind::Element("td" | "th"))
+            && let Some(value) = dom.attribute(node, "headers")
+        {
+            headers.extend(
+                value
+                    .split(crate::writer::is_space)
+                    .filter(|id| !id.is_empty()),
+            );
         }
         false
     });

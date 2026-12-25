@@ -33,10 +33,10 @@ fn object_freeze<'s>(
     val: Local<'s, v8::Value>,
 ) -> Local<'s, v8::Value> {
     let ok = istr(scope, b"Object");
-    if let Some(obj_ctor) = global.get(scope, ok.into()).and_then(as_obj) {
-        if let Some(frozen) = call_method(scope, obj_ctor, "freeze", &[val]) {
-            return frozen;
-        }
+    if let Some(obj_ctor) = global.get(scope, ok.into()).and_then(as_obj)
+        && let Some(frozen) = call_method(scope, obj_ctor, "freeze", &[val])
+    {
+        return frozen;
     }
     val
 }
@@ -71,10 +71,10 @@ fn resolve_url_against_doc(
                 let bk = istr(scope, b"baseURI");
                 let uk = istr(scope, b"URL");
                 let b = doc.get(scope, bk.into());
-                if let Some(bv) = b {
-                    if bv.boolean_value(scope) {
-                        return Some(bv);
-                    }
+                if let Some(bv) = b
+                    && bv.boolean_value(scope)
+                {
+                    return Some(bv);
                 }
                 doc.get(scope, uk.into())
             });
@@ -132,10 +132,10 @@ fn find_uncloneable<'s>(
     if let Some(map) = as_map(v) {
         let arr = map.as_array(scope);
         for i in 0..arr.length() {
-            if let Some(el) = arr.get_index(scope, i) {
-                if let Some(bad) = find_uncloneable(scope, el, depth + 1, seen) {
-                    return Some(bad);
-                }
+            if let Some(el) = arr.get_index(scope, i)
+                && let Some(bad) = find_uncloneable(scope, el, depth + 1, seen)
+            {
+                return Some(bad);
             }
         }
         return None;
@@ -143,32 +143,31 @@ fn find_uncloneable<'s>(
     if let Some(set) = as_set(v) {
         let arr = set.as_array(scope);
         for i in 0..arr.length() {
-            if let Some(el) = arr.get_index(scope, i) {
-                if let Some(bad) = find_uncloneable(scope, el, depth + 1, seen) {
-                    return Some(bad);
-                }
+            if let Some(el) = arr.get_index(scope, i)
+                && let Some(bad) = find_uncloneable(scope, el, depth + 1, seen)
+            {
+                return Some(bad);
             }
         }
         return None;
     }
     if let Some(arr) = as_arr(v) {
         for i in 0..arr.length() {
-            if let Some(el) = arr.get_index(scope, i) {
-                if let Some(bad) = find_uncloneable(scope, el, depth + 1, seen) {
-                    return Some(bad);
-                }
+            if let Some(el) = arr.get_index(scope, i)
+                && let Some(bad) = find_uncloneable(scope, el, depth + 1, seen)
+            {
+                return Some(bad);
             }
         }
         return None;
     }
     let keys = obj.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())?;
     for i in 0..keys.length() {
-        if let Some(k) = keys.get_index(scope, i) {
-            if let Some(el) = obj.get(scope, k) {
-                if let Some(bad) = find_uncloneable(scope, el, depth + 1, seen) {
-                    return Some(bad);
-                }
-            }
+        if let Some(k) = keys.get_index(scope, i)
+            && let Some(el) = obj.get(scope, k)
+            && let Some(bad) = find_uncloneable(scope, el, depth + 1, seen)
+        {
+            return Some(bad);
         }
     }
     None
@@ -530,8 +529,8 @@ webidl_cb!(fn cb_notif_ctor(scope, args, mut rv) {
     }
 
     let perm = idx_str_lossy(scope, perm_box, 0).unwrap_or_else(|| "default".to_string());
-    if perm != "granted" {
-        if let Some(fire_fn) = v8::Function::builder_raw(cb_notif_fire_error)
+    if perm != "granted"
+        && let Some(fire_fn) = v8::Function::builder_raw(cb_notif_fire_error)
             .data(self_v)
             .constructor_behavior(v8::ConstructorBehavior::Throw)
             .build(scope)
@@ -539,7 +538,6 @@ webidl_cb!(fn cb_notif_ctor(scope, args, mut rv) {
             let zero: Local<v8::Value> = v8::Integer::new(scope, 0).into();
             let _ = call_method(scope, global, "setTimeout", &[fire_fn.into(), zero]);
         }
-    }
     rv.set(self_v);
 });
 
@@ -567,12 +565,11 @@ webidl_cb!(fn cb_notif_close(scope, args) {
 
 webidl_cb!(fn cb_notif_perm_get(scope, _args, mut rv) {
     let global = scope.get_current_context().global(scope);
-    if let Some(perm_box) = priv_get_arr(scope, global, b"diting#s:notif_perm") {
-        if let Some(v) = perm_box.get_index(scope, 0) {
+    if let Some(perm_box) = priv_get_arr(scope, global, b"diting#s:notif_perm")
+        && let Some(v) = perm_box.get_index(scope, 0) {
             rv.set(v);
             return;
         }
-    }
     rv.set(istr(scope, b"default").into());
 });
 

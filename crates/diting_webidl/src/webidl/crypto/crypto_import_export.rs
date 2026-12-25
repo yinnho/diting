@@ -9,11 +9,11 @@ use super::crypto_asym::{
 };
 use super::crypto_cipher_kdf::is_kdf;
 use super::crypto_keys::{
-    bytes_to_ab, bytes_to_b64url_str, call_op_raw, check_buf_arg_type, check_key_usages,
-    check_usage_strings, enforce_int_member, jwk_member_bytes, jwk_require, jwk_validate_common,
-    key_material, make_key, normalize_algo, normalize_for, normalize_hash, read_usages_arg,
-    require_buf_arg, require_crypto_key, require_format, require_hash_param, sc_dom_err, sc_reject,
-    sc_resolve, sc_type_err, set_bool, set_str, val_to_str, IMPORT_ALGS, ULONG,
+    IMPORT_ALGS, ULONG, bytes_to_ab, bytes_to_b64url_str, call_op_raw, check_buf_arg_type,
+    check_key_usages, check_usage_strings, enforce_int_member, jwk_member_bytes, jwk_require,
+    jwk_validate_common, key_material, make_key, normalize_algo, normalize_for, normalize_hash,
+    read_usages_arg, require_buf_arg, require_crypto_key, require_format, require_hash_param,
+    sc_dom_err, sc_reject, sc_resolve, sc_type_err, set_bool, set_str, val_to_str,
 };
 use super::crypto_subtle::crypto_modern::{
     is_argon2, is_kmac, is_xof_digest, mldsa_export_key, mldsa_import_key, mldsa_pub_len,
@@ -634,8 +634,8 @@ webidl_cb!(pub(crate) fn cb_sc_import_key(scope, global, args, mut rv) {
                 &["encrypt", "decrypt", "wrapKey", "unwrapKey"]
             };
             check_key_usages(scope, global, &usages, allowed, false)?;
-            if let Some(jwk) = jwk_opt {
-                if let Some(av) = get_prop(scope, jwk, "alg").filter(|v| !v.is_undefined()) {
+            if let Some(jwk) = jwk_opt
+                && let Some(av) = get_prop(scope, jwk, "alg").filter(|v| !v.is_undefined()) {
                     let astr = if av.is_string() {
                         av.to_rust_string_lossy(scope)
                     } else {
@@ -666,7 +666,6 @@ webidl_cb!(pub(crate) fn cb_sc_import_key(scope, global, args, mut rv) {
                         ));
                     }
                 }
-            }
         }
         if let Some(jwk) = jwk_opt {
             jwk_validate_common(

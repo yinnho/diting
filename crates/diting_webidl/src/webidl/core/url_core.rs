@@ -145,10 +145,10 @@ fn url_set_inner(href: &str, part: &str, value: &str) -> Option<UrlComponents> {
                 super::url_core_compat::try_set_non_special_host_drop_dot(href, &u, &clean, true)
             {
                 return Some(c);
-            } else if url::quirks::set_host(&mut u, &clean).is_err() {
-                if let Some(c) = super::url_core_compat::try_set_ascii_xn_host(&u, &clean, true) {
-                    return Some(c);
-                }
+            } else if url::quirks::set_host(&mut u, &clean).is_err()
+                && let Some(c) = super::url_core_compat::try_set_ascii_xn_host(&u, &clean, true)
+            {
+                return Some(c);
             }
         }
         "hostname" => {
@@ -166,10 +166,10 @@ fn url_set_inner(href: &str, part: &str, value: &str) -> Option<UrlComponents> {
                 super::url_core_compat::try_set_non_special_host_drop_dot(href, &u, &clean, false)
             {
                 return Some(c);
-            } else if url::quirks::set_hostname(&mut u, &clean).is_err() {
-                if let Some(c) = super::url_core_compat::try_set_ascii_xn_host(&u, &clean, false) {
-                    return Some(c);
-                }
+            } else if url::quirks::set_hostname(&mut u, &clean).is_err()
+                && let Some(c) = super::url_core_compat::try_set_ascii_xn_host(&u, &clean, false)
+            {
+                return Some(c);
             }
         }
         "port" => {

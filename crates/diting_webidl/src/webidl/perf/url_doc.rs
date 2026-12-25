@@ -7,7 +7,7 @@
 use crate::webidl::core::v8_helpers::def_hidden_fn;
 use v8::{self, Local, PropertyAttribute};
 
-use crate::arena::{get_arena_handle, set_arena_handle, ArenaHandle};
+use crate::arena::{ArenaHandle, get_arena_handle, set_arena_handle};
 use crate::realm_state::{ensure_realm_from_scope, realm_from_scope};
 
 use crate::webidl::core::convert::throw_type_error;
@@ -302,21 +302,19 @@ webidl_cb!(fn cb_url_search_params_get(scope, global, args, mut rv) {
         return;
     };
     let sp_pk = url_sp_priv(scope);
-    if let Some(existing) = this.get_private(scope, sp_pk) {
-        if existing.is_object() {
+    if let Some(existing) = this.get_private(scope, sp_pk)
+        && existing.is_object() {
             rv.set(existing);
             return;
         }
-    }
     let search = with_url(scope, h, |c| c.search.clone()).unwrap_or_default();
     let search_v: Local<v8::Value> = v8_str(scope, &search).into();
-    if let Some(usp_ctor) = prop_fn(scope, global, "URLSearchParams") {
-        if let Some(sp) = usp_ctor.new_instance(scope, &[search_v]) {
+    if let Some(usp_ctor) = prop_fn(scope, global, "URLSearchParams")
+        && let Some(sp) = usp_ctor.new_instance(scope, &[search_v]) {
             crate::webidl::html::transfer_usp::usp_bind_url(scope, sp, this);
             let _ = this.set_private(scope, sp_pk, sp.into());
             rv.set(sp.into());
         }
-    }
 });
 
 webidl_cb!(fn cb_url_internal_set(scope, args) -> Option<()> {
@@ -563,15 +561,15 @@ fn ensure_doc_encoding(
     cache_slot: i32,
 ) -> (String, bool) {
     if let Some(cache) = read_slot_obj(scope, global, cache_slot) {
-        if let Some(enc_v) = get_prop(scope, cache, "enc") {
-            if !enc_v.is_undefined() {
-                let enc = enc_v
-                    .to_string(scope)
-                    .map(|s| s.to_rust_string_lossy(scope))
-                    .unwrap_or_else(|| "UTF-8".to_string());
-                let is_utf8 = prop_bool(scope, cache, "utf8");
-                return (enc, is_utf8);
-            }
+        if let Some(enc_v) = get_prop(scope, cache, "enc")
+            && !enc_v.is_undefined()
+        {
+            let enc = enc_v
+                .to_string(scope)
+                .map(|s| s.to_rust_string_lossy(scope))
+                .unwrap_or_else(|| "UTF-8".to_string());
+            let is_utf8 = prop_bool(scope, cache, "utf8");
+            return (enc, is_utf8);
         }
         let enc = crate::document::document_encoding(scope)
             .filter(|s| !s.is_empty())
@@ -595,15 +593,15 @@ fn is_special_scheme(proto: &str) -> bool {
 }
 
 fn doc_base_str(scope: &mut v8::PinScope<'_, '_>, _global: Local<'_, v8::Object>) -> String {
-    if let Some(base) = crate::layout_host::with_layout_host_ref(scope, |h| h.document_base_url()) {
-        if !base.is_empty() {
-            return base;
-        }
+    if let Some(base) = crate::layout_host::with_layout_host_ref(scope, |h| h.document_base_url())
+        && !base.is_empty()
+    {
+        return base;
     }
-    if let Some(url) = crate::document::document_url(scope) {
-        if !url.is_empty() {
-            return url;
-        }
+    if let Some(url) = crate::document::document_url(scope)
+        && !url.is_empty()
+    {
+        return url;
     }
     "about:blank".to_string()
 }
@@ -772,19 +770,18 @@ webidl_cb!(fn cb_set_elem_href_part(scope, global, args) -> Option<()> {
         .to_string(scope)
         .map(|s| s.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    if let Some(c) = url_set_op(scope, global, href, &part, args.get(2)) {
-        if let Some(new_href) = get_prop(scope, c, "href") {
+    if let Some(c) = url_set_op(scope, global, href, &part, args.get(2))
+        && let Some(new_href) = get_prop(scope, c, "href") {
             let hk = v8_str(scope, "href");
             let _ = call_method(scope, el, "setAttribute", &[hk.into(), new_href]);
         }
-    }
 });
 
 webidl_cb!(fn cb_html_attr_name(scope, args, mut rv) -> Option<()> {
     let ns = args.get(1).to_string(scope)?;
     let s = ns.to_rust_string_lossy(scope);
-    if s.bytes().any(|b| b.is_ascii_uppercase()) {
-        if let Some(el) = as_obj(args.get(0)) {
+    if s.bytes().any(|b| b.is_ascii_uppercase())
+        && let Some(el) = as_obj(args.get(0)) {
             let is_html = get_prop(scope, el, "namespaceURI")
                 .and_then(|v| v.to_string(scope))
                 .is_some_and(|u| u.to_rust_string_lossy(scope) == "http://www.w3.org/1999/xhtml");
@@ -793,7 +790,6 @@ webidl_cb!(fn cb_html_attr_name(scope, args, mut rv) -> Option<()> {
                 return None;
             }
         }
-    }
     rv.set(ns.into());
 });
 

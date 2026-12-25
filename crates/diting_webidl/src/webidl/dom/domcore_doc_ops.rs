@@ -181,7 +181,7 @@ fn write_to_detached_doc(
 /// external `</script>` instead of parsing trailing markup/scripts prematurely.
 fn find_first_script_split(html: &str) -> Option<usize> {
     use crate::webidl::iframe::iframe_write::{
-        is_blocking_external_script_open_tag, split_at_next_complete_script, ScriptSplit,
+        ScriptSplit, is_blocking_external_script_open_tag, split_at_next_complete_script,
     };
     match split_at_next_complete_script(html) {
         ScriptSplit::Complete {
@@ -192,11 +192,7 @@ fn find_first_script_split(html: &str) -> Option<usize> {
         } => {
             let end = before.len() + script_elem.len();
             if is_blocking_external_script_open_tag(open_tag) || !after.is_empty() {
-                if after.is_empty() {
-                    None
-                } else {
-                    Some(end)
-                }
+                if after.is_empty() { None } else { Some(end) }
             } else {
                 None
             }
@@ -282,17 +278,19 @@ fn write_main_doc_html_chunk(
             script_nid
         };
         let anv = v8::Number::new(scope, anchor_nid);
-        if let Some(ao) = as_obj(wrap_node(scope, global, anv.into())) {
-            if prop_bool(scope, ao, "parentNode") && prop_bool(scope, ao, "isConnected") {
-                after_opt = Some(ao);
-            }
+        if let Some(ao) = as_obj(wrap_node(scope, global, anv.into()))
+            && prop_bool(scope, ao, "parentNode")
+            && prop_bool(scope, ao, "isConnected")
+        {
+            after_opt = Some(ao);
         }
         if after_opt.is_none() && anchor_nid != script_nid {
             let snv = v8::Number::new(scope, script_nid);
-            if let Some(so) = as_obj(wrap_node(scope, global, snv.into())) {
-                if prop_bool(scope, so, "parentNode") && prop_bool(scope, so, "isConnected") {
-                    after_opt = Some(so);
-                }
+            if let Some(so) = as_obj(wrap_node(scope, global, snv.into()))
+                && prop_bool(scope, so, "parentNode")
+                && prop_bool(scope, so, "isConnected")
+            {
+                after_opt = Some(so);
             }
         }
     }
@@ -344,72 +342,70 @@ fn write_main_doc_html_chunk(
                 let sv = v8_str(scope, stxt);
                 let _ = node_o.set_private(scope, pk, sv.into());
             }
-        } else if flags == 0 {
-            if let Some(tag) = prop_str(scope, node_o, "tagName") {
-                if tag.eq_ignore_ascii_case("LINK") || tag.eq_ignore_ascii_case("STYLE") {
-                    let t_v = v8::Boolean::new(scope, true);
-                    def_own_hidden(scope, node_o, "_ditingParserInserted", t_v.into());
-                }
-            }
+        } else if flags == 0
+            && let Some(tag) = prop_str(scope, node_o, "tagName")
+            && (tag.eq_ignore_ascii_case("LINK") || tag.eq_ignore_ascii_case("STYLE"))
+        {
+            let t_v = v8::Boolean::new(scope, true);
+            def_own_hidden(scope, node_o, "_ditingParserInserted", t_v.into());
         }
         if p_nid != 0 {
             let pnv = v8::Integer::new(scope, p_nid);
-            if let Some(po) = as_obj(wrap_node(scope, global, pnv.into())) {
-                if po.boolean_value(scope) {
-                    let _ = call_method(scope, po, "appendChild", &[node_o.into()]);
-                }
+            if let Some(po) = as_obj(wrap_node(scope, global, pnv.into()))
+                && po.boolean_value(scope)
+            {
+                let _ = call_method(scope, po, "appendChild", &[node_o.into()]);
             }
             continue;
         }
         let mut inserted_after = false;
-        if let Some(after) = after_opt {
-            if let Some(ap) = get_prop(scope, after, "parentNode")
+        if let Some(after) = after_opt
+            && let Some(ap) = get_prop(scope, after, "parentNode")
                 .filter(|_| prop_bool(scope, after, "isConnected"))
                 .and_then(as_obj)
-            {
-                inserted_after = true;
-                let body_nid = nid_val(scope, body).number_value(scope).unwrap_or(0.0);
-                if is_head_element(scope, ap) && !node_allowed_in_head(scope, node_o) {
-                    let head_body_ref = get_prop(scope, this, "_writeHeadBodyAnchorNid")
-                        .filter(|v| v.boolean_value(scope))
-                        .and_then(|v| v.number_value(scope))
-                        .and_then(|nid| {
-                            let nv = v8::Number::new(scope, nid);
-                            as_obj(wrap_node(scope, global, nv.into()))
-                        })
-                        .filter(|ha| {
-                            prop_obj(scope, *ha, "parentNode")
-                                .and_then(|p| nid_val(scope, p).number_value(scope))
-                                .is_some_and(|pn| pn == body_nid && body_nid != 0.0)
-                        });
-                    let ref_node = match head_body_ref {
-                        Some(ha) => get_prop(scope, ha, "nextSibling")
-                            .unwrap_or_else(|| v8::null(scope).into()),
-                        None => get_prop(scope, body, "firstChild")
-                            .unwrap_or_else(|| v8::null(scope).into()),
-                    };
-                    let _ = call_method(scope, body, "insertBefore", &[node_o.into(), ref_node]);
+        {
+            inserted_after = true;
+            let body_nid = nid_val(scope, body).number_value(scope).unwrap_or(0.0);
+            if is_head_element(scope, ap) && !node_allowed_in_head(scope, node_o) {
+                let head_body_ref = get_prop(scope, this, "_writeHeadBodyAnchorNid")
+                    .filter(|v| v.boolean_value(scope))
+                    .and_then(|v| v.number_value(scope))
+                    .and_then(|nid| {
+                        let nv = v8::Number::new(scope, nid);
+                        as_obj(wrap_node(scope, global, nv.into()))
+                    })
+                    .filter(|ha| {
+                        prop_obj(scope, *ha, "parentNode")
+                            .and_then(|p| nid_val(scope, p).number_value(scope))
+                            .is_some_and(|pn| pn == body_nid && body_nid != 0.0)
+                    });
+                let ref_node = match head_body_ref {
+                    Some(ha) => {
+                        get_prop(scope, ha, "nextSibling").unwrap_or_else(|| v8::null(scope).into())
+                    }
+                    None => get_prop(scope, body, "firstChild")
+                        .unwrap_or_else(|| v8::null(scope).into()),
+                };
+                let _ = call_method(scope, body, "insertBefore", &[node_o.into(), ref_node]);
+                let nn = nid_val(scope, node_o);
+                def_own_hidden(scope, this, "_writeHeadBodyAnchorNid", nn);
+                after_opt = Some(node_o);
+            } else {
+                let ns =
+                    get_prop(scope, after, "nextSibling").unwrap_or_else(|| v8::null(scope).into());
+                let _ = call_method(scope, ap, "insertBefore", &[node_o.into(), ns]);
+                let after_nid = nid_val(scope, after).number_value(scope).unwrap_or(0.0);
+                let ap_nid = nid_val(scope, ap).number_value(scope).unwrap_or(0.0);
+                let head_anchor = prop_f64(scope, this, "_writeHeadBodyAnchorNid").unwrap_or(0.0);
+                if head_anchor != 0.0
+                    && after_nid == head_anchor
+                    && ap_nid == body_nid
+                    && body_nid != 0.0
+                {
                     let nn = nid_val(scope, node_o);
                     def_own_hidden(scope, this, "_writeHeadBodyAnchorNid", nn);
-                    after_opt = Some(node_o);
-                } else {
-                    let ns = get_prop(scope, after, "nextSibling")
-                        .unwrap_or_else(|| v8::null(scope).into());
-                    let _ = call_method(scope, ap, "insertBefore", &[node_o.into(), ns]);
-                    let after_nid = nid_val(scope, after).number_value(scope).unwrap_or(0.0);
-                    let ap_nid = nid_val(scope, ap).number_value(scope).unwrap_or(0.0);
-                    let head_anchor =
-                        prop_f64(scope, this, "_writeHeadBodyAnchorNid").unwrap_or(0.0);
-                    if head_anchor != 0.0
-                        && after_nid == head_anchor
-                        && ap_nid == body_nid
-                        && body_nid != 0.0
-                    {
-                        let nn = nid_val(scope, node_o);
-                        def_own_hidden(scope, this, "_writeHeadBodyAnchorNid", nn);
-                    }
-                    after_opt = Some(node_o);
                 }
+                after_opt = Some(node_o);
             }
         }
         if !inserted_after {
@@ -417,13 +413,13 @@ fn write_main_doc_html_chunk(
             after_opt = Some(node_o);
         }
     }
-    if script_nid != 0.0 {
-        if let Some(after) = after_opt {
-            let sv = v8::Number::new(scope, script_nid);
-            def_own_hidden(scope, this, "_writeAnchorScript", sv.into());
-            let an = nid_val(scope, after);
-            def_own_hidden(scope, this, "_writeAnchorNid", an);
-        }
+    if script_nid != 0.0
+        && let Some(after) = after_opt
+    {
+        let sv = v8::Number::new(scope, script_nid);
+        def_own_hidden(scope, this, "_writeAnchorScript", sv.into());
+        let an = nid_val(scope, after);
+        def_own_hidden(scope, this, "_writeAnchorNid", an);
     }
 }
 
@@ -889,15 +885,13 @@ webidl_cb!(fn cb_doc_import_node(scope, args, mut rv) {
 webidl_cb!(fn cb_doc_adopt_node(scope, global, args, mut rv) {
     let target_doc = args.this();
     let node_arg = args.get(0);
-    if let Some(no) = as_obj(node_arg) {
-        if let Some(old_doc) = crate::webidl::iframe::iframe_scripts::node_owning_doc(scope, global, no) {
-            if !old_doc.strict_equals(target_doc.into()) {
+    if let Some(no) = as_obj(node_arg)
+        && let Some(old_doc) = crate::webidl::iframe::iframe_scripts::node_owning_doc(scope, global, no)
+            && !old_doc.strict_equals(target_doc.into()) {
                 crate::webidl::iframe::iframe_scripts::mark_subtree_moved_between_docs(
                     scope, global, no, old_doc, target_doc,
                 );
             }
-        }
-    }
     let out = crate::webidl::window::face::adopt_node_impl(scope, global, target_doc, node_arg);
     rv.set(out);
 });
@@ -930,14 +924,12 @@ webidl_cb!(fn cb_doc_elem_from_point(scope, args, mut rv) {
         rv.set_null();
         return;
     }
-    if let Some(arr) = as_arr(cands_v) {
-        if arr.length() > 0 {
-            if let Some(c0) = arr.get_index(scope, 0) {
+    if let Some(arr) = as_arr(cands_v)
+        && arr.length() > 0
+            && let Some(c0) = arr.get_index(scope, 0) {
                 rv.set(c0);
                 return;
             }
-        }
-    }
     let fb = get_prop(scope, this, "body")
         .filter(|v| v.boolean_value(scope))
         .or_else(|| get_prop(scope, this, "documentElement").filter(|v| v.boolean_value(scope)))
@@ -992,9 +984,9 @@ webidl_cb!(fn cb_doc_elems_from_point(scope, args, mut rv) {
         }
         px >= rl && px < rr && py >= rt && py < rb
     };
-    if let Some(b_v) = get_prop(scope, this, "body").filter(|v| v.boolean_value(scope)) {
-        if let Some(b_o) = as_obj(b_v) {
-            if body_contains_pt(scope, b_o) {
+    if let Some(b_v) = get_prop(scope, this, "body").filter(|v| v.boolean_value(scope))
+        && let Some(b_o) = as_obj(b_v)
+            && body_contains_pt(scope, b_o) {
                 let mut present = false;
                 for i in 0..arr.length() {
                     if arr
@@ -1010,8 +1002,6 @@ webidl_cb!(fn cb_doc_elems_from_point(scope, args, mut rv) {
                     arr.set_index(scope, len, b_v);
                 }
             }
-        }
-    }
     if let Some(de) = get_prop(scope, this, "documentElement").filter(|v| v.boolean_value(scope)) {
         let mut present = false;
         for i in 0..arr.length() {

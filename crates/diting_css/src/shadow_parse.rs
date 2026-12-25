@@ -5,10 +5,10 @@
 
 use diting_dom::split_top_level_commas;
 
+use crate::Color;
 use crate::calc::eval_math_call;
 use crate::color::parse_color;
-use crate::geom::{parse_css_length, resolve_len, FontCtx, Length};
-use crate::Color;
+use crate::geom::{FontCtx, Length, parse_css_length, resolve_len};
 
 /// One parsed `box-shadow` layer (blitz#349 family, v1): offsets/blur/
 /// spread in px (em/rem folded at cascade time), color resolved at parse

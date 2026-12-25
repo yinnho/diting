@@ -71,10 +71,10 @@ fn split_decls(body: &str) -> Vec<(&str, &str)> {
             _ => {}
         }
     }
-    if start < body.len() {
-        if let Some((k, v)) = body[start..].split_once(':') {
-            out.push((k.trim(), v.trim()));
-        }
+    if start < body.len()
+        && let Some((k, v)) = body[start..].split_once(':')
+    {
+        out.push((k.trim(), v.trim()));
     }
     out
 }
@@ -180,25 +180,26 @@ pub fn parse_font_face_rules(css: &str) -> Vec<CssFontFaceRule> {
                         _ => {}
                     }
                 }
-                if let (Some(fam), Some(s)) = (family, src) {
-                    if !fam.is_empty() && !s.is_empty() {
-                        out.push(CssFontFaceRule {
-                            family: fam,
-                            src: s,
-                            style,
-                            weight,
-                            stretch,
-                            unicode_range,
-                            variant,
-                            feature_settings,
-                            variation_settings,
-                            display,
-                            ascent_override,
-                            descent_override,
-                            line_gap_override,
-                            size_adjust,
-                        });
-                    }
+                if let (Some(fam), Some(s)) = (family, src)
+                    && !fam.is_empty()
+                    && !s.is_empty()
+                {
+                    out.push(CssFontFaceRule {
+                        family: fam,
+                        src: s,
+                        style,
+                        weight,
+                        stretch,
+                        unicode_range,
+                        variant,
+                        feature_settings,
+                        variation_settings,
+                        display,
+                        ascent_override,
+                        descent_override,
+                        line_gap_override,
+                        size_adjust,
+                    });
                 }
                 i = (j + 1).min(bytes.len());
                 continue;
@@ -266,12 +267,12 @@ pub fn parse_font_face_sources(src: &str) -> Vec<FontFaceSource> {
                     out.push(FontFaceSource::Url(inner));
                 }
             }
-        } else if low.starts_with("local(") {
-            if let Some(close) = find_matching_paren(&p, 5) {
-                let inner = unquote(&p[6..close]);
-                if !inner.is_empty() {
-                    out.push(FontFaceSource::Local(inner));
-                }
+        } else if low.starts_with("local(")
+            && let Some(close) = find_matching_paren(&p, 5)
+        {
+            let inner = unquote(&p[6..close]);
+            if !inner.is_empty() {
+                out.push(FontFaceSource::Local(inner));
             }
         }
     }
@@ -609,10 +610,11 @@ pub fn parse_unicode_ranges(raw: &str) -> Vec<(u32, u32)> {
             continue;
         };
         if let Some((a, b)) = rest.split_once('-') {
-            if let (Ok(lo), Ok(hi)) = (u32::from_str_radix(a, 16), u32::from_str_radix(b, 16)) {
-                if lo <= hi && hi <= 0x10_FFFF {
-                    out.push((lo, hi));
-                }
+            if let (Ok(lo), Ok(hi)) = (u32::from_str_radix(a, 16), u32::from_str_radix(b, 16))
+                && lo <= hi
+                && hi <= 0x10_FFFF
+            {
+                out.push((lo, hi));
             }
         } else if rest.contains('?') {
             let lo_s = rest.replace('?', "0");
@@ -620,15 +622,15 @@ pub fn parse_unicode_ranges(raw: &str) -> Vec<(u32, u32)> {
             if let (Ok(lo), Ok(hi)) = (
                 u32::from_str_radix(&lo_s, 16),
                 u32::from_str_radix(&hi_s, 16),
-            ) {
-                if lo <= hi && hi <= 0x10_FFFF {
-                    out.push((lo, hi));
-                }
+            ) && lo <= hi
+                && hi <= 0x10_FFFF
+            {
+                out.push((lo, hi));
             }
-        } else if let Ok(cp) = u32::from_str_radix(rest, 16) {
-            if cp <= 0x10_FFFF {
-                out.push((cp, cp));
-            }
+        } else if let Ok(cp) = u32::from_str_radix(rest, 16)
+            && cp <= 0x10_FFFF
+        {
+            out.push((cp, cp));
         }
     }
     if out.is_empty() {

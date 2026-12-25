@@ -266,8 +266,8 @@ webidl_cb!(fn cb_pl_px_get(scope, args, mut rv) -> Option<()> {
     pl_sync(scope, global, st);
     if prop.is_string() {
         let s = prop.to_rust_string_lossy(scope);
-        if let Some(idx) = parse_canonical_uint(&s) {
-            if let Some(stores) = prop_arr(scope, st, "stores") {
+        if let Some(idx) = parse_canonical_uint(&s)
+            && let Some(stores) = prop_arr(scope, st, "stores") {
                 if (idx as u32) < stores.length() {
                     let ro = prop_bool(scope, st, "ro");
                     let so = idx_obj(scope, stores, idx as u32);
@@ -277,7 +277,6 @@ webidl_cb!(fn cb_pl_px_get(scope, args, mut rv) -> Option<()> {
                 }
                 return None;
             }
-        }
     }
     rv_opt(&mut rv, reflect_get(scope, global, target, prop, receiver));
 });
@@ -324,8 +323,8 @@ webidl_cb!(fn cb_pl_px_gopd(scope, args, mut rv) -> Option<()> {
     pl_sync(scope, global, st);
     if prop.is_string() {
         let s = prop.to_rust_string_lossy(scope);
-        if let Some(idx) = parse_canonical_uint(&s) {
-            if let Some(stores) = prop_arr(scope, st, "stores") {
+        if let Some(idx) = parse_canonical_uint(&s)
+            && let Some(stores) = prop_arr(scope, st, "stores") {
                 if (idx as u32) < stores.length() {
                     let ro = prop_bool(scope, st, "ro");
                     let so = idx_obj(scope, stores, idx as u32);
@@ -341,7 +340,6 @@ webidl_cb!(fn cb_pl_px_gopd(scope, args, mut rv) -> Option<()> {
                 }
                 return None;
             }
-        }
     }
     if let Ok(nm) = Local::<Name>::try_from(prop) {
         rv_opt(&mut rv, target.get_own_property_descriptor(scope, nm));
@@ -611,11 +609,7 @@ fn parse_transform_list<'s>(
             .collect();
         let nz = |i: usize| -> f64 {
             let v = nums.get(i).copied().unwrap_or(0.0);
-            if v.is_nan() || v == 0.0 {
-                0.0
-            } else {
-                v
-            }
+            if v.is_nan() || v == 0.0 { 0.0 } else { v }
         };
         let t = mk_svg_transform(scope, global);
         match fn_name {
@@ -733,10 +727,8 @@ fn tl_items<'s>(
     let same = get_prop(scope, bag, "lastS")
         .map(|v| v.strict_equals(cur_v8.into()))
         .unwrap_or(false);
-    if same {
-        if let Some(arr) = prop_arr(scope, bag, "arr") {
-            return arr;
-        }
+    if same && let Some(arr) = prop_arr(scope, bag, "arr") {
+        return arr;
     }
     let arr = parse_transform_list(scope, global, &cur);
     set_prop(scope, bag, "arr", arr.into());

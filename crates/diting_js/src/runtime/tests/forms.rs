@@ -373,7 +373,9 @@ fn test_form_named_control_access() {
         "#).unwrap();
     assert_eq!(
         result,
-        serde_json::json!(["hello", "world", true, "BUTTON", true, false, true, true, true, true,])
+        serde_json::json!([
+            "hello", "world", true, "BUTTON", true, false, true, true, true, true,
+        ])
     );
 }
 
@@ -424,7 +426,9 @@ fn test_form_value_paint_mirror() {
     assert_eq!(
         result,
         serde_json::json!([
-            ["typed", "typed ta", "stale", false, false, "typed", false, "a"],
+            [
+                "typed", "typed ta", "stale", false, false, "typed", false, "a"
+            ],
             [1, true, "stale", "ta0", true, "b"],
             "typed2",
             "stale",

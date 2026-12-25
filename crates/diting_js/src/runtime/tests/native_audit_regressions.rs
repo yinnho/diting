@@ -1102,7 +1102,8 @@ async fn webidl_arity_stub_constructors_enforce_args_and_brand_prototype() {
 #[tokio::test(flavor = "current_thread")]
 async fn webgl_program_params_native_scheduler_then_and_fetch_null_body_204() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1201,7 +1202,8 @@ async fn webgl_program_params_native_scheduler_then_and_fetch_null_body_204() {
         .call_function_on_remote(&script, None, &[], true, true)
         .await
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     let v: serde_json::Value =
         serde_json::from_str(result.value.unwrap().as_str().unwrap()).unwrap();
@@ -3608,9 +3610,8 @@ async fn wave_m_p0_security_isolation_and_memory_safety() {
 
     let minted_calls = rt.take_pending_console_calls();
     assert!(
-        minted_calls
-            .iter()
-            .any(|(_, msg, _)| msg == "\0__diting_cdp_ev__:{\"method\":\"Test.ev\",\"params\":{\"a\":1}}"),
+        minted_calls.iter().any(|(_, msg, _)| msg
+            == "\0__diting_cdp_ev__:{\"method\":\"Test.ev\",\"params\":{\"a\":1}}"),
         "M9: mintEventJsonEmitter must emit clean JSON despite JSON.stringify/toJSON hijack: {minted_calls:?}"
     );
     assert!(

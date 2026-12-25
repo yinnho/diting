@@ -1,7 +1,7 @@
 //! Worker `importScripts()` synchronous loader and runtime split out of
 //! `worker_scope.rs`.
 
-use super::worker_classic::{extract_data_url_mime, ClassicEvalResult};
+use super::worker_classic::{ClassicEvalResult, extract_data_url_mime};
 use super::worker_core::call_method;
 use super::worker_module_eval::eval_script_in_worker_context;
 use crate::webidl::core::convert::throw_dom_exception;
@@ -62,13 +62,13 @@ fn load_import_script_sync<'s>(
             if !btype.trim().is_empty() && !is_worker_js_mime(&btype) {
                 return None;
             }
-            if let Some(bv) = get_prop(scope, bo, "_bytes") {
-                if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(bv) {
-                    let mut raw = vec![0u8; view.byte_length()];
-                    view.copy_contents(&mut raw);
-                    let s = String::from_utf8_lossy(&raw);
-                    return Some((v8_str(scope, &s).into(), url.to_string()));
-                }
+            if let Some(bv) = get_prop(scope, bo, "_bytes")
+                && let Ok(view) = Local::<v8::ArrayBufferView>::try_from(bv)
+            {
+                let mut raw = vec![0u8; view.byte_length()];
+                view.copy_contents(&mut raw);
+                let s = String::from_utf8_lossy(&raw);
+                return Some((v8_str(scope, &s).into(), url.to_string()));
             }
         }
         return None;
@@ -131,26 +131,24 @@ fn load_import_script_sync<'s>(
     }
     let mut ct_val = String::new();
     let mut nosniff = false;
-    if let Some(hdrs) = prop_obj(tc, parsed, "headers") {
-        if let Some(keys) = hdrs.get_own_property_names(tc, Default::default()) {
-            for i in 0..keys.length() {
-                if let Some(k) = keys.get_index(tc, i) {
-                    let ks = k.to_rust_string_lossy(tc);
-                    if ks.eq_ignore_ascii_case("content-type") {
-                        if let Some(cv) = hdrs.get(tc, k) {
-                            ct_val = cv.to_rust_string_lossy(tc);
-                        }
-                    } else if ks.eq_ignore_ascii_case("x-content-type-options") {
-                        if let Some(cv) = hdrs.get(tc, k) {
-                            if cv
-                                .to_rust_string_lossy(tc)
-                                .split(',')
-                                .any(|p| p.trim().eq_ignore_ascii_case("nosniff"))
-                            {
-                                nosniff = true;
-                            }
-                        }
+    if let Some(hdrs) = prop_obj(tc, parsed, "headers")
+        && let Some(keys) = hdrs.get_own_property_names(tc, Default::default())
+    {
+        for i in 0..keys.length() {
+            if let Some(k) = keys.get_index(tc, i) {
+                let ks = k.to_rust_string_lossy(tc);
+                if ks.eq_ignore_ascii_case("content-type") {
+                    if let Some(cv) = hdrs.get(tc, k) {
+                        ct_val = cv.to_rust_string_lossy(tc);
                     }
+                } else if ks.eq_ignore_ascii_case("x-content-type-options")
+                    && let Some(cv) = hdrs.get(tc, k)
+                    && cv
+                        .to_rust_string_lossy(tc)
+                        .split(',')
+                        .any(|p| p.trim().eq_ignore_ascii_case("nosniff"))
+                {
+                    nosniff = true;
                 }
             }
         }
@@ -227,19 +225,17 @@ fn strict_resolve_import_url(
         if let Some(href) = try_parse(scope, raw, Some(wu)) {
             return Some(href);
         }
-        if raw.starts_with('/') {
-            if let Some(rest) = wu
+        if raw.starts_with('/')
+            && let Some(rest) = wu
                 .strip_prefix("blob:")
                 .or_else(|| wu.strip_prefix("BLOB:"))
                 .or_else(|| wu.strip_prefix("filesystem:"))
                 .or_else(|| wu.strip_prefix("FILESYSTEM:"))
-            {
-                if let Ok(parsed) = url::Url::parse(rest) {
-                    let origin_base = format!("{}/", parsed.origin().ascii_serialization());
-                    if let Some(href) = try_parse(scope, raw, Some(&origin_base)) {
-                        return Some(href);
-                    }
-                }
+            && let Ok(parsed) = url::Url::parse(rest)
+        {
+            let origin_base = format!("{}/", parsed.origin().ascii_serialization());
+            if let Some(href) = try_parse(scope, raw, Some(&origin_base)) {
+                return Some(href);
             }
         }
         return None;
@@ -382,8 +378,8 @@ webidl_cb!(pub(crate) fn cb_import_scripts_call(scope, args) {
                         .map(|p| p.origin().ascii_serialization())
                         .is_some_and(|fo| fo != worker_origin)));
         let code_s = text_v.to_rust_string_lossy(scope);
-        if let Some(ws_raw) = wself_raw {
-            if let Some(res) = eval_script_in_worker_context(
+        if let Some(ws_raw) = wself_raw
+            && let Some(res) = eval_script_in_worker_context(
                 scope,
                 global,
                 ws_raw,
@@ -405,7 +401,6 @@ webidl_cb!(pub(crate) fn cb_import_scripts_call(scope, args) {
                 }
                 continue;
             }
-        }
         if let Some(src) = text_v.to_string(scope) {
             let compiled = diting_runtime::vm::with_internal_codegen_allowed(scope, |s| {
                 let name = v8_str(s, &final_url);

@@ -195,15 +195,15 @@ pub fn parse_curl(cmd: &str) -> Result<ParsedCurl, String> {
         };
         match flag {
             "H" | "header" => {
-                if let Some(v) = value(&mut iter) {
-                    if let Some((name, val)) = v.split_once(':') {
-                        let name = name.trim().to_ascii_lowercase();
-                        let val = val.trim().to_string();
-                        if name == "cookie" {
-                            p.cookies.extend(split_cookie_pairs(&val));
-                        } else {
-                            p.headers.push((name, val));
-                        }
+                if let Some(v) = value(&mut iter)
+                    && let Some((name, val)) = v.split_once(':')
+                {
+                    let name = name.trim().to_ascii_lowercase();
+                    let val = val.trim().to_string();
+                    if name == "cookie" {
+                        p.cookies.extend(split_cookie_pairs(&val));
+                    } else {
+                        p.headers.push((name, val));
                     }
                 }
             }

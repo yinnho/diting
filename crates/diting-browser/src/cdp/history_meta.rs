@@ -1,12 +1,12 @@
 //! CDP navigation history metadata (`userTypedURL`, `transitionType`) and
 //! `Page.resetNavigationHistory` entry identity preservation.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashSet;
 
 use super::params::integer;
-use super::{page_of, page_of_mut, session_msg, Failure, Out, SharedHub};
-use crate::session::{send_command, PageOp, SessionCommand};
+use super::{Failure, Out, SharedHub, page_of, page_of_mut, session_msg};
+use crate::session::{PageOp, SessionCommand, send_command};
 
 #[derive(Clone, Debug)]
 pub(super) struct RetainedEntry {
@@ -53,20 +53,20 @@ fn build_entries(
     raw_index: usize,
     meta: &HistoryMeta,
 ) -> (usize, Vec<Value>) {
-    if meta.reset_active {
-        if let Some(ref ret) = meta.reset_retained {
-            let cur_matches = raw_entries.get(raw_index).is_some_and(|u| u == &ret.url)
-                || raw_entries.len() == 1 && raw_entries[0] == ret.url;
-            if cur_matches {
-                let entry = json!({
-                    "id": ret.id,
-                    "url": ret.url,
-                    "userTypedURL": ret.user_typed_url,
-                    "title": ret.title,
-                    "transitionType": ret.transition_type,
-                });
-                return (0, vec![entry]);
-            }
+    if meta.reset_active
+        && let Some(ref ret) = meta.reset_retained
+    {
+        let cur_matches = raw_entries.get(raw_index).is_some_and(|u| u == &ret.url)
+            || raw_entries.len() == 1 && raw_entries[0] == ret.url;
+        if cur_matches {
+            let entry = json!({
+                "id": ret.id,
+                "url": ret.url,
+                "userTypedURL": ret.user_typed_url,
+                "title": ret.title,
+                "transitionType": ret.transition_type,
+            });
+            return (0, vec![entry]);
         }
     }
 
@@ -76,19 +76,19 @@ fn build_entries(
 
     for (position, url) in raw_entries.iter().enumerate() {
         if position == 0 {
-            if let Some(ref ret) = meta.reset_retained {
-                if ret.url == *url {
-                    last_doc_typed = Some(ret.user_typed_url.clone());
-                    last_doc_origin = origin_of(&ret.url);
-                    out.push(json!({
-                        "id": ret.id,
-                        "url": ret.url,
-                        "userTypedURL": ret.user_typed_url,
-                        "title": ret.title,
-                        "transitionType": ret.transition_type,
-                    }));
-                    continue;
-                }
+            if let Some(ref ret) = meta.reset_retained
+                && ret.url == *url
+            {
+                last_doc_typed = Some(ret.user_typed_url.clone());
+                last_doc_origin = origin_of(&ret.url);
+                out.push(json!({
+                    "id": ret.id,
+                    "url": ret.url,
+                    "userTypedURL": ret.user_typed_url,
+                    "title": ret.title,
+                    "transitionType": ret.transition_type,
+                }));
+                continue;
             }
             let transition = "auto_toplevel";
             last_doc_typed = Some(url.clone());
@@ -194,16 +194,16 @@ pub(super) async fn reset_navigation_history(hub: SharedHub, session: &str) -> R
         page_of(&guard, session)?.engine_session.clone()
     };
 
-    if let Some(ref ret) = retained {
-        if let Ok(url_lit) = serde_json::to_string(&ret.url) {
-            let sync_js = format!("globalThis.__virtualUrl = {url_lit};");
-            let _ = send_command(&engine, |reply| SessionCommand::Eval {
-                script: sync_js,
-                timeout_ms: Some(1500),
-                reply,
-            })
-            .await;
-        }
+    if let Some(ref ret) = retained
+        && let Ok(url_lit) = serde_json::to_string(&ret.url)
+    {
+        let sync_js = format!("globalThis.__virtualUrl = {url_lit};");
+        let _ = send_command(&engine, |reply| SessionCommand::Eval {
+            script: sync_js,
+            timeout_ms: Some(1500),
+            reply,
+        })
+        .await;
     }
 
     send_command(&engine, |reply| SessionCommand::Page {

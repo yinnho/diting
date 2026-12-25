@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use diting_dom::tree::{DomTree, NodeId};
 
 use crate::counters::{
-    apply_counter_modifiers, pop_out_of_scope, resolve_content_into, CounterState,
+    CounterState, apply_counter_modifiers, pop_out_of_scope, resolve_content_into,
 };
 use crate::style_memo;
 
@@ -373,20 +373,20 @@ fn cascade_enter(
     }
     let mut anim_custom_changed = false;
     let mut direct_kf_props: Vec<&str> = Vec::new();
-    if let Some(entries) = ctx.anim_custom.and_then(|m| m.get(&nid)) {
-        if !entries.is_empty() {
-            for (k, v) in entries {
-                match v {
-                    Some(val) => {
-                        cs.custom.insert(k.clone(), val.clone());
-                    }
-                    None => {
-                        cs.custom.remove(k);
-                    }
+    if let Some(entries) = ctx.anim_custom.and_then(|m| m.get(&nid))
+        && !entries.is_empty()
+    {
+        for (k, v) in entries {
+            match v {
+                Some(val) => {
+                    cs.custom.insert(k.clone(), val.clone());
+                }
+                None => {
+                    cs.custom.remove(k);
                 }
             }
-            anim_custom_changed = true;
         }
+        anim_custom_changed = true;
     }
     if cs.animation.is_some() {
         let anim_fonts = diting_css::FontCtx {
@@ -518,11 +518,11 @@ fn cascade_enter(
             let mut w = Vec::with_capacity(raw.len());
             for child in raw {
                 w.push((child, nid));
-                if ctx.tree.is_html_slot_element(child) {
-                    if let Some(assigned) = ctx.tree.assigned_nodes(child) {
-                        for node in assigned {
-                            w.push((node, child));
-                        }
+                if ctx.tree.is_html_slot_element(child)
+                    && let Some(assigned) = ctx.tree.assigned_nodes(child)
+                {
+                    for node in assigned {
+                        w.push((node, child));
                     }
                 }
             }

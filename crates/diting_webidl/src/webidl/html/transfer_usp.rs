@@ -7,7 +7,7 @@
 use crate::webidl::core::v8_helpers::rv_opt;
 use v8::{self, Local};
 
-use crate::arena::{get_arena_handle, set_arena_handle, ArenaHandle};
+use crate::arena::{ArenaHandle, get_arena_handle, set_arena_handle};
 use crate::realm_state::{ensure_realm_from_scope, realm_from_scope};
 use crate::webidl::core::convert::{throw_type_error, usv_string};
 use crate::webidl::core::v8_util::{
@@ -105,8 +105,8 @@ webidl_cb!(fn cb_dt_types_get(scope, args, mut rv) {
     let mut types: Vec<String> = Vec::new();
     let mut has_file = false;
     for i in 0..items.length() {
-        if let Some(it_v) = items.get_index(scope, i) {
-            if let Some(it) = as_obj(it_v) {
+        if let Some(it_v) = items.get_index(scope, i)
+            && let Some(it) = as_obj(it_v) {
                 let kind = prop_to_str(scope, it, "kind").unwrap_or_default();
                 if kind == "string" {
                     let ty = prop_to_str(scope, it, "type").unwrap_or_default();
@@ -117,7 +117,6 @@ webidl_cb!(fn cb_dt_types_get(scope, args, mut rv) {
                     has_file = true;
                 }
             }
-        }
     }
     if has_file && !types.iter().any(|s| s == "Files") {
         types.push("Files".to_string());
@@ -129,29 +128,24 @@ webidl_cb!(fn cb_dt_types_get(scope, args, mut rv) {
 webidl_cb!(fn cb_dt_files_get(scope, global, args, mut rv) {
     let mut files: Vec<Local<'_, v8::Value>> = Vec::new();
     let mode = super::datatransfer_fs::dt_mode(scope, args.this());
-    if mode != "disabled" && mode != "protected" {
-        if let Some(items_v) = get_prop(scope, args.this(), "_dtItems") {
-            if let Some(items) = as_arr(items_v) {
+    if mode != "disabled" && mode != "protected"
+        && let Some(items_v) = get_prop(scope, args.this(), "_dtItems")
+            && let Some(items) = as_arr(items_v) {
                 for i in 0..items.length() {
-                    if let Some(it_v) = items.get_index(scope, i) {
-                        if let Some(it) = as_obj(it_v) {
+                    if let Some(it_v) = items.get_index(scope, i)
+                        && let Some(it) = as_obj(it_v) {
                             let is_file = get_prop(scope, it, "kind")
                                 .and_then(|v| v.to_string(scope))
                                 .is_some_and(|s| s.to_rust_string_lossy(scope) == "file");
                             let is_dir = prop_bool(scope, it, "isDirectory");
-                            if is_file && !is_dir {
-                                if let Some(f) = get_prop(scope, it, "file") {
-                                    if !f.is_null_or_undefined() {
+                            if is_file && !is_dir
+                                && let Some(f) = get_prop(scope, it, "file")
+                                    && !f.is_null_or_undefined() {
                                         files.push(f);
                                     }
-                                }
-                            }
                         }
-                    }
                 }
             }
-        }
-    }
     let arr = v8::Array::new_with_elements(scope, &files);
     if let Some(existing) =
         crate::webidl::core::v8_util::priv_get_obj(scope, args.this(), b"diting#dtFilesView")
@@ -168,12 +162,11 @@ webidl_cb!(fn cb_dt_files_get(scope, global, args, mut rv) {
 
 webidl_cb!(fn cb_dt_items_get(scope, args, mut rv) {
     let dt = args.this();
-    if let Some(existing) = get_prop(scope, dt, "_dtItemsView") {
-        if existing.boolean_value(scope) {
+    if let Some(existing) = get_prop(scope, dt, "_dtItemsView")
+        && existing.boolean_value(scope) {
             rv.set(existing);
             return;
         }
-    }
     let global = scope.get_current_context().global(scope);
     if let Some(proxy) = super::datatransfer_fs::make_dt_items_view(scope, global, dt) {
         set_prop(scope, dt, "_dtItemsView", proxy.into());

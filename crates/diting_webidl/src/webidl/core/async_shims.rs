@@ -69,11 +69,10 @@ webidl_cb!(fn cb_fr_on_get(scope, args, mut rv) {
         scope,
         this,
         super::runtime_shims::PRIV_LIFT_SLOT,
-    ) {
-        if let Some(v) = slot_o.get(scope, priv_k) {
+    )
+        && let Some(v) = slot_o.get(scope, priv_k) {
             rv.set(v);
         }
-    }
 });
 
 webidl_cb!(fn cb_fr_on_set(scope, args) {

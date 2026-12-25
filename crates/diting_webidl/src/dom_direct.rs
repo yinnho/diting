@@ -1032,14 +1032,13 @@ impl<'a> DirectDom<'a> {
         let wk_opt = (was_kbd >= 0).then_some(was_kbd != 0);
         if nid < 0 && focused {
             if let Some(wk) = wk_opt {
-                if wk {
-                    if let Some(cur) = self.0.focused_node() {
-                        if !self.0.is_focus_visible(cur) {
-                            let conn = self.0.is_connected(cur);
-                            self.0.set_focus_visible(Some(cur), true, Some(true));
-                            return Some(conn);
-                        }
-                    }
+                if wk
+                    && let Some(cur) = self.0.focused_node()
+                    && !self.0.is_focus_visible(cur)
+                {
+                    let conn = self.0.is_connected(cur);
+                    self.0.set_focus_visible(Some(cur), true, Some(true));
+                    return Some(conn);
                 }
                 self.0.set_last_input_was_keyboard(wk);
             }
@@ -1440,8 +1439,8 @@ pub(crate) fn with_dom_tree<R>(
         .and_then(|st| st.dom_tree.borrow().clone())
         .or_else(|| {
             let st = crate::realm_state::realm_from_scope(scope)?;
-            let d = st.dom_tree.borrow().clone();
-            d
+
+            st.dom_tree.borrow().clone()
         })?;
     Some(f(DirectDom(&dom)))
 }

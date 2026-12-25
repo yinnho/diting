@@ -1,16 +1,16 @@
 //! Page navigation, reload, history traversal, and CDP navigation/lifecycle
 //! event emission. Split out of `cdp/target.rs`.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
-use super::params::{integer, invalid, kinds, string, Kind};
+use super::params::{Kind, integer, invalid, kinds, string};
 use super::runtime::engine_failure;
 use super::target::renew_worlds;
 use super::{
-    context_of, deliver, frame_of, info_of, lifecycle, loader_of, local_of, now_secs, ok, page_of,
-    page_of_mut, session_msg, to_sessions, Failure, Hub, Out, PageSlot, SessionSlot, SharedHub,
+    Failure, Hub, Out, PageSlot, SessionSlot, SharedHub, context_of, deliver, frame_of, info_of,
+    lifecycle, loader_of, local_of, now_secs, ok, page_of, page_of_mut, session_msg, to_sessions,
 };
-use crate::session::{send_command, SessionCommand};
+use crate::session::{SessionCommand, send_command};
 
 pub(super) async fn navigate(
     hub: SharedHub,
@@ -31,10 +31,10 @@ pub(super) async fn navigate(
     let referrer = super::params::optional_string(params, "referrer")?
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    if let Some(ref r) = referrer {
-        if r.len() > 8192 || r.bytes().any(|b| b < 0x20 || b == 0x7f) {
-            return Err(invalid("Invalid referrer"));
-        }
+    if let Some(ref r) = referrer
+        && (r.len() > 8192 || r.bytes().any(|b| b < 0x20 || b == 0x7f))
+    {
+        return Err(invalid("Invalid referrer"));
     }
     if crate::server::validate_url_framing(url).is_err() || url::Url::parse(url.trim()).is_err() {
         return Err(Failure::from("Cannot navigate to invalid URL"));
@@ -95,22 +95,21 @@ async fn load(
             merged.retain(|k, _| !k.eq_ignore_ascii_case("referer"));
             merged.insert("Referer".to_string(), ref_val.to_string());
         }
-        if let Some(ignore_cache) = reload_ignore_cache {
-            if !merged
+        if let Some(ignore_cache) = reload_ignore_cache
+            && !merged
                 .keys()
                 .any(|k| k.eq_ignore_ascii_case("cache-control"))
-            {
-                if ignore_cache {
-                    merged.insert("Cache-Control".to_string(), "no-store".to_string());
-                } else {
-                    // Normal reload revalidates the main document (`max-age=0`)
-                    // while allowing fresh cacheable subresources (e.g. scripts)
-                    // to be served directly from the HTTP cache.
-                    merged.insert(
-                        "__diting_doc_cache_control".to_string(),
-                        "max-age=0".to_string(),
-                    );
-                }
+        {
+            if ignore_cache {
+                merged.insert("Cache-Control".to_string(), "no-store".to_string());
+            } else {
+                // Normal reload revalidates the main document (`max-age=0`)
+                // while allowing fresh cacheable subresources (e.g. scripts)
+                // to be served directly from the HTTP cache.
+                merged.insert(
+                    "__diting_doc_cache_control".to_string(),
+                    "max-age=0".to_string(),
+                );
             }
         }
         let _ = send_command(&engine, |reply| SessionCommand::Page {
@@ -350,7 +349,7 @@ async fn load(
                 "isDownload": false,
             })
         }
-        Err(ref err_msg) => {
+        Err(err_msg) => {
             let error_text =
                 super::network_events::navigation_error_with_message(&failure, err_msg, url);
             if err_doc_info.is_some() {
@@ -376,48 +375,49 @@ async fn load(
         super::webmcp::sync_after_navigation(&hub_shared, &engine, local, &target_id, &mut out)
             .await;
     }
-    if nav.is_ok() && !is_download && any_audits {
-        if let Ok(Value::Bool(true)) = send_command(&engine, |reply| SessionCommand::Eval {
+    if nav.is_ok()
+        && !is_download
+        && any_audits
+        && let Ok(Value::Bool(true)) = send_command(&engine, |reply| SessionCommand::Eval {
             script: "document.compatMode === 'BackCompat'".to_string(),
             timeout_ms: Some(1000),
             reply,
         })
         .await
-        {
-            let issue = json!({
-                "code": "QuirksModeIssue",
-                "details": {
-                    "quirksModeIssueDetails": {
-                        "isLimitedQuirksMode": false,
-                        "documentNodeId": 1,
-                        "url": page_url,
-                        "frameId": target_id,
-                        "loaderId": loader_id,
-                    }
-                }
-            });
-            let mut guard = hub_shared.lock().await;
-            if let Some(page) = guard.pages.get_mut(&target_id) {
-                const MAX_AUDIT_ISSUES: usize = 256;
-                if page.audit_issues.len() < MAX_AUDIT_ISSUES
-                    && !page
-                        .audit_issues
-                        .iter()
-                        .any(|i| i.get("code") == Some(&json!("QuirksModeIssue")))
-                {
-                    page.audit_issues.push(issue.clone());
+    {
+        let issue = json!({
+            "code": "QuirksModeIssue",
+            "details": {
+                "quirksModeIssueDetails": {
+                    "isLimitedQuirksMode": false,
+                    "documentNodeId": 1,
+                    "url": page_url,
+                    "frameId": target_id,
+                    "loaderId": loader_id,
                 }
             }
-            to_sessions(
-                &guard,
-                &mut out,
-                local,
-                &target_id,
-                |slot| slot.audits_on,
-                "Audits.issueAdded",
-                || json!({ "issue": issue.clone() }),
-            );
+        });
+        let mut guard = hub_shared.lock().await;
+        if let Some(page) = guard.pages.get_mut(&target_id) {
+            const MAX_AUDIT_ISSUES: usize = 256;
+            if page.audit_issues.len() < MAX_AUDIT_ISSUES
+                && !page
+                    .audit_issues
+                    .iter()
+                    .any(|i| i.get("code") == Some(&json!("QuirksModeIssue")))
+            {
+                page.audit_issues.push(issue.clone());
+            }
         }
+        to_sessions(
+            &guard,
+            &mut out,
+            local,
+            &target_id,
+            |slot| slot.audits_on,
+            "Audits.issueAdded",
+            || json!({ "issue": issue.clone() }),
+        );
     }
     Ok((out, reply))
 }

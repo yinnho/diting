@@ -5,17 +5,18 @@ use crate::webidl::core::v8_helpers::rv_opt;
 use v8::Local;
 
 use diting_runtime::modules::{
-    apply_redirect_fragment, ChildEvalOutcome, ChildModuleGraph, RequestedModuleType,
+    ChildEvalOutcome, ChildModuleGraph, RequestedModuleType, apply_redirect_fragment,
 };
 
-use super::worker_classic::{report_worker_exception, stamp_err_loc, ClassicEvalResult};
+use super::worker_classic::{ClassicEvalResult, report_worker_exception, stamp_err_loc};
 use super::worker_core::{
     call_method, drain_worker_pending_messages, fire_worker_bootstrap_error, fire_worker_error,
     log_console_error, mk_step_fn, swap_win_slot_self, unpack_step_data,
 };
 use super::worker_module_v8::{
-    compile_and_register_module, is_json_mime, load_children_promise_opts, realm_id_for_global,
-    registry_from_scope, worker_module_resolve_callback, WorkerModKind, WorkerModuleSlot,
+    WorkerModKind, WorkerModuleSlot, compile_and_register_module, is_json_mime,
+    load_children_promise_opts, realm_id_for_global, registry_from_scope,
+    worker_module_resolve_callback,
 };
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, idx_bool, idx_f64, idx_i32, idx_obj, idx_str_lossy, prop_bool, prop_obj,
@@ -233,19 +234,15 @@ pub(crate) fn eval_script_in_worker_context<'s>(
         Outcome::Ok => ClassicEvalResult::Ok,
         Outcome::Parse(eg) => {
             let ex = eg.map(|g| Local::new(scope, g));
-            if rethrow_on_scope {
-                if let Some(e) = ex {
-                    scope.throw_exception(e);
-                }
+            if rethrow_on_scope && let Some(e) = ex {
+                scope.throw_exception(e);
             }
             ClassicEvalResult::ParseError(ex)
         }
         Outcome::Runtime(eg) => {
             let ex = eg.map(|g| Local::new(scope, g));
-            if rethrow_on_scope {
-                if let Some(e) = ex {
-                    scope.throw_exception(e);
-                }
+            if rethrow_on_scope && let Some(e) = ex {
+                scope.throw_exception(e);
             }
             ClassicEvalResult::RuntimeError(ex)
         }

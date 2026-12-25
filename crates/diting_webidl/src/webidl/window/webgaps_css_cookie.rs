@@ -136,11 +136,10 @@ webidl_cb!(fn cb_hl_member(scope, args, mut rv) -> Option<()> {
         7 => Some("forEach"),
         _ => None,
     };
-    if let Some(m) = arity_meth {
-        if !crate::webidl::finalize::finalize_ladders::check_min_args(scope, args.length(), 1, "Highlight", m) {
+    if let Some(m) = arity_meth
+        && !crate::webidl::finalize::finalize_ladders::check_min_args(scope, args.length(), 1, "Highlight", m) {
             return None;
         }
-    }
     let this_v: Local<v8::Value> = args.this().into();
     if !priv_has_val(scope, this_v, PRIV_HL_BRAND) {
         throw_type_err(scope, "Illegal invocation");
@@ -607,26 +606,20 @@ webidl_cb!(fn cb_cookie_method(scope, global, args, mut rv) {
                         let mut p = format!("{n}={val}");
                         if let Some(exp) =
                             get_prop(tc, ao, "expires").filter(|v| !v.is_null_or_undefined())
-                        {
-                            if let Some(en) = exp.number_value(tc).filter(|x| !x.is_nan()) {
-                                if let Some(dc) = prop_fn(tc, global, "Date") {
+                            && let Some(en) = exp.number_value(tc).filter(|x| !x.is_nan())
+                                && let Some(dc) = prop_fn(tc, global, "Date") {
                                     let env = v8::Number::new(tc, en);
-                                    if let Some(d_obj) = dc.new_instance(tc, &[env.into()]) {
-                                        if call_method(tc, d_obj, "getTime", &[])
+                                    if let Some(d_obj) = dc.new_instance(tc, &[env.into()])
+                                        && call_method(tc, d_obj, "getTime", &[])
                                             .and_then(|v| v.number_value(tc))
                                             .is_some_and(|t| !t.is_nan())
-                                        {
-                                            if let Some(utc) =
+                                            && let Some(utc) =
                                                 call_method(tc, d_obj, "toUTCString", &[])
                                             {
                                                 p.push_str("; expires=");
                                                 p.push_str(&utc.to_rust_string_lossy(tc));
                                             }
-                                        }
-                                    }
                                 }
-                            }
-                        }
                         let path = get_prop(tc, ao, "path")
                             .filter(|v| v.boolean_value(tc))
                             .and_then(|v| v.to_string(tc))
@@ -704,11 +697,10 @@ webidl_cb!(fn cb_cookie_onchange(scope, global, args, mut rv) -> Option<()> {
             v8::null(scope).into()
         };
         let ch_s = v8_str(scope, "change");
-        if let Some(old) = get_prop(scope, ps, "_onchange").filter(|x| x.boolean_value(scope)) {
-            if get_prop(scope, this, "removeEventListener").is_some_and(|x| x.is_function()) {
+        if let Some(old) = get_prop(scope, ps, "_onchange").filter(|x| x.boolean_value(scope))
+            && get_prop(scope, this, "removeEventListener").is_some_and(|x| x.is_function()) {
                 let _ = call_method(scope, this, "removeEventListener", &[ch_s.into(), old]);
             }
-        }
         set_prop(scope, ps, "_onchange", fn_val);
         if fn_val.is_function()
             && get_prop(scope, this, "addEventListener").is_some_and(|x| x.is_function())
@@ -722,242 +714,234 @@ fn install_css_highlights_and_cookiestore(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) {
-    if prop_bool(scope, global, "CSS") {
-        if let (Some(orig_h), Some(oc), Some(refl)) = (
+    if prop_bool(scope, global, "CSS")
+        && let (Some(orig_h), Some(oc), Some(refl)) = (
             prop_obj(scope, global, "Highlight"),
             prop_obj(scope, global, "Object"),
             prop_obj(scope, global, "Reflect"),
+        )
+    {
+        if let (Some(hp), Some(w_ctor)) = (
+            prop_obj(scope, orig_h, "prototype"),
+            v8::Function::builder_raw(cb_hl_ctor).length(0).build(scope),
         ) {
-            if let (Some(hp), Some(w_ctor)) = (
-                prop_obj(scope, orig_h, "prototype"),
-                v8::Function::builder_raw(cb_hl_ctor).length(0).build(scope),
-            ) {
-                let nk = v8_str(scope, "name");
-                let nv = v8_str(scope, "Highlight");
-                let _ = w_ctor.define_own_property(
-                    scope,
-                    nk.into(),
-                    nv.into(),
-                    PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
-                );
-                let pk = v8_str(scope, "prototype");
-                let _ = w_ctor.define_own_property(
-                    scope,
-                    pk.into(),
-                    hp.into(),
-                    PropertyAttribute::READ_ONLY
-                        | PropertyAttribute::DONT_ENUM
-                        | PropertyAttribute::DONT_DELETE,
-                );
-                if let Some(own_keys) =
-                    call_method(scope, refl, "ownKeys", &[orig_h.into()]).and_then(as_arr)
-                {
-                    for i in 0..own_keys.length() {
-                        if let Some(k) = own_keys.get_index(scope, i) {
-                            if k.is_string() {
-                                let ks = k.to_rust_string_lossy(scope);
-                                if ks == "length" || ks == "name" || ks == "prototype" {
-                                    continue;
-                                }
+            let nk = v8_str(scope, "name");
+            let nv = v8_str(scope, "Highlight");
+            let _ = w_ctor.define_own_property(
+                scope,
+                nk.into(),
+                nv.into(),
+                PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
+            );
+            let pk = v8_str(scope, "prototype");
+            let _ = w_ctor.define_own_property(
+                scope,
+                pk.into(),
+                hp.into(),
+                PropertyAttribute::READ_ONLY
+                    | PropertyAttribute::DONT_ENUM
+                    | PropertyAttribute::DONT_DELETE,
+            );
+            if let Some(own_keys) =
+                call_method(scope, refl, "ownKeys", &[orig_h.into()]).and_then(as_arr)
+            {
+                for i in 0..own_keys.length() {
+                    if let Some(k) = own_keys.get_index(scope, i) {
+                        if k.is_string() {
+                            let ks = k.to_rust_string_lossy(scope);
+                            if ks == "length" || ks == "name" || ks == "prototype" {
+                                continue;
                             }
-                            if let Some(ds) = call_method(
-                                scope,
-                                oc,
-                                "getOwnPropertyDescriptor",
-                                &[orig_h.into(), k],
-                            ) {
-                                v8::tc_scope!(let tc, scope);
-                                let _ =
-                                    call_method(tc, oc, "defineProperty", &[w_ctor.into(), k, ds]);
-                            }
+                        }
+                        if let Some(ds) =
+                            call_method(scope, oc, "getOwnPropertyDescriptor", &[orig_h.into(), k])
+                        {
+                            v8::tc_scope!(let tc, scope);
+                            let _ = call_method(tc, oc, "defineProperty", &[w_ctor.into(), k, ds]);
                         }
                     }
                 }
-                if let Some(op) = call_method(scope, oc, "getPrototypeOf", &[orig_h.into()]) {
-                    let _ = call_method(scope, oc, "setPrototypeOf", &[w_ctor.into(), op]);
+            }
+            if let Some(op) = call_method(scope, oc, "getPrototypeOf", &[orig_h.into()]) {
+                let _ = call_method(scope, oc, "setPrototypeOf", &[w_ctor.into(), op]);
+            }
+            let ck = v8_str(scope, "constructor");
+            let _ = hp.define_own_property(
+                scope,
+                ck.into(),
+                w_ctor.into(),
+                PropertyAttribute::DONT_ENUM,
+            );
+            let _ = call_global(scope, global, "_markNative", &[w_ctor.into()]);
+            let hgk = v8_str(scope, "Highlight");
+            let _ = global.define_own_property(
+                scope,
+                hgk.into(),
+                w_ctor.into(),
+                PropertyAttribute::DONT_ENUM,
+            );
+
+            for (name, nreq, op) in [
+                ("add", 1, 0),
+                ("has", 1, 1),
+                ("delete", 1, 2),
+                ("clear", 0, 3),
+                ("keys", 0, 4),
+                ("values", 0, 5),
+                ("entries", 0, 6),
+                ("forEach", 1, 7),
+            ] {
+                let os: Local<v8::Value> = v8::Integer::new(scope, op).into();
+                if let Some(f) = make_native_fn(scope, cb_hl_member, name, nreq, Some(os)) {
+                    let _ = call_global(scope, global, "_markNative", &[f.into()]);
+                    set_prop(scope, hp, name, f.into());
                 }
-                let ck = v8_str(scope, "constructor");
+            }
+            for (name, gop, sop) in [
+                ("size", 8, None),
+                ("priority", 9, Some(10)),
+                ("type", 11, Some(12)),
+            ] {
+                let gos: Local<v8::Value> = v8::Integer::new(scope, gop).into();
+                if let Some(gf) = make_native_fn(scope, cb_hl_member, name, 0, Some(gos)) {
+                    let _ = call_global(scope, global, "_markNative", &[gf.into()]);
+                    let sf = sop.and_then(|so| {
+                        let sos: Local<v8::Value> = v8::Integer::new(scope, so).into();
+                        let f = make_native_fn(scope, cb_hl_member, name, 1, Some(sos))?;
+                        let _ = call_global(scope, global, "_markNative", &[f.into()]);
+                        Some(f)
+                    });
+                    def_acc_on(scope, global, hp, name, gf, sf);
+                }
+            }
+            if let Some(vals) = get_prop(scope, hp, "values") {
+                let it_sym = v8::Symbol::get_iterator(scope);
                 let _ = hp.define_own_property(
                     scope,
-                    ck.into(),
-                    w_ctor.into(),
+                    it_sym.into(),
+                    vals,
                     PropertyAttribute::DONT_ENUM,
                 );
-                let _ = call_global(scope, global, "_markNative", &[w_ctor.into()]);
-                let hgk = v8_str(scope, "Highlight");
-                let _ = global.define_own_property(
+            }
+        }
+
+        // HighlightRegistry
+        if let Some(rp) = prop_obj(scope, global, "HighlightRegistry")
+            .and_then(|c| get_prop(scope, c, "prototype"))
+            .and_then(as_obj)
+        {
+            for (name, nreq, op) in [
+                ("set", 2, 0),
+                ("get", 1, 1),
+                ("has", 1, 2),
+                ("delete", 1, 3),
+                ("clear", 0, 4),
+                ("keys", 0, 5),
+                ("values", 0, 6),
+                ("forEach", 1, 7),
+                ("highlightsFromPoint", 2, 8),
+            ] {
+                let os: Local<v8::Value> = v8::Integer::new(scope, op).into();
+                if let Some(f) = make_native_fn(scope, cb_reg_member, name, nreq, Some(os)) {
+                    let _ = call_global(scope, global, "_markNative", &[f.into()]);
+                    set_prop(scope, rp, name, f.into());
+                }
+            }
+            let eos: Local<v8::Value> = v8::Integer::new(scope, 9).into();
+            if let Some(ef) = make_native_fn(scope, cb_reg_member, "entries", 0, Some(eos)) {
+                let _ = call_global(scope, global, "_markNative", &[ef.into()]);
+                set_prop(scope, rp, "entries", ef.into());
+                let it_sym = v8::Symbol::get_iterator(scope);
+                let _ = rp.define_own_property(
                     scope,
-                    hgk.into(),
-                    w_ctor.into(),
+                    it_sym.into(),
+                    ef.into(),
                     PropertyAttribute::DONT_ENUM,
                 );
-
-                for (name, nreq, op) in [
-                    ("add", 1, 0),
-                    ("has", 1, 1),
-                    ("delete", 1, 2),
-                    ("clear", 0, 3),
-                    ("keys", 0, 4),
-                    ("values", 0, 5),
-                    ("entries", 0, 6),
-                    ("forEach", 1, 7),
-                ] {
-                    let os: Local<v8::Value> = v8::Integer::new(scope, op).into();
-                    if let Some(f) = make_native_fn(scope, cb_hl_member, name, nreq, Some(os)) {
-                        let _ = call_global(scope, global, "_markNative", &[f.into()]);
-                        set_prop(scope, hp, name, f.into());
-                    }
-                }
-                for (name, gop, sop) in [
-                    ("size", 8, None),
-                    ("priority", 9, Some(10)),
-                    ("type", 11, Some(12)),
-                ] {
-                    let gos: Local<v8::Value> = v8::Integer::new(scope, gop).into();
-                    if let Some(gf) = make_native_fn(scope, cb_hl_member, name, 0, Some(gos)) {
-                        let _ = call_global(scope, global, "_markNative", &[gf.into()]);
-                        let sf = sop.and_then(|so| {
-                            let sos: Local<v8::Value> = v8::Integer::new(scope, so).into();
-                            let f = make_native_fn(scope, cb_hl_member, name, 1, Some(sos))?;
-                            let _ = call_global(scope, global, "_markNative", &[f.into()]);
-                            Some(f)
-                        });
-                        def_acc_on(scope, global, hp, name, gf, sf);
-                    }
-                }
-                if let Some(vals) = get_prop(scope, hp, "values") {
-                    let it_sym = v8::Symbol::get_iterator(scope);
-                    let _ = hp.define_own_property(
-                        scope,
-                        it_sym.into(),
-                        vals,
-                        PropertyAttribute::DONT_ENUM,
-                    );
-                }
+            }
+            let sos: Local<v8::Value> = v8::Integer::new(scope, 10).into();
+            if let Some(gf) = make_native_fn(scope, cb_reg_member, "size", 0, Some(sos)) {
+                let _ = call_global(scope, global, "_markNative", &[gf.into()]);
+                def_acc_on(scope, global, rp, "size", gf, None);
             }
 
-            // HighlightRegistry
-            if let Some(rp) = prop_obj(scope, global, "HighlightRegistry")
-                .and_then(|c| get_prop(scope, c, "prototype"))
-                .and_then(as_obj)
-            {
-                for (name, nreq, op) in [
-                    ("set", 2, 0),
-                    ("get", 1, 1),
-                    ("has", 1, 2),
-                    ("delete", 1, 3),
-                    ("clear", 0, 4),
-                    ("keys", 0, 5),
-                    ("values", 0, 6),
-                    ("forEach", 1, 7),
-                    ("highlightsFromPoint", 2, 8),
-                ] {
-                    let os: Local<v8::Value> = v8::Integer::new(scope, op).into();
-                    if let Some(f) = make_native_fn(scope, cb_reg_member, name, nreq, Some(os)) {
-                        let _ = call_global(scope, global, "_markNative", &[f.into()]);
-                        set_prop(scope, rp, name, f.into());
-                    }
-                }
-                let eos: Local<v8::Value> = v8::Integer::new(scope, 9).into();
-                if let Some(ef) = make_native_fn(scope, cb_reg_member, "entries", 0, Some(eos)) {
-                    let _ = call_global(scope, global, "_markNative", &[ef.into()]);
-                    set_prop(scope, rp, "entries", ef.into());
-                    let it_sym = v8::Symbol::get_iterator(scope);
-                    let _ = rp.define_own_property(
-                        scope,
-                        it_sym.into(),
-                        ef.into(),
-                        PropertyAttribute::DONT_ENUM,
-                    );
-                }
-                let sos: Local<v8::Value> = v8::Integer::new(scope, 10).into();
-                if let Some(gf) = make_native_fn(scope, cb_reg_member, "size", 0, Some(sos)) {
-                    let _ = call_global(scope, global, "_markNative", &[gf.into()]);
-                    def_acc_on(scope, global, rp, "size", gf, None);
-                }
-
-                if let (Some(css), Some(reg_inst)) = (
-                    prop_obj(scope, global, "CSS"),
-                    call_method(scope, oc, "create", &[rp.into()]).and_then(as_obj),
-                ) {
-                    let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
-                    priv_set(scope, reg_inst, PRIV_HL_REG_BRAND, tv);
-                    let _ = rmap(scope, reg_inst.into());
-                    set_prop(scope, css, "highlights", reg_inst.into());
-                    if let Some(wp) = prop_obj(scope, global, "Worklet")
-                        .and_then(|c| get_prop(scope, c, "prototype"))
-                    {
-                        if let Some(pw) = call_method(scope, oc, "create", &[wp]) {
-                            set_prop(scope, css, "paintWorklet", pw);
-                        }
-                    }
-                }
-            }
-            if let Some(csvp) = prop_obj(scope, global, "CSSStyleValue")
-                .and_then(|c| get_prop(scope, c, "prototype"))
-                .and_then(as_obj)
-            {
-                if let Some(tf) = make_native_fn(scope, cb_css_style_val_tostr, "toString", 0, None)
+            if let (Some(css), Some(reg_inst)) = (
+                prop_obj(scope, global, "CSS"),
+                call_method(scope, oc, "create", &[rp.into()]).and_then(as_obj),
+            ) {
+                let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
+                priv_set(scope, reg_inst, PRIV_HL_REG_BRAND, tv);
+                let _ = rmap(scope, reg_inst.into());
+                set_prop(scope, css, "highlights", reg_inst.into());
+                if let Some(wp) =
+                    prop_obj(scope, global, "Worklet").and_then(|c| get_prop(scope, c, "prototype"))
+                    && let Some(pw) = call_method(scope, oc, "create", &[wp])
                 {
-                    set_prop(scope, csvp, "toString", tf.into());
+                    set_prop(scope, css, "paintWorklet", pw);
                 }
             }
+        }
+        if let Some(csvp) = prop_obj(scope, global, "CSSStyleValue")
+            .and_then(|c| get_prop(scope, c, "prototype"))
+            .and_then(as_obj)
+            && let Some(tf) = make_native_fn(scope, cb_css_style_val_tostr, "toString", 0, None)
+        {
+            set_prop(scope, csvp, "toString", tf.into());
         }
     }
 
     // CookieStore
-    if let Some(cs_ctor) = prop_obj(scope, global, "CookieStore") {
-        if let Some(p) = prop_obj(scope, cs_ctor, "prototype") {
-            if let Some(keys) = p.get_own_property_names(
-                scope,
-                v8::GetPropertyNamesArgs {
-                    property_filter: v8::PropertyFilter::ALL_PROPERTIES,
-                    ..Default::default()
-                },
-            ) {
-                for i in 0..keys.length() {
-                    if let Some(k) = keys.get_index(scope, i) {
-                        v8::tc_scope!(let tc, scope);
-                        p.delete(tc, k);
-                    }
+    if let Some(cs_ctor) = prop_obj(scope, global, "CookieStore")
+        && let Some(p) = prop_obj(scope, cs_ctor, "prototype")
+    {
+        if let Some(keys) = p.get_own_property_names(
+            scope,
+            v8::GetPropertyNamesArgs {
+                property_filter: v8::PropertyFilter::ALL_PROPERTIES,
+                ..Default::default()
+            },
+        ) {
+            for i in 0..keys.length() {
+                if let Some(k) = keys.get_index(scope, i) {
+                    v8::tc_scope!(let tc, scope);
+                    p.delete(tc, k);
                 }
             }
-            for (name, len, op) in [
-                ("delete", 1, 0),
-                ("get", 0, 1),
-                ("getAll", 0, 2),
-                ("set", 1, 3),
-            ] {
-                let ov = v8::Integer::new(scope, op);
-                if let Some(f) = make_native_fn(scope, cb_cookie_method, name, len, Some(ov.into()))
-                {
-                    let _ = call_global(scope, global, "_markNative", &[f.into()]);
-                    set_prop(scope, p, name, f.into());
-                }
+        }
+        for (name, len, op) in [
+            ("delete", 1, 0),
+            ("get", 0, 1),
+            ("getAll", 0, 2),
+            ("set", 1, 3),
+        ] {
+            let ov = v8::Integer::new(scope, op);
+            if let Some(f) = make_native_fn(scope, cb_cookie_method, name, len, Some(ov.into())) {
+                let _ = call_global(scope, global, "_markNative", &[f.into()]);
+                set_prop(scope, p, name, f.into());
             }
-            let ck = v8_str(scope, "constructor");
-            let _ = p.define_own_property(
+        }
+        let ck = v8_str(scope, "constructor");
+        let _ = p.define_own_property(
+            scope,
+            ck.into(),
+            cs_ctor.into(),
+            PropertyAttribute::DONT_ENUM,
+        );
+        let z = v8::Integer::new(scope, 0);
+        let one = v8::Integer::new(scope, 1);
+        if let (Some(gf), Some(sf)) = (
+            make_native_fn(scope, cb_cookie_onchange, "get onchange", 0, Some(z.into())),
+            make_native_fn(
                 scope,
-                ck.into(),
-                cs_ctor.into(),
-                PropertyAttribute::DONT_ENUM,
-            );
-            let z = v8::Integer::new(scope, 0);
-            let one = v8::Integer::new(scope, 1);
-            if let (Some(gf), Some(sf)) = (
-                make_native_fn(scope, cb_cookie_onchange, "get onchange", 0, Some(z.into())),
-                make_native_fn(
-                    scope,
-                    cb_cookie_onchange,
-                    "set onchange",
-                    1,
-                    Some(one.into()),
-                ),
-            ) {
-                let _ = call_global(scope, global, "_markNative", &[gf.into()]);
-                let _ = call_global(scope, global, "_markNative", &[sf.into()]);
-                def_acc_on(scope, global, p, "onchange", gf, Some(sf));
-            }
+                cb_cookie_onchange,
+                "set onchange",
+                1,
+                Some(one.into()),
+            ),
+        ) {
+            let _ = call_global(scope, global, "_markNative", &[gf.into()]);
+            let _ = call_global(scope, global, "_markNative", &[sf.into()]);
+            def_acc_on(scope, global, p, "onchange", gf, Some(sf));
         }
     }
 }

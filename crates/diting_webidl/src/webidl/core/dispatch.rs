@@ -333,12 +333,12 @@ pub fn unwrap_platform_proxy<'s>(
             return Some(obj);
         }
         let key = platform_proxy_priv_key(scope);
-        if let Some(backing) = obj.get_private(scope, key).and_then(as_obj) {
-            if !backing.strict_equals(obj.into()) {
-                hops += 1;
-                obj = backing;
-                continue;
-            }
+        if let Some(backing) = obj.get_private(scope, key).and_then(as_obj)
+            && !backing.strict_equals(obj.into())
+        {
+            hops += 1;
+            obj = backing;
+            continue;
         }
         return Some(obj);
     }
@@ -388,12 +388,12 @@ pub fn unwrap_membrane_only<'s>(
             return Some(obj);
         }
         let key = platform_proxy_priv_key(scope);
-        if let Some(backing) = obj.get_private(scope, key).and_then(as_obj) {
-            if !backing.strict_equals(obj.into()) {
-                hops += 1;
-                obj = backing;
-                continue;
-            }
+        if let Some(backing) = obj.get_private(scope, key).and_then(as_obj)
+            && !backing.strict_equals(obj.into())
+        {
+            hops += 1;
+            obj = backing;
+            continue;
         }
         return Some(obj);
     }
@@ -1063,11 +1063,10 @@ fn resolve_stub_member<'s>(
 
 webidl_cb!(pub(crate) fn cb_stub_sync(scope, args, mut rv) -> Option<()> {
     let (iface, member, mname) = resolve_stub_member(scope, &args, &mut rv)?;
-    if let MemberHandler::StubSync(ret) = member.handler {
-        if let Some(v) = stub_value(scope, ret, iface.name, mname) {
+    if let MemberHandler::StubSync(ret) = member.handler
+        && let Some(v) = stub_value(scope, ret, iface.name, mname) {
             rv.set(v);
         }
-    }
 });
 
 webidl_cb!(pub(crate) fn cb_stub_promise(scope, args, mut rv) -> Option<()> {

@@ -378,10 +378,10 @@ impl SessionActor {
         reply: oneshot::Sender<Result<crate::session::commands::LoadedManifestResource, String>>,
     ) {
         let res = self.page.inner.load_app_manifest(&url).await;
-        if let Ok((_, _, _, _, Some(ref row))) = res {
-            if row.seq > self.net_seen {
-                self.net_seen = row.seq;
-            }
+        if let Ok((_, _, _, _, Some(ref row))) = res
+            && row.seq > self.net_seen
+        {
+            self.net_seen = row.seq;
         }
         let _ = reply.send(res);
     }
@@ -537,44 +537,37 @@ impl SessionActor {
                         | NetFailure::TimedOut
                         | NetFailure::InternetDisconnected
                 );
-                if is_err_doc_kind {
-                    if let Some(doc_row) = rows.iter().rev().find(|r| r.resource_type == "Document")
-                    {
-                        if doc_row.url.starts_with("http://") || doc_row.url.starts_with("https://")
-                        {
-                            let unreachable = doc_row
-                                .redirects
-                                .last()
-                                .map(|h| h.url.clone())
-                                .unwrap_or_else(|| doc_row.url.clone());
-                            let err_text = match failure {
-                                NetFailure::ConnectionRefused => "net::ERR_CONNECTION_REFUSED",
-                                NetFailure::NameNotResolved => "net::ERR_NAME_NOT_RESOLVED",
-                                NetFailure::UnsafePort => "net::ERR_UNSAFE_PORT",
-                                NetFailure::ConnectionReset => "net::ERR_CONNECTION_RESET",
-                                NetFailure::EmptyResponse => "net::ERR_EMPTY_RESPONSE",
-                                NetFailure::ContentLengthMismatch => {
-                                    "net::ERR_CONTENT_LENGTH_MISMATCH"
-                                }
-                                NetFailure::IncompleteChunkedEncoding => {
-                                    "net::ERR_INCOMPLETE_CHUNKED_ENCODING"
-                                }
-                                NetFailure::BlockedByClient => "net::ERR_BLOCKED_BY_CLIENT",
-                                NetFailure::TimedOut => "net::ERR_TIMED_OUT",
-                                NetFailure::InternetDisconnected => {
-                                    "net::ERR_INTERNET_DISCONNECTED"
-                                }
-                                _ => "net::ERR_FAILED",
-                            }
-                            .to_string();
-                            self.last_nav_error = None;
-                            self.page
-                                .inner
-                                .commit_error_document(&unreachable, &err_text);
-                            self.sync_isolate_handle();
-                            error_doc = Some((unreachable, err_text));
+                if is_err_doc_kind
+                    && let Some(doc_row) = rows.iter().rev().find(|r| r.resource_type == "Document")
+                    && (doc_row.url.starts_with("http://") || doc_row.url.starts_with("https://"))
+                {
+                    let unreachable = doc_row
+                        .redirects
+                        .last()
+                        .map(|h| h.url.clone())
+                        .unwrap_or_else(|| doc_row.url.clone());
+                    let err_text = match failure {
+                        NetFailure::ConnectionRefused => "net::ERR_CONNECTION_REFUSED",
+                        NetFailure::NameNotResolved => "net::ERR_NAME_NOT_RESOLVED",
+                        NetFailure::UnsafePort => "net::ERR_UNSAFE_PORT",
+                        NetFailure::ConnectionReset => "net::ERR_CONNECTION_RESET",
+                        NetFailure::EmptyResponse => "net::ERR_EMPTY_RESPONSE",
+                        NetFailure::ContentLengthMismatch => "net::ERR_CONTENT_LENGTH_MISMATCH",
+                        NetFailure::IncompleteChunkedEncoding => {
+                            "net::ERR_INCOMPLETE_CHUNKED_ENCODING"
                         }
+                        NetFailure::BlockedByClient => "net::ERR_BLOCKED_BY_CLIENT",
+                        NetFailure::TimedOut => "net::ERR_TIMED_OUT",
+                        NetFailure::InternetDisconnected => "net::ERR_INTERNET_DISCONNECTED",
+                        _ => "net::ERR_FAILED",
                     }
+                    .to_string();
+                    self.last_nav_error = None;
+                    self.page
+                        .inner
+                        .commit_error_document(&unreachable, &err_text);
+                    self.sync_isolate_handle();
+                    error_doc = Some((unreachable, err_text));
                 }
                 None
             }
@@ -691,10 +684,12 @@ impl SessionActor {
             // must read as an empty array, not silence.
             let in_flight = page.inner.scripted_in_flight();
             let now_ms = crate::now_millis();
-            payload["in_flight"] = json!(in_flight
-                .iter()
-                .map(|f| in_flight_row(f, now_ms))
-                .collect::<Vec<_>>());
+            payload["in_flight"] = json!(
+                in_flight
+                    .iter()
+                    .map(|f| in_flight_row(f, now_ms))
+                    .collect::<Vec<_>>()
+            );
             // Anti-bot challenges answer 200, so they
             // hide among successful rows — surface the
             // count at the top level so an agent that
@@ -727,7 +722,7 @@ impl SessionActor {
 
 #[cfg(test)]
 mod tests {
-    use super::{in_flight_row, HUNG_INFLIGHT_AFTER_MS};
+    use super::{HUNG_INFLIGHT_AFTER_MS, in_flight_row};
     use diting::diting_net::InFlightScripted;
 
     /// The #203 taobao submit shape: an entry aged past every engine-side

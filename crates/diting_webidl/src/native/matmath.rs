@@ -507,11 +507,7 @@ pub(crate) fn parse_transform_list(s: &str) -> Result<Parsed, ParseErr> {
         let fm: Option<M16> = loop {
             p.skip_ws()?;
             let k = if name == "rotate3d" {
-                if args.len() == 3 {
-                    'a'
-                } else {
-                    'n'
-                }
+                if args.len() == 3 { 'a' } else { 'n' }
             } else {
                 kind
             };

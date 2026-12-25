@@ -470,11 +470,7 @@ pub(crate) fn compute_timing_progress(
         return (None, None);
     };
     let overall = if dur == 0.0 {
-        if phase == 0 {
-            0.0
-        } else {
-            t.iterations
-        }
+        if phase == 0 { 0.0 } else { t.iterations }
     } else {
         active / dur
     };
@@ -811,15 +807,15 @@ pub(crate) fn parse_keyframes<'s>(
             out.push(e);
         }
         for e in &out {
-            if let Some(off) = e.offset {
-                if !(0.0..=1.0).contains(&off) {
-                    fail(
-                        scope,
-                        "Offsets must be null or in the range [0,1].",
-                        Some(pre),
-                    );
-                    return None;
-                }
+            if let Some(off) = e.offset
+                && !(0.0..=1.0).contains(&off)
+            {
+                fail(
+                    scope,
+                    "Offsets must be null or in the range [0,1].",
+                    Some(pre),
+                );
+                return None;
             }
         }
         let mut last = f64::NEG_INFINITY;
@@ -1157,15 +1153,15 @@ pub(crate) fn interpolate_prop(
             } else {
                 ease(ae, (x - ac) / (bc - ac))
             };
-            if let (Some((na, ua)), Some((nb, ub))) = (parse_num_unit(av), parse_num_unit(bv)) {
-                if ua == ub {
-                    let interp = na + (nb - na) * f;
-                    let s = v8::Number::new(scope, interp)
-                        .to_string(scope)
-                        .map(|st| st.to_rust_string_lossy(scope))
-                        .unwrap_or_else(|| interp.to_string());
-                    return Some(format!("{s}{ua}"));
-                }
+            if let (Some((na, ua)), Some((nb, ub))) = (parse_num_unit(av), parse_num_unit(bv))
+                && ua == ub
+            {
+                let interp = na + (nb - na) * f;
+                let s = v8::Number::new(scope, interp)
+                    .to_string(scope)
+                    .map(|st| st.to_rust_string_lossy(scope))
+                    .unwrap_or_else(|| interp.to_string());
+                return Some(format!("{s}{ua}"));
             }
             return Some(if f < 0.5 { av.clone() } else { bv.clone() });
         }

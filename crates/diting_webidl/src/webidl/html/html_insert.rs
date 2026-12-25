@@ -132,10 +132,8 @@ fn read_cfg<'s>(
     }
     let is_san = prop_obj(scope, global, "Sanitizer")
         .is_some_and(|c| c.is_function() && is_instance_of_ctor(scope, san, c));
-    if is_san {
-        if let Some(so) = as_obj(san) {
-            return extract_san_cfg(scope, so);
-        }
+    if is_san && let Some(so) = as_obj(san) {
+        return extract_san_cfg(scope, so);
     }
     if san.is_object() && !san.is_function() {
         return default_cfg(scope, global, Some(san));
@@ -159,11 +157,10 @@ fn list_has_name(
         return false;
     };
     for i in 0..arr.length() {
-        if let Some(item) = idx_obj(scope, arr, i) {
-            if get_prop(scope, item, "name").is_some_and(|v| v.to_rust_string_lossy(scope) == want)
-            {
-                return true;
-            }
+        if let Some(item) = idx_obj(scope, arr, i)
+            && get_prop(scope, item, "name").is_some_and(|v| v.to_rust_string_lossy(scope) == want)
+        {
+            return true;
         }
     }
     false
@@ -208,16 +205,15 @@ fn attr_ok(
     }
     if let Some(elems) = prop_arr(scope, cfg, "elements") {
         for i in 0..elems.length() {
-            if let Some(rec) = idx_obj(scope, elems, i) {
-                if get_prop(scope, rec, "name")
+            if let Some(rec) = idx_obj(scope, elems, i)
+                && get_prop(scope, rec, "name")
                     .is_some_and(|v| v.to_rust_string_lossy(scope) == el_local)
-                {
-                    let ea = get_prop(scope, rec, "attributes");
-                    if list_has_name(scope, ea, aname) && !is_js_url(aname, aval) {
-                        return true;
-                    }
-                    break;
+            {
+                let ea = get_prop(scope, rec, "attributes");
+                if list_has_name(scope, ea, aname) && !is_js_url(aname, aval) {
+                    return true;
                 }
+                break;
             }
         }
     }
@@ -303,10 +299,10 @@ fn sanitize_node(
         }
     }
     sanitize_children_depth(scope, node, cfg, false, depth + 1);
-    if ln == "template" {
-        if let Some(content) = prop_obj(scope, node, "content") {
-            sanitize_children_depth(scope, content, cfg, false, depth + 1);
-        }
+    if ln == "template"
+        && let Some(content) = prop_obj(scope, node, "content")
+    {
+        sanitize_children_depth(scope, content, cfg, false, depth + 1);
     }
 }
 
@@ -368,14 +364,13 @@ fn parse_html_nodes_in_ctx<'s>(
         };
         el
     };
-    if let Some(cnid) = crate::dom_wrapper::dom_node_nid_opt(scope, host_el) {
-        if crate::webidl::core::bootstrap::check_dom_numeric_arg_val(scope, cnid) {
-            if let Some(cnid_i) = cnid.int32_value(scope) {
-                let _ = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
-                    c.set_inner_html(dom, h, cnid_i, html, !safe)
-                });
-            }
-        }
+    if let Some(cnid) = crate::dom_wrapper::dom_node_nid_opt(scope, host_el)
+        && crate::webidl::core::bootstrap::check_dom_numeric_arg_val(scope, cnid)
+        && let Some(cnid_i) = cnid.int32_value(scope)
+    {
+        let _ = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+            c.set_inner_html(dom, h, cnid_i, html, !safe)
+        });
     }
     if safe {
         let c = cfg.or_else(|| default_cfg(scope, global, None));
@@ -597,16 +592,13 @@ webidl_cb!(fn cb_html_stream_write(scope, args) -> Option<()> {
         .unwrap_or_else(|| v8::null(scope).into());
     if let Some(old_nodes) = idx_arr(scope, st, 1) {
         let olen = old_nodes.length();
-        if olen > 0 && (mode == "replace" || mode == "append") && marker.is_null_or_undefined() {
-            if let Some(last) = idx_obj(scope, old_nodes, olen - 1) {
-                if let Some(ns) = get_prop(scope, last, "nextSibling") {
-                    if !ns.is_null_or_undefined() {
+        if olen > 0 && (mode == "replace" || mode == "append") && marker.is_null_or_undefined()
+            && let Some(last) = idx_obj(scope, old_nodes, olen - 1)
+                && let Some(ns) = get_prop(scope, last, "nextSibling")
+                    && !ns.is_null_or_undefined() {
                         marker = ns;
                         st.set_index(scope, 4, marker);
                     }
-                }
-            }
-        }
         for i in 0..olen {
             if let Some(n) = idx_obj(scope, old_nodes, i) {
                 let _ = call_method(scope, n, "remove", &[]);
@@ -618,8 +610,8 @@ webidl_cb!(fn cb_html_stream_write(scope, args) -> Option<()> {
     let ctx_tag = prop_str_lossy(scope, parent, "localName").unwrap_or_default();
     let mut nodes = parse_html_nodes_in_ctx(scope, global, &ctx_tag, &new_buf, safe, cfg);
     // Coalesce leading Text node with immediately preceding sibling Text node.
-    if let Some(&first) = nodes.first() {
-        if prop_i32(scope, first, "nodeType") == Some(3) {
+    if let Some(&first) = nodes.first()
+        && prop_i32(scope, first, "nodeType") == Some(3) {
             let prev_sib = if marker.is_null_or_undefined() {
                 prop_obj(scope, parent, "lastChild")
             } else {
@@ -633,7 +625,6 @@ webidl_cb!(fn cb_html_stream_write(scope, args) -> Option<()> {
                 nodes.remove(0);
             }
         }
-    }
     let new_arr = v8::Array::new(scope, nodes.len() as i32);
     for (i, &n) in nodes.iter().enumerate() {
         new_arr.set_index(scope, i as u32, n.into());
@@ -1187,37 +1178,37 @@ pub fn install_html_insert(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
                 idx as i32,
             );
         }
-        if let Some(p) = cd_p {
-            if name.starts_with("before")
+        if let Some(p) = cd_p
+            && (name.starts_with("before")
                 || name.starts_with("after")
-                || name.starts_with("replaceWith")
-            {
-                def_method_if_missing(
-                    scope,
-                    global,
-                    oc,
-                    p,
-                    name,
-                    1,
-                    cb_html_sync_insert,
-                    idx as i32,
-                );
-            }
+                || name.starts_with("replaceWith"))
+        {
+            def_method_if_missing(
+                scope,
+                global,
+                oc,
+                p,
+                name,
+                1,
+                cb_html_sync_insert,
+                idx as i32,
+            );
         }
-        if let Some(p) = sr_p {
-            if name.starts_with("set") || name.starts_with("append") || name.starts_with("prepend")
-            {
-                def_method_if_missing(
-                    scope,
-                    global,
-                    oc,
-                    p,
-                    name,
-                    1,
-                    cb_html_sync_insert,
-                    idx as i32,
-                );
-            }
+        if let Some(p) = sr_p
+            && (name.starts_with("set")
+                || name.starts_with("append")
+                || name.starts_with("prepend"))
+        {
+            def_method_if_missing(
+                scope,
+                global,
+                oc,
+                p,
+                name,
+                1,
+                cb_html_sync_insert,
+                idx as i32,
+            );
         }
     }
 
@@ -1235,37 +1226,36 @@ pub fn install_html_insert(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
                     idx as i32,
                 );
             }
-            if let Some(p) = cd_p {
-                if name.contains("Before") || name.contains("After") || name.contains("Replace") {
-                    def_method_if_missing(
-                        scope,
-                        global,
-                        oc,
-                        p,
-                        name,
-                        0,
-                        cb_html_stream_open,
-                        idx as i32,
-                    );
-                }
+            if let Some(p) = cd_p
+                && (name.contains("Before") || name.contains("After") || name.contains("Replace"))
+            {
+                def_method_if_missing(
+                    scope,
+                    global,
+                    oc,
+                    p,
+                    name,
+                    0,
+                    cb_html_stream_open,
+                    idx as i32,
+                );
             }
-            if let Some(p) = sr_p {
-                if name.contains("HTML")
-                    && !name.contains("Before")
-                    && !name.contains("After")
-                    && !name.contains("Replace")
-                {
-                    def_method_if_missing(
-                        scope,
-                        global,
-                        oc,
-                        p,
-                        name,
-                        0,
-                        cb_html_stream_open,
-                        idx as i32,
-                    );
-                }
+            if let Some(p) = sr_p
+                && name.contains("HTML")
+                && !name.contains("Before")
+                && !name.contains("After")
+                && !name.contains("Replace")
+            {
+                def_method_if_missing(
+                    scope,
+                    global,
+                    oc,
+                    p,
+                    name,
+                    0,
+                    cb_html_stream_open,
+                    idx as i32,
+                );
             }
         }
         if let Some(p) = cd_p {
@@ -1278,16 +1268,15 @@ pub fn install_html_insert(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
                     &[p.into(), ks.into()],
                 )
                 .and_then(as_obj)
+                    && prop_bool(scope, d, "configurable")
                 {
-                    if prop_bool(scope, d, "configurable") {
-                        let _ = p.delete(scope, ks.into());
-                        let _ = call_method(
-                            scope,
-                            oc,
-                            "defineProperty",
-                            &[p.into(), ks.into(), d.into()],
-                        );
-                    }
+                    let _ = p.delete(scope, ks.into());
+                    let _ = call_method(
+                        scope,
+                        oc,
+                        "defineProperty",
+                        &[p.into(), ks.into(), d.into()],
+                    );
                 }
             }
         }
@@ -1296,25 +1285,24 @@ pub fn install_html_insert(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v
     if let Some(doc_c) = get_prop(scope, global, "Document")
         .filter(|v| v.is_function())
         .and_then(as_obj)
+        && !get_prop(scope, doc_c, "parseHTML").is_some_and(|v| v.is_function())
     {
-        if !get_prop(scope, doc_c, "parseHTML").is_some_and(|v| v.is_function()) {
-            let undef: Local<v8::Value> = v8::undefined(scope).into();
-            let f = mk_fn(scope, cb_doc_parse_html, "parseHTML", 1, undef);
-            let _ = call_global(scope, global, "_markNative", &[f.into()]);
-            let desc = v8::Object::new(scope);
-            let tv = v8::Boolean::new(scope, true);
-            set_prop(scope, desc, "value", f.into());
-            set_prop(scope, desc, "writable", tv.into());
-            set_prop(scope, desc, "enumerable", tv.into());
-            set_prop(scope, desc, "configurable", tv.into());
-            let ks = v8_str(scope, "parseHTML");
-            let _ = call_method(
-                scope,
-                oc,
-                "defineProperty",
-                &[doc_c.into(), ks.into(), desc.into()],
-            );
-        }
+        let undef: Local<v8::Value> = v8::undefined(scope).into();
+        let f = mk_fn(scope, cb_doc_parse_html, "parseHTML", 1, undef);
+        let _ = call_global(scope, global, "_markNative", &[f.into()]);
+        let desc = v8::Object::new(scope);
+        let tv = v8::Boolean::new(scope, true);
+        set_prop(scope, desc, "value", f.into());
+        set_prop(scope, desc, "writable", tv.into());
+        set_prop(scope, desc, "enumerable", tv.into());
+        set_prop(scope, desc, "configurable", tv.into());
+        let ks = v8_str(scope, "parseHTML");
+        let _ = call_method(
+            scope,
+            oc,
+            "defineProperty",
+            &[doc_c.into(), ks.into(), desc.into()],
+        );
     }
 
     if let Some(pp) = proto_of(scope, global, "TrustedTypePolicy") {

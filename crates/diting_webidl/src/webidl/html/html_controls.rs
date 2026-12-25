@@ -34,12 +34,11 @@ webidl_cb!(fn cb_select_px_get(scope, args, mut rv) -> Option<()> {
     if prop.is_string() {
         let ks = prop.to_rust_string_lossy(scope);
         if let Some(idx) = parse_select_idx(&ks) {
-            if let Some(opts) = prop_obj(scope, target, "options") {
-                if let Some(v) = opts.get_index(scope, idx) {
+            if let Some(opts) = prop_obj(scope, target, "options")
+                && let Some(v) = opts.get_index(scope, idx) {
                     rv.set(v);
                     return None;
                 }
-            }
             rv.set_undefined();
             return None;
         }
@@ -57,13 +56,12 @@ webidl_cb!(fn cb_select_px_set(scope, args, mut rv) -> Option<()> {
     let receiver = args.get(3);
     if prop.is_string() {
         let ks = prop.to_rust_string_lossy(scope);
-        if parse_select_idx(&ks).is_some() {
-            if let Some(opts) = prop_obj(scope, target, "options") {
+        if parse_select_idx(&ks).is_some()
+            && let Some(opts) = prop_obj(scope, target, "options") {
                 let ok = opts.set(scope, prop, val).unwrap_or(false);
                 rv.set_bool(ok);
                 return None;
             }
-        }
     }
     let global = scope.get_current_context().global(scope);
     if let Some(refl) = prop_obj(scope, global, "Reflect") {
@@ -143,18 +141,16 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) -> Option<()> {
             let itype = input_type(scope, this);
             let nid = crate::dom_wrapper::dom_node_nid_val(scope, this);
             if itype == "file" {
-                if let Some(fi) = prop_obj(scope, global, "_fileInputs") {
-                    if let Some(fs) = fi.get(scope, nid).and_then(as_obj) {
+                if let Some(fi) = prop_obj(scope, global, "_fileInputs")
+                    && let Some(fs) = fi.get(scope, nid).and_then(as_obj) {
                         let len = prop_u32(scope, fs, "length").unwrap_or(0);
-                        if len > 0 {
-                            if let Some(f0) = idx_obj(scope, fs, 0) {
+                        if len > 0
+                            && let Some(f0) = idx_obj(scope, fs, 0) {
                                 let nm = prop_str_lossy(scope, f0, "name").unwrap_or_default();
                                 rv.set(v8_str(scope, &format!("C:\\fakepath\\{nm}")).into());
                                 return None;
                             }
-                        }
                     }
-                }
                 rv.set(v8_str(scope, "").into());
                 return None;
             }
@@ -187,8 +183,8 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) -> Option<()> {
                 })
                 .flatten()
             {
-                if matches!(itype.as_str(), "text" | "search" | "tel" | "password" | "url") {
-                    if let Some(raw_v) = crate::webidl::core::v8_util::priv_get(
+                if matches!(itype.as_str(), "text" | "search" | "tel" | "password" | "url")
+                    && let Some(raw_v) = crate::webidl::core::v8_util::priv_get(
                         scope,
                         this,
                         b"diting#rawLiveVal",
@@ -198,7 +194,6 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) -> Option<()> {
                         rv.set(raw_v);
                         return None;
                     }
-                }
                 let clean = sanitize_input_value_mode(scope, global, this, &itype, &live_s);
                 rv.set(v8_str(scope, &clean).into());
                 return None;
@@ -539,8 +534,8 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) -> Option<()> {
             }
         }
         10 => {
-            if !is_checked_clean_after_reset(scope, this) {
-                if let Some(nid_i) = crate::dom_wrapper::dom_node_nid(scope, this) {
+            if !is_checked_clean_after_reset(scope, this)
+                && let Some(nid_i) = crate::dom_wrapper::dom_node_nid(scope, this) {
                     let c = crate::dom_direct::with_dom_tree_ref(scope, |d| {
                         d.get_live_checked(nid_i)
                     })
@@ -550,7 +545,6 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) -> Option<()> {
                         return None;
                     }
                 }
-            }
             let ck = v8_str(scope, "checked");
             let has = call_method(scope, this, "hasAttribute", &[ck.into()])
                 .map(|v| v.boolean_value(scope))
@@ -609,17 +603,15 @@ webidl_cb!(fn cb_input_acc(scope, global, args, mut rv) -> Option<()> {
         }
         14 => {
             let sk = v8_str(scope, "size");
-            if let Some(v) = call_method(scope, this, "getAttribute", &[sk.into()]) {
-                if !v.is_null() && !v.is_undefined() {
+            if let Some(v) = call_method(scope, this, "getAttribute", &[sk.into()])
+                && !v.is_null() && !v.is_undefined() {
                     let s = v.to_rust_string_lossy(scope);
-                    if let Some(p) = parse_leading_pos_int(&s) {
-                        if (1..=2_147_483_647).contains(&p) {
+                    if let Some(p) = parse_leading_pos_int(&s)
+                        && (1..=2_147_483_647).contains(&p) {
                             rv.set_int32(p as i32);
                             return None;
                         }
-                    }
                 }
-            }
             rv.set_int32(20);
         }
         15 => {

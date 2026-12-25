@@ -11,7 +11,7 @@ use crate::webidl::core::value_families::{
     seal_iface,
 };
 use crate::webidl::finalize::finalize_core::obj_helpers;
-use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, define_accessor, make_native_fn};
 use v8::{Local, Name, PropertyAttribute};
 
 const XHTML: &str = "http://www.w3.org/1999/xhtml";
@@ -182,16 +182,16 @@ fn attr_of_row<'s>(
     let m = attr_cache(scope, ctx, el)?;
     let key = row_key(row.ns.as_deref(), &row.local);
     let key_js: Local<v8::Value> = v8::String::new(scope, &key).unwrap().into();
-    if let Some(a_v) = m.get(scope, key_js) {
-        if let Ok(a_obj) = Local::<v8::Object>::try_from(a_v) {
-            let ok = v8::String::new(scope, "ownerElement").unwrap();
-            if a_obj
-                .get(scope, ok.into())
-                .map(|oe| oe.strict_equals(el.into()))
-                .unwrap_or(false)
-            {
-                return Some(a_v);
-            }
+    if let Some(a_v) = m.get(scope, key_js)
+        && let Ok(a_obj) = Local::<v8::Object>::try_from(a_v)
+    {
+        let ok = v8::String::new(scope, "ownerElement").unwrap();
+        if a_obj
+            .get(scope, ok.into())
+            .map(|oe| oe.strict_equals(el.into()))
+            .unwrap_or(false)
+        {
+            return Some(a_v);
         }
     }
     let q_js: Local<v8::Value> = v8::String::new(scope, &row.qname).unwrap().into();
@@ -273,10 +273,11 @@ fn el_ok<'s>(
     this: Local<'s, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
     let global = scope.get_current_context().global(scope);
-    if this.is_object() && is_instance_of_global(scope, global, this, "Element") {
-        if let Ok(o) = Local::<v8::Object>::try_from(this) {
-            return Some(o);
-        }
+    if this.is_object()
+        && is_instance_of_global(scope, global, this, "Element")
+        && let Ok(o) = Local::<v8::Object>::try_from(this)
+    {
+        return Some(o);
     }
     illegal_invocation(scope);
     None
@@ -288,10 +289,10 @@ fn map_of<'s>(
     el: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Value>> {
     let mp = priv_el_nnm(scope);
-    if let Some(existing) = el.get_private(scope, mp) {
-        if !existing.is_undefined() {
-            return Some(existing);
-        }
+    if let Some(existing) = el.get_private(scope, mp)
+        && !existing.is_undefined()
+    {
+        return Some(existing);
     }
     let np = ctx_obj(scope, ctx, 3)?;
     let handler = ctx_obj(scope, ctx, 4)?;
@@ -410,11 +411,10 @@ fn put_attr<'s>(
         let ns_str = ns_opt.as_deref().unwrap_or("");
         if let Some(w) = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
             c.set_attribute_ns_strict(dom, h, nid, &name_s, &val_s, ns_str, true)
-        }) {
-            if w.has_reactions() {
-                let global = scope.get_current_context().global(scope);
-                super::domcore_elem_attr::handle_dom_attr_write(scope, global, el, &w, false);
-            }
+        }) && w.has_reactions()
+        {
+            let global = scope.get_current_context().global(scope);
+            super::domcore_elem_attr::handle_dom_attr_write(scope, global, el, &w, false);
         }
     } else {
         let q_js: Local<v8::Value> = v8::String::new(scope, &name_s).unwrap().into();
@@ -473,14 +473,12 @@ webidl_cb!(fn cb_nnm_proxy_get(scope, args, mut rv) -> Option<()> {
             }
             return None;
         }
-        if let (Some(el), Ok(t_obj)) = (el, Local::<v8::Object>::try_from(t)) {
-            if !t_obj.has(scope, k).unwrap_or(false) && is_named_prop(is_html_el(scope, el), &ks) {
-                if let Some(row) = attr_by_qname_fast(scope, el, &ks) {
+        if let (Some(el), Ok(t_obj)) = (el, Local::<v8::Object>::try_from(t))
+            && !t_obj.has(scope, k).unwrap_or(false) && is_named_prop(is_html_el(scope, el), &ks)
+                && let Some(row) = attr_by_qname_fast(scope, el, &ks) {
                     rv_opt(&mut rv, attr_of_row(scope, ctx, el, &row));
                     return None;
                 }
-            }
-        }
     }
     rv_opt(&mut rv, reflect_obj(scope).and_then(|rf| call_method(scope, rf, "get", &[t, k, r])));
 });
@@ -865,11 +863,10 @@ webidl_cb!(fn cb_el_toggle_get_has_attr(scope, args, mut rv) -> Option<()> {
         }
         let force_off =
             args.length() < 2 || args.get(1).is_undefined() || !args.get(1).boolean_value(scope);
-        if force_off {
-            if let Some(row) = find_row_by_name(scope, el, &name) {
+        if force_off
+            && let Some(row) = find_row_by_name(scope, el, &name) {
                 detach_row(scope, ctx, el, &row);
             }
-        }
         if let Some(orig_toggle) = ctx_fn(scope, ctx, 7) {
             let argv: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
             rv_opt(&mut rv, orig_toggle.call(scope, el.into(), &argv));

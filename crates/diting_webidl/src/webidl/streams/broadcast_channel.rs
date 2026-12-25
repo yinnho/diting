@@ -126,14 +126,14 @@ fn bc_fire_kind(
             if let Some(ov) = origin.filter(|v| v.is_string()) {
                 set_istr(tc, init, b"origin", ov);
             }
-            if let Some(mt) = v8::String::new(tc, ev_type) {
-                if let Some(ev) = mc.new_instance(tc, &[mt.into(), init.into()]) {
-                    if let Some(st) = crate::native::event::state_of(tc, ev) {
-                        let tv = v8::Boolean::new(tc, true);
-                        st.set_index(tc, crate::native::event::S_TRUSTED, tv.into());
-                    }
-                    let _ = df.call(tc, ch.into(), &[ev.into()]);
+            if let Some(mt) = v8::String::new(tc, ev_type)
+                && let Some(ev) = mc.new_instance(tc, &[mt.into(), init.into()])
+            {
+                if let Some(st) = crate::native::event::state_of(tc, ev) {
+                    let tv = v8::Boolean::new(tc, true);
+                    st.set_index(tc, crate::native::event::S_TRUSTED, tv.into());
                 }
+                let _ = df.call(tc, ch.into(), &[ev.into()]);
             }
         }
         crate::webidl::core::v8_util::tc_reset_safe!(tc);

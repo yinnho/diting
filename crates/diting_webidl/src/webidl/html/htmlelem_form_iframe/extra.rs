@@ -9,7 +9,7 @@ use v8::Local;
 
 use crate::webidl::core::v8_util::{as_fn, as_obj, idx_obj, prop_obj, prop_u32, webidl_cb};
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{alloc_patch_slot, read_patch_slot, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, alloc_patch_slot, read_patch_slot};
 use crate::webidl::svg::svg_values::{el_get_attr, el_get_attr_ns, svg_proto};
 
 crate::webidl::core::v8_util::ext_refs!(pub(super) EXTERNAL_REFS =>
@@ -134,11 +134,10 @@ fn parse_autofill_tokens(raw: &str, is_hidden_input: bool) -> String {
 webidl_cb!(fn cb_ctrl_autocomplete_get_wrap(scope, args, mut rv) {
     let this = args.this();
     // Run original getter first so Chrome brand check ("Illegal invocation") is preserved.
-    if let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) {
-        if orig.call(scope, this.into(), &[]).is_none() {
+    if let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn)
+        && orig.call(scope, this.into(), &[]).is_none() {
             return;
         }
-    }
     let raw = el_get_attr(scope, this, "autocomplete").unwrap_or_default();
     let is_hidden = get_prop(scope, this, "localName")
         .is_some_and(|v| v.to_rust_string_lossy(scope) == "input")
@@ -212,12 +211,11 @@ webidl_cb!(fn cb_ctrl_labels_get_wrap(scope, args, mut rv) -> Option<()> {
     let owner_doc =
         prop_obj(scope, this, "ownerDocument").or_else(|| prop_obj(scope, global, "document"));
     let root_opt = call_method(scope, this, "getRootNode", &[]).and_then(as_obj);
-    if let (Some(od), Some(rt), Some(ov)) = (owner_doc, root_opt, orig_val_opt) {
-        if rt.strict_equals(od.into()) {
+    if let (Some(od), Some(rt), Some(ov)) = (owner_doc, root_opt, orig_val_opt)
+        && rt.strict_equals(od.into()) {
             rv.set(ov);
             return None;
         }
-    }
     let out = v8::Array::new(scope, 0);
     let mut count = 0u32;
     let check_label = |sc: &mut v8::PinScope<'_, '_>, lbl: Local<'_, v8::Object>| -> bool {
@@ -239,12 +237,11 @@ webidl_cb!(fn cb_ctrl_labels_get_wrap(scope, args, mut rv) -> Option<()> {
             {
                 let len = prop_u32(scope, all, "length").unwrap_or(0);
                 for i in 0..len {
-                    if let Some(lbl) = idx_obj(scope, all, i) {
-                        if check_label(scope, lbl) {
+                    if let Some(lbl) = idx_obj(scope, all, i)
+                        && check_label(scope, lbl) {
                             out.set_index(scope, count, lbl.into());
                             count += 1;
                         }
-                    }
                 }
             }
         }

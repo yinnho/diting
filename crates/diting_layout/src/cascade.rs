@@ -41,8 +41,8 @@ pub fn with_anim_custom_overrides<R>(
 }
 
 use crate::cascade_walk::{
-    build_cascade_buckets, read_styles_trace_counters, reset_styles_trace_counters, visit,
-    BuiltCascadeBuckets, CascadeWalkCtx,
+    BuiltCascadeBuckets, CascadeWalkCtx, build_cascade_buckets, read_styles_trace_counters,
+    reset_styles_trace_counters, visit,
 };
 use crate::container_units::bake_container_units;
 use crate::counters::CounterState;
@@ -198,23 +198,22 @@ pub fn container_plan(
                         name.as_ref()
                             .is_none_or(|n| c.name.as_deref() == Some(n.as_str()))
                     });
-                    if let Some(c) = target {
-                        if condition.as_ref().is_none_or(|cond| cond.matches(c.w, c.h)) {
-                            acc[ri].push((nid.index(), c.w, c.h));
-                        }
+                    if let Some(c) = target
+                        && condition.as_ref().is_none_or(|cond| cond.matches(c.w, c.h))
+                    {
+                        acc[ri].push((nid.index(), c.w, c.h));
                     }
                 }
             }
-            if let Some(cs) = styles.get(&nid) {
-                if cs.container_type != ContainerType::Normal {
-                    if let Some(&(w, h)) = boxes.get(&nid) {
-                        stack.push(ContainerStackEntry {
-                            name: cs.container_name.clone(),
-                            w,
-                            h,
-                        });
-                    }
-                }
+            if let Some(cs) = styles.get(&nid)
+                && cs.container_type != ContainerType::Normal
+                && let Some(&(w, h)) = boxes.get(&nid)
+            {
+                stack.push(ContainerStackEntry {
+                    name: cs.container_name.clone(),
+                    w,
+                    h,
+                });
             }
         }
         for child in tree.children(nid) {
@@ -230,12 +229,12 @@ pub fn container_plan(
                 depth + 1,
             );
         }
-        if is_element {
-            if let Some(cs) = styles.get(&nid) {
-                if cs.container_type != ContainerType::Normal && boxes.contains_key(&nid) {
-                    stack.pop();
-                }
-            }
+        if is_element
+            && let Some(cs) = styles.get(&nid)
+            && cs.container_type != ContainerType::Normal
+            && boxes.contains_key(&nid)
+        {
+            stack.pop();
         }
     }
     let mut stack = Vec::new();

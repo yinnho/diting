@@ -16,7 +16,7 @@ use super::convert::{fail, throw_dom_exception};
 use super::value_families::{build_sub_iface, define_method_on, seal_iface};
 use crate::webidl::core::v8_helpers::{def_fn_ne, priv_set_fn, rv_opt, set_istr};
 use crate::webidl::finalize::finalize_core::obj_helpers;
-use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, define_accessor, make_native_fn};
 use crate::webidl::html::htmlelement_api::{get_own_desc, reseat_proto};
 use v8::{Local, Name, PropertyAttribute};
 
@@ -349,10 +349,8 @@ pub fn install_btoa_atob(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
             .get(scope, k.into())
             .map(|v| !v.is_undefined() && !v.is_null())
             .unwrap_or(false);
-        if !exists {
-            if let Some(f) = make_native_fn(scope, cb, name, 1, None) {
-                global.set(scope, k.into(), f.into());
-            }
+        if !exists && let Some(f) = make_native_fn(scope, cb, name, 1, None) {
+            global.set(scope, k.into(), f.into());
         }
     }
 }
@@ -452,20 +450,18 @@ pub fn install_idle_callbacks(scope: &mut v8::PinScope<'_, '_>, global: Local<v8
         .get(scope, rk.into())
         .map(|v| v.boolean_value(scope))
         .unwrap_or(false)
+        && let Some(f) = make_native_fn(scope, cb_ric, "requestIdleCallback", 1, None)
     {
-        if let Some(f) = make_native_fn(scope, cb_ric, "requestIdleCallback", 1, None) {
-            global.set(scope, rk.into(), f.into());
-        }
+        global.set(scope, rk.into(), f.into());
     }
     let ck = istr(scope, b"cancelIdleCallback");
     if !global
         .get(scope, ck.into())
         .map(|v| v.boolean_value(scope))
         .unwrap_or(false)
+        && let Some(f) = make_native_fn(scope, cb_cic, "cancelIdleCallback", 1, None)
     {
-        if let Some(f) = make_native_fn(scope, cb_cic, "cancelIdleCallback", 1, None) {
-            global.set(scope, ck.into(), f.into());
-        }
+        global.set(scope, ck.into(), f.into());
     }
 }
 
@@ -709,11 +705,10 @@ webidl_cb!(fn cb_raf_frame(scope, _args) -> Option<()> {
     let zv: Local<v8::Value> = v8::Integer::new(scope, 0).into();
     rctx.set_index(scope, 1, zv);
     if is_document_render_blocked(scope, global) {
-        if let Some(pending) = idx_map(scope, rctx, 2) {
-            if pending.size() > 0 {
+        if let Some(pending) = idx_map(scope, rctx, 2)
+            && pending.size() > 0 {
                 ensure_raf_scheduled(scope, global);
             }
-        }
         return None;
     }
     let global = scope.get_current_context().global(scope);
@@ -760,11 +755,10 @@ webidl_cb!(fn cb_raf_frame(scope, _args) -> Option<()> {
         if tc.has_caught() {
             let exc = tc.exception();
             tc.reset();
-            if let Some(e) = exc {
-                if let Some(rf) = report_fn {
+            if let Some(e) = exc
+                && let Some(rf) = report_fn {
                     let _ = rf.call(&tc, global.into(), &[e]);
                 }
-            }
         }
     }
     // HTML §6.6.3 "Update the rendering" focus fixup: after this frame's rAF

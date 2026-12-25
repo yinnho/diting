@@ -158,12 +158,12 @@ pub(crate) fn validate_cookie_fields(
             "cookie domain is missing, malformed, or a public suffix",
         ));
     }
-    if let Some(active) = active_host {
-        if !cookie_host_matches(active, &domain) {
-            return Err(CookieValidationError::InvalidDomain(
-                "cookie domain does not match active document host",
-            ));
-        }
+    if let Some(active) = active_host
+        && !cookie_host_matches(active, &domain)
+    {
+        return Err(CookieValidationError::InvalidDomain(
+            "cookie domain does not match active document host",
+        ));
     }
     if same_site.eq_ignore_ascii_case("none") && !secure {
         return Err(CookieValidationError::InvalidArgument(

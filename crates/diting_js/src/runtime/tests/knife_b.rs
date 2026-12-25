@@ -1,5 +1,5 @@
 //! WebIDL 真值电池 knife67-87
-use super::common::{setup_runtime, STORAGE_ENV_LOCK};
+use super::common::{STORAGE_ENV_LOCK, setup_runtime};
 
 // 刀67: VideoFrame 13 件（WebCodecs 值类型大户）——Chrome 145 真值四轮探针
 // （k67-chrome{,2,3,4}）：双 ctor 路（canvas 真 BGRA 像素 / BufferSource+
@@ -1351,10 +1351,12 @@ async fn knife74_text_metrics() {
     ];
     assert_eq!(
         o["getters"],
-        serde_json::json!(names
-            .iter()
-            .map(|n| serde_json::json!([n, false, true, true]))
-            .collect::<Vec<_>>())
+        serde_json::json!(
+            names
+                .iter()
+                .map(|n| serde_json::json!([n, false, true, true]))
+                .collect::<Vec<_>>()
+        )
     );
     assert_eq!(o["foreign"], "TypeError:Illegal invocation");
     assert_eq!(o["frozen"], serde_json::json!([true, 0, true]));
@@ -1952,17 +1954,19 @@ async fn knife78_constructor_ladders_and_html_tags() {
     );
     assert_eq!(
         o["nodes"],
-        serde_json::json!([
-            "Node",
-            "Element",
-            "CharacterData",
-            "CDATASection",
-            "DocumentType",
-            "ProcessingInstruction"
-        ]
-        .iter()
-        .map(|n| format!("TypeError:Failed to construct '{}': Illegal constructor", n))
-        .collect::<Vec<_>>())
+        serde_json::json!(
+            [
+                "Node",
+                "Element",
+                "CharacterData",
+                "CDATASection",
+                "DocumentType",
+                "ProcessingInstruction"
+            ]
+            .iter()
+            .map(|n| format!("TypeError:Failed to construct '{}': Illegal constructor", n))
+            .collect::<Vec<_>>()
+        )
     );
     assert_eq!(
         o["stillWorks"],

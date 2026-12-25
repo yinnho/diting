@@ -22,7 +22,7 @@
 use std::collections::HashMap;
 
 use super::spec::{
-    text_units, ArchitectureSpec, DataflowSpec, LifecycleSpec, SequenceSpec, WorkflowSpec,
+    ArchitectureSpec, DataflowSpec, LifecycleSpec, SequenceSpec, WorkflowSpec, text_units,
 };
 
 /// The story clock starts once the figure's entrance grow has settled.
@@ -427,7 +427,9 @@ mod tests {
             "path[data-from=\"order\"][data-to=\"risk\"]{stroke-dasharray:4000;animation:agx-draw"
         ));
         assert!(css.contains("path[data-from=\"order\"][data-to=\"risk\"]+path,"));
-        assert!(css.contains("g[data-from=\"order\"][data-to=\"risk\"]{animation:agx-in .45s both"));
+        assert!(
+            css.contains("g[data-from=\"order\"][data-to=\"risk\"]{animation:agx-in .45s both")
+        );
         // The dashed return edge never takes the dasharray override.
         let ret_rule = css
             .split("path[data-from=\"ship\"][data-to=\"order\"]{")

@@ -394,7 +394,7 @@ impl JsRuntime {
 #[cfg(test)]
 mod tests {
     use super::{
-        JsRuntime, WorkerHeapGuard, TRIM_HEAP_THRESHOLD_BYTES, WORKER_HEAP_GUARD_MAX_STRIKES,
+        JsRuntime, TRIM_HEAP_THRESHOLD_BYTES, WORKER_HEAP_GUARD_MAX_STRIKES, WorkerHeapGuard,
     };
     use std::sync::atomic::Ordering;
 

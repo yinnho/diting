@@ -7,7 +7,7 @@ use super::css_rules::{
     build_rule, detach_rule_tree, get_rec, make_decl, mk_rule, notify_sheet_changed,
     sync_rule_list_wrapper, unpack_op, unpack_slot,
 };
-use super::css_rules_parse::{scan_css, CssItem};
+use super::css_rules_parse::{CssItem, scan_css};
 use crate::webidl::core::convert::{throw_dom_exception, throw_type_error};
 use crate::webidl::core::v8_util::{
     as_arr, prop_arr, prop_obj, prop_str_lossy, prop_u32, webidl_cb,
@@ -40,23 +40,23 @@ pub(crate) fn format_css_color_read_value(name: &str, value: &str) -> String {
         } else {
             None
         };
-        if let Some(plen) = prefix_len {
-            if let Some(close_rel) = rem[plen..].find(')') {
-                let inner = &rem[plen..plen + close_rel];
-                if inner.contains(',') {
-                    out.push_str(&rem[..plen]);
-                    let mut first = true;
-                    for part in inner.split(',') {
-                        if !first {
-                            out.push_str(", ");
-                        }
-                        first = false;
-                        out.push_str(part.trim());
+        if let Some(plen) = prefix_len
+            && let Some(close_rel) = rem[plen..].find(')')
+        {
+            let inner = &rem[plen..plen + close_rel];
+            if inner.contains(',') {
+                out.push_str(&rem[..plen]);
+                let mut first = true;
+                for part in inner.split(',') {
+                    if !first {
+                        out.push_str(", ");
                     }
-                    out.push(')');
-                    i += plen + close_rel + 1;
-                    continue;
+                    first = false;
+                    out.push_str(part.trim());
                 }
+                out.push(')');
+                i += plen + close_rel + 1;
+                continue;
             }
         }
         let ch = rem.chars().next().unwrap();
@@ -294,11 +294,7 @@ pub(crate) fn canonicalize_flex_shorthand(trimmed: &str) -> Option<(String, Stri
     };
     let fmt_basis = |t: &str| -> String {
         let tl = t.to_ascii_lowercase();
-        if tl == "0" {
-            "0px".into()
-        } else {
-            tl
-        }
+        if tl == "0" { "0px".into() } else { tl }
     };
     match toks.as_slice() {
         [a] => {
@@ -330,18 +326,17 @@ pub(crate) fn canonicalize_flex_shorthand(trimmed: &str) -> Option<(String, Stri
             if let (Some(g), Some(s)) = (
                 parse_css_number(a).filter(|&n| n >= 0.0),
                 parse_css_number(b).filter(|&n| n >= 0.0),
-            ) {
-                if is_basis(c) {
-                    return Some((format_css_number(g), format_css_number(s), fmt_basis(c)));
-                }
+            ) && is_basis(c)
+            {
+                return Some((format_css_number(g), format_css_number(s), fmt_basis(c)));
             }
-            if is_basis(a) {
-                if let (Some(g), Some(s)) = (
+            if is_basis(a)
+                && let (Some(g), Some(s)) = (
                     parse_css_number(b).filter(|&n| n >= 0.0),
                     parse_css_number(c).filter(|&n| n >= 0.0),
-                ) {
-                    return Some((format_css_number(g), format_css_number(s), fmt_basis(a)));
-                }
+                )
+            {
+                return Some((format_css_number(g), format_css_number(s), fmt_basis(a)));
             }
             None
         }
@@ -1321,8 +1316,8 @@ webidl_cb!(pub(crate) fn cb_rule_method(scope, args, mut rv) -> Option<()> {
             let idx = if args.get(1).is_undefined() {
                 0u32
             } else {
-                let v = args.get(1).uint32_value(scope)?;
-                v
+
+                args.get(1).uint32_value(scope)?
             };
             let len = kids.length();
             if idx > len {
@@ -1458,12 +1453,11 @@ webidl_cb!(pub(crate) fn cb_rule_method(scope, args, mut rv) -> Option<()> {
                 let Some(k) = kids.get_index(scope, i) else {
                     continue;
                 };
-                if let Some(kd) = get_rec(scope, global, slot, k) {
-                    if prop_str_lossy(scope, kd, "keyText") == Some(sel.clone()) {
+                if let Some(kd) = get_rec(scope, global, slot, k)
+                    && prop_str_lossy(scope, kd, "keyText") == Some(sel.clone()) {
                         found = Some((i, k));
                         break;
                     }
-                }
             }
             if op == 3 {
                 if let Some((i, removed)) = found {

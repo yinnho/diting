@@ -100,10 +100,10 @@ pub fn shadow_scoped_style_roots_with_edits(
                     );
                 }
             }
-            if let Some(adopted) = adopted_by_host.get(&id.raw()) {
-                if !adopted.trim().is_empty() {
-                    raw_pairs.push((adopted.clone(), root));
-                }
+            if let Some(adopted) = adopted_by_host.get(&id.raw())
+                && !adopted.trim().is_empty()
+            {
+                raw_pairs.push((adopted.clone(), root));
             }
         }
         for child in tree.children(id) {
@@ -150,10 +150,10 @@ pub fn shadow_scoped_style_roots_with_edits(
 
     let mut groups = Vec::with_capacity(ordered_sheets.len());
     for sheet in ordered_sheets {
-        if let Some(roots) = roots_by_sheet.remove(&sheet) {
-            if !roots.is_empty() {
-                groups.push((sheet, roots));
-            }
+        if let Some(roots) = roots_by_sheet.remove(&sheet)
+            && !roots.is_empty()
+        {
+            groups.push((sheet, roots));
         }
     }
     groups
@@ -257,7 +257,7 @@ mod tests {
     use super::*;
     use diting_dom::tree::{NodeData, ShadowRootMode};
     use diting_dom::tree_sink::parse_html;
-    use diting_html5ever::{ns, LocalName, QualName};
+    use diting_html5ever::{LocalName, QualName, ns};
 
     fn add_shadow_style(tree: &DomTree, host_id: &str, css: &str) {
         let host = tree.get_element_by_id(host_id).unwrap();

@@ -14,17 +14,17 @@ use v8::{
     PropertyFilter,
 };
 
-use super::core_d2::{emit_single_tool, for_doc, peers, visible, OriginFilter};
+use super::core_d2::{OriginFilter, emit_single_tool, for_doc, peers, visible};
 use super::{
-    active, add_ev_once, coerce_bool, coerce_list, coerce_str, collect_objs, compile_pattern,
-    control_val, controls_of, describe_of, dex, eligible, fail_dex, fire_event, flag_has, flag_set,
-    get_attr, get_attr_v8, get_realm, has_attr, is_dom_exception_for_realm, label_text, later,
-    local_name_of, mk_cb, norm_ws, parse_num_attr, qsa_objs, rm_ev_tc, schedule_microtask,
-    set_tool_active, settle_promise_in_realm, state_of_doc, submitter_of, top_of, type_of, Arr,
-    Obj, Scope, Val, EX_FLAGS, EX_FLAG_CLOSED, EX_FLAG_RESPONDED, EX_RESPOND, FLAG_ELIGIBLE,
-    MAX_TOOLS_PER_DOC, MAX_TOOL_META_BYTES, PRIV_SUBMIT_EX, PRIV_SUBMIT_UNRELATED, REALM_LIVE,
+    Arr, EX_FLAG_CLOSED, EX_FLAG_RESPONDED, EX_FLAGS, EX_RESPOND, FLAG_ELIGIBLE,
+    MAX_TOOL_META_BYTES, MAX_TOOLS_PER_DOC, Obj, PRIV_SUBMIT_EX, PRIV_SUBMIT_UNRELATED, REALM_LIVE,
     REC_CDP_SENT, REC_FORM, REC_NAME, REC_SIG, ST_DECLARED, ST_DOC, ST_FLAGS, ST_PENDING, ST_TOOLS,
-    WHAT_EXECUTE,
+    Scope, Val, WHAT_EXECUTE, active, add_ev_once, coerce_bool, coerce_list, coerce_str,
+    collect_objs, compile_pattern, control_val, controls_of, describe_of, dex, eligible, fail_dex,
+    fire_event, flag_has, flag_set, get_attr, get_attr_v8, get_realm, has_attr,
+    is_dom_exception_for_realm, label_text, later, local_name_of, mk_cb, norm_ws, parse_num_attr,
+    qsa_objs, rm_ev_tc, schedule_microtask, set_tool_active, settle_promise_in_realm, state_of_doc,
+    submitter_of, top_of, type_of,
 };
 use crate::webidl::core::dispatch::unwrap_platform_proxy;
 use crate::webidl::core::v8_util::{
@@ -326,12 +326,11 @@ fn property_of<'s>(s: &mut Scope<'s, '_>, g: Obj<'_>, e: &FormEntry<'_>) -> Obj<
         }
         obj
     };
-    if PATTERN_TYPES.contains(&k) {
-        if let Some(pat) = get_attr(s, c, "pattern") {
-            if compile_pattern(s, g, &pat).is_some() {
-                set_prop_str(s, p, "pattern", &pat);
-            }
-        }
+    if PATTERN_TYPES.contains(&k)
+        && let Some(pat) = get_attr(s, c, "pattern")
+        && compile_pattern(s, g, &pat).is_some()
+    {
+        set_prop_str(s, p, "pattern", &pat);
     }
     let d = if k == "date" {
         const HINT: &str = "Dates MUST be provided in 'YYYY-MM-DD' format.";
@@ -529,13 +528,12 @@ pub(super) fn reconcile(s: &mut Scope<'_, '_>, g: Obj<'_>, st: Arr<'_>, announce
             .is_some_and(|w| w.sig == cur_sig);
         if !same {
             let _ = declared.delete(s, form.into());
-            if let Some(nv) = rec.get_index(s, REC_NAME) {
-                if tools
+            if let Some(nv) = rec.get_index(s, REC_NAME)
+                && tools
                     .get(s, nv)
                     .is_some_and(|cur| cur.strict_equals(rec.into()))
-                {
-                    let _ = tools.delete(s, nv);
-                }
+            {
+                let _ = tools.delete(s, nv);
             }
             removed.push(rec);
         }
@@ -611,15 +609,13 @@ pub(super) fn reconcile(s: &mut Scope<'_, '_>, g: Obj<'_>, st: Arr<'_>, announce
 
 fn attach_frame_doc(s: &mut Scope<'_, '_>, g: Obj<'_>, st: Arr<'_>, el: Obj<'_>) {
     v8::tc_scope!(let tc, s);
-    if let (Some(d), Some(st_doc)) = (prop_obj(tc, el, "_iframeDoc"), idx_obj(tc, st, ST_DOC)) {
-        if !d.strict_equals(st_doc.into()) {
-            let had = state_of_doc(tc, d).is_some();
-            let _ = for_doc(tc, g, d);
-            if !had {
-                if let Some(child_st) = state_of_doc(tc, d) {
-                    reconcile(tc, g, child_st, true);
-                }
-            }
+    if let (Some(d), Some(st_doc)) = (prop_obj(tc, el, "_iframeDoc"), idx_obj(tc, st, ST_DOC))
+        && !d.strict_equals(st_doc.into())
+    {
+        let had = state_of_doc(tc, d).is_some();
+        let _ = for_doc(tc, g, d);
+        if !had && let Some(child_st) = state_of_doc(tc, d) {
+            reconcile(tc, g, child_st, true);
         }
     }
     if tc.has_caught() {
@@ -639,10 +635,8 @@ pub(super) fn on_iframe_doc_ready(s: &mut Scope<'_, '_>, g: Obj<'_>, el: Obj<'_>
     };
     let had = state_of_doc(s, d).is_some();
     let _ = for_doc(s, g, d);
-    if !had {
-        if let Some(child_st) = state_of_doc(s, d) {
-            reconcile(s, g, child_st, true);
-        }
+    if !had && let Some(child_st) = state_of_doc(s, d) {
+        reconcile(s, g, child_st, true);
     }
 }
 
@@ -757,11 +751,10 @@ pub(super) fn discover(s: &mut Scope<'_, '_>, g: Obj<'_>, st: Arr<'_>) {
 }
 
 webidl_cb!(pub(super) fn cb_decl_iframe_load(scope, global, args) {
-    if let Some(pair) = as_arr(args.data()) {
-        if let (Some(st), Some(el)) = (idx_arr(scope, pair, 0), idx_obj(scope, pair, 1)) {
+    if let Some(pair) = as_arr(args.data())
+        && let (Some(st), Some(el)) = (idx_arr(scope, pair, 0), idx_obj(scope, pair, 1)) {
             attach_frame_doc(scope, global, st, el);
         }
-    }
 });
 
 webidl_cb!(pub(super) fn cb_decl_mo(scope, global, args) -> Option<()> {
@@ -772,13 +765,12 @@ webidl_cb!(pub(super) fn cb_decl_mo(scope, global, args) -> Option<()> {
         for mr in collect_objs(tc, records) {
             if let Some(target) = prop_obj(tc, mr, "target") {
                 set_form_rejected(tc, target, st, false);
-                if prop_fn(tc, target, "closest").is_some() {
-                    if let Some(anc) =
+                if prop_fn(tc, target, "closest").is_some()
+                    && let Some(anc) =
                         call_method(tc, target, "closest", &[form_s.into()]).and_then(as_obj)
                     {
                         set_form_rejected(tc, anc, st, false);
                     }
-                }
             }
             if let Some(added) = prop_obj(tc, mr, "addedNodes") {
                 for n in collect_objs(tc, added) {
@@ -815,14 +807,12 @@ webidl_cb!(pub(super) fn cb_decl_mo(scope, global, args) -> Option<()> {
 });
 
 webidl_cb!(pub(super) fn cb_decl_toolcancel_later(scope, global, args) {
-    if let Some(pair) = as_arr(args.data()) {
-        if let Some(st) = idx_arr(scope, pair, 0) {
-            if idx_obj(scope, st, ST_DOC).is_some_and(|d| active(scope, d)) {
+    if let Some(pair) = as_arr(args.data())
+        && let Some(st) = idx_arr(scope, pair, 0)
+            && idx_obj(scope, st, ST_DOC).is_some_and(|d| active(scope, d)) {
                 let tn = pair.get_index(scope, 1);
                 fire_event(scope, global, st, "ToolCancelEvent", "toolcancel", tn);
             }
-        }
-    }
 });
 
 // ============================================================================
@@ -958,11 +948,7 @@ fn apply_fill_op<'s>(s: &mut Scope<'s, '_>, op: &FillOp<'s>) -> Vec<Obj<'s>> {
                     changed = true;
                 }
             }
-            if changed {
-                vec![*ctl]
-            } else {
-                Vec::new()
-            }
+            if changed { vec![*ctl] } else { Vec::new() }
         }
         FillOp::Value(ctl, val) if control_val(s, *ctl) != *val => {
             set_prop_str(s, *ctl, "value", val);
@@ -1033,12 +1019,11 @@ fn check_invalid_entries(s: &mut Scope<'_, '_>, g: Obj<'_>, entries: Arr<'_>) ->
         else {
             continue;
         };
-        if PATTERN_TYPES.contains(&kind.as_str()) {
-            if let Some(re) = get_attr(s, c, "pattern").and_then(|p| compile_pattern(s, g, &p)) {
-                if call_method(s, re, "test", &[val_v]).is_some_and(|m| !m.boolean_value(s)) {
-                    return true;
-                }
-            }
+        if PATTERN_TYPES.contains(&kind.as_str())
+            && let Some(re) = get_attr(s, c, "pattern").and_then(|p| compile_pattern(s, g, &p))
+            && call_method(s, re, "test", &[val_v]).is_some_and(|m| !m.boolean_value(s))
+        {
+            return true;
         }
         if kind == "number" || kind == "range" {
             let n = val_v.number_value(s).unwrap_or(f64::NAN);
@@ -1083,13 +1068,12 @@ fn ex_settle(s: &mut Scope<'_, '_>, g: Obj<'_>, ex: Arr<'_>, resolve: bool, val:
     flag_set(s, ex, EX_FLAGS, EX_FLAG_SETTLED | EX_FLAG_CLOSED, true);
     let (st_opt, form_opt) = (idx_arr(s, ex, EX_ST), idx_obj(s, ex, EX_FORM));
     if let (Some(st), Some(form)) = (st_opt, form_opt) {
-        if let Some(pending) = idx_map(s, st, ST_PENDING) {
-            if pending
+        if let Some(pending) = idx_map(s, st, ST_PENDING)
+            && pending
                 .get(s, form.into())
                 .is_some_and(|v| v.strict_equals(ex.into()))
-            {
-                let _ = pending.delete(s, form.into());
-            }
+        {
+            let _ = pending.delete(s, form.into());
         }
         if let (Some(doc), Some(cap)) = (idx_obj(s, st, ST_DOC), idx_fn(s, ex, EX_CAP_FN)) {
             rm_ev_tc(s, doc, "submit", cap, true);
@@ -1098,10 +1082,10 @@ fn ex_settle(s: &mut Scope<'_, '_>, g: Obj<'_>, ex: Arr<'_>, resolve: bool, val:
     if let (Some(form), Some(res_fn)) = (form_opt, idx_fn(s, ex, EX_RESET_FN)) {
         rm_ev_tc(s, form, "reset", res_fn, false);
     }
-    if let Some(pair) = idx_arr(s, ex, EX_SIGNAL_PAIR) {
-        if let (Some(sig), Some(ab_fn)) = (idx_obj(s, pair, 0), idx_fn(s, pair, 1)) {
-            rm_ev_tc(s, sig, "abort", ab_fn, false);
-        }
+    if let Some(pair) = idx_arr(s, ex, EX_SIGNAL_PAIR)
+        && let (Some(sig), Some(ab_fn)) = (idx_obj(s, pair, 0), idx_fn(s, pair, 1))
+    {
+        rm_ev_tc(s, sig, "abort", ab_fn, false);
     }
     ex_clear_shadow(s, ex);
     if let Some(form) = form_opt {
@@ -1201,12 +1185,12 @@ pub(super) fn execute_declarative<'s>(
         let res_s = istr(s, b"reset");
         let _ = call_method(s, form, "addEventListener", &[res_s.into(), reset.into()]);
     }
-    if let Some(sig) = signal_opt {
-        if let Some(ab) = mk_cb(s, cb_decl_abort, 0, Some(ex.into())) {
-            let pair = v8::Array::new_with_elements(s, &[Local::new(s, sig).into(), ab.into()]);
-            ex.set_index(s, EX_SIGNAL_PAIR, pair.into());
-            add_ev_once(s, sig, "abort", ab);
-        }
+    if let Some(sig) = signal_opt
+        && let Some(ab) = mk_cb(s, cb_decl_abort, 0, Some(ex.into()))
+    {
+        let pair = v8::Array::new_with_elements(s, &[Local::new(s, sig).into(), ab.into()]);
+        ex.set_index(s, EX_SIGNAL_PAIR, pair.into());
+        add_ev_once(s, sig, "abort", ab);
     }
     if let Some(pending) = idx_map(s, st, ST_PENDING) {
         let _ = pending.set(s, form.into(), ex.into());
@@ -1260,11 +1244,10 @@ webidl_cb!(pub(super) fn cb_decl_submit_cap(scope, args) -> Option<()> {
         get_prop(scope, ev, "submitter").is_some_and(|s| s.strict_equals(b.into()))
     });
     if !(flag_has(scope, ex, EX_FLAGS, EX_FLAG_DRIVING) || btn_ok) {
-        if !flag_has(scope, ex, EX_FLAGS, EX_FLAG_SETTLED) {
-            if let Some(raw_ev) = unwrap_platform_proxy(scope, ev) {
+        if !flag_has(scope, ex, EX_FLAGS, EX_FLAG_SETTLED)
+            && let Some(raw_ev) = unwrap_platform_proxy(scope, ev) {
                 set_priv_bool(scope, raw_ev, PRIV_SUBMIT_UNRELATED, false);
             }
-        }
         return None;
     }
     ex.set_index(scope, EX_EV, ev.into());
@@ -1272,8 +1255,8 @@ webidl_cb!(pub(super) fn cb_decl_submit_cap(scope, args) -> Option<()> {
     {
         v8::tc_scope!(let tc, scope);
         let sk = istr(tc, b"submit");
-        if let Some(real) = prop_fn(tc, form, "submit") {
-            if form.has_own_property(tc, sk.into()) != Some(true) {
+        if let Some(real) = prop_fn(tc, form, "submit")
+            && form.has_own_property(tc, sk.into()) != Some(true) {
                 ex.set_index(tc, EX_ORIG_SUBMIT, real.into());
                 if let Some(shadow) = mk_cb(tc, cb_decl_submit_shadow, 0, Some(ex.into())) {
                     let mut desc = PropertyDescriptor::new_from_value_writable(shadow.into(), true);
@@ -1284,7 +1267,6 @@ webidl_cb!(pub(super) fn cb_decl_submit_cap(scope, args) -> Option<()> {
                     }
                 }
             }
-        }
         if tc.has_caught() {
             tc.reset();
         }
@@ -1321,14 +1303,13 @@ webidl_cb!(pub(super) fn cb_decl_outcome(scope, global, args) -> Option<()> {
         }
         return None;
     };
-    if let Ok(prom) = Local::<v8::Promise>::try_from(resp) {
-        if let (Some(ok), Some(err)) = (
+    if let Ok(prom) = Local::<v8::Promise>::try_from(resp)
+        && let (Some(ok), Some(err)) = (
             mk_cb(scope, cb_decl_respond_ok, 1, Some(ex.into())),
             mk_cb(scope, cb_decl_respond_err, 1, Some(ex.into())),
         ) {
             let _ = prom.then2(scope, ok, err);
         }
-    }
 });
 
 webidl_cb!(pub(super) fn cb_decl_respond_ok(scope, global, args) {

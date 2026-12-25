@@ -502,9 +502,10 @@ fn test_unrelated_domain_attr_falls_back_to_host_only() {
     let url = Url::parse("https://sub.example.com/").unwrap();
     jar.set_cookie("evil=1; Domain=other.com", &url);
 
-    assert!(jar
-        .get_cookie_header(&Url::parse("https://other.com/").unwrap())
-        .is_empty());
+    assert!(
+        jar.get_cookie_header(&Url::parse("https://other.com/").unwrap())
+            .is_empty()
+    );
     assert!(jar.get_cookie_header(&url).is_empty());
 }
 
@@ -990,17 +991,20 @@ fn lax_rides_cross_site_get_navigation_only() {
 
     let cross = u("https://taobao.com/");
     let get_nav = SendContext::navigation(true, true);
-    assert!(jar
-        .get_cookie_header_for(&cross, &get_nav)
-        .contains("lax1="));
-    assert!(!jar
-        .get_cookie_header_for(&cross, &get_nav)
-        .contains("strict1="));
+    assert!(
+        jar.get_cookie_header_for(&cross, &get_nav)
+            .contains("lax1=")
+    );
+    assert!(
+        !jar.get_cookie_header_for(&cross, &get_nav)
+            .contains("strict1=")
+    );
 
     let post_nav = SendContext::navigation(true, false);
-    assert!(!jar
-        .get_cookie_header_for(&cross, &post_nav)
-        .contains("lax1="));
+    assert!(
+        !jar.get_cookie_header_for(&cross, &post_nav)
+            .contains("lax1=")
+    );
 }
 
 /// SameSite receive rules: a cross-site subresource response cannot set a
@@ -1266,9 +1270,11 @@ fn round60_leave_secure_cookies_alone_host_only_persist_and_path_caps() {
     jar.save_to_file(&store).unwrap();
     let loaded = CookieJar::new();
     loaded.load_from_file(&store).unwrap();
-    assert!(loaded
-        .get_cookie_header(&https_apex)
-        .contains("__Host-tok=secret"));
+    assert!(
+        loaded
+            .get_cookie_header(&https_apex)
+            .contains("__Host-tok=secret")
+    );
     assert!(
         !loaded.get_cookie_header(&https_sub).contains("__Host-tok"),
         "host-only cookie leaked to subdomain after save/load"
@@ -1325,10 +1331,12 @@ fn round60_leave_secure_cookies_alone_host_only_persist_and_path_caps() {
             host_only: None,
         },
     ]);
-    assert!(!loaded
-        .get_all_cookies()
-        .iter()
-        .any(|c| matches!(c.name.as_str(), "super" | "idn_super" | "inj" | "a=b")));
+    assert!(
+        !loaded
+            .get_all_cookies()
+            .iter()
+            .any(|c| matches!(c.name.as_str(), "super" | "idn_super" | "inj" | "a=b"))
+    );
 
     // 4. Oversized Path (>1024 B) attribute is ignored per RFC 6265bis §5.6 so
     //    the cookie falls back to the bounded default path instead of storing a

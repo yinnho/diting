@@ -229,7 +229,8 @@ async fn test_evaluate_frame_nid_unknown_iframe_errors() {
 #[tokio::test(flavor = "current_thread")]
 async fn frame_eval_into_detached_iframe_is_refused_and_fires_nothing() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -544,7 +545,8 @@ async fn test_iframe_load_reaches_onload_and_addeventlistener() {
 #[tokio::test(flavor = "current_thread")]
 async fn test_iframe_with_src_attribute_loads_on_insertion() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let frame_body = "<html><body>frame-MARKER-42</body></html>";
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -593,7 +595,8 @@ async fn test_iframe_with_src_attribute_loads_on_insertion() {
         .call_function_on_remote(&script, None, &[], true, true)
         .await
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     let v = result.value.unwrap();
     assert_eq!(
@@ -1267,7 +1270,8 @@ async fn test_iframe_reflect_bypasses_set_attribute_patch_and_hides_internal_slo
 #[tokio::test(flavor = "current_thread")]
 async fn test_cross_origin_iframe_post_message_handle_event_and_same_origin_xhr() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let proxy_port = listener.local_addr().unwrap().port();
     let parent_port = proxy_port.wrapping_add(1);
@@ -1670,7 +1674,8 @@ async fn round40_iframe_module_scripts_and_fast_element_nav_box_metrics() {
 #[tokio::test(flavor = "current_thread")]
 async fn test_same_site_sso_iframe_redirect_chain_omits_origin_and_sets_cookies() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let luopan_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let luopan_port = luopan_listener.local_addr().unwrap().port();

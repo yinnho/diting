@@ -43,11 +43,10 @@ webidl_cb!(pub(crate) fn cb_range_method(scope, global, args, mut rv) -> Option<
         12 => Some(("intersectsNode", 1)),
         _ => None,
     };
-    if let Some((mth, min_args)) = arity_spec {
-        if !crate::webidl::finalize::finalize_ladders::check_min_args(scope, args.length(), min_args, "Range", mth) {
+    if let Some((mth, min_args)) = arity_spec
+        && !crate::webidl::finalize::finalize_ladders::check_min_args(scope, args.length(), min_args, "Range", mth) {
             return None;
         }
-    }
 
     match op {
         0 => {
@@ -536,11 +535,11 @@ pub(crate) fn lift_composed_endpoint<'s>(
         if let Some(kids) = prop_obj(sc, par, "childNodes") {
             let len = prop_u32(sc, kids, "length").unwrap_or(0);
             for k in 0..len {
-                if let Some(ch) = kids.get_index(sc, k) {
-                    if ch.strict_equals(host.into()) {
-                        idx = k as i32;
-                        break;
-                    }
+                if let Some(ch) = kids.get_index(sc, k)
+                    && ch.strict_equals(host.into())
+                {
+                    idx = k as i32;
+                    break;
                 }
             }
         }
@@ -778,24 +777,24 @@ pub(crate) fn adjust_composed_selection_for_pre_remove(
         if had_comp {
             super::selection::set_sel_composed(scope, sel, sn, so, en, eo);
         }
-        if let Some(r) = range_opt {
-            if !had_comp || rng_root_nid(scope, global, sn) == rng_root_nid(scope, global, en) {
-                set_prop(scope, r, "_sc", sn.into());
-                set_prop(
-                    scope,
-                    r,
-                    "_so",
-                    v8::Integer::new_from_unsigned(scope, so).into(),
-                );
-                set_prop(scope, r, "_ec", en.into());
-                set_prop(
-                    scope,
-                    r,
-                    "_eo",
-                    v8::Integer::new_from_unsigned(scope, eo).into(),
-                );
-                register_live_range_node(scope, global, r, sn.into());
-            }
+        if let Some(r) = range_opt
+            && (!had_comp || rng_root_nid(scope, global, sn) == rng_root_nid(scope, global, en))
+        {
+            set_prop(scope, r, "_sc", sn.into());
+            set_prop(
+                scope,
+                r,
+                "_so",
+                v8::Integer::new_from_unsigned(scope, so).into(),
+            );
+            set_prop(scope, r, "_ec", en.into());
+            set_prop(
+                scope,
+                r,
+                "_eo",
+                v8::Integer::new_from_unsigned(scope, eo).into(),
+            );
+            register_live_range_node(scope, global, r, sn.into());
         }
     }
 }

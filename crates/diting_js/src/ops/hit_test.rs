@@ -9,17 +9,17 @@ use std::collections::HashMap;
 use diting_dom::{DomTree, NodeData, NodeId};
 
 #[cfg(feature = "screenshot")]
+use super::JsState;
+#[cfg(feature = "screenshot")]
 use super::dom_style::border_sides_px;
 #[cfg(feature = "screenshot")]
 use super::hit_stacking::{
-    build_stacking_chain, compare_stacking_chains, creates_stacking_context, css_paint_phase,
-    is_positioned_style, is_pseudo_stacking_context, is_svg_element, nearest_stacking_context,
-    HitCand, StackStep,
+    HitCand, StackStep, build_stacking_chain, compare_stacking_chains, creates_stacking_context,
+    css_paint_phase, is_positioned_style, is_pseudo_stacking_context, is_svg_element,
+    nearest_stacking_context,
 };
 #[cfg(feature = "screenshot")]
 use super::layout_run::ensure_layout_run;
-#[cfg(feature = "screenshot")]
-use super::JsState;
 
 #[cfg(feature = "screenshot")]
 pub(crate) fn flat_parent(dom: &DomTree, id: NodeId) -> Option<NodeId> {
@@ -187,10 +187,10 @@ pub(crate) fn sticky_scrollport(
 ) -> (f32, f32) {
     let mut cur = dom.get_node(nid).and_then(|nd| nd.parent);
     while let Some(p) = cur {
-        if is_element_scroller(dom, rects, styles, p) {
-            if let Some(b) = scrollport_content(dom, rects, styles, p) {
-                return (b[2], b[3]);
-            }
+        if is_element_scroller(dom, rects, styles, p)
+            && let Some(b) = scrollport_content(dom, rects, styles, p)
+        {
+            return (b[2], b[3]);
         }
         cur = dom.get_node(p).and_then(|nd| nd.parent);
     }
@@ -207,10 +207,10 @@ pub(crate) fn sticky_shifts(gs: &JsState, dom: &DomTree) -> std::rc::Rc<HashMap<
     let (sx, sy) = gs.scroll_offset;
     let (vw, vh) = gs.viewport;
     let key = (epoch, gs.layout_rev.get(), sx, sy, vw, vh, dom.scroll_gen());
-    if let Some((k, v)) = gs.sticky_shift_cache.borrow().as_ref() {
-        if *k == key {
-            return std::rc::Rc::clone(v);
-        }
+    if let Some((k, v)) = gs.sticky_shift_cache.borrow().as_ref()
+        && *k == key
+    {
+        return std::rc::Rc::clone(v);
     }
     ensure_layout_run(gs, dom, epoch);
     let guard = gs.layout_cache.borrow();
@@ -254,46 +254,42 @@ pub(crate) fn sticky_shifts(gs: &JsState, dom: &DomTree) -> std::rc::Rc<HashMap<
         let mut port: Option<([f32; 4], [f32; 2])> = None;
         let mut cur = dom.get_node(nid).and_then(|nd| nd.parent);
         while let Some(p) = cur {
-            if !scroller_source {
-                if let Some(st) = styles.get(&p) {
-                    if st.position == Some(PositionMode::Fixed)
-                        || st.effective_transform().is_some()
-                    {
-                        gated = true;
-                        break;
-                    }
-                }
+            if !scroller_source
+                && let Some(st) = styles.get(&p)
+                && (st.position == Some(PositionMode::Fixed) || st.effective_transform().is_some())
+            {
+                gated = true;
+                break;
             }
             if cb.is_none() {
                 let table_internal =
                     styles.get(&p).and_then(|st| st.display) == Some(diting_css::Display::TableRow);
-                if !table_internal {
-                    if let Some(&r) = rects.get(&p) {
-                        cb = Some((p, r));
-                    }
+                if !table_internal && let Some(&r) = rects.get(&p) {
+                    cb = Some((p, r));
                 }
             }
-            if port.is_none() && is_element_scroller(dom, rects, styles, p) {
-                if let Some(b) = scrollport_content(dom, rects, styles, p) {
-                    port = Some((b, scrolls.get(&p).copied().unwrap_or([0.0, 0.0])));
-                }
+            if port.is_none()
+                && is_element_scroller(dom, rects, styles, p)
+                && let Some(b) = scrollport_content(dom, rects, styles, p)
+            {
+                port = Some((b, scrolls.get(&p).copied().unwrap_or([0.0, 0.0])));
             }
             cur = dom.get_node(p).and_then(|nd| nd.parent);
         }
         if gated {
             continue;
         }
-        if let Some((cb_node, cb_rect)) = cb.as_mut() {
-            if is_element_scroller(dom, rects, styles, *cb_node) {
-                let [bx, by, _, _] = *cb_rect;
-                let mut stack = dom.children(*cb_node);
-                while let Some(c) = stack.pop() {
-                    if let Some(&[rx, ry, rw, rh]) = rects.get(&c) {
-                        cb_rect[2] = cb_rect[2].max(rx + rw - bx);
-                        cb_rect[3] = cb_rect[3].max(ry + rh - by);
-                    }
-                    stack.extend(dom.children(c));
+        if let Some((cb_node, cb_rect)) = cb.as_mut()
+            && is_element_scroller(dom, rects, styles, *cb_node)
+        {
+            let [bx, by, _, _] = *cb_rect;
+            let mut stack = dom.children(*cb_node);
+            while let Some(c) = stack.pop() {
+                if let Some(&[rx, ry, rw, rh]) = rects.get(&c) {
+                    cb_rect[2] = cb_rect[2].max(rx + rw - bx);
+                    cb_rect[3] = cb_rect[3].max(ry + rh - by);
                 }
+                stack.extend(dom.children(c));
             }
         }
         let base = out.get(&nid).copied().unwrap_or([0.0, 0.0]);
@@ -478,27 +474,28 @@ fn hit_point_clipped_from(
             && diting_layout::body_overflow_propagates(dom, styles, anc, |id| {
                 rects.contains_key(&id)
             });
-        if !body_prop && ast.clips_descendants() {
-            if let Some(&[ax, ay, aw, ah]) = rects.get(&anc) {
-                let (anc_sx, anc_sy) = if is_in_viewport_fixed_subtree(dom, styles, anc) {
-                    (0.0, 0.0)
-                } else {
-                    (sx, sy)
-                };
-                let ash = shifts.get(&anc).copied().unwrap_or([0.0, 0.0]);
-                let [bt, br, bb, bl] = border_sides_px(ast);
-                let u = ast.used_scrollbar.unwrap_or_default();
-                let cx0 = ax + ash[0] - anc_sx + bl + u.left;
-                let cx1 = (ax + ash[0] - anc_sx + aw - br - u.right).max(cx0);
-                let cy0 = ay + ash[1] - anc_sy + bt + u.top;
-                let cy1 = (ay + ash[1] - anc_sy + ah - bb - u.bottom).max(cy0);
-                let (ox, oy) = ast.resolved_overflow();
-                if ox != Overflow::Visible && (x < cx0 || x >= cx1) {
-                    return true;
-                }
-                if oy != Overflow::Visible && (y < cy0 || y >= cy1) {
-                    return true;
-                }
+        if !body_prop
+            && ast.clips_descendants()
+            && let Some(&[ax, ay, aw, ah]) = rects.get(&anc)
+        {
+            let (anc_sx, anc_sy) = if is_in_viewport_fixed_subtree(dom, styles, anc) {
+                (0.0, 0.0)
+            } else {
+                (sx, sy)
+            };
+            let ash = shifts.get(&anc).copied().unwrap_or([0.0, 0.0]);
+            let [bt, br, bb, bl] = border_sides_px(ast);
+            let u = ast.used_scrollbar.unwrap_or_default();
+            let cx0 = ax + ash[0] - anc_sx + bl + u.left;
+            let cx1 = (ax + ash[0] - anc_sx + aw - br - u.right).max(cx0);
+            let cy0 = ay + ash[1] - anc_sy + bt + u.top;
+            let cy1 = (ay + ash[1] - anc_sy + ah - bb - u.bottom).max(cy0);
+            let (ox, oy) = ast.resolved_overflow();
+            if ox != Overflow::Visible && (x < cx0 || x >= cx1) {
+                return true;
+            }
+            if oy != Overflow::Visible && (y < cy0 || y >= cy1) {
+                return true;
             }
         }
         cur = flat_parent(dom, anc);
@@ -983,24 +980,23 @@ pub(super) fn hit_test_point_mode_impl(
         if !in_box && !in_outside_marker {
             continue;
         }
-        if in_box {
-            if let Some(s) = st {
-                if !point_in_rounded_box(s, x - left, y - top, rw, rh) {
-                    continue;
-                }
-            }
+        if in_box
+            && let Some(s) = st
+            && !point_in_rounded_box(s, x - left, y - top, rw, rh)
+        {
+            continue;
         }
-        if let Some(([lx0, ly0, lw, lh], [a, b, c, d, e, f])) = local_geom.get(&nid).copied() {
-            if b != 0.0 || c != 0.0 {
-                let det = a * d - b * c;
-                if det != 0.0 {
-                    let tx = e + sh[0];
-                    let ty = f + sh[1];
-                    let lx = (d * (gx - tx) - c * (gy - ty)) / det;
-                    let ly = (a * (gy - ty) - b * (gx - tx)) / det;
-                    if !(lx >= lx0 && lx < lx0 + lw && ly >= ly0 && ly < ly0 + lh) {
-                        continue;
-                    }
+        if let Some(([lx0, ly0, lw, lh], [a, b, c, d, e, f])) = local_geom.get(&nid).copied()
+            && (b != 0.0 || c != 0.0)
+        {
+            let det = a * d - b * c;
+            if det != 0.0 {
+                let tx = e + sh[0];
+                let ty = f + sh[1];
+                let lx = (d * (gx - tx) - c * (gy - ty)) / det;
+                let ly = (a * (gy - ty) - b * (gx - tx)) / det;
+                if !(lx >= lx0 && lx < lx0 + lw && ly >= ly0 && ly < ly0 + lh) {
+                    continue;
                 }
             }
         }
@@ -1081,12 +1077,11 @@ pub(super) fn hit_test_point_mode_impl(
         ) {
             continue;
         }
-        if st.is_some_and(|s| is_positioned_style(s) && s.z_index.is_some_and(|z| z < 0)) {
-            if let Some(sc) = nearest_stacking_context(dom, styles, doc_el, nid) {
-                if !neg_z_scs.contains(&sc) {
-                    neg_z_scs.push(sc);
-                }
-            }
+        if st.is_some_and(|s| is_positioned_style(s) && s.z_index.is_some_and(|z| z < 0))
+            && let Some(sc) = nearest_stacking_context(dom, styles, doc_el, nid)
+            && !neg_z_scs.contains(&sc)
+        {
+            neg_z_scs.push(sc);
         }
         cands.push(HitCand {
             dom_id: nid,

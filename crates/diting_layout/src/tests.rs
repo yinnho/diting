@@ -8,7 +8,7 @@ mod style_text_leak_tests {
     // Some(None) — and built, laying its raw text as a visible run. The
     // gate now hides uncovered elements outright; these pin both halves.
     use crate::*;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     // A <style> under a VISIBLE parent (body) — the coverage-gap hazard
@@ -87,7 +87,7 @@ mod hidden_replaced_tests {
     // shape, a second family member (input), and the visible control that
     // must keep painting.
     use crate::*;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     // A form control's value is NOT a PaintItem::Text — the replaced paint
@@ -262,7 +262,7 @@ mod incremental_match_tests {
     // observable cascade — a class flip and a structural insert must both
     // land in the returned ComputedStyles when the key is unchanged.
     use crate::compute_styles_timed;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
     use diting_html5ever::ns;
 
@@ -353,7 +353,7 @@ mod grid_percent_track_tests {
     // one auto column. Pin the resolved geometry: a % track sizes against
     // the grid container's content box, and 1fr eats the remainder.
     use crate::*;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     fn layout(sheet: &str, body: &str) -> HashMap<NodeId, Rect> {
@@ -417,7 +417,7 @@ mod reparent_anchoring_tests {
     // the abs box follows its final position, and an abs box with no
     // positioned ancestor falls back to the ICB.
     use crate::*;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     fn layout(sheet: &str, body: &str) -> HashMap<NodeId, Rect> {
@@ -555,8 +555,7 @@ mod reparent_anchoring_tests {
         // against an INDEFINITE container axis falls back to content-based
         // sizing instead of collapsing to 0. Before the bump the column
         // item below laid out at zero height.
-        let sheet =
-            "body { margin: 0 } #c { display: flex; flex-direction: column; width: 200px } \
+        let sheet = "body { margin: 0 } #c { display: flex; flex-direction: column; width: 200px } \
                      #i { flex-basis: 40%; width: 50px }";
         let rects = layout(sheet, r#"<div id="c"><div id="i">t</div></div>"#);
         let item = rects
@@ -592,7 +591,7 @@ mod reparent_anchoring_tests {
 #[cfg(test)]
 mod abspos_self_align_tests {
     use crate::*;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     fn abs_at(sheet: &str) -> (f32, f32) {
@@ -786,7 +785,7 @@ mod abspos_self_align_tests {
 #[cfg(test)]
 mod paint_token_memo_tests {
     use crate::*;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     /// The collection walk hands each Run leaf's measure-time wrap tokens to
@@ -1044,7 +1043,7 @@ mod box_shadow_paint_tests {
     // ABOVE it (still under the border) — both emit orders reversed
     // (first-declared layer paints on top).
     use crate::*;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     fn items(sheet: &str, body: &str) -> Vec<PaintItem> {
@@ -1226,7 +1225,7 @@ mod white_space_pre_family_tests {
     // whitespace-only pre content still keeps its line (the flush_run
     // preserve gate).
     use crate::*;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     fn pre_rect(body: &str) -> Rect {
@@ -1320,7 +1319,7 @@ def</pre>"#,
 /// live.
 #[cfg(test)]
 mod sticky_tests {
-    use crate::{apply_sticky_to_items, sticky_axis_shift, sticky_inset_px, PaintItem, Rect};
+    use crate::{PaintItem, Rect, apply_sticky_to_items, sticky_axis_shift, sticky_inset_px};
     use diting_css::Length;
 
     fn bg(x: f32, y: f32) -> PaintItem {
@@ -1520,7 +1519,7 @@ mod sticky_tests {
 #[cfg(test)]
 mod batch_124_leading_ws_tests {
     use crate::*;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     fn text_x(body: &str, needle: &str) -> f32 {
@@ -1720,7 +1719,7 @@ mod batch_124_leading_ws_tests {
 #[cfg(test)]
 mod batch_125_inline_fragment_deco_tests {
     use crate::*;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     fn items(sheet: &str, body: &str) -> Vec<PaintItem> {
@@ -2085,7 +2084,7 @@ mod batch_125_inline_fragment_deco_tests {
 #[cfg(test)]
 mod container_tests {
     use crate::*;
-    use diting_css::{parse_stylesheet_full, CssMediaType, MediaOverrides};
+    use diting_css::{CssMediaType, MediaOverrides, parse_stylesheet_full};
     use diting_dom::tree_sink::parse_html;
 
     fn by_id(tree: &DomTree, id: &str) -> NodeId {
@@ -2242,7 +2241,7 @@ mod float_continuation_tests {
     // publish form this collapsed the width:auto/margin:auto cards to ~95px
     // because a feedback float's band stuck out of its shrunk parent.
     use crate::{compute_styles, layout_dom};
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     const VW: f32 = 1280.0;
@@ -2343,7 +2342,7 @@ mod float_continuation_tests {
 #[cfg(test)]
 mod finite_giant_values_tests {
     use crate::*;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     #[test]
@@ -2389,7 +2388,7 @@ mod anon_cell_stale_key_tests {
     // kids that are actually registered run wrappers.
     use crate::compute_styles;
     use crate::layout_dom_with_paint_order_and_images;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     fn layout(
@@ -2465,7 +2464,7 @@ mod inline_block_interior_tests {
     // stand-in used to make them row items: content-sized shrink-to-fit
     // (the tmall cascade columns collapsed to 21px min-content).
     use crate::{compute_styles, layout_dom};
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     const VW: f32 = 1280.0;
@@ -2611,7 +2610,7 @@ mod block_in_inline_tests {
     // inline A#source self-measure 1092px inside a 740px .container,
     // clipping the article's right edge off-viewport.
     use crate::{compute_styles, layout_dom};
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     const VW: f32 = 1280.0;
@@ -2703,7 +2702,7 @@ mod text_align_block_children_tests {
     // 1688 punish page `body, p { text-align: center }` collapsed the whole
     // nc-slider chain (`#nocaptcha` … `.nc_scale`) to 0-width tracks.
     use crate::{compute_styles, layout_dom};
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     const VW: f32 = 1280.0;
@@ -2789,8 +2788,8 @@ mod pseudo_inline_style_tests {
     // control). The merge is now conditional on the pseudo's own text style
     // matching the run's; a diverging pseudo becomes its own leaf and keeps
     // its declared style.
-    use crate::{compute_styles, layout_dom_with_paint_order_and_images, PaintItem};
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use crate::{PaintItem, compute_styles, layout_dom_with_paint_order_and_images};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     const ACCENT: [u8; 4] = [255, 51, 102, 255];
@@ -2910,8 +2909,8 @@ mod pseudo_empty_box_tests {
     // TextLeaf::Pseudo (host id + side) and paint claims the pseudo's own
     // decoration layers; abspos/fixed position blockifies the display so
     // the undeclared-display overlay shape survives at all.
-    use crate::{compute_styles, layout_dom_with_paint_order_and_images, paint, PaintItem, Rect};
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use crate::{PaintItem, Rect, compute_styles, layout_dom_with_paint_order_and_images, paint};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     fn render(sheet: &str, body: &str) -> (Vec<PaintItem>, paint::Canvas) {
@@ -3041,7 +3040,7 @@ mod abspos_float_shrink_tests {
     // already correct (it rides the run machinery's own sizing); these
     // tests pin both so the fix can't drift either way.
     use crate::{compute_styles, layout_dom};
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     const VW: f32 = 1280.0;
@@ -3143,8 +3142,8 @@ mod abspos_float_shrink_tests {
 /// execute inks the right device pixels.
 #[cfg(test)]
 mod dpr_scale_items_tests {
-    use crate::{paint, PaintItem};
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use crate::{PaintItem, paint};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     fn collect(sheet: &str, body: &str) -> Vec<PaintItem> {
@@ -3336,7 +3335,7 @@ mod dpr_scale_items_tests {
 #[cfg(test)]
 mod direction_rtl_tests {
     use crate::*;
-    use diting_css::{parse_stylesheet_for, CssMediaType, TextAlign, TextDirection};
+    use diting_css::{CssMediaType, TextAlign, TextDirection, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     fn styles_for(
@@ -3561,8 +3560,8 @@ mod direction_rtl_tests {
 /// so the surviving runs stay one contiguous line.
 #[cfg(test)]
 mod abspos_inline_root_tests {
-    use crate::{compute_styles, layout_dom_with_paint_order_and_images, PaintItem};
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use crate::{PaintItem, compute_styles, layout_dom_with_paint_order_and_images};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     fn render(body: &str) -> Vec<PaintItem> {
@@ -3946,16 +3945,15 @@ mod css_cascade_via_layout_tests {
         let cdom = diting_dom::tree_sink::parse_html(&chtml);
         let cstyle = crate::compute_styles(&cdom, &crules, (1280.0, 720.0));
         for cs in cstyle.values() {
-            if let Some(pp) = cs.pseudos.as_ref() {
-                if let Some(before) = pp.before.as_ref() {
-                    if let Some(resolved) = before.content_resolved.as_ref() {
-                        assert!(
-                            resolved.len() <= 64 * 1024,
-                            "pseudo content exceeded 64 KiB cap: {}",
-                            resolved.len()
-                        );
-                    }
-                }
+            if let Some(pp) = cs.pseudos.as_ref()
+                && let Some(before) = pp.before.as_ref()
+                && let Some(resolved) = before.content_resolved.as_ref()
+            {
+                assert!(
+                    resolved.len() <= 64 * 1024,
+                    "pseudo content exceeded 64 KiB cap: {}",
+                    resolved.len()
+                );
             }
         }
 

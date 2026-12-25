@@ -54,10 +54,10 @@ pub(super) fn lex_path(d: &str) -> Vec<Tok> {
             }
         }
         let s: String = chars[start..i].iter().collect();
-        if let Ok(v) = s.parse::<f32>() {
-            if v.is_finite() {
-                out.push(Tok::Num(v));
-            }
+        if let Ok(v) = s.parse::<f32>()
+            && v.is_finite()
+        {
+            out.push(Tok::Num(v));
         }
         if i == start {
             i += 1; // unparseable junk: skip one char
@@ -371,11 +371,7 @@ pub(super) fn walk_path(d: &str, mut emit: impl FnMut(PathCmd)) {
         }
         let rel = cmd.is_ascii_lowercase();
         let resolve = |cur: (f32, f32), x: f32, y: f32| {
-            if rel {
-                (cur.0 + x, cur.1 + y)
-            } else {
-                (x, y)
-            }
+            if rel { (cur.0 + x, cur.1 + y) } else { (x, y) }
         };
         match cmd.to_ascii_uppercase() {
             'M' => {
@@ -630,12 +626,11 @@ pub fn build_path_measure(tag: &str, attr: &dyn Fn(&str) -> Option<String>) -> O
             for w in pts.windows(2) {
                 segs.push(MeasSeg::Line([w[0].0, w[0].1, w[1].0, w[1].1]));
             }
-            if tag == "polygon" {
-                if let (Some(first), Some(last)) = (pts.first().copied(), pts.last().copied()) {
-                    if first != last {
-                        segs.push(MeasSeg::Line([last.0, last.1, first.0, first.1]));
-                    }
-                }
+            if tag == "polygon"
+                && let (Some(first), Some(last)) = (pts.first().copied(), pts.last().copied())
+                && first != last
+            {
+                segs.push(MeasSeg::Line([last.0, last.1, first.0, first.1]));
             }
             segs
         }

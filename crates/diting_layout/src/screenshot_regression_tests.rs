@@ -4,8 +4,8 @@
 //! locked directly against `diting_layout`.
 
 use crate::{
-    compute_styles, diting_fonts, layout_dom, layout_dom_with_paint, paint,
-    without_classic_scrollbars, Rect,
+    Rect, compute_styles, diting_fonts, layout_dom, layout_dom_with_paint, paint,
+    without_classic_scrollbars,
 };
 
 fn html_rects(
@@ -93,9 +93,11 @@ fn diting_element_rects_from_html() {
     assert_eq!(all.len(), 2);
     assert!((all[0].x - 10.0).abs() <= 1.0 && (all[1].x - 50.0).abs() <= 1.0);
 
-    assert!(html_rects(html, "#nope", true, 800.0, 600.0, None)
-        .expect("empty ok")
-        .is_empty());
+    assert!(
+        html_rects(html, "#nope", true, 800.0, 600.0, None)
+            .expect("empty ok")
+            .is_empty()
+    );
     assert!(html_rects(html, "###", true, 800.0, 600.0, None).is_err());
 
     let overridden = html_rects(

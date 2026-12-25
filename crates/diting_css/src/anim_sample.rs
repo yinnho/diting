@@ -50,11 +50,7 @@ pub fn sample_css_animation_with_ctx(
             3 => iter_idx.is_multiple_of(2),
             _ => false,
         };
-        if rev {
-            1.0 - iter_p
-        } else {
-            iter_p
-        }
+        if rev { 1.0 - iter_p } else { iter_p }
     };
     let progress = match eff_t {
         None => apply_dir(1.0, 0),
@@ -669,11 +665,7 @@ fn apply_stops(
                 (Some(a), Some(b)) => {
                     let interp = if let Some((syntax, _, _)) = crate::props::registered_info(name) {
                         if syntax == "*" {
-                            if local < 0.5 {
-                                a
-                            } else {
-                                b
-                            }
+                            if local < 0.5 { a } else { b }
                         } else {
                             interp_custom_registered(
                                 &syntax,
@@ -909,11 +901,11 @@ fn recompute_dependent_custom_props(
     for (i, (_, raw_v)) in with_var.iter().enumerate() {
         let mut seen = std::collections::HashSet::new();
         for dep in extract_var_refs(raw_v) {
-            if let Some(&d_idx) = idx_by_name.get(dep) {
-                if seen.insert(d_idx) {
-                    adj[d_idx].push(i);
-                    indeg[i] += 1;
-                }
+            if let Some(&d_idx) = idx_by_name.get(dep)
+                && seen.insert(d_idx)
+            {
+                adj[d_idx].push(i);
+                indeg[i] += 1;
             }
         }
     }

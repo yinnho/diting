@@ -67,20 +67,20 @@ pub mod vm;
 
 pub use driver::{AfterTicks, OpDriver};
 pub use hooks::{
-    is_known_public_suffix, register_public_suffix_checker, register_registrable_domain_resolver,
-    register_runtime_hooks, registrable_domain, RuntimeHooks,
+    RuntimeHooks, is_known_public_suffix, register_public_suffix_checker,
+    register_registrable_domain_resolver, register_runtime_hooks, registrable_domain,
 };
 pub use modules::{
-    whatwg_url_origin, whatwg_url_origin_str, ModuleEvalError, ModuleId, ModuleLoadResponse,
-    ModuleLoader, ModuleLoaderError, ModuleSource, RequestedModuleType,
+    ModuleEvalError, ModuleId, ModuleLoadResponse, ModuleLoader, ModuleLoaderError, ModuleSource,
+    RequestedModuleType, whatwg_url_origin, whatwg_url_origin_str,
 };
 pub use settle::{SettleQueue, Stats};
-pub use snapshot::{SnapshotError, SIDECAR_VERSION};
+pub use snapshot::{SIDECAR_VERSION, SnapshotError};
 pub use vm::{
-    clear_code_cache, create_snapshot, create_snapshot_with_hooks, isolate_identity,
-    spawn_async_op, spawn_async_op_in_scope, spawn_async_op_v8, spawn_async_op_v8_in_scope,
-    wake_active_loop, wake_current_loop, AsyncOpOutcome, AsyncV8Value, LoopActivity, LoopError,
-    RealmAttachment, SharedIsolate, SnapshotHook, Triplet, Vm,
+    AsyncOpOutcome, AsyncV8Value, LoopActivity, LoopError, RealmAttachment, SharedIsolate,
+    SnapshotHook, Triplet, Vm, clear_code_cache, create_snapshot, create_snapshot_with_hooks,
+    isolate_identity, spawn_async_op, spawn_async_op_in_scope, spawn_async_op_v8,
+    spawn_async_op_v8_in_scope, wake_active_loop, wake_current_loop,
 };
 
 /// Live-isolate count (the foreground registry's length) — the realm

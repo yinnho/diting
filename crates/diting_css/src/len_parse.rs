@@ -5,11 +5,11 @@
 //! in `grid_areas.rs` and are re-exported here.
 
 use crate::calc::{eval_math_call, eval_math_call_with};
-use crate::geom::{parse_css_length, resolve_len, CssLength, FontCtx, Length, Sides};
+use crate::geom::{CssLength, FontCtx, Length, Sides, parse_css_length, resolve_len};
 pub(crate) use crate::grid_areas::{
-    grid_areas_css, parse_grid_area, parse_grid_areas_template, parse_grid_auto_flow,
-    parse_grid_template_areas, parse_grid_tracks, specified_auto_tracks, specified_track_list,
-    GridAreasTemplate,
+    GridAreasTemplate, grid_areas_css, parse_grid_area, parse_grid_areas_template,
+    parse_grid_auto_flow, parse_grid_template_areas, parse_grid_tracks, specified_auto_tracks,
+    specified_track_list,
 };
 use crate::style_kw::{GridTrack, MathNode, TrackSize};
 

@@ -6,14 +6,14 @@
 //! snapshot callback indices untouched.
 
 use super::htmlelement_api::{
-    cb_const_get, cb_ht_call, cb_ht_get, cb_ht_set, get_own_desc, has_own, install_on_handler,
-    PRIV_HTCTX,
+    PRIV_HTCTX, cb_const_get, cb_ht_call, cb_ht_get, cb_ht_set, get_own_desc, has_own,
+    install_on_handler,
 };
 use super::reflect::install_elem_reflector;
 use crate::webidl::core::v8_util::{as_fn, get_proto, istr, priv_set};
 use crate::webidl::core::value_families::define_method_on;
 use crate::webidl::cssom::stylemap_api::install_stylemap_api;
-use crate::webidl::finalize::finalize_core::{obj_helpers, ObjHelpers};
+use crate::webidl::finalize::finalize_core::{ObjHelpers, obj_helpers};
 use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn};
 use v8::{Local, Name, PropertyAttribute};
 
@@ -118,12 +118,13 @@ fn seat_relocate(
     let _ = h
         .def
         .call(scope, h.object.into(), &[ht.into(), k.into(), d.into()]);
-    if let Some(svg_p) = svg {
-        if SVG_SHARE.contains(&name) && !has_own(scope, svg_p, name) {
-            let _ = h
-                .def
-                .call(scope, h.object.into(), &[svg_p.into(), k.into(), d.into()]);
-        }
+    if let Some(svg_p) = svg
+        && SVG_SHARE.contains(&name)
+        && !has_own(scope, svg_p, name)
+    {
+        let _ = h
+            .def
+            .call(scope, h.object.into(), &[svg_p.into(), k.into(), d.into()]);
     }
     let _ = el.delete(scope, k.into());
     true
@@ -263,18 +264,18 @@ pub fn install_htmlelement_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         "showPopover",
         "togglePopover",
     ] {
-        if let Some(d) = get_own_desc(scope, &h, ht, name) {
-            if let Some(f) = d.get(scope, vk.into()).and_then(as_fn) {
-                let cur = f.get(scope, lk.into()).and_then(|v| v.int32_value(scope));
-                if cur != Some(0) {
-                    let zv: Local<v8::Value> = v8::Integer::new(scope, 0).into();
-                    let _ = f.define_own_property(
-                        scope,
-                        lk.into(),
-                        zv,
-                        PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
-                    );
-                }
+        if let Some(d) = get_own_desc(scope, &h, ht, name)
+            && let Some(f) = d.get(scope, vk.into()).and_then(as_fn)
+        {
+            let cur = f.get(scope, lk.into()).and_then(|v| v.int32_value(scope));
+            if cur != Some(0) {
+                let zv: Local<v8::Value> = v8::Integer::new(scope, 0).into();
+                let _ = f.define_own_property(
+                    scope,
+                    lk.into(),
+                    zv,
+                    PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
+                );
             }
         }
     }
@@ -377,11 +378,11 @@ pub fn install_htmlelement_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         let slot = tag_slot(scope, global, 5, htctx);
         define_method_on(scope, doc, "moveBefore", 2, cb_ht_call, Some(slot));
     }
-    if let Some(frag_p) = frag {
-        if !has_own(scope, frag_p, "moveBefore") {
-            let slot = tag_slot(scope, global, 6, htctx);
-            define_method_on(scope, frag_p, "moveBefore", 2, cb_ht_call, Some(slot));
-        }
+    if let Some(frag_p) = frag
+        && !has_own(scope, frag_p, "moveBefore")
+    {
+        let slot = tag_slot(scope, global, 6, htctx);
+        define_method_on(scope, frag_p, "moveBefore", 2, cb_ht_call, Some(slot));
     }
 
     // ---- uprw: classList & outerHTML
@@ -395,14 +396,14 @@ pub fn install_htmlelement_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
                 .get(scope, sk.into())
                 .map(|v| !v.is_undefined())
                 .unwrap_or(false);
-            if !has_val && !has_set {
-                if let Some(gf) = get_f {
-                    let slot = tag_slot(scope, global, tag, htctx);
-                    let sf =
-                        make_native_fn(scope, cb_ht_set, &format!("set {name}"), 1, Some(slot));
-                    let k: Local<Name> = v8::String::new(scope, name).unwrap().into();
-                    define_accessor(scope, &h, el, k, Some(gf), sf, true, true);
-                }
+            if !has_val
+                && !has_set
+                && let Some(gf) = get_f
+            {
+                let slot = tag_slot(scope, global, tag, htctx);
+                let sf = make_native_fn(scope, cb_ht_set, &format!("set {name}"), 1, Some(slot));
+                let k: Local<Name> = v8::String::new(scope, name).unwrap().into();
+                define_accessor(scope, &h, el, k, Some(gf), sf, true, true);
             }
         }
     }

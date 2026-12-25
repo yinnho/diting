@@ -180,10 +180,10 @@ impl ImportMap {
         let serialized_referrer = referrer.to_string();
 
         for (scope_prefix, scope_imports) in &self.scopes {
-            if scope_applies(scope_prefix, &serialized_referrer) {
-                if let Some(resolved) = scope_imports.resolve_match(&normalized, as_url.as_ref())? {
-                    return Ok(resolved);
-                }
+            if scope_applies(scope_prefix, &serialized_referrer)
+                && let Some(resolved) = scope_imports.resolve_match(&normalized, as_url.as_ref())?
+            {
+                return Ok(resolved);
             }
         }
 
@@ -212,11 +212,11 @@ impl ImportMap {
         let serialized_referrer = referrer.to_string();
 
         for (scope_prefix, scope_imports) in &self.scopes {
-            if scope_applies(scope_prefix, &serialized_referrer) {
-                if let Some(resolved) = scope_imports.resolve_match(&normalized, as_url.as_ref())? {
-                    self.remember_resolution(serialized_referrer, normalized, as_url.as_ref());
-                    return Ok(resolved);
-                }
+            if scope_applies(scope_prefix, &serialized_referrer)
+                && let Some(resolved) = scope_imports.resolve_match(&normalized, as_url.as_ref())?
+            {
+                self.remember_resolution(serialized_referrer, normalized, as_url.as_ref());
+                return Ok(resolved);
             }
         }
 
@@ -531,16 +531,20 @@ mod tests {
 
     #[test]
     fn malformed_scope_or_integrity_member_invalidates_the_complete_map() {
-        assert!(ImportMap::parse(
-            r#"{"imports":{"pkg":"/pkg.js"},"scopes":{"/app/":[]}}"#,
-            "https://example.test/index.html",
-        )
-        .is_err());
-        assert!(ImportMap::parse(
-            r#"{"imports":{"pkg":"/pkg.js"},"integrity":[]}"#,
-            "https://example.test/index.html",
-        )
-        .is_err());
+        assert!(
+            ImportMap::parse(
+                r#"{"imports":{"pkg":"/pkg.js"},"scopes":{"/app/":[]}}"#,
+                "https://example.test/index.html",
+            )
+            .is_err()
+        );
+        assert!(
+            ImportMap::parse(
+                r#"{"imports":{"pkg":"/pkg.js"},"integrity":[]}"#,
+                "https://example.test/index.html",
+            )
+            .is_err()
+        );
     }
 
     #[test]

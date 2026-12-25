@@ -1103,19 +1103,19 @@ pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
         // Chrome's IDL key order interleaves constructor: before toString
         // on the RO prototype, before setMatrixValue on the mutable one.
         let protk = v8::String::new(scope, "prototype").unwrap();
-        if let Some(p) = rof.get(scope, protk.into()) {
-            if let Ok(p) = Local::<v8::Object>::try_from(p) {
-                reorder_tail(scope, p, &[("constructor", true), ("toString", false)]);
-            }
+        if let Some(p) = rof.get(scope, protk.into())
+            && let Ok(p) = Local::<v8::Object>::try_from(p)
+        {
+            reorder_tail(scope, p, &[("constructor", true), ("toString", false)]);
         }
-        if let Some(p) = muf.get(scope, protk.into()) {
-            if let Ok(p) = Local::<v8::Object>::try_from(p) {
-                reorder_tail(
-                    scope,
-                    p,
-                    &[("constructor", true), ("setMatrixValue", false)],
-                );
-            }
+        if let Some(p) = muf.get(scope, protk.into())
+            && let Ok(p) = Local::<v8::Object>::try_from(p)
+        {
+            reorder_tail(
+                scope,
+                p,
+                &[("constructor", true), ("setMatrixValue", false)],
+            );
         }
         // WebKitCSSMatrix is the SAME constructor object under a legacy
         // alias - not a twin (truth wkcm.*).
@@ -1130,49 +1130,39 @@ pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object
     // DOMPointReadOnly.matrixTransform - dict-arg method the declarative
     // point interface cannot express; install onto the live prototype.
     let pk = v8::String::new(scope, "DOMPointReadOnly").unwrap();
-    if let Some(pc) = global.get(scope, pk.into()) {
-        if let Ok(pc) = Local::<v8::Function>::try_from(pc) {
-            let protk = v8::String::new(scope, "prototype").unwrap();
-            if let Some(proto) = pc.get(scope, protk.into()) {
-                if let Ok(proto) = Local::<v8::Object>::try_from(proto) {
-                    // Chrome order: x,y,z,w,matrixTransform,toJSON,
-                    // constructor. Delete toJSON+constructor, append
-                    // matrixTransform, then re-append the two in order.
-                    let tjk = v8::String::new(scope, "toJSON").unwrap();
-                    let tjv = proto.get(scope, tjk.into());
-                    proto.delete(scope, tjk.into());
-                    let ck = v8::String::new(scope, "constructor").unwrap();
-                    let cv = proto.get(scope, ck.into());
-                    proto.delete(scope, ck.into());
-                    let mt = builder(scope, point_matrix_transform, 0, 0);
-                    let mn = v8::String::new(scope, "matrixTransform").unwrap();
-                    mt.set_class_name(mn);
-                    if let Some(mtf) = mt.get_function(scope) {
-                        let mk = v8::String::new(scope, "matrixTransform").unwrap();
-                        proto.define_own_property(
-                            scope,
-                            mk.into(),
-                            mtf.into(),
-                            v8::PropertyAttribute::NONE,
-                        );
-                    }
-                    if let Some(tjv) = tjv {
-                        proto.define_own_property(
-                            scope,
-                            tjk.into(),
-                            tjv,
-                            v8::PropertyAttribute::NONE,
-                        );
-                    }
-                    if let Some(cv) = cv {
-                        proto.define_own_property(
-                            scope,
-                            ck.into(),
-                            cv,
-                            v8::PropertyAttribute::DONT_ENUM,
-                        );
-                    }
-                }
+    if let Some(pc) = global.get(scope, pk.into())
+        && let Ok(pc) = Local::<v8::Function>::try_from(pc)
+    {
+        let protk = v8::String::new(scope, "prototype").unwrap();
+        if let Some(proto) = pc.get(scope, protk.into())
+            && let Ok(proto) = Local::<v8::Object>::try_from(proto)
+        {
+            // Chrome order: x,y,z,w,matrixTransform,toJSON,
+            // constructor. Delete toJSON+constructor, append
+            // matrixTransform, then re-append the two in order.
+            let tjk = v8::String::new(scope, "toJSON").unwrap();
+            let tjv = proto.get(scope, tjk.into());
+            proto.delete(scope, tjk.into());
+            let ck = v8::String::new(scope, "constructor").unwrap();
+            let cv = proto.get(scope, ck.into());
+            proto.delete(scope, ck.into());
+            let mt = builder(scope, point_matrix_transform, 0, 0);
+            let mn = v8::String::new(scope, "matrixTransform").unwrap();
+            mt.set_class_name(mn);
+            if let Some(mtf) = mt.get_function(scope) {
+                let mk = v8::String::new(scope, "matrixTransform").unwrap();
+                proto.define_own_property(
+                    scope,
+                    mk.into(),
+                    mtf.into(),
+                    v8::PropertyAttribute::NONE,
+                );
+            }
+            if let Some(tjv) = tjv {
+                proto.define_own_property(scope, tjk.into(), tjv, v8::PropertyAttribute::NONE);
+            }
+            if let Some(cv) = cv {
+                proto.define_own_property(scope, ck.into(), cv, v8::PropertyAttribute::DONT_ENUM);
             }
         }
     }

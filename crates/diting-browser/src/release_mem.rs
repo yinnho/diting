@@ -45,7 +45,7 @@ const DEFAULT_MIMALLOC_PURGE_DELAY_MS: std::ffi::c_long = 0;
 #[cfg(not(target_os = "macos"))]
 const DEFAULT_MIMALLOC_PURGE_DELAY_MS: std::ffi::c_long = 50;
 
-extern "C" {
+unsafe extern "C" {
     fn mi_collect(force: bool);
     fn mi_option_set_default(option: i32, value: std::ffi::c_long);
     #[cfg(test)]
@@ -53,7 +53,7 @@ extern "C" {
 }
 
 #[cfg(target_os = "macos")]
-extern "C" {
+unsafe extern "C" {
     fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
     fn malloc_get_all_zones(
         task: u32,
@@ -183,7 +183,7 @@ extern "C" fn register_mimalloc_zone_atfork_ctor() {
 
 #[cfg(target_os = "macos")]
 #[used]
-#[link_section = "__DATA,__mod_init_func"]
+#[unsafe(link_section = "__DATA,__mod_init_func")]
 static PATCH_MIMALLOC_ZONE_REINIT_LOCK: extern "C" fn() = register_mimalloc_zone_atfork_ctor;
 
 /// Hand freed Rust and C heap pages back to the OS after a navigation commit
@@ -333,7 +333,7 @@ pub fn current_rss_bytes() -> Option<u64> {
         policy: i32,
         suspend_count: i32,
     }
-    extern "C" {
+    unsafe extern "C" {
         static mach_task_self_: u32;
         fn task_info(
             target_task: u32,
@@ -397,7 +397,7 @@ pub fn current_rss_bytes() -> Option<u64> {
         peak_pagefile_usage: usize,
     }
     #[link(name = "kernel32")]
-    extern "system" {
+    unsafe extern "system" {
         fn GetCurrentProcess() -> *mut std::ffi::c_void;
         fn K32GetProcessMemoryInfo(
             process: *mut std::ffi::c_void,

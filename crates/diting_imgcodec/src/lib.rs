@@ -6,10 +6,10 @@ pub mod headers;
 pub mod jpeg_encode;
 
 pub use headers::{
-    decode_data_url_dimensions, decode_image_dimensions, parse_svg_attr_len, parse_view_box,
-    SvgAttrLen,
+    SvgAttrLen, decode_data_url_dimensions, decode_image_dimensions, parse_svg_attr_len,
+    parse_view_box,
 };
-pub use jpeg_encode::{encode_jpeg_rgb, encode_jpeg_rgba_420, JpegEncodeError};
+pub use jpeg_encode::{JpegEncodeError, encode_jpeg_rgb, encode_jpeg_rgba_420};
 
 /// Maximum decoded pixel count accepted by image header sniffers and decoders
 /// (64 MP pixel-bomb guard).

@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 
-use super::{strip_tags, RawSearchResult, SearchEngine, SearchEngineError, SearchParams};
+use super::{RawSearchResult, SearchEngine, SearchEngineError, SearchParams, strip_tags};
 
 pub struct BaiduEngine;
 

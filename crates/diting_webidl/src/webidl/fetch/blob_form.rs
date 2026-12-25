@@ -15,12 +15,12 @@ use super::form_data::{
     cb_fd_append, cb_fd_delete, cb_fd_entries, cb_fd_for_each, cb_fd_get, cb_fd_get_all, cb_fd_has,
     cb_fd_iter_next, cb_fd_keys, cb_fd_set, cb_fd_values, cb_form_data_ctor,
 };
-use crate::arena::{get_arena_handle, set_arena_handle, ArenaHandle};
+use crate::arena::{ArenaHandle, get_arena_handle, set_arena_handle};
 use crate::realm_state::{ensure_realm_from_scope, realm_from_scope};
 use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::core::value_families::is_instance_of_global;
 use crate::webidl::dom::dom_shims_core::install_hidden_val;
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 use crate::webidl::window::tail_chrome157::make_ctor;
 use crate::webidl::window::tail_dom_canvas::{define_accessor, define_method_on};
 
@@ -91,15 +91,15 @@ pub(crate) fn blob_bytes_copy(
     scope: &mut v8::PinScope<'_, '_>,
     obj: Local<'_, v8::Object>,
 ) -> Vec<u8> {
-    if let Some(h) = blob_handle(scope, obj) {
-        if let Some(bytes) = with_blob(scope, h, |st| st.bytes.clone()) {
-            return bytes;
-        }
+    if let Some(h) = blob_handle(scope, obj)
+        && let Some(bytes) = with_blob(scope, h, |st| st.bytes.clone())
+    {
+        return bytes;
     }
-    if let Some(bv) = get_prop(scope, obj, "_bytes") {
-        if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(bv) {
-            return copy_uint8_view_bytes(view);
-        }
+    if let Some(bv) = get_prop(scope, obj, "_bytes")
+        && let Ok(view) = Local::<v8::ArrayBufferView>::try_from(bv)
+    {
+        return copy_uint8_view_bytes(view);
     }
     Vec::new()
 }
@@ -891,89 +891,89 @@ pub fn install_blob_file(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
         install_hidden_val(scope, global, "_bytesToBinaryString", f_bin.into());
     }
 
-    if !get_prop(scope, global, "Blob").is_some_and(|v| v.boolean_value(scope)) {
-        if let Some(blob_ctor) = make_ctor(scope, cb_blob_ctor, "Blob", 2, None) {
-            priv_set(scope, global, b"diting#s:blob_ctor", blob_ctor.into());
-            let blob_slot_v: Local<v8::Value> = v8::undefined(scope).into();
-            let blob_proto = get_prop(scope, blob_ctor.into(), "prototype")
-                .and_then(as_obj)
-                .unwrap();
-            let pk = istr(scope, b"prototype");
-            let _ = blob_ctor.define_own_property(
-                scope,
-                pk.into(),
-                blob_proto.into(),
-                v8::PropertyAttribute::READ_ONLY
-                    | v8::PropertyAttribute::DONT_ENUM
-                    | v8::PropertyAttribute::DONT_DELETE,
-            );
-            define_to_string_tag_getter(scope, global, blob_proto, "Blob");
-            def_named_accessor(scope, blob_proto, "size", Some(cb_blob_size_get), None);
-            def_named_accessor(scope, blob_proto, "type", Some(cb_blob_type_get), None);
-            if let (Some(g), Some(s)) = (
-                make_native_fn(scope, cb_blob_bytes_get, "get _bytes", 0, None),
-                make_native_fn(scope, cb_blob_bytes_set, "set _bytes", 1, None),
-            ) {
-                let mut desc = v8::PropertyDescriptor::new_from_get_set(g.into(), s.into());
-                desc.set_enumerable(false);
-                desc.set_configurable(true);
-                let k: Local<Name> = istr(scope, b"_bytes").into();
-                let _ = blob_proto.define_property(scope, k, &desc);
-            }
-            define_method_on(
-                scope,
-                blob_proto,
-                "slice",
-                cb_blob_slice,
-                3,
-                Some(blob_slot_v),
-            );
-            define_method_on(scope, blob_proto, "text", cb_blob_text, 0, None);
-            define_method_on(
-                scope,
-                blob_proto,
-                "arrayBuffer",
-                cb_blob_array_buffer,
-                0,
-                None,
-            );
-            define_method_on(scope, blob_proto, "bytes", cb_blob_bytes, 0, None);
-            set_prop(scope, global, "Blob", blob_ctor.into());
+    if !get_prop(scope, global, "Blob").is_some_and(|v| v.boolean_value(scope))
+        && let Some(blob_ctor) = make_ctor(scope, cb_blob_ctor, "Blob", 2, None)
+    {
+        priv_set(scope, global, b"diting#s:blob_ctor", blob_ctor.into());
+        let blob_slot_v: Local<v8::Value> = v8::undefined(scope).into();
+        let blob_proto = get_prop(scope, blob_ctor.into(), "prototype")
+            .and_then(as_obj)
+            .unwrap();
+        let pk = istr(scope, b"prototype");
+        let _ = blob_ctor.define_own_property(
+            scope,
+            pk.into(),
+            blob_proto.into(),
+            v8::PropertyAttribute::READ_ONLY
+                | v8::PropertyAttribute::DONT_ENUM
+                | v8::PropertyAttribute::DONT_DELETE,
+        );
+        define_to_string_tag_getter(scope, global, blob_proto, "Blob");
+        def_named_accessor(scope, blob_proto, "size", Some(cb_blob_size_get), None);
+        def_named_accessor(scope, blob_proto, "type", Some(cb_blob_type_get), None);
+        if let (Some(g), Some(s)) = (
+            make_native_fn(scope, cb_blob_bytes_get, "get _bytes", 0, None),
+            make_native_fn(scope, cb_blob_bytes_set, "set _bytes", 1, None),
+        ) {
+            let mut desc = v8::PropertyDescriptor::new_from_get_set(g.into(), s.into());
+            desc.set_enumerable(false);
+            desc.set_configurable(true);
+            let k: Local<Name> = istr(scope, b"_bytes").into();
+            let _ = blob_proto.define_property(scope, k, &desc);
         }
+        define_method_on(
+            scope,
+            blob_proto,
+            "slice",
+            cb_blob_slice,
+            3,
+            Some(blob_slot_v),
+        );
+        define_method_on(scope, blob_proto, "text", cb_blob_text, 0, None);
+        define_method_on(
+            scope,
+            blob_proto,
+            "arrayBuffer",
+            cb_blob_array_buffer,
+            0,
+            None,
+        );
+        define_method_on(scope, blob_proto, "bytes", cb_blob_bytes, 0, None);
+        set_prop(scope, global, "Blob", blob_ctor.into());
     }
 
-    if !get_prop(scope, global, "File").is_some_and(|v| v.boolean_value(scope)) {
-        if let Some(file_ctor) = make_ctor(scope, cb_file_ctor, "File", 3, None) {
-            let file_proto = get_prop(scope, file_ctor.into(), "prototype")
-                .and_then(as_obj)
-                .unwrap();
-            let pk = istr(scope, b"prototype");
-            let _ = file_ctor.define_own_property(
-                scope,
-                pk.into(),
-                file_proto.into(),
-                v8::PropertyAttribute::READ_ONLY
-                    | v8::PropertyAttribute::DONT_ENUM
-                    | v8::PropertyAttribute::DONT_DELETE,
-            );
-            if let Some(blob_ctor_v) = get_prop(scope, global, "Blob") {
-                if let Some(blob_ctor_obj) = as_obj(blob_ctor_v) {
-                    let _ = file_ctor.set_prototype(scope, blob_ctor_v);
-                    if let Some(blob_proto) = get_prop(scope, blob_ctor_obj, "prototype") {
-                        let _ = file_proto.set_prototype(scope, blob_proto);
-                    }
-                }
+    if !get_prop(scope, global, "File").is_some_and(|v| v.boolean_value(scope))
+        && let Some(file_ctor) = make_ctor(scope, cb_file_ctor, "File", 3, None)
+    {
+        let file_proto = get_prop(scope, file_ctor.into(), "prototype")
+            .and_then(as_obj)
+            .unwrap();
+        let pk = istr(scope, b"prototype");
+        let _ = file_ctor.define_own_property(
+            scope,
+            pk.into(),
+            file_proto.into(),
+            v8::PropertyAttribute::READ_ONLY
+                | v8::PropertyAttribute::DONT_ENUM
+                | v8::PropertyAttribute::DONT_DELETE,
+        );
+        if let Some(blob_ctor_v) = get_prop(scope, global, "Blob")
+            && let Some(blob_ctor_obj) = as_obj(blob_ctor_v)
+        {
+            let _ = file_ctor.set_prototype(scope, blob_ctor_v);
+            if let Some(blob_proto) = get_prop(scope, blob_ctor_obj, "prototype") {
+                let _ = file_proto.set_prototype(scope, blob_proto);
             }
-            define_to_string_tag_getter(scope, global, file_proto, "File");
-            def_named_accessor(scope, file_proto, "name", Some(cb_file_name_get), None);
-            def_named_accessor(
-                scope,
-                file_proto,
-                "lastModified",
-                Some(cb_file_last_modified_get),
-                None,
-            );
-            set_prop(scope, global, "File", file_ctor.into());
         }
+        define_to_string_tag_getter(scope, global, file_proto, "File");
+        def_named_accessor(scope, file_proto, "name", Some(cb_file_name_get), None);
+        def_named_accessor(
+            scope,
+            file_proto,
+            "lastModified",
+            Some(cb_file_last_modified_get),
+            None,
+        );
+        set_prop(scope, global, "File", file_ctor.into());
     }
 }

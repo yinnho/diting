@@ -9,7 +9,7 @@ use url::Url;
 use diting_dom::DomTree;
 use diting_net::{ResourceType, Response};
 
-use super::load::{decode_data_uri, subresource_allowed, SubresourceTransport};
+use super::load::{SubresourceTransport, decode_data_uri, subresource_allowed};
 
 /// Chrome-style HTML preload scanner: collect deduplicated external `<script src>`
 /// URLs paired with their CORS-aware `ResourceType` from the parsed DOM so they
@@ -624,10 +624,10 @@ impl PreloadedScript {
                             doc_url.as_ref(),
                             true,
                         );
-                        if let Ok(mut q) = sink.lock() {
-                            if q.len() < 2048 {
-                                q.push(rec);
-                            }
+                        if let Ok(mut q) = sink.lock()
+                            && q.len() < 2048
+                        {
+                            q.push(rec);
                         }
                     }
                     if !(200..=299).contains(&resp_arc.status) {
@@ -803,14 +803,13 @@ impl PreloadedModuleGraph {
         HashMap<String, diting_js::module_loader::PreloadedModuleHandle>,
     ) {
         self.handed_off = true;
-        if let Some(ref sink) = rt_sink {
-            if let Ok(mut f) = self.inner.failed_rt.lock() {
-                if let Ok(mut q) = sink.lock() {
-                    for r in f.drain(..) {
-                        if q.len() < 2048 {
-                            q.push(r);
-                        }
-                    }
+        if let Some(ref sink) = rt_sink
+            && let Ok(mut f) = self.inner.failed_rt.lock()
+            && let Ok(mut q) = sink.lock()
+        {
+            for r in f.drain(..) {
+                if q.len() < 2048 {
+                    q.push(r);
                 }
             }
         }
@@ -982,15 +981,15 @@ fn spawn_transitive_module_deps(
                     if !(200..=299).contains(&resp.status) {
                         if let Ok(slot) = inner_bg.rt_sink.lock() {
                             if let Some(sink) = slot.as_ref() {
-                                if let Ok(mut q) = sink.lock() {
-                                    if q.len() < 2048 {
-                                        q.push(rt_rec);
-                                    }
+                                if let Ok(mut q) = sink.lock()
+                                    && q.len() < 2048
+                                {
+                                    q.push(rt_rec);
                                 }
-                            } else if let Ok(mut f) = inner_bg.failed_rt.lock() {
-                                if f.len() < 512 {
-                                    f.push(rt_rec);
-                                }
+                            } else if let Ok(mut f) = inner_bg.failed_rt.lock()
+                                && f.len() < 512
+                            {
+                                f.push(rt_rec);
                             }
                         }
                         return Err(format!("Module {full_url} returned HTTP {}", resp.status));
@@ -1065,14 +1064,12 @@ fn spawn_transitive_module_deps(
                         );
                         Ok(None)
                     } else {
-                        if let Ok(slot) = inner_bg.rt_sink.lock() {
-                            if let Some(sink) = slot.as_ref() {
-                                if let Ok(mut q) = sink.lock() {
-                                    if q.len() < 2048 {
-                                        q.push(rt_rec);
-                                    }
-                                }
-                            }
+                        if let Ok(slot) = inner_bg.rt_sink.lock()
+                            && let Some(sink) = slot.as_ref()
+                            && let Ok(mut q) = sink.lock()
+                            && q.len() < 2048
+                        {
+                            q.push(rt_rec);
                         }
                         // Post-handoff (or aborted): `completed` was already
                         // drained, so move `code` straight into the watch
@@ -1193,33 +1190,31 @@ pub(super) fn spawn_script_prefetches(
                         } else {
                             rt_t0.elapsed().as_secs_f64() * 1000.0
                         };
-                        if let Some(graph) = graph_bg {
-                            if (200..=299).contains(&resp.status)
-                                && super::scripts_security::subresource_passes_corp_and_sri(
-                                    &resp,
-                                    graph.page_url.as_ref(),
-                                    None,
-                                    None,
-                                )
-                                .is_ok()
-                                && diting_js::module_loader::is_javascript_mime_essence(
-                                    resp.content_type().unwrap_or(""),
-                                )
-                            {
-                                let code =
-                                    super::scripts::helpers::decode_utf8_bom_only(&resp.body);
-                                let child_policy = resp
-                                    .header("referrer-policy")
-                                    .and_then(diting_js::ops::last_valid_referrer_token)
-                                    .unwrap_or_else(|| policy.to_string());
-                                spawn_transitive_module_deps(
-                                    &graph,
-                                    &resp.url,
-                                    &code,
-                                    &child_policy,
-                                    0,
-                                );
-                            }
+                        if let Some(graph) = graph_bg
+                            && (200..=299).contains(&resp.status)
+                            && super::scripts_security::subresource_passes_corp_and_sri(
+                                &resp,
+                                graph.page_url.as_ref(),
+                                None,
+                                None,
+                            )
+                            .is_ok()
+                            && diting_js::module_loader::is_javascript_mime_essence(
+                                resp.content_type().unwrap_or(""),
+                            )
+                        {
+                            let code = super::scripts::helpers::decode_utf8_bom_only(&resp.body);
+                            let child_policy = resp
+                                .header("referrer-policy")
+                                .and_then(diting_js::ops::last_valid_referrer_token)
+                                .unwrap_or_else(|| policy.to_string());
+                            spawn_transitive_module_deps(
+                                &graph,
+                                &resp.url,
+                                &code,
+                                &child_policy,
+                                0,
+                            );
                         }
                         diting_js::ops::DocumentPreloadOutcome::Ok(Arc::new(resp), dur_ms)
                     }
@@ -1596,7 +1591,8 @@ mod tests {
         let _env_guard = crate::PRIVATE_NET_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1697,7 +1693,8 @@ mod tests {
             assert!(completed[&util_url].code.contains("42"));
             server.abort();
         });
-        std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
     }
 
     #[test]
@@ -1757,12 +1754,13 @@ mod tests {
     }
 
     #[test]
-    fn round40_preloaded_module_graph_ignores_initial_urls_in_budget_and_preserves_inflight_on_handoff(
-    ) {
+    fn round40_preloaded_module_graph_ignores_initial_urls_in_budget_and_preserves_inflight_on_handoff()
+     {
         let _env_guard = crate::PRIVATE_NET_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()

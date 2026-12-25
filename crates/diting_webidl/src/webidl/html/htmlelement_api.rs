@@ -118,16 +118,13 @@ webidl_cb!(fn cb_on_get(scope, args, mut rv) {
     };
     let this = args.this();
     let sk = istr(scope, b"__onHandlers");
-    if let Some(store) = this.get(scope, sk.into()).and_then(as_obj) {
-        if let Ok(nk) = Local::<v8::Name>::try_from(name_v) {
-            if store.has_own_property(scope, nk) == Some(true) {
-                if let Some(val) = store.get(scope, name_v) {
+    if let Some(store) = this.get(scope, sk.into()).and_then(as_obj)
+        && let Ok(nk) = Local::<v8::Name>::try_from(name_v)
+            && store.has_own_property(scope, nk) == Some(true)
+                && let Some(val) = store.get(scope, name_v) {
                     rv.set(val);
                     return;
                 }
-            }
-        }
-    }
     if fallback {
         let ntk = istr(scope, b"nodeType");
         let is_el = this
@@ -319,12 +316,11 @@ fn freeze_val<'s>(
     let global = scope.get_current_context().global(scope);
     let ok = istr(scope, b"Object");
     let fk = istr(scope, b"freeze");
-    if let Some(oc) = global.get(scope, ok.into()).and_then(as_obj) {
-        if let Some(ff) = oc.get(scope, fk.into()).and_then(as_fn) {
-            if let Some(res) = ff.call(scope, oc.into(), &[val]) {
-                return res;
-            }
-        }
+    if let Some(oc) = global.get(scope, ok.into()).and_then(as_obj)
+        && let Some(ff) = oc.get(scope, fk.into()).and_then(as_fn)
+        && let Some(res) = ff.call(scope, oc.into(), &[val])
+    {
+        return res;
     }
     val
 }
@@ -435,21 +431,19 @@ match tag {
                 })
                 .or(doc);
             let mut hits = Vec::new();
-            if let Some(so) = scope_obj {
-                if let Some(gebi) = so.get(scope, gebi_k.into()).and_then(as_fn) {
+            if let Some(so) = scope_obj
+                && let Some(gebi) = so.get(scope, gebi_k.into()).and_then(as_fn) {
                     for id in attr_str.split([' ', '\t', '\n', '\x0c', '\r']) {
                         if id.is_empty() {
                             continue;
                         }
                         let idv = v8::String::new(scope, id).unwrap();
-                        if let Some(hit) = gebi.call(scope, so.into(), &[idv.into()]) {
-                            if !hit.is_null_or_undefined() {
+                        if let Some(hit) = gebi.call(scope, so.into(), &[idv.into()])
+                            && !hit.is_null_or_undefined() {
                                 hits.push(hit);
                             }
-                        }
                     }
                 }
-            }
             let out = v8::Array::new(scope, hits.len() as i32);
             for (i, h) in hits.into_iter().enumerate() {
                 out.set_index(scope, i as u32, h);
@@ -701,14 +695,14 @@ webidl_cb!(pub(crate) fn cb_ht_set(scope, args) -> Option<()> {
             let is_text = |sc: &mut v8::PinScope<'_, '_>, o: Local<v8::Object>| {
                 o.get(sc, ntk.into()).and_then(|x| x.int32_value(sc)) == Some(3)
             };
-            if let Some(nxt) = next_sib {
-                if is_text(scope, nxt) {
+            if let Some(nxt) = next_sib
+                && is_text(scope, nxt) {
                     let node_before = nxt
                         .get(scope, psk.into())
                         .and_then(as_obj)
                         .or_else(|| parent.get(scope, lck.into()).and_then(as_obj));
-                    if let Some(nb) = node_before {
-                        if !nb.strict_equals(nxt.into()) && is_text(scope, nb) {
+                    if let Some(nb) = node_before
+                        && !nb.strict_equals(nxt.into()) && is_text(scope, nb) {
                             let d1 = nb
                                 .get(scope, datak.into())
                                 .map(|x| x.to_rust_string_lossy(scope))
@@ -721,14 +715,12 @@ webidl_cb!(pub(crate) fn cb_ht_set(scope, args) -> Option<()> {
                             let _ = nb.set(scope, datak.into(), joined.into());
                             let _ = call_m(scope, parent, "removeChild", &[nxt.into()]);
                         }
-                    }
                 }
-            }
-            if let Some(prv) = prev_sib {
-                if is_text(scope, prv) {
+            if let Some(prv) = prev_sib
+                && is_text(scope, prv) {
                     let node_after = prv.get(scope, nsk.into()).and_then(as_obj);
-                    if let Some(na) = node_after {
-                        if !na.strict_equals(prv.into()) && is_text(scope, na) {
+                    if let Some(na) = node_after
+                        && !na.strict_equals(prv.into()) && is_text(scope, na) {
                             let d1 = prv
                                 .get(scope, datak.into())
                                 .map(|x| x.to_rust_string_lossy(scope))
@@ -741,9 +733,7 @@ webidl_cb!(pub(crate) fn cb_ht_set(scope, args) -> Option<()> {
                             let _ = prv.set(scope, datak.into(), joined.into());
                             let _ = call_m(scope, parent, "removeChild", &[na.into()]);
                         }
-                    }
                 }
-            }
         }
         9 => {}
         10 => {
@@ -783,8 +773,8 @@ webidl_cb!(pub(crate) fn cb_ht_set(scope, args) -> Option<()> {
             let sv = if v.is_null() {
                 v8::String::empty(scope)
             } else {
-                let s = v.to_string(scope)?;
-                s
+
+                v.to_string(scope)?
             };
             let is_html_parent = p_nt == 1 && {
                 let tk = istr(scope, b"tagName");

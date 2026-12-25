@@ -174,11 +174,11 @@ pub(crate) fn detach_link_sheet_obj(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) {
-    if let Some(sh) = prop_obj(scope, el, "_sheetObj") {
-        if let Some(st) = ss_state(scope, global, 0, sh, false) {
-            let null_v = v8::null(scope);
-            set_prop(scope, st, "ownerNode", null_v.into());
-        }
+    if let Some(sh) = prop_obj(scope, el, "_sheetObj")
+        && let Some(st) = ss_state(scope, global, 0, sh, false)
+    {
+        let null_v = v8::null(scope);
+        set_prop(scope, st, "ownerNode", null_v.into());
     }
     let undef = v8::undefined(scope);
     set_prop(scope, el, "_sheetObj", undef.into());
@@ -194,10 +194,10 @@ fn make_real_media_list<'s>(
     text: &str,
 ) -> Local<'s, v8::Value> {
     let tv = v8_str(scope, text);
-    if let Some(ml) = priv_call(scope, global, b"diting#g:makeMediaList", &[tv.into()]) {
-        if ml.is_object() {
-            return ml;
-        }
+    if let Some(ml) = priv_call(scope, global, b"diting#g:makeMediaList", &[tv.into()])
+        && ml.is_object()
+    {
+        return ml;
     }
     let media = v8::Object::new(scope);
     let zero = v8::Integer::new(scope, 0);
@@ -259,8 +259,8 @@ webidl_cb!(fn cb_ss_media_set(scope, global, args) -> Option<()> {
             None => {
                 let created = make_real_media_list(scope, global, "");
                 set_prop(scope, st, "media", created);
-                let obj = as_obj(created)?;
-                obj
+
+                as_obj(created)?
             }
         };
         set_prop(scope, ml, "mediaText", args.get(0));
@@ -351,11 +351,9 @@ webidl_cb!(pub(crate) fn cb_css_stylesheet_ctor(scope, global, args) {
         }
         if let Some(bv) =
             get_prop(scope, opt_obj, "baseURL").filter(|v| !v.is_undefined() && !v.is_null())
-        {
-            if let Some(bs) = bv.to_string(scope) {
+            && let Some(bs) = bv.to_string(scope) {
                 opt_base_url = Some(bs.to_rust_string_lossy(scope));
             }
-        }
     }
 
     let ctor_doc_opt = bound_doc.or_else(|| prop_obj(scope, global, "document"));
@@ -994,8 +992,8 @@ webidl_cb!(fn cb_dispatch_event_state_hook(scope, global, args, mut rv) -> Optio
     let mut is_reset = false;
     let mut trusted_select_click_nid: Option<i32> = None;
     let ev = args.get(0);
-    if let Some(ev_obj) = as_obj(ev) {
-        if let Some(tv) = get_prop(scope, ev_obj, "type").and_then(as_str) {
+    if let Some(ev_obj) = as_obj(ev)
+        && let Some(tv) = get_prop(scope, ev_obj, "type").and_then(as_str) {
             let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 64];
             let etype = tv.to_rust_cow_lossy(scope, &mut buf);
             match etype.as_ref() {
@@ -1088,7 +1086,6 @@ webidl_cb!(fn cb_dispatch_event_state_hook(scope, global, args, mut rv) -> Optio
                 _ => {}
             }
         }
-    }
     let res = if args.length() == 1 {
         orig.call(scope, this.into(), &[ev])
     } else if args.length() == 0 {
@@ -1104,8 +1101,8 @@ webidl_cb!(fn cb_dispatch_event_state_hook(scope, global, args, mut rv) -> Optio
         if is_reset {
             let ok = res.boolean_value(scope);
             super::css_state::on_dispatch_event_post(scope, global, this, "reset", ok);
-        } else if let Some(nid) = trusted_select_click_nid {
-            if res.boolean_value(scope) {
+        } else if let Some(nid) = trusted_select_click_nid
+            && res.boolean_value(scope) {
                 let was_open = crate::dom_direct::with_dom_tree_ref(scope, |d| {
                     d.is_picker_open(nid)
                 })
@@ -1115,7 +1112,6 @@ webidl_cb!(fn cb_dispatch_event_state_hook(scope, global, args, mut rv) -> Optio
                     d.set_open_picker(next)
                 });
             }
-        }
         rv.set(res);
     }
 });
@@ -1235,39 +1231,33 @@ pub(crate) fn install_css_and_state_hooks(
     if let Some(etp) = prop_obj(scope, global, "EventTarget")
         .and_then(|c| get_prop(scope, c, "prototype"))
         .and_then(as_obj)
+        && let Some(etp_de) = get_prop(scope, etp, "dispatchEvent")
     {
-        if let Some(etp_de) = get_prop(scope, etp, "dispatchEvent") {
-            let dk = v8_str(scope, "dispatchEvent");
-            let mut cur = Some(global);
-            for _ in 0..8 {
-                let Some(obj) = cur else { break };
-                if obj.strict_equals(etp.into()) {
-                    break;
-                }
-                if obj.has_own_property(scope, dk.into()) == Some(true) {
-                    let _ = obj.define_own_property(
-                        scope,
-                        dk.into(),
-                        etp_de,
-                        v8::PropertyAttribute::NONE,
-                    );
-                }
-                cur = obj.get_prototype(scope).and_then(as_obj);
+        let dk = v8_str(scope, "dispatchEvent");
+        let mut cur = Some(global);
+        for _ in 0..8 {
+            let Some(obj) = cur else { break };
+            if obj.strict_equals(etp.into()) {
+                break;
             }
-            for cname in ["Window", "_IframeWindow"] {
-                if let Some(proto) = prop_obj(scope, global, cname)
-                    .and_then(|c| get_prop(scope, c, "prototype"))
-                    .and_then(as_obj)
-                {
-                    if proto.has_own_property(scope, dk.into()) == Some(true) {
-                        let _ = proto.define_own_property(
-                            scope,
-                            dk.into(),
-                            etp_de,
-                            v8::PropertyAttribute::NONE,
-                        );
-                    }
-                }
+            if obj.has_own_property(scope, dk.into()) == Some(true) {
+                let _ =
+                    obj.define_own_property(scope, dk.into(), etp_de, v8::PropertyAttribute::NONE);
+            }
+            cur = obj.get_prototype(scope).and_then(as_obj);
+        }
+        for cname in ["Window", "_IframeWindow"] {
+            if let Some(proto) = prop_obj(scope, global, cname)
+                .and_then(|c| get_prop(scope, c, "prototype"))
+                .and_then(as_obj)
+                && proto.has_own_property(scope, dk.into()) == Some(true)
+            {
+                let _ = proto.define_own_property(
+                    scope,
+                    dk.into(),
+                    etp_de,
+                    v8::PropertyAttribute::NONE,
+                );
             }
         }
     }

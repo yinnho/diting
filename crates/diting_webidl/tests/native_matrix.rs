@@ -5,7 +5,7 @@
 //! (shape keys included — the whole family is native now.)
 //! whole geometry family.
 
-use diting_runtime::vm::{create_snapshot, Vm};
+use diting_runtime::vm::{Vm, create_snapshot};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 

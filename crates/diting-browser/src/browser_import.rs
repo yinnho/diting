@@ -172,15 +172,14 @@ fn locate(browser: Browser, profile: Option<&str>) -> Result<PathBuf, String> {
         let p = PathBuf::from(p);
         return Ok(if p.is_dir() { p.join(file) } else { p });
     }
-    if let Some(name) = profile {
-        if name.is_empty()
+    if let Some(name) = profile
+        && (name.is_empty()
             || name == "."
             || name == ".."
             || name.contains('\0')
-            || name.contains(':')
-        {
-            return Err(format!("invalid profile name {name:?}"));
-        }
+            || name.contains(':'))
+    {
+        return Err(format!("invalid profile name {name:?}"));
     }
     match browser {
         Browser::Chrome => {
@@ -588,7 +587,10 @@ mod tests {
             2,
             "container cookies stay out of the default jar"
         );
-        assert_eq!(rows[0].to_set_cookie(), "a=1; Domain=example.com; Path=/; Expires=Fri, 01 Jan 2100 00:00:00 GMT; Secure; SameSite=Lax");
+        assert_eq!(
+            rows[0].to_set_cookie(),
+            "a=1; Domain=example.com; Path=/; Expires=Fri, 01 Jan 2100 00:00:00 GMT; Secure; SameSite=Lax"
+        );
         assert_eq!(
             rows[1].expires,
             Some(4_102_444_800),

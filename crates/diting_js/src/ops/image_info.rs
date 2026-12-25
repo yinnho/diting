@@ -2,10 +2,10 @@
 //! shared `diting_imgcodec::decode_image_dimensions` parser (PNG, JPEG, GIF,
 //! WebP, BMP, SVG + 64 MP pixel-bomb guard).
 
-use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use diting_ops::diting_op;
-use diting_runtime::op_glue::{v8_set_u32, EncodeError, ToV8Object};
+use diting_runtime::op_glue::{EncodeError, ToV8Object, v8_set_u32};
 
 const MAX_IMAGE_INFO_B64_BYTES: usize = 64 * 1024 * 1024;
 

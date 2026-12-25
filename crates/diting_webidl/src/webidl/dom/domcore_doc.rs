@@ -13,10 +13,10 @@ use super::dom_wrap_sel::{
 };
 pub(crate) use super::domcore_doc_impl::install_document;
 use crate::dom_wrapper::{
+    DOM_BRAND_ELEMENT, DOM_BRAND_HTML, HTML_TAG_FORM, HTML_TAG_SELECT, HTML_TAG_TEMPLATE,
     alloc_dom_node_from_template, cached_main_doc_create_fast, dom_brand_with_tag,
     dom_node_nid_unwrapped, known_html_tag_id, set_cached_main_doc_info,
-    set_cached_main_doc_is_html, wrapper_insert_weak, DOM_BRAND_ELEMENT, DOM_BRAND_HTML,
-    HTML_TAG_FORM, HTML_TAG_SELECT, HTML_TAG_TEMPLATE,
+    set_cached_main_doc_is_html, wrapper_insert_weak,
 };
 use crate::layout_host::with_layout_host_ref;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
@@ -117,13 +117,12 @@ fn doc_content_type_str(
     {
         return ct.to_rust_string_lossy(scope);
     }
-    if crate::webidl::core::v8_util::priv_has(scope, this, b"diting#iframeEl") {
-        if let Some(ct) = get_prop(scope, this, "contentType")
+    if crate::webidl::core::v8_util::priv_has(scope, this, b"diting#iframeEl")
+        && let Some(ct) = get_prop(scope, this, "contentType")
             .filter(|v| v.is_string() && v.boolean_value(scope))
             .and_then(|v| v.to_string(scope))
-        {
-            return ct.to_rust_string_lossy(scope);
-        }
+    {
+        return ct.to_rust_string_lossy(scope);
     }
     if nid_val(scope, this).is_null_or_undefined() {
         return "application/xml".to_string();
@@ -352,13 +351,12 @@ fn child_text_nodes_data(
         let Ok(co) = Local::<v8::Object>::try_from(ch) else {
             continue;
         };
-        if get_prop(scope, co, "nodeType").and_then(|v| v.int32_value(scope)) == Some(3) {
-            if let Some(dv) = get_prop(scope, co, "data")
+        if get_prop(scope, co, "nodeType").and_then(|v| v.int32_value(scope)) == Some(3)
+            && let Some(dv) = get_prop(scope, co, "data")
                 .or_else(|| get_prop(scope, co, "nodeValue"))
                 .filter(|v| v.is_string())
-            {
-                raw.push_str(&dv.to_rust_string_lossy(scope));
-            }
+        {
+            raw.push_str(&dv.to_rust_string_lossy(scope));
         }
     }
     strip_and_collapse_ascii_ws(&raw)
@@ -372,12 +370,11 @@ fn computed_style_prop(
 ) -> String {
     if let Some(cs) = call_global(scope, global, "getComputedStyle", &[el.into()])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        && let Some(v) = get_prop(scope, cs, prop).filter(|v| v.is_string())
     {
-        if let Some(v) = get_prop(scope, cs, prop).filter(|v| v.is_string()) {
-            let s = v.to_rust_string_lossy(scope);
-            if !s.is_empty() {
-                return s;
-            }
+        let s = v.to_rust_string_lossy(scope);
+        if !s.is_empty() {
+            return s;
         }
     }
     get_prop(scope, el, "style")
@@ -448,14 +445,12 @@ webidl_cb!(pub(crate) fn cb_doc_get(scope, args, mut rv) {
                         if let Some(ch) = kids
                             .get_index(scope, i)
                             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        {
-                            if get_prop(scope, ch, "nodeType").and_then(|v| v.int32_value(scope))
+                            && get_prop(scope, ch, "nodeType").and_then(|v| v.int32_value(scope))
                                 == Some(1)
                             {
                                 rv.set(ch.into());
                                 return;
                             }
-                        }
                     }
                 }
                 rv.set_null();
@@ -491,12 +486,11 @@ webidl_cb!(pub(crate) fn cb_doc_get(scope, args, mut rv) {
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
                 let (ns, ln) = elem_ns_and_local(scope, de);
-                if ns.as_deref() == Some(HTML_NS) && ln == "html" {
-                    if let Some(h) = find_direct_child_elem(scope, global, de, HTML_NS, &["head"]) {
+                if ns.as_deref() == Some(HTML_NS) && ln == "html"
+                    && let Some(h) = find_direct_child_elem(scope, global, de, HTML_NS, &["head"]) {
                         rv.set(h.into());
                         return;
                     }
-                }
             }
             rv.set_null();
         }
@@ -505,14 +499,13 @@ webidl_cb!(pub(crate) fn cb_doc_get(scope, args, mut rv) {
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
                 let (ns, ln) = elem_ns_and_local(scope, de);
-                if ns.as_deref() == Some(HTML_NS) && ln == "html" {
-                    if let Some(b) =
+                if ns.as_deref() == Some(HTML_NS) && ln == "html"
+                    && let Some(b) =
                         find_direct_child_elem(scope, global, de, HTML_NS, &["body", "frameset"])
                     {
                         rv.set(b.into());
                         return;
                     }
-                }
             }
             rv.set_null();
         }
@@ -527,14 +520,12 @@ webidl_cb!(pub(crate) fn cb_doc_get(scope, args, mut rv) {
                     if let Some(ch) = kids
                         .get_index(scope, i)
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        if get_prop(scope, ch, "nodeType").and_then(|v| v.int32_value(scope))
+                        && get_prop(scope, ch, "nodeType").and_then(|v| v.int32_value(scope))
                             == Some(10)
                         {
                             rv.set(ch.into());
                             return;
                         }
-                    }
                 }
             }
             rv.set_null();
@@ -560,12 +551,11 @@ webidl_cb!(pub(crate) fn cb_doc_get(scope, args, mut rv) {
             rv.set(v8_str(scope, &u).into());
         }
         10 => {
-            if !is_detached {
-                if let Some(u) = crate::document::document_url(scope) {
+            if !is_detached
+                && let Some(u) = crate::document::document_url(scope) {
                     rv.set(v8_str(scope, &u).into());
                     return;
                 }
-            }
             rv_opt(&mut rv, get_prop(scope, this, "URL"));
         }
         11 => {
@@ -592,12 +582,10 @@ webidl_cb!(pub(crate) fn cb_doc_get(scope, args, mut rv) {
             if is_detached {
                 if let Some(cd) = get_prop(scope, this, "_creatorDoc")
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    if let Some(d) = get_prop(scope, cd, "domain").filter(|v| v.is_string()) {
+                    && let Some(d) = get_prop(scope, cd, "domain").filter(|v| v.is_string()) {
                         rv.set(d);
                         return;
                     }
-                }
                 rv.set(v8_str(scope, "").into());
                 return;
             }
@@ -917,15 +905,14 @@ webidl_cb!(pub(crate) fn cb_doc_clone_node(scope, args, mut rv) {
         rv.set_null();
         return;
     };
-    if is_xml_doc {
-        if let Some(xp) = get_prop(scope, global, "XMLDocument")
+    if is_xml_doc
+        && let Some(xp) = get_prop(scope, global, "XMLDocument")
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .and_then(|c| get_prop(scope, c, "prototype"))
             .filter(|v| v.is_object())
         {
             let _ = cloned.set_prototype(scope, xp);
         }
-    }
     let ctv = v8_str(scope, &ct);
     def_own_hidden(scope, cloned, "_contentType", ctv.into());
     if let Some(u) = get_prop(scope, this, "URL").filter(|v| v.is_string()) {
@@ -938,8 +925,8 @@ webidl_cb!(pub(crate) fn cb_doc_clone_node(scope, args, mut rv) {
     if let Some(cm) = get_prop(scope, this, "compatMode").filter(|v| v.is_string()) {
         def_own_hidden(scope, cloned, "_compatMode", cm);
     }
-    if deep {
-        if let Some(kids) =
+    if deep
+        && let Some(kids) =
             get_prop(scope, this, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
             let len = get_prop(scope, kids, "length")
@@ -977,7 +964,6 @@ webidl_cb!(pub(crate) fn cb_doc_clone_node(scope, args, mut rv) {
                 }
             }
         }
-    }
     rv.set(cloned.into());
 });
 
@@ -1112,13 +1098,12 @@ fn doc_html_flags(
     } else {
         2
     };
-    if is_main {
-        if let Some(dn) = dom_node_nid_unwrapped(scope, doc).filter(|&n| n >= 0) {
-            if with_layout_host_ref(scope, |_| ()).is_some() {
-                set_cached_main_doc_info(scope, dn, code);
-                set_cached_main_doc_is_html(scope, code == 0);
-            }
-        }
+    if is_main
+        && let Some(dn) = dom_node_nid_unwrapped(scope, doc).filter(|&n| n >= 0)
+        && with_layout_host_ref(scope, |_| ()).is_some()
+    {
+        set_cached_main_doc_info(scope, dn, code);
+        set_cached_main_doc_is_html(scope, code == 0);
     }
     (code == 0, code <= 1)
 }
@@ -1144,10 +1129,8 @@ fn finish_created_elem(
         super::domcore_node_tree::mark_foreign_doc_active(scope, global);
         crate::webidl::core::v8_util::owner_doc_set(scope, global, el.into(), doc.into());
     }
-    if is_template {
-        if let Some(frag) = call_method(scope, doc, "createDocumentFragment", &[]) {
-            def_own_hidden(scope, el, "_templateContent", frag);
-        }
+    if is_template && let Some(frag) = call_method(scope, doc, "createDocumentFragment", &[]) {
+        def_own_hidden(scope, el, "_templateContent", frag);
     }
 }
 
@@ -1164,34 +1147,28 @@ pub(crate) fn doc_create_elem_with_str<'s>(
         if !matches!(
             fast_tag_id,
             HTML_TAG_TEMPLATE | HTML_TAG_FORM | HTML_TAG_SELECT
-        ) {
-            if let Some(doc_nid) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
-                .map(|(n, _)| n)
-                .or_else(|| dom_node_nid_unwrapped(scope, this))
-            {
-                if let Some((_, true, Some(tmpl))) =
-                    cached_main_doc_create_fast(scope, doc_nid, fast_tag_id)
-                {
-                    if let Some(nid_i32) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
-                        h.create_known_html_element(fast_tag_id)
-                    }) {
-                        let brand_flags =
-                            dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, fast_tag_id);
-                        if let Some(el) =
-                            alloc_dom_node_from_template(scope, tmpl, nid_i32, brand_flags)
-                        {
-                            wrapper_insert_weak(scope, nid_i32, el);
-                            return Some(el.into());
-                        }
-                    }
-                }
+        ) && let Some(doc_nid) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+            .map(|(n, _)| n)
+            .or_else(|| dom_node_nid_unwrapped(scope, this))
+            && let Some((_, true, Some(tmpl))) =
+                cached_main_doc_create_fast(scope, doc_nid, fast_tag_id)
+            && let Some(nid_i32) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+                h.create_known_html_element(fast_tag_id)
+            })
+        {
+            let brand_flags = dom_brand_with_tag(DOM_BRAND_ELEMENT | DOM_BRAND_HTML, fast_tag_id);
+            if let Some(el) = alloc_dom_node_from_template(scope, tmpl, nid_i32, brand_flags) {
+                wrapper_insert_weak(scope, nid_i32, el);
+                return Some(el.into());
             }
         }
     } else if !super::dom_names::is_valid_element_name(raw) {
         throw_dom_in_node_realm(
             scope,
             this,
-            &format!("Failed to execute 'createElement' on 'Document': The tag name provided ('{raw}') is not a valid name."),
+            &format!(
+                "Failed to execute 'createElement' on 'Document': The tag name provided ('{raw}') is not a valid name."
+            ),
             "InvalidCharacterError",
         );
         return None;
@@ -1217,16 +1194,17 @@ pub(crate) fn doc_create_elem_with_str<'s>(
     } else {
         wrap_nid_fast(scope, global, nid_i32)
     };
-    if fast_tag_id == 0 && tag_str.contains(':') {
-        if let Ok(el_o) = Local::<v8::Object>::try_from(el_v) {
-            let pk_s = istr(scope, b"diting::elPfx");
-            let pfx_pk = v8::Private::for_api(scope, Some(pk_s));
-            let nl = v8::null(scope);
-            let _ = el_o.set_private(scope, pfx_pk, nl.into());
-            let lk_s = istr(scope, b"diting::elLname");
-            let ln_pk = v8::Private::for_api(scope, Some(lk_s));
-            let _ = el_o.set_private(scope, ln_pk, lv.into());
-        }
+    if fast_tag_id == 0
+        && tag_str.contains(':')
+        && let Ok(el_o) = Local::<v8::Object>::try_from(el_v)
+    {
+        let pk_s = istr(scope, b"diting::elPfx");
+        let pfx_pk = v8::Private::for_api(scope, Some(pk_s));
+        let nl = v8::null(scope);
+        let _ = el_o.set_private(scope, pfx_pk, nl.into());
+        let lk_s = istr(scope, b"diting::elLname");
+        let ln_pk = v8::Private::for_api(scope, Some(lk_s));
+        let _ = el_o.set_private(scope, ln_pk, lv.into());
     }
     finish_created_elem(scope, global, this, el_v, is_main, is_template);
     Some(el_v)
@@ -1293,21 +1271,19 @@ pub(crate) fn doc_create_elem_ns_direct<'s>(
     } else {
         wrap_nid_fast(scope, global, nid_i32)
     };
-    if has_prefix {
-        if let Ok(el_o) = Local::<v8::Object>::try_from(el_v) {
-            let pk_s = istr(scope, b"diting::elPfx");
-            let pfx_pk = v8::Private::for_api(scope, Some(pk_s));
-            if let Some(pfx) = pfx_opt {
-                let pv = v8_str(scope, &pfx);
-                let _ = el_o.set_private(scope, pfx_pk, pv.into());
-            } else {
-                let nl = v8::null(scope);
-                let _ = el_o.set_private(scope, pfx_pk, nl.into());
-            }
-            let lk_s = istr(scope, b"diting::elLname");
-            let ln_pk = v8::Private::for_api(scope, Some(lk_s));
-            let _ = el_o.set_private(scope, ln_pk, lnv.into());
+    if has_prefix && let Ok(el_o) = Local::<v8::Object>::try_from(el_v) {
+        let pk_s = istr(scope, b"diting::elPfx");
+        let pfx_pk = v8::Private::for_api(scope, Some(pk_s));
+        if let Some(pfx) = pfx_opt {
+            let pv = v8_str(scope, &pfx);
+            let _ = el_o.set_private(scope, pfx_pk, pv.into());
+        } else {
+            let nl = v8::null(scope);
+            let _ = el_o.set_private(scope, pfx_pk, nl.into());
         }
+        let lk_s = istr(scope, b"diting::elLname");
+        let ln_pk = v8::Private::for_api(scope, Some(lk_s));
+        let _ = el_o.set_private(scope, ln_pk, lnv.into());
     }
     let is_main = is_main_document_fast(scope, global, this);
     finish_created_elem(

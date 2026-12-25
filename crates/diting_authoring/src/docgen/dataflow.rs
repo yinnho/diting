@@ -17,16 +17,16 @@
 
 use std::collections::HashMap;
 
-use super::graph::{Rect, RouteRepair, PX};
+use super::graph::{PX, Rect, RouteRepair};
 use super::grid::{
+    Bounds, GridEdgeSpec, GridRouteConfig, LABEL_MIN, LABEL_PREFERRED, LEGEND_ITEM_GAP,
+    LEGEND_SWATCH_TEXT_GAP, LEGEND_UNITS, LEGEND_X, NodeStyle, PlacedEdge, SUB_MIN, SUB_PREFERRED,
     audit_composition, cmp_edge_key, edge_name, grid_col_xs, index_by_id, open_svg,
     push_edge_label_box, push_edge_path, push_node_box, required_label_width, route_grid_edges,
-    Bounds, GridEdgeSpec, GridRouteConfig, NodeStyle, PlacedEdge, LABEL_MIN, LABEL_PREFERRED,
-    LEGEND_ITEM_GAP, LEGEND_SWATCH_TEXT_GAP, LEGEND_UNITS, LEGEND_X, SUB_MIN, SUB_PREFERRED,
 };
-use super::spec::{text_units, DataflowFlow, DataflowNode, DataflowSpec};
+use super::spec::{DataflowFlow, DataflowNode, DataflowSpec, text_units};
 use super::svgutil::{esc, fitted_font};
-use super::theme::{variant_style, Theme};
+use super::theme::{Theme, variant_style};
 use super::tx;
 
 // ---------------------------------------------------------------------------

@@ -3,7 +3,7 @@
 //! Callers still see the names on the crate root. This module names the
 //! length and line-height parsers the shorthand resolves through.
 
-use crate::geom::{parse_line_height, CssLength, FontCtx, LineHeightRaw, LineHeightSpec};
+use crate::geom::{CssLength, FontCtx, LineHeightRaw, LineHeightSpec, parse_line_height};
 use crate::len_parse::{font_size_px, parse_font_size_len};
 use crate::style_kw::FontStyle;
 
@@ -155,12 +155,12 @@ pub(crate) fn parse_font_shorthand(v: &str, fonts: &FontCtx) -> Option<FontShort
                 idx += 1;
             }
             "oblique" => {
-                if let Some(next_tok) = toks.get(idx + 1) {
-                    if let Some(deg) = parse_angle_deg(next_tok) {
-                        style = FontStyle::Oblique(deg);
-                        idx += 2;
-                        continue;
-                    }
+                if let Some(next_tok) = toks.get(idx + 1)
+                    && let Some(deg) = parse_angle_deg(next_tok)
+                {
+                    style = FontStyle::Oblique(deg);
+                    idx += 2;
+                    continue;
                 }
                 style = FontStyle::Oblique(14.0);
                 idx += 1;
@@ -186,15 +186,15 @@ pub(crate) fn parse_font_shorthand(v: &str, fonts: &FontCtx) -> Option<FontShort
     let size = size_px(size_str, fonts)?;
     idx += 1;
     // Detached `/line-height`: `20px / 1.5` or `20px /1.5`.
-    if next.is_none() {
-        if let Some(t) = toks.get(idx) {
-            if *t == "/" {
-                next = Some(*toks.get(idx + 1)?);
-                idx += 2;
-            } else if let Some(rest) = t.strip_prefix('/') {
-                next = Some(rest);
-                idx += 1;
-            }
+    if next.is_none()
+        && let Some(t) = toks.get(idx)
+    {
+        if *t == "/" {
+            next = Some(*toks.get(idx + 1)?);
+            idx += 2;
+        } else if let Some(rest) = t.strip_prefix('/') {
+            next = Some(rest);
+            idx += 1;
         }
     }
     let line_height = next.and_then(parse_line_height).map(|raw| match raw {

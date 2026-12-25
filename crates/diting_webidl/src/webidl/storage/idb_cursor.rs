@@ -5,10 +5,10 @@ use std::collections::HashSet;
 use v8::{Local, PropertyAttribute};
 
 use super::idb_keys::{
-    cb_idb_illegal_ctor, def_pub_method, idb_argc, idb_brand, idb_clone_key, idb_cmp, idb_enc,
-    idb_enum, idb_extract, idb_extract_checked, idb_get_obj, idb_has, idb_set, idb_valid_key,
-    idb_valid_key_checked, inherit_iface, mint_proto_obj, throw_idb_err, throw_idb_ex,
-    throw_type_err, IDB_DIRS, IDB_KEYERR, WM_CU, WM_KR, WM_RQ, WM_TX,
+    IDB_DIRS, IDB_KEYERR, WM_CU, WM_KR, WM_RQ, WM_TX, cb_idb_illegal_ctor, def_pub_method,
+    idb_argc, idb_brand, idb_clone_key, idb_cmp, idb_enc, idb_enum, idb_extract,
+    idb_extract_checked, idb_get_obj, idb_has, idb_set, idb_valid_key, idb_valid_key_checked,
+    inherit_iface, mint_proto_obj, throw_idb_err, throw_idb_ex, throw_type_err,
 };
 use super::idb_range::{idb_clone, idb_in_range, idb_to_range};
 use super::idb_tx::{idb_new_req, idb_queue, idb_snap};
@@ -72,60 +72,58 @@ pub(crate) fn idb_idx_keys<'s>(
         return Vec::new();
     };
     let multi = prop_bool(scope, irec, "multiEntry");
-    if multi {
-        if let Some(arr) = as_arr(k) {
-            const MAX_DENSE_MULTI: u32 = 65_536;
-            let mut seen_enc = HashSet::new();
-            let mut out = Vec::new();
-            let len = arr.length();
-            if len <= MAX_DENSE_MULTI {
-                for i in 0..len {
-                    if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
-                        break;
-                    }
-                    if let Some(x) = arr.get_index(scope, i) {
-                        let mut vs = Vec::new();
-                        if idb_valid_key(scope, x, &mut vs) {
-                            let e = idb_enc(scope, x);
-                            if seen_enc.insert(e) {
-                                out.push(x);
-                            }
-                        }
-                    }
+    if multi && let Some(arr) = as_arr(k) {
+        const MAX_DENSE_MULTI: u32 = 65_536;
+        let mut seen_enc = HashSet::new();
+        let mut out = Vec::new();
+        let len = arr.length();
+        if len <= MAX_DENSE_MULTI {
+            for i in 0..len {
+                if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+                    break;
                 }
-            } else if let Some(names) = arr.get_own_property_names(scope, Default::default()) {
-                let mut idxs = Vec::new();
-                for i in 0..names.length().min(MAX_DENSE_MULTI) {
-                    if let Some(idx) = names
-                        .get_index(scope, i)
-                        .and_then(|v| {
-                            crate::webidl::core::v8_util::parse_array_index(
-                                &v.to_rust_string_lossy(scope),
-                            )
-                        })
-                        .filter(|&idx| idx < len)
-                    {
-                        idxs.push(idx);
-                    }
-                }
-                idxs.sort_unstable();
-                for idx in idxs {
-                    if scope.is_execution_terminating() {
-                        break;
-                    }
-                    if let Some(x) = arr.get_index(scope, idx) {
-                        let mut vs = Vec::new();
-                        if idb_valid_key(scope, x, &mut vs) {
-                            let e = idb_enc(scope, x);
-                            if seen_enc.insert(e) {
-                                out.push(x);
-                            }
+                if let Some(x) = arr.get_index(scope, i) {
+                    let mut vs = Vec::new();
+                    if idb_valid_key(scope, x, &mut vs) {
+                        let e = idb_enc(scope, x);
+                        if seen_enc.insert(e) {
+                            out.push(x);
                         }
                     }
                 }
             }
-            return out;
+        } else if let Some(names) = arr.get_own_property_names(scope, Default::default()) {
+            let mut idxs = Vec::new();
+            for i in 0..names.length().min(MAX_DENSE_MULTI) {
+                if let Some(idx) = names
+                    .get_index(scope, i)
+                    .and_then(|v| {
+                        crate::webidl::core::v8_util::parse_array_index(
+                            &v.to_rust_string_lossy(scope),
+                        )
+                    })
+                    .filter(|&idx| idx < len)
+                {
+                    idxs.push(idx);
+                }
+            }
+            idxs.sort_unstable();
+            for idx in idxs {
+                if scope.is_execution_terminating() {
+                    break;
+                }
+                if let Some(x) = arr.get_index(scope, idx) {
+                    let mut vs = Vec::new();
+                    if idb_valid_key(scope, x, &mut vs) {
+                        let e = idb_enc(scope, x);
+                        if seen_enc.insert(e) {
+                            out.push(x);
+                        }
+                    }
+                }
+            }
         }
+        return out;
     }
     let mut vs = Vec::new();
     if idb_valid_key(scope, k, &mut vs) {
@@ -196,33 +194,31 @@ pub(crate) fn idb_check_unique<'s>(
     let d_arr = data.as_array(scope);
     let mut i = 0;
     while i + 1 < ix_arr.length() {
-        if let Some(irec) = idx_obj(scope, ix_arr, i + 1) {
-            if prop_bool(scope, irec, "unique") {
-                let mine = idb_idx_keys(scope, global, irec, row_val);
-                if !mine.is_empty() {
-                    let enc_set: HashSet<String> =
-                        mine.into_iter().map(|k| idb_enc(scope, k)).collect();
-                    let mut j = 0;
-                    while j + 1 < d_arr.length() {
-                        if let (Some(ek), Some(other)) =
-                            (d_arr.get_index(scope, j), idx_obj(scope, d_arr, j + 1))
-                        {
-                            if ek.to_rust_string_lossy(scope) != pk_enc {
-                                let oval = get_prop(scope, other, "value")
-                                    .unwrap_or_else(|| v8::undefined(scope).into());
-                                for ok in idb_idx_keys(scope, global, irec, oval) {
-                                    if enc_set.contains(&idb_enc(scope, ok)) {
-                                        let iname =
-                                            prop_str_lossy(scope, irec, "name").unwrap_or_default();
-                                        return Some(format!(
-                                            "Unable to add key to index '{iname}': at least one key does not satisfy the uniqueness requirements."
-                                        ));
-                                    }
-                                }
+        if let Some(irec) = idx_obj(scope, ix_arr, i + 1)
+            && prop_bool(scope, irec, "unique")
+        {
+            let mine = idb_idx_keys(scope, global, irec, row_val);
+            if !mine.is_empty() {
+                let enc_set: HashSet<String> =
+                    mine.into_iter().map(|k| idb_enc(scope, k)).collect();
+                let mut j = 0;
+                while j + 1 < d_arr.length() {
+                    if let (Some(ek), Some(other)) =
+                        (d_arr.get_index(scope, j), idx_obj(scope, d_arr, j + 1))
+                        && ek.to_rust_string_lossy(scope) != pk_enc
+                    {
+                        let oval = get_prop(scope, other, "value")
+                            .unwrap_or_else(|| v8::undefined(scope).into());
+                        for ok in idb_idx_keys(scope, global, irec, oval) {
+                            if enc_set.contains(&idb_enc(scope, ok)) {
+                                let iname = prop_str_lossy(scope, irec, "name").unwrap_or_default();
+                                return Some(format!(
+                                    "Unable to add key to index '{iname}': at least one key does not satisfy the uniqueness requirements."
+                                ));
                             }
                         }
-                        j += 2;
                     }
+                    j += 2;
                 }
             }
         }
@@ -682,11 +678,7 @@ fn validate_cursor_target<'s>(
         } else {
             idb_cmp(scope, pkey, cs_pk)
         };
-        if rev {
-            cp >= 0
-        } else {
-            cp <= 0
-        }
+        if rev { cp >= 0 } else { cp <= 0 }
     } else if rev {
         c >= 0
     } else {

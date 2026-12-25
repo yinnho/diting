@@ -137,10 +137,8 @@ impl SessionActor {
             }
             PageOp::BypassCsp { enabled } => {
                 self.page.inner.bypass_csp = enabled;
-                if enabled {
-                    if let Some(js) = self.page.inner.js.as_mut() {
-                        js.set_csp(Default::default());
-                    }
+                if enabled && let Some(js) = self.page.inner.js.as_mut() {
+                    js.set_csp(Default::default());
                 }
                 Ok(())
             }

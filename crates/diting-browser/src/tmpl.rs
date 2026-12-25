@@ -63,12 +63,12 @@ pub fn dir() -> PathBuf {
     if installed.is_dir() {
         return installed;
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            let beside = parent.join("templates");
-            if beside.is_dir() {
-                return beside;
-            }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        let beside = parent.join("templates");
+        if beside.is_dir() {
+            return beside;
         }
     }
     installed

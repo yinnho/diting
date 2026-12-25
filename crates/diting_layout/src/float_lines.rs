@@ -354,8 +354,8 @@ pub(crate) fn measure_node(
                 *small_caps,
                 *han,
             );
-            if let Some(b) = block.as_deref() {
-                if let Some(out) = measure(
+            if let Some(b) = block.as_deref()
+                && let Some(out) = measure(
                     id,
                     &shaped,
                     *line_height,
@@ -366,9 +366,9 @@ pub(crate) fn measure_node(
                     *line_clamp,
                     *atomic,
                     b,
-                ) {
-                    return out;
-                }
+                )
+            {
+                return out;
             }
             super::text_run::measure_text_leaf(
                 &shaped,
@@ -392,10 +392,10 @@ pub(crate) fn measure_node(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PaintItem;
     use crate::diting_fonts::font_book;
     use crate::layout_collect::layout_collect;
     use crate::layout_solve::layout_solve;
-    use crate::PaintItem;
     use diting_dom::tree_sink::parse_html;
 
     #[test]

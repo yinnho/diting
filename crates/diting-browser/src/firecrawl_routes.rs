@@ -7,12 +7,12 @@
 
 use std::collections::HashSet;
 
-use axum::{http::StatusCode, response::IntoResponse, Json};
+use axum::{Json, http::StatusCode, response::IntoResponse};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::render::smart_fetch;
-use crate::server::{do_search, is_http_or_https, SearchError};
+use crate::server::{SearchError, do_search, is_http_or_https};
 use crate::{AppError, FetchRequest, OutputFormat, SearchRequest};
 
 const MAX_SEARCH_LIMIT: usize = 20;

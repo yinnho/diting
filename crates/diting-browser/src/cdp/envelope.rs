@@ -33,10 +33,10 @@ use std::fmt;
 use std::sync::Arc;
 
 use serde::de::{Deserializer as _, MapAccess};
-use serde_json::{json, Value};
-use tokio::sync::{mpsc, Semaphore};
+use serde_json::{Value, json};
+use tokio::sync::{Semaphore, mpsc};
 
-use super::{params, Out, SharedHub};
+use super::{Out, SharedHub, params};
 
 const MAX_IMMEDIATE_DISPATCHES: usize = 64;
 const LANE_QUEUE_CAPACITY: usize = 1024;
@@ -123,10 +123,10 @@ impl SocketDispatcher {
                             Ok(Some(item)) => item,
                             Ok(None) => break,
                             Err(_) => {
-                                if let Some(sid) = lane_key.as_deref() {
-                                    if !hub.lock().await.sessions.contains_key(sid) {
-                                        break;
-                                    }
+                                if let Some(sid) = lane_key.as_deref()
+                                    && !hub.lock().await.sessions.contains_key(sid)
+                                {
+                                    break;
                                 }
                                 continue;
                             }
@@ -166,10 +166,10 @@ impl SocketDispatcher {
                             Ok(Some(item)) => item,
                             Ok(None) => break,
                             Err(_) => {
-                                if let Some(sid) = lane_key.as_deref() {
-                                    if !hub.lock().await.sessions.contains_key(sid) {
-                                        break;
-                                    }
+                                if let Some(sid) = lane_key.as_deref()
+                                    && !hub.lock().await.sessions.contains_key(sid)
+                                {
+                                    break;
                                 }
                                 continue;
                             }

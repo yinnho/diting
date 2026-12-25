@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use serde_json::json;
 
 use super::hub::{Attached, Hub, SessionSlot};
-use super::{deliver, info_of, Out};
+use super::{Out, deliver, info_of};
 
 pub(super) struct DetachCleanup {
     pub engine: String,
@@ -245,12 +245,10 @@ impl Hub {
                     } else {
                         Some(gone.id.as_str())
                     })
-            }) {
-                if let Some(rec) = self.recording.take() {
-                    if rec.is_cpu_profiler() {
-                        diting::diting_js::set_worker_cpu_profiler_active(false);
-                    }
-                }
+            }) && let Some(rec) = self.recording.take()
+                && rec.is_cpu_profiler()
+            {
+                diting::diting_js::set_worker_cpu_profiler_active(false);
             }
             let target = match &gone.attached {
                 Attached::Page(tid) | Attached::Tab(tid) => tid.clone(),
@@ -364,11 +362,12 @@ impl Hub {
                         .retain(|(_, _, eng_id, _)| eng_id != &bident);
                     remove_init_scripts.push(bident);
                 }
-                if gone.fetch_on && !still_fetch {
-                    if let Some(fslot) = page.fetch.take() {
-                        disarm_fetch = true;
-                        pending_fetch = Some(fslot.pending);
-                    }
+                if gone.fetch_on
+                    && !still_fetch
+                    && let Some(fslot) = page.fetch.take()
+                {
+                    disarm_fetch = true;
+                    pending_fetch = Some(fslot.pending);
                 }
                 (page.engine_session.clone(), page.v8_inspector.clone())
             };

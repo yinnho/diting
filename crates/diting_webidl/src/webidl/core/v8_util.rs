@@ -7,8 +7,8 @@ use v8::{self, Local};
 use crate::webidl::dom::dom_wrap_sel::mk_fn as mk_val_fn;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::{
-    alloc_patch_slot as raw_alloc_patch_slot, make_native_fn,
-    read_patch_slot as raw_read_patch_slot, RawCb,
+    RawCb, alloc_patch_slot as raw_alloc_patch_slot, make_native_fn,
+    read_patch_slot as raw_read_patch_slot,
 };
 
 /// Declare a V8 native function callback (`unsafe extern "C" fn`) without repeating

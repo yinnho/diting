@@ -256,7 +256,7 @@ fn honor_env() -> bool {
 /// token.
 async fn fetch_policy(origin: &str) -> Policy {
     use diting::diting_net::client::pool::{
-        get_or_build_with_fallback, ClientPoolRoute, ClientPoolSpec, ClientTlsProfile,
+        ClientPoolRoute, ClientPoolSpec, ClientTlsProfile, get_or_build_with_fallback,
     };
     const MAX_ROBOTS_REDIRECTS: usize = 5;
     let ua = format!(
@@ -281,10 +281,10 @@ async fn fetch_policy(origin: &str) -> Policy {
     let Ok(mut current) = Url::parse(&format!("{origin}/robots.txt")) else {
         return Policy::DenyAll("invalid robots.txt origin".to_string());
     };
-    if !is_private_host(current.host_str().unwrap_or_default()) {
-        if let Err(e) = diting::diting_net::client::validate_url(&current, false) {
-            return Policy::DenyAll(format!("ssrf: {e}"));
-        }
+    if !is_private_host(current.host_str().unwrap_or_default())
+        && let Err(e) = diting::diting_net::client::validate_url(&current, false)
+    {
+        return Policy::DenyAll(format!("ssrf: {e}"));
     }
 
     // Follow at most 5 redirects manually (RFC 9309 §2.3.1.2) using the unified
@@ -328,7 +328,7 @@ async fn fetch_policy(origin: &str) -> Policy {
                 {
                     Ok(r) => r,
                     Err(second) => {
-                        return Policy::DenyAll(format!("network: {first}; retry: {second}"))
+                        return Policy::DenyAll(format!("network: {first}; retry: {second}"));
                     }
                 }
             }
@@ -882,9 +882,10 @@ mod tests {
             s.map.contains_key("https://overflow.example"),
             "new entry present"
         );
-        assert!(s
-            .map
-            .contains_key(&format!("https://host{}.example", MAX_CACHE_ORIGINS - 1)));
+        assert!(
+            s.map
+                .contains_key(&format!("https://host{}.example", MAX_CACHE_ORIGINS - 1))
+        );
     }
 
     #[test]
@@ -922,9 +923,11 @@ mod tests {
 
         unsafe { std::env::set_var("DITING_HONOR_ROBOTS", "1") };
         // A garbage final URL is refused outright.
-        assert!(assert_allowed_walk(":::final", &[":::hop".to_string()])
-            .await
-            .is_err());
+        assert!(
+            assert_allowed_walk(":::final", &[":::hop".to_string()])
+                .await
+                .is_err()
+        );
         // A private (exempt) final still walks the hops — the hop is what
         // errors here.
         assert!(
@@ -934,12 +937,14 @@ mod tests {
             "hops are walked, not just the final"
         );
         // Clean private entries the whole way: allowed, no request made.
-        assert!(assert_allowed_walk(
-            "http://localhost/landed",
-            &["http://localhost:8080/hop".to_string()]
-        )
-        .await
-        .is_ok());
+        assert!(
+            assert_allowed_walk(
+                "http://localhost/landed",
+                &["http://localhost:8080/hop".to_string()]
+            )
+            .await
+            .is_ok()
+        );
         assert!(is_private_host("sub.localhost"));
         assert!(is_private_host("sub.localhost."));
         unsafe { std::env::remove_var("DITING_HONOR_ROBOTS") };

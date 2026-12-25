@@ -458,13 +458,12 @@ fn san_filter_out_name<'s>(
 
 fn san_has_name(scope: &mut v8::PinScope<'_, '_>, arr: Local<'_, v8::Array>, name: &str) -> bool {
     for i in 0..arr.length() {
-        if let Some(o) = idx_obj(scope, arr, i) {
-            if get_prop(scope, o, "name")
+        if let Some(o) = idx_obj(scope, arr, i)
+            && get_prop(scope, o, "name")
                 .map(|nv| nv.to_rust_string_lossy(scope) == name)
                 .unwrap_or(false)
-            {
-                return true;
-            }
+        {
+            return true;
         }
     }
     false
@@ -475,12 +474,11 @@ fn san_json_clone<'s>(
     global: Local<'_, v8::Object>,
     val: Local<'s, v8::Value>,
 ) -> Local<'s, v8::Value> {
-    if let Some(json_obj) = prop_obj(scope, global, "JSON") {
-        if let Some(s) = call_method(scope, json_obj, "stringify", &[val]).and_then(as_str) {
-            if let Some(parsed) = v8::json::parse(scope, s) {
-                return parsed;
-            }
-        }
+    if let Some(json_obj) = prop_obj(scope, global, "JSON")
+        && let Some(s) = call_method(scope, json_obj, "stringify", &[val]).and_then(as_str)
+        && let Some(parsed) = v8::json::parse(scope, s)
+    {
+        return parsed;
     }
     val
 }
@@ -532,8 +530,8 @@ webidl_cb!(fn cb_sanitizer_method(scope, args) -> Option<()> {
                 let filtered = san_filter_out_name(scope, rep, &name);
                 set_prop(scope, st, "replaced", filtered.into());
             }
-            if let Some(elems) = prop_arr(scope, st, "elements") {
-                if !san_has_name(scope, elems, &name) {
+            if let Some(elems) = prop_arr(scope, st, "elements")
+                && !san_has_name(scope, elems, &name) {
                     let o = v8::Object::new(scope);
                     let nv = v8_str(scope, &name);
                     let nsv = v8_str(scope, NS_XHTML);
@@ -544,7 +542,6 @@ webidl_cb!(fn cb_sanitizer_method(scope, args) -> Option<()> {
                     let idx = elems.length();
                     elems.set_index(scope, idx, o.into());
                 }
-            }
         }
         1 => {
             // removeElement
@@ -563,8 +560,8 @@ webidl_cb!(fn cb_sanitizer_method(scope, args) -> Option<()> {
                 let filtered = san_filter_out_name(scope, elems, &name);
                 set_prop(scope, st, "elements", filtered.into());
             }
-            if let Some(rep) = prop_arr(scope, st, "replaced") {
-                if !san_has_name(scope, rep, &name) {
+            if let Some(rep) = prop_arr(scope, st, "replaced")
+                && !san_has_name(scope, rep, &name) {
                     let o = v8::Object::new(scope);
                     let nv = v8_str(scope, &name);
                     let nsv = v8_str(scope, &ns);
@@ -573,13 +570,12 @@ webidl_cb!(fn cb_sanitizer_method(scope, args) -> Option<()> {
                     let idx = rep.length();
                     rep.set_index(scope, idx, o.into());
                 }
-            }
         }
         3 => {
             // allowAttribute
             let (name, _) = san_item_name_ns(scope, args.get(0));
-            if let Some(attrs) = prop_arr(scope, st, "attributes") {
-                if !san_has_name(scope, attrs, &name) {
+            if let Some(attrs) = prop_arr(scope, st, "attributes")
+                && !san_has_name(scope, attrs, &name) {
                     let o = v8::Object::new(scope);
                     let nv = v8_str(scope, &name);
                     let null_v = v8::null(scope);
@@ -588,7 +584,6 @@ webidl_cb!(fn cb_sanitizer_method(scope, args) -> Option<()> {
                     let idx = attrs.length();
                     attrs.set_index(scope, idx, o.into());
                 }
-            }
         }
         4 => {
             // removeAttribute
@@ -626,11 +621,10 @@ webidl_cb!(fn cb_sanitizer_method(scope, args) -> Option<()> {
             if let Some(pis) = prop_arr(scope, st, "processingInstructions") {
                 let mut kept: Vec<Local<v8::Value>> = Vec::new();
                 for i in 0..pis.length() {
-                    if let Some(v) = pis.get_index(scope, i) {
-                        if v.to_rust_string_lossy(scope) != n {
+                    if let Some(v) = pis.get_index(scope, i)
+                        && v.to_rust_string_lossy(scope) != n {
                             kept.push(v);
                         }
-                    }
                 }
                 let out = v8::Array::new(scope, kept.len() as i32);
                 for (i, v) in kept.into_iter().enumerate() {
@@ -682,12 +676,11 @@ webidl_cb!(fn cb_sanitizer_get(scope, global, args, mut rv) -> Option<()> {
         }
         set_prop(scope, out, "processingInstructions", copy.into());
     }
-    if let Some(rep) = prop_arr(scope, st, "replaced") {
-        if rep.length() > 0 {
+    if let Some(rep) = prop_arr(scope, st, "replaced")
+        && rep.length() > 0 {
             let c = san_json_clone(scope, global, rep.into());
             set_prop(scope, out, "replaceWithChildrenElements", c);
         }
-    }
     rv.set(out.into());
 });
 

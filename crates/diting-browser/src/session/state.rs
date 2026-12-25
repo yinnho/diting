@@ -236,21 +236,20 @@ pub(crate) fn publish_network(
     };
     *seen = last;
     for row in &mut rows {
-        if row.resource_type == "Fetch" {
-            if let Some((_, dest)) = row
+        if row.resource_type == "Fetch"
+            && let Some((_, dest)) = row
                 .headers
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("sec-fetch-dest"))
-            {
-                if dest.eq_ignore_ascii_case("image") {
-                    row.resource_type = "Image".to_string();
-                } else if dest.eq_ignore_ascii_case("audio") || dest.eq_ignore_ascii_case("video") {
-                    row.resource_type = "Media".to_string();
-                } else if dest.eq_ignore_ascii_case("track") {
-                    row.resource_type = "TextTrack".to_string();
-                } else if dest.eq_ignore_ascii_case("font") {
-                    row.resource_type = "Font".to_string();
-                }
+        {
+            if dest.eq_ignore_ascii_case("image") {
+                row.resource_type = "Image".to_string();
+            } else if dest.eq_ignore_ascii_case("audio") || dest.eq_ignore_ascii_case("video") {
+                row.resource_type = "Media".to_string();
+            } else if dest.eq_ignore_ascii_case("track") {
+                row.resource_type = "TextTrack".to_string();
+            } else if dest.eq_ignore_ascii_case("font") {
+                row.resource_type = "Font".to_string();
             }
         }
     }

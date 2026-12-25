@@ -303,12 +303,12 @@ pub(crate) fn render<D: Dom + ?Sized>(
                     _ => mode,
                 };
                 let code = !matches!(mode, TextMode::Normal);
-                if let NodeKind::Element(tag) = dom.node_kind(node) {
-                    if !allowed(tag) {
-                        for id in anchor_targets.targets(dom, node) {
-                            if emitted_anchors.insert(id.to_owned()) {
-                                output.push_str(&crate::anchors::markup(id));
-                            }
+                if let NodeKind::Element(tag) = dom.node_kind(node)
+                    && !allowed(tag)
+                {
+                    for id in anchor_targets.targets(dom, node) {
+                        if emitted_anchors.insert(id.to_owned()) {
+                            output.push_str(&crate::anchors::markup(id));
                         }
                     }
                 }
@@ -647,12 +647,11 @@ pub(crate) fn render<D: Dom + ?Sized>(
                             }
                             tasks.push(Task::MathSiblings(dom.children(node), depth + 1, mode));
                         } else {
-                            if matches!(mode, TextMode::Normal) {
-                                if let Some(label) =
+                            if matches!(mode, TextMode::Normal)
+                                && let Some(label) =
                                     crate::content::fallback_text(dom, node, limit - depth)
-                                {
-                                    tasks.push(Task::Fallback(label, content.mark()));
-                                }
+                            {
+                                tasks.push(Task::Fallback(label, content.mark()));
                             }
                             tasks.push(Task::Siblings(dom.children(node), depth + 1, mode));
                         }

@@ -319,25 +319,19 @@ fn strip_structural_tags(
             let emp = v8_str(scope, "");
             if let Some(nid_i) =
                 crate::dom_direct::with_dom_tree_ref(scope, |d| d.create_doctype(&name, "", ""))
-            {
-                if let Some(dt) = crate::webidl::dom::dom_wrap_sel::mint_doctype(
+                && let Some(dt) = crate::webidl::dom::dom_wrap_sel::mint_doctype(
                     scope,
                     global,
                     nid_i,
                     nv.into(),
                     emp.into(),
                     emp.into(),
-                ) {
-                    crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, dt);
-                    crate::webidl::core::v8_util::owner_doc_set(
-                        scope,
-                        global,
-                        dt.into(),
-                        doc.into(),
-                    );
-                    set_prop(scope, doc, "_doctype", dt.into());
-                    set_prop_str(scope, doc, "_compatMode", "CSS1Compat");
-                }
+                )
+            {
+                crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, dt);
+                crate::webidl::core::v8_util::owner_doc_set(scope, global, dt.into(), doc.into());
+                set_prop(scope, doc, "_doctype", dt.into());
+                set_prop_str(scope, doc, "_compatMode", "CSS1Compat");
             }
             i = tag_end + 1;
             continue;
@@ -349,13 +343,11 @@ fn strip_structural_tags(
             .map_or(inner.len(), |p| name_start + p);
         let tag_name = &inner[name_start..name_end];
         if tag_name.eq_ignore_ascii_case("html") {
-            if !is_close {
-                if let Some(root) = prop_obj(scope, doc, "_root") {
-                    for (k, v) in parse_open_tag_attrs(tag_slice, "html") {
-                        let kv = v8_str(scope, &k);
-                        let vv = v8_str(scope, &v);
-                        let _ = call_method(scope, root, "setAttribute", &[kv.into(), vv.into()]);
-                    }
+            if !is_close && let Some(root) = prop_obj(scope, doc, "_root") {
+                for (k, v) in parse_open_tag_attrs(tag_slice, "html") {
+                    let kv = v8_str(scope, &k);
+                    let vv = v8_str(scope, &v);
+                    let _ = call_method(scope, root, "setAttribute", &[kv.into(), vv.into()]);
                 }
             }
             i = tag_end + 1;
@@ -474,13 +466,11 @@ fn insert_iframe_written_script<'s>(
         };
         let _ = call_method(scope, target, "appendChild", &[child]);
         crate::webidl::core::v8_util::owner_doc_set(scope, global, child, doc.into());
-        if script_out.is_none() {
-            if let Some(co) = as_obj(child) {
-                if prop_str(scope, co, "tagName").is_some_and(|t| t.eq_ignore_ascii_case("script"))
-                {
-                    script_out = Some(co);
-                }
-            }
+        if script_out.is_none()
+            && let Some(co) = as_obj(child)
+            && prop_str(scope, co, "tagName").is_some_and(|t| t.eq_ignore_ascii_case("script"))
+        {
+            script_out = Some(co);
         }
     }
     set_prop(scope, doc, "_inDocumentWrite", prev_in_dw);
@@ -744,13 +734,13 @@ pub(crate) fn iframe_doc_close_finish(
         set_prop_str(scope, doc, "_writePartial", "");
         insert_iframe_write_markup(scope, global, doc, &partial);
     }
-    if prop_arr(scope, doc, "_pendingWrittenScripts").is_some_and(|a| a.length() > 0) {
-        if let Some(el) = prop_obj(scope, doc, "_iframeEl") {
-            let seq = get_prop(scope, el, "_iframeLoadSeq")
-                .unwrap_or_else(|| v8::undefined(scope).into());
-            let _ = call_global(scope, global, "_runSrcdocScripts", &[el.into(), seq]);
-            return;
-        }
+    if prop_arr(scope, doc, "_pendingWrittenScripts").is_some_and(|a| a.length() > 0)
+        && let Some(el) = prop_obj(scope, doc, "_iframeEl")
+    {
+        let seq =
+            get_prop(scope, el, "_iframeLoadSeq").unwrap_or_else(|| v8::undefined(scope).into());
+        let _ = call_global(scope, global, "_runSrcdocScripts", &[el.into(), seq]);
+        return;
     }
     super::iframe_runner::boot_iframe_parser_images(scope, global, doc);
     boot_iframe_written_nested_frames(scope, global, doc);

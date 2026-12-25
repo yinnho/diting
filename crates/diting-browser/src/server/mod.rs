@@ -50,32 +50,32 @@ pub(crate) use browser::cookie_store_path;
 pub(crate) use browser::{run_on_local_runtime, shared_cookie_jar_for_tests};
 
 pub(crate) use challenge::maybe_bypass_challenge;
+pub use fetch::{
+    FetchWaitUntil, do_click_async, do_eval_async, do_fetch_async, do_fetch_with_prefetch_async,
+};
 #[cfg(test)]
 pub use fetch::{do_click, do_eval, do_fetch};
-pub use fetch::{
-    do_click_async, do_eval_async, do_fetch_async, do_fetch_with_prefetch_async, FetchWaitUntil,
-};
 pub(crate) use fetch_documents::extract_binary_document_bytes;
 #[cfg(test)]
 pub(crate) use fetch_facts::parse_layout_facts;
 #[cfg(all(test, feature = "screenshot"))]
-pub(crate) use fetch_facts::{resource_facts, PrefetchedResources};
+pub(crate) use fetch_facts::{PrefetchedResources, resource_facts};
 #[cfg(all(test, feature = "screenshot"))]
 pub use outputs::do_screenshot;
 #[cfg(all(test, feature = "screenshot", feature = "authoring"))]
 pub use outputs::do_video;
+#[cfg(feature = "screenshot")]
+pub use outputs::{ElementRect, do_screenshot_async};
 #[cfg(all(feature = "screenshot", feature = "authoring"))]
 pub use outputs::{do_pdf_async, do_video_async};
-#[cfg(feature = "screenshot")]
-pub use outputs::{do_screenshot_async, ElementRect};
 
 pub(crate) use search::search_engine_health;
-pub use search::{do_search, SearchError};
+pub use search::{SearchError, do_search};
 #[cfg(test)]
 pub(crate) use search::{do_search_with_registry, do_search_with_registry_and_plugins};
 pub(crate) use validation::{
-    is_http_or_https, validate_cookie_fields, validate_cookie_syntax, validate_nav_url,
-    validate_url_framing, CookieValidationError,
+    CookieValidationError, is_http_or_https, validate_cookie_fields, validate_cookie_syntax,
+    validate_nav_url, validate_url_framing,
 };
 
 /// Bounded TTL cache shared by `/fetch` and `/search`.

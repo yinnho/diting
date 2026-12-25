@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 
 mod interpret;
-use interpret::{font_map_for, interpret_content, FontMap};
+use interpret::{FontMap, font_map_for, interpret_content};
 
 /// Extract text from a PDF, or `None` when nothing parseable came out.
 pub fn pdf_to_text(bytes: &[u8]) -> Option<String> {
@@ -105,42 +105,34 @@ pub fn pdf_to_text(bytes: &[u8]) -> Option<String> {
         // Resolve ToUnicode tables on first use per font object.
         for font_obj in page.fonts.values() {
             font_map_for(*font_obj, &objects, &mut fonts, &mut cmaps);
-            if debug {
-                if let Some(m) = fonts.get(font_obj) {
-                    let d = objects.get(font_obj).and_then(|o| o.dict.as_ref());
-                    let w = match d.and_then(|d| d.get("Widths")) {
-                        Some(Value::Array(_)) => "inline".to_string(),
-                        Some(Value::Ref(n, _)) => {
-                            match objects.get(n).and_then(|o| o.value.as_ref()) {
-                                Some(Value::Array(_)) => format!("ref{n}:array"),
-                                other => format!("ref{n}:{other:?}"),
-                            }
-                        }
-                        other => format!("{other:?}"),
-                    };
-                    let _ = std::io::Write::write_fmt(
-                        &mut std::io::stderr(),
-                        format_args!(
-                            "  font {font_obj}: {} entries, code_len {}, widths {}, base={:?}, Widths={}\n",
-                            m.map.len(),
-                            m.code_len,
-                            m.widths.len(),
-                            d.and_then(|d| d.name("BaseFont")),
-                            w
-                        ),
-                    );
-                }
+            if debug && let Some(m) = fonts.get(font_obj) {
+                let d = objects.get(font_obj).and_then(|o| o.dict.as_ref());
+                let w = match d.and_then(|d| d.get("Widths")) {
+                    Some(Value::Array(_)) => "inline".to_string(),
+                    Some(Value::Ref(n, _)) => match objects.get(n).and_then(|o| o.value.as_ref()) {
+                        Some(Value::Array(_)) => format!("ref{n}:array"),
+                        other => format!("ref{n}:{other:?}"),
+                    },
+                    other => format!("{other:?}"),
+                };
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stderr(),
+                    format_args!(
+                        "  font {font_obj}: {} entries, code_len {}, widths {}, base={:?}, Widths={}\n",
+                        m.map.len(),
+                        m.code_len,
+                        m.widths.len(),
+                        d.and_then(|d| d.name("BaseFont")),
+                        w
+                    ),
+                );
             }
         }
         interpret_content(&content, &page.fonts, &mut fonts, &mut out);
         out.push_str("\n\n");
     }
     let text = normalize(&out);
-    if text.is_empty() {
-        None
-    } else {
-        Some(text)
-    }
+    if text.is_empty() { None } else { Some(text) }
 }
 
 // ---------------------------------------------------------------- objects
@@ -202,7 +194,7 @@ fn scan_objects(bytes: &[u8], objects: &mut HashMap<u32, PdfObj>, total_inflated
     while let Some(at) = find(bytes, pos, b"obj") {
         // `obj` must follow `N G ` — walk back over two integers. The one
         // hugging `obj` is the generation; the one before it is the number.
-        let (gen, _after_gen) = match trailing_number_before(bytes, at) {
+        let (obj_gen, _after_gen) = match trailing_number_before(bytes, at) {
             Some(x) => x,
             None => {
                 pos = at + 3;
@@ -237,10 +229,10 @@ fn scan_objects(bytes: &[u8], objects: &mut HashMap<u32, PdfObj>, total_inflated
             ..Default::default()
         };
         lex.skip_ws();
-        if lex.starts_with(b"stream") {
-            if let Some(stream) = slice_stream(&lex, bytes, obj.dict.as_ref(), total_inflated) {
-                obj.stream = Some(stream);
-            }
+        if lex.starts_with(b"stream")
+            && let Some(stream) = slice_stream(&lex, bytes, obj.dict.as_ref(), total_inflated)
+        {
+            obj.stream = Some(stream);
         }
         let num_key = num as u32;
         // Linearized files repeat first-page objects (content stream in the
@@ -266,7 +258,7 @@ fn scan_objects(bytes: &[u8], objects: &mut HashMap<u32, PdfObj>, total_inflated
         pos = find(bytes, at + 3, b"endobj")
             .map(|e| e + 6)
             .unwrap_or(bytes.len());
-        let _ = gen;
+        let _ = obj_gen;
     }
 }
 
@@ -371,11 +363,7 @@ fn inflate_best_effort(raw: &[u8], budget: usize) -> Option<Vec<u8>> {
             Err(_) => break,
         }
     }
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
+    if out.is_empty() { None } else { Some(out) }
 }
 
 /// Expand `/Type /ObjStm` streams into the object table. Objects inside an
@@ -844,10 +832,10 @@ fn collect_pages<'a>(
                 }
                 Some(Value::Array(items)) => {
                     for it in items.iter().take(MAX_PAGE_CONTENT_STREAMS) {
-                        if let Value::Ref(n, _) = it {
-                            if let Some(s) = objects.get(n).and_then(|o| o.stream.as_ref()) {
-                                push_stream(s);
-                            }
+                        if let Value::Ref(n, _) = it
+                            && let Some(s) = objects.get(n).and_then(|o| o.stream.as_ref())
+                        {
+                            push_stream(s);
                         }
                     }
                 }

@@ -3,7 +3,7 @@
 use super::match_index::{LAST_SYNC_AFFECTED, LAST_SYNC_SCOPED};
 use crate::tree::{Attribute, DomTree, NodeData, NodeId};
 use crate::tree_sink::parse_html;
-use diting_html5ever::{ns, LocalName, Namespace, QualName};
+use diting_html5ever::{LocalName, Namespace, QualName, ns};
 
 pub(super) struct Rng(pub(super) u64);
 impl Rng {
@@ -791,35 +791,44 @@ fn defined_pseudo_class_tracks_custom_element_upgrade_and_invalidation() {
         tree.query_selector_all(":not(:defined)").unwrap(),
         vec![ce_el]
     );
-    assert!(tree
-        .query_selector_all(":defined")
-        .unwrap()
-        .contains(&std_el));
-    assert!(tree
-        .query_selector_all(":defined")
-        .unwrap()
-        .contains(&res_el));
+    assert!(
+        tree.query_selector_all(":defined")
+            .unwrap()
+            .contains(&std_el)
+    );
+    assert!(
+        tree.query_selector_all(":defined")
+            .unwrap()
+            .contains(&res_el)
+    );
 
     let sels = vec![":defined", ":not(:defined)", "my-card:defined"];
     let initial = tree.rule_match_sets_incremental(&sels, 1);
-    assert!(initial
-        .hits
-        .get(&1)
-        .is_some_and(|r| r.iter().any(|&(ni, _)| ni == ce_el.index())));
-    assert!(!initial
-        .hits
-        .get(&0)
-        .is_some_and(|r| r.iter().any(|&(ni, _)| ni == ce_el.index())));
+    assert!(
+        initial
+            .hits
+            .get(&1)
+            .is_some_and(|r| r.iter().any(|&(ni, _)| ni == ce_el.index()))
+    );
+    assert!(
+        !initial
+            .hits
+            .get(&0)
+            .is_some_and(|r| r.iter().any(|&(ni, _)| ni == ce_el.index()))
+    );
 
     tree.set_custom_element_defined(ce_el, true);
     let after = tree.rule_match_sets_incremental(&sels, 1);
     assert_eq!(*after, tree.rule_match_sets(&sels));
-    assert!(tree
-        .query_selector_all(":not(:defined)")
-        .unwrap()
-        .is_empty());
-    assert!(after
-        .hits
-        .get(&2)
-        .is_some_and(|r| r.iter().any(|&(ni, _)| ni == ce_el.index())));
+    assert!(
+        tree.query_selector_all(":not(:defined)")
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        after
+            .hits
+            .get(&2)
+            .is_some_and(|r| r.iter().any(|&(ni, _)| ni == ce_el.index()))
+    );
 }

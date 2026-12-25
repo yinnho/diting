@@ -138,8 +138,8 @@ webidl_cb!(pub(crate) fn cb_anim_el_target_get(scope, args, mut rv) {
     let this = args.this();
     let h = el_get_attr(scope, this, "href")
         .or_else(|| el_get_attr_ns(scope, this, "http://www.w3.org/1999/xlink", "href"));
-    if let Some(href) = h.filter(|s| s.starts_with('#')) {
-        if let Some(doc) = get_prop(scope, this, "ownerDocument")
+    if let Some(href) = h.filter(|s| s.starts_with('#'))
+        && let Some(doc) = get_prop(scope, this, "ownerDocument")
             .filter(|v| !v.is_null_or_undefined())
             .and_then(as_obj)
         {
@@ -151,7 +151,6 @@ webidl_cb!(pub(crate) fn cb_anim_el_target_get(scope, args, mut rv) {
                 return;
             }
         }
-    }
     rv.set_null();
 });
 
@@ -378,14 +377,12 @@ fn nearest_svg_ancestor<'s>(
 
 webidl_cb!(pub(crate) fn cb_svg_el_owner_get(scope, global, args, mut rv) -> Option<()> {
     let el = check_svg_iface(scope, global, args.this().into(), "SVGElement")?;
-    if is_svg_tag(scope, el.into(), &["svg"]) {
-        if let Some(pn) = get_prop(scope, el, "parentNode") {
-            if is_svg_tag(scope, pn, &["foreignObject"]) {
+    if is_svg_tag(scope, el.into(), &["svg"])
+        && let Some(pn) = get_prop(scope, el, "parentNode")
+            && is_svg_tag(scope, pn, &["foreignObject"]) {
                 rv.set_null();
                 return None;
             }
-        }
-    }
     match nearest_svg_ancestor(scope, el, &["svg"]) {
         Some(anc) => rv.set(anc.into()),
         None => rv.set_null(),

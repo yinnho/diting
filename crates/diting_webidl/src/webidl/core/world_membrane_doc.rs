@@ -74,8 +74,8 @@ webidl_cb!(pub(super) fn cb_hist_proxy_get(scope, global, args, mut rv) -> Optio
         rv.set_undefined();
         return None;
     };
-    if is_typeof_function(scope, v) {
-        if let Some(method_fn) = as_fn(v) {
+    if is_typeof_function(scope, v)
+        && let Some(method_fn) = as_fn(v) {
             let mctx = v8::Array::new_with_elements(
                 scope,
                 &[real_hist.into(), w.into(), method_fn.into()],
@@ -86,7 +86,6 @@ webidl_cb!(pub(super) fn cb_hist_proxy_get(scope, global, args, mut rv) -> Optio
             );
             return None;
         }
-    }
     rv.set(v);
 });
 
@@ -99,13 +98,12 @@ webidl_cb!(pub(super) fn cb_hist_proxy_set(scope, args, mut rv) -> Option<()> {
     let p = args.get(1);
     let v = args.get(2);
     if p.is_string() && p.to_rust_string_lossy(scope) == "scrollRestoration" {
-        if let Some(d) = find_proto_desc(scope, ms, proto, p) {
-            if let Some(setter) = prop_fn(scope, d, "set") {
+        if let Some(d) = find_proto_desc(scope, ms, proto, p)
+            && let Some(setter) = prop_fn(scope, d, "set") {
                 let _ = setter.call(scope, real_hist.into(), &[v]);
                 rv.set_bool(true);
                 return None;
             }
-        }
         let _ = real_hist.set(scope, p, v);
         rv.set_bool(true);
         return None;
@@ -209,22 +207,17 @@ webidl_cb!(pub(super) fn cb_doc_proxy_get(scope, global, args, mut rv) -> Option
     if p.is_string()
         && p.to_rust_string_lossy(scope) == "location"
         && idx_obj(scope, ms, MS_REAL_DOC).is_some_and(|rd| rd.strict_equals(real_doc.into()))
-    {
-        if let Some(lg) = idx_fn(scope, ms, MS_ORIG_DOC_LOC_GET) {
+        && let Some(lg) = idx_fn(scope, ms, MS_ORIG_DOC_LOC_GET) {
             rv_opt(&mut rv, lg.call(scope, real_doc.into(), &[]));
             return None;
         }
-    }
-    if p.is_string() && p.to_rust_string_lossy(scope) == "location" {
-        if let Some(d) = find_proto_desc(scope, ms, proto, p)
+    if p.is_string() && p.to_rust_string_lossy(scope) == "location"
+        && let Some(d) = find_proto_desc(scope, ms, proto, p)
             .or_else(|| get_own_desc_val(scope, ms, real_doc, p))
-        {
-            if let Some(g) = prop_fn(scope, d, "get") {
+            && let Some(g) = prop_fn(scope, d, "get") {
                 rv_opt(&mut rv, g.call(scope, real_doc.into(), &[]));
                 return None;
             }
-        }
-    }
     let Some(d) = find_proto_desc(scope, ms, proto, p) else {
         rv.set_undefined();
         return None;
@@ -276,21 +269,18 @@ webidl_cb!(pub(super) fn cb_doc_proxy_set(scope, args, mut rv) -> Option<()> {
     if p.is_string()
         && p.to_rust_string_lossy(scope) == "location"
         && idx_obj(scope, ms, MS_REAL_DOC).is_some_and(|rd| rd.strict_equals(real_doc.into()))
-    {
-        if let Some(ls) = idx_fn(scope, ms, MS_ORIG_DOC_LOC_SET) {
+        && let Some(ls) = idx_fn(scope, ms, MS_ORIG_DOC_LOC_SET) {
             let _ = ls.call(scope, real_doc.into(), &[v]);
             rv.set_bool(true);
             return None;
         }
-    }
-    if let Some(d) = find_proto_desc(scope, ms, proto, p) {
-        if let Some(setter) = prop_fn(scope, d, "set") {
+    if let Some(d) = find_proto_desc(scope, ms, proto, p)
+        && let Some(setter) = prop_fn(scope, d, "set") {
             let uv = unwrap_val(scope, ms, v);
             let _ = setter.call(scope, real_doc.into(), &[uv]);
             rv.set_bool(true);
             return None;
         }
-    }
     // Isolated-world expandos live exclusively on `t` — never pollute `real_doc`.
     let _ = t.set(scope, p, v);
     rv.set_bool(true);

@@ -29,17 +29,17 @@ fn safe_err_v8_str<'s>(scope: &mut v8::PinScope<'s, '_>, s: &str) -> Local<'s, v
 pub fn fail(scope: &mut v8::PinScope<'_, '_>, message: &str, prefix: Option<&str>) {
     let m = safe_err_v8_str(scope, message);
     let e = v8::Exception::type_error(scope, m);
-    if let Some(prefix) = prefix {
-        if let Some(obj) = as_obj(e) {
-            let decorated = if prefix.is_empty() {
-                message.to_string()
-            } else {
-                format!("{prefix}: {message}")
-            };
-            let key = safe_err_v8_str(scope, "message");
-            let val = safe_err_v8_str(scope, &decorated);
-            obj.define_own_property(scope, key.into(), val.into(), v8::PropertyAttribute::NONE);
-        }
+    if let Some(prefix) = prefix
+        && let Some(obj) = as_obj(e)
+    {
+        let decorated = if prefix.is_empty() {
+            message.to_string()
+        } else {
+            format!("{prefix}: {message}")
+        };
+        let key = safe_err_v8_str(scope, "message");
+        let val = safe_err_v8_str(scope, &decorated);
+        obj.define_own_property(scope, key.into(), val.into(), v8::PropertyAttribute::NONE);
     }
     scope.throw_exception(e);
 }
@@ -144,10 +144,10 @@ pub fn new_dom_exception<'s>(
     if name == "QuotaExceededError" {
         v8::tc_scope!(let tc, scope);
         let qk = safe_err_v8_str(tc, "QuotaExceededError");
-        if let Some(qctor) = global.get(tc, qk.into()).and_then(as_fn) {
-            if let Some(obj) = qctor.new_instance(tc, &[msg_v]) {
-                return obj.into();
-            }
+        if let Some(qctor) = global.get(tc, qk.into()).and_then(as_fn)
+            && let Some(obj) = qctor.new_instance(tc, &[msg_v])
+        {
+            return obj.into();
         }
         if tc.has_caught() {
             tc.reset();
@@ -155,12 +155,11 @@ pub fn new_dom_exception<'s>(
     }
     let key = safe_err_v8_str(scope, "DOMException");
     let name_v: Local<v8::Value> = safe_err_v8_str(scope, name).into();
-    if let Some(ctor_v) = global.get(scope, key.into()) {
-        if let Some(ctor) = as_fn(ctor_v) {
-            if let Some(obj) = ctor.new_instance(scope, &[msg_v, name_v]) {
-                return obj.into();
-            }
-        }
+    if let Some(ctor_v) = global.get(scope, key.into())
+        && let Some(ctor) = as_fn(ctor_v)
+        && let Some(obj) = ctor.new_instance(scope, &[msg_v, name_v])
+    {
+        return obj.into();
     }
     let fallback = safe_err_v8_str(scope, &format!("{name}: {message}"));
     v8::Exception::error(scope, fallback)

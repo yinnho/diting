@@ -2,14 +2,14 @@
 //! events (`Page.frameAttached` / `frameNavigated` / `frameDetached`), child
 //! execution contexts, and frame-scoped evaluation wrappers.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
-use super::params::{invalid, kinds, optional_string, string, Kind};
+use super::params::{Kind, invalid, kinds, optional_string, string};
 use super::{
-    frame_of, local_of, ok, page_of, page_of_mut, security_origin, to_sessions, unique_id, Failure,
-    Hub, Out, PageSlot, SharedHub, World,
+    Failure, Hub, Out, PageSlot, SharedHub, World, frame_of, local_of, ok, page_of, page_of_mut,
+    security_origin, to_sessions, unique_id,
 };
-use crate::session::{send_command, SessionCommand};
+use crate::session::{SessionCommand, send_command};
 
 /// Build a `Runtime.executionContextCreated` payload for either the main
 /// frame or a child iframe world.
@@ -59,17 +59,16 @@ fn resolve_world_id(page: &PageSlot, params: &Value, include_object_id: bool) ->
     {
         return Some(cid);
     }
-    if let Some(ucid) = params.get("uniqueContextId").and_then(Value::as_str) {
-        if let Some(w) = page.worlds.iter().find(|w| super::unique_id(w.id) == ucid) {
-            return Some(w.id);
-        }
+    if let Some(ucid) = params.get("uniqueContextId").and_then(Value::as_str)
+        && let Some(w) = page.worlds.iter().find(|w| super::unique_id(w.id) == ucid)
+    {
+        return Some(w.id);
     }
-    if include_object_id {
-        if let Some(oid) = params.get("objectId").and_then(Value::as_str) {
-            if let Some(&wid) = page.object_worlds.get(oid) {
-                return Some(wid);
-            }
-        }
+    if include_object_id
+        && let Some(oid) = params.get("objectId").and_then(Value::as_str)
+        && let Some(&wid) = page.object_worlds.get(oid)
+    {
+        return Some(wid);
     }
     None
 }
@@ -223,15 +222,14 @@ pub(super) async fn get_frame_tree(hub: SharedHub, session: &str) -> Result<Valu
             return Ok(frame_tree_value(page));
         }
     };
-    if let Some((engine, target_id)) = probe {
-        if let Ok(val) = send_command(&engine, |reply| SessionCommand::EvalPrivileged {
+    if let Some((engine, target_id)) = probe
+        && let Ok(val) = send_command(&engine, |reply| SessionCommand::EvalPrivileged {
             script: "(function(){ var c = globalThis.__diting_cdp; return c && typeof c.listFrames === 'function' ? c.listFrames() : []; })()".to_string(),
             timeout_ms: Some(1500),
             reply,
         })
         .await
-        {
-            if let Some(arr) = val.as_array() {
+            && let Some(arr) = val.as_array() {
                 let mut guard = hub.lock().await;
                 if let Ok(page) = page_of_mut(&mut guard, session) {
                     for item in arr {
@@ -262,8 +260,6 @@ pub(super) async fn get_frame_tree(hub: SharedHub, session: &str) -> Result<Valu
                     }
                 }
             }
-        }
-    }
     let guard = hub.lock().await;
     Ok(frame_tree_value(page_of(&guard, session)?))
 }
@@ -296,14 +292,13 @@ fn ensure_child_worlds(page: &mut PageSlot, fid: &str) -> Vec<(Option<String>, V
         }
     }
     for w in &page.worlds {
-        if w.frame_id.is_none() {
-            if let Some(ref wn) = w.name {
-                if !wn.is_empty() {
-                    let spec = (w.owner_session.clone(), wn.clone());
-                    if !world_specs.contains(&spec) {
-                        world_specs.push(spec);
-                    }
-                }
+        if w.frame_id.is_none()
+            && let Some(ref wn) = w.name
+            && !wn.is_empty()
+        {
+            let spec = (w.owner_session.clone(), wn.clone());
+            if !world_specs.contains(&spec) {
+                world_specs.push(spec);
             }
         }
     }
@@ -379,20 +374,19 @@ pub(super) fn handle_frame_event(
         "attached" => {
             let mut newly_attached = false;
             let mut created_ctxs: Vec<(Option<String>, Value)> = Vec::new();
-            if let Some(page) = hub.pages.get_mut(target_id) {
-                if page.child_frames.len() < MAX_CHILD_FRAMES_PER_PAGE
-                    && !page.child_frames.iter().any(|f| f.id == fid)
-                {
-                    page.child_frames.push(ChildFrame {
-                        id: fid.to_string(),
-                        parent_id: parent_id.clone(),
-                        url,
-                        name,
-                        loader: 1,
-                    });
-                    newly_attached = true;
-                    created_ctxs = ensure_child_worlds(page, fid);
-                }
+            if let Some(page) = hub.pages.get_mut(target_id)
+                && page.child_frames.len() < MAX_CHILD_FRAMES_PER_PAGE
+                && !page.child_frames.iter().any(|f| f.id == fid)
+            {
+                page.child_frames.push(ChildFrame {
+                    id: fid.to_string(),
+                    parent_id: parent_id.clone(),
+                    url,
+                    name,
+                    loader: 1,
+                });
+                newly_attached = true;
+                created_ctxs = ensure_child_worlds(page, fid);
             }
             if newly_attached {
                 to_sessions(

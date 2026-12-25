@@ -7,15 +7,15 @@
 
 #[cfg(all(feature = "screenshot", feature = "authoring"))]
 use base64::Engine as _;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::params::{invalid, optional_boolean, optional_number, optional_string};
 #[cfg(all(feature = "screenshot", feature = "authoring"))]
 use super::session_msg;
-use super::{ok, page_of, Failure, Out, SharedHub};
+use super::{Failure, Out, SharedHub, ok, page_of};
 use crate::session::PrintToPdfError;
 #[cfg(all(feature = "screenshot", feature = "authoring"))]
-use crate::session::{send_command, SessionCommand};
+use crate::session::{SessionCommand, send_command};
 
 fn map_pdf_err(err: PrintToPdfError) -> Failure {
     match err {
@@ -132,7 +132,7 @@ pub(super) async fn print_to_pdf(
 
 #[cfg(test)]
 mod tests {
-    use crate::session::{parse_pdf_page_ranges, MAX_PAGE_RANGE_SEGMENTS};
+    use crate::session::{MAX_PAGE_RANGE_SEGMENTS, parse_pdf_page_ranges};
 
     #[test]
     fn round50_page_ranges_dedups_and_rejects_excessive_segments() {

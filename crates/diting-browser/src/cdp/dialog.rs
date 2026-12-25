@@ -11,12 +11,12 @@
 use std::sync::{Arc, Mutex};
 
 use diting::diting_js::ops::DialogPause;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::params::{boolean, invalid, optional_string};
-use super::{ack, deliver, local_of, page_of, to_sessions, Failure, Out, SharedHub};
-use crate::session::{send_command, PageOp, SessionCommand};
+use super::{Failure, Out, SharedHub, ack, deliver, local_of, page_of, to_sessions};
+use crate::session::{PageOp, SessionCommand, send_command};
 
 struct PendingDialog {
     resolver: std::sync::mpsc::SyncSender<(bool, Option<String>)>,

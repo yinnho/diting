@@ -60,13 +60,13 @@ pub mod web_fonts;
 #[cfg(test)]
 pub(crate) use counters::q_quote_pair;
 pub use face_bytes::FaceBytes;
-pub use image::{decode_image_dimensions, DecodedImage, PersistentImageCache};
+pub use image::{DecodedImage, PersistentImageCache, decode_image_dimensions};
 pub use paint_items::{FormRun, FormWidget, PaintItem, TextGradient};
 pub use sticky::LayoutCollect;
 pub use sticky::{
-    apply_sticky_to_items, sticky_axis_shift, sticky_inset_px, PseudoHit, StickySpan,
+    PseudoHit, StickySpan, apply_sticky_to_items, sticky_axis_shift, sticky_inset_px,
 };
-pub use text::{clear_raster_cache, clear_thread_text_caches, FontBook};
+pub use text::{FontBook, clear_raster_cache, clear_thread_text_caches};
 mod cascade;
 mod cascade_walk;
 mod composed;
@@ -88,10 +88,10 @@ mod style_memo_tests;
 mod text_ctx;
 mod text_run;
 pub use cascade::{
-    compute_styles, compute_styles_gated, compute_styles_shadow_scoped,
-    compute_styles_shadow_scoped_cached, compute_styles_timed, compute_styles_timed_within,
-    container_plan, container_rules_have_candidates, with_anim_custom_overrides,
-    AnimCustomOverrides, ContainerPlan,
+    AnimCustomOverrides, ContainerPlan, compute_styles, compute_styles_gated,
+    compute_styles_shadow_scoped, compute_styles_shadow_scoped_cached, compute_styles_timed,
+    compute_styles_timed_within, container_plan, container_rules_have_candidates,
+    with_anim_custom_overrides,
 };
 pub use composed::{
     shadow_scoped_style_groups, shadow_scoped_style_roots, shadow_scoped_style_roots_with_edits,
@@ -104,17 +104,17 @@ pub use layout_collect::{
     layout_collect_with_images,
 };
 pub use layout_solve::{
-    layout_dom, layout_dom_with_paint, layout_dom_with_paint_and_images,
-    layout_dom_with_paint_order_and_images, layout_solve, layout_solve_rooted,
-    layout_solve_rooted_with_cache, layout_solve_with_cache, ImageDecodeMode, SolvedGeometry,
+    ImageDecodeMode, SolvedGeometry, layout_dom, layout_dom_with_paint,
+    layout_dom_with_paint_and_images, layout_dom_with_paint_order_and_images, layout_solve,
+    layout_solve_rooted, layout_solve_rooted_with_cache, layout_solve_with_cache,
 };
 pub use replaced::{media_matches_width, object_paint_rect, resolve_img_source};
-pub use scrollbar_paint::{scrollbar_items, ScrollbarGeom};
+pub use scrollbar_paint::{ScrollbarGeom, scrollbar_items};
 pub use scrollbars::{with_scrollbars_hidden, without_classic_scrollbars};
 pub use style_memo::clear_style_memo;
 #[cfg(test)]
 use text_run::{
-    build_word_leaves, leaf_descent, measure_text_leaf, run_tokens, shift_pad, TextLeaf,
+    TextLeaf, build_word_leaves, leaf_descent, measure_text_leaf, run_tokens, shift_pad,
 };
 
 /// Absolute (page-relative) border-box rect of a DOM element after layout.

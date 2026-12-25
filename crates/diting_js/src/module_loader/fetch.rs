@@ -363,60 +363,57 @@ pub(super) async fn fetch_module_code(
             .await
             .map_err(|e| format!("Failed to fetch module {}: {}", cur_url, e))?;
         let st = r.status().as_u16();
-        if diting_net::is_redirect_status(st) {
-            if let Some(loc) = r
+        if diting_net::is_redirect_status(st)
+            && let Some(loc) = r
                 .headers()
                 .get(diting_net::wire::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
-            {
-                let mut hop_hdrs = HashMap::new();
-                for (k, v) in r.headers().iter() {
-                    if let Ok(vs) = v.to_str() {
-                        let lk = k.as_str().to_ascii_lowercase();
-                        hop_hdrs
-                            .entry(lk)
-                            .and_modify(|existing: &mut String| {
-                                existing.push_str(", ");
-                                existing.push_str(vs);
-                            })
-                            .or_insert_with(|| vs.to_string());
-                    }
+        {
+            let mut hop_hdrs = HashMap::new();
+            for (k, v) in r.headers().iter() {
+                if let Ok(vs) = v.to_str() {
+                    let lk = k.as_str().to_ascii_lowercase();
+                    hop_hdrs
+                        .entry(lk)
+                        .and_modify(|existing: &mut String| {
+                            existing.push_str(", ");
+                            existing.push_str(vs);
+                        })
+                        .or_insert_with(|| vs.to_string());
                 }
-                check_dynamic_module_security(&hop_hdrs, &effective_origin, &cur_url, module_type)?;
-                hop += 1;
-                if hop > crate::ops::FETCH_REDIRECT_LIMIT {
-                    return Err(format!("Module {} exceeded redirect limit", url));
-                }
-                let next_u = cur_url
-                    .join(loc.trim())
-                    .map_err(|e| format!("Invalid module redirect Location: {}", e))?;
-                if let Err(reason) = crate::ops::validate_fetch_url(&next_u) {
-                    return Err(format!("Failed to fetch module {}: {}", next_u, reason));
-                }
-                if is_module_url_blocked(next_u.as_str(), blocked_urls) {
-                    return Err(format!(
-                        "Failed to fetch module {}: redirect blocked by URL blocklist",
-                        next_u
-                    ));
-                }
-                if !csp.is_empty()
-                    && !csp.allows_url_kind(csp_kind, doc_url.as_ref(), &next_u, nonce)
-                {
-                    return Err(format!(
-                        "Failed to fetch module {}: redirect violates Content Security Policy",
-                        next_u
-                    ));
-                }
-                let next_origin = next_u.origin().ascii_serialization();
-                if !effective_origin.is_empty()
-                    && next_origin != cur_origin
-                    && effective_origin != cur_origin
-                {
-                    effective_origin = "null".to_string();
-                }
-                cur_url = next_u;
-                continue;
             }
+            check_dynamic_module_security(&hop_hdrs, &effective_origin, &cur_url, module_type)?;
+            hop += 1;
+            if hop > crate::ops::FETCH_REDIRECT_LIMIT {
+                return Err(format!("Module {} exceeded redirect limit", url));
+            }
+            let next_u = cur_url
+                .join(loc.trim())
+                .map_err(|e| format!("Invalid module redirect Location: {}", e))?;
+            if let Err(reason) = crate::ops::validate_fetch_url(&next_u) {
+                return Err(format!("Failed to fetch module {}: {}", next_u, reason));
+            }
+            if is_module_url_blocked(next_u.as_str(), blocked_urls) {
+                return Err(format!(
+                    "Failed to fetch module {}: redirect blocked by URL blocklist",
+                    next_u
+                ));
+            }
+            if !csp.is_empty() && !csp.allows_url_kind(csp_kind, doc_url.as_ref(), &next_u, nonce) {
+                return Err(format!(
+                    "Failed to fetch module {}: redirect violates Content Security Policy",
+                    next_u
+                ));
+            }
+            let next_origin = next_u.origin().ascii_serialization();
+            if !effective_origin.is_empty()
+                && next_origin != cur_origin
+                && effective_origin != cur_origin
+            {
+                effective_origin = "null".to_string();
+            }
+            cur_url = next_u;
+            continue;
         }
         break (r, cur_url);
     };
@@ -487,13 +484,12 @@ pub(super) async fn fetch_module_code(
         .get(diting_net::wire::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<usize>().ok())
+        && len > body_limit
     {
-        if len > body_limit {
-            return Err(format!(
-                "Module {} response body too large: content-length {} exceeds limit {} bytes",
-                url, len, body_limit
-            ));
-        }
+        return Err(format!(
+            "Module {} response body too large: content-length {} exceeds limit {} bytes",
+            url, len, body_limit
+        ));
     }
     let mut code_bytes: Vec<u8> = Vec::new();
     while let Some(chunk) = resp
@@ -600,10 +596,10 @@ fn push_module_rt(
         server_timing: st_hdr,
         is_opaque_no_cors: false,
     };
-    if let Ok(mut q) = sink.lock() {
-        if q.len() < 2048 {
-            q.push(rec);
-        }
+    if let Ok(mut q) = sink.lock()
+        && q.len() < 2048
+    {
+        q.push(rec);
     }
 }
 
@@ -644,7 +640,7 @@ pub(super) async fn fetch_worker_module_code(
         RequestedModuleType::Css => {
             return Err(
                 "Failed to load module script: CSS modules are not supported in workers".into(),
-            )
+            );
         }
         RequestedModuleType::JavaScript => None,
     };
@@ -716,13 +712,11 @@ pub(super) async fn fetch_worker_module_code(
         if hop_cross_site {
             ever_crossed_site = true;
         }
-        if send_creds {
-            if let Some(ref jar) = params.cookie_jar {
-                let send_ctx = diting_net::cookies::SendContext::subresource(ever_crossed_site);
-                let cookie_hdr = jar.get_cookie_header_for(&current_url, &send_ctx);
-                if let Some(cv) = diting_net::cookies::cookie_header_value(&cookie_hdr) {
-                    req = req.header("Cookie", cv);
-                }
+        if send_creds && let Some(ref jar) = params.cookie_jar {
+            let send_ctx = diting_net::cookies::SendContext::subresource(ever_crossed_site);
+            let cookie_hdr = jar.get_cookie_header_for(&current_url, &send_ctx);
+            if let Some(cv) = diting_net::cookies::cookie_header_value(&cookie_hdr) {
+                req = req.header("Cookie", cv);
             }
         }
 
@@ -740,57 +734,54 @@ pub(super) async fn fetch_worker_module_code(
             "access-control-allow-credentials",
         );
 
-        if diting_net::is_redirect_status(status) {
-            if let Some(loc) = resp_headers.get("location").filter(|s| !s.is_empty()) {
-                if cors_tainted
-                    && !crate::ops::cors_response_allows(
-                        params.credentials,
-                        &effective_origin,
-                        &acao,
-                        &acac,
-                    )
-                {
-                    return Err(format!("CORS error on module redirect {current_url}"));
-                }
-                let next_url = current_url
-                    .join(loc.trim())
-                    .map_err(|e| format!("Invalid module redirect Location: {e}"))?;
-                if !next_url.username().is_empty() || next_url.password().is_some() {
-                    return Err(format!("CORS redirect contains credentials: {next_url}"));
-                }
-                if !params.csp.is_empty() {
-                    let ctx = crate::security::ViolationCtx::simple(
-                        doc_url.as_ref(),
-                        &params.doc_url_str,
-                        &params.doc_referrer,
-                    );
-                    let allowed = params.csp.check_url_and_record(
-                        ctx,
-                        params.csp_kind,
-                        &next_url,
-                        None,
-                        true,
-                    );
-                    let vs = params.csp.take_violations();
-                    if !vs.is_empty() {
-                        (params.report_violations)(vs);
-                    }
-                    if !allowed {
-                        return Err(format!(
-                            "Refused to load module '{next_url}' because it violates Content Security Policy."
-                        ));
-                    }
-                }
-                let next_origin = next_url.origin().ascii_serialization();
-                if next_origin != cur_origin {
-                    if cors_tainted && next_origin != effective_origin {
-                        effective_origin = "null".to_string();
-                    }
-                    cors_tainted = true;
-                }
-                current_url = next_url;
-                continue;
+        if diting_net::is_redirect_status(status)
+            && let Some(loc) = resp_headers.get("location").filter(|s| !s.is_empty())
+        {
+            if cors_tainted
+                && !crate::ops::cors_response_allows(
+                    params.credentials,
+                    &effective_origin,
+                    &acao,
+                    &acac,
+                )
+            {
+                return Err(format!("CORS error on module redirect {current_url}"));
             }
+            let next_url = current_url
+                .join(loc.trim())
+                .map_err(|e| format!("Invalid module redirect Location: {e}"))?;
+            if !next_url.username().is_empty() || next_url.password().is_some() {
+                return Err(format!("CORS redirect contains credentials: {next_url}"));
+            }
+            if !params.csp.is_empty() {
+                let ctx = crate::security::ViolationCtx::simple(
+                    doc_url.as_ref(),
+                    &params.doc_url_str,
+                    &params.doc_referrer,
+                );
+                let allowed =
+                    params
+                        .csp
+                        .check_url_and_record(ctx, params.csp_kind, &next_url, None, true);
+                let vs = params.csp.take_violations();
+                if !vs.is_empty() {
+                    (params.report_violations)(vs);
+                }
+                if !allowed {
+                    return Err(format!(
+                        "Refused to load module '{next_url}' because it violates Content Security Policy."
+                    ));
+                }
+            }
+            let next_origin = next_url.origin().ascii_serialization();
+            if next_origin != cur_origin {
+                if cors_tainted && next_origin != effective_origin {
+                    effective_origin = "null".to_string();
+                }
+                cors_tainted = true;
+            }
+            current_url = next_url;
+            continue;
         }
 
         if cors_tainted
@@ -817,12 +808,11 @@ pub(super) async fn fetch_worker_module_code(
         if let Some(len) = resp_headers
             .get("content-length")
             .and_then(|v| v.trim().parse::<usize>().ok())
+            && len > body_limit
         {
-            if len > body_limit {
-                return Err(format!(
-                    "Module {url} response body too large: {len} exceeds {body_limit}"
-                ));
-            }
+            return Err(format!(
+                "Module {url} response body too large: {len} exceeds {body_limit}"
+            ));
         }
         let mut code_bytes: Vec<u8> = Vec::new();
         while let Some(chunk) = resp

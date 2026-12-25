@@ -387,8 +387,8 @@ webidl_cb!(fn cb_event_sub_ctor(scope, args, mut rv) -> Option<()> {
         }
         let raw = if let Some(io) = init_obj {
             let fk = v8::String::new(scope, field.name).unwrap();
-            let v = io.get(scope, fk.into())?;
-            v
+
+            io.get(scope, fk.into())?
         } else {
             v8::undefined(scope).into()
         };

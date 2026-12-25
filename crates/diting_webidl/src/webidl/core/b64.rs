@@ -1,12 +1,12 @@
 //! Shared Base64 / Base64URL encoder & decoder for `diting_webidl`, backed by
 //! the workspace `base64` crate with WHATWG forgiving-base64 semantics.
 
+use base64::Engine as _;
 use base64::alphabet::{STANDARD as STD_ALPHABET, URL_SAFE as URL_ALPHABET};
+use base64::engine::DecodePaddingMode;
 use base64::engine::general_purpose::{
     GeneralPurpose, GeneralPurposeConfig, STANDARD, URL_SAFE_NO_PAD,
 };
-use base64::engine::DecodePaddingMode;
-use base64::Engine as _;
 
 const FORGIVING_CFG: GeneralPurposeConfig = GeneralPurposeConfig::new()
     .with_decode_allow_trailing_bits(true)

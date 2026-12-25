@@ -316,10 +316,10 @@ impl CorsPreflightCache {
                     || e.wildcard_methods_until.is_some_and(|t| t > now)
                     || e.wildcard_headers_until.is_some_and(|t| t > now)
             });
-            if self.entries.len() >= PREFLIGHT_CACHE_CAP {
-                if let Some(evict) = self.entries.keys().next().cloned() {
-                    self.entries.remove(&evict);
-                }
+            if self.entries.len() >= PREFLIGHT_CACHE_CAP
+                && let Some(evict) = self.entries.keys().next().cloned()
+            {
+                self.entries.remove(&evict);
             }
         }
         let exp =
@@ -439,18 +439,17 @@ pub(crate) async fn cors_preflight(
     unsafe_header_names: &[String],
 ) -> Result<(), deno_error::JsErrorBox> {
     let credentialed = credentials == FetchCredentials::Include;
-    if !deps.cache_disabled {
-        if let Ok(cache) = deps.preflight_cache.lock() {
-            if cache.allows(
-                page_origin,
-                credentialed,
-                url,
-                req_method,
-                unsafe_header_names,
-            ) {
-                return Ok(());
-            }
-        }
+    if !deps.cache_disabled
+        && let Ok(cache) = deps.preflight_cache.lock()
+        && cache.allows(
+            page_origin,
+            credentialed,
+            url,
+            req_method,
+            unsafe_header_names,
+        )
+    {
+        return Ok(());
     }
     let (url, method, page_origin) = (url.to_string(), method.to_string(), page_origin.to_string());
     let ua = match http_client.as_ref() {

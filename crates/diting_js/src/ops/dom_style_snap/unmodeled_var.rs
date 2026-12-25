@@ -9,8 +9,8 @@ use std::sync::Arc;
 use diting_dom::{DomTree, NodeId};
 
 use super::enter_session_props;
-use crate::ops::state::CachedUnmodeledVarRule;
 use crate::ops::JsState;
+use crate::ops::state::CachedUnmodeledVarRule;
 
 fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
     if needle_lower.is_empty() {
@@ -518,35 +518,35 @@ pub(super) fn populate_unmodeled_var_props(
     //    (compiled once per stylesheet key, O(candidate_rules) per element,
     //    zero per-call selector re-parsing or linear scan).
     let rules_holder = cached_unmodeled_var_rules_with_key(gs);
-    if let Some((sheet_key, rules)) = rules_holder.as_ref() {
-        if !rules.is_empty() {
-            let matched = dom.match_indexed_selectors(
-                nid,
-                *sheet_key,
-                rules.len(),
-                || rules.iter().map(|(sel, _)| sel.as_str()).collect(),
-                |ri| {
-                    rules[ri]
-                        .1
-                        .iter()
-                        .any(|(prop, _, _)| !is_prop_emitted(prop, emitted_cond))
-                },
-            );
-            for ri in matched {
-                for (prop, val_no_imp, is_imp) in &rules[ri].1 {
-                    if is_prop_emitted(prop, emitted_cond) {
-                        continue;
-                    }
-                    let dst = if *is_imp {
-                        &mut important_unmodeled
-                    } else {
-                        &mut normal_unmodeled
-                    };
-                    dst.insert(
-                        Cow::Borrowed(prop.as_str()),
-                        Cow::Borrowed(val_no_imp.as_str()),
-                    );
+    if let Some((sheet_key, rules)) = rules_holder.as_ref()
+        && !rules.is_empty()
+    {
+        let matched = dom.match_indexed_selectors(
+            nid,
+            *sheet_key,
+            rules.len(),
+            || rules.iter().map(|(sel, _)| sel.as_str()).collect(),
+            |ri| {
+                rules[ri]
+                    .1
+                    .iter()
+                    .any(|(prop, _, _)| !is_prop_emitted(prop, emitted_cond))
+            },
+        );
+        for ri in matched {
+            for (prop, val_no_imp, is_imp) in &rules[ri].1 {
+                if is_prop_emitted(prop, emitted_cond) {
+                    continue;
                 }
+                let dst = if *is_imp {
+                    &mut important_unmodeled
+                } else {
+                    &mut normal_unmodeled
+                };
+                dst.insert(
+                    Cow::Borrowed(prop.as_str()),
+                    Cow::Borrowed(val_no_imp.as_str()),
+                );
             }
         }
     }

@@ -148,11 +148,7 @@ pub(crate) fn finalize_rank(raw_id: u32) -> u32 {
 
 /// Read a finalized `ParsedRule::layer` token (`0` = unlayered = `u32::MAX`).
 pub(crate) fn baked_rank(baked: u32) -> u32 {
-    if baked == 0 {
-        u32::MAX
-    } else {
-        baked - 1
-    }
+    if baked == 0 { u32::MAX } else { baked - 1 }
 }
 
 /// Cascade rank of a raw parse-time layer id: unlayered is the top (`u32::MAX`);

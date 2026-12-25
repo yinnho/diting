@@ -83,41 +83,37 @@ webidl_cb!(fn cb_dg_prop_get(scope, args, mut rv) -> Option<()> {
                 .unwrap_or_else(|| v8::Boolean::new(scope, false).into()),
         ),
         3 => {
-            if let Some(f) = idx_fn(scope, st, 2) {
-                if let Some(v) = f.call(scope, this.into(), &[]) {
+            if let Some(f) = idx_fn(scope, st, 2)
+                && let Some(v) = f.call(scope, this.into(), &[]) {
                     rv.set(v);
                     return None;
                 }
-            }
             rv.set(v8_str(scope, "visible").into());
         }
         4 => {
-            if let Some(f) = idx_fn(scope, st, 3) {
-                if let Some(v) = f.call(scope, this.into(), &[]) {
+            if let Some(f) = idx_fn(scope, st, 3)
+                && let Some(v) = f.call(scope, this.into(), &[]) {
                     rv.set(v);
                     return None;
                 }
-            }
             rv.set_bool(false);
         }
         5 => rv.set_bool(false),
         6 => rv.set_null(),
         7 => {
-            if let Some(f) = idx_fn(scope, st, 4) {
-                if let Some(v) = f.call(scope, this.into(), &[]) {
+            if let Some(f) = idx_fn(scope, st, 4)
+                && let Some(v) = f.call(scope, this.into(), &[]) {
                     rv.set(v);
                     return None;
                 }
-            }
             rv.set_bool(false);
         }
         8 => {
-            if let Some(f) = idx_fn(scope, st, 5) {
-                if let Some(v) = f.call(scope, this.into(), &[]) {
+            if let Some(f) = idx_fn(scope, st, 5)
+                && let Some(v) = f.call(scope, this.into(), &[]) {
                     rv.set(v);
                     return None;
                 }
-            }
             rv.set_null();
         }
         9 => {
@@ -184,12 +180,11 @@ webidl_cb!(fn cb_dg_on_get(scope, args, mut rv) {
     };
     if let Some(store) = prop_obj(scope, args.this(), "__onHandlers") {
         let ks = v8_str(scope, name);
-        if store.has_own_property(scope, ks.into()).unwrap_or(false) {
-            if let Some(v) = store.get(scope, ks.into()) {
+        if store.has_own_property(scope, ks.into()).unwrap_or(false)
+            && let Some(v) = store.get(scope, ks.into()) {
                 rv.set(v);
                 return;
             }
-        }
     }
     rv.set_null();
 });
@@ -305,15 +300,14 @@ webidl_cb!(fn cb_dg_avt_clear(scope, global, args) -> Option<()> {
     let ctx = as_arr(args.data())?;
     let slot = idx_i32(scope, ctx, 0).unwrap_or(-1);
     let vt = ctx.get_index(scope, 1)?;
-    if let Some(st) = dg_state(scope, global, slot) {
-        if st
+    if let Some(st) = dg_state(scope, global, slot)
+        && st
             .get_index(scope, 7)
             .is_some_and(|cur| cur.strict_equals(vt))
         {
             let nv = v8::null(scope);
             st.set_index(scope, 7, nv.into());
         }
-    }
 });
 
 webidl_cb!(fn cb_dg_svt(scope, args, mut rv) -> Option<()> {
@@ -323,9 +317,9 @@ webidl_cb!(fn cb_dg_svt(scope, args, mut rv) -> Option<()> {
     let orig = idx_fn(scope, st, 8)?;
     let vt = orig.call(scope, args.this().into(), &[args.get(0)])?;
     st.set_index(scope, 7, vt);
-    if let Some(vto) = as_obj(vt) {
-        if let Some(fin) = prop_obj(scope, vto, "finished") {
-            if get_prop(scope, fin, "then").is_some_and(|v| v.is_function()) {
+    if let Some(vto) = as_obj(vt)
+        && let Some(fin) = prop_obj(scope, vto, "finished")
+            && get_prop(scope, fin, "then").is_some_and(|v| v.is_function()) {
                 let ctx = v8::Array::new(scope, 2);
                 let sv = v8::Integer::new(scope, slot);
                 ctx.set_index(scope, 0, sv.into());
@@ -333,8 +327,6 @@ webidl_cb!(fn cb_dg_svt(scope, args, mut rv) -> Option<()> {
                 let clr = mk_fn(scope, cb_dg_avt_clear, "", 0, ctx.into());
                 let _ = call_method(scope, fin, "then", &[clr.into(), clr.into()]);
             }
-        }
-    }
     rv.set(vt);
 });
 
@@ -405,13 +397,11 @@ webidl_cb!(fn cb_dg_body_acc(scope, args, mut rv) {
         st: Local<'_, v8::Array>,
         this: Local<'_, v8::Object>,
     ) -> Local<'s, v8::Value> {
-        if let Some(orig) = idx_fn(sc, st, 9) {
-            if let Some(v) = orig.call(sc, this.into(), &[]) {
-                if v.boolean_value(sc) {
+        if let Some(orig) = idx_fn(sc, st, 9)
+            && let Some(v) = orig.call(sc, this.into(), &[])
+                && v.boolean_value(sc) {
                     return v;
                 }
-            }
-        }
         let fs = v8_str(sc, "frameset");
         call_method(sc, this, "querySelector", &[fs.into()]).unwrap_or_else(|| v8::null(sc).into())
     }

@@ -3,13 +3,13 @@
 //! and `Audits.issueAdded` (QuirksMode / CSP) handlers.
 
 use base64::Engine as _;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::params::{optional_boolean, optional_string, string};
 use super::{
-    ack, deliver, loader_of, new_id, ok, page_of, session_msg, to_sessions, Failure, Out, SharedHub,
+    Failure, Out, SharedHub, ack, deliver, loader_of, new_id, ok, page_of, session_msg, to_sessions,
 };
-use crate::session::{send_command, SessionCommand};
+use crate::session::{SessionCommand, send_command};
 
 pub(super) fn is_handled(method: &str) -> bool {
     matches!(
@@ -349,19 +349,17 @@ pub(super) async fn enable_audits_and_replay(hub: &SharedHub, session: &str, out
             has_quirks,
         )
     };
-    if !has_quirks {
-        if let Some(issue) = probe_quirks_issue(&engine, &url, &target_id, &loader).await {
-            let mut guard = hub.lock().await;
-            if let Some(page) = guard.pages.get_mut(&target_id) {
-                if !page
-                    .audit_issues
-                    .iter()
-                    .any(|i| i.get("code") == Some(&json!("QuirksModeIssue")))
-                    && page.audit_issues.len() < 256
-                {
-                    page.audit_issues.push(issue);
-                }
-            }
+    if !has_quirks && let Some(issue) = probe_quirks_issue(&engine, &url, &target_id, &loader).await
+    {
+        let mut guard = hub.lock().await;
+        if let Some(page) = guard.pages.get_mut(&target_id)
+            && !page
+                .audit_issues
+                .iter()
+                .any(|i| i.get("code") == Some(&json!("QuirksModeIssue")))
+            && page.audit_issues.len() < 256
+        {
+            page.audit_issues.push(issue);
         }
     }
     let guard = hub.lock().await;

@@ -15,12 +15,12 @@ mod probe;
 
 pub(crate) use probe::RuleIndex;
 pub use probe::RuleMatchSets;
-pub(super) use probe::{matched_selector_specificity, RuleBuckets};
+pub(super) use probe::{RuleBuckets, matched_selector_specificity};
 
-use super::rule_compile::{compile_rule, compile_rule_for_probe, CompiledRule};
+use super::rule_compile::{CompiledRule, compile_rule, compile_rule_for_probe};
 use super::rule_deps::RuleDepTablesBuilder;
 use crate::tree::{DomTree, NodeId};
-use probe::{compact_hit_maps, SubBuckets};
+use probe::{SubBuckets, compact_hit_maps};
 
 /// Independent 128-bit hash of one selector string using std's pre-optimized
 /// SipHash-1-3 (`DefaultHasher`) over two domain-separated lanes (so debug-mode
@@ -1282,7 +1282,7 @@ mod tests {
     #[test]
     fn freed_nodes_and_same_window_slot_reuse_stay_incremental_and_exact() {
         use crate::tree::{Attribute, NodeData, ShadowRootMode};
-        use diting_html5ever::{ns, LocalName, Namespace, QualName};
+        use diting_html5ever::{LocalName, Namespace, QualName, ns};
 
         let mut pad = String::new();
         for i in 0..80 {

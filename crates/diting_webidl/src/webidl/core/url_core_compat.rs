@@ -5,7 +5,7 @@
 //!   disambiguation, empty-host path clearing, and backslash/dot-segment resolution
 //! - WHATWG URL §4.3 special relative `///...` authority handling
 
-use super::url_core::{url_components_from_url, UrlComponents};
+use super::url_core::{UrlComponents, url_components_from_url};
 
 pub(crate) fn is_special_scheme(scheme: &str) -> bool {
     matches!(scheme, "http" | "https" | "ws" | "wss" | "ftp" | "file")
@@ -36,15 +36,16 @@ fn percent_decode_bytes(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(a), Some(b)) = (
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(a), Some(b)) = (
                 (bytes[i + 1] as char).to_digit(16),
                 (bytes[i + 2] as char).to_digit(16),
-            ) {
-                out.push(((a << 4) | b) as u8);
-                i += 3;
-                continue;
-            }
+            )
+        {
+            out.push(((a << 4) | b) as u8);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
@@ -818,12 +819,11 @@ pub(crate) fn try_parse_file_url(raw_href: &str, raw_base: &str) -> Option<UrlCo
             let mut host = String::new();
             if base_is_file {
                 host = base_host;
-                if !starts_with_win_drive_letter(rest1) {
-                    if let Some(first) = base_segs.first() {
-                        if is_norm_win_drive_letter(first) {
-                            segs.push(first.clone());
-                        }
-                    }
+                if !starts_with_win_drive_letter(rest1)
+                    && let Some(first) = base_segs.first()
+                    && is_norm_win_drive_letter(first)
+                {
+                    segs.push(first.clone());
                 }
             }
             push_file_path(&mut segs, rest1);
@@ -899,12 +899,11 @@ pub(crate) fn try_parse_file_url(raw_href: &str, raw_base: &str) -> Option<UrlCo
         }
         // `/...` relative to file: base (preserves `base_host` AND leading drive letter if not overridden!)
         let mut segs = Vec::new();
-        if !starts_with_win_drive_letter(rest1) {
-            if let Some(first) = base_segs.first() {
-                if is_norm_win_drive_letter(first) {
-                    segs.push(first.clone());
-                }
-            }
+        if !starts_with_win_drive_letter(rest1)
+            && let Some(first) = base_segs.first()
+            && is_norm_win_drive_letter(first)
+        {
+            segs.push(first.clone());
         }
         push_file_path(&mut segs, rest1);
         return Some(serialize_file_url(&base_host, &segs, query, frag));

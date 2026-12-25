@@ -12,7 +12,7 @@
 /// cell gets real width.
 #[test]
 fn inline_table_with_bare_cells_lays_out_fusion_input() {
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body><div>
@@ -58,7 +58,7 @@ fn inline_table_with_bare_cells_lays_out_fusion_input() {
 #[test]
 fn table_bare_cell_wraps_into_anonymous_row() {
     use crate::PaintItem;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body><table><td>loose</td></table></body></html>"#;
@@ -88,7 +88,7 @@ fn table_bare_cell_wraps_into_anonymous_row() {
 #[test]
 fn row_group_background_paints_on_row_band() {
     use crate::PaintItem;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body><table><tbody><tr><td>x</td></tr></tbody></table></body></html>"#;
@@ -141,7 +141,7 @@ fn row_group_background_paints_on_row_band() {
 #[test]
 fn thead_background_paints_on_row_band() {
     use crate::PaintItem;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body><table><thead><tr><th>h</th></tr></thead></table></body></html>"#;
@@ -175,7 +175,7 @@ fn thead_background_paints_on_row_band() {
 #[test]
 fn cell_background_paints_over_row_group_band() {
     use crate::PaintItem;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html =
@@ -220,7 +220,7 @@ fn cell_background_paints_over_row_group_band() {
 #[test]
 fn row_background_beats_row_group_background() {
     use crate::PaintItem;
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html =
@@ -276,7 +276,7 @@ fn row_background_beats_row_group_background() {
 /// cell counts its border once (110, not 120).
 #[test]
 fn collapsed_borders_merge_into_shared_gutters() {
-    use diting_css::{parse_stylesheet_for, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_for};
     use diting_dom::tree_sink::parse_html;
 
     let html = r#"<html><body>

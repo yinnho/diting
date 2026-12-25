@@ -585,15 +585,15 @@ pub(crate) fn parse_container_conditions(cond: &str) -> Vec<(String, String)> {
         }
         let mut chars = s.char_indices();
         let mut ident_end = 0;
-        if let Some((_, first)) = chars.next() {
-            if first.is_ascii_alphabetic() || first == '_' {
-                ident_end = first.len_utf8();
-                for (idx, c) in chars {
-                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                        ident_end = idx + c.len_utf8();
-                    } else {
-                        break;
-                    }
+        if let Some((_, first)) = chars.next()
+            && (first.is_ascii_alphabetic() || first == '_')
+        {
+            ident_end = first.len_utf8();
+            for (idx, c) in chars {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    ident_end = idx + c.len_utf8();
+                } else {
+                    break;
                 }
             }
         }

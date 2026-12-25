@@ -5,7 +5,7 @@ use crate::webidl::core::v8_helpers::rv_opt;
 use v8::{self, Local};
 
 use super::blob_form::{call_method, collect_iterable, get_prop, set_prop, v8_str};
-use crate::arena::{get_arena_handle, set_arena_handle, ArenaHandle};
+use crate::arena::{ArenaHandle, get_arena_handle, set_arena_handle};
 use crate::realm_state::{ensure_realm_from_scope, realm_from_scope};
 use crate::webidl::core::convert::{throw_dom_exception, throw_type_error};
 use crate::webidl::core::v8_util::{
@@ -252,10 +252,8 @@ fn form_data_coerce_val<'s>(
                 if let Some(ty) = get_prop(scope, v_obj, "type") {
                     set_prop(scope, opts, "type", ty);
                 }
-                if is_file {
-                    if let Some(lm) = get_prop(scope, v_obj, "lastModified") {
-                        set_prop(scope, opts, "lastModified", lm);
-                    }
+                if is_file && let Some(lm) = get_prop(scope, v_obj, "lastModified") {
+                    set_prop(scope, opts, "lastModified", lm);
                 }
             }
             let f = file_ctor.new_instance(scope, &[parts.into(), fname_s.into(), opts.into()])?;
@@ -349,8 +347,8 @@ webidl_cb!(pub(crate) fn cb_form_data_ctor(scope, args, mut rv) {
     }
     let ck_name = v8_str(scope, "__diting_form_constructing_entry_list");
     let constructing_key = v8::Private::for_api(scope, Some(ck_name));
-    if let Some(form_obj) = as_obj(form_v) {
-        if form_obj
+    if let Some(form_obj) = as_obj(form_v)
+        && form_obj
             .get_private(scope, constructing_key)
             .is_some_and(|v| v.boolean_value(scope))
         {
@@ -361,7 +359,6 @@ webidl_cb!(pub(crate) fn cb_form_data_ctor(scope, args, mut rv) {
             );
             return;
         }
-    }
     let emit_submitter = |sc: &mut v8::PinScope<'_, '_>,
                           sub: Local<'_, v8::Object>,
                           stag: &str,
@@ -403,9 +400,9 @@ webidl_cb!(pub(crate) fn cb_form_data_ctor(scope, args, mut rv) {
         }
     };
     let mut sub_emitted = false;
-    if let Some(form_obj) = as_obj(form_v) {
-        if let Some(els_v) = get_prop(scope, form_obj, "elements") {
-            if let Some(els) = as_obj(els_v) {
+    if let Some(form_obj) = as_obj(form_v)
+        && let Some(els_v) = get_prop(scope, form_obj, "elements")
+            && let Some(els) = as_obj(els_v) {
                 let len = prop_u32(scope, els, "length").unwrap_or(0);
                 for i in 0..len {
                     let Some(el_v) = els.get_index(scope, i) else {
@@ -414,8 +411,8 @@ webidl_cb!(pub(crate) fn cb_form_data_ctor(scope, args, mut rv) {
                     let Some(el) = as_obj(el_v) else {
                         continue;
                     };
-                    if let Some((sub, ref stag, ref sty)) = validated_sub {
-                        if !sub_emitted {
+                    if let Some((sub, ref stag, ref sty)) = validated_sub
+                        && !sub_emitted {
                             if el.strict_equals(sub.into()) {
                                 emit_submitter(scope, sub, stag, sty);
                                 sub_emitted = true;
@@ -436,7 +433,6 @@ webidl_cb!(pub(crate) fn cb_form_data_ctor(scope, args, mut rv) {
                                 }
                             }
                         }
-                    }
                     if crate::webidl::window::face::is_face(scope, el) {
                         crate::webidl::window::face::face_append_form_data(scope, el, this, h);
                         continue;
@@ -482,18 +478,16 @@ webidl_cb!(pub(crate) fn cb_form_data_ctor(scope, args, mut rv) {
                             .and_then(|v| v.uint32_value(scope))
                             .unwrap_or(0);
                         let mut pushed_files = false;
-                        if fl_len > 0 {
-                            if let Some(fl_v) = fl {
-                                if let Some(files) = collect_iterable(scope, fl_v) {
+                        if fl_len > 0
+                            && let Some(fl_v) = fl
+                                && let Some(files) = collect_iterable(scope, fl_v) {
                                     for f in files {
                                         form_data_push_val(scope, this, h, name_str.clone(), f);
                                     }
                                     pushed_files = true;
                                 }
-                            }
-                        }
-                        if !pushed_files {
-                            if let Some(fc) = prop_fn(scope, global, "File") {
+                        if !pushed_files
+                            && let Some(fc) = prop_fn(scope, global, "File") {
                                 let empty = v8::Array::new(scope, 0);
                                 let empty_name = v8_str(scope, "");
                                 let opts = v8::Object::new(scope);
@@ -505,14 +499,13 @@ webidl_cb!(pub(crate) fn cb_form_data_ctor(scope, args, mut rv) {
                                     form_data_push_val(scope, this, h, name_str.clone(), f.into());
                                 }
                             }
-                        }
                         continue;
                     }
-                    if tag == "SELECT" {
-                        if let Some(so_v) = get_prop(scope, el, "selectedOptions") {
-                            if so_v.boolean_value(scope) {
-                                if let Some(opts) = collect_iterable(scope, so_v) {
-                                    if !opts.is_empty() {
+                    if tag == "SELECT"
+                        && let Some(so_v) = get_prop(scope, el, "selectedOptions")
+                            && so_v.boolean_value(scope)
+                                && let Some(opts) = collect_iterable(scope, so_v)
+                                    && !opts.is_empty() {
                                         for opt in opts {
                                             let ov = as_obj(opt)
                                                 .and_then(|o| get_prop(scope, o, "value"))
@@ -524,10 +517,6 @@ webidl_cb!(pub(crate) fn cb_form_data_ctor(scope, args, mut rv) {
                                         }
                                         continue;
                                     }
-                                }
-                            }
-                        }
-                    }
                     let val_s = if tag == "INPUT"
                         && ty == "hidden"
                         && name_str.eq_ignore_ascii_case("_charset_")
@@ -565,13 +554,10 @@ webidl_cb!(pub(crate) fn cb_form_data_ctor(scope, args, mut rv) {
                     append_dirname_if_applicable(scope, h, el, &tag, &ty);
                 }
             }
-        }
-    }
-    if let Some((sub, ref stag, ref sty)) = validated_sub {
-        if !sub_emitted {
+    if let Some((sub, ref stag, ref sty)) = validated_sub
+        && !sub_emitted {
             emit_submitter(scope, sub, stag, sty);
         }
-    }
     if let Some(form_obj) = as_obj(form_v) {
         let t_val = v8::Boolean::new(scope, true);
         let f_val = v8::Boolean::new(scope, false);

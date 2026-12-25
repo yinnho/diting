@@ -11,10 +11,10 @@ use crate::webidl::core::v8_util::{
 use v8::Local;
 
 use super::service_worker::{
-    clear_inflight_register, create_reg_and_sw_objects, def_own_val, dispatch_wself_event,
-    ensure_sw_state, make_extendable_event, peek_sw_state, set_sw_state_prop,
-    settle_ready_waiters_if_possible, sync_sw_from_host, RE_REG_OBJ, RE_SW_OBJ, RE_UNREGISTERED,
-    RE_WSELF, ST_CONTROLLER, ST_INFLIGHT, ST_INTERNAL_DEPTH, ST_REGS,
+    RE_REG_OBJ, RE_SW_OBJ, RE_UNREGISTERED, RE_WSELF, ST_CONTROLLER, ST_INFLIGHT,
+    ST_INTERNAL_DEPTH, ST_REGS, clear_inflight_register, create_reg_and_sw_objects, def_own_val,
+    dispatch_wself_event, ensure_sw_state, make_extendable_event, peek_sw_state, set_sw_state_prop,
+    settle_ready_waiters_if_possible, sync_sw_from_host,
 };
 pub(crate) use super::service_worker_clients::{
     attach_iframe_sw_controller, find_active_sw_entry_for_url, is_sw_entry_active, sw_clients_get,
@@ -36,7 +36,7 @@ crate::webidl::core::v8_util::ext_refs!(=>
 const MAX_SW_SCRIPT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SW_REGISTRATIONS: usize = 64;
 
-pub(crate) use super::service_worker_boot::{decode_sw_resp_headers, SwRespHeaders};
+pub(crate) use super::service_worker_boot::{SwRespHeaders, decode_sw_resp_headers};
 use super::service_worker_boot::{encode_sw_resp_headers_json, extract_sw_resp_headers};
 
 #[allow(clippy::too_many_arguments)]
@@ -63,19 +63,20 @@ pub(super) fn finalize_sw_registration<'s>(
         let sv = v8_str(scope, scope_str);
         let _ = regs.set(scope, sv.into(), entry.into());
     }
-    if store_host && !code.is_empty() {
-        if let Some(ops) = ops_obj(scope, global) {
-            let sc_v = v8_str(scope, scope_str);
-            let su_v = v8_str(scope, script_url);
-            let cd_v = v8_str(scope, code);
-            let hdrs_v = encode_sw_resp_headers_json(scope, resp_hdrs);
-            let _ = call_method(
-                scope,
-                ops,
-                "op_sw_store_reg",
-                &[sc_v.into(), su_v.into(), cd_v.into(), hdrs_v.into()],
-            );
-        }
+    if store_host
+        && !code.is_empty()
+        && let Some(ops) = ops_obj(scope, global)
+    {
+        let sc_v = v8_str(scope, scope_str);
+        let su_v = v8_str(scope, script_url);
+        let cd_v = v8_str(scope, code);
+        let hdrs_v = encode_sw_resp_headers_json(scope, resp_hdrs);
+        let _ = call_method(
+            scope,
+            ops,
+            "op_sw_store_reg",
+            &[sc_v.into(), su_v.into(), cd_v.into(), hdrs_v.into()],
+        );
     }
     if let Some(task_fn) = make_native_fn(scope, cb_sw_install_task, "", 0, Some(entry.into())) {
         let z = v8::Integer::new(scope, 0);
@@ -182,8 +183,8 @@ webidl_cb!(fn cb_sw_install_task(scope, global, args) -> Option<()> {
     }
     // W3C Service Workers §4.3.2 Update: fire `updatefound` asynchronously on
     // the registration after `register()` resolves and before `install` settles.
-    if let Some(reg_obj) = idx_obj(scope, entry, RE_REG_OBJ) {
-        if let Some(ev_ctor) = prop_fn(scope, global, "Event") {
+    if let Some(reg_obj) = idx_obj(scope, entry, RE_REG_OBJ)
+        && let Some(ev_ctor) = prop_fn(scope, global, "Event") {
             let ty = v8_str(scope, "updatefound");
             if let Some(ev) = ev_ctor.new_instance(scope, &[ty.into()]) {
                 v8::tc_scope!(let tc, scope);
@@ -193,7 +194,6 @@ webidl_cb!(fn cb_sw_install_task(scope, global, args) -> Option<()> {
                 let _ = call_method(tc, reg_obj, "dispatchEvent", &[ev.into()]);
             }
         }
-    }
     let wself = idx_obj(scope, entry, RE_WSELF)?;
     let (ev, wait_arr) = make_extendable_event(scope, global, "install");
     dispatch_wself_event(scope, global, wself, "install", ev);
@@ -332,15 +332,14 @@ pub(crate) fn complete_sw_register_from_response<'s>(
     body_ctx.set_index(scope, 5, v5.into());
     body_ctx.set_index(scope, 6, v6.into());
     body_ctx.set_index(scope, 7, v7.into());
-    if let Some(text_fn) = prop_fn(scope, resp, "text") {
-        if let Some(tp) = text_fn.call(scope, resp.into(), &[]).and_then(as_obj) {
-            if let (Some(on_ok), Some(on_err)) = (
-                make_native_fn(scope, cb_sw_body_ok, "", 1, Some(body_ctx.into())),
-                make_native_fn(scope, cb_sw_body_err, "", 1, Some(body_ctx.into())),
-            ) {
-                return call_method(scope, tp, "then", &[on_ok.into(), on_err.into()]);
-            }
-        }
+    if let Some(text_fn) = prop_fn(scope, resp, "text")
+        && let Some(tp) = text_fn.call(scope, resp.into(), &[]).and_then(as_obj)
+        && let (Some(on_ok), Some(on_err)) = (
+            make_native_fn(scope, cb_sw_body_ok, "", 1, Some(body_ctx.into())),
+            make_native_fn(scope, cb_sw_body_err, "", 1, Some(body_ctx.into())),
+        )
+    {
+        return call_method(scope, tp, "then", &[on_ok.into(), on_err.into()]);
     }
     finish_sw_register_with_type(
         scope,
@@ -533,13 +532,11 @@ webidl_cb!(fn cb_sw_fetch_ok(scope, global, args, mut rv) {
                     mctx.set_index(scope, 6, follow_init.into());
                     if let Some(on_ok) =
                         make_native_fn(scope, cb_sw_fetch_ok, "", 1, Some(mctx.into()))
-                    {
-                        if let Some(chained) = call_method(scope, follow_p, "then", &[on_ok.into()])
+                        && let Some(chained) = call_method(scope, follow_p, "then", &[on_ok.into()])
                         {
                             rv.set(chained);
                             return;
                         }
-                    }
                 }
             }
         }
@@ -556,23 +553,22 @@ webidl_cb!(fn cb_sw_fetch_ok(scope, global, args, mut rv) {
             fctx.get_index(scope, 0),
             fctx.get_index(scope, 1),
             fctx.get_index(scope, 2),
-        ) {
-            if iv.to_rust_string_lossy(scope) != "__skip__" {
+        )
+            && iv.to_rust_string_lossy(scope) != "__skip__" {
                 let st_o = v8::Object::new(scope);
                 let status = get_prop(scope, ro, "status")
                     .unwrap_or_else(|| v8::Integer::new(scope, 200).into());
                 set_prop(scope, st_o, "status", status);
                 set_prop(scope, st_o, "workerStart", t0);
                 let hdr_out = v8::Object::new(scope);
-                if let Some(hdrs) = prop_obj(scope, ro, "headers") {
-                    if let Some(wire_pairs) =
+                if let Some(hdrs) = prop_obj(scope, ro, "headers")
+                    && let Some(wire_pairs) =
                         crate::webidl::fetch::headers_api::headers_wire_entries(scope, global, hdrs)
                     {
                         for (k, v) in wire_pairs {
                             set_prop_str(scope, hdr_out, &k.to_ascii_lowercase(), &v);
                         }
                     }
-                }
                 set_prop(scope, st_o, "headers", hdr_out.into());
                 let sz_o = v8::Object::new(scope);
                 let z = v8::Integer::new(scope, 0);
@@ -586,7 +582,6 @@ webidl_cb!(fn cb_sw_fetch_ok(scope, global, args, mut rv) {
                     &[t0, uv, iv, st_o.into(), sz_o.into()],
                 );
             }
-        }
     }
     rv.set(val);
 });
@@ -685,27 +680,25 @@ webidl_cb!(fn cb_sw_resp_to_op(scope, global, args, mut rv) -> Option<()> {
     set_prop_str(scope, out, "url", &resp_url);
     set_prop_str(scope, out, "final_url", &resp_url);
     let hdr_out = v8::Object::new(scope);
-    if let Some(hdrs) = prop_obj(scope, ro, "headers") {
-        if let Some(wire_pairs) =
+    if let Some(hdrs) = prop_obj(scope, ro, "headers")
+        && let Some(wire_pairs) =
             crate::webidl::fetch::headers_api::headers_wire_entries(scope, global, hdrs)
         {
             for (k, v) in wire_pairs {
                 set_prop_str(scope, hdr_out, &k.to_ascii_lowercase(), &v);
             }
         }
-    }
     set_prop(scope, out, "headers", hdr_out.into());
     set_prop_str(scope, out, "body", "");
     set_prop_str(scope, out, "bodyBase64", "");
     if let Some(ab_p) = call_method(scope, ro, "arrayBuffer", &[]).and_then(as_obj) {
         let meta = v8::Array::new(scope, 1);
         meta.set_index(scope, 0, out.into());
-        if let Some(cb) = make_native_fn(scope, cb_sw_resp_bytes_to_op, "", 1, Some(meta.into())) {
-            if let Some(chained) = call_method(scope, ab_p, "then", &[cb.into()]) {
+        if let Some(cb) = make_native_fn(scope, cb_sw_resp_bytes_to_op, "", 1, Some(meta.into()))
+            && let Some(chained) = call_method(scope, ab_p, "then", &[cb.into()]) {
                 rv.set(chained);
                 return None;
             }
-        }
     }
     rv.set(out.into());
 });
@@ -824,10 +817,10 @@ fn try_dispatch_sw_fetch_ex<'s>(
     if !is_http {
         return sw_miss(scope);
     }
-    if let Some(st) = peek_sw_state(scope, global) {
-        if idx_i32(scope, st, ST_INTERNAL_DEPTH).unwrap_or(0) > 0 {
-            return sw_miss(scope);
-        }
+    if let Some(st) = peek_sw_state(scope, global)
+        && idx_i32(scope, st, ST_INTERNAL_DEPTH).unwrap_or(0) > 0
+    {
+        return sw_miss(scope);
     }
     let flags = ops_obj(scope, global)
         .and_then(|ops| call_method(scope, ops, "op_sw_state_flags", &[]))
@@ -944,13 +937,13 @@ fn try_dispatch_sw_fetch_ex<'s>(
     }) else {
         return sw_miss(scope);
     };
-    if is_req {
-        if let (Some(sws), Some(slot)) = (
+    if is_req
+        && let (Some(sws), Some(slot)) = (
             sw_signal,
             crate::webidl::fetch::request_api::read_req_slot_opt(scope, sw_req),
-        ) {
-            set_prop(scope, slot, "signal", sws);
-        }
+        )
+    {
+        set_prop(scope, slot, "signal", sws);
     }
     if !destination.is_empty() || mode_override.is_some() || is_reload || is_history {
         crate::webidl::fetch::request_api::set_request_nav_meta(
@@ -1025,10 +1018,10 @@ fn try_dispatch_sw_fetch_ex<'s>(
     let on_err = make_native_fn(scope, cb_sw_fetch_err, "", 1, None)?;
     let chained = call_method(scope, resolved, "then", &[on_ok.into(), on_err.into()])?;
 
-    if let Some(sig) = signal.filter(|v| v.boolean_value(scope)) {
-        if let Some(raced) = call_global(scope, global, "_raceAbortSignal", &[sig, chained]) {
-            return Some(raced);
-        }
+    if let Some(sig) = signal.filter(|v| v.boolean_value(scope))
+        && let Some(raced) = call_global(scope, global, "_raceAbortSignal", &[sig, chained])
+    {
+        return Some(raced);
     }
     Some(chained)
 }
@@ -1387,15 +1380,17 @@ mod tests {
             let oversized = "x".repeat(MAX_SW_SCRIPT_BYTES + 1);
             {
                 v8::tc_scope!(let tc, scope);
-                assert!(finish_sw_register(
-                    tc,
-                    global,
-                    "https://example.com/",
-                    "https://example.com/sw.js",
-                    &oversized,
-                    None,
-                )
-                .is_none());
+                assert!(
+                    finish_sw_register(
+                        tc,
+                        global,
+                        "https://example.com/",
+                        "https://example.com/sw.js",
+                        &oversized,
+                        None,
+                    )
+                    .is_none()
+                );
                 assert!(tc.has_caught());
                 tc.reset();
             }
@@ -1406,15 +1401,17 @@ mod tests {
             }
             {
                 v8::tc_scope!(let tc, scope);
-                assert!(finish_sw_register(
-                    tc,
-                    global,
-                    "https://example.com/overflow/",
-                    "https://example.com/sw.js",
-                    "",
-                    None,
-                )
-                .is_none());
+                assert!(
+                    finish_sw_register(
+                        tc,
+                        global,
+                        "https://example.com/overflow/",
+                        "https://example.com/sw.js",
+                        "",
+                        None,
+                    )
+                    .is_none()
+                );
                 assert!(tc.has_caught());
                 tc.reset();
             }

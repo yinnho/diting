@@ -6,7 +6,7 @@
 
 use v8::{Local, PropertyAttribute};
 
-use super::worklet::{worklet_reg, PRIV_AW_ID};
+use super::worklet::{PRIV_AW_ID, worklet_reg};
 use crate::webidl::core::convert::{illegal_invocation, throw_type_error};
 use crate::webidl::core::v8_util::{as_fn, prop_obj, webidl_cb};
 use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};

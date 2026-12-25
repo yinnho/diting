@@ -335,12 +335,10 @@ fn text_alt_child(
             return (sub, false);
         }
     }
-    if in_labelled_by {
-        if let Some(ttl) = el_get_attr(scope, el, "title") {
-            let n = norm_ascii(&ttl);
-            if !n.is_empty() {
-                return (n, true);
-            }
+    if in_labelled_by && let Some(ttl) = el_get_attr(scope, el, "title") {
+        let n = norm_ascii(&ttl);
+        if !n.is_empty() {
+            return (n, true);
         }
     }
     (String::new(), false)
@@ -453,20 +451,19 @@ fn lookup_labels_for_id<'s>(
                 if let Some(lbl) = labels
                     .get_index(scope, i)
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    && let Some(for_id) = el_get_attr(scope, lbl, "for").filter(|s| !s.is_empty())
                 {
-                    if let Some(for_id) = el_get_attr(scope, lbl, "for").filter(|s| !s.is_empty()) {
-                        let fk = s_val(scope, &for_id);
-                        let bucket = m
-                            .get(scope, fk.into())
-                            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                            .unwrap_or_else(|| {
-                                let a = v8::Array::new(scope, 0);
-                                let _ = m.set(scope, fk.into(), a.into());
-                                a
-                            });
-                        let blen = bucket.length();
-                        let _ = bucket.set_index(scope, blen, lbl.into());
-                    }
+                    let fk = s_val(scope, &for_id);
+                    let bucket = m
+                        .get(scope, fk.into())
+                        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                        .unwrap_or_else(|| {
+                            let a = v8::Array::new(scope, 0);
+                            let _ = m.set(scope, fk.into(), a.into());
+                            a
+                        });
+                    let blen = bucket.length();
+                    let _ = bucket.set_index(scope, blen, lbl.into());
                 }
             }
         }
@@ -502,37 +499,37 @@ fn label_for_control(
         }
     }
     .unwrap_or(doc);
-    if let Some(id) = el_get_attr(scope, el, "id").filter(|s| !s.is_empty()) {
-        if let Some(labels) = lookup_labels_for_id(scope, doc, root, &id, label_cache) {
-            let len = labels.length();
-            let mut parts = Vec::new();
-            for i in 0..len {
-                if let Some(lbl) = labels
-                    .get_index(scope, i)
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    let visited = v8::Set::new(scope);
-                    let _ = visited.add(scope, el.into());
-                    let consumed = v8::Set::new(scope);
-                    let mut env = NameEnv {
-                        global,
-                        doc,
-                        outer_root: lbl,
-                        consumed_text: consumed,
-                        nodes_budget: 0,
-                    };
-                    let raw = text_from_descendants(
-                        scope, &mut env, lbl, false, false, visited, false, false, 0,
-                    );
-                    let t = norm_ascii(&raw);
-                    if !t.is_empty() {
-                        parts.push(t);
-                    }
+    if let Some(id) = el_get_attr(scope, el, "id").filter(|s| !s.is_empty())
+        && let Some(labels) = lookup_labels_for_id(scope, doc, root, &id, label_cache)
+    {
+        let len = labels.length();
+        let mut parts = Vec::new();
+        for i in 0..len {
+            if let Some(lbl) = labels
+                .get_index(scope, i)
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+            {
+                let visited = v8::Set::new(scope);
+                let _ = visited.add(scope, el.into());
+                let consumed = v8::Set::new(scope);
+                let mut env = NameEnv {
+                    global,
+                    doc,
+                    outer_root: lbl,
+                    consumed_text: consumed,
+                    nodes_budget: 0,
+                };
+                let raw = text_from_descendants(
+                    scope, &mut env, lbl, false, false, visited, false, false, 0,
+                );
+                let t = norm_ascii(&raw);
+                if !t.is_empty() {
+                    parts.push(t);
                 }
             }
-            if !parts.is_empty() {
-                return parts.join(" ");
-            }
+        }
+        if !parts.is_empty() {
+            return parts.join(" ");
         }
     }
     let mut cur = get_obj(scope, el, "parentElement");
@@ -645,12 +642,12 @@ pub(crate) fn compute_accessible_name(
             }
         }
     }
-    if tag == "TEXTAREA" {
-        if let Some(ph) = el_get_attr(scope, el, "placeholder") {
-            let n = norm_ascii(&ph);
-            if !n.is_empty() {
-                return (n, "placeholder");
-            }
+    if tag == "TEXTAREA"
+        && let Some(ph) = el_get_attr(scope, el, "placeholder")
+    {
+        let n = norm_ascii(&ph);
+        if !n.is_empty() {
+            return (n, "placeholder");
         }
     }
     if tag == "FIELDSET" || tag == "TABLE" {

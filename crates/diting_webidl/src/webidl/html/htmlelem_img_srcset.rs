@@ -5,7 +5,7 @@
 use v8::Local;
 
 use super::htmlelem_img_win::{
-    attach_img_state_impl, img_owner_iframe_doc, trigger_img_load, PRIV_IMG_STATE,
+    PRIV_IMG_STATE, attach_img_state_impl, img_owner_iframe_doc, trigger_img_load,
 };
 use crate::webidl::core::v8_util::{
     as_obj, idx_obj, priv_get, prop_bool, prop_fn, prop_obj, prop_to_str, prop_u32, set_prop_bool,
@@ -200,10 +200,11 @@ pub fn select_srcset_candidate(
     let has_1x = cands
         .iter()
         .any(|(_, w, d)| w.is_none() && d.unwrap_or(1.0) == 1.0);
-    if !has_w && !has_1x {
-        if let Some(src) = fallback_src.map(str::trim).filter(|s| !s.is_empty()) {
-            cands.push((src.to_string(), None, Some(1.0)));
-        }
+    if !has_w
+        && !has_1x
+        && let Some(src) = fallback_src.map(str::trim).filter(|s| !s.is_empty())
+    {
+        cands.push((src.to_string(), None, Some(1.0)));
     }
     if cands.is_empty() {
         return fallback_src
@@ -239,25 +240,24 @@ fn img_viewport_width(
     global: Local<'_, v8::Object>,
     img: Local<'_, v8::Object>,
 ) -> f64 {
-    if let Some(idoc) = img_owner_iframe_doc(scope, img) {
-        if let Some(iel) = prop_obj(scope, idoc, "_iframeEl") {
-            if let Some(st_o) = prop_obj(scope, iel, "style") {
-                if let Some(w_s) = prop_to_str(scope, st_o, "width") {
-                    if let Some(px) = parse_px_len(&w_s, 1920.0) {
-                        return px;
-                    }
-                }
-            }
-            if let Some(w_attr) = el_get_attr(scope, iel, "width") {
-                if let Some(px) = parse_px_len(&w_attr, 1920.0) {
-                    return px;
-                }
-            }
-            if let Some(iwin) = prop_obj(scope, iel, "_iframeWin") {
-                if let Some(iw) = get_num(scope, iwin, "innerWidth").filter(|w| *w > 0.0) {
-                    return iw;
-                }
-            }
+    if let Some(idoc) = img_owner_iframe_doc(scope, img)
+        && let Some(iel) = prop_obj(scope, idoc, "_iframeEl")
+    {
+        if let Some(st_o) = prop_obj(scope, iel, "style")
+            && let Some(w_s) = prop_to_str(scope, st_o, "width")
+            && let Some(px) = parse_px_len(&w_s, 1920.0)
+        {
+            return px;
+        }
+        if let Some(w_attr) = el_get_attr(scope, iel, "width")
+            && let Some(px) = parse_px_len(&w_attr, 1920.0)
+        {
+            return px;
+        }
+        if let Some(iwin) = prop_obj(scope, iel, "_iframeWin")
+            && let Some(iw) = get_num(scope, iwin, "innerWidth").filter(|w| *w > 0.0)
+        {
+            return iw;
         }
     }
     get_num(scope, global, "innerWidth")
@@ -281,58 +281,57 @@ pub(crate) fn pick_img_source_url_dom(
         let ptag = prop_to_str(scope, parent, "tagName")
             .unwrap_or_default()
             .to_ascii_lowercase();
-        if ptag == "picture" {
-            if let Some(ch) = prop_obj(scope, parent, "children") {
-                let len = prop_u32(scope, ch, "length").unwrap_or(0);
-                let match_media = (!is_iframe)
-                    .then(|| prop_fn(scope, global, "matchMedia"))
-                    .flatten();
-                for i in 0..len {
-                    let Some(c) = idx_obj(scope, ch, i) else {
-                        continue;
-                    };
-                    if c.same_value(img.into()) {
-                        break;
-                    }
-                    let ctag = prop_to_str(scope, c, "tagName")
-                        .unwrap_or_default()
-                        .to_ascii_lowercase();
-                    if ctag != "source" {
-                        continue;
-                    }
-                    if let Some(ty) = el_get_attr(scope, c, "type") {
-                        if !is_supported_img_mime(&ty) {
-                            continue;
+        if ptag == "picture"
+            && let Some(ch) = prop_obj(scope, parent, "children")
+        {
+            let len = prop_u32(scope, ch, "length").unwrap_or(0);
+            let match_media = (!is_iframe)
+                .then(|| prop_fn(scope, global, "matchMedia"))
+                .flatten();
+            for i in 0..len {
+                let Some(c) = idx_obj(scope, ch, i) else {
+                    continue;
+                };
+                if c.same_value(img.into()) {
+                    break;
+                }
+                let ctag = prop_to_str(scope, c, "tagName")
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if ctag != "source" {
+                    continue;
+                }
+                if let Some(ty) = el_get_attr(scope, c, "type")
+                    && !is_supported_img_mime(&ty)
+                {
+                    continue;
+                }
+                if let Some(m) = el_get_attr(scope, c, "media").filter(|s| !s.trim().is_empty()) {
+                    let matched = eval_simple_media_width(&m, vw).or_else(|| {
+                        let mm = match_media?;
+                        v8::tc_scope!(let tc, scope);
+                        let mv = v8_str(tc, &m);
+                        let res = mm
+                            .call(tc, global.into(), &[mv.into()])
+                            .and_then(as_obj)
+                            .map(|o| prop_bool(tc, o, "matches"));
+                        if tc.has_caught() {
+                            tc.reset();
+                            None
+                        } else {
+                            res
                         }
+                    });
+                    if matched == Some(false) {
+                        continue;
                     }
-                    if let Some(m) = el_get_attr(scope, c, "media").filter(|s| !s.trim().is_empty())
-                    {
-                        let matched = eval_simple_media_width(&m, vw).or_else(|| {
-                            let mm = match_media?;
-                            v8::tc_scope!(let tc, scope);
-                            let mv = v8_str(tc, &m);
-                            let res = mm
-                                .call(tc, global.into(), &[mv.into()])
-                                .and_then(as_obj)
-                                .map(|o| prop_bool(tc, o, "matches"));
-                            if tc.has_caught() {
-                                tc.reset();
-                                None
-                            } else {
-                                res
-                            }
-                        });
-                        if matched == Some(false) {
-                            continue;
-                        }
-                    }
-                    let ss = el_get_attr(scope, c, "srcset");
-                    let sz = el_get_attr(scope, c, "sizes");
-                    if let Some(picked) =
-                        select_srcset_candidate(ss.as_deref(), sz.as_deref(), None, vw, dpr)
-                    {
-                        return Some(picked);
-                    }
+                }
+                let ss = el_get_attr(scope, c, "srcset");
+                let sz = el_get_attr(scope, c, "sizes");
+                if let Some(picked) =
+                    select_srcset_candidate(ss.as_deref(), sz.as_deref(), None, vw, dpr)
+                {
+                    return Some(picked);
                 }
             }
         }

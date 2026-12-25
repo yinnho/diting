@@ -10,12 +10,12 @@ pub(super) fn alloc_history_id_base() -> i64 {
     HISTORY_ID_BASES.fetch_add(1000, Ordering::Relaxed)
 }
 
-pub(super) use super::hub_cleanup::{apply_detach_cleanups, DetachCleanup};
+pub(super) use super::hub_cleanup::{DetachCleanup, apply_detach_cleanups};
 
 use serde_json::json;
 use tokio::sync::mpsc;
 
-use super::{deliver, dialog, download, fetch, frames, info_of, new_id, Failure, HOME_PREFIX};
+use super::{Failure, HOME_PREFIX, deliver, dialog, download, fetch, frames, info_of, new_id};
 
 pub(super) async fn handle_page_registry_op(
     hub: &super::SharedHub,
@@ -25,9 +25,9 @@ pub(super) async fn handle_page_registry_op(
     method: &str,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, Failure> {
-    use super::params::{self, kinds, Kind};
+    use super::params::{self, Kind, kinds};
     use super::{page_of_mut, runtime, session_msg};
-    use crate::session::{send_command, PageOp, SessionCommand};
+    use crate::session::{PageOp, SessionCommand, send_command};
 
     if method == "Page.addScriptToEvaluateOnNewDocument" {
         const MAX_INIT_SCRIPT_BYTES: usize = 16 * 1024 * 1024;
@@ -784,12 +784,10 @@ impl Hub {
             .recording
             .as_ref()
             .is_some_and(|rec| rec.owner() == client)
+            && let Some(rec) = self.recording.take()
+            && rec.is_cpu_profiler()
         {
-            if let Some(rec) = self.recording.take() {
-                if rec.is_cpu_profiler() {
-                    diting::diting_js::set_worker_cpu_profiler_active(false);
-                }
-            }
+            diting::diting_js::set_worker_cpu_profiler_active(false);
         }
         let sessions: Vec<String> = self
             .sessions
@@ -966,10 +964,10 @@ impl Hub {
     ) -> Result<(), Failure> {
         let mut refs: Vec<&str> = Vec::new();
         for key in ["objectId", "promiseObjectId", "prototypeObjectId"] {
-            if let Some(oid) = params.get(key).and_then(serde_json::Value::as_str) {
-                if !oid.is_empty() {
-                    refs.push(oid);
-                }
+            if let Some(oid) = params.get(key).and_then(serde_json::Value::as_str)
+                && !oid.is_empty()
+            {
+                refs.push(oid);
             }
         }
         if let Some(args) = params
@@ -977,10 +975,10 @@ impl Hub {
             .and_then(serde_json::Value::as_array)
         {
             for arg in args {
-                if let Some(oid) = arg.get("objectId").and_then(serde_json::Value::as_str) {
-                    if !oid.is_empty() {
-                        refs.push(oid);
-                    }
+                if let Some(oid) = arg.get("objectId").and_then(serde_json::Value::as_str)
+                    && !oid.is_empty()
+                {
+                    refs.push(oid);
                 }
             }
         }
@@ -1022,10 +1020,10 @@ impl Hub {
             if !frame.contains("\"objectId\"") {
                 continue;
             }
-            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(frame) {
-                if let Some(res) = parsed.get("result") {
-                    self.record_object_ids(session, res);
-                }
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(frame)
+                && let Some(res) = parsed.get("result")
+            {
+                self.record_object_ids(session, res);
             }
         }
     }
@@ -1083,20 +1081,19 @@ impl Hub {
             while let Some(v) = stack.pop() {
                 match v {
                     serde_json::Value::Object(map) => {
-                        if let Some(oid) = map.get("objectId").and_then(serde_json::Value::as_str) {
-                            if !oid.is_empty()
-                                && oid.len() <= super::objects::MAX_OBJECT_ID_BYTES
-                                && matches!(
-                                    super::objects::handle_parts(oid),
-                                    crate::session::HandleParts::Parts {
-                                        canonical: true,
-                                        ..
-                                    }
-                                )
-                                && slot.owned_objects.len() < MAX_OWNED_OBJECTS
-                            {
-                                slot.owned_objects.insert(oid.to_string());
-                            }
+                        if let Some(oid) = map.get("objectId").and_then(serde_json::Value::as_str)
+                            && !oid.is_empty()
+                            && oid.len() <= super::objects::MAX_OBJECT_ID_BYTES
+                            && matches!(
+                                super::objects::handle_parts(oid),
+                                crate::session::HandleParts::Parts {
+                                    canonical: true,
+                                    ..
+                                }
+                            )
+                            && slot.owned_objects.len() < MAX_OWNED_OBJECTS
+                        {
+                            slot.owned_objects.insert(oid.to_string());
                         }
                         for (k, child) in map {
                             // Never walk page-controlled `returnByValue` payloads —

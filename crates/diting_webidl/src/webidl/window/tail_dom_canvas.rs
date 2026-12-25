@@ -16,9 +16,9 @@ use crate::webidl::core::value_families::{
     require_args as raw_require_args,
 };
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_core::{obj_helpers, ObjHelpers};
+use crate::webidl::finalize::finalize_core::{ObjHelpers, obj_helpers};
 use crate::webidl::finalize::finalize_window::{
-    define_accessor as raw_define_accessor, make_native_fn, RawCb,
+    RawCb, define_accessor as raw_define_accessor, make_native_fn,
 };
 use crate::webidl::html::htmlelement_api::{get_own_desc, has_own};
 use v8::{FunctionCallbackArguments, Local, Name, PropertyAttribute};
@@ -362,10 +362,10 @@ pub(crate) fn seat_ctor_last(
     global: Local<v8::Object>,
     proto: Local<v8::Object>,
 ) {
-    if let Some(h) = obj_helpers(scope, global) {
-        if let Some((ck, cdesc)) = take_cfg_prop(scope, &h, proto, "constructor") {
-            redef_prop(scope, &h, proto, ck, cdesc);
-        }
+    if let Some(h) = obj_helpers(scope, global)
+        && let Some((ck, cdesc)) = take_cfg_prop(scope, &h, proto, "constructor")
+    {
+        redef_prop(scope, &h, proto, ck, cdesc);
     }
 }
 
@@ -800,8 +800,8 @@ webidl_cb!(fn cb_ac_set_sink_id(scope, args, mut rv) {
             .map(|s| s.to_rust_string_lossy(scope))
             .unwrap_or_default();
         set_prop(scope, vbag, "sinkId", next);
-        if prev_j != next_j {
-            if let Some(r2) = v8::PromiseResolver::new(scope) {
+        if prev_j != next_j
+            && let Some(r2) = v8::PromiseResolver::new(scope) {
                 let p2 = r2.get_promise(scope);
                 let u = v8::undefined(scope);
                 r2.resolve(scope, u.into());
@@ -813,7 +813,6 @@ webidl_cb!(fn cb_ac_set_sink_id(scope, args, mut rv) {
                     let _ = p2.then(scope, cb);
                 }
             }
-        }
     }
     let u = v8::undefined(scope);
     resolver.resolve(scope, u.into());
@@ -959,15 +958,11 @@ pub(crate) fn install_tail_dom_canvas(scope: &mut v8::PinScope<'_, '_>, global: 
         for &(name, val) in entries {
             let nk: Local<Name> = v8_str(scope, name).into();
             let nv = v8::Integer::new(scope, val);
-            if let Some(proto) = p {
-                if !has_own(scope, proto, name) {
-                    let _ = proto.define_own_property(
-                        scope,
-                        nk,
-                        nv.into(),
-                        PropertyAttribute::READ_ONLY,
-                    );
-                }
+            if let Some(proto) = p
+                && !has_own(scope, proto, name)
+            {
+                let _ =
+                    proto.define_own_property(scope, nk, nv.into(), PropertyAttribute::READ_ONLY);
             }
             if let Some(ctor) = c {
                 let co: Local<v8::Object> = ctor.into();

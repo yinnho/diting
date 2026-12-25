@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use diting_css::{ComputedStyle, Display as CssDisplay, WhiteSpace};
 use diting_dom::tree::{DomTree, NodeId};
 use diting_taffy::prelude::{
-    auto, AlignItems, Dimension, Display, FlexDirection, FlexWrap, LengthPercentage, Style,
+    AlignItems, Dimension, Display, FlexDirection, FlexWrap, LengthPercentage, Style, auto,
 };
 
 use crate::element_build::{build_element, build_normal_sibling};
@@ -21,7 +21,7 @@ pub(crate) use crate::table_sizing::place_table_spans;
 use crate::table_sizing::size_table;
 use crate::text::FontBook;
 use crate::text_run::{
-    font_context, ifc_white_space, pin_leaf_widths, run_wrapper_style, ws_rank, TextLeaf,
+    TextLeaf, font_context, ifc_white_space, pin_leaf_widths, run_wrapper_style, ws_rank,
 };
 
 /// A `rowspan > 1` cell lifted out of its row wrapper. Its grid slot stays
@@ -361,11 +361,7 @@ fn build_table_rows(
                             let ws = group.iter().fold(WhiteSpace::Normal, |acc, &mid| {
                                 let is_text = tree.with_node(mid, |n| n.is_text()).unwrap_or(false);
                                 let w = ifc_white_space(tree, styles, mid, is_text);
-                                if ws_rank(w) > ws_rank(acc) {
-                                    w
-                                } else {
-                                    acc
-                                }
+                                if ws_rank(w) > ws_rank(acc) { w } else { acc }
                             });
                             if ws.no_soft_wrap() {
                                 pin_leaf_widths(taffy_tree, &leaves);
@@ -689,25 +685,24 @@ fn collapsed_gutters(
             // A content-box authored px size was mapped over by the OLD
             // border and padding at build time — retarget it at the new
             // gutter halves so the authored CONTENT size survives.
-            if let Some(dom) = cell_dom {
-                if let Some(cs) = styles.get(&dom) {
-                    let border_box =
-                        matches!(cs.box_sizing, Some(diting_css::BoxSizing::BorderBox));
-                    let e = edge_px(dom);
-                    if !border_box && matches!(cs.width, Some(diting_css::Length::Px(_))) {
-                        if let diting_taffy::style::ExpandedDimension::Length(w) =
-                            st.size.width.expand()
-                        {
-                            st.size.width = Dimension::length(w - e[1] - e[3] + gl + gr);
-                        }
-                    }
-                    if !border_box && matches!(cs.height, Some(diting_css::Length::Px(_))) {
-                        if let diting_taffy::style::ExpandedDimension::Length(h) =
-                            st.size.height.expand()
-                        {
-                            st.size.height = Dimension::length(h - e[0] - e[2] + gt + gb);
-                        }
-                    }
+            if let Some(dom) = cell_dom
+                && let Some(cs) = styles.get(&dom)
+            {
+                let border_box = matches!(cs.box_sizing, Some(diting_css::BoxSizing::BorderBox));
+                let e = edge_px(dom);
+                if !border_box
+                    && matches!(cs.width, Some(diting_css::Length::Px(_)))
+                    && let diting_taffy::style::ExpandedDimension::Length(w) =
+                        st.size.width.expand()
+                {
+                    st.size.width = Dimension::length(w - e[1] - e[3] + gl + gr);
+                }
+                if !border_box
+                    && matches!(cs.height, Some(diting_css::Length::Px(_)))
+                    && let diting_taffy::style::ExpandedDimension::Length(h) =
+                        st.size.height.expand()
+                {
+                    st.size.height = Dimension::length(h - e[0] - e[2] + gt + gb);
                 }
             }
             let _ = taffy_tree.set_style(node, st);
@@ -978,8 +973,8 @@ pub(crate) fn build_table(
     let mut table_children: Vec<diting_taffy::tree::NodeId> =
         Vec::with_capacity(row_wrappers.len());
     let mut caption_node: Option<diting_taffy::tree::NodeId> = None;
-    if let Some(cap) = caption_id {
-        if let Some(cap_node) = build_element(
+    if let Some(cap) = caption_id
+        && let Some(cap_node) = build_element(
             tree,
             cap,
             styles,
@@ -990,11 +985,11 @@ pub(crate) fn build_table(
             flattened,
             run_wrappers,
             meta,
-        ) {
-            // A caption sizes the table by its longest word, not its line.
-            taffy_tree.mark_min_as_max(cap_node);
-            caption_node = Some(cap_node);
-        }
+        )
+    {
+        // A caption sizes the table by its longest word, not its line.
+        taffy_tree.mark_min_as_max(cap_node);
+        caption_node = Some(cap_node);
     }
     // Re-group consecutive rows that share a thead/tbody/tfoot ancestor
     // into a group wrapper (flex column, same border-spacing gap, keyed to

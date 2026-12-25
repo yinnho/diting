@@ -79,15 +79,14 @@ webidl_cb!(pub(crate) fn cb_tab_index_get(scope, args, mut rv) {
             (1i64, trimmed)
         };
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if !digits.is_empty() {
-            if let Ok(u) = digits.parse::<i64>() {
+        if !digits.is_empty()
+            && let Ok(u) = digits.parse::<i64>() {
                 let signed = u.saturating_mul(sign);
                 if (i32::MIN as i64..=i32::MAX as i64).contains(&signed) {
                     rv.set_int32(signed as i32);
                     return;
                 }
             }
-        }
     }
     let ln = prop_to_str(scope, this, "localName").unwrap_or_default();
     let dflt = if matches!(ln.as_str(), "a" | "area") {

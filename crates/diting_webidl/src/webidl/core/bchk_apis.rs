@@ -11,7 +11,7 @@ use v8::{self, Local};
 use super::convert::{new_dom_exception, throw_type_error};
 use crate::webidl::dom::dom_wrap_sel::{def_acc_data, mk_ctor, mk_fn};
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_illegal_ctor, cb_bchk_ctor, cb_bchk_get, cb_bchk_set, cb_bchk_method, cb_make_geo_pos,
@@ -549,11 +549,10 @@ webidl_cb!(fn cb_bchk_method(scope, args, mut rv) {
                     let s = args.get(0).to_rust_string_lossy(scope);
                     let sv = v8_str(scope, &s);
                     let del = set.delete(scope, sv.into())?;
-                    if del {
-                        if let Some(el) = prop_obj(scope, this, "_el") {
+                    if del
+                        && let Some(el) = prop_obj(scope, this, "_el") {
                             crate::webidl::window::face::dom_cmd_nid(scope, global, el, "ce_state_del", &s);
                         }
-                    }
                     Some(del)
                 })
                 .unwrap_or(false);
@@ -581,12 +580,11 @@ webidl_cb!(fn cb_bchk_method(scope, args, mut rv) {
                 15 => "keys",
                 _ => "values",
             };
-            if let Some(set) = prop_obj(scope, this, "_set") {
-                if let Some(it) = call_method(scope, set, m, &[]) {
+            if let Some(set) = prop_obj(scope, this, "_set")
+                && let Some(it) = call_method(scope, set, m, &[]) {
                     rv.set(it);
                     return;
                 }
-            }
             let empty = v8::Array::new(scope, 0);
             let sym = v8::Symbol::get_iterator(scope);
             if let Some(it_fn) = empty.get(scope, sym.into()).and_then(as_fn) {

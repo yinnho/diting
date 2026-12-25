@@ -3,14 +3,14 @@
 //! `anim_lifecycle_d1n.rs`.
 
 use super::anim_lifecycle::{
-    animation_check_in, cancel_animations_in_subtree, date_now, dispatch_animation_event,
-    read_state, st_arr, st_bool, st_i32, st_map, st_set, st_set_bool, st_set_i32,
     ANIM_SWEEP_SLICE_MS, PRIV_ANIM_INS_STAMP, ST_ANIM_CAPPED_TAIL, ST_ANIM_CHECK_QUEUED,
     ST_ANIM_CSSOM_GEN, ST_ANIM_DEFERRED, ST_ANIM_DRAINING_DEFERRED, ST_ANIM_EPOCH_BUDGET,
     ST_ANIM_INSERT_GEN, ST_ANIM_OVERFLOW_QUEUED, ST_ANIM_PENDING, ST_ANIM_SCAN_DEPTH,
     ST_ANIM_STARTED_EPOCH, ST_ANIM_SWEEP_CONT_ARMED, ST_ANIM_SWEEP_IDX, ST_ANIM_SWEEP_WORK,
     ST_ANIM_TRACKED, ST_ANIM_WALK, ST_ANIM_WALK_IDX, ST_DRAIN_SWEEP_FN, ST_MICROTASK_DRAIN_FN,
-    ST_TRANS_PENDING, ST_TRANS_TRACKED,
+    ST_TRANS_PENDING, ST_TRANS_TRACKED, animation_check_in, cancel_animations_in_subtree, date_now,
+    dispatch_animation_event, read_state, st_arr, st_bool, st_i32, st_map, st_set, st_set_bool,
+    st_set_i32,
 };
 use super::anim_transition::{
     anim_candidate_selector, animation_css_gate, cancel_transitions_in_subtree,
@@ -50,17 +50,17 @@ fn reset_anim_work_when_impossible(
     state: Local<'_, v8::Array>,
     work: Local<'_, v8::Array>,
 ) {
-    if let Some(tracked) = st_map(scope, state, ST_ANIM_TRACKED) {
-        if tracked.size() > 0 {
-            if let Some(de) = prop_obj(scope, global, "document")
-                .and_then(|d| get_prop(scope, d, "documentElement"))
-                .and_then(as_obj)
-            {
-                cancel_animations_in_subtree(scope, global, state, de, None);
-            }
-            let next_ep = st_i32(scope, state, ST_ANIM_STARTED_EPOCH).wrapping_add(1);
-            st_set_i32(scope, state, ST_ANIM_STARTED_EPOCH, next_ep);
+    if let Some(tracked) = st_map(scope, state, ST_ANIM_TRACKED)
+        && tracked.size() > 0
+    {
+        if let Some(de) = prop_obj(scope, global, "document")
+            .and_then(|d| get_prop(scope, d, "documentElement"))
+            .and_then(as_obj)
+        {
+            cancel_animations_in_subtree(scope, global, state, de, None);
         }
+        let next_ep = st_i32(scope, state, ST_ANIM_STARTED_EPOCH).wrapping_add(1);
+        st_set_i32(scope, state, ST_ANIM_STARTED_EPOCH, next_ep);
     }
     set_prop_i32(scope, work.into(), "length", 0);
     st_set_i32(scope, state, ST_ANIM_SWEEP_IDX, 0);
@@ -161,8 +161,8 @@ webidl_cb!(pub(crate) fn cb_anim_heal(scope, global, args) -> Option<()> {
             let null_v: Local<v8::Value> = v8::null(scope).into();
             state.set_index(scope, ST_ANIM_WALK, null_v);
         }
-        if let Some(def) = st_set(scope, state, ST_ANIM_DEFERRED) {
-            if def.size() > 0 {
+        if let Some(def) = st_set(scope, state, ST_ANIM_DEFERRED)
+            && def.size() > 0 {
                 let arr = def.as_array(scope);
                 for i in 0..arr.length() {
                     if let Some(e) = arr.get_index(scope, i) {
@@ -172,7 +172,6 @@ webidl_cb!(pub(crate) fn cb_anim_heal(scope, global, args) -> Option<()> {
                 }
                 def.clear();
             }
-        }
     }
     st_set_bool(scope, state, ST_ANIM_SWEEP_CONT_ARMED, false);
     maybe_arm_sweep_cont(scope, global, state);
@@ -210,8 +209,8 @@ webidl_cb!(pub(crate) fn cb_anim_microtask_drain(scope, global, args) -> Option<
     if let (Some(pending), Some(work)) = (
         st_set(scope, state, ST_ANIM_PENDING),
         st_arr(scope, state, ST_ANIM_SWEEP_WORK),
-    ) {
-        if pending.size() > 0 {
+    )
+        && pending.size() > 0 {
             let arr = pending.as_array(scope);
             let mut wlen = work.length();
             for i in 0..arr.length() {
@@ -222,10 +221,9 @@ webidl_cb!(pub(crate) fn cb_anim_microtask_drain(scope, global, args) -> Option<
             }
             pending.clear();
         }
-    }
     drain_sweep_slice(scope, global, state);
-    if let Some(tp) = st_set(scope, state, ST_TRANS_PENDING) {
-        if tp.size() > 0 {
+    if let Some(tp) = st_set(scope, state, ST_TRANS_PENDING)
+        && tp.size() > 0 {
             let no_tracked = st_map(scope, state, ST_TRANS_TRACKED).is_none_or(|m| m.size() == 0);
             let trans_impossible = no_tracked
                 && (!animation_css_gate(scope, global, state)
@@ -245,7 +243,6 @@ webidl_cb!(pub(crate) fn cb_anim_microtask_drain(scope, global, args) -> Option<
                 }
             }
         }
-    }
 });
 
 fn schedule_anim_with_state(
@@ -278,10 +275,9 @@ fn schedule_anim_with_state(
     if let (Some(p_ctor), Some(mfn)) = (
         prop_obj(scope, global, "Promise"),
         state.get_index(scope, ST_MICROTASK_DRAIN_FN),
-    ) {
-        if let Some(p) = call_method(scope, p_ctor, "resolve", &[]).and_then(as_obj) {
-            let _ = call_method(scope, p, "then", &[mfn]);
-        }
+    ) && let Some(p) = call_method(scope, p_ctor, "resolve", &[]).and_then(as_obj)
+    {
+        let _ = call_method(scope, p, "then", &[mfn]);
     }
 }
 

@@ -92,13 +92,12 @@ fn grid_axis_span(
     let s_idx = start_s.and_then(|s| parse_grid_line_num(s, n));
     let mut e_idx = end_s.and_then(|s| parse_grid_line_num(s, n));
     if let (Some(si), None) = (s_idx, e_idx) {
-        if let Some(es) = end_s.map(str::trim) {
-            if let Some(sp) = es
+        if let Some(es) = end_s.map(str::trim)
+            && let Some(sp) = es
                 .strip_prefix("span")
                 .and_then(|r| r.trim().parse::<usize>().ok())
-            {
-                e_idx = Some(si + sp);
-            }
+        {
+            e_idx = Some(si + sp);
         }
         if e_idx.is_none() {
             e_idx = Some(si + 1);

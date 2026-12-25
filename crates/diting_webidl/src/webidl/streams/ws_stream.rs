@@ -7,9 +7,9 @@ use crate::webidl::core::v8_helpers::rv_opt;
 use std::collections::HashSet;
 
 use super::ws_policy::{
-    cb_iframe_ws_spv_microtask, cb_ws_err_ctor, cb_ws_err_get, encode_base64_std, get_priv,
-    install_ws_error, make_ws_error_internal, mk_rt_fn, set_priv, validate_close_info,
-    PRIV_WS_ERR_CODE, PRIV_WS_ERR_REASON,
+    PRIV_WS_ERR_CODE, PRIV_WS_ERR_REASON, cb_iframe_ws_spv_microtask, cb_ws_err_ctor,
+    cb_ws_err_get, encode_base64_std, get_priv, install_ws_error, make_ws_error_internal, mk_rt_fn,
+    set_priv, validate_close_info,
 };
 pub(crate) use super::ws_policy::{
     check_ws_iframe_csp, encode_ws_open_payload, has_ws_url_fragment, is_ws_mixed_content_blocked,
@@ -71,13 +71,13 @@ fn wss_send_close(
     wire_code: u16,
     reason: &str,
 ) {
-    if let Some(id) = st.get_index(scope, 6).filter(|v| !v.is_undefined()) {
-        if let Some(ops) = prop_obj(scope, global, "_OPS") {
-            let cv = v8::Integer::new(scope, i32::from(wire_code));
-            let rv_s = v8_str(scope, reason);
-            v8::tc_scope!(let tc, scope);
-            let _ = call_method(tc, ops, "op_ws_close", &[id, cv.into(), rv_s.into()]);
-        }
+    if let Some(id) = st.get_index(scope, 6).filter(|v| !v.is_undefined())
+        && let Some(ops) = prop_obj(scope, global, "_OPS")
+    {
+        let cv = v8::Integer::new(scope, i32::from(wire_code));
+        let rv_s = v8_str(scope, reason);
+        v8::tc_scope!(let tc, scope);
+        let _ = call_method(tc, ops, "op_ws_close", &[id, cv.into(), rv_s.into()]);
     }
 }
 
@@ -123,29 +123,27 @@ fn wss_finish(
     let closed_res = crate::webidl::core::v8_util::own_index(scope, st, 3).and_then(as_resolver);
     let mut had_pending_writes = false;
     let werr = wss_write_invalid_state_err(scope, st);
-    if let Some(pw) = idx_arr(scope, st, 18) {
-        if pw.length() > 0 {
-            had_pending_writes = true;
-            let fresh = v8::Array::new(scope, 0);
-            st.set_index(scope, 18, fresh.into());
-            for i in 0..pw.length() {
-                if let Some(res) =
-                    crate::webidl::core::v8_util::own_index(scope, pw, i).and_then(as_resolver)
-                {
-                    if res.get_promise(scope).state() == v8::PromiseState::Pending {
-                        let _ = res.reject(scope, werr);
-                    }
-                }
+    if let Some(pw) = idx_arr(scope, st, 18)
+        && pw.length() > 0
+    {
+        had_pending_writes = true;
+        let fresh = v8::Array::new(scope, 0);
+        st.set_index(scope, 18, fresh.into());
+        for i in 0..pw.length() {
+            if let Some(res) =
+                crate::webidl::core::v8_util::own_index(scope, pw, i).and_then(as_resolver)
+                && res.get_promise(scope).state() == v8::PromiseState::Pending
+            {
+                let _ = res.reject(scope, werr);
             }
         }
     }
 
-    if !had_pending_writes {
-        if let Some(wc) = ws_ctrl {
-            if super::streams_wt::ws_ctrl_has_queued_writes(scope, global, wc) {
-                had_pending_writes = true;
-            }
-        }
+    if !had_pending_writes
+        && let Some(wc) = ws_ctrl
+        && super::streams_wt::ws_ctrl_has_queued_writes(scope, global, wc)
+    {
+        had_pending_writes = true;
     }
 
     if was_clean && opened_settled {
@@ -313,19 +311,18 @@ fn wss_initiate_stream_close<'s>(
     if cur_state == WSS_STATE_OPEN {
         let mut wire_code: u16 = 0;
         let mut reason_s = String::new();
-        if let Some(r_val) = reason_arg {
-            if let Some(r_obj) = as_obj(r_val) {
-                if let Some(cv) = get_priv(scope, r_obj, PRIV_WS_ERR_CODE) {
-                    if !cv.is_null_or_undefined() {
-                        wire_code = cv.int32_value(scope).unwrap_or(0) as u16;
-                    }
-                    if let Some(rv_s) = get_priv(scope, r_obj, PRIV_WS_ERR_REASON) {
-                        reason_s = rv_s.to_rust_string_lossy(scope);
-                    }
-                    if wire_code == 0 && !reason_s.is_empty() {
-                        wire_code = 1000;
-                    }
-                }
+        if let Some(r_val) = reason_arg
+            && let Some(r_obj) = as_obj(r_val)
+            && let Some(cv) = get_priv(scope, r_obj, PRIV_WS_ERR_CODE)
+        {
+            if !cv.is_null_or_undefined() {
+                wire_code = cv.int32_value(scope).unwrap_or(0) as u16;
+            }
+            if let Some(rv_s) = get_priv(scope, r_obj, PRIV_WS_ERR_REASON) {
+                reason_s = rv_s.to_rust_string_lossy(scope);
+            }
+            if wire_code == 0 && !reason_s.is_empty() {
+                wire_code = 1000;
             }
         }
         let s2 = v8::Integer::new(scope, WSS_STATE_CLOSING);
@@ -345,11 +342,10 @@ webidl_cb!(fn cb_wss_rs_start(scope, args) {
 });
 
 webidl_cb!(fn cb_wss_rs_pull(scope, global, args) {
-    if let Some(st) = as_arr(args.data()) {
-        if let Some(id) = st.get_index(scope, 6).filter(|v| !v.is_undefined()) {
+    if let Some(st) = as_arr(args.data())
+        && let Some(id) = st.get_index(scope, 6).filter(|v| !v.is_undefined()) {
             wss_schedule_pump(scope, global, st, id);
         }
-    }
 });
 
 webidl_cb!(fn cb_wss_rs_cancel(scope, global, args, mut rv) {
@@ -590,18 +586,14 @@ webidl_cb!(fn cb_wss_pump_step(scope, global, args) -> Option<()> {
             }
         }
         "write_done" => {
-            if let Some(pw) = idx_arr(scope, st, 18) {
-                if pw.length() > 0 {
-                    if let Some(res) =
+            if let Some(pw) = idx_arr(scope, st, 18)
+                && pw.length() > 0
+                    && let Some(res) =
                         crate::webidl::core::v8_util::arr_shift_own(scope, pw).and_then(as_resolver)
-                    {
-                        if res.get_promise(scope).state() == v8::PromiseState::Pending {
+                        && res.get_promise(scope).state() == v8::PromiseState::Pending {
                             let u = v8::undefined(scope);
                             let _ = res.resolve(scope, u.into());
                         }
-                    }
-                }
-            }
             if wss_should_pump(scope, st) {
                 wss_schedule_pump(scope, global, st, id);
             }
@@ -842,8 +834,8 @@ webidl_cb!(fn cb_wss_ctor(scope, args, mut rv) -> Option<()> {
             );
             return None;
         };
-        if let Some(p_val) = get_prop(scope, opts_obj, "protocols") {
-            if !p_val.is_undefined() {
+        if let Some(p_val) = get_prop(scope, opts_obj, "protocols")
+            && !p_val.is_undefined() {
                 if !p_val.is_object() || p_val.is_null() {
                     throw_type_error(
                         scope,
@@ -886,9 +878,8 @@ webidl_cb!(fn cb_wss_ctor(scope, args, mut rv) -> Option<()> {
                 }
                 protocols = items;
             }
-        }
-        if let Some(s_val) = get_prop(scope, opts_obj, "signal") {
-            if !s_val.is_undefined() {
+        if let Some(s_val) = get_prop(scope, opts_obj, "signal")
+            && !s_val.is_undefined() {
                 let ak = v8_str(scope, "_aborted");
                 let valid =
                     as_obj(s_val).filter(|so| so.has_own_property(scope, ak.into()) == Some(true));
@@ -901,7 +892,6 @@ webidl_cb!(fn cb_wss_ctor(scope, args, mut rv) -> Option<()> {
                 };
                 sig_opt = Some(so);
             }
-        }
         let Ok(tas) = validate_ws_target_address_space(scope, opts_obj, "WebSocketStream") else {
             return None;
         };

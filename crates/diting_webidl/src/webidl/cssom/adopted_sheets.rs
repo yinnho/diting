@@ -265,11 +265,7 @@ fn adopted_is_shadow<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     let host = prop_obj(scope, owner, "host")?;
     let nt = prop_i32(scope, host, "nodeType").unwrap_or(0);
-    if nt == 1 {
-        Some(host)
-    } else {
-        None
-    }
+    if nt == 1 { Some(host) } else { None }
 }
 
 fn adopted_update_owner_host_attr<'s>(
@@ -572,10 +568,10 @@ fn adopted_sync<'s>(
         let mut stale_hosts: Vec<u32> = Vec::new();
         let mut idx = 0u32;
         while idx + 1 < entries.length() {
-            if let Some(hnid) = idx_u32(scope, entries, idx) {
-                if !active_hosts.contains(&hnid) {
-                    stale_hosts.push(hnid);
-                }
+            if let Some(hnid) = idx_u32(scope, entries, idx)
+                && !active_hosts.contains(&hnid)
+            {
+                stale_hosts.push(hnid);
             }
             idx += 2;
         }
@@ -752,16 +748,15 @@ fn validate_adopted_sheet(
     if let (Some(od), Some(cd)) = (
         owner_doc,
         get_prop(scope, sh_obj, "_ctorDoc").filter(|v| v.is_object() && !v.is_null()),
-    ) {
-        if !same_doc_family(scope, od, cd) {
-            throw_dom_in_owner_realm(
-                scope,
-                owner,
-                "Failed to set the 'adoptedStyleSheets' property: Sharing constructed stylesheets in multiple documents is not allowed.",
-                "NotAllowedError",
-            );
-            return false;
-        }
+    ) && !same_doc_family(scope, od, cd)
+    {
+        throw_dom_in_owner_realm(
+            scope,
+            owner,
+            "Failed to set the 'adoptedStyleSheets' property: Sharing constructed stylesheets in multiple documents is not allowed.",
+            "NotAllowedError",
+        );
+        return false;
     }
     true
 }
@@ -911,12 +906,11 @@ webidl_cb!(pub(crate) fn cb_adopted_proxy_trap(scope, args, mut rv) -> Option<()
                 rv.set_bool(true);
                 return None;
             }
-            if let Some(refl) = prop_obj(scope, global, "Reflect") {
-                if let Some(r) = call_method(scope, refl, "set", &[backing.into(), prop, val]) {
+            if let Some(refl) = prop_obj(scope, global, "Reflect")
+                && let Some(r) = call_method(scope, refl, "set", &[backing.into(), prop, val]) {
                     rv.set(r);
                     return None;
                 }
-            }
             rv.set_bool(false);
         }
         1 => {
@@ -935,19 +929,18 @@ webidl_cb!(pub(crate) fn cb_adopted_proxy_trap(scope, args, mut rv) -> Option<()
                 }
                 return None;
             }
-            if let Some(refl) = prop_obj(scope, global, "Reflect") {
-                if let Some(r) = call_method(scope, refl, "deleteProperty", &[backing.into(), prop])
+            if let Some(refl) = prop_obj(scope, global, "Reflect")
+                && let Some(r) = call_method(scope, refl, "deleteProperty", &[backing.into(), prop])
                 {
                     rv.set(r);
                     return None;
                 }
-            }
             rv.set_bool(false);
         }
         _ => {
             let desc = args.get(2);
-            if prop_s == "length" || parse_array_index(&prop_s).is_some() {
-                if let Some(do_obj) = as_obj(desc) {
+            if (prop_s == "length" || parse_array_index(&prop_s).is_some())
+                && let Some(do_obj) = as_obj(desc) {
                     let gk = v8_str(scope, "get");
                     let sk = v8_str(scope, "set");
                     if do_obj.has(scope, gk.into()).unwrap_or(false)
@@ -974,15 +967,13 @@ webidl_cb!(pub(crate) fn cb_adopted_proxy_trap(scope, args, mut rv) -> Option<()
                         return None;
                     }
                 }
-            }
-            if let Some(refl) = prop_obj(scope, global, "Reflect") {
-                if let Some(r) =
+            if let Some(refl) = prop_obj(scope, global, "Reflect")
+                && let Some(r) =
                     call_method(scope, refl, "defineProperty", &[backing.into(), prop, desc])
                 {
                     rv.set(r);
                     return None;
                 }
-            }
             rv.set_bool(false);
         }
     }
@@ -1100,11 +1091,10 @@ webidl_cb!(pub(crate) fn cb_adopted_set(scope, global, args, mut rv) {
                 }
                 if can_fast {
                     for item in &items[prev_items.len()..] {
-                        if let Some(sh) = as_obj(*item) {
-                            if !prop_bool(scope, sh, "disabled") {
+                        if let Some(sh) = as_obj(*item)
+                            && !prop_bool(scope, sh, "disabled") {
                                 let _ = active_set.add(scope, sh.into());
                             }
-                        }
                     }
                     if !new_host_lines.is_empty() {
                         for tok_v in new_host_tokens {
@@ -1143,11 +1133,10 @@ webidl_cb!(pub(crate) fn cb_adopted_set(scope, global, args, mut rv) {
             if !touches_host_rules {
                 if let Some(active_set) = prop_set(scope, state, "activeShadowSheets") {
                     for item in &items {
-                        if let Some(sh) = as_obj(*item) {
-                            if !prop_bool(scope, sh, "disabled") {
+                        if let Some(sh) = as_obj(*item)
+                            && !prop_bool(scope, sh, "disabled") {
                                 let _ = active_set.add(scope, sh.into());
                             }
-                        }
                     }
                 }
                 rv.set(list);
@@ -1165,8 +1154,8 @@ webidl_cb!(pub(crate) fn cb_adopted_set(scope, global, args, mut rv) {
         return;
     }
 
-    if is_prefix && !items.is_empty() && prev_len == 0 {
-        if let Some(active_set) = prop_set(scope, state, "activeDocSheets") {
+    if is_prefix && !items.is_empty() && prev_len == 0
+        && let Some(active_set) = prop_set(scope, state, "activeDocSheets") {
             let mut all_known = true;
             for item in &items {
                 if let Some(sh) = as_obj(*item) {
@@ -1182,7 +1171,6 @@ webidl_cb!(pub(crate) fn cb_adopted_set(scope, global, args, mut rv) {
                 return;
             }
         }
-    }
     adopted_sync_global(scope, global, state);
     rv.set(list);
 });

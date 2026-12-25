@@ -8,7 +8,7 @@ use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::value_families::{build_iface, build_sub_iface, seal_iface};
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::{
-    alloc_patch_slot, make_native_fn, read_patch_slot, RawCb,
+    RawCb, alloc_patch_slot, make_native_fn, read_patch_slot,
 };
 use v8::{Local, PropertyAttribute};
 
@@ -473,16 +473,15 @@ fn install_rtc_satellites(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
         if let Some(p) = prop_obj(scope, global, name)
             .and_then(|c| get_prop(scope, c, "prototype"))
             .and_then(as_obj)
+            && !p.has_own_property(scope, tag_sym.into()).unwrap_or(false)
         {
-            if !p.has_own_property(scope, tag_sym.into()).unwrap_or(false) {
-                let nv = v8_str(scope, name);
-                let _ = p.define_own_property(
-                    scope,
-                    tag_sym.into(),
-                    nv.into(),
-                    PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
-                );
-            }
+            let nv = v8_str(scope, name);
+            let _ = p.define_own_property(
+                scope,
+                tag_sym.into(),
+                nv.into(),
+                PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
+            );
         }
     }
 }

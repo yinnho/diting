@@ -26,7 +26,7 @@ use super::v8_util::{
 };
 use crate::native::event;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_nav_ev_ctor, cb_nav_ev_prop_get, cb_iso_worlds_get, cb_iso_worlds_set,
@@ -229,12 +229,11 @@ webidl_cb!(fn cb_nav_ev_prop_get(scope, args, mut rv) {
     };
     let this = args.this();
     let sym = nav_ev_fields_priv(scope);
-    if let Some(fields) = this.get_private(scope, sym).and_then(as_obj) {
-        if let Some(val) = get_prop(scope, fields, prop) {
+    if let Some(fields) = this.get_private(scope, sym).and_then(as_obj)
+        && let Some(val) = get_prop(scope, fields, prop) {
             rv.set(val);
             return;
         }
-    }
     throw_type_error(scope, "Illegal invocation");
 });
 
@@ -564,16 +563,16 @@ fn find_proto_desc<'s>(
     for _ in 0..16 {
         let pv = cur?;
         let po = as_obj(pv)?;
-        if let Some(cp) = clean_protos {
-            if let Some(cmap) = wm_get(scope, ms, cp, po.into()).and_then(as_obj) {
-                if has_own(scope, cmap, prop) {
-                    if let Some(d) = cmap.get(scope, prop).and_then(as_obj) {
-                        return Some(d);
-                    }
-                }
-                cur = po.get_prototype(scope);
-                continue;
+        if let Some(cp) = clean_protos
+            && let Some(cmap) = wm_get(scope, ms, cp, po.into()).and_then(as_obj)
+        {
+            if has_own(scope, cmap, prop)
+                && let Some(d) = cmap.get(scope, prop).and_then(as_obj)
+            {
+                return Some(d);
             }
+            cur = po.get_prototype(scope);
+            continue;
         }
         if let Some(d) = get_own_desc_val(scope, ms, po, prop) {
             return Some(d);
@@ -618,12 +617,11 @@ fn unwrap_val<'s>(
     ms: Local<'_, v8::Array>,
     val: Local<'s, v8::Value>,
 ) -> Local<'s, v8::Value> {
-    if val.is_object() {
-        if let Some(um) = idx_obj(scope, ms, MS_UNWRAP_MAP) {
-            if let Some(real) = wm_get(scope, ms, um, val).filter(|v| !v.is_undefined()) {
-                return real;
-            }
-        }
+    if val.is_object()
+        && let Some(um) = idx_obj(scope, ms, MS_UNWRAP_MAP)
+        && let Some(real) = wm_get(scope, ms, um, val).filter(|v| !v.is_undefined())
+    {
+        return real;
     }
     val
 }
@@ -651,10 +649,10 @@ fn record_wrapper(
     if let Some(um) = idx_obj(scope, ms, MS_UNWRAP_MAP) {
         wm_set(scope, ms, um, wrapper, real_obj.into());
     }
-    if let Some(wobj) = as_obj(wrapper) {
-        if !wobj.is_proxy() {
-            super::dispatch::mark_membrane_object_backing(scope, wobj, real_obj);
-        }
+    if let Some(wobj) = as_obj(wrapper)
+        && !wobj.is_proxy()
+    {
+        super::dispatch::mark_membrane_object_backing(scope, wobj, real_obj);
     }
 }
 
@@ -809,11 +807,10 @@ webidl_cb!(fn cb_entry_prop_get(scope, args, mut rv) -> Option<()> {
         }
         return None;
     }
-    if let Some(pk) = ctx.get_index(scope, 2) {
-        if let Some(v) = real_entry.get(scope, pk) {
+    if let Some(pk) = ctx.get_index(scope, 2)
+        && let Some(v) = real_entry.get(scope, pk) {
             rv.set(v);
         }
-    }
 });
 
 fn wrap_entry<'s>(
@@ -946,9 +943,9 @@ webidl_cb!(fn cb_backing_proxy_set(scope, global, args, mut rv) {
     let id = args.get(1);
     let iso_proxy_val = args.get(2);
     let _ = t.set(scope, id, iso_proxy_val);
-    if dom::is_wrappable_obj(scope, iso_proxy_val) {
-        if let Some(iso_proxy) = as_obj(iso_proxy_val) {
-            if let Some(w) = get_world(scope, ms, id) {
+    if dom::is_wrappable_obj(scope, iso_proxy_val)
+        && let Some(iso_proxy) = as_obj(iso_proxy_val)
+            && let Some(w) = get_world(scope, ms, id) {
                 // Capture per-frame host window from `protoProxy`'s target bag
                 // so child iframe isolated worlds wrap their OWN document,
                 // history, and navigation rather than the top frame's.
@@ -979,8 +976,6 @@ webidl_cb!(fn cb_backing_proxy_set(scope, global, args, mut rv) {
                 }
                 dom::install_world_win_methods_and_ctors(scope, global, ms, w, iso_proxy);
             }
-        }
-    }
     rv.set_bool(true);
 });
 
@@ -1143,17 +1138,17 @@ fn clean_win_obj<'s>(
     clean_win: Option<Local<'_, v8::Object>>,
     name: &str,
 ) -> Option<Local<'s, v8::Object>> {
-    if let Some(cw) = clean_win {
-        if let Some(desc) = prop_obj(scope, cw, name) {
-            if let Some(getter) = prop_fn(scope, desc, "get") {
-                v8::tc_scope!(let tc, scope);
-                if let Some(obj) = getter.call(tc, global.into(), &[]).and_then(as_obj) {
-                    return Some(obj);
-                }
-            }
-            if let Some(obj) = prop_obj(scope, desc, "value") {
+    if let Some(cw) = clean_win
+        && let Some(desc) = prop_obj(scope, cw, name)
+    {
+        if let Some(getter) = prop_fn(scope, desc, "get") {
+            v8::tc_scope!(let tc, scope);
+            if let Some(obj) = getter.call(tc, global.into(), &[]).and_then(as_obj) {
                 return Some(obj);
             }
+        }
+        if let Some(obj) = prop_obj(scope, desc, "value") {
+            return Some(obj);
         }
     }
     None
@@ -1386,12 +1381,11 @@ webidl_cb!(fn cb_iso_worlds_get(scope, global, _, mut rv) {
         return;
     }
     let sym = priv_sym(scope, "diting#iso_worlds_proxy");
-    if let Some(existing) = global.get_private(scope, sym) {
-        if !existing.is_undefined() {
+    if let Some(existing) = global.get_private(scope, sym)
+        && !existing.is_undefined() {
             rv.set(existing);
             return;
         }
-    }
     v8::tc_scope!(let tc, scope);
     let proxy = init_membrane(tc, global);
     if tc.has_caught() && tc.can_continue() {
@@ -1428,13 +1422,12 @@ webidl_cb!(pub(crate) fn cb_cdp_wrap_for_iso_world(scope, global, args, mut rv) 
             let _ = init_membrane(scope, global);
             global.get_private(scope, ms_sym).and_then(as_arr)
         });
-    if let Some(ms) = ms {
-        if let Some(w) = get_world(scope, ms, world_id) {
+    if let Some(ms) = ms
+        && let Some(w) = get_world(scope, ms, world_id) {
             let wrapped = dom::maybe_wrap_dom_value(scope, global, ms, w, val);
             rv.set(wrapped);
             return;
         }
-    }
     rv.set(val);
 });
 

@@ -1,14 +1,14 @@
 //! `DOM.setNodeStackTracesEnabled`, `DOM.getNodeStackTraces`, and helper JS
 //! for DOM search & ancestor-path publication.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::params::{boolean, integer, optional_integer};
 use super::runtime::{
-    dom_preamble, engine_failure, eval_dom_with_helper, side_value, value_of, words, VERDICT,
+    VERDICT, dom_preamble, engine_failure, eval_dom_with_helper, side_value, value_of, words,
 };
-use super::{local_of, ok, page_of, session_msg, side_frames, Failure, Out, SharedHub};
-use crate::session::{send_command, SessionCommand};
+use super::{Failure, Out, SharedHub, local_of, ok, page_of, session_msg, side_frames};
+use crate::session::{SessionCommand, send_command};
 
 pub(super) fn handles(method: &str) -> bool {
     matches!(

@@ -520,17 +520,62 @@ async fn a_result_is_shaped_as_chrome_shapes_it() {
         ("Object.create(Math)", "", "Math", "Math"),
         ("({[Symbol.toStringTag]: 'Map'})", "", "Map", "Map"),
         ("new Map([[1, 2]])", "map", "Map", "Map(1)"),
-        ("new (class M9 extends Map {})([[1, 2]])", "map", "M9", "M9(1)"),
-        ("new (class extends Map {})([[1, 2]])", "map", "Map", "Map(1)"),
-        ("new (class extends Uint8Array {})(2)", "typedarray", "Uint8Array", "Uint8Array(2)"),
-        ("new Set([1]).values()", "iterator", "SetIterator", "SetIterator"),
+        (
+            "new (class M9 extends Map {})([[1, 2]])",
+            "map",
+            "M9",
+            "M9(1)",
+        ),
+        (
+            "new (class extends Map {})([[1, 2]])",
+            "map",
+            "Map",
+            "Map(1)",
+        ),
+        (
+            "new (class extends Uint8Array {})(2)",
+            "typedarray",
+            "Uint8Array",
+            "Uint8Array(2)",
+        ),
+        (
+            "new Set([1]).values()",
+            "iterator",
+            "SetIterator",
+            "SetIterator",
+        ),
         ("new Map().keys()", "iterator", "MapIterator", "MapIterator"),
-        ("[][Symbol.iterator]()", "", "Array Iterator", "Array Iterator"),
-        ("'ab'[Symbol.iterator]()", "", "StringIterator", "StringIterator"),
-        ("'ab'.matchAll(/b/g)", "", "RegExpStringIterator", "RegExpStringIterator"),
+        (
+            "[][Symbol.iterator]()",
+            "",
+            "Array Iterator",
+            "Array Iterator",
+        ),
+        (
+            "'ab'[Symbol.iterator]()",
+            "",
+            "StringIterator",
+            "StringIterator",
+        ),
+        (
+            "'ab'.matchAll(/b/g)",
+            "",
+            "RegExpStringIterator",
+            "RegExpStringIterator",
+        ),
         ("(function*(){})()", "generator", "Generator", "Generator"),
-        ("(async function*(){})()", "generator", "AsyncGenerator", "AsyncGenerator"),
-        ("document.createAttribute('data-x')", "node", "Attr", "data-x"),
+        (
+            "(async function*(){})()",
+            "generator",
+            "AsyncGenerator",
+            "AsyncGenerator",
+        ),
+        (
+            "document.createAttribute('data-x')",
+            "node",
+            "Attr",
+            "data-x",
+        ),
         (
             "Object.defineProperty({}, 'constructor', {get(){ throw new Error('x') }})",
             "",
@@ -539,22 +584,67 @@ async fn a_result_is_shaped_as_chrome_shapes_it() {
         ),
         ("new Error('x')", "error", "Error", "Error: x"),
         ("new TypeError('x')", "error", "TypeError", "TypeError: x"),
-        ("new (class E9 extends Error {})('x')", "error", "E9", "E9: x"),
-        ("new (class extends Error {})('x')", "error", "Error", "Error: x"),
-        ("new DOMException('nope')", "error", "DOMException", "DOMException: nope"),
+        (
+            "new (class E9 extends Error {})('x')",
+            "error",
+            "E9",
+            "E9: x",
+        ),
+        (
+            "new (class extends Error {})('x')",
+            "error",
+            "Error",
+            "Error: x",
+        ),
+        (
+            "new DOMException('nope')",
+            "error",
+            "DOMException",
+            "DOMException: nope",
+        ),
         (
             "new DOMException('nope', 'AbortError')",
             "error",
             "DOMException",
             "AbortError: nope",
         ),
-        ("var e = new Error('m'); e.name = 'Custom'; e", "error", "Error", "Custom: m"),
-        ("var e = new Error('m'); delete e.name; e", "error", "Error", "Error: m"),
-        ("var e = new Error('m'); e.name = ''; e", "error", "Error", "Error: m"),
-        ("var e = new Error('m'); e.name = 5; e", "error", "Error", "Error: m"),
-        ("var e = new TypeError('m'); e.name = 'Error'; e", "error", "TypeError", "TypeError: m"),
+        (
+            "var e = new Error('m'); e.name = 'Custom'; e",
+            "error",
+            "Error",
+            "Custom: m",
+        ),
+        (
+            "var e = new Error('m'); delete e.name; e",
+            "error",
+            "Error",
+            "Error: m",
+        ),
+        (
+            "var e = new Error('m'); e.name = ''; e",
+            "error",
+            "Error",
+            "Error: m",
+        ),
+        (
+            "var e = new Error('m'); e.name = 5; e",
+            "error",
+            "Error",
+            "Error: m",
+        ),
+        (
+            "var e = new TypeError('m'); e.name = 'Error'; e",
+            "error",
+            "TypeError",
+            "TypeError: m",
+        ),
         ("new Error()", "error", "Error", "Error"),
-        ("var e = new Error(); e.message = 5; e", "error", "Error", "Error"),
+        (
+            "var e = new Error(); e.message = 5; e",
+            "error",
+            "Error",
+            "Error",
+        ),
         (
             "var e = new Error(); Object.defineProperty(e, 'message', {get(){ throw new Error('boom') }}); e",
             "error",
@@ -981,10 +1071,12 @@ fn a_stack_keeps_the_pages_frames_and_leaves_the_engines_out() {
     );
     // The page's own `eval`, inside what the engine compiled, stays the page's.
     assert_eq!(
-        shown("Error: q\n\
+        shown(
+            "Error: q\n\
                at q2 (eval at <anonymous> (eval at <anonymous> (<eval-remote>:130:37)), <anonymous>:1:24)\n\
                at eval (eval at <anonymous> (<eval-remote>:130:37), <anonymous>:1:66)\n\
-               at eval (<anonymous>)"),
+               at eval (<anonymous>)"
+        ),
         ["q2 (<anonymous>:1:24)", "<anonymous>:1:66"]
     );
 }

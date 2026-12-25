@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use diting_dom::{DomReadView, EmbeddedDoc, NodeData, NodeId};
-use diting_html2md::{parse_srcset, resource_url_attributes, Dom, NodeKind};
+use diting_html2md::{Dom, NodeKind, parse_srcset, resource_url_attributes};
 use url::Url;
 
 #[derive(Default)]
@@ -481,19 +481,16 @@ impl Dom for LiveDom<'_> {
             if let Some(shadow_root) = self.view.shadow_root(node) {
                 return LiveChildren::Native(NativeChildIter::new(self.view, shadow_root));
             }
-            if let Some(n) = self.view.get(node) {
-                if let Some(el) = n.as_element() {
-                    if el.ns.as_str() == "http://www.w3.org/1999/xhtml"
-                        && el.local.as_str() == "slot"
-                    {
-                        if let Some(assigned) = self.assigned_children(node) {
-                            return LiveChildren::Projected(ProjectedChildIter {
-                                nodes: assigned,
-                                next: 0,
-                            });
-                        }
-                    }
-                }
+            if let Some(n) = self.view.get(node)
+                && let Some(el) = n.as_element()
+                && el.ns.as_str() == "http://www.w3.org/1999/xhtml"
+                && el.local.as_str() == "slot"
+                && let Some(assigned) = self.assigned_children(node)
+            {
+                return LiveChildren::Projected(ProjectedChildIter {
+                    nodes: assigned,
+                    next: 0,
+                });
             }
         }
         LiveChildren::Native(NativeChildIter::new(self.view, node))
@@ -503,18 +500,17 @@ impl Dom for LiveDom<'_> {
         let n = self.view.get(node)?;
         if let Some(el) = n.as_element() {
             let local = el.local.as_str();
-            if (name.eq_ignore_ascii_case("checked") && local.eq_ignore_ascii_case("input"))
-                || (name.eq_ignore_ascii_case("selected") && local.eq_ignore_ascii_case("option"))
+            if ((name.eq_ignore_ascii_case("checked") && local.eq_ignore_ascii_case("input"))
+                || (name.eq_ignore_ascii_case("selected") && local.eq_ignore_ascii_case("option")))
+                && let Some(checked) = n.live_checked()
             {
-                if let Some(checked) = n.live_checked() {
-                    return checked.then_some("");
-                }
+                return checked.then_some("");
             }
         }
-        if let Some(key) = static_url_attr_key(name) {
-            if let Some(resolved) = self.resolved_urls.get(&(node, key)) {
-                return Some(resolved.as_str());
-            }
+        if let Some(key) = static_url_attr_key(name)
+            && let Some(resolved) = self.resolved_urls.get(&(node, key))
+        {
+            return Some(resolved.as_str());
         }
         n.get_attribute(name)
     }

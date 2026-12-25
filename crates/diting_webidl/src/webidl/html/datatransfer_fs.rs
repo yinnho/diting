@@ -47,10 +47,10 @@ fn unwrap_proxy<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     obj: Local<'s, v8::Object>,
 ) -> Local<'s, v8::Object> {
-    if let Ok(p) = Local::<v8::Proxy>::try_from(obj) {
-        if let Some(t) = as_obj(p.get_target(scope)) {
-            return t;
-        }
+    if let Ok(p) = Local::<v8::Proxy>::try_from(obj)
+        && let Some(t) = as_obj(p.get_target(scope))
+    {
+        return t;
     }
     obj
 }
@@ -66,12 +66,11 @@ fn create_with_proto<'s>(
     iface_name: &str,
 ) -> Local<'s, v8::Object> {
     let obj = v8::Object::new(scope);
-    if let Some(ctor_v) = get_prop(scope, global, iface_name) {
-        if let Some(ctor_obj) = as_obj(ctor_v) {
-            if let Some(proto_v) = get_prop(scope, ctor_obj, "prototype") {
-                let _ = obj.set_prototype(scope, proto_v);
-            }
-        }
+    if let Some(ctor_v) = get_prop(scope, global, iface_name)
+        && let Some(ctor_obj) = as_obj(ctor_v)
+        && let Some(proto_v) = get_prop(scope, ctor_obj, "prototype")
+    {
+        let _ = obj.set_prototype(scope, proto_v);
     }
     obj
 }
@@ -91,14 +90,12 @@ fn to_webidl_ulong(scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Value>) ->
 }
 
 webidl_cb!(fn cb_invoke_callback_pair(scope, args) {
-    if let Some(pair) = as_arr(args.data()) {
-        if let (Some(f_v), Some(arg_v)) = (pair.get_index(scope, 0), pair.get_index(scope, 1)) {
-            if let Some(f) = as_fn(f_v) {
+    if let Some(pair) = as_arr(args.data())
+        && let (Some(f_v), Some(arg_v)) = (pair.get_index(scope, 0), pair.get_index(scope, 1))
+            && let Some(f) = as_fn(f_v) {
                 let u = v8::undefined(scope);
                 let _ = f.call(scope, u.into(), &[arg_v]);
             }
-        }
-    }
 });
 
 fn queue_callback_with_arg(
@@ -125,10 +122,10 @@ pub(crate) fn get_or_make_dt_item_face<'s>(
     dt: Local<'_, v8::Object>,
     backing: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Object> {
-    if let Some(existing) = get_prop(scope, backing, "_face") {
-        if let Some(obj) = as_obj(existing) {
-            return obj;
-        }
+    if let Some(existing) = get_prop(scope, backing, "_face")
+        && let Some(obj) = as_obj(existing)
+    {
+        return obj;
     }
     let face = create_with_proto(scope, global, "DataTransferItem");
     let k_dt = priv_key(scope, "diting#dti_dt");
@@ -155,11 +152,11 @@ fn dti_active_backing<'s>(
     let items = as_arr(items_v)?;
     let mut found = false;
     for i in 0..items.length() {
-        if let Some(it) = items.get_index(scope, i) {
-            if it.strict_equals(backing.into()) {
-                found = true;
-                break;
-            }
+        if let Some(it) = items.get_index(scope, i)
+            && it.strict_equals(backing.into())
+        {
+            found = true;
+            break;
         }
     }
     if !found {
@@ -169,42 +166,37 @@ fn dti_active_backing<'s>(
 }
 
 webidl_cb!(fn cb_dti_kind_get(scope, args, mut rv) {
-    if let Some((_, backing, _)) = dti_active_backing(scope, args.this()) {
-        if let Some(v) = get_prop(scope, backing, "kind") {
+    if let Some((_, backing, _)) = dti_active_backing(scope, args.this())
+        && let Some(v) = get_prop(scope, backing, "kind") {
             rv.set(v);
             return;
         }
-    }
     rv.set(v8_str(scope, "").into());
 });
 
 webidl_cb!(fn cb_dti_type_get(scope, args, mut rv) {
-    if let Some((_, backing, _)) = dti_active_backing(scope, args.this()) {
-        if let Some(v) = get_prop(scope, backing, "type") {
+    if let Some((_, backing, _)) = dti_active_backing(scope, args.this())
+        && let Some(v) = get_prop(scope, backing, "type") {
             rv.set(v);
             return;
         }
-    }
     rv.set(v8_str(scope, "").into());
 });
 
 webidl_cb!(fn cb_dti_get_as_file(scope, args, mut rv) {
-    if let Some((_, backing, mode)) = dti_active_backing(scope, args.this()) {
-        if mode != "protected" {
+    if let Some((_, backing, mode)) = dti_active_backing(scope, args.this())
+        && mode != "protected" {
             let is_file = get_prop(scope, backing, "kind")
                 .and_then(|v| v.to_string(scope))
                 .is_some_and(|s| s.to_rust_string_lossy(scope) == "file");
             let is_dir = prop_bool(scope, backing, "isDirectory");
-            if is_file && !is_dir {
-                if let Some(f) = get_prop(scope, backing, "file") {
-                    if !f.is_null_or_undefined() {
+            if is_file && !is_dir
+                && let Some(f) = get_prop(scope, backing, "file")
+                    && !f.is_null_or_undefined() {
                         rv.set(f);
                         return;
                     }
-                }
-            }
         }
-    }
     rv.set_null();
 });
 
@@ -213,8 +205,8 @@ webidl_cb!(fn cb_dti_get_as_string(scope, args) {
     if !cb_v.is_function() {
         return;
     }
-    if let Some((_, backing, mode)) = dti_active_backing(scope, args.this()) {
-        if mode != "protected" {
+    if let Some((_, backing, mode)) = dti_active_backing(scope, args.this())
+        && mode != "protected" {
             let is_str = get_prop(scope, backing, "kind")
                 .and_then(|v| v.to_string(scope))
                 .is_some_and(|s| s.to_rust_string_lossy(scope) == "string");
@@ -225,7 +217,6 @@ webidl_cb!(fn cb_dti_get_as_string(scope, args) {
                 queue_callback_with_arg(scope, global, cb_v, data_v);
             }
         }
-    }
 });
 
 webidl_cb!(fn cb_dti_webkit_get_as_entry(scope, global, args, mut rv) {
@@ -244,12 +235,11 @@ webidl_cb!(fn cb_dti_webkit_get_as_entry(scope, global, args, mut rv) {
         rv.set_null();
         return;
     }
-    if let Some(cached) = get_prop(scope, backing, "_entry") {
-        if cached.is_object() {
+    if let Some(cached) = get_prop(scope, backing, "_entry")
+        && cached.is_object() {
             rv.set(cached);
             return;
         }
-    }
     let is_dir = prop_bool(scope, backing, "isDirectory");
     let entry_opt = if is_dir {
         prop_obj(scope, backing, "dirSpec").map(|spec| materialize_dir_entry(scope, global, spec))
@@ -281,16 +271,13 @@ fn dtil_dt<'s>(
 }
 
 webidl_cb!(fn cb_dtil_length_get(scope, args, mut rv) {
-    if let Some(dt) = dtil_dt(scope, args.this()) {
-        if dt_mode(scope, dt) != "disabled" {
-            if let Some(items_v) = get_prop(scope, dt, "_dtItems") {
-                if let Some(items) = as_arr(items_v) {
+    if let Some(dt) = dtil_dt(scope, args.this())
+        && dt_mode(scope, dt) != "disabled"
+            && let Some(items_v) = get_prop(scope, dt, "_dtItems")
+                && let Some(items) = as_arr(items_v) {
                     rv.set_uint32(items.length());
                     return;
                 }
-            }
-        }
-    }
     rv.set_uint32(0);
 });
 
@@ -304,22 +291,16 @@ webidl_cb!(fn cb_dtil_item(scope, args, mut rv) -> Option<()> {
     }
     let idx = to_webidl_ulong(scope, args.get(0))?;
     let global = scope.get_current_context().global(scope);
-    if let Some(dt) = dtil_dt(scope, args.this()) {
-        if dt_mode(scope, dt) != "disabled" {
-            if let Some(items_v) = get_prop(scope, dt, "_dtItems") {
-                if let Some(items) = as_arr(items_v) {
-                    if idx < items.length() {
-                        if let Some(it_v) = items.get_index(scope, idx) {
-                            if let Some(it) = as_obj(it_v) {
+    if let Some(dt) = dtil_dt(scope, args.this())
+        && dt_mode(scope, dt) != "disabled"
+            && let Some(items_v) = get_prop(scope, dt, "_dtItems")
+                && let Some(items) = as_arr(items_v)
+                    && idx < items.length()
+                        && let Some(it_v) = items.get_index(scope, idx)
+                            && let Some(it) = as_obj(it_v) {
                                 rv.set(get_or_make_dt_item_face(scope, global, dt, it).into());
                                 return None;
                             }
-                        }
-                    }
-                }
-            }
-        }
-    }
     rv.set_null();
 });
 
@@ -384,8 +365,8 @@ webidl_cb!(fn cb_dtil_add(scope, args, mut rv) -> Option<()> {
         return None;
     }
     for i in 0..items.length() {
-        if let Some(existing_v) = items.get_index(scope, i) {
-            if let Some(existing) = as_obj(existing_v) {
+        if let Some(existing_v) = items.get_index(scope, i)
+            && let Some(existing) = as_obj(existing_v) {
                 let kind = prop_to_str(scope, existing, "kind").unwrap_or_default();
                 let ty = prop_to_str(scope, existing, "type").unwrap_or_default();
                 if kind == "string" && ty == norm_type {
@@ -397,7 +378,6 @@ webidl_cb!(fn cb_dtil_add(scope, args, mut rv) -> Option<()> {
                     return None;
                 }
             }
-        }
     }
     let it = v8::Object::new(scope);
     let k_str = v8_str(scope, "string");
@@ -423,15 +403,13 @@ webidl_cb!(fn cb_dtil_remove(scope, args) -> Option<()> {
     if dt_mode(scope, dt) != "readwrite" {
         return None;
     }
-    if let Some(items_v) = get_prop(scope, dt, "_dtItems") {
-        if let Some(items) = as_arr(items_v) {
-            if idx < items.length() {
+    if let Some(items_v) = get_prop(scope, dt, "_dtItems")
+        && let Some(items) = as_arr(items_v)
+            && idx < items.length() {
                 let i_v = v8::Integer::new_from_unsigned(scope, idx);
                 let one = v8::Integer::new(scope, 1);
                 let _ = call_method(scope, items.into(), "splice", &[i_v.into(), one.into()]);
             }
-        }
-    }
 });
 
 webidl_cb!(fn cb_dtil_clear(scope, args) -> Option<()> {
@@ -439,11 +417,10 @@ webidl_cb!(fn cb_dtil_clear(scope, args) -> Option<()> {
     if dt_mode(scope, dt) != "readwrite" {
         return None;
     }
-    if let Some(items_v) = get_prop(scope, dt, "_dtItems") {
-        if let Some(items) = as_obj(items_v) {
+    if let Some(items_v) = get_prop(scope, dt, "_dtItems")
+        && let Some(items) = as_obj(items_v) {
             set_prop_i32(scope, items, "length", 0);
         }
-    }
 });
 
 fn dtil_item_at<'s>(
@@ -502,9 +479,9 @@ webidl_cb!(fn cb_dtil_proxy_gopd(scope, args, mut rv) -> Option<()> {
         }
     }
     let global = scope.get_current_context().global(scope);
-    if let Some(reflect_v) = get_prop(scope, global, "Reflect") {
-        if let Some(reflect) = as_obj(reflect_v) {
-            if let Some(d) = call_method(
+    if let Some(reflect_v) = get_prop(scope, global, "Reflect")
+        && let Some(reflect) = as_obj(reflect_v)
+            && let Some(d) = call_method(
                 scope,
                 reflect,
                 "getOwnPropertyDescriptor",
@@ -513,8 +490,6 @@ webidl_cb!(fn cb_dtil_proxy_gopd(scope, args, mut rv) -> Option<()> {
                 rv.set(d);
                 return None;
             }
-        }
-    }
     rv.set_undefined();
 });
 
@@ -587,33 +562,33 @@ fn materialize_dir_entry<'s>(
         .unwrap_or_else(|| format!("/{name}"));
 
     let children_arr = v8::Array::new(scope, 0);
-    if let Some(raw_children) = get_prop(scope, spec, "children") {
-        if let Some(arr) = as_arr(raw_children) {
-            let mut out_idx = 0u32;
-            for i in 0..arr.length() {
-                let Some(child_v) = arr.get_index(scope, i) else {
-                    continue;
-                };
-                let Some(child_spec) = as_obj(child_v) else {
-                    continue;
-                };
-                let is_dir = prop_bool(scope, child_spec, "isDirectory");
-                let child_entry = if is_dir {
-                    materialize_dir_entry(scope, global, child_spec)
-                } else {
-                    let cname = prop_to_str(scope, child_spec, "name").unwrap_or_default();
-                    let cpath = get_prop(scope, child_spec, "fullPath")
-                        .filter(|v| !v.is_null_or_undefined())
-                        .and_then(|v| v.to_string(scope))
-                        .map(|s| s.to_rust_string_lossy(scope))
-                        .unwrap_or_else(|| format!("{full_path}/{cname}"));
-                    let file_obj = prop_obj(scope, child_spec, "file")
-                        .unwrap_or_else(|| make_file_from_spec(scope, global, child_spec, &cname));
-                    make_fs_file_entry(scope, global, &cname, &cpath, file_obj)
-                };
-                let _ = children_arr.set_index(scope, out_idx, child_entry.into());
-                out_idx += 1;
-            }
+    if let Some(raw_children) = get_prop(scope, spec, "children")
+        && let Some(arr) = as_arr(raw_children)
+    {
+        let mut out_idx = 0u32;
+        for i in 0..arr.length() {
+            let Some(child_v) = arr.get_index(scope, i) else {
+                continue;
+            };
+            let Some(child_spec) = as_obj(child_v) else {
+                continue;
+            };
+            let is_dir = prop_bool(scope, child_spec, "isDirectory");
+            let child_entry = if is_dir {
+                materialize_dir_entry(scope, global, child_spec)
+            } else {
+                let cname = prop_to_str(scope, child_spec, "name").unwrap_or_default();
+                let cpath = get_prop(scope, child_spec, "fullPath")
+                    .filter(|v| !v.is_null_or_undefined())
+                    .and_then(|v| v.to_string(scope))
+                    .map(|s| s.to_rust_string_lossy(scope))
+                    .unwrap_or_else(|| format!("{full_path}/{cname}"));
+                let file_obj = prop_obj(scope, child_spec, "file")
+                    .unwrap_or_else(|| make_file_from_spec(scope, global, child_spec, &cname));
+                make_fs_file_entry(scope, global, &cname, &cpath, file_obj)
+            };
+            let _ = children_arr.set_index(scope, out_idx, child_entry.into());
+            out_idx += 1;
         }
     }
 
@@ -657,11 +632,10 @@ fn make_file_from_spec<'s>(
     if let Some(lm) = get_prop(scope, spec, "lastModified").filter(|v| !v.is_null_or_undefined()) {
         set_prop(scope, opts, "lastModified", lm);
     }
-    if let Some(file_ctor) = prop_fn(scope, global, "File") {
-        if let Some(f) = file_ctor.new_instance(scope, &[parts.into(), name_v.into(), opts.into()])
-        {
-            return f;
-        }
+    if let Some(file_ctor) = prop_fn(scope, global, "File")
+        && let Some(f) = file_ctor.new_instance(scope, &[parts.into(), name_v.into(), opts.into()])
+    {
+        return f;
     }
     v8::Object::new(scope)
 }
@@ -732,8 +706,8 @@ webidl_cb!(fn cb_fsdr_read_entries(scope, args) {
         .unwrap_or(0);
     let batch = v8::Array::new(scope, 0);
     let mut new_offset = offset;
-    if let Some(entries_v) = this.get_private(scope, k_entries) {
-        if let Some(entries) = as_arr(entries_v) {
+    if let Some(entries_v) = this.get_private(scope, k_entries)
+        && let Some(entries) = as_arr(entries_v) {
             let total = entries.length();
             let end = (offset.saturating_add(100)).min(total);
             for (out_i, src_i) in (offset..end).enumerate() {
@@ -743,7 +717,6 @@ webidl_cb!(fn cb_fsdr_read_entries(scope, args) {
             }
             new_offset = end;
         }
-    }
     let next_off = v8::Integer::new_from_unsigned(scope, new_offset);
     let _ = this.set_private(scope, k_offset, next_off.into());
     let global = scope.get_current_context().global(scope);
@@ -766,14 +739,13 @@ fn install_fs_iface<'s>(
         None,
     )?;
     let proto = prop_obj(scope, ctor.into(), "prototype")?;
-    if let Some(pname) = parent {
-        if let Some(pctor_v) = get_prop(scope, global, pname) {
-            if let Some(pctor_obj) = as_obj(pctor_v) {
-                let _ = ctor.set_prototype(scope, pctor_v);
-                if let Some(pproto) = get_prop(scope, pctor_obj, "prototype") {
-                    let _ = proto.set_prototype(scope, pproto);
-                }
-            }
+    if let Some(pname) = parent
+        && let Some(pctor_v) = get_prop(scope, global, pname)
+        && let Some(pctor_obj) = as_obj(pctor_v)
+    {
+        let _ = ctor.set_prototype(scope, pctor_v);
+        if let Some(pproto) = get_prop(scope, pctor_obj, "prototype") {
+            let _ = proto.set_prototype(scope, pproto);
         }
     }
     define_to_string_tag_getter(scope, global, proto, name);
@@ -822,71 +794,70 @@ pub fn install_datatransfer_fs(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     }
 
     // 3. Install FileSystemEntry hierarchy
-    if !prop_bool(scope, global, "FileSystemEntry") {
-        if let Some(fse_proto) = install_fs_iface(scope, global, "FileSystemEntry", None) {
-            def_named_accessor(scope, fse_proto, "isFile", Some(cb_fse_is_file_get), None);
-            def_named_accessor(
-                scope,
-                fse_proto,
-                "isDirectory",
-                Some(cb_fse_is_dir_get),
-                None,
-            );
-            def_named_accessor(scope, fse_proto, "name", Some(cb_fse_name_get), None);
-            def_named_accessor(
-                scope,
-                fse_proto,
-                "fullPath",
-                Some(cb_fse_full_path_get),
-                None,
-            );
-            def_named_accessor(
-                scope,
-                fse_proto,
-                "filesystem",
-                Some(cb_fse_filesystem_get),
-                None,
-            );
-        }
+    if !prop_bool(scope, global, "FileSystemEntry")
+        && let Some(fse_proto) = install_fs_iface(scope, global, "FileSystemEntry", None)
+    {
+        def_named_accessor(scope, fse_proto, "isFile", Some(cb_fse_is_file_get), None);
+        def_named_accessor(
+            scope,
+            fse_proto,
+            "isDirectory",
+            Some(cb_fse_is_dir_get),
+            None,
+        );
+        def_named_accessor(scope, fse_proto, "name", Some(cb_fse_name_get), None);
+        def_named_accessor(
+            scope,
+            fse_proto,
+            "fullPath",
+            Some(cb_fse_full_path_get),
+            None,
+        );
+        def_named_accessor(
+            scope,
+            fse_proto,
+            "filesystem",
+            Some(cb_fse_filesystem_get),
+            None,
+        );
     }
-    if !prop_bool(scope, global, "FileSystemFileEntry") {
-        if let Some(fsfe_proto) = install_fs_iface(
+    if !prop_bool(scope, global, "FileSystemFileEntry")
+        && let Some(fsfe_proto) = install_fs_iface(
             scope,
             global,
             "FileSystemFileEntry",
             Some("FileSystemEntry"),
-        ) {
-            define_method_on(scope, fsfe_proto, "file", cb_fsfe_file, 1, None);
-        }
+        )
+    {
+        define_method_on(scope, fsfe_proto, "file", cb_fsfe_file, 1, None);
     }
-    if !prop_bool(scope, global, "FileSystemDirectoryEntry") {
-        if let Some(fsde_proto) = install_fs_iface(
+    if !prop_bool(scope, global, "FileSystemDirectoryEntry")
+        && let Some(fsde_proto) = install_fs_iface(
             scope,
             global,
             "FileSystemDirectoryEntry",
             Some("FileSystemEntry"),
-        ) {
-            define_method_on(
-                scope,
-                fsde_proto,
-                "createReader",
-                cb_fsde_create_reader,
-                0,
-                None,
-            );
-        }
+        )
+    {
+        define_method_on(
+            scope,
+            fsde_proto,
+            "createReader",
+            cb_fsde_create_reader,
+            0,
+            None,
+        );
     }
-    if !prop_bool(scope, global, "FileSystemDirectoryReader") {
-        if let Some(fsdr_proto) = install_fs_iface(scope, global, "FileSystemDirectoryReader", None)
-        {
-            define_method_on(
-                scope,
-                fsdr_proto,
-                "readEntries",
-                cb_fsdr_read_entries,
-                1,
-                None,
-            );
-        }
+    if !prop_bool(scope, global, "FileSystemDirectoryReader")
+        && let Some(fsdr_proto) = install_fs_iface(scope, global, "FileSystemDirectoryReader", None)
+    {
+        define_method_on(
+            scope,
+            fsdr_proto,
+            "readEntries",
+            cb_fsdr_read_entries,
+            1,
+            None,
+        );
     }
 }

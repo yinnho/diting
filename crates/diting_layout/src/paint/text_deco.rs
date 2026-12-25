@@ -7,12 +7,12 @@ use diting_css::{TextDecorations, WhiteSpace};
 
 use super::canvas::Canvas;
 use super::geom::gradient_stop_color;
+use crate::FontBook;
 use crate::paint_items::TextGradient;
 use crate::text::{
-    baseline_offset, greedy_wrap, last_line_offset, tokens_of, truncate_tokens, HanSlot,
-    ScaledMetrics, TextRaster, Token,
+    HanSlot, ScaledMetrics, TextRaster, Token, baseline_offset, greedy_wrap, last_line_offset,
+    tokens_of, truncate_tokens,
 };
-use crate::FontBook;
 
 /// background-clip: text fill (gradient-text batch): rewrite an
 /// opaque-white text raster in place into the gradient — each covered

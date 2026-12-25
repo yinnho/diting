@@ -8,18 +8,19 @@ pub(crate) mod crypto_modern;
 
 use super::crypto_asym::install_crypto_key_and_hooks;
 use super::crypto_cipher_kdf::{
-    cb_sc_digest, cb_sc_export_key, cb_sc_import_key, ecdh_derive_bits, hash_block_size, is_kdf,
-    kdf_derive_bits, kdf_params, subtle_cipher, x25519_derive_bits, CipherInput, SyncOrAsync,
+    CipherInput, SyncOrAsync, cb_sc_digest, cb_sc_export_key, cb_sc_import_key, ecdh_derive_bits,
+    hash_block_size, is_kdf, kdf_derive_bits, kdf_params, subtle_cipher, x25519_derive_bits,
 };
 use super::crypto_kem::{
     cb_encap_key_cont, cb_sc_decapsulate_bits, cb_sc_decapsulate_key, cb_sc_encapsulate_bits,
     cb_sc_encapsulate_key, cb_sc_get_public_key, cb_secret_shared_err,
 };
 use super::crypto_keys::{
-    as_resolver, canon_algo_name, check_buf_arg_type, check_usage_strings, enforce_int_member,
-    is_crypto_key, key_material, known_algo_name, normalize_algo, normalize_for, normalize_hash,
-    read_usages_arg, require_base_key, require_buf_arg, require_crypto_key, require_format,
-    sc_dom_err, sc_reject, sc_type_err, to_bytes_vec, IMPORT_ALGS, ULONG, USHORT, WRAP_ALGS,
+    IMPORT_ALGS, ULONG, USHORT, WRAP_ALGS, as_resolver, canon_algo_name, check_buf_arg_type,
+    check_usage_strings, enforce_int_member, is_crypto_key, key_material, known_algo_name,
+    normalize_algo, normalize_for, normalize_hash, read_usages_arg, require_base_key,
+    require_buf_arg, require_crypto_key, require_format, sc_dom_err, sc_reject, sc_type_err,
+    to_bytes_vec,
 };
 use super::crypto_sign_gen::{
     cb_sc_decrypt, cb_sc_encrypt, cb_sc_generate_key, cb_sc_sign, cb_sc_verify,
@@ -29,7 +30,7 @@ use crate::webidl::core::v8_util::{
 };
 use crate::webidl::core::value_families::{build_iface, seal_iface};
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_sc_illegal_ctor, cb_sc_supports, cb_sc_derive_bits, cb_sc_derive_key, cb_sc_wrap_key,
@@ -998,8 +999,8 @@ webidl_cb!(fn cb_sc_supports(scope, args, mut rv) {
         rv.set_bool(false);
         return;
     };
-    if let Some(ok_list) = supports_list(&op) {
-        if ok_list.contains(&name.as_str()) {
+    if let Some(ok_list) = supports_list(&op)
+        && ok_list.contains(&name.as_str()) {
             if op == "wrapKey" && args.length() >= 3 && !args.get(2).is_undefined() {
                 let Some((wname, _)) = sup_parse_alg(scope, args.get(2)) else {
                     rv.set_bool(false);
@@ -1038,7 +1039,6 @@ webidl_cb!(fn cb_sc_supports(scope, args, mut rv) {
             rv.set_bool(true);
             return;
         }
-    }
     let Some(d) = dict_opt else {
         rv.set_bool(false);
         return;

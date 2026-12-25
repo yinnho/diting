@@ -52,27 +52,27 @@ impl Page {
             return false;
         };
         let mut effective_url = snap.url.clone();
-        if let Some(pending) = exclude_pending {
-            if effective_url == pending {
-                // `location.href = pending` wrote `__virtualUrl` optimistically;
-                // use the active JS history entry (e.g. a prior `pushState` URL)
-                // or retain `prev_doc_url` so the referrer reflects the departing
-                // document rather than the destination.
-                let from_hist = snap
-                    .history
-                    .as_ref()
-                    .and_then(|(arr, idx)| arr.get(*idx).and_then(|o| o.clone()))
-                    .filter(|u| prev_doc_url == pending || u != pending);
-                effective_url = from_hist.unwrap_or_else(|| prev_doc_url.clone());
-            }
+        if let Some(pending) = exclude_pending
+            && effective_url == pending
+        {
+            // `location.href = pending` wrote `__virtualUrl` optimistically;
+            // use the active JS history entry (e.g. a prior `pushState` URL)
+            // or retain `prev_doc_url` so the referrer reflects the departing
+            // document rather than the destination.
+            let from_hist = snap
+                .history
+                .as_ref()
+                .and_then(|(arr, idx)| arr.get(*idx).and_then(|o| o.clone()))
+                .filter(|u| prev_doc_url == pending || u != pending);
+            effective_url = from_hist.unwrap_or_else(|| prev_doc_url.clone());
         }
         let Ok(parsed) = Url::parse(&effective_url) else {
             return false;
         };
-        if let Some(current) = self.url.as_ref() {
-            if !same_virtual_origin(current, &parsed) {
-                return false;
-            }
+        if let Some(current) = self.url.as_ref()
+            && !same_virtual_origin(current, &parsed)
+        {
+            return false;
         }
         if let Some((arr, idx)) = snap.history {
             if self.history_reset_js_len == Some(arr.len()) && self.url.as_ref() == Some(&parsed) {
@@ -85,10 +85,10 @@ impl Page {
                 .map(|s_opt| {
                     let s = s_opt?;
                     let u = Url::parse(&s).ok()?;
-                    if let Some(cur) = current_url.as_ref() {
-                        if !same_virtual_origin(cur, &u) {
-                            return None;
-                        }
+                    if let Some(cur) = current_url.as_ref()
+                        && !same_virtual_origin(cur, &u)
+                    {
+                        return None;
                     }
                     Some(u.to_string())
                 })

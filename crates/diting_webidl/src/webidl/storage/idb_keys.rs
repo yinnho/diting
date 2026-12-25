@@ -6,7 +6,7 @@ use crate::webidl::core::v8_util::priv_get_arr;
 use v8::{Local, Name, PropertyAttribute};
 
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 use crate::webidl::media::audio_nodes::def_acc_on;
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -1059,21 +1059,19 @@ fn eval_strlist_view<'s>(
             }
         }
         2 => {
-            if let Some(s) = idb_get_obj(scope, WM_OS, owner) {
-                if !prop_bool(scope, s, "deleted") {
-                    if let Some(ixs) = prop_obj(scope, s, "srec")
-                        .and_then(|sr| get_prop(scope, sr, "indexes"))
-                        .and_then(as_map)
-                    {
-                        let arr = ixs.as_array(scope);
-                        let mut i = 0;
-                        while i < arr.length() {
-                            if let Some(k) = arr.get_index(scope, i) {
-                                push_s(scope, k, &mut names);
-                            }
-                            i += 2;
-                        }
+            if let Some(s) = idb_get_obj(scope, WM_OS, owner)
+                && !prop_bool(scope, s, "deleted")
+                && let Some(ixs) = prop_obj(scope, s, "srec")
+                    .and_then(|sr| get_prop(scope, sr, "indexes"))
+                    .and_then(as_map)
+            {
+                let arr = ixs.as_array(scope);
+                let mut i = 0;
+                while i < arr.length() {
+                    if let Some(k) = arr.get_index(scope, i) {
+                        push_s(scope, k, &mut names);
                     }
+                    i += 2;
                 }
             }
         }

@@ -281,10 +281,10 @@ impl CustomProps {
         let mut cur = Some(top);
         while let Some(scope) = cur {
             for (k, v) in &scope.local {
-                if seen.insert(k.as_str()) {
-                    if let Some(val) = v.as_ref() {
-                        out.push((k, val));
-                    }
+                if seen.insert(k.as_str())
+                    && let Some(val) = v.as_ref()
+                {
+                    out.push((k, val));
                 }
             }
             cur = scope.parent.as_deref();
@@ -299,10 +299,10 @@ impl CustomProps {
             let mut cur = self.0.as_deref();
             while let Some(scope) = cur {
                 for (k, v) in &scope.local {
-                    if seen.insert(k.as_str()) {
-                        if let Some(val) = v.as_ref() {
-                            flat.insert(k.clone(), Some(val.clone()));
-                        }
+                    if seen.insert(k.as_str())
+                        && let Some(val) = v.as_ref()
+                    {
+                        flat.insert(k.clone(), Some(val.clone()));
                     }
                 }
                 cur = scope.parent.as_deref();

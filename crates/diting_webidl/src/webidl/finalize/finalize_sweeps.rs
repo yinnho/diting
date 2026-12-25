@@ -5,7 +5,7 @@
 //! carries only Smi indices (into `globalThis.__diting_patch_slots`) or primitives.
 
 use super::finalize_core::{get_own_desc, get_proto, is_configurable, obj_helpers, own_prop_names};
-use super::finalize_window::{define_accessor, make_native_fn, RawCb};
+use super::finalize_window::{RawCb, define_accessor, make_native_fn};
 use super::html_all::{
     cb_all_item, cb_all_length_get, cb_all_named_item, cb_doc_all_get, cb_install_all,
 };
@@ -73,26 +73,26 @@ fn run_name_sweep(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
                 continue;
             }
             let kn: Local<Name> = v8::String::new(scope, &k).unwrap().into();
-            if let Some(d) = get_own_desc(scope, &h, obj, kn) {
-                if let Some(fv) = d.get(scope, k_val.into()).and_then(as_fn) {
-                    let cur = fv
-                        .get(scope, k_name.into())
-                        .and_then(as_str)
-                        .map(|s| s.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
-                    if cur.is_empty() {
-                        let nd = v8::Object::new(scope);
-                        nd.set(
-                            scope,
-                            k_val.into(),
-                            v8::String::new(scope, &k).unwrap().into(),
-                        );
-                        nd.set(scope, k_conf.into(), v_true);
-                        v8::tc_scope!(let tc, scope);
-                        let _ =
-                            h.def
-                                .call(tc, h.object.into(), &[fv.into(), k_name.into(), nd.into()]);
-                    }
+            if let Some(d) = get_own_desc(scope, &h, obj, kn)
+                && let Some(fv) = d.get(scope, k_val.into()).and_then(as_fn)
+            {
+                let cur = fv
+                    .get(scope, k_name.into())
+                    .and_then(as_str)
+                    .map(|s| s.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+                if cur.is_empty() {
+                    let nd = v8::Object::new(scope);
+                    nd.set(
+                        scope,
+                        k_val.into(),
+                        v8::String::new(scope, &k).unwrap().into(),
+                    );
+                    nd.set(scope, k_conf.into(), v_true);
+                    v8::tc_scope!(let tc, scope);
+                    let _ = h
+                        .def
+                        .call(tc, h.object.into(), &[fv.into(), k_name.into(), nd.into()]);
                 }
             }
         }
@@ -217,14 +217,14 @@ fn build_frame_snapshots(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Obj
             continue;
         }
         let kn: Local<Name> = k_str.into();
-        if let Some(d) = get_own_desc(scope, &h, global, kn) {
-            if d.has_own_property(scope, k_val.into()).unwrap_or(false) {
-                let pair = v8::Array::new(scope, 2);
-                pair.set_index(scope, 0, k_str.into());
-                pair.set_index(scope, 1, d.into());
-                fg.set_index(scope, fg_i, pair.into());
-                fg_i += 1;
-            }
+        if let Some(d) = get_own_desc(scope, &h, global, kn)
+            && d.has_own_property(scope, k_val.into()).unwrap_or(false)
+        {
+            let pair = v8::Array::new(scope, 2);
+            pair.set_index(scope, 0, k_str.into());
+            pair.set_index(scope, 1, d.into());
+            fg.set_index(scope, fg_i, pair.into());
+            fg_i += 1;
         }
     }
     priv_set(scope, global, b"diting#g:frame_globals", fg.into());
@@ -377,24 +377,21 @@ webidl_cb!(fn cb_win_doc_get(scope, _args, mut rv) -> Option<()> {
         }
     }
     if let Some(cached) = crate::webidl::dom::dom_wrap_sel::cached_main_document(scope, global) {
-        if let Some(doc_obj) = as_obj(cached) {
-            if crate::layout_host::with_layout_host_ref(scope, |_| ()).is_some() {
+        if let Some(doc_obj) = as_obj(cached)
+            && crate::layout_host::with_layout_host_ref(scope, |_| ()).is_some() {
                 crate::dom_wrapper::store_cached_main_doc(scope, doc_obj);
             }
-        }
         rv.set(cached);
         return None;
     }
-    if let Some(orig) = priv_get_fn(scope, global, PRIV_WIN_ORIG_DOC_GET) {
-        if let Some(res) = orig.call(scope, global.into(), &[]) {
-            if let Some(doc_obj) = as_obj(res) {
-                if crate::layout_host::with_layout_host_ref(scope, |_| ()).is_some() {
+    if let Some(orig) = priv_get_fn(scope, global, PRIV_WIN_ORIG_DOC_GET)
+        && let Some(res) = orig.call(scope, global.into(), &[]) {
+            if let Some(doc_obj) = as_obj(res)
+                && crate::layout_host::with_layout_host_ref(scope, |_| ()).is_some() {
                     crate::dom_wrapper::store_cached_main_doc(scope, doc_obj);
                 }
-            }
             rv.set(res);
         }
-    }
 });
 
 /// Replaces `interface_sweep.js`: XHRUpload chain fixup, native marking, non-enumerable
@@ -632,22 +629,22 @@ pub fn apply_interface_sweep(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     // whenever no frame/worker override is active.
     let doc_k_str = istr(scope, b"document");
     let doc_kn: Local<Name> = doc_k_str.into();
-    if let Some(ddoc) = get_own_desc(scope, &h, global, doc_kn) {
-        if let Some(orig_doc_get) = ddoc.get(scope, k_get.into()).and_then(as_fn) {
-            let v_undef: Local<v8::Value> = v8::undefined(scope).into();
-            let pk = win_slot_doc_priv_key(scope);
-            let _ = slot.set_private(scope, pk, v_undef);
-            let sg = make_native_fn(scope, cb_win_slot_doc_get, "get document", 0, None);
-            let ss = make_native_fn(scope, cb_win_slot_doc_set, "set document", 1, None);
-            define_accessor(scope, &h, slot, doc_kn, sg, ss, true, true);
-            priv_set(scope, global, PRIV_WIN_ORIG_DOC_GET, orig_doc_get.into());
-            if let Some(dg) = make_native_fn(scope, cb_win_doc_get, "get document", 0, None) {
-                let en = ddoc
-                    .get(scope, k_enum.into())
-                    .map(|v| v.boolean_value(scope))
-                    .unwrap_or(false);
-                define_accessor(scope, &h, global, doc_kn, Some(dg), None, en, true);
-            }
+    if let Some(ddoc) = get_own_desc(scope, &h, global, doc_kn)
+        && let Some(orig_doc_get) = ddoc.get(scope, k_get.into()).and_then(as_fn)
+    {
+        let v_undef: Local<v8::Value> = v8::undefined(scope).into();
+        let pk = win_slot_doc_priv_key(scope);
+        let _ = slot.set_private(scope, pk, v_undef);
+        let sg = make_native_fn(scope, cb_win_slot_doc_get, "get document", 0, None);
+        let ss = make_native_fn(scope, cb_win_slot_doc_set, "set document", 1, None);
+        define_accessor(scope, &h, slot, doc_kn, sg, ss, true, true);
+        priv_set(scope, global, PRIV_WIN_ORIG_DOC_GET, orig_doc_get.into());
+        if let Some(dg) = make_native_fn(scope, cb_win_doc_get, "get document", 0, None) {
+            let en = ddoc
+                .get(scope, k_enum.into())
+                .map(|v| v.boolean_value(scope))
+                .unwrap_or(false);
+            define_accessor(scope, &h, global, doc_kn, Some(dg), None, en, true);
         }
     }
 
@@ -655,21 +652,20 @@ pub fn apply_interface_sweep(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
     let wrtc_kn: Local<Name> = v8::String::new(scope, "webkitRTCPeerConnection")
         .unwrap()
         .into();
-    if let Some(wd) = get_own_desc(scope, &h, global, wrtc_kn) {
-        if wd
+    if let Some(wd) = get_own_desc(scope, &h, global, wrtc_kn)
+        && wd
             .get(scope, k_enum.into())
             .map(|v| v.boolean_value(scope))
             .unwrap_or(false)
-        {
-            let nd = v8::Object::new(scope);
-            nd.set(scope, k_enum.into(), v_false);
-            v8::tc_scope!(let tc, scope);
-            let _ = h.def.call(
-                tc,
-                h.object.into(),
-                &[global.into(), wrtc_kn.into(), nd.into()],
-            );
-        }
+    {
+        let nd = v8::Object::new(scope);
+        nd.set(scope, k_enum.into(), v_false);
+        v8::tc_scope!(let tc, scope);
+        let _ = h.def.call(
+            tc,
+            h.object.into(),
+            &[global.into(), wrtc_kn.into(), nd.into()],
+        );
     }
     set_istr(scope, global, b"__ditingWinSlot", slot.into());
 

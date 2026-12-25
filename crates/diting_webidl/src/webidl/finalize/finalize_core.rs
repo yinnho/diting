@@ -144,10 +144,10 @@ pub(crate) fn own_prop_names(
     let len = arr.length();
     let mut out = Vec::with_capacity(len as usize);
     for i in 0..len {
-        if let Some(v) = arr.get_index(scope, i) {
-            if let Ok(s) = Local::<v8::String>::try_from(v) {
-                out.push(s.to_rust_string_lossy(scope));
-            }
+        if let Some(v) = arr.get_index(scope, i)
+            && let Ok(s) = Local::<v8::String>::try_from(v)
+        {
+            out.push(s.to_rust_string_lossy(scope));
         }
     }
     out
@@ -270,10 +270,10 @@ pub fn apply_sym_fix(
         };
         if spec.remove_to_string_tag {
             let tk: Local<Name> = tag_sym.into();
-            if let Some(d) = get_own_desc(scope, &h, proto, tk) {
-                if is_configurable(scope, d) {
-                    let _ = proto.delete(scope, tk.into());
-                }
+            if let Some(d) = get_own_desc(scope, &h, proto, tk)
+                && is_configurable(scope, d)
+            {
+                let _ = proto.delete(scope, tk.into());
             }
         }
         for add in spec.add {
@@ -330,10 +330,10 @@ pub fn apply_sym_fix(
                 let needs_reorder = if let Some(arr) = cur_syms {
                     let mut filtered = Vec::new();
                     for i in 0..arr.length() {
-                        if let Some(sv) = arr.get_index(scope, i) {
-                            if have.iter().any(|&hk| sv.strict_equals(hk.into())) {
-                                filtered.push(sv);
-                            }
+                        if let Some(sv) = arr.get_index(scope, i)
+                            && have.iter().any(|&hk| sv.strict_equals(hk.into()))
+                        {
+                            filtered.push(sv);
                         }
                     }
                     filtered.len() == have.len()
@@ -346,16 +346,16 @@ pub fn apply_sym_fix(
                 };
                 if needs_reorder {
                     for &k in &have {
-                        if let Some(d) = get_own_desc(scope, &h, proto, k) {
-                            if is_configurable(scope, d) {
-                                v8::tc_scope!(let tc, scope);
-                                let _ = proto.delete(tc, k.into());
-                                let _ = h.def.call(
-                                    tc,
-                                    h.object.into(),
-                                    &[proto.into(), k.into(), d.into()],
-                                );
-                            }
+                        if let Some(d) = get_own_desc(scope, &h, proto, k)
+                            && is_configurable(scope, d)
+                        {
+                            v8::tc_scope!(let tc, scope);
+                            let _ = proto.delete(tc, k.into());
+                            let _ = h.def.call(
+                                tc,
+                                h.object.into(),
+                                &[proto.into(), k.into(), d.into()],
+                            );
                         }
                     }
                 }
@@ -395,14 +395,14 @@ fn reorder_own_keys(
     }
     for k_str in seq {
         let k: Local<Name> = v8::String::new(scope, k_str).unwrap().into();
-        if let Some(d) = get_own_desc(scope, h, obj, k) {
-            if is_configurable(scope, d) {
-                v8::tc_scope!(let tc, scope);
-                let _ = obj.delete(tc, k.into());
-                let _ = h
-                    .def
-                    .call(tc, h.object.into(), &[obj.into(), k.into(), d.into()]);
-            }
+        if let Some(d) = get_own_desc(scope, h, obj, k)
+            && is_configurable(scope, d)
+        {
+            v8::tc_scope!(let tc, scope);
+            let _ = obj.delete(tc, k.into());
+            let _ = h
+                .def
+                .call(tc, h.object.into(), &[obj.into(), k.into(), d.into()]);
         }
     }
 }
@@ -447,29 +447,29 @@ fn apply_member_flags(
             continue;
         }
 
-        if m.kind == ShapeKind::Fn && m.arity >= 0 {
-            if let Some(fn_v) = cur_val {
-                if let Some(fn_obj) = as_obj(fn_v) {
-                    let cur_len = fn_obj
-                        .get(scope, k_len.into())
-                        .and_then(|v| v.int32_value(scope))
-                        .unwrap_or(-1);
-                    if cur_len != i32::from(m.arity) {
-                        let ld = v8::Object::new(scope);
-                        ld.set(
-                            scope,
-                            k_val.into(),
-                            v8::Integer::new(scope, i32::from(m.arity)).into(),
-                        );
-                        ld.set(scope, k_conf.into(), v_true);
-                        v8::tc_scope!(let tc, scope);
-                        let _ = h.def.call(
-                            tc,
-                            h.object.into(),
-                            &[fn_obj.into(), k_len.into(), ld.into()],
-                        );
-                    }
-                }
+        if m.kind == ShapeKind::Fn
+            && m.arity >= 0
+            && let Some(fn_v) = cur_val
+            && let Some(fn_obj) = as_obj(fn_v)
+        {
+            let cur_len = fn_obj
+                .get(scope, k_len.into())
+                .and_then(|v| v.int32_value(scope))
+                .unwrap_or(-1);
+            if cur_len != i32::from(m.arity) {
+                let ld = v8::Object::new(scope);
+                ld.set(
+                    scope,
+                    k_val.into(),
+                    v8::Integer::new(scope, i32::from(m.arity)).into(),
+                );
+                ld.set(scope, k_conf.into(), v_true);
+                v8::tc_scope!(let tc, scope);
+                let _ = h.def.call(
+                    tc,
+                    h.object.into(),
+                    &[fn_obj.into(), k_len.into(), ld.into()],
+                );
             }
         }
 
@@ -657,28 +657,28 @@ pub fn apply_window_order(
     }
     for &n in &seq[prefix..] {
         let k: Local<Name> = v8::String::new(scope, n).unwrap().into();
-        if let Some(d) = get_own_desc(scope, &h, global, k) {
-            if is_configurable(scope, d) {
-                v8::tc_scope!(let tc, scope);
-                let _ = global.delete(tc, k.into());
-                let _ = h
-                    .def
-                    .call(tc, h.object.into(), &[global.into(), k.into(), d.into()]);
-            }
+        if let Some(d) = get_own_desc(scope, &h, global, k)
+            && is_configurable(scope, d)
+        {
+            v8::tc_scope!(let tc, scope);
+            let _ = global.delete(tc, k.into());
+            let _ = h
+                .def
+                .call(tc, h.object.into(), &[global.into(), k.into(), d.into()]);
         }
     }
 
     if freeze {
         for &n in &["window", "document", "location", "top"] {
             let k: Local<Name> = v8::String::new(scope, n).unwrap().into();
-            if let Some(d) = get_own_desc(scope, &h, global, k) {
-                if is_configurable(scope, d) {
-                    d.set(scope, k_conf.into(), v_false);
-                    v8::tc_scope!(let tc, scope);
-                    let _ = h
-                        .def
-                        .call(tc, h.object.into(), &[global.into(), k.into(), d.into()]);
-                }
+            if let Some(d) = get_own_desc(scope, &h, global, k)
+                && is_configurable(scope, d)
+            {
+                d.set(scope, k_conf.into(), v_false);
+                v8::tc_scope!(let tc, scope);
+                let _ = h
+                    .def
+                    .call(tc, h.object.into(), &[global.into(), k.into(), d.into()]);
             }
         }
     }

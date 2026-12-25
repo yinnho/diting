@@ -1,7 +1,7 @@
 //! Single-hop document fetch, commit, stylesheet expansion, and parser-park
 //! handoff split out of `page/navigate.rs`.
 
-use diting_dom::{parse_html, parse_xml_with_error_doc, DomTree};
+use diting_dom::{DomTree, parse_html, parse_xml_with_error_doc};
 use url::Url;
 
 use super::load::{decode_data_uri, subresource_allowed};
@@ -228,10 +228,11 @@ impl Page {
                 e.to_string(),
                 e.failure(),
             );
-            if (method == "POST" || method == "POST_TEXT_PLAIN") && !body.is_empty() {
-                if let Some(row) = self.network_events.last_mut() {
-                    row.post_data = Some(body.to_string());
-                }
+            if (method == "POST" || method == "POST_TEXT_PLAIN")
+                && !body.is_empty()
+                && let Some(row) = self.network_events.last_mut()
+            {
+                row.post_data = Some(body.to_string());
             }
             let failed_hops = self.http_client.take_last_failed_redirects();
             if let Some(last_url) = failed_hops.last().map(|h| h.url.clone()) {
@@ -976,28 +977,28 @@ impl Page {
         // CDP download policy is `"deny"`, avoid transferring or buffering the
         // body at all while still emitting a zero-byte `PageDownload` so CDP
         // announces `downloadWillBegin` + `downloadProgress(state: "canceled")`.
-        if self.download_denied {
-            if let Some(forced_download) = method.strip_prefix("DOWNLOAD:") {
-                let suggested_filename = (!forced_download.is_empty())
-                    .then(|| forced_download.to_string())
-                    .or_else(|| {
-                        url.path_segments()
-                            .and_then(|mut segs| segs.next_back())
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                    })
-                    .unwrap_or_else(|| "download".to_string());
-                self.pending_downloads.push(super::PageDownload {
-                    url: url.to_string(),
-                    suggested_filename,
-                    bytes: Vec::new(),
-                });
-                if let Some(js) = self.js.as_mut() {
-                    js.set_global_null("__virtualUrl");
-                }
-                self.lifecycle = LifecycleState::Loaded;
-                return Ok(());
+        if self.download_denied
+            && let Some(forced_download) = method.strip_prefix("DOWNLOAD:")
+        {
+            let suggested_filename = (!forced_download.is_empty())
+                .then(|| forced_download.to_string())
+                .or_else(|| {
+                    url.path_segments()
+                        .and_then(|mut segs| segs.next_back())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| "download".to_string());
+            self.pending_downloads.push(super::PageDownload {
+                url: url.to_string(),
+                suggested_filename,
+                bytes: Vec::new(),
+            });
+            if let Some(js) = self.js.as_mut() {
+                js.set_global_null("__virtualUrl");
             }
+            self.lifecycle = LifecycleState::Loaded;
+            return Ok(());
         }
 
         let nav_start_epoch_ms = std::time::SystemTime::now()
@@ -1044,10 +1045,11 @@ impl Page {
             &response.request_headers,
             &response.body,
         );
-        if (method == "POST" || method == "POST_TEXT_PLAIN") && !body.is_empty() {
-            if let Some(row) = self.network_events.last_mut() {
-                row.post_data = Some(body.to_string());
-            }
+        if (method == "POST" || method == "POST_TEXT_PLAIN")
+            && !body.is_empty()
+            && let Some(row) = self.network_events.last_mut()
+        {
+            row.post_data = Some(body.to_string());
         }
         if response.from_cache {
             self.mark_last_network_event_from_cache();
@@ -1264,33 +1266,34 @@ impl Page {
         let mut doc_csp_ro = join_hdr("content-security-policy-report-only");
         let mut doc_rep_ep = join_hdr("reporting-endpoints");
         let mut doc_rep_to = join_hdr("report-to");
-        if !self.bypass_csp && response.url.scheme() == "blob" {
-            if let Some(snap) = diting_js::lookup_blob_csp_snapshot(response.url.as_str()) {
-                if !snap.csp.trim().is_empty() {
-                    doc_csp.add_header_value(&snap.csp);
+        if !self.bypass_csp
+            && response.url.scheme() == "blob"
+            && let Some(snap) = diting_js::lookup_blob_csp_snapshot(response.url.as_str())
+        {
+            if !snap.csp.trim().is_empty() {
+                doc_csp.add_header_value(&snap.csp);
+            }
+            if !snap.csp_ro.trim().is_empty() {
+                doc_csp.add_report_only_header_value(&snap.csp_ro);
+                if !doc_csp_ro.is_empty() {
+                    doc_csp_ro.push_str(", ");
                 }
-                if !snap.csp_ro.trim().is_empty() {
-                    doc_csp.add_report_only_header_value(&snap.csp_ro);
-                    if !doc_csp_ro.is_empty() {
-                        doc_csp_ro.push_str(", ");
-                    }
-                    doc_csp_ro.push_str(snap.csp_ro.trim());
+                doc_csp_ro.push_str(snap.csp_ro.trim());
+            }
+            for mp in snap
+                .inherited_meta_policies
+                .iter()
+                .chain(snap.meta_policies.iter())
+            {
+                if !mp.trim().is_empty() {
+                    doc_csp.add_meta_content(mp);
                 }
-                for mp in snap
-                    .inherited_meta_policies
-                    .iter()
-                    .chain(snap.meta_policies.iter())
-                {
-                    if !mp.trim().is_empty() {
-                        doc_csp.add_meta_content(mp);
-                    }
-                }
-                if doc_rep_ep.is_empty() && !snap.ep.is_empty() {
-                    doc_rep_ep = snap.ep;
-                }
-                if doc_rep_to.is_empty() && !snap.rt.is_empty() {
-                    doc_rep_to = snap.rt;
-                }
+            }
+            if doc_rep_ep.is_empty() && !snap.ep.is_empty() {
+                doc_rep_ep = snap.ep;
+            }
+            if doc_rep_to.is_empty() && !snap.rt.is_empty() {
+                doc_rep_to = snap.rt;
             }
         }
         let sandboxed_origin = super::scripts_security::header_sandboxes_origin(&response.headers);
@@ -1364,30 +1367,26 @@ impl Page {
                 decoded_body_size: decoded_len,
             });
         }
-        if !doc_csp.is_empty() {
-            if let Some(js) = &self.js {
-                js.set_csp(doc_csp);
-            }
+        if !doc_csp.is_empty()
+            && let Some(js) = &self.js
+        {
+            js.set_csp(doc_csp);
         }
-        if !doc_csp_ro.is_empty() || !doc_rep_ep.is_empty() || !doc_rep_to.is_empty() {
-            if let Some(js) = &self.js {
-                js.set_csp_report_only_headers(doc_csp_ro, doc_rep_ep, doc_rep_to);
-            }
+        if (!doc_csp_ro.is_empty() || !doc_rep_ep.is_empty() || !doc_rep_to.is_empty())
+            && let Some(js) = &self.js
+        {
+            js.set_csp_report_only_headers(doc_csp_ro, doc_rep_ep, doc_rep_to);
         }
-        if cross_origin_isolated {
-            if let Some(js) = self.js.as_mut() {
-                js.enable_cross_origin_isolated();
-            }
+        if cross_origin_isolated && let Some(js) = self.js.as_mut() {
+            js.enable_cross_origin_isolated();
         }
-        if sandboxed_origin {
-            if let Some(js) = self.js.as_mut() {
-                // The sandboxed-origin flag makes `self.origin` the opaque
-                // origin ("null"); the realm reads it back as `window.origin`.
-                let _ = js.execute_script(
+        if sandboxed_origin && let Some(js) = self.js.as_mut() {
+            // The sandboxed-origin flag makes `self.origin` the opaque
+            // origin ("null"); the realm reads it back as `window.origin`.
+            let _ = js.execute_script(
                     "<sandbox>",
                     "Object.defineProperty(globalThis,'origin',{get:Object.getOwnPropertyDescriptor({get origin(){return 'null'}},'origin').get,set:undefined,enumerable:true,configurable:true});",
                 );
-            }
         }
         let realm_ms = t_realm.elapsed().as_micros();
         let sheet_base = self

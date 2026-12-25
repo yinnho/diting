@@ -12,10 +12,10 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use diting_dom::{DomTree, NodeData, NodeId};
-use diting_html5ever::driver::{parse_fragment, ParseOpts, Parser};
+use diting_html5ever::driver::{ParseOpts, Parser, parse_fragment};
 use diting_html5ever::tendril::TendrilSink;
 use diting_html5ever::tree_builder::Tracer;
-use diting_html5ever::{local_name, ns, QualName};
+use diting_html5ever::{QualName, local_name, ns};
 
 /// Collects every node the TreeBuilder still holds.
 ///

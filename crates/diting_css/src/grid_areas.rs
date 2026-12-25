@@ -5,9 +5,9 @@
 
 use crate::geom::FontCtx;
 use crate::len_parse::{
-    css_num, fit_content_css, math_tree_css, next_track_token, paren_fn_inner,
+    CssF32, css_num, fit_content_css, math_tree_css, next_track_token, paren_fn_inner,
     parse_grid_track_token, split_first_top_comma, strip_unit, track_calc_css, track_calc_size,
-    track_fit_content, track_math_size, track_px, unitless_zero, CssF32,
+    track_fit_content, track_math_size, track_px, unitless_zero,
 };
 use crate::style_kw::{GridTrack, TrackSize};
 
@@ -200,10 +200,10 @@ fn expand_track_pieces(pieces: &[TrackPiece]) -> Option<NamedTracks> {
                         return None;
                     }
                     for _ in 0..count {
-                        if let Some(first) = inner_names.first() {
-                            if let Some(slot) = names.last_mut() {
-                                slot.extend(first.iter().cloned());
-                            }
+                        if let Some(first) = inner_names.first()
+                            && let Some(slot) = names.last_mut()
+                        {
+                            slot.extend(first.iter().cloned());
                         }
                         for (i, track) in inner_tracks.iter().enumerate() {
                             tracks.push(*track);
@@ -220,10 +220,10 @@ fn expand_track_pieces(pieces: &[TrackPiece]) -> Option<NamedTracks> {
                         tracks: inner_tracks.clone(),
                         names: inner_names.clone(),
                     });
-                    if let Some(first) = inner_names.first() {
-                        if let Some(slot) = names.last_mut() {
-                            slot.extend(first.iter().cloned());
-                        }
+                    if let Some(first) = inner_names.first()
+                        && let Some(slot) = names.last_mut()
+                    {
+                        slot.extend(first.iter().cloned());
                     }
                     for (i, track) in inner_tracks.iter().enumerate() {
                         tracks.push(*track);
@@ -685,11 +685,7 @@ fn area_cells(content: &str) -> Option<Vec<String>> {
             cells.push(tok.to_string());
         }
     }
-    if cells.is_empty() {
-        None
-    } else {
-        Some(cells)
-    }
+    if cells.is_empty() { None } else { Some(cells) }
 }
 
 /// One CSS string, quote included at `v`. The returned tail starts after
@@ -765,16 +761,16 @@ pub(crate) fn parse_grid_area(v: &str) -> Option<GridAreaLines> {
     if parts.is_empty() || parts.len() > 4 || parts.iter().any(|p| p.is_empty()) {
         return None;
     }
-    if parts.len() == 1 {
-        if let Some(name) = area_ident(parts[0]) {
-            return Some(GridAreaLines {
-                row_start: Some(name.clone()),
-                column_start: Some(name.clone()),
-                row_end: Some(name.clone()),
-                column_end: Some(name.clone()),
-                area_name: Some(name),
-            });
-        }
+    if parts.len() == 1
+        && let Some(name) = area_ident(parts[0])
+    {
+        return Some(GridAreaLines {
+            row_start: Some(name.clone()),
+            column_start: Some(name.clone()),
+            row_end: Some(name.clone()),
+            column_end: Some(name.clone()),
+            area_name: Some(name),
+        });
     }
     let mut lines = [None, None, None, None];
     for (i, part) in parts.iter().enumerate() {

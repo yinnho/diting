@@ -19,7 +19,7 @@ information engine** for AI agents (zero Chromium, zero Docker).
 
 ## Building from source
 
-Requires **Rust 1.101.0+** (pinned in `rust-toolchain.toml` and `rust-version = "1.101"`).
+Requires **Rust 1.101.0+ · Edition 2024** (all 15 house crates inherit `edition = "2024"`, `rust-version = "1.101"`, and Cargo `resolver = "3"`, pinned in `rust-toolchain.toml`).
 
 The runnable engine binary is the **`diting-browser`** crate (not `-p diting`,
 which is the facade library):

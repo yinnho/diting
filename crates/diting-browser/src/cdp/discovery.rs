@@ -5,14 +5,14 @@
 //! experimental flags are stripped; the shape is `devtools-protocol`'s,
 //! BSD-3-Clause, Chromium Authors).
 
-use axum::extract::{Path, State};
-use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde_json::{json, Value};
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use serde_json::{Value, json};
 
 use super::hub::Hub;
-use super::{host_of, SharedHub};
+use super::{SharedHub, host_of};
 
 static PROTOCOL: &str = include_str!("protocol.json");
 

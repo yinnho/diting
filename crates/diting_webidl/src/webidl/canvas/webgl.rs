@@ -2,12 +2,12 @@
 //! Replaces `crates/diting_js/js/webgl.js` (together with `webgl_tables_d1n.rs` and `webgl_ext_d1n.rs`).
 
 use super::webgl_ext::{
-    gl_base, gl_x_state, install_webgl_ext_and_event, PRIV_GL_ATTRS, PRIV_GL_CANVAS, PRIV_GL_CS,
-    PRIV_GL_SH_COMP, PRIV_GL_SH_SRC, PRIV_GL_SH_TYPE, PRIV_GL_XR,
+    PRIV_GL_ATTRS, PRIV_GL_CANVAS, PRIV_GL_CS, PRIV_GL_SH_COMP, PRIV_GL_SH_SRC, PRIV_GL_SH_TYPE,
+    PRIV_GL_XR, gl_base, gl_x_state, install_webgl_ext_and_event,
 };
 use super::webgl_fb;
 use super::webgl_tables::{
-    GL_CONSTS1_EXTRA, GL_CONSTS2_EXTRA, GL_CONSTS_SHARED, GL_EXTS1, GL_EXTS2, GL_METHODS1,
+    GL_CONSTS_SHARED, GL_CONSTS1_EXTRA, GL_CONSTS2_EXTRA, GL_EXTS1, GL_EXTS2, GL_METHODS1,
     GL_METHODS2,
 };
 use crate::webidl::core::convert::throw_type_error;
@@ -134,12 +134,11 @@ fn gl_handle<'s>(
     global: Local<'_, v8::Object>,
     cls: &str,
 ) -> Local<'s, v8::Object> {
-    if let Some(c) = prop_obj(scope, global, cls) {
-        if let Some(p) = prop_obj(scope, c, "prototype") {
-            if let Some(o) = object_create(scope, p) {
-                return o;
-            }
-        }
+    if let Some(c) = prop_obj(scope, global, cls)
+        && let Some(p) = prop_obj(scope, c, "prototype")
+        && let Some(o) = object_create(scope, p)
+    {
+        return o;
     }
     v8::Object::new(scope)
 }
@@ -577,19 +576,17 @@ webidl_cb!(fn cb_gl_ret(scope, global, args, mut rv) {
             }
             let a = priv_get_val_obj(scope, b, PRIV_GL_ATTRS);
             let not_false = |sc: &mut v8::PinScope<'_, '_>, k: &str| -> bool {
-                if let Some(obj) = a {
-                    if let Some(v) = get_prop(sc, obj, k) {
+                if let Some(obj) = a
+                    && let Some(v) = get_prop(sc, obj, k) {
                         return !(v.is_boolean() && !v.boolean_value(sc));
                     }
-                }
                 true
             };
             let truthy = |sc: &mut v8::PinScope<'_, '_>, k: &str| -> bool {
-                if let Some(obj) = a {
-                    if let Some(v) = get_prop(sc, obj, k) {
+                if let Some(obj) = a
+                    && let Some(v) = get_prop(sc, obj, k) {
                         return v.boolean_value(sc);
                     }
-                }
                 false
             };
             let pp = a
@@ -685,12 +682,11 @@ webidl_cb!(fn cb_gl_buf_width_get(scope, args, mut rv) {
         throw_type_error(scope, "Illegal invocation");
         return;
     }
-    if let Some(c) = priv_get_val_obj(scope, b, PRIV_GL_CANVAS) {
-        if let Some(w) = get_prop(scope, c, "width") {
+    if let Some(c) = priv_get_val_obj(scope, b, PRIV_GL_CANVAS)
+        && let Some(w) = get_prop(scope, c, "width") {
             rv.set(w);
             return;
         }
-    }
     rv.set_int32(300);
 });
 
@@ -700,12 +696,11 @@ webidl_cb!(fn cb_gl_buf_height_get(scope, args, mut rv) {
         throw_type_error(scope, "Illegal invocation");
         return;
     }
-    if let Some(c) = priv_get_val_obj(scope, b, PRIV_GL_CANVAS) {
-        if let Some(h) = get_prop(scope, c, "height") {
+    if let Some(c) = priv_get_val_obj(scope, b, PRIV_GL_CANVAS)
+        && let Some(h) = get_prop(scope, c, "height") {
             rv.set(h);
             return;
         }
-    }
     rv.set_int32(150);
 });
 
@@ -726,14 +721,12 @@ webidl_cb!(fn cb_gl_cs_get(scope, args, mut rv) {
         throw_type_error(scope, "Illegal invocation");
         return;
     }
-    if let Some(cs_obj) = priv_get_val_obj(scope, b, PRIV_GL_CS) {
-        if let Some(v) = get_prop(scope, cs_obj, &name) {
-            if v.boolean_value(scope) {
+    if let Some(cs_obj) = priv_get_val_obj(scope, b, PRIV_GL_CS)
+        && let Some(v) = get_prop(scope, cs_obj, &name)
+            && v.boolean_value(scope) {
                 rv.set(v);
                 return;
             }
-        }
-    }
     rv.set(v8_str(scope, "srgb").into());
 });
 
@@ -774,20 +767,17 @@ webidl_cb!(fn cb_gl_make_xr(scope, global, args, mut rv) {
         }
         return;
     }
-    if let Some(pr) = priv_get_val(scope, b, PRIV_GL_XR) {
-        if !pr.is_null() {
+    if let Some(pr) = priv_get_val(scope, b, PRIV_GL_XR)
+        && !pr.is_null() {
             rv.set(pr);
             return;
         }
-    }
-    if let Some(pr_ctor) = prop_fn(scope, global, "Promise") {
-        if let Some(noop) = make_native_fn(scope, crate::webidl::core::v8_util::cb_noop, "", 0, None) {
-            if let Some(pr) = pr_ctor.new_instance(scope, &[noop.into()]) {
+    if let Some(pr_ctor) = prop_fn(scope, global, "Promise")
+        && let Some(noop) = make_native_fn(scope, crate::webidl::core::v8_util::cb_noop, "", 0, None)
+            && let Some(pr) = pr_ctor.new_instance(scope, &[noop.into()]) {
                 priv_set_val(scope, b, PRIV_GL_XR, pr.into());
                 rv.set(pr.into());
             }
-        }
-    }
 });
 
 // data: iface_name string

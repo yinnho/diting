@@ -45,13 +45,13 @@
 //! A clip past [`MAX_PIXELS`] is refused in Chrome's words for a capture it
 //! cannot make.
 
-use base64::{engine::general_purpose::STANDARD, Engine as _};
-use diting::diting_layout::image::{encode_png_rgba, encode_png_rgba_fastest, DecodedImage};
-use serde_json::{json, Value};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use diting::diting_layout::image::{DecodedImage, encode_png_rgba, encode_png_rgba_fastest};
+use serde_json::{Value, json};
 
-use super::params::{invalid, kinds, number, object, optional_boolean, optional_string, Kind};
-use super::{forward, ok, page_of, session_msg, Failure, Out, SharedHub};
-use crate::session::{send_command, SessionCommand};
+use super::params::{Kind, invalid, kinds, number, object, optional_boolean, optional_string};
+use super::{Failure, Out, SharedHub, forward, ok, page_of, session_msg};
+use crate::session::{SessionCommand, send_command};
 
 const METHOD: &str = "Page.captureScreenshot";
 /// The largest raster the session allocates for (`resolve_dpr` clamps at it).

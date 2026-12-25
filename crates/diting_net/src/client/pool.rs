@@ -19,10 +19,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use diting_wire::redirect::Policy;
-use diting_wire::tls::session::{Key as TlsSessionKey, TlsSession, TlsSessionCache};
-use diting_wire::tls::TlsVersion;
 use diting_wire::Client;
+use diting_wire::redirect::Policy;
+use diting_wire::tls::TlsVersion;
+use diting_wire::tls::session::{Key as TlsSessionKey, TlsSession, TlsSessionCache};
 
 /// Route dimension of a pooled wire client: proxied vs direct with SSRF posture.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -158,15 +158,15 @@ impl ClientPoolCache {
 
     fn insert_lru(&mut self, key: ClientPoolKey, client: Arc<Client>, max: usize) {
         let tick = self.next_tick();
-        if self.entries.len() >= max && !self.entries.contains_key(&key) {
-            if let Some(evict) = self
+        if self.entries.len() >= max
+            && !self.entries.contains_key(&key)
+            && let Some(evict) = self
                 .entries
                 .iter()
                 .min_by_key(|(_, (_, ts))| *ts)
                 .map(|(k, _)| k.clone())
-            {
-                self.entries.remove(&evict);
-            }
+        {
+            self.entries.remove(&evict);
         }
         self.entries.insert(key, (client, tick));
     }
@@ -212,15 +212,15 @@ impl TlsSessionCache for BoundedTlsSessionCache {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.clock = inner.clock.wrapping_add(1);
         let tick = inner.clock;
-        if !inner.hosts.contains_key(&key) && inner.hosts.len() >= self.max_hosts {
-            if let Some(evict) = inner
+        if !inner.hosts.contains_key(&key)
+            && inner.hosts.len() >= self.max_hosts
+            && let Some(evict) = inner
                 .hosts
                 .iter()
                 .min_by_key(|(_, (_, ts))| *ts)
                 .map(|(k, _)| k.clone())
-            {
-                inner.hosts.remove(&evict);
-            }
+        {
+            inner.hosts.remove(&evict);
         }
         let (queue, last_used) = inner
             .hosts

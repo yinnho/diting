@@ -16,7 +16,7 @@ use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{as_obj, prop_fn, prop_obj, prop_str, prop_u32, webidl_cb};
 use crate::webidl::core::value_families::{call_method, is_instance_of_global};
 use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 use v8::{Local, Name, PropertyAttribute};
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -45,14 +45,14 @@ fn throw_dom_in_range_realm(
     name: &str,
 ) {
     let pk = range_realm_priv(scope);
-    if let Some(w) = range.get_private(scope, pk).and_then(as_obj) {
-        if let Some(ctor) = prop_fn(scope, w, "DOMException") {
-            let mv = v8_str(scope, msg);
-            let nv = v8_str(scope, name);
-            if let Some(ex) = ctor.new_instance(scope, &[mv.into(), nv.into()]) {
-                scope.throw_exception(ex.into());
-                return;
-            }
+    if let Some(w) = range.get_private(scope, pk).and_then(as_obj)
+        && let Some(ctor) = prop_fn(scope, w, "DOMException")
+    {
+        let mv = v8_str(scope, msg);
+        let nv = v8_str(scope, name);
+        if let Some(ex) = ctor.new_instance(scope, &[mv.into(), nv.into()]) {
+            scope.throw_exception(ex.into());
+            return;
         }
     }
     throw_dom_in_node_realm(scope, fallback, msg, name);
@@ -84,19 +84,19 @@ fn check_pre_insert_in_range_realm(
     if tc.has_caught() {
         let ex = tc.exception();
         let pk = range_realm_priv(tc);
-        if let (Some(ex_v), Some(w)) = (ex, range.get_private(tc, pk).and_then(as_obj)) {
-            if let Some(eo) = as_obj(ex_v) {
-                let nm = prop_str(tc, eo, "name");
-                let ms = prop_str(tc, eo, "message").unwrap_or_default();
-                if let (Some(n), Some(ctor)) = (nm, prop_fn(tc, w, "DOMException")) {
-                    tc.reset();
-                    let mv = v8_str(tc, &ms);
-                    let nv = v8_str(tc, &n);
-                    if let Some(rex) = ctor.new_instance(tc, &[mv.into(), nv.into()]) {
-                        tc.throw_exception(rex.into());
-                        tc.rethrow();
-                        return false;
-                    }
+        if let (Some(ex_v), Some(w)) = (ex, range.get_private(tc, pk).and_then(as_obj))
+            && let Some(eo) = as_obj(ex_v)
+        {
+            let nm = prop_str(tc, eo, "name");
+            let ms = prop_str(tc, eo, "message").unwrap_or_default();
+            if let (Some(n), Some(ctor)) = (nm, prop_fn(tc, w, "DOMException")) {
+                tc.reset();
+                let mv = v8_str(tc, &ms);
+                let nv = v8_str(tc, &n);
+                if let Some(rex) = ctor.new_instance(tc, &[mv.into(), nv.into()]) {
+                    tc.throw_exception(rex.into());
+                    tc.rethrow();
+                    return false;
                 }
             }
         }
@@ -281,7 +281,9 @@ fn range_extract_or_clone<'s>(
                     scope,
                     range,
                     sc,
-                    &format!("Failed to execute '{mth}' on 'Range': A DocumentType node cannot be extracted or cloned into a DocumentFragment."),
+                    &format!(
+                        "Failed to execute '{mth}' on 'Range': A DocumentType node cannot be extracted or cloned into a DocumentFragment."
+                    ),
                     "HierarchyRequestError",
                 );
                 return None;
@@ -338,7 +340,9 @@ fn range_extract_or_clone<'s>(
                 scope,
                 range,
                 sc,
-                &format!("Failed to execute '{mth}' on 'Range': A DocumentType node cannot be extracted or cloned into a DocumentFragment."),
+                &format!(
+                    "Failed to execute '{mth}' on 'Range': A DocumentType node cannot be extracted or cloned into a DocumentFragment."
+                ),
                 "HierarchyRequestError",
             );
             return None;
@@ -733,11 +737,10 @@ webidl_cb!(fn cb_range_insert_node(scope, args) -> Option<()> {
         .unwrap_or_else(|| v8::null(scope).into());
     call_method(scope, parent, "insertBefore", &[node.into(), ref_v])?;
     // Step 13: If range is collapsed, set range's end to (parent, newOffset).
-    if let Some((cur_sc, cur_so, cur_ec, cur_eo)) = read_bounds(scope, this) {
-        if rng_same(scope, cur_sc.into(), cur_ec.into()) && cur_so == cur_eo {
+    if let Some((cur_sc, cur_so, cur_ec, cur_eo)) = read_bounds(scope, this)
+        && rng_same(scope, cur_sc.into(), cur_ec.into()) && cur_so == cur_eo {
             set_range_end_raw(scope, global, this, parent, new_offset);
         }
-    }
 });
 
 // ---------------------------------------------------------------------------
@@ -767,8 +770,8 @@ webidl_cb!(fn cb_range_surround_contents(scope, args) -> Option<()> {
     )?;
     let (sc, _so, ec, _eo) = read_bounds(scope, this)?;
     // Step 1: Reject any partially-contained non-Text node with InvalidStateError.
-    if !rng_same(scope, sc.into(), ec.into()) {
-        if let Some(common) = common_ancestor(scope, sc, ec) {
+    if !rng_same(scope, sc.into(), ec.into())
+        && let Some(common) = common_ancestor(scope, sc, ec) {
             let sc_chain = collect_ancestor_chain(scope, sc, common);
             let ec_chain = collect_ancestor_chain(scope, ec, common);
             for n in sc_chain.into_iter().chain(ec_chain) {
@@ -785,7 +788,6 @@ webidl_cb!(fn cb_range_surround_contents(scope, args) -> Option<()> {
                 }
             }
         }
-    }
     // Step 2: Reject Document, DocumentType, DocumentFragment (including ShadowRoot).
     let np_nt = node_type(scope, new_parent);
     if matches!(np_nt, 9..=11) {
@@ -951,27 +953,26 @@ pub(crate) fn paragraph_is_rtl(
         let Some(c) = cur else {
             break;
         };
-        if node_type(scope, c) == 1 {
-            if let Some(d) = get_prop(scope, c, "dir")
+        if node_type(scope, c) == 1
+            && let Some(d) = get_prop(scope, c, "dir")
                 .filter(|v| v.is_string())
                 .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
-            {
-                match d.as_str() {
-                    "rtl" => return true,
-                    "ltr" => return false,
-                    "auto" => {
-                        for &u in units {
-                            if is_rtl_codeunit(u) {
-                                return true;
-                            }
-                            if is_ltr_codeunit(u) {
-                                return false;
-                            }
+        {
+            match d.as_str() {
+                "rtl" => return true,
+                "ltr" => return false,
+                "auto" => {
+                    for &u in units {
+                        if is_rtl_codeunit(u) {
+                            return true;
                         }
-                        return false;
+                        if is_ltr_codeunit(u) {
+                            return false;
+                        }
                     }
-                    _ => {}
+                    return false;
                 }
+                _ => {}
             }
         }
         cur = prop_obj(scope, c, "parentNode");

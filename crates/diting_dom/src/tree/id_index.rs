@@ -22,19 +22,19 @@ pub(super) fn update_id_index_inner(
     old_id: Option<&str>,
     new_id: Option<&str>,
 ) {
-    if let Some(old) = old_id {
-        if inner.id_index.get(old) == Some(&node_id) {
-            inner.id_index.remove(old);
-        }
+    if let Some(old) = old_id
+        && inner.id_index.get(old) == Some(&node_id)
+    {
+        inner.id_index.remove(old);
     }
-    if let Some(new) = new_id.filter(|s| !s.is_empty()) {
-        if !inner.dup_ids.contains(new) {
-            if inner.id_index.get(new).is_some_and(|&ex| ex != node_id) {
-                inner.id_index.remove(new);
-                inner.dup_ids.insert(new.to_string());
-            } else {
-                inner.id_index.insert(new.to_string(), node_id);
-            }
+    if let Some(new) = new_id.filter(|s| !s.is_empty())
+        && !inner.dup_ids.contains(new)
+    {
+        if inner.id_index.get(new).is_some_and(|&ex| ex != node_id) {
+            inner.id_index.remove(new);
+            inner.dup_ids.insert(new.to_string());
+        } else {
+            inner.id_index.insert(new.to_string(), node_id);
         }
     }
 }
@@ -54,16 +54,16 @@ impl DomTree {
                 .and_then(|n| n.get_attribute_ns("", "id"))
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            if let Some(id_str) = id_val {
-                if !inner.dup_ids.contains(&id_str) {
-                    match inner.id_index.entry(id_str) {
-                        std::collections::hash_map::Entry::Occupied(e) => {
-                            let (dup_key, _) = e.remove_entry();
-                            inner.dup_ids.insert(dup_key);
-                        }
-                        std::collections::hash_map::Entry::Vacant(e) => {
-                            e.insert(node_id);
-                        }
+            if let Some(id_str) = id_val
+                && !inner.dup_ids.contains(&id_str)
+            {
+                match inner.id_index.entry(id_str) {
+                    std::collections::hash_map::Entry::Occupied(e) => {
+                        let (dup_key, _) = e.remove_entry();
+                        inner.dup_ids.insert(dup_key);
+                    }
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(node_id);
                     }
                 }
             }

@@ -3,12 +3,12 @@
 
 use diting_css::TextAlign;
 
-use super::{with_alpha, Ctx, Out, Xf};
+use super::{Ctx, Out, Xf, with_alpha};
 use crate::clip_text;
 use crate::float_lines;
 use crate::paint_items::{PaintItem, TextGradient};
 use crate::text::{self};
-use crate::text_run::{run_tokens, TextLeaf};
+use crate::text_run::{TextLeaf, run_tokens};
 use crate::text_src;
 
 /// Text-run pass of one `collect` frame (moved out verbatim): shaped run

@@ -116,13 +116,13 @@ fn emit_frame_event_impl(
     set_prop(scope, payload, "url", uv.into());
     set_prop(scope, payload, "name", nv.into());
     v8::tc_scope!(let tc, scope);
-    if let Some(json) = v8::json::stringify(tc, payload.into()) {
-        if let Some(ops) = crate::webidl::core::v8_util::ops_obj(tc, global) {
-            let dl = v8_str(tc, "debug");
-            let msg = format!("\x00__diting_frame__:{}", json.to_rust_string_lossy(tc));
-            let mv = v8_str(tc, &msg);
-            let _ = call_method(tc, ops, "op_console_msg", &[dl.into(), mv.into()]);
-        }
+    if let Some(json) = v8::json::stringify(tc, payload.into())
+        && let Some(ops) = crate::webidl::core::v8_util::ops_obj(tc, global)
+    {
+        let dl = v8_str(tc, "debug");
+        let msg = format!("\x00__diting_frame__:{}", json.to_rust_string_lossy(tc));
+        let mv = v8_str(tc, &msg);
+        let _ = call_method(tc, ops, "op_console_msg", &[dl.into(), mv.into()]);
     }
 }
 
@@ -145,12 +145,10 @@ webidl_cb!(fn cb_find_iframe_by_id(scope, args, mut rv) {
     if let Some(map) = ir_state(scope, global, slot)
         .and_then(|s| s.get_index(scope, 2))
         .and_then(as_map)
-    {
-        if let Some(el) = map.get(scope, fk.into()).filter(|v| !v.is_undefined()) {
+        && let Some(el) = map.get(scope, fk.into()).filter(|v| !v.is_undefined()) {
             rv.set(el);
             return;
         }
-    }
     rv.set_null();
 });
 
@@ -314,11 +312,11 @@ fn register_iframe_impl<'s>(
     let idx = reg.length();
     reg.set_index(scope, idx, el.into());
     let fid = frame_id_of(scope, el);
-    if !fid.is_empty() {
-        if let Some(map) = idx_map(scope, st, 2) {
-            let fv = v8_str(scope, &fid);
-            let _ = map.set(scope, fv.into(), el.into());
-        }
+    if !fid.is_empty()
+        && let Some(map) = idx_map(scope, st, 2)
+    {
+        let fv = v8_str(scope, &fid);
+        let _ = map.set(scope, fv.into(), el.into());
     }
     let len_v = v8::Integer::new_from_unsigned(scope, reg.length());
     set_prop(scope, host, "length", len_v.into());
@@ -327,22 +325,22 @@ fn register_iframe_impl<'s>(
         let (_, nm) = iframe_url_and_name(scope, el);
         if !nm.is_empty() {
             let nk = v8_str(scope, &nm);
-            if !host.has_own_property(scope, nk.into()).unwrap_or(true) {
-                if let Some(oc) = prop_obj(scope, global, "Object") {
-                    let gf = mk_fn(scope, cb_frame_idx_get, "get", 0, el.into());
-                    let desc = v8::Object::new(scope);
-                    let tv = v8::Boolean::new(scope, true);
-                    let fl = v8::Boolean::new(scope, false);
-                    set_prop(scope, desc, "get", gf.into());
-                    set_prop(scope, desc, "configurable", tv.into());
-                    set_prop(scope, desc, "enumerable", fl.into());
-                    let _ = call_method(
-                        scope,
-                        oc,
-                        "defineProperty",
-                        &[host.into(), nk.into(), desc.into()],
-                    );
-                }
+            if !host.has_own_property(scope, nk.into()).unwrap_or(true)
+                && let Some(oc) = prop_obj(scope, global, "Object")
+            {
+                let gf = mk_fn(scope, cb_frame_idx_get, "get", 0, el.into());
+                let desc = v8::Object::new(scope);
+                let tv = v8::Boolean::new(scope, true);
+                let fl = v8::Boolean::new(scope, false);
+                set_prop(scope, desc, "get", gf.into());
+                set_prop(scope, desc, "configurable", tv.into());
+                set_prop(scope, desc, "enumerable", fl.into());
+                let _ = call_method(
+                    scope,
+                    oc,
+                    "defineProperty",
+                    &[host.into(), nk.into(), desc.into()],
+                );
             }
         }
     }
@@ -378,10 +376,10 @@ pub(crate) fn frame_load_allowed(
             .or_else(|| call_global(tc, global, "_docBase", &[]));
         if let (Some(uct), Some(base)) = (prop_fn(tc, global, "URL"), parent_base) {
             let uv = v8_str(tc, url);
-            if let Some(u) = uct.new_instance(tc, &[uv.into(), base]) {
-                if let Some(h) = get_prop(tc, u, "href") {
-                    abs = h.to_rust_string_lossy(tc);
-                }
+            if let Some(u) = uct.new_instance(tc, &[uv.into(), base])
+                && let Some(h) = get_prop(tc, u, "href")
+            {
+                abs = h.to_rust_string_lossy(tc);
             }
         }
     }
@@ -399,10 +397,9 @@ pub(crate) fn frame_load_allowed(
         if let Some(href) = prop_obj(scope, w, "location")
             .and_then(|l| get_prop(scope, l, "href"))
             .map(|v| v.to_rust_string_lossy(scope))
+            && href.split('#').next().unwrap_or("") == abs_stripped
         {
-            if href.split('#').next().unwrap_or("") == abs_stripped {
-                return false;
-            }
+            return false;
         }
         cur = super::iframe_nav::frame_el_of_win(scope, w)
             .and_then(|fe| prop_obj(scope, fe, "_parentWin"));
@@ -594,11 +591,10 @@ webidl_cb!(fn cb_prune_removed_frames(scope, args) -> Option<()> {
                 let _ = priv_call(tc, global, b"diting#g:frameEvent", &[dk.into(), f.into()]);
             }
         }
-        if changed {
-            if let Some(h) = host {
+        if changed
+            && let Some(h) = host {
                 reindex_frames(scope, global, h, reg);
             }
-        }
     }
 });
 
@@ -634,8 +630,8 @@ pub(crate) fn has_registered_frames_in_state(
 webidl_cb!(fn cb_dispatch_page_unload(scope, args) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
-    if let Some(st) = ir_state(scope, global, slot) {
-        if let Some(top_reg) = idx_arr(scope, st, 0) {
+    if let Some(st) = ir_state(scope, global, slot)
+        && let Some(top_reg) = idx_arr(scope, st, 0) {
             for i in 0..top_reg.length() {
                 if let Some(w) = idx_obj(scope, top_reg, i)
                     .and_then(|fe| prop_obj(scope, fe, "_iframeWin"))
@@ -645,7 +641,6 @@ webidl_cb!(fn cb_dispatch_page_unload(scope, args) {
                 }
             }
         }
-    }
     super::iframe_win::dispatch_win_unload_events(scope, global, global);
     crate::webidl::streams::websocket::close_iframe_owned_websockets(scope, global);
 });
@@ -749,58 +744,58 @@ fn iframe_vp_wh_opts(
     if depth >= 8 {
         return (300.0, 150.0, false);
     }
-    if let Some(doc) = iframe_doc_of_el(scope, global, el) {
-        if let Some(ifr) = prop_obj(scope, doc, "_iframeEl") {
-            let no_scroll = iframe_has_scrolling_no(scope, ifr);
-            if let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(scope, ifr) {
-                let nid = nid_v.int32_value(scope).unwrap_or(0);
-                let parent_arg = if iframe_doc_of_el(scope, global, ifr).is_some() {
-                    let (pw, ph, pns) = iframe_vp_wh_opts(scope, global, ifr, depth + 1);
-                    if pns {
-                        format!("{pw},{ph},noscroll")
-                    } else {
-                        format!("{pw},{ph}")
-                    }
+    if let Some(doc) = iframe_doc_of_el(scope, global, el)
+        && let Some(ifr) = prop_obj(scope, doc, "_iframeEl")
+    {
+        let no_scroll = iframe_has_scrolling_no(scope, ifr);
+        if let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(scope, ifr) {
+            let nid = nid_v.int32_value(scope).unwrap_or(0);
+            let parent_arg = if iframe_doc_of_el(scope, global, ifr).is_some() {
+                let (pw, ph, pns) = iframe_vp_wh_opts(scope, global, ifr, depth + 1);
+                if pns {
+                    format!("{pw},{ph},noscroll")
                 } else {
-                    String::new()
-                };
-                if let Some(g) = crate::layout_host::with_layout_host_ref(scope, |h| {
-                    h.iframe_host_geom(nid, &parent_arg)
-                })
-                .flatten()
-                {
-                    let cw = g[2];
-                    let ch = g[3];
-                    if cw > 0.0 && ch > 0.0 {
-                        return (cw.round(), ch.round(), no_scroll);
+                    format!("{pw},{ph}")
+                }
+            } else {
+                String::new()
+            };
+            if let Some(g) = crate::layout_host::with_layout_host_ref(scope, |h| {
+                h.iframe_host_geom(nid, &parent_arg)
+            })
+            .flatten()
+            {
+                let cw = g[2];
+                let ch = g[3];
+                if cw > 0.0 && ch > 0.0 {
+                    return (cw.round(), ch.round(), no_scroll);
+                }
+            } else {
+                v8::tc_scope!(let tc, scope);
+                // Check if the iframe or any ancestor has `display: none`; per CSSOM View
+                // (`matchMedia-display-none-iframe.html`) a non-rendered iframe has a 0x0 viewport.
+                let mut cur_opt = Some(ifr);
+                let mut hops = 0usize;
+                while let Some(cur) = cur_opt {
+                    if hops > 64 {
+                        break;
                     }
-                } else {
-                    v8::tc_scope!(let tc, scope);
-                    // Check if the iframe or any ancestor has `display: none`; per CSSOM View
-                    // (`matchMedia-display-none-iframe.html`) a non-rendered iframe has a 0x0 viewport.
-                    let mut cur_opt = Some(ifr);
-                    let mut hops = 0usize;
-                    while let Some(cur) = cur_opt {
-                        if hops > 64 {
-                            break;
+                    hops += 1;
+                    if let Some(cs) =
+                        call_global(tc, global, "getComputedStyle", &[cur.into()]).and_then(as_obj)
+                    {
+                        let disp = prop_str_lossy(tc, cs, "display").unwrap_or_default();
+                        if disp.eq_ignore_ascii_case("none") {
+                            return (0.0, 0.0, no_scroll);
                         }
-                        hops += 1;
-                        if let Some(cs) = call_global(tc, global, "getComputedStyle", &[cur.into()])
-                            .and_then(as_obj)
-                        {
-                            let disp = prop_str_lossy(tc, cs, "display").unwrap_or_default();
-                            if disp.eq_ignore_ascii_case("none") {
-                                return (0.0, 0.0, no_scroll);
-                            }
-                        }
-                        cur_opt = get_prop(tc, cur, "parentElement")
-                            .filter(|v| !v.is_null_or_undefined())
-                            .and_then(as_obj);
                     }
+                    cur_opt = get_prop(tc, cur, "parentElement")
+                        .filter(|v| !v.is_null_or_undefined())
+                        .and_then(as_obj);
                 }
             }
-            return (300.0, 150.0, no_scroll);
         }
+        return (300.0, 150.0, no_scroll);
     }
     (300.0, 150.0, false)
 }
@@ -984,11 +979,7 @@ fn eval_iframe_mq(
                 }
             }
         }
-        if invert {
-            !matched
-        } else {
-            matched
-        }
+        if invert { !matched } else { matched }
     })
 }
 

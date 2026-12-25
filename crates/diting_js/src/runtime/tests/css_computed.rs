@@ -2503,7 +2503,9 @@ fn reflected_ulong_and_keyword_families() {
     );
     assert_eq!(
         v["gets"],
-        serde_json::json!([3, 1, 1000, 1000, 1, 1, 7, 9, 12, 3, 0, 65534, 65534, 1, 1000]),
+        serde_json::json!([
+            3, 1, 1000, 1000, 1, 1, 7, 9, 12, 3, 0, 65534, 65534, 1, 1000
+        ]),
         "getter clamps to [min,max], defaults on missing/garbage, parses per HTML integer rules"
     );
     assert_eq!(

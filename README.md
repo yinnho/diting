@@ -10,6 +10,7 @@ English | [中文](README.zh-CN.md)
 [![HOL Guard](https://hol.org/api/registry/badges/plugin?slug=yinnho%2Fditing&metric=release&format=svg)](https://hol.org/registry/plugins/yinnho%2Fditing?utm_source=hol_marketplace&utm_medium=plugins_badge&utm_campaign=plugins&utm_content=yinnho%2Fditing&ref=plugin-author-be99b4fc)
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Rust 1.101.0 · Edition 2024](https://img.shields.io/badge/Rust-1.101.0_%C2%B7_Edition_2024-dea584?logo=rust&logoColor=white)](rust-toolchain.toml)
 [![Release](https://img.shields.io/github/v/release/yinnho/diting)](https://github.com/yinnho/diting/releases/latest)
 [![Listed on Awesome WebMCP Sites](https://img.shields.io/badge/Listed_on-Awesome_WebMCP_Sites-0b6e4f)](https://github.com/LF3551/awesome-webmcp-sites)
 [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/yinnho/diting)
@@ -41,6 +42,7 @@ Existing "browser automation" was built for humans or one-shot scraping. Agents 
 - **5.4× – 7.6× faster** to clean Markdown/citations than headless Chrome, using **92.0% fewer model context tokens** (`1,517` vs `18,907` tokens across 10 multi-step agent tasks)
 - **One command, every protocol**: `diting setup <client>` wires **16 built-in MCP tools** (zero Node.js) into Claude Code, Cursor, OpenCode, Codex, Windsurf, VS Code, or Claude Desktop — while `:8089` serves **Firecrawl v1/v2**, **Playwright CDP** (`99.90%` Lexbench 0.4.2 parity), **21-engine meta-search**, and **native WebMCP**
 - **Engine-first standards & security**: **88.02%** (`8,949 / 10,167`, **9 suites 100%**, **29 ≥ 90%**, `-19.7%` faster at `18m38s`) across 47 curated official upstream WPT Tier-A suites with downloadable `wpt.fyi` [**`wptreport.json.gz`**](https://diting.aginx.net/wpt/wptreport-v0.18.4-tier-a-47-suites.json.gz) (10,167 tests), real per-iframe `v8::Context` realms, and **50/50** Round-3 security/UB audit findings cleared
+- **Modern Rust 1.101.0 · Edition 2024 foundation**: all 15 house crates run on **Rust 1.101.0** (`rust-toolchain.toml` + `rust-version = "1.101"`), **Edition 2024**, and Cargo `resolver = "3"` — with reproducible `trim-paths = "object"` release builds (zero host-path leakage), function-level `#[optimize(size)]` cold-path tuning, native `let`-chains, and `unsafe extern "C"` FFI boundaries
 
 <details>
 <summary><strong>Detailed release engineering changelog (v0.16.2 – v0.18.5)</strong></summary>

@@ -126,15 +126,14 @@ impl<K: Eq + Hash + Clone, V: Clone> BoundedMap<K, V> {
             let b: &Q = back.borrow();
             b == key
         });
-        if !is_back {
-            if let Some(pos) = self.order.iter().position(|k| {
+        if !is_back
+            && let Some(pos) = self.order.iter().position(|k| {
                 let b: &Q = k.borrow();
                 b == key
-            }) {
-                if let Some(k) = self.order.remove(pos) {
-                    self.order.push_back(k);
-                }
-            }
+            })
+            && let Some(k) = self.order.remove(pos)
+        {
+            self.order.push_back(k);
         }
         Some(val)
     }
@@ -329,14 +328,14 @@ pub(super) fn get_cfkt(idx: usize) -> Option<Arc<HashMap<u64, [f64; 6]>>> {
         let mut m = HashMap::with_capacity(obj.len());
         for (k, val) in obj {
             let arr = val.as_array()?;
-            if arr.len() >= 6 {
-                if let Some(tk) = t3_key(k) {
-                    let mut row = [0.0; 6];
-                    for (i, slot) in row.iter_mut().enumerate() {
-                        *slot = arr[i].as_f64().unwrap_or(0.0);
-                    }
-                    m.insert(tk, row);
+            if arr.len() >= 6
+                && let Some(tk) = t3_key(k)
+            {
+                let mut row = [0.0; 6];
+                for (i, slot) in row.iter_mut().enumerate() {
+                    *slot = arr[i].as_f64().unwrap_or(0.0);
                 }
+                m.insert(tk, row);
             }
         }
         Some(Arc::new(m))
@@ -384,14 +383,14 @@ fn get_tsp(tag: &str) -> Option<Arc<HashMap<u64, [f64; 24]>>> {
         let mut m = HashMap::with_capacity(obj.len());
         for (k, val) in obj {
             let arr = val.as_array()?;
-            if arr.len() >= 24 {
-                if let Some(tk) = t3_key(k) {
-                    let mut row = [0.0; 24];
-                    for (i, slot) in row.iter_mut().enumerate() {
-                        *slot = arr[i].as_f64().unwrap_or(0.0);
-                    }
-                    m.insert(tk, row);
+            if arr.len() >= 24
+                && let Some(tk) = t3_key(k)
+            {
+                let mut row = [0.0; 24];
+                for (i, slot) in row.iter_mut().enumerate() {
+                    *slot = arr[i].as_f64().unwrap_or(0.0);
                 }
+                m.insert(tk, row);
             }
         }
         Some(Arc::new(m))
@@ -404,17 +403,17 @@ fn parse_kk_map(v: &Value) -> Arc<HashMap<u32, [f64; 3]>> {
     let mut m = HashMap::new();
     if let Some(obj) = v.as_object() {
         for (k, val) in obj {
-            if let (Some(nk), Some(arr)) = (num_key(k), val.as_array()) {
-                if arr.len() >= 3 {
-                    m.insert(
-                        nk,
-                        [
-                            arr[0].as_f64().unwrap_or(0.0),
-                            arr[1].as_f64().unwrap_or(0.0),
-                            arr[2].as_f64().unwrap_or(0.0),
-                        ],
-                    );
-                }
+            if let (Some(nk), Some(arr)) = (num_key(k), val.as_array())
+                && arr.len() >= 3
+            {
+                m.insert(
+                    nk,
+                    [
+                        arr[0].as_f64().unwrap_or(0.0),
+                        arr[1].as_f64().unwrap_or(0.0),
+                        arr[2].as_f64().unwrap_or(0.0),
+                    ],
+                );
             }
         }
     }
@@ -683,17 +682,17 @@ fn parse_raw_tbl(fam_key: &str, v: &Value) -> Option<FontTbl> {
 }
 
 fn fix_k3f(e: &mut FontTbl) {
-    if let Some(tag) = e.k3f.clone() {
-        if let Some(trif) = get_trif(&tag) {
-            if trif.m.is_some() {
-                e.k3m = trif.m;
-            }
-            if trif.k.is_some() {
-                e.k3k = trif.k;
-            }
-            if trif.g.is_some() {
-                e.k3g = trif.g;
-            }
+    if let Some(tag) = e.k3f.clone()
+        && let Some(trif) = get_trif(&tag)
+    {
+        if trif.m.is_some() {
+            e.k3m = trif.m;
+        }
+        if trif.k.is_some() {
+            e.k3k = trif.k;
+        }
+        if trif.g.is_some() {
+            e.k3g = trif.g;
         }
     }
 }
@@ -769,10 +768,10 @@ pub(super) fn resolve_face(fam: &Arc<FontTbl>, face: &str) -> Option<Arc<FontTbl
             let has_band_krb = e.krb_m.clone();
             if fam.fam_key == "system-ui" {
                 fix_k3f(&mut e);
-                if face != "R" {
-                    if let Some(tsp) = get_tsp(face) {
-                        e.k3s = Some(tsp);
-                    }
+                if face != "R"
+                    && let Some(tsp) = get_tsp(face)
+                {
+                    e.k3s = Some(tsp);
                 }
                 if fam.mid_m.is_some() && e.mid_m.is_none() {
                     e.mid_m = fam.mid_m;
@@ -787,13 +786,14 @@ pub(super) fn resolve_face(fam: &Arc<FontTbl>, face: &str) -> Option<Arc<FontTbl
                     e.kk_m = fam.kk_m.clone();
                     e.krb_m = fam.krb_m.clone();
                 }
-                if matches!(face, "600" | "800" | "900") && e.kk_m.is_none() && faces.contains("B")
+                if matches!(face, "600" | "800" | "900")
+                    && e.kk_m.is_none()
+                    && faces.contains("B")
+                    && let Some(b) = get_suf("B")
                 {
-                    if let Some(b) = get_suf("B") {
-                        e.kk_m = Some(b.kk_m);
-                        e.v_m = Some(b.v_m);
-                        e.krb_m = Some(Krb::Sparse(b.krb_m));
-                    }
+                    e.kk_m = Some(b.kk_m);
+                    e.v_m = Some(b.v_m);
+                    e.krb_m = Some(Krb::Sparse(b.krb_m));
                 }
                 if SU_AK.contains(&face) {
                     e.ak = Some(face.to_string());

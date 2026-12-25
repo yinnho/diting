@@ -3,8 +3,8 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
 use diting_net::{CookieJar, HttpClient};
@@ -14,12 +14,12 @@ use diting_runtime::state::OpState;
 use super::cors::request_origin;
 use super::fetch_gate::{gate_failure, validate_fetch_url_with_private};
 use super::fetch_intercept::{
-    is_internal_diting_header, is_unsafe_port_only_error, pause_initial_hop,
-    run_post_walk_intercept, InitialInterceptOutcome,
+    InitialInterceptOutcome, is_internal_diting_header, is_unsafe_port_only_error,
+    pause_initial_hop, run_post_walk_intercept,
 };
 use super::fetch_stream::{finish_blocked_fetch_kind, finish_fulfilled_fetch};
 use super::fetch_types::{FetchHeadersArg, FetchOpPayload, FetchOpResponse, FetchSettlement};
-use super::fetch_walk::{fetch_url_walk, FetchFailure, FetchNetworkEvent, FetchWalkDeps};
+use super::fetch_walk::{FetchFailure, FetchNetworkEvent, FetchWalkDeps, fetch_url_walk};
 use super::referrer::resolve_document_referrer_policy;
 use super::state::{InterceptedRequest, JsNetworkEvent, RetainedNetworkBody};
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -654,13 +654,12 @@ pub(crate) fn op_fetch_url_body(
         });
     let require_b64 = require_b64_hdr || sec_fetch_dest_b64;
     let rt_sec_fetch_dest = super::fetch_stream::resource_type_sec_fetch_dest(&fetch_rt);
-    if let Some(dest) = rt_sec_fetch_dest {
-        if !custom_headers
+    if let Some(dest) = rt_sec_fetch_dest
+        && !custom_headers
             .keys()
             .any(|k| k.eq_ignore_ascii_case("sec-fetch-dest"))
-        {
-            custom_headers.insert("Sec-Fetch-Dest".to_string(), dest.to_string());
-        }
+    {
+        custom_headers.insert("Sec-Fetch-Dest".to_string(), dest.to_string());
     }
 
     let worker_origin_override = take_header_ci(&mut custom_headers, "__diting_worker_origin");
@@ -873,34 +872,32 @@ pub(crate) fn op_fetch_url_body(
             && body_bytes.is_empty()
             && custom_headers.is_empty()
             && redirect_mode == "follow"
+            && let Some(rt) = preload_resource_type(&mode, parsed_creds)
         {
-            if let Some(rt) = preload_resource_type(&mode, parsed_creds) {
-                let maybe_preload: Option<DocumentScriptPreload> = {
-                    let op_state = state.borrow();
-                    let shared = op_state.borrow::<SharedState>();
-                    let js_state = shared.borrow();
-                    let mut map = js_state.document_script_preloads.borrow_mut();
-                    map.remove(&(url.clone(), rt))
-                };
-                if let Some(preload) = maybe_preload {
-                    if let Some(resp) = serve_document_script_preload(
-                        &state,
-                        preload,
-                        &url,
-                        &method,
-                        &page_origin,
-                        &mode,
-                        parsed_creds,
-                        &callbacks,
-                        started_unix,
-                        &settle_key,
-                        require_b64,
-                    )
-                    .await
-                    {
-                        return Ok(FetchOpPayload::response(resp));
-                    }
-                }
+            let maybe_preload: Option<DocumentScriptPreload> = {
+                let op_state = state.borrow();
+                let shared = op_state.borrow::<SharedState>();
+                let js_state = shared.borrow();
+                let mut map = js_state.document_script_preloads.borrow_mut();
+                map.remove(&(url.clone(), rt))
+            };
+            if let Some(preload) = maybe_preload
+                && let Some(resp) = serve_document_script_preload(
+                    &state,
+                    preload,
+                    &url,
+                    &method,
+                    &page_origin,
+                    &mode,
+                    parsed_creds,
+                    &callbacks,
+                    started_unix,
+                    &settle_key,
+                    require_b64,
+                )
+                .await
+            {
+                return Ok(FetchOpPayload::response(resp));
             }
         }
 
@@ -968,27 +965,26 @@ pub(crate) fn op_fetch_url_body(
             Err(e) => {
                 if let (Some(blocked_s), Some(kind)) =
                     (deps.csp_blocked_url.as_deref(), deps.csp_kind.as_deref())
+                    && let Ok(target_u) = url::Url::parse(blocked_s)
                 {
-                    if let Ok(target_u) = url::Url::parse(blocked_s) {
-                        let shared = state.borrow().borrow::<SharedState>().clone();
-                        let gs = shared.borrow();
-                        let doc_url_s = gs.document.url();
-                        let doc_ref_s = gs.document.referrer();
-                        let doc_u = url::Url::parse(&doc_url_s).ok();
-                        let ctx = crate::security::ViolationCtx::simple(
-                            doc_u.as_ref(),
-                            &doc_url_s,
-                            &doc_ref_s,
-                        );
-                        let orig_u = url::Url::parse(&deps.url).ok();
-                        let _ = gs.csp.borrow_mut().check_url_redirect_with_orig(
-                            ctx,
-                            kind,
-                            &target_u,
-                            orig_u.as_ref(),
-                            deps.csp_nonce.as_deref(),
-                        );
-                    }
+                    let shared = state.borrow().borrow::<SharedState>().clone();
+                    let gs = shared.borrow();
+                    let doc_url_s = gs.document.url();
+                    let doc_ref_s = gs.document.referrer();
+                    let doc_u = url::Url::parse(&doc_url_s).ok();
+                    let ctx = crate::security::ViolationCtx::simple(
+                        doc_u.as_ref(),
+                        &doc_url_s,
+                        &doc_ref_s,
+                    );
+                    let orig_u = url::Url::parse(&deps.url).ok();
+                    let _ = gs.csp.borrow_mut().check_url_redirect_with_orig(
+                        ctx,
+                        kind,
+                        &target_u,
+                        orig_u.as_ref(),
+                        deps.csp_nonce.as_deref(),
+                    );
                 }
                 replay_fetch_failures(
                     &state.borrow(),
@@ -1001,8 +997,8 @@ pub(crate) fn op_fetch_url_body(
             }
         };
         // CDP Fetch 401 auth challenge + Response-stage interception.
-        if let Some(tx) = intercept_tx_post.as_ref() {
-            if let Some(short_circuit_resp) = run_post_walk_intercept(
+        if let Some(tx) = intercept_tx_post.as_ref()
+            && let Some(short_circuit_resp) = run_post_walk_intercept(
                 &state,
                 tx,
                 &mut deps,
@@ -1014,30 +1010,27 @@ pub(crate) fn op_fetch_url_body(
                 started_unix,
             )
             .await
-            {
-                return Ok(FetchOpPayload::response(short_circuit_resp));
-            }
+        {
+            return Ok(FetchOpPayload::response(short_circuit_resp));
         }
         if let (Some(blocked_s), Some(kind)) =
             (deps.csp_blocked_url.as_deref(), deps.csp_kind.as_deref())
+            && let Ok(target_u) = url::Url::parse(blocked_s)
         {
-            if let Ok(target_u) = url::Url::parse(blocked_s) {
-                let shared = state.borrow().borrow::<SharedState>().clone();
-                let gs = shared.borrow();
-                let doc_url_s = gs.document.url();
-                let doc_ref_s = gs.document.referrer();
-                let doc_u = url::Url::parse(&doc_url_s).ok();
-                let ctx =
-                    crate::security::ViolationCtx::simple(doc_u.as_ref(), &doc_url_s, &doc_ref_s);
-                let orig_u = url::Url::parse(&deps.url).ok();
-                let _ = gs.csp.borrow_mut().check_url_redirect_with_orig(
-                    ctx,
-                    kind,
-                    &target_u,
-                    orig_u.as_ref(),
-                    deps.csp_nonce.as_deref(),
-                );
-            }
+            let shared = state.borrow().borrow::<SharedState>().clone();
+            let gs = shared.borrow();
+            let doc_url_s = gs.document.url();
+            let doc_ref_s = gs.document.referrer();
+            let doc_u = url::Url::parse(&doc_url_s).ok();
+            let ctx = crate::security::ViolationCtx::simple(doc_u.as_ref(), &doc_url_s, &doc_ref_s);
+            let orig_u = url::Url::parse(&deps.url).ok();
+            let _ = gs.csp.borrow_mut().check_url_redirect_with_orig(
+                ctx,
+                kind,
+                &target_u,
+                orig_u.as_ref(),
+                deps.csp_nonce.as_deref(),
+            );
         }
         replay_fetch_failures(
             &state.borrow(),
@@ -1076,18 +1069,18 @@ pub(crate) fn op_fetch_url_body(
                 request_id,
             );
             #[cfg(feature = "screenshot")]
-            if is_image_dest && outcome.resp.status == 200 {
-                if let Some(b64) = outcome.resp.body_base64.as_deref() {
-                    if !b64.is_empty() && b64.len() <= 3 * 1024 * 1024 {
-                        if let Ok(bytes) = BASE64.decode(b64.as_bytes()) {
-                            if !bytes.is_empty() && bytes.len() <= 2 * 1024 * 1024 {
-                                let shared = state.borrow().borrow::<SharedState>().clone();
-                                let mut gs = shared.borrow_mut();
-                                super::storage::store_image_bytes(&mut gs, ev.url.clone(), bytes);
-                            }
-                        }
-                    }
-                }
+            if is_image_dest
+                && outcome.resp.status == 200
+                && let Some(b64) = outcome.resp.body_base64.as_deref()
+                && !b64.is_empty()
+                && b64.len() <= 3 * 1024 * 1024
+                && let Ok(bytes) = BASE64.decode(b64.as_bytes())
+                && !bytes.is_empty()
+                && bytes.len() <= 2 * 1024 * 1024
+            {
+                let shared = state.borrow().borrow::<SharedState>().clone();
+                let mut gs = shared.borrow_mut();
+                super::storage::store_image_bytes(&mut gs, ev.url.clone(), bytes);
             }
             #[cfg(not(feature = "screenshot"))]
             let _ = is_image_dest;
@@ -1164,10 +1157,10 @@ fn take_header_ci(map: &mut HashMap<String, String>, name: &str) -> Option<Strin
         .cloned()
         .collect();
     for k in keys {
-        if let Some(v) = map.remove(&k) {
-            if found.is_none() {
-                found = Some(v);
-            }
+        if let Some(v) = map.remove(&k)
+            && found.is_none()
+        {
+            found = Some(v);
         }
     }
     found
@@ -1566,7 +1559,8 @@ mod tests {
         let _env_guard = crate::PRIVATE_NET_ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();

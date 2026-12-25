@@ -105,11 +105,11 @@ fn lang_list_vec(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) ->
     if out.is_empty() {
         out.push("zh-CN".to_string());
     }
-    if out.len() == 1 {
-        if let Some(idx) = out[0].find('-') {
-            let base = out[0][..idx].to_string();
-            out.push(base);
-        }
+    if out.len() == 1
+        && let Some(idx) = out[0].find('-')
+    {
+        let base = out[0][..idx].to_string();
+        out.push(base);
     }
     out
 }
@@ -126,24 +126,24 @@ fn tz_from_lang(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) -> 
 }
 
 fn resolve_tz(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) -> String {
-    if let Some(pin) = priv_get(scope, global, b"diting#g:tz") {
-        if pin.is_string() {
-            let s = pin.to_rust_string_lossy(scope);
-            if !s.is_empty() {
-                return s;
-            }
+    if let Some(pin) = priv_get(scope, global, b"diting#g:tz")
+        && pin.is_string()
+    {
+        let s = pin.to_rust_string_lossy(scope);
+        if !s.is_empty() {
+            return s;
         }
     }
     tz_from_lang(scope, global)
 }
 
 fn default_locale_tag(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) -> String {
-    if let Some(pin) = priv_get(scope, global, b"diting#g:locale") {
-        if pin.is_string() {
-            let s = pin.to_rust_string_lossy(scope);
-            if !s.is_empty() {
-                return icu_locale_to_bcp47(&s);
-            }
+    if let Some(pin) = priv_get(scope, global, b"diting#g:locale")
+        && pin.is_string()
+    {
+        let s = pin.to_rust_string_lossy(scope);
+        if !s.is_empty() {
+            return icu_locale_to_bcp47(&s);
         }
     }
     lang_list_vec(scope, global)
@@ -635,8 +635,7 @@ webidl_cb!(fn cb_proxy_trap(scope, args, mut rv) -> Option<()> {
             if let Some(mut res) = reflect_construct(scope, global, target, a, nt) {
                 if let (Some((tags, non_str)), Ok(to)) =
                     (loc_snoop, Local::<v8::Object>::try_from(target))
-                {
-                    if locales_fell_back_to_default(scope, to, tags, non_str) {
+                    && locales_fell_back_to_default(scope, to, tags, non_str) {
                         let dtag = default_locale_tag(scope, global);
                         let retry_a = v8::Array::new(scope, 2);
                         let dv = v8_str(scope, &dtag);
@@ -648,30 +647,26 @@ webidl_cb!(fn cb_proxy_trap(scope, args, mut rv) -> Option<()> {
                         if let Some(res2) =
                             reflect_construct(scope, global, target, retry_a.into(), target)
                         {
-                            if is_ctor {
-                                if let (Ok(r1), Ok(r2)) = (
+                            if is_ctor
+                                && let (Ok(r1), Ok(r2)) = (
                                     Local::<v8::Object>::try_from(res),
                                     Local::<v8::Object>::try_from(res2),
-                                ) {
-                                    if let Some(proto) = r1.get_prototype(scope) {
+                                )
+                                    && let Some(proto) = r1.get_prototype(scope) {
                                         let _ = r2.set_prototype(scope, proto);
                                     }
-                                }
-                            }
                             res = res2;
                         }
                     }
-                }
                 let explicit_tz = exp_box
                     .and_then(|b| b.get_index(scope, 0))
                     .is_some_and(|v| v.boolean_value(scope));
-                if explicit_tz {
-                    if let Some(ro) = as_obj(res) {
+                if explicit_tz
+                    && let Some(ro) = as_obj(res) {
                         let pk = dtf_explicit_tz_priv(scope);
                         let tv = v8::Boolean::new(scope, true);
                         let _ = ro.set_private(scope, pk, tv.into());
                     }
-                }
                 rv.set(res);
             }
         }
@@ -686,14 +681,12 @@ webidl_cb!(fn cb_proxy_trap(scope, args, mut rv) -> Option<()> {
                         to.get_private(scope, pk)
                     })
                     .is_some_and(|v| v.is_true());
-                if !is_explicit {
-                    if let Some(obj) = as_obj(res) {
-                        if prop_str_lossy(scope, obj, "timeZone") == Some("UTC".to_string()) {
+                if !is_explicit
+                    && let Some(obj) = as_obj(res)
+                        && prop_str_lossy(scope, obj, "timeZone") == Some("UTC".to_string()) {
                             let tz = resolve_tz(scope, global);
                             set_prop_str(scope, obj, "timeZone", &tz);
                         }
-                    }
-                }
                 rv.set(res);
             }
         }
@@ -729,9 +722,9 @@ webidl_cb!(fn cb_proxy_trap(scope, args, mut rv) -> Option<()> {
                     if let Some(mut res) =
                         reflect_apply(scope, global, target, this_arg, new_args.into())
                     {
-                        if let Some((tags, non_str)) = loc_snoop {
-                            if let Some(dtf_ctor) = idx_obj(scope, st, ST_ORIG_DTF) {
-                                if locales_fell_back_to_default(scope, dtf_ctor, tags, non_str) {
+                        if let Some((tags, non_str)) = loc_snoop
+                            && let Some(dtf_ctor) = idx_obj(scope, st, ST_ORIG_DTF)
+                                && locales_fell_back_to_default(scope, dtf_ctor, tags, non_str) {
                                     let dtag = default_locale_tag(scope, global);
                                     let retry_a = v8::Array::new(scope, 2);
                                     let dv = v8_str(scope, &dtag);
@@ -750,8 +743,6 @@ webidl_cb!(fn cb_proxy_trap(scope, args, mut rv) -> Option<()> {
                                         res = res2;
                                     }
                                 }
-                            }
-                        }
                         rv.set(res);
                     }
                 }
@@ -866,13 +857,11 @@ webidl_cb!(fn cb_proxy_trap(scope, args, mut rv) -> Option<()> {
             rv_opt(&mut rv, reflect_construct(scope, global, target, a, nt));
         }
         26 => {
-            if let Some(orig_date) = idx_fn(scope, st, ST_ORIG_DATE) {
-                if let Some(now) = orig_date.new_instance(scope, &[]) {
-                    if let Some(s) = format_zoned(scope, global, st, now, "all") {
+            if let Some(orig_date) = idx_fn(scope, st, ST_ORIG_DATE)
+                && let Some(now) = orig_date.new_instance(scope, &[])
+                    && let Some(s) = format_zoned(scope, global, st, now, "all") {
                         rv.set(v8_str(scope, &s).into());
                     }
-                }
-            }
         }
         27 | 28 => {
             let is_ctor = op == 27;
@@ -907,8 +896,7 @@ webidl_cb!(fn cb_proxy_trap(scope, args, mut rv) -> Option<()> {
             if let Some(mut res) = first {
                 if let (Some((tags, non_str)), Ok(to)) =
                     (loc_snoop, Local::<v8::Object>::try_from(target))
-                {
-                    if locales_fell_back_to_default(scope, to, tags, non_str) {
+                    && locales_fell_back_to_default(scope, to, tags, non_str) {
                         used_default = true;
                         let dtag = default_locale_tag(scope, global);
                         let retry_a = v8::Array::new(scope, 2);
@@ -922,20 +910,17 @@ webidl_cb!(fn cb_proxy_trap(scope, args, mut rv) -> Option<()> {
                             reflect_apply(scope, global, target, this_arg, retry_a.into())
                         };
                         if let Some(res2) = retry {
-                            if is_ctor {
-                                if let (Ok(r1), Ok(r2)) = (
+                            if is_ctor
+                                && let (Ok(r1), Ok(r2)) = (
                                     Local::<v8::Object>::try_from(res),
                                     Local::<v8::Object>::try_from(res2),
-                                ) {
-                                    if let Some(proto) = r1.get_prototype(scope) {
+                                )
+                                    && let Some(proto) = r1.get_prototype(scope) {
                                         let _ = r2.set_prototype(scope, proto);
                                     }
-                                }
-                            }
                             res = res2;
                         }
                     }
-                }
                 if used_default {
                     let dtag = default_locale_tag(scope, global);
                     stamp_intl_default_locale(scope, res, &dtag);
@@ -1094,17 +1079,17 @@ pub fn install_intl_date_persona(scope: &mut v8::PinScope<'_, '_>, global: Local
     let slot = alloc_slot(scope, global, st.into());
 
     // 1. Intl.DateTimeFormat Proxy + resolvedOptions Proxy
-    if let Some(h) = make_carrier_handler(scope, "DateTimeFormat", slot, 0, 1) {
-        if let Some(wrapped) = v8::Proxy::new(scope, orig_dtf.into(), h) {
-            set_prop(scope, intl, "DateTimeFormat", wrapped.into());
-            set_proto_ctor(scope, orig_dtf.into(), wrapped.into());
-            let _ = crate::webidl::core::v8_util::priv_call(
-                scope,
-                global,
-                b"diting#g:markNative",
-                &[wrapped.into(), orig_dtf.into()],
-            );
-        }
+    if let Some(h) = make_carrier_handler(scope, "DateTimeFormat", slot, 0, 1)
+        && let Some(wrapped) = v8::Proxy::new(scope, orig_dtf.into(), h)
+    {
+        set_prop(scope, intl, "DateTimeFormat", wrapped.into());
+        set_proto_ctor(scope, orig_dtf.into(), wrapped.into());
+        let _ = crate::webidl::core::v8_util::priv_call(
+            scope,
+            global,
+            b"diting#g:markNative",
+            &[wrapped.into(), orig_dtf.into()],
+        );
     }
     if let Some(dtf_proto) = prop_obj(scope, orig_dtf.into(), "prototype") {
         let _ = wrap_method(scope, global, dtf_proto, "resolvedOptions", slot, 2);
@@ -1129,17 +1114,17 @@ pub fn install_intl_date_persona(scope: &mut v8::PinScope<'_, '_>, global: Local
 
     // 3. Date.parse + Date Proxy
     let _ = wrap_method(scope, global, orig_date.into(), "parse", slot, 31);
-    if let Some(h) = make_carrier_handler(scope, "Date", slot, 25, 26) {
-        if let Some(wrapped) = v8::Proxy::new(scope, orig_date.into(), h) {
-            set_prop(scope, global, "Date", wrapped.into());
-            set_proto_ctor(scope, orig_date.into(), wrapped.into());
-            let _ = crate::webidl::core::v8_util::priv_call(
-                scope,
-                global,
-                b"diting#g:markNative",
-                &[wrapped.into(), orig_date.into()],
-            );
-        }
+    if let Some(h) = make_carrier_handler(scope, "Date", slot, 25, 26)
+        && let Some(wrapped) = v8::Proxy::new(scope, orig_date.into(), h)
+    {
+        set_prop(scope, global, "Date", wrapped.into());
+        set_proto_ctor(scope, orig_date.into(), wrapped.into());
+        let _ = crate::webidl::core::v8_util::priv_call(
+            scope,
+            global,
+            b"diting#g:markNative",
+            &[wrapped.into(), orig_date.into()],
+        );
     }
 
     // 4. Other 7 Intl.* constructors
@@ -1153,34 +1138,34 @@ pub fn install_intl_date_persona(scope: &mut v8::PinScope<'_, '_>, global: Local
         {
             continue;
         }
-        if let Some(h) = make_carrier_handler(scope, cname, slot, 27, 28) {
-            if let Some(wrapped) = v8::Proxy::new(scope, orig.into(), h) {
-                set_prop(scope, intl, cname, wrapped.into());
-                set_proto_ctor(scope, orig.into(), wrapped.into());
-                if let Some(proto) = prop_obj(scope, orig.into(), "prototype") {
-                    let _ = wrap_method(scope, global, proto, "resolvedOptions", slot, 32);
-                }
-                let _ = crate::webidl::core::v8_util::priv_call(
-                    scope,
-                    global,
-                    b"diting#g:markNative",
-                    &[wrapped.into(), orig.into()],
-                );
+        if let Some(h) = make_carrier_handler(scope, cname, slot, 27, 28)
+            && let Some(wrapped) = v8::Proxy::new(scope, orig.into(), h)
+        {
+            set_prop(scope, intl, cname, wrapped.into());
+            set_proto_ctor(scope, orig.into(), wrapped.into());
+            if let Some(proto) = prop_obj(scope, orig.into(), "prototype") {
+                let _ = wrap_method(scope, global, proto, "resolvedOptions", slot, 32);
             }
+            let _ = crate::webidl::core::v8_util::priv_call(
+                scope,
+                global,
+                b"diting#g:markNative",
+                &[wrapped.into(), orig.into()],
+            );
         }
     }
 
     // 5. Number / BigInt / String locale methods
     for ctor_name in ["Number", "BigInt"] {
-        if let Some(ctor) = prop_obj(scope, global, ctor_name) {
-            if let Some(proto) = prop_obj(scope, ctor, "prototype") {
-                let _ = wrap_method(scope, global, proto, "toLocaleString", slot, 29);
-            }
+        if let Some(ctor) = prop_obj(scope, global, ctor_name)
+            && let Some(proto) = prop_obj(scope, ctor, "prototype")
+        {
+            let _ = wrap_method(scope, global, proto, "toLocaleString", slot, 29);
         }
     }
-    if let Some(ctor) = prop_obj(scope, global, "String") {
-        if let Some(proto) = prop_obj(scope, ctor, "prototype") {
-            let _ = wrap_method(scope, global, proto, "localeCompare", slot, 30);
-        }
+    if let Some(ctor) = prop_obj(scope, global, "String")
+        && let Some(proto) = prop_obj(scope, ctor, "prototype")
+    {
+        let _ = wrap_method(scope, global, proto, "localeCompare", slot, 30);
     }
 }

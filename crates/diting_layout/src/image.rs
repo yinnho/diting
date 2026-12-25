@@ -27,10 +27,10 @@
 //! promotion), so decoded pixels are unchanged from the intake baseline.
 
 pub use diting_imgcodec::{
-    decode_data_url_dimensions, decode_image_dimensions, encode_jpeg_rgb, encode_png_rgba,
-    encode_png_rgba_fastest, MAX_DECODED_PIXELS,
+    MAX_DECODED_PIXELS, decode_data_url_dimensions, decode_image_dimensions, encode_jpeg_rgb,
+    encode_png_rgba, encode_png_rgba_fastest,
 };
-use diting_imgcodec::{dims_within_budget, MAX_JPEG_SIDE};
+use diting_imgcodec::{MAX_JPEG_SIDE, dims_within_budget};
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -576,11 +576,11 @@ fn decode_src_dimensions(
     if src.starts_with("data:") {
         return decode_data_url_dimensions(src);
     }
-    if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("file://") {
-        if let Some(table) = network_bytes {
-            let bytes = table.get(src)?;
-            return decode_image_dimensions(bytes);
-        }
+    if (src.starts_with("http://") || src.starts_with("https://") || src.starts_with("file://"))
+        && let Some(table) = network_bytes
+    {
+        let bytes = table.get(src)?;
+        return decode_image_dimensions(bytes);
     }
     None
 }
@@ -1261,9 +1261,11 @@ mod tests {
             "URL not in the table stays a placeholder"
         );
         // No network table at all: http(s) never resolves.
-        assert!(ImageCache::default()
-            .resolve("https://example.com/a.png")
-            .is_none());
+        assert!(
+            ImageCache::default()
+                .resolve("https://example.com/a.png")
+                .is_none()
+        );
     }
 
     /// #112: prefetch decodes a page's unique srcs across scoped worker

@@ -582,8 +582,8 @@ webidl_cb!(fn cb_fn_to_string(scope, args, mut rv) -> Option<()> {
                 {
                     lines.remove(2);
                 }
-                if lines.len() > 1 && (this.is_object() || this.is_function()) && !this.is_null() {
-                    if let (Some(gp), Some(self_ts)) = (
+                if lines.len() > 1 && (this.is_object() || this.is_function()) && !this.is_null()
+                    && let (Some(gp), Some(self_ts)) = (
                         st.get_index(tc, 1)
                             .and_then(|v| Local::<v8::Function>::try_from(v).ok()),
                         st.get_index(tc, 2),
@@ -597,7 +597,6 @@ webidl_cb!(fn cb_fn_to_string(scope, args, mut rv) -> Option<()> {
                                 lines[1].replacen("at Object.toString", "at Function.toString", 1);
                         }
                     }
-                }
                 set_prop_str(tc, eo, "stack", &lines.join("\n"));
             }
         }
@@ -834,12 +833,11 @@ webidl_cb!(fn cb_window_has_instance(scope, global, args, mut rv) {
         rv.set_bool(true);
         return;
     }
-    if let Ok(oo) = Local::<v8::Object>::try_from(obj) {
-        if get_prop(scope, oo, "window").is_some_and(|w| w.strict_equals(obj)) {
+    if let Ok(oo) = Local::<v8::Object>::try_from(obj)
+        && get_prop(scope, oo, "window").is_some_and(|w| w.strict_equals(obj)) {
             rv.set_bool(true);
             return;
         }
-    }
     rv.set_bool(false);
 });
 
@@ -1118,21 +1116,21 @@ pub fn install_bootstrap(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8:
             set_prop(scope, global, "Window", wf.into());
             Some(wf)
         });
-    if let Some(wc) = win_ctor {
-        if let Some(hi_fn) = make_native_fn(
+    if let Some(wc) = win_ctor
+        && let Some(hi_fn) = make_native_fn(
             scope,
             cb_window_has_instance,
             "[Symbol.hasInstance]",
             1,
             None,
-        ) {
-            let sym: Local<Name> = v8::Symbol::get_has_instance(scope).into();
-            let mut hd = PropertyDescriptor::new_from_value_writable(hi_fn.into(), false);
-            hd.set_enumerable(false);
-            hd.set_configurable(true);
-            let wco: Local<v8::Object> = wc.into();
-            let _ = wco.define_property(scope, sym, &hd);
-        }
+        )
+    {
+        let sym: Local<Name> = v8::Symbol::get_has_instance(scope).into();
+        let mut hd = PropertyDescriptor::new_from_value_writable(hi_fn.into(), false);
+        hd.set_enumerable(false);
+        hd.set_configurable(true);
+        let wco: Local<v8::Object> = wc.into();
+        let _ = wco.define_property(scope, sym, &hd);
     }
 
     // reportError & mark structuredClone / reportError native

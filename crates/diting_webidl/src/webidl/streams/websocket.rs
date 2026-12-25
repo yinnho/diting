@@ -194,8 +194,8 @@ webidl_cb!(fn cb_ws_buffered_drain(scope, args) -> Option<()> {
 });
 
 fn ws_reset_buffered_amount(scope: &mut v8::PinScope<'_, '_>, rec: Local<'_, v8::Array>) {
-    let gen = idx_i32(scope, rec, 14).unwrap_or(0).wrapping_add(1);
-    let gv = v8::Integer::new(scope, gen);
+    let ws_gen = idx_i32(scope, rec, 14).unwrap_or(0).wrapping_add(1);
+    let gv = v8::Integer::new(scope, ws_gen);
     let z = v8::Integer::new(scope, 0);
     rec.set_index(scope, 14, gv.into());
     rec.set_index(scope, 2, z.into());
@@ -457,11 +457,10 @@ webidl_cb!(fn cb_ws_pump_step(scope, global, args) -> Option<()> {
                     (rec.get_index(scope, 0), prop_fn(scope, global, "URL"))
                 {
                     v8::tc_scope!(let tc, scope);
-                    if let Some(u_obj) = url_ctor.new_instance(tc, &[url_v]) {
-                        if let Some(orig) = get_prop(tc, u_obj, "origin") {
+                    if let Some(u_obj) = url_ctor.new_instance(tc, &[url_v])
+                        && let Some(orig) = get_prop(tc, u_obj, "origin") {
                             set_prop(tc, init, "origin", orig);
                         }
-                    }
                 }
                 let ty = v8_str(scope, "message");
                 if let Some(me) = me_ctor.new_instance(scope, &[ty.into(), init.into()]) {
@@ -764,8 +763,8 @@ webidl_cb!(fn cb_ws_ctor(scope, args, mut rv) -> Option<()> {
     let protos_arg = args.get(1);
     if !protos_arg.is_undefined() {
         let mut used_iter = false;
-        if protos_arg.is_object() && !protos_arg.is_null() {
-            if let Some(obj) = as_obj(protos_arg) {
+        if protos_arg.is_object() && !protos_arg.is_null()
+            && let Some(obj) = as_obj(protos_arg) {
                 let sym_iter = v8::Symbol::get_iterator(scope);
                 let iter_fn_v = obj.get(scope, sym_iter.into())?;
                 if !iter_fn_v.is_null_or_undefined() {
@@ -794,11 +793,11 @@ webidl_cb!(fn cb_ws_ctor(scope, args, mut rv) -> Option<()> {
                         return None;
                     };
                     target_addr_space = tas;
-                    if let Some(p_val) = get_prop(scope, obj, "protocols") {
-                        if !p_val.is_undefined() {
+                    if let Some(p_val) = get_prop(scope, obj, "protocols")
+                        && !p_val.is_undefined() {
                             let mut bag_iter = false;
-                            if p_val.is_object() && !p_val.is_null() {
-                                if let Some(p_obj) = as_obj(p_val) {
+                            if p_val.is_object() && !p_val.is_null()
+                                && let Some(p_obj) = as_obj(p_val) {
                                     let p_iter_v = p_obj.get(scope, sym_iter.into())?;
                                     if !p_iter_v.is_null_or_undefined() {
                                         let Some(p_iter_fn) = as_fn(p_iter_v) else {
@@ -818,17 +817,14 @@ webidl_cb!(fn cb_ws_ctor(scope, args, mut rv) -> Option<()> {
                                         bag_iter = true;
                                     }
                                 }
-                            }
                             if !bag_iter {
                                 let ps = p_val.to_string(scope)?;
                                 list.push(ps.to_rust_string_lossy(scope));
                             }
                         }
-                    }
                     used_iter = true;
                 }
             }
-        }
         if !used_iter {
             let ps = protos_arg.to_string(scope)?;
             list.push(ps.to_rust_string_lossy(scope));
@@ -948,8 +944,8 @@ webidl_cb!(fn cb_ws_ctor(scope, args, mut rv) -> Option<()> {
     );
     let pjson: Local<v8::Value> = v8_str(scope, &pjson_s).into();
 
-    if let Some(pctor) = prop_obj(scope, global, "Promise") {
-        if let Some(pr) = call_method(scope, pctor, "resolve", &[]).and_then(as_obj) {
+    if let Some(pctor) = prop_obj(scope, global, "Promise")
+        && let Some(pr) = call_method(scope, pctor, "resolve", &[]).and_then(as_obj) {
             let kctx = v8::Array::new(scope, 4);
             kctx.set_index(scope, 0, this.into());
             kctx.set_index(scope, 1, rec.into());
@@ -961,7 +957,6 @@ webidl_cb!(fn cb_ws_ctor(scope, args, mut rv) -> Option<()> {
             let kfn = mk_fn(scope, cb_ws_open_kick, "", 0, kctx.into());
             let _ = call_method(scope, pr, "then", &[kfn.into()]);
         }
-    }
     rv.set(this.into());
 });
 
@@ -1155,14 +1150,13 @@ webidl_cb!(fn cb_ws_close(scope, args) -> Option<()> {
     };
     let s2 = v8::Integer::new(scope, 2);
     rec.set_index(scope, 1, s2.into());
-    if let Some(id) = rec.get_index(scope, 10).filter(|v| !v.is_undefined()) {
-        if let Some(ops) = prop_obj(scope, global, "_OPS") {
+    if let Some(id) = rec.get_index(scope, 10).filter(|v| !v.is_undefined())
+        && let Some(ops) = prop_obj(scope, global, "_OPS") {
             let cv = v8::Integer::new(scope, wire_code);
             let rv_s = v8_str(scope, &reason);
             v8::tc_scope!(let tc, scope);
             let _ = call_method(tc, ops, "op_ws_close", &[id, cv.into(), rv_s.into()]);
         }
-    }
 });
 
 pub(crate) fn close_iframe_owned_websockets(

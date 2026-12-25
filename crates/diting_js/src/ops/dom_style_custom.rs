@@ -4,9 +4,9 @@
 #[cfg(feature = "screenshot")]
 use diting_dom::{DomTree, NodeId};
 
+use super::JsState;
 #[cfg(feature = "screenshot")]
 use super::layout_run::{iframe_layout_run, parse_iframe_viewport};
-use super::JsState;
 
 #[cfg(feature = "screenshot")]
 fn parse_custom_arg2(arg2: &str) -> (u8, Option<&str>) {
@@ -258,16 +258,15 @@ fn ensure_sheet_props_parsed(gs: &JsState, dom: &DomTree) {
     };
     let sheet_epoch = dom.stylesheet_epoch();
     let has_shadow = dom.has_shadow_roots();
-    if let Some(prev) = gs.sheet_props_stamp.get() {
-        if prev.sheet_epoch == sheet_epoch
-            && prev.ext_len == ext_len
-            && prev.ext_bytes == ext_bytes
-            && prev.has_shadow == has_shadow
-            && prev.env_hash == env_hash
-            && (!prev.expect_cache || gs.sheet_parse_cache.borrow().is_some())
-        {
-            return;
-        }
+    if let Some(prev) = gs.sheet_props_stamp.get()
+        && prev.sheet_epoch == sheet_epoch
+        && prev.ext_len == ext_len
+        && prev.ext_bytes == ext_bytes
+        && prev.has_shadow == has_shadow
+        && prev.env_hash == env_hash
+        && (!prev.expect_cache || gs.sheet_parse_cache.borrow().is_some())
+    {
+        return;
     }
     if has_shadow {
         super::layout_run::ensure_styles_needed(gs, dom, dom.layout_epoch(), None);

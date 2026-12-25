@@ -128,20 +128,20 @@ fn drain_iorder(
             );
         }
     }
-    if let Some(pmod) = idx_map(scope, st, 3) {
-        if pmod.size() > 0 {
-            let z = v8::Integer::new(scope, 0);
-            let head_s = call_method(scope, ops, "op_script_iorder_complete", &[z.into()])
-                .filter(|v| v.boolean_value(scope))
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            if let Ok(hn) = head_s.parse::<f64>() {
-                let hv: Local<v8::Value> = v8::Number::new(scope, hn).into();
-                if let Some(fctx) = pmod.get(scope, hv).and_then(as_arr) {
-                    let _ = pmod.delete(scope, hv);
-                    let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
-                    start_module_import(scope, global, fctx);
-                }
+    if let Some(pmod) = idx_map(scope, st, 3)
+        && pmod.size() > 0
+    {
+        let z = v8::Integer::new(scope, 0);
+        let head_s = call_method(scope, ops, "op_script_iorder_complete", &[z.into()])
+            .filter(|v| v.boolean_value(scope))
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_default();
+        if let Ok(hn) = head_s.parse::<f64>() {
+            let hv: Local<v8::Value> = v8::Number::new(scope, hn).into();
+            if let Some(fctx) = pmod.get(scope, hv).and_then(as_arr) {
+                let _ = pmod.delete(scope, hv);
+                let _ = call_method(scope, ops, "op_dyn_script_fetch_end", &[]);
+                start_module_import(scope, global, fctx);
             }
         }
     }
@@ -162,10 +162,8 @@ fn start_module_import(
     if crate::webidl::iframe::iframe_scripts::is_script_moved_from_prep_doc(
         scope, global, script, None,
     ) {
-        if inorder {
-            if let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, script) {
-                drain_iorder(scope, global, slot, nid);
-            }
+        if inorder && let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, script) {
+            drain_iorder(scope, global, slot, nid);
         }
         return;
     }
@@ -232,16 +230,15 @@ fn handle_script_error(
         if let Some(map) = sp_state(scope, global, slot)
             .and_then(|s| s.get_index(scope, 0))
             .and_then(as_map)
+            && let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, script)
         {
-            if let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, script) {
-                let entry = v8::Object::new(scope);
-                let tv = v8::Boolean::new(scope, true);
-                let uv = v8_str(scope, full_url);
-                set_prop(scope, entry, "failed", tv.into());
-                set_prop(scope, entry, "url", uv.into());
-                let _ = map.set(scope, nid, entry.into());
-                drain_iorder(scope, global, slot, nid);
-            }
+            let entry = v8::Object::new(scope);
+            let tv = v8::Boolean::new(scope, true);
+            let uv = v8_str(scope, full_url);
+            set_prop(scope, entry, "failed", tv.into());
+            set_prop(scope, entry, "url", uv.into());
+            let _ = map.set(scope, nid, entry.into());
+            drain_iorder(scope, global, slot, nid);
         }
     } else if !crate::webidl::iframe::iframe_scripts::is_script_moved_from_prep_doc(
         scope, global, script, None,
@@ -551,9 +548,9 @@ webidl_cb!(fn cb_sp_async_step(scope, args) -> Option<()> {
             let full_url = url_v.to_rust_string_lossy(scope);
             let inorder = idx_bool(scope, fctx, 4);
             if is_mod {
-                if inorder {
-                    if let Some(st) = sp_state(scope, global, slot) {
-                        if let (Some(ops), Some(pmod), Some(nid)) = (
+                if inorder
+                    && let Some(st) = sp_state(scope, global, slot)
+                        && let (Some(ops), Some(pmod), Some(nid)) = (
                             idx_obj(scope, st, 1),
                             idx_map(scope, st, 3),
                             crate::dom_wrapper::dom_node_nid_opt(scope, script),
@@ -564,16 +561,13 @@ webidl_cb!(fn cb_sp_async_step(scope, args) -> Option<()> {
                                     .filter(|v| v.boolean_value(scope))
                                     .map(|v| v.to_rust_string_lossy(scope))
                                     .unwrap_or_default();
-                            if let (Ok(hn), Some(mn)) = (head_s.parse::<f64>(), nid.number_value(scope)) {
-                                if hn != 0.0 && hn != mn {
+                            if let (Ok(hn), Some(mn)) = (head_s.parse::<f64>(), nid.number_value(scope))
+                                && hn != 0.0 && hn != mn {
                                     let _ = pmod.set(scope, nid, fctx.into());
                                     let _ = call_method(scope, ops, "op_dyn_script_fetch_begin", &[]);
                                     return None;
                                 }
-                            }
                         }
-                    }
-                }
                 start_module_import(scope, global, fctx);
                 return None;
             }
@@ -784,12 +778,11 @@ webidl_cb!(fn cb_sp_async_step(scope, args) -> Option<()> {
                     .filter(|v| v.boolean_value(scope))
                     .or_else(|| get_prop(scope, parsed, "url").filter(|v| v.boolean_value(scope)))
                     .map(|v| v.to_rust_string_lossy(scope));
-                if let Some(f) = fin {
-                    if f != full_url {
+                if let Some(f) = fin
+                    && f != full_url {
                         msg.push_str(" -> ");
                         msg.push_str(&f);
                     }
-                }
                 let is_csp_blocked = msg.contains("Content-Security-Policy");
                 if is_csp_blocked {
                     crate::webidl::security::csp_report::flush_csp_violations(scope, global);
@@ -818,8 +811,8 @@ webidl_cb!(fn cb_sp_async_step(scope, args) -> Option<()> {
                 .or_else(|| get_prop(scope, parsed, "url").filter(|v| v.boolean_value(scope)))
                 .map(|v| v.to_rust_string_lossy(scope))
                 .filter(|f| !f.is_empty());
-            if let Some(ref fin) = final_url {
-                if *fin != full_url {
+            if let Some(ref fin) = final_url
+                && *fin != full_url {
                     let nonce_s = prop_str(scope, script, "nonce").unwrap_or_default();
                     let ok = crate::webidl::security::csp_report::check_element_csp(
                         scope,
@@ -838,7 +831,6 @@ webidl_cb!(fn cb_sp_async_step(scope, args) -> Option<()> {
                         return None;
                     }
                 }
-            }
             let integrity = idx_str_lossy(scope, fctx, 5).unwrap_or_default();
             if !integrity.trim().is_empty() {
                 let co_attr = idx_str_lossy(scope, fctx, 6).unwrap_or_default();
@@ -992,14 +984,12 @@ webidl_cb!(fn cb_sp_async_step(scope, args) -> Option<()> {
                         if let Some(map) = sp_state(scope, global, slot)
                             .and_then(|s| s.get_index(scope, 0))
                             .and_then(as_map)
-                        {
-                            if let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, script) {
+                            && let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, script) {
                                 let entry = v8::Object::new(scope);
                                 set_prop_bool(scope, entry, "module", true);
                                 let _ = map.set(scope, nid, entry.into());
                                 drain_iorder(scope, global, slot, nid);
                             }
-                        }
                     } else if !crate::webidl::iframe::iframe_scripts::is_script_moved_from_prep_doc(
                         scope, global, script, None,
                     ) {
@@ -1028,14 +1018,12 @@ webidl_cb!(fn cb_sp_async_step(scope, args) -> Option<()> {
                         if let Some(map) = sp_state(scope, global, slot)
                             .and_then(|s| s.get_index(scope, 0))
                             .and_then(as_map)
-                        {
-                            if let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, script) {
+                            && let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, script) {
                                 let entry = v8::Object::new(scope);
                                 set_prop_bool(scope, entry, "module", true);
                                 let _ = map.set(scope, nid, entry.into());
                                 drain_iorder(scope, global, slot, nid);
                             }
-                        }
                     } else if !crate::webidl::iframe::iframe_scripts::is_script_moved_from_prep_doc(
                         scope, global, script, None,
                     ) {
@@ -1055,12 +1043,11 @@ webidl_cb!(fn cb_sp_async_step(scope, args) -> Option<()> {
                 return None;
             }
             let err = args.get(0);
-            if crate::webidl::iframe::iframe_scripts::is_dynamic_module_fetch_error(scope, err) {
-                if let Some(s) = script_opt {
+            if crate::webidl::iframe::iframe_scripts::is_dynamic_module_fetch_error(scope, err)
+                && let Some(s) = script_opt {
                     dispatch_simple_event(scope, global, s, "error");
                     return None;
                 }
-            }
             let _ = crate::webidl::core::v8_util::priv_call(scope, global, b"diting#g:reportUncaughtError", &[err]);
         }
         _ => {}
@@ -1100,8 +1087,8 @@ webidl_cb!(fn cb_prepare_inserted_script(scope, args) -> Option<()> {
     } else {
         None
     };
-    if let Some(ref raw_s) = attr_src_opt {
-        if raw_s.is_empty() {
+    if let Some(ref raw_s) = attr_src_opt
+        && raw_s.is_empty() {
             if !prop_bool(scope, script, "_ditingScriptStarted")
                 && crate::webidl::iframe::iframe_scripts::is_script_type_executable(scope, script)
             {
@@ -1117,7 +1104,6 @@ webidl_cb!(fn cb_prepare_inserted_script(scope, args) -> Option<()> {
             }
             return None;
         }
-    }
     let prep = call_method(scope, ops, "op_script_prepare", &[nid])
         .and_then(|v| crate::webidl::core::v8_util::as_obj_or_parse_json(scope, v))?;
     let kind = get_prop(scope, prep, "kind")
@@ -1384,8 +1370,8 @@ webidl_cb!(fn cb_prepare_inserted_script(scope, args) -> Option<()> {
         sctx.set_index(scope, 1, fctx.into());
         sctx.set_index(scope, 2, mb.into());
         let run_fn = mk_fn(scope, cb_sp_async_step, "", 0, sctx.into());
-        if is_write_blocking {
-            if let Some(nid_i) = nid.int32_value(scope).filter(|&n| n > 0) {
+        if is_write_blocking
+            && let Some(nid_i) = nid.int32_value(scope).filter(|&n| n > 0) {
                 crate::webidl::core::v8_util::priv_set_i32(
                     scope,
                     global,
@@ -1393,7 +1379,6 @@ webidl_cb!(fn cb_prepare_inserted_script(scope, args) -> Option<()> {
                     nid_i,
                 );
             }
-        }
         let undef: Local<v8::Value> = v8::undefined(scope).into();
         let _ = run_fn.call(scope, undef, &[]);
     } else if let Some(raw_code) = child_text.filter(|s| !s.is_empty()) {

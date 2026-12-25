@@ -150,32 +150,31 @@ pub(crate) fn extract_iframe_resp_headers(
     if let Some(hdrs) = parsed
         .and_then(|p| get_prop(scope, p, "headers"))
         .and_then(as_obj)
+        && let Some(names) = hdrs.get_own_property_names(scope, Default::default())
     {
-        if let Some(names) = hdrs.get_own_property_names(scope, Default::default()) {
-            for i in 0..names.length() {
-                if let Some(k) = names.get_index(scope, i) {
-                    let ks = k.to_rust_string_lossy(scope);
-                    if ks.eq_ignore_ascii_case("content-type") {
-                        ct = hdrs
-                            .get(scope, k)
-                            .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
-                            .unwrap_or_default();
-                    } else if ks.eq_ignore_ascii_case("content-disposition") {
-                        cd = hdrs
-                            .get(scope, k)
-                            .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
-                            .unwrap_or_default();
-                    } else if ks.eq_ignore_ascii_case("content-security-policy") {
-                        csp = hdrs
-                            .get(scope, k)
-                            .map(|v| v.to_rust_string_lossy(scope))
-                            .unwrap_or_default();
-                    } else if ks.eq_ignore_ascii_case("x-frame-options") {
-                        xfo = hdrs
-                            .get(scope, k)
-                            .map(|v| v.to_rust_string_lossy(scope))
-                            .unwrap_or_default();
-                    }
+        for i in 0..names.length() {
+            if let Some(k) = names.get_index(scope, i) {
+                let ks = k.to_rust_string_lossy(scope);
+                if ks.eq_ignore_ascii_case("content-type") {
+                    ct = hdrs
+                        .get(scope, k)
+                        .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
+                        .unwrap_or_default();
+                } else if ks.eq_ignore_ascii_case("content-disposition") {
+                    cd = hdrs
+                        .get(scope, k)
+                        .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
+                        .unwrap_or_default();
+                } else if ks.eq_ignore_ascii_case("content-security-policy") {
+                    csp = hdrs
+                        .get(scope, k)
+                        .map(|v| v.to_rust_string_lossy(scope))
+                        .unwrap_or_default();
+                } else if ks.eq_ignore_ascii_case("x-frame-options") {
+                    xfo = hdrs
+                        .get(scope, k)
+                        .map(|v| v.to_rust_string_lossy(scope))
+                        .unwrap_or_default();
                 }
             }
         }
@@ -189,24 +188,24 @@ pub(crate) fn extract_iframe_reporting_headers(
 ) -> (String, String) {
     let mut rep_ep = String::new();
     let mut rep_to = String::new();
-    if let Some(hdrs) = parsed.and_then(|p| prop_obj(scope, p, "headers")) {
-        if let Some(names) = hdrs.get_own_property_names(scope, Default::default()) {
-            for i in 0..names.length() {
-                let Some(k) = names.get_index(scope, i) else {
-                    continue;
-                };
-                let ks = k.to_rust_string_lossy(scope);
-                if ks.eq_ignore_ascii_case("reporting-endpoints") {
-                    rep_ep = hdrs
-                        .get(scope, k)
-                        .map(|v| v.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
-                } else if ks.eq_ignore_ascii_case("report-to") {
-                    rep_to = hdrs
-                        .get(scope, k)
-                        .map(|v| v.to_rust_string_lossy(scope))
-                        .unwrap_or_default();
-                }
+    if let Some(hdrs) = parsed.and_then(|p| prop_obj(scope, p, "headers"))
+        && let Some(names) = hdrs.get_own_property_names(scope, Default::default())
+    {
+        for i in 0..names.length() {
+            let Some(k) = names.get_index(scope, i) else {
+                continue;
+            };
+            let ks = k.to_rust_string_lossy(scope);
+            if ks.eq_ignore_ascii_case("reporting-endpoints") {
+                rep_ep = hdrs
+                    .get(scope, k)
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
+            } else if ks.eq_ignore_ascii_case("report-to") {
+                rep_to = hdrs
+                    .get(scope, k)
+                    .map(|v| v.to_rust_string_lossy(scope))
+                    .unwrap_or_default();
             }
         }
     }
@@ -275,12 +274,11 @@ pub(crate) fn handle_iframe_fetch_rt_and_disposition(
                     .and_then(|h| {
                         let names = h.get_own_property_names(scope, Default::default())?;
                         for i in 0..names.length() {
-                            if let Some(k) = names.get_index(scope, i) {
-                                if k.to_rust_string_lossy(scope)
+                            if let Some(k) = names.get_index(scope, i)
+                                && k.to_rust_string_lossy(scope)
                                     .eq_ignore_ascii_case("timing-allow-origin")
-                                {
-                                    return h.get(scope, k).map(|v| v.to_rust_string_lossy(scope));
-                                }
+                            {
+                                return h.get(scope, k).map(|v| v.to_rust_string_lossy(scope));
                             }
                         }
                         None
@@ -580,23 +578,21 @@ pub(super) fn finish_srcdoc_load(
                 && !super::iframe_nav::is_sandboxed_no_scripts(scope, el)
             {
                 let onload_k = v8_str(scope, "onload");
-                if let Some(body) = prop_obj(scope, doc, "body") {
-                    if let Some(code) = call_method(scope, body, "getAttribute", &[onload_k.into()])
+                if let Some(body) = prop_obj(scope, doc, "body")
+                    && let Some(code) = call_method(scope, body, "getAttribute", &[onload_k.into()])
                         .filter(|v| v.is_string())
                         .map(|v| v.to_rust_string_lossy(scope))
                         .filter(|s| !s.trim().is_empty())
-                    {
-                        if crate::webidl::security::csp_report::check_iframe_script_attr_csp(
-                            scope,
-                            global,
-                            doc,
-                            Some(body),
-                            &code,
-                        ) {
-                            let nl = v8::null(scope);
-                            eval_in_frame(scope, global, el, doc, win, seq, nl.into(), &code, None);
-                        }
-                    }
+                    && crate::webidl::security::csp_report::check_iframe_script_attr_csp(
+                        scope,
+                        global,
+                        doc,
+                        Some(body),
+                        &code,
+                    )
+                {
+                    let nl = v8::null(scope);
+                    eval_in_frame(scope, global, el, doc, win, seq, nl.into(), &code, None);
                 }
             }
             if is_seq_live(scope, el, seq) {
@@ -611,33 +607,21 @@ pub(super) fn finish_srcdoc_load(
                     && !super::iframe_nav::is_sandboxed_no_scripts(scope, el)
                 {
                     let ps_k = v8_str(scope, "onpageshow");
-                    if let Some(body) = prop_obj(scope, doc, "body") {
-                        if let Some(code) = call_method(scope, body, "getAttribute", &[ps_k.into()])
+                    if let Some(body) = prop_obj(scope, doc, "body")
+                        && let Some(code) = call_method(scope, body, "getAttribute", &[ps_k.into()])
                             .filter(|v| v.is_string())
                             .map(|v| v.to_rust_string_lossy(scope))
                             .filter(|s| !s.trim().is_empty())
-                        {
-                            if crate::webidl::security::csp_report::check_iframe_script_attr_csp(
-                                scope,
-                                global,
-                                doc,
-                                Some(body),
-                                &code,
-                            ) {
-                                let nl = v8::null(scope);
-                                eval_in_frame(
-                                    scope,
-                                    global,
-                                    el,
-                                    doc,
-                                    win,
-                                    seq,
-                                    nl.into(),
-                                    &code,
-                                    None,
-                                );
-                            }
-                        }
+                        && crate::webidl::security::csp_report::check_iframe_script_attr_csp(
+                            scope,
+                            global,
+                            doc,
+                            Some(body),
+                            &code,
+                        )
+                    {
+                        let nl = v8::null(scope);
+                        eval_in_frame(scope, global, el, doc, win, seq, nl.into(), &code, None);
                     }
                     if is_seq_live(scope, el, seq) {
                         let ps_ctor =
@@ -1018,19 +1002,17 @@ pub(super) fn run_srcdoc_step(
                     });
                 if let Some(mod_p) = eval_module_in_frame(
                     scope, global, slot, el, doc, win, seq, &base, &tc_str, None, cred_inc,
-                ) {
-                    if let Some(settled) =
-                        attach_iframe_module_error_handler(scope, mod_p, win, doc, Some(s), false)
-                            .and_then(as_obj)
-                    {
-                        let sctx = v8::Array::new(scope, 2);
-                        let k1 = v8::Integer::new(scope, 1);
-                        sctx.set_index(scope, 0, k1.into());
-                        sctx.set_index(scope, 1, rctx.into());
-                        let step_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 0, sctx.into());
-                        if call_method(scope, settled, "then", &[step_fn.into()]).is_some() {
-                            return;
-                        }
+                ) && let Some(settled) =
+                    attach_iframe_module_error_handler(scope, mod_p, win, doc, Some(s), false)
+                        .and_then(as_obj)
+                {
+                    let sctx = v8::Array::new(scope, 2);
+                    let k1 = v8::Integer::new(scope, 1);
+                    sctx.set_index(scope, 0, k1.into());
+                    sctx.set_index(scope, 1, rctx.into());
+                    let step_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 0, sctx.into());
+                    if call_method(scope, settled, "then", &[step_fn.into()]).is_some() {
+                        return;
                     }
                 }
                 continue;
@@ -1066,76 +1048,72 @@ pub(super) fn run_srcdoc_step(
                 .map(|v| v.to_rust_string_lossy(tc))
                 .unwrap_or_default()
         };
-        if let Some(pctor) = prop_obj(scope, global, "Promise") {
-            if let Some(p0) = call_method(scope, pctor, "resolve", &[]).and_then(as_obj) {
-                let co_k = v8_str(scope, "crossorigin");
-                let cred_inc = call_method(scope, s, "getAttribute", &[co_k.into()])
-                    .filter(|v| v.is_string())
-                    .is_some_and(|v| {
-                        v.to_rust_string_lossy(scope)
-                            .trim()
-                            .eq_ignore_ascii_case("use-credentials")
-                    });
-                let fctx = v8::Array::new(scope, 6);
-                let k2 = v8::Integer::new(scope, 2);
-                let sv = v8::Integer::new(scope, slot);
-                let av = v8_str(scope, &abs_s);
-                let ov = v8_str(scope, &p_origin);
-                let mode_v = v8_str(scope, if is_mod { "cors" } else { "no-cors" });
-                let cred_v = v8_str(
-                    scope,
-                    if is_mod && !cred_inc {
-                        "same-origin"
-                    } else {
-                        "include"
-                    },
-                );
-                fctx.set_index(scope, 0, k2.into());
-                fctx.set_index(scope, 1, sv.into());
-                fctx.set_index(scope, 2, av.into());
-                fctx.set_index(scope, 3, ov.into());
-                fctx.set_index(scope, 4, mode_v.into());
-                fctx.set_index(scope, 5, cred_v.into());
-                let fetch_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 0, fctx.into());
+        if let Some(pctor) = prop_obj(scope, global, "Promise")
+            && let Some(p0) = call_method(scope, pctor, "resolve", &[]).and_then(as_obj)
+        {
+            let co_k = v8_str(scope, "crossorigin");
+            let cred_inc = call_method(scope, s, "getAttribute", &[co_k.into()])
+                .filter(|v| v.is_string())
+                .is_some_and(|v| {
+                    v.to_rust_string_lossy(scope)
+                        .trim()
+                        .eq_ignore_ascii_case("use-credentials")
+                });
+            let fctx = v8::Array::new(scope, 6);
+            let k2 = v8::Integer::new(scope, 2);
+            let sv = v8::Integer::new(scope, slot);
+            let av = v8_str(scope, &abs_s);
+            let ov = v8_str(scope, &p_origin);
+            let mode_v = v8_str(scope, if is_mod { "cors" } else { "no-cors" });
+            let cred_v = v8_str(
+                scope,
+                if is_mod && !cred_inc {
+                    "same-origin"
+                } else {
+                    "include"
+                },
+            );
+            fctx.set_index(scope, 0, k2.into());
+            fctx.set_index(scope, 1, sv.into());
+            fctx.set_index(scope, 2, av.into());
+            fctx.set_index(scope, 3, ov.into());
+            fctx.set_index(scope, 4, mode_v.into());
+            fctx.set_index(scope, 5, cred_v.into());
+            let fetch_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 0, fctx.into());
 
-                let rt_t0 = prop_obj(scope, win, "performance")
-                    .or_else(|| prop_obj(scope, global, "performance"))
-                    .and_then(|p| call_method(scope, p, "now", &[]))
-                    .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
-                let ectx = v8::Array::new(scope, 6);
-                let k3 = v8::Integer::new(scope, 3);
-                let mv = v8::Boolean::new(scope, is_mod);
-                ectx.set_index(scope, 0, k3.into());
-                ectx.set_index(scope, 1, rctx.into());
-                ectx.set_index(scope, 2, s.into());
-                ectx.set_index(scope, 3, mv.into());
-                ectx.set_index(scope, 4, av.into());
-                ectx.set_index(scope, 5, rt_t0);
-                let eval_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 1, ectx.into());
+            let rt_t0 = prop_obj(scope, win, "performance")
+                .or_else(|| prop_obj(scope, global, "performance"))
+                .and_then(|p| call_method(scope, p, "now", &[]))
+                .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
+            let ectx = v8::Array::new(scope, 6);
+            let k3 = v8::Integer::new(scope, 3);
+            let mv = v8::Boolean::new(scope, is_mod);
+            ectx.set_index(scope, 0, k3.into());
+            ectx.set_index(scope, 1, rctx.into());
+            ectx.set_index(scope, 2, s.into());
+            ectx.set_index(scope, 3, mv.into());
+            ectx.set_index(scope, 4, av.into());
+            ectx.set_index(scope, 5, rt_t0);
+            let eval_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 1, ectx.into());
 
-                let nctx = v8::Array::new(scope, 3);
-                let k4 = v8::Integer::new(scope, 4);
-                nctx.set_index(scope, 0, k4.into());
-                nctx.set_index(scope, 1, rctx.into());
-                nctx.set_index(scope, 2, s.into());
-                let noop_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 0, nctx.into());
+            let nctx = v8::Array::new(scope, 3);
+            let k4 = v8::Integer::new(scope, 4);
+            nctx.set_index(scope, 0, k4.into());
+            nctx.set_index(scope, 1, rctx.into());
+            nctx.set_index(scope, 2, s.into());
+            let noop_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 0, nctx.into());
 
-                let sctx = v8::Array::new(scope, 2);
-                let k1 = v8::Integer::new(scope, 1);
-                sctx.set_index(scope, 0, k1.into());
-                sctx.set_index(scope, 1, rctx.into());
-                let step_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 0, sctx.into());
+            let sctx = v8::Array::new(scope, 2);
+            let k1 = v8::Integer::new(scope, 1);
+            sctx.set_index(scope, 0, k1.into());
+            sctx.set_index(scope, 1, rctx.into());
+            let step_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 0, sctx.into());
 
-                if let Some(p1) =
-                    call_method(scope, p0, "then", &[fetch_fn.into()]).and_then(as_obj)
-                {
-                    if let Some(p2) =
-                        call_method(scope, p1, "then", &[eval_fn.into(), noop_fn.into()])
-                            .and_then(as_obj)
-                    {
-                        let _ = call_method(scope, p2, "then", &[step_fn.into()]);
-                    }
-                }
+            if let Some(p1) = call_method(scope, p0, "then", &[fetch_fn.into()]).and_then(as_obj)
+                && let Some(p2) = call_method(scope, p1, "then", &[eval_fn.into(), noop_fn.into()])
+                    .and_then(as_obj)
+            {
+                let _ = call_method(scope, p2, "then", &[step_fn.into()]);
             }
         }
         return;

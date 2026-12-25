@@ -6,15 +6,15 @@ use std::collections::HashMap;
 
 use diting_dom::DomTree;
 use diting_js::security::{
-    check_corp_headers, has_valid_sri_metadata, sri_extra, verify_subresource_integrity,
-    CspPolicyList,
+    CspPolicyList, check_corp_headers, has_valid_sri_metadata, sri_extra,
+    verify_subresource_integrity,
 };
 use url::Url;
 
+use super::Page;
 pub(super) use super::scripts::helpers::{
     env_init_script_source, module_eval_budget_ms, resolve_module_specifier,
 };
-use super::Page;
 
 /// Build the initial [`CspPolicyList`] for a committed document from HTTP
 /// `Content-Security-Policy` headers and `<head>` `<meta http-equiv="Content-Security-Policy">`
@@ -159,14 +159,12 @@ pub(super) fn collect_deferred_meta_csp(dom: &DomTree) -> (HashMap<u32, usize>, 
             && node
                 .get_attribute("http-equiv")
                 .is_some_and(|he| he.trim().eq_ignore_ascii_case("content-security-policy"))
-        {
-            if let Some(content) = node
+            && let Some(content) = node
                 .get_attribute("content")
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-            {
-                deferred.push((pos, nid.raw(), content.to_string()));
-            }
+        {
+            deferred.push((pos, nid.raw(), content.to_string()));
         }
     }
     (script_pos, deferred)
@@ -252,10 +250,10 @@ fn parse_ed25519_tokens(attr: &str, expected_len: usize) -> Vec<Vec<u8>> {
         let Some(b64) = base.strip_prefix("ed25519-") else {
             continue;
         };
-        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) {
-            if bytes.len() == expected_len {
-                out.push(bytes);
-            }
+        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64)
+            && bytes.len() == expected_len
+        {
+            out.push(bytes);
         }
     }
     out
@@ -375,13 +373,13 @@ pub(super) fn subresource_passes_corp_and_sri(
         !is_cross_origin || crossorigin.is_some(),
     )?;
 
-    if let Some(integ) = integrity.map(str::trim).filter(|s| !s.is_empty()) {
-        if !verify_subresource_integrity(&resp.body, integ) {
-            return Err(format!(
-                "Subresource Integrity check failed for {}",
-                resp.url
-            ));
-        }
+    if let Some(integ) = integrity.map(str::trim).filter(|s| !s.is_empty())
+        && !verify_subresource_integrity(&resp.body, integ)
+    {
+        return Err(format!(
+            "Subresource Integrity check failed for {}",
+            resp.url
+        ));
     }
     Ok(())
 }
@@ -404,10 +402,10 @@ pub(super) fn resp_passes_module_csp(
         }
     }
     for hop in &resp.redirect_hops {
-        if let Ok(hu) = Url::parse(&hop.url) {
-            if !csp.allows_url_kind("script", doc_url, &hu, nonce_opt) {
-                return Err(format!("CSP blocked module redirect hop {}", hop.url));
-            }
+        if let Ok(hu) = Url::parse(&hop.url)
+            && !csp.allows_url_kind("script", doc_url, &hu, nonce_opt)
+        {
+            return Err(format!("CSP blocked module redirect hop {}", hop.url));
         }
     }
     if !csp.allows_url_kind("script", doc_url, &resp.url, nonce_opt) {
@@ -461,8 +459,8 @@ pub(super) async fn fetch_module_sources_wave(
     HashMap<String, diting_js::module_loader::PreloadedModuleHandle>,
 ) {
     use futures::StreamExt as _;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let total = tasks.len();
     if total == 0 {
@@ -986,21 +984,21 @@ impl Page {
         sweep_ctx: &mut super::scripts::helpers::ParserClassicSweepCtx,
     ) {
         self.init_parser_style_positions(sweep_ctx);
-        if ceiling > 0 || nid > 0 {
-            if let Some(js) = &mut self.js {
-                if ceiling > 0 {
-                    js.set_global_i32("__parserScriptCeiling", ceiling as i32);
-                }
-                if nid > 0 && js.has_csp() {
-                    js.sweep_parser_csp_incremental(
-                        nid,
-                        &sweep_ctx.style_pos,
-                        &sweep_ctx.parser_styled_nids,
-                        &mut sweep_ctx.swept_nids,
-                        &mut sweep_ctx.done_link_nids,
-                        &mut sweep_ctx.checked_style_urls,
-                    );
-                }
+        if (ceiling > 0 || nid > 0)
+            && let Some(js) = &mut self.js
+        {
+            if ceiling > 0 {
+                js.set_global_i32("__parserScriptCeiling", ceiling as i32);
+            }
+            if nid > 0 && js.has_csp() {
+                js.sweep_parser_csp_incremental(
+                    nid,
+                    &sweep_ctx.style_pos,
+                    &sweep_ctx.parser_styled_nids,
+                    &mut sweep_ctx.swept_nids,
+                    &mut sweep_ctx.done_link_nids,
+                    &mut sweep_ctx.checked_style_urls,
+                );
             }
         }
         if is_external {
@@ -1029,76 +1027,74 @@ impl Page {
                         .request_headers
                         .keys()
                         .any(|k| k.eq_ignore_ascii_case("accept-signature"))
+                    && let Ok(parsed_url) = Url::parse(&url)
                 {
-                    if let Ok(parsed_url) = Url::parse(&url) {
-                        let asig = accept_sig.clone();
-                        let transport_client =
-                            self.subresource_transport().client.clone_fresh_pool();
-                        let refetch_fut = async move {
-                            const MAX_SRI_REDIRECTS: usize = 5;
-                            const MAX_SRI_BODY_BYTES: usize = 32 * 1024 * 1024;
-                            let mut extra = HashMap::new();
-                            extra.insert("Accept-Signature".to_string(), asig);
-                            let stream = tokio::time::timeout(
-                                std::time::Duration::from_secs(15),
-                                transport_client.fetch_stream_with_redirects(
-                                    &parsed_url,
-                                    Some(&extra),
-                                    MAX_SRI_REDIRECTS,
-                                    true,
-                                    false,
-                                ),
-                            )
-                            .await
-                            .ok()?
-                            .ok()?;
-                            let mut r = stream.response;
-                            let status = r.status().as_u16();
-                            if diting_net::validate_content_encoding_layers(r.headers()).is_err() {
+                    let asig = accept_sig.clone();
+                    let transport_client = self.subresource_transport().client.clone_fresh_pool();
+                    let refetch_fut = async move {
+                        const MAX_SRI_REDIRECTS: usize = 5;
+                        const MAX_SRI_BODY_BYTES: usize = 32 * 1024 * 1024;
+                        let mut extra = HashMap::new();
+                        extra.insert("Accept-Signature".to_string(), asig);
+                        let stream = tokio::time::timeout(
+                            std::time::Duration::from_secs(15),
+                            transport_client.fetch_stream_with_redirects(
+                                &parsed_url,
+                                Some(&extra),
+                                MAX_SRI_REDIRECTS,
+                                true,
+                                false,
+                            ),
+                        )
+                        .await
+                        .ok()?
+                        .ok()?;
+                        let mut r = stream.response;
+                        let status = r.status().as_u16();
+                        if diting_net::validate_content_encoding_layers(r.headers()).is_err() {
+                            return None;
+                        }
+                        let headers = diting_net::collect_response_headers(r.headers());
+                        let mut body = Vec::new();
+                        while let Some(chunk) = r.chunk().await.ok()? {
+                            if body.len().saturating_add(chunk.len()) > MAX_SRI_BODY_BYTES {
                                 return None;
                             }
-                            let headers = diting_net::collect_response_headers(r.headers());
-                            let mut body = Vec::new();
-                            while let Some(chunk) = r.chunk().await.ok()? {
-                                if body.len().saturating_add(chunk.len()) > MAX_SRI_BODY_BYTES {
-                                    return None;
-                                }
-                                body.extend_from_slice(&chunk);
-                            }
-                            Some((status, stream.url, headers, body))
-                        };
-                        let refetched = match tokio::runtime::Handle::try_current() {
-                            Ok(handle)
-                                if matches!(
-                                    handle.runtime_flavor(),
-                                    tokio::runtime::RuntimeFlavor::MultiThread
-                                ) =>
-                            {
-                                tokio::task::block_in_place(|| handle.block_on(refetch_fut))
-                            }
-                            _ => std::thread::spawn(move || {
-                                let rt = tokio::runtime::Builder::new_current_thread()
-                                    .enable_all()
-                                    .build()
-                                    .ok()?;
-                                rt.block_on(refetch_fut)
-                            })
-                            .join()
-                            .ok()
-                            .flatten(),
-                        };
-                        if let Some((status, final_url, headers, body)) = refetched {
-                            code = diting_net::decode_non_html(
-                                &body,
-                                headers.get("content-type").map(String::as_str),
-                            );
-                            resp.status = status;
-                            resp.url = final_url;
-                            resp.headers = headers;
-                            resp.body = body;
-                            resp.request_headers
-                                .insert("accept-signature".to_string(), accept_sig);
+                            body.extend_from_slice(&chunk);
                         }
+                        Some((status, stream.url, headers, body))
+                    };
+                    let refetched = match tokio::runtime::Handle::try_current() {
+                        Ok(handle)
+                            if matches!(
+                                handle.runtime_flavor(),
+                                tokio::runtime::RuntimeFlavor::MultiThread
+                            ) =>
+                        {
+                            tokio::task::block_in_place(|| handle.block_on(refetch_fut))
+                        }
+                        _ => std::thread::spawn(move || {
+                            let rt = tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .ok()?;
+                            rt.block_on(refetch_fut)
+                        })
+                        .join()
+                        .ok()
+                        .flatten(),
+                    };
+                    if let Some((status, final_url, headers, body)) = refetched {
+                        code = diting_net::decode_non_html(
+                            &body,
+                            headers.get("content-type").map(String::as_str),
+                        );
+                        resp.status = status;
+                        resp.url = final_url;
+                        resp.headers = headers;
+                        resp.body = body;
+                        resp.request_headers
+                            .insert("accept-signature".to_string(), accept_sig);
                     }
                 }
                 tracing::info!("Executing script ({} bytes): {}", code.len(), url);
@@ -1417,25 +1413,19 @@ mod round43_tests {
 
         // 2. Opaque `data:` document with `crossorigin` requires ACAO (`*` or `null`).
         let no_acao = mk_resp("https://victim.example/s.js", &[], &[]);
-        assert!(subresource_passes_corp_and_sri(
-            &no_acao,
-            Some(&data_doc),
-            Some("anonymous"),
-            None
-        )
-        .is_err());
+        assert!(
+            subresource_passes_corp_and_sri(&no_acao, Some(&data_doc), Some("anonymous"), None)
+                .is_err()
+        );
         let star_acao = mk_resp(
             "https://victim.example/s.js",
             &[("access-control-allow-origin", "*")],
             &[],
         );
-        assert!(subresource_passes_corp_and_sri(
-            &star_acao,
-            Some(&data_doc),
-            Some("anonymous"),
-            None
-        )
-        .is_ok());
+        assert!(
+            subresource_passes_corp_and_sri(&star_acao, Some(&data_doc), Some("anonymous"), None)
+                .is_ok()
+        );
 
         // 3. Same-origin final URL that redirected through a cross-origin hop must still
         //    enforce CORS (`crossorigin` attribute present).
@@ -1444,13 +1434,15 @@ mod round43_tests {
             &[],
             &["https://a.example/start", "https://b.example/hop"],
         );
-        assert!(subresource_passes_corp_and_sri(
-            &bounced,
-            Some(&same_origin_doc),
-            Some("anonymous"),
-            None
-        )
-        .is_err());
+        assert!(
+            subresource_passes_corp_and_sri(
+                &bounced,
+                Some(&same_origin_doc),
+                Some("anonymous"),
+                None
+            )
+            .is_err()
+        );
 
         // 4. Case-insensitive `DATA:` URI decoding.
         assert_eq!(

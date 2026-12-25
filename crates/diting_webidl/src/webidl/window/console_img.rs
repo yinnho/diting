@@ -130,12 +130,11 @@ fn json_quote_str(
     global: Local<'_, v8::Object>,
     val: Local<'_, v8::Value>,
 ) -> String {
-    if let Some(j) = prop_obj(scope, global, "JSON") {
-        if let Some(res) = call_method(scope, j, "stringify", &[val]) {
-            if let Some(s) = res.to_string(scope) {
-                return s.to_rust_string_lossy(scope);
-            }
-        }
+    if let Some(j) = prop_obj(scope, global, "JSON")
+        && let Some(res) = call_method(scope, j, "stringify", &[val])
+        && let Some(s) = res.to_string(scope)
+    {
+        return s.to_rust_string_lossy(scope);
     }
     let raw = val
         .to_string(scope)
@@ -172,10 +171,10 @@ fn fmt_val_rec(
         if v.is_symbol() {
             if let Some(sc) = prop_fn(scope, global, "String") {
                 let u = v8::undefined(scope);
-                if let Some(r) = sc.call(scope, u.into(), &[v]) {
-                    if let Some(s) = r.to_string(scope) {
-                        return s.to_rust_string_lossy(scope);
-                    }
+                if let Some(r) = sc.call(scope, u.into(), &[v])
+                    && let Some(s) = r.to_string(scope)
+                {
+                    return s.to_rust_string_lossy(scope);
                 }
             }
             return "Symbol()".to_string();
@@ -227,10 +226,10 @@ fn fmt_obj_inner(
 ) -> Option<String> {
     // Error
     if is_instance_of_global(scope, global, v, "Error") {
-        if let Some(st) = err_stack_safe(scope, global, v, native_stack_get) {
-            if !st.is_empty() {
-                return Some(st);
-            }
+        if let Some(st) = err_stack_safe(scope, global, v, native_stack_get)
+            && !st.is_empty()
+        {
+            return Some(st);
         }
         let nm = peek_str(scope, global, v, "name").unwrap_or_else(|| "Error".to_string());
         let msg = peek_str(scope, global, v, "message").unwrap_or_default();
@@ -252,11 +251,11 @@ fn fmt_obj_inner(
             _ => String::new(),
         };
         let mut s = format!("<{tag}");
-        if let Some(eid) = peek_str(scope, global, v, "id") {
-            if !eid.is_empty() {
-                s.push('#');
-                s.push_str(&eid);
-            }
+        if let Some(eid) = peek_str(scope, global, v, "id")
+            && !eid.is_empty()
+        {
+            s.push('#');
+            s.push_str(&eid);
         }
         if let Some(ecl) = peek_str(scope, global, v, "className") {
             let cl = ecl.trim();
@@ -741,17 +740,14 @@ webidl_cb!(fn cb_oc_get_context(scope, global, args, mut rv) {
                 .get(0)
                 .to_string(scope)
                 .is_some_and(|s| s.to_rust_string_lossy(scope) == "2d")
-            {
-                if let Some(ctx_obj) = as_obj(res) {
-                    if let Some(o2d_proto) =
+                && let Some(ctx_obj) = as_obj(res)
+                    && let Some(o2d_proto) =
                         prop_obj(scope, global, "OffscreenCanvasRenderingContext2D")
                             .and_then(|c| get_prop(scope, c, "prototype"))
                             .filter(|v| v.is_object())
                     {
                         let _ = ctx_obj.set_prototype(scope, o2d_proto);
                     }
-                }
-            }
             rv.set(res);
             return;
         }
@@ -930,10 +926,10 @@ webidl_cb!(fn cb_create_image_bitmap(scope, args, mut rv) {
     let global = scope.get_current_context().global(scope);
     let source = args.get(0);
 
-    if let Some(src_obj) = as_obj(source) {
-        if let Some(ab_fn) = prop_fn(scope, src_obj, "arrayBuffer") {
-            if let Some(p_v) = ab_fn.call(scope, src_obj.into(), &[]) {
-                if let Some(p_obj) = as_obj(p_v) {
+    if let Some(src_obj) = as_obj(source)
+        && let Some(ab_fn) = prop_fn(scope, src_obj, "arrayBuffer")
+            && let Some(p_v) = ab_fn.call(scope, src_obj.into(), &[])
+                && let Some(p_obj) = as_obj(p_v) {
                     let on_ok = v8::Function::builder(
                         |scope: &mut v8::PinScope<'_, '_>,
                          args: v8::FunctionCallbackArguments<'_>,
@@ -967,12 +963,11 @@ webidl_cb!(fn cb_create_image_bitmap(scope, args, mut rv) {
                                         res
                                     }
                                 };
-                                if let Some((w, h)) = dims {
-                                    if let Some(bmp) = ib_mint_bitmap(scope, global, w, h) {
+                                if let Some((w, h)) = dims
+                                    && let Some(bmp) = ib_mint_bitmap(scope, global, w, h) {
                                         rv.set(bmp.into());
                                         return;
                                     }
-                                }
                                 let exc = new_dom_exception(
                                     scope,
                                     "The source image could not be decoded",
@@ -998,18 +993,14 @@ webidl_cb!(fn cb_create_image_bitmap(scope, args, mut rv) {
                         },
                     )
                     .build(scope);
-                    if let (Some(on_ok), Some(on_err)) = (on_ok, on_err) {
-                        if let Some(chained) =
+                    if let (Some(on_ok), Some(on_err)) = (on_ok, on_err)
+                        && let Some(chained) =
                             call_method(scope, p_obj, "then", &[on_ok.into(), on_err.into()])
                         {
                             rv.set(chained);
                             return;
                         }
-                    }
                 }
-            }
-        }
-    }
 
     let Some(resolver) = v8::PromiseResolver::new(scope) else {
         return;
@@ -1110,33 +1101,33 @@ webidl_cb!(fn cb_create_image_bitmap(scope, args, mut rv) {
 });
 
 pub fn install_image_bitmap(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    if get_prop(scope, global, "ImageData").is_none_or(|v| v.is_undefined()) {
-        if let Some(ctor) = make_ctor(scope, cb_image_data_ctor, "ImageData", 2, None) {
-            set_prop(scope, global, "ImageData", ctor.into());
-        }
+    if get_prop(scope, global, "ImageData").is_none_or(|v| v.is_undefined())
+        && let Some(ctor) = make_ctor(scope, cb_image_data_ctor, "ImageData", 2, None)
+    {
+        set_prop(scope, global, "ImageData", ctor.into());
     }
-    if get_prop(scope, global, "OffscreenCanvas").is_none_or(|v| v.is_undefined()) {
-        if let Some(ctor) = make_ctor(scope, cb_offscreen_canvas_ctor, "OffscreenCanvas", 2, None) {
-            let proto = prop_obj(scope, ctor.into(), "prototype").unwrap();
-            define_method_on(scope, proto, "getContext", cb_oc_get_context, 1, None);
-            define_method_on(
-                scope,
-                proto,
-                "convertToBlob",
-                cb_oc_convert_to_blob,
-                0,
-                None,
-            );
-            define_method_on(
-                scope,
-                proto,
-                "transferToImageBitmap",
-                cb_oc_transfer_to_bitmap,
-                0,
-                None,
-            );
-            set_prop(scope, global, "OffscreenCanvas", ctor.into());
-        }
+    if get_prop(scope, global, "OffscreenCanvas").is_none_or(|v| v.is_undefined())
+        && let Some(ctor) = make_ctor(scope, cb_offscreen_canvas_ctor, "OffscreenCanvas", 2, None)
+    {
+        let proto = prop_obj(scope, ctor.into(), "prototype").unwrap();
+        define_method_on(scope, proto, "getContext", cb_oc_get_context, 1, None);
+        define_method_on(
+            scope,
+            proto,
+            "convertToBlob",
+            cb_oc_convert_to_blob,
+            0,
+            None,
+        );
+        define_method_on(
+            scope,
+            proto,
+            "transferToImageBitmap",
+            cb_oc_transfer_to_bitmap,
+            0,
+            None,
+        );
+        set_prop(scope, global, "OffscreenCanvas", ctor.into());
     }
     if get_prop(scope, global, "ImageBitmap").is_none_or(|v| v.is_undefined()) {
         if let Some(ctor) = make_ctor(scope, cb_image_bitmap_ctor, "ImageBitmap", 0, None) {

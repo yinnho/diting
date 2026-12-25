@@ -6,10 +6,10 @@ use super::idb_cursor::{
     idb_check_unique, idb_idx_keys, idb_list, idb_open_cursor, idb_query_args, idb_rows,
 };
 use super::idb_keys::{
-    cb_idb_illegal_ctor, def_pub_method, idb_argc, idb_brand, idb_can_inject, idb_clone_key,
-    idb_enc, idb_enum, idb_err, idb_extract_checked, idb_get_obj, idb_inject, idb_str_list,
-    idb_valid_key_checked, idb_valid_path, js_to_string, js_to_v8_string, throw_idb_err,
-    throw_idb_ex, IDB_DIRS, IDB_KEYERR, WM_IX, WM_OS, WM_TX,
+    IDB_DIRS, IDB_KEYERR, WM_IX, WM_OS, WM_TX, cb_idb_illegal_ctor, def_pub_method, idb_argc,
+    idb_brand, idb_can_inject, idb_clone_key, idb_enc, idb_enum, idb_err, idb_extract_checked,
+    idb_get_obj, idb_inject, idb_str_list, idb_valid_key_checked, idb_valid_path, js_to_string,
+    js_to_v8_string, throw_idb_err, throw_idb_ex,
 };
 use super::idb_range::{has_array_cycle, idb_clone, idb_in_range, idb_mk_record, idb_to_range};
 use super::idb_tx::{
@@ -21,7 +21,7 @@ use crate::webidl::core::v8_util::{
 };
 use crate::webidl::core::value_families::{build_iface, seal_iface};
 use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 use crate::webidl::media::audio_nodes::def_acc_on;
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -320,8 +320,8 @@ webidl_cb!(fn cb_os_prod_dispatch(scope, args, mut rv) -> Option<()> {
                 let val =
                     get_prop(scope, r, "value").unwrap_or_else(|| v8::undefined(scope).into());
                 let elem: Local<v8::Value> = if op == 3 {
-                    let cl = idb_clone(scope, global, val, "getAll", "IDBObjectStore")?;
-                    cl
+
+                    idb_clone(scope, global, val, "getAll", "IDBObjectStore")?
                 } else if op == 4 {
                     idb_clone_key(scope, rk)
                 } else {
@@ -696,8 +696,8 @@ webidl_cb!(fn cb_os_open_cursor_kind(scope, global, args, mut rv) -> Option<()> 
         "next".to_string()
     } else {
         let ctx = format!("Failed to execute '{meth}' on 'IDBObjectStore': ");
-        let d = idb_enum(scope, args.get(1), &IDB_DIRS, "IDBCursorDirection", &ctx)?;
-        d
+
+        idb_enum(scope, args.get(1), &IDB_DIRS, "IDBCursorDirection", &ctx)?
     };
     let tx = prop_obj(scope, s, "tx")?;
     if let Some(req) = idb_open_cursor(
@@ -788,11 +788,10 @@ webidl_cb!(fn cb_os_ix_undo(scope, args) -> Option<()> {
         if let Some(ex) = exec_ixs {
             let _ = ex.set(scope, nv, irec);
         }
-        if let Some(bag) = ix_bag {
-            if !prop_bool(scope, bag, "createdInTx") {
+        if let Some(bag) = ix_bag
+            && !prop_bool(scope, bag, "createdInTx") {
                 set_prop_bool(scope, bag, "deleted", false);
             }
-        }
     } else {
         // Undo createIndex: remove from maps & mark index handle deleted
         let _ = ixs.delete(scope, nv);
@@ -820,8 +819,8 @@ webidl_cb!(fn cb_os_ix_exec_step(scope, args, mut rv) -> Option<()> {
     }
     let irec = idx_obj(scope, ctx, 3)?;
     let global = scope.get_current_context().global(scope);
-    if prop_bool(scope, irec, "unique") {
-        if let Some(data) = prop_map(scope, srec, "data") {
+    if prop_bool(scope, irec, "unique")
+        && let Some(data) = prop_map(scope, srec, "data") {
             let d_arr = data.as_array(scope);
             let mut seen = std::collections::HashSet::new();
             let mut j = 0u32;
@@ -848,7 +847,6 @@ webidl_cb!(fn cb_os_ix_exec_step(scope, args, mut rv) -> Option<()> {
                 j += 2;
             }
         }
-    }
     let _ = exec_ixs.set(scope, nv, irec.into());
     rv.set_undefined();
 });

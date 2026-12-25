@@ -2,7 +2,7 @@
 //! Replaces `crates/diting_js/js/media_source.js` (backed by pure-Rust `mp4_scan_d1n.rs`).
 
 use super::mp4_scan::{
-    cpt_answer, mp4_scan, mse_is_type_supported, parse_media_type, Mp4TrackInfo,
+    Mp4TrackInfo, cpt_answer, mp4_scan, mse_is_type_supported, parse_media_type,
 };
 use crate::webidl::core::convert::{throw_dom_exception, throw_type_error};
 use crate::webidl::core::v8_helpers::{def_hidden_fn, rv_opt};
@@ -69,10 +69,10 @@ fn make_time_ranges<'s>(
     mk_bound(scope, false, "start");
     mk_bound(scope, true, "end");
 
-    if let Some(tr_ctor) = prop_obj(scope, global, "TimeRanges") {
-        if let Some(tr_proto) = prop_obj(scope, tr_ctor, "prototype") {
-            let _ = o.set_prototype(scope, tr_proto.into());
-        }
+    if let Some(tr_ctor) = prop_obj(scope, global, "TimeRanges")
+        && let Some(tr_proto) = prop_obj(scope, tr_ctor, "prototype")
+    {
+        let _ = o.set_prototype(scope, tr_proto.into());
     }
     o
 }
@@ -135,11 +135,10 @@ webidl_cb!(fn cb_time_ranges_bound(scope, args, mut rv) -> Option<()> {
         throw_dom_exception(scope, &msg, "IndexSizeError");
         return None;
     }
-    if let Some(pair) = idx_obj(scope, pairs, i) {
-        if let Some(v) = pair.get_index(scope, if is_end { 1 } else { 0 }) {
+    if let Some(pair) = idx_obj(scope, pairs, i)
+        && let Some(v) = pair.get_index(scope, if is_end { 1 } else { 0 }) {
             rv.set(v);
         }
-    }
 });
 
 webidl_cb!(fn cb_sbl_ctor(scope, global, args, mut rv) {
@@ -148,12 +147,11 @@ webidl_cb!(fn cb_sbl_ctor(scope, global, args, mut rv) {
 
 webidl_cb!(fn cb_sbl_item(scope, args, mut rv) {
     let i = args.get(0).uint32_value(scope).unwrap_or(0);
-    if let Some(v) = args.this().get_index(scope, i) {
-        if v.boolean_value(scope) {
+    if let Some(v) = args.this().get_index(scope, i)
+        && v.boolean_value(scope) {
             rv.set(v);
             return;
         }
-    }
     rv.set_null();
 });
 
@@ -551,23 +549,20 @@ webidl_cb!(fn cb_ms_getter_setter(scope, global, args, mut rv) {
         1 => {
             if let Some(exp) = lift_slot(scope, global, this)
                 .and_then(|sl| get_prop(scope, sl, "_explicitDuration"))
-            {
-                if !exp.is_undefined() {
+                && !exp.is_undefined() {
                     rv.set(exp);
                     return;
                 }
-            }
             let mut max_end = 0.0_f64;
             if let Some(sbs) = prop_obj(scope, this, "sourceBuffers") {
                 let len = prop_u32(scope, sbs, "length").unwrap_or(0);
                 for i in 0..len {
                     if let Some(sb) = idx_obj(scope, sbs, i) {
                         let ranges = read_ranges_vec(scope, sb);
-                        if let Some(&(_, end)) = ranges.last() {
-                            if end > max_end {
+                        if let Some(&(_, end)) = ranges.last()
+                            && end > max_end {
                                 max_end = end;
                             }
-                        }
                     }
                 }
             }
@@ -916,11 +911,11 @@ pub fn install_media_source(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         .or_else(|| prop_obj(scope, global, "Element"))
         .and_then(|c| get_prop(scope, c, "prototype"))
         .and_then(as_obj);
-    if let Some(host_proto) = cpt_host {
-        if let Some(cpt_fn) = make_native_fn(scope, cb_can_play_type, "canPlayType", 1, None) {
-            let _ = call_global(scope, global, "_markNative", &[cpt_fn.into()]);
-            set_prop(scope, host_proto, "canPlayType", cpt_fn.into());
-        }
+    if let Some(host_proto) = cpt_host
+        && let Some(cpt_fn) = make_native_fn(scope, cb_can_play_type, "canPlayType", 1, None)
+    {
+        let _ = call_global(scope, global, "_markNative", &[cpt_fn.into()]);
+        set_prop(scope, host_proto, "canPlayType", cpt_fn.into());
     }
 
     // 2. _SourceBufferList (Array subclass, name = "SourceBufferList")
@@ -934,12 +929,12 @@ pub fn install_media_source(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     let sbl_obj: Local<v8::Object> = sbl_fn.into();
     if let Some(arr_ctor) = prop_obj(scope, global, "Array") {
         let _ = sbl_obj.set_prototype(scope, arr_ctor.into());
-        if let Some(arr_proto) = prop_obj(scope, arr_ctor, "prototype") {
-            if let Some(sbl_proto) = prop_obj(scope, sbl_obj, "prototype") {
-                let _ = sbl_proto.set_prototype(scope, arr_proto.into());
-                if let Some(item_fn) = make_native_fn(scope, cb_sbl_item, "item", 1, None) {
-                    set_prop(scope, sbl_proto, "item", item_fn.into());
-                }
+        if let Some(arr_proto) = prop_obj(scope, arr_ctor, "prototype")
+            && let Some(sbl_proto) = prop_obj(scope, sbl_obj, "prototype")
+        {
+            let _ = sbl_proto.set_prototype(scope, arr_proto.into());
+            if let Some(item_fn) = make_native_fn(scope, cb_sbl_item, "item", 1, None) {
+                set_prop(scope, sbl_proto, "item", item_fn.into());
             }
         }
     }

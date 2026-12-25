@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::commands::SessionListEntry;
-use super::interact::{humanized_drag_plan, XorShift64};
-use super::state::{SnapshotStore, SESSION_COUNTER};
+use super::interact::{XorShift64, humanized_drag_plan};
+use super::state::{SESSION_COUNTER, SnapshotStore};
 use super::*;
 
 /// Regression (WorkOS Radar collector frozen 31s; the same bug class the
@@ -719,15 +719,14 @@ async fn eval_submit_click_navigates_the_session() {
 fn state_index_of(state: &str, id: &str) -> usize {
     let needle = format!("id=\"{}\"", id);
     for line in state.lines() {
-        if line.contains(&needle) {
-            if let Some(n) = line
+        if line.contains(&needle)
+            && let Some(n) = line
                 .trim_start_matches('[')
                 .split(']')
                 .next()
                 .and_then(|s| s.parse().ok())
-            {
-                return n;
-            }
+        {
+            return n;
         }
     }
     panic!("no indexed element with {} in state:\n{}", needle, state);
@@ -1932,7 +1931,7 @@ async fn screenshot_anonymous_flow_text_refreshes_on_style_write() {
                 .await
                 .unwrap();
             let v: serde_json::Value = serde_json::from_str(&shot).expect("screenshot JSON");
-            use base64::{engine::general_purpose::STANDARD, Engine as _};
+            use base64::{Engine as _, engine::general_purpose::STANDARD};
             let png = STANDARD
                 .decode(v["image_base64"].as_str().expect("base64 body"))
                 .expect("decodable base64");
@@ -2037,7 +2036,7 @@ async fn screenshot_captures_current_dom_state() {
     let v: serde_json::Value = serde_json::from_str(&shot).expect("screenshot JSON");
     assert_eq!(v["width"].as_f64(), Some(400.0));
     assert_eq!(v["format"], serde_json::json!("png"));
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     let png = STANDARD
         .decode(v["image_base64"].as_str().expect("base64 body"))
         .expect("decodable base64");
@@ -2106,7 +2105,7 @@ async fn screenshot_paints_canvas_pixels_on_both_paths() {
             .await
             .unwrap();
         let v: serde_json::Value = serde_json::from_str(&shot).expect("screenshot JSON");
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
         let png = STANDARD
             .decode(v["image_base64"].as_str().expect("base64 body"))
             .expect("decodable base64");
@@ -2182,7 +2181,7 @@ async fn screenshot_default_frame_paints_typed_input_value() {
             .await
             .unwrap();
         let v: serde_json::Value = serde_json::from_str(&shot).expect("screenshot JSON");
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
         let png = STANDARD
             .decode(v["image_base64"].as_str().expect("base64 body"))
             .expect("png bytes");
@@ -2255,10 +2254,10 @@ fn spawn_slow_nav_server() -> u16 {
                          </body></html>"
                 };
                 let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
                 let _ = std::io::Write::write_all(&mut stream, resp.as_bytes());
             });
         }
@@ -3331,7 +3330,7 @@ async fn restore_sessions_env_off_skips_eager_restore() {
     let _env = crate::session::manager::RESTORE_SESSIONS_ENV_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    std::env::set_var("DITING_RESTORE_SESSIONS", "0");
+    crate::test_support::set_env("DITING_RESTORE_SESSIONS", "0");
 
     let shared: SharedSnapshots = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
     let mut mgr = manager_on(shared.clone());
@@ -3364,7 +3363,7 @@ async fn restore_sessions_env_off_skips_eager_restore() {
         "snapshot must remain for lazy touch"
     );
 
-    std::env::remove_var("DITING_RESTORE_SESSIONS");
+    crate::test_support::remove_env("DITING_RESTORE_SESSIONS");
     assert!(mgr.close_and_wait(&sid).await);
 }
 
@@ -3778,8 +3777,8 @@ async fn eval_exceptions_carry_name_position_and_stack() {
 async fn click_xy_and_drag_fire_mouse_chain() {
     let _net = crate::server::test_util::net_env_guard();
     let (port, _hits) = crate::server::test_util::recording_server(&[(
-            "GET /mousepad",
-            "<html><body style=\"margin:0\">\
+        "GET /mousepad",
+        "<html><body style=\"margin:0\">\
              <div id=\"pad\" style=\"position:absolute;left:10px;top:10px;width:200px;height:200px;\"></div>\
              <script>\
              var log = [];\
@@ -3792,7 +3791,7 @@ async fn click_xy_and_drag_fire_mouse_chain() {
              window.__log = log;\
              </script>\
              </body></html>",
-        )]);
+    )]);
 
     let mut mgr = SessionManager::new();
     let sid = mgr.create(
@@ -4003,8 +4002,8 @@ async fn mouse_chain_before_first_layout_does_not_fault() {
 async fn drag_follows_pointer_capture_slider() {
     let _net = crate::server::test_util::net_env_guard();
     let (port, _hits) = crate::server::test_util::recording_server(&[(
-            "GET /slider",
-            "<html><body style=\"margin:0\">\
+        "GET /slider",
+        "<html><body style=\"margin:0\">\
              <div id=\"track\" style=\"position:absolute;left:20px;top:20px;width:320px;height:40px;background:#eee\">\
                <div id=\"handle\" style=\"position:absolute;left:0;top:0;width:44px;height:40px;background:#4a7\"></div>\
              </div>\
@@ -4030,7 +4029,7 @@ async fn drag_follows_pointer_capture_slider() {
              window.__events = events;\
              </script>\
              </body></html>",
-        )]);
+    )]);
 
     let mut mgr = SessionManager::new();
     let sid = mgr.create(
@@ -4112,8 +4111,8 @@ async fn drag_follows_pointer_capture_slider() {
 async fn click_xy_pierces_closed_shadow_dom() {
     let _net = crate::server::test_util::net_env_guard();
     let (port, _hits) = crate::server::test_util::recording_server(&[(
-            "GET /closed",
-            "<html><body style=\"margin:0\">\
+        "GET /closed",
+        "<html><body style=\"margin:0\">\
              <xhs-btn id=\"host\" style=\"position:absolute;left:10px;top:10px;width:100px;height:20px;\"></xhs-btn>\
              <script>\
              var host = document.getElementById('host');\
@@ -4125,7 +4124,7 @@ async fn click_xy_pierces_closed_shadow_dom() {
              window.__hit = 'none';\
              </script>\
              </body></html>",
-        )]);
+    )]);
 
     let mut mgr = SessionManager::new();
     let sid = mgr.create(
@@ -4205,8 +4204,8 @@ async fn click_xy_pierces_closed_shadow_dom() {
 async fn humanized_drag_lands_exact_and_wobbles() {
     let _net = crate::server::test_util::net_env_guard();
     let (port, _hits) = crate::server::test_util::recording_server(&[(
-            "GET /mousepad",
-            "<html><body style=\"margin:0\">\
+        "GET /mousepad",
+        "<html><body style=\"margin:0\">\
              <div id=\"pad\" style=\"position:absolute;left:10px;top:10px;width:300px;height:300px;\"></div>\
              <script>\
              var log = [];\
@@ -4217,7 +4216,7 @@ async fn humanized_drag_lands_exact_and_wobbles() {
              window.__log = log;\
              </script>\
              </body></html>",
-        )]);
+    )]);
 
     let mut mgr = SessionManager::new();
     let sid = mgr.create(
@@ -4902,14 +4901,13 @@ async fn network_lists_hung_scripted_fetch_in_flight() {
             .await
             .unwrap();
         let val: Value = serde_json::from_str(&text).unwrap();
-        if let Some(rows) = val["in_flight"].as_array() {
-            if let Some(row) = rows
+        if let Some(rows) = val["in_flight"].as_array()
+            && let Some(row) = rows
                 .iter()
                 .find(|r| r["url"].as_str().unwrap_or("").contains("/hang"))
-            {
-                listed = Some(row.clone());
-                break;
-            }
+        {
+            listed = Some(row.clone());
+            break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
@@ -4940,13 +4938,13 @@ async fn network_keeps_a_row_when_the_sync_xhr_driver_gives_up() {
     impl Drop for TimeoutRestore {
         fn drop(&mut self) {
             match self.0.take() {
-                Some(v) => std::env::set_var("DITING_SYNC_XHR_TIMEOUT_MS", v),
-                None => std::env::remove_var("DITING_SYNC_XHR_TIMEOUT_MS"),
+                Some(v) => crate::test_support::set_env("DITING_SYNC_XHR_TIMEOUT_MS", v),
+                None => crate::test_support::remove_env("DITING_SYNC_XHR_TIMEOUT_MS"),
             }
         }
     }
     let saved = std::env::var_os("DITING_SYNC_XHR_TIMEOUT_MS");
-    std::env::set_var("DITING_SYNC_XHR_TIMEOUT_MS", "300");
+    crate::test_support::set_env("DITING_SYNC_XHR_TIMEOUT_MS", "300");
     let _restore = TimeoutRestore(saved);
 
     let (port, _hits) =
@@ -5536,11 +5534,11 @@ async fn state_snapshot_reaches_into_open_shadow_dom() {
         if line.contains("Deep Button") {
             has_deep = true;
             // index is the bracketed [N] prefix
-            if let Some(open) = line.find('[') {
-                if let Some(close) = line[open..].find(']') {
-                    let n: usize = line[open + 1..open + close].parse().unwrap_or(0);
-                    deep_index = Some(n);
-                }
+            if let Some(open) = line.find('[')
+                && let Some(close) = line[open..].find(']')
+            {
+                let n: usize = line[open + 1..open + close].parse().unwrap_or(0);
+                deep_index = Some(n);
             }
         }
     }
@@ -6609,15 +6607,15 @@ async fn passive_read_commands_do_not_wake_backgrounded_session() {
     impl Drop for RestoreBg {
         fn drop(&mut self) {
             match &self.0 {
-                Some(v) => std::env::set_var("DITING_BACKGROUND_AFTER_SECS", v),
-                None => std::env::remove_var("DITING_BACKGROUND_AFTER_SECS"),
+                Some(v) => crate::test_support::set_env("DITING_BACKGROUND_AFTER_SECS", v),
+                None => crate::test_support::remove_env("DITING_BACKGROUND_AFTER_SECS"),
             }
         }
     }
 
     let _guard = BG_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _restore = RestoreBg(std::env::var("DITING_BACKGROUND_AFTER_SECS").ok());
-    std::env::set_var("DITING_BACKGROUND_AFTER_SECS", "1");
+    crate::test_support::set_env("DITING_BACKGROUND_AFTER_SECS", "1");
 
     let mut mgr = SessionManager::new();
     let sid = mgr.create(

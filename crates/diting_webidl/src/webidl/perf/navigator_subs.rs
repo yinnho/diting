@@ -374,18 +374,18 @@ pub(crate) fn sw_register_with_base<'s>(
                 }
             }
         }
-        if let Some(sc_v) = get_prop(scope, opts, "scope") {
-            if sc_v.boolean_value(scope) {
-                let parsed = {
-                    v8::tc_scope!(let tc, scope);
-                    let lh = v8_str(tc, base_href);
-                    prop_fn(tc, global, "URL")
-                        .and_then(|u| u.new_instance(tc, &[sc_v, lh.into()]))
-                        .and_then(|u| get_prop(tc, u, "href"))
-                        .map(|v| v.to_rust_string_lossy(tc))
-                };
-                scope_str = parsed.unwrap_or_else(|| dir_scope(base_href));
-            }
+        if let Some(sc_v) = get_prop(scope, opts, "scope")
+            && sc_v.boolean_value(scope)
+        {
+            let parsed = {
+                v8::tc_scope!(let tc, scope);
+                let lh = v8_str(tc, base_href);
+                prop_fn(tc, global, "URL")
+                    .and_then(|u| u.new_instance(tc, &[sc_v, lh.into()]))
+                    .and_then(|u| get_prop(tc, u, "href"))
+                    .map(|v| v.to_rust_string_lossy(tc))
+            };
+            scope_str = parsed.unwrap_or_else(|| dir_scope(base_href));
         }
     }
     if su_origin != base_origin {
@@ -424,20 +424,16 @@ pub(crate) fn sw_register_with_base<'s>(
         )
     });
     crate::webidl::worker::service_worker::exit_internal_sw_fetch(scope, global);
-    if let Some(fp) = fp {
-        if let Some(po) = as_obj(fp) {
-            if let Some(then_f) = prop_fn(scope, po, "then") {
-                if let (Some(on_ok), Some(on_err)) = (
-                    make_native_fn(scope, cb_sw_reg_then, "", 1, Some(ctx.into())),
-                    make_native_fn(scope, cb_sw_reg_catch, "", 1, Some(ctx.into())),
-                ) {
-                    if let Some(res) = then_f.call(scope, po.into(), &[on_ok.into(), on_err.into()])
-                    {
-                        return Some(res);
-                    }
-                }
-            }
-        }
+    if let Some(fp) = fp
+        && let Some(po) = as_obj(fp)
+        && let Some(then_f) = prop_fn(scope, po, "then")
+        && let (Some(on_ok), Some(on_err)) = (
+            make_native_fn(scope, cb_sw_reg_then, "", 1, Some(ctx.into())),
+            make_native_fn(scope, cb_sw_reg_catch, "", 1, Some(ctx.into())),
+        )
+        && let Some(res) = then_f.call(scope, po.into(), &[on_ok.into(), on_err.into()])
+    {
+        return Some(res);
     }
     crate::webidl::worker::service_worker::clear_inflight_register(scope, global, &scope_str);
     None
@@ -534,29 +530,24 @@ pub(crate) fn install_iframe_navigator_with_locks(
     };
     let tv = v8::Boolean::new(scope, true);
     crate::webidl::core::v8_util::priv_set(scope, inav, b"diting:is_iframe_nav", tv.into());
-    if let Some(top_locks) = prop_obj(scope, top_nav, "locks") {
-        if let Some(ilocks) = crate::webidl::fetch::blob_form::call_method(
+    if let Some(top_locks) = prop_obj(scope, top_nav, "locks")
+        && let Some(ilocks) = crate::webidl::fetch::blob_form::call_method(
             scope,
             obj_ctor,
             "create",
             &[top_locks.into()],
         )
         .and_then(as_obj)
-        {
-            crate::webidl::core::v8_util::priv_set(
-                scope,
-                ilocks,
-                crate::webidl::iframe::iframe_win_native::PRIV_FN_REALM_WIN,
-                iframe_win.into(),
-            );
-            let lk = v8_str(scope, "locks");
-            let _ = inav.define_own_property(
-                scope,
-                lk.into(),
-                ilocks.into(),
-                v8::PropertyAttribute::NONE,
-            );
-        }
+    {
+        crate::webidl::core::v8_util::priv_set(
+            scope,
+            ilocks,
+            crate::webidl::iframe::iframe_win_native::PRIV_FN_REALM_WIN,
+            iframe_win.into(),
+        );
+        let lk = v8_str(scope, "locks");
+        let _ =
+            inav.define_own_property(scope, lk.into(), ilocks.into(), v8::PropertyAttribute::NONE);
     }
     set_prop(scope, iframe_win, "navigator", inav.into());
 }
@@ -729,12 +720,11 @@ fn schedule_lock_run(
     pack.set_index(scope, 5, pk_v.into());
     pack.set_index(scope, 6, id_v.into());
     let u = v8::undefined(scope);
-    if let Some(p) = promise_resolve(scope, global, u.into()).and_then(as_obj) {
-        if let Some(tf) = prop_fn(scope, p, "then") {
-            if let Some(f) = make_native_fn(scope, cb_locks_then, "", 0, Some(pack.into())) {
-                let _ = tf.call(scope, p.into(), &[f.into()]);
-            }
-        }
+    if let Some(p) = promise_resolve(scope, global, u.into()).and_then(as_obj)
+        && let Some(tf) = prop_fn(scope, p, "then")
+        && let Some(f) = make_native_fn(scope, cb_locks_then, "", 0, Some(pack.into()))
+    {
+        let _ = tf.call(scope, p.into(), &[f.into()]);
     }
 }
 
@@ -883,7 +873,9 @@ fn lock_manager_request<'s>(
             let Some(parsed) = crate::lock_manager::LockMode::parse(&ms) else {
                 let err = new_type_error(
                     scope,
-                    &format!("Failed to execute 'request' on 'LockManager': The provided value '{ms}' is not a valid enum value of type LockMode."),
+                    &format!(
+                        "Failed to execute 'request' on 'LockManager': The provided value '{ms}' is not a valid enum value of type LockMode."
+                    ),
                 );
                 reject_with(scope, rv, err);
                 return;
@@ -908,19 +900,19 @@ fn lock_manager_request<'s>(
         reject_with(scope, rv, err);
         return;
     }
-    if let Some(sig) = signal_opt {
-        if prop_bool(scope, sig, "aborted") {
-            let reason = get_prop(scope, sig, "reason").unwrap_or_else(|| {
-                new_dom_exception(
-                    scope,
-                    global,
-                    "The lock request is aborted.",
-                    Some("AbortError"),
-                )
-            });
-            reject_with(scope, rv, reason);
-            return;
-        }
+    if let Some(sig) = signal_opt
+        && prop_bool(scope, sig, "aborted")
+    {
+        let reason = get_prop(scope, sig, "reason").unwrap_or_else(|| {
+            new_dom_exception(
+                scope,
+                global,
+                "The lock request is aborted.",
+                Some("AbortError"),
+            )
+        });
+        reject_with(scope, rv, reason);
+        return;
     }
     let Some((promise, res_fn, rej_fn)) = new_promise_with_resolvers(scope, global) else {
         return;

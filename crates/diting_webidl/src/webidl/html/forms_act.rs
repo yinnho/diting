@@ -174,13 +174,12 @@ fn labeled_control_impl<'s>(
         {
             let len = prop_u32(scope, all, "length").unwrap_or(0);
             for i in 0..len {
-                if let Some(cand) = idx_obj(scope, all, i) {
-                    if crate::webidl::window::face::is_face(scope, cand)
+                if let Some(cand) = idx_obj(scope, all, i)
+                    && (crate::webidl::window::face::is_face(scope, cand)
                         || call_method(scope, cand, "matches", &[sel.into()])
-                            .is_some_and(|v| v.boolean_value(scope))
-                    {
-                        return cand.into();
-                    }
+                            .is_some_and(|v| v.boolean_value(scope)))
+                {
+                    return cand.into();
                 }
             }
         }
@@ -197,10 +196,10 @@ fn first_legend<'s>(
     let kids = prop_obj(scope, fieldset, "children")?;
     let len = prop_u32(scope, kids, "length").unwrap_or(0);
     for i in 0..len {
-        if let Some(k) = idx_obj(scope, kids, i) {
-            if elem_tag(scope, k).eq_ignore_ascii_case("LEGEND") {
-                return Some(k);
-            }
+        if let Some(k) = idx_obj(scope, kids, i)
+            && elem_tag(scope, k).eq_ignore_ascii_case("LEGEND")
+        {
+            return Some(k);
         }
     }
     None
@@ -346,10 +345,10 @@ pub(crate) fn enforce_radio_group_on_inner_html(
     };
     let len = prop_u32(scope, list, "length").unwrap_or(0);
     for i in (0..len).rev() {
-        if let Some(r) = idx_obj(scope, list, i) {
-            if prop_bool(scope, r, "checked") {
-                enforce_radio_group_exclusivity_on_insert(scope, r);
-            }
+        if let Some(r) = idx_obj(scope, list, i)
+            && prop_bool(scope, r, "checked")
+        {
+            enforce_radio_group_exclusivity_on_insert(scope, r);
         }
     }
 }
@@ -374,10 +373,10 @@ pub(crate) fn enforce_radio_group_for_form_id_change(
     };
     let len = prop_u32(scope, list, "length").unwrap_or(0);
     for i in 0..len {
-        if let Some(r) = idx_obj(scope, list, i) {
-            if prop_bool(scope, r, "checked") {
-                enforce_radio_group_exclusivity(scope, r);
-            }
+        if let Some(r) = idx_obj(scope, list, i)
+            && prop_bool(scope, r, "checked")
+        {
+            enforce_radio_group_exclusivity(scope, r);
         }
     }
 }
@@ -407,12 +406,11 @@ pub(crate) fn enforce_radio_group_on_subtree_remove(
     };
     let len = prop_u32(scope, list, "length").unwrap_or(0);
     for i in 0..len {
-        if let Some(r) = idx_obj(scope, list, i) {
-            if prop_bool(scope, r, "checked")
-                && get_prop(scope, r, "form").is_some_and(|v| v.is_object() && !v.is_null())
-            {
-                enforce_radio_group_exclusivity(scope, r);
-            }
+        if let Some(r) = idx_obj(scope, list, i)
+            && prop_bool(scope, r, "checked")
+            && get_prop(scope, r, "form").is_some_and(|v| v.is_object() && !v.is_null())
+        {
+            enforce_radio_group_exclusivity(scope, r);
         }
     }
 }
@@ -489,8 +487,7 @@ webidl_cb!(fn cb_dispatch_trusted_click(scope, global, args, mut rv) {
     let event = args.get(1);
     if elem_tag(scope, target) == "INPUT"
         && elem_attr(scope, target, "type").is_some_and(|t| t.eq_ignore_ascii_case("image"))
-    {
-        if let Some(ev_o) = as_obj(event) {
+        && let Some(ev_o) = as_obj(event) {
             let cx = prop_f64(scope, ev_o, "clientX")
                 .filter(|v| v.is_finite())
                 .unwrap_or(0.0);
@@ -516,7 +513,6 @@ webidl_cb!(fn cb_dispatch_trusted_click(scope, global, args, mut rv) {
             let oy = (cy - top).floor() as i64;
             set_prop_str(scope, target, "_ditingLastClickXY", &format!("{ox},{oy}"));
         }
-    }
     let triple = args.get(2).boolean_value(scope);
     let mut result = false;
     let mut threw: Option<Local<v8::Value>> = None;
@@ -784,12 +780,11 @@ webidl_cb!(fn cb_cancel_pre_click_flip(scope, global, args) -> Option<()> {
     let st = as_obj(args.get(0))?;
     if let Some(states) = prop_arr(scope, st, "radioStates") {
         for i in 0..states.length() {
-            if let Some(pair) = idx_arr(scope, states, i) {
-                if let Some(r) = idx_obj(scope, pair, 0) {
+            if let Some(pair) = idx_arr(scope, states, i)
+                && let Some(r) = idx_obj(scope, pair, 0) {
                     let was = idx_bool(scope, pair, 1);
                     activation_native_set(scope, global, cache, r, "checked", was);
                 }
-            }
         }
     } else if let Some(el) = prop_obj(scope, st, "el") {
         let oc = prop_bool(scope, st, "oldChecked");
@@ -861,12 +856,11 @@ webidl_cb!(fn cb_post_click_activation(scope, global, args, mut rv) {
         if let Some(kids) = prop_obj(scope, el, "children") {
             let len = prop_u32(scope, kids, "length").unwrap_or(0);
             for i in 0..len {
-                if let Some(k) = idx_obj(scope, kids, i) {
-                    if elem_tag(scope, k) == "SUMMARY" {
+                if let Some(k) = idx_obj(scope, kids, i)
+                    && elem_tag(scope, k) == "SUMMARY" {
                         has_direct_summary = true;
                         break;
                     }
-                }
             }
         }
         if !has_direct_summary {
@@ -916,14 +910,13 @@ webidl_cb!(fn cb_post_click_activation(scope, global, args, mut rv) {
     };
     if let Some(lh) = label_host {
         let ctrl_v = labeled_control_impl(scope, global, lh.into());
-        if let Some(ctrl) = as_obj(ctrl_v) {
-            if !ctrl.strict_equals(el.into()) && !is_form_control_disabled_impl(scope, ctrl) {
+        if let Some(ctrl) = as_obj(ctrl_v)
+            && !ctrl.strict_equals(el.into()) && !is_form_control_disabled_impl(scope, ctrl) {
                 let _ = call_method(scope, ctrl, "click", &[]);
                 let s = v8_str(scope, "label");
                 rv.set(s.into());
                 return;
             }
-        }
     }
     let link = if tag.eq_ignore_ascii_case("a") || tag.eq_ignore_ascii_case("area") {
         Some(el)
@@ -931,9 +924,9 @@ webidl_cb!(fn cb_post_click_activation(scope, global, args, mut rv) {
         let ak = v8_str(scope, "a[href],area[href]");
         call_method(scope, el, "closest", &[ak.into()]).and_then(as_obj)
     };
-    if let Some(a) = link {
-        if let Some(href) = elem_attr(scope, a, "href") {
-            if !href.is_empty() && !href.starts_with("javascript:") {
+    if let Some(a) = link
+        && let Some(href) = elem_attr(scope, a, "href")
+            && !href.is_empty() && !href.starts_with("javascript:") {
                 let hv = v8_str(scope, &href);
                 if elem_has_attr(scope, a, "download") {
                     let resolved = {
@@ -1044,8 +1037,8 @@ webidl_cb!(fn cb_post_click_activation(scope, global, args, mut rv) {
                                         scope, global, idoc, &resolved, false,
                                     );
                                 }
-                                if cur_iframe_url != resolved {
-                                    if let Some(hc_ctor) = prop_fn(scope, global, "HashChangeEvent")
+                                if cur_iframe_url != resolved
+                                    && let Some(hc_ctor) = prop_fn(scope, global, "HashChangeEvent")
                                         .or_else(|| prop_fn(scope, global, "Event"))
                                     {
                                         let ty = v8_str(scope, "hashchange");
@@ -1064,7 +1057,6 @@ webidl_cb!(fn cb_post_click_activation(scope, global, args, mut rv) {
                                                 call_method(scope, win_et, "dispatchEvent", &[ev.into()]);
                                         }
                                     }
-                                }
                             }
                         } else {
                             let ini_win = prop_obj(scope, a, "ownerDocument")
@@ -1162,8 +1154,6 @@ webidl_cb!(fn cb_post_click_activation(scope, global, args, mut rv) {
                 rv.set(s.into());
                 return;
             }
-        }
-    }
     if is_submit_button_impl(scope, el.into()) {
         let fk = v8_str(scope, "form");
         let owner_form = get_prop(scope, el, "form")

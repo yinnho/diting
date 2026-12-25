@@ -14,11 +14,11 @@
 use std::collections::HashMap;
 
 use diting_css::{
-    parse_linear_gradient, ComputedStyle, Display as CssDisplay, TextAlign, WhiteSpace,
+    ComputedStyle, Display as CssDisplay, TextAlign, WhiteSpace, parse_linear_gradient,
 };
 use diting_dom::tree::{DomTree, NodeId};
 
-use super::text::{greedy_wrap, last_line_offset, Token};
+use super::text::{Token, greedy_wrap, last_line_offset};
 use super::{Rect, TextGradient};
 
 /// Walked inline clip:text gradient: (stops, css degrees, box-decoration clone).
@@ -41,21 +41,20 @@ fn inline_spec(
             if s.display != Some(CssDisplay::Inline) {
                 return None;
             }
-            if s.is_background_clip_text() {
-                if let Some(g) = s
+            if s.is_background_clip_text()
+                && let Some(g) = s
                     .background_image
                     .as_deref()
                     .and_then(parse_linear_gradient)
-                {
-                    return Some((
-                        g.stops
-                            .iter()
-                            .map(|(p, c)| (*p, [c.0, c.1, c.2, c.3]))
-                            .collect(),
-                        g.css_deg,
-                        s.box_decoration_clone,
-                    ));
-                }
+            {
+                return Some((
+                    g.stops
+                        .iter()
+                        .map(|(p, c)| (*p, [c.0, c.1, c.2, c.3]))
+                        .collect(),
+                    g.css_deg,
+                    s.box_decoration_clone,
+                ));
             }
         }
         cur = tree.with_node(cur, |n| n.parent).flatten()?;

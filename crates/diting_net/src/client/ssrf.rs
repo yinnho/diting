@@ -3,8 +3,8 @@
 //! dial, and the resolver that enforces it at connect time.
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use diting_wire::dns::{Addrs, Name, Resolve, Resolving};
@@ -294,11 +294,11 @@ static AUTO_PROXY_VET_CACHE: std::sync::OnceLock<
 /// `FAKE_IP_CACHE`) when no active sessions remain. Never allocates if the
 /// cache has not been initialized.
 pub(crate) fn clear_caches() {
-    if let Some(cache) = AUTO_PROXY_VET_CACHE.get() {
-        if let Ok(mut map) = cache.lock() {
-            map.clear();
-            map.shrink_to_fit();
-        }
+    if let Some(cache) = AUTO_PROXY_VET_CACHE.get()
+        && let Ok(mut map) = cache.lock()
+    {
+        map.clear();
+        map.shrink_to_fit();
     }
     if let Ok(mut slot) = FAKE_IP_CACHE.lock() {
         *slot = None;
@@ -315,12 +315,11 @@ async fn fake_ip_dns_active() -> bool {
     if let Some(forced) = fake_ip_mode() {
         return forced;
     }
-    if let Ok(slot) = FAKE_IP_CACHE.lock() {
-        if let Some((at, verdict)) = *slot {
-            if at.elapsed() < std::time::Duration::from_secs(30) {
-                return verdict;
-            }
-        }
+    if let Ok(slot) = FAKE_IP_CACHE.lock()
+        && let Some((at, verdict)) = *slot
+        && at.elapsed() < std::time::Duration::from_secs(30)
+    {
+        return verdict;
     }
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -392,14 +391,13 @@ pub async fn pre_vet_auto_proxy_host(url: &url::Url, allow_private_network: bool
     let key = host.to_ascii_lowercase();
     let cache = AUTO_PROXY_VET_CACHE
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    if let Ok(map) = cache.lock() {
-        if let Some((at, verdict)) = map.get(&key) {
-            // Only reuse cached `Blocked` verdicts; never cache `Allowed` across
-            // requests so a DNS rebinding attacker cannot ride a 10s positive window.
-            if matches!(verdict, AutoProxyVet::Blocked(_)) && at.elapsed() < Duration::from_secs(10)
-            {
-                return verdict.clone();
-            }
+    if let Ok(map) = cache.lock()
+        && let Some((at, verdict)) = map.get(&key)
+    {
+        // Only reuse cached `Blocked` verdicts; never cache `Allowed` across
+        // requests so a DNS rebinding attacker cannot ride a 10s positive window.
+        if matches!(verdict, AutoProxyVet::Blocked(_)) && at.elapsed() < Duration::from_secs(10) {
+            return verdict.clone();
         }
     }
     let verdict = match isolated_lookup_host(host.to_string(), Duration::from_millis(800)).await {
@@ -423,16 +421,16 @@ pub async fn pre_vet_auto_proxy_host(url: &url::Url, allow_private_network: bool
         }
         Err(_) => AutoProxyVet::DeferredDns,
     };
-    if matches!(verdict, AutoProxyVet::Blocked(_)) {
-        if let Ok(mut map) = cache.lock() {
+    if matches!(verdict, AutoProxyVet::Blocked(_))
+        && let Ok(mut map) = cache.lock()
+    {
+        if map.len() >= 256 {
+            map.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(10));
             if map.len() >= 256 {
-                map.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(10));
-                if map.len() >= 256 {
-                    map.clear();
-                }
+                map.clear();
             }
-            map.insert(key, (std::time::Instant::now(), verdict.clone()));
         }
+        map.insert(key, (std::time::Instant::now(), verdict.clone()));
     }
     verdict
 }
@@ -524,12 +522,11 @@ pub fn resolve_host_map_override(host: &str) -> Option<std::net::IpAddr> {
             }
             continue;
         }
-        if let Some((pat, ip_str)) = e.split_once('=') {
-            if matches_pat(pat) {
-                if let Ok(ip) = ip_str.trim().parse::<std::net::IpAddr>() {
-                    return Some(ip);
-                }
-            }
+        if let Some((pat, ip_str)) = e.split_once('=')
+            && matches_pat(pat)
+            && let Ok(ip) = ip_str.trim().parse::<std::net::IpAddr>()
+        {
+            return Some(ip);
         }
     }
     None
@@ -540,11 +537,9 @@ impl Resolve for SsrfGuardResolver {
         let allow = self.allow_flag.load(Ordering::Relaxed) || env_allows_private_network();
         let host = name.as_str().to_string();
         Box::pin(async move {
-            if allow {
-                if let Some(ip) = resolve_host_map_override(&host) {
-                    let iter: Addrs = Box::new(std::iter::once(SocketAddr::new(ip, 0)));
-                    return Ok(iter);
-                }
+            if allow && let Some(ip) = resolve_host_map_override(&host) {
+                let iter: Addrs = Box::new(std::iter::once(SocketAddr::new(ip, 0)));
+                return Ok(iter);
             }
             let addrs: Vec<SocketAddr> =
                 isolated_lookup_host(host.clone(), Duration::from_secs(10))
@@ -630,7 +625,8 @@ mod fake_ip_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let prev = std::env::var("DITING_ALLOW_PRIVATE_NETWORK").ok();
-        std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
         // `localhost` resolves locally to 127.0.0.1 / ::1 -> Blocked before auto-proxy.
         let local_url = url::Url::parse("http://localhost/meta").unwrap();
@@ -639,11 +635,10 @@ mod fake_ip_tests {
             matches!(vet, AutoProxyVet::Blocked(_)),
             "expected Blocked for localhost, got {vet:?}"
         );
-        assert!(apply_auto_proxy_vet_to_plan(
-            crate::hedge::HopPlan::Single { via_proxy: true },
-            vet
-        )
-        .is_err());
+        assert!(
+            apply_auto_proxy_vet_to_plan(crate::hedge::HopPlan::Single { via_proxy: true }, vet)
+                .is_err()
+        );
 
         // DeferredDns must downgrade Hedge(direct-primary) -> Single(direct) so
         // neither the hedge timer nor direct NXDOMAIN failover can escape into
@@ -665,7 +660,8 @@ mod fake_ip_tests {
         );
 
         if let Some(v) = prev {
-            std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", v);
+            // SAFETY: serialized test-only process env mutation.
+            unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", v) };
         }
     }
 
@@ -675,7 +671,8 @@ mod fake_ip_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let prev_mode = std::env::var("DITING_PROXY_MODE").ok();
-        std::env::remove_var("DITING_PROXY_MODE");
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::remove_var("DITING_PROXY_MODE") };
 
         assert_eq!(
             apply_auto_proxy_vet_to_plan(
@@ -708,7 +705,8 @@ mod fake_ip_tests {
         );
 
         if let Some(v) = prev_mode {
-            std::env::set_var("DITING_PROXY_MODE", v);
+            // SAFETY: serialized test-only process env mutation.
+            unsafe { std::env::set_var("DITING_PROXY_MODE", v) };
         }
     }
 

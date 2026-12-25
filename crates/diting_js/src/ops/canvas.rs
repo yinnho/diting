@@ -135,10 +135,12 @@ pub(crate) fn op_canvas_store(
     let g = gs.borrow_mut();
     let id = NodeId::new(nid);
     let mut map = g.canvas_images.borrow_mut();
-    if let Some(prev) = map.get(&id) {
-        if prev.width == width && prev.height == height && prev.rgba.as_slice() == rgba {
-            return false;
-        }
+    if let Some(prev) = map.get(&id)
+        && prev.width == width
+        && prev.height == height
+        && prev.rgba.as_slice() == rgba
+    {
+        return false;
     }
     if !map.contains_key(&id) && map.len() >= MAX_CANVAS_STORE_COUNT {
         return false;

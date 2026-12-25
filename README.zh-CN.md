@@ -12,6 +12,7 @@
 [![HOL Guard](https://hol.org/api/registry/badges/plugin?slug=yinnho%2Fditing&metric=release&format=svg)](https://hol.org/registry/plugins/yinnho%2Fditing?utm_source=hol_marketplace&utm_medium=plugins_badge&utm_campaign=plugins&utm_content=yinnho%2Fditing&ref=plugin-author-be99b4fc)
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Rust 1.101.0 · Edition 2024](https://img.shields.io/badge/Rust-1.101.0_%C2%B7_Edition_2024-dea584?logo=rust&logoColor=white)](rust-toolchain.toml)
 [![Release](https://img.shields.io/github/v/release/yinnho/diting)](https://github.com/yinnho/diting/releases/latest)
 [![Listed on Awesome WebMCP Sites](https://img.shields.io/badge/Listed_on-Awesome_WebMCP_Sites-0b6e4f)](https://github.com/LF3551/awesome-webmcp-sites)
 [![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/zh-CN/servers/yinnho/diting)
@@ -46,6 +47,7 @@ diting mcp                         # → 内置 MCP JSON-RPC 2.0 stdio 服务（
 - **比 Headless Chrome 快 5.4× ～ 7.6×** 直出干净 Markdown / 编号引用，多步 Agent 任务**节省 92.0% 模型上下文 Token**（`1,517` vs `18,907`）
 - **一行命令接通全协议栈**：`diting setup <客户端>` 自动把**内置 16 工具 MCP**（零 Node.js）写入 Claude Code / Cursor / OpenCode / Codex / Windsurf / VS Code / Claude Desktop；同一进程 `:8089` 同时提供 **Firecrawl v1/v2 兼容层**、**Playwright CDP**（Lexbench 0.4.2 99.90%）、**21 引擎元搜索**与**原生 WebMCP**
 - **引擎优先的标准兼容与安全底盘**：47 套件官方上游 WPT Tier-A 实测 **88.02%**（`8,949 / 10,167`，**9 套件 100%**、**29 套件 ≥ 90%**、耗时 `-19.7%` 至 `18m38s`）且提供全量标准 `wpt.fyi` [**`wptreport.json.gz`**](https://diting.aginx.net/wpt/wptreport-v0.18.4-tier-a-47-suites.json.gz) 下载（10,167 用例可审计），真每 iframe 独立 `v8::Context`，Round 3 全仓安全/UB 审计 **50/50** 清零
+- **全面采用最新 Rust 1.101.0 · Edition 2024**：全部 15 个自研 crate 原生运行于 **Rust 1.101.0**（`rust-toolchain.toml` + `rust-version = "1.101"`）、**Edition 2024** 与 Cargo `resolver = "3"` —— 启用可复现零本机路径泄露的 `trim-paths = "object"` 发布构建、函数级 `#[optimize(size)]` 冷路径体积优化、全仓惯用 `let`-chains 与显式 `unsafe extern "C"` FFI 边界
 
 <details>
 <summary><strong>详细版本工程更新记录（v0.16.2 – v0.18.5）</strong></summary>

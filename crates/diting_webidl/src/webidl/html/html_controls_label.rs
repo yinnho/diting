@@ -114,10 +114,10 @@ fn strip_time_trailing_zeros(s: &str) -> String {
     };
     let clean = frac.trim_end_matches('0');
     if clean.is_empty() {
-        if prefix.len() == 8 {
-            if let Some(hhmm) = prefix.strip_suffix(":00") {
-                return hhmm.to_string();
-            }
+        if prefix.len() == 8
+            && let Some(hhmm) = prefix.strip_suffix(":00")
+        {
+            return hhmm.to_string();
         }
         prefix.to_string()
     } else {
@@ -153,7 +153,9 @@ pub(crate) fn step_by(
         let mname = if is_down { "stepDown" } else { "stepUp" };
         throw_dom_exception(
             scope,
-            &format!("Failed to execute '{mname}' on 'HTMLInputElement': This form element does not have allowed value steps."),
+            &format!(
+                "Failed to execute '{mname}' on 'HTMLInputElement': This form element does not have allowed value steps."
+            ),
             "InvalidStateError",
         );
         return;
@@ -166,11 +168,12 @@ pub(crate) fn step_by(
     let mut step_prec = 0usize;
     if let Some(ref sa) = step_attr {
         let trimmed = sa.trim_matches(['\t', '\n', '\x0c', '\r', ' ']);
-        if let Some(s) = parse_html_float(trimmed) {
-            if s.is_finite() && s > 0.0 {
-                step_n = s;
-                step_prec = decimal_places(trimmed);
-            }
+        if let Some(s) = parse_html_float(trimmed)
+            && s.is_finite()
+            && s > 0.0
+        {
+            step_n = s;
+            step_prec = decimal_places(trimmed);
         }
     }
     let allowed = step_n * scale;
@@ -291,26 +294,21 @@ pub(crate) fn compute_ctrl_labels<'s>(
     let mut out: Vec<Local<v8::Value>> = Vec::new();
     let doc =
         prop_obj(scope, this, "ownerDocument").or_else(|| prop_obj(scope, global, "document"));
-    if let Some(d) = doc {
-        if get_prop(scope, d, "querySelectorAll")
+    if let Some(d) = doc
+        && get_prop(scope, d, "querySelectorAll")
             .map(|v| v.is_function())
             .unwrap_or(false)
+    {
+        let lk = v8_str(scope, "label");
+        if let Some(all) = call_method(scope, d, "querySelectorAll", &[lk.into()]).and_then(as_obj)
         {
-            let lk = v8_str(scope, "label");
-            if let Some(all) =
-                call_method(scope, d, "querySelectorAll", &[lk.into()]).and_then(as_obj)
-            {
-                let len = prop_u32(scope, all, "length").unwrap_or(0);
-                for i in 0..len {
-                    if let Some(lbl) = idx_obj(scope, all, i) {
-                        if let Some(ctrl) =
-                            call_global(scope, global, "_labeledControl", &[lbl.into()])
-                        {
-                            if ctrl.strict_equals(this.into()) {
-                                out.push(lbl.into());
-                            }
-                        }
-                    }
+            let len = prop_u32(scope, all, "length").unwrap_or(0);
+            for i in 0..len {
+                if let Some(lbl) = idx_obj(scope, all, i)
+                    && let Some(ctrl) = call_global(scope, global, "_labeledControl", &[lbl.into()])
+                    && ctrl.strict_equals(this.into())
+                {
+                    out.push(lbl.into());
                 }
             }
         }
@@ -321,13 +319,12 @@ pub(crate) fn compute_ctrl_labels<'s>(
             break;
         };
         let tag = prop_str_lossy(scope, p, "tagName").unwrap_or_default();
-        if tag == "LABEL" {
-            if let Some(ctrl) = call_global(scope, global, "_labeledControl", &[p.into()]) {
-                if ctrl.strict_equals(this.into()) && !out.iter().any(|x| x.strict_equals(p.into()))
-                {
-                    out.push(p.into());
-                }
-            }
+        if tag == "LABEL"
+            && let Some(ctrl) = call_global(scope, global, "_labeledControl", &[p.into()])
+            && ctrl.strict_equals(this.into())
+            && !out.iter().any(|x| x.strict_equals(p.into()))
+        {
+            out.push(p.into());
         }
         cur = prop_obj(scope, p, "parentElement");
     }
@@ -362,17 +359,15 @@ webidl_cb!(pub(crate) fn cb_ctrl_len_acc(scope, args, mut rv) -> Option<()> {
     };
     if op == 0 || op == 2 {
         let ak = v8_str(scope, attr);
-        if let Some(v) = call_method(scope, this, "getAttribute", &[ak.into()]) {
-            if !v.is_null() && !v.is_undefined() {
+        if let Some(v) = call_method(scope, this, "getAttribute", &[ak.into()])
+            && !v.is_null() && !v.is_undefined() {
                 let s = v.to_rust_string_lossy(scope);
-                if let Some(p) = parse_leading_signed_int(&s) {
-                    if (0..=2_147_483_647).contains(&p) {
+                if let Some(p) = parse_leading_signed_int(&s)
+                    && (0..=2_147_483_647).contains(&p) {
                         rv.set_int32(p as i32);
                         return None;
                     }
-                }
             }
-        }
         rv.set_int32(-1);
     } else {
         let cname = prop_obj(scope, this, "constructor")

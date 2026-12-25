@@ -32,18 +32,14 @@ fn serialize_node_into(
 
     match nt {
         9 => {
-            if let Some(nid) = maybe_nid {
-                if crate::dom_direct::with_dom_tree_ref(scope, |h| h.is_main_document(nid))
+            if let Some(nid) = maybe_nid
+                && crate::dom_direct::with_dom_tree_ref(scope, |h| h.is_main_document(nid))
                     == Some(true)
-                {
-                    if let Some(s) =
-                        crate::dom_direct::with_dom_tree_ref(scope, |h| h.serialize_xml(nid))
-                            .flatten()
-                    {
-                        out.push_str(&s);
-                        return;
-                    }
-                }
+                && let Some(s) =
+                    crate::dom_direct::with_dom_tree_ref(scope, |h| h.serialize_xml(nid)).flatten()
+            {
+                out.push_str(&s);
+                return;
             }
             // Detached/DOMParser/iframe Document or synthetic Document-like object:
             // walk childNodes if populated, otherwise doctype + documentElement.
@@ -71,13 +67,12 @@ fn serialize_node_into(
             }
         }
         10 => {
-            if let Some(nid) = maybe_nid {
-                if let Some(s) =
+            if let Some(nid) = maybe_nid
+                && let Some(s) =
                     crate::dom_direct::with_dom_tree_ref(scope, |h| h.serialize_xml(nid)).flatten()
-                {
-                    out.push_str(&s);
-                    return;
-                }
+            {
+                out.push_str(&s);
+                return;
             }
             let name = get_prop(scope, node, "name")
                 .filter(|v| v.boolean_value(scope))
@@ -94,13 +89,12 @@ fn serialize_node_into(
             diting_dom::serialize::format_xml_doctype(&name, &pub_id, &sys_id, out);
         }
         _ => {
-            if let Some(nid) = maybe_nid {
-                if let Some(s) =
+            if let Some(nid) = maybe_nid
+                && let Some(s) =
                     crate::dom_direct::with_dom_tree_ref(scope, |h| h.serialize_xml(nid)).flatten()
-                {
-                    out.push_str(&s);
-                    return;
-                }
+            {
+                out.push_str(&s);
+                return;
             }
             // Minimal fallback for non-DomTree synthetic character/container objects.
             match nt {

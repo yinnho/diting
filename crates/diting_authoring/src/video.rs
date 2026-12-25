@@ -1383,16 +1383,17 @@ async fn seek_and_paint(
     // op_dom_inner is what holds it there for well-behaved seeks) and the
     // camera sits where the stored frame was painted, so the pixels are
     // byte-for-byte the ones already encoded once.
-    if page.layout_rev() == gen_before && reuse.scroll == Some((sx, sy)) {
-        if let Some((w, h, bytes)) = reuse.frame.as_ref() {
-            phases.reused += 1;
-            phases.record(
-                eval_dt,
-                std::time::Duration::ZERO,
-                std::time::Duration::ZERO,
-            );
-            return Ok((*w, *h, bytes.clone()));
-        }
+    if page.layout_rev() == gen_before
+        && reuse.scroll == Some((sx, sy))
+        && let Some((w, h, bytes)) = reuse.frame.as_ref()
+    {
+        phases.reused += 1;
+        phases.record(
+            eval_dt,
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+        );
+        return Ok((*w, *h, bytes.clone()));
     }
     let paint = paint_band(page, viewport, sx, sy, phases, eval_dt).await?;
     reuse.scroll = Some((sx, sy));

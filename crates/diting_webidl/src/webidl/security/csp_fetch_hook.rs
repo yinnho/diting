@@ -19,18 +19,19 @@ use std::collections::HashMap;
 
 use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::{
-    alloc_patch_slot, make_native_fn, read_patch_slot, RawCb,
+    RawCb, alloc_patch_slot, make_native_fn, read_patch_slot,
 };
 use crate::webidl::security::csp_report::{get_priv, set_priv};
 use crate::webidl::worker::worker_core::call_method;
 use v8::{Local, PropertyAttribute};
 
 use fetch_async::{
-    blocked_resp_json, cb_drain_stream_step, cb_fetch_post_resp, cb_prefetch_blocked_or_err,
-    cb_prefetch_fetch_then, decode_local_data_or_blob_json, emit_integrity_violation,
-    IntegrityViol, CTX_CREDS, CTX_ELEM_META, CTX_FLAGS, CTX_HDR_STR, CTX_IFRAME_HDRS,
-    CTX_INTEGRITY, CTX_MODE, CTX_OPS, CTX_ORIG_FETCH, CTX_PAGE_ORIGIN, CTX_REQ_IFRAME_CSP, CTX_URL,
+    CTX_CREDS, CTX_ELEM_META, CTX_FLAGS, CTX_HDR_STR, CTX_IFRAME_HDRS, CTX_INTEGRITY, CTX_MODE,
+    CTX_OPS, CTX_ORIG_FETCH, CTX_PAGE_ORIGIN, CTX_REQ_IFRAME_CSP, CTX_URL,
     FLAG_INTEGRITY_HAS_ED25519, FLAG_IS_SCRIPT_DEST, FLAG_SKIP_DOC_CSP, FLAG_VERIFY_MANUAL_CORS,
+    IntegrityViol, blocked_resp_json, cb_drain_stream_step, cb_fetch_post_resp,
+    cb_prefetch_blocked_or_err, cb_prefetch_fetch_then, decode_local_data_or_blob_json,
+    emit_integrity_violation,
 };
 pub(super) use fetch_async::{
     cb_op_fetch_url_sync_wrap, cb_scan_prefetch_subtree, extract_raw_meta_csp,
@@ -273,10 +274,10 @@ pub(super) fn is_http_url(s: &str) -> bool {
 }
 
 pub(super) fn resolve_url_str(raw: &str, base: &str) -> String {
-    if !base.is_empty() {
-        if let Ok(u) = url::Url::parse(base).and_then(|b| b.join(raw)) {
-            return u.to_string();
-        }
+    if !base.is_empty()
+        && let Ok(u) = url::Url::parse(base).and_then(|b| b.join(raw))
+    {
+        return u.to_string();
     }
     url::Url::parse(raw)
         .map(|u| u.to_string())
@@ -302,13 +303,13 @@ pub(super) fn get_header_ci(
         return String::new();
     };
     for i in 0..keys.length() {
-        if let Some(kv) = keys.get_index(scope, i) {
-            if kv.to_rust_string_lossy(scope).eq_ignore_ascii_case(name) {
-                return hdrs
-                    .get(scope, kv)
-                    .map(|v| val_or_empty_str(scope, v))
-                    .unwrap_or_default();
-            }
+        if let Some(kv) = keys.get_index(scope, i)
+            && kv.to_rust_string_lossy(scope).eq_ignore_ascii_case(name)
+        {
+            return hdrs
+                .get(scope, kv)
+                .map(|v| val_or_empty_str(scope, v))
+                .unwrap_or_default();
         }
     }
     String::new()
@@ -709,14 +710,13 @@ webidl_cb!(fn cb_op_fetch_url_wrap(scope, global, args, mut rv) {
     }
 
     // Decode local `data:` and `blob:` subresource URLs.
-    if mode_str != "navigate" && (url_str.starts_with("data:") || url_str.starts_with("blob:")) {
-        if let Some(p) = decode_local_data_or_blob_json(scope, global, &url_str)
+    if mode_str != "navigate" && (url_str.starts_with("data:") || url_str.starts_with("blob:"))
+        && let Some(p) = decode_local_data_or_blob_json(scope, global, &url_str)
             .and_then(|j| promise_resolve(scope, global, j))
         {
             rv.set(p);
             return;
         }
-    }
 
     // Inject RFC 9421 Accept-Signature request header when integrity contains ed25519 keys.
     let mut wire_mode = mode_arg;
@@ -823,12 +823,11 @@ webidl_cb!(fn cb_op_fetch_url_wrap(scope, global, args, mut rv) {
     ctx.set_index(scope, CTX_ELEM_META, elem_meta.map(Into::into).unwrap_or(null_v));
     ctx.set_index(scope, CTX_REQ_IFRAME_CSP, req_iframe_csp.map(Into::into).unwrap_or(null_v));
 
-    if let Some(then_cb) = mk_rt_fn(scope, cb_fetch_post_resp, ctx.into(), 1) {
-        if let Some(chained) = call_method(scope, p_obj, "then", &[then_cb.into()]) {
+    if let Some(then_cb) = mk_rt_fn(scope, cb_fetch_post_resp, ctx.into(), 1)
+        && let Some(chained) = call_method(scope, p_obj, "then", &[then_cb.into()]) {
             rv.set(chained);
             return;
         }
-    }
     rv.set(p_val);
 });
 
@@ -987,10 +986,11 @@ pub(super) fn eval_iframe_csp_action<'s>(
     if !own_doc_url.is_empty() {
         set_prop_str(scope, req, "ownDocUrl", &own_doc_url);
     }
-    if payload.is_object() && !payload.is_null() {
-        if let Some(oc) = prop_obj(scope, global, "Object") {
-            let _ = call_method(scope, oc, "assign", &[req.into(), payload]);
-        }
+    if payload.is_object()
+        && !payload.is_null()
+        && let Some(oc) = prop_obj(scope, global, "Object")
+    {
+        let _ = call_method(scope, oc, "assign", &[req.into(), payload]);
     }
     let Some(raw_s) = v8::json::stringify(scope, req.into())
         .and_then(|j| call_policy_op(scope, ops, j.into(), "__csp_check_iframe__"))
@@ -1200,20 +1200,18 @@ pub(crate) fn record_inserted_subresource_meta(
         .unwrap_or_else(|| elem_attr_str(scope, el, "nonce"));
     let has_cors = elem_has_attr(scope, el, "crossorigin");
     let (resolved, owner_doc_url) = resolve_elem_url(scope, global, el, raw_url.trim());
-    if is_script {
-        if let Some(ops) = prop_obj(scope, global, "_OPS") {
-            let k = v8_str(scope, "__record_script_meta__");
-            let payload = v8_str(
-                scope,
-                &format!("{resolved}\0{integrity}\0{}", raw_url.trim()),
-            );
-            let _ = call_method(
-                scope,
-                ops,
-                "op_csp_doc_report_only_check",
-                &[k.into(), payload.into()],
-            );
-        }
+    if is_script && let Some(ops) = prop_obj(scope, global, "_OPS") {
+        let k = v8_str(scope, "__record_script_meta__");
+        let payload = v8_str(
+            scope,
+            &format!("{resolved}\0{integrity}\0{}", raw_url.trim()),
+        );
+        let _ = call_method(
+            scope,
+            ops,
+            "op_csp_doc_report_only_check",
+            &[k.into(), payload.into()],
+        );
     }
     let meta = v8::Object::new(scope);
     set_prop_str(scope, meta, "dest", dest);

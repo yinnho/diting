@@ -83,23 +83,21 @@ fn rejection_dispatch_target<'s>(
     if let Some(po) = as_obj(promise) {
         if let Some(iwin) =
             crate::webidl::core::v8_util::priv_get_obj(scope, po, b"diting#promiseRealmWin")
+            && !iwin.strict_equals(global.into())
         {
-            if !iwin.strict_equals(global.into()) {
-                return crate::webidl::iframe::iframe_proxy::event_target_for_iframe_win(
-                    scope, global, iwin,
-                );
-            }
+            return crate::webidl::iframe::iframe_proxy::event_target_for_iframe_win(
+                scope, global, iwin,
+            );
         }
         if let Some(pctx) = po.get_creation_context(scope) {
             let pg = pctx.global(scope);
-            if !pg.strict_equals(global.into()) {
-                if let Some(iwin) =
+            if !pg.strict_equals(global.into())
+                && let Some(iwin) =
                     crate::webidl::iframe::iframe_context::win_for_child_global(scope, pg)
-                {
-                    return crate::webidl::iframe::iframe_proxy::event_target_for_iframe_win(
-                        scope, global, iwin,
-                    );
-                }
+            {
+                return crate::webidl::iframe::iframe_proxy::event_target_for_iframe_win(
+                    scope, global, iwin,
+                );
             }
         }
     }
@@ -120,13 +118,12 @@ webidl_cb!(fn cb_unhandled_rejection(scope, global, args, mut rv) {
         if let Some(ev) = pre.new_instance(scope, &[ty.into(), init.into()]) {
             let _ = call_method(scope, target, "dispatchEvent", &[ev.into()]);
             let dp = prop_bool(scope, ev, "defaultPrevented");
-            if !dp {
-                if let Some(cons) = prop_obj(scope, global, "console") {
+            if !dp
+                && let Some(cons) = prop_obj(scope, global, "console") {
                     let msg = v8_str(scope, "Uncaught (in promise)");
                     v8::tc_scope!(let tc, scope);
                     let _ = call_method(tc, cons, "error", &[msg.into(), reason]);
                 }
-            }
         }
     }
     rv.set_bool(true);
@@ -196,10 +193,9 @@ fn opt_or_empty<'s>(
     if let Some(v) = o
         .and_then(|obj| get_prop(scope, obj, k))
         .filter(|v| !v.is_undefined())
+        && let Some(s) = v.to_string(scope)
     {
-        if let Some(s) = v.to_string(scope) {
-            return s.into();
-        }
+        return s.into();
     }
     v8_str(scope, "").into()
 }
@@ -743,14 +739,14 @@ fn make_ev_subclass<'s>(
 ) -> Local<'s, v8::Function> {
     let d: Local<v8::Value> = v8::Integer::new(scope, kind).into();
     let ctor = mk_ctor(scope, cb_ev_sub_ctor, name, len, d);
-    if let Some(parent) = prop_obj(scope, global, parent_name) {
-        if let (Some(cp), Some(pp)) = (
+    if let Some(parent) = prop_obj(scope, global, parent_name)
+        && let (Some(cp), Some(pp)) = (
             prop_obj(scope, ctor.into(), "prototype"),
             get_prop(scope, parent, "prototype"),
-        ) {
-            cp.set_prototype(scope, pp);
-            ctor.set_prototype(scope, parent.into());
-        }
+        )
+    {
+        cp.set_prototype(scope, pp);
+        ctor.set_prototype(scope, parent.into());
     }
     set_prop(scope, global, name, ctor.into());
     ctor

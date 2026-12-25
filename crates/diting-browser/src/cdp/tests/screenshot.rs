@@ -11,7 +11,7 @@ async fn shot(
     session: &str,
     params: Value,
 ) -> diting::diting_layout::DecodedImage {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     let mut params = params;
     params["format"] = json!("png");
     let reply = match client
@@ -210,17 +210,19 @@ async fn a_clip_is_cut_out_of_the_capture_and_padded_white() {
             "Unable to capture screenshot",
         ),
     ] {
-        assert!(client
-            .refusal("Page.captureScreenshot", params, on)
-            .await
-            .contains(reason));
+        assert!(
+            client
+                .refusal("Page.captureScreenshot", params, on)
+                .await
+                .contains(reason)
+        );
     }
 }
 
 #[cfg(all(feature = "screenshot", feature = "authoring"))]
 #[tokio::test]
 async fn print_to_pdf_uses_authoring_pipeline_for_multipage_cjk_and_restores_viewport() {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     let (mut client, _) = connect(axum::Router::new()).await;
     let (_, session) = open_owned_page(&mut client, 1).await;
     let on = Some(session.as_str());
@@ -293,10 +295,12 @@ async fn print_to_pdf_uses_authoring_pipeline_for_multipage_cjk_and_restores_vie
     );
 
     // Out-of-range pageRanges refused.
-    assert!(client
-        .refusal("Page.printToPDF", json!({ "pageRanges": "99" }), on)
-        .await
-        .contains("Page range exceeds page count"));
+    assert!(
+        client
+            .refusal("Page.printToPDF", json!({ "pageRanges": "99" }), on)
+            .await
+            .contains("Page range exceeds page count")
+    );
 
     // Scoped print viewport must be restored on the live session.
     let after = client.eval("[innerWidth, innerHeight]", &session).await;

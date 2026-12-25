@@ -302,42 +302,41 @@ fn flat_parent<'s>(
         return get_obj(scope, node, "host");
     }
     let p = get_obj(scope, node, "parentNode")?;
-    if node_type(scope, p) == 1 {
-        if let Some(sr) = get_shadow(scope, p) {
-            let want = if node_type(scope, node) == 1 {
-                el_get_attr(scope, node, "slot").unwrap_or_default()
+    if node_type(scope, p) == 1
+        && let Some(sr) = get_shadow(scope, p)
+    {
+        let want = if node_type(scope, node) == 1 {
+            el_get_attr(scope, node, "slot").unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let qv = s_val(scope, "slot");
+        let slots = {
+            v8::tc_scope!(let tc, scope);
+            let r = call_method(tc, sr, "querySelectorAll", &[qv.into()])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+            if tc.has_caught() {
+                tc.reset();
+                None
             } else {
-                String::new()
-            };
-            let qv = s_val(scope, "slot");
-            let slots = {
-                v8::tc_scope!(let tc, scope);
-                let r = call_method(tc, sr, "querySelectorAll", &[qv.into()])
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-                if tc.has_caught() {
-                    tc.reset();
-                    None
-                } else {
-                    r
-                }
-            };
-            if let Some(list) = slots {
-                let len = get_prop(scope, list, "length")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0);
-                for i in 0..len {
-                    if let Some(sl) = list
-                        .get_index(scope, i)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        if el_get_attr(scope, sl, "name").unwrap_or_default() == want {
-                            return Some(sl);
-                        }
-                    }
+                r
+            }
+        };
+        if let Some(list) = slots {
+            let len = get_prop(scope, list, "length")
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0);
+            for i in 0..len {
+                if let Some(sl) = list
+                    .get_index(scope, i)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    && el_get_attr(scope, sl, "name").unwrap_or_default() == want
+                {
+                    return Some(sl);
                 }
             }
-            return None;
         }
+        return None;
     }
     Some(p)
 }
@@ -530,10 +529,10 @@ pub(super) fn effective_visibility(
             return true;
         }
     }
-    if let Some(cv) = cs.and_then(|c| get_str_opt(scope, c, "visibility")) {
-        if cv == "hidden" || cv == "collapse" {
-            return true;
-        }
+    if let Some(cv) = cs.and_then(|c| get_str_opt(scope, c, "visibility"))
+        && (cv == "hidden" || cv == "collapse")
+    {
+        return true;
     }
     inherited_hidden
 }

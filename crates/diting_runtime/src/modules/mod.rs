@@ -201,10 +201,10 @@ pub fn is_valid_json_mime(raw: &str) -> bool {
 /// origin when the inner scheme is `http` or `https` (otherwise `"null"`).
 pub fn whatwg_url_origin(u: &url::Url) -> String {
     if u.scheme() == "blob" {
-        if let Ok(inner) = url::Url::parse(u.path()) {
-            if matches!(inner.scheme(), "http" | "https") {
-                return inner.origin().ascii_serialization();
-            }
+        if let Ok(inner) = url::Url::parse(u.path())
+            && matches!(inner.scheme(), "http" | "https")
+        {
+            return inner.origin().ascii_serialization();
         }
         return "null".to_string();
     }
@@ -284,7 +284,7 @@ pub trait ModuleLoader {
 
     /// Fetch a resolved module's source as JavaScript.
     fn load(&self, specifier: &ModuleSpecifier, maybe_referrer: Option<&str>)
-        -> ModuleLoadResponse;
+    -> ModuleLoadResponse;
 
     /// Whether `with { type: "css" }` module imports are allowed in this realm.
     /// HTML §8.1.6.5 forbids CSS module scripts in Worker/ServiceWorker contexts.
@@ -414,11 +414,11 @@ pub(crate) mod load;
 pub(crate) mod map;
 
 pub use child_graph::{
-    eval_synthetic_default, ChildCompileError, ChildEvalOutcome, ChildModEntry, ChildModuleGraph,
-    ChildModuleRequest,
+    ChildCompileError, ChildEvalOutcome, ChildModEntry, ChildModuleGraph, ChildModuleRequest,
+    eval_synthetic_default,
 };
 pub use dynamic::import_module_dynamically;
 pub use eval::ModuleEvalError;
 pub use host_options::ScriptHostOptions;
 pub use import_map::ImportMap;
-pub use map::{parse_import_attributes, ImportAttrError, ModuleMap};
+pub use map::{ImportAttrError, ModuleMap, parse_import_attributes};

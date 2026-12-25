@@ -425,10 +425,6 @@ impl DomTree {
             }
             count
         };
-        if idx_of(aa[i]) < idx_of(bb[i]) {
-            -1
-        } else {
-            1
-        }
+        if idx_of(aa[i]) < idx_of(bb[i]) { -1 } else { 1 }
     }
 }

@@ -3,8 +3,8 @@
 
 use serde_json::json;
 
-use super::{info_of, new_id, Out, PageSlot, SharedHub};
-use crate::session::{send_command, SessionCommand, SESSIONS};
+use super::{Out, PageSlot, SharedHub, info_of, new_id};
+use crate::session::{SESSIONS, SessionCommand, send_command};
 
 const MAX_PAGES_PER_OWNER: usize = 64;
 
@@ -219,29 +219,26 @@ pub(super) async fn open_popup_target(
         win_sync = sync_win_vp.then_some((win_bounds.width, win_bounds.height));
         let info = info_of(&guard, &page);
         guard.pages.insert(child_target_id.clone(), page);
-        if !background {
-            if let Some(prev_id) = guard.active_target.replace(child_target_id.clone()) {
-                guard.activation_order.retain(|id| id != &child_target_id);
-                guard.activation_order.push(child_target_id.clone());
-                if prev_id != child_target_id {
-                    prev_active_engine =
-                        guard.pages.get(&prev_id).map(|p| p.engine_session.clone());
-                    let sc: Vec<(u64, Option<String>)> = guard
-                        .sessions
-                        .values()
-                        .filter(|s| s.on(&prev_id) && s.screencast_on)
-                        .map(|s| (s.client, guard.level(Some(s.id.as_str()))))
-                        .collect();
-                    for to in sc {
-                        super::deliver(
-                            &guard,
-                            &mut out,
-                            0,
-                            to,
-                            "Page.screencastVisibilityChanged",
-                            json!({ "visible": false }),
-                        );
-                    }
+        if !background && let Some(prev_id) = guard.active_target.replace(child_target_id.clone()) {
+            guard.activation_order.retain(|id| id != &child_target_id);
+            guard.activation_order.push(child_target_id.clone());
+            if prev_id != child_target_id {
+                prev_active_engine = guard.pages.get(&prev_id).map(|p| p.engine_session.clone());
+                let sc: Vec<(u64, Option<String>)> = guard
+                    .sessions
+                    .values()
+                    .filter(|s| s.on(&prev_id) && s.screencast_on)
+                    .map(|s| (s.client, guard.level(Some(s.id.as_str()))))
+                    .collect();
+                for to in sc {
+                    super::deliver(
+                        &guard,
+                        &mut out,
+                        0,
+                        to,
+                        "Page.screencastVisibilityChanged",
+                        json!({ "visible": false }),
+                    );
                 }
             }
         }
@@ -358,7 +355,7 @@ pub(super) type PostMsgFuture = std::pin::Pin<Box<dyn std::future::Future<Output
 pub(super) fn enqueue_postmsg_fifo(key: String, mut fut: PostMsgFuture) {
     use std::collections::HashMap;
     use std::sync::{LazyLock, Mutex};
-    use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+    use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
     static QUEUES: LazyLock<Mutex<HashMap<String, UnboundedSender<PostMsgFuture>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));

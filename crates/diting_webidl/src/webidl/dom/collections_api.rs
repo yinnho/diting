@@ -16,7 +16,7 @@ use crate::webidl::core::value_families::{
     seal_iface,
 };
 use crate::webidl::finalize::finalize_core::obj_helpers;
-use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, define_accessor, make_native_fn};
 use v8::{Local, Name, PropertyAttribute};
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -74,10 +74,11 @@ fn lookup_single<'s>(
         let Some(el) = as_obj(el_v) else {
             continue;
         };
-        if let Some(id_v) = el.get(scope, idk.into()) {
-            if id_v.is_string() && id_v.to_rust_string_lossy(scope) == name {
-                return Some(el_v);
-            }
+        if let Some(id_v) = el.get(scope, idk.into())
+            && id_v.is_string()
+            && id_v.to_rust_string_lossy(scope) == name
+        {
+            return Some(el_v);
         }
         if el_attr_name(scope, el).as_deref() == Some(name) {
             return Some(el_v);
@@ -107,10 +108,10 @@ fn make_radio_list<'s>(
             Some(m)
         });
     let name_key = v8::String::new(scope, name);
-    if let (Some(map), Some(nk)) = (cache_map, name_key) {
-        if let Some(cached) = map.get(scope, nk.into()).filter(|v| !v.is_undefined()) {
-            return Some(cached);
-        }
+    if let (Some(map), Some(nk)) = (cache_map, name_key)
+        && let Some(cached) = map.get(scope, nk.into()).filter(|v| !v.is_undefined())
+    {
+        return Some(cached);
     }
     let rp = as_obj(ctx.get_index(scope, 4)?)?;
     let handler = as_obj(ctx.get_index(scope, 6)?)?;
@@ -191,18 +192,19 @@ fn supported_names(scope: &mut v8::PinScope<'_, '_>, arr: Local<v8::Array>) -> V
         let Some(el) = idx_obj(scope, arr, i) else {
             continue;
         };
-        if let Some(id_v) = el.get(scope, idk.into()) {
-            if id_v.is_string() {
-                let s = id_v.to_rust_string_lossy(scope);
-                if !s.is_empty() && seen.insert(s.clone()) {
-                    out.push(s);
-                }
+        if let Some(id_v) = el.get(scope, idk.into())
+            && id_v.is_string()
+        {
+            let s = id_v.to_rust_string_lossy(scope);
+            if !s.is_empty() && seen.insert(s.clone()) {
+                out.push(s);
             }
         }
-        if let Some(n) = el_attr_name(scope, el) {
-            if !n.is_empty() && seen.insert(n.clone()) {
-                out.push(n);
-            }
+        if let Some(n) = el_attr_name(scope, el)
+            && !n.is_empty()
+            && seen.insert(n.clone())
+        {
+            out.push(n);
         }
     }
     out
@@ -227,10 +229,10 @@ pub(crate) fn slot_arr<'s>(
     st: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Array>> {
     let spk = istr(scope, b"liveSpec");
-    if let Some(spec) = st.get(scope, spk.into()).and_then(as_obj) {
-        if let Some(arr) = super::live_collections::eval_live_spec(scope, st, spec) {
-            return Some(arr);
-        }
+    if let Some(spec) = st.get(scope, spk.into()).and_then(as_obj)
+        && let Some(arr) = super::live_collections::eval_live_spec(scope, st, spec)
+    {
+        return Some(arr);
     }
     let lsk = istr(scope, b"liveSel");
     if let Some(sel) = st.get(scope, lsk.into()).filter(|v| v.is_string()) {
@@ -242,10 +244,10 @@ pub(crate) fn slot_arr<'s>(
             } else {
                 None
             };
-            if let Some(s) = stamp {
-                if let Some(cached) = super::live_collections::read_cached_array(scope, st, s) {
-                    return Some(cached);
-                }
+            if let Some(s) = stamp
+                && let Some(cached) = super::live_collections::read_cached_array(scope, st, s)
+            {
+                return Some(cached);
             }
             if let Some(list) =
                 call_method(scope, owner, "querySelectorAll", &[sel]).and_then(as_obj)
@@ -339,14 +341,12 @@ webidl_cb!(fn cb_coll_len_get(scope, args, mut rv) {
                 .get(scope, ok.into())
                 .and_then(as_obj)
                 .and_then(|o| crate::dom_wrapper::dom_node_nid(scope, o))
-            {
-                if let Some(nids) = crate::dom_direct::with_dom_tree_ref(scope, |d| {
+                && let Some(nids) = crate::dom_direct::with_dom_tree_ref(scope, |d| {
                     crate::webidl::html::html_select_bulk::select_option_nids_tree(d.tree(), nid)
                 }) {
                     rv.set_uint32(nids.len() as u32);
                     return;
                 }
-            }
         }
     }
     let len = slot_arr(scope, st).map(|a| a.length()).unwrap_or(0);
@@ -370,16 +370,13 @@ webidl_cb!(fn cb_coll_item(scope, args, mut rv) {
         return;
     };
     let idx = idx_f as u32;
-    if let Some(arr) = slot_arr(scope, st) {
-        if idx < arr.length() {
-            if let Some(v) = arr.get_index(scope, idx) {
-                if !v.is_null_or_undefined() {
+    if let Some(arr) = slot_arr(scope, st)
+        && idx < arr.length()
+            && let Some(v) = arr.get_index(scope, idx)
+                && !v.is_null_or_undefined() {
                     rv.set(v);
                     return;
                 }
-            }
-        }
-    }
     rv.set_null();
 });
 
@@ -414,8 +411,8 @@ webidl_cb!(fn cb_coll_proxy_get(scope, args, mut rv) -> Option<()> {
     if k.is_string() {
         let ks = k.to_rust_string_lossy(scope);
         if let Some(ctx) = get_coll_ctx(scope) {
-            if ks == "length" {
-                if let Some(st) = store_slot(scope, ctx, t.into()) {
+            if ks == "length"
+                && let Some(st) = store_slot(scope, ctx, t.into()) {
                     let kk = istr(scope, b"kind");
                     if st
                         .get(scope, kk.into())
@@ -426,7 +423,6 @@ webidl_cb!(fn cb_coll_proxy_get(scope, args, mut rv) -> Option<()> {
                         return None;
                     }
                 }
-            }
             if let Some(idx) = parse_array_index(&ks) {
                 let v = store_slot(scope, ctx, t.into())
                     .and_then(|s| slot_arr(scope, s))
@@ -435,12 +431,11 @@ webidl_cb!(fn cb_coll_proxy_get(scope, args, mut rv) -> Option<()> {
                 rv.set(v);
                 return None;
             }
-            if !t.has(scope, k).unwrap_or(false) {
-                if let Some(hit) = slot_find(scope, ctx, t, &ks) {
+            if !t.has(scope, k).unwrap_or(false)
+                && let Some(hit) = slot_find(scope, ctx, t, &ks) {
                     rv.set(hit);
                     return None;
                 }
-            }
         }
     }
     let recv = if r.is_undefined() { t.into() } else { r };
@@ -477,8 +472,8 @@ webidl_cb!(fn cb_coll_proxy_ownkeys(scope, args, mut rv) -> Option<()> {
     let t = as_obj(args.get(0))?;
     let out = v8::Array::new(scope, 0);
     let mut n = 0u32;
-    if let Some(ctx) = get_coll_ctx(scope) {
-        if let Some(arr) = store_slot(scope, ctx, t.into()).and_then(|s| slot_arr(scope, s)) {
+    if let Some(ctx) = get_coll_ctx(scope)
+        && let Some(arr) = store_slot(scope, ctx, t.into()).and_then(|s| slot_arr(scope, s)) {
             for i in 0..arr.length() {
                 out.set_index(
                     scope,
@@ -492,7 +487,6 @@ webidl_cb!(fn cb_coll_proxy_ownkeys(scope, args, mut rv) -> Option<()> {
                 n += 1;
             }
         }
-    }
     if let Some(own) = reflect_call(scope, "ownKeys", &[t.into()]).and_then(as_arr) {
         for i in 0..own.length() {
             if let Some(k) = own.get_index(scope, i) {
@@ -512,9 +506,8 @@ webidl_cb!(fn cb_coll_proxy_gopd(scope, args, mut rv) -> Option<()> {
         if let Some(ctx) = get_coll_ctx(scope) {
             if let Some(idx) = parse_array_index(&ks) {
                 if let Some(arr) = store_slot(scope, ctx, t.into()).and_then(|s| slot_arr(scope, s))
-                {
-                    if idx < arr.length() {
-                        if let Some(val) = arr.get_index(scope, idx) {
+                    && idx < arr.length()
+                        && let Some(val) = arr.get_index(scope, idx) {
                             let d = v8::Object::new(scope);
                             let f: Local<v8::Value> = v8::Boolean::new(scope, false).into();
                             let tr: Local<v8::Value> = v8::Boolean::new(scope, true).into();
@@ -530,17 +523,14 @@ webidl_cb!(fn cb_coll_proxy_gopd(scope, args, mut rv) -> Option<()> {
                             rv.set(d.into());
                             return None;
                         }
-                    }
-                }
                 rv.set_undefined();
                 return None;
             }
-            if let Some(own) = reflect_call(scope, "getOwnPropertyDescriptor", &[t.into(), k]) {
-                if !own.is_undefined() {
+            if let Some(own) = reflect_call(scope, "getOwnPropertyDescriptor", &[t.into(), k])
+                && !own.is_undefined() {
                     rv.set(own);
                     return None;
                 }
-            }
             if let Some(val) = slot_find(scope, ctx, t, &ks) {
                 let d = v8::Object::new(scope);
                 let f: Local<v8::Value> = v8::Boolean::new(scope, false).into();
@@ -587,22 +577,20 @@ webidl_cb!(fn cb_coll_proxy_set(scope, args, mut rv) -> Option<()> {
                     ctx.get_index(scope, 2)
                         .is_some_and(|p| p.strict_equals(proto))
                 });
-                if is_opts {
-                    if let Some(st) = store_slot(scope, ctx, t.into()) {
+                if is_opts
+                    && let Some(st) = store_slot(scope, ctx, t.into()) {
                         let ok = istr(scope, b"owner");
                         if let Some(owner) = st.get(scope, ok.into()).and_then(as_obj) {
                             if v.is_null() {
-                                if let Some(arr) = slot_arr(scope, st) {
-                                    if idx < arr.length() {
-                                        if let Some(el) = idx_obj(scope, arr, idx) {
+                                if let Some(arr) = slot_arr(scope, st)
+                                    && idx < arr.length()
+                                        && let Some(el) = idx_obj(scope, arr, idx) {
                                             let _ = call_method(scope, el, "remove", &[]);
                                             let global = scope.get_current_context().global(scope);
                                             crate::webidl::html::html_controls_sel::select_ask_for_reset(
                                                 scope, global, owner,
                                             );
                                         }
-                                    }
-                                }
                                 rv.set_bool(true);
                                 return None;
                             }
@@ -670,7 +658,6 @@ webidl_cb!(fn cb_coll_proxy_set(scope, args, mut rv) -> Option<()> {
                             }
                         }
                     }
-                }
                 rv.set_bool(false);
                 return None;
             }
@@ -716,16 +703,14 @@ webidl_cb!(fn cb_coll_proxy_defprop(scope, args, mut rv) -> Option<()> {
             );
             return None;
         }
-        if let Some(ctx) = get_coll_ctx(scope) {
-            if let Ok(kn) = Local::<v8::Name>::try_from(k) {
-                if !t.has_own_property(scope, kn).unwrap_or(false)
+        if let Some(ctx) = get_coll_ctx(scope)
+            && let Ok(kn) = Local::<v8::Name>::try_from(k)
+                && !t.has_own_property(scope, kn).unwrap_or(false)
                     && slot_find(scope, ctx, t, &ks).is_some()
                 {
                     rv.set_bool(false);
                     return None;
                 }
-            }
-        }
     }
     rv_opt(&mut rv, reflect_call(scope, "defineProperty", &[t.into(), k, d]));
 });
@@ -744,16 +729,14 @@ webidl_cb!(fn cb_coll_proxy_delprop(scope, args, mut rv) -> Option<()> {
             rv.set_bool(idx >= len);
             return None;
         }
-        if let Some(ctx) = get_coll_ctx(scope) {
-            if let Ok(kn) = Local::<v8::Name>::try_from(k) {
-                if !t.has_own_property(scope, kn).unwrap_or(false)
+        if let Some(ctx) = get_coll_ctx(scope)
+            && let Ok(kn) = Local::<v8::Name>::try_from(k)
+                && !t.has_own_property(scope, kn).unwrap_or(false)
                     && slot_find(scope, ctx, t, &ks).is_some()
                 {
                     rv.set_bool(false);
                     return None;
                 }
-            }
-        }
     }
     rv_opt(&mut rv, reflect_call(scope, "deleteProperty", &[t.into(), k]));
 });

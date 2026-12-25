@@ -5,7 +5,8 @@ use diting_css::{Display as CssDisplay, Overflow, PositionMode, WhiteSpace};
 use diting_dom::tree::{DomTree, NodeId};
 
 use super::box_paint::{paint_background, paint_border, paint_replaced};
-use super::{with_alpha, Ctx, Out, Xf, ZEscape};
+use super::{Ctx, Out, Xf, ZEscape, with_alpha};
+use crate::Rect;
 use crate::flow_tree::FlowTree as TaffyTree;
 use crate::layout_collect::body_overflow_propagates;
 use crate::paint_items::{PaintItem, TextGradient};
@@ -13,8 +14,7 @@ use crate::pseudo::pseudo_leaf_style;
 use crate::replaced::is_replaced_tag;
 use crate::style_map::side_px;
 use crate::text::FontBook;
-use crate::text_run::{clamp_corner_radii, TextLeaf};
-use crate::Rect;
+use crate::text_run::{TextLeaf, clamp_corner_radii};
 
 /// #206 (blitz #1003 absorption, marker v1): an `li` paints its list
 /// marker OUTSIDE the border box, hanging off the outer left edge (the
@@ -242,15 +242,14 @@ pub(super) fn element_box(
     // group, exactly the slice Chrome composites. A blending
     // element is a stacking context (establishes_stacking_context
     // above), so z-band hoisting can never tear the pair.
-    if cx.collect_paint {
-        if let Some(mode) = styles
+    if cx.collect_paint
+        && let Some(mode) = styles
             .get(dom_id)
             .and_then(|s| s.mix_blend_mode)
             .filter(|m| *m != diting_css::MixBlendMode::Normal)
-        {
-            out.items.push(PaintItem::BlendBegin { mode });
-            blend_bracket = true;
-        }
+    {
+        out.items.push(PaintItem::BlendBegin { mode });
+        blend_bracket = true;
     }
     let prebake = if t_lin != (1.0f32, 0.0, 0.0, 1.0) || t_tr != (0.0f32, 0.0) {
         let origin = |l: diting_css::Length, basis: f32| match l {
@@ -336,12 +335,10 @@ pub(super) fn element_box(
     let bg_rect = if prebake { mrect } else { rect };
     // Outside list marker (#206): laid out with the box, painted
     // hanging off the border box's outer edge.
-    if prebake {
-        if let Some(cs) = styles.get(dom_id) {
-            push_list_marker(
-                tree, taffy_tree, node, *dom_id, cs, rect, fonts, alpha, child_xf, out.items,
-            );
-        }
+    if prebake && let Some(cs) = styles.get(dom_id) {
+        push_list_marker(
+            tree, taffy_tree, node, *dom_id, cs, rect, fonts, alpha, child_xf, out.items,
+        );
     }
     // CSS2.1 paints cell > row > row-group backgrounds. Row groups
     // have their own wrapper boxes since the sticky-group batch, so
@@ -638,19 +635,19 @@ pub(super) fn band_children(
                 let mut member_max_z: i32 = 0;
                 let mut member_min_z: i32 = 0;
                 for m in taffy_tree.children(child).unwrap_or_default() {
-                    if let Some(s) = node_map.get(&m).and_then(|d| styles.get(d)) {
-                        if matches!(
+                    if let Some(s) = node_map.get(&m).and_then(|d| styles.get(d))
+                        && matches!(
                             s.position,
                             Some(PositionMode::Relative)
                                 | Some(PositionMode::Absolute)
                                 | Some(PositionMode::Fixed)
                                 | Some(PositionMode::Sticky)
-                        ) {
-                            any_pos = true;
-                            let mz = s.z_index.unwrap_or(0);
-                            member_max_z = member_max_z.max(mz);
-                            member_min_z = member_min_z.min(mz);
-                        }
+                        )
+                    {
+                        any_pos = true;
+                        let mz = s.z_index.unwrap_or(0);
+                        member_max_z = member_max_z.max(mz);
+                        member_min_z = member_min_z.min(mz);
                     }
                 }
                 if any_pos {

@@ -3,7 +3,7 @@
 //! for WebMCP (`webmcp_api.rs` / `webmcp_core.rs` / `webmcp_forms.rs`).
 
 use super::{
-    flag_has, get_attr, state_of_doc, Obj, Scope, FLAG_UNLOADED, PRIV_OPAQUE_ORIGIN_ID, ST_FLAGS,
+    FLAG_UNLOADED, Obj, PRIV_OPAQUE_ORIGIN_ID, ST_FLAGS, Scope, flag_has, get_attr, state_of_doc,
 };
 use crate::webidl::core::dispatch::unwrap_platform_proxy;
 use crate::webidl::core::v8_util::{
@@ -79,10 +79,10 @@ pub(super) fn origin_of(s: &mut Scope<'_, '_>, g: Obj<'_>, doc: Obj<'_>) -> Stri
 
 fn opaque_origin_token_depth(s: &mut Scope<'_, '_>, g: Obj<'_>, doc: Obj<'_>, depth: u8) -> u64 {
     let raw = unwrap_platform_proxy(s, doc).unwrap_or_else(|| Local::new(s, doc));
-    if let Some(v) = get_priv_val(s, raw, PRIV_OPAQUE_ORIGIN_ID).and_then(|v| v.number_value(s)) {
-        if v >= 1.0 {
-            return v as u64;
-        }
+    if let Some(v) = get_priv_val(s, raw, PRIV_OPAQUE_ORIGIN_ID).and_then(|v| v.number_value(s))
+        && v >= 1.0
+    {
+        return v as u64;
     }
     let inherited = if depth < 16 {
         if let Some(fe) = frame_el_of(s, doc) {

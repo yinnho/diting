@@ -242,7 +242,8 @@ async fn style_element_sheet_reflects_owner_node_and_rules() {
 #[tokio::test(flavor = "current_thread")]
 async fn dynamic_stylesheet_link_fires_load_and_registers_sheet() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let css = "#probe { color: rgb(4, 5, 6); }";
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -296,7 +297,8 @@ async fn dynamic_stylesheet_link_fires_load_and_registers_sheet() {
     let color = rt
         .evaluate("getComputedStyle(document.getElementById('probe')).color")
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     let v = result.value.unwrap();
     assert_eq!(v["how"], serde_json::json!("fired"));
@@ -317,7 +319,8 @@ async fn dynamic_stylesheet_link_fires_load_and_registers_sheet() {
 #[tokio::test(flavor = "current_thread")]
 async fn stylesheet_link_href_rewrite_refetches() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -366,7 +369,8 @@ async fn stylesheet_link_href_rewrite_refetches() {
         )
         .await
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
     assert_eq!(result.value.unwrap(), serde_json::json!(2));
 }
 
@@ -377,7 +381,8 @@ async fn stylesheet_link_href_rewrite_refetches() {
 #[tokio::test(flavor = "current_thread")]
 async fn dynamic_stylesheet_link_fires_error_on_failed_fetch() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     // Bind then drop: the port answers connection-refused.
     let port = {
@@ -409,7 +414,8 @@ async fn dynamic_stylesheet_link_fires_error_on_failed_fetch() {
         )
         .await
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     let v = result.value.unwrap();
     assert_eq!(v["how"], serde_json::json!("fired"));
@@ -425,7 +431,8 @@ async fn dynamic_stylesheet_link_fires_error_on_failed_fetch() {
 #[tokio::test(flavor = "current_thread")]
 async fn preload_link_fires_load_and_warms_the_sheet_cache() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let css = "#probe { color: rgb(1, 2, 3); }";
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -484,7 +491,8 @@ async fn preload_link_fires_load_and_warms_the_sheet_cache() {
         )
         .await
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     let v = result.value.unwrap();
     assert_eq!(v["dataHow"], serde_json::json!("fired"));
@@ -502,7 +510,8 @@ async fn preload_link_fires_load_and_warms_the_sheet_cache() {
 #[tokio::test(flavor = "current_thread")]
 async fn preload_link_fires_error_on_failed_fetch() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     // Bind then drop: the port answers connection-refused.
     let port = {
@@ -534,7 +543,8 @@ async fn preload_link_fires_error_on_failed_fetch() {
         )
         .await
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     let v = result.value.unwrap();
     assert_eq!(v["how"], serde_json::json!("fired"));
@@ -824,7 +834,8 @@ async fn test_style_element_load_event_on_insert() {
 #[tokio::test(flavor = "current_thread")]
 async fn initial_parse_stylesheets_fire_load_for_early_inline_scripts() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let css = ".x { color: rgb(9, 9, 9); }";
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -886,7 +897,8 @@ async fn initial_parse_stylesheets_fire_load_for_early_inline_scripts() {
         )
         .await
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     let v = result.value.unwrap();
     assert_eq!(
@@ -1459,8 +1471,7 @@ async fn test_shadow_stylesheets_do_not_bleed_into_light_dom_or_sibling_shadows(
         )
         .unwrap();
     assert_eq!(
-        v,
-        "block|none|none|rgb(12, 34, 56)|rgb(0, 0, 0)|block",
+        v, "block|none|none|rgb(12, 34, 56)|rgb(0, 0, 0)|block",
         "W3C CSS Scoping §3.1: shadow <style> and shadowRoot.adoptedStyleSheets must stay tree-scoped"
     );
 }
@@ -1746,7 +1757,9 @@ async fn test_computed_display_blockification_for_oof_float_and_flex_grid_items(
         .unwrap();
     assert_eq!(
         got,
-        serde_json::json!(["block", "1px", "1px", "block", "block", "flex", "block", "block"]),
+        serde_json::json!([
+            "block", "1px", "1px", "block", "block", "flex", "block", "block"
+        ]),
         "CSS 2.2 §9.7 / Display 3 §2.7 / Flexbox §4 / Grid §6.1 blockification"
     );
 }

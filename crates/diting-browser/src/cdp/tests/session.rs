@@ -312,9 +312,11 @@ async fn closing_a_target_ends_its_sessions() {
         ],
         "{batch:?}"
     );
-    assert!(batch[..2]
-        .iter()
-        .all(|event| event["params"] == json!({ "reason": "target_closed" })));
+    assert!(
+        batch[..2]
+            .iter()
+            .all(|event| event["params"] == json!({ "reason": "target_closed" }))
+    );
     let on: Vec<&str> = batch[..2]
         .iter()
         .map(|event| event["sessionId"].as_str().unwrap())
@@ -368,11 +370,13 @@ async fn closing_a_target_ends_its_sessions() {
             .await,
         "No session with given id"
     );
-    assert!(http_get(addr, "/json/list")
-        .await
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert!(
+        http_get(addr, "/json/list")
+            .await
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -510,10 +514,12 @@ async fn a_browser_session_speaks_for_the_browser() {
         .exchange(1, "Browser.getVersion", json!({}), Some(&browser))
         .await;
     assert_eq!(frame["sessionId"], browser, "{frame}");
-    assert!(frame["result"]["product"]
-        .as_str()
-        .unwrap()
-        .starts_with("HeadlessChrome/"));
+    assert!(
+        frame["result"]["product"]
+            .as_str()
+            .unwrap()
+            .starts_with("HeadlessChrome/")
+    );
     assert_eq!(
         client
             .ask(
@@ -768,11 +774,13 @@ async fn a_socket_takes_its_pages_when_it_leaves() {
     assert_eq!(event["method"], "Inspector.detached");
     assert_eq!(event["params"], json!({ "reason": "target_closed" }));
     assert!(page.next_frame(Duration::from_secs(10)).await.is_none());
-    assert!(http_get(addr, "/json/list")
-        .await
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert!(
+        http_get(addr, "/json/list")
+            .await
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     // Another socket of the same bridge is none the worse.
     let (targets, _) = other
         .with_events("Target.getTargets", json!({}), None)

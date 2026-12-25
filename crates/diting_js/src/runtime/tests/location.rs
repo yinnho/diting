@@ -353,7 +353,8 @@ fn test_push_state_cross_origin_or_invalid_url_throws_security_error() {
 #[tokio::test(flavor = "current_thread")]
 async fn test_relative_urls_resolve_against_base_href() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
     let mut rt = setup_runtime(
         "<html><head><base href=\"/assets/\"></head><body>\
              <a id=\"a\" href=\"page.html\">x</a><form id=\"f\" action=\"submit\"></form></body></html>",

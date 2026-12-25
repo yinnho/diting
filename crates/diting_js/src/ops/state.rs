@@ -13,7 +13,7 @@ use super::layout_run::{LayoutIdentity, LayoutRun};
 
 // The interception types live in diting_net (the transport layer owns the
 // pause/resume contract); re-exported here so `ops::` paths keep working.
-pub use diting_net::{InterceptResolution, InterceptedRequest, INTERCEPT_RESOLUTION_TIMEOUT_MS};
+pub use diting_net::{INTERCEPT_RESOLUTION_TIMEOUT_MS, InterceptResolution, InterceptedRequest};
 
 /// One live `window.alert`/`confirm`/`prompt` call waiting for an interactive
 /// CDP `Page.handleJavaScriptDialog` answer.

@@ -12,8 +12,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::commands::{SessionCommand, SessionListEntry};
 use super::state::{
-    advance_session_counter_to, parse_session_num, BrowserSession, DormantSession, NavFrameShared,
-    SessionError, SnapshotStore, SESSION_COUNTER, SESSION_TIMEOUT, SNAPSHOT_MAX_AGE_SECS,
+    BrowserSession, DormantSession, NavFrameShared, SESSION_COUNTER, SESSION_TIMEOUT,
+    SNAPSHOT_MAX_AGE_SECS, SessionError, SnapshotStore, advance_session_counter_to,
+    parse_session_num,
 };
 
 // Session manager
@@ -1030,14 +1031,14 @@ impl SessionManager {
                 }
                 if let Some(shell) = acct_shell {
                     self.insert_dormant_bounded(session_id.to_string(), shell);
-                    if self.revive_dormant_account(session_id, false) {
-                        if let Some(s) = self.sessions.get(session_id) {
-                            return Ok((
-                                s.cmd_tx.clone(),
-                                s.thread,
-                                std::sync::Arc::clone(&s.nav_frame),
-                            ));
-                        }
+                    if self.revive_dormant_account(session_id, false)
+                        && let Some(s) = self.sessions.get(session_id)
+                    {
+                        return Ok((
+                            s.cmd_tx.clone(),
+                            s.thread,
+                            std::sync::Arc::clone(&s.nav_frame),
+                        ));
                     }
                     return Err(SessionError::NotFound(format!(
                         "session not found: {}",
@@ -1055,14 +1056,14 @@ impl SessionManager {
                 ));
             }
         }
-        if self.revive_session(session_id) {
-            if let Some(session) = self.sessions.get(session_id) {
-                return Ok((
-                    session.cmd_tx.clone(),
-                    session.thread,
-                    std::sync::Arc::clone(&session.nav_frame),
-                ));
-            }
+        if self.revive_session(session_id)
+            && let Some(session) = self.sessions.get(session_id)
+        {
+            return Ok((
+                session.cmd_tx.clone(),
+                session.thread,
+                std::sync::Arc::clone(&session.nav_frame),
+            ));
         }
         Err(SessionError::NotFound(format!(
             "session not found: {}",
@@ -1317,28 +1318,28 @@ impl SessionManager {
     /// out snapshots nobody revived. When active sessions transition from
     /// non-empty to zero, flushes idle global caches and releases freed pages.
     pub fn evict_expired(&mut self) {
-        if let SnapshotStore::Global = self.snapshots {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let snapshots = self.snapshots.clone();
-                let (became_idle, _waits, to_delete) = self.evict_expired_with_waits_inner(false);
-                if became_idle {
-                    diting::flush_idle_global_caches();
-                    crate::server::clear_idle_caches();
-                    crate::release_mem::release_to_os();
-                }
-                if !to_delete.is_empty() || became_idle {
-                    handle.spawn_blocking(move || {
-                        for id in &to_delete {
-                            snapshots.delete(id);
-                        }
-                        snapshots.purge(SNAPSHOT_MAX_AGE_SECS);
-                        if became_idle {
-                            crate::store::shrink_memory();
-                        }
-                    });
-                }
-                return;
+        if let SnapshotStore::Global = self.snapshots
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let snapshots = self.snapshots.clone();
+            let (became_idle, _waits, to_delete) = self.evict_expired_with_waits_inner(false);
+            if became_idle {
+                diting::flush_idle_global_caches();
+                crate::server::clear_idle_caches();
+                crate::release_mem::release_to_os();
             }
+            if !to_delete.is_empty() || became_idle {
+                handle.spawn_blocking(move || {
+                    for id in &to_delete {
+                        snapshots.delete(id);
+                    }
+                    snapshots.purge(SNAPSHOT_MAX_AGE_SECS);
+                    if became_idle {
+                        crate::store::shrink_memory();
+                    }
+                });
+            }
+            return;
         }
         let (became_idle, _waits) = self.evict_expired_with_waits();
         if became_idle {

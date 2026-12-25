@@ -7,18 +7,18 @@ use v8::{self, Local, PropertyAttribute};
 
 use super::convert::throw_type_error;
 use super::observable::{
-    abort_signal_any, add_abort_algo, arr_arr, arr_bool, arr_fn, arr_obj, make_internal_observer,
-    mk_cb, new_abort_controller, new_observable, obs_state_of, owner_win_from_state,
-    report_observable_error, sub_add_teardown_fn, sub_is_active, sub_signal, subscribe_internal,
-    subscriber_complete, subscriber_error, subscriber_next, KIND_CATCH, KIND_DROP, KIND_FILTER,
-    KIND_FINALLY, KIND_FLAT_MAP, KIND_INSPECT, KIND_MAP, KIND_SWITCH_MAP, KIND_TAKE,
-    KIND_TAKE_UNTIL, OBS_OWNER_WIN,
+    KIND_CATCH, KIND_DROP, KIND_FILTER, KIND_FINALLY, KIND_FLAT_MAP, KIND_INSPECT, KIND_MAP,
+    KIND_SWITCH_MAP, KIND_TAKE, KIND_TAKE_UNTIL, OBS_OWNER_WIN, abort_signal_any, add_abort_algo,
+    arr_arr, arr_bool, arr_fn, arr_obj, make_internal_observer, mk_cb, new_abort_controller,
+    new_observable, obs_state_of, owner_win_from_state, report_observable_error,
+    sub_add_teardown_fn, sub_is_active, sub_signal, subscribe_internal, subscriber_complete,
+    subscriber_error, subscriber_next,
 };
 use super::observable_consumers::install_observable_consumers;
 use super::observable_from::convert_from_value;
 use super::v8_util::{as_arr, as_fn, as_obj, webidl_cb};
 use crate::webidl::fetch::blob_form::{call_method, get_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 
 crate::webidl::core::v8_util::ext_refs!(pub(crate) EXTERNAL_REFS =>
     cb_op_unary_fn, cb_op_count, cb_op_take_until, cb_op_inspect, cb_fwd_next, cb_fwd_error,
@@ -253,31 +253,27 @@ webidl_cb!(fn cb_flatmap_outer_next(scope, args) -> Option<()> {
 webidl_cb!(fn cb_flatmap_inner_complete(scope, args) -> Option<()> {
     let st = as_arr(args.data())?;
     let global = scope.get_current_context().global(scope);
-    if let Some(q) = arr_arr(scope, st, 3) {
-        if q.length() > 0 {
-            if let Some(next_val) = call_method(scope, q.into(), "shift", &[]) {
+    if let Some(q) = arr_arr(scope, st, 3)
+        && q.length() > 0
+            && let Some(next_val) = call_method(scope, q.into(), "shift", &[]) {
                 flatmap_process_value(scope, global, st, next_val);
                 return None;
             }
-        }
-    }
     st.set_index(scope, 4, v8::Boolean::new(scope, false).into());
-    if arr_bool(scope, st, 5) {
-        if let Some(sub_st) = arr_arr(scope, st, 0) {
+    if arr_bool(scope, st, 5)
+        && let Some(sub_st) = arr_arr(scope, st, 0) {
             subscriber_complete(scope, global, sub_st);
         }
-    }
 });
 
 webidl_cb!(fn cb_flatmap_outer_complete(scope, args) -> Option<()> {
     let st = as_arr(args.data())?;
     st.set_index(scope, 5, v8::Boolean::new(scope, true).into());
-    if !arr_bool(scope, st, 4) {
-        if let Some(sub_st) = arr_arr(scope, st, 0) {
+    if !arr_bool(scope, st, 4)
+        && let Some(sub_st) = arr_arr(scope, st, 0) {
             let global = scope.get_current_context().global(scope);
             subscriber_complete(scope, global, sub_st);
         }
-    }
 });
 
 // --- switchMap ---
@@ -323,8 +319,8 @@ webidl_cb!(fn cb_switchmap_outer_next(scope, args) -> Option<()> {
             return None;
         }
         let inner_obs = converted?;
-        let ist = obs_state_of(tc, inner_obs.into())?;
-        ist
+
+        obs_state_of(tc, inner_obs.into())?
     };
 
     let inner_ac = new_abort_controller(scope, global)?;
@@ -353,24 +349,22 @@ webidl_cb!(fn cb_switchmap_inner_complete(scope, args) -> Option<()> {
         .is_some_and(|v| v.strict_equals(my_ac.into()))
     {
         st.set_index(scope, 3, v8::null(scope).into());
-        if arr_bool(scope, st, 4) {
-            if let Some(sub_st) = arr_arr(scope, st, 0) {
+        if arr_bool(scope, st, 4)
+            && let Some(sub_st) = arr_arr(scope, st, 0) {
                 let global = scope.get_current_context().global(scope);
                 subscriber_complete(scope, global, sub_st);
             }
-        }
     }
 });
 
 webidl_cb!(fn cb_switchmap_outer_complete(scope, args) -> Option<()> {
     let st = as_arr(args.data())?;
     st.set_index(scope, 4, v8::Boolean::new(scope, true).into());
-    if arr_obj(scope, st, 3).is_none() {
-        if let Some(sub_st) = arr_arr(scope, st, 0) {
+    if arr_obj(scope, st, 3).is_none()
+        && let Some(sub_st) = arr_arr(scope, st, 0) {
             let global = scope.get_current_context().global(scope);
             subscriber_complete(scope, global, sub_st);
         }
-    }
 });
 
 // --- catch ---
@@ -400,8 +394,8 @@ webidl_cb!(fn cb_catch_error(scope, args) -> Option<()> {
             return None;
         }
         let fb_obs = converted?;
-        let fst = obs_state_of(tc, fb_obs.into())?;
-        fst
+
+        obs_state_of(tc, fb_obs.into())?
     };
     let (nf, ef, cf) = fwd_cbs(scope, sub_st);
     let io = make_internal_observer(scope, nf, ef, cf, None);
@@ -688,12 +682,11 @@ pub(crate) fn run_operator_subscribe(
             st.set_index(scope, 4, arr.get_index(scope, 5).unwrap_or(null_v));
             st.set_index(scope, 5, fv);
             st.set_index(scope, 6, ow_v);
-            if arr_fn(scope, arr, 5).is_some() {
-                if let Some(s) = sig {
-                    if let Some(ab) = mk_cb(scope, cb_inspect_abort, 1, Some(st.into())) {
-                        let _ = add_abort_algo(scope, s, ab);
-                    }
-                }
+            if arr_fn(scope, arr, 5).is_some()
+                && let Some(s) = sig
+                && let Some(ab) = mk_cb(scope, cb_inspect_abort, 1, Some(st.into()))
+            {
+                let _ = add_abort_algo(scope, s, ab);
             }
             let nf = mk_cb(scope, cb_inspect_next, 1, Some(st.into()));
             let ef = mk_cb(scope, cb_inspect_error, 1, Some(st.into()));

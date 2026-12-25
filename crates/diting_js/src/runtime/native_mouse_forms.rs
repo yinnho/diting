@@ -174,48 +174,47 @@ pub(super) fn resize_handle_mouse_down(
                 let ov_ok = ln == "textarea"
                     || (ov_x != "visible" && !ov_x.is_empty())
                     || (ov_y != "visible" && !ov_y.is_empty());
-                if ov_ok {
-                    if let Some(rect) = call_method(tc, el, "getBoundingClientRect", &[])
+                if ov_ok
+                    && let Some(rect) = call_method(tc, el, "getBoundingClientRect", &[])
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let right = get_prop(tc, rect, "right")
+                        .and_then(|v| v.number_value(tc))
+                        .unwrap_or(0.0);
+                    let bottom = get_prop(tc, rect, "bottom")
+                        .and_then(|v| v.number_value(tc))
+                        .unwrap_or(0.0);
+                    let width = get_prop(tc, rect, "width")
+                        .and_then(|v| v.number_value(tc))
+                        .unwrap_or(0.0);
+                    let height = get_prop(tc, rect, "height")
+                        .and_then(|v| v.number_value(tc))
+                        .unwrap_or(0.0);
+                    if width > 0.0
+                        && height > 0.0
+                        && ex >= right - 16.0
+                        && ex <= right + 1.0
+                        && ey >= bottom - 16.0
+                        && ey <= bottom + 1.0
                     {
-                        let right = get_prop(tc, rect, "right")
-                            .and_then(|v| v.number_value(tc))
-                            .unwrap_or(0.0);
-                        let bottom = get_prop(tc, rect, "bottom")
-                            .and_then(|v| v.number_value(tc))
-                            .unwrap_or(0.0);
-                        let width = get_prop(tc, rect, "width")
-                            .and_then(|v| v.number_value(tc))
-                            .unwrap_or(0.0);
-                        let height = get_prop(tc, rect, "height")
-                            .and_then(|v| v.number_value(tc))
-                            .unwrap_or(0.0);
-                        if width > 0.0
-                            && height > 0.0
-                            && ex >= right - 16.0
-                            && ex <= right + 1.0
-                            && ey >= bottom - 16.0
-                            && ey <= bottom + 1.0
-                        {
-                            let md = v8::Object::new(tc);
-                            let tv = v8::Boolean::new(tc, true);
-                            let mode_v = s_val(tc, &rz);
-                            let sx_v = v8::Number::new(tc, x);
-                            let sy_v = v8::Number::new(tc, y);
-                            let sw_v = v8::Number::new(tc, width);
-                            let sh_v = v8::Number::new(tc, height);
-                            let btn_v = v8::Integer::new(tc, 0);
-                            set_prop(tc, md, "resize", tv.into());
-                            set_prop(tc, md, "el", el.into());
-                            set_prop(tc, md, "mode", mode_v.into());
-                            set_prop(tc, md, "startX", sx_v.into());
-                            set_prop(tc, md, "startY", sy_v.into());
-                            set_prop(tc, md, "startW", sw_v.into());
-                            set_prop(tc, md, "startH", sh_v.into());
-                            set_prop(tc, md, "button", btn_v.into());
-                            set_prop(tc, global, "__diting_mouse_down", md.into());
-                            return true;
-                        }
+                        let md = v8::Object::new(tc);
+                        let tv = v8::Boolean::new(tc, true);
+                        let mode_v = s_val(tc, &rz);
+                        let sx_v = v8::Number::new(tc, x);
+                        let sy_v = v8::Number::new(tc, y);
+                        let sw_v = v8::Number::new(tc, width);
+                        let sh_v = v8::Number::new(tc, height);
+                        let btn_v = v8::Integer::new(tc, 0);
+                        set_prop(tc, md, "resize", tv.into());
+                        set_prop(tc, md, "el", el.into());
+                        set_prop(tc, md, "mode", mode_v.into());
+                        set_prop(tc, md, "startX", sx_v.into());
+                        set_prop(tc, md, "startY", sy_v.into());
+                        set_prop(tc, md, "startW", sw_v.into());
+                        set_prop(tc, md, "startH", sh_v.into());
+                        set_prop(tc, md, "button", btn_v.into());
+                        set_prop(tc, global, "__diting_mouse_down", md.into());
+                        return true;
                     }
                 }
             }
@@ -322,10 +321,9 @@ fn pick_listbox_option_index<'s>(
             if let Some(o) = opts
                 .get_index(scope, i)
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                && o.strict_equals(opt.into())
             {
-                if o.strict_equals(opt.into()) {
-                    return Some((o, i));
-                }
+                return Some((o, i));
             }
         }
     }
@@ -398,11 +396,10 @@ pub(super) fn listbox_select_mouse_down(
                 if let Some(o) = opts
                     .get_index(scope, i)
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    && get_bool(scope, o, "selected")
                 {
-                    if get_bool(scope, o, "selected") {
-                        set_prop(scope, o, "selected", fl.into());
-                        changed = true;
-                    }
+                    set_prop(scope, o, "selected", fl.into());
+                    changed = true;
                 }
             }
         }
@@ -465,11 +462,10 @@ pub(super) fn listbox_select_touch_tap(
                 if let Some(o) = opts
                     .get_index(scope, i)
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    && get_bool(scope, o, "selected")
                 {
-                    if get_bool(scope, o, "selected") {
-                        set_prop(scope, o, "selected", fl.into());
-                        changed = true;
-                    }
+                    set_prop(scope, o, "selected", fl.into());
+                    changed = true;
                 }
             }
         }

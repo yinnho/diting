@@ -388,7 +388,12 @@ fn parse_options<'a>(
             let sig = get(scope, "signal")?;
             if !sig.is_undefined() {
                 if Local::<v8::Object>::try_from(sig).is_err() {
-                    throw_type(scope, &format!("{prefix}: Failed to read the 'signal' property from 'AddEventListenerOptions': Failed to convert value to 'AbortSignal'."));
+                    throw_type(
+                        scope,
+                        &format!(
+                            "{prefix}: Failed to read the 'signal' property from 'AddEventListenerOptions': Failed to convert value to 'AbortSignal'."
+                        ),
+                    );
                     return None;
                 }
                 o.signal = Some(sig);
@@ -423,17 +428,17 @@ fn add_entry<'a>(
         if let Some(e) = l
             .get_index(scope, i)
             .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            && !flag(scope, e, E_ON_PROP)
+            && same_cb(scope, e, cb, o.capture)
         {
-            if !flag(scope, e, E_ON_PROP) && same_cb(scope, e, cb, o.capture) {
-                return None;
-            }
+            return None;
         }
     }
-    if let Some(om) = order_map(scope, target, true) {
-        if !om.has(scope, ty.into()).unwrap_or(false) {
-            let tv = v8::Boolean::new(scope, true);
-            let _ = om.set(scope, ty.into(), tv.into());
-        }
+    if let Some(om) = order_map(scope, target, true)
+        && !om.has(scope, ty.into()).unwrap_or(false)
+    {
+        let tv = v8::Boolean::new(scope, true);
+        let _ = om.set(scope, ty.into(), tv.into());
     }
     let b = |scope: &mut v8::PinScope<'a, '_>, x: bool| -> Local<'a, v8::Value> {
         v8::Boolean::new(scope, x).into()
@@ -503,11 +508,11 @@ pub(super) fn remove_entry<'a>(
             // bookkeeping (MessagePort orphan-drop, MediaQueryList registry
             // pruning) stays exact without the registry itself being visible.
             let h = hooks(scope);
-            if let Some(h) = h {
-                if let Some(f) = hook_fn(scope, h, "unregistered") {
-                    let u = v8::undefined(scope);
-                    f.call(scope, u.into(), &[target.into(), ty.into()]);
-                }
+            if let Some(h) = h
+                && let Some(f) = hook_fn(scope, h, "unregistered")
+            {
+                let u = v8::undefined(scope);
+                f.call(scope, u.into(), &[target.into(), ty.into()]);
             }
             return;
         }
@@ -569,8 +574,8 @@ crate::webidl::core::v8_util::webidl_cb!(fn add(scope, args) {
         }
     }
     // already-aborted signal: do not register
-    if let Some(sig) = o.signal {
-        if let Ok(so) = Local::<v8::Object>::try_from(sig) {
+    if let Some(sig) = o.signal
+        && let Ok(so) = Local::<v8::Object>::try_from(sig) {
             let k = s(scope, "aborted");
             if so
                 .get(scope, k.into())
@@ -580,7 +585,6 @@ crate::webidl::core::v8_util::webidl_cb!(fn add(scope, args) {
                 return;
             }
         }
-    }
     if add_entry(scope, target, ty, cb, &o).is_none() {
         return;
     }
@@ -591,12 +595,11 @@ crate::webidl::core::v8_util::webidl_cb!(fn add(scope, args) {
     // an animation* type is the practical signal a page cares about
     // markup-declared animations no mutation hook can see).
     let h = hooks(scope);
-    if let Some(h) = h {
-        if let Some(f) = hook_fn(scope, h, "registered") {
+    if let Some(h) = h
+        && let Some(f) = hook_fn(scope, h, "registered") {
             let u = v8::undefined(scope);
             f.call(scope, u.into(), &[target.into(), ty.into()]);
         }
-    }
     if let Some(sig) = o.signal {
         // remove on abort: a per-listener native function, registered through
         // the signal's own addEventListener (once).
@@ -787,17 +790,17 @@ fn target_has_non_passive<'s>(
     target: Local<'s, v8::Object>,
     ty: Local<'s, v8::String>,
 ) -> bool {
-    if let Some(st) = store(scope, target, false) {
-        if let Some(l) = list(scope, st, ty, false) {
-            for i in 0..l.length() {
-                if let Some(e) = l
-                    .get_index(scope, i)
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
-                {
-                    if !flag(scope, e, E_REMOVED) && !flag(scope, e, E_PASSIVE) {
-                        return true;
-                    }
-                }
+    if let Some(st) = store(scope, target, false)
+        && let Some(l) = list(scope, st, ty, false)
+    {
+        for i in 0..l.length() {
+            if let Some(e) = l
+                .get_index(scope, i)
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                && !flag(scope, e, E_REMOVED)
+                && !flag(scope, e, E_PASSIVE)
+            {
+                return true;
             }
         }
     }
@@ -876,12 +879,11 @@ crate::webidl::core::v8_util::webidl_cb!(
     if !visited_win && target_has_non_passive(scope, global, ty) {
         // Only check global window if `cur` was in the main document tree.
         let doc_k = s(scope, "document");
-        if let Some(doc_v) = global.get(scope, doc_k.into()) {
-            if cur.strict_equals(doc_v) {
+        if let Some(doc_v) = global.get(scope, doc_k.into())
+            && cur.strict_equals(doc_v) {
                 rv.set(v8::Boolean::new(scope, true).into());
                 return;
             }
-        }
     }
     rv.set(v8::Boolean::new(scope, false).into());
 });

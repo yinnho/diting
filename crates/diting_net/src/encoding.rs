@@ -488,10 +488,10 @@ pub fn detect_encoding(
     if let Some((enc, _)) = Encoding::for_bom(bytes) {
         return (enc, "bom");
     }
-    if let Some(charset) = content_type_header.and_then(charset_from_content_type) {
-        if let Some(enc) = Encoding::for_label(charset.as_bytes()) {
-            return (enc, "content-type");
-        }
+    if let Some(charset) = content_type_header.and_then(charset_from_content_type)
+        && let Some(enc) = Encoding::for_label(charset.as_bytes())
+    {
+        return (enc, "content-type");
     }
     if let Some(enc) = sniff_meta_charset(bytes) {
         return (enc, "meta-charset");
@@ -754,14 +754,12 @@ fn sniff_meta_charset(bytes: &[u8]) -> Option<&'static Encoding> {
             break;
         }
 
-        if want_meta {
-            if let Some(need) = need_pragma {
-                if !need || got_pragma {
-                    if let Some(enc) = charset {
-                        return Some(prescan_charset_override(enc));
-                    }
-                }
-            }
+        if want_meta
+            && let Some(need) = need_pragma
+            && (!need || got_pragma)
+            && let Some(enc) = charset
+        {
+            return Some(prescan_charset_override(enc));
         }
 
         if !is_end_tag && tag_name == "head" {

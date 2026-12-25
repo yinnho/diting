@@ -1,11 +1,11 @@
 //! Extended `Emulation.*`, `Browser.*` permissions, `Input.*` touch/scroll,
 //! and `Page.*` manifest/history/file-chooser CDP handlers.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::params::{boolean, number, optional_number, optional_string, string};
-use super::{ack, ok, page_of, page_of_mut, session_msg, to_sessions, Failure, Out, SharedHub};
-use crate::session::{send_command, PageOp, SessionCommand};
+use super::{Failure, Out, SharedHub, ack, ok, page_of, page_of_mut, session_msg, to_sessions};
+use crate::session::{PageOp, SessionCommand, send_command};
 
 /// Page-level extended `Emulation.*`, `Input.*`, and `Page.*` methods.
 pub(super) fn is_handled(method: &str) -> bool {
@@ -48,19 +48,19 @@ pub(super) async fn handle_page(
             let lat = optional_number(params, "latitude")?;
             let lon = optional_number(params, "longitude")?;
             let acc = optional_number(params, "accuracy")?.unwrap_or(1.0);
-            if let Some(v) = lat {
-                if !v.is_finite() || !(-90.0..=90.0).contains(&v) {
-                    return Err(Failure::Invalid(
-                        "latitude must be between -90 and 90".to_string(),
-                    ));
-                }
+            if let Some(v) = lat
+                && (!v.is_finite() || !(-90.0..=90.0).contains(&v))
+            {
+                return Err(Failure::Invalid(
+                    "latitude must be between -90 and 90".to_string(),
+                ));
             }
-            if let Some(v) = lon {
-                if !v.is_finite() || !(-180.0..=180.0).contains(&v) {
-                    return Err(Failure::Invalid(
-                        "longitude must be between -180 and 180".to_string(),
-                    ));
-                }
+            if let Some(v) = lon
+                && (!v.is_finite() || !(-180.0..=180.0).contains(&v))
+            {
+                return Err(Failure::Invalid(
+                    "longitude must be between -180 and 180".to_string(),
+                ));
             }
             if !acc.is_finite() || acc < 0.0 {
                 return Err(Failure::Invalid(
@@ -157,12 +157,12 @@ pub(super) async fn handle_page(
             Ok(ack(id, session))
         }
         "Emulation.setDefaultBackgroundColorOverride" => {
-            if let Some(color) = params.get("color") {
-                if !color.is_object() {
-                    return Err(Failure::Invalid(
-                        "Invalid parameters: color must be an object".to_string(),
-                    ));
-                }
+            if let Some(color) = params.get("color")
+                && !color.is_object()
+            {
+                return Err(Failure::Invalid(
+                    "Invalid parameters: color must be an object".to_string(),
+                ));
             }
             Ok(ack(id, session))
         }
@@ -778,26 +778,22 @@ pub(super) async fn handle_ua_override(
             .any(|s| s.on(frame_id) && s.owns_timezone_override);
         (need, hl, ht)
     };
-    if need_capture && !has_explicit_locale && !has_explicit_tz {
-        if let Ok(val) = eval_silent(
+    if need_capture && !has_explicit_locale && !has_explicit_tz
+        && let Ok(val) = eval_silent(
             engine,
             "({ locale: Intl.NumberFormat().resolvedOptions().locale, tz: Intl.DateTimeFormat().resolvedOptions().timeZone })",
         )
         .await
-        {
-            if let (Some(loc), Some(tz)) = (
+            && let (Some(loc), Some(tz)) = (
                 val.get("locale").and_then(Value::as_str),
                 val.get("tz").and_then(Value::as_str),
             ) {
                 let mut guard = hub.lock().await;
-                if let Ok(page) = page_of_mut(&mut guard, session) {
-                    if page.native_intl.is_none() {
+                if let Ok(page) = page_of_mut(&mut guard, session)
+                    && page.native_intl.is_none() {
                         page.native_intl = Some((loc.to_string(), tz.to_string()));
                     }
-                }
             }
-        }
-    }
 
     // Validate caller's params BEFORE mutating slot.ua_override so an invalid
     // call cannot poison the session's stored override state.
@@ -939,7 +935,7 @@ pub(super) async fn handle_network_session_op(
     method: &str,
     params: &Value,
 ) -> Result<Out, Failure> {
-    use super::params::{boolean, kinds, optional_integer, Kind};
+    use super::params::{Kind, boolean, kinds, optional_integer};
     match method {
         "Network.enable" => {
             kinds(

@@ -3,9 +3,9 @@
 //! `FontFaceSet`.
 
 pub(in super::super) use diting_css::font_face::{
-    named_stretch_pct as stretch_kw_val, parse_angle_atom, parse_stretch_range, parse_style_range,
-    parse_unicode_ranges, parse_weight_atom, parse_weight_range, split_paren_tokens,
-    FontFaceStyle as FaceStyle,
+    FontFaceStyle as FaceStyle, named_stretch_pct as stretch_kw_val, parse_angle_atom,
+    parse_stretch_range, parse_style_range, parse_unicode_ranges, parse_weight_atom,
+    parse_weight_range, split_paren_tokens,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -261,10 +261,10 @@ fn is_size_tok(tok: &str) -> bool {
         "vmax",
     ];
     for &u in UNITS {
-        if let Some(num) = s.strip_suffix(u) {
-            if is_unsigned_decimal(num) {
-                return true;
-            }
+        if let Some(num) = s.strip_suffix(u)
+            && is_unsigned_decimal(num)
+        {
+            return true;
         }
     }
     false
@@ -293,12 +293,12 @@ pub(in super::super) fn parse_font_query(font: &str) -> Option<FontQuery> {
                 continue;
             }
             "oblique" => {
-                if let Some(next_tok) = toks.get(i + 1) {
-                    if let Some(deg) = parse_angle_atom(next_tok) {
-                        style = QueryStyle::Oblique(deg);
-                        i += 2;
-                        continue;
-                    }
+                if let Some(next_tok) = toks.get(i + 1)
+                    && let Some(deg) = parse_angle_atom(next_tok)
+                {
+                    style = QueryStyle::Oblique(deg);
+                    i += 2;
+                    continue;
                 }
                 style = QueryStyle::Oblique(14.0);
                 i += 1;
@@ -369,11 +369,7 @@ fn stretch_score(range: (f32, f32), req: f32) -> (u8, i32) {
     let d_below = ((req - hi).abs() * 100.0).round() as i32;
     let d_above = ((lo - req).abs() * 100.0).round() as i32;
     if req <= 100.0 {
-        if hi < req {
-            (1, d_below)
-        } else {
-            (2, d_above)
-        }
+        if hi < req { (1, d_below) } else { (2, d_above) }
     } else if lo > req {
         (1, d_above)
     } else {
@@ -444,11 +440,7 @@ fn weight_score(range: (f32, f32), req: f32) -> (u8, i32) {
             (3, d_above)
         }
     } else if req < 400.0 {
-        if hi < req {
-            (1, d_below)
-        } else {
-            (2, d_above)
-        }
+        if hi < req { (1, d_below) } else { (2, d_above) }
     } else if lo > req {
         (1, d_above)
     } else {

@@ -185,10 +185,10 @@ fn form_from_bytes<'s>(
             {
                 break;
             }
-            if let Some(pair) = step.get(scope, vk.into()).and_then(as_arr) {
-                if let (Some(k), Some(v)) = (pair.get_index(scope, 0), pair.get_index(scope, 1)) {
-                    call_method(scope, fd, "append", &[k, v]);
-                }
+            if let Some(pair) = step.get(scope, vk.into()).and_then(as_arr)
+                && let (Some(k), Some(v)) = (pair.get_index(scope, 0), pair.get_index(scope, 1))
+            {
+                call_method(scope, fd, "append", &[k, v]);
             }
         }
         return Some(fd.into());
@@ -975,12 +975,10 @@ webidl_cb!(fn cb_body_stream_pull(scope, args) -> Option<()> {
         if let Some(raw) = state
             .get_index(scope, 1)
             .and_then(|v| read_u8_vec(scope, v))
-        {
-            if !raw.is_empty() {
+            && !raw.is_empty() {
                 let copy = u8_from_slice(scope, &raw);
                 call_method(scope, ctrl, "enqueue", &[copy.into()]);
             }
-        }
     }
     call_method(scope, ctrl, "close", &[]);
     let brk = istr(scope, b"byobRequest");
@@ -993,11 +991,10 @@ webidl_cb!(fn cb_body_stream_pull(scope, args) -> Option<()> {
 webidl_cb!(fn cb_body_textstream_start(scope, args) -> Option<()> {
     let ctrl = as_obj(args.get(0))?;
     let text = args.data();
-    if let Ok(s) = Local::<v8::String>::try_from(text) {
-        if s.length() > 0 {
+    if let Ok(s) = Local::<v8::String>::try_from(text)
+        && s.length() > 0 {
             call_method(scope, ctrl, "enqueue", &[text]);
         }
-    }
     call_method(scope, ctrl, "close", &[]);
 });
 
@@ -1332,28 +1329,29 @@ pub(crate) fn req_ctor_post_fixup(
     was_used: bool,
 ) {
     let uk = istr(scope, b"used");
-    if !init_v.is_null_or_undefined() && (init_v.is_object() || init_v.is_function()) {
-        if let Some(io) = as_obj(init_v) {
-            let wk = istr(scope, b"window");
-            let Some(wv) = io.get(scope, wk.into()) else {
-                if let Some(fr) = from_rec.filter(|_| !was_used) {
-                    let fv: Local<v8::Value> = v8::Boolean::new(scope, false).into();
-                    fr.set(scope, uk.into(), fv);
-                }
-                return;
-            };
-            if !wv.is_null_or_undefined() {
-                if let Some(fr) = from_rec.filter(|_| !was_used) {
-                    let fv: Local<v8::Value> = v8::Boolean::new(scope, false).into();
-                    fr.set(scope, uk.into(), fv);
-                }
-                fail(
-                    scope,
-                    "'window' option can only be set to null.",
-                    Some("Failed to construct 'Request'"),
-                );
-                return;
+    if !init_v.is_null_or_undefined()
+        && (init_v.is_object() || init_v.is_function())
+        && let Some(io) = as_obj(init_v)
+    {
+        let wk = istr(scope, b"window");
+        let Some(wv) = io.get(scope, wk.into()) else {
+            if let Some(fr) = from_rec.filter(|_| !was_used) {
+                let fv: Local<v8::Value> = v8::Boolean::new(scope, false).into();
+                fr.set(scope, uk.into(), fv);
             }
+            return;
+        };
+        if !wv.is_null_or_undefined() {
+            if let Some(fr) = from_rec.filter(|_| !was_used) {
+                let fv: Local<v8::Value> = v8::Boolean::new(scope, false).into();
+                fr.set(scope, uk.into(), fv);
+            }
+            fail(
+                scope,
+                "'window' option can only be set to null.",
+                Some("Failed to construct 'Request'"),
+            );
+            return;
         }
     }
     let Some(fr) = from_rec.filter(|_| !was_used) else {

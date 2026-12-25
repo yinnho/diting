@@ -6,7 +6,7 @@
 //! resume (206 append / 200 restart), Content-Disposition filename discovery,
 //! and a chunk-level stall timeout so a dead connection cannot hang forever.
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use diting::diting_net::wire::header::CONTENT_DISPOSITION;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -195,37 +195,37 @@ pub async fn do_download(req: DownloadRequest) -> Result<DownloadResponse> {
         })
         .await
         .map_err(|e| anyhow!("download dir preparation task failed: {e}"))??;
-    if req.resume {
-        if let Some(len) = existing_len {
-            let mut range_headers = std::collections::HashMap::new();
-            range_headers.insert("Range".to_string(), format!("bytes={}-", len));
-            let rr = client
-                .fetch_stream_with_redirects(&current, Some(&range_headers), 0, true, true)
-                .await?
-                .response;
-            let rs = rr.status();
-            if rs == diting::diting_net::wire::StatusCode::PARTIAL_CONTENT {
-                drop(resp);
-                return stream_to_file(
-                    rr,
-                    &part_path,
-                    len,
-                    content_type,
-                    current.to_string(),
-                    &final_path,
-                    &filename,
-                    true,
-                )
-                .await;
-            }
-            if rs == diting::diting_net::wire::StatusCode::RANGE_NOT_SATISFIABLE {
-                return Err(anyhow!(
-                    "resume rejected: http 416 (partial file of {}B unusable)",
-                    len
-                ));
-            }
-            // 200 or any error status falls through to the plain body in `resp`.
+    if req.resume
+        && let Some(len) = existing_len
+    {
+        let mut range_headers = std::collections::HashMap::new();
+        range_headers.insert("Range".to_string(), format!("bytes={}-", len));
+        let rr = client
+            .fetch_stream_with_redirects(&current, Some(&range_headers), 0, true, true)
+            .await?
+            .response;
+        let rs = rr.status();
+        if rs == diting::diting_net::wire::StatusCode::PARTIAL_CONTENT {
+            drop(resp);
+            return stream_to_file(
+                rr,
+                &part_path,
+                len,
+                content_type,
+                current.to_string(),
+                &final_path,
+                &filename,
+                true,
+            )
+            .await;
         }
+        if rs == diting::diting_net::wire::StatusCode::RANGE_NOT_SATISFIABLE {
+            return Err(anyhow!(
+                "resume rejected: http 416 (partial file of {}B unusable)",
+                len
+            ));
+        }
+        // 200 or any error status falls through to the plain body in `resp`.
     }
 
     stream_to_file(
@@ -695,12 +695,12 @@ fn parse_content_disposition(header: &str) -> Option<String> {
         if key.eq_ignore_ascii_case("filename*") && star_val.is_none() {
             let rest = val.trim_matches('"');
             // charset'lang'percent-encoded-value
-            if let Some((_charset, remainder)) = rest.split_once('\'') {
-                if let Some((_lang, encoded)) = remainder.split_once('\'') {
-                    let cleaned = diting::percent_decode_utf8(encoded).trim().to_string();
-                    if !cleaned.is_empty() {
-                        star_val = Some(cleaned);
-                    }
+            if let Some((_charset, remainder)) = rest.split_once('\'')
+                && let Some((_lang, encoded)) = remainder.split_once('\'')
+            {
+                let cleaned = diting::percent_decode_utf8(encoded).trim().to_string();
+                if !cleaned.is_empty() {
+                    star_val = Some(cleaned);
                 }
             }
         } else if key.eq_ignore_ascii_case("filename") && plain_val.is_none() {
@@ -786,7 +786,7 @@ mod tests {
     #[test]
     fn download_dir_is_absolute_with_and_without_env() {
         let _g = DOWNLOAD_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::remove_var("DITING_DOWNLOAD_DIR");
+        crate::test_support::remove_env("DITING_DOWNLOAD_DIR");
         let d = download_dir().unwrap();
         assert!(d.is_absolute());
         assert_eq!(
@@ -794,7 +794,7 @@ mod tests {
             std::path::absolute(std::env::temp_dir().join("diting-downloads")).unwrap()
         );
 
-        std::env::set_var("DITING_DOWNLOAD_DIR", "dl-rel-fixture");
+        crate::test_support::set_env("DITING_DOWNLOAD_DIR", "dl-rel-fixture");
         let d = download_dir().unwrap();
         assert!(d.is_absolute());
         assert!(d.ends_with("dl-rel-fixture"));
@@ -925,13 +925,13 @@ mod tests {
     struct DownloadDirGuard(std::sync::MutexGuard<'static, ()>);
     impl Drop for DownloadDirGuard {
         fn drop(&mut self) {
-            std::env::remove_var("DITING_DOWNLOAD_DIR");
+            crate::test_support::remove_env("DITING_DOWNLOAD_DIR");
         }
     }
     static DOWNLOAD_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     fn download_dir_guard(dir: &str) -> DownloadDirGuard {
         let guard = DOWNLOAD_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("DITING_DOWNLOAD_DIR", dir);
+        crate::test_support::set_env("DITING_DOWNLOAD_DIR", dir);
         DownloadDirGuard(guard)
     }
 

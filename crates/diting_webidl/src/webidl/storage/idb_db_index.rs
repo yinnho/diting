@@ -5,10 +5,10 @@ use v8::{Local, PropertyAttribute};
 
 use super::idb_cursor::{idb_idx_rows, idb_list, idb_open_cursor, idb_query_args};
 use super::idb_keys::{
-    cb_idb_illegal_ctor, def_pub_method, idb_argc, idb_brand, idb_clone_key, idb_enum, idb_get_obj,
-    idb_str_list, idb_valid_path, inherit_iface, install_idb_handlers, js_to_string,
-    js_to_v8_string, throw_idb_err, throw_idb_ex, throw_type_err, IDB_DIRS, WM_DB, WM_IX, WM_OS,
-    WM_TX,
+    IDB_DIRS, WM_DB, WM_IX, WM_OS, WM_TX, cb_idb_illegal_ctor, def_pub_method, idb_argc, idb_brand,
+    idb_clone_key, idb_enum, idb_get_obj, idb_str_list, idb_valid_path, inherit_iface,
+    install_idb_handlers, js_to_string, js_to_v8_string, throw_idb_err, throw_idb_ex,
+    throw_type_err,
 };
 use super::idb_range::{
     has_array_cycle, idb_clone, idb_drain, idb_in_range, idb_mk_record, idb_new_store_rec,
@@ -23,7 +23,7 @@ use crate::webidl::core::v8_util::{
 };
 use crate::webidl::core::value_families::{build_iface, seal_iface};
 use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 use crate::webidl::media::audio_nodes::def_acc_on;
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -371,9 +371,9 @@ webidl_cb!(fn cb_db_transaction(scope, global, args, mut rv) -> Option<()> {
 
     let mut dur = "default".to_string();
     let opts = args.get(2);
-    if !opts.is_null_or_undefined() {
-        if let Some(oo) = as_obj(opts) {
-            if let Some(dv) = get_prop(scope, oo, "durability").filter(|v| !v.is_undefined()) {
+    if !opts.is_null_or_undefined()
+        && let Some(oo) = as_obj(opts)
+            && let Some(dv) = get_prop(scope, oo, "durability").filter(|v| !v.is_undefined()) {
                 let d_s = idb_enum(
                     scope,
                     dv,
@@ -383,8 +383,6 @@ webidl_cb!(fn cb_db_transaction(scope, global, args, mut rv) -> Option<()> {
                 )?;
                 dur = d_s;
             }
-        }
-    }
     rv_opt(&mut rv, idb_new_tx(scope, global, rec, args.this(), &names, &mode, &dur));
 });
 
@@ -517,12 +515,11 @@ webidl_cb!(fn cb_ix_name_set(scope, global, args) -> Option<()> {
     set_prop(scope, irec, "name", nv.into());
     set_prop(scope, x, "name", nv.into());
     let _ = ixs.set(scope, nv.into(), irec.into());
-    if let Some(ex) = prop_obj(scope, os, "srec").and_then(|sr| prop_map(scope, sr, "execIndexes")) {
-        if ex.has(scope, cur_k).unwrap_or(false) {
+    if let Some(ex) = prop_obj(scope, os, "srec").and_then(|sr| prop_map(scope, sr, "execIndexes"))
+        && ex.has(scope, cur_k).unwrap_or(false) {
             let _ = ex.delete(scope, cur_k);
             let _ = ex.set(scope, nv.into(), irec.into());
         }
-    }
 });
 
 webidl_cb!(fn cb_ix_get_prop(scope, global, args, mut rv) -> Option<()> {
@@ -596,8 +593,8 @@ webidl_cb!(fn cb_ix_prod_dispatch(scope, args, mut rv) -> Option<()> {
                 let val =
                     get_prop(scope, r, "value").unwrap_or_else(|| v8::undefined(scope).into());
                 let elem: Local<v8::Value> = if op == 2 {
-                    let cl = idb_clone(scope, global, val, "getAll", "IDBIndex")?;
-                    cl
+
+                    idb_clone(scope, global, val, "getAll", "IDBIndex")?
                 } else if op == 3 {
                     idb_clone_key(scope, pk)
                 } else {

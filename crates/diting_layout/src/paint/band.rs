@@ -10,11 +10,11 @@ use super::blend;
 use super::canvas::Canvas;
 use super::est_width;
 use super::text_deco::{paint_text_decorations, recolor_gradient_text};
+use crate::FontBook;
+use crate::Rect;
 use crate::forms::{paint_form_control, paint_form_widget};
 use crate::paint_items::{FormRun, FormWidget, PaintItem};
 use crate::text::{HanSlot, TextRaster, Token};
-use crate::FontBook;
-use crate::Rect;
 
 /// Replay the paint items shifted by `(-dx, -dy)` — the viewport-band paint:
 /// with `dy` at the band's page-space top, only the band's rows land on the
@@ -998,27 +998,27 @@ fn paint_replaced_content(
         if fill_placeholder && w > 0 && h > 0 {
             canvas.fill_rect(x, y, w, h, alpha_color([224, 224, 224, 255], alpha));
         }
-        if let Some((text, font_size, bold, line_height, color)) = alt {
-            if !text.trim().is_empty() {
-                canvas.push_clip(x, y, x.saturating_add(w), y.saturating_add(h));
-                let r = fonts.rasterize_wrapped(
-                    text,
-                    *font_size,
-                    *bold,
-                    alpha_color(*color, alpha),
-                    w.max(0) as f32,
-                    *line_height,
-                    false,
-                    0.0,
-                    None,
-                    WhiteSpace::Normal,
-                    false,
-                    None,
-                    None,
-                );
-                canvas.blit_text(&r, x, (y as f32 + r.top).round() as i64);
-                canvas.pop_clip();
-            }
+        if let Some((text, font_size, bold, line_height, color)) = alt
+            && !text.trim().is_empty()
+        {
+            canvas.push_clip(x, y, x.saturating_add(w), y.saturating_add(h));
+            let r = fonts.rasterize_wrapped(
+                text,
+                *font_size,
+                *bold,
+                alpha_color(*color, alpha),
+                w.max(0) as f32,
+                *line_height,
+                false,
+                0.0,
+                None,
+                WhiteSpace::Normal,
+                false,
+                None,
+                None,
+            );
+            canvas.blit_text(&r, x, (y as f32 + r.top).round() as i64);
+            canvas.pop_clip();
         }
     }
 }

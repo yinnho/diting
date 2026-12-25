@@ -6,8 +6,8 @@ use crate::webidl::core::convert::{
 };
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::value_families::{
-    build_iface, define_method_on, define_priv_getter, parse_optional_dict, require_args,
-    require_new, seal_iface, PRIV_ARR_RTC_ICE, PRIV_RTC_ICE,
+    PRIV_ARR_RTC_ICE, PRIV_RTC_ICE, build_iface, define_method_on, define_priv_getter,
+    parse_optional_dict, require_args, require_new, seal_iface,
 };
 use crate::webidl::finalize::finalize_core::ObjHelpers;
 use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn};
@@ -61,8 +61,16 @@ fn parse_ice_candidate(raw: &str) -> Option<ParsedIceCandidate> {
     if t.len() < 8 {
         return None;
     }
-    let [foundation, comp, transport, prio, addr, port, typ, cand_type] =
-        [t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]];
+    let [
+        foundation,
+        comp,
+        transport,
+        prio,
+        addr,
+        port,
+        typ,
+        cand_type,
+    ] = [t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]];
     if foundation.is_empty()
         || !is_ascii_digits(comp)
         || !is_ascii_digits(prio)
@@ -303,11 +311,10 @@ webidl_cb!(fn cb_rtcice_tojson(scope, args, mut rv) {
     let ku = istr(scope, b"usernameFragment");
     let _ = out.set(scope, kc.into(), cand);
     let _ = out.set(scope, kd.into(), if mid.is_null() { empty } else { mid });
-    if let Some(m) = mline {
-        if !m.is_null() && !m.is_undefined() {
+    if let Some(m) = mline
+        && !m.is_null() && !m.is_undefined() {
             let _ = out.set(scope, km.into(), m);
         }
-    }
     let _ = out.set(
         scope,
         ku.into(),
@@ -504,13 +511,13 @@ fn decode_vtt_entities(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'&' {
-            if let Some(rel_semi) = s[i + 1..].find(';') {
-                let ent = &s[i + 1..i + 1 + rel_semi];
-                let decoded: Option<String> = if let Some(num) = ent.strip_prefix('#') {
-                    let parsed = if let Some(hex) =
-                        num.strip_prefix('x').or_else(|| num.strip_prefix('X'))
-                    {
+        if bytes[i] == b'&'
+            && let Some(rel_semi) = s[i + 1..].find(';')
+        {
+            let ent = &s[i + 1..i + 1 + rel_semi];
+            let decoded: Option<String> = if let Some(num) = ent.strip_prefix('#') {
+                let parsed =
+                    if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
                         if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                             u32::from_str_radix(hex, 16).ok()
                         } else {
@@ -521,30 +528,29 @@ fn decode_vtt_entities(s: &str) -> String {
                     } else {
                         None
                     };
-                    parsed
-                        .filter(|&c| c > 0 && c <= 0x10_ffff)
-                        .and_then(char::from_u32)
-                        .map(|ch| ch.to_string())
-                } else if !ent.is_empty() && ent.bytes().all(|b| b.is_ascii_alphabetic()) {
-                    match ent {
-                        "amp" => Some("&".to_string()),
-                        "lt" => Some("<".to_string()),
-                        "gt" => Some(">".to_string()),
-                        "lrm" => Some("\u{200e}".to_string()),
-                        "rlm" => Some("\u{200f}".to_string()),
-                        "nbsp" => Some(" ".to_string()),
-                        "quot" => Some("\"".to_string()),
-                        "apos" => Some("'".to_string()),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                if let Some(d) = decoded {
-                    out.push_str(&d);
-                    i += rel_semi + 2;
-                    continue;
+                parsed
+                    .filter(|&c| c > 0 && c <= 0x10_ffff)
+                    .and_then(char::from_u32)
+                    .map(|ch| ch.to_string())
+            } else if !ent.is_empty() && ent.bytes().all(|b| b.is_ascii_alphabetic()) {
+                match ent {
+                    "amp" => Some("&".to_string()),
+                    "lt" => Some("<".to_string()),
+                    "gt" => Some(">".to_string()),
+                    "lrm" => Some("\u{200e}".to_string()),
+                    "rlm" => Some("\u{200f}".to_string()),
+                    "nbsp" => Some(" ".to_string()),
+                    "quot" => Some("\"".to_string()),
+                    "apos" => Some("'".to_string()),
+                    _ => None,
                 }
+            } else {
+                None
+            };
+            if let Some(d) = decoded {
+                out.push_str(&d);
+                i += rel_semi + 2;
+                continue;
             }
         }
         let ch = s[i..].chars().next().unwrap();

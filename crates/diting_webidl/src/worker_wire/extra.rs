@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use v8::Local;
 
-use super::{get_ctor, throw_range_err, TypedArrayKind, WireNode, WireVal};
+use super::{TypedArrayKind, WireNode, WireVal, get_ctor, throw_range_err};
 use crate::webidl::core::convert::{throw_dom_exception, throw_type_error};
 use crate::webidl::core::v8_util::{
     as_obj, idx_bool, priv_get, priv_set, prop_bool, prop_str_lossy,
@@ -124,138 +124,129 @@ pub(super) fn parse_transfer_list<'s>(
             return None;
         }
         let _ = seen_tx.add(scope, item);
-        if !item.is_shared_array_buffer() {
-            if let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(item) {
-                if ab.was_detached() {
+        if !item.is_shared_array_buffer()
+            && let Ok(ab) = Local::<v8::ArrayBuffer>::try_from(item)
+        {
+            if ab.was_detached() {
+                throw_dom_exception(
+                    scope,
+                    &format!(
+                        "Failed to execute '{api}': ArrayBuffer in transfer list is already detached."
+                    ),
+                    "DataCloneError",
+                );
+                return None;
+            }
+            tx.abs.push(ab);
+            continue;
+        }
+        if let Some(mpc) = mp_ctor
+            && item.instance_of(scope, mpc.into()).unwrap_or(false)
+            && let Ok(po) = Local::<v8::Object>::try_from(item)
+        {
+            if forbid_ports.iter().any(|fp| fp.strict_equals(item)) {
+                throw_dom_exception(
+                    scope,
+                    "Failed to execute 'postMessage' on 'MessagePort': Port at index cannot be transferred.",
+                    "DataCloneError",
+                );
+                return None;
+            }
+            if message_port::is_port_neutered(scope, global, po) {
+                throw_dom_exception(
+                    scope,
+                    &format!(
+                        "Failed to execute '{api}': MessagePort in transfer list is already detached."
+                    ),
+                    "DataCloneError",
+                );
+                return None;
+            }
+            tx.ports.push(po);
+            continue;
+        }
+        if let Some(ibc) = ib_ctor
+            && item.instance_of(scope, ibc.into()).unwrap_or(false)
+            && let Some(ibo) = as_obj(item)
+        {
+            if crate::webidl::core::v8_util::get_priv_bool(scope, ibo, PRIV_IB_DETACHED) {
+                throw_dom_exception(
+                    scope,
+                    &format!(
+                        "Failed to execute '{api}': ImageBitmap in transfer list is already detached."
+                    ),
+                    "DataCloneError",
+                );
+                return None;
+            }
+            tx.image_bitmaps.push(ibo);
+            continue;
+        }
+        if let Some(occ) = oc_ctor
+            && item.instance_of(scope, occ.into()).unwrap_or(false)
+            && let Some(oco) = as_obj(item)
+        {
+            let has_ctx = get_prop(scope, oco, "_ctx").is_some_and(|v| !v.is_null_or_undefined());
+            if crate::webidl::core::v8_util::get_priv_bool(scope, oco, PRIV_OC_DETACHED) || has_ctx
+            {
+                throw_dom_exception(
+                    scope,
+                    &format!(
+                        "Failed to execute '{api}': OffscreenCanvas in transfer list cannot be transferred."
+                    ),
+                    "DataCloneError",
+                );
+                return None;
+            }
+            tx.offscreen_canvases.push(oco);
+            continue;
+        }
+        if allow_in_realm_streams && let Some(so) = as_obj(item) {
+            if let Some(rs_rec) = rs_rec_priv(scope, so) {
+                if idx_bool(scope, rs_rec, 4) {
                     throw_dom_exception(
                         scope,
                         &format!(
-                            "Failed to execute '{api}': ArrayBuffer in transfer list is already detached."
+                            "Failed to execute '{api}': ReadableStream in transfer list is locked."
                         ),
                         "DataCloneError",
                     );
                     return None;
                 }
-                tx.abs.push(ab);
+                tx.readable_streams.push(so);
                 continue;
             }
-        }
-        if let Some(mpc) = mp_ctor {
-            if item.instance_of(scope, mpc.into()).unwrap_or(false) {
-                if let Ok(po) = Local::<v8::Object>::try_from(item) {
-                    if forbid_ports.iter().any(|fp| fp.strict_equals(item)) {
-                        throw_dom_exception(
-                            scope,
-                            "Failed to execute 'postMessage' on 'MessagePort': Port at index cannot be transferred.",
-                            "DataCloneError",
-                        );
-                        return None;
-                    }
-                    if message_port::is_port_neutered(scope, global, po) {
-                        throw_dom_exception(
-                            scope,
-                            &format!(
-                                "Failed to execute '{api}': MessagePort in transfer list is already detached."
-                            ),
-                            "DataCloneError",
-                        );
-                        return None;
-                    }
-                    tx.ports.push(po);
-                    continue;
+            if let Some(ws_rec) = ws_stream_rec(scope, so) {
+                if idx_bool(scope, ws_rec, 1) {
+                    throw_dom_exception(
+                        scope,
+                        &format!(
+                            "Failed to execute '{api}': WritableStream in transfer list is locked."
+                        ),
+                        "DataCloneError",
+                    );
+                    return None;
                 }
+                tx.writable_streams.push(so);
+                continue;
             }
-        }
-        if let Some(ibc) = ib_ctor {
-            if item.instance_of(scope, ibc.into()).unwrap_or(false) {
-                if let Some(ibo) = as_obj(item) {
-                    if crate::webidl::core::v8_util::get_priv_bool(scope, ibo, PRIV_IB_DETACHED) {
-                        throw_dom_exception(
-                            scope,
-                            &format!(
-                                "Failed to execute '{api}': ImageBitmap in transfer list is already detached."
-                            ),
-                            "DataCloneError",
-                        );
-                        return None;
-                    }
-                    tx.image_bitmaps.push(ibo);
-                    continue;
+            if let Some((orig_r, orig_w)) = ts_pair_of(scope, so) {
+                let r_locked = rs_rec_priv(scope, orig_r).is_some_and(|r| idx_bool(scope, r, 4))
+                    || prop_bool(scope, orig_r, "locked");
+                let w_locked = ws_stream_rec(scope, orig_w).is_some_and(|w| idx_bool(scope, w, 1))
+                    || prop_bool(scope, orig_w, "locked");
+                if r_locked || w_locked {
+                    throw_dom_exception(
+                        scope,
+                        &format!(
+                            "Failed to execute '{api}': TransformStream in transfer list is locked."
+                        ),
+                        "DataCloneError",
+                    );
+                    return None;
                 }
-            }
-        }
-        if let Some(occ) = oc_ctor {
-            if item.instance_of(scope, occ.into()).unwrap_or(false) {
-                if let Some(oco) = as_obj(item) {
-                    let has_ctx =
-                        get_prop(scope, oco, "_ctx").is_some_and(|v| !v.is_null_or_undefined());
-                    if crate::webidl::core::v8_util::get_priv_bool(scope, oco, PRIV_OC_DETACHED)
-                        || has_ctx
-                    {
-                        throw_dom_exception(
-                            scope,
-                            &format!(
-                                "Failed to execute '{api}': OffscreenCanvas in transfer list cannot be transferred."
-                            ),
-                            "DataCloneError",
-                        );
-                        return None;
-                    }
-                    tx.offscreen_canvases.push(oco);
-                    continue;
-                }
-            }
-        }
-        if allow_in_realm_streams {
-            if let Some(so) = as_obj(item) {
-                if let Some(rs_rec) = rs_rec_priv(scope, so) {
-                    if idx_bool(scope, rs_rec, 4) {
-                        throw_dom_exception(
-                            scope,
-                            &format!(
-                                "Failed to execute '{api}': ReadableStream in transfer list is locked."
-                            ),
-                            "DataCloneError",
-                        );
-                        return None;
-                    }
-                    tx.readable_streams.push(so);
-                    continue;
-                }
-                if let Some(ws_rec) = ws_stream_rec(scope, so) {
-                    if idx_bool(scope, ws_rec, 1) {
-                        throw_dom_exception(
-                            scope,
-                            &format!(
-                                "Failed to execute '{api}': WritableStream in transfer list is locked."
-                            ),
-                            "DataCloneError",
-                        );
-                        return None;
-                    }
-                    tx.writable_streams.push(so);
-                    continue;
-                }
-                if let Some((orig_r, orig_w)) = ts_pair_of(scope, so) {
-                    let r_locked = rs_rec_priv(scope, orig_r)
-                        .is_some_and(|r| idx_bool(scope, r, 4))
-                        || prop_bool(scope, orig_r, "locked");
-                    let w_locked = ws_stream_rec(scope, orig_w)
-                        .is_some_and(|w| idx_bool(scope, w, 1))
-                        || prop_bool(scope, orig_w, "locked");
-                    if r_locked || w_locked {
-                        throw_dom_exception(
-                            scope,
-                            &format!(
-                                "Failed to execute '{api}': TransformStream in transfer list is locked."
-                            ),
-                            "DataCloneError",
-                        );
-                        return None;
-                    }
-                    tx.transform_streams.push(so);
-                    continue;
-                }
+                tx.transform_streams.push(so);
+                continue;
             }
         }
         throw_dom_exception(

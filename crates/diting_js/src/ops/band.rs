@@ -1,9 +1,9 @@
 // Viewport-band capture family — split out of the god file (ratchet).
 
 #[cfg(feature = "screenshot")]
-use super::layout_run::{ensure_paint_layout_run, is_viewport_fixed, sticky_shifts};
-#[cfg(feature = "screenshot")]
 use super::JsState;
+#[cfg(feature = "screenshot")]
+use super::layout_run::{ensure_paint_layout_run, is_viewport_fixed, sticky_shifts};
 
 /// Alpha-composite a clipped source RGBA buffer (`sub_w x sub_h`) onto a
 /// destination RGBA buffer (`bw x bh`) at top-left offset `(dst_x0, dst_y0)`.
@@ -163,38 +163,36 @@ fn compute_scrollable_extent(
     let (vw, vh) = viewport;
     let mut content_w = vw;
     let mut content_h = vh;
-    if let Some(root) = root.filter(|r| rects.contains_key(r)) {
-        if let Some(&[ox, oy, ow, oh]) = rects.get(&root) {
-            content_w = content_w.max(ow);
-            content_h = content_h.max(oh);
-            let mut stack = dom.children(root);
-            while let Some(cur) = stack.pop() {
-                if is_viewport_fixed(dom, styles, cur, root) {
-                    continue;
-                }
-                stack.extend(dom.children(cur));
-                if let Some(&[x, y, w, h]) = rects.get(&cur) {
-                    content_w = content_w.max((x + w - ox).max(0.0));
-                    content_h = content_h.max((y + h - oy).max(0.0));
-                }
+    if let Some(root) = root.filter(|r| rects.contains_key(r))
+        && let Some(&[ox, oy, ow, oh]) = rects.get(&root)
+    {
+        content_w = content_w.max(ow);
+        content_h = content_h.max(oh);
+        let mut stack = dom.children(root);
+        while let Some(cur) = stack.pop() {
+            if is_viewport_fixed(dom, styles, cur, root) {
+                continue;
+            }
+            stack.extend(dom.children(cur));
+            if let Some(&[x, y, w, h]) = rects.get(&cur) {
+                content_w = content_w.max((x + w - ox).max(0.0));
+                content_h = content_h.max((y + h - oy).max(0.0));
             }
         }
     }
     let (ink_w, ink_h) = diting_layout::paint::text_ink_extent(items);
     content_w = content_w.max(ink_w);
     content_h = content_h.max(ink_h);
-    if apply_overflow_collapse {
-        if let Some(root) = root.filter(|r| rects.contains_key(r)) {
-            let eff = diting_layout::effective_viewport_overflow(dom, styles, root, |id| {
-                rects.contains_key(&id)
-            });
-            if matches!(
-                eff,
-                diting_css::Overflow::Hidden | diting_css::Overflow::Clip
-            ) {
-                content_w = vw;
-                content_h = vh;
-            }
+    if apply_overflow_collapse && let Some(root) = root.filter(|r| rects.contains_key(r)) {
+        let eff = diting_layout::effective_viewport_overflow(dom, styles, root, |id| {
+            rects.contains_key(&id)
+        });
+        if matches!(
+            eff,
+            diting_css::Overflow::Hidden | diting_css::Overflow::Clip
+        ) {
+            content_w = vw;
+            content_h = vh;
         }
     }
     (content_w, content_h)
@@ -548,10 +546,10 @@ fn collect_missing_band_images(gs: &JsState, dom: &diting_dom::DomTree, vw: f32)
             }
             if let Some(src) =
                 diting_layout::resolve_img_source(dom, nid, vw, Some(doc_url.as_str()))
+                && !table.contains_key(&src)
+                && seen.insert(src.clone())
             {
-                if !table.contains_key(&src) && seen.insert(src.clone()) {
-                    missing.push(src);
-                }
+                missing.push(src);
             }
         }
     }
@@ -851,19 +849,20 @@ pub fn capture_live_rgba(
         collect_text: false,
     });
     drop(guard);
-    if !opts.full_page && opts.selector.is_none() {
-        if let Some(bg_url) = opts.root_bg_url {
-            let bytes = gs.image_bytes.borrow().get(bg_url).cloned();
-            if let Some(bytes) = bytes {
-                if let Some(decoded) = diting_layout::image::decode_bytes(&bytes) {
-                    composite_root_bg_rgba(
-                        &decoded,
-                        frame.width as usize,
-                        frame.height as usize,
-                        &mut frame.rgba,
-                    );
-                }
-            }
+    if !opts.full_page
+        && opts.selector.is_none()
+        && let Some(bg_url) = opts.root_bg_url
+    {
+        let bytes = gs.image_bytes.borrow().get(bg_url).cloned();
+        if let Some(bytes) = bytes
+            && let Some(decoded) = diting_layout::image::decode_bytes(&bytes)
+        {
+            composite_root_bg_rgba(
+                &decoded,
+                frame.width as usize,
+                frame.height as usize,
+                &mut frame.rgba,
+            );
         }
     }
     Ok((

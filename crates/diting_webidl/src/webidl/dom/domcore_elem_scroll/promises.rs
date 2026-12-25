@@ -189,10 +189,10 @@ pub(super) fn settle_smooth_resolvers(
                 - 1;
             let rv_i = v8::Integer::new(scope, rem.max(0));
             state.set_index(scope, 0, rv_i.into());
-            if rem <= 0 {
-                if let Ok(res_fn) = Local::<v8::Function>::try_from(res_v) {
-                    resolve_scroll_fn(scope, res_fn, any_int);
-                }
+            if rem <= 0
+                && let Ok(res_fn) = Local::<v8::Function>::try_from(res_v)
+            {
+                resolve_scroll_fn(scope, res_fn, any_int);
             }
         } else if let Ok(res_fn) = Local::<v8::Function>::try_from(entry) {
             resolve_scroll_fn(scope, res_fn, interrupted);
@@ -247,17 +247,14 @@ pub(crate) fn scan_elem_css_prop(
                     v8::tc_scope!(let tc, sc);
                     call_method(tc, el, "matches", &[sel]).is_some_and(|v| v.boolean_value(tc))
                 };
-                if matched {
-                    if let Some(st) = get_prop(sc, rule, "style")
+                if matched
+                    && let Some(st) = get_prop(sc, rule, "style")
                         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        if let Some(v) = call_method(sc, st, "getPropertyValue", &[pk.into()])
-                            .map(|v| v.to_rust_string_lossy(sc).trim().to_string())
-                            .filter(|s| !s.is_empty())
-                        {
-                            *found = v;
-                        }
-                    }
+                    && let Some(v) = call_method(sc, st, "getPropertyValue", &[pk.into()])
+                        .map(|v| v.to_rust_string_lossy(sc).trim().to_string())
+                        .filter(|s| !s.is_empty())
+                {
+                    *found = v;
                 }
             }
         };
@@ -280,38 +277,34 @@ pub(crate) fn scan_elem_css_prop(
             }
         }
     }
-    if !scanned_any {
-        if let Some(d) = doc {
-            let q = v8_str(scope, "style");
-            if let Some(styles) = call_method(scope, d, "querySelectorAll", &[q.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let slen = get_prop(scope, styles, "length")
-                    .and_then(|v| v.uint32_value(scope))
-                    .unwrap_or(0)
-                    .min(64);
-                for si in 0..slen {
-                    if let Some(sh) = styles
-                        .get_index(scope, si)
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        .and_then(|se| get_prop(scope, se, "sheet"))
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        scan_sheet_rules(scope, sh, &mut found);
-                    }
+    if !scanned_any && let Some(d) = doc {
+        let q = v8_str(scope, "style");
+        if let Some(styles) = call_method(scope, d, "querySelectorAll", &[q.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let slen = get_prop(scope, styles, "length")
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0)
+                .min(64);
+            for si in 0..slen {
+                if let Some(sh) = styles
+                    .get_index(scope, si)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    .and_then(|se| get_prop(scope, se, "sheet"))
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    scan_sheet_rules(scope, sh, &mut found);
                 }
             }
         }
     }
     if let Some(st) =
         get_prop(scope, el, "style").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if let Some(v) = call_method(scope, st, "getPropertyValue", &[pk.into()])
+        && let Some(v) = call_method(scope, st, "getPropertyValue", &[pk.into()])
             .map(|v| v.to_rust_string_lossy(scope).trim().to_string())
             .filter(|s| !s.is_empty())
-        {
-            found = v;
-        }
+    {
+        found = v;
     }
     found
 }
@@ -360,8 +353,8 @@ pub(crate) fn establishes_fixed_cb_full(
         .filter(|&n| {
             crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(n)).unwrap_or(false)
         });
-    if let Some(nid) = connected_nid {
-        if let Some(res) = crate::layout_host::with_layout_host(scope, |h| {
+    if let Some(nid) = connected_nid
+        && let Some(res) = crate::layout_host::with_layout_host(scope, |h| {
             for prop in [
                 "transform|style_only",
                 "perspective|style_only",
@@ -380,9 +373,9 @@ pub(crate) fn establishes_fixed_cb_full(
                 return true;
             }
             fixed_cb_will_change_matches(&h.computed_style_prop(nid, "will-change|style_only"))
-        }) {
-            return res;
-        }
+        })
+    {
+        return res;
     }
     let mut have_contain = false;
     let mut have_ts = false;
@@ -437,14 +430,13 @@ pub(super) fn has_smooth_scroll_behavior_elem(
         .filter(|&n| {
             crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(n)).unwrap_or(false)
         });
-    if let Some(nid) = connected_nid {
-        if let Some(sb) = crate::layout_host::with_layout_host(scope, |h| {
+    if let Some(nid) = connected_nid
+        && let Some(sb) = crate::layout_host::with_layout_host(scope, |h| {
             h.computed_style_prop(nid, "scroll-behavior|style_only")
-        }) {
-            if !sb.is_empty() {
-                return sb.eq_ignore_ascii_case("smooth");
-            }
-        }
+        })
+        && !sb.is_empty()
+    {
+        return sb.eq_ignore_ascii_case("smooth");
     }
     let own_win = get_prop(scope, styled_el, "ownerDocument")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -480,12 +472,11 @@ fn elem_computed_style<'s>(
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
         .and_then(|d| get_prop(scope, d, "defaultView"))
         .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-    if let Some(w) = own_win {
-        if let Some(cs) = call_method(scope, w, "getComputedStyle", &[el.into()])
+    if let Some(w) = own_win
+        && let Some(cs) = call_method(scope, w, "getComputedStyle", &[el.into()])
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            return Some(cs);
-        }
+    {
+        return Some(cs);
     }
     call_global(scope, global, "getComputedStyle", &[el.into()])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())

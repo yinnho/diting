@@ -59,13 +59,12 @@ fn own_lang_attr(tree: &DomTree, nid: NodeId) -> Option<String> {
         {
             return Some(a.value.clone());
         }
-        if name.ns == ns!(html) {
-            if let Some(a) = attrs
+        if name.ns == ns!(html)
+            && let Some(a) = attrs
                 .iter()
                 .find(|a| a.name.ns == ns!() && &*a.name.local == "lang")
-            {
-                return Some(a.value.clone());
-            }
+        {
+            return Some(a.value.clone());
         }
         None
     })
@@ -109,11 +108,7 @@ fn meta_content_language(tree: &DomTree) -> Option<String> {
                     .chars()
                     .take_while(|c| !matches!(c, '\t' | '\n' | '\x0C' | '\r' | ' '))
                     .collect();
-                if token.is_empty() {
-                    None
-                } else {
-                    Some(token)
-                }
+                if token.is_empty() { None } else { Some(token) }
             })
             .flatten();
         if hit.is_some() {

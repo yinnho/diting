@@ -268,52 +268,53 @@ pub fn greedy_wrap_by(
         }
         let avail = width_of(lines.len() - 1);
         let cur = lines.last_mut().expect("always one line");
-        if let Some(avail) = avail {
-            if cur.width > 0.0 && cur.width + pending_space + t.width > avail {
-                // Soft-hyphen (U+00AD) line break: if there is no intervening
-                // whitespace between the current line and this overflowing
-                // token, try breaking at the latest `is_shy` in the current
-                // line whose rendered hyphen fits within `avail` (CSS Text 3).
-                if pending_idx.is_empty() && cur.token_idx.iter().any(|&ti| tokens[ti].is_shy) {
-                    let mut prefix_w = 0.0f32;
-                    let mut best_pos: Option<(usize, f32)> = None;
-                    for (pos, &ti) in cur.token_idx.iter().enumerate() {
-                        prefix_w += tokens[ti].width;
-                        if tokens[ti].is_shy && prefix_w + tokens[ti].hyphen_width <= avail {
-                            best_pos = Some((pos, prefix_w + tokens[ti].hyphen_width));
-                        }
-                    }
-                    if let Some((shy_pos, new_w)) = best_pos {
-                        let moved: Vec<usize> = cur.token_idx.drain((shy_pos + 1)..).collect();
-                        cur.width = new_w;
-                        cur.trailing_hyphen = true;
-                        let mut next_toks = Vec::with_capacity(moved.len() + 1);
-                        let mut next_w = 0.0f32;
-                        for mi in moved {
-                            next_w += tokens[mi].width;
-                            next_toks.push(mi);
-                        }
-                        next_w += t.width;
-                        next_toks.push(i);
-                        lines.push(WrapLine {
-                            token_idx: next_toks,
-                            width: next_w,
-                            trailing_hyphen: false,
-                        });
-                        break_opened_last = false;
-                        continue;
+        if let Some(avail) = avail
+            && cur.width > 0.0
+            && cur.width + pending_space + t.width > avail
+        {
+            // Soft-hyphen (U+00AD) line break: if there is no intervening
+            // whitespace between the current line and this overflowing
+            // token, try breaking at the latest `is_shy` in the current
+            // line whose rendered hyphen fits within `avail` (CSS Text 3).
+            if pending_idx.is_empty() && cur.token_idx.iter().any(|&ti| tokens[ti].is_shy) {
+                let mut prefix_w = 0.0f32;
+                let mut best_pos: Option<(usize, f32)> = None;
+                for (pos, &ti) in cur.token_idx.iter().enumerate() {
+                    prefix_w += tokens[ti].width;
+                    if tokens[ti].is_shy && prefix_w + tokens[ti].hyphen_width <= avail {
+                        best_pos = Some((pos, prefix_w + tokens[ti].hyphen_width));
                     }
                 }
-                lines.push(WrapLine {
-                    token_idx: vec![i],
-                    width: t.width,
-                    trailing_hyphen: false,
-                });
-                pending_space = 0.0;
-                pending_idx.clear();
-                break_opened_last = false;
-                continue;
+                if let Some((shy_pos, new_w)) = best_pos {
+                    let moved: Vec<usize> = cur.token_idx.drain((shy_pos + 1)..).collect();
+                    cur.width = new_w;
+                    cur.trailing_hyphen = true;
+                    let mut next_toks = Vec::with_capacity(moved.len() + 1);
+                    let mut next_w = 0.0f32;
+                    for mi in moved {
+                        next_w += tokens[mi].width;
+                        next_toks.push(mi);
+                    }
+                    next_w += t.width;
+                    next_toks.push(i);
+                    lines.push(WrapLine {
+                        token_idx: next_toks,
+                        width: next_w,
+                        trailing_hyphen: false,
+                    });
+                    break_opened_last = false;
+                    continue;
+                }
             }
+            lines.push(WrapLine {
+                token_idx: vec![i],
+                width: t.width,
+                trailing_hyphen: false,
+            });
+            pending_space = 0.0;
+            pending_idx.clear();
+            break_opened_last = false;
+            continue;
         }
         cur.width += pending_space + t.width;
         cur.token_idx.append(&mut pending_idx);
@@ -359,25 +360,26 @@ fn greedy_wrap_preserved(
         }
         break_opened_last = false;
         let cur = lines.last_mut().expect("always one line");
-        if let Some(avail) = wrap_at {
-            if cur.width > 0.0 && cur.width + t.width > avail {
-                if ws == diting_css::WhiteSpace::BreakSpaces {
-                    lines.push(WrapLine {
-                        token_idx: vec![i],
-                        width: t.width,
-                        trailing_hyphen: false,
-                    });
-                    continue;
-                }
-                // pre-wrap: the overflowing space hangs; a word breaks.
-                if !t.is_space {
-                    lines.push(WrapLine {
-                        token_idx: vec![i],
-                        width: t.width,
-                        trailing_hyphen: false,
-                    });
-                    continue;
-                }
+        if let Some(avail) = wrap_at
+            && cur.width > 0.0
+            && cur.width + t.width > avail
+        {
+            if ws == diting_css::WhiteSpace::BreakSpaces {
+                lines.push(WrapLine {
+                    token_idx: vec![i],
+                    width: t.width,
+                    trailing_hyphen: false,
+                });
+                continue;
+            }
+            // pre-wrap: the overflowing space hangs; a word breaks.
+            if !t.is_space {
+                lines.push(WrapLine {
+                    token_idx: vec![i],
+                    width: t.width,
+                    trailing_hyphen: false,
+                });
+                continue;
             }
         }
         cur.width += t.width;

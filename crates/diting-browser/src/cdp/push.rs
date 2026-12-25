@@ -7,10 +7,10 @@
 use serde_json::json;
 use tokio::sync::mpsc;
 
-use crate::session::{send_command, SessionCommand, SessionEvent};
+use crate::session::{SessionCommand, SessionEvent, send_command};
 
 use super::network_events::network_frames;
-use super::{page_side, runtime, target, Out, SharedHub};
+use super::{Out, SharedHub, page_side, runtime, target};
 
 /// Follow `engine`'s events and write them as CDP events for the page
 /// `target`. Best effort: a session that cannot be subscribed to simply
@@ -91,16 +91,15 @@ pub(super) async fn follow(
                                 super::remember_doc_rows(page, &nav.rows);
                                 target::renew_worlds(page);
                                 page.v8_inspector = None;
-                            } else if pre_announced_next_loader {
-                                if let Some(doc_row) = nav
+                            } else if pre_announced_next_loader
+                                && let Some(doc_row) = nav
                                     .rows
                                     .iter()
                                     .rev()
                                     .find(|r| r.resource_type == "Document")
-                                {
-                                    let loader = super::loader_of(page);
-                                    page.doc_rows.insert(loader, doc_row.request_id.clone());
-                                }
+                            {
+                                let loader = super::loader_of(page);
+                                page.doc_rows.insert(loader, doc_row.request_id.clone());
                             }
                         }
                         if committed_new_doc {
@@ -231,10 +230,10 @@ pub(super) async fn follow(
                         super::navigation::emit_deferred_load(&mut hub_guard, &target, 0, &mut out);
                     }
                     SessionEvent::Barrier(slot) => {
-                        if let Ok(mut g) = slot.lock() {
-                            if let Some(tx) = g.take() {
-                                let _ = tx.send(());
-                            }
+                        if let Ok(mut g) = slot.lock()
+                            && let Some(tx) = g.take()
+                        {
+                            let _ = tx.send(());
                         }
                     }
                 }

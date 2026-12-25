@@ -38,7 +38,7 @@ const MAX_RESOURCES: usize = 32;
 /// then one srcset winner + plain `src` per `<img>`).
 #[cfg(feature = "screenshot")]
 fn collect_resource_urls(html: &str, base: &url::Url, viewport_width: f32) -> Vec<url::Url> {
-    use crate::dom_query::{attr, parse_html, tag_name, DomTree, NodeId};
+    use crate::dom_query::{DomTree, NodeId, attr, parse_html, tag_name};
 
     fn push_resolved(base: &url::Url, raw: &str, out: &mut Vec<url::Url>) {
         let raw = raw.trim();

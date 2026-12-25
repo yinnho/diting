@@ -6,13 +6,13 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use diting_swash::GlyphId;
 use diting_swash::scale::image::{Content, Image};
 use diting_swash::scale::{Render, ScaleContext, Scaler, Source, StrikeWith};
-use diting_swash::GlyphId;
 
 use super::{
-    baseline_offset, greedy_wrap, han, tokens_of, truncate_tokens, wrap, FaceSel, FontBook,
-    HanSlot, ScaledMetrics, Token, SHAPE_CTX,
+    FaceSel, FontBook, HanSlot, SHAPE_CTX, ScaledMetrics, Token, baseline_offset, greedy_wrap, han,
+    tokens_of, truncate_tokens, wrap,
 };
 
 thread_local! {
@@ -556,15 +556,15 @@ impl FontBook {
                                     continue;
                                 }
                                 let di = (ty * width + tx) * 4;
-                                if let Some(layer) = color_layer.as_deref_mut() {
-                                    if a >= layer[di + 3] {
-                                        layer[di..di + 4].copy_from_slice(&[
-                                            img.data[si],
-                                            img.data[si + 1],
-                                            img.data[si + 2],
-                                            a,
-                                        ]);
-                                    }
+                                if let Some(layer) = color_layer.as_deref_mut()
+                                    && a >= layer[di + 3]
+                                {
+                                    layer[di..di + 4].copy_from_slice(&[
+                                        img.data[si],
+                                        img.data[si + 1],
+                                        img.data[si + 2],
+                                        a,
+                                    ]);
                                 }
                             } else {
                                 let cov = if is_color {

@@ -10,7 +10,7 @@ use super::v8_util::{as_arr, as_fn, as_obj, idx_arr, idx_obj, istr, webidl_cb};
 use super::value_families::require_args;
 use crate::webidl::core::v8_helpers::set_istr;
 use crate::webidl::core::v8_util::priv_set;
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 use v8::Local;
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -216,8 +216,8 @@ webidl_cb!(fn cb_p_dict(scope, args, mut rv) -> Option<()> {
             }
         } else if let Some(custom_fn) = as_fn(kind_v) {
             let tv: Local<v8::Value> = v8::String::new(scope, &tail).unwrap().into();
-            let v = custom_fn.call(scope, global.into(), &[raw, tv, fn_arg])?;
-            v
+
+            custom_fn.call(scope, global.into(), &[raw, tv, fn_arg])?
         } else {
             let ks = kind_v.to_rust_string_lossy(scope);
             match ks.as_str() {
@@ -239,8 +239,8 @@ webidl_cb!(fn cb_p_dict(scope, args, mut rv) -> Option<()> {
                 }
                 "boolean" => v8::Boolean::new(scope, raw.boolean_value(scope)).into(),
                 "seq:double" => {
-                    let arr = seq_double(scope, raw, &tail)?;
-                    arr
+
+                    seq_double(scope, raw, &tail)?
                 }
                 other => {
                     fail(scope, &format!("P.dict: unknown kind {other}"), None);

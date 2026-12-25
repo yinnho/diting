@@ -3,6 +3,7 @@
 //! `apply_one` dispatches into these. This module names the shorthand
 //! parsers, the length helpers, and the keyword types each property writes.
 
+use crate::TextDirection;
 use crate::animation::parse_animation_shorthand;
 pub(crate) use crate::apply_flex_grid::apply_flex_grid;
 use crate::calc;
@@ -10,8 +11,8 @@ use crate::computed::ComputedStyle;
 use crate::content::{parse_content_value, parse_counter_modifiers, parse_quotes};
 use crate::geom::{FontCtx, Length};
 use crate::len_parse::{
-    css_box_offset, css_len, expand_sides, parse_aspect_ratio_full, parse_px_f32, split_sides,
-    CssF32,
+    CssF32, css_box_offset, css_len, expand_sides, parse_aspect_ratio_full, parse_px_f32,
+    split_sides,
 };
 use crate::shadow_parse::{
     parse_backdrop_blur, parse_box_shadow, parse_mix_blend_mode, parse_text_shadow,
@@ -25,10 +26,9 @@ use crate::transform::{
     parse_transform_3d_mat4, parse_transform_origin, parse_transform_with_fonts,
 };
 use crate::transition::{
-    parse_easing_token, parse_rotate_prop, parse_scale_prop, parse_transition_shorthand,
-    parse_translate_prop, Easing, TransitionSpec,
+    Easing, TransitionSpec, parse_easing_token, parse_rotate_prop, parse_scale_prop,
+    parse_transition_shorthand, parse_translate_prop,
 };
-use crate::TextDirection;
 
 /// Parse an arbitrarily long CSS `<integer>` token and clamp to `i32::MIN..=i32::MAX`.
 pub(crate) fn parse_clamped_css_i32(v: &str) -> Option<i32> {

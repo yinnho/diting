@@ -1,8 +1,8 @@
 //! Event dispatch algorithm (DOM Standard §2.9) split out of `event_target.rs`.
 
 use super::event_target::{
-    flag, handler_incumbent, hook_fn, hooks, list, private, receiver, remove_entry, s, store,
-    throw_dom, throw_type, E_CAPTURE, E_CB, E_INCUMBENT, E_ONCE, E_ON_PROP, E_PASSIVE, E_REMOVED,
+    E_CAPTURE, E_CB, E_INCUMBENT, E_ON_PROP, E_ONCE, E_PASSIVE, E_REMOVED, flag, handler_incumbent,
+    hook_fn, hooks, list, private, receiver, remove_entry, s, store, throw_dom, throw_type,
 };
 use super::event_target_cdp::maybe_pause_event_listener;
 use v8::Local;
@@ -10,9 +10,9 @@ use v8::Local;
 // ---- Event access (the only place dispatch touches event state) ---------
 
 use super::event::{
-    state_of, S_BUBBLES, S_CANCELABLE, S_CURRENT, S_DISPATCHED, S_IMMEDIATE, S_PASSIVE, S_PATH,
-    S_PATH_DONE, S_PHASE, S_PREVENTED, S_STOPPED, S_TARGET, S_TRUSTED, S_TYPE, S_UNINITIALIZED,
-    S_WAS_DISPATCHED,
+    S_BUBBLES, S_CANCELABLE, S_CURRENT, S_DISPATCHED, S_IMMEDIATE, S_PASSIVE, S_PATH, S_PATH_DONE,
+    S_PHASE, S_PREVENTED, S_STOPPED, S_TARGET, S_TRUSTED, S_TYPE, S_UNINITIALIZED,
+    S_WAS_DISPATCHED, state_of,
 };
 
 /// A branded event, viewed as its state array. Invariants are event.rs':
@@ -91,11 +91,11 @@ fn report<'a>(
     h: Option<Local<'a, v8::Object>>,
     err: Local<'a, v8::Value>,
 ) {
-    if let Some(h) = h {
-        if let Some(f) = hook_fn(scope, h, "report") {
-            let u = v8::undefined(scope);
-            f.call(scope, u.into(), &[err]);
-        }
+    if let Some(h) = h
+        && let Some(f) = hook_fn(scope, h, "report")
+    {
+        let u = v8::undefined(scope);
+        f.call(scope, u.into(), &[err]);
     }
 }
 
@@ -254,10 +254,9 @@ fn restore_cb_win_event(
 fn realm_has_win_event(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> bool {
     if let Some(cached) =
         crate::realm_state::with_active_realm_ref(scope, |st| st.is_window_realm.get())
+        && cached >= 0
     {
-        if cached >= 0 {
-            return cached != 0;
-        }
+        return cached != 0;
     }
     let wkey = s(scope, "Window");
     let has = global.has_own_property(scope, wkey.into()) == Some(true);
@@ -313,29 +312,31 @@ fn invoke<'a>(
     // DOM §2.9 "invoke" step 6: if no matching listener ran for a trusted
     // standard animation/transition event on this target, retry with its
     // legacy `webkit*` alias while temporarily setting `event.type` to that alias.
-    if !found && ev.truthy(scope, S_TRUSTED) && !ev.truthy(scope, S_IMMEDIATE) {
-        if let Some(legacy) = legacy_event_type_alias(ty_str) {
-            let legacy_ty = s(scope, legacy);
-            let legacy_on_key = crate::webidl::dom::event_hooks::eh_inline_handler_key(legacy);
-            ev.set(scope, S_TYPE, legacy_ty.into());
-            let _ = invoke_for_type(
-                scope,
-                h,
-                ev,
-                target,
-                legacy_ty,
-                legacy,
-                legacy_on_key.as_deref(),
-                native_hooks,
-                has_win_event,
-                has_iframes,
-                phase,
-                capture_pass,
-                hide_win_event,
-                host_empty_stack,
-            );
-            ev.set(scope, S_TYPE, ty.into());
-        }
+    if !found
+        && ev.truthy(scope, S_TRUSTED)
+        && !ev.truthy(scope, S_IMMEDIATE)
+        && let Some(legacy) = legacy_event_type_alias(ty_str)
+    {
+        let legacy_ty = s(scope, legacy);
+        let legacy_on_key = crate::webidl::dom::event_hooks::eh_inline_handler_key(legacy);
+        ev.set(scope, S_TYPE, legacy_ty.into());
+        let _ = invoke_for_type(
+            scope,
+            h,
+            ev,
+            target,
+            legacy_ty,
+            legacy,
+            legacy_on_key.as_deref(),
+            native_hooks,
+            has_win_event,
+            has_iframes,
+            phase,
+            capture_pass,
+            hide_win_event,
+            host_empty_stack,
+        );
+        ev.set(scope, S_TYPE, ty.into());
     }
 }
 
@@ -411,123 +412,123 @@ fn invoke_for_type<'a>(
     let mut found_listener = false;
     // Fallback for event handler IDL attributes (`target.onfoo` or inline
     // HTML attributes) that were not registered via `sync_on_handler_listener`.
-    if !skip_fallback_handler && !has_synced_on_prop && !ev.truthy(scope, S_IMMEDIATE) {
-        if let Some((h_obj, hf)) =
+    if !skip_fallback_handler
+        && !has_synced_on_prop
+        && !ev.truthy(scope, S_IMMEDIATE)
+        && let Some((h_obj, hf)) =
             h.and_then(|h_obj| hook_fn(scope, h_obj, "handler").map(|hf| (h_obj, hf)))
+    {
+        let evv: Local<v8::Value> = ev.obj.into();
+        if let Some(handler) = hf
+            .call(scope, h_obj.into(), &[target.into(), evv])
+            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
         {
-            let evv: Local<v8::Value> = ev.obj.into();
-            if let Some(handler) = hf
-                .call(scope, h_obj.into(), &[target.into(), evv])
-                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            found_listener = true;
+            if !has_iframes
+                || (crate::webidl::dom::events_handlers::target_is_fully_active(
+                    scope,
+                    global_for_ty,
+                    target,
+                ) && callback_is_fully_active(scope, global_for_ty, handler.into()))
             {
-                found_listener = true;
-                if !has_iframes
-                    || (crate::webidl::dom::events_handlers::target_is_fully_active(
-                        scope,
-                        global_for_ty,
-                        target,
-                    ) && callback_is_fully_active(scope, global_for_ty, handler.into()))
+                let inc_override = handler_incumbent(scope, handler.into(), target);
+                let global = global_for_ty;
+                let prev_inc = inc_override.map(|inc| {
+                    let ik = s(scope, "diting#g:incumbentWindow");
+                    let ipk = v8::Private::for_api(scope, Some(ik));
+                    let prev_prop = global
+                        .get_private(scope, ipk)
+                        .unwrap_or_else(|| v8::undefined(scope).into());
+                    let prev_cont = scope.get_continuation_preserved_embedder_data();
+                    global.set_private(scope, ipk, inc);
+                    scope.set_continuation_preserved_embedder_data(inc);
+                    (ipk, prev_prop, prev_cont)
+                });
+                let saved_ev = push_cb_win_event(
+                    scope,
+                    global,
+                    has_win_event,
+                    hide_win_event,
+                    has_iframes,
+                    handler.into(),
+                    ev.obj,
+                );
+                let use_5args = is_win_error && is_error_event_obj(scope, global, ev.obj);
                 {
-                    let inc_override = handler_incumbent(scope, handler.into(), target);
-                    let global = global_for_ty;
-                    let prev_inc = inc_override.map(|inc| {
-                        let ik = s(scope, "diting#g:incumbentWindow");
-                        let ipk = v8::Private::for_api(scope, Some(ik));
-                        let prev_prop = global
-                            .get_private(scope, ipk)
-                            .unwrap_or_else(|| v8::undefined(scope).into());
-                        let prev_cont = scope.get_continuation_preserved_embedder_data();
-                        global.set_private(scope, ipk, inc);
-                        scope.set_continuation_preserved_embedder_data(inc);
-                        (ipk, prev_prop, prev_cont)
+                    v8::tc_scope!(let tc, scope);
+                    maybe_pause_event_listener(tc, target, ty, handler.into());
+                    let ret = diting_runtime::vm::without_cdp_bridge_privileged(|| {
+                        if use_5args {
+                            call_on_error_5args(tc, handler, target, ev.obj)
+                        } else {
+                            handler.call(tc, target.into(), &[evv])
+                        }
                     });
-                    let saved_ev = push_cb_win_event(
-                        scope,
-                        global,
-                        has_win_event,
-                        hide_win_event,
-                        has_iframes,
-                        handler.into(),
-                        ev.obj,
-                    );
-                    let use_5args = is_win_error && is_error_event_obj(scope, global, ev.obj);
-                    {
-                        v8::tc_scope!(let tc, scope);
-                        maybe_pause_event_listener(tc, target, ty, handler.into());
-                        let ret = diting_runtime::vm::without_cdp_bridge_privileged(|| {
-                            if use_5args {
-                                call_on_error_5args(tc, handler, target, ev.obj)
-                            } else {
-                                handler.call(tc, target.into(), &[evv])
-                            }
-                        });
-                        // Legacy event-handler semantics (HTML §8.1.7.2):
-                        // - `window.onerror` with ErrorEvent: `return true` cancels.
-                        // - `beforeunload`: coerce non-null/undefined return value to
-                        //   DOMString while `window.event` is still set.
-                        // - All other `on*`: `return false` cancels cancelable events.
-                        if let Some(r) = ret {
-                            if use_5args {
-                                if r.is_true()
-                                    && ev.truthy(tc, S_CANCELABLE)
-                                    && !ev.truthy(tc, S_PASSIVE)
-                                {
-                                    ev.set_bool(tc, S_PREVENTED, true);
-                                }
-                            } else if is_beforeunload {
-                                if !r.is_null_or_undefined() {
-                                    if let Some(coerced) = r.to_string(tc) {
-                                        let rvk = s(tc, "returnValue");
-                                        let cur_rv = ev
-                                            .obj
-                                            .get(tc, rvk.into())
-                                            .filter(|v| v.is_string())
-                                            .map(|v| v.to_rust_string_lossy(tc))
-                                            .unwrap_or_default();
-                                        if cur_rv.is_empty() {
-                                            let _ = ev.obj.set(tc, rvk.into(), coerced.into());
-                                        }
-                                        if ev.truthy(tc, S_CANCELABLE) && !ev.truthy(tc, S_PASSIVE)
-                                        {
-                                            ev.set_bool(tc, S_PREVENTED, true);
-                                        }
-                                    }
-                                }
-                            } else if r.is_boolean()
-                                && !r.is_true()
+                    // Legacy event-handler semantics (HTML §8.1.7.2):
+                    // - `window.onerror` with ErrorEvent: `return true` cancels.
+                    // - `beforeunload`: coerce non-null/undefined return value to
+                    //   DOMString while `window.event` is still set.
+                    // - All other `on*`: `return false` cancels cancelable events.
+                    if let Some(r) = ret {
+                        if use_5args {
+                            if r.is_true()
                                 && ev.truthy(tc, S_CANCELABLE)
                                 && !ev.truthy(tc, S_PASSIVE)
                             {
                                 ev.set_bool(tc, S_PREVENTED, true);
                             }
-                        }
-                        if tc.has_caught() && !tc.has_terminated() {
-                            let exc = tc.exception();
-                            let msg = tc.message();
-                            tc.reset();
-                            if let Some(exc) = exc {
-                                stamp_caught_err_loc(tc, exc, msg);
-                                if let Some(child_win) =
-                                    crate::webidl::iframe::iframe_context::object_iframe_win(
-                                        tc,
-                                        global,
-                                        handler.into(),
-                                    )
-                                {
-                                    crate::webidl::iframe::iframe_scripts::report_iframe_uncaught_error(
-                                        tc, global, child_win, exc,
-                                    );
-                                } else {
-                                    report(tc, h, exc);
+                        } else if is_beforeunload {
+                            if !r.is_null_or_undefined()
+                                && let Some(coerced) = r.to_string(tc)
+                            {
+                                let rvk = s(tc, "returnValue");
+                                let cur_rv = ev
+                                    .obj
+                                    .get(tc, rvk.into())
+                                    .filter(|v| v.is_string())
+                                    .map(|v| v.to_rust_string_lossy(tc))
+                                    .unwrap_or_default();
+                                if cur_rv.is_empty() {
+                                    let _ = ev.obj.set(tc, rvk.into(), coerced.into());
                                 }
+                                if ev.truthy(tc, S_CANCELABLE) && !ev.truthy(tc, S_PASSIVE) {
+                                    ev.set_bool(tc, S_PREVENTED, true);
+                                }
+                            }
+                        } else if r.is_boolean()
+                            && !r.is_true()
+                            && ev.truthy(tc, S_CANCELABLE)
+                            && !ev.truthy(tc, S_PASSIVE)
+                        {
+                            ev.set_bool(tc, S_PREVENTED, true);
+                        }
+                    }
+                    if tc.has_caught() && !tc.has_terminated() {
+                        let exc = tc.exception();
+                        let msg = tc.message();
+                        tc.reset();
+                        if let Some(exc) = exc {
+                            stamp_caught_err_loc(tc, exc, msg);
+                            if let Some(child_win) =
+                                crate::webidl::iframe::iframe_context::object_iframe_win(
+                                    tc,
+                                    global,
+                                    handler.into(),
+                                )
+                            {
+                                crate::webidl::iframe::iframe_scripts::report_iframe_uncaught_error(
+                                    tc, global, child_win, exc,
+                                );
+                            } else {
+                                report(tc, h, exc);
                             }
                         }
                     }
-                    restore_cb_win_event(scope, saved_ev);
-                    if let Some((ipk, prev_prop, prev_cont)) = prev_inc {
-                        global.set_private(scope, ipk, prev_prop);
-                        scope.set_continuation_preserved_embedder_data(prev_cont);
-                    }
+                }
+                restore_cb_win_event(scope, saved_ev);
+                if let Some((ipk, prev_prop, prev_cont)) = prev_inc {
+                    global.set_private(scope, ipk, prev_prop);
+                    scope.set_continuation_preserved_embedder_data(prev_cont);
                 }
             }
         }
@@ -537,11 +538,11 @@ fn invoke_for_type<'a>(
     }
     if native_hooks {
         crate::webidl::dom::event_hooks::eh_enter_direct(scope, global_for_ty);
-    } else if let Some(h) = h {
-        if let Some(f) = hook_fn(scope, h, "enter") {
-            let u = v8::undefined(scope);
-            f.call(scope, u.into(), &[]);
-        }
+    } else if let Some(h) = h
+        && let Some(f) = hook_fn(scope, h, "enter")
+    {
+        let u = v8::undefined(scope);
+        f.call(scope, u.into(), &[]);
     }
     // HTML §8.1.4.4 "clean up after running script": microtask checkpoints run
     // between listeners ONLY when the outer JS execution stack is empty (host
@@ -636,33 +637,31 @@ fn invoke_for_type<'a>(
                 maybe_pause_event_listener(tc, target, ty, cb);
                 let ret =
                     diting_runtime::vm::without_cdp_bridge_privileged(|| f.call(tc, recv, &[evv]));
-                if is_on_prop {
-                    if let Some(r) = ret {
-                        if is_beforeunload {
-                            if !r.is_null_or_undefined() {
-                                if let Some(coerced) = r.to_string(tc) {
-                                    let rvk = s(tc, "returnValue");
-                                    let cur_rv = ev
-                                        .obj
-                                        .get(tc, rvk.into())
-                                        .filter(|v| v.is_string())
-                                        .map(|v| v.to_rust_string_lossy(tc))
-                                        .unwrap_or_default();
-                                    if cur_rv.is_empty() {
-                                        let _ = ev.obj.set(tc, rvk.into(), coerced.into());
-                                    }
-                                    if ev.truthy(tc, S_CANCELABLE) && !ev.truthy(tc, S_PASSIVE) {
-                                        ev.set_bool(tc, S_PREVENTED, true);
-                                    }
-                                }
-                            }
-                        } else if r.is_boolean()
-                            && !r.is_true()
-                            && ev.truthy(tc, S_CANCELABLE)
-                            && !ev.truthy(tc, S_PASSIVE)
+                if is_on_prop && let Some(r) = ret {
+                    if is_beforeunload {
+                        if !r.is_null_or_undefined()
+                            && let Some(coerced) = r.to_string(tc)
                         {
-                            ev.set_bool(tc, S_PREVENTED, true);
+                            let rvk = s(tc, "returnValue");
+                            let cur_rv = ev
+                                .obj
+                                .get(tc, rvk.into())
+                                .filter(|v| v.is_string())
+                                .map(|v| v.to_rust_string_lossy(tc))
+                                .unwrap_or_default();
+                            if cur_rv.is_empty() {
+                                let _ = ev.obj.set(tc, rvk.into(), coerced.into());
+                            }
+                            if ev.truthy(tc, S_CANCELABLE) && !ev.truthy(tc, S_PASSIVE) {
+                                ev.set_bool(tc, S_PREVENTED, true);
+                            }
                         }
+                    } else if r.is_boolean()
+                        && !r.is_true()
+                        && ev.truthy(tc, S_CANCELABLE)
+                        && !ev.truthy(tc, S_PASSIVE)
+                    {
+                        ev.set_bool(tc, S_PREVENTED, true);
                     }
                 }
             } else if let Ok(o) = Local::<v8::Object>::try_from(cb) {
@@ -708,33 +707,31 @@ fn invoke_for_type<'a>(
                 maybe_pause_event_listener(tc, target, ty, cb);
                 let ret =
                     diting_runtime::vm::without_cdp_bridge_privileged(|| f.call(tc, recv, &[evv]));
-                if is_on_prop {
-                    if let Some(r) = ret {
-                        if is_beforeunload {
-                            if !r.is_null_or_undefined() {
-                                if let Some(coerced) = r.to_string(tc) {
-                                    let rvk = s(tc, "returnValue");
-                                    let cur_rv = ev
-                                        .obj
-                                        .get(tc, rvk.into())
-                                        .filter(|v| v.is_string())
-                                        .map(|v| v.to_rust_string_lossy(tc))
-                                        .unwrap_or_default();
-                                    if cur_rv.is_empty() {
-                                        let _ = ev.obj.set(tc, rvk.into(), coerced.into());
-                                    }
-                                    if ev.truthy(tc, S_CANCELABLE) && !ev.truthy(tc, S_PASSIVE) {
-                                        ev.set_bool(tc, S_PREVENTED, true);
-                                    }
-                                }
-                            }
-                        } else if r.is_boolean()
-                            && !r.is_true()
-                            && ev.truthy(tc, S_CANCELABLE)
-                            && !ev.truthy(tc, S_PASSIVE)
+                if is_on_prop && let Some(r) = ret {
+                    if is_beforeunload {
+                        if !r.is_null_or_undefined()
+                            && let Some(coerced) = r.to_string(tc)
                         {
-                            ev.set_bool(tc, S_PREVENTED, true);
+                            let rvk = s(tc, "returnValue");
+                            let cur_rv = ev
+                                .obj
+                                .get(tc, rvk.into())
+                                .filter(|v| v.is_string())
+                                .map(|v| v.to_rust_string_lossy(tc))
+                                .unwrap_or_default();
+                            if cur_rv.is_empty() {
+                                let _ = ev.obj.set(tc, rvk.into(), coerced.into());
+                            }
+                            if ev.truthy(tc, S_CANCELABLE) && !ev.truthy(tc, S_PASSIVE) {
+                                ev.set_bool(tc, S_PREVENTED, true);
+                            }
                         }
+                    } else if r.is_boolean()
+                        && !r.is_true()
+                        && ev.truthy(tc, S_CANCELABLE)
+                        && !ev.truthy(tc, S_PASSIVE)
+                    {
+                        ev.set_bool(tc, S_PREVENTED, true);
                     }
                 }
             } else if let Ok(o) = Local::<v8::Object>::try_from(cb) {
@@ -898,11 +895,11 @@ fn invoke_for_type<'a>(
     }
     if native_hooks {
         crate::webidl::dom::event_hooks::eh_exit_direct(scope, global_for_ty);
-    } else if let Some(h) = h {
-        if let Some(f) = hook_fn(scope, h, "exit") {
-            let u = v8::undefined(scope);
-            f.call(scope, u.into(), &[]);
-        }
+    } else if let Some(h) = h
+        && let Some(f) = hook_fn(scope, h, "exit")
+    {
+        let u = v8::undefined(scope);
+        f.call(scope, u.into(), &[]);
     }
     found_listener
 }
@@ -1023,20 +1020,17 @@ crate::webidl::core::v8_util::webidl_cb!(pub(super) fn dispatch(scope, args, mut
         // Origin observation: fires once per dispatch, right after the target is
         // stamped (mouse offsetX/Y resolution for Nodes).
         if native_hooks {
-            if !crate::webidl::dom::event_hooks::eh_origin_fast(scope, global, target, evo, &ty_s) {
-                if let Some(h) = h {
-                    if let Some(f) = hook_fn(scope, h, "origin") {
+            if !crate::webidl::dom::event_hooks::eh_origin_fast(scope, global, target, evo, &ty_s)
+                && let Some(h) = h
+                    && let Some(f) = hook_fn(scope, h, "origin") {
                         let u = v8::undefined(scope);
                         f.call(scope, u.into(), &[target.into(), evo.into()]);
                     }
-                }
-            }
-        } else if let Some(h) = h {
-            if let Some(f) = hook_fn(scope, h, "origin") {
+        } else if let Some(h) = h
+            && let Some(f) = hook_fn(scope, h, "origin") {
                 let u = v8::undefined(scope);
                 f.call(scope, u.into(), &[target.into(), evo.into()]);
             }
-        }
 
         // event path: target first, then ancestors through the fast direct DOM
         // parent walk (or parent hook fallback for shadow/iframe/custom targets).
@@ -1106,8 +1100,8 @@ crate::webidl::core::v8_util::webidl_cb!(pub(super) fn dispatch(scope, args, mut
         } else {
             Vec::new()
         };
-        if has_shadow {
-            if let Some(&last_item) = path.last() {
+        if has_shadow
+            && let Some(&last_item) = path.last() {
                 let last_rt =
                     crate::webidl::dom::event_hooks::retarget_for_current(scope, target, last_item);
                 let last_rel_shadow = {
@@ -1124,7 +1118,6 @@ crate::webidl::core::v8_util::webidl_cb!(pub(super) fn dispatch(scope, args, mut
                 clear_targets = crate::webidl::dom::event_hooks::is_in_shadow_tree(scope, last_rt)
                     || last_rel_shadow;
             }
-        }
         // the path is the event's composedPath() for the duration of the dispatch
         let path_arr: Local<v8::Value> = if path.len() <= 16 {
             let u: Local<v8::Value> = v8::undefined(scope).into();
@@ -1424,29 +1417,24 @@ crate::webidl::core::v8_util::webidl_cb!(pub(super) fn dispatch(scope, args, mut
             target,
             &ty_s,
             flip.is_some(),
-        ) {
-            if let Some(h) = h {
-                if let Some(f) = hook_fn(scope, h, "activationPost") {
+        )
+            && let Some(h) = h
+                && let Some(f) = hook_fn(scope, h, "activationPost") {
                     let u = v8::undefined(scope);
                     let tok = flip.unwrap_or_else(|| u.into());
-                    if let Some(r) = f.call(scope, u.into(), &[target.into(), evo.into(), tok]) {
-                        if r.is_boolean() {
+                    if let Some(r) = f.call(scope, u.into(), &[target.into(), evo.into(), tok])
+                        && r.is_boolean() {
                             ret = r.is_true();
                         }
-                    }
                 }
-            }
-        }
-    } else if let Some(h) = h {
-        if let Some(f) = hook_fn(scope, h, "activationPost") {
+    } else if let Some(h) = h
+        && let Some(f) = hook_fn(scope, h, "activationPost") {
             let u = v8::undefined(scope);
             let tok = flip.unwrap_or_else(|| u.into());
-            if let Some(r) = f.call(scope, u.into(), &[target.into(), evo.into(), tok]) {
-                if r.is_boolean() {
+            if let Some(r) = f.call(scope, u.into(), &[target.into(), evo.into(), tok])
+                && r.is_boolean() {
                     ret = r.is_true();
                 }
-            }
         }
-    }
     rv.set_bool(ret);
 });

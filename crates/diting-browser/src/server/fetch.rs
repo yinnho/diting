@@ -556,9 +556,9 @@ async fn do_fetch_with_prefetch_inner(
             }
         }
         return Err(anyhow::anyhow!(
-                    "binary document ({content_type}): {} is not text-extractable; use /download for the bytes",
-                    req.url
-                ));
+            "binary document ({content_type}): {} is not text-extractable; use /download for the bytes",
+            req.url
+        ));
     }
 
     // Auto-bypass interactive / PoW / HTTP 202 WAF challenges within

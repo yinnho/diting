@@ -3,16 +3,16 @@
 //! and `Page.crash`).
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::hub::PauseKind;
-use super::{ack, deliver, ok, page_of, session_msg, to_sessions, Failure, Out, SharedHub};
-use crate::session::{send_command, SessionCommand};
+use super::{Failure, Out, SharedHub, ack, deliver, ok, page_of, session_msg, to_sessions};
+use crate::session::{SessionCommand, send_command};
 
 static CALL_ID: AtomicI32 = AtomicI32::new(1);
 
@@ -21,10 +21,10 @@ fn frame_for_session(session_key: &str, payload: &str) -> String {
 }
 
 fn split_session_frame(raw: &str) -> (Option<&str>, &str) {
-    if let Some(rest) = raw.strip_prefix("\x00S:") {
-        if let Some((sid, body)) = rest.split_once('\n') {
-            return (Some(sid), body);
-        }
+    if let Some(rest) = raw.strip_prefix("\x00S:")
+        && let Some((sid, body)) = rest.split_once('\n')
+    {
+        return (Some(sid), body);
     }
     (None, raw)
 }
@@ -139,15 +139,14 @@ async fn ensure_attached_target(
                     .pointer("/stackTrace/callFrames/0/url")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                if matches!(caller_url, "<eval>" | "<eval-script>") {
-                    if let Some(sid) = params.get("scriptId").and_then(Value::as_str) {
-                        if internal_eval_scripts.insert(sid.to_string()) {
-                            internal_eval_order.push_back(sid.to_string());
-                            while internal_eval_order.len() > MAX_INTERNAL_EVAL_SCRIPTS {
-                                if let Some(old) = internal_eval_order.pop_front() {
-                                    internal_eval_scripts.remove(&old);
-                                }
-                            }
+                if matches!(caller_url, "<eval>" | "<eval-script>")
+                    && let Some(sid) = params.get("scriptId").and_then(Value::as_str)
+                    && internal_eval_scripts.insert(sid.to_string())
+                {
+                    internal_eval_order.push_back(sid.to_string());
+                    while internal_eval_order.len() > MAX_INTERNAL_EVAL_SCRIPTS {
+                        if let Some(old) = internal_eval_order.pop_front() {
+                            internal_eval_scripts.remove(&old);
                         }
                     }
                 }
@@ -216,10 +215,10 @@ async fn ensure_attached_target(
                 );
             } else if method == "Debugger.resumed" {
                 crate::session::pause_eval::set_normal_paused(&engine_fwd, false);
-                if let Some(pk) = &pause_kind {
-                    if let Ok(mut g) = pk.lock() {
-                        *g = None;
-                    }
+                if let Some(pk) = &pause_kind
+                    && let Ok(mut g) = pk.lock()
+                {
+                    *g = None;
                 }
             }
             let mut out = Out::default();
@@ -297,10 +296,10 @@ async fn ensure_attached_target(
                 if let Some(n) = &paused_notify {
                     n.notify_waiters();
                 }
-            } else if method == "Debugger.resumed" {
-                if let Some(n) = &resumed_notify {
-                    n.notify_waiters();
-                }
+            } else if method == "Debugger.resumed"
+                && let Some(n) = &resumed_notify
+            {
+                n.notify_waiters();
             }
         }
     });
@@ -394,24 +393,24 @@ pub(super) async fn disconnect_sessions(
     for sid in sessions {
         let call_id = CALL_ID.fetch_add(1, Ordering::Relaxed);
         let framed = frame_for_session(sid, "__DISCONNECT__");
-        if let Some((pause_tx, paused)) = inspector {
-            if paused.load(Ordering::SeqCst) {
-                let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-                if pause_tx
-                    .send(diting::diting_js::InspectorCommand {
-                        call_id,
-                        message: framed,
-                        reply: reply_tx,
-                    })
-                    .is_ok()
-                {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        reply_rx.recv_timeout(Duration::from_secs(2))
-                    })
-                    .await;
-                }
-                continue;
+        if let Some((pause_tx, paused)) = inspector
+            && paused.load(Ordering::SeqCst)
+        {
+            let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+            if pause_tx
+                .send(diting::diting_js::InspectorCommand {
+                    call_id,
+                    message: framed,
+                    reply: reply_tx,
+                })
+                .is_ok()
+            {
+                let _ = tokio::task::spawn_blocking(move || {
+                    reply_rx.recv_timeout(Duration::from_secs(2))
+                })
+                .await;
             }
+            continue;
         }
         // Runaway JS parks the session actor, so a queued command would never
         // run and the detach reply would hang: use the V8 interrupt IO lane.
@@ -721,10 +720,10 @@ pub(super) async fn handle_page(
 
     let (engine, pause_tx, paused) = ensure_attached(&hub, session).await?;
     let mut eff_params = params.clone();
-    if matches!(method, "Runtime.compileScript" | "Runtime.runScript") {
-        if let Some(obj) = eff_params.as_object_mut() {
-            obj.insert("executionContextId".to_string(), json!(1));
-        }
+    if matches!(method, "Runtime.compileScript" | "Runtime.runScript")
+        && let Some(obj) = eff_params.as_object_mut()
+    {
+        obj.insert("executionContextId".to_string(), json!(1));
     }
     let call_id = CALL_ID.fetch_add(1, Ordering::Relaxed);
     let wire = json!({

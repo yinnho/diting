@@ -105,17 +105,16 @@ impl<'a> DirectDom<'a> {
         let mut seen = std::collections::HashSet::new();
         let mut out = Vec::new();
         self.walk_descendant_elements(root_nid, |_, node| {
-            if let Some(id) = node.get_attribute("id").filter(|s| !s.is_empty()) {
-                if seen.insert(id.to_string()) {
-                    out.push(id.to_string());
-                }
+            if let Some(id) = node.get_attribute("id").filter(|s| !s.is_empty())
+                && seen.insert(id.to_string())
+            {
+                out.push(id.to_string());
             }
-            if is_html_all_named_node(node) {
-                if let Some(nm) = node.get_attribute("name").filter(|s| !s.is_empty()) {
-                    if seen.insert(nm.to_string()) {
-                        out.push(nm.to_string());
-                    }
-                }
+            if is_html_all_named_node(node)
+                && let Some(nm) = node.get_attribute("name").filter(|s| !s.is_empty())
+                && seen.insert(nm.to_string())
+            {
+                out.push(nm.to_string());
             }
             true
         });

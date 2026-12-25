@@ -150,13 +150,13 @@ pub(crate) fn is_dom_exception(
 }
 
 pub(crate) fn err_msg_string(scope: &mut v8::PinScope<'_, '_>, ex: Local<'_, v8::Value>) -> String {
-    if let Some(eo) = as_obj(ex) {
-        if let Some(mv) = get_prop(scope, eo, "message").filter(|v| !v.is_undefined()) {
-            return mv
-                .to_string(scope)
-                .map(|s| s.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-        }
+    if let Some(eo) = as_obj(ex)
+        && let Some(mv) = get_prop(scope, eo, "message").filter(|v| !v.is_undefined())
+    {
+        return mv
+            .to_string(scope)
+            .map(|s| s.to_rust_string_lossy(scope))
+            .unwrap_or_default();
     }
     ex.to_string(scope)
         .map(|s| s.to_rust_string_lossy(scope))
@@ -237,10 +237,10 @@ pub(crate) fn to_bytes_vec(scope: &mut v8::PinScope<'_, '_>, val: Local<'_, v8::
         if ab.was_detached() {
             return Vec::new();
         }
-    } else if let Ok(vw) = Local::<v8::ArrayBufferView>::try_from(val) {
-        if is_shared_buf(scope, val) || vw.buffer(scope).is_some_and(|b| b.was_detached()) {
-            return Vec::new();
-        }
+    } else if let Ok(vw) = Local::<v8::ArrayBufferView>::try_from(val)
+        && (is_shared_buf(scope, val) || vw.buffer(scope).is_some_and(|b| b.was_detached()))
+    {
+        return Vec::new();
     }
     read_bytes_from_val(scope, val)
 }
@@ -249,12 +249,11 @@ pub(crate) fn is_shared_buf(scope: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::V
     if v.is_shared_array_buffer() {
         return true;
     }
-    if v.is_array_buffer_view() {
-        if let Some(obj) = as_obj(v) {
-            if get_prop(scope, obj, "buffer").is_some_and(|b| b.is_shared_array_buffer()) {
-                return true;
-            }
-        }
+    if v.is_array_buffer_view()
+        && let Some(obj) = as_obj(v)
+        && get_prop(scope, obj, "buffer").is_some_and(|b| b.is_shared_array_buffer())
+    {
+        return true;
     }
     false
 }
@@ -968,7 +967,9 @@ pub(crate) fn require_crypto_key<'s>(
     if !is_crypto_key(scope, global, val) {
         return Err(sc_type_err(
             scope,
-            &format!("Failed to execute '{method}' on 'SubtleCrypto': parameter {n} is not of type 'CryptoKey'."),
+            &format!(
+                "Failed to execute '{method}' on 'SubtleCrypto': parameter {n} is not of type 'CryptoKey'."
+            ),
         ));
     }
     Local::<v8::Object>::try_from(val).map_err(|_| sc_type_err(scope, "Invalid CryptoKey"))
@@ -1079,17 +1080,16 @@ pub(crate) fn jwk_validate_common<'s>(
     usages: &[String],
     expected_alg: Option<&str>,
 ) -> Result<(), Local<'s, v8::Value>> {
-    if let Some(exp) = expected_alg {
-        if let Some(av) = get_prop(scope, jwk, "alg").filter(|v| !v.is_undefined()) {
-            if !av.is_string() || av.to_rust_string_lossy(scope) != exp {
-                return Err(sc_dom_err(
-                    scope,
-                    global,
-                    "The JWK \"alg\" member was inconsistent with that specified by the Web Crypto call",
-                    "DataError",
-                ));
-            }
-        }
+    if let Some(exp) = expected_alg
+        && let Some(av) = get_prop(scope, jwk, "alg").filter(|v| !v.is_undefined())
+        && (!av.is_string() || av.to_rust_string_lossy(scope) != exp)
+    {
+        return Err(sc_dom_err(
+            scope,
+            global,
+            "The JWK \"alg\" member was inconsistent with that specified by the Web Crypto call",
+            "DataError",
+        ));
     }
     if let Some(uv) = get_prop(scope, jwk, "use").filter(|v| !v.is_undefined()) {
         let us = uv.to_rust_string_lossy(scope);

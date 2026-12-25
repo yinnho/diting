@@ -243,12 +243,12 @@ fn get_or_build_fp<'s>(
     slot: i32,
 ) -> Local<'s, v8::Object> {
     let plat = fp_platform_str(scope, global);
-    if let Some(arr) = fp_state_arr(scope, global, slot) {
-        if let Some(cached) = idx_obj(scope, arr, 1) {
-            let cp = prop_str_lossy(scope, cached, "platform").unwrap_or_default();
-            if cp == plat {
-                return cached;
-            }
+    if let Some(arr) = fp_state_arr(scope, global, slot)
+        && let Some(cached) = idx_obj(scope, arr, 1)
+    {
+        let cp = prop_str_lossy(scope, cached, "platform").unwrap_or_default();
+        if cp == plat {
+            return cached;
         }
     }
     let seed = read_seed(scope, global, slot);
@@ -645,10 +645,10 @@ fn should_hide_instance_name(
     if set.has(scope, v).unwrap_or(false) {
         return true;
     }
-    if let Some(ap) = acc_privs {
-        if ap.has(scope, v).unwrap_or(false) {
-            return true;
-        }
+    if let Some(ap) = acc_privs
+        && ap.has(scope, v).unwrap_or(false)
+    {
+        return true;
     }
     let s = v.to_rust_string_lossy(scope);
     is_on_priv_name(&s)
@@ -709,17 +709,20 @@ fn hide_on<'s>(
     if weakset_has(scope, ws, target) {
         return hide_underscore(scope, names);
     }
-    if target.is_object() && !target.is_function() && !target.is_proxy() {
-        if let Some(oc) = prop_obj(scope, global, "Object") {
-            let pr = {
-                v8::tc_scope!(let tc, scope);
-                call_method(tc, oc, "getPrototypeOf", &[target])
-            };
-            if let Some(p) = pr {
-                if !p.is_null() && weakset_has(scope, ws, p) {
-                    return hide_internal_on_instance(scope, global, names);
-                }
-            }
+    if target.is_object()
+        && !target.is_function()
+        && !target.is_proxy()
+        && let Some(oc) = prop_obj(scope, global, "Object")
+    {
+        let pr = {
+            v8::tc_scope!(let tc, scope);
+            call_method(tc, oc, "getPrototypeOf", &[target])
+        };
+        if let Some(p) = pr
+            && !p.is_null()
+            && weakset_has(scope, ws, p)
+        {
+            return hide_internal_on_instance(scope, global, names);
         }
     }
     names
@@ -794,44 +797,39 @@ webidl_cb!(fn cb_gopds_wrap(scope, args, mut rv) -> Option<()> {
         }
         rv.set(out.into());
         return None;
-    } else if (!target.is_null() && target.is_object()) || target.is_function() {
-        if let Some(ws) = idx_obj(scope, state, 4) {
+    } else if ((!target.is_null() && target.is_object()) || target.is_function())
+        && let Some(ws) = idx_obj(scope, state, 4) {
             let is_iface = weakset_has(scope, ws, target);
             let mut is_inst = false;
-            if !is_iface && target.is_object() && !target.is_function() && !target.is_proxy() {
-                if let Some(oc) = prop_obj(scope, global, "Object") {
+            if !is_iface && target.is_object() && !target.is_function() && !target.is_proxy()
+                && let Some(oc) = prop_obj(scope, global, "Object") {
                     let pr = {
                         v8::tc_scope!(let tc, scope);
                         call_method(tc, oc, "getPrototypeOf", &[target])
                     };
-                    if let Some(p) = pr {
-                        if !p.is_null() && weakset_has(scope, ws, p) {
+                    if let Some(p) = pr
+                        && !p.is_null() && weakset_has(scope, ws, p) {
                             is_inst = true;
                         }
-                    }
                 }
-            }
             if is_iface {
                 for i in 0..nlen {
-                    if let Some(k) = all_names.get_index(scope, i) {
-                        if k.is_string() && k.to_rust_string_lossy(scope).starts_with('_') {
+                    if let Some(k) = all_names.get_index(scope, i)
+                        && k.is_string() && k.to_rust_string_lossy(scope).starts_with('_') {
                             all_obj.delete(scope, k);
                         }
-                    }
                 }
             } else if is_inst {
                 let int_set = priv_get_set(scope, global, b"diting#g:internal_names");
                 let acc_privs = priv_get_set(scope, global, b"diting#g:accPrivs");
                 for i in 0..nlen {
-                    if let Some(k) = all_names.get_index(scope, i) {
-                        if should_hide_instance_name(scope, int_set, acc_privs, k) {
+                    if let Some(k) = all_names.get_index(scope, i)
+                        && should_hide_instance_name(scope, int_set, acc_privs, k) {
                             all_obj.delete(scope, k);
                         }
-                    }
                 }
             }
         }
-    }
     rv.set(all_val);
 });
 
@@ -995,10 +993,11 @@ fn install_enum_boundary_patch(scope: &mut v8::PinScope<'_, '_>, global: Local<'
                 continue;
             }
             let _ = call_method(scope, ws, "add", &[ctor.into()]);
-            if let Some(proto) = get_prop(scope, ctor, "prototype") {
-                if proto.is_object() && !proto.is_null() {
-                    let _ = call_method(scope, ws, "add", &[proto]);
-                }
+            if let Some(proto) = get_prop(scope, ctor, "prototype")
+                && proto.is_object()
+                && !proto.is_null()
+            {
+                let _ = call_method(scope, ws, "add", &[proto]);
             }
         }
     }

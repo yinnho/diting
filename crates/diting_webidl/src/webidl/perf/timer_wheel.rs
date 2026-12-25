@@ -37,10 +37,9 @@ pub(crate) fn set_native_mt_pending(scope: &mut v8::PinScope<'_, '_>, pending: b
         st.native_mt_pending.set(pending);
     })
     .is_none()
+        && let Some(st) = crate::realm_state::ensure_realm_from_scope(scope)
     {
-        if let Some(st) = crate::realm_state::ensure_realm_from_scope(scope) {
-            st.native_mt_pending.set(pending);
-        }
+        st.native_mt_pending.set(pending);
     }
     if pending {
         diting_runtime::wake_current_loop(scope);
@@ -53,10 +52,9 @@ pub(crate) fn set_native_timer_deadline(scope: &mut v8::PinScope<'_, '_>, deadli
         st.native_timer_deadline_ms.set(deadline_ms);
     })
     .is_none()
+        && let Some(st) = crate::realm_state::ensure_realm_from_scope(scope)
     {
-        if let Some(st) = crate::realm_state::ensure_realm_from_scope(scope) {
-            st.native_timer_deadline_ms.set(deadline_ms);
-        }
+        st.native_timer_deadline_ms.set(deadline_ms);
     }
     if deadline_ms.is_finite() {
         diting_runtime::wake_current_loop(scope);
@@ -325,15 +323,15 @@ pub(crate) fn timer_pop<'s>(
             let mut c_idx = l;
             let mut c_obj = hl;
             let r = l + 1;
-            if r < hlen {
-                if let Some(hr) = idx_obj(scope, heap, r) {
-                    let (rd, rs) = entry_ds(scope, hr, k_d);
-                    if rd < cd || (rd == cd && rs < cs) {
-                        cd = rd;
-                        cs = rs;
-                        c_idx = r;
-                        c_obj = hr;
-                    }
+            if r < hlen
+                && let Some(hr) = idx_obj(scope, heap, r)
+            {
+                let (rd, rs) = entry_ds(scope, hr, k_d);
+                if rd < cd || (rd == cd && rs < cs) {
+                    cd = rd;
+                    cs = rs;
+                    c_idx = r;
+                    c_obj = hr;
                 }
             }
             if ld < cd || (ld == cd && ls <= cs) {
@@ -392,10 +390,8 @@ pub(crate) fn prune_cleared_timer_heap_top(
             break;
         }
         let _ = timer_pop(scope, heap);
-        if !is_iv {
-            if let Some(cl) = cleared {
-                let _ = cl.delete(scope, id_v);
-            }
+        if !is_iv && let Some(cl) = cleared {
+            let _ = cl.delete(scope, id_v);
         }
     }
 }
@@ -678,8 +674,8 @@ pub(crate) fn mt_arm(
     sc_set_bool(scope, sc, "mtArmed", true);
     let rearms = sc_f64(scope, sc, "mtRearms") + 1.0;
     sc_set_f64(scope, sc, "mtRearms", rearms);
-    let gen = sc_f64(scope, sc, "mtGen") + 1.0;
-    sc_set_f64(scope, sc, "mtGen", gen);
+    let mt_gen = sc_f64(scope, sc, "mtGen") + 1.0;
+    sc_set_f64(scope, sc, "mtGen", mt_gen);
     let now = now_ms(scope, global);
     sc_set_f64(scope, sc, "mtLastBeat", now);
     set_native_mt_pending(scope, true);
@@ -864,23 +860,21 @@ fn pump_one_macrotask(
                     tc.reset();
                 }
             }
-            if !handled {
-                if let Some(ee_ctor) = prop_fn(scope, global, "ErrorEvent") {
-                    let init = v8::Object::new(scope);
-                    set_prop(scope, init, "message", mv.into());
-                    set_prop(scope, init, "filename", sv.into());
-                    set_prop(scope, init, "lineno", zv.into());
-                    set_prop(scope, init, "colno", zv.into());
-                    set_prop(scope, init, "error", err);
-                    let tr = v8::Boolean::new(scope, true);
-                    set_prop(scope, init, "cancelable", tr.into());
-                    let et = v8_str(scope, "error");
-                    if let Some(ev) = ee_ctor.new_instance(scope, &[et.into(), init.into()]) {
-                        let fl = v8::Boolean::new(scope, false);
-                        set_prop(scope, rw, "_ditingIframeReportingError", tr.into());
-                        let _ = call_method(scope, rw, "dispatchEvent", &[ev.into()]);
-                        set_prop(scope, rw, "_ditingIframeReportingError", fl.into());
-                    }
+            if !handled && let Some(ee_ctor) = prop_fn(scope, global, "ErrorEvent") {
+                let init = v8::Object::new(scope);
+                set_prop(scope, init, "message", mv.into());
+                set_prop(scope, init, "filename", sv.into());
+                set_prop(scope, init, "lineno", zv.into());
+                set_prop(scope, init, "colno", zv.into());
+                set_prop(scope, init, "error", err);
+                let tr = v8::Boolean::new(scope, true);
+                set_prop(scope, init, "cancelable", tr.into());
+                let et = v8_str(scope, "error");
+                if let Some(ev) = ee_ctor.new_instance(scope, &[et.into(), init.into()]) {
+                    let fl = v8::Boolean::new(scope, false);
+                    set_prop(scope, rw, "_ditingIframeReportingError", tr.into());
+                    let _ = call_method(scope, rw, "dispatchEvent", &[ev.into()]);
+                    set_prop(scope, rw, "_ditingIframeReportingError", fl.into());
                 }
             }
         } else if handler_obj

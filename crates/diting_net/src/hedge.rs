@@ -14,7 +14,7 @@
 use std::future::Future;
 use std::time::{Duration, Instant};
 
-use diting_env::routing::{proxy_mode, route_hedge_ms, RouteDecision};
+use diting_env::routing::{RouteDecision, proxy_mode, route_hedge_ms};
 
 /// Result of a hedged or failover-capable send attempt.
 #[derive(Debug)]
@@ -79,13 +79,12 @@ pub fn plan_auto_hop_with_initiator(
             via_proxy: primary_via_proxy,
         };
     }
-    if let Ok(parsed) = url::Url::parse(url) {
-        if parsed
+    if let Ok(parsed) = url::Url::parse(url)
+        && parsed
             .host_str()
             .is_some_and(diting_env::routing::is_no_proxy_host)
-        {
-            return HopPlan::Single { via_proxy: false };
-        }
+    {
+        return HopPlan::Single { via_proxy: false };
     }
     if let Some(action) = diting_env::proxy_rules::match_url(url) {
         match action {
@@ -162,12 +161,11 @@ pub fn enforce_redirect_proxy_coherence(
     ) {
         return plan;
     }
-    if let Ok(parsed) = url::Url::parse(url) {
-        if let Some(host) = parsed.host_str() {
-            if diting_env::routing::is_no_proxy_host(host) {
-                return plan;
-            }
-        }
+    if let Ok(parsed) = url::Url::parse(url)
+        && let Some(host) = parsed.host_str()
+        && diting_env::routing::is_no_proxy_host(host)
+    {
+        return plan;
     }
     if matches!(
         diting_env::proxy_rules::match_url(url),
@@ -321,8 +319,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn single_use_urls_are_detected() {

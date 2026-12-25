@@ -168,11 +168,10 @@ webidl_cb!(fn cb_editctx_char_bounds(scope, args, mut rv) {
     let out = v8::Array::new(scope, 0);
     if let Some(arr) = st.get(scope, bk.into()).and_then(as_arr) {
         for i in 0..arr.length() {
-            if let Some(r) = arr.get_index(scope, i) {
-                if let Some(c) = copy_dom_rect(scope, global, r) {
+            if let Some(r) = arr.get_index(scope, i)
+                && let Some(c) = copy_dom_rect(scope, global, r) {
                     out.set_index(scope, i, c);
                 }
-            }
         }
     }
     rv.set(out.into());
@@ -341,8 +340,8 @@ webidl_cb!(fn cb_html_editctx_set(scope, args) {
             );
             return;
         }
-        if let Some(cur) = priv_get_val(scope, ec, PRIV_EDITCTX_OWNER) {
-            if !cur.strict_equals(this_v) {
+        if let Some(cur) = priv_get_val(scope, ec, PRIV_EDITCTX_OWNER)
+            && !cur.strict_equals(this_v) {
                 throw_dom_exception(
                     scope,
                     &format!(
@@ -352,7 +351,6 @@ webidl_cb!(fn cb_html_editctx_set(scope, args) {
                 );
                 return;
             }
-        }
     }
     if let Some(old) = priv_get(scope, this, PRIV_HTML_EDITCTX).and_then(as_obj) {
         priv_delete(scope, old, PRIV_EDITCTX_OWNER);

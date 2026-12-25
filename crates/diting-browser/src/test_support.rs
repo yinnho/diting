@@ -15,15 +15,28 @@
 /// without `--allow-file-access`, so the in-process flag half stays unset).
 /// Screenshot-feature-only: its callers are the file:// collector tests,
 /// which vanish with the module on a bare build.
+/// Set a process env var inside serialized unit tests (Edition 2024 requires
+/// `unsafe` for env mutation; centralizing here keeps face modules 100% safe).
+pub(crate) fn set_env(k: impl AsRef<std::ffi::OsStr>, v: impl AsRef<std::ffi::OsStr>) {
+    // SAFETY: callers serialize process-env mutations under a test mutex.
+    unsafe { std::env::set_var(k, v) };
+}
+
+/// Remove a process env var inside serialized unit tests.
+pub(crate) fn remove_env(k: impl AsRef<std::ffi::OsStr>) {
+    // SAFETY: callers serialize process-env mutations under a test mutex.
+    unsafe { std::env::remove_var(k) };
+}
+
 #[cfg(feature = "screenshot")]
 pub(crate) fn file_access_guard(enabled: bool) -> impl Drop {
     let guard = FILE_ACCESS_ENV_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if enabled {
-        std::env::set_var("DITING_ALLOW_FILE_ACCESS", "1");
+        set_env("DITING_ALLOW_FILE_ACCESS", "1");
     } else {
-        std::env::remove_var("DITING_ALLOW_FILE_ACCESS");
+        remove_env("DITING_ALLOW_FILE_ACCESS");
     }
     FileAccessGuard(Some(guard))
 }
@@ -38,7 +51,7 @@ struct FileAccessGuard(Option<std::sync::MutexGuard<'static, ()>>);
 #[cfg(feature = "screenshot")]
 impl Drop for FileAccessGuard {
     fn drop(&mut self) {
-        std::env::remove_var("DITING_ALLOW_FILE_ACCESS");
+        remove_env("DITING_ALLOW_FILE_ACCESS");
         drop(self.0.take());
     }
 }
@@ -55,7 +68,7 @@ pub(crate) fn workflow_dir_env_guard() -> WorkflowDirGuard {
         .unwrap_or_else(|e| e.into_inner());
     // Held without a value until the test sets its own; the drop guard only
     // has to undo whatever the test leaves behind.
-    std::env::remove_var("DITING_WORKFLOW_DIR");
+    remove_env("DITING_WORKFLOW_DIR");
     WorkflowDirGuard(Some(guard))
 }
 
@@ -63,7 +76,7 @@ pub(crate) struct WorkflowDirGuard(Option<std::sync::MutexGuard<'static, ()>>);
 
 impl Drop for WorkflowDirGuard {
     fn drop(&mut self) {
-        std::env::remove_var("DITING_WORKFLOW_DIR");
+        remove_env("DITING_WORKFLOW_DIR");
         drop(self.0.take());
     }
 }
@@ -83,7 +96,7 @@ pub(crate) fn transcript_env_guard() -> TranscriptEnvGuard {
         .map(|k| (k, std::env::var(k).ok()))
         .collect();
     for (k, _) in &saved {
-        std::env::remove_var(k);
+        remove_env(k);
     }
     TranscriptEnvGuard(Some(guard), saved)
 }
@@ -97,8 +110,8 @@ impl Drop for TranscriptEnvGuard {
     fn drop(&mut self) {
         for (k, v) in &self.1 {
             match v {
-                Some(s) => std::env::set_var(k, s),
-                None => std::env::remove_var(k),
+                Some(s) => set_env(k, s),
+                None => remove_env(k),
             }
         }
         drop(self.0.take());

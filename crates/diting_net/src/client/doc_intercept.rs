@@ -11,11 +11,11 @@ use url::Url;
 
 use super::metadata::ResourceType;
 use super::observer::{
-    CallbackRegistry, InterceptResolution, InterceptedRequest, INTERCEPT_RESOLUTION_TIMEOUT_MS,
+    CallbackRegistry, INTERCEPT_RESOLUTION_TIMEOUT_MS, InterceptResolution, InterceptedRequest,
 };
 use super::{
-    fetch_file_url, fire_response_callbacks, map_body_read_error, record_redirect_hop_request,
-    validate_url, HttpClient, InFlightDecrement, NetError, Response,
+    HttpClient, InFlightDecrement, NetError, Response, fetch_file_url, fire_response_callbacks,
+    map_body_read_error, record_redirect_hop_request, validate_url,
 };
 use crate::RedirectHop;
 
@@ -203,10 +203,10 @@ impl HttpClient {
                             current_url =
                                 parse_intercept_url(&u, self.effective_allow_private_network())?;
                         }
-                        if let Some(m) = new_method {
-                            if let Ok(parsed) = m.parse() {
-                                method = parsed;
-                            }
+                        if let Some(m) = new_method
+                            && let Ok(parsed) = m.parse()
+                        {
+                            method = parsed;
                         }
                         if let Some(h) = new_headers {
                             override_headers = Some(h);
@@ -263,15 +263,15 @@ impl HttpClient {
                         &ua,
                     )
                     .await;
-                if let Some(auth) = auth_header.as_deref() {
-                    if let Ok(val) = diting_wire::header::HeaderValue::from_str(auth) {
-                        headers.insert(diting_wire::header::AUTHORIZATION, val);
-                    }
+                if let Some(auth) = auth_header.as_deref()
+                    && let Ok(val) = diting_wire::header::HeaderValue::from_str(auth)
+                {
+                    headers.insert(diting_wire::header::AUTHORIZATION, val);
                 }
-                if let Some(pauth) = proxy_auth_header.as_deref() {
-                    if let Ok(val) = diting_wire::header::HeaderValue::from_str(pauth) {
-                        headers.insert(diting_wire::header::PROXY_AUTHORIZATION, val);
-                    }
+                if let Some(pauth) = proxy_auth_header.as_deref()
+                    && let Ok(val) = diting_wire::header::HeaderValue::from_str(pauth)
+                {
+                    headers.insert(diting_wire::header::PROXY_AUTHORIZATION, val);
                 }
 
                 let wire_headers = crate::pipeline::snapshot_wire_headers(&headers);

@@ -103,22 +103,20 @@ webidl_cb!(pub(super) fn cb_popup_opener_ss_method(scope, args, mut rv) -> Optio
             let idx = args.get(0).int32_value(scope).unwrap_or(-1);
             let arr = map.as_array(scope);
             let entries = arr.length() / 2;
-            if idx >= 0 && (idx as u32) < entries {
-                if let Some(k) = arr.get_index(scope, (idx as u32) * 2) {
+            if idx >= 0 && (idx as u32) < entries
+                && let Some(k) = arr.get_index(scope, (idx as u32) * 2) {
                     rv.set(k);
                     return None;
                 }
-            }
             rv.set_null();
         }
         1 => {
             let ks = args.get(0).to_string(scope)?;
-            if map.has(scope, ks.into()).unwrap_or(false) {
-                if let Some(v) = map.get(scope, ks.into()) {
+            if map.has(scope, ks.into()).unwrap_or(false)
+                && let Some(v) = map.get(scope, ks.into()) {
                     rv.set(v);
                     return None;
                 }
-            }
             rv.set_null();
         }
         2 => {
@@ -201,11 +199,10 @@ webidl_cb!(pub(super) fn cb_install_popup_opener(scope, global, args) {
     let ss_map = v8::Map::new(scope);
     if let Some(entries) = as_arr(args.get(1)) {
         for i in 0..entries.length() {
-            if let Some(pair) = idx_arr(scope, entries, i) {
-                if let (Some(k), Some(v)) = (pair.get_index(scope, 0), pair.get_index(scope, 1)) {
+            if let Some(pair) = idx_arr(scope, entries, i)
+                && let (Some(k), Some(v)) = (pair.get_index(scope, 0), pair.get_index(scope, 1)) {
                     let _ = ss_map.set(scope, k, v);
                 }
-            }
         }
     }
 
@@ -334,14 +331,13 @@ webidl_cb!(pub(super) fn cb_seed_popup_session(scope, global, args) {
     if let Some(entries) = as_arr(args.get(1)) {
         v8::tc_scope!(let tc, scope);
         for i in 0..entries.length() {
-            if let Some(pair) = idx_arr(tc, entries, i) {
-                if let (Some(k), Some(v)) = (pair.get_index(tc, 0), pair.get_index(tc, 1)) {
+            if let Some(pair) = idx_arr(tc, entries, i)
+                && let (Some(k), Some(v)) = (pair.get_index(tc, 0), pair.get_index(tc, 1)) {
                     let cur = call_method(tc, ss, "getItem", &[k]);
                     if cur.is_none_or(|c| c.is_null()) {
                         let _ = call_method(tc, ss, "setItem", &[k, v]);
                     }
                 }
-            }
         }
         tc_reset_safe!(tc);
     }
@@ -373,24 +369,20 @@ webidl_cb!(pub(super) fn cb_seed_popup_expandos(scope, global, args) {
     if !opener_origin.is_empty()
         && current_location_origin(scope, global) == opener_origin
         && !doc_csp_has_opaque_sandbox(scope, global)
-    {
-        if let Some(entries) = as_arr(args.get(1)) {
+        && let Some(entries) = as_arr(args.get(1)) {
             v8::tc_scope!(let tc, scope);
             for i in 0..entries.length() {
-                if let Some(pair) = idx_arr(tc, entries, i) {
-                    if let (Some(k), Some(v_raw)) = (pair.get_index(tc, 0), pair.get_index(tc, 1)) {
-                        if let Some(vs) = v_raw.to_string(tc) {
+                if let Some(pair) = idx_arr(tc, entries, i)
+                    && let (Some(k), Some(v_raw)) = (pair.get_index(tc, 0), pair.get_index(tc, 1))
+                        && let Some(vs) = v_raw.to_string(tc) {
                             if let Some(val) = v8::json::parse(tc, vs) {
                                 let _ = global.set(tc, k, val);
                             }
                             tc_reset_safe!(tc);
                         }
-                    }
-                }
             }
             tc_reset_safe!(tc);
         }
-    }
     super::bootstrap::emit_cdp_raw_str(
         scope,
         global,

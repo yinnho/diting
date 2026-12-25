@@ -185,13 +185,19 @@ mod tests {
         // start rides the frontend slot, failure the security slot — with the
         // 0.76 alpha baked as the trailing byte.
         let light = &super::super::theme::LIGHT;
-        assert!(sigil("start", 0, 0, light)
-            .contains(&format!("stroke=\"{}c2\"", light.frontend.stroke)));
-        assert!(sigil("failure", 0, 0, light)
-            .contains(&format!("stroke=\"{}c2\"", light.security.stroke)));
+        assert!(
+            sigil("start", 0, 0, light)
+                .contains(&format!("stroke=\"{}c2\"", light.frontend.stroke))
+        );
+        assert!(
+            sigil("failure", 0, 0, light)
+                .contains(&format!("stroke=\"{}c2\"", light.security.stroke))
+        );
         // neutral itself rides external, which is the neutral slot here.
-        assert!(sigil("neutral", 0, 0, light)
-            .contains(&format!("stroke=\"{}c2\"", light.neutral.stroke)));
+        assert!(
+            sigil("neutral", 0, 0, light)
+                .contains(&format!("stroke=\"{}c2\"", light.neutral.stroke))
+        );
     }
 
     #[test]

@@ -42,7 +42,7 @@
 
 use proc_macro::TokenStream;
 use proc_macro2::{Ident, Literal};
-use quote::{quote, ToTokens};
+use quote::{ToTokens, quote};
 use syn::parse_macro_input;
 use syn::{FnArg, ItemFn, ReturnType, Type};
 
@@ -639,10 +639,10 @@ fn generic_path<'a>(ty: &'a Type, want: &str) -> Option<&'a syn::AngleBracketedG
     let Type::Path(p) = ty else { return None };
     if p.path.leading_colon.is_none() && p.path.segments.len() == 1 {
         let seg = &p.path.segments[0];
-        if seg.ident == want {
-            if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
-                return Some(ab);
-            }
+        if seg.ident == want
+            && let syn::PathArguments::AngleBracketed(ab) = &seg.arguments
+        {
+            return Some(ab);
         }
     }
     None
@@ -708,14 +708,12 @@ fn classify_return(
     };
     if ret_object {
         // Result<T, JsErrorBox> or plain T with #[object]
-        if let Some(ab) = generic_path(ty, "Result") {
-            if ab.args.len() == 2 {
-                if let syn::GenericArgument::Type(err) = &ab.args[1] {
-                    if js_error_box(err) {
-                        return Some(RetKind::ResultObject);
-                    }
-                }
-            }
+        if let Some(ab) = generic_path(ty, "Result")
+            && ab.args.len() == 2
+            && let syn::GenericArgument::Type(err) = &ab.args[1]
+            && js_error_box(err)
+        {
+            return Some(RetKind::ResultObject);
         }
         return Some(RetKind::Object);
     }
@@ -732,12 +730,11 @@ fn classify_return(
         if ret_string && is_ident(&p.path, "String") {
             return Some(RetKind::Str);
         }
-        if ret_buffer {
-            if let Some(ab) = generic_path(ty, "Vec") {
-                if is_u8_generic(&syn::PathArguments::AngleBracketed(ab.clone())) {
-                    return Some(RetKind::BufferVec);
-                }
-            }
+        if ret_buffer
+            && let Some(ab) = generic_path(ty, "Vec")
+            && is_u8_generic(&syn::PathArguments::AngleBracketed(ab.clone()))
+        {
+            return Some(RetKind::BufferVec);
         }
     }
     // Result<T, JsErrorBox> where T ∈ {String #[string], Vec<u8> #[buffer], bool}
@@ -756,12 +753,11 @@ fn classify_return(
     if ret_string && is_ident_type(ok, "String") {
         return Some(RetKind::ResultStr);
     }
-    if ret_buffer {
-        if let Some(vab) = generic_path(ok, "Vec") {
-            if is_u8_generic(&syn::PathArguments::AngleBracketed(vab.clone())) {
-                return Some(RetKind::ResultBuffer);
-            }
-        }
+    if ret_buffer
+        && let Some(vab) = generic_path(ok, "Vec")
+        && is_u8_generic(&syn::PathArguments::AngleBracketed(vab.clone()))
+    {
+        return Some(RetKind::ResultBuffer);
     }
     if !ret_string && !ret_buffer && is_ident_type(ok, "bool") {
         return Some(RetKind::ResultBool);

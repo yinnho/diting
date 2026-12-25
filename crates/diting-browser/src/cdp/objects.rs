@@ -131,18 +131,20 @@ pub(super) fn record_object_tracking(
         }
     }
     if let Some(fid) = child_frame {
-        if page.object_frames.len() >= MAX_OBJECT_FRAMES && !page.object_frames.contains_key(oid) {
-            if let Some(victim) = page.object_frames.keys().next().cloned() {
-                page.object_frames.remove(&victim);
-            }
+        if page.object_frames.len() >= MAX_OBJECT_FRAMES
+            && !page.object_frames.contains_key(oid)
+            && let Some(victim) = page.object_frames.keys().next().cloned()
+        {
+            page.object_frames.remove(&victim);
         }
         page.object_frames.insert(oid.to_string(), fid.to_string());
     }
     if let Some(wid) = world_id {
-        if page.object_worlds.len() >= MAX_OBJECT_FRAMES && !page.object_worlds.contains_key(oid) {
-            if let Some(victim) = page.object_worlds.keys().next().cloned() {
-                page.object_worlds.remove(&victim);
-            }
+        if page.object_worlds.len() >= MAX_OBJECT_FRAMES
+            && !page.object_worlds.contains_key(oid)
+            && let Some(victim) = page.object_worlds.keys().next().cloned()
+        {
+            page.object_worlds.remove(&victim);
         }
         page.object_worlds.insert(oid.to_string(), wid);
     }

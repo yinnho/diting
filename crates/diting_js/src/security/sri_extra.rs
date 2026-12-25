@@ -5,8 +5,8 @@
 
 use std::collections::HashMap;
 
-use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use url::Url;
@@ -928,20 +928,20 @@ pub fn evaluate_integrity_policies(
     let mut blocked = false;
     let mut enf_eps = Vec::new();
     let mut enf_violated = false;
-    if let Some(p) = parse_integrity_policy_header(enforce_hdr) {
-        if matches_dest(&p) {
-            blocked = true;
-            enf_violated = true;
-            enf_eps = p.endpoints;
-        }
+    if let Some(p) = parse_integrity_policy_header(enforce_hdr)
+        && matches_dest(&p)
+    {
+        blocked = true;
+        enf_violated = true;
+        enf_eps = p.endpoints;
     }
     let mut ro_eps = Vec::new();
     let mut ro_violated = false;
-    if let Some(p) = parse_integrity_policy_header(ro_hdr) {
-        if matches_dest(&p) {
-            ro_violated = true;
-            ro_eps = p.endpoints;
-        }
+    if let Some(p) = parse_integrity_policy_header(ro_hdr)
+        && matches_dest(&p)
+    {
+        ro_violated = true;
+        ro_eps = p.endpoints;
     }
     (blocked, enf_eps, ro_eps, enf_violated, ro_violated)
 }
@@ -1162,19 +1162,19 @@ impl super::CspPolicyList {
         };
         let mut out = Vec::new();
         for p in &self.policies {
-            if let Some((_, srcs)) = p.effective_named(chain) {
-                if !super::directive_allows_external(
+            if let Some((_, srcs)) = p.effective_named(chain)
+                && !super::directive_allows_external(
                     srcs, doc_url, target_url, None, None, None, ext_kind, false,
-                ) {
-                    out.push(super::CspViolation {
-                        effective_directive: eff_name.to_string(),
-                        violated_directive: eff_name.to_string(),
-                        original_policy: p.raw_policy.clone(),
-                        report_to: p.report_to.clone(),
-                        report_uris: p.report_uris.clone(),
-                        sample: String::new(),
-                    });
-                }
+                )
+            {
+                out.push(super::CspViolation {
+                    effective_directive: eff_name.to_string(),
+                    violated_directive: eff_name.to_string(),
+                    original_policy: p.raw_policy.clone(),
+                    report_to: p.report_to.clone(),
+                    report_uris: p.report_uris.clone(),
+                    sample: String::new(),
+                });
             }
         }
         out
@@ -1255,24 +1255,28 @@ mod tests {
             "signature=:SbCdPUyjc0IBJjFbVRWs81ucEUcFz87b37nQ63d6kDW+/JvDmET6O5cSdwlddePvlwemLdaWFuY6pQGO+hrkAg==:".into(),
         );
         let body = br#"{"hello": "world"}"#;
-        assert!(verify_http_message_signatures(
-            &h,
-            body,
-            200,
-            "http://localhost/r",
-            &format!("ed25519-{rfc_key}"),
-            true
-        )
-        .is_ok());
-        assert!(verify_http_message_signatures(
-            &h,
-            body,
-            200,
-            "http://localhost/r",
-            &format!("ed25519-{bad_key}"),
-            true
-        )
-        .is_err());
+        assert!(
+            verify_http_message_signatures(
+                &h,
+                body,
+                200,
+                "http://localhost/r",
+                &format!("ed25519-{rfc_key}"),
+                true
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_http_message_signatures(
+                &h,
+                body,
+                200,
+                "http://localhost/r",
+                &format!("ed25519-{bad_key}"),
+                true
+            )
+            .is_err()
+        );
 
         // Vector 2: header-component.window.js + unknown-parameter.window.js
         let mut h2 = HashMap::new();
@@ -1313,15 +1317,17 @@ mod tests {
             "signature".into(),
             "signature=:ZAU2N74PTDhp70CYIq1HL3gLUbqP7yk6uu4hVzXBnrgaNlErl02s3+P/rsqsMyJIUy2h6PaYM/6AqOszWTF+Cw==:".into(),
         );
-        assert!(verify_http_message_signatures(
-            &h3,
-            body,
-            200,
-            "http://localhost/subresource-integrity/signatures/query-resource.py?test=a",
-            &format!("ed25519-{rfc_key}"),
-            true
-        )
-        .is_ok());
+        assert!(
+            verify_http_message_signatures(
+                &h3,
+                body,
+                200,
+                "http://localhost/subresource-integrity/signatures/query-resource.py?test=a",
+                &format!("ed25519-{rfc_key}"),
+                true
+            )
+            .is_ok()
+        );
 
         // Vector 4: unknown parameter order preserved
         let mut h4 = HashMap::new();
@@ -1358,9 +1364,9 @@ mod tests {
         assert!(parse_integrity_policy_header("blocked-destinations=('script')").is_none());
         assert!(parse_integrity_policy_header("blocked-destinations=(script").is_none());
         assert!(parse_integrity_policy_header("blocked-destinations=(script,style)").is_none());
-        assert!(parse_integrity_policy_header(
-            "blocked-destinations=(script), sources=(telepathy)"
-        )
-        .is_none());
+        assert!(
+            parse_integrity_policy_header("blocked-destinations=(script), sources=(telepathy)")
+                .is_none()
+        );
     }
 }

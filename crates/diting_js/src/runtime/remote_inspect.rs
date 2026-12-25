@@ -7,7 +7,7 @@
 //! round-trips for metadata, and direct `dom_wrapper::dom_node_nid` reads
 //! instead of `v._nid` JS property lookups.
 
-use super::remote_object::{page_frames, stack_description, EVAL_SCRIPT_ORIGIN};
+use super::remote_object::{EVAL_SCRIPT_ORIGIN, page_frames, stack_description};
 use super::{EvalInput, EvalOutcome, ExceptionInfo, JsRuntime, RemoteObjectInfo};
 use v8::Local;
 
@@ -499,12 +499,11 @@ fn inspect_v8_function(
     v8::tc_scope!(let tc, scope);
     let mut cn = "Function".to_string();
     let mut desc = "function () { [native code] }".to_string();
-    if let Ok(obj) = Local::<v8::Object>::try_from(val) {
-        if let Some(ctor_name) = read_ctor_name_direct(tc, obj) {
-            if !ctor_name.is_empty() {
-                cn = ctor_name;
-            }
-        }
+    if let Ok(obj) = Local::<v8::Object>::try_from(val)
+        && let Some(ctor_name) = read_ctor_name_direct(tc, obj)
+        && !ctor_name.is_empty()
+    {
+        cn = ctor_name;
     }
     let global = tc.get_current_context().global(tc);
     let to_str = get_prop_obj(tc, global, "Function")
@@ -724,16 +723,14 @@ fn inspect_v8_object(
         st = Some("error".into());
         cn = if own.is_empty() { "Error".into() } else { own };
         desc = error_message_line(tc, obj, &cn);
-        if !is_dom_exc {
-            if let Some(s) = try_get_prop_str(tc, val, "stack") {
-                stack = s;
-            }
+        if !is_dom_exc && let Some(s) = try_get_prop_str(tc, val, "stack") {
+            stack = s;
         }
-    } else if cn == "Object" {
-        if let Some(named) = to_string_tag.filter(|s| !s.is_empty()) {
-            cn = named.clone();
-            desc = named;
-        }
+    } else if cn == "Object"
+        && let Some(named) = to_string_tag.filter(|s| !s.is_empty())
+    {
+        cn = named.clone();
+        desc = named;
     }
 
     if tc.has_caught() {
@@ -972,13 +969,13 @@ fn copy_by_value(
                         return Err(e);
                     }
                 };
-                if let Some(copied) = copied {
-                    if let Ok(idx) = k.to_rust_string_lossy(tc).parse::<usize>() {
-                        if idx >= arr_out.len() {
-                            arr_out.resize(idx + 1, serde_json::Value::Null);
-                        }
-                        arr_out[idx] = copied;
+                if let Some(copied) = copied
+                    && let Ok(idx) = k.to_rust_string_lossy(tc).parse::<usize>()
+                {
+                    if idx >= arr_out.len() {
+                        arr_out.resize(idx + 1, serde_json::Value::Null);
                     }
+                    arr_out[idx] = copied;
                 }
             }
         }
@@ -1039,20 +1036,20 @@ pub(super) fn v8_local_to_json(
         return serde_json::Value::String(local.to_rust_string_lossy(scope));
     }
     let global = scope.get_current_context().global(scope);
-    if let Some(json_obj) = get_prop_obj(scope, global, "JSON") {
-        if let Some(stringify_fn) = get_prop_fn(scope, json_obj, "stringify") {
-            v8::tc_scope!(let tc, scope);
-            if let Some(result) = stringify_fn.call(tc, json_obj.into(), &[local]) {
-                if !tc.has_caught() {
-                    let json_str = result.to_rust_string_lossy(tc);
-                    if let Ok(val) = serde_json::from_str(&json_str) {
-                        return val;
-                    }
-                }
+    if let Some(json_obj) = get_prop_obj(scope, global, "JSON")
+        && let Some(stringify_fn) = get_prop_fn(scope, json_obj, "stringify")
+    {
+        v8::tc_scope!(let tc, scope);
+        if let Some(result) = stringify_fn.call(tc, json_obj.into(), &[local])
+            && !tc.has_caught()
+        {
+            let json_str = result.to_rust_string_lossy(tc);
+            if let Ok(val) = serde_json::from_str(&json_str) {
+                return val;
             }
-            if tc.has_caught() {
-                tc.reset();
-            }
+        }
+        if tc.has_caught() {
+            tc.reset();
         }
     }
     serde_json::Value::String(local.to_rust_string_lossy(scope))

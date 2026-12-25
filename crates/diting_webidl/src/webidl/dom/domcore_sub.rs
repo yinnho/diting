@@ -131,8 +131,7 @@ webidl_cb!(fn cb_frag_clone_node(scope, args, mut rv) -> Option<()> {
         let nid_i = a1.int32_value(scope).unwrap_or(-1);
         if let Some(cn_nid) =
             crate::dom_core::with_dom_core_and_tree(scope, |c, dom| c.clone_node(dom, nid_i, deep))
-        {
-            if cn_nid >= 0 {
+            && cn_nid >= 0 {
                 let c = wrap_nid_fast(scope, global, cn_nid);
                 if deep && c.boolean_value(scope) {
                     let bf = v8::Boolean::new(scope, false);
@@ -142,13 +141,12 @@ webidl_cb!(fn cb_frag_clone_node(scope, args, mut rv) -> Option<()> {
                 rv.set(c);
                 return None;
             }
-        }
     }
     let doc = get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
     let frag = call_method(scope, doc, "createDocumentFragment", &[])
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
-    if deep {
-        if let Some(kids) =
+    if deep
+        && let Some(kids) =
             get_prop(scope, this, "childNodes").and_then(|v| Local::<v8::Object>::try_from(v).ok())
         {
             let len = get_prop(scope, kids, "length")
@@ -159,16 +157,13 @@ webidl_cb!(fn cb_frag_clone_node(scope, args, mut rv) -> Option<()> {
                 if let Some(ko) = kids
                     .get_index(scope, i)
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    if let Some(cl) = call_method(scope, ko, "cloneNode", &[bt.into()])
+                    && let Some(cl) = call_method(scope, ko, "cloneNode", &[bt.into()])
                         .filter(|v| v.boolean_value(scope))
                     {
                         let _ = call_method(scope, frag, "appendChild", &[cl]);
                     }
-                }
             }
         }
-    }
     rv.set(frag.into());
 });
 
@@ -628,14 +623,11 @@ webidl_cb!(fn cb_sr_onslotchange_get(scope, args, mut rv) {
     let key: Local<Name> = v8_str(scope, "onslotchange").into();
     if let Some(st) =
         get_prop(scope, this, "__onHandlers").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if st.has_own_property(scope, key).unwrap_or(false) {
-            if let Some(v) = st.get(scope, key.into()) {
+        && st.has_own_property(scope, key).unwrap_or(false)
+            && let Some(v) = st.get(scope, key.into()) {
                 rv.set(v);
                 return;
             }
-        }
-    }
     rv.set_null();
 });
 
@@ -690,8 +682,8 @@ webidl_cb!(fn cb_sr_from_point(scope, args, mut rv) {
     let recv = get_prop(scope, global, "document")
         .filter(|v| v.boolean_value(scope))
         .unwrap_or_else(|| args.this().into());
-    if let Some((_, dp)) = svg_proto(scope, global, "Document") {
-        if let Some(f) =
+    if let Some((_, dp)) = svg_proto(scope, global, "Document")
+        && let Some(f) =
             get_prop(scope, dp, mname).and_then(|v| Local::<v8::Function>::try_from(v).ok())
         {
             let mut argv = Vec::with_capacity(args.length() as usize);
@@ -700,7 +692,6 @@ webidl_cb!(fn cb_sr_from_point(scope, args, mut rv) {
             }
             rv_opt(&mut rv, f.call(scope, recv, &argv));
         }
-    }
 });
 
 // ---------- Top-level `install_domcore` -------------------------------------
@@ -746,12 +737,11 @@ pub fn install_domcore(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::O
     );
     for prop in ["children", "firstElementChild", "lastElementChild"] {
         let pk: Local<Name> = v8_str(scope, prop).into();
-        if let Some(d_v) = ep.get_own_property_descriptor(scope, pk) {
-            if let Some(obj_c) = get_prop(scope, global, "Object")
+        if let Some(d_v) = ep.get_own_property_descriptor(scope, pk)
+            && let Some(obj_c) = get_prop(scope, global, "Object")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                let _ = call_method(scope, obj_c, "defineProperty", &[fp.into(), pk.into(), d_v]);
-            }
+        {
+            let _ = call_method(scope, obj_c, "defineProperty", &[fp.into(), pk.into(), d_v]);
         }
     }
     let frag_tag = v8::Integer::new(scope, 2);

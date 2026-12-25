@@ -9,14 +9,14 @@ use std::io::Read;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use diting_runtime::state::OpState;
 use url::Url;
 
 use super::super::cors::{cors_response_allows, request_origin};
 use super::super::fetch_types::{FetchOpResponse, FetchSettlement};
-use super::super::state::{fetch_body_byte_limit, DocumentPreloadOutcome, DocumentScriptPreload};
-use super::{push_fetch_settlement, record_fetch_network_event, FetchCredentials};
+use super::super::state::{DocumentPreloadOutcome, DocumentScriptPreload, fetch_body_byte_limit};
+use super::{FetchCredentials, push_fetch_settlement, record_fetch_network_event};
 
 const MAX_CONTENT_ENCODING_LAYERS: usize = 4;
 
@@ -430,16 +430,16 @@ pub(super) async fn serve_document_script_preload(
             return Some(out);
         }
     }
-    if mode == "no-cors" && is_cross_origin {
-        if let Err(corp_err) =
+    if mode == "no-cors"
+        && is_cross_origin
+        && let Err(corp_err) =
             crate::security::check_corp_headers(&resp_headers, expected_origin, &resp.url)
-        {
-            let out = FetchOpResponse::blocked_with_chain(url, corp_err, redirect_chain);
-            if !settle_key.is_empty() {
-                push_fetch_settlement(state, settle_key, FetchSettlement::ok(out.clone()));
-            }
-            return Some(out);
+    {
+        let out = FetchOpResponse::blocked_with_chain(url, corp_err, redirect_chain);
+        if !settle_key.is_empty() {
+            push_fetch_settlement(state, settle_key, FetchSettlement::ok(out.clone()));
         }
+        return Some(out);
     }
 
     let ct = resp_headers.get("content-type").map(String::as_str);
@@ -467,16 +467,16 @@ pub(super) async fn serve_document_script_preload(
         post_data: None,
     };
     let _ = record_fetch_network_event(&state.borrow(), &ev);
-    if let Some(cbs) = callbacks.as_ref() {
-        if cbs.has_response_callbacks().await {
-            let info = diting_net::RequestInfo {
-                url: resp.url.clone(),
-                method: method.to_string(),
-                headers: resp_headers.clone(),
-                resource_type: diting_net::ResourceType::Fetch,
-            };
-            cbs.fire_response(&info, &resp).await;
-        }
+    if let Some(cbs) = callbacks.as_ref()
+        && cbs.has_response_callbacks().await
+    {
+        let info = diting_net::RequestInfo {
+            url: resp.url.clone(),
+            method: method.to_string(),
+            headers: resp_headers.clone(),
+            resource_type: diting_net::ResourceType::Fetch,
+        };
+        cbs.fire_response(&info, &resp).await;
     }
 
     let mut tao_passed = true;
@@ -696,18 +696,13 @@ pub(crate) async fn populate_browser_hop_headers(
     }
     if !header_present(hop_headers, "referer")
         && (!document_url.is_empty() || referrer_init != "about:client")
+        && let Ok(target) = Url::parse(current_url)
     {
-        if let Ok(target) = Url::parse(current_url) {
-            let doc = Url::parse(document_url).unwrap_or_else(|_| target.clone());
-            let ref_val = super::super::referrer::fetch_referer(
-                referrer_policy,
-                referrer_init,
-                &doc,
-                &target,
-            );
-            if !ref_val.is_empty() {
-                hop_headers.insert("referer".into(), ref_val);
-            }
+        let doc = Url::parse(document_url).unwrap_or_else(|_| target.clone());
+        let ref_val =
+            super::super::referrer::fetch_referer(referrer_policy, referrer_init, &doc, &target);
+        if !ref_val.is_empty() {
+            hop_headers.insert("referer".into(), ref_val);
         }
     }
     if !header_present(hop_headers, "accept-encoding") {

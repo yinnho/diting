@@ -25,21 +25,21 @@ mod state;
 mod tests;
 pub(crate) mod webmcp_bridge;
 
-#[cfg(any(test, not(all(feature = "screenshot", feature = "authoring"))))]
-pub use commands::parse_pdf_page_ranges;
 #[cfg(test)]
 pub use commands::MAX_PAGE_RANGE_SEGMENTS;
+#[cfg(any(test, not(all(feature = "screenshot", feature = "authoring"))))]
+pub use commands::parse_pdf_page_ranges;
 pub use commands::{
     CallOnRequest, CdpCookieOp, DragWaypoint, EmulateOp, HandleParts, InspectorHandle, PageOp,
     PrintToPdfError, SameDocumentKind, ScrollDirection, SessionCommand, SessionEvent,
 };
 pub(crate) use interact::{mouse_button_code, mouse_button_mask};
+pub use manager::{SESSIONS, SessionManager};
 pub(crate) use manager::{
     clone_session_unlocked, close_session_and_wait, evict_dormant_for_account_best_effort,
     pause_eval, run_session_actor_task, send_command, send_command_readonly, send_screenshot,
     to_cdp_cookie, wait_cooperative,
 };
-pub use manager::{SessionManager, SESSIONS};
 pub use record::replay_bash;
 pub(crate) use state::NavFrameShared;
 pub use state::{ConsoleFilter, SessionError};

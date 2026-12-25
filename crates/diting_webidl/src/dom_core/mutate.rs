@@ -206,10 +206,11 @@ fn set_attribute_impl(
         // name and emits removal deltas for replaced/cleared names.
         core.named_reg.borrow_mut().ensure_primed(dom);
     }
-    if let Some(h) = host {
-        if h.has_layout_observers() && is_null_ns {
-            h.invalidate_attr_layout(nid, name, Some(value), ns_opt);
-        }
+    if let Some(h) = host
+        && h.has_layout_observers()
+        && is_null_ns
+    {
+        h.invalidate_attr_layout(nid, name, Some(value), ns_opt);
     }
     let mut out = DomAttrWrite::default();
     let has_mo = core.has_mo.get();
@@ -334,10 +335,11 @@ pub(crate) fn remove_attribute(
         // removed name in its delta.
         core.named_reg.borrow_mut().ensure_primed(dom);
     }
-    if let Some(h) = host {
-        if h.has_layout_observers() && is_null_ns {
-            h.invalidate_attr_layout(nid, name, None, has_ns.then_some(ns));
-        }
+    if let Some(h) = host
+        && h.has_layout_observers()
+        && is_null_ns
+    {
+        h.invalidate_attr_layout(nid, name, None, has_ns.then_some(ns));
     }
     let old = dom.get_node(node_id).and_then(|n| {
         if has_ns {
@@ -443,21 +445,21 @@ pub(crate) fn set_text_content(
 ) -> bool {
     core.bump_mutation_epoch();
     let node_id = NodeId::new(nid.max(0) as u32);
-    if let Some(h) = host {
-        if h.has_layout_observers() {
-            let connected = dom.is_connected(node_id);
-            if !connected {
-                h.invalidate_layout(false);
-            } else {
-                let same = dom
-                    .with_node(node_id, |n| match &n.data {
-                        NodeData::Text { contents } => contents == text,
-                        _ => false,
-                    })
-                    .unwrap_or(false);
-                if !same {
-                    h.invalidate_layout(true);
-                }
+    if let Some(h) = host
+        && h.has_layout_observers()
+    {
+        let connected = dom.is_connected(node_id);
+        if !connected {
+            h.invalidate_layout(false);
+        } else {
+            let same = dom
+                .with_node(node_id, |n| match &n.data {
+                    NodeData::Text { contents } => contents == text,
+                    _ => false,
+                })
+                .unwrap_or(false);
+            if !same {
+                h.invalidate_layout(true);
             }
         }
     }
@@ -523,10 +525,10 @@ pub(crate) fn set_element_text_fast_checked(
     if had_children || !text.is_empty() {
         invalidate_style_elem_cssom(core, dom, host, id);
     }
-    if let Some(h) = host {
-        if h.has_layout_observers() {
-            h.invalidate_layout(connected);
-        }
+    if let Some(h) = host
+        && h.has_layout_observers()
+    {
+        h.invalidate_layout(connected);
     }
     core.bump_mutation_epoch();
     true
@@ -1050,10 +1052,10 @@ pub(crate) fn scan_append(
     core.bump_mutation_epoch();
     let parent_id = NodeId::new(parent.max(0) as u32);
     let child_id = NodeId::new(child.max(0) as u32);
-    if let Some(h) = host {
-        if h.has_layout_observers() {
-            h.invalidate_layout(dom.is_connected(parent_id) || dom.is_connected(child_id));
-        }
+    if let Some(h) = host
+        && h.has_layout_observers()
+    {
+        h.invalidate_layout(dom.is_connected(parent_id) || dom.is_connected(child_id));
     }
     let has_shadow_roots = dom.read_view().has_shadow_roots();
     let (moved_conn, parent_conn) = if has_shadow_roots {
@@ -1156,10 +1158,10 @@ pub(crate) fn scan_insert_before(
     core.bump_mutation_epoch();
     let new_id = NodeId::new(new_node.max(0) as u32);
     let ref_id = NodeId::new(ref_node.max(0) as u32);
-    if let Some(h) = host {
-        if h.has_layout_observers() {
-            h.invalidate_layout(dom.is_connected(ref_id) || dom.is_connected(new_id));
-        }
+    if let Some(h) = host
+        && h.has_layout_observers()
+    {
+        h.invalidate_layout(dom.is_connected(ref_id) || dom.is_connected(new_id));
     }
     let moved_conn = shadow_conn(dom, new_id);
     let parent = dom
@@ -1234,10 +1236,10 @@ pub(crate) fn scan_remove(
             return None;
         }
     }
-    if let Some(h) = host {
-        if h.has_layout_observers() {
-            h.invalidate_layout(dom.is_connected(child_id));
-        }
+    if let Some(h) = host
+        && h.has_layout_observers()
+    {
+        h.invalidate_layout(dom.is_connected(child_id));
     }
     let watching = core.has_mo.get();
     let (rm_parent, rm_prev, rm_next) = if watching {
@@ -1440,10 +1442,10 @@ pub(crate) fn append_fragment_bulk(
         (parent_conn, kids, promote_nids, has_named)
     };
 
-    if let Some(h) = host {
-        if h.has_layout_observers() {
-            h.invalidate_layout(parent_conn);
-        }
+    if let Some(h) = host
+        && h.has_layout_observers()
+    {
+        h.invalidate_layout(parent_conn);
     }
     if parent_conn && has_named {
         // Prime BEFORE splicing so newly appended fragment elements are not
@@ -1488,10 +1490,10 @@ pub(crate) fn append_child_detached_fast(
     if !dom.append_child_detached_fast(parent_id, child_id, allow_reparent) {
         return false;
     }
-    if let Some(h) = host {
-        if h.has_layout_observers() {
-            h.invalidate_layout(false);
-        }
+    if let Some(h) = host
+        && h.has_layout_observers()
+    {
+        h.invalidate_layout(false);
     }
     core.bump_mutation_epoch();
     true

@@ -9,7 +9,7 @@ use v8::{self, Local};
 
 use crate::webidl::core::convert::{throw_dom_exception, throw_type_error};
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 use crate::webidl::window::tail_dom_canvas::proto_of;
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -27,16 +27,13 @@ use crate::webidl::core::v8_util::{
 // ============================================================================
 
 webidl_cb!(fn cb_custom_prop_initial(scope, global, args, mut rv) {
-    if let Some(map) = priv_get_map(scope, global, b"diting:css_reg_map") {
-        if let Some(entry_v) = map.get(scope, args.get(0)) {
-            if let Some(entry) = as_obj(entry_v) {
-                if let Some(init) = get_prop(scope, entry, "initial") {
+    if let Some(map) = priv_get_map(scope, global, b"diting:css_reg_map")
+        && let Some(entry_v) = map.get(scope, args.get(0))
+            && let Some(entry) = as_obj(entry_v)
+                && let Some(init) = get_prop(scope, entry, "initial") {
                     rv.set(init);
                     return;
                 }
-            }
-        }
-    }
     rv.set_undefined();
 });
 
@@ -137,8 +134,8 @@ webidl_cb!(fn cb_css_register_property(scope, global, args) -> Option<()> {
     set_prop(scope, entry, "initial", ini_js.into());
     let _ = map.set(scope, name_js.into(), entry.into());
 
-    if let Some(ops_v) = get_prop(scope, global, "_OPS") {
-        if let Some(ops) = as_obj(ops_v) {
+    if let Some(ops_v) = get_prop(scope, global, "_OPS")
+        && let Some(ops) = as_obj(ops_v) {
             let _ = call_method(
                 scope,
                 ops,
@@ -146,7 +143,6 @@ webidl_cb!(fn cb_css_register_property(scope, global, args) -> Option<()> {
                 &[name_js.into(), syn_js.into(), inh_js.into(), ini_js.into()],
             );
         }
-    }
     let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
         st.has_waapi_or_reg_props.set(true);
     });
@@ -166,15 +162,13 @@ pub fn install_css_register(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     ) {
         set_prop(scope, global, "__customPropInitial", f.into());
     }
-    if let Some(css_v) = get_prop(scope, global, "CSS") {
-        if let Some(css_obj) = as_obj(css_v) {
-            if let Some(f) =
-                make_native_fn(scope, cb_css_register_property, "registerProperty", 1, None)
-            {
-                set_prop(scope, css_obj, "registerProperty", f.into());
-                mark_native(scope, global, f.into());
-            }
-        }
+    if let Some(css_v) = get_prop(scope, global, "CSS")
+        && let Some(css_obj) = as_obj(css_v)
+        && let Some(f) =
+            make_native_fn(scope, cb_css_register_property, "registerProperty", 1, None)
+    {
+        set_prop(scope, css_obj, "registerProperty", f.into());
+        mark_native(scope, global, f.into());
     }
 }
 
@@ -205,15 +199,15 @@ fn make_rect<'s>(
     w: f64,
     h: f64,
 ) -> Local<'s, v8::Value> {
-    if let Some(dc_v) = get_prop(scope, global, "DOMRect") {
-        if let Some(dc) = as_fn(dc_v) {
-            let xv = v8::Number::new(scope, x);
-            let yv = v8::Number::new(scope, y);
-            let wv = v8::Number::new(scope, w);
-            let hv = v8::Number::new(scope, h);
-            if let Some(r) = dc.new_instance(scope, &[xv.into(), yv.into(), wv.into(), hv.into()]) {
-                return r.into();
-            }
+    if let Some(dc_v) = get_prop(scope, global, "DOMRect")
+        && let Some(dc) = as_fn(dc_v)
+    {
+        let xv = v8::Number::new(scope, x);
+        let yv = v8::Number::new(scope, y);
+        let wv = v8::Number::new(scope, w);
+        let hv = v8::Number::new(scope, h);
+        if let Some(r) = dc.new_instance(scope, &[xv.into(), yv.into(), wv.into(), hv.into()]) {
+            return r.into();
         }
     }
     let o = v8::Object::new(scope);
@@ -309,17 +303,17 @@ fn try_multicol_client_rects<'s>(
             call_global(scope, global, "getComputedStyle", &[p.into()]).and_then(as_obj)
         {
             let cc_s = prop_to_str(scope, cs, "columnCount").unwrap_or_default();
-            if let Ok(cols) = cc_s.trim().parse::<usize>() {
-                if cols >= 2 {
-                    let gap =
-                        parse_css_px_opt(&prop_to_str(scope, cs, "columnGap").unwrap_or_default())
-                            .unwrap_or(16.0)
-                            .max(0.0);
-                    let wm = prop_to_str(scope, cs, "writingMode").unwrap_or_default();
-                    let vertical = wm.starts_with("vertical") || wm.starts_with("sideways");
-                    mc = Some((p, cols.min(64), gap, vertical));
-                    break;
-                }
+            if let Ok(cols) = cc_s.trim().parse::<usize>()
+                && cols >= 2
+            {
+                let gap =
+                    parse_css_px_opt(&prop_to_str(scope, cs, "columnGap").unwrap_or_default())
+                        .unwrap_or(16.0)
+                        .max(0.0);
+                let wm = prop_to_str(scope, cs, "writingMode").unwrap_or_default();
+                let vertical = wm.starts_with("vertical") || wm.starts_with("sideways");
+                mc = Some((p, cols.min(64), gap, vertical));
+                break;
             }
         }
         cur = prop_obj(scope, p, "parentElement");
@@ -422,33 +416,30 @@ webidl_cb!(fn cb_el_get_client_rects(scope, global, args, mut rv) {
             if nt != 1 {
                 break;
             }
-            if let Some(cs_v) = call_global(scope, global, "getComputedStyle", &[p.into()]) {
-                if let Some(cs) = as_obj(cs_v) {
+            if let Some(cs_v) = call_global(scope, global, "getComputedStyle", &[p.into()])
+                && let Some(cs) = as_obj(cs_v) {
                     let disp = prop_to_str(scope, cs, "display").unwrap_or_default();
                     if disp == "none" || (steps == 1 && disp == "contents") {
                         rv.set(make_rect_list(scope, global, &[]));
                         return;
                     }
                 }
-            }
             cur = prop_obj(scope, p, "parentElement").filter(|next| !next.strict_equals(p.into()));
         }
-        if let Some(nid_i) = crate::dom_wrapper::dom_node_nid(scope, this) {
-            if let Some(lines) = ask_rects(scope, false, nid_i, 0, u32::MAX) {
-                if !lines.is_empty() {
+        if let Some(nid_i) = crate::dom_wrapper::dom_node_nid(scope, this)
+            && let Some(lines) = ask_rects(scope, false, nid_i, 0, u32::MAX)
+                && !lines.is_empty() {
                     let fixed =
                         crate::webidl::dom::domcore_elem_box::is_node_viewport_fixed(scope, global, nid_i);
                     let rs = to_client_rects(scope, global, &lines, fixed);
                     rv.set(make_rect_list(scope, global, &rs));
                     return;
                 }
-            }
-        }
-        if let Some(orig) = orig_fn {
-            if let Some(res) = orig.call(scope, this.into(), &[]) {
-                if let Some(res_obj) = as_obj(res) {
-                    if prop_u32(scope, res_obj, "length").unwrap_or(0) == 1 {
-                        if let Some(r0) = res_obj.get_index(scope, 0).and_then(as_obj) {
+        if let Some(orig) = orig_fn
+            && let Some(res) = orig.call(scope, this.into(), &[]) {
+                if let Some(res_obj) = as_obj(res)
+                    && prop_u32(scope, res_obj, "length").unwrap_or(0) == 1
+                        && let Some(r0) = res_obj.get_index(scope, 0).and_then(as_obj) {
                             let base = [
                                 prop_f64(scope, r0, "left").unwrap_or(0.0),
                                 prop_f64(scope, r0, "top").unwrap_or(0.0),
@@ -460,12 +451,9 @@ webidl_cb!(fn cb_el_get_client_rects(scope, global, args, mut rv) {
                                 return;
                             }
                         }
-                    }
-                }
                 rv.set(make_rect_list_from_val(scope, global, res));
                 return;
             }
-        }
         rv.set(make_rect_list(scope, global, &[]));
         return;
     }
@@ -602,14 +590,12 @@ fn walk_range_rects_depth<'s>(
         if collapsed && !is_sc {
             return;
         }
-        if let Some(nid_i) = crate::dom_wrapper::dom_node_nid(scope, n) {
-            if let Some(rects) = ask_rects(scope, true, nid_i, from.max(0) as u32, to.max(0) as u32)
-            {
-                let fixed = crate::webidl::dom::domcore_elem_box::is_node_viewport_fixed(
-                    scope, global, nid_i,
-                );
-                out.extend(to_client_rects(scope, global, &rects, fixed));
-            }
+        if let Some(nid_i) = crate::dom_wrapper::dom_node_nid(scope, n)
+            && let Some(rects) = ask_rects(scope, true, nid_i, from.max(0) as u32, to.max(0) as u32)
+        {
+            let fixed =
+                crate::webidl::dom::domcore_elem_box::is_node_viewport_fixed(scope, global, nid_i);
+            out.extend(to_client_rects(scope, global, &rects, fixed));
         }
         return;
     }
@@ -618,46 +604,44 @@ fn walk_range_rects_depth<'s>(
         && !ancestor_emitted_box
         && !n.strict_equals(root)
         && rng_node_contained(scope, global, n, sc, so, ec, eo)
+        && let Some(rs_v) = call_method(scope, n, "getClientRects", &[])
+        && let Some(rs) = as_obj(rs_v)
     {
-        if let Some(rs_v) = call_method(scope, n, "getClientRects", &[]) {
-            if let Some(rs) = as_obj(rs_v) {
-                let len = prop_u32(scope, rs, "length").unwrap_or(0).min(65_536);
-                if len > 0 {
-                    child_ancestor_emitted = true;
-                }
-                for i in 0..len {
-                    if let Some(r) = rs.get_index(scope, i) {
-                        out.push(r);
-                    }
-                }
+        let len = prop_u32(scope, rs, "length").unwrap_or(0).min(65_536);
+        if len > 0 {
+            child_ancestor_emitted = true;
+        }
+        for i in 0..len {
+            if let Some(r) = rs.get_index(scope, i) {
+                out.push(r);
             }
         }
     }
-    if let Some(cn_v) = get_prop(scope, n, "childNodes") {
-        if let Some(cn) = as_obj(cn_v) {
-            let len = prop_u32(scope, cn, "length").unwrap_or(0).min(100_000);
-            for i in 0..len {
-                if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
-                    break;
-                }
-                if let Some(c_v) = cn.get_index(scope, i) {
-                    if let Some(c) = as_obj(c_v) {
-                        walk_range_rects_depth(
-                            scope,
-                            global,
-                            c,
-                            root,
-                            sc,
-                            so,
-                            ec,
-                            eo,
-                            collapsed,
-                            child_ancestor_emitted,
-                            out,
-                            depth + 1,
-                        );
-                    }
-                }
+    if let Some(cn_v) = get_prop(scope, n, "childNodes")
+        && let Some(cn) = as_obj(cn_v)
+    {
+        let len = prop_u32(scope, cn, "length").unwrap_or(0).min(100_000);
+        for i in 0..len {
+            if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
+                break;
+            }
+            if let Some(c_v) = cn.get_index(scope, i)
+                && let Some(c) = as_obj(c_v)
+            {
+                walk_range_rects_depth(
+                    scope,
+                    global,
+                    c,
+                    root,
+                    sc,
+                    so,
+                    ec,
+                    eo,
+                    collapsed,
+                    child_ancestor_emitted,
+                    out,
+                    depth + 1,
+                );
             }
         }
     }
@@ -688,27 +672,27 @@ fn collect_range_rects<'s>(
     };
     let collapsed = prop_bool(scope, range, "collapsed");
     if collapsed {
-        if let Some(sc_obj) = as_obj(sc) {
-            if prop_i32(scope, sc_obj, "nodeType") == Some(3) {
-                walk_range_rects(
-                    scope, global, sc_obj, root_v, sc, so, ec, eo, true, &mut out,
-                );
-            }
+        if let Some(sc_obj) = as_obj(sc)
+            && prop_i32(scope, sc_obj, "nodeType") == Some(3)
+        {
+            walk_range_rects(
+                scope, global, sc_obj, root_v, sc, so, ec, eo, true, &mut out,
+            );
         }
         return out;
     }
     let root_nt = prop_i32(scope, root, "nodeType").unwrap_or(0);
     if root_nt == 3 {
         walk_range_rects(scope, global, root, root_v, sc, so, ec, eo, false, &mut out);
-    } else if let Some(cn_v) = get_prop(scope, root, "childNodes") {
-        if let Some(cn) = as_obj(cn_v) {
-            let len = prop_u32(scope, cn, "length").unwrap_or(0);
-            for i in 0..len {
-                if let Some(c_v) = cn.get_index(scope, i) {
-                    if let Some(c) = as_obj(c_v) {
-                        walk_range_rects(scope, global, c, root_v, sc, so, ec, eo, false, &mut out);
-                    }
-                }
+    } else if let Some(cn_v) = get_prop(scope, root, "childNodes")
+        && let Some(cn) = as_obj(cn_v)
+    {
+        let len = prop_u32(scope, cn, "length").unwrap_or(0);
+        for i in 0..len {
+            if let Some(c_v) = cn.get_index(scope, i)
+                && let Some(c) = as_obj(c_v)
+            {
+                walk_range_rects(scope, global, c, root_v, sc, so, ec, eo, false, &mut out);
             }
         }
     }

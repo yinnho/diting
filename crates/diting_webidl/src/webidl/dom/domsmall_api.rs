@@ -125,12 +125,11 @@ match tag {
                 rv.set_null();
                 return;
             };
-            if let Some((_, ty)) = attrs.iter().find(|(k, _)| k == "type") {
-                if !ty.is_empty() && !ty.eq_ignore_ascii_case("text/css") {
+            if let Some((_, ty)) = attrs.iter().find(|(k, _)| k == "type")
+                && !ty.is_empty() && !ty.eq_ignore_ascii_case("text/css") {
                     rv.set_null();
                     return;
                 }
-            }
             if let Some(existing) = prop_obj(scope, this, "_sheetObj") {
                 rv.set(existing.into());
                 return;
@@ -219,11 +218,11 @@ webidl_cb!(fn cb_small_event_ctor(scope, args, mut rv) -> Option<()> {
     let global = scope.get_current_context().global(scope);
     let type_v: Local<v8::Value> = v8::String::new(scope, &type_s).unwrap().into();
     let ev = if init.is_null_or_undefined() {
-        let e = reflect_construct(scope, global, "Event", &[type_v], args.new_target())?;
-        e
+
+        reflect_construct(scope, global, "Event", &[type_v], args.new_target())?
     } else {
-        let e = reflect_construct(scope, global, "Event", &[type_v, init], args.new_target())?;
-        e
+
+        reflect_construct(scope, global, "Event", &[type_v, init], args.new_target())?
     };
     let o = as_obj(init);
     let slot = v8::Object::new(scope);
@@ -405,8 +404,8 @@ webidl_cb!(fn cb_msg_init(scope, args) -> Option<()> {
         let fk = istr(scope, b"from");
         let ac = global.get(scope, ak.into()).and_then(as_obj)?;
         let ff = ac.get(scope, fk.into()).and_then(as_fn)?;
-        let p = ff.call(scope, ac.into(), &[a7])?;
-        p
+
+        ff.call(scope, ac.into(), &[a7])?
     };
     set_istr(scope, s, b"ports", ports);
 });
@@ -604,8 +603,8 @@ webidl_cb!(fn cb_dt_types_get(scope, args, mut rv) -> Option<()> {
         rv.set(fresh_v);
         return None;
     };
-    if let Some(prev) = priv_get(scope, this, PRIV_DT_TYPES_CACHE).and_then(as_arr) {
-        if prev.length() == fresh.length() {
+    if let Some(prev) = priv_get(scope, this, PRIV_DT_TYPES_CACHE).and_then(as_arr)
+        && prev.length() == fresh.length() {
             let mut same = true;
             for i in 0..fresh.length() {
                 let a = prev.get_index(scope, i);
@@ -620,7 +619,6 @@ webidl_cb!(fn cb_dt_types_get(scope, args, mut rv) -> Option<()> {
                 return None;
             }
         }
-    }
     let global = scope.get_current_context().global(scope);
     let ok = istr(scope, b"Object");
     let fk = istr(scope, b"freeze");
@@ -926,13 +924,13 @@ pub fn install_domsmall_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
         define_method_on(scope, dt, "getData", 1, cb_dt_get_data, None);
         define_method_on(scope, dt, "setData", 2, cb_dt_set_data, None);
         let gk = istr(scope, b"get");
-        if let Some(d) = get_own_desc(scope, &h, dt, "types") {
-            if let Some(legacy_g) = d.get(scope, gk.into()).and_then(as_fn) {
-                let tslot = alloc_patch_slot(scope, global, legacy_g.into());
-                let g = make_native_fn(scope, cb_dt_types_get, "get types", 0, Some(tslot));
-                let k: Local<Name> = istr(scope, b"types").into();
-                define_accessor(scope, &h, dt, k, g, None, true, true);
-            }
+        if let Some(d) = get_own_desc(scope, &h, dt, "types")
+            && let Some(legacy_g) = d.get(scope, gk.into()).and_then(as_fn)
+        {
+            let tslot = alloc_patch_slot(scope, global, legacy_g.into());
+            let g = make_native_fn(scope, cb_dt_types_get, "get types", 0, Some(tslot));
+            let k: Local<Name> = istr(scope, b"types").into();
+            define_accessor(scope, &h, dt, k, g, None, true, true);
         }
         reseat_proto(
             scope,

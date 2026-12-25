@@ -14,8 +14,8 @@ use v8::{self, IsolateHandle};
 mod diag;
 pub(super) use diag::watchdog_terminate;
 use diag::{
-    dump_spin_stack, stack_dump_enabled, stack_dump_now_ms, LAST_STACK_SAMPLE_REQ_MS,
-    STACK_DUMP_SAMPLE_TAG,
+    LAST_STACK_SAMPLE_REQ_MS, STACK_DUMP_SAMPLE_TAG, dump_spin_stack, stack_dump_enabled,
+    stack_dump_now_ms,
 };
 
 /// Handle to an armed V8 execution watchdog (see [`JsRuntime::arm_watchdog`]).
@@ -98,9 +98,8 @@ pub fn is_zombie_realm(thread: std::thread::ThreadId, realm_id: u64) -> bool {
         || z.get(&(thread, 0)).copied().unwrap_or(0) > 0
 }
 
-fn zombies(
-) -> std::sync::MutexGuard<'static, std::collections::HashMap<(std::thread::ThreadId, u64), usize>>
-{
+fn zombies()
+-> std::sync::MutexGuard<'static, std::collections::HashMap<(std::thread::ThreadId, u64), usize>> {
     ZOMBIE_THREADS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -250,10 +249,10 @@ fn try_terminate_if_owner_active(entry: &ArmedEntry, initial: bool) -> bool {
             {
                 return false;
             }
-            if *current == *my_realm_id {
-                if let Some(stale) = entry.stale.as_ref() {
-                    stale.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
+            if *current == *my_realm_id
+                && let Some(stale) = entry.stale.as_ref()
+            {
+                stale.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             entry.handle.terminate_execution();
             true

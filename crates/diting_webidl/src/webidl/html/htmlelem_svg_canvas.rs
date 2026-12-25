@@ -134,12 +134,10 @@ webidl_cb!(fn cb_svg_geom_pt_at_len(scope, args, mut rv) -> Option<()> {
         if let Some(r_str) = call_method(scope, ops, "op_svg_path_point", &[nv.into(), lv.into()])
             .and_then(|v| v.to_string(scope))
             .map(|s| s.to_rust_string_lossy(scope))
-        {
-            if let Some((xs, ys)) = r_str.split_once('\0') {
+            && let Some((xs, ys)) = r_str.split_once('\0') {
                 px = xs.parse::<f64>().unwrap_or(0.0);
                 py = ys.parse::<f64>().unwrap_or(0.0);
             }
-        }
     }
     let st = v8::Object::new(scope);
     set_num(scope, st, "x", px);
@@ -302,8 +300,8 @@ webidl_cb!(fn cb_canvas_dim_set(scope, args) -> Option<()> {
     };
     let this = args.this();
     el_set_attr(scope, this, dim, &vi.to_string());
-    if let Some(ctx) = prop_obj(scope, this, "_ctx") {
-        if get_prop(scope, ctx, "_resize").is_some_and(|x| x.is_function()) {
+    if let Some(ctx) = prop_obj(scope, this, "_ctx")
+        && get_prop(scope, ctx, "_resize").is_some_and(|x| x.is_function()) {
             let clamped = vi.min(32767);
             let w_v = if is_w {
                 v8::Integer::new(scope, clamped).into()
@@ -319,7 +317,6 @@ webidl_cb!(fn cb_canvas_dim_set(scope, args) -> Option<()> {
             };
             let _ = call_method(scope, ctx, "_resize", &[w_v, h_v]);
         }
-    }
 });
 
 // ---------- Installer -------------------------------------------------------
@@ -482,12 +479,12 @@ pub(crate) fn install_svg_and_canvas(
         ("SVGStopElement", svg_el_ctor, &["stop"]),
     ];
     for &(name, base, tags) in defs {
-        if let Some((c, _)) = mint_svg_sub(scope, global, name, base) {
-            if let Some(m) = svg_tag_map {
-                for &t in tags {
-                    let tk = v8_str(scope, t);
-                    let _ = m.set(scope, tk.into(), c.into());
-                }
+        if let Some((c, _)) = mint_svg_sub(scope, global, name, base)
+            && let Some(m) = svg_tag_map
+        {
+            for &t in tags {
+                let tk = v8_str(scope, t);
+                let _ = m.set(scope, tk.into(), c.into());
             }
         }
     }
@@ -497,17 +494,17 @@ pub(crate) fn install_svg_and_canvas(
     }
 
     if let Some((grad_ctor, _)) = mint_svg_sub(scope, global, "SVGGradientElement", svg_el_ctor) {
-        if let Some((lin, _)) = mint_svg_sub(scope, global, "SVGLinearGradientElement", grad_ctor) {
-            if let Some(m) = svg_tag_map {
-                let tk = v8_str(scope, "linearGradient");
-                let _ = m.set(scope, tk.into(), lin.into());
-            }
+        if let Some((lin, _)) = mint_svg_sub(scope, global, "SVGLinearGradientElement", grad_ctor)
+            && let Some(m) = svg_tag_map
+        {
+            let tk = v8_str(scope, "linearGradient");
+            let _ = m.set(scope, tk.into(), lin.into());
         }
-        if let Some((rad, _)) = mint_svg_sub(scope, global, "SVGRadialGradientElement", grad_ctor) {
-            if let Some(m) = svg_tag_map {
-                let tk = v8_str(scope, "radialGradient");
-                let _ = m.set(scope, tk.into(), rad.into());
-            }
+        if let Some((rad, _)) = mint_svg_sub(scope, global, "SVGRadialGradientElement", grad_ctor)
+            && let Some(m) = svg_tag_map
+        {
+            let tk = v8_str(scope, "radialGradient");
+            let _ = m.set(scope, tk.into(), rad.into());
         }
     }
     if let Some(m) = svg_tag_map {

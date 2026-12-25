@@ -97,14 +97,12 @@ fn nodes_of<'s>(
     node: Local<v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     if let Some(cn) = get_obj(scope, node, "content").and_then(|c| get_obj(scope, c, "childNodes"))
-    {
-        if get_prop(scope, cn, "length")
+        && get_prop(scope, cn, "length")
             .and_then(|v| v.uint32_value(scope))
             .unwrap_or(0)
             > 0
-        {
-            return Some(cn);
-        }
+    {
+        return Some(cn);
     }
     get_obj(scope, node, "childNodes")
 }
@@ -164,12 +162,11 @@ fn xslt_fill<'s>(
         };
         match node_type_num(scope, c) {
             3 => {
-                if let Some(dv) = get_prop(scope, c, "data") {
-                    if !dv.to_rust_string_lossy(scope).trim().is_empty() {
-                        if let Some(tn) = ct_fn.call(scope, doc.into(), &[dv]) {
-                            let _ = append_fn.call(scope, parent.into(), &[tn]);
-                        }
-                    }
+                if let Some(dv) = get_prop(scope, c, "data")
+                    && !dv.to_rust_string_lossy(scope).trim().is_empty()
+                    && let Some(tn) = ct_fn.call(scope, doc.into(), &[dv])
+                {
+                    let _ = append_fn.call(scope, parent.into(), &[tn]);
                 }
             }
             1 => {
@@ -228,11 +225,12 @@ fn xslt_produce<'s>(
         .unwrap_or(0);
     let mut tmpl = None;
     for i in 0..rlen {
-        if let Some(c) = root_kids.get_index(scope, i).and_then(as_obj) {
-            if node_type_num(scope, c) == 1 && node_local_name(scope, c) == "template" {
-                tmpl = Some(c);
-                break;
-            }
+        if let Some(c) = root_kids.get_index(scope, i).and_then(as_obj)
+            && node_type_num(scope, c) == 1
+            && node_local_name(scope, c) == "template"
+        {
+            tmpl = Some(c);
+            break;
         }
     }
     let tmpl = tmpl?;
@@ -247,10 +245,10 @@ fn xslt_produce<'s>(
         .unwrap_or(0);
     let mut elems = Vec::new();
     for i in 0..tlen {
-        if let Some(c) = tmpl_kids.get_index(scope, i).and_then(as_obj) {
-            if node_type_num(scope, c) == 1 {
-                elems.push(c);
-            }
+        if let Some(c) = tmpl_kids.get_index(scope, i).and_then(as_obj)
+            && node_type_num(scope, c) == 1
+        {
+            elems.push(c);
         }
     }
     if elems.len() != 1 {
@@ -351,14 +349,13 @@ webidl_cb!(fn cb_xslt_op(scope, global, args, mut rv) -> Option<()> {
             rv.set(frag.into());
         }
         3 => {
-            if require_args(scope, &args, 3, "setParameter", "XSLTProcessor") {
-                if let (Some(k), Some(m)) = (
+            if require_args(scope, &args, 3, "setParameter", "XSLTProcessor")
+                && let (Some(k), Some(m)) = (
                     param_key(scope, args.get(0), args.get(1)),
                     xslt_params(scope, rec),
                 ) {
                     let _ = m.set(scope, k.into(), args.get(2));
                 }
-            }
         }
         4 => {
             if !require_args(scope, &args, 2, "getParameter", "XSLTProcessor") {
@@ -372,14 +369,13 @@ webidl_cb!(fn cb_xslt_op(scope, global, args, mut rv) -> Option<()> {
             rv.set(val);
         }
         5 => {
-            if require_args(scope, &args, 2, "removeParameter", "XSLTProcessor") {
-                if let (Some(k), Some(m)) = (
+            if require_args(scope, &args, 2, "removeParameter", "XSLTProcessor")
+                && let (Some(k), Some(m)) = (
                     param_key(scope, args.get(0), args.get(1)),
                     xslt_params(scope, rec),
                 ) {
                     let _ = m.delete(scope, k.into());
                 }
-            }
         }
         6 | 7 => {
             if op == 7 {

@@ -10,6 +10,7 @@ use diting_css::ComputedStyle;
 use diting_dom::tree::{DomTree, NodeId};
 use diting_taffy::prelude::{AvailableSpace, Display, Size, Style};
 
+use crate::Rect;
 use crate::composed::render_children;
 use crate::element_build::build_element;
 use crate::float_lines;
@@ -23,11 +24,10 @@ use crate::solve_fixup::{
     repair_calc_widths, repair_wrap_host_intrinsics, reparent_out_of_flow,
 };
 use crate::sticky::{LayoutCollect, PseudoHit};
-use crate::table::{place_table_spans, TableBuildMeta};
+use crate::table::{TableBuildMeta, place_table_spans};
 use crate::text::{self, FontBook};
-use crate::text_run::{leaf_descent, run_tokens, shift_pad, TextLeaf};
+use crate::text_run::{TextLeaf, leaf_descent, run_tokens, shift_pad};
 use crate::text_src;
-use crate::Rect;
 
 /// Lay a DOM tree out at a fixed viewport size and return each element's
 /// absolute border-box rect. Elements are keyed by diting_dom NodeId; the
@@ -410,23 +410,22 @@ fn compute_baseline_shifts(
         if children.len() < 2 {
             // A lone item aligns to itself; nothing to shift. Still record
             // the first baseline for an enclosing run.
-            if let Some(&only) = children.first() {
-                if let Ok(l) = taffy_tree.layout(only) {
-                    if l.size.height > 0.0 {
-                        let b = item_baseline(
-                            tree,
-                            node_map,
-                            styles,
-                            taffy_tree,
-                            only,
-                            &shifts,
-                            &first_baselines,
-                            fonts,
-                            l.size.height,
-                        );
-                        first_baselines.insert(wrapper, b);
-                    }
-                }
+            if let Some(&only) = children.first()
+                && let Ok(l) = taffy_tree.layout(only)
+                && l.size.height > 0.0
+            {
+                let b = item_baseline(
+                    tree,
+                    node_map,
+                    styles,
+                    taffy_tree,
+                    only,
+                    &shifts,
+                    &first_baselines,
+                    fonts,
+                    l.size.height,
+                );
+                first_baselines.insert(wrapper, b);
             }
             continue;
         }
@@ -1074,10 +1073,8 @@ fn solve_pass(
                 (is_img_el, n.first_child)
             })
             .unwrap_or((false, None));
-        if is_img {
-            if let Some(src) = resolve_img_source(tree, id, viewport_width, base_url) {
-                out.push((id, src));
-            }
+        if is_img && let Some(src) = resolve_img_source(tree, id, viewport_width, base_url) {
+            out.push((id, src));
         }
         if !has_shadows {
             let mut cur = first_child;
@@ -1233,35 +1230,37 @@ fn solve_pass(
     // vertical viewport overflow, reserve the vertical viewport bar right now
     // (while out-of-flow boxes are still in their DOM parents) so the single
     // `TaffyTree` finishes in ONE `solve_pass` without rebuilding from scratch.
-    if !static_pos.is_empty() && vp.left == 0.0 && vp.right == 0.0 {
-        if let Some(new_vp) = crate::scrollbars::pre_check_viewport_vertical(
+    if !static_pos.is_empty()
+        && vp.left == 0.0
+        && vp.right == 0.0
+        && let Some(new_vp) = crate::scrollbars::pre_check_viewport_vertical(
             tree,
             styles,
             root_id,
             &taffy_tree,
             root_node,
             viewport_height,
-        ) {
-            vp = new_vp;
-            if let Ok(mut icb_style) = taffy_tree.style(icb_node).cloned() {
-                icb_style.border = diting_taffy::geometry::Rect {
-                    left: diting_taffy::style::LengthPercentage::length(vp.left),
-                    right: diting_taffy::style::LengthPercentage::length(vp.right),
-                    top: diting_taffy::style::LengthPercentage::length(vp.top),
-                    bottom: diting_taffy::style::LengthPercentage::length(vp.bottom),
-                };
-                let _ = taffy_tree.set_style(icb_node, icb_style);
-                float_lines::reset();
-                static_pos = harvest_static_positions(
-                    tree,
-                    styles,
-                    fonts,
-                    &mut taffy_tree,
-                    &node_map,
-                    icb_node,
-                    available,
-                );
-            }
+        )
+    {
+        vp = new_vp;
+        if let Ok(mut icb_style) = taffy_tree.style(icb_node).cloned() {
+            icb_style.border = diting_taffy::geometry::Rect {
+                left: diting_taffy::style::LengthPercentage::length(vp.left),
+                right: diting_taffy::style::LengthPercentage::length(vp.right),
+                top: diting_taffy::style::LengthPercentage::length(vp.top),
+                bottom: diting_taffy::style::LengthPercentage::length(vp.bottom),
+            };
+            let _ = taffy_tree.set_style(icb_node, icb_style);
+            float_lines::reset();
+            static_pos = harvest_static_positions(
+                tree,
+                styles,
+                fonts,
+                &mut taffy_tree,
+                &node_map,
+                icb_node,
+                available,
+            );
         }
     }
     let t_harvest = t_s0.map(|t| t.elapsed()).unwrap_or_default();

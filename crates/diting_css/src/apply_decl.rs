@@ -9,7 +9,7 @@ use crate::apply_visual::{
 };
 use crate::computed::ComputedStyle;
 use crate::geom::{FontCtx, Length, LineHeightSpec, Sides};
-use crate::parsed_decl::{parse_declaration_block, CssWideKeyword, ParsedDeclBlock};
+use crate::parsed_decl::{CssWideKeyword, ParsedDeclBlock, parse_declaration_block};
 use crate::vars::substitute_vars;
 
 /// The element's used color-scheme, as a dark-branch bool for
@@ -706,10 +706,10 @@ pub(crate) fn apply_resolved_normal_decl(
     fonts: &FontCtx,
     parent: Option<&ComputedStyle>,
 ) -> bool {
-    if let Some(kw) = CssWideKeyword::from_trimmed(value.trim()) {
-        if apply_css_wide_keyword(style, name, kw.as_str(), parent) {
-            return true;
-        }
+    if let Some(kw) = CssWideKeyword::from_trimmed(value.trim())
+        && apply_css_wide_keyword(style, name, kw.as_str(), parent)
+    {
+        return true;
     }
     apply_one(style, name, value, fonts)
 }
@@ -735,7 +735,7 @@ fn apply_parsed_decls_inner(
         Importance::Normal if !block.has_normal_decl() => return applied,
         Importance::Important if !block.has_important_decl() => return applied,
         Importance::Any if !block.has_normal_decl() && !block.has_important_decl() => {
-            return applied
+            return applied;
         }
         _ => {}
     }
@@ -773,11 +773,11 @@ fn apply_parsed_decls_inner(
         }
         // CSS-wide keywords (#218): initial/inherit/unset/revert/revert-layer
         // resolve by field copy before apply_one ever sees the value.
-        if let Some(kw) = decl.css_wide {
-            if apply_css_wide_keyword(style, &decl.name, kw.as_str(), parent) {
-                applied = true;
-                continue;
-            }
+        if let Some(kw) = decl.css_wide
+            && apply_css_wide_keyword(style, &decl.name, kw.as_str(), parent)
+        {
+            applied = true;
+            continue;
         }
         if apply_one(style, &decl.name, &decl.value, fonts) {
             applied = true;

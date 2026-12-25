@@ -176,7 +176,7 @@ async fn do_screenshot_inner(req: ScreenshotRequest) -> Result<ScreenshotRespons
 
 #[cfg(feature = "screenshot")]
 fn base64_png(bytes: &[u8]) -> String {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     STANDARD.encode(bytes)
 }
 

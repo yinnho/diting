@@ -10,7 +10,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use diting_html5ever::{ns, LocalName, Namespace, Prefix, QualName};
+use diting_html5ever::{LocalName, Namespace, Prefix, QualName, ns};
 
 use crate::tree::{Attribute, DomTree, NodeData, NodeId};
 
@@ -107,10 +107,10 @@ pub fn collect_in_scope_xml_ns(dom: &DomTree, start: NodeId) -> HashMap<Option<S
                     } else if a.name.ns.is_empty() {
                         if a.name.prefix.is_none() && &*a.name.local == "xmlns" {
                             ns_map.insert(None, a.value.clone());
-                        } else if let Some(pfx) = a.name.local.as_str().strip_prefix("xmlns:") {
-                            if !pfx.is_empty() {
-                                ns_map.insert(Some(pfx.to_string()), a.value.clone());
-                            }
+                        } else if let Some(pfx) = a.name.local.as_str().strip_prefix("xmlns:")
+                            && !pfx.is_empty()
+                        {
+                            ns_map.insert(Some(pfx.to_string()), a.value.clone());
                         }
                     }
                 }
@@ -331,10 +331,10 @@ fn is_valid_bang_decl(s: &str) -> bool {
         "<!ENTITY",
         "<!NOTATION",
     ] {
-        if let Some(rest) = s.strip_prefix(kw) {
-            if rest.as_bytes().first().is_some_and(|&b| is_xml_ws(b)) {
-                return true;
-            }
+        if let Some(rest) = s.strip_prefix(kw)
+            && rest.as_bytes().first().is_some_and(|&b| is_xml_ws(b))
+        {
+            return true;
         }
     }
     false
@@ -715,23 +715,21 @@ impl<'a> XmlParser<'a> {
                 }
                 let ent_name = self.read_name().map(str::to_string);
                 self.skip_ws();
-                if !is_param {
-                    if let Some(k) = ent_name {
-                        if let Some(v) = self.read_quoted().map(str::to_string) {
-                            if v.len() > MAX_ENTITY_VALUE_BYTES {
-                                self.fail("error on line 1: entity value exceeds limit");
-                                return;
-                            }
-                            if !self.entities.contains_key(&k) {
-                                if self.entities.len() >= MAX_CUSTOM_ENTITIES {
-                                    self.fail("error on line 1: too many DOCTYPE entities");
-                                    return;
-                                }
-                                self.entities.insert(k, v);
-                            }
-                        } else if self.failed() {
+                if !is_param && let Some(k) = ent_name {
+                    if let Some(v) = self.read_quoted().map(str::to_string) {
+                        if v.len() > MAX_ENTITY_VALUE_BYTES {
+                            self.fail("error on line 1: entity value exceeds limit");
                             return;
                         }
+                        if !self.entities.contains_key(&k) {
+                            if self.entities.len() >= MAX_CUSTOM_ENTITIES {
+                                self.fail("error on line 1: too many DOCTYPE entities");
+                                return;
+                            }
+                            self.entities.insert(k, v);
+                        }
+                    } else if self.failed() {
+                        return;
                     }
                 }
                 if !self.skip_to_gt() && self.strict {
@@ -1322,19 +1320,20 @@ mod tests {
         // CDATA node identity is preserved for XMLSerializer round-trip.
         let p_kids = dom.children(p_id);
         assert!(p_kids.iter().any(|&c| dom.is_cdata(c)));
-        assert!(dom
-            .serialize_xml(p_id)
-            .contains("<![CDATA[<raw>&not-ent;]]>"));
+        assert!(
+            dom.serialize_xml(p_id)
+                .contains("<![CDATA[<raw>&not-ent;]]>")
+        );
     }
 
     #[test]
     fn strict_xml_rejects_malformed_namespaces_entities_and_bombs() {
         assert!(parse_xml_strict("<foo>&times;</foo>").is_err());
         assert!(parse_xml_strict("<span x:test=\"1\">a</span>").is_err());
-        assert!(parse_xml_strict(
-            "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Strict//EN\"><html/>"
-        )
-        .is_err());
+        assert!(
+            parse_xml_strict("<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Strict//EN\"><html/>")
+                .is_err()
+        );
         assert!(parse_xml_strict("<unclosed>").is_err());
         assert!(parse_xml_strict("<a/><b/>").is_err());
         assert!(parse_xml_strict("<!-- bad -- comment --><a/>").is_err());
@@ -1343,15 +1342,19 @@ mod tests {
         // Entity bomb (>4 MiB) & oversized entity value (>4096B) & deep nesting (>512).
         let big = "A".repeat(4000);
         let refs = "&big;".repeat(1200);
-        assert!(parse_xml_strict(&format!(
-            "<!DOCTYPE r [<!ENTITY big \"{big}\">]><r>{refs}</r>"
-        ))
-        .is_err());
+        assert!(
+            parse_xml_strict(&format!(
+                "<!DOCTYPE r [<!ENTITY big \"{big}\">]><r>{refs}</r>"
+            ))
+            .is_err()
+        );
         let huge = "B".repeat(5000);
-        assert!(parse_xml_strict(&format!(
-            "<!DOCTYPE r [<!ENTITY huge \"{huge}\">]><r>&huge;</r>"
-        ))
-        .is_err());
+        assert!(
+            parse_xml_strict(&format!(
+                "<!DOCTYPE r [<!ENTITY huge \"{huge}\">]><r>&huge;</r>"
+            ))
+            .is_err()
+        );
         let deep = format!("{}{}", "<a>".repeat(600), "</a>".repeat(600));
         assert!(parse_xml_strict(&deep).is_err());
 

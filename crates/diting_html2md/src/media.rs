@@ -63,15 +63,17 @@ pub(crate) fn picture_source<D: Dom + ?Sized>(
         if dom.node_kind(child) != NodeKind::Element("source") {
             continue;
         }
-        if let Some(mime) = dom.attribute(child, "type").map(str::trim) {
-            if !mime.is_empty() && !mime.to_ascii_lowercase().starts_with("image/") {
-                continue;
-            }
+        if let Some(mime) = dom.attribute(child, "type").map(str::trim)
+            && !mime.is_empty()
+            && !mime.to_ascii_lowercase().starts_with("image/")
+        {
+            continue;
         }
-        if let Some(media) = dom.attribute(child, "media").map(str::trim) {
-            if !media.is_empty() && !source_media_matches_desktop(media) {
-                continue;
-            }
+        if let Some(media) = dom.attribute(child, "media").map(str::trim)
+            && !media.is_empty()
+            && !source_media_matches_desktop(media)
+        {
+            continue;
         }
         if let Some(best) = dom
             .attribute(child, "srcset")
@@ -129,11 +131,7 @@ fn source_media_matches_desktop(media: &str) -> bool {
                 break;
             }
         }
-        if negated {
-            !matched
-        } else {
-            matched
-        }
+        if negated { !matched } else { matched }
     })
 }
 
@@ -348,16 +346,16 @@ pub fn parse_srcset(srcset: &str) -> Vec<SrcsetCandidate<'_>> {
             offset += 1;
         }
         let descriptor = srcset[descriptor_start..offset].trim_ascii();
-        if let Some((width, height, density)) = descriptor_values(descriptor) {
-            if !url.is_empty() {
-                candidates.push(SrcsetCandidate {
-                    url,
-                    descriptor,
-                    width,
-                    height,
-                    density,
-                });
-            }
+        if let Some((width, height, density)) = descriptor_values(descriptor)
+            && !url.is_empty()
+        {
+            candidates.push(SrcsetCandidate {
+                url,
+                descriptor,
+                width,
+                height,
+                density,
+            });
         }
     }
     candidates
@@ -500,12 +498,11 @@ pub(crate) fn sources<'a, D: Dom + ?Sized>(
     }
     if tag != "iframe" && depth + 1 < limit {
         for id in dom.children(node) {
-            if dom.node_kind(id) == NodeKind::Element("source") {
-                if let Some(src) = direct_source(dom, id) {
-                    if seen.insert(src) {
-                        urls.push(src);
-                    }
-                }
+            if dom.node_kind(id) == NodeKind::Element("source")
+                && let Some(src) = direct_source(dom, id)
+                && seen.insert(src)
+            {
+                urls.push(src);
             }
         }
     }

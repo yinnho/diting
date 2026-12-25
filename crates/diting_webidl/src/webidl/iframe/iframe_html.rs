@@ -38,10 +38,9 @@ fn split_implicit_head_body(html: &str) -> Option<(String, String)> {
     let mut s = html.trim_start();
     if s.get(..9)
         .is_some_and(|p| p.eq_ignore_ascii_case("<!doctype"))
+        && let Some(gt) = s.find('>')
     {
-        if let Some(gt) = s.find('>') {
-            s = &s[gt + 1..];
-        }
+        s = &s[gt + 1..];
     }
     let stripped_html = strip_tag_ci(s, "html");
     let src = stripped_html.as_str();
@@ -150,12 +149,11 @@ pub(super) fn extract_head_inner(html: &str) -> Option<String> {
                 let after_close = close + 7;
                 if let Some(next_body) = find_next_body_or_frameset(html, after_close) {
                     let between = &html[after_close..next_body];
-                    if !between.trim().is_empty() {
-                        if let Some((extra_head, _)) = split_implicit_head_body(between) {
-                            if !extra_head.trim().is_empty() {
-                                out.push_str(&extra_head);
-                            }
-                        }
+                    if !between.trim().is_empty()
+                        && let Some((extra_head, _)) = split_implicit_head_body(between)
+                        && !extra_head.trim().is_empty()
+                    {
+                        out.push_str(&extra_head);
                     }
                 }
             }
@@ -179,10 +177,9 @@ pub(super) fn extract_head_inner(html: &str) -> Option<String> {
         if pre
             .get(..9)
             .is_some_and(|p| p.eq_ignore_ascii_case("<!doctype"))
+            && let Some(gt) = pre.find('>')
         {
-            if let Some(gt) = pre.find('>') {
-                pre = pre[gt + 1..].to_string();
-            }
+            pre = pre[gt + 1..].to_string();
         }
         pre = strip_tag_ci(&pre, "html");
         pre = strip_tag_ci(&pre, "head");
@@ -324,11 +321,11 @@ fn strip_tag_ci(input: &str, tag_lower: &str) -> String {
                 .get(..close_pat.len())
                 .is_some_and(|p| p.eq_ignore_ascii_case(&close_pat))
                 && is_tag_delim(rem.as_bytes().get(close_pat.len()).copied(), false);
-            if is_open || is_close {
-                if let Some(gt) = rem.find('>') {
-                    i += gt + 1;
-                    continue;
-                }
+            if (is_open || is_close)
+                && let Some(gt) = rem.find('>')
+            {
+                i += gt + 1;
+                continue;
             }
         }
         let ch = input[i..].chars().next().unwrap();
@@ -415,10 +412,9 @@ pub(super) fn extract_body_content(html: &str) -> String {
     // ^<!DOCTYPE[^>]*>
     if s.get(..9)
         .is_some_and(|p| p.eq_ignore_ascii_case("<!doctype"))
+        && let Some(gt) = s.find('>')
     {
-        if let Some(gt) = s.find('>') {
-            s = s[gt + 1..].to_string();
-        }
+        s = s[gt + 1..].to_string();
     }
     // strip </?html[^>]*>
     s = strip_tag_ci(&s, "html");
@@ -444,10 +440,8 @@ pub(super) fn extract_body_content(html: &str) -> String {
     }
     // strip </?body[^>]*>
     let had_explicit_head = find_tag_ci(html, "<head", 0).is_some();
-    if !had_explicit_head {
-        if let Some((_, body_part)) = split_implicit_head_body(html) {
-            return strip_tag_ci(&body_part, "body").trim_start().to_string();
-        }
+    if !had_explicit_head && let Some((_, body_part)) = split_implicit_head_body(html) {
+        return strip_tag_ci(&body_part, "body").trim_start().to_string();
     }
     s = strip_tag_ci(&s, "body");
     s.trim_start().to_string()

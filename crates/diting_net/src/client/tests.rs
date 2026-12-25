@@ -162,7 +162,8 @@ async fn file_url_rejects_remote_hosts() {
 #[tokio::test]
 async fn validate_url_ssrf_rules() {
     let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     for bad in [
         "http://127.0.0.1/",
@@ -197,7 +198,8 @@ async fn validate_url_ssrf_rules() {
 struct AllowNetworkGuard;
 impl Drop for AllowNetworkGuard {
     fn drop(&mut self) {
-        std::env::remove_var("DITING_ALLOW_NETWORK");
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::remove_var("DITING_ALLOW_NETWORK") };
         set_allow_network(None);
     }
 }
@@ -236,7 +238,8 @@ fn scoped_allow_network_opens_only_listed_cidrs() {
     use std::str::FromStr;
     let _lock = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
     let _guard = AllowNetworkGuard;
-    std::env::set_var("DITING_ALLOW_NETWORK", "10.20.0.0/16, 127.0.0.1, ::1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_NETWORK", "10.20.0.0/16, 127.0.0.1, ::1") };
 
     let f = |s: &str| is_forbidden_ip(IpAddr::from_str(s).unwrap());
     // Listed ranges open...
@@ -274,7 +277,8 @@ fn scoped_allow_network_opens_only_listed_cidrs() {
 fn validate_url_honors_scoped_allow_network() {
     let _lock = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
     let _guard = AllowNetworkGuard;
-    std::env::set_var("DITING_ALLOW_NETWORK", "10.20.0.0/16");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_NETWORK", "10.20.0.0/16") };
 
     let url = Url::parse("http://10.20.3.4:3000/admin").unwrap();
     assert!(
@@ -293,7 +297,8 @@ fn cli_allow_network_flag_and_clear_restore_gate() {
     use std::str::FromStr;
     let _lock = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
     let _guard = AllowNetworkGuard;
-    std::env::remove_var("DITING_ALLOW_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_NETWORK") };
 
     set_allow_network(Some("10.0.0.0/8"));
     assert!(!is_forbidden_ip(IpAddr::from_str("10.20.3.4").unwrap()));
@@ -445,7 +450,8 @@ fn is_forbidden_ip_unwraps_teredo_embedded_ipv4() {
 #[test]
 fn validate_url_rejects_embedded_ipv6_literal_hosts() {
     let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     for bad in [
         "http://[2002:7f00:1::]/",                        // 6to4-wrapped loopback
@@ -573,9 +579,11 @@ async fn dead_upstream_proxy_error_names_the_proxy() {
     );
     // The engine's own proxy gate: RFC1918 target needs the opt-in even
     // though the dial actually goes to the dead proxy.
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
     let fetched = client.fetch(&url).await;
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
     origin.abort();
 
     let err = fetched.expect_err("dialing a dead proxy must fail");
@@ -1438,8 +1446,8 @@ async fn response_body_cap_rejects_oversize_http_and_special_file_urls() {
 
 #[tokio::test]
 async fn round40_resolve_redirect_ignores_304_and_stealth_redirect_keeps_identity_headers() {
-    use diting_wire::header::{HeaderMap, HeaderValue, LOCATION};
     use diting_wire::StatusCode;
+    use diting_wire::header::{HeaderMap, HeaderValue, LOCATION};
 
     // 1. 304 Not Modified with a Location header must NOT be followed as an HTTP redirect.
     let base = Url::parse("http://127.0.0.1:8080/resource").unwrap();

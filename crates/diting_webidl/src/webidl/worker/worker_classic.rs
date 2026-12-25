@@ -130,13 +130,11 @@ webidl_cb!(pub(crate) fn cb_worker_proto_get(scope, args, mut rv) {
                         .filter(|t| !t.is_empty())
                         .collect();
                     if !tags.is_empty() {
-                        if tags.len() == 1 {
-                            if let Some((base, _)) = tags[0].split_once('-') {
-                                if !base.is_empty() {
+                        if tags.len() == 1
+                            && let Some((base, _)) = tags[0].split_once('-')
+                                && !base.is_empty() {
                                     tags.push(base.to_string());
                                 }
-                            }
-                        }
                         if prop == "language" {
                             rv.set(v8_str(scope, &tags[0]).into());
                         } else {
@@ -388,8 +386,8 @@ webidl_cb!(fn cb_worker_timer_fire(scope, global, args) -> Option<()> {
     let is_interval = pack
         .get_index(scope, 1)
         .is_some_and(|v| v.boolean_value(scope));
-    if !is_interval {
-        if let (Some(wid_v), Some(tmap)) = (
+    if !is_interval
+        && let (Some(wid_v), Some(tmap)) = (
             pack.get_index(scope, 2),
             tstate
                 .get_index(scope, 1)
@@ -397,7 +395,6 @@ webidl_cb!(fn cb_worker_timer_fire(scope, global, args) -> Option<()> {
         ) {
             let _ = tmap.delete(scope, wid_v);
         }
-    }
     let run_cb = tstate.get_index(scope, 2).and_then(as_fn)?;
     let target = pack
         .get_index(scope, 3)
@@ -468,14 +465,13 @@ webidl_cb!(fn cb_worker_schedule_timer(scope, global, args, mut rv) -> Option<()
         0,
         fire_pack.into(),
     );
-    if let Some(hid) = orig_fn.call(scope, global.into(), &[fire_fn.into(), timeout]) {
-        if let Some(tmap) = tstate
+    if let Some(hid) = orig_fn.call(scope, global.into(), &[fire_fn.into(), timeout])
+        && let Some(tmap) = tstate
             .get_index(scope, 1)
             .and_then(|v| Local::<v8::Map>::try_from(v).ok())
         {
             let _ = tmap.set(scope, wid_v.into(), hid);
         }
-    }
     rv.set(wid_v.into());
 });
 
@@ -646,16 +642,15 @@ pub(crate) fn format_worker_err_details(
         if let Some(cv) = eo.get_private(scope, ck).and_then(|v| v.int32_value(scope)) {
             colno = cv;
         }
-        if lineno == 0 {
-            if let Some(stack_s) = prop_str(scope, eo, "stack") {
-                if let Some((sf, sl, sc)) = parse_first_stack_location(&stack_s) {
-                    if !sf.is_empty() && sf != "<anonymous>" && sf != "undefined" {
-                        filename = sf;
-                    }
-                    lineno = sl;
-                    colno = sc;
-                }
+        if lineno == 0
+            && let Some(stack_s) = prop_str(scope, eo, "stack")
+            && let Some((sf, sl, sc)) = parse_first_stack_location(&stack_s)
+        {
+            if !sf.is_empty() && sf != "<anonymous>" && sf != "undefined" {
+                filename = sf;
             }
+            lineno = sl;
+            colno = sc;
         }
         let name = get_prop(scope, eo, "name")
             .filter(|v| !v.is_null_or_undefined())
@@ -875,14 +870,13 @@ pub(crate) fn dispatch_outer_worker_error(
             tc.reset();
         }
     }
-    if !win_handled {
-        if let Some(win_ev) = make_error_event(scope, global, msg, filename, lineno, colno, null_v)
-        {
-            v8::tc_scope!(let tc, scope);
-            let _ = call_method(tc, global, "dispatchEvent", &[win_ev.into()]);
-            if tc.has_caught() {
-                tc.reset();
-            }
+    if !win_handled
+        && let Some(win_ev) = make_error_event(scope, global, msg, filename, lineno, colno, null_v)
+    {
+        v8::tc_scope!(let tc, scope);
+        let _ = call_method(tc, global, "dispatchEvent", &[win_ev.into()]);
+        if tc.has_caught() {
+            tc.reset();
         }
     }
 }

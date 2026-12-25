@@ -29,9 +29,9 @@ fn with_script_tt_rewrite<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 use crate::dom_wrapper::{
-    dom_brand_tag_id, dom_node_brand, DOM_BRAND_COMMENT, DOM_BRAND_ELEMENT, DOM_BRAND_FRAGMENT,
-    DOM_BRAND_SHADOW_ROOT, DOM_BRAND_TEXT, HTML_TAG_HEAD, HTML_TAG_IFRAME, HTML_TAG_LINK,
-    HTML_TAG_SCRIPT,
+    DOM_BRAND_COMMENT, DOM_BRAND_ELEMENT, DOM_BRAND_FRAGMENT, DOM_BRAND_SHADOW_ROOT,
+    DOM_BRAND_TEXT, HTML_TAG_HEAD, HTML_TAG_IFRAME, HTML_TAG_LINK, HTML_TAG_SCRIPT,
+    dom_brand_tag_id, dom_node_brand,
 };
 use crate::webidl::core::convert::{illegal_invocation, new_dom_exception};
 use crate::webidl::core::v8_util::{
@@ -42,16 +42,16 @@ use crate::webidl::core::v8_util::{
 use crate::webidl::dom::domcore_node::ops_obj;
 use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::{
-    alloc_patch_slot, make_native_fn, read_patch_slot, RawCb, SyncCFunction, SyncCFunctionInfo,
+    RawCb, SyncCFunction, SyncCFunctionInfo, alloc_patch_slot, make_native_fn, read_patch_slot,
 };
 use crate::webidl::html::html_insert::{read_tt_kind, read_tt_val_v8_str};
 use crate::webidl::security::csp_report::{check_element_csp, flush_csp_violations_with_target};
 use crate::webidl::security::trusted_types::{
-    capture_js_callsite, check_script_text_on_prepare, eval_iframe_csp_action,
-    find_owner_iframe_csp, get_trusted_type_compliant_string, is_script_element,
-    is_skip_attr_tt_check, priv_key, queue_iframe_csp_violations, seed_parser_svg_scripts_once,
-    tt_sink_flags, with_skip_attr_tt_check, with_skip_doc_tt_policy_check, PRIV_SCRIPT_TAINTED,
-    PRIV_SCRIPT_TEXT,
+    PRIV_SCRIPT_TAINTED, PRIV_SCRIPT_TEXT, capture_js_callsite, check_script_text_on_prepare,
+    eval_iframe_csp_action, find_owner_iframe_csp, get_trusted_type_compliant_string,
+    is_script_element, is_skip_attr_tt_check, priv_key, queue_iframe_csp_violations,
+    seed_parser_svg_scripts_once, tt_sink_flags, with_skip_attr_tt_check,
+    with_skip_doc_tt_policy_check,
 };
 use crate::webidl::worker::worker_core::call_method;
 use v8::Local;
@@ -81,10 +81,10 @@ pub(super) fn is_doc_head(
     el: Local<'_, v8::Object>,
 ) -> bool {
     let pk = priv_key(scope, PRIV_CACHED_HEAD);
-    if global.has_private(scope, pk) == Some(true) {
-        if let Some(h) = global.get_private(scope, pk).filter(|v| v.is_object()) {
-            return el.strict_equals(h);
-        }
+    if global.has_private(scope, pk) == Some(true)
+        && let Some(h) = global.get_private(scope, pk).filter(|v| v.is_object())
+    {
+        return el.strict_equals(h);
     }
     let Some(head) = prop_obj(scope, global, "document")
         .and_then(|d| get_prop(scope, d, "head"))
@@ -384,15 +384,15 @@ fn fast_tt_node_text_content_set_slow(
 ) {
     // SAFETY: `opts` originates from an active V8 Fast API callback on this thread.
     v8::callback_scope!(unsafe scope, opts);
-    if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(recv) {
-        if (brand & DOM_BRAND_ELEMENT) != 0 {
-            let tid = dom_brand_tag_id(brand);
-            if tid != 0 && tid != HTML_TAG_SCRIPT {
-                crate::webidl::dom::domcore_node::node_text_content_set_elem_packed(
-                    scope, recv, nid, tid, val,
-                );
-                return;
-            }
+    if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(recv)
+        && (brand & DOM_BRAND_ELEMENT) != 0
+    {
+        let tid = dom_brand_tag_id(brand);
+        if tid != 0 && tid != HTML_TAG_SCRIPT {
+            crate::webidl::dom::domcore_node::node_text_content_set_elem_packed(
+                scope, recv, nid, tid, val,
+            );
+            return;
         }
     }
     tt_drop_script_trust_slow(scope, recv, opts.data, val);
@@ -408,30 +408,29 @@ unsafe extern "C" fn fast_tt_node_text_content_set(
     diting_runtime::op_reg::guard_v8_boundary((), || {
         // SAFETY: `options` is guaranteed non-null and valid for this Fast API call.
         let opts = unsafe { &*options };
-        if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(recv) {
-            if (brand & DOM_BRAND_ELEMENT) != 0 && nid >= 0 {
-                let tid = dom_brand_tag_id(brand);
-                if tid != 0 && tid != HTML_TAG_SCRIPT && tid != crate::dom_wrapper::HTML_TAG_STYLE {
-                    if let Ok(s) = Local::<v8::String>::try_from(val) {
-                        // SAFETY: `opts` belongs to the currently entered isolate on this thread.
-                        let isolate = unsafe { opts.isolate_unchecked() };
-                        let mut buf = [0u8; 256];
-                        if let Some(text_str) =
-                            crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf)
-                        {
-                            let addr = diting_runtime::isolate_identity(isolate);
-                            if crate::dom_core::with_dom_core_tree_host_by_addr(
-                                addr,
-                                |c, dom, h| {
-                                    c.set_element_text_fast_checked(dom, h, nid, text_str, &|cid| {
-                                        crate::dom_wrapper::wrapper_is_live_by_addr(addr, cid)
-                                    })
-                                },
-                            ) == Some(true)
-                            {
-                                return;
-                            }
-                        }
+        if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(recv)
+            && (brand & DOM_BRAND_ELEMENT) != 0
+            && nid >= 0
+        {
+            let tid = dom_brand_tag_id(brand);
+            if tid != 0
+                && tid != HTML_TAG_SCRIPT
+                && tid != crate::dom_wrapper::HTML_TAG_STYLE
+                && let Ok(s) = Local::<v8::String>::try_from(val)
+            {
+                // SAFETY: `opts` belongs to the currently entered isolate on this thread.
+                let isolate = unsafe { opts.isolate_unchecked() };
+                let mut buf = [0u8; 256];
+                if let Some(text_str) = crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf)
+                {
+                    let addr = diting_runtime::isolate_identity(isolate);
+                    if crate::dom_core::with_dom_core_tree_host_by_addr(addr, |c, dom, h| {
+                        c.set_element_text_fast_checked(dom, h, nid, text_str, &|cid| {
+                            crate::dom_wrapper::wrapper_is_live_by_addr(addr, cid)
+                        })
+                    }) == Some(true)
+                    {
+                        return;
                     }
                 }
             }
@@ -463,8 +462,8 @@ webidl_cb!(
     /// zero double wrapper unpack).
     pub(crate) fn cb_tt_node_text_content_set(scope, args) {
         let this = args.this();
-        if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this) {
-            if (brand & DOM_BRAND_ELEMENT) != 0 {
+        if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand_fast(this)
+            && (brand & DOM_BRAND_ELEMENT) != 0 {
                 let tid = dom_brand_tag_id(brand);
                 if tid != 0 && tid != HTML_TAG_SCRIPT {
                     crate::webidl::dom::domcore_node::node_text_content_set_elem_packed(
@@ -477,7 +476,6 @@ webidl_cb!(
                     return;
                 }
             }
-        }
         tt_drop_script_trust_slow(scope, this, args.data(), args.get(0));
     }
 );
@@ -490,9 +488,9 @@ webidl_cb!(
         let this = args.this();
         let data_v = args.data();
         let tag = data_v.int32_value(scope).unwrap_or(0) >> 20;
-        if tag == 1 {
-            if let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand(scope, this) {
-                if (brand & DOM_BRAND_ELEMENT) != 0 {
+        if tag == 1
+            && let Some((nid, brand)) = crate::dom_wrapper::dom_node_nid_and_brand(scope, this)
+                && (brand & DOM_BRAND_ELEMENT) != 0 {
                     let tid = dom_brand_tag_id(brand);
                     if tid != 0 && tid != HTML_TAG_SCRIPT {
                         crate::webidl::dom::domcore_node::node_text_content_set_elem_packed(
@@ -505,8 +503,6 @@ webidl_cb!(
                         return;
                     }
                 }
-            }
-        }
         tt_drop_script_trust_slow(scope, this, data_v, args.get(0));
     }
 );
@@ -527,12 +523,11 @@ webidl_cb!(fn cb_tt_window_getter(scope, global, args, mut rv) {
             && get_prop(scope, this, "document").is_some_and(|d| d.is_object()));
     if is_iframe_win {
         let pk = priv_key(scope, PRIV_IFRAME_TT_FACTORY);
-        if this.has_private(scope, pk) == Some(true) {
-            if let Some(existing) = this.get_private(scope, pk).filter(|v| v.is_object()) {
+        if this.has_private(scope, pk) == Some(true)
+            && let Some(existing) = this.get_private(scope, pk).filter(|v| v.is_object()) {
                 rv.set(existing);
                 return;
             }
-        }
         if let Some(tt_proto) = get_proto_obj(scope, global, "TrustedTypePolicyFactory") {
             let isolated =
                 v8::Object::with_prototype_and_properties(scope, tt_proto.into(), &[], &[]);
@@ -641,12 +636,11 @@ webidl_cb!(
         let mut combined = String::new();
         for i in 0..argc {
             let a = args.get(i);
-            if let Some(obj) = as_obj(a) {
-                if read_tt_kind(scope, obj) == Some(0) {
+            if let Some(obj) = as_obj(a)
+                && read_tt_kind(scope, obj) == Some(0) {
                     combined.push_str(&read_tt_val_v8_str(scope, obj).to_rust_string_lossy(scope));
                     continue;
                 }
-            }
             all_trusted = false;
             let Some(s) = a.to_string(scope) else {
                 return;
@@ -902,19 +896,20 @@ fn tt_head_insert_slow(
         return;
     };
     let taint_on_script = idx_bool(scope, cfg, 3);
-    if taint_on_script && nargs > 0 {
-        if let Some(proto) = this.get_prototype(scope) {
-            let is_script = cfg
-                .get_index(scope, 1)
-                .is_some_and(|p| p.is_object() && proto.strict_equals(p))
-                || cfg
-                    .get_index(scope, 2)
-                    .is_some_and(|p| p.is_object() && proto.strict_equals(p));
-            if is_script {
-                let tpk = priv_key(scope, PRIV_SCRIPT_TAINTED);
-                let tv = v8::Boolean::new(scope, true);
-                let _ = this.set_private(scope, tpk, tv.into());
-            }
+    if taint_on_script
+        && nargs > 0
+        && let Some(proto) = this.get_prototype(scope)
+    {
+        let is_script = cfg
+            .get_index(scope, 1)
+            .is_some_and(|p| p.is_object() && proto.strict_equals(p))
+            || cfg
+                .get_index(scope, 2)
+                .is_some_and(|p| p.is_object() && proto.strict_equals(p));
+        if is_script {
+            let tpk = priv_key(scope, PRIV_SCRIPT_TAINTED);
+            let tv = v8::Boolean::new(scope, true);
+            let _ = this.set_private(scope, tpk, tv.into());
         }
     }
     let global = scope.get_current_context().global(scope);
@@ -965,12 +960,11 @@ fn tt_head_insert_slow(
     };
     if is_doc_head(scope, global, this) {
         scan_head_meta_csp(scope, global, this);
-    } else if prop_str(scope, this, "tagName").is_some_and(|t| t.eq_ignore_ascii_case("head")) {
-        if let Some(od) = prop_obj(scope, this, "ownerDocument")
+    } else if prop_str(scope, this, "tagName").is_some_and(|t| t.eq_ignore_ascii_case("head"))
+        && let Some(od) = prop_obj(scope, this, "ownerDocument")
             .filter(|d| prop_obj(scope, *d, "_iframeEl").is_some())
-        {
-            scan_iframe_head_meta_csp(scope, global, od, this);
-        }
+    {
+        scan_iframe_head_meta_csp(scope, global, od, this);
     }
     rv.set(res);
 }
@@ -984,8 +978,8 @@ webidl_cb!(
         let nargs = args.length();
         if nargs == 1 || (nargs == 2 && !args.get(1).is_object()) {
             let arg0 = args.get(0);
-            if let Ok(child_obj) = Local::<v8::Object>::try_from(arg0) {
-                if let (Some((pnid, pbrand)), Some((cnid, cbrand))) = (
+            if let Ok(child_obj) = Local::<v8::Object>::try_from(arg0)
+                && let (Some((pnid, pbrand)), Some((cnid, cbrand))) = (
                     crate::dom_wrapper::dom_node_nid_and_brand_fast(this),
                     crate::dom_wrapper::dom_node_nid_and_brand_fast(child_obj),
                 ) {
@@ -1017,7 +1011,6 @@ webidl_cb!(
                         return;
                     }
                 }
-            }
         }
         tt_head_insert_slow(scope, &args, &mut rv);
     }
@@ -1240,29 +1233,29 @@ pub(super) fn install_trusted_types_sinks_ext(
 
     // Install brand-checked `Window.trustedTypes` getter on `global` before
     // `install_and_run_window_accessors` normalizes Window accessors.
-    if let Some(tt_val) = get_prop(scope, global, "trustedTypes").filter(|v| v.is_object()) {
-        if let Some(oc) = prop_obj(scope, global, "Object") {
-            let slot = alloc_patch_slot(scope, global, tt_val);
-            if let Some(gf) = make_native_fn(
+    if let Some(tt_val) = get_prop(scope, global, "trustedTypes").filter(|v| v.is_object())
+        && let Some(oc) = prop_obj(scope, global, "Object")
+    {
+        let slot = alloc_patch_slot(scope, global, tt_val);
+        if let Some(gf) = make_native_fn(
+            scope,
+            cb_tt_window_getter,
+            "get trustedTypes",
+            0,
+            Some(slot),
+        ) {
+            let desc = v8::Object::new(scope);
+            let tv = v8::Boolean::new(scope, true);
+            set_prop(scope, desc, "get", gf.into());
+            set_prop(scope, desc, "enumerable", tv.into());
+            set_prop(scope, desc, "configurable", tv.into());
+            let tk = v8_str(scope, "trustedTypes");
+            let _ = call_method(
                 scope,
-                cb_tt_window_getter,
-                "get trustedTypes",
-                0,
-                Some(slot),
-            ) {
-                let desc = v8::Object::new(scope);
-                let tv = v8::Boolean::new(scope, true);
-                set_prop(scope, desc, "get", gf.into());
-                set_prop(scope, desc, "enumerable", tv.into());
-                set_prop(scope, desc, "configurable", tv.into());
-                let tk = v8_str(scope, "trustedTypes");
-                let _ = call_method(
-                    scope,
-                    oc,
-                    "defineProperty",
-                    &[global.into(), tk.into(), desc.into()],
-                );
-            }
+                oc,
+                "defineProperty",
+                &[global.into(), tk.into(), desc.into()],
+            );
         }
     }
 }

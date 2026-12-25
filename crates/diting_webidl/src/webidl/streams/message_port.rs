@@ -241,10 +241,8 @@ pub(crate) fn commit_port_transfers<'s>(
         if let Some(peer) = peer_opt {
             new_rec.set_index(scope, 3, peer.into());
             let peer_was_transferred = pairs.iter().any(|(_, np)| np.strict_equals(peer.into()));
-            if !peer_was_transferred {
-                if let Some(peer_rec) = mp_rec(scope, global, slot, peer) {
-                    peer_rec.set_index(scope, 3, (*new_p).into());
-                }
+            if !peer_was_transferred && let Some(peer_rec) = mp_rec(scope, global, slot, peer) {
+                peer_rec.set_index(scope, 3, (*new_p).into());
             }
         }
         if let Some(r) = reg {
@@ -257,11 +255,10 @@ pub(crate) fn commit_port_transfers<'s>(
 use crate::webidl::core::v8_util::date_now;
 
 webidl_cb!(fn cb_mp_default_deliver(scope, global, args) {
-    if let Some(pctor) = prop_obj(scope, global, "Promise") {
-        if let Some(p) = call_method(scope, pctor, "resolve", &[]).and_then(as_obj) {
+    if let Some(pctor) = prop_obj(scope, global, "Promise")
+        && let Some(p) = call_method(scope, pctor, "resolve", &[]).and_then(as_obj) {
             let _ = call_method(scope, p, "then", &[args.get(0)]);
         }
-    }
 });
 
 webidl_cb!(fn cb_mp_macrotask_deliver(scope, global, args) {
@@ -441,8 +438,8 @@ fn mp_arm_entry(
     rec: Local<'_, v8::Array>,
     entry: Local<'_, v8::Object>,
 ) {
-    let gen = prop_i32(scope, entry, "gen").unwrap_or(0) + 1;
-    set_prop_i32(scope, entry, "gen", gen);
+    let mp_gen = prop_i32(scope, entry, "gen").unwrap_or(0) + 1;
+    set_prop_i32(scope, entry, "gen", mp_gen);
     let since = prop_f64(scope, entry, "since").unwrap_or(0.0);
     if since == 0.0 {
         let now = date_now(scope, global);
@@ -452,7 +449,7 @@ fn mp_arm_entry(
     ctx.set_index(scope, 0, port.into());
     ctx.set_index(scope, 1, rec.into());
     ctx.set_index(scope, 2, entry.into());
-    let gv = v8::Integer::new(scope, gen);
+    let gv = v8::Integer::new(scope, mp_gen);
     ctx.set_index(scope, 3, gv.into());
     let run_fn = mk_fn(scope, cb_mp_arm_run, "", 0, ctx.into());
     if let Some(deliver) = idx_fn(scope, rec, 0) {
@@ -950,8 +947,8 @@ webidl_cb!(fn cb_mp_method(scope, args) -> Option<()> {
             }
             let other_opt = idx_obj(scope, rec, 3);
             let mut doomed = false;
-            if let Some(raw_tx) = tx_opt.filter(|v| v.is_object() && !v.is_null()) {
-                if let Some(tx_obj) = as_obj(raw_tx) {
+            if let Some(raw_tx) = tx_opt.filter(|v| v.is_object() && !v.is_null())
+                && let Some(tx_obj) = as_obj(raw_tx) {
                     let check_arr = if tx_obj.is_array() {
                         Some(tx_obj)
                     } else {
@@ -975,7 +972,6 @@ webidl_cb!(fn cb_mp_method(scope, args) -> Option<()> {
                         }
                     }
                 }
-            }
             let top_g =
                 crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
                     .unwrap_or(global);
@@ -1198,11 +1194,11 @@ fn recover_stalled_ports_for_slot<'s>(
     if let Some(reg) = idx_set(scope, st, 1) {
         let arr = reg.as_array(scope);
         for i in 0..arr.length() {
-            if let Some(p) = idx_obj(scope, arr, i) {
-                if let Some(rec) = mp_rec(scope, global, slot, p) {
-                    v8::tc_scope!(let tc, scope);
-                    let _ = mp_recover_stalled(tc, global, p, rec, true);
-                }
+            if let Some(p) = idx_obj(scope, arr, i)
+                && let Some(rec) = mp_rec(scope, global, slot, p)
+            {
+                v8::tc_scope!(let tc, scope);
+                let _ = mp_recover_stalled(tc, global, p, rec, true);
             }
         }
     }
@@ -1221,15 +1217,14 @@ pub(crate) fn recover_stalled_ports_native(
 webidl_cb!(fn cb_mp_recover_wrap(scope, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
-    if let Some(st) = recover_stalled_ports_for_slot(scope, global, slot) {
-        if let Some(orig) = idx_fn(scope, st, 3) {
+    if let Some(st) = recover_stalled_ports_for_slot(scope, global, slot)
+        && let Some(orig) = idx_fn(scope, st, 3) {
             let mut a = Vec::with_capacity(args.length() as usize);
             for i in 0..args.length() {
                 a.push(args.get(i));
             }
             rv_opt(&mut rv, orig.call(scope, args.this().into(), &a));
         }
-    }
 });
 
 pub fn install_message_port(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {

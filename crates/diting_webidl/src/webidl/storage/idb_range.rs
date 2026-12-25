@@ -10,13 +10,13 @@ use crate::webidl::core::v8_util::{
 use v8::{Local, PropertyAttribute};
 
 use super::idb_keys::{
-    cb_idb_illegal_ctor, def_pub_method, idb_argc, idb_brand, idb_clone_key, idb_cmp, idb_get_obj,
-    idb_has, idb_set, idb_st, idb_valid_key_checked, mint_proto_obj, throw_idb_ex, IDB_KEYERR,
-    MAP_REGISTRY, WM_KR, WM_RC,
+    IDB_KEYERR, MAP_REGISTRY, WM_KR, WM_RC, cb_idb_illegal_ctor, def_pub_method, idb_argc,
+    idb_brand, idb_clone_key, idb_cmp, idb_get_obj, idb_has, idb_set, idb_st,
+    idb_valid_key_checked, mint_proto_obj, throw_idb_ex,
 };
 use crate::webidl::core::value_families::{build_iface, seal_iface};
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{alloc_patch_slot, make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, alloc_patch_slot, make_native_fn};
 use crate::webidl::media::audio_nodes::def_acc_on;
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -101,10 +101,10 @@ pub(crate) fn idb_to_range<'s>(
         }
         return Ok(None);
     }
-    if let Some(qo) = as_obj(q) {
-        if idb_has(scope, WM_KR, qo.into()) {
-            return Ok(Some(qo));
-        }
+    if let Some(qo) = as_obj(q)
+        && idb_has(scope, WM_KR, qo.into())
+    {
+        return Ok(Some(qo));
     }
     let mut seen = Vec::new();
     match idb_valid_key_checked(scope, q, &mut seen) {
@@ -121,23 +121,21 @@ pub(crate) fn idb_to_range<'s>(
 
 webidl_cb!(fn cb_kr_lower(scope, global, args, mut rv) -> Option<()> {
     let s = idb_brand(scope, global, WM_KR, args.this().into())?;
-    if prop_bool(scope, s, "hasLo") {
-        if let Some(lo) = get_prop(scope, s, "lo") {
+    if prop_bool(scope, s, "hasLo")
+        && let Some(lo) = get_prop(scope, s, "lo") {
             rv.set(idb_clone_key(scope, lo));
             return None;
         }
-    }
     rv.set_undefined();
 });
 
 webidl_cb!(fn cb_kr_upper(scope, global, args, mut rv) -> Option<()> {
     let s = idb_brand(scope, global, WM_KR, args.this().into())?;
-    if prop_bool(scope, s, "hasHi") {
-        if let Some(hi) = get_prop(scope, s, "hi") {
+    if prop_bool(scope, s, "hasHi")
+        && let Some(hi) = get_prop(scope, s, "hi") {
             rv.set(idb_clone_key(scope, hi));
             return None;
         }
-    }
     rv.set_undefined();
 });
 
@@ -312,12 +310,11 @@ fn find_uncloneable<'s>(
     let oc = prop_obj(scope, global, "Object")?;
     let keys = call_method(scope, oc, "keys", &[obj.into()]).and_then(as_arr)?;
     for i in 0..keys.length() {
-        if let Some(k) = keys.get_index(scope, i) {
-            if let Some(sub) = obj.get(scope, k) {
-                if let Some(found) = find_uncloneable(scope, global, sub, seen) {
-                    return Some(found);
-                }
-            }
+        if let Some(k) = keys.get_index(scope, i)
+            && let Some(sub) = obj.get(scope, k)
+            && let Some(found) = find_uncloneable(scope, global, sub, seen)
+        {
+            return Some(found);
         }
     }
     None
@@ -347,10 +344,10 @@ fn contains_shared_array_buffer<'s>(
     if let Some(m) = as_map(val) {
         let arr = m.as_array(scope);
         for i in 0..arr.length().min(1024) {
-            if let Some(el) = arr.get_index(scope, i) {
-                if contains_shared_array_buffer(scope, el, seen) {
-                    return true;
-                }
+            if let Some(el) = arr.get_index(scope, i)
+                && contains_shared_array_buffer(scope, el, seen)
+            {
+                return true;
             }
         }
         return false;
@@ -358,22 +355,21 @@ fn contains_shared_array_buffer<'s>(
     if let Ok(set) = Local::<v8::Set>::try_from(val) {
         let arr = set.as_array(scope);
         for i in 0..arr.length().min(1024) {
-            if let Some(el) = arr.get_index(scope, i) {
-                if contains_shared_array_buffer(scope, el, seen) {
-                    return true;
-                }
+            if let Some(el) = arr.get_index(scope, i)
+                && contains_shared_array_buffer(scope, el, seen)
+            {
+                return true;
             }
         }
         return false;
     }
     if let Some(keys) = obj.get_own_property_names(scope, v8::GetPropertyNamesArgs::default()) {
         for i in 0..keys.length().min(512) {
-            if let Some(k) = keys.get_index(scope, i) {
-                if let Some(sub) = obj.get(scope, k) {
-                    if contains_shared_array_buffer(scope, sub, seen) {
-                        return true;
-                    }
-                }
+            if let Some(k) = keys.get_index(scope, i)
+                && let Some(sub) = obj.get(scope, k)
+                && contains_shared_array_buffer(scope, sub, seen)
+            {
+                return true;
             }
         }
     }
@@ -646,11 +642,11 @@ pub(crate) fn has_array_cycle<'s>(
     }
     seen.push(arr);
     for i in 0..arr.length().min(1024) {
-        if let Some(el) = arr.get_index(scope, i) {
-            if has_array_cycle(scope, el, seen) {
-                seen.pop();
-                return true;
-            }
+        if let Some(el) = arr.get_index(scope, i)
+            && has_array_cycle(scope, el, seen)
+        {
+            seen.pop();
+            return true;
         }
     }
     seen.pop();
@@ -893,93 +889,90 @@ pub(crate) fn idb_record<'s>(
                 .then(|| entries.get(tc, db_k.into()))
                 .flatten()
                 .and_then(as_str)
+                && let Some(meta) = v8::json::parse(tc, raw_s).and_then(as_obj)
             {
-                if let Some(meta) = v8::json::parse(tc, raw_s).and_then(as_obj) {
-                    let ver = prop_f64(tc, meta, "v")
-                        .filter(|n| n.is_finite() && *n >= 0.0)
-                        .map(|n| n.trunc())
-                        .unwrap_or(0.0);
-                    set_prop_f64(tc, rec, "version", ver);
-                    if let Some(sa) = prop_arr(tc, meta, "s") {
-                        for i in 0..sa.length() {
-                            let Some(s) = idx_arr(tc, sa, i) else {
-                                continue;
-                            };
-                            let snm_v = s
-                                .get_index(tc, 0)
-                                .and_then(|v| v.to_string(tc))
-                                .unwrap_or_else(|| v8_str(tc, ""));
-                            let skp = s
-                                .get_index(tc, 1)
-                                .filter(|v| !v.is_null_or_undefined())
-                                .unwrap_or_else(|| v8::null(tc).into());
-                            let sai = idx_bool(tc, s, 2);
-                            let sr = idb_new_store_rec(tc, snm_v, skp, sai);
-                            if let (Some(ixs), Some(ixa)) =
-                                (prop_map(tc, sr, "indexes"), idx_arr(tc, s, 3))
-                            {
-                                let exec_ixs = prop_map(tc, sr, "execIndexes");
-                                for j in 0..ixa.length() {
-                                    if let Some(ix) = idx_arr(tc, ixa, j) {
-                                        let iname = ix
-                                            .get_index(tc, 0)
-                                            .unwrap_or_else(|| v8_str(tc, "").into());
-                                        let ikp = ix
-                                            .get_index(tc, 1)
-                                            .unwrap_or_else(|| v8_str(tc, "").into());
-                                        let uq = idx_bool(tc, ix, 2);
-                                        let me = idx_bool(tc, ix, 3);
-                                        let irec = v8::Object::new(tc);
-                                        let uqb = v8::Boolean::new(tc, uq);
-                                        let meb = v8::Boolean::new(tc, me);
-                                        set_prop(tc, irec, "name", iname);
-                                        set_prop(tc, irec, "keyPath", ikp);
-                                        set_prop(tc, irec, "unique", uqb.into());
-                                        set_prop(tc, irec, "multiEntry", meb.into());
-                                        let _ = ixs.set(tc, iname, irec.into());
-                                        if let Some(ex) = exec_ixs {
-                                            let _ = ex.set(tc, iname, irec.into());
-                                        }
+                let ver = prop_f64(tc, meta, "v")
+                    .filter(|n| n.is_finite() && *n >= 0.0)
+                    .map(|n| n.trunc())
+                    .unwrap_or(0.0);
+                set_prop_f64(tc, rec, "version", ver);
+                if let Some(sa) = prop_arr(tc, meta, "s") {
+                    for i in 0..sa.length() {
+                        let Some(s) = idx_arr(tc, sa, i) else {
+                            continue;
+                        };
+                        let snm_v = s
+                            .get_index(tc, 0)
+                            .and_then(|v| v.to_string(tc))
+                            .unwrap_or_else(|| v8_str(tc, ""));
+                        let skp = s
+                            .get_index(tc, 1)
+                            .filter(|v| !v.is_null_or_undefined())
+                            .unwrap_or_else(|| v8::null(tc).into());
+                        let sai = idx_bool(tc, s, 2);
+                        let sr = idb_new_store_rec(tc, snm_v, skp, sai);
+                        if let (Some(ixs), Some(ixa)) =
+                            (prop_map(tc, sr, "indexes"), idx_arr(tc, s, 3))
+                        {
+                            let exec_ixs = prop_map(tc, sr, "execIndexes");
+                            for j in 0..ixa.length() {
+                                if let Some(ix) = idx_arr(tc, ixa, j) {
+                                    let iname = ix
+                                        .get_index(tc, 0)
+                                        .unwrap_or_else(|| v8_str(tc, "").into());
+                                    let ikp = ix
+                                        .get_index(tc, 1)
+                                        .unwrap_or_else(|| v8_str(tc, "").into());
+                                    let uq = idx_bool(tc, ix, 2);
+                                    let me = idx_bool(tc, ix, 3);
+                                    let irec = v8::Object::new(tc);
+                                    let uqb = v8::Boolean::new(tc, uq);
+                                    let meb = v8::Boolean::new(tc, me);
+                                    set_prop(tc, irec, "name", iname);
+                                    set_prop(tc, irec, "keyPath", ikp);
+                                    set_prop(tc, irec, "unique", uqb.into());
+                                    set_prop(tc, irec, "multiEntry", meb.into());
+                                    let _ = ixs.set(tc, iname, irec.into());
+                                    if let Some(ex) = exec_ixs {
+                                        let _ = ex.set(tc, iname, irec.into());
                                     }
                                 }
                             }
-                            if let Some(seq_n) =
-                                idx_f64(tc, s, 4).filter(|n| n.is_finite() && *n >= 0.0)
-                            {
-                                set_prop_f64(tc, sr, "seq", seq_n.floor());
-                            }
-                            if let (Some(data_map), Some(ra)) =
-                                (prop_map(tc, sr, "data"), idx_arr(tc, s, 5))
-                            {
-                                for rj in 0..ra.length() {
-                                    let Some(rrow) = idx_arr(tc, ra, rj) else {
-                                        continue;
-                                    };
-                                    let (Some(enc_v), Some(sk), Some(sv)) = (
-                                        rrow.get_index(tc, 0),
-                                        rrow.get_index(tc, 1),
-                                        rrow.get_index(tc, 2),
-                                    ) else {
-                                        continue;
-                                    };
-                                    let k =
-                                        super::idb_persist::idb_deserialize_value(tc, global, sk);
-                                    let v =
-                                        super::idb_persist::idb_deserialize_value(tc, global, sv);
-                                    let row = v8::Object::new(tc);
-                                    set_prop(tc, row, "key", k);
-                                    set_prop(tc, row, "value", v);
-                                    let enc_k: Local<v8::Value> = if enc_v.is_string() {
-                                        enc_v
-                                    } else {
-                                        let enc_s = super::idb_keys::idb_enc(tc, k);
-                                        v8_str(tc, &enc_s).into()
-                                    };
-                                    let _ = data_map.set(tc, enc_k, row.into());
-                                }
-                            }
-                            let _ = stores.set(tc, snm_v.into(), sr.into());
                         }
+                        if let Some(seq_n) =
+                            idx_f64(tc, s, 4).filter(|n| n.is_finite() && *n >= 0.0)
+                        {
+                            set_prop_f64(tc, sr, "seq", seq_n.floor());
+                        }
+                        if let (Some(data_map), Some(ra)) =
+                            (prop_map(tc, sr, "data"), idx_arr(tc, s, 5))
+                        {
+                            for rj in 0..ra.length() {
+                                let Some(rrow) = idx_arr(tc, ra, rj) else {
+                                    continue;
+                                };
+                                let (Some(enc_v), Some(sk), Some(sv)) = (
+                                    rrow.get_index(tc, 0),
+                                    rrow.get_index(tc, 1),
+                                    rrow.get_index(tc, 2),
+                                ) else {
+                                    continue;
+                                };
+                                let k = super::idb_persist::idb_deserialize_value(tc, global, sk);
+                                let v = super::idb_persist::idb_deserialize_value(tc, global, sv);
+                                let row = v8::Object::new(tc);
+                                set_prop(tc, row, "key", k);
+                                set_prop(tc, row, "value", v);
+                                let enc_k: Local<v8::Value> = if enc_v.is_string() {
+                                    enc_v
+                                } else {
+                                    let enc_s = super::idb_keys::idb_enc(tc, k);
+                                    v8_str(tc, &enc_s).into()
+                                };
+                                let _ = data_map.set(tc, enc_k, row.into());
+                            }
+                        }
+                        let _ = stores.set(tc, snm_v.into(), sr.into());
                     }
                 }
             }
@@ -1002,10 +995,10 @@ pub(crate) fn idb_live_conns<'s>(
         return out;
     };
     for i in 0..conns.length() {
-        if let Some(c) = idx_obj(scope, conns, i) {
-            if !prop_bool(scope, c, "closed") {
-                out.push(c);
-            }
+        if let Some(c) = idx_obj(scope, conns, i)
+            && !prop_bool(scope, c, "closed")
+        {
+            out.push(c);
         }
     }
     out

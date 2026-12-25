@@ -9,17 +9,17 @@ use crate::webidl::core::v8_util::{
 use v8::{Local, PropertyAttribute};
 
 use super::crypto_keys::{
-    bytes_to_ab, bytes_to_b64url_str, call_op_raw, check_key_usages, check_usage_strings,
+    ULONG, bytes_to_ab, bytes_to_b64url_str, call_op_raw, check_key_usages, check_usage_strings,
     enforce_int_member, err_msg_string, is_dom_exception, jwk_member_bytes, jwk_require,
     jwk_validate_common, key_material, key_usages_vec, make_key, off_thread_promise,
     read_usages_arg, require_buf_arg, require_hash_param, sc_dom_err, sc_type_err, set_str,
-    set_u8a, to_bytes_vec, val_to_str, ULONG,
+    set_u8a, to_bytes_vec, val_to_str,
 };
 use crate::webidl::canvas::canvas2d_elem::get_ops_obj;
 use crate::webidl::core::value_families::{build_iface, seal_iface};
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 use crate::webidl::fetch::fetch_helpers::{read_bytes_from_val, vec_to_u8_array};
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_ck_illegal_ctor, cb_hook_make_key, cb_hook_key_bytes, cb_hook_to_bytes,
@@ -719,11 +719,7 @@ pub(crate) fn kem_ct_len(name: &str) -> Option<usize> {
 }
 
 pub(crate) fn kem_seed_len(name: &str) -> usize {
-    if name.starts_with("ML-KEM-") {
-        64
-    } else {
-        32
-    }
+    if name.starts_with("ML-KEM-") { 64 } else { 32 }
 }
 
 pub(crate) fn kem_supports_der(name: &str) -> bool {
@@ -1094,14 +1090,12 @@ webidl_cb!(fn cb_hook_run_op(scope, args, mut rv) -> Option<()> {
 webidl_cb!(fn cb_ck_clone_hook(scope, global, args, mut rv) -> Option<()> {
     let src = args.get(0);
     let seen = as_map(args.get(1));
-    if let Some(sm) = seen {
-        if sm.has(scope, src).unwrap_or(false) {
-            if let Some(hit) = sm.get(scope, src) {
+    if let Some(sm) = seen
+        && sm.has(scope, src).unwrap_or(false)
+            && let Some(hit) = sm.get(scope, src) {
                 rv.set(hit);
                 return None;
             }
-        }
-    }
     let so = as_obj(src)?;
     let mat = match key_material(scope, global, src) {
         Ok(m) => m,

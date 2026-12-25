@@ -78,8 +78,8 @@ pub(crate) fn op_subtle_ecdsa_generate(
 ) -> Result<Vec<u8>, deno_error::JsErrorBox> {
     ecdsa_curves!(curve, {
         use ec::ecdsa::SigningKey;
-        use ec::elliptic_curve::pkcs8::{EncodePrivateKey, EncodePublicKey};
         use ec::elliptic_curve::Generate;
+        use ec::elliptic_curve::pkcs8::{EncodePrivateKey, EncodePublicKey};
         let sk = SigningKey::generate();
         Ok(ecdsa_key_flat!(sk))
     })
@@ -177,10 +177,10 @@ pub(crate) fn op_subtle_ecdsa_import_private(
         .map_err(ec_invalid)?;
     let found = curve_of_oid(&outer).ok_or_else(|| crypto_err(EC_INVALID))?;
     let k = sec1::EcPrivateKey::try_from(info.private_key.as_bytes()).map_err(ec_invalid)?;
-    if let Some(inner) = k.parameters.and_then(|p| p.named_curve()) {
-        if inner != outer {
-            return Err(crypto_err(EC_INVALID));
-        }
+    if let Some(inner) = k.parameters.and_then(|p| p.named_curve())
+        && inner != outer
+    {
+        return Err(crypto_err(EC_INVALID));
     }
     let scalar: Vec<u8> = k
         .private_key
@@ -334,7 +334,7 @@ pub(crate) fn op_subtle_ecdh_derive_bits(
     #[buffer] peer_sec1: &[u8],
 ) -> Result<Vec<u8>, deno_error::JsErrorBox> {
     ecdsa_curves!(curve, {
-        use ec::elliptic_curve::{ecdh, NonZeroScalar};
+        use ec::elliptic_curve::{NonZeroScalar, ecdh};
         let d = NonZeroScalar::from(&ec::SecretKey::from_slice(scalar).map_err(crypto_err)?);
         let peer = ec::PublicKey::from_sec1_bytes(peer_sec1).map_err(crypto_err)?;
         let shared = ecdh::diffie_hellman(d, peer.as_affine());

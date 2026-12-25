@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::super::commands::SessionCommand;
 use super::super::state::SessionError;
-use super::{send_command, SessionManager};
+use super::{SessionManager, send_command};
 
 /// Maximum per-slice duration for cooperative waits. One 120ms slice runs a
 /// predicate check, pumps the page event loop once (150ms), and returns to the
@@ -40,11 +40,11 @@ fn eval_wait_slice_result(
     match res {
         Ok(text) => {
             let elapsed = spec.started.elapsed().as_millis() as u64;
-            if let Ok(mut v) = serde_json::from_str::<Value>(&text) {
-                if let Some(obj) = v.as_object_mut() {
-                    obj.insert("elapsed_ms".into(), serde_json::json!(elapsed));
-                    return WaitSliceStep::Matched(v.to_string());
-                }
+            if let Ok(mut v) = serde_json::from_str::<Value>(&text)
+                && let Some(obj) = v.as_object_mut()
+            {
+                obj.insert("elapsed_ms".into(), serde_json::json!(elapsed));
+                return WaitSliceStep::Matched(v.to_string());
             }
             WaitSliceStep::Matched(text)
         }

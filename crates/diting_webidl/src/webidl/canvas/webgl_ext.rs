@@ -48,10 +48,10 @@ pub(crate) fn gl_base<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     this_val: Local<'s, v8::Value>,
 ) -> Local<'s, v8::Value> {
-    if let Some(obj) = as_obj(this_val) {
-        if let Some(unwrapped) = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, obj) {
-            return unwrapped.into();
-        }
+    if let Some(obj) = as_obj(this_val)
+        && let Some(unwrapped) = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, obj)
+    {
+        return unwrapped.into();
     }
     this_val
 }
@@ -142,10 +142,10 @@ fn gl_obj_proto<'s>(
         tk.into(),
         PropertyAttribute::READ_ONLY | PropertyAttribute::DONT_ENUM,
     );
-    if let Some(wgo) = prop_obj(scope, global, "WebGLObject") {
-        if let Some(wgp) = prop_obj(scope, wgo, "prototype") {
-            let _ = p.set_prototype(scope, wgp.into());
-        }
+    if let Some(wgo) = prop_obj(scope, global, "WebGLObject")
+        && let Some(wgp) = prop_obj(scope, wgo, "prototype")
+    {
+        let _ = p.set_prototype(scope, wgp.into());
     }
     set_prop(scope, protos, tag, p.into());
     Some(p)
@@ -241,14 +241,13 @@ webidl_cb!(fn cb_gl_restore_timer(scope, global, args) -> Option<()> {
     let q_tok = v8::Object::new(scope);
     set_prop(scope, xst, "vTok", v_tok.into());
     set_prop(scope, xst, "qTok", q_tok.into());
-    if let Some(canvas) = idx_obj(scope, pair, 1) {
-        if let Some(ce_ctor) = prop_fn(scope, global, "WebGLContextEvent") {
+    if let Some(canvas) = idx_obj(scope, pair, 1)
+        && let Some(ce_ctor) = prop_fn(scope, global, "WebGLContextEvent") {
             let etype = v8_str(scope, "webglcontextrestored");
             if let Some(ev) = ce_ctor.new_instance(scope, &[etype.into()]) {
                 let _ = call_method(scope, canvas, "dispatchEvent", &[ev.into()]);
             }
         }
-    }
 });
 
 webidl_cb!(fn cb_gl_ext_call(scope, global, args, mut rv) -> Option<()> {
@@ -505,12 +504,11 @@ webidl_cb!(fn cb_gl_ext_call(scope, global, args, mut rv) -> Option<()> {
             }
             let undef = v8::undefined(scope);
             priv_set_val(scope, q, PRIV_GL_QACT, undef.into());
-            if let Some(cur) = get_prop(scope, xst, "curQ") {
-                if cur.strict_equals(q) {
+            if let Some(cur) = get_prop(scope, xst, "curQ")
+                && cur.strict_equals(q) {
                     let nl = v8::null(scope);
                     set_prop(scope, xst, "curQ", nl.into());
                 }
-            }
         }
         "EXTDisjointTimerQueryWebGL2.queryCounterEXT" => {
             let q = arr_arg(scope, a_obj, 0);
@@ -534,14 +532,12 @@ webidl_cb!(fn cb_gl_ext_call(scope, global, args, mut rv) -> Option<()> {
                 );
                 return None;
             }
-            if priv_has_val(scope, s, PRIV_GL_SH_COMP) {
-                if let Some(v) = priv_get_val(scope, s, PRIV_GL_SH_SRC) {
-                    if !v.is_null() {
+            if priv_has_val(scope, s, PRIV_GL_SH_COMP)
+                && let Some(v) = priv_get_val(scope, s, PRIV_GL_SH_SRC)
+                    && !v.is_null() {
                         rv.set(v);
                         return None;
                     }
-                }
-            }
             rv.set(v8_str(scope, "").into());
         }
         "WebGLCompressedTextureASTC.getSupportedProfiles" => {
@@ -658,8 +654,8 @@ webidl_cb!(fn cb_gl_ext_call(scope, global, args, mut rv) -> Option<()> {
             let fl = v8::Boolean::new(scope, false);
             set_prop(scope, xst, "lost", tr.into());
             set_prop(scope, xst, "lostPrevented", fl.into());
-            if let Some(c) = priv_get_val(scope, base, PRIV_GL_CANVAS) {
-                if !c.is_null() {
+            if let Some(c) = priv_get_val(scope, base, PRIV_GL_CANVAS)
+                && !c.is_null() {
                     let pair = v8::Array::new(scope, 2);
                     pair.set_index(scope, 0, xst.into());
                     pair.set_index(scope, 1, c);
@@ -670,7 +666,6 @@ webidl_cb!(fn cb_gl_ext_call(scope, global, args, mut rv) -> Option<()> {
                         let _ = call_global(scope, global, "setTimeout", &[cb.into(), z.into()]);
                     }
                 }
-            }
         }
         "WebGLLoseContext.restoreContext" => {
             let lost = prop_bool(scope, xst, "lost");
@@ -772,12 +767,11 @@ pub(crate) fn install_webgl_ext_and_event(
         seal_iface(scope, ctor_obj, proto);
     }
 
-    if let Some(wgo) = prop_obj(scope, global, "WebGLObject") {
-        if let Some(wgp) = prop_obj(scope, wgo, "prototype") {
-            let tag_sym: Local<v8::Name> = v8::Symbol::get_to_string_tag(scope).into();
-            let tv = v8_str(scope, "WebGLObject");
-            let _ =
-                wgp.define_own_property(scope, tag_sym, tv.into(), PropertyAttribute::DONT_ENUM);
-        }
+    if let Some(wgo) = prop_obj(scope, global, "WebGLObject")
+        && let Some(wgp) = prop_obj(scope, wgo, "prototype")
+    {
+        let tag_sym: Local<v8::Name> = v8::Symbol::get_to_string_tag(scope).into();
+        let tv = v8_str(scope, "WebGLObject");
+        let _ = wgp.define_own_property(scope, tag_sym, tv.into(), PropertyAttribute::DONT_ENUM);
     }
 }

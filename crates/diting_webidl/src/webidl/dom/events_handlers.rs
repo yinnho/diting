@@ -11,7 +11,7 @@ use super::dom_shims_core::install_hidden_val;
 use crate::webidl::core::convert::{throw_type_error, unsigned_long};
 use crate::webidl::core::value_families::{reflect_construct, require_args};
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 use crate::webidl::window::tail_chrome157::make_ctor;
 use crate::webidl::window::tail_dom_canvas::{define_accessor, proto_of};
 
@@ -153,16 +153,14 @@ webidl_cb!(fn cb_on_handler_get(scope, args, mut rv) {
     }
     let prop_name = format!("on{ev_name}");
     let prop_k = v8_str(scope, &prop_name);
-    if let Some(store) = prop_obj(scope, this, store_key) {
-        if store.has_own_property(scope, prop_k.into()) == Some(true) {
-            if let Some(v) = store.get(scope, prop_k.into()) {
+    if let Some(store) = prop_obj(scope, this, store_key)
+        && store.has_own_property(scope, prop_k.into()) == Some(true)
+            && let Some(v) = store.get(scope, prop_k.into()) {
                 rv.set(v);
                 return;
             }
-        }
-    }
-    if inline_fb && prop_i32(scope, this, "nodeType") == Some(1) {
-        if let Some(v) = priv_call(
+    if inline_fb && prop_i32(scope, this, "nodeType") == Some(1)
+        && let Some(v) = priv_call(
             scope,
             global,
             b"diting#g:resolveInlineHandler",
@@ -171,7 +169,6 @@ webidl_cb!(fn cb_on_handler_get(scope, args, mut rv) {
             rv.set(v);
             return;
         }
-    }
     rv.set_null();
 });
 
@@ -577,14 +574,12 @@ webidl_cb!(fn cb_touch_list_item(scope, args, mut rv) {
     };
     let idx = idx_f as u32;
     let len = len_v.uint32_value(scope).unwrap_or(0);
-    if idx < len {
-        if let Some(v) = args.this().get_index(scope, idx) {
-            if !v.is_undefined() {
+    if idx < len
+        && let Some(v) = args.this().get_index(scope, idx)
+            && !v.is_undefined() {
                 rv.set(v);
                 return;
             }
-        }
-    }
     rv.set_null();
 });
 
@@ -909,12 +904,11 @@ pub(crate) fn release_pointer_capture_subtree(
     let mut to_release: Vec<Local<v8::Value>> = Vec::new();
     let mut i = 0u32;
     while i + 1 < len {
-        if let (Some(pid), Some(el_v)) = (arr.get_index(scope, i), arr.get_index(scope, i + 1)) {
-            if let Some(el) = as_obj(el_v) {
-                if super::range_ops::is_shadow_including_descendant(scope, el, root) {
-                    to_release.push(pid);
-                }
-            }
+        if let (Some(pid), Some(el_v)) = (arr.get_index(scope, i), arr.get_index(scope, i + 1))
+            && let Some(el) = as_obj(el_v)
+            && super::range_ops::is_shadow_including_descendant(scope, el, root)
+        {
+            to_release.push(pid);
         }
         i += 2;
     }
@@ -949,20 +943,20 @@ pub(crate) fn iframe_win_is_fully_active(
     if prop_bool(scope, win, "closed") {
         return false;
     }
-    if let Some(el) = prop_obj(scope, win, "frameElement") {
-        if let Some(cur_w) = prop_obj(scope, el, "_iframeWin") {
-            let cur_proxy = get_prop(scope, el, "_iframeWinProxy");
-            if !cur_w.strict_equals(win.into())
-                && !cur_proxy.is_some_and(|p| p.strict_equals(win.into()))
-            {
-                return false;
-            }
+    if let Some(el) = prop_obj(scope, win, "frameElement")
+        && let Some(cur_w) = prop_obj(scope, el, "_iframeWin")
+    {
+        let cur_proxy = get_prop(scope, el, "_iframeWinProxy");
+        if !cur_w.strict_equals(win.into())
+            && !cur_proxy.is_some_and(|p| p.strict_equals(win.into()))
+        {
+            return false;
         }
     }
-    if let Some(doc) = prop_obj(scope, win, "document") {
-        if get_prop(scope, doc, "_iframeEl").is_some_and(|v| v.is_object() && !v.is_null()) {
-            return iframe_doc_is_fully_active(scope, global, doc);
-        }
+    if let Some(doc) = prop_obj(scope, win, "document")
+        && get_prop(scope, doc, "_iframeEl").is_some_and(|v| v.is_object() && !v.is_null())
+    {
+        return iframe_doc_is_fully_active(scope, global, doc);
     }
     crate::webidl::iframe::iframe_proxy::is_iframe_win_live(scope, win)
 }
@@ -985,10 +979,10 @@ pub(crate) fn target_is_fully_active(
         } else {
             prop_obj(scope, target, "ownerDocument")
         };
-        if let Some(d) = doc {
-            if get_prop(scope, d, "_iframeEl").is_some_and(|v| v.is_object() && !v.is_null()) {
-                return iframe_doc_is_fully_active(scope, global, d);
-            }
+        if let Some(d) = doc
+            && get_prop(scope, d, "_iframeEl").is_some_and(|v| v.is_object() && !v.is_null())
+        {
+            return iframe_doc_is_fully_active(scope, global, d);
         }
         return true;
     }

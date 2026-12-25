@@ -37,10 +37,9 @@ pub(crate) fn normalize_req<'s>(
     if let (Ok(io), Some(rc)) = (
         Local::<v8::Object>::try_from(input),
         prop_obj(scope, global, "Request"),
-    ) {
-        if io.instance_of(scope, rc).unwrap_or(false) {
-            return Some(io);
-        }
+    ) && io.instance_of(scope, rc).unwrap_or(false)
+    {
+        return Some(io);
     }
     let rc = prop_fn(scope, global, "Request")?;
     v8::tc_scope!(let tc, scope);
@@ -122,19 +121,19 @@ pub(crate) fn cache_item_matches(
     if !url_ok {
         return false;
     }
-    if !opts.ignore_vary {
-        if let Some(vary) = header_get(scope, stored_res, "vary") {
-            for field in vary.split(',') {
-                let f = field.trim();
-                if f.is_empty() {
-                    continue;
-                }
-                if f == "*" {
-                    return false;
-                }
-                if header_get(scope, query_req, f) != header_get(scope, stored_req, f) {
-                    return false;
-                }
+    if !opts.ignore_vary
+        && let Some(vary) = header_get(scope, stored_res, "vary")
+    {
+        for field in vary.split(',') {
+            let f = field.trim();
+            if f.is_empty() {
+                continue;
+            }
+            if f == "*" {
+                return false;
+            }
+            if header_get(scope, query_req, f) != header_get(scope, stored_req, f) {
+                return false;
             }
         }
     }
@@ -168,10 +167,10 @@ pub(crate) fn cache_entries_list<'s>(
 ) -> Vec<(u32, Local<'s, v8::Object>, Local<'s, v8::Value>)> {
     let mut out = Vec::with_capacity(entries_arr.length() as usize);
     for i in 0..entries_arr.length() {
-        if let Some(v) = entries_arr.get_index(scope, i) {
-            if let Some((req, res)) = entry_parts(scope, v) {
-                out.push((i, req, res));
-            }
+        if let Some(v) = entries_arr.get_index(scope, i)
+            && let Some((req, res)) = entry_parts(scope, v)
+        {
+            out.push((i, req, res));
         }
     }
     out

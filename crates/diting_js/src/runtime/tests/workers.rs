@@ -774,7 +774,8 @@ async fn test_post_message_same_origin_slash_and_self_gate() {
 #[tokio::test(flavor = "current_thread")]
 async fn websocket_send_buffers_while_connecting() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1125,10 +1126,12 @@ async fn service_worker_lifecycle_claim_fetch_reentrancy_and_bypass() {
     struct PrivateNetReset;
     impl Drop for PrivateNetReset {
         fn drop(&mut self) {
-            std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+            // SAFETY: serialized test-only process env mutation.
+            unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
         }
     }
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
     let _reset = PrivateNetReset;
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1408,7 +1411,8 @@ fn strict_mode_console_memory_setter_is_noop_and_does_not_throw() {
 #[tokio::test(flavor = "current_thread")]
 async fn worker_global_scope_and_dynamic_import_scripts_in_classic_and_module_workers() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -1479,7 +1483,8 @@ async fn worker_global_scope_and_dynamic_import_scripts_in_classic_and_module_wo
         )
         .await
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
     assert_eq!(
         out.value.unwrap(),
         serde_json::json!({
@@ -1843,7 +1848,8 @@ async fn test_sw_unhandled_fetch_preserves_post_formdata_body() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1864,8 +1870,7 @@ async fn test_sw_unhandled_fetch_preserves_post_formdata_body() {
             let req = String::from_utf8_lossy(&buf[..n]).to_string();
             let first = req.lines().next().unwrap_or("");
             if first.starts_with("GET /sw.js ") {
-                let sw =
-                    "self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));\n\
+                let sw = "self.addEventListener('activate', e => e.waitUntil(self.clients.claim()));\n\
                           self.addEventListener('fetch', e => { void e.request.url; });\n";
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

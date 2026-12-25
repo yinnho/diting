@@ -568,10 +568,10 @@ pub(crate) fn get_trusted_type_compliant_string_ex<'s>(
     sink_name: &str,
     legacy_null_to_empty: bool,
 ) -> Option<(Local<'s, v8::String>, bool)> {
-    if let Some(obj) = as_obj(input) {
-        if read_tt_kind(scope, obj) == Some(expected_kind) {
-            return Some((read_tt_val_v8_str(scope, obj), true));
-        }
+    if let Some(obj) = as_obj(input)
+        && read_tt_kind(scope, obj) == Some(expected_kind)
+    {
+        return Some((read_tt_val_v8_str(scope, obj), true));
     }
     let raw_v8 = if legacy_null_to_empty && input.is_null() {
         v8::String::empty(scope)
@@ -726,10 +726,10 @@ pub(crate) fn check_iframe_tt_sink<'s>(
     sink_name: &str,
     legacy_null_to_empty: bool,
 ) -> Option<(Local<'s, v8::String>, bool)> {
-    if let Some(obj) = as_obj(input) {
-        if read_tt_kind(scope, obj) == Some(expected_kind) {
-            return Some((read_tt_val_v8_str(scope, obj), true));
-        }
+    if let Some(obj) = as_obj(input)
+        && read_tt_kind(scope, obj) == Some(expected_kind)
+    {
+        return Some((read_tt_val_v8_str(scope, obj), true));
     }
     let raw_v8 = if legacy_null_to_empty && input.is_null() {
         v8::String::empty(scope)
@@ -814,12 +814,11 @@ pub(crate) fn check_script_text_on_prepare<'s>(
     }
     let cur_str = code_v.to_rust_string_lossy(scope);
     let pk = priv_key(scope, PRIV_SCRIPT_TEXT);
-    if script.has_private(scope, pk) == Some(true) {
-        if let Some(saved) = script.get_private(scope, pk).filter(|v| v.is_string()) {
-            if saved.to_rust_string_lossy(scope) == cur_str {
-                return Some(code_v);
-            }
-        }
+    if script.has_private(scope, pk) == Some(true)
+        && let Some(saved) = script.get_private(scope, pk).filter(|v| v.is_string())
+        && saved.to_rust_string_lossy(scope) == cur_str
+    {
+        return Some(code_v);
     }
     let elem_ns = prop_str(scope, script, "namespaceURI");
     let sink = if elem_ns.as_deref() == Some("http://www.w3.org/2000/svg") {
@@ -872,15 +871,16 @@ pub(crate) fn decode_js_url_body(raw_trimmed: &str) -> Option<String> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(a), Some(b)) = (
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(a), Some(b)) = (
                 (bytes[i + 1] as char).to_digit(16),
                 (bytes[i + 2] as char).to_digit(16),
-            ) {
-                out.push(((a << 4) | b) as u8);
-                i += 3;
-                continue;
-            }
+            )
+        {
+            out.push(((a << 4) | b) as u8);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
@@ -1041,17 +1041,17 @@ fn evaluate_shared_worker_codegen<'s>(
         codegen_allowed: false,
         modified_source: None,
     };
-    if let Some(obj) = as_obj(source) {
-        if read_tt_kind(scope, obj) == Some(1) {
-            let inner = read_tt_val_string(scope, obj);
-            if !sw_check_eval(scope, sw_meta, false, true, &inner) {
-                return deny();
-            }
-            return v8::ModifyCodeGenerationFromStringsResult {
-                codegen_allowed: true,
-                modified_source: v8::String::new(scope, &inner),
-            };
+    if let Some(obj) = as_obj(source)
+        && read_tt_kind(scope, obj) == Some(1)
+    {
+        let inner = read_tt_val_string(scope, obj);
+        if !sw_check_eval(scope, sw_meta, false, true, &inner) {
+            return deny();
         }
+        return v8::ModifyCodeGenerationFromStringsResult {
+            codegen_allowed: true,
+            modified_source: v8::String::new(scope, &inner),
+        };
     }
     if !source.is_string() {
         return allow_as_is();
@@ -1185,17 +1185,17 @@ fn evaluate_iframe_codegen<'s>(
         !prop_bool(scope, res, "blocked")
     };
 
-    if let Some(obj) = as_obj(source) {
-        if read_tt_kind(scope, obj) == Some(1) {
-            let inner = read_tt_val_string(scope, obj);
-            if !eval_csp_check(scope, true, &inner) {
-                return deny();
-            }
-            return v8::ModifyCodeGenerationFromStringsResult {
-                codegen_allowed: true,
-                modified_source: v8::String::new(scope, &inner),
-            };
+    if let Some(obj) = as_obj(source)
+        && read_tt_kind(scope, obj) == Some(1)
+    {
+        let inner = read_tt_val_string(scope, obj);
+        if !eval_csp_check(scope, true, &inner) {
+            return deny();
         }
+        return v8::ModifyCodeGenerationFromStringsResult {
+            codegen_allowed: true,
+            modified_source: v8::String::new(scope, &inner),
+        };
     }
     if !source.is_string() {
         return allow_as_is();
@@ -1334,17 +1334,17 @@ pub(crate) fn evaluate_codegen_from_strings<'s>(
     };
 
     // 1. Direct `TrustedScript` passed to `eval(ts)`: unwrap even with no CSP.
-    if let Some(obj) = as_obj(source) {
-        if read_tt_kind(scope, obj) == Some(1) {
-            let inner = read_tt_val_string(scope, obj);
-            if !super::csp_report::check_eval_csp(scope, global, false, true, &inner) {
-                return deny();
-            }
-            return v8::ModifyCodeGenerationFromStringsResult {
-                codegen_allowed: true,
-                modified_source: v8::String::new(scope, &inner),
-            };
+    if let Some(obj) = as_obj(source)
+        && read_tt_kind(scope, obj) == Some(1)
+    {
+        let inner = read_tt_val_string(scope, obj);
+        if !super::csp_report::check_eval_csp(scope, global, false, true, &inner) {
+            return deny();
         }
+        return v8::ModifyCodeGenerationFromStringsResult {
+            codegen_allowed: true,
+            modified_source: v8::String::new(scope, &inner),
+        };
     }
     // 2. Non-string, non-TrustedScript (`eval(42)`, `eval(trustedHTML)`): return unchanged.
     if !source.is_string() {

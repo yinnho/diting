@@ -3,7 +3,7 @@
 //! Replaces the second half of `crates/diting_js/js/audio.js` (together with `audio_ctx_d1n.rs`).
 
 use super::audio_ctx::install_audio_contexts;
-use super::audio_nodes::{def_acc_on, make_audio_node, make_audio_param, PRIV_OAC_EV_BUF};
+use super::audio_nodes::{PRIV_OAC_EV_BUF, def_acc_on, make_audio_node, make_audio_param};
 use crate::webidl::core::convert::{throw_dom_exception, throw_type_error};
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{priv_call, priv_get_obj};
@@ -160,14 +160,13 @@ webidl_cb!(fn cb_oac_ev_ctor(scope, global, args, mut rv) -> Option<()> {
     if let (Ok(ev_obj), Ok(nt_obj)) = (
         Local::<v8::Object>::try_from(ev_v),
         Local::<v8::Object>::try_from(args.new_target()),
-    ) {
-        if let Some(ntp) = get_prop(scope, nt_obj, "prototype") {
+    )
+        && let Some(ntp) = get_prop(scope, nt_obj, "prototype") {
             let cur_p = ev_obj.get_prototype(scope);
             if !cur_p.map(|p| p.strict_equals(ntp)).unwrap_or(false) {
                 let _ = ev_obj.set_prototype(scope, ntp);
             }
         }
-    }
     if let Some(rb) = get_prop(scope, d, "renderedBuffer") {
         priv_set_val(scope, ev_v, PRIV_OAC_EV_BUF, rb);
     }
@@ -603,28 +602,25 @@ webidl_cb!(fn cb_speech_method(scope, global, args, mut rv) -> Option<()> {
             cfg.set_index(scope, 0, k2.into());
             cfg.set_index(scope, 1, this.into());
             cfg.set_index(scope, 2, u.into());
-            if let Some(cb) = make_native_fn(scope, cb_speech_timer, "", 0, Some(cfg.into())) {
-                if let Some(tid) = call_global(scope, global, "setTimeout", &[cb.into(), left]) {
+            if let Some(cb) = make_native_fn(scope, cb_speech_timer, "", 0, Some(cfg.into()))
+                && let Some(tid) = call_global(scope, global, "setTimeout", &[cb.into(), left]) {
                     set_prop(scope, q, "timer", tid);
                 }
-            }
         }
         5 => {
             // cancel()
             let q = prop_obj(scope, this, "_q")?;
-            if let Some(tid) = get_prop(scope, q, "timer") {
-                if tid.boolean_value(scope) {
+            if let Some(tid) = get_prop(scope, q, "timer")
+                && tid.boolean_value(scope) {
                     let _ = call_global(scope, global, "clearTimeout", &[tid]);
                     let nl = v8::null(scope);
                     set_prop(scope, q, "timer", nl.into());
                 }
-            }
             let mut all = Vec::new();
-            if let Some(cur) = get_prop(scope, q, "cur") {
-                if cur.boolean_value(scope) {
+            if let Some(cur) = get_prop(scope, q, "cur")
+                && cur.boolean_value(scope) {
                     all.push(cur);
                 }
-            }
             if let Some(list) = prop_arr(scope, q, "list") {
                 for i in 0..list.length() {
                     if let Some(u) = list.get_index(scope, i) {
@@ -662,10 +658,10 @@ webidl_cb!(fn cb_speech_method(scope, global, args, mut rv) -> Option<()> {
             if let Some(sl) = speech_lift(scope, global, this) {
                 set_prop_bool(scope, sl, "paused", true);
             }
-            if let Some(q) = prop_obj(scope, this, "_q") {
-                if let Some(cur) = prop_obj(scope, q, "cur") {
-                    if let Some(tid) = get_prop(scope, q, "timer") {
-                        if tid.boolean_value(scope) {
+            if let Some(q) = prop_obj(scope, this, "_q")
+                && let Some(cur) = prop_obj(scope, q, "cur") {
+                    if let Some(tid) = get_prop(scope, q, "timer")
+                        && tid.boolean_value(scope) {
                             let _ = call_global(scope, global, "clearTimeout", &[tid]);
                             let nl = v8::null(scope);
                             set_prop(scope, q, "timer", nl.into());
@@ -674,10 +670,8 @@ webidl_cb!(fn cb_speech_method(scope, global, args, mut rv) -> Option<()> {
                             let rem = (left - (now_ms(scope, global) - t0)).max(0.0);
                             set_prop_f64(scope, q, "left", rem);
                         }
-                    }
                     speech_fire(scope, global, cur, "pause", 0.0, None);
                 }
-            }
         }
         7 => {
             // resume()
@@ -687,12 +681,11 @@ webidl_cb!(fn cb_speech_method(scope, global, args, mut rv) -> Option<()> {
             if let Some(sl) = speech_lift(scope, global, this) {
                 set_prop_bool(scope, sl, "paused", false);
             }
-            if let Some(q) = prop_obj(scope, this, "_q") {
-                if let Some(cur) = prop_obj(scope, q, "cur") {
+            if let Some(q) = prop_obj(scope, this, "_q")
+                && let Some(cur) = prop_obj(scope, q, "cur") {
                     speech_fire(scope, global, cur, "resume", 0.0, None);
                     let _ = call_method(scope, this, "_arm", &[]);
                 }
-            }
         }
         _ => {}
     }
@@ -761,18 +754,15 @@ pub fn install_audio_and_speech(scope: &mut v8::PinScope<'_, '_>, global: Local<
     if let Some(etp) = prop_obj(scope, global, "EventTarget")
         .and_then(|c| get_prop(scope, c, "prototype"))
         .and_then(as_obj)
+        && let Some(names) = etp.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
     {
-        if let Some(names) = etp.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
+        let first = idx_str_lossy(scope, names, 0).unwrap_or_default();
+        if first == "constructor"
+            && let Some(c) = get_prop(scope, etp, "constructor")
         {
-            let first = idx_str_lossy(scope, names, 0).unwrap_or_default();
-            if first == "constructor" {
-                if let Some(c) = get_prop(scope, etp, "constructor") {
-                    let ck = v8_str(scope, "constructor");
-                    let _ = etp.delete(scope, ck.into());
-                    let _ =
-                        etp.define_own_property(scope, ck.into(), c, PropertyAttribute::DONT_ENUM);
-                }
-            }
+            let ck = v8_str(scope, "constructor");
+            let _ = etp.delete(scope, ck.into());
+            let _ = etp.define_own_property(scope, ck.into(), c, PropertyAttribute::DONT_ENUM);
         }
     }
 

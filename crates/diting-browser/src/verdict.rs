@@ -20,7 +20,7 @@
 //! the same human-handoff instruction as session_challenges — a person
 //! solves the slider in the live view and the retry rides the cookie.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// The six verdicts, most to least specific.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,10 +155,10 @@ fn overlay_candidates() -> Vec<std::path::PathBuf> {
         paths.push(std::path::PathBuf::from(p));
     }
     paths.push(std::path::PathBuf::from("config/verdict_rules.json"));
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            paths.push(dir.join("config/verdict_rules.json"));
-        }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        paths.push(dir.join("config/verdict_rules.json"));
     }
     paths
 }
@@ -491,9 +491,11 @@ mod tests {
                          {"needle":"creator.example.net/login","verdict":"login"},
                          {"needle":"wall.example.net","verdict":"challenge"}]}"#,
         );
-        assert!(overlay
-            .iter()
-            .any(|r| r.needle == "login.example.net" && r.verdict == Verdict::Login));
+        assert!(
+            overlay
+                .iter()
+                .any(|r| r.needle == "login.example.net" && r.verdict == Verdict::Login)
+        );
         let all = rules();
         assert!(all.iter().any(|r| r.needle == "challenges.cloudflare.com"));
     }

@@ -3,11 +3,11 @@
 //! Own test binary because snapshot creation is a whole-isolate exclusive op.
 
 use diting_runtime::state::OpState;
-use diting_runtime::vm::{create_snapshot, Vm};
+use diting_runtime::vm::{Vm, create_snapshot};
 use diting_webidl::webidl::{
-    attr_flags, convert, install_all, is_brand, read_handle, register_segment, with_op_state,
-    write_handle, CtorKind, IfaceDesc, IfaceFlags, MemberDesc, MemberHandler, MemberKey,
-    StubReturn, WebIdlRegistry, WellKnownSymbol, WindowEntry,
+    CtorKind, IfaceDesc, IfaceFlags, MemberDesc, MemberHandler, MemberKey, StubReturn,
+    WebIdlRegistry, WellKnownSymbol, WindowEntry, attr_flags, convert, install_all, is_brand,
+    read_handle, register_segment, with_op_state, write_handle,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -86,10 +86,10 @@ fn set_val(
     };
     with_op_state(scope, |st| {
         let mut st = st.borrow_mut();
-        if let Some(c) = st.try_borrow_mut::<HostCounter>() {
-            if let Some(slot) = c.values.get_mut(id as usize) {
-                *slot = n;
-            }
+        if let Some(c) = st.try_borrow_mut::<HostCounter>()
+            && let Some(slot) = c.values.get_mut(id as usize)
+        {
+            *slot = n;
         }
     });
 }

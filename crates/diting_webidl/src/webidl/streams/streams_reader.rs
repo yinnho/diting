@@ -13,9 +13,9 @@ use v8::{self, FunctionCallbackArguments, Local};
 
 use super::streams_byob::{byob_reader_read, maybe_setup_auto_allocate};
 use super::streams_core::{
-    cb_stream_runtime_cb, ctrl_close_impl, ctrl_enqueue_impl, ctrl_error_impl, illegal_ctor_throw,
-    init_reader_closed_resolver, mk_iter_res, rs_cancel_impl, rs_desired_size, rs_finalize_close,
-    rs_from_aux, rs_pull_if_needed, rs_rec, rs_rec_priv, st_ctor, PRIV_RS_AUX,
+    PRIV_RS_AUX, cb_stream_runtime_cb, ctrl_close_impl, ctrl_enqueue_impl, ctrl_error_impl,
+    illegal_ctor_throw, init_reader_closed_resolver, mk_iter_res, rs_cancel_impl, rs_desired_size,
+    rs_finalize_close, rs_from_aux, rs_pull_if_needed, rs_rec, rs_rec_priv, st_ctor,
 };
 use super::streams_qs::{
     def_data_prop, null_proto_obj, p_reject_native, p_then1, p_then2, p_to_promise,
@@ -83,10 +83,10 @@ pub(crate) fn settle_pending_read_ok<'s>(
             let _ = res_fn.call(scope, undef, &[item.into()]);
             return;
         }
-        if let Some(resolver) = as_resolver(first) {
-            if resolver.get_promise(scope).state() == v8::PromiseState::Pending {
-                let _ = resolver.resolve(scope, item.into());
-            }
+        if let Some(resolver) = as_resolver(first)
+            && resolver.get_promise(scope).state() == v8::PromiseState::Pending
+        {
+            let _ = resolver.resolve(scope, item.into());
         }
     }
 }
@@ -97,15 +97,14 @@ pub(crate) fn settle_pending_read_err(
     entry: Local<'_, v8::Array>,
     err: Local<'_, v8::Value>,
 ) {
-    if let Some(first) = crate::webidl::core::v8_util::own_index(scope, entry, 0) {
-        if !first.is_function() {
-            if let Some(resolver) = as_resolver(first) {
-                if resolver.get_promise(scope).state() == v8::PromiseState::Pending {
-                    let _ = resolver.reject(scope, err);
-                }
-                return;
-            }
+    if let Some(first) = crate::webidl::core::v8_util::own_index(scope, entry, 0)
+        && !first.is_function()
+        && let Some(resolver) = as_resolver(first)
+    {
+        if resolver.get_promise(scope).state() == v8::PromiseState::Pending {
+            let _ = resolver.reject(scope, err);
         }
+        return;
     }
     if let Some(rej_fn) = idx_fn(scope, entry, 1) {
         let undef: Local<v8::Value> = v8::undefined(scope).into();
@@ -242,31 +241,31 @@ fn rs_read_core<'s>(
 ) -> Option<Local<'s, v8::Promise>> {
     let tv = v8::Boolean::new(scope, true);
     rec.set_index(scope, 10, tv.into());
-    if let Some(q) = idx_arr(scope, rec, 1) {
-        if q.length() > 0 {
-            let v = crate::webidl::core::v8_util::arr_shift_own(scope, q)
-                .unwrap_or_else(|| v8::undefined(scope).into());
-            if let Some(qs) = idx_arr(scope, rec, 14) {
-                let sz = crate::webidl::core::v8_util::arr_shift_own(scope, qs)
-                    .and_then(|x| x.number_value(scope))
-                    .unwrap_or(1.0);
-                let cur_tot = idx_f64(scope, rec, 15).unwrap_or(0.0);
-                let nt_v = v8::Number::new(scope, (cur_tot - sz).max(0.0));
-                rec.set_index(scope, 15, nt_v.into());
-            }
-            let obj = if null_proto {
-                mk_null_proto_iter_res(scope, v, false)
-            } else {
-                mk_iter_res(scope, v, false)
-            };
-            let out = p_to_promise(scope, Some(obj.into()));
-            if q.length() == 0 && idx_bool(scope, rec, 17) {
-                rs_finalize_close(scope, rec);
-            } else {
-                rs_pull_if_needed(scope, global, rec);
-            }
-            return out;
+    if let Some(q) = idx_arr(scope, rec, 1)
+        && q.length() > 0
+    {
+        let v = crate::webidl::core::v8_util::arr_shift_own(scope, q)
+            .unwrap_or_else(|| v8::undefined(scope).into());
+        if let Some(qs) = idx_arr(scope, rec, 14) {
+            let sz = crate::webidl::core::v8_util::arr_shift_own(scope, qs)
+                .and_then(|x| x.number_value(scope))
+                .unwrap_or(1.0);
+            let cur_tot = idx_f64(scope, rec, 15).unwrap_or(0.0);
+            let nt_v = v8::Number::new(scope, (cur_tot - sz).max(0.0));
+            rec.set_index(scope, 15, nt_v.into());
         }
+        let obj = if null_proto {
+            mk_null_proto_iter_res(scope, v, false)
+        } else {
+            mk_iter_res(scope, v, false)
+        };
+        let out = p_to_promise(scope, Some(obj.into()));
+        if q.length() == 0 && idx_bool(scope, rec, 17) {
+            rs_finalize_close(scope, rec);
+        } else {
+            rs_pull_if_needed(scope, global, rec);
+        }
+        return out;
     }
     if idx_bool(scope, rec, 2) {
         if rs_has_error(scope, rec) {
@@ -404,14 +403,14 @@ pub(crate) fn rs_reader_release_lock(
 ) {
     let read_msg = v8_str(scope, "Reader was released before read settled");
     let read_err = v8::Exception::type_error(scope, read_msg);
-    if let Some(pending) = idx_arr(scope, rec, 6) {
-        if pending.length() > 0 {
-            let fresh = v8::Array::new(scope, 0);
-            rec.set_index(scope, 6, fresh.into());
-            for i in 0..pending.length() {
-                if let Some(entry) = idx_arr(scope, pending, i) {
-                    settle_pending_read_err(scope, entry, read_err);
-                }
+    if let Some(pending) = idx_arr(scope, rec, 6)
+        && pending.length() > 0
+    {
+        let fresh = v8::Array::new(scope, 0);
+        rec.set_index(scope, 6, fresh.into());
+        for i in 0..pending.length() {
+            if let Some(entry) = idx_arr(scope, pending, i) {
+                settle_pending_read_err(scope, entry, read_err);
             }
         }
     }
@@ -723,10 +722,10 @@ pub(crate) fn handle_rs_from_runtime_cb<'s>(
                     st.set_index(scope, 4, v8::Boolean::new(scope, true).into());
                 }
                 let slot = idx_i32(scope, ctx, 2).unwrap_or(-1);
-                if let Some(reader) = idx_obj(scope, ctx, 3) {
-                    if let Some((_, rec)) = rs_from_aux(scope, global, slot, reader) {
-                        rs_reader_release_lock(scope, global, slot, reader, rec);
-                    }
+                if let Some(reader) = idx_obj(scope, ctx, 3)
+                    && let Some((_, rec)) = rs_from_aux(scope, global, slot, reader)
+                {
+                    rs_reader_release_lock(scope, global, slot, reader, rec);
                 }
             }
             Some(res_v)
@@ -738,10 +737,10 @@ pub(crate) fn handle_rs_from_runtime_cb<'s>(
                 st.set_index(scope, 4, v8::Boolean::new(scope, true).into());
             }
             let slot = idx_i32(scope, ctx, 2).unwrap_or(-1);
-            if let Some(reader) = idx_obj(scope, ctx, 3) {
-                if let Some((_, rec)) = rs_from_aux(scope, global, slot, reader) {
-                    rs_reader_release_lock(scope, global, slot, reader, rec);
-                }
+            if let Some(reader) = idx_obj(scope, ctx, 3)
+                && let Some((_, rec)) = rs_from_aux(scope, global, slot, reader)
+            {
+                rs_reader_release_lock(scope, global, slot, reader, rec);
             }
             scope.throw_exception(err);
             None
@@ -761,13 +760,12 @@ pub(crate) fn handle_rs_from_runtime_cb<'s>(
         }
         // 9: clear st[3] ongoingPromise if still matching this step
         9 => {
-            if let (Some(st), Some(my_p)) = (idx_arr(scope, ctx, 2), ctx.get_index(scope, 3)) {
-                if st
+            if let (Some(st), Some(my_p)) = (idx_arr(scope, ctx, 2), ctx.get_index(scope, 3))
+                && st
                     .get_index(scope, 3)
                     .is_some_and(|c| c.strict_equals(my_p))
-                {
-                    st.set_index(scope, 3, v8::null(scope).into());
-                }
+            {
+                st.set_index(scope, 3, v8::null(scope).into());
             }
             None
         }
@@ -849,13 +847,13 @@ fn async_iter_run_return<'s>(
     let slot = idx_i32(scope, st, 0).unwrap_or(-1);
     let prevent_cancel = idx_bool(scope, st, 2);
     let mut cancel_p = None;
-    if let Some(reader) = idx_obj(scope, st, 1) {
-        if let Some((_, rec)) = rs_from_aux(scope, global, slot, reader) {
-            if !prevent_cancel {
-                cancel_p = rs_cancel_impl(scope, global, rec, val);
-            }
-            rs_reader_release_lock(scope, global, slot, reader, rec);
+    if let Some(reader) = idx_obj(scope, st, 1)
+        && let Some((_, rec)) = rs_from_aux(scope, global, slot, reader)
+    {
+        if !prevent_cancel {
+            cancel_p = rs_cancel_impl(scope, global, rec, val);
         }
+        rs_reader_release_lock(scope, global, slot, reader, rec);
     }
     if let Some(cp) = cancel_p {
         let rc = v8::Array::new(scope, 2);
@@ -935,10 +933,10 @@ pub(crate) fn create_rs_async_iter_proto<'s>(
         scope,
         "Object.getPrototypeOf(Object.getPrototypeOf(Object.getPrototypeOf((async function*(){})())))",
     );
-    if let Some(script) = v8::Script::compile(scope, src, None) {
-        if let Some(async_iter_proto) = script.run(scope) {
-            let _ = proto.set_prototype(scope, async_iter_proto);
-        }
+    if let Some(script) = v8::Script::compile(scope, src, None)
+        && let Some(async_iter_proto) = script.run(scope)
+    {
+        let _ = proto.set_prototype(scope, async_iter_proto);
     }
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     let next_f = mk_fn(scope, cb_rs_async_iter_next, "next", 0, undef);

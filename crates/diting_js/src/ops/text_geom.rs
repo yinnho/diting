@@ -5,9 +5,9 @@ use diting_dom::DomTree;
 #[cfg(feature = "screenshot")]
 use diting_dom::NodeId;
 
+use super::JsState;
 #[cfg(feature = "screenshot")]
 use super::layout_run::ensure_paint_layout_run;
-use super::JsState;
 
 /// `is_text = true`: text-node id + `[from, to)` char offsets -> document-space
 /// rects, one per line the span touches.
@@ -105,23 +105,21 @@ pub(crate) fn run_typed(
                 })
                 .flatten()
                 .unwrap_or(0);
-            if total_chars > 0 {
-                if let Some(parent) = dom.get_node(nid).and_then(|n| n.parent) {
-                    let is_svg_txt = dom
-                        .with_node(parent, |n| {
-                            n.as_element().is_some_and(|e| {
-                                e.ns == diting_html5ever::ns!(svg)
-                                    && matches!(e.local.as_str(), "text" | "tspan" | "textPath")
-                            })
+            if total_chars > 0
+                && let Some(parent) = dom.get_node(nid).and_then(|n| n.parent)
+            {
+                let is_svg_txt = dom
+                    .with_node(parent, |n| {
+                        n.as_element().is_some_and(|e| {
+                            e.ns == diting_html5ever::ns!(svg)
+                                && matches!(e.local.as_str(), "text" | "tspan" | "textPath")
                         })
-                        .unwrap_or(false);
-                    if is_svg_txt {
-                        if let Some(&[rx, ry, rw, rh]) = rects.get(&parent) {
-                            let f0 = (from_c.min(total_chars) as f32) / (total_chars as f32);
-                            let f1 = (to_c.min(total_chars) as f32) / (total_chars as f32);
-                            out.push(widen([rx + rw * f0, ry, rw * (f1 - f0), rh]));
-                        }
-                    }
+                    })
+                    .unwrap_or(false);
+                if is_svg_txt && let Some(&[rx, ry, rw, rh]) = rects.get(&parent) {
+                    let f0 = (from_c.min(total_chars) as f32) / (total_chars as f32);
+                    let f1 = (to_c.min(total_chars) as f32) / (total_chars as f32);
+                    out.push(widen([rx + rw * f0, ry, rw * (f1 - f0), rh]));
                 }
             }
         }
@@ -163,46 +161,45 @@ pub(crate) fn run_typed(
             direct_kids.iter().rev().copied().find(|&c| {
                 dom.with_node(c, |n| n.is_element()).unwrap_or(false) && is_inflow_block(c)
             });
-        if let (Some(fb), Some(lb)) = (first_blk, last_blk) {
-            if let (Some(&[fx, fy, _, _]), Some(&[lx, ly, _, lh])) =
+        if let (Some(fb), Some(lb)) = (first_blk, last_blk)
+            && let (Some(&[fx, fy, _, _]), Some(&[lx, ly, _, lh])) =
                 (rects.get(&fb), rects.get(&lb))
-            {
-                let mut frags: Vec<[f32; 4]> = Vec::new();
-                let mut seen_blk = false;
-                let mut has_pre_text = false;
-                let mut has_post_text = false;
-                for &c in &direct_kids {
-                    let is_blk =
-                        dom.with_node(c, |n| n.is_element()).unwrap_or(false) && is_inflow_block(c);
-                    if is_blk {
-                        if !seen_blk && !has_pre_text {
-                            frags.push([fx, fy, 0.0, 0.0]);
-                        }
-                        seen_blk = true;
+        {
+            let mut frags: Vec<[f32; 4]> = Vec::new();
+            let mut seen_blk = false;
+            let mut has_pre_text = false;
+            let mut has_post_text = false;
+            for &c in &direct_kids {
+                let is_blk =
+                    dom.with_node(c, |n| n.is_element()).unwrap_or(false) && is_inflow_block(c);
+                if is_blk {
+                    if !seen_blk && !has_pre_text {
+                        frags.push([fx, fy, 0.0, 0.0]);
+                    }
+                    seen_blk = true;
+                    continue;
+                }
+                let mut seg_nodes = vec![c];
+                seg_nodes.extend(dom.descendants(c));
+                for d in seg_nodes {
+                    if !dom.with_node(d, |n| n.is_text()).unwrap_or(false) {
                         continue;
                     }
-                    let mut seg_nodes = vec![c];
-                    seg_nodes.extend(dom.descendants(c));
-                    for d in seg_nodes {
-                        if !dom.with_node(d, |n| n.is_text()).unwrap_or(false) {
-                            continue;
+                    for f in diting_layout::text_geom::node_frags(items, fonts, d) {
+                        if seen_blk {
+                            has_post_text = true;
+                        } else {
+                            has_pre_text = true;
                         }
-                        for f in diting_layout::text_geom::node_frags(items, fonts, d) {
-                            if seen_blk {
-                                has_post_text = true;
-                            } else {
-                                has_pre_text = true;
-                            }
-                            frags.push(f.rect());
-                        }
+                        frags.push(f.rect());
                     }
                 }
-                if !has_post_text {
-                    frags.push([lx, ly + lh, 0.0, 0.0]);
-                }
-                if !frags.is_empty() {
-                    return Some(frags.into_iter().map(widen).collect());
-                }
+            }
+            if !has_post_text {
+                frags.push([lx, ly + lh, 0.0, 0.0]);
+            }
+            if !frags.is_empty() {
+                return Some(frags.into_iter().map(widen).collect());
             }
         }
 
@@ -232,43 +229,43 @@ pub(crate) fn run_typed(
                     if anc == nid {
                         break;
                     }
-                    if let Some(ast) = styles.get(&anc) {
-                        if ast.display == Some(diting_css::Display::Inline) {
-                            match ast.vertical_align {
-                                Some(diting_css::VerticalAlign::Sub) => {
-                                    let pfs = dom
-                                        .get_node(anc)
-                                        .and_then(|n| n.parent)
-                                        .and_then(|p| styles.get(&p))
-                                        .and_then(|s| s.font_size)
-                                        .unwrap_or(own_fs);
-                                    extra_valign_y += 0.2 * pfs;
-                                    diff_inline_child = true;
-                                }
-                                Some(diting_css::VerticalAlign::Super) => {
-                                    let pfs = dom
-                                        .get_node(anc)
-                                        .and_then(|n| n.parent)
-                                        .and_then(|p| styles.get(&p))
-                                        .and_then(|s| s.font_size)
-                                        .unwrap_or(own_fs);
-                                    extra_valign_y -= 0.4 * pfs;
-                                    diff_inline_child = true;
-                                }
-                                Some(diting_css::VerticalAlign::Length(px)) if px != 0.0 => {
-                                    extra_valign_y -= px;
-                                    diff_inline_child = true;
-                                }
-                                Some(diting_css::VerticalAlign::Percent(p)) if p != 0.0 => {
-                                    let fs = ast.font_size.unwrap_or(own_fs);
-                                    extra_valign_y -= (p / 100.0) * fs * 1.2;
-                                    diff_inline_child = true;
-                                }
-                                _ => {}
-                            }
-                            if ast.font_size.is_some_and(|fs| (fs - own_fs).abs() > 0.01) {
+                    if let Some(ast) = styles.get(&anc)
+                        && ast.display == Some(diting_css::Display::Inline)
+                    {
+                        match ast.vertical_align {
+                            Some(diting_css::VerticalAlign::Sub) => {
+                                let pfs = dom
+                                    .get_node(anc)
+                                    .and_then(|n| n.parent)
+                                    .and_then(|p| styles.get(&p))
+                                    .and_then(|s| s.font_size)
+                                    .unwrap_or(own_fs);
+                                extra_valign_y += 0.2 * pfs;
                                 diff_inline_child = true;
                             }
+                            Some(diting_css::VerticalAlign::Super) => {
+                                let pfs = dom
+                                    .get_node(anc)
+                                    .and_then(|n| n.parent)
+                                    .and_then(|p| styles.get(&p))
+                                    .and_then(|s| s.font_size)
+                                    .unwrap_or(own_fs);
+                                extra_valign_y -= 0.4 * pfs;
+                                diff_inline_child = true;
+                            }
+                            Some(diting_css::VerticalAlign::Length(px)) if px != 0.0 => {
+                                extra_valign_y -= px;
+                                diff_inline_child = true;
+                            }
+                            Some(diting_css::VerticalAlign::Percent(p)) if p != 0.0 => {
+                                let fs = ast.font_size.unwrap_or(own_fs);
+                                extra_valign_y -= (p / 100.0) * fs * 1.2;
+                                diff_inline_child = true;
+                            }
+                            _ => {}
+                        }
+                        if ast.font_size.is_some_and(|fs| (fs - own_fs).abs() > 0.01) {
+                            diff_inline_child = true;
                         }
                     }
                     cur = dom.get_node(anc).and_then(|n| n.parent);
@@ -309,11 +306,9 @@ pub(crate) fn run_typed(
                 .get(&d)
                 .is_some_and(|s| s.display == Some(diting_css::Display::InlineBlock))
         });
-        if has_atomic_child {
-            if let Some(&[rx, ry, rw, rh]) = rects.get(&nid) {
-                let y = ry + rh - own_asc;
-                return Some(vec![widen([rx, y, rw, own_content_h])]);
-            }
+        if has_atomic_child && let Some(&[rx, ry, rw, rh]) = rects.get(&nid) {
+            let y = ry + rh - own_asc;
+            return Some(vec![widen([rx, y, rw, own_content_h])]);
         }
         None
     }

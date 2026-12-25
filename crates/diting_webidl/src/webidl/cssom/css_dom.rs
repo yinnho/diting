@@ -9,7 +9,7 @@ use crate::webidl::core::v8_helpers::{rv_opt, set_istr};
 use crate::webidl::core::v8_util::{as_arr, as_fn, as_obj, as_set, istr, priv_set, webidl_cb};
 use crate::webidl::dom::dom_shims_core::install_hidden_val;
 use crate::webidl::finalize::finalize_core::obj_helpers;
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 use crate::webidl::html::htmlelement_api::get_own_desc;
 use crate::webidl::window::tail_chrome157::make_ctor;
 use crate::webidl::window::tail_dom_canvas::{
@@ -104,14 +104,13 @@ fn kebab_to_camel(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '-' {
-            if let Some(&next) = chars.peek() {
-                if next.is_ascii_lowercase() {
-                    chars.next();
-                    out.push(next.to_ascii_uppercase());
-                    continue;
-                }
-            }
+        if c == '-'
+            && let Some(&next) = chars.peek()
+            && next.is_ascii_lowercase()
+        {
+            chars.next();
+            out.push(next.to_ascii_uppercase());
+            continue;
         }
         out.push(c);
     }
@@ -449,10 +448,10 @@ fn sp_is_css_idl_attr(
         return Some(ps.to_string());
     }
     let psk = istr(scope, b"_CSS_PROP_SET");
-    if let Some(pset) = global.get(scope, psk.into()).and_then(as_set) {
-        if pset.has(scope, p) == Some(true) {
-            return Some(ps.to_string());
-        }
+    if let Some(pset) = global.get(scope, psk.into()).and_then(as_set)
+        && pset.has(scope, p) == Some(true)
+    {
+        return Some(ps.to_string());
     }
     // CSSOM dashed attributes (e.g. `style['font-size']`) and `-webkit-*` camelCase.
     if ps.contains('-')
@@ -798,8 +797,8 @@ if !p.is_string() {
             .get(scope, lk.into())
             .and_then(|v| v.uint32_value(scope))
             .unwrap_or(0);
-        if let Ok(idx) = ps.parse::<u32>() {
-            if idx < len {
+        if let Ok(idx) = ps.parse::<u32>()
+            && idx < len {
                 let ik = istr(scope, b"item");
                 let val = t
                     .get(scope, ik.into())
@@ -819,7 +818,6 @@ if !p.is_string() {
                 rv.set(desc.into());
                 return None;
             }
-        }
     }
     let kebab = camel_to_kebab(&ps);
     let in_props = super::css_decl::with_decl_state(scope, t, |st| st.contains_key(&kebab))
@@ -1011,17 +1009,15 @@ pub(crate) fn owner_style_has_url(
     scope: &mut v8::PinScope<'_, '_>,
     owner: Local<'_, v8::Object>,
 ) -> bool {
-    if let Some((nid, _)) = crate::dom_wrapper::dom_node_nid_and_brand(scope, owner) {
-        if nid >= 0 {
-            if let Some(Some(s)) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
-                h.get_attribute_ns(nid, "", "style")
-            }) {
-                return s
-                    .as_bytes()
-                    .windows(4)
-                    .any(|w| w.eq_ignore_ascii_case(b"url("));
-            }
-        }
+    if let Some((nid, _)) = crate::dom_wrapper::dom_node_nid_and_brand(scope, owner)
+        && nid >= 0
+        && let Some(Some(s)) =
+            crate::dom_direct::with_dom_tree_ref(scope, |h| h.get_attribute_ns(nid, "", "style"))
+    {
+        return s
+            .as_bytes()
+            .windows(4)
+            .any(|w| w.eq_ignore_ascii_case(b"url("));
     }
     false
 }

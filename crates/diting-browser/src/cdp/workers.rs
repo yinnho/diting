@@ -1,11 +1,11 @@
 //! CDP DedicatedWorker (`type: "worker"`) and SharedWorker (`type: "shared_worker"`)
 //! targets, auto-attached to page sessions that ran `Target.setAutoAttach`.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::params::{invalid, optional_boolean, optional_string, string};
-use super::{ack, deliver, new_id, ok, Attached, Failure, Hub, Out, SessionSlot, SharedHub};
-use crate::session::{send_command, SessionCommand};
+use super::{Attached, Failure, Hub, Out, SessionSlot, SharedHub, ack, deliver, new_id, ok};
+use crate::session::{SessionCommand, send_command};
 
 /// DedicatedWorker & SharedWorker CDP target lifecycle bridge injected into
 /// CDP-owned pages (WebIDL-preserving).
@@ -1068,42 +1068,42 @@ async fn eval_worker(
     let mut out = Out::default();
 
     // Emit worker console calls ONLY on worker sessions with Runtime.enable.
-    if let Some(logs) = payload.get("logs").and_then(Value::as_array) {
-        if !logs.is_empty() {
-            let guard = hub.lock().await;
-            let ts = now_secs() * 1000.0;
-            let listeners: Vec<(u64, Option<String>)> = guard
-                .sessions
-                .values()
-                .filter(|s| {
-                    s.runtime_on
-                        && matches!(&s.attached, Attached::Worker(tid) if tid == &worker.target_id)
-                })
-                .map(|s| (s.client, guard.level(Some(&s.id))))
-                .collect();
-            for entry in logs {
-                let kind = entry.get("type").and_then(Value::as_str).unwrap_or("log");
-                let args: Vec<Value> = entry
-                    .get("args")
-                    .and_then(Value::as_array)
-                    .map(|arr| arr.iter().map(js_val_to_remote_object).collect())
-                    .unwrap_or_default();
-                let ev = json!({
-                    "type": kind,
-                    "args": args,
-                    "executionContextId": worker.world_id,
-                    "timestamp": ts,
-                });
-                for (cid, level) in &listeners {
-                    deliver(
-                        &guard,
-                        &mut out,
-                        client,
-                        (*cid, level.clone()),
-                        "Runtime.consoleAPICalled",
-                        ev.clone(),
-                    );
-                }
+    if let Some(logs) = payload.get("logs").and_then(Value::as_array)
+        && !logs.is_empty()
+    {
+        let guard = hub.lock().await;
+        let ts = now_secs() * 1000.0;
+        let listeners: Vec<(u64, Option<String>)> = guard
+            .sessions
+            .values()
+            .filter(|s| {
+                s.runtime_on
+                    && matches!(&s.attached, Attached::Worker(tid) if tid == &worker.target_id)
+            })
+            .map(|s| (s.client, guard.level(Some(&s.id))))
+            .collect();
+        for entry in logs {
+            let kind = entry.get("type").and_then(Value::as_str).unwrap_or("log");
+            let args: Vec<Value> = entry
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().map(js_val_to_remote_object).collect())
+                .unwrap_or_default();
+            let ev = json!({
+                "type": kind,
+                "args": args,
+                "executionContextId": worker.world_id,
+                "timestamp": ts,
+            });
+            for (cid, level) in &listeners {
+                deliver(
+                    &guard,
+                    &mut out,
+                    client,
+                    (*cid, level.clone()),
+                    "Runtime.consoleAPICalled",
+                    ev.clone(),
+                );
             }
         }
     }

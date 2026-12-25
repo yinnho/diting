@@ -4,7 +4,7 @@
 //! Supports PNG, JPEG, GIF, WebP (`VP8 `, `VP8L`, `VP8X`), BMP, and SVG
 //! (`width`/`height`/`viewBox` on the opening `<svg>` tag).
 
-use crate::{dims_within_budget, MAX_JPEG_SIDE};
+use crate::{MAX_JPEG_SIDE, dims_within_budget};
 
 /// SVG `<svg width/height>` attribute length classification for intrinsic sizing.
 #[derive(Debug, Clone, Copy, PartialEq)]

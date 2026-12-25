@@ -38,17 +38,16 @@ webidl_cb!(fn cb_child_named_get(scope, args, mut rv) -> Option<()> {
     let target = as_obj(args.get(0))?;
     let prop = args.get(1);
     let receiver = as_obj(args.get(2)).unwrap_or(target);
-    if let Some(v) = target.get_with_receiver(scope, prop, receiver) {
-        if !v.is_undefined() {
+    if let Some(v) = target.get_with_receiver(scope, prop, receiver)
+        && !v.is_undefined() {
             rv.set(v);
             return None;
         }
-    }
-    if prop.is_string() {
-        if let Some(win) = as_obj(args.data()) {
+    if prop.is_string()
+        && let Some(win) = as_obj(args.data()) {
             let name_s = prop.to_rust_string_lossy(scope);
-            if !name_s.is_empty() && !name_s.starts_with('_') {
-                if let Some(doc) = prop_obj(scope, win, "document") {
+            if !name_s.is_empty() && !name_s.starts_with('_')
+                && let Some(doc) = prop_obj(scope, win, "document") {
                     v8::tc_scope!(let tc, scope);
                     if let Some(el) = call_method(tc, doc, "getElementById", &[prop])
                         .filter(|v| !v.is_null_or_undefined())
@@ -58,9 +57,7 @@ webidl_cb!(fn cb_child_named_get(scope, args, mut rv) -> Option<()> {
                     }
                     crate::webidl::core::v8_util::tc_reset_safe!(tc);
                 }
-            }
         }
-    }
     rv.set_undefined();
 });
 
@@ -71,11 +68,11 @@ webidl_cb!(fn cb_child_named_has(scope, args, mut rv) -> Option<()> {
         rv.set_bool(true);
         return None;
     }
-    if prop.is_string() {
-        if let Some(win) = as_obj(args.data()) {
+    if prop.is_string()
+        && let Some(win) = as_obj(args.data()) {
             let name_s = prop.to_rust_string_lossy(scope);
-            if !name_s.is_empty() && !name_s.starts_with('_') {
-                if let Some(doc) = prop_obj(scope, win, "document") {
+            if !name_s.is_empty() && !name_s.starts_with('_')
+                && let Some(doc) = prop_obj(scope, win, "document") {
                     v8::tc_scope!(let tc, scope);
                     let found = call_method(tc, doc, "getElementById", &[prop])
                         .is_some_and(|v| !v.is_null_or_undefined());
@@ -86,9 +83,7 @@ webidl_cb!(fn cb_child_named_has(scope, args, mut rv) -> Option<()> {
                         return None;
                     }
                 }
-            }
         }
-    }
     rv.set_bool(false);
 });
 
@@ -288,11 +283,10 @@ webidl_cb!(fn cb_child_method_forward(scope, args, mut rv) -> Option<()> {
     let mut fwd = Vec::with_capacity(argc);
     for i in 0..argc {
         let a = args.get(i as i32);
-        if from_xo {
-            if let Some(f) = as_fn(a) {
+        if from_xo
+            && let Some(f) = as_fn(a) {
                 crate::realm_state::record_xo_child_script_id(scope, f.script_id());
             }
-        }
         fwd.push(a);
     }
     rv_opt(&mut rv, orig.call(scope, args.this().into(), &fwd));
@@ -322,10 +316,10 @@ webidl_cb!(fn cb_child_proxy_revocable(scope, args, mut rv) -> Option<()> {
         fwd.push(args.get(i as i32));
     }
     let res = orig.call(scope, args.this().into(), &fwd)?;
-    if let Some(res_obj) = as_obj(res) {
-        if let Some(proxy_v) = crate::webidl::fetch::blob_form::get_prop(scope, res_obj, "proxy") {
-            if proxy_v.is_object() {
-                if let Some(wm) = ensure_proxy_realm_map(scope, top_global) {
+    if let Some(res_obj) = as_obj(res)
+        && let Some(proxy_v) = crate::webidl::fetch::blob_form::get_prop(scope, res_obj, "proxy")
+            && proxy_v.is_object()
+                && let Some(wm) = ensure_proxy_realm_map(scope, top_global) {
                     let _ = crate::webidl::core::value_families::call_method(
                         scope,
                         wm,
@@ -333,9 +327,6 @@ webidl_cb!(fn cb_child_proxy_revocable(scope, args, mut rv) -> Option<()> {
                         &[proxy_v, win.into()],
                     );
                 }
-            }
-        }
-    }
     rv.set(res);
 });
 
@@ -349,15 +340,13 @@ pub(crate) fn object_iframe_win<'s>(
     if !crate::dom_wrapper::has_child_iframes(scope) {
         return None;
     }
-    if obj.is_proxy() {
-        if let Some(wm) = priv_get_obj(scope, top_global, PRIV_PROXY_REALM_MAP) {
-            if let Some(w) =
-                crate::webidl::core::value_families::call_method(scope, wm, "get", &[obj.into()])
-                    .and_then(as_obj)
-            {
-                return Some(w);
-            }
-        }
+    if obj.is_proxy()
+        && let Some(wm) = priv_get_obj(scope, top_global, PRIV_PROXY_REALM_MAP)
+        && let Some(w) =
+            crate::webidl::core::value_families::call_method(scope, wm, "get", &[obj.into()])
+                .and_then(as_obj)
+    {
+        return Some(w);
     }
     let ctx = obj.get_creation_context(scope)?;
     if ctx == scope.get_current_context() {
@@ -377,15 +366,13 @@ pub(crate) fn object_realm_context<'s>(
     if !crate::dom_wrapper::has_child_iframes(scope) {
         return Some(scope.get_current_context());
     }
-    if obj.is_proxy() {
-        if let Some(wm) = priv_get_obj(scope, top_global, PRIV_PROXY_REALM_MAP) {
-            if let Some(w) =
-                crate::webidl::core::value_families::call_method(scope, wm, "get", &[obj.into()])
-                    .and_then(as_obj)
-            {
-                return existing_child_context_for_win(scope, w);
-            }
-        }
+    if obj.is_proxy()
+        && let Some(wm) = priv_get_obj(scope, top_global, PRIV_PROXY_REALM_MAP)
+        && let Some(w) =
+            crate::webidl::core::value_families::call_method(scope, wm, "get", &[obj.into()])
+                .and_then(as_obj)
+    {
+        return existing_child_context_for_win(scope, w);
     }
     obj.get_creation_context(scope)
 }
@@ -429,10 +416,10 @@ pub(crate) fn unwrap_iframe_win<'s>(
     if let Some(w) = win_for_child_global(scope, obj) {
         return w;
     }
-    if let Some(el) = super::iframe_proxy::unwrap_window_proxy_el(scope, obj, obj) {
-        if let Some(w) = prop_obj(scope, el, "_iframeWin") {
-            return w;
-        }
+    if let Some(el) = super::iframe_proxy::unwrap_window_proxy_el(scope, obj, obj)
+        && let Some(w) = prop_obj(scope, el, "_iframeWin")
+    {
+        return w;
     }
     obj
 }
@@ -717,27 +704,27 @@ pub(crate) fn ensure_child_context_for_win<'s>(
         // Track `Proxy.revocable` instances created in this child realm so even
         // after `revoke()`, WebIDL callbacks (`EventListener`, `NodeFilter`)
         // still throw `TypeError` in this child realm.
-        if let Some(proxy_ctor) = prop_obj(cscope, child_proxy, "Proxy") {
-            if let Some(orig_rev) = prop_fn(cscope, proxy_ctor, "revocable") {
-                let d = v8::Array::new(cscope, 3);
-                d.set_index(cscope, 0, orig_rev.into());
-                d.set_index(cscope, 1, top_global.into());
-                d.set_index(cscope, 2, win.into());
-                if let Some(wf) = crate::webidl::finalize::finalize_window::make_native_fn(
+        if let Some(proxy_ctor) = prop_obj(cscope, child_proxy, "Proxy")
+            && let Some(orig_rev) = prop_fn(cscope, proxy_ctor, "revocable")
+        {
+            let d = v8::Array::new(cscope, 3);
+            d.set_index(cscope, 0, orig_rev.into());
+            d.set_index(cscope, 1, top_global.into());
+            d.set_index(cscope, 2, win.into());
+            if let Some(wf) = crate::webidl::finalize::finalize_window::make_native_fn(
+                cscope,
+                cb_child_proxy_revocable,
+                "revocable",
+                2,
+                Some(d.into()),
+            ) {
+                let rk = v8_str(cscope, "revocable");
+                let _ = proxy_ctor.define_own_property(
                     cscope,
-                    cb_child_proxy_revocable,
-                    "revocable",
-                    2,
-                    Some(d.into()),
-                ) {
-                    let rk = v8_str(cscope, "revocable");
-                    let _ = proxy_ctor.define_own_property(
-                        cscope,
-                        rk.into(),
-                        wf.into(),
-                        PropertyAttribute::DONT_ENUM,
-                    );
-                }
+                    rk.into(),
+                    wf.into(),
+                    PropertyAttribute::DONT_ENUM,
+                );
             }
         }
     }
@@ -1057,10 +1044,10 @@ pub(crate) fn snapshot_user_props_before_dispose(
             continue;
         }
         v8::tc_scope!(let tc, scope);
-        if let Some(val) = child_g.get(tc, ks.into()) {
-            if !tc.has_caught() {
-                let _ = win.set(tc, ks.into(), val);
-            }
+        if let Some(val) = child_g.get(tc, ks.into())
+            && !tc.has_caught()
+        {
+            let _ = win.set(tc, ks.into(), val);
         }
         if tc.has_caught() {
             tc.reset();
@@ -1114,17 +1101,17 @@ pub(crate) fn dispose_for_win_safe(scope: &mut v8::PinScope<'_, '_>, win: Local<
     let cur_ctx = scope.get_current_context();
     let is_active = existing_child_context_for_win(scope, win)
         .is_some_and(|c| c.global(scope).strict_equals(cur_ctx.global(scope).into()));
-    if is_active {
-        if let Some(cb) = crate::webidl::finalize::finalize_window::make_native_fn(
+    if is_active
+        && let Some(cb) = crate::webidl::finalize::finalize_window::make_native_fn(
             scope,
             cb_deferred_dispose_win,
             "",
             0,
             Some(win.into()),
-        ) {
-            diting_runtime::vm::enqueue_current_microtask(scope, cb);
-            return;
-        }
+        )
+    {
+        diting_runtime::vm::enqueue_current_microtask(scope, cb);
+        return;
     }
     dispose_for_win(scope, win);
 }

@@ -151,10 +151,11 @@ pub(crate) fn resolve_win_origin(
     for _ in 0..16 {
         let u = win_raw_url(scope, cur);
         if !url_inherits_parent_origin(&u) {
-            if let Some(o) = diting_runtime::whatwg_url_origin_str(&u) {
-                if !o.is_empty() && o != "null" {
-                    return Some(o);
-                }
+            if let Some(o) = diting_runtime::whatwg_url_origin_str(&u)
+                && !o.is_empty()
+                && o != "null"
+            {
+                return Some(o);
             }
             return storage_origin(scope, cur);
         }
@@ -177,12 +178,11 @@ pub(crate) fn win_storage_identity(
     win: Local<'_, v8::Object>,
 ) -> Option<(String, String)> {
     let frame_origin = resolve_win_origin(scope, win)?;
-    if !win.strict_equals(global.into()) {
-        if let Some(fe) = crate::webidl::iframe::iframe_nav::frame_el_of_win(scope, win) {
-            if crate::webidl::core::v8_util::prop_bool(scope, fe, "_isAuxPopup") {
-                return Some((frame_origin.clone(), frame_origin));
-            }
-        }
+    if !win.strict_equals(global.into())
+        && let Some(fe) = crate::webidl::iframe::iframe_nav::frame_el_of_win(scope, win)
+        && crate::webidl::core::v8_util::prop_bool(scope, fe, "_isAuxPopup")
+    {
+        return Some((frame_origin.clone(), frame_origin));
     }
     let Some(top_origin) =
         resolve_win_origin(scope, global).or_else(|| storage_origin(scope, global))
@@ -200,11 +200,11 @@ pub(crate) fn win_storage_identity(
         if next.strict_equals(cur.into()) || next.strict_equals(global.into()) {
             break;
         }
-        if let Some(anc_orig) = resolve_win_origin(scope, next) {
-            if schemeful_site_for_origin(&anc_orig) != top_site {
-                cross_site_ancestor = true;
-                break;
-            }
+        if let Some(anc_orig) = resolve_win_origin(scope, next)
+            && schemeful_site_for_origin(&anc_orig) != top_site
+        {
+            cross_site_ancestor = true;
+            break;
         }
         cur = next;
     }
@@ -427,8 +427,8 @@ pub(crate) fn storage_notify(
                                 if !has_fn {
                                     let dk = istr(btc, b"document");
                                     let bk = istr(btc, b"body");
-                                    if let Some(doc_obj) = win.get(btc, dk.into()).and_then(as_obj) {
-                                        if let Some(body) = doc_obj.get(btc, bk.into()).and_then(as_obj)
+                                    if let Some(doc_obj) = win.get(btc, dk.into()).and_then(as_obj)
+                                        && let Some(body) = doc_obj.get(btc, bk.into()).and_then(as_obj)
                                         {
                                             let ak = istr(btc, b"onstorage");
                                             if let Some(code) = call_method(btc, body, "getAttribute", &[ak.into()])
@@ -448,15 +448,14 @@ pub(crate) fn storage_notify(
                                                 }
                                             }
                                         }
-                                    }
                                 }
                                 if btc.has_caught() && !btc.has_terminated() {
                                     btc.reset();
                                 }
                                 out_code
                             };
-                            if let Some(code) = pending_code {
-                                if let Some(child_ctx) =
+                            if let Some(code) = pending_code
+                                && let Some(child_ctx) =
                                     crate::webidl::iframe::iframe_context::ensure_child_context_for_win(
                                         scope, global, win,
                                     )
@@ -471,15 +470,13 @@ pub(crate) fn storage_notify(
                                         let cscope = &mut v8::ContextScope::new(scope, child_ctx);
                                         v8::tc_scope!(let ctc, cscope);
                                         let wrapped = format!("(function(event){{\n{code}\n}})");
-                                        if let Some(src_s) = v8::String::new(ctc, &wrapped) {
-                                            if let Some(script) = v8::Script::compile(ctc, src_s, None) {
-                                                if let Some(fn_v) = script.run(ctc).and_then(as_fn) {
+                                        if let Some(src_s) = v8::String::new(ctc, &wrapped)
+                                            && let Some(script) = v8::Script::compile(ctc, src_s, None)
+                                                && let Some(fn_v) = script.run(ctc).and_then(as_fn) {
                                                     let recv = child_ctx.global(ctc);
                                                     let ev_l = Local::new(ctc, &ev_g);
                                                     let _ = fn_v.call(ctc, recv.into(), &[ev_l]);
                                                 }
-                                            }
-                                        }
                                         if ctc.has_caught() && !ctc.has_terminated() {
                                             ctc.reset();
                                         }
@@ -488,7 +485,6 @@ pub(crate) fn storage_notify(
                                         scope, global, saved_inc,
                                     );
                                 }
-                            }
                         }
                     });
                 },

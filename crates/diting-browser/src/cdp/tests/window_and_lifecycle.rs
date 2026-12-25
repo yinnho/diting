@@ -135,22 +135,26 @@ async fn playwright_new_context_window_bounds_and_lifecycle() {
     assert_eq!(win_b["bounds"]["height"], json!(640));
 
     // Unknown targetId / windowId are refused.
-    assert!(client
-        .refusal(
-            "Browser.getWindowForTarget",
-            json!({ "targetId": "NONEXISTENT" }),
-            None,
-        )
-        .await
-        .contains("No target"));
-    assert!(client
-        .refusal(
-            "Browser.getWindowBounds",
-            json!({ "windowId": 99999 }),
-            None
-        )
-        .await
-        .contains("not found"));
+    assert!(
+        client
+            .refusal(
+                "Browser.getWindowForTarget",
+                json!({ "targetId": "NONEXISTENT" }),
+                None,
+            )
+            .await
+            .contains("No target")
+    );
+    assert!(
+        client
+            .refusal(
+                "Browser.getWindowBounds",
+                json!({ "windowId": 99999 }),
+                None
+            )
+            .await
+            .contains("not found")
+    );
 
     // Navigate page A and verify Browser.setWindowBounds persists and syncs viewport.
     client
@@ -201,14 +205,16 @@ async fn playwright_new_context_window_bounds_and_lifecycle() {
         )
         .await
         .contains("cannot be combined"));
-    assert!(client
-        .invalid(
-            "Browser.setWindowBounds",
-            json!({ "windowId": wid_a, "bounds": { "width": -5 } }),
-            None,
-        )
-        .await
-        .contains("Invalid"));
+    assert!(
+        client
+            .invalid(
+                "Browser.setWindowBounds",
+                json!({ "windowId": wid_a, "bounds": { "width": -5 } }),
+                None,
+            )
+            .await
+            .contains("Invalid")
+    );
 
     // Browser.setContentsSize also updates bounds & viewport.
     client
@@ -315,14 +321,16 @@ async fn playwright_new_context_window_bounds_and_lifecycle() {
         )
         .await;
     client.assert_gone(&sid_a).await;
-    assert!(client
-        .refusal(
-            "Browser.getWindowBounds",
-            json!({ "windowId": wid_a }),
-            None
-        )
-        .await
-        .contains("not found"));
+    assert!(
+        client
+            .refusal(
+                "Browser.getWindowBounds",
+                json!({ "windowId": wid_a }),
+                None
+            )
+            .await
+            .contains("not found")
+    );
     // Context B survives unaffected.
     assert_eq!(
         client.eval("localStorage.getItem('who')", &sid_b).await,

@@ -2,7 +2,7 @@
 //!
 //! This module names the length parser and the number gate a term resolves through.
 
-use crate::geom::{clamp_finite_px, parse_css_length, resolve_len, CssLength, FontCtx, Length};
+use crate::geom::{CssLength, FontCtx, Length, clamp_finite_px, parse_css_length, resolve_len};
 use crate::len_parse::CssF32;
 
 /// A calc() intermediate value: a plain number (only legal as a `*`/`/`
@@ -405,11 +405,7 @@ impl CalcParser<'_> {
         let pick = |lo: bool, a: &CalcVal, b: &CalcVal| {
             let (x, y) = (key(a), key(b));
             let take_b = if lo { y < x } else { y > x };
-            if take_b {
-                *b
-            } else {
-                *a
-            }
+            if take_b { *b } else { *a }
         };
         let mut acc = args[0];
         match f {
@@ -889,12 +885,12 @@ fn px_normalize(expr: &str, fonts: &FontCtx) -> String {
                 j += 1;
             }
             let tok = &expr[i..j];
-            if j > num_end {
-                if let Some(Length::Px(px)) = parse_css_length(tok).map(|l| resolve_len(l, fonts)) {
-                    out.push_str(&format!("{px}px"));
-                    i = j;
-                    continue;
-                }
+            if j > num_end
+                && let Some(Length::Px(px)) = parse_css_length(tok).map(|l| resolve_len(l, fonts))
+            {
+                out.push_str(&format!("{px}px"));
+                i = j;
+                continue;
             }
             out.push_str(tok);
             i = j;

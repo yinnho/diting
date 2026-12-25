@@ -39,12 +39,12 @@ fn validate_search_request(
     catalog: &[(String, Vec<String>)],
     req: &crate::SearchRequest,
 ) -> Result<(), String> {
-    if let Some(tr) = req.time_range.as_deref() {
-        if crate::search::SearchTimeRange::parse(tr).is_none() {
-            return Err(format!(
-                "invalid time_range {tr:?}: expected one of day, week, month, year"
-            ));
-        }
+    if let Some(tr) = req.time_range.as_deref()
+        && crate::search::SearchTimeRange::parse(tr).is_none()
+    {
+        return Err(format!(
+            "invalid time_range {tr:?}: expected one of day, week, month, year"
+        ));
     }
     if req.engines.is_empty() {
         return Ok(());
@@ -275,25 +275,24 @@ pub(crate) async fn do_search_with_registry_and_plugins(
         .await
         .ok()
         .flatten();
-        if let Some((results_json, _ts)) = persisted {
-            if let Ok(mut items) =
+        if let Some((results_json, _ts)) = persisted
+            && let Ok(mut items) =
                 serde_json::from_str::<Vec<crate::SearchResultItem>>(&results_json)
-            {
-                items.truncate(req.max_results);
-                if !items.is_empty() {
-                    tracing::debug!("do_search: persistent-layer hit ({} items)", items.len());
-                    let n = items.len();
-                    let resp = SearchResponse {
-                        query: req.q,
-                        number_of_results: n,
-                        results: items,
-                        captcha_events: Vec::new(),
-                        engine_errors: std::collections::BTreeMap::new(),
-                        fallback_engines: None,
-                    };
-                    search_cache_put(&cache_key, &resp);
-                    return Ok(resp);
-                }
+        {
+            items.truncate(req.max_results);
+            if !items.is_empty() {
+                tracing::debug!("do_search: persistent-layer hit ({} items)", items.len());
+                let n = items.len();
+                let resp = SearchResponse {
+                    query: req.q,
+                    number_of_results: n,
+                    results: items,
+                    captcha_events: Vec::new(),
+                    engine_errors: std::collections::BTreeMap::new(),
+                    fallback_engines: None,
+                };
+                search_cache_put(&cache_key, &resp);
+                return Ok(resp);
             }
         }
     }

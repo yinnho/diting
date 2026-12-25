@@ -48,10 +48,9 @@ fn sc_intrinsic_val<'s>(
     if let Some(cache) =
         crate::webidl::core::v8_util::get_priv_val(scope, global, PRIV_SC_INTRINSICS)
             .and_then(as_obj)
+        && let Some(v) = get_prop(scope, cache, name).filter(|v| !v.is_undefined())
     {
-        if let Some(v) = get_prop(scope, cache, name).filter(|v| !v.is_undefined()) {
-            return Some(v);
-        }
+        return Some(v);
     }
     get_prop(scope, global, name).filter(|v| !v.is_undefined())
 }
@@ -163,10 +162,10 @@ webidl_cb!(pub(crate) fn cb_structured_clone(scope, args, mut rv) {
 });
 
 pub fn install_structured_clone(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
-    if let Some(existing) = get_prop(scope, global, "structuredClone") {
-        if existing.boolean_value(scope) {
-            return;
-        }
+    if let Some(existing) = get_prop(scope, global, "structuredClone")
+        && existing.boolean_value(scope)
+    {
+        return;
     }
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     let f = mk_fn(scope, cb_structured_clone, "structuredClone", 1, undef);

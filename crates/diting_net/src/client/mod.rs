@@ -27,14 +27,15 @@ pub mod transport;
 
 pub use cache::HttpCache;
 pub use cache_fetch::{
-    apply_request_cache_headers, effective_cache_mode, FetchCacheEntry, FetchCacheLookup,
-    FetchCacheStore, FetchResponseMeta, IDLE_FETCH_CACHE_ENTRY_BYTES, IDLE_FETCH_CACHE_TOTAL_BYTES,
+    FetchCacheEntry, FetchCacheLookup, FetchCacheStore, FetchResponseMeta,
+    IDLE_FETCH_CACHE_ENTRY_BYTES, IDLE_FETCH_CACHE_TOTAL_BYTES, apply_request_cache_headers,
+    effective_cache_mode,
 };
 pub use doc_intercept::map_intercept_fail;
 pub use metadata::ResourceType;
 pub use observer::{
-    CallbackRegistry, InterceptResolution, InterceptedRequest, RedirectHop, RequestCallback,
-    RequestInfo, ResponseCallback, INTERCEPT_RESOLUTION_TIMEOUT_MS,
+    CallbackRegistry, INTERCEPT_RESOLUTION_TIMEOUT_MS, InterceptResolution, InterceptedRequest,
+    RedirectHop, RequestCallback, RequestInfo, ResponseCallback,
 };
 pub use scripted_meta::NetError;
 pub use transport::{StreamFetchResponse, WireProfile};
@@ -42,14 +43,14 @@ pub use transport::{StreamFetchResponse, WireProfile};
 use policy::custom_cert_store_requested;
 pub(crate) use policy::fetch_file_url;
 pub use policy::{
-    allow_file_access, env_allows_private_network, parse_scoped_cidrs, set_allow_file_access,
-    set_allow_network, set_allow_private_network, validate_url, ScopedCidr,
+    ScopedCidr, allow_file_access, env_allows_private_network, parse_scoped_cidrs,
+    set_allow_file_access, set_allow_network, set_allow_private_network, validate_url,
 };
 
 pub use crate::chrome_headers::derive_client_hints;
 pub use ssrf::{
-    forbidden_after_dns, is_forbidden_base, is_forbidden_ip, is_private_host_str, is_ssrf_error,
-    SsrfBlockedError, SsrfGuardResolver,
+    SsrfBlockedError, SsrfGuardResolver, forbidden_after_dns, is_forbidden_base, is_forbidden_ip,
+    is_private_host_str, is_ssrf_error,
 };
 
 /// The international Accept-Language a leg advertises when the route or the
@@ -543,10 +544,10 @@ impl HttpClient {
     }
 
     pub(super) fn record_failed_redirects(&self, redirect_hops: Vec<RedirectHop>) {
-        if !redirect_hops.is_empty() {
-            if let Ok(mut slot) = self.last_failed_redirects.lock() {
-                *slot = redirect_hops;
-            }
+        if !redirect_hops.is_empty()
+            && let Ok(mut slot) = self.last_failed_redirects.lock()
+        {
+            *slot = redirect_hops;
         }
     }
 
@@ -582,10 +583,10 @@ impl HttpClient {
     /// proxy is configured or when `url` matches `proxy_bypass_list`.
     pub fn proxy_url_for(&self, url: &str) -> Option<&str> {
         let proxy = self.proxy_url.as_deref()?;
-        if let Some(bypass) = self.proxy_bypass_list.as_deref() {
-            if routing::proxy_bypassed(url, bypass) {
-                return None;
-            }
+        if let Some(bypass) = self.proxy_bypass_list.as_deref()
+            && routing::proxy_bypassed(url, bypass)
+        {
+            return None;
         }
         Some(proxy)
     }

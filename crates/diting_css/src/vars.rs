@@ -200,10 +200,12 @@ fn unwrap_braced_arg(raw: &str) -> Result<(&str, bool), ()> {
                     return Err(());
                 }
                 depth_brace -= 1;
-                if depth_paren == 0 && depth_bracket == 0 && depth_brace == 0 {
-                    if let Some((_, ref mut end)) = top_brace_span {
-                        *end = i;
-                    }
+                if depth_paren == 0
+                    && depth_bracket == 0
+                    && depth_brace == 0
+                    && let Some((_, ref mut end)) = top_brace_span
+                {
+                    *end = i;
                 }
             }
             _ => {}
@@ -573,10 +575,10 @@ fn push_separated(out: &mut String, piece: &str) {
     if piece.is_empty() {
         return;
     }
-    if let (Some(prev), Some(first)) = (out.chars().last(), piece.chars().next()) {
-        if tokens_would_merge(prev, first) {
-            out.push(' ');
-        }
+    if let (Some(prev), Some(first)) = (out.chars().last(), piece.chars().next())
+        && tokens_would_merge(prev, first)
+    {
+        out.push(' ');
     }
     out.push_str(piece);
 }

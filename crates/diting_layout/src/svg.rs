@@ -38,9 +38,9 @@ mod measure;
 mod raster;
 
 pub use diting_imgcodec::parse_view_box;
-pub(crate) use diting_imgcodec::{parse_svg_attr_len, SvgAttrLen};
+pub(crate) use diting_imgcodec::{SvgAttrLen, parse_svg_attr_len};
 pub use geom::point_near_polylines;
-pub use measure::{build_path_measure, PathMeasure};
+pub use measure::{PathMeasure, build_path_measure};
 use raster::{fill_even_odd, polyline_length, stroke_polyline};
 
 /// A compiled svg: the viewBox (None = user units map 1:1 from the element
@@ -281,11 +281,7 @@ fn mul(m: &[f32; 6], n: &[f32; 6]) -> [f32; 6] {
 /// Uniform scale factor of a transform (stroke widths and font sizes ride it).
 fn scale_of(m: &[f32; 6]) -> f32 {
     let k = ((m[0] * m[3] - m[1] * m[2]).abs()).sqrt();
-    if k.is_finite() {
-        k
-    } else {
-        1.0
-    }
+    if k.is_finite() { k } else { 1.0 }
 }
 
 fn attr_f(tree: &DomTree, id: NodeId, name: &str) -> Option<f32> {
@@ -705,13 +701,13 @@ fn walk(
             let bb = geom::subpaths_bbox(&all);
             if fill_rgba.is_none_or(|c| c[3] == 0) {
                 stroke_paths.insert(id, (all.clone(), sw));
-            } else if let Some(c) = fill_rgba.filter(|c| c[3] > 0) {
-                if all.iter().any(|p| p.len() >= 3) {
-                    ops.push(SvgOp::Fill {
-                        polys: all.clone(),
-                        color: c,
-                    });
-                }
+            } else if let Some(c) = fill_rgba.filter(|c| c[3] > 0)
+                && all.iter().any(|p| p.len() >= 3)
+            {
+                ops.push(SvgOp::Fill {
+                    polys: all.clone(),
+                    color: c,
+                });
             }
             for s in &subpaths {
                 let (d, dof) = norm_dash(&s.pts, s.closed);
@@ -870,13 +866,13 @@ fn emit_fill_stroke(
     dash_offset: Option<f32>,
     ops: &mut Vec<SvgOp>,
 ) {
-    if poly.len() >= 3 {
-        if let Some(c) = fill.filter(|c| c[3] > 0) {
-            ops.push(SvgOp::Fill {
-                polys: vec![poly.clone()],
-                color: c,
-            });
-        }
+    if poly.len() >= 3
+        && let Some(c) = fill.filter(|c| c[3] > 0)
+    {
+        ops.push(SvgOp::Fill {
+            polys: vec![poly.clone()],
+            color: c,
+        });
     }
     emit_stroke_if_any(poly, closed, stroke, sw, dash, dash_offset, ops);
 }
@@ -955,57 +951,56 @@ fn collect_markers(
         .with_node(id, |n| n.as_element().map(|e| e.local.to_string()))
         .flatten()
         .unwrap_or_default();
-    if tag == "marker" {
-        if let Some(mid) = tree
+    if tag == "marker"
+        && let Some(mid) = tree
             .with_node(id, |n| n.get_attribute("id").map(str::to_string))
             .flatten()
-        {
-            // The marker's shape is its first polygon/path child; the
-            // archify shape is a polygon "0 0, 10 3.5, 0 7".
-            for child in tree.children(id) {
-                let ctag = tree
-                    .with_node(child, |n| n.as_element().map(|e| e.local.to_string()))
+    {
+        // The marker's shape is its first polygon/path child; the
+        // archify shape is a polygon "0 0, 10 3.5, 0 7".
+        for child in tree.children(id) {
+            let ctag = tree
+                .with_node(child, |n| n.as_element().map(|e| e.local.to_string()))
+                .flatten()
+                .unwrap_or_default();
+            let pts = match ctag.as_str() {
+                "polygon" | "polyline" => tree
+                    .with_node(child, |n| n.get_attribute("points").map(str::to_string))
                     .flatten()
-                    .unwrap_or_default();
-                let pts = match ctag.as_str() {
-                    "polygon" | "polyline" => tree
-                        .with_node(child, |n| n.get_attribute("points").map(str::to_string))
-                        .flatten()
-                        .map(|v| parse_points(&v)),
-                    "path" => tree
-                        .with_node(child, |n| n.get_attribute("d").map(str::to_string))
-                        .flatten()
-                        .and_then(|v| parse_path(&v, &IDENTITY).into_iter().next().map(|s| s.pts)),
-                    _ => None,
-                };
-                if let Some(points) = pts.filter(|p| p.len() >= 2) {
-                    // Fill color: the shape's own CSS class (.m-* in archify)
-                    // or attr, else wrong-but-visible black — archify always
-                    // classes it.
-                    let cs = styles.get(&child).cloned().unwrap_or_default();
-                    let fill = cs
-                        .svg_fill
-                        .or_else(|| {
-                            tree.with_node(child, |n| n.get_attribute("fill").map(str::to_string))
-                                .flatten()
-                                .and_then(|v| attr_paint(&v))
-                        })
-                        .map(|p| rgba(p, cs.color))
-                        .unwrap_or([0, 0, 0, 255]);
-                    let ref_pt = (
-                        attr_f(tree, id, "refX").unwrap_or(0.0),
-                        attr_f(tree, id, "refY").unwrap_or(0.0),
-                    );
-                    out.insert(
-                        mid,
-                        MarkerDef {
-                            points,
-                            ref_pt,
-                            fill,
-                        },
-                    );
-                    break;
-                }
+                    .map(|v| parse_points(&v)),
+                "path" => tree
+                    .with_node(child, |n| n.get_attribute("d").map(str::to_string))
+                    .flatten()
+                    .and_then(|v| parse_path(&v, &IDENTITY).into_iter().next().map(|s| s.pts)),
+                _ => None,
+            };
+            if let Some(points) = pts.filter(|p| p.len() >= 2) {
+                // Fill color: the shape's own CSS class (.m-* in archify)
+                // or attr, else wrong-but-visible black — archify always
+                // classes it.
+                let cs = styles.get(&child).cloned().unwrap_or_default();
+                let fill = cs
+                    .svg_fill
+                    .or_else(|| {
+                        tree.with_node(child, |n| n.get_attribute("fill").map(str::to_string))
+                            .flatten()
+                            .and_then(|v| attr_paint(&v))
+                    })
+                    .map(|p| rgba(p, cs.color))
+                    .unwrap_or([0, 0, 0, 255]);
+                let ref_pt = (
+                    attr_f(tree, id, "refX").unwrap_or(0.0),
+                    attr_f(tree, id, "refY").unwrap_or(0.0),
+                );
+                out.insert(
+                    mid,
+                    MarkerDef {
+                        points,
+                        ref_pt,
+                        fill,
+                    },
+                );
+                break;
             }
         }
     }
@@ -1038,23 +1033,23 @@ fn emit_markers(
     // markerUnits default = strokeWidth: one marker unit = one stroke-width
     // unit in user space.
     let k = sw.max(0.01);
-    if let Some(def) = url("marker-end").and_then(|mid| markers.get(&mid)) {
-        if let Some(dir) = end_direction(subpaths, false) {
-            ops.push(marker_op(
-                def,
-                subpaths.last().and_then(|s| s.last().copied()),
-                dir,
-                k,
-            ));
-        }
+    if let Some(def) = url("marker-end").and_then(|mid| markers.get(&mid))
+        && let Some(dir) = end_direction(subpaths, false)
+    {
+        ops.push(marker_op(
+            def,
+            subpaths.last().and_then(|s| s.last().copied()),
+            dir,
+            k,
+        ));
     }
-    if let Some(def) = url("marker-start").and_then(|mid| markers.get(&mid)) {
-        if let (Some(first), Some(dir)) = (
+    if let Some(def) = url("marker-start").and_then(|mid| markers.get(&mid))
+        && let (Some(first), Some(dir)) = (
             subpaths.first().and_then(|s| s.first().copied()),
             end_direction(subpaths, true),
-        ) {
-            ops.push(marker_op(def, Some(first), dir, k));
-        }
+        )
+    {
+        ops.push(marker_op(def, Some(first), dir, k));
     }
 }
 
@@ -1568,7 +1563,10 @@ mod tests {
             r##"<svg viewBox="0 0 10 10"><g opacity="0.5"><g opacity="0.5"><rect x="0" y="0" width="4" height="4" fill="#0000ff"/></g><rect x="5" y="0" width="4" height="4" fill="#0000ff"/></g></svg>"##,
         );
         match r.ops.as_slice() {
-            [SvgOp::Fill { color: inner, .. }, SvgOp::Fill { color: outer, .. }] => {
+            [
+                SvgOp::Fill { color: inner, .. },
+                SvgOp::Fill { color: outer, .. },
+            ] => {
                 assert_eq!(inner[3], 64, "0.5 * 0.5 * 255 rounds to 64: {inner:?}");
                 assert_eq!(outer[3], 128, "single 0.5 * 255 rounds to 128: {outer:?}");
             }
@@ -1627,14 +1625,16 @@ mod tests {
             r#"<svg viewBox="0 0 100 50"><title>meta</title><text x="4" y="20" font-size="12">Label</text></svg>"#,
         );
         match r.ops.as_slice() {
-            [SvgOp::Text {
-                content,
-                x,
-                y,
-                anchor,
-                font_size,
-                ..
-            }] => {
+            [
+                SvgOp::Text {
+                    content,
+                    x,
+                    y,
+                    anchor,
+                    font_size,
+                    ..
+                },
+            ] => {
                 assert_eq!(content, "Label");
                 assert_eq!((*x, *y), (4.0, 20.0));
                 assert_eq!(*anchor, TextAnchor::Start);
@@ -1924,12 +1924,14 @@ mod tests {
         let styles = super::super::compute_styles(&tree, &rules, (1280.0, 720.0));
         let r = compile_svg(&tree, &styles, svg_id);
         match r.ops.as_slice() {
-            [SvgOp::Stroke {
-                dash,
-                dash_offset,
-                color,
-                ..
-            }] => {
+            [
+                SvgOp::Stroke {
+                    dash,
+                    dash_offset,
+                    color,
+                    ..
+                },
+            ] => {
                 assert_eq!(dash, &Some(vec![40.0]));
                 // CSS 0.5 (not attr 1) renormalized against pathLength.
                 assert_eq!(dash_offset, &Some(20.0));

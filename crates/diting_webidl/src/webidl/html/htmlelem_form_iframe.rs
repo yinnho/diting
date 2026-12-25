@@ -363,20 +363,19 @@ fn form_named_lookup<'s>(
     prop: Local<'_, v8::Value>,
     record_past: bool,
 ) -> Option<Local<'s, v8::Value>> {
-    if let Some(els) = prop_obj(scope, target, "elements") {
-        if let Some(ni) = call_method(scope, els, "namedItem", &[prop])
+    if let Some(els) = prop_obj(scope, target, "elements")
+        && let Some(ni) = call_method(scope, els, "namedItem", &[prop])
             .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-        {
-            if record_past {
-                let map = prop_obj(scope, target, "_pastNamesMap").unwrap_or_else(|| {
-                    let m = v8::Object::new(scope);
-                    super::htmlelem_core::def_own_hidden(scope, target, "_pastNamesMap", m.into());
-                    m
-                });
-                let _ = map.set(scope, prop, ni);
-            }
-            return Some(ni);
+    {
+        if record_past {
+            let map = prop_obj(scope, target, "_pastNamesMap").unwrap_or_else(|| {
+                let m = v8::Object::new(scope);
+                super::htmlelem_core::def_own_hidden(scope, target, "_pastNamesMap", m.into());
+                m
+            });
+            let _ = map.set(scope, prop, ni);
         }
+        return Some(ni);
     }
     // HTML §4.10.3: `<img>` elements associated with the form are also exposed
     // by `id` or `name` via the form's named property getter.
@@ -418,23 +417,20 @@ fn form_named_lookup<'s>(
             .to_string(scope)
             .and_then(|k| map.has_own_property(scope, k.into()))
             .unwrap_or(false);
-        if has_past {
-            if let Some(past) = map
+        if has_past
+            && let Some(past) = map
                 .get(scope, prop)
                 .filter(|v| !v.is_null_or_undefined() && v.is_object())
-            {
-                if let Some(po) = as_obj(past) {
-                    let fnid = crate::dom_wrapper::dom_node_nid(scope, target);
-                    let pf = prop_obj(scope, po, "form");
-                    let same = pf.is_some_and(|f| {
-                        f.strict_equals(target.into())
-                            || (fnid.is_some()
-                                && crate::dom_wrapper::dom_node_nid(scope, f) == fnid)
-                    });
-                    if same {
-                        return Some(past);
-                    }
-                }
+            && let Some(po) = as_obj(past)
+        {
+            let fnid = crate::dom_wrapper::dom_node_nid(scope, target);
+            let pf = prop_obj(scope, po, "form");
+            let same = pf.is_some_and(|f| {
+                f.strict_equals(target.into())
+                    || (fnid.is_some() && crate::dom_wrapper::dom_node_nid(scope, f) == fnid)
+            });
+            if same {
+                return Some(past);
             }
         }
     }
@@ -450,17 +446,15 @@ webidl_cb!(fn cb_form_px_get(scope, args, mut rv) -> Option<()> {
         let ks = prop.to_rust_string_lossy(scope);
         if let Some(idx) = parse_form_idx(&ks) {
             let fnid = crate::dom_wrapper::dom_node_nid(scope, target);
-            if let Some(_guard) = FormPxGuard::enter(fnid) {
-                if let Some(els) = prop_obj(scope, target, "elements") {
+            if let Some(_guard) = FormPxGuard::enter(fnid)
+                && let Some(els) = prop_obj(scope, target, "elements") {
                     let len = prop_u32(scope, els, "length").unwrap_or(0);
-                    if idx < len {
-                        if let Some(el) = els.get_index(scope, idx) {
+                    if idx < len
+                        && let Some(el) = els.get_index(scope, idx) {
                             rv.set(el);
                             return None;
                         }
-                    }
                 }
-            }
         }
         let has_own = prop
             .to_string(scope)
@@ -468,12 +462,11 @@ webidl_cb!(fn cb_form_px_get(scope, args, mut rv) -> Option<()> {
             .unwrap_or(false);
         if !has_own && !ks.starts_with('_') {
             let fnid = crate::dom_wrapper::dom_node_nid(scope, target);
-            if let Some(_guard) = FormPxGuard::enter(fnid) {
-                if let Some(ni) = form_named_lookup(scope, target, prop, true) {
+            if let Some(_guard) = FormPxGuard::enter(fnid)
+                && let Some(ni) = form_named_lookup(scope, target, prop, true) {
                     rv.set(ni);
                     return None;
                 }
-            }
         }
     }
     if let Some(v) = reflect_get(scope, global, target, prop, receiver) {
@@ -521,12 +514,12 @@ webidl_cb!(fn cb_form_px_gopd(scope, args, mut rv) -> Option<()> {
     if prop.is_string() {
         let ks = prop.to_rust_string_lossy(scope);
         let fnid = crate::dom_wrapper::dom_node_nid(scope, target);
-        if let Some(idx) = parse_form_idx(&ks) {
-            if let Some(_guard) = FormPxGuard::enter(fnid) {
-                if let Some(els) = prop_obj(scope, target, "elements") {
+        if let Some(idx) = parse_form_idx(&ks)
+            && let Some(_guard) = FormPxGuard::enter(fnid)
+                && let Some(els) = prop_obj(scope, target, "elements") {
                     let len = prop_u32(scope, els, "length").unwrap_or(0);
-                    if idx < len {
-                        if let Some(val) = els.get_index(scope, idx) {
+                    if idx < len
+                        && let Some(val) = els.get_index(scope, idx) {
                             let d = v8::Object::new(scope);
                             set_prop(scope, d, "value", val);
                             set_bool(scope, d, "writable", false);
@@ -535,26 +528,21 @@ webidl_cb!(fn cb_form_px_gopd(scope, args, mut rv) -> Option<()> {
                             rv.set(d.into());
                             return None;
                         }
-                    }
                 }
-            }
-        }
-        if let Some(refl) = prop_obj(scope, global, "Reflect") {
-            if let Some(own) = call_method(
+        if let Some(refl) = prop_obj(scope, global, "Reflect")
+            && let Some(own) = call_method(
                 scope,
                 refl,
                 "getOwnPropertyDescriptor",
                 &[target.into(), prop],
-            ) {
-                if !own.is_undefined() {
+            )
+                && !own.is_undefined() {
                     rv.set(own);
                     return None;
                 }
-            }
-        }
-        if !ks.starts_with('_') {
-            if let Some(_guard) = FormPxGuard::enter(fnid) {
-                if let Some(val) = form_named_lookup(scope, target, prop, false) {
+        if !ks.starts_with('_')
+            && let Some(_guard) = FormPxGuard::enter(fnid)
+                && let Some(val) = form_named_lookup(scope, target, prop, false) {
                     let d = v8::Object::new(scope);
                     set_prop(scope, d, "value", val);
                     set_bool(scope, d, "writable", false);
@@ -563,13 +551,11 @@ webidl_cb!(fn cb_form_px_gopd(scope, args, mut rv) -> Option<()> {
                     rv.set(d.into());
                     return None;
                 }
-            }
-        }
         rv.set_undefined();
         return None;
     }
-    if let Some(refl) = prop_obj(scope, global, "Reflect") {
-        if let Some(own) = call_method(
+    if let Some(refl) = prop_obj(scope, global, "Reflect")
+        && let Some(own) = call_method(
             scope,
             refl,
             "getOwnPropertyDescriptor",
@@ -577,7 +563,6 @@ webidl_cb!(fn cb_form_px_gopd(scope, args, mut rv) -> Option<()> {
         ) {
             rv.set(own);
         }
-    }
 });
 
 fn form_is_supported_prop(
@@ -606,10 +591,10 @@ fn form_is_supported_prop(
             .unwrap_or(0);
         return idx < len;
     }
-    if !ks.starts_with('_') {
-        if let Some(_guard) = FormPxGuard::enter(fnid) {
-            return form_named_lookup(scope, target, prop, false).is_some();
-        }
+    if !ks.starts_with('_')
+        && let Some(_guard) = FormPxGuard::enter(fnid)
+    {
+        return form_named_lookup(scope, target, prop, false).is_some();
     }
     false
 }
@@ -622,8 +607,8 @@ webidl_cb!(fn cb_form_px_set(scope, args, mut rv) -> Option<()> {
         return None;
     }
     let global = scope.get_current_context().global(scope);
-    if let Some(refl) = prop_obj(scope, global, "Reflect") {
-        if let Some(r) = call_method(
+    if let Some(refl) = prop_obj(scope, global, "Reflect")
+        && let Some(r) = call_method(
             scope,
             refl,
             "set",
@@ -631,7 +616,6 @@ webidl_cb!(fn cb_form_px_set(scope, args, mut rv) -> Option<()> {
         ) {
             rv.set(r);
         }
-    }
 });
 
 webidl_cb!(fn cb_form_px_def(scope, args, mut rv) -> Option<()> {
@@ -642,8 +626,8 @@ webidl_cb!(fn cb_form_px_def(scope, args, mut rv) -> Option<()> {
         return None;
     }
     let global = scope.get_current_context().global(scope);
-    if let Some(refl) = prop_obj(scope, global, "Reflect") {
-        if let Some(r) = call_method(
+    if let Some(refl) = prop_obj(scope, global, "Reflect")
+        && let Some(r) = call_method(
             scope,
             refl,
             "defineProperty",
@@ -651,7 +635,6 @@ webidl_cb!(fn cb_form_px_def(scope, args, mut rv) -> Option<()> {
         ) {
             rv.set(r);
         }
-    }
 });
 
 webidl_cb!(fn cb_form_px_del(scope, args, mut rv) -> Option<()> {
@@ -708,18 +691,17 @@ webidl_cb!(fn cb_form_px_ownkeys(scope, args, mut rv) -> Option<()> {
                     continue;
                 };
                 for attr in ["id", "name"] {
-                    if let Some(val) = el_get_attr(scope, el, attr).filter(|s| !s.is_empty()) {
-                        if !val.starts_with('_') && seen.insert(val.clone()) {
+                    if let Some(val) = el_get_attr(scope, el, attr).filter(|s| !s.is_empty())
+                        && !val.starts_with('_') && seen.insert(val.clone()) {
                             let sv = v8_str(scope, &val);
                             out.set_index(scope, n, sv.into());
                             n += 1;
                         }
-                    }
                 }
             }
         }
-        if let Some(map) = prop_obj(scope, target, "_pastNamesMap") {
-            if let Some(mkeys) = map.get_own_property_names(scope, Default::default()) {
+        if let Some(map) = prop_obj(scope, target, "_pastNamesMap")
+            && let Some(mkeys) = map.get_own_property_names(scope, Default::default()) {
                 for i in 0..mkeys.length() {
                     let Some(k) = mkeys.get_index(scope, i) else {
                         continue;
@@ -734,14 +716,13 @@ webidl_cb!(fn cb_form_px_ownkeys(scope, args, mut rv) -> Option<()> {
                     }
                 }
             }
-        }
     }
     let extensible = prop_obj(scope, global, "Object")
         .and_then(|obj| call_method(scope, obj, "isExtensible", &[target.into()]))
         .map(|v| v.boolean_value(scope))
         .unwrap_or(true);
-    if let Some(refl) = prop_obj(scope, global, "Reflect") {
-        if let Some(own) = call_method(scope, refl, "ownKeys", &[target.into()]).and_then(as_arr) {
+    if let Some(refl) = prop_obj(scope, global, "Reflect")
+        && let Some(own) = call_method(scope, refl, "ownKeys", &[target.into()]).and_then(as_arr) {
             for i in 0..own.length() {
                 let Some(k) = own.get_index(scope, i) else {
                     continue;
@@ -771,7 +752,6 @@ webidl_cb!(fn cb_form_px_ownkeys(scope, args, mut rv) -> Option<()> {
                 n += 1;
             }
         }
-    }
     rv.set(out.into());
 });
 

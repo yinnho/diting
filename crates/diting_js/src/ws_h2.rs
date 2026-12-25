@@ -20,8 +20,8 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use btls::ssl::{SslConnector, SslMethod, SslVerifyMode};
-use btls::x509::store::{X509Store, X509StoreBuilder};
 use btls::x509::X509;
+use btls::x509::store::{X509Store, X509StoreBuilder};
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
@@ -462,8 +462,8 @@ mod tests {
     use super::*;
     use futures_util::{SinkExt, StreamExt};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio_tungstenite::tungstenite::protocol::{Message, Role};
     use tokio_tungstenite::WebSocketStream;
+    use tokio_tungstenite::tungstenite::protocol::{Message, Role};
 
     #[test]
     fn build_h2_connect_uri_maps_wss_and_strips_userinfo() {

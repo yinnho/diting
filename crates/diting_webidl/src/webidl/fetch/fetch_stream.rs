@@ -97,10 +97,10 @@ fn fs_abort_reason<'s>(
     global: Local<'_, v8::Object>,
     st: Local<'_, v8::Array>,
 ) -> Local<'s, v8::Value> {
-    if let Some(sig) = idx_obj(scope, st, FS_SIGNAL) {
-        if let Some(reason) = get_prop(scope, sig, "reason").filter(|v| !v.is_undefined()) {
-            return reason;
-        }
+    if let Some(sig) = idx_obj(scope, st, FS_SIGNAL)
+        && let Some(reason) = get_prop(scope, sig, "reason").filter(|v| !v.is_undefined())
+    {
+        return reason;
     }
     let msg = v8_str(scope, "The operation was aborted.");
     if let Some(de_ctor) = prop_fn(scope, global, "DOMException") {
@@ -168,12 +168,12 @@ fn fs_fire_abort_op(
         e.into(),
         e.into(),
     ];
-    if let Some(p_obj) = fetch_op.call(tc, ops.into(), &args).and_then(as_obj) {
-        if prop_fn(tc, p_obj, "catch").is_some() {
-            let undef: Local<v8::Value> = v8::undefined(tc).into();
-            let noop = mk_fn(tc, cb_fs_noop, "", 0, undef);
-            let _ = call_method(tc, p_obj, "catch", &[noop.into()]);
-        }
+    if let Some(p_obj) = fetch_op.call(tc, ops.into(), &args).and_then(as_obj)
+        && prop_fn(tc, p_obj, "catch").is_some()
+    {
+        let undef: Local<v8::Value> = v8::undefined(tc).into();
+        let noop = mk_fn(tc, cb_fs_noop, "", 0, undef);
+        let _ = call_method(tc, p_obj, "catch", &[noop.into()]);
     }
     if tc.has_caught() {
         tc.reset();
@@ -211,8 +211,8 @@ webidl_cb!(fn cb_fs_start(scope, global, args) -> Option<()> {
             fs_on_abort(scope, global, st);
             return None;
         }
-        if prop_fn(scope, sig, "addEventListener").is_some() {
-            if let Some(on_abort) = idx_fn(scope, st, FS_ON_ABORT) {
+        if prop_fn(scope, sig, "addEventListener").is_some()
+            && let Some(on_abort) = idx_fn(scope, st, FS_ON_ABORT) {
                 let ev = v8_str(scope, "abort");
                 let opts = v8::Object::new(scope);
                 set_prop_bool(scope, opts, "once", true);
@@ -223,7 +223,6 @@ webidl_cb!(fn cb_fs_start(scope, global, args) -> Option<()> {
                     &[ev.into(), on_abort.into(), opts.into()],
                 );
             }
-        }
     }
 });
 
@@ -332,12 +331,11 @@ webidl_cb!(fn cb_fs_pull(scope, global, args, mut rv) -> Option<()> {
     if idx_bool(scope, st, FS_ENDED) {
         return None;
     }
-    if let Some(sig) = idx_obj(scope, st, FS_SIGNAL) {
-        if prop_bool(scope, sig, "aborted") {
+    if let Some(sig) = idx_obj(scope, st, FS_SIGNAL)
+        && prop_bool(scope, sig, "aborted") {
             fs_on_abort(scope, global, st);
             return None;
         }
-    }
     let ctrl = args.get(0);
     let Some(ops) = idx_obj(scope, st, FS_OPS) else {
         let tr = v8::Boolean::new(scope, true);
@@ -480,33 +478,32 @@ pub(crate) fn make_streaming_fetch_body<'s>(
         );
         // W3C Resource Timing §4.5 / Fetch §4.6: record the resource entry once
         // the underlying wire response completes even if JS never reads `response.body`.
-        if idx_obj(scope, st, FS_RT_META).is_some() {
-            if let Some(ops) = idx_obj(scope, st, FS_OPS) {
-                if let Some(fetch_op) = prop_fn(scope, ops, "op_fetch_url") {
-                    v8::tc_scope!(let tc, scope);
-                    let m = v8_str(tc, "__DITING_STREAM_WAIT_DONE");
-                    let h = v8_str(tc, "{}");
-                    let e = v8_str(tc, "");
-                    let call_args: [Local<v8::Value>; 8] = [
-                        sid_v,
-                        m.into(),
-                        h.into(),
-                        e.into(),
-                        e.into(),
-                        e.into(),
-                        e.into(),
-                        e.into(),
-                    ];
-                    if let Some(po) = fetch_op.call(tc, ops.into(), &call_args).and_then(as_obj) {
-                        let on_ok = mk_fn(tc, cb_fs_wait_done_ok, "", 1, st.into());
-                        let undef: Local<v8::Value> = v8::undefined(tc).into();
-                        let noop = mk_fn(tc, cb_fs_noop, "", 0, undef);
-                        let _ = call_method(tc, po, "then", &[on_ok.into(), noop.into()]);
-                    }
-                    if tc.has_caught() {
-                        tc.reset();
-                    }
-                }
+        if idx_obj(scope, st, FS_RT_META).is_some()
+            && let Some(ops) = idx_obj(scope, st, FS_OPS)
+            && let Some(fetch_op) = prop_fn(scope, ops, "op_fetch_url")
+        {
+            v8::tc_scope!(let tc, scope);
+            let m = v8_str(tc, "__DITING_STREAM_WAIT_DONE");
+            let h = v8_str(tc, "{}");
+            let e = v8_str(tc, "");
+            let call_args: [Local<v8::Value>; 8] = [
+                sid_v,
+                m.into(),
+                h.into(),
+                e.into(),
+                e.into(),
+                e.into(),
+                e.into(),
+                e.into(),
+            ];
+            if let Some(po) = fetch_op.call(tc, ops.into(), &call_args).and_then(as_obj) {
+                let on_ok = mk_fn(tc, cb_fs_wait_done_ok, "", 1, st.into());
+                let undef: Local<v8::Value> = v8::undefined(tc).into();
+                let noop = mk_fn(tc, cb_fs_noop, "", 0, undef);
+                let _ = call_method(tc, po, "then", &[on_ok.into(), noop.into()]);
+            }
+            if tc.has_caught() {
+                tc.reset();
             }
         }
         return stream_obj.into();
@@ -589,7 +586,9 @@ pub(crate) fn validate_fetch_priority_and_body<'s>(
         if !matches!(ps.as_str(), "high" | "low" | "auto") {
             let m = v8_str(
                 scope,
-                &format!("Failed to execute 'fetch': Failed to read the 'priority' property from 'RequestInit': The provided value '{ps}' is not a valid enum value of type FetchPriority."),
+                &format!(
+                    "Failed to execute 'fetch': Failed to read the 'priority' property from 'RequestInit': The provided value '{ps}' is not a valid enum value of type FetchPriority."
+                ),
             );
             return Some(v8::Exception::type_error(scope, m));
         }
@@ -638,15 +637,13 @@ pub(crate) fn build_validated_fetch_req<'s>(
                 v8::Exception::type_error(tc, m)
             });
             tc.reset();
-            if let Some(eo) = as_obj(ex) {
-                if let Some(msg) = prop_str(tc, eo, "message") {
-                    if let Some(stripped) =
-                        msg.strip_prefix("Failed to construct 'Request': Failed to parse URL")
-                    {
-                        let m = v8_str(tc, &format!("Failed to parse URL{stripped}"));
-                        return Err(v8::Exception::type_error(tc, m));
-                    }
-                }
+            if let Some(eo) = as_obj(ex)
+                && let Some(msg) = prop_str(tc, eo, "message")
+                && let Some(stripped) =
+                    msg.strip_prefix("Failed to construct 'Request': Failed to parse URL")
+            {
+                let m = v8_str(tc, &format!("Failed to parse URL{stripped}"));
+                return Err(v8::Exception::type_error(tc, m));
             }
             return Err(ex);
         }
@@ -675,23 +672,21 @@ pub(crate) fn build_validated_fetch_req<'s>(
     }
     if let Some(io) = orig_init {
         if let Some(rs_ctor) = prop_obj(scope, global, "ReadableStream").filter(|c| c.is_function())
+            && let Some(bv) = get_prop(scope, io, "body")
+            && crate::webidl::dom::event_hooks::is_instance_of_ctor(scope, bv, rs_ctor)
         {
-            if let Some(bv) = get_prop(scope, io, "body") {
-                if crate::webidl::dom::event_hooks::is_instance_of_ctor(scope, bv, rs_ctor) {
-                    crate::webidl::core::v8_util::set_priv_bool(
-                        scope,
-                        meta,
-                        "diting:fetch_stream_upload",
-                        true,
-                    );
-                    crate::webidl::core::v8_util::set_priv_val(
-                        scope,
-                        meta,
-                        "diting:fetch_upload_stream",
-                        bv,
-                    );
-                }
-            }
+            crate::webidl::core::v8_util::set_priv_bool(
+                scope,
+                meta,
+                "diting:fetch_stream_upload",
+                true,
+            );
+            crate::webidl::core::v8_util::set_priv_val(
+                scope,
+                meta,
+                "diting:fetch_upload_stream",
+                bv,
+            );
         }
         for sym in [
             crate::webidl::core::v8_util::PRIV_FETCH_SW_HOP,
@@ -787,10 +782,10 @@ pub(crate) fn fetch_input_url(
         if let Some(uct) = prop_fn(tc, global, "URL") {
             let uv = v8_str(tc, &url);
             let bv = v8_str(tc, &base_s);
-            if let Some(u) = uct.new_instance(tc, &[uv.into(), bv.into()]) {
-                if let Some(h) = get_prop(tc, u, "href") {
-                    url = h.to_rust_string_lossy(tc);
-                }
+            if let Some(u) = uct.new_instance(tc, &[uv.into(), bv.into()])
+                && let Some(h) = get_prop(tc, u, "href")
+            {
+                url = h.to_rust_string_lossy(tc);
             }
         }
     }
@@ -807,12 +802,11 @@ pub(crate) fn has_header_ci(
         return false;
     };
     for i in 0..keys.length() {
-        if let Some(k) = keys.get_index(scope, i) {
-            if k.to_rust_string_lossy(scope)
+        if let Some(k) = keys.get_index(scope, i)
+            && k.to_rust_string_lossy(scope)
                 .eq_ignore_ascii_case(want_lower)
-            {
-                return true;
-            }
+        {
+            return true;
         }
     }
     false

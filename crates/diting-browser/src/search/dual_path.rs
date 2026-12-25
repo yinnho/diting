@@ -5,21 +5,21 @@
 use diting::diting_net::hedge::{self, HopPlan};
 use url::Url;
 
-use super::obs::{obs_inc, SEARCH_OBS};
+use super::obs::{SEARCH_OBS, obs_inc};
 use super::validate::{
-    challenge_skip_remaining, is_challenge_class, log_rejected_body, looks_like_bing_news_url,
-    note_dual_path_challenge, CHALLENGE_PROXY_TIMEOUT_SECS,
+    CHALLENGE_PROXY_TIMEOUT_SECS, challenge_skip_remaining, is_challenge_class, log_rejected_body,
+    looks_like_bing_news_url, note_dual_path_challenge,
 };
 use super::{
-    build_plain_client, classify_rejected_body, proxied_plain_client_timeout, SearchEngineError,
+    SearchEngineError, build_plain_client, classify_rejected_body, proxied_plain_client_timeout,
 };
 
 pub(crate) const DIRECT_PROBE_TIMEOUT_SECS: u64 = 4;
 
 #[cfg(test)]
 pub(crate) use diting::route_table::{
-    direct_skip_remaining, note_direct_outcome, DirectFailState, DIRECT_FAILS_CAP,
-    DIRECT_FAIL_THRESHOLD, DIRECT_SKIP_SECS,
+    DIRECT_FAIL_THRESHOLD, DIRECT_FAILS_CAP, DIRECT_SKIP_SECS, DirectFailState,
+    direct_skip_remaining, note_direct_outcome,
 };
 
 fn err_chain(e: &diting::diting_net::wire::Error) -> String {
@@ -110,10 +110,8 @@ async fn execute_routed_get(
         .await
         .map(|r| (r, primary_via_proxy))
         .map_err(|e| {
-            if !primary_via_proxy {
-                if let Some(h) = host {
-                    diting::route_table::note_direct(h, false);
-                }
+            if !primary_via_proxy && let Some(h) = host {
+                diting::route_table::note_direct(h, false);
             }
             SearchEngineError::Transient(format!(
                 "{}: {}",
@@ -216,10 +214,8 @@ where
         .map_err(|e| SearchEngineError::Transient(format!("{leg}: {e:?}")))?;
 
     if body_ok(&body) {
-        if !via_proxy {
-            if let Some(h) = host.as_deref() {
-                diting::route_table::note_direct(h, true);
-            }
+        if !via_proxy && let Some(h) = host.as_deref() {
+            diting::route_table::note_direct(h, true);
         }
         return Ok(body);
     }
@@ -227,10 +223,10 @@ where
     let class = classify_rejected_body(&body);
     log_rejected_body(url, leg, &body, class);
     if via_proxy {
-        if is_challenge_class(class) {
-            if let Some(h) = host.as_deref() {
-                note_dual_path_challenge(h);
-            }
+        if is_challenge_class(class)
+            && let Some(h) = host.as_deref()
+        {
+            note_dual_path_challenge(h);
         }
         if looks_like_bing_news_url(url) {
             obs_inc(&SEARCH_OBS.bing_news_dual_path_fail_total);
@@ -267,10 +263,10 @@ where
             Ok(body) => {
                 let pclass = classify_rejected_body(&body);
                 log_rejected_body(url, "proxy", &body, pclass);
-                if is_challenge_class(pclass) {
-                    if let Some(h) = host.as_deref() {
-                        note_dual_path_challenge(h);
-                    }
+                if is_challenge_class(pclass)
+                    && let Some(h) = host.as_deref()
+                {
+                    note_dual_path_challenge(h);
                 }
                 if looks_like_bing_news_url(url) {
                     obs_inc(&SEARCH_OBS.bing_news_dual_path_fail_total);

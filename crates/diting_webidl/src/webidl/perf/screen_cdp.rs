@@ -850,12 +850,12 @@ pub fn install_screen_viewport(scope: &mut v8::PinScope<'_, '_>, global: Local<v
 // ============================================================================
 
 fn cdp_touch_max(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> f64 {
-    if let Some(v) = priv_get(scope, global, b"diting#g:touch_points") {
-        if v.is_number() {
-            let n = v.number_value(scope).unwrap_or(0.0);
-            if n > 0.0 {
-                return n;
-            }
+    if let Some(v) = priv_get(scope, global, b"diting#g:touch_points")
+        && v.is_number()
+    {
+        let n = v.number_value(scope).unwrap_or(0.0);
+        if n > 0.0 {
+            return n;
         }
     }
     0.0

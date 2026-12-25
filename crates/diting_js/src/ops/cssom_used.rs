@@ -69,10 +69,10 @@ fn block_container_parent(
 ) -> Option<NodeId> {
     let mut cur = dom.with_node(nid, |n| n.parent).flatten();
     while let Some(p) = cur {
-        if let Some(st) = styles.get(&p) {
-            if !is_non_block_container(dom, p, st) {
-                return Some(p);
-            }
+        if let Some(st) = styles.get(&p)
+            && !is_non_block_container(dom, p, st)
+        {
+            return Some(p);
         }
         cur = dom.with_node(p, |n| n.parent).flatten();
     }
@@ -102,16 +102,16 @@ pub(crate) fn cb_inline_for(
         Some(PositionMode::Fixed) => {
             let mut cur = dom.with_node(nid, |n| n.parent).flatten();
             while let Some(p) = cur {
-                if let Some(st) = styles.get(&p) {
-                    if is_fixed_cb_ancestor(st) {
-                        let w = rects.get(&p)?[2];
-                        let border_lr = if st.border_style.is_some() {
-                            used_px(&st.border_width.left) + used_px(&st.border_width.right)
-                        } else {
-                            0.0
-                        };
-                        return Some(w - border_lr);
-                    }
+                if let Some(st) = styles.get(&p)
+                    && is_fixed_cb_ancestor(st)
+                {
+                    let w = rects.get(&p)?[2];
+                    let border_lr = if st.border_style.is_some() {
+                        used_px(&st.border_width.left) + used_px(&st.border_width.right)
+                    } else {
+                        0.0
+                    };
+                    return Some(w - border_lr);
                 }
                 cur = dom.with_node(p, |n| n.parent).flatten();
             }
@@ -120,25 +120,24 @@ pub(crate) fn cb_inline_for(
         Some(PositionMode::Absolute) => {
             let mut cur = dom.with_node(nid, |n| n.parent).flatten();
             while let Some(p) = cur {
-                if let Some(st) = styles.get(&p) {
-                    if is_fixed_cb_ancestor(st)
+                if let Some(st) = styles.get(&p)
+                    && (is_fixed_cb_ancestor(st)
                         || matches!(
                             st.position,
                             Some(PositionMode::Relative)
                                 | Some(PositionMode::Absolute)
                                 | Some(PositionMode::Fixed)
                                 | Some(PositionMode::Sticky)
-                        )
-                    {
-                        // Padding box: subtract the border, keep the padding.
-                        let w = rects.get(&p)?[2];
-                        let border_lr = if st.border_style.is_some() {
-                            used_px(&st.border_width.left) + used_px(&st.border_width.right)
-                        } else {
-                            0.0
-                        };
-                        return Some(w - border_lr);
-                    }
+                        ))
+                {
+                    // Padding box: subtract the border, keep the padding.
+                    let w = rects.get(&p)?[2];
+                    let border_lr = if st.border_style.is_some() {
+                        used_px(&st.border_width.left) + used_px(&st.border_width.right)
+                    } else {
+                        0.0
+                    };
+                    return Some(w - border_lr);
                 }
                 cur = dom.with_node(p, |n| n.parent).flatten();
             }
@@ -553,19 +552,18 @@ fn find_cb_node_and_box(
             let mut cur = dom.with_node(nid, |n| n.parent).flatten();
             let mut found = None;
             while let Some(p) = cur {
-                if let Some(st) = styles.get(&p) {
-                    if is_fixed_cb_ancestor(st)
+                if let Some(st) = styles.get(&p)
+                    && (is_fixed_cb_ancestor(st)
                         || matches!(
                             st.position,
                             Some(PositionMode::Relative)
                                 | Some(PositionMode::Absolute)
                                 | Some(PositionMode::Fixed)
                                 | Some(PositionMode::Sticky)
-                        )
-                    {
-                        found = Some(p);
-                        break;
-                    }
+                        ))
+                {
+                    found = Some(p);
+                    break;
                 }
                 cur = dom.with_node(p, |n| n.parent).flatten();
             }
@@ -606,46 +604,46 @@ pub(crate) fn placed_box_for(
     let border = local_geom.get(&nid).map(|(b, _)| *b)?;
     let (cb_node, cb, is_grid_area) = find_cb_node_and_box(dom, rects, styles, nid, viewport)?;
     let (mut static_from_right, mut static_from_bottom) = (None, None);
-    if let Some(cb_id) = cb_node {
-        if let Some(cb_st) = styles.get(&cb_id) {
-            let (x_rev, y_rev) = super::cssom_grid_cb::cb_writing_starts_reversed(cb_st);
-            if is_grid_area {
-                if x_rev {
-                    static_from_right = Some(0.0);
+    if let Some(cb_id) = cb_node
+        && let Some(cb_st) = styles.get(&cb_id)
+    {
+        let (x_rev, y_rev) = super::cssom_grid_cb::cb_writing_starts_reversed(cb_st);
+        if is_grid_area {
+            if x_rev {
+                static_from_right = Some(0.0);
+            }
+            if y_rev {
+                static_from_bottom = Some(0.0);
+            }
+        } else if (x_rev || y_rev) && cb_st.display != Some(diting_css::Display::Inline) {
+            let mut sum_r = used_px(&cb_st.padding.right);
+            let mut sum_b = used_px(&cb_st.padding.bottom);
+            let mut cur = dom.with_node(nid, |n| n.parent).flatten();
+            while let Some(a) = cur {
+                if a == cb_id {
+                    break;
                 }
-                if y_rev {
-                    static_from_bottom = Some(0.0);
+                if let Some(ast) = styles.get(&a) {
+                    let br = if ast.border_style.is_some() {
+                        used_px(&ast.border_width.right)
+                    } else {
+                        0.0
+                    };
+                    let bb = if ast.border_style.is_some() {
+                        used_px(&ast.border_width.bottom)
+                    } else {
+                        0.0
+                    };
+                    sum_r += used_px(&ast.margin.right) + br + used_px(&ast.padding.right);
+                    sum_b += used_px(&ast.margin.bottom) + bb + used_px(&ast.padding.bottom);
                 }
-            } else if (x_rev || y_rev) && cb_st.display != Some(diting_css::Display::Inline) {
-                let mut sum_r = used_px(&cb_st.padding.right);
-                let mut sum_b = used_px(&cb_st.padding.bottom);
-                let mut cur = dom.with_node(nid, |n| n.parent).flatten();
-                while let Some(a) = cur {
-                    if a == cb_id {
-                        break;
-                    }
-                    if let Some(ast) = styles.get(&a) {
-                        let br = if ast.border_style.is_some() {
-                            used_px(&ast.border_width.right)
-                        } else {
-                            0.0
-                        };
-                        let bb = if ast.border_style.is_some() {
-                            used_px(&ast.border_width.bottom)
-                        } else {
-                            0.0
-                        };
-                        sum_r += used_px(&ast.margin.right) + br + used_px(&ast.padding.right);
-                        sum_b += used_px(&ast.margin.bottom) + bb + used_px(&ast.padding.bottom);
-                    }
-                    cur = dom.with_node(a, |n| n.parent).flatten();
-                }
-                if x_rev {
-                    static_from_right = Some(sum_r);
-                }
-                if y_rev {
-                    static_from_bottom = Some(sum_b);
-                }
+                cur = dom.with_node(a, |n| n.parent).flatten();
+            }
+            if x_rev {
+                static_from_right = Some(sum_r);
+            }
+            if y_rev {
+                static_from_bottom = Some(sum_b);
             }
         }
     }
@@ -1116,10 +1114,10 @@ pub(crate) fn apply_resolved_extras(
             ("min-width", &target.min_width),
             ("min-height", &target.min_height),
         ] {
-            if field.is_none() {
-                if let Some(slot) = out.iter_mut().find(|(k, _)| k == prop) {
-                    slot.1 = "auto".to_string();
-                }
+            if field.is_none()
+                && let Some(slot) = out.iter_mut().find(|(k, _)| k == prop)
+            {
+                slot.1 = "auto".to_string();
             }
         }
     }
@@ -1183,16 +1181,14 @@ pub(crate) fn spell_pseudo_dim_with_cb(
         && !target.display_contents
         && target.display != Some(Display::None)
         && target.display != Some(Display::Inline);
-    if generates_non_inline_box {
-        if let Some((cb_w, cb_h)) = host_cb_uz {
-            let basis = if prop == "width" { cb_w } else { cb_h };
-            match l {
-                Some(Length::Percent(p)) => return Some(px_spell(*p / 100.0 * basis)),
-                Some(Length::Calc { percent, px }) => {
-                    return Some(px_spell(*percent / 100.0 * basis + *px));
-                }
-                _ => {}
+    if generates_non_inline_box && let Some((cb_w, cb_h)) = host_cb_uz {
+        let basis = if prop == "width" { cb_w } else { cb_h };
+        match l {
+            Some(Length::Percent(p)) => return Some(px_spell(*p / 100.0 * basis)),
+            Some(Length::Calc { percent, px }) => {
+                return Some(px_spell(*percent / 100.0 * basis + *px));
             }
+            _ => {}
         }
     }
     if let Some(e) = expr.as_deref() {

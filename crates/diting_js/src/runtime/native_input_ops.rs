@@ -3,18 +3,18 @@
 
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use v8::Local;
 
+use super::JsRuntime;
 use super::native_drag::NativeDragKind;
 use super::native_interact::{dispatch_native_event, mark_trusted, set_field_value};
-use super::native_keyboard::{set_control_val_native, NativeKeyEvent};
-use super::native_mouse::{get_native_ctor, NativeMouseEvent};
+use super::native_keyboard::{NativeKeyEvent, set_control_val_native};
+use super::native_mouse::{NativeMouseEvent, get_native_ctor};
 use super::native_touch_wheel::{NativeTouchKind, NativeTouchPoint};
 use super::subresource_boot::{
     call_method, el_get_attr, get_bool, get_fn, get_obj, get_prop, get_str_opt, s_val, set_prop,
 };
-use super::JsRuntime;
 
 #[derive(Clone, Debug)]
 pub enum NativeInputOp {
@@ -443,12 +443,11 @@ impl JsRuntime {
                             false,
                         );
                         if ok && is_input {
-                            if let Some(form) = get_obj(tc, el, "form") {
-                                if dispatch_trusted_simple(tc, global, form, "submit", true, true)
-                                    && get_fn(tc, form, "submit").is_some()
-                                {
-                                    let _ = call_method(tc, form, "submit", &[]);
-                                }
+                            if let Some(form) = get_obj(tc, el, "form")
+                                && dispatch_trusted_simple(tc, global, form, "submit", true, true)
+                                && get_fn(tc, form, "submit").is_some()
+                            {
+                                let _ = call_method(tc, form, "submit", &[]);
                             }
                         } else if ok && super::native_keyboard_edit::is_enter_activatable(tc, el) {
                             super::native_keyboard_edit::dispatch_synthetic_activation_click(
@@ -735,7 +734,8 @@ impl JsRuntime {
             if tc.has_caught() {
                 tc.reset();
             }
-            let nav = if get_str_opt(tc, el, "tagName").as_deref() == Some("A") {
+
+            if get_str_opt(tc, el, "tagName").as_deref() == Some("A") {
                 let href = get_str_opt(tc, el, "href").unwrap_or_default();
                 let attr = el_get_attr(tc, el, "href").unwrap_or_default();
                 if href.is_empty() || href.starts_with("javascript:") || attr.starts_with('#') {
@@ -745,8 +745,7 @@ impl JsRuntime {
                 }
             } else {
                 String::new()
-            };
-            nav
+            }
         });
         if self.disarm_watchdog(token) {
             return Err("click selector timed out".to_string());

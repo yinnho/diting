@@ -7,16 +7,16 @@ use v8::{self, Local, PropertyAttribute};
 
 use super::convert::throw_type_error;
 use super::observable::{
+    KIND_EVENT_TARGET, KIND_FROM_ASYNC_ITER, KIND_FROM_PROMISE, KIND_FROM_SYNC_ITER,
     add_abort_algo, arr_arr, arr_bool, arr_obj, construct_observable, is_owner_live, mk_cb,
     mk_type_err, new_obs_with_proto, new_observable, obs_proto_for_win, obs_state_of,
     sub_is_active, sub_signal, subscriber_complete, subscriber_error, subscriber_next,
-    KIND_EVENT_TARGET, KIND_FROM_ASYNC_ITER, KIND_FROM_PROMISE, KIND_FROM_SYNC_ITER,
 };
 use super::v8_util::{
     as_arr, as_fn, as_obj, mark_native_val, prop_bool, prop_fn, prop_obj, set_prop_bool, webidl_cb,
 };
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 use crate::webidl::iframe::iframe_nav::{
     active_incumbent_window, restore_incumbent_window, swap_incumbent_window,
 };
@@ -372,17 +372,13 @@ webidl_cb!(fn cb_async_iter_abort(scope, args) -> Option<()> {
         reject_p(tc, ex);
         return None;
     }
-    if let Some(val) = call_res {
-        if let Some(p_ctor) = prop_obj(tc, global, "Promise") {
-            if let Some(prom) = call_method(tc, p_ctor, "resolve", &[val])
+    if let Some(val) = call_res
+        && let Some(p_ctor) = prop_obj(tc, global, "Promise")
+            && let Some(prom) = call_method(tc, p_ctor, "resolve", &[val])
                 .and_then(|v| Local::<v8::Promise>::try_from(v).ok())
-            {
-                if let Some(chk) = mk_cb(tc, cb_async_iter_ret_check, 1, None) {
+                && let Some(chk) = mk_cb(tc, cb_async_iter_ret_check, 1, None) {
                     let _ = prom.then(tc, chk);
                 }
-            }
-        }
-    }
 });
 
 fn async_iter_step(
@@ -426,13 +422,13 @@ fn async_iter_step(
                 .and_then(|v| Local::<v8::Promise>::try_from(v).ok())
         }
     };
-    if let Some(prom) = next_prom {
-        if let (Some(on_ful), Some(on_rej)) = (
+    if let Some(prom) = next_prom
+        && let (Some(on_ful), Some(on_rej)) = (
             mk_cb(scope, cb_async_iter_fulfilled, 1, Some(ctx.into())),
             mk_cb(scope, cb_async_iter_rejected, 1, Some(ctx.into())),
-        ) {
-            let _ = prom.then2(scope, on_ful, on_rej);
-        }
+        )
+    {
+        let _ = prom.then2(scope, on_ful, on_rej);
     }
 }
 
@@ -620,13 +616,13 @@ pub(crate) fn subscribe_from_promise(
     sub_st: Local<'_, v8::Array>,
     raw_val: Local<'_, v8::Value>,
 ) {
-    if let Ok(prom) = Local::<v8::Promise>::try_from(raw_val) {
-        if let (Some(on_ful), Some(on_rej)) = (
+    if let Ok(prom) = Local::<v8::Promise>::try_from(raw_val)
+        && let (Some(on_ful), Some(on_rej)) = (
             mk_cb(scope, cb_promise_fulfilled, 1, Some(sub_st.into())),
             mk_cb(scope, cb_promise_rejected, 1, Some(sub_st.into())),
-        ) {
-            let _ = prom.then2(scope, on_ful, on_rej);
-        }
+        )
+    {
+        let _ = prom.then2(scope, on_ful, on_rej);
     }
 }
 
@@ -716,10 +712,10 @@ fn receiver_window_of<'s>(
     if this.strict_equals(global.into()) {
         return None;
     }
-    if let Some(el) = unwrap_window_proxy_el(scope, global, this) {
-        if let Some(w) = prop_obj(scope, el, "_iframeWin") {
-            return Some(w);
-        }
+    if let Some(el) = unwrap_window_proxy_el(scope, global, this)
+        && let Some(w) = prop_obj(scope, el, "_iframeWin")
+    {
+        return Some(w);
     }
     if get_prop(scope, this, "frameElement").is_some_and(|v| v.is_object() && !v.is_null())
         || prop_bool(scope, this, "_isIframeWin")
@@ -975,14 +971,13 @@ fn upsert_frame_global_accessor(
     let name_v = v8_str(scope, name);
     let len = fg.length();
     for i in 0..len {
-        if let Some(pair) = arr_arr(scope, fg, i) {
-            if pair
+        if let Some(pair) = arr_arr(scope, fg, i)
+            && pair
                 .get_index(scope, 0)
                 .is_some_and(|v| v.to_rust_string_lossy(scope) == name)
-            {
-                pair.set_index(scope, 1, desc.into());
-                return;
-            }
+        {
+            pair.set_index(scope, 1, desc.into());
+            return;
         }
     }
     let pair = v8::Array::new(scope, 2);

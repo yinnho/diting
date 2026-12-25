@@ -114,12 +114,12 @@ async fn search_and_resolve(
     // Collect cookies from Set-Cookie headers.
     let mut cookies: Vec<String> = Vec::new();
     for val in resp.headers().get_all("set-cookie") {
-        if let Ok(s) = val.to_str() {
-            if let Some(pair) = s.split(';').next() {
-                let trimmed = pair.trim();
-                if !trimmed.is_empty() {
-                    cookies.push(trimmed.to_string());
-                }
+        if let Ok(s) = val.to_str()
+            && let Some(pair) = s.split(';').next()
+        {
+            let trimmed = pair.trim();
+            if !trimmed.is_empty() {
+                cookies.push(trimmed.to_string());
             }
         }
     }
@@ -194,46 +194,39 @@ async fn search_and_resolve(
                         } else if is_weixin_article_url(loc) {
                             tracing::debug!("sogou_wechat: resolved {} -> {}", result.url, loc);
                             result.url = loc.to_string();
-                        } else if let Ok(base) = url::Url::parse(&result.url) {
-                            if let Ok(hop_url) =
+                        } else if let Ok(base) = url::Url::parse(&result.url)
+                            && let Ok(hop_url) =
                                 diting::diting_net::resolve_redirect_url(&base, loc, false, true)
-                            {
-                                if let Ok(next) = plain_client
-                                    .get(hop_url.as_str())
-                                    .header("User-Agent", diting::chrome_target::UA_DEFAULT)
-                                    .send()
-                                    .await
-                                {
-                                    if diting::diting_net::is_redirect_status(
-                                        next.status().as_u16(),
-                                    ) {
-                                        if let Some(loc2) = next.headers().get("location") {
-                                            let loc2_str = loc2.to_str().unwrap_or("");
-                                            if is_weixin_article_url(loc2_str) {
-                                                tracing::debug!(
-                                                    "sogou_wechat: resolved {} -> {}",
-                                                    result.url,
-                                                    loc2_str
-                                                );
-                                                result.url = loc2_str.to_string();
-                                            }
-                                        }
-                                    }
-                                }
+                            && let Ok(next) = plain_client
+                                .get(hop_url.as_str())
+                                .header("User-Agent", diting::chrome_target::UA_DEFAULT)
+                                .send()
+                                .await
+                            && diting::diting_net::is_redirect_status(next.status().as_u16())
+                            && let Some(loc2) = next.headers().get("location")
+                        {
+                            let loc2_str = loc2.to_str().unwrap_or("");
+                            if is_weixin_article_url(loc2_str) {
+                                tracing::debug!(
+                                    "sogou_wechat: resolved {} -> {}",
+                                    result.url,
+                                    loc2_str
+                                );
+                                result.url = loc2_str.to_string();
                             }
                         }
                     }
                 } else if status.is_success() {
                     // 200 with HTML — might contain meta/JS redirect.
-                    if let Ok(body) = super::read_search_text(resp).await {
-                        if let Some(real_url) = extract_weixin_url_from_html(&body) {
-                            tracing::debug!(
-                                "sogou_wechat: resolved (200) {} -> {}",
-                                result.url,
-                                real_url
-                            );
-                            result.url = real_url;
-                        }
+                    if let Ok(body) = super::read_search_text(resp).await
+                        && let Some(real_url) = extract_weixin_url_from_html(&body)
+                    {
+                        tracing::debug!(
+                            "sogou_wechat: resolved (200) {} -> {}",
+                            result.url,
+                            real_url
+                        );
+                        result.url = real_url;
                     }
                 }
             }

@@ -90,23 +90,15 @@ fn is_valid_color(scope: &mut v8::PinScope<'_, '_>, raw: &str) -> bool {
     if !x.is_empty() && x.bytes().all(|b| b.is_ascii_alphabetic()) {
         return true;
     }
-    if let Some(paren) = x.find('(') {
-        if x.ends_with(')') && x.len() > paren + 2 {
-            let fn_name = x[..paren].to_ascii_lowercase();
-            return matches!(
-                fn_name.as_str(),
-                "rgb"
-                    | "rgba"
-                    | "hsl"
-                    | "hsla"
-                    | "hwb"
-                    | "lab"
-                    | "lch"
-                    | "oklab"
-                    | "oklch"
-                    | "color"
-            );
-        }
+    if let Some(paren) = x.find('(')
+        && x.ends_with(')')
+        && x.len() > paren + 2
+    {
+        let fn_name = x[..paren].to_ascii_lowercase();
+        return matches!(
+            fn_name.as_str(),
+            "rgb" | "rgba" | "hsl" | "hsla" | "hwb" | "lab" | "lch" | "oklab" | "oklch" | "color"
+        );
     }
     false
 }
@@ -323,12 +315,11 @@ webidl_cb!(fn cb_ctx_create_pattern(scope, args, mut rv) -> Option<()> {
         }
         if is_instance_of_global(scope, global, img, "HTMLImageElement") {
             let ck = istr(scope, b"complete");
-            if let Some(cv) = img_obj.get(scope, ck.into()) {
-                if cv.is_boolean() && !cv.boolean_value(scope) {
+            if let Some(cv) = img_obj.get(scope, ck.into())
+                && cv.is_boolean() && !cv.boolean_value(scope) {
                     rv.set_null();
                     return None;
                 }
-            }
         }
     }
 
@@ -607,25 +598,22 @@ webidl_cb!(fn cb_ctx_state_set(scope, args) -> Option<()> {
             let _ = st.set(scope, k.into(), v8::Boolean::new(scope, b).into());
         }
         "shadowOffsetX" | "shadowOffsetY" | "lineDashOffset" => {
-            if let Some(n) = v.number_value(scope) {
-                if n.is_finite() {
+            if let Some(n) = v.number_value(scope)
+                && n.is_finite() {
                     let _ = st.set(scope, k.into(), v8::Number::new(scope, n).into());
                 }
-            }
         }
         "shadowBlur" => {
-            if let Some(n) = v.number_value(scope) {
-                if n.is_finite() && n >= 0.0 {
+            if let Some(n) = v.number_value(scope)
+                && n.is_finite() && n >= 0.0 {
                     let _ = st.set(scope, k.into(), v8::Number::new(scope, n).into());
                 }
-            }
         }
         "miterLimit" => {
-            if let Some(n) = v.number_value(scope) {
-                if n.is_finite() && n > 0.0 {
+            if let Some(n) = v.number_value(scope)
+                && n.is_finite() && n > 0.0 {
                     let _ = st.set(scope, k.into(), v8::Number::new(scope, n).into());
                 }
-            }
         }
         _ => {}
     }

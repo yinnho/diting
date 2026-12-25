@@ -5,15 +5,15 @@
 use crate::webidl::core::v8_helpers::rv_opt;
 use v8::{Local, PropertyAttribute};
 
+use super::canvas_font::PRIV_C2D_FONT;
 use super::canvas2d_draw::{c2d_state, init_c2d_state, install_c2d_draw_methods};
 use super::canvas2d_text::{
     cb_c2d_fill_text, cb_c2d_measure_text, cb_c2d_stroke_text, install_text_metrics,
 };
-use super::canvas_font::PRIV_C2D_FONT;
 use super::webgl_ext::{PRIV_GL_ATTRS, PRIV_GL_CANVAS};
 use crate::webidl::core::value_families::{build_iface, seal_iface};
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 use crate::webidl::media::audio_nodes::def_acc_on;
 use crate::webidl::media::webrtc_media::lift_slot;
 
@@ -154,8 +154,8 @@ webidl_cb!(fn cb_canvas_get_context(scope, global, args, mut rv) -> Option<()> {
     let this = args.this();
 
     // Fold pre-ctx own data `width`/`height` into HTML attribute if `setAttribute` exists
-    if get_prop(scope, this, "setAttribute").is_some_and(|v| v.is_function()) {
-        if let Some(oc) = prop_obj(scope, global, "Object") {
+    if get_prop(scope, this, "setAttribute").is_some_and(|v| v.is_function())
+        && let Some(oc) = prop_obj(scope, global, "Object") {
             for dim in ["width", "height"] {
                 let dk = v8_str(scope, dim);
                 if let Some(desc) = call_method(
@@ -187,7 +187,6 @@ webidl_cb!(fn cb_canvas_get_context(scope, global, args, mut rv) -> Option<()> {
                 }
             }
         }
-    }
 
     let type_arg = args.get(0);
     if !type_arg.is_string() {
@@ -202,12 +201,10 @@ webidl_cb!(fn cb_canvas_get_context(scope, global, args, mut rv) -> Option<()> {
     };
     if let Some(existing_t) =
         get_prop(scope, this, "_ctxType").filter(|v| !v.is_null_or_undefined() && v.is_string())
-    {
-        if existing_t.to_rust_string_lossy(scope) != ctx_norm {
+        && existing_t.to_rust_string_lossy(scope) != ctx_norm {
             rv.set_null();
             return None;
         }
-    }
 
     if type_s == "2d" {
         if let Some(existing) = get_prop(scope, this, "_ctx").filter(|v| !v.is_null_or_undefined())
@@ -251,8 +248,8 @@ webidl_cb!(fn cb_canvas_get_context(scope, global, args, mut rv) -> Option<()> {
         // Parse WebGLContextAttributes BEFORE installing on `this` so TypeError leaves `this` clean
         let attrs_out = v8::Object::new(scope);
         let opt_arg = args.get(1);
-        if !opt_arg.is_null_or_undefined() && opt_arg.is_object() {
-            if let Some(o) = as_obj(opt_arg) {
+        if !opt_arg.is_null_or_undefined() && opt_arg.is_object()
+            && let Some(o) = as_obj(opt_arg) {
                 for k in [
                     "alpha",
                     "antialias",
@@ -286,7 +283,6 @@ webidl_cb!(fn cb_canvas_get_context(scope, global, args, mut rv) -> Option<()> {
                     set_prop(scope, attrs_out, "powerPreference", pp_v8.into());
                 }
             }
-        }
 
         let handler = v8::Object::new(scope);
         if let Some(gf) = make_native_fn(scope, cb_gl_proxy_get, "get", 2, None) {
@@ -433,8 +429,8 @@ fn encode_canvas_bytes(
 
 webidl_cb!(fn cb_canvas_to_data_url_raw(scope, global, args, mut rv) {
     let canvas = args.this();
-    if let Some(ctx) = prop_obj(scope, canvas, "_ctx") {
-        if c2d_state(scope, global, ctx).is_some_and(|st| prop_bool(scope, st, "tainted")) {
+    if let Some(ctx) = prop_obj(scope, canvas, "_ctx")
+        && c2d_state(scope, global, ctx).is_some_and(|st| prop_bool(scope, st, "tainted")) {
             crate::webidl::core::convert::throw_dom_exception(
                 scope,
                 "Failed to execute 'toDataURL' on 'HTMLCanvasElement': Tainted canvases may not be exported.",
@@ -442,7 +438,6 @@ webidl_cb!(fn cb_canvas_to_data_url_raw(scope, global, args, mut rv) {
             );
             return;
         }
-    }
     if let Some(enc) = encode_canvas_bytes(scope, global, canvas, args.get(0), args.get(1)) {
         let s = match enc {
             EncodedCanvas::Jpeg(b) => {
@@ -468,8 +463,8 @@ webidl_cb!(fn cb_canvas_to_data_url_raw(scope, global, args, mut rv) {
 webidl_cb!(fn cb_canvas_to_blob_raw(scope, args) -> Option<()> {
     let canvas = args.this();
     let global = scope.get_current_context().global(scope);
-    if let Some(ctx) = prop_obj(scope, canvas, "_ctx") {
-        if c2d_state(scope, global, ctx).is_some_and(|st| prop_bool(scope, st, "tainted")) {
+    if let Some(ctx) = prop_obj(scope, canvas, "_ctx")
+        && c2d_state(scope, global, ctx).is_some_and(|st| prop_bool(scope, st, "tainted")) {
             crate::webidl::core::convert::throw_dom_exception(
                 scope,
                 "Failed to execute 'toBlob' on 'HTMLCanvasElement': Tainted canvases may not be exported.",
@@ -477,7 +472,6 @@ webidl_cb!(fn cb_canvas_to_blob_raw(scope, args) -> Option<()> {
             );
             return None;
         }
-    }
     let cb = as_fn(args.get(0))?;
     let blob_ctor = prop_fn(scope, global, "Blob")?;
     let undef: Local<v8::Value> = v8::undefined(scope).into();
@@ -583,12 +577,11 @@ webidl_cb!(fn cb_c2d_canvas_get(scope, global, args, mut rv) {
         crate::webidl::core::convert::illegal_invocation(scope);
         return;
     }
-    if let Some(ls) = lift_slot(scope, global, this) {
-        if let Some(c) = get_prop(scope, ls, "canvas") {
+    if let Some(ls) = lift_slot(scope, global, this)
+        && let Some(c) = get_prop(scope, ls, "canvas") {
             rv.set(c);
             return;
         }
-    }
     rv.set_null();
 });
 

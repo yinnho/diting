@@ -1,6 +1,6 @@
-use diting_dom::{parse_html, DomReadView, NodeData, NodeId};
+use diting_dom::{DomReadView, NodeData, NodeId, parse_html};
 
-use crate::{output, Converter, Dom, NodeKind, Options};
+use crate::{Converter, Dom, NodeKind, Options, output};
 
 struct ViewDom<'a>(&'a DomReadView<'a>);
 

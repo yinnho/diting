@@ -98,13 +98,12 @@ pub(crate) fn sync_version(scope: &mut v8::PinScope<'_, '_>, ctx: Local<v8::Arra
         None
     };
 
-    if let Some(mo) = mo_obj {
-        if let Some(rs) = call_method(scope, mo, "takeRecords", &[]).and_then(as_arr) {
-            if rs.length() > 0 {
-                ver = ver.wrapping_add(1);
-                st.set(scope, vk.into(), v8::Integer::new(scope, ver).into());
-            }
-        }
+    if let Some(mo) = mo_obj
+        && let Some(rs) = call_method(scope, mo, "takeRecords", &[]).and_then(as_arr)
+        && rs.length() > 0
+    {
+        ver = ver.wrapping_add(1);
+        st.set(scope, vk.into(), v8::Integer::new(scope, ver).into());
     }
     ver
 }
@@ -418,10 +417,10 @@ fn make_result<'s>(
         }
         if ty == 8 || ty == 9 {
             let sliced = v8::Array::new(scope, i32::from(nodes.length() > 0));
-            if nodes.length() > 0 {
-                if let Some(first) = nodes.get_index(scope, 0) {
-                    sliced.set_index(scope, 0, first);
-                }
+            if nodes.length() > 0
+                && let Some(first) = nodes.get_index(scope, 0)
+            {
+                sliced.set_index(scope, 0, first);
             }
             nodes = sliced;
         }

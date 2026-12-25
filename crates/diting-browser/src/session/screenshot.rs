@@ -16,7 +16,7 @@ pub(crate) fn resolve_dpr(dpr: Option<f32>) -> f32 {
 /// cache-hit path and the mid-navigation serve (#193), so both faces
 /// return byte-identical shapes.
 pub(crate) fn cached_frame_json(url: &str, width: u32, height: u32, png: &[u8]) -> String {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     serde_json::json!({
         "url": url,
         "width": width,
@@ -66,10 +66,10 @@ pub(super) async fn screenshot(
             vh,
             scale,
         );
-        if let Some(hit) = page.band_frame_cache.as_ref() {
-            if hit.sig == sig {
-                return Ok(cached_frame_json(&url, hit.width, hit.height, &hit.png));
-            }
+        if let Some(hit) = page.band_frame_cache.as_ref()
+            && hit.sig == sig
+        {
+            return Ok(cached_frame_json(&url, hit.width, hit.height, &hit.png));
         }
         let frame = page
             .inner

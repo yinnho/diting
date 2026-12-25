@@ -66,10 +66,10 @@ impl SearchEngine for PypiEngine {
                 }
             }
         }
-        if results.is_empty() {
-            if let Some(e) = last_err {
-                return Err(e);
-            }
+        if results.is_empty()
+            && let Some(e) = last_err
+        {
+            return Err(e);
         }
         Ok(results)
     }
@@ -136,8 +136,10 @@ mod tests {
 
     #[test]
     fn missing_info_yields_empty() {
-        assert!(parse_pypi_json(r#"{"message": "Not Found"}"#)
-            .unwrap()
-            .is_empty());
+        assert!(
+            parse_pypi_json(r#"{"message": "Not Found"}"#)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

@@ -9,20 +9,20 @@
 //!   `removeDOMStorageItem`, `clear`
 
 use diting::diting_net::cookies::CookieInfo;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use url::Url;
 
 use super::objects;
 use super::params::{
-    invalid_params, kinds, object, optional_boolean, optional_integer, optional_number,
-    optional_string, string, texts, Kind,
+    Kind, invalid_params, kinds, object, optional_boolean, optional_integer, optional_number,
+    optional_string, string, texts,
 };
 use super::runtime::{engine_failure, side_value, value_of, words};
 use super::{
-    lifecycle, loader_of, local_of, now_secs, ok, page_of, page_of_mut, session_msg, side_frames,
-    to_sessions, Failure, Out, SharedHub, CONTEXT_ID,
+    CONTEXT_ID, Failure, Out, SharedHub, lifecycle, loader_of, local_of, now_secs, ok, page_of,
+    page_of_mut, session_msg, side_frames, to_sessions,
 };
-use crate::session::{send_command, CallOnRequest, CdpCookieOp, PageOp, SessionCommand};
+use crate::session::{CallOnRequest, CdpCookieOp, PageOp, SessionCommand, send_command};
 
 /// Every page-level method routed here from `cdp/mod.rs`.
 pub(super) fn handles(method: &str) -> bool {
@@ -493,39 +493,35 @@ pub(super) async fn handle(
                         ((t == "object" && sub != Some("null")) || t == "function")
                             && v.get("objectId").is_none()
                     });
-                    if is_own && needs_id {
-                        if let Some(key) = prop_name {
-                            if let Ok((sub_out, _, _, _)) = send_command(&engine, |reply| {
-                                let req = CallOnRequest {
-                                    declaration: sub_decl.clone(),
-                                    object_id: Some(object_id.to_string()),
-                                    arguments: vec![json!({ "value": key })],
-                                    by_value: false,
-                                    await_promise: false,
-                                    return_by_value: false,
-                                    timeout_ms: Some(2_000),
-                                    receiver: Some(objects::handle_parts(object_id)),
-                                    arg_ids: vec![None],
-                                };
-                                if prop_needs_bridge {
-                                    SessionCommand::CallOnPrivileged { args: req, reply }
-                                } else {
-                                    SessionCommand::CallOn { args: req, reply }
-                                }
-                            })
-                            .await
-                            {
-                                if let Some(oid) = sub_out.info.object_id {
-                                    if let Some(vobj) =
-                                        prop.get_mut("value").and_then(Value::as_object_mut)
-                                    {
-                                        vobj.insert("objectId".to_string(), json!(oid));
-                                    }
-                                    minted_oids.push(oid);
-                                    minted += 1;
-                                }
+                    if is_own
+                        && needs_id
+                        && let Some(key) = prop_name
+                        && let Ok((sub_out, _, _, _)) = send_command(&engine, |reply| {
+                            let req = CallOnRequest {
+                                declaration: sub_decl.clone(),
+                                object_id: Some(object_id.to_string()),
+                                arguments: vec![json!({ "value": key })],
+                                by_value: false,
+                                await_promise: false,
+                                return_by_value: false,
+                                timeout_ms: Some(2_000),
+                                receiver: Some(objects::handle_parts(object_id)),
+                                arg_ids: vec![None],
+                            };
+                            if prop_needs_bridge {
+                                SessionCommand::CallOnPrivileged { args: req, reply }
+                            } else {
+                                SessionCommand::CallOn { args: req, reply }
                             }
+                        })
+                        .await
+                        && let Some(oid) = sub_out.info.object_id
+                    {
+                        if let Some(vobj) = prop.get_mut("value").and_then(Value::as_object_mut) {
+                            vobj.insert("objectId".to_string(), json!(oid));
                         }
+                        minted_oids.push(oid);
+                        minted += 1;
                     }
                 }
             }
@@ -582,10 +578,10 @@ pub(super) async fn handle(
                             "Runtime.addBinding: binding limit ({MAX_BINDINGS_PER_PAGE}) exceeded"
                         )));
                     }
-                    if let Some(cid) = ctx_id {
-                        if !page.worlds.iter().any(|w| w.id == cid) {
-                            return Err(Failure::from("Cannot find context with specified id"));
-                        }
+                    if let Some(cid) = ctx_id
+                        && !page.worlds.iter().any(|w| w.id == cid)
+                    {
+                        return Err(Failure::from("Cannot find context with specified id"));
                     }
                 }
                 if let Some(slot) = guard.sessions.get_mut(session) {
@@ -739,13 +735,11 @@ pub(super) async fn handle(
                     .values()
                     .any(|s| s.on(&target_id) && s.bindings.contains(name));
                 let mut fids = Vec::new();
-                if !still {
-                    if let Ok(page) = page_of_mut(&mut guard, session) {
-                        page.bindings.remove(name);
-                        page.init_scripts
-                            .retain(|(_, _, eng_id, _)| eng_id != &ident);
-                        fids = page.child_frames.iter().map(|f| f.id.clone()).collect();
-                    }
+                if !still && let Ok(page) = page_of_mut(&mut guard, session) {
+                    page.bindings.remove(name);
+                    page.init_scripts
+                        .retain(|(_, _, eng_id, _)| eng_id != &ident);
+                    fids = page.child_frames.iter().map(|f| f.id.clone()).collect();
                 }
                 (still, fids)
             };

@@ -4,13 +4,13 @@
 
 use std::collections::HashMap;
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::params::{
-    integer, invalid, invalid_params, kinds, object, optional_integer, optional_string, Kind,
+    Kind, integer, invalid, invalid_params, kinds, object, optional_integer, optional_string,
 };
-use super::{ok, Attached, Failure, Out, SharedHub, CONTEXT_ID};
-use crate::session::{send_command, SessionCommand};
+use super::{Attached, CONTEXT_ID, Failure, Out, SharedHub, ok};
+use crate::session::{SessionCommand, send_command};
 
 const DEFAULT_WINDOW_ID: i64 = 1;
 const DEFAULT_WIDTH: i64 = 1280;
@@ -182,15 +182,14 @@ impl WindowStore {
 
     /// Drop context-level window association when `Target.disposeBrowserContext` runs.
     pub(super) fn dispose_context(&mut self, context_id: &str) {
-        if let Some(wid) = self.context_windows.remove(context_id) {
-            if wid != DEFAULT_WINDOW_ID
-                && self
-                    .windows
-                    .get(&wid)
-                    .is_some_and(|entry| entry.targets.is_empty())
-            {
-                self.windows.remove(&wid);
-            }
+        if let Some(wid) = self.context_windows.remove(context_id)
+            && wid != DEFAULT_WINDOW_ID
+            && self
+                .windows
+                .get(&wid)
+                .is_some_and(|entry| entry.targets.is_empty())
+        {
+            self.windows.remove(&wid);
         }
     }
 
@@ -405,12 +404,13 @@ pub(super) async fn handle(
                 .map(parse_window_state)
                 .transpose()?;
             let has_geom = left.is_some() || top.is_some() || width.is_some() || height.is_some();
-            if let Some(ref st) = window_state {
-                if st != "normal" && has_geom {
-                    return Err(invalid(
-                        "The 'minimized', 'maximized' and 'fullscreen' states cannot be combined with 'left', 'top', 'width' or 'height'",
-                    ));
-                }
+            if let Some(ref st) = window_state
+                && st != "normal"
+                && has_geom
+            {
+                return Err(invalid(
+                    "The 'minimized', 'maximized' and 'fullscreen' states cannot be combined with 'left', 'top', 'width' or 'height'",
+                ));
             }
 
             let sync_engines: Vec<(String, i64, i64)> = {

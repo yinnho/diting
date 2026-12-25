@@ -5,13 +5,13 @@ use axum::http::{Request, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use http_body_util::BodyExt;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use super::manifest::{
-    detect_conflicts, discover_plugins, is_reserved_path, validate_manifest, PluginManifest,
+    PluginManifest, detect_conflicts, discover_plugins, is_reserved_path, validate_manifest,
 };
-use super::supervisor::{PluginManager, HDR_BYPASS_PLUGIN, HDR_HOST_TOKEN};
+use super::supervisor::{HDR_BYPASS_PLUGIN, HDR_HOST_TOKEN, PluginManager};
 use super::{plugin_docs_handler, plugins_list_handler, proxy_middleware};
 
 fn sample_manifest(id: &str, path: &str) -> PluginManifest {
@@ -870,9 +870,7 @@ http.server.ThreadingHTTPServer((host, int(port)), H).serve_forever()
     .unwrap();
     let spec = validate_manifest(manifest, &pdir, Some("env_probe")).unwrap();
     let mgr = PluginManager::from_specs(vec![spec], "http://127.0.0.1:0".to_string());
-    unsafe {
-        std::env::set_var("DITING_ROUND60_SECRET_CANARY", "secret_value");
-    }
+    crate::test_support::set_env("DITING_ROUND60_SECRET_CANARY", "secret_value");
 
     let app = Router::new()
         .route("/plugins", get(plugins_list_handler))
@@ -891,9 +889,7 @@ http.server.ThreadingHTTPServer((host, int(port)), H).serve_forever()
         .await
         .unwrap();
 
-    unsafe {
-        std::env::remove_var("DITING_ROUND60_SECRET_CANARY");
-    }
+    crate::test_support::remove_env("DITING_ROUND60_SECRET_CANARY");
 
     assert_eq!(resp.status(), StatusCode::OK);
     let body: Value =

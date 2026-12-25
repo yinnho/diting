@@ -543,10 +543,10 @@ fn render_px_js(scope: &mut v8::PinScope<'_, '_>, v: f64) -> f64 {
         .unwrap_or_else(|| format!("{f32_v:.6}"));
     let num = tf.parse::<f64>().unwrap_or(0.0);
     let mut s = v8::Number::new(scope, num).to_rust_string_lossy(scope);
-    if let Some(d) = s.find('.') {
-        if d + 3 < s.len() {
-            s.truncate(d + 3);
-        }
+    if let Some(d) = s.find('.')
+        && d + 3 < s.len()
+    {
+        s.truncate(d + 3);
     }
     s.parse::<f64>().unwrap_or(0.0)
 }

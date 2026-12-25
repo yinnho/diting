@@ -6,8 +6,8 @@
 //! redirect resolver, and one streaming GET-with-redirects surface.
 
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use diting_wire::header::{HeaderMap, HeaderName, HeaderValue, OrigHeaderMap, USER_AGENT};
 use diting_wire::{Client, Method};
@@ -17,18 +17,19 @@ use super::cache::CacheLookup;
 use super::metadata::{self, ResourceType};
 use super::observer::{CallbackRegistry, InterceptResolution, RedirectHop, RequestInfo};
 use super::pool::{
-    build_unpooled_with_ssrf_flag, get_or_build_with_fallback, shared_plain_pool_enabled,
-    ClientPoolRoute, ClientPoolSpec, ClientTlsProfile,
+    ClientPoolRoute, ClientPoolSpec, ClientTlsProfile, build_unpooled_with_ssrf_flag,
+    get_or_build_with_fallback, shared_plain_pool_enabled,
 };
 use super::ssrf;
 use super::{
-    derive_client_hints, fetch_file_url, fire_response_callbacks, insert_header_map_overrides,
-    record_redirect_hop_request, validate_url, HttpClient, InFlightDecrement, NetError, Response,
+    HttpClient, InFlightDecrement, NetError, Response, derive_client_hints, fetch_file_url,
+    fire_response_callbacks, insert_header_map_overrides, record_redirect_hop_request,
+    validate_url,
 };
+use crate::WireResponseMeta;
 use crate::wreq_client::wreq_client_profile::{
     merge_orig_header_order, send_get_with_connection_reset_retry,
 };
-use crate::WireResponseMeta;
 
 /// Wire-level TLS + HTTP header presentation profile for an [`HttpClient`] hop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -512,24 +513,23 @@ impl HttpClient {
                     .map(|source| Self::navigation_referrer(&source, current_url))
                     .unwrap_or_default(),
             };
-            if !ref_value.is_empty() {
-                if let Ok(v) = HeaderValue::from_str(&ref_value) {
-                    headers.insert(diting_wire::header::REFERER, v);
-                }
+            if !ref_value.is_empty()
+                && let Ok(v) = HeaderValue::from_str(&ref_value)
+            {
+                headers.insert(diting_wire::header::REFERER, v);
             }
-            if let Ok(source) = Url::parse(src) {
-                if *method != Method::GET
-                    && *method != Method::HEAD
-                    && !headers.contains_key(diting_wire::header::ORIGIN)
-                {
-                    let origin_value = if tainted_origin {
-                        "null".to_string()
-                    } else {
-                        source.origin().ascii_serialization()
-                    };
-                    if let Ok(v) = HeaderValue::from_str(&origin_value) {
-                        headers.insert(diting_wire::header::ORIGIN, v);
-                    }
+            if let Ok(source) = Url::parse(src)
+                && *method != Method::GET
+                && *method != Method::HEAD
+                && !headers.contains_key(diting_wire::header::ORIGIN)
+            {
+                let origin_value = if tainted_origin {
+                    "null".to_string()
+                } else {
+                    source.origin().ascii_serialization()
+                };
+                if let Ok(v) = HeaderValue::from_str(&origin_value) {
+                    headers.insert(diting_wire::header::ORIGIN, v);
                 }
             }
         }
@@ -553,10 +553,10 @@ impl HttpClient {
             tainted_origin,
             ever_cross_origin,
         );
-        if let Some((origin, _)) = &cors_hop {
-            if let Ok(v) = HeaderValue::from_str(origin) {
-                headers.insert(diting_wire::header::ORIGIN, v);
-            }
+        if let Some((origin, _)) = &cors_hop
+            && let Ok(v) = HeaderValue::from_str(origin)
+        {
+            headers.insert(diting_wire::header::ORIGIN, v);
         }
         let omit_cookies = !include_cookies || cors_hop.as_ref().is_some_and(|(_, omit)| *omit);
         if !omit_cookies {
@@ -637,10 +637,11 @@ impl HttpClient {
                     );
                 }
             }
-            if profile.is_emulated() && !headers.contains_key(diting_wire::header::CONTENT_LENGTH) {
-                if let Ok(v) = HeaderValue::from_str(&body_len.unwrap_or(0).to_string()) {
-                    headers.insert(diting_wire::header::CONTENT_LENGTH, v);
-                }
+            if profile.is_emulated()
+                && !headers.contains_key(diting_wire::header::CONTENT_LENGTH)
+                && let Ok(v) = HeaderValue::from_str(&body_len.unwrap_or(0).to_string())
+            {
+                headers.insert(diting_wire::header::CONTENT_LENGTH, v);
             }
         }
 
@@ -821,10 +822,10 @@ impl HttpClient {
                     CacheLookup::Revalidate { cached, validators } => {
                         for (v_name, v_val) in validators {
                             let h_name = HeaderName::from_static(v_name);
-                            if !headers.contains_key(&h_name) {
-                                if let Ok(hv) = HeaderValue::from_str(&v_val) {
-                                    headers.insert(h_name, hv);
-                                }
+                            if !headers.contains_key(&h_name)
+                                && let Ok(hv) = HeaderValue::from_str(&v_val)
+                            {
+                                headers.insert(h_name, hv);
                             }
                         }
                         revalidate_state = Some((cached, lookup_hdrs));
@@ -835,77 +836,76 @@ impl HttpClient {
 
             let mut wire_headers = crate::pipeline::snapshot_wire_headers(&headers);
 
-            if spec.resource_type != ResourceType::Document && !intercepted_once {
-                if let Some(cbs) = spec.callbacks {
-                    if let Some(resolution) = cbs
-                        .pause_for_intercept(
-                            &current_url,
-                            method.as_str(),
-                            wire_headers.clone(),
-                            body_override.as_deref().or(body).map(|b| b.to_vec()),
-                            spec.resource_type,
-                            spec.intercept_request_id.unwrap_or_default().to_string(),
-                        )
-                        .await
-                    {
-                        match resolution {
-                            InterceptResolution::Fulfill {
+            if spec.resource_type != ResourceType::Document
+                && !intercepted_once
+                && let Some(cbs) = spec.callbacks
+                && let Some(resolution) = cbs
+                    .pause_for_intercept(
+                        &current_url,
+                        method.as_str(),
+                        wire_headers.clone(),
+                        body_override.as_deref().or(body).map(|b| b.to_vec()),
+                        spec.resource_type,
+                        spec.intercept_request_id.unwrap_or_default().to_string(),
+                    )
+                    .await
+            {
+                match resolution {
+                    InterceptResolution::Fulfill {
+                        status,
+                        headers: h,
+                        body: b,
+                    } => {
+                        return Ok((
+                            Response {
+                                url: current_url,
                                 status,
                                 headers: h,
                                 body: b,
-                            } => {
-                                return Ok((
-                                    Response {
-                                        url: current_url,
-                                        status,
-                                        headers: h,
-                                        body: b,
-                                        redirected_from: redirects,
-                                        redirect_hops,
-                                        request_headers: wire_headers,
-                                        from_cache: false,
-                                        via_proxy: false,
-                                    },
-                                    WireResponseMeta::default(),
-                                    false,
-                                ));
-                            }
-                            InterceptResolution::Fail { reason } => {
-                                return Err(NetError::Network(format!(
-                                    "request blocked by client, reason: {reason}"
-                                )));
-                            }
-                            InterceptResolution::Continue {
-                                url: new_url,
-                                method: new_method,
-                                headers: new_headers,
-                                body: new_body,
-                            } => {
-                                intercepted_once = true;
-                                if let Some(h) = new_headers {
-                                    headers = HeaderMap::new();
-                                    insert_header_map_overrides(&mut headers, &h);
-                                    wire_headers = crate::pipeline::snapshot_wire_headers(&headers);
-                                    intercept_headers_override = Some(h);
-                                }
-                                if let Some(m) = new_method {
-                                    method = m.parse().unwrap_or(Method::GET);
-                                }
-                                if let Some(b) = new_body {
-                                    body_override = Some(b);
-                                }
-                                if let Some(u) = new_url {
-                                    current_url = super::doc_intercept::parse_intercept_url(
-                                        &u,
-                                        self.effective_allow_private_network(),
-                                    )?;
-                                    hop_idx += 1;
-                                    continue;
-                                }
-                            }
-                            InterceptResolution::Auth { .. } => {}
+                                redirected_from: redirects,
+                                redirect_hops,
+                                request_headers: wire_headers,
+                                from_cache: false,
+                                via_proxy: false,
+                            },
+                            WireResponseMeta::default(),
+                            false,
+                        ));
+                    }
+                    InterceptResolution::Fail { reason } => {
+                        return Err(NetError::Network(format!(
+                            "request blocked by client, reason: {reason}"
+                        )));
+                    }
+                    InterceptResolution::Continue {
+                        url: new_url,
+                        method: new_method,
+                        headers: new_headers,
+                        body: new_body,
+                    } => {
+                        intercepted_once = true;
+                        if let Some(h) = new_headers {
+                            headers = HeaderMap::new();
+                            insert_header_map_overrides(&mut headers, &h);
+                            wire_headers = crate::pipeline::snapshot_wire_headers(&headers);
+                            intercept_headers_override = Some(h);
+                        }
+                        if let Some(m) = new_method {
+                            method = m.parse().unwrap_or(Method::GET);
+                        }
+                        if let Some(b) = new_body {
+                            body_override = Some(b);
+                        }
+                        if let Some(u) = new_url {
+                            current_url = super::doc_intercept::parse_intercept_url(
+                                &u,
+                                self.effective_allow_private_network(),
+                            )?;
+                            hop_idx += 1;
+                            continue;
                         }
                     }
+                    InterceptResolution::Auth { .. } => {}
                 }
             }
 
@@ -1048,21 +1048,22 @@ impl HttpClient {
             let mut response_headers =
                 crate::collect_response_headers_with_ext(resp.headers(), resp.extensions());
 
-            if status.as_u16() == 304 && redirects.is_empty() {
-                if let Some((cached, req_hdrs)) = revalidate_state.take() {
-                    let response = self.cache_fulfill_not_modified(
-                        spec.url.as_str(),
-                        Some(&req_hdrs),
-                        cached,
-                        &response_headers,
-                        wire_headers,
-                        spec.resource_type,
-                    );
-                    if let Some(cbs) = spec.callbacks {
-                        fire_response_callbacks(cbs, &method, spec.resource_type, &response).await;
-                    }
-                    return Ok((response, wire_meta, true));
+            if status.as_u16() == 304
+                && redirects.is_empty()
+                && let Some((cached, req_hdrs)) = revalidate_state.take()
+            {
+                let response = self.cache_fulfill_not_modified(
+                    spec.url.as_str(),
+                    Some(&req_hdrs),
+                    cached,
+                    &response_headers,
+                    wire_headers,
+                    spec.resource_type,
+                );
+                if let Some(cbs) = spec.callbacks {
+                    fire_response_callbacks(cbs, &method, spec.resource_type, &response).await;
                 }
+                return Ok((response, wire_meta, true));
             }
 
             if !spec.follow_redirects {
@@ -1150,10 +1151,8 @@ impl HttpClient {
                     Some(move || async move {
                         let t0 = std::time::Instant::now();
                         let mut hdrs = b_hdrs;
-                        if override_lang {
-                            if let Ok(v) = HeaderValue::from_str(&backup_lang) {
-                                hdrs.insert(diting_wire::header::ACCEPT_LANGUAGE, v);
-                            }
+                        if override_lang && let Ok(v) = HeaderValue::from_str(&backup_lang) {
+                            hdrs.insert(diting_wire::header::ACCEPT_LANGUAGE, v);
                         }
                         let mut b = backup_client
                             .request(b_method, b_url.as_str())
@@ -1221,42 +1220,42 @@ impl HttpClient {
                         );
                         response_headers = crate::collect_response_headers(&b_raw_headers);
                         actual_via_proxy = true;
-                        if spec.follow_redirects {
-                            if let Some(redirect) = crate::pipeline::resolve_redirect(
+                        if spec.follow_redirects
+                            && let Some(redirect) = crate::pipeline::resolve_redirect(
                                 b_status,
                                 &b_raw_headers,
                                 &current_url,
                                 self.effective_allow_private_network(),
                                 &mut redirects,
                                 &mut redirect_hops,
-                            )? {
-                                record_redirect_hop_request(
-                                    &mut redirect_hops,
-                                    &method,
-                                    &wire_headers,
-                                    send_body,
-                                );
-                                redirect_pinned_proxy = true;
-                                if current_url.origin() != redirect.next_url.origin() {
-                                    redirect_crossed_origin = true;
-                                }
-                                if current_url.origin() != redirect.next_url.origin()
-                                    && parsed_initiator
-                                        .as_ref()
-                                        .is_some_and(|i| i.origin() != current_url.origin())
-                                {
-                                    tainted_origin = true;
-                                }
-                                current_url = redirect.next_url;
-                                if redirect.downgrade_to_get {
-                                    method = Method::GET;
-                                    body = None;
-                                    body_override = None;
-                                    content_type = None;
-                                }
-                                hop_idx += 1;
-                                continue;
+                            )?
+                        {
+                            record_redirect_hop_request(
+                                &mut redirect_hops,
+                                &method,
+                                &wire_headers,
+                                send_body,
+                            );
+                            redirect_pinned_proxy = true;
+                            if current_url.origin() != redirect.next_url.origin() {
+                                redirect_crossed_origin = true;
                             }
+                            if current_url.origin() != redirect.next_url.origin()
+                                && parsed_initiator
+                                    .as_ref()
+                                    .is_some_and(|i| i.origin() != current_url.origin())
+                            {
+                                tainted_origin = true;
+                            }
+                            current_url = redirect.next_url;
+                            if redirect.downgrade_to_get {
+                                method = Method::GET;
+                                body = None;
+                                body_override = None;
+                                content_type = None;
+                            }
+                            hop_idx += 1;
+                            continue;
                         }
                         bytes
                     }
@@ -1378,10 +1377,8 @@ impl HttpClient {
         )
         .await;
         let mut b_headers = hdrs.clone();
-        if primary_is_auto {
-            if let Ok(v) = HeaderValue::from_str(&backup_lang) {
-                b_headers.insert(diting_wire::header::ACCEPT_LANGUAGE, v);
-            }
+        if primary_is_auto && let Ok(v) = HeaderValue::from_str(&backup_lang) {
+            b_headers.insert(diting_wire::header::ACCEPT_LANGUAGE, v);
         }
         let b_method = method.clone();
         let b_url = current_url.clone();

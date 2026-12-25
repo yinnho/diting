@@ -51,15 +51,14 @@ pub(crate) fn owner_rt_context<'s>(
         .filter(|v| v.boolean_value(scope))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    if page_href.is_empty() || page_href == "about:srcdoc" || page_href == "about:blank" {
-        if let Some(base) = prop_obj(scope, win, "document")
+    if (page_href.is_empty() || page_href == "about:srcdoc" || page_href == "about:blank")
+        && let Some(base) = prop_obj(scope, win, "document")
             .and_then(|d| get_prop(scope, d, "baseURI"))
             .filter(|v| v.is_string() && v.boolean_value(scope))
             .map(|v| v.to_rust_string_lossy(scope))
             .filter(|s| s.contains("://"))
-        {
-            page_href = base;
-        }
+    {
+        page_href = base;
     }
     let page_origin = loc
         .and_then(|l| get_prop(scope, l, "origin"))
@@ -291,10 +290,10 @@ pub fn parse_server_timing_header(header: &str) -> Vec<(String, f64, String)> {
             }
             if pname.eq_ignore_ascii_case("dur") && !dur_set {
                 dur_set = true;
-                if let Ok(n) = pval.parse::<f64>() {
-                    if n.is_finite() {
-                        dur_val = n;
-                    }
+                if let Ok(n) = pval.parse::<f64>()
+                    && n.is_finite()
+                {
+                    dur_val = n;
                 }
             } else if pname.eq_ignore_ascii_case("desc") && !desc_set {
                 desc_set = true;
@@ -344,10 +343,9 @@ fn get_header_ci(
         };
         if k.to_rust_string_lossy(scope)
             .eq_ignore_ascii_case(want_lower)
+            && let Some(v) = hdrs.get(scope, k).filter(|v| !v.is_null_or_undefined())
         {
-            if let Some(v) = hdrs.get(scope, k).filter(|v| !v.is_null_or_undefined()) {
-                return Some(v.to_rust_string_lossy(scope));
-            }
+            return Some(v.to_rust_string_lossy(scope));
         }
     }
     None
@@ -468,23 +466,22 @@ pub(crate) fn capture_initiator_url(
     }
     if let Some(st) = v8::StackTrace::current_stack_trace(scope, 32) {
         let count = st.get_frame_count();
-        if count > 0 {
-            if let Some(bottom) = st.get_frame(scope, count - 1) {
-                if let Some(sn) = bottom.get_script_name(scope) {
-                    let s = sn.to_rust_string_lossy(scope);
-                    let clean = strip_synthetic_inline_fragment(&s);
-                    if is_http_url(clean) {
-                        return clean.to_string();
-                    }
-                }
+        if count > 0
+            && let Some(bottom) = st.get_frame(scope, count - 1)
+            && let Some(sn) = bottom.get_script_name(scope)
+        {
+            let s = sn.to_rust_string_lossy(scope);
+            let clean = strip_synthetic_inline_fragment(&s);
+            if is_http_url(clean) {
+                return clean.to_string();
             }
         }
     }
     if let Some(doc) = prop_obj(scope, global, "document") {
-        if let Some(cs) = prop_obj(scope, doc, "currentScript") {
-            if let Some(src) = prop_str(scope, cs, "src").filter(|s| is_http_url(s)) {
-                return src;
-            }
+        if let Some(cs) = prop_obj(scope, doc, "currentScript")
+            && let Some(src) = prop_str(scope, cs, "src").filter(|s| is_http_url(s))
+        {
+            return src;
         }
         if let Some(doc_url) =
             prop_str(scope, doc, "URL").filter(|s| !s.is_empty() && s != "about:blank")
@@ -529,15 +526,15 @@ fn find_css_initiator_href(
             let rlen = prop_u32(tc, rules, "length").unwrap_or(0);
             for j in 0..rlen.min(256) {
                 if let Some(rule) = idx_obj(tc, rules, j) {
-                    if let Some(txt) = prop_str(tc, rule, "cssText") {
-                        if txt.contains(needle) || txt.contains(res_url) {
-                            return Some(href);
-                        }
+                    if let Some(txt) = prop_str(tc, rule, "cssText")
+                        && (txt.contains(needle) || txt.contains(res_url))
+                    {
+                        return Some(href);
                     }
-                    if let Some(rhref) = prop_str(tc, rule, "href") {
-                        if res_url.ends_with(&rhref) || rhref.contains(needle) {
-                            return Some(href);
-                        }
+                    if let Some(rhref) = prop_str(tc, rule, "href")
+                        && (res_url.ends_with(&rhref) || rhref.contains(needle))
+                    {
+                        return Some(href);
                     }
                 }
             }
@@ -725,8 +722,8 @@ webidl_cb!(
                     let f = v.to_rust_string_lossy(scope);
                     !f.is_empty() && f != url_s
                 });
-        if explicit_tao.is_none() && tao_passed && !is_data_or_blob {
-            if let Some(p) = parsed {
+        if explicit_tao.is_none() && tao_passed && !is_data_or_blob
+            && let Some(p) = parsed {
                 if let Some(fin) =
                     prop_str(scope, p, "final_url").filter(|s| !s.is_empty() && s != &url_s)
                 {
@@ -740,8 +737,8 @@ webidl_cb!(
                         }
                     }
                 }
-                if tao_passed {
-                    if let Some(hops) = prop_arr(scope, p, "redirects") {
+                if tao_passed
+                    && let Some(hops) = prop_arr(scope, p, "redirects") {
                         for i in 0..hops.length() {
                             if let Some(hop) = idx_obj(scope, hops, i) {
                                 if let Some(ht) =
@@ -769,9 +766,7 @@ webidl_cb!(
                             }
                         }
                     }
-                }
             }
-        }
 
         if raw_status == 0 && !is_data_or_blob {
             tao_passed = false;
@@ -1109,17 +1104,15 @@ webidl_cb!(
             set_prop(scope, o, "serverTiming", st_arr.into());
         }
 
-        if let Some(op) = opts {
-            if let Some(names) = op.get_own_property_names(scope, v8::GetPropertyNamesArgs::default()) {
+        if let Some(op) = opts
+            && let Some(names) = op.get_own_property_names(scope, v8::GetPropertyNamesArgs::default()) {
                 for i in 0..names.length() {
-                    if let Some(k) = names.get_index(scope, i) {
-                        if let Some(v) = op.get(scope, k) {
+                    if let Some(k) = names.get_index(scope, i)
+                        && let Some(v) = op.get(scope, k) {
                             o.set(scope, k, v);
                         }
-                    }
                 }
             }
-        }
         let _ = call_method(scope, perf, "_recordResource", &[o.into()]);
     }
 );

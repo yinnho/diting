@@ -6,8 +6,8 @@
 use serde::Deserialize;
 
 use super::{
-    check_kind_and_label, check_relation, check_unique_id, RelationLabel, MAX_DIAGRAM_EDGES,
-    MAX_DIAGRAM_NODES, MESSAGE_VARIANTS, PARTICIPANT_KINDS, RELATION_VARIANTS,
+    MAX_DIAGRAM_EDGES, MAX_DIAGRAM_NODES, MESSAGE_VARIANTS, PARTICIPANT_KINDS, RELATION_VARIANTS,
+    RelationLabel, check_kind_and_label, check_relation, check_unique_id,
 };
 
 // ---------------------------------------------------------------------------
@@ -134,10 +134,10 @@ pub fn validate_architecture(spec: &ArchitectureSpec) -> Vec<String> {
             ("layout.cellW", layout.cell_w, 40, 4_000),
             ("layout.cellH", layout.cell_h, 24, 4_000),
         ] {
-            if let Some(v) = value {
-                if v < min || v > max {
-                    problems.push(format!("{name} must be in {min}..={max}, got {v}"));
-                }
+            if let Some(v) = value
+                && (v < min || v > max)
+            {
+                problems.push(format!("{name} must be in {min}..={max}, got {v}"));
             }
         }
     }
@@ -200,13 +200,13 @@ pub fn validate_architecture(spec: &ArchitectureSpec) -> Vec<String> {
                 ));
             }
         }
-        if let Some(pad) = boundary.pad {
-            if !(0..=1_000).contains(&pad) {
-                problems.push(format!(
-                    "boundary \"{}\" pad must be in 0..=1000, got {pad}",
-                    boundary.label
-                ));
-            }
+        if let Some(pad) = boundary.pad
+            && !(0..=1_000).contains(&pad)
+        {
+            problems.push(format!(
+                "boundary \"{}\" pad must be in 0..=1000, got {pad}",
+                boundary.label
+            ));
         }
     }
 
@@ -327,15 +327,15 @@ pub fn validate_sequence(spec: &SequenceSpec) -> Vec<String> {
         if m.label.trim().is_empty() {
             problems.push("message labels must not be empty".to_string());
         }
-        if let Some(v) = &m.variant {
-            if !MESSAGE_VARIANTS.contains(&v.as_str()) {
-                problems.push(format!(
-                    "message \"{}\" has unknown variant \"{}\" (one of: {})",
-                    m.label,
-                    v,
-                    MESSAGE_VARIANTS.join(", ")
-                ));
-            }
+        if let Some(v) = &m.variant
+            && !MESSAGE_VARIANTS.contains(&v.as_str())
+        {
+            problems.push(format!(
+                "message \"{}\" has unknown variant \"{}\" (one of: {})",
+                m.label,
+                v,
+                MESSAGE_VARIANTS.join(", ")
+            ));
         }
     }
     problems

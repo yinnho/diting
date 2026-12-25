@@ -9,10 +9,10 @@
 use std::future::Future;
 
 use diting_runtime::op_glue::{
-    throw_error_one_byte_info, to_f64_option, to_i32_option, to_string, to_v8_slice, FromV8Arg,
+    FromV8Arg, throw_error_one_byte_info, to_f64_option, to_i32_option, to_string, to_v8_slice,
 };
 use diting_runtime::op_reg::{OpCtx, OpDecl, SlowFn, SlowFnImpl};
-use diting_runtime::{spawn_async_op_in_scope, spawn_async_op_v8_in_scope, AsyncV8Value};
+use diting_runtime::{AsyncV8Value, spawn_async_op_in_scope, spawn_async_op_v8_in_scope};
 
 use super::ops::SharedState;
 

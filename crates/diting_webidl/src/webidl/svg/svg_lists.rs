@@ -50,7 +50,9 @@ pub(crate) fn reflect_get<'s>(
 pub(crate) fn oor_list(scope: &mut v8::PinScope<'_, '_>, iface: &str, method: &str, i_str: &str) {
     svg_throw_dom(
         scope,
-        &format!("Failed to execute '{method}' on '{iface}': The index provided ({i_str}) is out of range."),
+        &format!(
+            "Failed to execute '{method}' on '{iface}': The index provided ({i_str}) is out of range."
+        ),
         "IndexSizeError",
     );
 }
@@ -68,16 +70,14 @@ fn sl_read_toks(scope: &mut v8::PinScope<'_, '_>, bag: Local<'_, v8::Object>) ->
     let same = get_prop(scope, bag, "lastS")
         .map(|v| v.strict_equals(cur_v8.into()))
         .unwrap_or(false);
-    if same {
-        if let Some(arr) = prop_arr(scope, bag, "arr") {
-            let mut out = Vec::with_capacity(arr.length() as usize);
-            for i in 0..arr.length() {
-                if let Some(s) = arr.get_index(scope, i).and_then(|v| v.to_string(scope)) {
-                    out.push(s.to_rust_string_lossy(scope));
-                }
+    if same && let Some(arr) = prop_arr(scope, bag, "arr") {
+        let mut out = Vec::with_capacity(arr.length() as usize);
+        for i in 0..arr.length() {
+            if let Some(s) = arr.get_index(scope, i).and_then(|v| v.to_string(scope)) {
+                out.push(s.to_rust_string_lossy(scope));
             }
-            return out;
         }
+        return out;
     }
     let toks: Vec<String> = if cur.is_empty() {
         Vec::new()
@@ -114,13 +114,12 @@ fn sl_write_toks(scope: &mut v8::PinScope<'_, '_>, bag: Local<'_, v8::Object>, t
     if let Some(el) = get_prop(scope, bag, "el")
         .filter(|v| !v.is_null_or_undefined())
         .and_then(as_obj)
+        && !attr.is_empty()
     {
-        if !attr.is_empty() {
-            let sep = if attr == "systemLanguage" { ", " } else { " " };
-            el_set_attr(scope, el, &attr, &toks.join(sep));
-            let after = el_get_attr(scope, el, &attr).unwrap_or_default();
-            set_str(scope, bag, "lastS", &after);
-        }
+        let sep = if attr == "systemLanguage" { ", " } else { " " };
+        el_set_attr(scope, el, &attr, &toks.join(sep));
+        let after = el_get_attr(scope, el, &attr).unwrap_or_default();
+        set_str(scope, bag, "lastS", &after);
     }
 }
 
@@ -407,18 +406,16 @@ pub(crate) fn len_list_toks(
     let same = get_prop(scope, bag, "lastS")
         .map(|v| v.strict_equals(cur_v8.into()))
         .unwrap_or(false);
-    if same {
-        if let Some(ta) = prop_arr(scope, bag, "tA") {
-            let mut out = Vec::with_capacity(ta.length() as usize);
-            for i in 0..ta.length() {
-                if let Some(pair) = idx_arr(scope, ta, i) {
-                    let v0 = idx_f64(scope, pair, 0).unwrap_or(0.0);
-                    let u0 = idx_i32(scope, pair, 1).unwrap_or(1);
-                    out.push((v0, u0));
-                }
+    if same && let Some(ta) = prop_arr(scope, bag, "tA") {
+        let mut out = Vec::with_capacity(ta.length() as usize);
+        for i in 0..ta.length() {
+            if let Some(pair) = idx_arr(scope, ta, i) {
+                let v0 = idx_f64(scope, pair, 0).unwrap_or(0.0);
+                let u0 = idx_i32(scope, pair, 1).unwrap_or(1);
+                out.push((v0, u0));
             }
-            return out;
         }
+        return out;
     }
     let parsed = parse_len_list(&cur);
     ll_store_ta(scope, bag, &parsed);
@@ -449,16 +446,15 @@ fn ll_ser(scope: &mut v8::PinScope<'_, '_>, bag: Local<'_, v8::Object>, toks: &[
     if let Some(el) = get_prop(scope, bag, "el")
         .filter(|v| !v.is_null_or_undefined())
         .and_then(as_obj)
+        && !attr.is_empty()
     {
-        if !attr.is_empty() {
-            let parts: Vec<String> = toks
-                .iter()
-                .map(|&(v, u)| format!("{}{}", fmt_num(scope, v), usuf(u)))
-                .collect();
-            el_set_attr(scope, el, &attr, &parts.join(" "));
-            let after = el_get_attr(scope, el, &attr).unwrap_or_default();
-            set_str(scope, bag, "lastS", &after);
-        }
+        let parts: Vec<String> = toks
+            .iter()
+            .map(|&(v, u)| format!("{}{}", fmt_num(scope, v), usuf(u)))
+            .collect();
+        el_set_attr(scope, el, &attr, &parts.join(" "));
+        let after = el_get_attr(scope, el, &attr).unwrap_or_default();
+        set_str(scope, bag, "lastS", &after);
     }
 }
 
@@ -487,10 +483,9 @@ fn ll_items<'s>(
     if let Some(ita) = get_prop(scope, bag, "itA")
         .filter(|v| !v.is_null_or_undefined())
         .and_then(as_arr)
+        && ita.length() as usize == toks.len()
     {
-        if ita.length() as usize == toks.len() {
-            return ita;
-        }
+        return ita;
     }
     let ita = v8::Array::new(scope, toks.len() as i32);
     for i in 0..toks.len() {
@@ -698,14 +693,12 @@ pub(crate) fn num_list_toks(
     let same = get_prop(scope, bag, "lastS")
         .map(|v| v.strict_equals(cur_v8.into()))
         .unwrap_or(false);
-    if same {
-        if let Some(ta) = prop_arr(scope, bag, "tA") {
-            let mut out = Vec::with_capacity(ta.length() as usize);
-            for i in 0..ta.length() {
-                out.push(idx_f64(scope, ta, i).unwrap_or(0.0));
-            }
-            return out;
+    if same && let Some(ta) = prop_arr(scope, bag, "tA") {
+        let mut out = Vec::with_capacity(ta.length() as usize);
+        for i in 0..ta.length() {
+            out.push(idx_f64(scope, ta, i).unwrap_or(0.0));
         }
+        return out;
     }
     let parsed = parse_num_list(&cur);
     let ta = v8::Array::new(scope, parsed.len() as i32);
@@ -733,13 +726,12 @@ fn nl_ser(scope: &mut v8::PinScope<'_, '_>, bag: Local<'_, v8::Object>, toks: &[
     if let Some(el) = get_prop(scope, bag, "el")
         .filter(|v| !v.is_null_or_undefined())
         .and_then(as_obj)
+        && !attr.is_empty()
     {
-        if !attr.is_empty() {
-            let parts: Vec<String> = toks.iter().map(|&n| fmt_num(scope, n)).collect();
-            el_set_attr(scope, el, &attr, &parts.join(" "));
-            let after = el_get_attr(scope, el, &attr).unwrap_or_default();
-            set_str(scope, bag, "lastS", &after);
-        }
+        let parts: Vec<String> = toks.iter().map(|&n| fmt_num(scope, n)).collect();
+        el_set_attr(scope, el, &attr, &parts.join(" "));
+        let after = el_get_attr(scope, el, &attr).unwrap_or_default();
+        set_str(scope, bag, "lastS", &after);
     }
 }
 
@@ -768,10 +760,9 @@ fn nl_items<'s>(
     if let Some(ita) = get_prop(scope, bag, "itA")
         .filter(|v| !v.is_null_or_undefined())
         .and_then(as_arr)
+        && ita.length() as usize == toks.len()
     {
-        if ita.length() as usize == toks.len() {
-            return ita;
-        }
+        return ita;
     }
     let ita = v8::Array::new(scope, toks.len() as i32);
     for i in 0..toks.len() {

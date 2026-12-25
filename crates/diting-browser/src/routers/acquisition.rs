@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::render::smart_fetch;
 use crate::robots;
-use crate::server::{self, do_click_async, do_eval_async, do_search, SearchError};
+use crate::server::{self, SearchError, do_click_async, do_eval_async, do_search};
 use crate::store;
-use crate::{cache_ttl_secs, download, AppError};
+use crate::{AppError, cache_ttl_secs, download};
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct FetchRequest {
@@ -612,11 +612,11 @@ pub(crate) async fn fetch_handler(
     .await
     .map_err(|e| AppError::Internal(format!("store fetch record panicked: {e}")))?;
     resp = resp_back;
-    if let Some((hash, changed)) = receipt {
-        if !hash.is_empty() {
-            resp.content_hash = Some(hash);
-            resp.changed_since_prev = changed;
-        }
+    if let Some((hash, changed)) = receipt
+        && !hash.is_empty()
+    {
+        resp.content_hash = Some(hash);
+        resp.changed_since_prev = changed;
     }
     fetch_cache_put(&cache_key, &resp);
     Ok((StatusCode::OK, Json(resp)))
@@ -1163,10 +1163,12 @@ mod tests {
         assert_eq!(browser.render_tier, RenderTier::Browser);
         // The retired alias must now FAIL to parse — unknown tiers are
         // rejected at the door, not silently coerced.
-        assert!(serde_json::from_str::<FetchRequest>(
-            r#"{"url":"https://e.com","render_tier":"obscura"}"#
-        )
-        .is_err());
+        assert!(
+            serde_json::from_str::<FetchRequest>(
+                r#"{"url":"https://e.com","render_tier":"obscura"}"#
+            )
+            .is_err()
+        );
         assert_eq!(
             serde_json::to_value(RenderTier::Browser).unwrap(),
             serde_json::json!("browser")

@@ -22,7 +22,7 @@ use crate::webidl::core::value_families::{
     require_args, require_new, seal_iface,
 };
 use crate::webidl::finalize::finalize_core::obj_helpers;
-use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, define_accessor, make_native_fn};
 use v8::{Local, Name};
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -110,15 +110,14 @@ fn doc_base(scope: &mut v8::PinScope<'_, '_>) -> String {
     // Inside Worker / ServiceWorker callbacks `_maskMainThreadGlobals` masks
     // `document` to `undefined`; fall back to `_docBase()` / `location.href`.
     let dbk = v8::String::new(&tc, "_docBase").unwrap();
-    if let Some(f) = global.get(&tc, dbk.into()).and_then(as_fn) {
-        if let Some(u) = f
+    if let Some(f) = global.get(&tc, dbk.into()).and_then(as_fn)
+        && let Some(u) = f
             .call(&tc, global.into(), &[])
             .filter(|v| v.is_string())
             .map(|v| v.to_rust_string_lossy(&tc))
             .filter(|s| !s.is_empty())
-        {
-            return u;
-        }
+    {
+        return u;
     }
     let lk = v8::String::new(&tc, "location").unwrap();
     let hk = v8::String::new(&tc, "href").unwrap();
@@ -295,10 +294,10 @@ fn build_response<'s>(
             return None;
         }
         let (body_o, implied_ct) = extract_body(scope, body_init, pre)?;
-        if let Some(ct_s) = forced_ct.or(implied_ct.as_deref()) {
-            if !headers_has_raw(scope, hctx, headers, "content-type") {
-                headers_add_raw(scope, hctx, headers, "content-type", ct_s);
-            }
+        if let Some(ct_s) = forced_ct.or(implied_ct.as_deref())
+            && !headers_has_raw(scope, hctx, headers, "content-type")
+        {
+            headers_add_raw(scope, hctx, headers, "content-type", ct_s);
         }
         make_rec(scope, body_o)
     } else {
@@ -764,8 +763,8 @@ webidl_cb!(fn cb_res_static_redirect(scope, args, mut rv) -> Option<()> {
     let status = if args.get(1).is_undefined() {
         302
     } else {
-        let st = ushort_val(scope, args.get(1), sx)?;
-        st
+
+        ushort_val(scope, args.get(1), sx)?
     };
     let u = parse_url(scope, &raw, sx)?;
     if !matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -802,19 +801,17 @@ webidl_cb!(fn cb_mk_response(scope, args, mut rv) -> Option<()> {
     let u: Local<v8::Value> = v8::undefined(scope).into();
     let headers = headers_make(scope, hctx, u, "response", SPRE)?;
     let hk = istr(scope, b"headers");
-    if let Some(src) = o.get(scope, hk.into()).and_then(as_obj) {
-        if let Some(keys) = src.get_own_property_names(scope, v8::GetPropertyNamesArgs::default()) {
+    if let Some(src) = o.get(scope, hk.into()).and_then(as_obj)
+        && let Some(keys) = src.get_own_property_names(scope, v8::GetPropertyNamesArgs::default()) {
             for i in 0..keys.length() {
-                if let Some(kv) = keys.get_index(scope, i) {
-                    if let Some(val) = src.get(scope, kv) {
+                if let Some(kv) = keys.get_index(scope, i)
+                    && let Some(val) = src.get(scope, kv) {
                         let ks = kv.to_rust_string_lossy(scope);
                         let vs = val.to_rust_string_lossy(scope);
                         headers_add_response_joined(scope, hctx, headers, &ks, &vs);
                     }
-                }
             }
         }
-    }
     headers_set_guard(scope, hctx, headers, "immutable");
     let body_arg = args.get(0);
     let global = scope.get_current_context().global(scope);

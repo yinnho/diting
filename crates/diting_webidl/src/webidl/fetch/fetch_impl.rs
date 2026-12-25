@@ -67,15 +67,14 @@ fn lookup_shared_worker_url(
             let matches_wid = get_prop(scope, inst, "wid")
                 .filter(|v| v.is_string())
                 .is_some_and(|v| v.to_rust_string_lossy(scope) == wid);
-            if matches_wid {
-                if let Some(url_s) = prop_obj(scope, inst, "shim")
+            if matches_wid
+                && let Some(url_s) = prop_obj(scope, inst, "shim")
                     .and_then(|sh| get_prop(scope, sh, "_url"))
                     .filter(|v| v.is_string())
                     .map(|v| v.to_rust_string_lossy(scope))
                     .filter(|s| !s.is_empty())
-                {
-                    return Some(url_s);
-                }
+            {
+                return Some(url_s);
             }
         }
         i += 2;
@@ -190,18 +189,15 @@ pub(crate) fn continue_network_fetch<'s>(
                     if prop_bool(scope, step, "done") {
                         break;
                     }
-                    if let Some(pair) = prop_arr(scope, step, "value") {
-                        if let (Some(k), Some(v)) =
+                    if let Some(pair) = prop_arr(scope, step, "value")
+                        && let (Some(k), Some(v)) =
                             (pair.get_index(scope, 0), pair.get_index(scope, 1))
-                        {
-                            let ks = k.to_rust_string_lossy(scope);
-                            if ks.len() >= 9
-                                && ks.as_bytes()[..9].eq_ignore_ascii_case(b"__diting_")
-                            {
-                                continue;
-                            }
-                            let _ = hdr_obj.set(scope, k, v);
+                    {
+                        let ks = k.to_rust_string_lossy(scope);
+                        if ks.len() >= 9 && ks.as_bytes()[..9].eq_ignore_ascii_case(b"__diting_") {
+                            continue;
                         }
+                        let _ = hdr_obj.set(scope, k, v);
                     }
                 }
             }
@@ -261,10 +257,9 @@ pub(crate) fn continue_network_fetch<'s>(
                 if let Some(bt) = get_prop(scope, bo, "type")
                     .filter(|v| v.boolean_value(scope))
                     .map(|v| v.to_rust_string_lossy(scope))
+                    && !has_header_ci(scope, hdr_obj, "content-type")
                 {
-                    if !has_header_ci(scope, hdr_obj, "content-type") {
-                        set_prop_str(scope, hdr_obj, "content-type", &bt);
-                    }
+                    set_prop_str(scope, hdr_obj, "content-type", &bt);
                 }
                 if let Some(bb) =
                     get_prop(scope, bo, "_bytes").map(|v| read_bytes_from_val(scope, v))
@@ -948,8 +943,8 @@ webidl_cb!(fn cb_fetch_entry(scope, args, mut rv) -> Option<()> {
     let signal = get_prop(scope, init, "signal")
         .filter(|v| !v.is_undefined())
         .or_else(|| req_obj.and_then(|r| get_prop(scope, r, "signal")));
-    if let Some(so) = signal.and_then(as_obj) {
-        if prop_bool(scope, so, "aborted") {
+    if let Some(so) = signal.and_then(as_obj)
+        && prop_bool(scope, so, "aborted") {
             let reason =
                 get_prop(scope, so, "reason").unwrap_or_else(|| v8::undefined(scope).into());
             // Fetch §5.5: synchronously cancel any ReadableStream request body with `reason`
@@ -967,8 +962,8 @@ webidl_cb!(fn cb_fetch_entry(scope, args, mut rv) -> Option<()> {
             });
             if let Some(stream) = up_stream {
                 v8::tc_scope!(let tc, scope);
-                if let Some(cp) = call_method(tc, stream, "cancel", &[reason]).and_then(as_obj) {
-                    if let Some(noop) = v8::Function::builder(
+                if let Some(cp) = call_method(tc, stream, "cancel", &[reason]).and_then(as_obj)
+                    && let Some(noop) = v8::Function::builder(
                         |_: &mut v8::PinScope<'_, '_>,
                          _: v8::FunctionCallbackArguments<'_>,
                          _: v8::ReturnValue<'_>| {},
@@ -977,7 +972,6 @@ webidl_cb!(fn cb_fetch_entry(scope, args, mut rv) -> Option<()> {
                     {
                         let _ = call_method(tc, cp, "catch", &[noop.into()]);
                     }
-                }
                 if tc.has_caught() {
                     tc.reset();
                 }
@@ -987,7 +981,6 @@ webidl_cb!(fn cb_fetch_entry(scope, args, mut rv) -> Option<()> {
             }
             return None;
         }
-    }
 
     let raw_method = get_prop(scope, init, "method")
         .filter(|v| v.boolean_value(scope))
@@ -1026,8 +1019,8 @@ webidl_cb!(fn cb_fetch_entry(scope, args, mut rv) -> Option<()> {
         init,
         crate::webidl::core::v8_util::PRIV_FETCH_SKIP_DOC_CSP,
     ) || prop_bool(scope, init, "__diting_sw_only");
-    if !skip_doc_csp {
-        if let Some(ops) = fetch_ops(scope, global, slot) {
+    if !skip_doc_csp
+        && let Some(ops) = fetch_ops(scope, global, slot) {
             crate::webidl::worker::worker_csp::report_doc_csp_report_only(scope, global, ops, "connect", &url);
             let kind_v = v8_str(scope, "connect");
             let url_v = v8_str(scope, &url);
@@ -1050,7 +1043,6 @@ webidl_cb!(fn cb_fetch_entry(scope, args, mut rv) -> Option<()> {
                 return None;
             }
         }
-    }
 
     let entry_integrity = get_prop(scope, init, "integrity")
         .filter(|v| !v.is_undefined())
@@ -1253,8 +1245,8 @@ webidl_cb!(fn cb_fetch_entry(scope, args, mut rv) -> Option<()> {
             } else {
                 take_p
             };
-            if let Some(pctor) = prop_obj(scope, global, "Promise") {
-                if let Some(pr) =
+            if let Some(pctor) = prop_obj(scope, global, "Promise")
+                && let Some(pr) =
                     call_method(scope, pctor, "resolve", &[take_raced]).and_then(as_obj)
                 {
                     let c = v8::Array::new(scope, 9);
@@ -1280,18 +1272,16 @@ webidl_cb!(fn cb_fetch_entry(scope, args, mut rv) -> Option<()> {
                         return None;
                     }
                 }
-            }
         }
     }
 
     if let Some(p) = continue_network_fetch(
         scope, global, slot, input, init, &url, &method, signal, rt_t0, &rt_init, None,
     ) {
-        if let Some(inc) = crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global) {
-            if let Some(po) = as_obj(p) {
+        if let Some(inc) = crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global)
+            && let Some(po) = as_obj(p) {
                 priv_set(scope, po, b"diting#promiseRealmWin", inc.into());
             }
-        }
         rv.set(p);
     }
 });

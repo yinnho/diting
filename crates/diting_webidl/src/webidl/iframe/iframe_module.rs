@@ -10,14 +10,14 @@ use std::collections::HashMap;
 use v8::{FunctionCallbackArguments, Local, ReturnValue};
 
 use diting_runtime::modules::{
+    ChildCompileError, ChildEvalOutcome, ChildModuleGraph, ChildModuleRequest, RequestedModuleType,
     apply_redirect_fragment, decode_utf8_bom_only, eval_synthetic_default,
-    is_javascript_mime_essence, is_valid_json_mime, parse_import_attributes, ChildCompileError,
-    ChildEvalOutcome, ChildModuleGraph, ChildModuleRequest, RequestedModuleType,
+    is_javascript_mime_essence, is_valid_json_mime, parse_import_attributes,
 };
 
 use super::iframe_context::{
-    ctx_id_for_context, ctx_id_of_win, ensure_child_context_for_win, ensure_iframe_ctx_reg,
-    iframe_ctx_reg, IframeContextSlot,
+    IframeContextSlot, ctx_id_for_context, ctx_id_of_win, ensure_child_context_for_win,
+    ensure_iframe_ctx_reg, iframe_ctx_reg,
 };
 use super::iframe_registry::ir_state;
 use super::iframe_runner::{iframe_promise_reject, is_seq_live};
@@ -58,10 +58,10 @@ pub(crate) fn extract_response_content_type(
         for i in 0..keys.length() {
             if let Some(kv) = keys.get_index(scope, i) {
                 let k = kv.to_rust_string_lossy(scope);
-                if k.eq_ignore_ascii_case("content-type") {
-                    if let Some(v) = get_prop(scope, hdrs, &k).filter(|v| v.is_string()) {
-                        return v.to_rust_string_lossy(scope);
-                    }
+                if k.eq_ignore_ascii_case("content-type")
+                    && let Some(v) = get_prop(scope, hdrs, &k).filter(|v| v.is_string())
+                {
+                    return v.to_rust_string_lossy(scope);
                 }
             }
         }
@@ -367,39 +367,38 @@ pub(crate) fn try_iframe_dynamic_import<'s>(
         if let (Some(win), Some(top_global)) = (
             super::iframe_context::win_for_child_global(scope, child_global),
             super::iframe_context::top_global_for_child_global(scope, child_global),
-        ) {
-            if let Some(el) = super::iframe_nav::frame_el_of_win(scope, win) {
-                let doc = prop_obj(scope, el, "_iframeDoc")
-                    .or_else(|| prop_obj(scope, win, "document"))
-                    .unwrap_or(el);
-                let base_url = prop_str(scope, doc, "baseURI")
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        prop_obj(scope, win, "location")
-                            .and_then(|l| prop_str(scope, l, "href"))
-                            .filter(|s| !s.is_empty())
-                    })
-                    .unwrap_or_else(|| "about:blank".to_string());
-                let main_ctx = top_global.get_creation_context(scope).unwrap_or(cur_ctx);
-                let mut borrow = reg.borrow_mut();
-                borrow
-                    .modules
-                    .entry(ctx_id)
-                    .or_insert_with(|| IframeModuleRealm {
-                        context: v8::Global::new(scope, cur_ctx),
-                        main_context: v8::Global::new(scope, main_ctx),
-                        main_global: v8::Global::new(scope, top_global),
-                        el: v8::Global::new(scope, el),
-                        doc: v8::Global::new(scope, doc),
-                        win: v8::Global::new(scope, win),
-                        slot: -1,
-                        base_url,
-                        graph: ChildModuleGraph::with_import_map(),
-                        in_flight: HashMap::new(),
-                        pending_resolvers: HashMap::new(),
-                        next_resolver_id: 0,
-                    });
-            }
+        ) && let Some(el) = super::iframe_nav::frame_el_of_win(scope, win)
+        {
+            let doc = prop_obj(scope, el, "_iframeDoc")
+                .or_else(|| prop_obj(scope, win, "document"))
+                .unwrap_or(el);
+            let base_url = prop_str(scope, doc, "baseURI")
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    prop_obj(scope, win, "location")
+                        .and_then(|l| prop_str(scope, l, "href"))
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| "about:blank".to_string());
+            let main_ctx = top_global.get_creation_context(scope).unwrap_or(cur_ctx);
+            let mut borrow = reg.borrow_mut();
+            borrow
+                .modules
+                .entry(ctx_id)
+                .or_insert_with(|| IframeModuleRealm {
+                    context: v8::Global::new(scope, cur_ctx),
+                    main_context: v8::Global::new(scope, main_ctx),
+                    main_global: v8::Global::new(scope, top_global),
+                    el: v8::Global::new(scope, el),
+                    doc: v8::Global::new(scope, doc),
+                    win: v8::Global::new(scope, win),
+                    slot: -1,
+                    base_url,
+                    graph: ChildModuleGraph::with_import_map(),
+                    in_flight: HashMap::new(),
+                    pending_resolvers: HashMap::new(),
+                    next_resolver_id: 0,
+                });
         }
     }
 
@@ -537,15 +536,14 @@ fn compile_and_register_iframe_module(
             let m = v8_str(scope, "Iframe realm closed");
             return Err(v8::Global::new(scope, v8::Exception::type_error(scope, m)));
         };
-        if cache_by_url {
-            if let Some(idx) = realm
+        if cache_by_url
+            && let Some(idx) = realm
                 .graph
                 .get_index(final_url, mod_type)
                 .or_else(|| realm.graph.get_index(req_url, mod_type))
-            {
-                let reqs = realm.graph.modules[idx].requests.clone();
-                return Ok((idx, reqs));
-            }
+        {
+            let reqs = realm.graph.modules[idx].requests.clone();
+            return Ok((idx, reqs));
         }
         (realm.context.clone(), realm.main_global.clone())
     };

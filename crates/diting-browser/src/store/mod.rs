@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use rusqlite::{params, Connection};
+use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
 
 pub const REST_OWNER: &str = "rest";
@@ -174,11 +174,11 @@ fn normalize_url(raw: &str) -> String {
         _ => {}
     }
     out.push_str(parsed.path());
-    if let Some(q) = parsed.query() {
-        if !q.is_empty() {
-            out.push('?');
-            out.push_str(q);
-        }
+    if let Some(q) = parsed.query()
+        && !q.is_empty()
+    {
+        out.push('?');
+        out.push_str(q);
     }
     out
 }
@@ -225,11 +225,11 @@ impl Store {
         let conn = if is_memory {
             Connection::open_in_memory().map_err(|e| e.to_string())?
         } else {
-            if let Some(dir) = path.parent() {
-                if !dir.as_os_str().is_empty() {
-                    diting::atomic_fs::ensure_dir_private(dir, false)
-                        .map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
-                }
+            if let Some(dir) = path.parent()
+                && !dir.as_os_str().is_empty()
+            {
+                diting::atomic_fs::ensure_dir_private(dir, false)
+                    .map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
             }
             diting::atomic_fs::ensure_private_file_no_symlink(path).map_err(|e| e.to_string())?;
             for suffix in ["-wal", "-shm"] {
@@ -339,13 +339,12 @@ impl Store {
                 let sidecar = std::path::PathBuf::from(p);
                 if let Err(e) =
                     std::fs::set_permissions(&sidecar, std::fs::Permissions::from_mode(0o600))
+                    && e.kind() != std::io::ErrorKind::NotFound
                 {
-                    if e.kind() != std::io::ErrorKind::NotFound {
-                        tracing::warn!(
-                            path = %sidecar.display(),
-                            "store: failed to restrict sqlite sidecar permissions to 0o600: {e}"
-                        );
-                    }
+                    tracing::warn!(
+                        path = %sidecar.display(),
+                        "store: failed to restrict sqlite sidecar permissions to 0o600: {e}"
+                    );
                 }
             }
         }
@@ -447,10 +446,8 @@ impl Store {
                 (hash, changed)
             }
             Err(e) => {
-                if started_tx {
-                    if let Err(rb_err) = self.conn.execute_batch("ROLLBACK") {
-                        tracing::warn!("store: ROLLBACK failed after page upsert error: {rb_err}");
-                    }
+                if started_tx && let Err(rb_err) = self.conn.execute_batch("ROLLBACK") {
+                    tracing::warn!("store: ROLLBACK failed after page upsert error: {rb_err}");
                 }
                 tracing::debug!("store: page upsert failed: {e}");
                 (String::new(), None)
@@ -634,8 +631,8 @@ impl Store {
             let mut victims = Vec::new();
             if let Ok(mut stmt) = self.conn.prepare(
                 "SELECT id, LENGTH(CAST(content AS BLOB)) FROM pages ORDER BY fetched_at ASC, id ASC",
-            ) {
-                if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))) {
+            )
+                && let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))) {
                     for row in rows.flatten() {
                         victims.push(row.0);
                         over -= row.1;
@@ -644,7 +641,6 @@ impl Store {
                         }
                     }
                 }
-            }
             for id in victims {
                 let _ = self
                     .conn
@@ -1107,10 +1103,10 @@ pub fn shrink_memory() {
     let Some(cell) = STORE.get() else {
         return;
     };
-    if let Ok(guard) = cell.lock() {
-        if let Some(store) = guard.as_ref() {
-            let _ = store.shrink_memory();
-        }
+    if let Ok(guard) = cell.lock()
+        && let Some(store) = guard.as_ref()
+    {
+        let _ = store.shrink_memory();
     }
 }
 

@@ -1,5 +1,5 @@
-use diting_dom::{parse_html, DomReadView, NodeData, NodeId};
-use diting_html2md::{convert, parse_srcset, Converter, Dom, NodeKind, Options};
+use diting_dom::{DomReadView, NodeData, NodeId, parse_html};
+use diting_html2md::{Converter, Dom, NodeKind, Options, convert, parse_srcset};
 
 struct ViewDom<'a> {
     view: &'a DomReadView<'a>,
@@ -64,7 +64,9 @@ fn headings_lists_quotes_and_commonmark_escapes() {
         "3. Loose A\n\n   More\n\n4. Loose B"
     );
     assert_eq!(
-        md("<p>12. [x] *y* _z_ `a` &lt;tag&gt; &amp;copy;</p><p># heading</p><p>- item</p><p>!<a href='/'>link</a></p>"),
+        md(
+            "<p>12. [x] *y* _z_ `a` &lt;tag&gt; &amp;copy;</p><p># heading</p><p>- item</p><p>!<a href='/'>link</a></p>"
+        ),
         "12\\. \\[x] \\*y\\* \\_z\\_ &#96;a&#96; \\<tag\\> &amp;copy;\n\n\\# heading\n\n\\- item\n\n\\![link](/)"
     );
 }
@@ -96,7 +98,9 @@ fn inline_boundaries_intraword_delimiters_and_adjacent_code_spans() {
 #[test]
 fn links_empty_anchors_nested_media_and_destination_escaping() {
     assert_eq!(
-        md("<p><a href='/a(1)' title='Say \"hi\"'>go</a> <a href='/b(unbalanced'>u</a> <a href='/empty'></a> <a href='javascript:alert(1)'>safe</a></p>"),
+        md(
+            "<p><a href='/a(1)' title='Say \"hi\"'>go</a> <a href='/b(unbalanced'>u</a> <a href='/empty'></a> <a href='javascript:alert(1)'>safe</a></p>"
+        ),
         "[go](/a(1) \"Say \\\"hi\\\"\") [u](/b%28unbalanced) [](/empty) safe"
     );
     assert_eq!(
@@ -108,7 +112,9 @@ fn links_empty_anchors_nested_media_and_destination_escaping() {
 #[test]
 fn gfm_tables_presentational_tables_and_structural_html_fallback() {
     assert_eq!(
-        md("<table><thead><tr><th align='left'>Name</th><th align='right'>Score</th></tr></thead><tbody><tr><td>a|b</td><td><code>c|d</code></td></tr></tbody></table>"),
+        md(
+            "<table><thead><tr><th align='left'>Name</th><th align='right'>Score</th></tr></thead><tbody><tr><td>a|b</td><td><code>c|d</code></td></tr></tbody></table>"
+        ),
         "| Name | Score |\n| :--- | ---: |\n| a\\|b | `c\\|d` |"
     );
     assert_eq!(
@@ -116,11 +122,15 @@ fn gfm_tables_presentational_tables_and_structural_html_fallback() {
         "|  |  |\n| --- | --- |\n| one | two |\n| three | four |"
     );
     assert_eq!(
-        md("<table role='presentation'><tr><td>before</td><td><table><tr><th>K</th><th>V</th></tr><tr><td>1</td><td>2</td></tr></table></td><td>after</td></tr></table>"),
+        md(
+            "<table role='presentation'><tr><td>before</td><td><table><tr><th>K</th><th>V</th></tr><tr><td>1</td><td>2</td></tr></table></td><td>after</td></tr></table>"
+        ),
         "before\n\n| K | V |\n| --- | --- |\n| 1 | 2 |\n\nafter"
     );
     assert_eq!(
-        md("<table><colgroup span='2'></colgroup><thead><tr><th scope='colgroup' colspan='2'>Pair</th></tr></thead><tbody><tr><td>A</td><td>B</td></tr></tbody></table>"),
+        md(
+            "<table><colgroup span='2'></colgroup><thead><tr><th scope='colgroup' colspan='2'>Pair</th></tr></thead><tbody><tr><td>A</td><td>B</td></tr></tbody></table>"
+        ),
         "| Pair |  |\n| --- | --- |\n| A | B |"
     );
     let unbounded = md(
@@ -153,11 +163,15 @@ fn gfm_tables_presentational_tables_and_structural_html_fallback() {
 #[test]
 fn accessible_fallback_labels_aria_hidden_inheritance_and_controls() {
     assert_eq!(
-        md("<div title='Tools'><button aria-label='Save'></button><button aria-hidden='true' aria-label='Hidden'></button><span role='button' aria-label='Act'></span><a href='/save' aria-label='Save Link'></a></div>"),
+        md(
+            "<div title='Tools'><button aria-label='Save'></button><button aria-hidden='true' aria-label='Hidden'></button><span role='button' aria-label='Act'></span><a href='/save' aria-label='Save Link'></a></div>"
+        ),
         "[Save Link](/save)"
     );
     assert_eq!(
-        md("<p><svg><title>Chart title</title></svg> <span aria-hidden='true'><span role='img' aria-label='Ignored'></span>/</span></p>"),
+        md(
+            "<p><svg><title>Chart title</title></svg> <span aria-hidden='true'><span role='img' aria-label='Ignored'></span>/</span></p>"
+        ),
         "Chart title /"
     );
     let html = "<!doctype html><html><body><div id='r'><input id='t' value='stale'><input type='checkbox' checked><textarea id='ta'>old</textarea></div></body></html>";
@@ -187,10 +201,14 @@ fn responsive_srcset_math_verbatim_and_semantic_mathml_dedup() {
     assert_eq!(parsed[0].url, "https://cdn.example/c_fill,w_640/p.jpg");
     assert_eq!(parsed[1].url, "/hi.jpg");
     assert_eq!(
-        md("<img alt='Chart' data-srcset='javascript:bad() 1x' srcset='/small.png 1x, /large.png 2x'>"),
+        md(
+            "<img alt='Chart' data-srcset='javascript:bad() 1x' srcset='/small.png 1x, /large.png 2x'>"
+        ),
         "![Chart](/large.png)"
     );
-    let dedup = md("<p>Point is <span class='any-renderer'><span><math><mn>1</mn><mo>/</mo><mn>72</mn></math></span><span aria-hidden='true'>1/72</span></span> inch.</p>");
+    let dedup = md(
+        "<p>Point is <span class='any-renderer'><span><math><mn>1</mn><mo>/</mo><mn>72</mn></math></span><span aria-hidden='true'>1/72</span></span> inch.</p>",
+    );
     assert_eq!(dedup.matches("72").count(), 1, "{dedup}");
     let tex = md(r"<p>\(\verb|$|\) and \(x_1 + y_1\)</p>");
     assert!(tex.contains("$x_1 + y_1$"), "{tex}");
@@ -198,7 +216,9 @@ fn responsive_srcset_math_verbatim_and_semantic_mathml_dedup() {
 
 #[test]
 fn referenced_fragment_anchors_and_percent_decoded_targets() {
-    let out = md("<p><a href='#%C3%A9t%C3%A9'>Jump</a> <a href='#usage'>Go</a></p><h2 id='été'>Summer</h2><h2 id='usage'>Usage <a href='#usage' aria-label='Copy anchor to Usage'><svg></svg></a></h2><h2 id='unused'>Unused</h2>");
+    let out = md(
+        "<p><a href='#%C3%A9t%C3%A9'>Jump</a> <a href='#usage'>Go</a></p><h2 id='été'>Summer</h2><h2 id='usage'>Usage <a href='#usage' aria-label='Copy anchor to Usage'><svg></svg></a></h2><h2 id='unused'>Unused</h2>",
+    );
     assert!(
         out.contains("<span id=\"été\"></span>\n\n## Summer")
             && out.contains("<span id=\"usage\"></span>\n\n## Usage")
@@ -211,7 +231,9 @@ fn referenced_fragment_anchors_and_percent_decoded_targets() {
 #[test]
 fn decimals_empty_heading_anchors_and_picture_sources_follow_standards() {
     assert_eq!(
-        md("<p>79.99</p><p>9) item</p><table><tr><th>Protein</th></tr><tr><td>3.9</td></tr></table>"),
+        md(
+            "<p>79.99</p><p>9) item</p><table><tr><th>Protein</th></tr><tr><td>3.9</td></tr></table>"
+        ),
         "79.99\n\n9\\) item\n\n| Protein |\n| --- |\n| 3.9 |"
     );
     assert_eq!(
@@ -219,7 +241,9 @@ fn decimals_empty_heading_anchors_and_picture_sources_follow_standards() {
         "## 基本用法\n\nBody"
     );
     assert_eq!(
-        md("<picture><source type='video/mp4' srcset='/bad.mp4 2x'><source type='image/webp' srcset='/hero-1x.webp 1x, /hero-2x.webp 2x'><img src='/fallback.jpg' alt='Hero'></picture>"),
+        md(
+            "<picture><source type='video/mp4' srcset='/bad.mp4 2x'><source type='image/webp' srcset='/hero-1x.webp 1x, /hero-2x.webp 2x'><img src='/fallback.jpg' alt='Hero'></picture>"
+        ),
         "![Hero](/hero-2x.webp)"
     );
     let source_attrs: Vec<&str> = diting_html2md::resource_url_attributes("source").collect();
@@ -231,7 +255,9 @@ fn decimals_empty_heading_anchors_and_picture_sources_follow_standards() {
 
 #[test]
 fn select_options_commonmark_ampersands_and_table_joins() {
-    let sel = md("<p>Sort by: <select><option value='name'>Alphabetical</option><option value='age'>Newest</option></select></p>");
+    let sel = md(
+        "<p>Sort by: <select><option value='name'>Alphabetical</option><option value='age'>Newest</option></select></p>",
+    );
     assert!(
         sel.contains("Sort by:") && sel.contains("Alphabetical") && sel.contains("Newest"),
         "select must retain all non-hidden options: {sel}"
@@ -243,17 +269,23 @@ fn select_options_commonmark_ampersands_and_table_joins() {
     );
 
     assert_eq!(
-        md("<p>News &amp; Events &amp;copy; &amp;#123; &amp;#x1F;</p><p><a href='https://ex.com/s?a=1&amp;b=2&amp;copy=3' title='R&amp;D'>R &amp; D</a></p>"),
+        md(
+            "<p>News &amp; Events &amp;copy; &amp;#123; &amp;#x1F;</p><p><a href='https://ex.com/s?a=1&amp;b=2&amp;copy=3' title='R&amp;D'>R &amp; D</a></p>"
+        ),
         "News & Events &amp;copy; &amp;#123; &amp;#x1F;\n\n[R & D](https://ex.com/s?a=1&b=2&copy=3 \"R&D\")"
     );
 
     assert_eq!(
-        md("<table><thead><tr><th>Dessert</th><th>Calories</th></tr><tr class='progress'><th colspan='2'><div role='progressbar' aria-hidden='true'></div></th></tr></thead><tbody><tr><td>Frozen Yogurt</td><td>159</td></tr></tbody></table>"),
+        md(
+            "<table><thead><tr><th>Dessert</th><th>Calories</th></tr><tr class='progress'><th colspan='2'><div role='progressbar' aria-hidden='true'></div></th></tr></thead><tbody><tr><td>Frozen Yogurt</td><td>159</td></tr></tbody></table>"
+        ),
         "| Dessert | Calories |\n| --- | --- |\n| Frozen Yogurt | 159 |"
     );
 
     assert_eq!(
-        md("<div class='hdr'><table><thead><tr><th>Name</th><th>Salary</th></tr></thead></table></div><div class='body'><table><tbody><tr><td>Jane</td><td>23000</td></tr><tr><td>Alisa</td><td>25000</td></tr></tbody></table></div>"),
+        md(
+            "<div class='hdr'><table><thead><tr><th>Name</th><th>Salary</th></tr></thead></table></div><div class='body'><table><tbody><tr><td>Jane</td><td>23000</td></tr><tr><td>Alisa</td><td>25000</td></tr></tbody></table></div>"
+        ),
         "| Name | Salary |\n| --- | --- |\n| Jane | 23000 |\n| Alisa | 25000 |"
     );
 
@@ -269,22 +301,18 @@ fn select_options_commonmark_ampersands_and_table_joins() {
 
 #[test]
 fn aria_presentational_split_grid_tables_and_picture_source_media_queries() {
-    let split_grid = md(
-        "<div role='grid'>\
+    let split_grid = md("<div role='grid'>\
             <div class='hdr'><table role='presentation'><thead role='rowgroup'><tr role='row'><th role='columnheader'>Order ID</th><th role='columnheader'>Customer</th></tr></thead><tbody><tr><td></td><td></td></tr></tbody></table></div>\
             <div class='body'><table role='presentation'><tbody role='rowgroup'><tr role='row'><td role='gridcell'>10248</td><td role='gridcell'>VINET</td></tr></tbody></table></div>\
-         </div>",
-    );
+         </div>");
     assert_eq!(
         split_grid,
         "| Order ID | Customer |\n| --- | --- |\n| 10248 | VINET |"
     );
-    let grouped_grid = md(
-        "<div role='grid'>\
+    let grouped_grid = md("<div role='grid'>\
             <table role='presentation'><thead role='rowgroup'><tr role='row'><th role='columnheader'></th><th role='columnheader'>Order ID</th><th role='columnheader'>Customer</th></tr></thead><tbody><tr><td></td><td></td><td></td></tr></tbody></table>\
             <table role='presentation'><tbody role='rowgroup'><tr role='row'><td role='gridcell'><a href='#' title='Expanded'></a></td><td role='gridcell' colspan='2'>Ship Country: France</td></tr><tr role='row'><td role='gridcell'></td><td role='gridcell'>10248</td><td role='gridcell'>VINET</td></tr></tbody></table>\
-         </div>",
-    );
+         </div>");
     assert_eq!(
         grouped_grid,
         "| Order ID | Customer |\n| --- | --- |\n| Ship Country: France |  |\n| 10248 | VINET |"
@@ -294,11 +322,15 @@ fn aria_presentational_split_grid_tables_and_picture_source_media_queries() {
         "Layout A\n\nLayout B"
     );
     assert_eq!(
-        md("<picture><source media='(max-width: 759.98px)' srcset='/mobile_sp.webp 2x'><source media='(prefers-color-scheme: dark)' srcset='/dark.webp'><source media='print' srcset='/print.png'><source media='(min-width: 760px)' srcset='/desktop_pc.webp 1x, /desktop_pc_2x.webp 2x'><img src='/fallback.jpg' alt='Banner'></picture>"),
+        md(
+            "<picture><source media='(max-width: 759.98px)' srcset='/mobile_sp.webp 2x'><source media='(prefers-color-scheme: dark)' srcset='/dark.webp'><source media='print' srcset='/print.png'><source media='(min-width: 760px)' srcset='/desktop_pc.webp 1x, /desktop_pc_2x.webp 2x'><img src='/fallback.jpg' alt='Banner'></picture>"
+        ),
         "![Banner](/desktop_pc_2x.webp)"
     );
     assert_eq!(
-        md("<picture><source media='(max-width: 759.98px)' srcset='/mobile.webp'><source media='(width <= 759px)' srcset='/mobile2.webp'><img src='/desktop.jpg' alt='Hero'></picture>"),
+        md(
+            "<picture><source media='(max-width: 759.98px)' srcset='/mobile.webp'><source media='(width <= 759px)' srcset='/mobile2.webp'><img src='/desktop.jpg' alt='Hero'></picture>"
+        ),
         "![Hero](/desktop.jpg)"
     );
 }

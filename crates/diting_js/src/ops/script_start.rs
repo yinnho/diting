@@ -2,7 +2,7 @@
 
 use diting_dom::NodeId;
 use diting_ops::diting_op;
-use diting_runtime::op_glue::{v8_set_bool, v8_set_str, v8_set_val, EncodeError, ToV8Object};
+use diting_runtime::op_glue::{EncodeError, ToV8Object, v8_set_bool, v8_set_str, v8_set_val};
 use diting_runtime::state::OpState;
 
 use super::SharedState;
@@ -353,15 +353,15 @@ pub(super) fn op_sheet_prepare(state: &OpState, nid: u32) -> SheetPrepVerdict {
     };
     let node_id = NodeId::new(nid);
     let attrs = dom.with_node(node_id, |n| {
-        if let diting_dom::NodeData::Element { name, attrs, .. } = &n.data {
-            if name.local.as_str() == "link" {
-                return Some(
-                    attrs
-                        .iter()
-                        .map(|a| (a.name.local.as_str().to_string(), a.value.clone()))
-                        .collect::<Vec<_>>(),
-                );
-            }
+        if let diting_dom::NodeData::Element { name, attrs, .. } = &n.data
+            && name.local.as_str() == "link"
+        {
+            return Some(
+                attrs
+                    .iter()
+                    .map(|a| (a.name.local.as_str().to_string(), a.value.clone()))
+                    .collect::<Vec<_>>(),
+            );
         }
         None
     });

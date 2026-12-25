@@ -285,10 +285,10 @@ fn normalize_commas(v: &str) -> String {
                     if c2 == quote {
                         break;
                     }
-                    if c2 == '\\' {
-                        if let Some(esc) = chars.next() {
-                            out.push(esc);
-                        }
+                    if c2 == '\\'
+                        && let Some(esc) = chars.next()
+                    {
+                        out.push(esc);
                     }
                 }
             }

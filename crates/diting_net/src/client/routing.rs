@@ -6,10 +6,10 @@ use diting_wire::Client;
 use url::Url;
 
 use super::pool::{
-    get_or_build_with_fallback, shared_plain_pool_enabled, ClientPoolRoute, ClientPoolSpec,
-    ClientTlsProfile,
+    ClientPoolRoute, ClientPoolSpec, ClientTlsProfile, get_or_build_with_fallback,
+    shared_plain_pool_enabled,
 };
-use super::{tuned_builder, HttpClient, SsrfGuardResolver};
+use super::{HttpClient, SsrfGuardResolver, tuned_builder};
 
 /// Parse and validate a proxy URL before handing it to `diting_wire::Proxy`.
 /// Rejects unsupported schemes (`socks://`, `ftp://`, etc.) and empty hosts
@@ -90,10 +90,10 @@ pub fn proxy_bypassed(url: &str, bypass_list: &str) -> bool {
         } else {
             (pat, None)
         };
-        if let Some(want_port) = port_pat {
-            if port != Some(want_port) {
-                continue;
-            }
+        if let Some(want_port) = port_pat
+            && port != Some(want_port)
+        {
+            continue;
         }
         let hp = host_pat.to_ascii_lowercase();
         if let Some(suffix) = hp.strip_prefix("*.") {

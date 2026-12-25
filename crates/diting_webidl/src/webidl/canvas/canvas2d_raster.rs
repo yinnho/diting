@@ -156,10 +156,10 @@ pub(crate) fn c2d_set_pixel(
         return;
     }
     let pix = (y as usize) * (w as usize) + (x as usize);
-    if let Some(cm) = clip {
-        if pix >= cm.len() || cm[pix].get() == 0 {
-            return;
-        }
+    if let Some(cm) = clip
+        && (pix >= cm.len() || cm[pix].get() == 0)
+    {
+        return;
     }
     let idx = pix * 4;
     if idx + 3 >= buf.len() {

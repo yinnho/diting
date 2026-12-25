@@ -7,16 +7,16 @@
 
 use std::time::Duration;
 
-use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
-use serde_json::{json, Value};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use serde_json::{Value, json};
 use v8::Local;
 
+use super::JsRuntime;
 use super::subresource_boot::{
     call_method, el_get_attr, el_has_attr, get_bool, get_fn, get_obj, get_prop, get_str_opt, s_val,
     set_prop,
 };
-use super::JsRuntime;
 
 pub(super) fn mark_trusted<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -288,13 +288,13 @@ pub(super) fn focus_text_entry(scope: &mut v8::PinScope<'_, '_>, target: Local<'
             focus_target = Some(el);
             break;
         }
-        if get_str_opt(tc, el, "localName").as_deref() == Some("label") {
-            if let Some(ctrl) = get_obj(tc, el, "control") {
-                if is_mousedown_focusable(tc, ctrl) && !has_inert_ancestor(tc, ctrl) {
-                    focus_target = Some(ctrl);
-                    break;
-                }
-            }
+        if get_str_opt(tc, el, "localName").as_deref() == Some("label")
+            && let Some(ctrl) = get_obj(tc, el, "control")
+            && is_mousedown_focusable(tc, ctrl)
+            && !has_inert_ancestor(tc, ctrl)
+        {
+            focus_target = Some(ctrl);
+            break;
         }
         cur = get_obj(tc, el, "parentNode");
     }
@@ -304,12 +304,11 @@ pub(super) fn focus_text_entry(scope: &mut v8::PinScope<'_, '_>, target: Local<'
         // focused control.
         if let Some(doc) =
             get_obj(tc, target, "ownerDocument").or_else(|| get_obj(tc, global, "document"))
+            && let Some(ae) = get_obj(tc, doc, "activeElement")
         {
-            if let Some(ae) = get_obj(tc, doc, "activeElement") {
-                let ae_ln = get_str_opt(tc, ae, "localName").unwrap_or_default();
-                if ae_ln != "body" && ae_ln != "html" && !ae.same_value(target.into()) {
-                    let _ = call_method(tc, ae, "blur", &[]);
-                }
+            let ae_ln = get_str_opt(tc, ae, "localName").unwrap_or_default();
+            if ae_ln != "body" && ae_ln != "html" && !ae.same_value(target.into()) {
+                let _ = call_method(tc, ae, "blur", &[]);
             }
         }
         if tc.has_caught() {
@@ -327,13 +326,12 @@ pub(super) fn focus_text_entry(scope: &mut v8::PinScope<'_, '_>, target: Local<'
                     .unwrap_or_else(|| "text".to_string())
                     .to_ascii_lowercase(),
             ));
-    if is_text_entry {
-        if let Some(v) = get_prop(tc, ft, "value") {
-            if let Ok(vs) = Local::<v8::String>::try_from(v) {
-                let len = v8::Integer::new(tc, vs.length() as i32);
-                let _ = call_method(tc, ft, "setSelectionRange", &[len.into(), len.into()]);
-            }
-        }
+    if is_text_entry
+        && let Some(v) = get_prop(tc, ft, "value")
+        && let Ok(vs) = Local::<v8::String>::try_from(v)
+    {
+        let len = v8::Integer::new(tc, vs.length() as i32);
+        let _ = call_method(tc, ft, "setSelectionRange", &[len.into(), len.into()]);
     }
     if tc.has_caught() {
         tc.reset();
@@ -364,14 +362,13 @@ pub(super) fn set_field_value(
                 &[p.into(), fk.into()],
             )
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                && let Some(setter) = get_fn(tc, desc, "set")
             {
-                if let Some(setter) = get_fn(tc, desc, "set") {
-                    let _ = setter.call(tc, el.into(), &[value]);
-                    if tc.has_caught() {
-                        tc.reset();
-                    }
-                    return;
+                let _ = setter.call(tc, el.into(), &[value]);
+                if tc.has_caught() {
+                    tc.reset();
                 }
+                return;
             }
             proto = p
                 .get_prototype(tc)

@@ -245,12 +245,12 @@ pub(crate) fn path_stays_within_dir(dir: &Path, candidate: &Path) -> bool {
     let Ok(canon_dir) = std::fs::canonicalize(dir) else {
         return true;
     };
-    if let Ok(meta) = std::fs::symlink_metadata(candidate) {
-        if meta.file_type().is_symlink() {
-            return std::fs::canonicalize(candidate)
-                .map(|c| c.starts_with(&canon_dir))
-                .unwrap_or(false);
-        }
+    if let Ok(meta) = std::fs::symlink_metadata(candidate)
+        && meta.file_type().is_symlink()
+    {
+        return std::fs::canonicalize(candidate)
+            .map(|c| c.starts_with(&canon_dir))
+            .unwrap_or(false);
     }
     if let Ok(canon_target) = std::fs::canonicalize(candidate) {
         return canon_target.starts_with(&canon_dir);
@@ -384,31 +384,31 @@ pub fn validate_manifest(
     if !is_valid_plugin_id(&manifest.id) {
         return Err(format!("invalid plugin id '{}'", manifest.id));
     }
-    if let Some(dir_name) = expected_dir_name {
-        if dir_name != manifest.id {
-            return Err(format!(
-                "plugin id '{}' must match directory name '{}'",
-                manifest.id, dir_name
-            ));
-        }
+    if let Some(dir_name) = expected_dir_name
+        && dir_name != manifest.id
+    {
+        return Err(format!(
+            "plugin id '{}' must match directory name '{}'",
+            manifest.id, dir_name
+        ));
     }
-    if let Some(min_ver) = &manifest.min_diting_version {
-        if !min_ver.trim().is_empty() {
-            let Some(required) = parse_semver_triplet(min_ver) else {
-                return Err(format!(
-                    "plugin '{}': invalid min_diting_version '{}' (expected MAJOR.MINOR.PATCH)",
-                    manifest.id, min_ver
-                ));
-            };
-            let host_ver = env!("CARGO_PKG_VERSION");
-            if let Some(host) = parse_semver_triplet(host_ver) {
-                if host < required {
-                    return Err(format!(
-                        "plugin '{}' requires diting >= {}, current host is {}",
-                        manifest.id, min_ver, host_ver
-                    ));
-                }
-            }
+    if let Some(min_ver) = &manifest.min_diting_version
+        && !min_ver.trim().is_empty()
+    {
+        let Some(required) = parse_semver_triplet(min_ver) else {
+            return Err(format!(
+                "plugin '{}': invalid min_diting_version '{}' (expected MAJOR.MINOR.PATCH)",
+                manifest.id, min_ver
+            ));
+        };
+        let host_ver = env!("CARGO_PKG_VERSION");
+        if let Some(host) = parse_semver_triplet(host_ver)
+            && host < required
+        {
+            return Err(format!(
+                "plugin '{}' requires diting >= {}, current host is {}",
+                manifest.id, min_ver, host_ver
+            ));
         }
     }
     if manifest.command.trim().is_empty() {
@@ -506,13 +506,13 @@ pub fn validate_manifest(
                 ));
             }
         }
-        if !route.allow_override {
-            if let Some(builtin) = overlaps_builtin_route(route) {
-                return Err(format!(
-                    "plugin '{}': route '{}' overlaps built-in Diting route '{}' (set \"override\": true explicitly if wrapping is intended)",
-                    manifest.id, route.path, builtin
-                ));
-            }
+        if !route.allow_override
+            && let Some(builtin) = overlaps_builtin_route(route)
+        {
+            return Err(format!(
+                "plugin '{}': route '{}' overlaps built-in Diting route '{}' (set \"override\": true explicitly if wrapping is intended)",
+                manifest.id, route.path, builtin
+            ));
         }
         if route.timeout_secs == 0 {
             route.timeout_secs = DEFAULT_TIMEOUT_SECS;
@@ -610,10 +610,10 @@ pub fn detect_conflicts(specs: &[LoadedPluginSpec]) -> Result<(), String> {
 }
 
 pub fn default_plugins_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("DITING_PLUGINS_DIR") {
-        if !dir.trim().is_empty() {
-            return PathBuf::from(dir);
-        }
+    if let Ok(dir) = std::env::var("DITING_PLUGINS_DIR")
+        && !dir.trim().is_empty()
+    {
+        return PathBuf::from(dir);
     }
     crate::config::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -650,10 +650,10 @@ pub fn discover_plugins(
             continue;
         }
         let dir_name = entry.file_name().to_string_lossy().to_string();
-        if let Some(allow) = allowlist {
-            if !allow.contains(&dir_name) {
-                continue;
-            }
+        if let Some(allow) = allowlist
+            && !allow.contains(&dir_name)
+        {
+            continue;
         }
         let raw_bytes = bounded_read_regular(&manifest_path, MAX_MANIFEST_BYTES)?;
         let raw = String::from_utf8(raw_bytes)

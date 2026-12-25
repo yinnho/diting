@@ -26,11 +26,11 @@ use crate::webidl::finalize::finalize_window::make_native_fn;
 use v8::Local;
 
 use super::custom_elements_core::{
+    ST_BINDS_EVER, ST_ORIG_CREATE, ST_ORIG_NS, ST_ORIG_SHADOW, ST_REG_OBJECTS, ST_UPGRADE_TARGET,
     alloc_slot, call_method, ce_bind, ce_get, ce_get_binding, ce_name_registered, ce_option,
     ce_registry_id, ce_set, ce_set_upgraded, ce_upgrade_from, custom_registry_map,
     fire_disconnected, get_state, is_constructor_ce, is_instance_of, is_valid_ce_name, mk_fn,
-    pack_data, unpack_op, unpack_slot, upgrade_element, ST_BINDS_EVER, ST_ORIG_CREATE, ST_ORIG_NS,
-    ST_ORIG_SHADOW, ST_REG_OBJECTS, ST_UPGRADE_TARGET,
+    pack_data, unpack_op, unpack_slot, upgrade_element,
 };
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -247,9 +247,9 @@ webidl_cb!(fn cb_cer_method(scope, args, mut rv) {
                     tc.reset();
                 }
             }
-            if let Some(wdr) = prop_obj(scope, this, "_whenDefinedResolvers") {
-                if let Some(list_v) = call_method(scope, wdr, "get", &[name_v]) {
-                    if let Some(list) = as_arr(list_v) {
+            if let Some(wdr) = prop_obj(scope, this, "_whenDefinedResolvers")
+                && let Some(list_v) = call_method(scope, wdr, "get", &[name_v])
+                    && let Some(list) = as_arr(list_v) {
                         for i in 0..list.length() {
                             if let Some(rfn) = idx_fn(scope, list, i) {
                                 let _ = rfn.call(scope, global.into(), &[cls]);
@@ -257,8 +257,6 @@ webidl_cb!(fn cb_cer_method(scope, args, mut rv) {
                         }
                         let _ = call_method(scope, wdr, "delete", &[name_v]);
                     }
-                }
-            }
         }
         2 => {
             if let Some(el) = as_obj(args.get(0)) {
@@ -283,12 +281,11 @@ webidl_cb!(fn cb_cer_method(scope, args, mut rv) {
                 let has = call_method(scope, bc, "has", &[cls])
                     .map(|v| v.boolean_value(scope))
                     .unwrap_or(false);
-                if has {
-                    if let Some(v) = call_method(scope, bc, "get", &[cls]) {
+                if has
+                    && let Some(v) = call_method(scope, bc, "get", &[cls]) {
                         rv.set(v);
                         return;
                     }
-                }
             }
             rv.set_null();
         }
@@ -309,23 +306,19 @@ webidl_cb!(fn cb_cer_method(scope, args, mut rv) {
                 rv_opt(&mut rv, call_method(scope, pc, "reject", &[err]));
                 return;
             }
-            if let Some(reg) = prop_obj(scope, this, "_registry") {
-                if let Some(cls) = call_method(scope, reg, "get", &[name_v]) {
-                    if cls.boolean_value(scope) {
+            if let Some(reg) = prop_obj(scope, this, "_registry")
+                && let Some(cls) = call_method(scope, reg, "get", &[name_v])
+                    && cls.boolean_value(scope) {
                         rv_opt(&mut rv, call_method(scope, pc, "resolve", &[cls]));
                         return;
                     }
-                }
-            }
             let ctx = v8::Array::new(scope, 2);
             ctx.set_index(scope, 0, this.into());
             ctx.set_index(scope, 1, name_v);
             if let Some(exec) = make_native_fn(scope, cb_when_defined_exec, "", 1, Some(ctx.into()))
-            {
-                if let Some(pfn) = as_fn(Local::<v8::Value>::from(pc)) {
+                && let Some(pfn) = as_fn(Local::<v8::Value>::from(pc)) {
                     rv_opt(&mut rv, pfn.new_instance(scope, &[exec.into()]));
                 }
-            }
         }
         6 => {
             let root_v = args.get(0);
@@ -421,8 +414,8 @@ webidl_cb!(fn cb_cer_method(scope, args, mut rv) {
                 .unwrap_or(false)
             {
                 let star = v8_str(scope, "*");
-                if let Some(list_v) = call_method(scope, root, "querySelectorAll", &[star.into()]) {
-                    if let Some(list) = as_obj(list_v) {
+                if let Some(list_v) = call_method(scope, root, "querySelectorAll", &[star.into()])
+                    && let Some(list) = as_obj(list_v) {
                         let len = prop_u32(scope, list, "length").unwrap_or(0);
                         for i in 0..len {
                             if let Some(el) = idx_obj(scope, list, i) {
@@ -430,7 +423,6 @@ webidl_cb!(fn cb_cer_method(scope, args, mut rv) {
                             }
                         }
                     }
-                }
             }
         }
         _ => {}
@@ -594,8 +586,8 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) -> Option<()> {
                 queue.push(root);
             } else {
                 let nt = prop_i32(scope, root, "nodeType").unwrap_or(0);
-                if nt == 1 || nt == 11 {
-                    if let Some(kids) = prop_obj(scope, root, "childNodes") {
+                if (nt == 1 || nt == 11)
+                    && let Some(kids) = prop_obj(scope, root, "childNodes") {
                         let len = prop_u32(scope, kids, "length")
                             .unwrap_or(0)
                             .min(MAX_CE_BFS_NODES as u32);
@@ -603,15 +595,13 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) -> Option<()> {
                             if queue.len() >= MAX_CE_BFS_NODES || scope.is_execution_terminating() {
                                 break;
                             }
-                            if let Some(k) = idx_obj(scope, kids, i) {
-                                if !visited.has(scope, k.into()).unwrap_or(false) {
+                            if let Some(k) = idx_obj(scope, kids, i)
+                                && !visited.has(scope, k.into()).unwrap_or(false) {
                                     let _ = visited.add(scope, k.into());
                                     queue.push(k);
                                 }
-                            }
                         }
                     }
-                }
             }
             let mut idx = 0;
             while idx < queue.len() {
@@ -620,8 +610,8 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) -> Option<()> {
                 }
                 let el = queue[idx];
                 idx += 1;
-                if queue.len() < MAX_CE_BFS_NODES {
-                    if let Some(kids) = prop_obj(scope, el, "childNodes") {
+                if queue.len() < MAX_CE_BFS_NODES
+                    && let Some(kids) = prop_obj(scope, el, "childNodes") {
                         let len = prop_u32(scope, kids, "length")
                             .unwrap_or(0)
                             .min(MAX_CE_BFS_NODES as u32);
@@ -629,15 +619,13 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) -> Option<()> {
                             if queue.len() >= MAX_CE_BFS_NODES || scope.is_execution_terminating() {
                                 break;
                             }
-                            if let Some(k) = idx_obj(scope, kids, j) {
-                                if !visited.has(scope, k.into()).unwrap_or(false) {
+                            if let Some(k) = idx_obj(scope, kids, j)
+                                && !visited.has(scope, k.into()).unwrap_or(false) {
                                     let _ = visited.add(scope, k.into());
                                     queue.push(k);
                                 }
-                            }
                         }
                     }
-                }
                 let nt = prop_i32(scope, el, "nodeType").unwrap_or(0);
                 if nt != 1 {
                     continue;
@@ -695,11 +683,9 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) -> Option<()> {
                 let nv = v8::Number::new(scope, nid);
                 if let Some(el) =
                     crate::webidl::dom::dom_wrap_sel::wrap_el_val_fast(scope, global, nv.into())
-                {
-                    if ce_name_registered(scope, global, el) {
+                    && ce_name_registered(scope, global, el) {
                         fire_disconnected(scope, global, el);
                     }
-                }
             }
         }
         2 => {
@@ -831,21 +817,18 @@ webidl_cb!(fn cb_doc_wrap(scope, args, mut rv) -> Option<()> {
         let options = args.get(1);
         if options.is_undefined()
             && crate::dom_wrapper::cached_ce_binds_ever_fast(scope) == Some(false)
-        {
-            if let Ok(ts) = Local::<v8::String>::try_from(t) {
+            && let Ok(ts) = Local::<v8::String>::try_from(t) {
                 let len = ts.length();
                 if len <= 32 && ts.contains_only_onebyte() {
                     let mut buf = [0u8; 32];
                     ts.write_one_byte_v2(scope, 0, &mut buf[..len], v8::WriteFlags::empty());
-                    if !buf[..len].contains(&b'-') {
-                        if let Ok(raw) = std::str::from_utf8(&buf[..len]) {
+                    if !buf[..len].contains(&b'-')
+                        && let Ok(raw) = std::str::from_utf8(&buf[..len]) {
                             rv_opt(&mut rv, super::domcore_doc::doc_create_elem_with_str(scope, this, ts, raw));
                             return None;
                         }
-                    }
                 }
             }
-        }
     } else if op == 1 {
         if args.length() < 2 {
             crate::webidl::finalize::finalize_ladders::check_min_args(
@@ -881,15 +864,15 @@ webidl_cb!(fn cb_doc_wrap(scope, args, mut rv) -> Option<()> {
             let chosen = if options.is_undefined() {
                 None
             } else {
-                let c = ce_option(
+
+                ce_option(
                     scope,
                     global,
                     options,
                     "createElement",
                     "Document",
                     "ElementCreationOptions",
-                )?;
-                c
+                )?
             };
             let el_v = super::domcore_doc::doc_create_elem_direct(scope, this, t)?;
             let binds_ever = idx_bool(scope, st, ST_BINDS_EVER);
@@ -904,12 +887,11 @@ webidl_cb!(fn cb_doc_wrap(scope, args, mut rv) -> Option<()> {
             if chosen.is_some() || !inherited.same_value(win_ce) {
                 ce_bind(scope, global, slot, el_v, inherited);
             }
-            if inherited.boolean_value(scope) {
-                if let Some(el) = as_obj(el_v) {
+            if inherited.boolean_value(scope)
+                && let Some(el) = as_obj(el_v) {
                     let ts = t.to_rust_string_lossy(scope);
                     ce_upgrade_from(scope, global, el, inherited, &ts);
                 }
-            }
             rv.set(el_v);
         }
         1 => {
@@ -919,15 +901,15 @@ webidl_cb!(fn cb_doc_wrap(scope, args, mut rv) -> Option<()> {
             let chosen = if options.is_undefined() {
                 None
             } else {
-                let c = ce_option(
+
+                ce_option(
                     scope,
                     global,
                     options,
                     "createElementNS",
                     "Document",
                     "ElementCreationOptions",
-                )?;
-                c
+                )?
             };
             let el_v = super::domcore_doc::doc_create_elem_ns_direct(scope, this, ns, t)?;
             let binds_ever = idx_bool(scope, st, ST_BINDS_EVER);
@@ -947,12 +929,11 @@ webidl_cb!(fn cb_doc_wrap(scope, args, mut rv) -> Option<()> {
             } else {
                 ns.to_rust_string_lossy(scope)
             };
-            if inherited.boolean_value(scope) && ns_s == "http://www.w3.org/1999/xhtml" {
-                if let Some(el) = as_obj(el_v) {
+            if inherited.boolean_value(scope) && ns_s == "http://www.w3.org/1999/xhtml"
+                && let Some(el) = as_obj(el_v) {
                     let ts = t.to_rust_string_lossy(scope);
                     ce_upgrade_from(scope, global, el, inherited, &ts);
                 }
-            }
             rv.set(el_v);
         }
         2 => {
@@ -990,10 +971,10 @@ pub fn install_custom_elements(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     let null_v = v8::null(scope);
     let false_v = v8::Boolean::new(scope, false);
     st.set_index(scope, ST_UPGRADE_TARGET, null_v.into());
-    if let Some(mc) = prop_fn(scope, global, "Map") {
-        if let Some(m) = mc.new_instance(scope, &[]) {
-            st.set_index(scope, ST_REG_OBJECTS, m.into());
-        }
+    if let Some(mc) = prop_fn(scope, global, "Map")
+        && let Some(m) = mc.new_instance(scope, &[])
+    {
+        st.set_index(scope, ST_REG_OBJECTS, m.into());
     }
     st.set_index(scope, ST_BINDS_EVER, false_v.into());
     let slot = alloc_slot(scope, global, st.into());
@@ -1021,10 +1002,10 @@ pub fn install_custom_elements(scope: &mut v8::PinScope<'_, '_>, global: Local<v
             let _ = proto.define_property(scope, k.into(), &desc);
         }
         seal_iface(scope, cer_ctor_obj, proto);
-        if let Some(cer_ctor) = as_fn(cer_ctor_obj) {
-            if let Some(inst) = cer_ctor.new_instance(scope, &[]) {
-                set_prop(scope, global, "customElements", inst.into());
-            }
+        if let Some(cer_ctor) = as_fn(cer_ctor_obj)
+            && let Some(inst) = cer_ctor.new_instance(scope, &[])
+        {
+            set_prop(scope, global, "customElements", inst.into());
         }
     }
 
@@ -1047,16 +1028,15 @@ pub fn install_custom_elements(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         if let Some(proto) = prop_obj(scope, global, cls)
             .and_then(|c| get_prop(scope, c, "prototype"))
             .and_then(as_obj)
+            && !proto.has_own_property(scope, rk.into()).unwrap_or(false)
         {
-            if !proto.has_own_property(scope, rk.into()).unwrap_or(false) {
-                let mut desc = v8::PropertyDescriptor::new_from_get_set(
-                    reg_get.into(),
-                    v8::undefined(scope).into(),
-                );
-                desc.set_enumerable(true);
-                desc.set_configurable(true);
-                let _ = proto.define_property(scope, rk.into(), &desc);
-            }
+            let mut desc = v8::PropertyDescriptor::new_from_get_set(
+                reg_get.into(),
+                v8::undefined(scope).into(),
+            );
+            desc.set_enumerable(true);
+            desc.set_configurable(true);
+            let _ = proto.define_property(scope, rk.into(), &desc);
         }
     }
 
@@ -1091,18 +1071,17 @@ pub fn install_custom_elements(scope: &mut v8::PinScope<'_, '_>, global: Local<v
     if let Some(el_proto) = prop_obj(scope, global, "Element")
         .and_then(|c| get_prop(scope, c, "prototype"))
         .and_then(as_obj)
+        && let Some(orig) = get_prop(scope, el_proto, "attachShadow")
     {
-        if let Some(orig) = get_prop(scope, el_proto, "attachShadow") {
-            st.set_index(scope, ST_ORIG_SHADOW, orig);
-            let f = mk_fn(scope, cb_doc_wrap, "attachShadow", 1, pack_data(slot, 2));
-            set_prop(scope, el_proto, "attachShadow", f.into());
-            let _ = crate::webidl::core::v8_util::priv_call(
-                scope,
-                global,
-                b"diting#g:markNative",
-                &[f.into()],
-            );
-        }
+        st.set_index(scope, ST_ORIG_SHADOW, orig);
+        let f = mk_fn(scope, cb_doc_wrap, "attachShadow", 1, pack_data(slot, 2));
+        set_prop(scope, el_proto, "attachShadow", f.into());
+        let _ = crate::webidl::core::v8_util::priv_call(
+            scope,
+            global,
+            b"diting#g:markNative",
+            &[f.into()],
+        );
     }
 
     // 4. Hidden exports (including live __ceUpgradeTarget accessor)

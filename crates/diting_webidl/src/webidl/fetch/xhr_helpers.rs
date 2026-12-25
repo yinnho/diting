@@ -128,21 +128,21 @@ fn decode_xhr_bytes_inner<'s>(
                 let is_xml_mime =
                     eff_e == "text/xml" || eff_e == "application/xml" || eff_e.ends_with("+xml");
                 let is_html_mime = eff_e.is_empty() || eff_e == "text/html";
-                if (allow_xml_decl_sniff && is_xml_mime) || (allow_html_meta_sniff && is_html_mime)
+                if ((allow_xml_decl_sniff && is_xml_mime)
+                    || (allow_html_meta_sniff && is_html_mime))
+                    && let Ok(view) = Local::<v8::ArrayBufferView>::try_from(bytes)
                 {
-                    if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(bytes) {
-                        let n = view.byte_length().min(512);
-                        let mut buf = vec![0u8; n];
-                        if n > 0 {
-                            view.copy_contents(&mut buf);
-                            let sniffed = if is_xml_mime {
-                                sniff_xml_decl_charset(&buf)
-                            } else {
-                                sniff_html_meta_charset(&buf)
-                            };
-                            if let Some(s) = sniffed {
-                                candidates.push(s);
-                            }
+                    let n = view.byte_length().min(512);
+                    let mut buf = vec![0u8; n];
+                    if n > 0 {
+                        view.copy_contents(&mut buf);
+                        let sniffed = if is_xml_mime {
+                            sniff_xml_decl_charset(&buf)
+                        } else {
+                            sniff_html_meta_charset(&buf)
+                        };
+                        if let Some(s) = sniffed {
+                            candidates.push(s);
                         }
                     }
                 }
@@ -239,23 +239,23 @@ fn sniff_xml_decl_charset(bytes: &[u8]) -> Option<String> {
         .map(|&b| if b < 0x80 { b as char } else { ' ' })
         .collect();
     let low = head.to_ascii_lowercase();
-    if let Some(xml_pos) = low.find("<?xml") {
-        if let Some(end) = low[xml_pos..].find("?>") {
-            let decl = &head[xml_pos..xml_pos + end];
-            let decl_low = &low[xml_pos..xml_pos + end];
-            if let Some(ep) = decl_low.find("encoding") {
-                let rest = decl[ep + 8..].trim_start();
-                if let Some(rest) = rest.strip_prefix('=') {
-                    let rest = rest.trim_start();
-                    let q = rest.as_bytes().first().copied();
-                    if q == Some(b'"') || q == Some(b'\'') {
-                        let qc = q.unwrap() as char;
-                        let inner = &rest[1..];
-                        if let Some(e) = inner.find(qc) {
-                            let label = inner[..e].trim();
-                            if !label.is_empty() {
-                                return Some(label.to_string());
-                            }
+    if let Some(xml_pos) = low.find("<?xml")
+        && let Some(end) = low[xml_pos..].find("?>")
+    {
+        let decl = &head[xml_pos..xml_pos + end];
+        let decl_low = &low[xml_pos..xml_pos + end];
+        if let Some(ep) = decl_low.find("encoding") {
+            let rest = decl[ep + 8..].trim_start();
+            if let Some(rest) = rest.strip_prefix('=') {
+                let rest = rest.trim_start();
+                let q = rest.as_bytes().first().copied();
+                if q == Some(b'"') || q == Some(b'\'') {
+                    let qc = q.unwrap() as char;
+                    let inner = &rest[1..];
+                    if let Some(e) = inner.find(qc) {
+                        let label = inner[..e].trim();
+                        if !label.is_empty() {
+                            return Some(label.to_string());
                         }
                     }
                 }
@@ -365,12 +365,11 @@ pub(crate) fn serialize_xhr_document(
                 }
             }
         }
-        if !serialized_children {
-            if let Some(de) = prop_obj(scope, doc, "documentElement") {
-                if let Some(oh) = get_prop(scope, de, "outerHTML").filter(|v| v.is_string()) {
-                    out.push_str(&oh.to_rust_string_lossy(scope));
-                }
-            }
+        if !serialized_children
+            && let Some(de) = prop_obj(scope, doc, "documentElement")
+            && let Some(oh) = get_prop(scope, de, "outerHTML").filter(|v| v.is_string())
+        {
+            out.push_str(&oh.to_rust_string_lossy(scope));
         }
         return Some((out, "text/html;charset=UTF-8"));
     }
@@ -462,15 +461,14 @@ pub(crate) fn parse_xhr_document<'s>(
         .and_then(|rh| {
             let keys = rh.get_own_property_names(tc, Default::default())?;
             for i in 0..keys.length() {
-                if let Some(k) = keys.get_index(tc, i) {
-                    if k.to_rust_string_lossy(tc)
+                if let Some(k) = keys.get_index(tc, i)
+                    && k.to_rust_string_lossy(tc)
                         .eq_ignore_ascii_case("last-modified")
-                    {
-                        return rh
-                            .get(tc, k)
-                            .filter(|v| v.is_string())
-                            .map(|v| v.to_rust_string_lossy(tc));
-                    }
+                {
+                    return rh
+                        .get(tc, k)
+                        .filter(|v| v.is_string())
+                        .map(|v| v.to_rust_string_lossy(tc));
                 }
             }
             None
@@ -643,14 +641,14 @@ pub(crate) fn xhr_validate_send_body<'s>(
         return None;
     }
     if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(body) {
-        if let Some(buf_v) = get_prop(scope, view.into(), "buffer") {
-            if buf_v.is_shared_array_buffer() {
-                crate::webidl::core::convert::throw_type_error(
-                    scope,
-                    "Failed to execute 'send' on 'XMLHttpRequest': The provided ArrayBufferView value must not be shared.",
-                );
-                return None;
-            }
+        if let Some(buf_v) = get_prop(scope, view.into(), "buffer")
+            && buf_v.is_shared_array_buffer()
+        {
+            crate::webidl::core::convert::throw_type_error(
+                scope,
+                "Failed to execute 'send' on 'XMLHttpRequest': The provided ArrayBufferView value must not be shared.",
+            );
+            return None;
         }
         return Some(body);
     }
@@ -658,10 +656,10 @@ pub(crate) fn xhr_validate_send_body<'s>(
         return Some(body);
     }
     for ctor_name in ["Blob", "FormData", "URLSearchParams", "Document"] {
-        if let Some(ctor) = prop_obj(scope, global, ctor_name) {
-            if crate::webidl::dom::event_hooks::is_instance_of_ctor(scope, body, ctor) {
-                return Some(body);
-            }
+        if let Some(ctor) = prop_obj(scope, global, ctor_name)
+            && crate::webidl::dom::event_hooks::is_instance_of_ctor(scope, body, ctor)
+        {
+            return Some(body);
         }
     }
     // WebIDL USVString conversion: throws TypeError if toString() returns non-primitive or throws.
@@ -861,10 +859,10 @@ pub(crate) fn xhr_abort_impl(
         fire_xhr_event(scope, global, xhr, "abort");
         fire_xhr_event(scope, global, xhr, "loadend");
         let seq_now3 = prop_i32(scope, bag, "seq").unwrap_or(0);
-        if seq_now3 == abort_seq {
-            if let Some(xs) = lift_slot(scope, global, xhr) {
-                set_prop_i32(scope, xs, "readyState", 0);
-            }
+        if seq_now3 == abort_seq
+            && let Some(xs) = lift_slot(scope, global, xhr)
+        {
+            set_prop_i32(scope, xs, "readyState", 0);
         }
     } else if rs == 4 {
         xhr_clear_response_fields(scope, global, xhr, bag);
@@ -959,44 +957,40 @@ pub(crate) fn xhr_check_doc_fully_active(
         return true;
     };
     let mut active = !prop_bool(scope, aw, "closed");
-    if active {
-        if let Some(fe) = prop_obj(scope, bag, "assocFrameEl") {
-            let expected_seq = prop_i32(scope, bag, "assocLoadSeq").unwrap_or(0);
-            let cur_seq = prop_i32(scope, fe, "_iframeLoadSeq").unwrap_or(0);
-            let is_aux = prop_bool(scope, fe, "_isAuxPopup");
-            let is_reg = prop_bool(scope, fe, "_iframeRegistered");
-            if (!is_aux && !is_reg) || cur_seq != expected_seq {
+    if active && let Some(fe) = prop_obj(scope, bag, "assocFrameEl") {
+        let expected_seq = prop_i32(scope, bag, "assocLoadSeq").unwrap_or(0);
+        let cur_seq = prop_i32(scope, fe, "_iframeLoadSeq").unwrap_or(0);
+        let is_aux = prop_bool(scope, fe, "_isAuxPopup");
+        let is_reg = prop_bool(scope, fe, "_iframeRegistered");
+        if (!is_aux && !is_reg) || cur_seq != expected_seq {
+            active = false;
+        }
+        // Walk ancestor frames so a nested iframe inside a navigated/detached
+        // parent iframe or popup is also detected as non-fully-active.
+        let mut cur_fe = fe;
+        for _ in 0..16 {
+            if !active {
+                break;
+            }
+            let Some(pw) = prop_obj(scope, cur_fe, "_parentWin") else {
+                break;
+            };
+            if pw.strict_equals(global.into()) {
+                break;
+            }
+            if prop_bool(scope, pw, "closed") {
                 active = false;
+                break;
             }
-            // Walk ancestor frames so a nested iframe inside a navigated/detached
-            // parent iframe or popup is also detected as non-fully-active.
-            let mut cur_fe = fe;
-            for _ in 0..16 {
-                if !active {
-                    break;
-                }
-                let Some(pw) = prop_obj(scope, cur_fe, "_parentWin") else {
-                    break;
-                };
-                if pw.strict_equals(global.into()) {
-                    break;
-                }
-                if prop_bool(scope, pw, "closed") {
-                    active = false;
-                    break;
-                }
-                let Some(pfe) = crate::webidl::iframe::iframe_nav::frame_el_of_win(scope, pw)
-                else {
-                    break;
-                };
-                if !prop_bool(scope, pfe, "_isAuxPopup")
-                    && !prop_bool(scope, pfe, "_iframeRegistered")
-                {
-                    active = false;
-                    break;
-                }
-                cur_fe = pfe;
+            let Some(pfe) = crate::webidl::iframe::iframe_nav::frame_el_of_win(scope, pw) else {
+                break;
+            };
+            if !prop_bool(scope, pfe, "_isAuxPopup") && !prop_bool(scope, pfe, "_iframeRegistered")
+            {
+                active = false;
+                break;
             }
+            cur_fe = pfe;
         }
     }
     if active {
@@ -1230,10 +1224,10 @@ pub(crate) fn xhr_open_impl(
             } else {
                 uc.new_instance(tc, &[uv.into(), bv.into()])
             };
-            if let Some(u) = inst {
-                if let Some(href) = get_prop(tc, u, "href") {
-                    out_u = href.to_rust_string_lossy(tc);
-                }
+            if let Some(u) = inst
+                && let Some(href) = get_prop(tc, u, "href")
+            {
+                out_u = href.to_rust_string_lossy(tc);
             }
         }
         out_u
@@ -1423,15 +1417,15 @@ pub(crate) fn xhr_set_request_header_impl(
         let mut existing_val = String::new();
         if let Some(keys) = hdrs.get_own_property_names(scope, Default::default()) {
             for i in 0..keys.length() {
-                if let Some(k) = keys.get_index(scope, i) {
-                    if k.to_rust_string_lossy(scope).eq_ignore_ascii_case(&ks) {
-                        existing_val = hdrs
-                            .get(scope, k)
-                            .map(|v| v.to_rust_string_lossy(scope))
-                            .unwrap_or_default();
-                        existing_key = Some(k);
-                        break;
-                    }
+                if let Some(k) = keys.get_index(scope, i)
+                    && k.to_rust_string_lossy(scope).eq_ignore_ascii_case(&ks)
+                {
+                    existing_val = hdrs
+                        .get(scope, k)
+                        .map(|v| v.to_rust_string_lossy(scope))
+                        .unwrap_or_default();
+                    existing_key = Some(k);
+                    break;
                 }
             }
         }

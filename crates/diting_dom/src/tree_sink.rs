@@ -5,7 +5,7 @@ use std::fmt;
 use diting_html5ever::tendril::StrTendril;
 use diting_html5ever::tree_builder::{ElemName, ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use diting_html5ever::{
-    local_name, ns, Attribute as HtmlAttribute, LocalName, Namespace, QualName,
+    Attribute as HtmlAttribute, LocalName, Namespace, QualName, local_name, ns,
 };
 
 use crate::tree::{Attribute, DomTree, NodeData, NodeId, ShadowRootFlags, ShadowRootMode};
@@ -306,7 +306,7 @@ pub fn parse_html_with_options(
     use diting_html5ever::tendril::TendrilSink;
     use diting_html5ever::tokenizer::TokenizerOpts;
     use diting_html5ever::tree_builder::TreeBuilderOpts;
-    use diting_html5ever::{parse_document, ParseOpts};
+    use diting_html5ever::{ParseOpts, parse_document};
 
     let tree = DomTree::new();
     tree.set_scripting_enabled(scripting_enabled);
@@ -372,7 +372,7 @@ pub fn parse_fragment_with_options(
     use diting_html5ever::tendril::TendrilSink;
     use diting_html5ever::tokenizer::TokenizerOpts;
     use diting_html5ever::tree_builder::TreeBuilderOpts;
-    use diting_html5ever::{parse_fragment, ParseOpts};
+    use diting_html5ever::{ParseOpts, parse_fragment};
 
     let tree = DomTree::new();
     tree.set_fragment_parse(true);
@@ -460,15 +460,14 @@ fn upgrade_declarative_shadow_roots(tree: &DomTree, scope: NodeId) {
                 };
                 Some((mode, flags, n.parent, *template_contents))
             });
-            if let Some((mode, flags, Some(host), Some(contents))) = declarative.flatten() {
-                if tree.is_valid_shadow_host_element(host)
-                    && tree.attach_shadow_root_node(host, contents, mode).is_ok()
-                {
-                    tree.set_shadow_root_flags(contents, flags);
-                    tree.remove(child);
-                    stack.push(contents);
-                    continue;
-                }
+            if let Some((mode, flags, Some(host), Some(contents))) = declarative.flatten()
+                && tree.is_valid_shadow_host_element(host)
+                && tree.attach_shadow_root_node(host, contents, mode).is_ok()
+            {
+                tree.set_shadow_root_flags(contents, flags);
+                tree.remove(child);
+                stack.push(contents);
+                continue;
             }
             stack.push(child);
         }

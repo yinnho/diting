@@ -6,14 +6,14 @@
 //! `backendNodeId` stay coherent across every `DOM.*` and `Accessibility.*`
 //! command.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::params::{integer, number, optional_boolean, optional_integer, optional_string, string};
 use super::runtime::{
-    dom_call, dom_preamble, engine_failure, eval_dom_with_helper, side_value, value_of, words,
-    Refusal, EITHER, VERDICT,
+    EITHER, Refusal, VERDICT, dom_call, dom_preamble, engine_failure, eval_dom_with_helper,
+    side_value, value_of, words,
 };
-use super::{event, local_of, ok, page_of_mut, side_frames, Failure, Out, SharedHub};
+use super::{Failure, Out, SharedHub, event, local_of, ok, page_of_mut, side_frames};
 
 pub(super) struct DomCmdCtx<'a> {
     pub(super) hub: &'a SharedHub,
@@ -213,10 +213,10 @@ pub(super) async fn bump_dom_next(hub: &SharedHub, session: &str, val: &mut Valu
         .and_then(|v| v.as_i64())
     {
         let mut guard = hub.lock().await;
-        if let Ok(page) = page_of_mut(&mut guard, session) {
-            if next_id > page.dom_next {
-                page.dom_next = next_id;
-            }
+        if let Ok(page) = page_of_mut(&mut guard, session)
+            && next_id > page.dom_next
+        {
+            page.dom_next = next_id;
         }
     }
 }

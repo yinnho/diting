@@ -508,15 +508,15 @@ fn mq_expr_atom(
     let feature = trimmed[..colon].trim().to_ascii_lowercase();
     let value = trimmed[colon + 1..].trim().to_ascii_lowercase();
 
-    if let Some(tbl) = priv_get_obj(scope, global, b"diting#g:mq_overrides") {
-        if let Some(b) = lookup_bool_in_obj(scope, tbl, &feature, &value) {
-            return b;
-        }
+    if let Some(tbl) = priv_get_obj(scope, global, b"diting#g:mq_overrides")
+        && let Some(b) = lookup_bool_in_obj(scope, tbl, &feature, &value)
+    {
+        return b;
     }
-    if let Some(tbl) = prop_obj(scope, global, "_MQ_PERSONA_BOOL") {
-        if let Some(b) = lookup_bool_in_obj(scope, tbl, &feature, &value) {
-            return b;
-        }
+    if let Some(tbl) = prop_obj(scope, global, "_MQ_PERSONA_BOOL")
+        && let Some(b) = lookup_bool_in_obj(scope, tbl, &feature, &value)
+    {
+        return b;
     }
     if get_prop(scope, global, "_MQ_PERSONA_BOOL").is_none_or(|v| !v.is_object()) {
         for &(f, vals) in MQ_PERSONA_BOOL {
@@ -612,18 +612,19 @@ fn mq_clause(
     }
     let parts = split_ci_and_top(s);
     let mut i = 0;
-    if let Some(p0t) = parts.first().map(|p| p.trim()) {
-        if !p0t.is_empty() && !p0t.starts_with('(') {
-            let mt = p0t.to_ascii_lowercase();
-            let cur = priv_get(scope, global, b"diting#g:mq_media_type")
-                .filter(|v| v.boolean_value(scope))
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_else(|| "screen".to_string());
-            if mt != "all" && mt != cur {
-                return invert;
-            }
-            i = 1;
+    if let Some(p0t) = parts.first().map(|p| p.trim())
+        && !p0t.is_empty()
+        && !p0t.starts_with('(')
+    {
+        let mt = p0t.to_ascii_lowercase();
+        let cur = priv_get(scope, global, b"diting#g:mq_media_type")
+            .filter(|v| v.boolean_value(scope))
+            .map(|v| v.to_rust_string_lossy(scope))
+            .unwrap_or_else(|| "screen".to_string());
+        if mt != "all" && mt != cur {
+            return invert;
         }
+        i = 1;
     }
     for part in &parts[i..] {
         let p = part.trim();
@@ -654,10 +655,10 @@ fn copy_props_into(
         return;
     };
     for i in 0..keys.length() {
-        if let Some(k) = keys.get_index(scope, i) {
-            if let Some(v) = src.get(scope, k) {
-                dst.set(scope, k, v);
-            }
+        if let Some(k) = keys.get_index(scope, i)
+            && let Some(v) = src.get(scope, k)
+        {
+            dst.set(scope, k, v);
         }
     }
 }
@@ -981,7 +982,9 @@ fn mql_mod_listener<'s>(
         };
         throw_type_error(
             scope,
-            &format!("Failed to execute '{name}' on 'MediaQueryList': 1 argument required, but only 0 present."),
+            &format!(
+                "Failed to execute '{name}' on 'MediaQueryList': 1 argument required, but only 0 present."
+            ),
         );
         return;
     }
@@ -997,7 +1000,9 @@ fn mql_mod_listener<'s>(
         };
         throw_type_error(
             scope,
-            &format!("Failed to execute '{name}' on 'MediaQueryList': parameter 1 is not of type 'Object'."),
+            &format!(
+                "Failed to execute '{name}' on 'MediaQueryList': parameter 1 is not of type 'Object'."
+            ),
         );
         return;
     }
@@ -1056,11 +1061,9 @@ fn mq_flush_cb(
 ) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
-    if clear_raf {
-        if let Some(st) = mq_state(scope, global, slot) {
-            let fv = v8::Boolean::new(scope, false);
-            st.set_index(scope, 3, fv.into());
-        }
+    if clear_raf && let Some(st) = mq_state(scope, global, slot) {
+        let fv = v8::Boolean::new(scope, false);
+        st.set_index(scope, 3, fv.into());
     }
     run_mq_flush(scope, global, slot);
 }
@@ -1138,12 +1141,11 @@ webidl_cb!(fn cb_match_media(scope, args, mut rv) -> Option<()> {
         if let Some(reg) = st_arr(scope, st, 1) {
             arr_push(scope, reg, mq.into());
         }
-        if let Some(pending) = st_arr(scope, st, 4) {
-            if arr_push(scope, pending, mq.into()) == 0 {
+        if let Some(pending) = st_arr(scope, st, 4)
+            && arr_push(scope, pending, mq.into()) == 0 {
                 let sync_cb = mk_fn(scope, cb_mq_sync_iframe, "", 0, args.data());
                 let _ = call_global(scope, global, "queueMicrotask", &[sync_cb.into()]);
             }
-        }
     }
     rv.set(mq.into());
 });

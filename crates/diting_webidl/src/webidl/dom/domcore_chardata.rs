@@ -67,18 +67,15 @@ webidl_cb!(fn cb_node_get_root_node(scope, args, mut rv) {
                 // the shared DOM arena with `_isIframeDocRoot = true` and
                 // `_ownerDoc = _IframeDocument`. Return `_ownerDoc` as the
                 // document root so `el.getRootNode() === document` is true.
-                if let Ok(w_obj) = Local::<v8::Object>::try_from(w) {
-                    if get_prop(scope, w_obj, "_isIframeDocRoot")
+                if let Ok(w_obj) = Local::<v8::Object>::try_from(w)
+                    && get_prop(scope, w_obj, "_isIframeDocRoot")
                         .is_some_and(|v| v.boolean_value(scope))
-                    {
-                        if let Some(od) = get_prop(scope, w_obj, "_ownerDoc")
+                        && let Some(od) = get_prop(scope, w_obj, "_ownerDoc")
                             .filter(|v| !v.is_null_or_undefined())
                         {
                             rv.set(od);
                             return;
                         }
-                    }
-                }
                 rv.set(w);
                 return;
             }
@@ -217,15 +214,15 @@ fn read_cd_string<'s>(
     this: Local<'_, v8::Object>,
 ) -> Local<'s, v8::String> {
     let pk = cd_u16_key(scope);
-    if let Some(v) = this.get_private(scope, pk) {
-        if let Ok(s) = Local::<v8::String>::try_from(v) {
-            return s;
-        }
+    if let Some(v) = this.get_private(scope, pk)
+        && let Ok(s) = Local::<v8::String>::try_from(v)
+    {
+        return s;
     }
-    if let Some(nid) = nid_i32(scope, this).filter(|&n| n >= 0) {
-        if let Some(s) = crate::dom_direct::with_dom_tree(scope, |h| h.text_content(nid)) {
-            return v8_text_str(scope, &s);
-        }
+    if let Some(nid) = nid_i32(scope, this).filter(|&n| n >= 0)
+        && let Some(s) = crate::dom_direct::with_dom_tree(scope, |h| h.text_content(nid))
+    {
+        return v8_text_str(scope, &s);
     }
     v8::String::empty(scope)
 }
@@ -244,12 +241,11 @@ fn utf16_slice_js<'s>(
 
 webidl_cb!(fn cb_cd_data_get(scope, args, mut rv) {
     let pk = cd_u16_key(scope);
-    if let Some(v) = args.this().get_private(scope, pk) {
-        if v.is_string() {
+    if let Some(v) = args.this().get_private(scope, pk)
+        && v.is_string() {
             rv.set(v);
             return;
         }
-    }
     super::domcore_node::hotpath::node_text_content_get_impl_lazy(scope, args.this(), None, &mut rv);
 });
 
@@ -270,14 +266,12 @@ pub(crate) fn set_character_data_raw(
         {
             let _ = call_global(scope, global, "__moArm", &[]);
         }
-        if crate::webidl::core::v8_util::prop_i32(scope, this, "nodeType") == Some(3) {
-            if let Some(parent) =
+        if crate::webidl::core::v8_util::prop_i32(scope, this, "nodeType") == Some(3)
+            && let Some(parent) =
                 get_prop(scope, this, "parentNode").and_then(crate::webidl::core::v8_util::as_obj)
-            {
-                if super::domcore_node::is_script_elem_fast(scope, global, parent) {
-                    super::domcore_node::notify_element_children_changed(scope, global, parent);
-                }
-            }
+            && super::domcore_node::is_script_elem_fast(scope, global, parent)
+        {
+            super::domcore_node::notify_element_children_changed(scope, global, parent);
         }
     }
 }
@@ -331,14 +325,12 @@ pub(crate) fn replace_character_data_impl(
             actual_count as u32,
             ins_len as u32,
         );
-        if crate::webidl::core::v8_util::prop_i32(scope, this, "nodeType") == Some(3) {
-            if let Some(parent) =
+        if crate::webidl::core::v8_util::prop_i32(scope, this, "nodeType") == Some(3)
+            && let Some(parent) =
                 get_prop(scope, this, "parentNode").and_then(crate::webidl::core::v8_util::as_obj)
-            {
-                if super::domcore_node::is_script_elem_fast(scope, global, parent) {
-                    super::domcore_node::notify_element_children_changed(scope, global, parent);
-                }
-            }
+            && super::domcore_node::is_script_elem_fast(scope, global, parent)
+        {
+            super::domcore_node::notify_element_children_changed(scope, global, parent);
         }
     }
 }
@@ -357,8 +349,8 @@ webidl_cb!(fn cb_cd_data_set(scope, global, args) -> Option<()> {
     let sv = if val.is_null() {
         v8_str(scope, "")
     } else {
-        let s = val.to_string(scope)?;
-        s
+
+        val.to_string(scope)?
     };
     replace_character_data_all(scope, global, args.this(), sv);
 });
@@ -585,12 +577,10 @@ webidl_cb!(fn cb_leaf_clone_node(scope, args, mut rv) {
             let data_s = data_v.to_rust_string_lossy(scope);
             if let Some(nid_i) =
                 crate::dom_direct::with_dom_tree(scope, |h| h.create_cdata_section(&data_s))
-            {
-                if let Some(inst) = super::dom_wrap_sel::mint_cdata(scope, global, nid_i) {
+                && let Some(inst) = super::dom_wrap_sel::mint_cdata(scope, global, nid_i) {
                     crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, inst);
                     rv.set(inst.into());
                 }
-            }
         }
         _ => {
             let tgt = get_prop(scope, this, "_target").unwrap_or_else(|| v8_str(scope, "").into());
@@ -598,12 +588,11 @@ webidl_cb!(fn cb_leaf_clone_node(scope, args, mut rv) {
             let data_s = data_v.to_rust_string_lossy(scope);
             if let Some(nid_i) = crate::dom_direct::with_dom_tree(scope, |h| {
                 h.create_processing_instruction(&tgt_s, &data_s)
-            }) {
-                if let Some(inst) = super::dom_wrap_sel::mint_pi(scope, global, nid_i, tgt) {
+            })
+                && let Some(inst) = super::dom_wrap_sel::mint_pi(scope, global, nid_i, tgt) {
                     crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, inst);
                     rv.set(inst.into());
                 }
-            }
         }
     }
 });

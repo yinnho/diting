@@ -171,10 +171,10 @@ fn buf_is_blank(scope: &mut v8::PinScope<'_, '_>, canvas: Local<'_, v8::Object>)
             return false;
         }
         for i in 0..len {
-            if let Some(el) = arr.get_index(tc, i as u32) {
-                if el.int32_value(tc).unwrap_or(1) != 0 {
-                    return false;
-                }
+            if let Some(el) = arr.get_index(tc, i as u32)
+                && el.int32_value(tc).unwrap_or(1) != 0
+            {
+                return false;
             }
         }
         return true;
@@ -208,12 +208,11 @@ webidl_cb!(fn cb_canvas_to_data_url(scope, global, args, mut rv) {
     {
         v8::tc_scope!(let tc, scope);
         let t = orig_canvas_type(tc, args.get(0));
-        if buf_is_blank(tc, this) {
-            if let Some(url) = lookup_blank_const(tc, this, t) {
+        if buf_is_blank(tc, this)
+            && let Some(url) = lookup_blank_const(tc, this, t) {
                 rv_str(&mut rv, tc, url);
                 return;
             }
-        }
         if tc.has_caught() {
             tc.reset();
         }
@@ -242,10 +241,10 @@ webidl_cb!(fn cb_canvas_to_blob(scope, args, mut rv) {
     {
         v8::tc_scope!(let tc, scope);
         let t = orig_canvas_type(tc, args.get(1));
-        if buf_is_blank(tc, this) {
-            if let Some(url) = lookup_blank_const(tc, this, t) {
-                if let Some(colon) = url.find(':') {
-                    if let Some(comma_rel) = url[colon..].find(',') {
+        if buf_is_blank(tc, this)
+            && let Some(url) = lookup_blank_const(tc, this, t)
+                && let Some(colon) = url.find(':')
+                    && let Some(comma_rel) = url[colon..].find(',') {
                         let b64 = &url[colon + comma_rel + 1..];
                         let raw = decode_b64_bytes(b64);
                         let bs = v8::ArrayBuffer::new_backing_store_from_vec(raw).make_shared();
@@ -256,22 +255,16 @@ webidl_cb!(fn cb_canvas_to_blob(scope, args, mut rv) {
                             parts_arr.set_index(tc, 0, u8a.into());
                             let opts = v8::Object::new(tc);
                             set_prop_str(tc, opts, "type", &format!("image/{t}"));
-                            if let Some(blob_ctor) = prop_fn(tc, global, "Blob") {
-                                if let Some(blob) =
+                            if let Some(blob_ctor) = prop_fn(tc, global, "Blob")
+                                && let Some(blob) =
                                     blob_ctor.new_instance(tc, &[parts_arr.into(), opts.into()])
-                                {
-                                    if let Some(cb) = as_fn(args.get(0)) {
+                                    && let Some(cb) = as_fn(args.get(0)) {
                                         let undef = v8::undefined(tc);
                                         let _ = cb.call(tc, undef.into(), &[blob.into()]);
                                         return;
                                     }
-                                }
-                            }
                         }
                     }
-                }
-            }
-        }
         if tc.has_caught() {
             tc.reset();
         }
@@ -407,18 +400,16 @@ webidl_cb!(fn cb_gl_ext_get(scope, global, args, mut rv) {
         None
     };
     let mut ctx_map: Option<Local<v8::Map>> = None;
-    if let Some(ko) = key_obj {
-        if let Some(cm) = priv_get(scope, ko, PRIV_GL_EXT_CACHE).and_then(as_map) {
+    if let Some(ko) = key_obj
+        && let Some(cm) = priv_get(scope, ko, PRIV_GL_EXT_CACHE).and_then(as_map) {
             let nk = v8_str(scope, &name_str);
-            if cm.has(scope, nk.into()).unwrap_or(false) {
-                if let Some(hit) = cm.get(scope, nk.into()) {
+            if cm.has(scope, nk.into()).unwrap_or(false)
+                && let Some(hit) = cm.get(scope, nk.into()) {
                     rv.set(hit);
                     return;
                 }
-            }
             ctx_map = Some(cm);
         }
-    }
     let proto = gl_ext_proto_for(scope, global, protos, ext_idx, spec);
     let ext = v8::Object::new(scope);
     let _ = ext.set_prototype(scope, proto.into());
@@ -751,12 +742,11 @@ webidl_cb!(fn cb_svg_filter_get(scope, global, args, mut rv) -> Option<()> {
             b
         }
     };
-    if let Some(hit) = get_prop(scope, bag, mem.name) {
-        if !hit.is_null_or_undefined() && hit.boolean_value(scope) {
+    if let Some(hit) = get_prop(scope, bag, mem.name)
+        && !hit.is_null_or_undefined() && hit.boolean_value(scope) {
             rv.set(hit);
             return None;
         }
-    }
     if let Some(val) = svg_make_view(scope, global, this, mem) {
         set_prop(scope, bag, mem.name, val);
         rv.set(val);
@@ -776,12 +766,10 @@ webidl_cb!(fn cb_svg_filter_plain_get(scope, global, args, mut rv) -> Option<()>
     }
     if let Some(ov) = priv_get_obj(scope, this, PRIV_SVG_FILTER_PLAIN)
         .and_then(|bag| get_prop(scope, bag, mem.name))
-    {
-        if !ov.is_undefined() {
+        && !ov.is_undefined() {
             rv.set(ov);
             return None;
         }
-    }
     let nk = v8_str(scope, mem.name);
     let out: Local<v8::Value> = match mem.kind {
         SvgFilterKind::PlainBool { .. } => {

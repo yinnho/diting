@@ -41,10 +41,10 @@ fn push_modal_dialog(
     let len = arr.length();
     let mut kept = Vec::with_capacity(len as usize + 1);
     for i in 0..len {
-        if let Some(v) = arr.get_index(scope, i) {
-            if !v.strict_equals(el.into()) {
-                kept.push(v);
-            }
+        if let Some(v) = arr.get_index(scope, i)
+            && !v.strict_equals(el.into())
+        {
+            kept.push(v);
         }
     }
     kept.push(el.into());
@@ -106,10 +106,10 @@ pub(crate) fn push_open_closeable(
     let len = arr.length();
     let mut kept = Vec::with_capacity(len as usize + 1);
     for i in 0..len {
-        if let Some(v) = arr.get_index(scope, i) {
-            if !v.strict_equals(el.into()) {
-                kept.push(v);
-            }
+        if let Some(v) = arr.get_index(scope, i)
+            && !v.strict_equals(el.into())
+        {
+            kept.push(v);
         }
     }
     kept.push(el.into());
@@ -430,13 +430,11 @@ webidl_cb!(fn cb_dialog_focus_guard(scope, global, args) {
         let is_label = get_prop(scope, this, "localName")
             .and_then(|v| v.to_string(scope))
             .is_some_and(|s| s.to_rust_string_lossy(scope) == "label");
-        if is_label && !el_has_attr(scope, this, "tabindex") {
-            if let Some(ctrl) = prop_obj(scope, this, "control") {
-                if !is_element_inert(scope, global, ctrl) {
+        if is_label && !el_has_attr(scope, this, "tabindex")
+            && let Some(ctrl) = prop_obj(scope, this, "control")
+                && !is_element_inert(scope, global, ctrl) {
                     let _ = call_method(scope, ctrl, "focus", &[]);
                 }
-            }
-        }
         return;
     }
     if let Some(orig) = read_patch_slot(scope, args.data()).and_then(as_fn) {
@@ -577,25 +575,23 @@ fn elem_node_unrendered_or_inert(
     if ln == "dialog" && !el_has_attr(scope, el, "open") {
         return true;
     }
-    if let Some(st) = prop_obj(scope, el, "style") {
-        if prop_str_lossy(scope, st, "display")
+    if let Some(st) = prop_obj(scope, el, "style")
+        && prop_str_lossy(scope, st, "display")
+            .is_some_and(|d| d.trim().eq_ignore_ascii_case("none"))
+    {
+        return true;
+    }
+    if let Some(gcs) = prop_fn(scope, global, "getComputedStyle")
+        && let Some(cs) = gcs
+            .call(scope, global.into(), &[el.into()])
+            .and_then(as_obj)
+    {
+        let dk = v8_str(scope, "display");
+        if call_method(scope, cs, "getPropertyValue", &[dk.into()])
+            .map(|v| v.to_rust_string_lossy(scope))
             .is_some_and(|d| d.trim().eq_ignore_ascii_case("none"))
         {
             return true;
-        }
-    }
-    if let Some(gcs) = prop_fn(scope, global, "getComputedStyle") {
-        if let Some(cs) = gcs
-            .call(scope, global.into(), &[el.into()])
-            .and_then(as_obj)
-        {
-            let dk = v8_str(scope, "display");
-            if call_method(scope, cs, "getPropertyValue", &[dk.into()])
-                .map(|v| v.to_rust_string_lossy(scope))
-                .is_some_and(|d| d.trim().eq_ignore_ascii_case("none"))
-            {
-                return true;
-            }
         }
     }
     false
@@ -650,11 +646,7 @@ pub(crate) fn shadow_root_delegates<'s>(
         .or_else(|| get_prop(scope, el, "shadowRoot"))
         .and_then(as_obj)?;
     let delegates = prop_bool(scope, sr, "delegatesFocus");
-    if delegates {
-        Some(sr)
-    } else {
-        None
-    }
+    if delegates { Some(sr) } else { None }
 }
 
 fn push_children_rev<'s>(
@@ -707,10 +699,10 @@ pub(crate) fn resolve_focus_delegate<'s>(
         if elem_node_unrendered_or_inert(scope, global, el) {
             continue;
         }
-        if let Some(sr) = shadow_root_delegates(scope, el) {
-            if let Some(t) = resolve_focus_delegate(scope, global, sr, depth + 1) {
-                return Some(t);
-            }
+        if let Some(sr) = shadow_root_delegates(scope, el)
+            && let Some(t) = resolve_focus_delegate(scope, global, sr, depth + 1)
+        {
+            return Some(t);
         }
         if elem_focusability(scope, el).1 {
             return Some(el);
@@ -724,12 +716,10 @@ fn clear_focus_without_blur(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, 
     let prev = crate::webidl::core::v8_util::priv_get_obj(scope, global, b"diting#g:focused");
     let nl = v8::null(scope);
     crate::webidl::core::v8_util::priv_set(scope, global, b"diting#g:focused", nl.into());
-    if let Some(el) = prev {
-        if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el) {
-            crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| {
-                d.set_focused(nid, false)
-            });
-        }
+    if let Some(el) = prev
+        && let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el)
+    {
+        crate::dom_direct::mutate_dom_and_invalidate_epoch(scope, |d| d.set_focused(nid, false));
     }
 }
 
@@ -1339,15 +1329,14 @@ fn modal_backdrop_is_display_none(
             if !matched {
                 continue;
             }
-            if let Some(st) = prop_obj(tc, rule, "style") {
-                if let Some(disp) = get_prop(tc, st, "display")
+            if let Some(st) = prop_obj(tc, rule, "style")
+                && let Some(disp) = get_prop(tc, st, "display")
                     .filter(|v| v.is_string())
                     .map(|v| v.to_rust_string_lossy(tc))
-                {
-                    let d = disp.trim();
-                    if !d.is_empty() {
-                        display_none = d.eq_ignore_ascii_case("none");
-                    }
+            {
+                let d = disp.trim();
+                if !d.is_empty() {
+                    display_none = d.eq_ignore_ascii_case("none");
                 }
             }
         }
@@ -1369,8 +1358,8 @@ webidl_cb!(fn cb_hit_inert_target(scope, global, args, mut rv) {
     }
     let owner_doc = prop_obj(scope, el, "ownerDocument")
         .or_else(|| prop_obj(scope, global, "document"));
-    if let Some(modal) = topmost_modal_dialog(scope, global) {
-        if !is_flat_tree_descendant(scope, modal, el) {
+    if let Some(modal) = topmost_modal_dialog(scope, global)
+        && !is_flat_tree_descendant(scope, modal, el) {
             if modal_backdrop_is_display_none(scope, global, modal) {
                 if let Some(d) = owner_doc {
                     rv.set(d.into());
@@ -1382,7 +1371,6 @@ webidl_cb!(fn cb_hit_inert_target(scope, global, args, mut rv) {
             }
             return;
         }
-    }
     let mut cur = prop_obj(scope, el, "parentElement");
     for _ in 0..256 {
         let Some(p) = cur else {

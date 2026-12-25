@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::{find, resolve_dict_obj, Lexer, PdfObj, Value, MAX_PDF_TEXT_BYTES};
+use super::{Lexer, MAX_PDF_TEXT_BYTES, PdfObj, Value, find, resolve_dict_obj};
 
 const MAX_CMAP_ENTRIES: usize = 65_536;
 const MAX_CMAP_DST_CODE_UNITS: usize = 16;
@@ -48,22 +48,22 @@ impl FontMap {
             for k in 0..take {
                 code = (code << 8) | bytes[i + k] as u32;
             }
-            if take == self.code_len {
-                if let Some(s) = self.map.get(&code).or_else(|| self.diffs.get(&code)) {
-                    let room = max_bytes.saturating_sub(out.len());
-                    if s.len() <= room {
-                        out.push_str(s);
-                    } else {
-                        let mut cut = room;
-                        while cut > 0 && !s.is_char_boundary(cut) {
-                            cut -= 1;
-                        }
-                        out.push_str(&s[..cut]);
-                        break;
+            if take == self.code_len
+                && let Some(s) = self.map.get(&code).or_else(|| self.diffs.get(&code))
+            {
+                let room = max_bytes.saturating_sub(out.len());
+                if s.len() <= room {
+                    out.push_str(s);
+                } else {
+                    let mut cut = room;
+                    while cut > 0 && !s.is_char_boundary(cut) {
+                        cut -= 1;
                     }
-                    i += take;
-                    continue;
+                    out.push_str(&s[..cut]);
+                    break;
                 }
+                i += take;
+                continue;
             }
             if self.mac_roman {
                 let s = mac_roman(bytes[i]);
@@ -565,10 +565,11 @@ pub(super) fn interpret_content(
                 if let Some(Value::Name(n)) = operands.first() {
                     font = font_names.get(n).copied();
                 }
-                if let Some(Value::Num(s)) = operands.get(1) {
-                    if s.is_finite() && s.abs() >= 1e-3 {
-                        cur.size = s.abs();
-                    }
+                if let Some(Value::Num(s)) = operands.get(1)
+                    && s.is_finite()
+                    && s.abs() >= 1e-3
+                {
+                    cur.size = s.abs();
                 }
             }
             b"Tm" => {
@@ -585,13 +586,12 @@ pub(super) fn interpret_content(
                 if let (Some(Value::Num(tx)), Some(Value::Num(ty))) = (
                     operands.get(operands.len().saturating_sub(2)),
                     operands.last(),
-                ) {
-                    if *tx != 0.0 || *ty != 0.0 {
-                        cur.line_x += tx;
-                        cur.line_y += ty;
-                        cur.at_line_origin = true;
-                        cur.repositioned = true;
-                    }
+                ) && (*tx != 0.0 || *ty != 0.0)
+                {
+                    cur.line_x += tx;
+                    cur.line_y += ty;
+                    cur.at_line_origin = true;
+                    cur.repositioned = true;
                 }
             }
             b"T*" => {
@@ -739,26 +739,25 @@ pub(super) fn font_map_for(
         default_width: 0.5,
         mac_roman: mac,
     };
-    if let Some(d) = dict {
-        if let Some(enc) = d.get("Encoding").and_then(|v| resolve_dict_obj(v, objects)) {
-            if let Some(Value::Array(items)) = enc.get("Differences") {
-                let mut code: Option<u32> = None;
-                for it in items.iter().take(MAX_FONT_DIFFS) {
-                    match it {
-                        Value::Num(n) if n.is_finite() && *n >= 0.0 => code = Some(*n as u32),
-                        Value::Name(g) => {
-                            if let Some(c) = code {
-                                if !map.map.contains_key(&c) {
-                                    if let Some(txt) = glyph_unicode(g) {
-                                        map.diffs.entry(c).or_insert(txt);
-                                    }
-                                }
-                                code = c.checked_add(1);
-                            }
+    if let Some(d) = dict
+        && let Some(enc) = d.get("Encoding").and_then(|v| resolve_dict_obj(v, objects))
+        && let Some(Value::Array(items)) = enc.get("Differences")
+    {
+        let mut code: Option<u32> = None;
+        for it in items.iter().take(MAX_FONT_DIFFS) {
+            match it {
+                Value::Num(n) if n.is_finite() && *n >= 0.0 => code = Some(*n as u32),
+                Value::Name(g) => {
+                    if let Some(c) = code {
+                        if !map.map.contains_key(&c)
+                            && let Some(txt) = glyph_unicode(g)
+                        {
+                            map.diffs.entry(c).or_insert(txt);
                         }
-                        _ => {}
+                        code = c.checked_add(1);
                     }
                 }
+                _ => {}
             }
         }
     }
@@ -774,15 +773,16 @@ pub(super) fn font_map_for(
                 }),
             _ => None,
         });
-        if let (Some(first), Some(items)) = (d.num("FirstChar"), widths_slice) {
-            if first.is_finite() && first >= 0.0 {
-                let first_u = first as u32;
-                for (i, it) in items.iter().take(MAX_FONT_WIDTHS).enumerate() {
-                    if let (Value::Num(w), Ok(idx)) = (it, u32::try_from(i)) {
-                        if let Some(code) = first_u.checked_add(idx) {
-                            map.widths.insert(code, w / 1000.0);
-                        }
-                    }
+        if let (Some(first), Some(items)) = (d.num("FirstChar"), widths_slice)
+            && first.is_finite()
+            && first >= 0.0
+        {
+            let first_u = first as u32;
+            for (i, it) in items.iter().take(MAX_FONT_WIDTHS).enumerate() {
+                if let (Value::Num(w), Ok(idx)) = (it, u32::try_from(i))
+                    && let Some(code) = first_u.checked_add(idx)
+                {
+                    map.widths.insert(code, w / 1000.0);
                 }
             }
         }

@@ -33,7 +33,7 @@ use crate::webidl::core::value_families::{
 };
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_core::{get_proto, obj_helpers};
-use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, define_accessor, make_native_fn};
 use crate::webidl::perf::notification_api::call_event_state_trusted;
 use v8::{Local, Name};
 
@@ -369,10 +369,10 @@ fn schedule_microtask<'s>(
 }
 
 fn attach_noop_catch(s: &mut Scope<'_, '_>, val: Val<'_>) {
-    if let Ok(p) = Local::<v8::Promise>::try_from(val) {
-        if let (Some(ok), Some(err)) = (mk_cb(s, cb_noop, 0, None), mk_cb(s, cb_noop, 0, None)) {
-            let _ = p.then2(s, ok, err);
-        }
+    if let Ok(p) = Local::<v8::Promise>::try_from(val)
+        && let (Some(ok), Some(err)) = (mk_cb(s, cb_noop, 0, None), mk_cb(s, cb_noop, 0, None))
+    {
+        let _ = p.then2(s, ok, err);
     }
 }
 
@@ -430,12 +430,12 @@ fn emit_cdp_event(s: &mut Scope<'_, '_>, g: Obj<'_>, method: &str, params: Obj<'
     set_prop(tc, env, "params", params.into());
     if let Some(json_s) = v8::json::stringify(tc, env.into()) {
         let payload = json_s.to_rust_string_lossy(tc);
-        if payload.len() <= MAX_WEBMCP_EMIT_BYTES {
-            if let Some(ops) = prop_obj(tc, g, "_OPS") {
-                let body = format!("\0__diting_cdp_ev__:{payload}");
-                let (lvl, txt) = (istr(tc, b"debug"), v8_str(tc, &body));
-                let _ = call_method(tc, ops, "op_console_msg", &[lvl.into(), txt.into()]);
-            }
+        if payload.len() <= MAX_WEBMCP_EMIT_BYTES
+            && let Some(ops) = prop_obj(tc, g, "_OPS")
+        {
+            let body = format!("\0__diting_cdp_ev__:{payload}");
+            let (lvl, txt) = (istr(tc, b"debug"), v8_str(tc, &body));
+            let _ = call_method(tc, ops, "op_console_msg", &[lvl.into(), txt.into()]);
         }
     }
     if tc.has_caught() {
@@ -462,10 +462,10 @@ fn set_tool_active(s: &mut Scope<'_, '_>, g: Obj<'_>, el: Obj<'_>, submit: bool,
 }
 
 fn target_incumbent_for_state<'s>(s: &mut Scope<'s, '_>, g: Obj<'_>, st: Arr<'_>) -> Val<'s> {
-    if let Some(w) = idx_obj(s, st, ST_WIN) {
-        if !w.strict_equals(g.into()) {
-            return w.into();
-        }
+    if let Some(w) = idx_obj(s, st, ST_WIN)
+        && !w.strict_equals(g.into())
+    {
+        return w.into();
     }
     v8::undefined(s).into()
 }
@@ -599,10 +599,10 @@ fn compile_pattern<'s>(s: &mut Scope<'s, '_>, g: Obj<'_>, pat: &str) -> Option<O
     for flag in ["v", "u"] {
         v8::tc_scope!(let tc, s);
         let flg = v8_str(tc, flag);
-        if let Some(re) = re_ctor.new_instance(tc, &[anchored.into(), flg.into()]) {
-            if !tc.has_caught() {
-                return Some(re);
-            }
+        if let Some(re) = re_ctor.new_instance(tc, &[anchored.into(), flg.into()])
+            && !tc.has_caught()
+        {
+            return Some(re);
         }
         if tc.has_caught() {
             tc.reset();
@@ -659,20 +659,21 @@ fn label_nodes<'s>(s: &mut Scope<'s, '_>, c: Obj<'_>) -> Vec<Obj<'s>> {
         .filter(|v| v.is_string())
         .map(|v| v.to_rust_string_lossy(s))
         .unwrap_or_default();
-    if !cid.is_empty() {
-        if let Some(doc) = prop_obj(s, c, "ownerDocument") {
-            for l in qsa_objs(s, doc, "label") {
-                if get_attr(s, l, "for").as_deref() == Some(cid.as_str()) {
-                    out.push(l);
-                }
+    if !cid.is_empty()
+        && let Some(doc) = prop_obj(s, c, "ownerDocument")
+    {
+        for l in qsa_objs(s, doc, "label") {
+            if get_attr(s, l, "for").as_deref() == Some(cid.as_str()) {
+                out.push(l);
             }
         }
     }
     let lbl = istr(s, b"label");
-    if let Some(anc) = call_method(s, c, "closest", &[lbl.into()]).and_then(as_obj) {
-        if !out.iter().any(|x| x.strict_equals(anc.into())) && !has_attr(s, anc, "for") {
-            out.push(anc);
-        }
+    if let Some(anc) = call_method(s, c, "closest", &[lbl.into()]).and_then(as_obj)
+        && !out.iter().any(|x| x.strict_equals(anc.into()))
+        && !has_attr(s, anc, "for")
+    {
+        out.push(anc);
     }
     out
 }
@@ -944,8 +945,8 @@ webidl_cb!(fn cb_submit_event_respond_with(scope, global, args) {
         return;
     }
     let Some(ex) = get_submit_ex(scope, this) else {
-        if let Some(raw_ev) = unwrap_platform_proxy(scope, this) {
-            if let Some(used_v) = get_priv_val(scope, raw_ev, PRIV_SUBMIT_UNRELATED) {
+        if let Some(raw_ev) = unwrap_platform_proxy(scope, this)
+            && let Some(used_v) = get_priv_val(scope, raw_ev, PRIV_SUBMIT_UNRELATED) {
                 let bad_state = if prop_i32(scope, this, "eventPhase") == Some(0) {
                     Some("the event is no longer being dispatched.")
                 } else if !prop_bool(scope, this, "defaultPrevented") {
@@ -965,7 +966,6 @@ webidl_cb!(fn cb_submit_event_respond_with(scope, global, args) {
                 }
                 return;
             }
-        }
         let msg = format!("{WHAT}: the submission was not invoked by an agent.");
         fail_dex::<()>(scope, global, &msg, "InvalidStateError", None);
         return;

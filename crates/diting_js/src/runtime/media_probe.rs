@@ -7,8 +7,8 @@
 use std::collections::HashSet;
 use v8::Local;
 
-use super::subresource_boot::{call_method, el_get_attr, get_obj, get_prop, get_str_opt, s_val};
 use super::JsRuntime;
+use super::subresource_boot::{call_method, el_get_attr, get_obj, get_prop, get_str_opt, s_val};
 
 fn parse_srcset(v: &str) -> Vec<String> {
     let mut res: Vec<(String, f64)> = Vec::new();
@@ -58,12 +58,12 @@ fn parse_srcset(v: &str) -> Vec<String> {
                     if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
                         score = num.parse::<f64>().unwrap_or(1.0).max(1.0);
                     }
-                } else if let Some(num) = tok.strip_suffix('x') {
-                    if let Ok(x) = num.parse::<f64>() {
-                        if x.is_finite() && x > 0.0 {
-                            score = x;
-                        }
-                    }
+                } else if let Some(num) = tok.strip_suffix('x')
+                    && let Ok(x) = num.parse::<f64>()
+                    && x.is_finite()
+                    && x > 0.0
+                {
+                    score = x;
                 }
             }
             if !u.is_empty() {
@@ -269,10 +269,10 @@ fn scan_media_root(
 
     // 3. JSON-LD
     for ld in qsa(scope, root, r#"script[type="application/ld+json"]"#) {
-        if let Some(txt) = get_str_opt(scope, ld, "textContent") {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
-                walk_ld(out, seen, &val, base.as_ref(), false, 0);
-            }
+        if let Some(txt) = get_str_opt(scope, ld, "textContent")
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt)
+        {
+            walk_ld(out, seen, &val, base.as_ref(), false, 0);
         }
     }
 
@@ -407,26 +407,22 @@ impl JsRuntime {
                 0,
             );
 
-            if saw_blob_media {
-                if let Some(perf) = get_obj(tc, global, "performance") {
-                    let rt_v = s_val(tc, "resource");
-                    if let Some(entries) = call_method(tc, perf, "getEntriesByType", &[rt_v.into()])
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        let len = get_prop(tc, entries, "length")
-                            .and_then(|v| v.uint32_value(tc))
-                            .unwrap_or(0);
-                        for k in 0..len {
-                            if let Some(entry) = entries
-                                .get_index(tc, k)
-                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                            {
-                                if let Some(name) = get_str_opt(tc, entry, "name") {
-                                    if is_media_resource_url(&name) {
-                                        add_url(&mut out, &mut seen, &name, None);
-                                    }
-                                }
-                            }
+            if saw_blob_media && let Some(perf) = get_obj(tc, global, "performance") {
+                let rt_v = s_val(tc, "resource");
+                if let Some(entries) = call_method(tc, perf, "getEntriesByType", &[rt_v.into()])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    let len = get_prop(tc, entries, "length")
+                        .and_then(|v| v.uint32_value(tc))
+                        .unwrap_or(0);
+                    for k in 0..len {
+                        if let Some(entry) = entries
+                            .get_index(tc, k)
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            && let Some(name) = get_str_opt(tc, entry, "name")
+                            && is_media_resource_url(&name)
+                        {
+                            add_url(&mut out, &mut seen, &name, None);
                         }
                     }
                 }

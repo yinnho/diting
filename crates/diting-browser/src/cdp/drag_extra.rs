@@ -6,10 +6,10 @@ use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use diting::diting_js::{NativeDragKind, NativeInputOp};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::params::{number, string};
-use super::{page_of_mut, Failure, Out, SharedHub};
+use super::{Failure, Out, SharedHub, page_of_mut};
 
 const MAX_DRAG_FS_DEPTH: usize = 32;
 const MAX_DRAG_FS_FILES: usize = 1_024;
@@ -53,14 +53,14 @@ pub(super) fn check_host_file_read_allowed(
             roots.push(c);
         }
         roots.push(raw_tmp);
-        if let Ok(dir) = std::env::var("DITING_UPLOAD_DIR") {
-            if !dir.is_empty() {
-                let p = std::path::PathBuf::from(&dir);
-                if let Ok(c) = std::fs::canonicalize(&p) {
-                    roots.push(c);
-                }
-                roots.push(p);
+        if let Ok(dir) = std::env::var("DITING_UPLOAD_DIR")
+            && !dir.is_empty()
+        {
+            let p = std::path::PathBuf::from(&dir);
+            if let Ok(c) = std::fs::canonicalize(&p) {
+                roots.push(c);
             }
+            roots.push(p);
         }
         roots
     };
@@ -283,7 +283,7 @@ pub(super) async fn handle_drag(
         other => {
             return Err(Failure::Invalid(format!(
                 "Invalid drag event type: {other}"
-            )))
+            )));
         }
     };
     let x = number(params, "x").unwrap_or(0.0);

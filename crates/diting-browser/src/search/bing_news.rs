@@ -110,15 +110,15 @@ fn parse_bing_news_fragment(body: &str) -> Result<Vec<RawSearchResult>, SearchEn
         // Bing's source bar class varies (source / t_source); substring-match
         // the class attribute the way SearXNG's contains(@class, "source") does.
         let mut metadata: Vec<String> = Vec::new();
-        if let Ok(Some(source)) = document.query_selector_from(item, "div[class*='source']") {
-            if let Ok(Some(span)) = document.query_selector_from(source, "span[aria-label]") {
-                let label = crate::dom_query::attr(&document, span, "aria-label")
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string();
-                if !label.is_empty() {
-                    metadata.push(label);
-                }
+        if let Ok(Some(source)) = document.query_selector_from(item, "div[class*='source']")
+            && let Ok(Some(span)) = document.query_selector_from(source, "span[aria-label]")
+        {
+            let label = crate::dom_query::attr(&document, span, "aria-label")
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if !label.is_empty() {
+                metadata.push(label);
             }
         }
         if let Some(author) = crate::dom_query::attr(&document, link_el, "data-author") {

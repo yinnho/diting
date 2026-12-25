@@ -16,9 +16,9 @@ pub use v8::IsolateHandle;
 pub(crate) struct StaleTerminationFlag(pub std::sync::Arc<std::sync::atomic::AtomicBool>);
 
 use crate::module_loader::DitingModuleLoader;
-use crate::ops::{our_decls, JsState};
-use diting_runtime::vm::Vm;
+use crate::ops::{JsState, our_decls};
 use diting_runtime::ModuleId;
+use diting_runtime::vm::Vm;
 
 // The V8 termination watchdog family (token, stack-dump sampler, spawn) —
 // split from the module root (god-file ratchet). Re-exported so the
@@ -30,15 +30,15 @@ mod shared_scope;
 mod watchdog;
 
 pub use crate::worker_thread::WorkerIsolateHook;
-pub(crate) use drop_serialized::{SerializedDropRuntime, ISOLATE_CONSTRUCT_LOCK};
-use heap_guard::{install_heap_limit_guard, HeapLimitState, RealmHeapGuard};
+pub(crate) use drop_serialized::{ISOLATE_CONSTRUCT_LOCK, SerializedDropRuntime};
+use heap_guard::{HeapLimitState, RealmHeapGuard, install_heap_limit_guard};
 use shared_scope::current_shared_isolate;
 pub use shared_scope::{
-    cancel_current_shared_isolate_termination, enter_shared_isolate_scope, SharedIsolateScope,
+    SharedIsolateScope, cancel_current_shared_isolate_termination, enter_shared_isolate_scope,
 };
 pub use watchdog::{
-    is_zombie_realm, is_zombie_thread, set_zombie_realm_for_test, set_zombie_thread_for_test,
-    spawn_watchdog, WatchdogToken,
+    WatchdogToken, is_zombie_realm, is_zombie_thread, set_zombie_realm_for_test,
+    set_zombie_thread_for_test, spawn_watchdog,
 };
 
 // Native V8 remote-object inspection, serialization, and eval/call helpers.
@@ -81,11 +81,11 @@ pub(crate) fn arm_native_timer_slot(
             *slot = Some((target, Box::pin(tokio::time::sleep_until(target))));
         }
     }
-    if let Some((_, ref mut sleep)) = slot {
-        if sleep.as_mut().poll(cx).is_ready() {
-            *slot = None;
-            return true;
-        }
+    if let Some((_, sleep)) = slot
+        && sleep.as_mut().poll(cx).is_ready()
+    {
+        *slot = None;
+        return true;
     }
     false
 }
@@ -95,8 +95,8 @@ pub(crate) fn arm_native_timer_slot(
 mod remote_eval;
 mod remote_object;
 pub use remote_eval::{
-    EvalInput, EvalOutcome, ExceptionInfo, ObjectIdState, BAD_CALL_ARGUMENT,
-    DEFAULT_AWAIT_BUDGET_MS, NOT_A_FUNCTION,
+    BAD_CALL_ARGUMENT, DEFAULT_AWAIT_BUDGET_MS, EvalInput, EvalOutcome, ExceptionInfo,
+    NOT_A_FUNCTION, ObjectIdState,
 };
 pub use remote_object::{RemoteObjectInfo, StackFrame};
 
@@ -127,10 +127,10 @@ mod native_mouse_forms;
 mod native_touch_wheel;
 mod rendered_text;
 mod subresource_boot;
-pub use a11y::{AxRequest, AxResponse, AxTarget, AX_NO_DOM_HELPER};
+pub use a11y::{AX_NO_DOM_HELPER, AxRequest, AxResponse, AxTarget};
 pub use native_drag::NativeDragKind;
 pub use native_input_ops::NativeInputOp;
-pub use native_keyboard::{dom_key_code, NativeKeyEvent, NativeKeyKind};
+pub use native_keyboard::{NativeKeyEvent, NativeKeyKind, dom_key_code};
 pub use native_mouse::{NativeMouseEvent, NativeMouseKind};
 pub use native_touch_wheel::{NativeTouchKind, NativeTouchPoint};
 
@@ -397,12 +397,11 @@ impl JsRuntime {
                     .and_then(|v| v8::Local::<v8::Map>::try_from(v).ok())
                     .is_none_or(|m| m.size() == 0)
             });
-            if inflight_zero {
-                if let Ok(mut ost) = self.op_state.try_borrow_mut() {
-                    if let Some(table) = ost.try_borrow_mut::<crate::ops::FetchSettlements>() {
-                        table.clear_and_shrink();
-                    }
-                }
+            if inflight_zero
+                && let Ok(mut ost) = self.op_state.try_borrow_mut()
+                && let Some(table) = ost.try_borrow_mut::<crate::ops::FetchSettlements>()
+            {
+                table.clear_and_shrink();
             }
         }
         {
@@ -503,15 +502,15 @@ impl JsRuntime {
         );
         self.runtime.with_scope(|scope| {
             let global = scope.get_current_context().global(scope);
-            if let Some(sab) = diting_webidl::global_priv_get(scope, global, b"diting#g:origSAB") {
-                if let Some(k) = v8::String::new(scope, "SharedArrayBuffer") {
-                    let _ = global.define_own_property(
-                        scope,
-                        k.into(),
-                        sab,
-                        v8::PropertyAttribute::DONT_ENUM,
-                    );
-                }
+            if let Some(sab) = diting_webidl::global_priv_get(scope, global, b"diting#g:origSAB")
+                && let Some(k) = v8::String::new(scope, "SharedArrayBuffer")
+            {
+                let _ = global.define_own_property(
+                    scope,
+                    k.into(),
+                    sab,
+                    v8::PropertyAttribute::DONT_ENUM,
+                );
             }
         });
     }
@@ -626,48 +625,46 @@ impl JsRuntime {
         });
         let init_ms = t_init.elapsed().as_micros();
 
-        if let Ok(u) = url::Url::parse(base_url) {
-            if matches!(u.scheme(), "http" | "ws") {
-                let h = u.host_str().unwrap_or("");
-                let trustworthy = h == "localhost"
-                    || h.ends_with(".localhost")
-                    || h == "::1"
-                    || h == "[::1]"
-                    || h.starts_with("127.");
-                if !trustworthy {
-                    runtime.with_scope(|scope| {
-                        let g = scope.get_current_context().global(scope);
-                        for k in ["SubtleCrypto", "CryptoKey"] {
-                            if let Some(ks) = v8::String::new(scope, k) {
-                                let _ = g.delete(scope, ks.into());
-                            }
+        if let Ok(u) = url::Url::parse(base_url)
+            && matches!(u.scheme(), "http" | "ws")
+        {
+            let h = u.host_str().unwrap_or("");
+            let trustworthy = h == "localhost"
+                || h.ends_with(".localhost")
+                || h == "::1"
+                || h == "[::1]"
+                || h.starts_with("127.");
+            if !trustworthy {
+                runtime.with_scope(|scope| {
+                    let g = scope.get_current_context().global(scope);
+                    for k in ["SubtleCrypto", "CryptoKey"] {
+                        if let Some(ks) = v8::String::new(scope, k) {
+                            let _ = g.delete(scope, ks.into());
                         }
-                        if let (Some(ck), Some(sk)) = (
-                            v8::String::new(scope, "crypto"),
-                            v8::String::new(scope, "subtle"),
-                        ) {
-                            if let Some(c) = g
-                                .get(scope, ck.into())
-                                .and_then(|v| v.try_cast::<v8::Object>().ok())
-                            {
-                                let _ = c.delete(scope, sk.into());
-                            }
-                            if let (Some(cck), Some(pk)) = (
-                                v8::String::new(scope, "Crypto"),
-                                v8::String::new(scope, "prototype"),
-                            ) {
-                                if let Some(cp) = g
-                                    .get(scope, cck.into())
-                                    .and_then(|v| v.try_cast::<v8::Object>().ok())
-                                    .and_then(|c| c.get(scope, pk.into()))
-                                    .and_then(|v| v.try_cast::<v8::Object>().ok())
-                                {
-                                    let _ = cp.delete(scope, sk.into());
-                                }
-                            }
+                    }
+                    if let (Some(ck), Some(sk)) = (
+                        v8::String::new(scope, "crypto"),
+                        v8::String::new(scope, "subtle"),
+                    ) {
+                        if let Some(c) = g
+                            .get(scope, ck.into())
+                            .and_then(|v| v.try_cast::<v8::Object>().ok())
+                        {
+                            let _ = c.delete(scope, sk.into());
                         }
-                    });
-                }
+                        if let (Some(cck), Some(pk)) = (
+                            v8::String::new(scope, "Crypto"),
+                            v8::String::new(scope, "prototype"),
+                        ) && let Some(cp) = g
+                            .get(scope, cck.into())
+                            .and_then(|v| v.try_cast::<v8::Object>().ok())
+                            .and_then(|c| c.get(scope, pk.into()))
+                            .and_then(|v| v.try_cast::<v8::Object>().ok())
+                        {
+                            let _ = cp.delete(scope, sk.into());
+                        }
+                    }
+                });
             }
         }
 
@@ -816,10 +813,10 @@ impl JsRuntime {
             while matches!(notified.as_mut().poll(cx), std::task::Poll::Ready(())) {
                 notified.set(notify.notified());
             }
-            if let Some((_, ref mut sleep)) = native_timer {
-                if sleep.as_mut().poll(cx).is_ready() {
-                    native_timer = None;
-                }
+            if let Some((_, ref mut sleep)) = native_timer
+                && sleep.as_mut().poll(cx).is_ready()
+            {
+                native_timer = None;
             }
             if stale.swap(false, std::sync::atomic::Ordering::SeqCst) {
                 if !self.runtime.shared_isolate().borrow().is_wedged() {
@@ -956,15 +953,15 @@ impl JsRuntime {
     pub(crate) fn expose_ops_for_test(&mut self) {
         self.runtime.with_scope(|scope| {
             let g = scope.get_current_context().global(scope);
-            if let Some(ops) = diting_webidl::ops_obj(scope, g) {
-                if let Some(k) = v8::String::new(scope, "_OPS") {
-                    let _ = g.define_own_property(
-                        scope,
-                        k.into(),
-                        ops.into(),
-                        v8::PropertyAttribute::DONT_ENUM,
-                    );
-                }
+            if let Some(ops) = diting_webidl::ops_obj(scope, g)
+                && let Some(k) = v8::String::new(scope, "_OPS")
+            {
+                let _ = g.define_own_property(
+                    scope,
+                    k.into(),
+                    ops.into(),
+                    v8::PropertyAttribute::DONT_ENUM,
+                );
             }
         });
     }

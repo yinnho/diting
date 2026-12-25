@@ -4,7 +4,7 @@
 //! [`convert`]. Traversal and formatting use explicit stacks, including code,
 //! lists, quotes, and tables; DOM depth never becomes Rust call-stack depth.
 
-use crate::{machine, Dom, Options};
+use crate::{Dom, Options, machine};
 
 /// A reusable converter. All per-document state lives inside [`Self::convert`].
 #[derive(Clone, Debug, Default)]

@@ -10,8 +10,9 @@ use std::rc::Rc;
 use crate::snapshot;
 
 use super::{
-    ensure_v8, promise_reject_callback, spawn_callback, ActiveRealmSlot, InFunctionCtorSlot,
-    InternalCodegenBypassSlot, RealmSlots, TrustedFunctionArgsSlot, WsIframeCspVerifiedSlot,
+    ActiveRealmSlot, InFunctionCtorSlot, InternalCodegenBypassSlot, RealmSlots,
+    TrustedFunctionArgsSlot, WsIframeCspVerifiedSlot, ensure_v8, promise_reject_callback,
+    spawn_callback,
 };
 
 /// The JS face of settlement — our own promise table, ring-shaped.

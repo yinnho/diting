@@ -214,10 +214,10 @@ fn ensure_text_tracks<'s>(
     s: Local<'s, v8::Object>,
 ) -> Option<Local<'s, v8::Value>> {
     let ttk = istr(scope, b"ttList");
-    if let Some(v) = s.get(scope, ttk.into()) {
-        if !v.is_null_or_undefined() {
-            return Some(v);
-        }
+    if let Some(v) = s.get(scope, ttk.into())
+        && !v.is_null_or_undefined()
+    {
+        return Some(v);
     }
     let global = scope.get_current_context().global(scope);
     let h = obj_helpers(scope, global)?;
@@ -307,28 +307,25 @@ webidl_cb!(fn cb_media_get(scope, args, mut rv) {
         }
         7 => {
             let rk = istr(scope, b"remote");
-            if let Some(v) = s.get(scope, rk.into()) {
-                if !v.is_null_or_undefined() {
+            if let Some(v) = s.get(scope, rk.into())
+                && !v.is_null_or_undefined() {
                     rv.set(v);
                     return;
                 }
-            }
             let global = scope.get_current_context().global(scope);
-            if let Some(rp) = get_proto(scope, global, "RemotePlayback") {
-                if let Some(r) = object_create(scope, rp) {
+            if let Some(rp) = get_proto(scope, global, "RemotePlayback")
+                && let Some(r) = object_create(scope, rp) {
                     s.set(scope, rk.into(), r.into());
                     rv.set(r.into());
                 }
-            }
         }
         8 => {
             let ck = istr(scope, b"controlsList");
-            if let Some(v) = s.get(scope, ck.into()) {
-                if !v.is_null_or_undefined() {
+            if let Some(v) = s.get(scope, ck.into())
+                && !v.is_null_or_undefined() {
                     rv.set(v);
                     return;
                 }
-            }
             let global = scope.get_current_context().global(scope);
             let dk = istr(scope, b"DOMTokenList");
             if let Some(ctor) = global.get(scope, dk.into()).and_then(as_fn) {
@@ -805,12 +802,11 @@ webidl_cb!(fn cb_img_state_get(scope, args, mut rv) -> Option<()> {
                     _ => "currentSrc",
                 };
                 let ks = v8::String::new(scope, k).unwrap();
-                if let Some(v) = q.get(scope, ks.into()) {
-                    if !v.is_undefined() {
+                if let Some(v) = q.get(scope, ks.into())
+                    && !v.is_undefined() {
                         rv.set(v);
                         return None;
                     }
-                }
             } else if tag == 0 {
                 let gak = istr(scope, b"getAttribute");
                 if let Some(gf) = el.get(scope, gak.into()).and_then(as_fn) {
@@ -848,19 +844,17 @@ webidl_cb!(fn cb_img_state_get(scope, args, mut rv) -> Option<()> {
             let nat_ks = v8::String::new(scope, nat_k).unwrap();
             if let Some(q) = img_state_get_rec(scope, el) {
                 let fk = v8::String::new(scope, fld_k).unwrap();
-                if let Some(fv) = q.get(scope, fk.into()) {
-                    if !fv.is_null() {
+                if let Some(fv) = q.get(scope, fk.into())
+                    && !fv.is_null() {
                         rv.set(fv);
                         return None;
                     }
-                }
                 let nat_v = el.get(scope, nat_ks.into());
-                if let Some(nv) = nat_v {
-                    if nv.boolean_value(scope) {
+                if let Some(nv) = nat_v
+                    && nv.boolean_value(scope) {
                         rv.set(nv);
                         return None;
                     }
-                }
                 let fallback = if is_broken_dim(scope, el, dim_k) {
                     16
                 } else {
@@ -880,12 +874,11 @@ webidl_cb!(fn cb_img_state_get(scope, args, mut rv) -> Option<()> {
                 .map(|v| v.boolean_value(scope))
                 .unwrap_or(false);
             if !has_attr {
-                if let Some(nv) = el.get(scope, nat_ks.into()) {
-                    if nv.number_value(scope).unwrap_or(0.0) > 0.0 {
+                if let Some(nv) = el.get(scope, nat_ks.into())
+                    && nv.number_value(scope).unwrap_or(0.0) > 0.0 {
                         rv.set(nv);
                         return None;
                     }
-                }
                 if is_broken_dim(scope, el, dim_k) {
                     rv.set_int32(16);
                     return None;
@@ -916,11 +909,10 @@ webidl_cb!(fn cb_img_state_dim_set(scope, args) -> Option<()> {
 
 webidl_cb!(fn cb_img_state_src_set(scope, args) {
     let el = args.this();
-    if let Some(orig_set) = read_patch_slot(scope, args.data()).and_then(as_fn) {
-        if orig_set.call(scope, el.into(), &[args.get(0)]).is_none() {
+    if let Some(orig_set) = read_patch_slot(scope, args.data()).and_then(as_fn)
+        && orig_set.call(scope, el.into(), &[args.get(0)]).is_none() {
             return;
         }
-    }
     if let Some(q) = img_state_get_rec(scope, el) {
         let lk = istr(scope, b"load");
         if let Some(lf) = q.get(scope, lk.into()).and_then(as_fn) {
@@ -970,20 +962,19 @@ pub fn install_htmlmedia_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
             }
         };
     let add_chain = |sc: &mut v8::PinScope<'_, '_>, proto: Local<v8::Object>, name: &str| {
-        if !has_own(sc, proto, name) {
-            if let Some(d) = get_own_desc(sc, &h, el, name) {
-                if let (Some(dg), Some(ds)) = (
-                    d.get(sc, gk.into()).and_then(as_fn),
-                    d.get(sc, sk.into()).and_then(as_fn),
-                ) {
-                    let gs = alloc_patch_slot(sc, global, dg.into());
-                    let ss = alloc_patch_slot(sc, global, ds.into());
-                    let g = make_native_fn(sc, cb_chain_get, &format!("get {name}"), 0, Some(gs));
-                    let s = make_native_fn(sc, cb_chain_set, &format!("set {name}"), 1, Some(ss));
-                    let k: Local<Name> = v8::String::new(sc, name).unwrap().into();
-                    define_accessor(sc, &h, proto, k, g, s, true, true);
-                }
-            }
+        if !has_own(sc, proto, name)
+            && let Some(d) = get_own_desc(sc, &h, el, name)
+            && let (Some(dg), Some(ds)) = (
+                d.get(sc, gk.into()).and_then(as_fn),
+                d.get(sc, sk.into()).and_then(as_fn),
+            )
+        {
+            let gs = alloc_patch_slot(sc, global, dg.into());
+            let ss = alloc_patch_slot(sc, global, ds.into());
+            let g = make_native_fn(sc, cb_chain_get, &format!("get {name}"), 0, Some(gs));
+            let s = make_native_fn(sc, cb_chain_set, &format!("set {name}"), 1, Some(ss));
+            let k: Local<Name> = v8::String::new(sc, name).unwrap().into();
+            define_accessor(sc, &h, proto, k, g, s, true, true);
         }
     };
     let add_refl = |sc: &mut v8::PinScope<'_, '_>,
@@ -1268,54 +1259,9 @@ pub fn install_htmlmedia_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
         ("height", 4),
         ("currentSrc", 5),
     ] {
-        if let Some(d) = get_own_desc(scope, &h, img, name) {
-            if let Some(orig_g) = d.get(scope, gk.into()).and_then(as_fn) {
-                let enum_b = d
-                    .get(scope, ek.into())
-                    .map(|v| v.boolean_value(scope))
-                    .unwrap_or(true);
-                let cfg_b = d
-                    .get(scope, ck.into())
-                    .map(|v| v.boolean_value(scope))
-                    .unwrap_or(true);
-                let gp = v8::Array::new(scope, 2);
-                let tv: Local<v8::Value> = v8::Integer::new(scope, tag).into();
-                gp.set_index(scope, 0, tv);
-                gp.set_index(scope, 1, orig_g.into());
-                let gslot = alloc_patch_slot(scope, global, gp.into());
-                let new_g = make_native_fn(
-                    scope,
-                    cb_img_state_get,
-                    &format!("get {name}"),
-                    0,
-                    Some(gslot),
-                );
-                let orig_s = d.get(scope, sk.into()).and_then(as_fn);
-                let new_s = if tag == 3 || tag == 4 {
-                    let sp = v8::Array::new(scope, 2);
-                    sp.set_index(scope, 0, tv);
-                    let sv: Local<v8::Value> = orig_s
-                        .map(Into::into)
-                        .unwrap_or_else(|| v8::undefined(scope).into());
-                    sp.set_index(scope, 1, sv);
-                    let sslot = alloc_patch_slot(scope, global, sp.into());
-                    make_native_fn(
-                        scope,
-                        cb_img_state_dim_set,
-                        &format!("set {name}"),
-                        1,
-                        Some(sslot),
-                    )
-                } else {
-                    orig_s
-                };
-                let k: Local<Name> = v8::String::new(scope, name).unwrap().into();
-                define_accessor(scope, &h, img, k, new_g, new_s, enum_b, cfg_b);
-            }
-        }
-    }
-    if let Some(d) = get_own_desc(scope, &h, img, "src") {
-        if let Some(orig_g) = d.get(scope, gk.into()).and_then(as_fn) {
+        if let Some(d) = get_own_desc(scope, &h, img, name)
+            && let Some(orig_g) = d.get(scope, gk.into()).and_then(as_fn)
+        {
             let enum_b = d
                 .get(scope, ek.into())
                 .map(|v| v.boolean_value(scope))
@@ -1324,12 +1270,57 @@ pub fn install_htmlmedia_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8:
                 .get(scope, ck.into())
                 .map(|v| v.boolean_value(scope))
                 .unwrap_or(true);
-            let new_s = d.get(scope, sk.into()).and_then(as_fn).and_then(|os| {
-                let sslot = alloc_patch_slot(scope, global, os.into());
-                make_native_fn(scope, cb_img_state_src_set, "set src", 1, Some(sslot))
-            });
-            let k: Local<Name> = istr(scope, b"src").into();
-            define_accessor(scope, &h, img, k, Some(orig_g), new_s, enum_b, cfg_b);
+            let gp = v8::Array::new(scope, 2);
+            let tv: Local<v8::Value> = v8::Integer::new(scope, tag).into();
+            gp.set_index(scope, 0, tv);
+            gp.set_index(scope, 1, orig_g.into());
+            let gslot = alloc_patch_slot(scope, global, gp.into());
+            let new_g = make_native_fn(
+                scope,
+                cb_img_state_get,
+                &format!("get {name}"),
+                0,
+                Some(gslot),
+            );
+            let orig_s = d.get(scope, sk.into()).and_then(as_fn);
+            let new_s = if tag == 3 || tag == 4 {
+                let sp = v8::Array::new(scope, 2);
+                sp.set_index(scope, 0, tv);
+                let sv: Local<v8::Value> = orig_s
+                    .map(Into::into)
+                    .unwrap_or_else(|| v8::undefined(scope).into());
+                sp.set_index(scope, 1, sv);
+                let sslot = alloc_patch_slot(scope, global, sp.into());
+                make_native_fn(
+                    scope,
+                    cb_img_state_dim_set,
+                    &format!("set {name}"),
+                    1,
+                    Some(sslot),
+                )
+            } else {
+                orig_s
+            };
+            let k: Local<Name> = v8::String::new(scope, name).unwrap().into();
+            define_accessor(scope, &h, img, k, new_g, new_s, enum_b, cfg_b);
         }
+    }
+    if let Some(d) = get_own_desc(scope, &h, img, "src")
+        && let Some(orig_g) = d.get(scope, gk.into()).and_then(as_fn)
+    {
+        let enum_b = d
+            .get(scope, ek.into())
+            .map(|v| v.boolean_value(scope))
+            .unwrap_or(true);
+        let cfg_b = d
+            .get(scope, ck.into())
+            .map(|v| v.boolean_value(scope))
+            .unwrap_or(true);
+        let new_s = d.get(scope, sk.into()).and_then(as_fn).and_then(|os| {
+            let sslot = alloc_patch_slot(scope, global, os.into());
+            make_native_fn(scope, cb_img_state_src_set, "set src", 1, Some(sslot))
+        });
+        let k: Local<Name> = istr(scope, b"src").into();
+        define_accessor(scope, &h, img, k, Some(orig_g), new_s, enum_b, cfg_b);
     }
 }

@@ -53,26 +53,27 @@ fn maybe_wrap_dom_value_depth<'s>(
     if !is_wrappable_obj(scope, val) {
         return val;
     }
-    if depth < 2 && val.is_array() {
-        if let Some(arr) = as_arr(val) {
-            let len = arr.length();
-            let mut changed = false;
-            let mut mapped: Vec<Local<'s, v8::Value>> = Vec::with_capacity(len as usize);
-            for i in 0..len {
-                let item = arr
-                    .get_index(scope, i)
-                    .unwrap_or_else(|| v8::undefined(scope).into());
-                let w_item = maybe_wrap_dom_value_depth(scope, global, ms, w, item, depth + 1);
-                if !w_item.strict_equals(item) {
-                    changed = true;
-                }
-                mapped.push(w_item);
+    if depth < 2
+        && val.is_array()
+        && let Some(arr) = as_arr(val)
+    {
+        let len = arr.length();
+        let mut changed = false;
+        let mut mapped: Vec<Local<'s, v8::Value>> = Vec::with_capacity(len as usize);
+        for i in 0..len {
+            let item = arr
+                .get_index(scope, i)
+                .unwrap_or_else(|| v8::undefined(scope).into());
+            let w_item = maybe_wrap_dom_value_depth(scope, global, ms, w, item, depth + 1);
+            if !w_item.strict_equals(item) {
+                changed = true;
             }
-            if changed {
-                return v8::Array::new_with_elements(scope, &mapped).into();
-            }
-            return val;
+            mapped.push(w_item);
         }
+        if changed {
+            return v8::Array::new_with_elements(scope, &mapped).into();
+        }
+        return val;
     }
     let unwrapped = unwrap_val(scope, ms, val);
     let Some(obj) = as_obj(unwrapped) else {
@@ -81,28 +82,27 @@ fn maybe_wrap_dom_value_depth<'s>(
     if let Some(cached) = cached_wrapper(scope, ms, w, obj) {
         return cached;
     }
-    if idx_obj(scope, w, W_REAL_DOC).is_some_and(|rd| rd.strict_equals(obj.into())) {
-        if let Some(doc_proxy) = doc::create_world_document(scope, ms, w) {
-            return doc_proxy;
-        }
+    if idx_obj(scope, w, W_REAL_DOC).is_some_and(|rd| rd.strict_equals(obj.into()))
+        && let Some(doc_proxy) = doc::create_world_document(scope, ms, w)
+    {
+        return doc_proxy;
     }
-    if idx_obj(scope, w, W_HOST_WIN).is_some_and(|hw| hw.strict_equals(obj.into())) {
-        if let Some(iso_win) = w
+    if idx_obj(scope, w, W_HOST_WIN).is_some_and(|hw| hw.strict_equals(obj.into()))
+        && let Some(iso_win) = w
             .get_index(scope, W_ISO_WIN)
             .filter(|v| !v.is_null_or_undefined())
-        {
-            return iso_win;
-        }
+    {
+        return iso_win;
     }
-    if idx_obj(scope, w, W_REAL_HIST).is_some_and(|rh| rh.strict_equals(obj.into())) {
-        if let Some(hp) = w.get_index(scope, W_HIST).filter(|v| !v.is_null()) {
-            return hp;
-        }
+    if idx_obj(scope, w, W_REAL_HIST).is_some_and(|rh| rh.strict_equals(obj.into()))
+        && let Some(hp) = w.get_index(scope, W_HIST).filter(|v| !v.is_null())
+    {
+        return hp;
     }
-    if idx_obj(scope, w, W_REAL_NAV).is_some_and(|rn| rn.strict_equals(obj.into())) {
-        if let Some(np) = w.get_index(scope, W_NAV).filter(|v| !v.is_null()) {
-            return np;
-        }
+    if idx_obj(scope, w, W_REAL_NAV).is_some_and(|rn| rn.strict_equals(obj.into()))
+        && let Some(np) = w.get_index(scope, W_NAV).filter(|v| !v.is_null())
+    {
+        return np;
     }
     if crate::dom_wrapper::dom_node_nid(scope, obj).is_some()
         || proto_chain_matches(scope, global, obj, "Node")
@@ -169,12 +169,11 @@ fn col_length<'s>(
         return prop_u32(scope, real_col, "length").unwrap_or(0);
     }
     let lk = istr(scope, b"length");
-    if let Some(d) = find_proto_desc(scope, ms, proto, lk.into()) {
-        if let Some(g) = prop_fn(scope, d, "get") {
-            if let Some(v) = g.call(scope, real_col.into(), &[]) {
-                return v.uint32_value(scope).unwrap_or(0);
-            }
-        }
+    if let Some(d) = find_proto_desc(scope, ms, proto, lk.into())
+        && let Some(g) = prop_fn(scope, d, "get")
+        && let Some(v) = g.call(scope, real_col.into(), &[])
+    {
+        return v.uint32_value(scope).unwrap_or(0);
     }
     prop_u32(scope, real_col, "length").unwrap_or(0)
 }
@@ -191,12 +190,12 @@ fn col_named_item<'s>(
             .filter(|v| !v.is_null_or_undefined());
     }
     let nk = istr(scope, b"namedItem");
-    if let Some(d) = find_proto_desc(scope, ms, proto, nk.into()) {
-        if let Some(f) = get_prop(scope, d, "value").and_then(as_fn) {
-            return f
-                .call(scope, real_col.into(), &[prop])
-                .filter(|v| !v.is_null_or_undefined());
-        }
+    if let Some(d) = find_proto_desc(scope, ms, proto, nk.into())
+        && let Some(f) = get_prop(scope, d, "value").and_then(as_fn)
+    {
+        return f
+            .call(scope, real_col.into(), &[prop])
+            .filter(|v| !v.is_null_or_undefined());
     }
     None
 }
@@ -337,12 +336,11 @@ webidl_cb!(pub(super) fn cb_col_proxy_get(scope, global, args, mut rv) -> Option
         let ps = p.to_rust_string_lossy(scope);
         if let Some(idx) = parse_array_index(&ps) {
             let len = col_length(scope, ms, proto, real_col);
-            if idx < len {
-                if let Some(v) = real_col.get_index(scope, idx) {
+            if idx < len
+                && let Some(v) = real_col.get_index(scope, idx) {
                     rv.set(maybe_wrap_dom_value(scope, global, ms, w, v));
                     return None;
                 }
-            }
             rv.set_undefined();
             return None;
         }
@@ -359,8 +357,8 @@ webidl_cb!(pub(super) fn cb_col_proxy_get(scope, global, args, mut rv) -> Option
             rv_opt(&mut rv, real_col.get(scope, p));
             return None;
         }
-        if is_table_method {
-            if let Some(mfn) = real_col.get(scope, p).and_then(as_fn) {
+        if is_table_method
+            && let Some(mfn) = real_col.get(scope, p).and_then(as_fn) {
                 let mctx = v8::Array::new_with_elements(scope, &[cctx.into(), mfn.into(), p]);
                 rv_opt(
                     &mut rv,
@@ -368,7 +366,6 @@ webidl_cb!(pub(super) fn cb_col_proxy_get(scope, global, args, mut rv) -> Option
                 );
                 return None;
             }
-        }
     }
     if let Some(d) = find_proto_desc(scope, ms, proto, p) {
         if let Some(getter) = prop_fn(scope, d, "get") {
@@ -378,8 +375,8 @@ webidl_cb!(pub(super) fn cb_col_proxy_get(scope, global, args, mut rv) -> Option
             return None;
         }
         if let Some(dval) = get_prop(scope, d, "value") {
-            if is_typeof_function(scope, dval) {
-                if let Some(mfn) = as_fn(dval) {
+            if is_typeof_function(scope, dval)
+                && let Some(mfn) = as_fn(dval) {
                     let mctx = v8::Array::new_with_elements(scope, &[cctx.into(), mfn.into(), p]);
                     rv_opt(
                         &mut rv,
@@ -387,19 +384,17 @@ webidl_cb!(pub(super) fn cb_col_proxy_get(scope, global, args, mut rv) -> Option
                     );
                     return None;
                 }
-            }
             rv.set(dval);
             return None;
         }
         rv.set_undefined();
         return None;
     }
-    if is_html_col && p.is_string() {
-        if let Some(v) = col_named_item(scope, ms, proto, real_col, p) {
+    if is_html_col && p.is_string()
+        && let Some(v) = col_named_item(scope, ms, proto, real_col, p) {
             rv.set(maybe_wrap_dom_value(scope, global, ms, w, v));
             return None;
         }
-    }
     rv.set_undefined();
 });
 
@@ -411,14 +406,13 @@ webidl_cb!(pub(super) fn cb_col_proxy_set(scope, args, mut rv) -> Option<()> {
     let t = as_obj(args.get(0))?;
     let p = args.get(1);
     let v = args.get(2);
-    if let Some(d) = find_proto_desc(scope, ms, proto, p) {
-        if let Some(setter) = prop_fn(scope, d, "set") {
+    if let Some(d) = find_proto_desc(scope, ms, proto, p)
+        && let Some(setter) = prop_fn(scope, d, "set") {
             let uv = unwrap_val(scope, ms, v);
             let _ = setter.call(scope, real_col.into(), &[uv]);
             rv.set_bool(true);
             return None;
         }
-    }
     let _ = t.set(scope, p, v);
     rv.set_bool(true);
 });
@@ -472,8 +466,8 @@ webidl_cb!(pub(super) fn cb_col_proxy_gopd(scope, global, args, mut rv) -> Optio
         let ps = p.to_rust_string_lossy(scope);
         if let Some(idx) = parse_array_index(&ps) {
             let len = col_length(scope, ms, proto, real_col);
-            if idx < len {
-                if let Some(v) = real_col.get_index(scope, idx) {
+            if idx < len
+                && let Some(v) = real_col.get_index(scope, idx) {
                     let wv = maybe_wrap_dom_value(scope, global, ms, w, v);
                     let desc = v8::Object::new(scope);
                     set_prop(scope, desc, "value", wv);
@@ -483,12 +477,11 @@ webidl_cb!(pub(super) fn cb_col_proxy_gopd(scope, global, args, mut rv) -> Optio
                     rv.set(desc.into());
                     return None;
                 }
-            }
             rv.set_undefined();
             return None;
         }
-        if is_html_col && find_proto_desc(scope, ms, proto, p).is_none() {
-            if let Some(v) = col_named_item(scope, ms, proto, real_col, p) {
+        if is_html_col && find_proto_desc(scope, ms, proto, p).is_none()
+            && let Some(v) = col_named_item(scope, ms, proto, real_col, p) {
                 let wv = maybe_wrap_dom_value(scope, global, ms, w, v);
                 let desc = v8::Object::new(scope);
                 set_prop(scope, desc, "value", wv);
@@ -498,7 +491,6 @@ webidl_cb!(pub(super) fn cb_col_proxy_gopd(scope, global, args, mut rv) -> Optio
                 rv.set(desc.into());
                 return None;
             }
-        }
     }
     rv.set_undefined();
 });
@@ -518,8 +510,8 @@ webidl_cb!(pub(super) fn cb_col_proxy_ownkeys(scope, args, mut rv) -> Option<()>
         out.set_index(scope, dst, s.into());
         dst += 1;
     }
-    if is_html_col {
-        if let Some(names) = real_col.get_own_property_names(scope, v8::GetPropertyNamesArgs::default()) {
+    if is_html_col
+        && let Some(names) = real_col.get_own_property_names(scope, v8::GetPropertyNamesArgs::default()) {
             let nlen = names.length();
             for i in 0..nlen {
                 let Some(k) = names.get_index(scope, i) else {
@@ -539,7 +531,6 @@ webidl_cb!(pub(super) fn cb_col_proxy_ownkeys(scope, args, mut rv) -> Option<()>
                 }
             }
         }
-    }
     if let Some(tkeys) = t.get_own_property_names(scope, v8::GetPropertyNamesArgs::default()) {
         for i in 0..tkeys.length() {
             if let Some(k) = tkeys.get_index(scope, i) {
@@ -678,8 +669,8 @@ webidl_cb!(pub(super) fn cb_ev_proxy_get(scope, global, args, mut rv) -> Option<
         rv_opt(&mut rv, t.get(scope, p));
         return None;
     }
-    if p.is_string() && p.to_rust_string_lossy(scope) == "isTrusted" {
-        if let Some(d) = get_own_desc_val(scope, ms, real_ev, p) {
+    if p.is_string() && p.to_rust_string_lossy(scope) == "isTrusted"
+        && let Some(d) = get_own_desc_val(scope, ms, real_ev, p) {
             if let Some(g) = prop_fn(scope, d, "get") {
                 rv_opt(&mut rv, g.call(scope, real_ev.into(), &[]));
                 return None;
@@ -689,7 +680,6 @@ webidl_cb!(pub(super) fn cb_ev_proxy_get(scope, global, args, mut rv) -> Option<
                 return None;
             }
         }
-    }
     let Some(d) = find_proto_desc(scope, ms, proto, p) else {
         rv.set_undefined();
         return None;
@@ -704,8 +694,8 @@ webidl_cb!(pub(super) fn cb_ev_proxy_get(scope, global, args, mut rv) -> Option<
         rv.set_undefined();
         return None;
     };
-    if is_typeof_function(scope, dval) {
-        if let Some(mfn) = as_fn(dval) {
+    if is_typeof_function(scope, dval)
+        && let Some(mfn) = as_fn(dval) {
             let mctx = v8::Array::new_with_elements(
                 scope,
                 &[ms.into(), w.into(), real_ev.into(), mfn.into()],
@@ -716,7 +706,6 @@ webidl_cb!(pub(super) fn cb_ev_proxy_get(scope, global, args, mut rv) -> Option<
             );
             return None;
         }
-    }
     rv.set(dval);
 });
 
@@ -728,14 +717,13 @@ webidl_cb!(pub(super) fn cb_ev_proxy_set(scope, args, mut rv) -> Option<()> {
     let t = as_obj(args.get(0))?;
     let p = args.get(1);
     let v = args.get(2);
-    if let Some(d) = find_proto_desc(scope, ms, proto, p) {
-        if let Some(setter) = prop_fn(scope, d, "set") {
+    if let Some(d) = find_proto_desc(scope, ms, proto, p)
+        && let Some(setter) = prop_fn(scope, d, "set") {
             let uv = unwrap_val(scope, ms, v);
             let _ = setter.call(scope, real_ev.into(), &[uv]);
             rv.set_bool(true);
             return None;
         }
-    }
     let _ = t.set(scope, p, v);
     rv.set_bool(true);
 });
@@ -788,11 +776,10 @@ webidl_cb!(pub(super) fn cb_dom_listener_wrap(scope, args, mut rv) -> Option<()>
     };
     if let Some(lfn) = as_fn(listener) {
         rv_opt(&mut rv, lfn.call(scope, this_val, &[ev_wrapped]));
-    } else if let Some(lobj) = as_obj(listener) {
-        if let Some(hf) = get_prop(scope, lobj, "handleEvent").and_then(as_fn) {
+    } else if let Some(lobj) = as_obj(listener)
+        && let Some(hf) = get_prop(scope, lobj, "handleEvent").and_then(as_fn) {
             rv_opt(&mut rv, hf.call(scope, lobj.into(), &[ev_wrapped]));
         }
-    }
 });
 
 pub(super) fn wrap_dom_listener<'s>(
@@ -845,11 +832,10 @@ webidl_cb!(pub(super) fn cb_tw_filter_wrap(scope, global, args, mut rv) -> Optio
     if let Some(f) = as_fn(orig) {
         let undef = v8::undefined(scope);
         rv_opt(&mut rv, f.call(scope, undef.into(), &[wn]));
-    } else if let Some(o) = as_obj(orig) {
-        if let Some(af) = get_prop(scope, o, "acceptNode").and_then(as_fn) {
+    } else if let Some(o) = as_obj(orig)
+        && let Some(af) = get_prop(scope, o, "acceptNode").and_then(as_fn) {
             rv_opt(&mut rv, af.call(scope, o.into(), &[wn]));
         }
-    }
 });
 
 pub(super) fn wrap_node_filter_arg<'s>(

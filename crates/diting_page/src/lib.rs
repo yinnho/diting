@@ -9,8 +9,8 @@ pub use diting_js::LayoutPolicy;
 #[cfg(feature = "screenshot")]
 pub use page::CaptureRgbaRequest;
 pub use page::{
-    split_blocking_body_stylesheet, ExportedDom, NavigationRecord, Page, ParserMediaGate,
-    RenderedMarkdownOptions,
+    ExportedDom, NavigationRecord, Page, ParserMediaGate, RenderedMarkdownOptions,
+    split_blocking_body_stylesheet,
 };
 
 static DEFAULT_SCROLLBARS_HIDDEN: std::sync::atomic::AtomicBool =

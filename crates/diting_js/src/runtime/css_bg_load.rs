@@ -3,15 +3,15 @@
 //! Replaces the former `BG_LOAD_JS` (127L in `diting-browser/src/session/screenshot.rs`)
 //! with direct V8 C++ API calls and native Rust callbacks.
 
-use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use v8::Local;
 
+use super::JsRuntime;
 use super::remote_inspect::attach_thenable_native;
 use super::subresource_boot::{
     as_obj_or_parse_json, call_method, get_fn, get_obj, get_prop, get_str_opt, s_val, set_prop,
 };
-use super::JsRuntime;
 
 const MAX_BG_URLS: usize = 32;
 #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
@@ -79,10 +79,10 @@ pub(crate) fn extract_css_bg_urls(bg: &str, base: Option<&url::Url>) -> Vec<Stri
                         Some(b) => b.join(trimmed).ok(),
                         None => url::Url::parse(trimmed).ok(),
                     };
-                    if let Some(u) = resolved {
-                        if matches!(u.scheme(), "http" | "https") {
-                            out.push(u.into());
-                        }
+                    if let Some(u) = resolved
+                        && matches!(u.scheme(), "http" | "https")
+                    {
+                        out.push(u.into());
                     }
                 }
             }
@@ -206,12 +206,12 @@ fn cb_bg_direct_done_inner(
     if status != 200 {
         return;
     }
-    if let Some(b64_v) = get_prop(scope, parsed, "bodyBase64") {
-        if let Ok(b64_s) = Local::<v8::String>::try_from(b64_v) {
-            let len = b64_s.utf8_length(scope);
-            if len > 0 && len <= MAX_BG_B64_BYTES {
-                push_loaded_bg(scope, loaded, abs_v, b64_s.into());
-            }
+    if let Some(b64_v) = get_prop(scope, parsed, "bodyBase64")
+        && let Ok(b64_s) = Local::<v8::String>::try_from(b64_v)
+    {
+        let len = b64_s.utf8_length(scope);
+        if len > 0 && len <= MAX_BG_B64_BYTES {
+            push_loaded_bg(scope, loaded, abs_v, b64_s.into());
         }
     }
 }
@@ -258,10 +258,10 @@ fn cb_bg_sw_ab_done_inner(
             return;
         }
         let mut buf = vec![0u8; len];
-        if len > 0 {
-            if let Some(u8a) = v8::Uint8Array::new(scope, ab, 0, len) {
-                u8a.copy_contents(&mut buf);
-            }
+        if len > 0
+            && let Some(u8a) = v8::Uint8Array::new(scope, ab, 0, len)
+        {
+            u8a.copy_contents(&mut buf);
         }
         buf
     } else if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(ab_val) {
@@ -284,16 +284,15 @@ fn cb_bg_sw_ab_done_inner(
         .unwrap_or(0);
     let rec_status = if status == 0 { 200 } else { status };
     let sw_hdrs = v8::Object::new(scope);
-    if let Some(hdr_obj) = get_obj(scope, sw_resp, "headers") {
-        if let Some(each_cb) = v8::Function::builder(cb_bg_hdr_each)
+    if let Some(hdr_obj) = get_obj(scope, sw_resp, "headers")
+        && let Some(each_cb) = v8::Function::builder(cb_bg_hdr_each)
             .data(sw_hdrs.into())
             .build(scope)
-        {
-            v8::tc_scope!(let tc, scope);
-            let _ = call_method(tc, hdr_obj, "forEach", &[each_cb.into()]);
-            if tc.has_caught() {
-                tc.reset();
-            }
+    {
+        v8::tc_scope!(let tc, scope);
+        let _ = call_method(tc, hdr_obj, "forEach", &[each_cb.into()]);
+        if tc.has_caught() {
+            tc.reset();
         }
     }
     if status == 200 && !sw_b64.is_empty() {
@@ -386,10 +385,9 @@ fn cb_bg_sw_ok_inner(
             v8::Function::builder(cb_bg_sw_fail)
                 .data(data.into())
                 .build(scope),
-        ) {
-            if let Some(p) = call_method(scope, ab_p, "then", &[on_ab.into(), on_err.into()]) {
-                rv.set(p);
-            }
+        ) && let Some(p) = call_method(scope, ab_p, "then", &[on_ab.into(), on_err.into()])
+        {
+            rv.set(p);
         }
     }
 }
@@ -475,12 +473,11 @@ impl JsRuntime {
                     if root_bg_url.is_some() {
                         break;
                     }
-                    if let Some(nid) = dom.query_selector(sel).ok().flatten() {
-                        if let Some(bg) =
+                    if let Some(nid) = dom.query_selector(sel).ok().flatten()
+                        && let Some(bg) =
                             styles.get(&nid).and_then(|s| s.background_image.as_deref())
-                        {
-                            root_bg_url = extract_css_bg_urls(bg, base.as_ref()).into_iter().next();
-                        }
+                    {
+                        root_bg_url = extract_css_bg_urls(bg, base.as_ref()).into_iter().next();
                     }
                 }
                 let mut nids: Vec<diting_dom::NodeId> = styles.keys().copied().collect();
@@ -505,17 +502,16 @@ impl JsRuntime {
                             }
                         }
                     }
-                    if let Some(bg) = st.background_image.as_deref() {
-                        if discovered_bg.len() < MAX_BG_URLS + MAX_SUBRESOURCE_BG_URLS {
-                            for abs in extract_css_bg_urls(bg, base.as_ref()) {
-                                if self.css_bg_seen.contains(&abs) || !scan_seen.insert(abs.clone())
-                                {
-                                    continue;
-                                }
-                                discovered_bg.push(abs);
-                                if discovered_bg.len() >= MAX_BG_URLS + MAX_SUBRESOURCE_BG_URLS {
-                                    break;
-                                }
+                    if let Some(bg) = st.background_image.as_deref()
+                        && discovered_bg.len() < MAX_BG_URLS + MAX_SUBRESOURCE_BG_URLS
+                    {
+                        for abs in extract_css_bg_urls(bg, base.as_ref()) {
+                            if self.css_bg_seen.contains(&abs) || !scan_seen.insert(abs.clone()) {
+                                continue;
+                            }
+                            discovered_bg.push(abs);
+                            if discovered_bg.len() >= MAX_BG_URLS + MAX_SUBRESOURCE_BG_URLS {
+                                break;
                             }
                         }
                     }
@@ -688,10 +684,11 @@ impl JsRuntime {
                 if b64.len() > (MAX_BG_BYTES / 3 + 2) * 4 {
                     continue;
                 }
-                if let Ok(bytes) = BASE64.decode(&b64) {
-                    if !bytes.is_empty() && bytes.len() <= MAX_BG_BYTES {
-                        out.push((u, bytes));
-                    }
+                if let Ok(bytes) = BASE64.decode(&b64)
+                    && !bytes.is_empty()
+                    && bytes.len() <= MAX_BG_BYTES
+                {
+                    out.push((u, bytes));
                 }
             }
             out
@@ -720,47 +717,43 @@ impl JsRuntime {
                 get_obj(tc, doc, "fonts"),
                 get_obj(tc, global, "Array"),
                 get_obj(tc, global, "Promise"),
-            ) {
-                if let Some(face_arr) = call_method(tc, arr_ctor, "from", &[fonts.into()])
-                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            ) && let Some(face_arr) = call_method(tc, arr_ctor, "from", &[fonts.into()])
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            {
+                let loads = v8::Array::new(tc, 0);
+                let mut load_count = 0u32;
+                for i in 0..face_arr.length() {
+                    let Some(face) = face_arr
+                        .get_index(tc, i)
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    else {
+                        continue;
+                    };
+                    let status = get_str_opt(tc, face, "status").unwrap_or_default();
+                    if status != "unloaded" {
+                        continue;
+                    }
+                    let fam = get_str_opt(tc, face, "family")
+                        .unwrap_or_default()
+                        .trim()
+                        .trim_matches(|c| c == '\'' || c == '"')
+                        .to_ascii_lowercase();
+                    if !fam.is_empty() && used_families.contains(&fam) {
+                        if let Some(p) = call_method(tc, face, "load", &[]) {
+                            loads.set_index(tc, load_count, p);
+                            load_count += 1;
+                        }
+                        if tc.has_caught() {
+                            tc.reset();
+                        }
+                    }
+                }
+                if load_count > 0
+                    && let Some(all_p) =
+                        call_method(tc, promise_ctor, "allSettled", &[loads.into()])
+                    && let Ok(Some(box_arr)) = attach_thenable_native(tc, all_p)
                 {
-                    let loads = v8::Array::new(tc, 0);
-                    let mut load_count = 0u32;
-                    for i in 0..face_arr.length() {
-                        let Some(face) = face_arr
-                            .get_index(tc, i)
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        else {
-                            continue;
-                        };
-                        let status = get_str_opt(tc, face, "status").unwrap_or_default();
-                        if status != "unloaded" {
-                            continue;
-                        }
-                        let fam = get_str_opt(tc, face, "family")
-                            .unwrap_or_default()
-                            .trim()
-                            .trim_matches(|c| c == '\'' || c == '"')
-                            .to_ascii_lowercase();
-                        if !fam.is_empty() && used_families.contains(&fam) {
-                            if let Some(p) = call_method(tc, face, "load", &[]) {
-                                loads.set_index(tc, load_count, p);
-                                load_count += 1;
-                            }
-                            if tc.has_caught() {
-                                tc.reset();
-                            }
-                        }
-                    }
-                    if load_count > 0 {
-                        if let Some(all_p) =
-                            call_method(tc, promise_ctor, "allSettled", &[loads.into()])
-                        {
-                            if let Ok(Some(box_arr)) = attach_thenable_native(tc, all_p) {
-                                pending_box = Some(box_arr);
-                            }
-                        }
-                    }
+                    pending_box = Some(box_arr);
                 }
             }
             if tc.has_caught() {

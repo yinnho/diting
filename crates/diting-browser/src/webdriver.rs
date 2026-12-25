@@ -4,8 +4,8 @@
 //! drive Diting directly without an external ChromeDriver binary.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Path, State};
@@ -13,10 +13,10 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
-use crate::session::{close_session_and_wait, send_command, SessionCommand, SESSIONS};
+use crate::session::{SESSIONS, SessionCommand, close_session_and_wait, send_command};
 
 const MAX_WD_SESSIONS: usize = 64;
 const MAX_WD_WINDOWS: usize = 64;
@@ -935,7 +935,7 @@ async fn parse_execute_request(
                 StatusCode::BAD_REQUEST,
                 "invalid argument",
                 "args must be an array",
-            ))
+            ));
         }
     };
     let src_lit = serde_json::to_string(script_src).unwrap_or_else(|_| "\"\"".into());
@@ -1010,7 +1010,9 @@ async fn execute_wd_script(hub: &WdHub, sid: &str, body: &Value, is_async: bool)
                 "function(){{ return new Promise((function(res, rej){{ try {{ var __fn = new Function({src_lit}); var __args = Array.prototype.slice.call(this); __args.push(function(v){{ res(v); }}); __fn.apply(null, __args); }} catch(e){{ rej(e); }} }}).bind(this)); }}"
             )
         } else {
-            format!("function(){{ var __fn = new Function({src_lit}); return __fn.apply(null, this); }}")
+            format!(
+                "function(){{ var __fn = new Function({src_lit}); return __fn.apply(null, this); }}"
+            )
         };
         send_command(&engine, |reply| SessionCommand::CallOn {
             args: crate::session::CallOnRequest {
@@ -1503,8 +1505,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn webdriver_cyclic_wrap_stale_element_locator_validation_httponly_cookies_and_last_window_close(
-    ) {
+    async fn webdriver_cyclic_wrap_stale_element_locator_validation_httponly_cookies_and_last_window_close()
+     {
         let app = routes();
         let (st, created) = call_json(&app, "POST", "/session", Some(json!({}))).await;
         assert_eq!(st, StatusCode::OK);

@@ -20,13 +20,12 @@ impl DomTree {
     pub fn fragment_root(&self) -> NodeId {
         let doc = self.document();
         for child in self.children(doc) {
-            if let Some(n) = self.get_node(child) {
-                if n.as_element()
+            if let Some(n) = self.get_node(child)
+                && n.as_element()
                     .map(|name| name.local.as_str() == "html")
                     .unwrap_or(false)
-                {
-                    return child;
-                }
+            {
+                return child;
             }
         }
         doc
@@ -51,12 +50,11 @@ impl DomTree {
             false
         };
         if bound {
-            if let Some(old) = prev_contents {
-                if old != contents_id
-                    && inner.template_hosts_by_contents.get(&old) == Some(&host_id)
-                {
-                    inner.template_hosts_by_contents.remove(&old);
-                }
+            if let Some(old) = prev_contents
+                && old != contents_id
+                && inner.template_hosts_by_contents.get(&old) == Some(&host_id)
+            {
+                inner.template_hosts_by_contents.remove(&old);
             }
             inner
                 .template_hosts_by_contents

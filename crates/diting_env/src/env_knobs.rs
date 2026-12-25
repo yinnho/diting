@@ -83,10 +83,11 @@ fn local_socks_proxy_up(addr: &str) -> bool {
     let lock = CACHE.get_or_init(|| Mutex::new(None));
     {
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(c) = guard.as_ref() {
-            if c.addr == addr && c.checked_at.elapsed() < Duration::from_secs(30) {
-                return c.up;
-            }
+        if let Some(c) = guard.as_ref()
+            && c.addr == addr
+            && c.checked_at.elapsed() < Duration::from_secs(30)
+        {
+            return c.up;
         }
     }
     let sock_addr = addr
@@ -706,23 +707,33 @@ mod tests {
         assert!(!should_auto_proxy("not a url"));
     }
 
+    fn set_env(k: &str, v: impl AsRef<std::ffi::OsStr>) {
+        // SAFETY: callers serialize process-env mutations under a test mutex.
+        unsafe { std::env::set_var(k, v) };
+    }
+
+    fn remove_env(k: &str) {
+        // SAFETY: callers serialize process-env mutations under a test mutex.
+        unsafe { std::env::remove_var(k) };
+    }
+
     #[test]
     fn ephemeral_parses_env_truthiness() {
         let _env = super::EPHEMERAL_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
 
-        std::env::remove_var("DITING_EPHEMERAL");
+        remove_env("DITING_EPHEMERAL");
         assert!(!ephemeral());
         for truthy in ["1", "true", "TRUE", "Yes", "on", " 1 "] {
-            std::env::set_var("DITING_EPHEMERAL", truthy);
+            set_env("DITING_EPHEMERAL", truthy);
             assert!(ephemeral(), "{truthy:?} should enable ephemeral");
         }
         for falsy in ["0", "false", "no", "off", ""] {
-            std::env::set_var("DITING_EPHEMERAL", falsy);
+            set_env("DITING_EPHEMERAL", falsy);
             assert!(!ephemeral(), "{falsy:?} should not enable ephemeral");
         }
-        std::env::remove_var("DITING_EPHEMERAL");
+        remove_env("DITING_EPHEMERAL");
         assert!(!ephemeral());
     }
 
@@ -837,15 +848,15 @@ mod tests {
         impl EnvRestore {
             fn take(name: &'static str) -> Self {
                 let prev = std::env::var_os(name);
-                std::env::remove_var(name);
+                remove_env(name);
                 Self(name, prev)
             }
         }
         impl Drop for EnvRestore {
             fn drop(&mut self) {
                 match &self.1 {
-                    Some(v) => std::env::set_var(self.0, v),
-                    None => std::env::remove_var(self.0),
+                    Some(v) => set_env(self.0, v),
+                    None => remove_env(self.0),
                 }
             }
         }
@@ -859,25 +870,25 @@ mod tests {
         assert_eq!(super::js_maglev_invocation_count(), 2_000);
 
         // 0 explicitly disables / keeps V8 default.
-        std::env::set_var("DITING_JS_INITIAL_HEAP_MB", "0");
-        std::env::set_var("DITING_JS_MAGLEV_INVOCATION_COUNT", "0");
+        set_env("DITING_JS_INITIAL_HEAP_MB", "0");
+        set_env("DITING_JS_MAGLEV_INVOCATION_COUNT", "0");
         assert_eq!(super::js_initial_old_space_mb(), 0);
         assert_eq!(super::js_maglev_invocation_count(), 0);
 
         // Valid values (including whitespace and boundary caps).
-        std::env::set_var("DITING_JS_INITIAL_HEAP_MB", " 64 ");
-        std::env::set_var("DITING_JS_MAGLEV_INVOCATION_COUNT", " 4000 ");
+        set_env("DITING_JS_INITIAL_HEAP_MB", " 64 ");
+        set_env("DITING_JS_MAGLEV_INVOCATION_COUNT", " 4000 ");
         assert_eq!(super::js_initial_old_space_mb(), 64);
         assert_eq!(super::js_maglev_invocation_count(), 4_000);
 
-        std::env::set_var("DITING_JS_INITIAL_HEAP_MB", "4096");
-        std::env::set_var("DITING_JS_MAGLEV_INVOCATION_COUNT", "100000");
+        set_env("DITING_JS_INITIAL_HEAP_MB", "4096");
+        set_env("DITING_JS_MAGLEV_INVOCATION_COUNT", "100000");
         assert_eq!(super::js_initial_old_space_mb(), 4_096);
         assert_eq!(super::js_maglev_invocation_count(), 100_000);
 
         // Over-cap or malformed values fall back to defaults.
         for bad in ["4097", "-1", "abc", ""] {
-            std::env::set_var("DITING_JS_INITIAL_HEAP_MB", bad);
+            set_env("DITING_JS_INITIAL_HEAP_MB", bad);
             assert_eq!(
                 super::js_initial_old_space_mb(),
                 32,
@@ -885,7 +896,7 @@ mod tests {
             );
         }
         for bad in ["100001", "-5", "nope", "   "] {
-            std::env::set_var("DITING_JS_MAGLEV_INVOCATION_COUNT", bad);
+            set_env("DITING_JS_MAGLEV_INVOCATION_COUNT", bad);
             assert_eq!(
                 super::js_maglev_invocation_count(),
                 2_000,
@@ -895,14 +906,14 @@ mod tests {
 
         let _r3 = EnvRestore::take("DITING_CONTEXTS_PER_ISOLATE");
         assert_eq!(super::contexts_per_isolate(), 4);
-        std::env::set_var("DITING_CONTEXTS_PER_ISOLATE", "1");
+        set_env("DITING_CONTEXTS_PER_ISOLATE", "1");
         assert_eq!(super::contexts_per_isolate(), 1);
-        std::env::set_var("DITING_CONTEXTS_PER_ISOLATE", " 8 ");
+        set_env("DITING_CONTEXTS_PER_ISOLATE", " 8 ");
         assert_eq!(super::contexts_per_isolate(), 8);
-        std::env::set_var("DITING_CONTEXTS_PER_ISOLATE", "32");
+        set_env("DITING_CONTEXTS_PER_ISOLATE", "32");
         assert_eq!(super::contexts_per_isolate(), 32);
         for bad in ["0", "33", "-1", "abc", ""] {
-            std::env::set_var("DITING_CONTEXTS_PER_ISOLATE", bad);
+            set_env("DITING_CONTEXTS_PER_ISOLATE", bad);
             assert_eq!(
                 super::contexts_per_isolate(),
                 4,
@@ -912,12 +923,12 @@ mod tests {
 
         let _r4 = EnvRestore::take("DITING_BACKGROUND_AFTER_SECS");
         assert_eq!(super::background_after_secs(), 30);
-        std::env::set_var("DITING_BACKGROUND_AFTER_SECS", "0");
+        set_env("DITING_BACKGROUND_AFTER_SECS", "0");
         assert_eq!(super::background_after_secs(), 0);
-        std::env::set_var("DITING_BACKGROUND_AFTER_SECS", " 120 ");
+        set_env("DITING_BACKGROUND_AFTER_SECS", " 120 ");
         assert_eq!(super::background_after_secs(), 120);
         for bad in ["-1", "abc", ""] {
-            std::env::set_var("DITING_BACKGROUND_AFTER_SECS", bad);
+            set_env("DITING_BACKGROUND_AFTER_SECS", bad);
             assert_eq!(
                 super::background_after_secs(),
                 30,

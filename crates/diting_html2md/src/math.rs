@@ -31,10 +31,10 @@ pub(crate) fn format_tex(raw: &str, display: bool) -> Option<String> {
         .and_then(|s| s.strip_suffix("\\)"))
     {
         trimmed = inner.trim();
-    } else if let Some(inner) = trimmed.strip_prefix('$').and_then(|s| s.strip_suffix('$')) {
-        if !inner.contains('$') {
-            trimmed = inner.trim();
-        }
+    } else if let Some(inner) = trimmed.strip_prefix('$').and_then(|s| s.strip_suffix('$'))
+        && !inner.contains('$')
+    {
+        trimmed = inner.trim();
     }
     if trimmed.is_empty() {
         return None;
@@ -103,13 +103,13 @@ pub(crate) fn image_tex<D: Dom + ?Sized>(dom: &D, node: D::NodeId) -> Option<Str
     }
 
     let src_lower = src.to_ascii_lowercase();
-    if src_lower.contains("latex.codecogs.com/") {
-        if let Some(q_idx) = src.find(".latex?") {
-            let encoded = &src[q_idx + ".latex?".len()..];
-            let decoded = percent_decode(encoded, false);
-            if !decoded.trim().is_empty() {
-                return format_tex(&decoded, false);
-            }
+    if src_lower.contains("latex.codecogs.com/")
+        && let Some(q_idx) = src.find(".latex?")
+    {
+        let encoded = &src[q_idx + ".latex?".len()..];
+        let decoded = percent_decode(encoded, false);
+        if !decoded.trim().is_empty() {
+            return format_tex(&decoded, false);
         }
     }
     for cgi in ["mimetex.cgi?", "mathtex.cgi?"] {
@@ -127,14 +127,12 @@ pub(crate) fn image_tex<D: Dom + ?Sized>(dom: &D, node: D::NodeId) -> Option<Str
         if !alt.is_empty() {
             return format_tex(alt, is_display);
         }
-        if is_wp_latex {
-            if let Some(query) = src.split_once('?').map(|(_, q)| q) {
-                for pair in query.split('&') {
-                    if let Some(val) = pair.strip_prefix("latex=") {
-                        let decoded = percent_decode(val, true);
-                        if !decoded.trim().is_empty() {
-                            return format_tex(&decoded, is_display);
-                        }
+        if is_wp_latex && let Some(query) = src.split_once('?').map(|(_, q)| q) {
+            for pair in query.split('&') {
+                if let Some(val) = pair.strip_prefix("latex=") {
+                    let decoded = percent_decode(val, true);
+                    if !decoded.trim().is_empty() {
+                        return format_tex(&decoded, is_display);
                     }
                 }
             }
@@ -208,15 +206,14 @@ fn spans_counted(text: &str, steps: &mut usize) -> Vec<(usize, usize, String)> {
             if bytes.get(index + 1) == Some(&b'$') {
                 // Adjacent inline spans (`$a$$b$`): close the active single-dollar
                 // span first so the following `$` can open the next inline span.
-                if double_dollar.is_none() {
-                    if let Some(start) = dollar {
-                        if accept_candidate(text, start, index + 1, 1, true, &mut candidates) {
-                            dollar = None;
-                            index += 1;
-                            backslashes = 0;
-                            continue;
-                        }
-                    }
+                if double_dollar.is_none()
+                    && let Some(start) = dollar
+                    && accept_candidate(text, start, index + 1, 1, true, &mut candidates)
+                {
+                    dollar = None;
+                    index += 1;
+                    backslashes = 0;
+                    continue;
                 }
                 if let Some(start) = double_dollar.take() {
                     accept_candidate(text, start, index + 2, 2, false, &mut candidates);
@@ -254,17 +251,16 @@ fn spans_counted(text: &str, steps: &mut usize) -> Vec<(usize, usize, String)> {
             && paren.is_none()
             && bracket.is_none()
             && text[index..].starts_with("\\begin{")
+            && let Some(end) = match_bare_math_env(text, index, &mut missing_envs)
         {
-            if let Some(end) = match_bare_math_env(text, index, &mut missing_envs) {
-                let raw_env = &text[index..end];
-                if !contains_markdown_resource(raw_env) {
-                    if let Some(formatted) = format_tex(raw_env, true) {
-                        candidates.push((index, end, Some(formatted)));
-                        index = end;
-                        backslashes = 0;
-                        continue;
-                    }
-                }
+            let raw_env = &text[index..end];
+            if !contains_markdown_resource(raw_env)
+                && let Some(formatted) = format_tex(raw_env, true)
+            {
+                candidates.push((index, end, Some(formatted)));
+                index = end;
+                backslashes = 0;
+                continue;
             }
         }
         if bytes[index] == b'\\' && backslashes % 2 == 0 {

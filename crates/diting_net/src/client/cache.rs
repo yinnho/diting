@@ -5,9 +5,10 @@ use std::time::Instant;
 
 use super::cache_fetch::FetchResponseMeta;
 use super::cache_policy::{
-    self, compute_expires_at as compute_policy_expires_at, extract_validators, get_header_ci,
-    merge_not_modified_headers, request_forbids_cache_lookup, request_forbids_cache_storage,
-    request_requires_validation, snapshot_vary_headers, vary_matches, ParsedCachePolicy,
+    self, ParsedCachePolicy, compute_expires_at as compute_policy_expires_at, extract_validators,
+    get_header_ci, merge_not_modified_headers, request_forbids_cache_lookup,
+    request_forbids_cache_storage, request_requires_validation, snapshot_vary_headers,
+    vary_matches,
 };
 use super::{HttpClient, ResourceType, Response};
 
@@ -467,12 +468,12 @@ impl HttpCache {
         stored
             .request_headers
             .retain(|k, _| !k.starts_with("__diting_raw_"));
-        if let Some(origin) = req_origin {
-            if get_header_ci(&stored.request_headers, "origin").is_none() {
-                stored
-                    .request_headers
-                    .insert("origin".to_string(), origin.to_string());
-            }
+        if let Some(origin) = req_origin
+            && get_header_ci(&stored.request_headers, "origin").is_none()
+        {
+            stored
+                .request_headers
+                .insert("origin".to_string(), origin.to_string());
         }
         map.entry(url.to_string()).or_default().push(CachedEntry {
             response: stored,
@@ -588,25 +589,25 @@ impl HttpClient {
             return CacheLookup::Miss;
         }
         let has_distinct_mem = !Arc::ptr_eq(&self.http_cache, &self.memory_cache);
-        if has_distinct_mem && resource_type != ResourceType::Document {
-            if let CacheLookup::Fresh(resp) = self.memory_cache.lookup(url, req_headers) {
-                return CacheLookup::Fresh(resp);
-            }
+        if has_distinct_mem
+            && resource_type != ResourceType::Document
+            && let CacheLookup::Fresh(resp) = self.memory_cache.lookup(url, req_headers)
+        {
+            return CacheLookup::Fresh(resp);
         }
         let (lookup, exp) = self.http_cache.lookup_inner(url, req_headers);
-        if has_distinct_mem {
-            if let CacheLookup::Fresh(ref resp) = lookup {
-                if resource_type != ResourceType::Document {
-                    self.memory_cache.maybe_store_with_limits(
-                        url,
-                        req_headers,
-                        resp,
-                        exp,
-                        MEMORY_CACHE_MAX_TOTAL_BYTES,
-                        MEMORY_CACHE_MAX_ENTRY_BYTES,
-                    );
-                }
-            }
+        if has_distinct_mem
+            && let CacheLookup::Fresh(ref resp) = lookup
+            && resource_type != ResourceType::Document
+        {
+            self.memory_cache.maybe_store_with_limits(
+                url,
+                req_headers,
+                resp,
+                exp,
+                MEMORY_CACHE_MAX_TOTAL_BYTES,
+                MEMORY_CACHE_MAX_ENTRY_BYTES,
+            );
         }
         lookup
     }
@@ -883,9 +884,11 @@ mod tests {
                 .map(String::as_str),
             Some("304")
         );
-        assert!(merged
-            .request_headers
-            .contains_key("__diting_raw_resp_headers"));
+        assert!(
+            merged
+                .request_headers
+                .contains_key("__diting_raw_resp_headers")
+        );
         assert_eq!(merged.body, b"{\"v\":1}");
         assert_eq!(
             merged.headers.get("etag").map(String::as_str),
@@ -1191,9 +1194,11 @@ mod tests {
             ),
             ResourceType::Script,
         );
-        assert!(client
-            .cache_get("https://cdn.example.com/huge.js")
-            .is_none());
+        assert!(
+            client
+                .cache_get("https://cdn.example.com/huge.js")
+                .is_none()
+        );
 
         // Entries <= 512 KiB cache up to 2 MiB, then trim_caches_idle drops > 128 KiB.
         let med = vec![b'm'; 200 * 1024];
@@ -1219,15 +1224,19 @@ mod tests {
             ResourceType::Fetch,
         );
         assert!(client.cache_get("https://cdn.example.com/med.js").is_some());
-        assert!(client
-            .cache_get("https://cdn.example.com/small.json")
-            .is_some());
+        assert!(
+            client
+                .cache_get("https://cdn.example.com/small.json")
+                .is_some()
+        );
 
         client.trim_caches_idle();
         assert!(client.cache_get("https://cdn.example.com/med.js").is_none());
-        assert!(client
-            .cache_get("https://cdn.example.com/small.json")
-            .is_some());
+        assert!(
+            client
+                .cache_get("https://cdn.example.com/small.json")
+                .is_some()
+        );
     }
 
     #[test]

@@ -168,10 +168,10 @@ fn rules_path() -> Option<PathBuf> {
 }
 
 fn load_rules() -> RuleSet {
-    if let Some(trimmed) = crate::env_knobs::proxy_rules_env() {
-        if trimmed.starts_with('[') {
-            return RuleSet::parse_json(&trimmed).unwrap_or_default();
-        }
+    if let Some(trimmed) = crate::env_knobs::proxy_rules_env()
+        && trimmed.starts_with('[')
+    {
+        return RuleSet::parse_json(&trimmed).unwrap_or_default();
     }
     let Some(path) = rules_path() else {
         return RuleSet::default();

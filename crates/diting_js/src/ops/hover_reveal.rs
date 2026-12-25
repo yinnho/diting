@@ -269,12 +269,12 @@ pub(crate) fn collect_hover_revealed_nodes(
             continue;
         }
         for arm in diting_css::split_top_level_commas(&rule.selector) {
-            if let Some(stripped) = strip_trigger_hover_pseudos(&arm) {
-                if seen.insert(stripped.clone()) {
-                    stripped_selectors.push(stripped);
-                    if stripped_selectors.len() >= MAX_HOVER_SELECTORS {
-                        break;
-                    }
+            if let Some(stripped) = strip_trigger_hover_pseudos(&arm)
+                && seen.insert(stripped.clone())
+            {
+                stripped_selectors.push(stripped);
+                if stripped_selectors.len() >= MAX_HOVER_SELECTORS {
+                    break;
                 }
             }
         }

@@ -4,9 +4,9 @@
 use super::cssom_used::side_css;
 #[cfg(feature = "screenshot")]
 pub(crate) use super::cssom_used::{
-    apply_resolved_extras_for_pseudo, cb_inline_for, compute_resolved_extras,
-    compute_style_only_extras, content_block_for, placed_box_for, used_geometry, PlacedBox,
-    ResolvedExtras,
+    PlacedBox, ResolvedExtras, apply_resolved_extras_for_pseudo, cb_inline_for,
+    compute_resolved_extras, compute_style_only_extras, content_block_for, placed_box_for,
+    used_geometry,
 };
 
 /// CSSOM §2.1 "serialize a string": wrap in `"..."`, escape `"` / `\`, replace
@@ -324,15 +324,15 @@ fn computed_box(
                 Some(diting_css::PositionMode::Absolute | diting_css::PositionMode::Fixed)
             ) || s.float_side.is_some()
                 || s.parent_blockifies;
-            if s.display_from_ua {
-                if let Some(ua) = ua_display_cssom(cssom_tag) {
-                    let spell = if blockified && !matches!(ua, "table" | "list-item") {
-                        "block"
-                    } else {
-                        ua
-                    };
-                    return Some(Some(spell.to_string()));
-                }
+            if s.display_from_ua
+                && let Some(ua) = ua_display_cssom(cssom_tag)
+            {
+                let spell = if blockified && !matches!(ua, "table" | "list-item") {
+                    "block"
+                } else {
+                    ua
+                };
+                return Some(Some(spell.to_string()));
             }
             Some(
                 match s.display {
@@ -989,7 +989,8 @@ fn computed_radius_layout(
                         // a b c d → a / a b / a b c d).
                         let parts: Vec<&str> = x.split(' ').collect();
                         let [a, b, c, d] = [parts[0], parts[1], parts[2], parts[3]];
-                        let s = if c == a && d == b {
+
+                        if c == a && d == b {
                             if a == b {
                                 a.to_string()
                             } else {
@@ -997,8 +998,7 @@ fn computed_radius_layout(
                             }
                         } else {
                             format!("{a} {b} {c} {d}")
-                        };
-                        s
+                        }
                     } else {
                         format!("{x} / {y}")
                     }

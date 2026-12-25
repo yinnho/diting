@@ -3,11 +3,11 @@
 //! Replaces `platform/animation.impl.js` (paired with `anim_math.rs`, `anim_effect.rs`, `anim_state.rs`).
 
 use super::anim_effect::{
-    document_timeline, install_anim_support, new_effect, PRIV_ANIM_EFF, PRIV_ANIM_SLOT,
-    PRIV_ANIM_TL,
+    PRIV_ANIM_EFF, PRIV_ANIM_SLOT, PRIV_ANIM_TL, document_timeline, install_anim_support,
+    new_effect,
 };
 use super::anim_math::{
-    compute_timing_progress, dbl, interpolate_prop, parse_keyframes, parse_timing, Timing,
+    Timing, compute_timing_progress, dbl, interpolate_prop, parse_keyframes, parse_timing,
 };
 use super::anim_state::{
     anim_changed, anim_current_time, anim_props, cancel_task, do_cancel, do_pause, do_play,
@@ -24,7 +24,7 @@ use crate::webidl::core::value_families::{
     build_sub_iface, call_method, define_method_on, require_args, require_new, seal_iface,
 };
 use crate::webidl::finalize::finalize_core::obj_helpers;
-use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, define_accessor, make_native_fn};
 use v8::{Local, Name};
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -44,10 +44,10 @@ fn get_anim_slot<'s>(
     _actx: Local<'_, v8::Array>,
     this: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    if this.is_object() {
-        if let Some(o) = priv_get_val_obj(scope, this, PRIV_ANIM_SLOT) {
-            return Some(o);
-        }
+    if this.is_object()
+        && let Some(o) = priv_get_val_obj(scope, this, PRIV_ANIM_SLOT)
+    {
+        return Some(o);
     }
     illegal_invocation(scope);
     None
@@ -89,8 +89,8 @@ webidl_cb!(fn cb_anim_ctor(scope, args, mut rv) -> Option<()> {
     };
     let tl_arg = args.get(1);
     let timeline: Local<v8::Value> = if tl_arg.is_undefined() {
-        let dt = document_timeline(scope, actx)?;
-        dt
+
+        document_timeline(scope, actx)?
     } else if tl_arg.is_null() {
         v8::null(scope).into()
     } else {
@@ -224,8 +224,8 @@ webidl_cb!(fn cb_anim_setter(scope, args) -> Option<()> {
             if let Some(old_es) = eff_slot_of(scope, actx, a) {
                 set_null(scope, old_es, "animation");
             }
-            if !next.is_null() {
-                if let Some(ns) = priv_get_val_obj(scope, next, PRIV_ANIM_EFF) {
+            if !next.is_null()
+                && let Some(ns) = priv_get_val_obj(scope, next, PRIV_ANIM_EFF) {
                     let ak = istr(scope, b"animation");
                     if let Some(prev_a) = ns.get(scope, ak.into()).and_then(as_obj) {
                         set_null(scope, prev_a, "effect");
@@ -233,7 +233,6 @@ webidl_cb!(fn cb_anim_setter(scope, args) -> Option<()> {
                     }
                     ns.set(scope, ak.into(), a.into());
                 }
-            }
             a.set(scope, ek.into(), next);
             anim_changed(scope, actx, a);
         }
@@ -436,12 +435,11 @@ webidl_cb!(fn cb_anim_method(scope, args) -> Option<()> {
             set_null(scope, a, "pendingRate");
             let limit = if er > 0.0 { end } else { 0.0 };
             seek_anim(scope, actx, a, limit);
-            if get_f(scope, a, "startTime").is_none() {
-                if let Some(t) = tl_now(scope, actx, a) {
+            if get_f(scope, a, "startTime").is_none()
+                && let Some(t) = tl_now(scope, actx, a) {
                     set_opt_f(scope, a, "startTime", Some(t - limit / er));
                     set_null(scope, a, "hold");
                 }
-            }
             if get_str_opt(scope, a, "task").is_some() {
                 cancel_task(scope, a);
                 if let (Some(rd), Some(self_v)) = (

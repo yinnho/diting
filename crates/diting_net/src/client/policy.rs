@@ -5,8 +5,8 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use url::Url;
 
-use super::ssrf::is_forbidden_ip;
 use super::NetError;
+use super::ssrf::is_forbidden_ip;
 
 /// Appended to every private/loopback SSRF denial so the operator learns the
 /// opt-in on the spot (obscura#1108 absorption): the block is deliberate,
@@ -141,10 +141,10 @@ pub fn set_allow_network(spec: Option<&str>) {
 /// closed. Reads both the CLI list and `DITING_ALLOW_NETWORK` (same
 /// syntax) so Docker setups that only speak env keep working.
 pub(super) fn scoped_allow_network(ip: IpAddr) -> bool {
-    if let Ok(list) = ALLOW_NETWORK_FLAG.read() {
-        if list.iter().any(|c| ip_in_scoped_cidr(ip, *c)) {
-            return true;
-        }
+    if let Ok(list) = ALLOW_NETWORK_FLAG.read()
+        && list.iter().any(|c| ip_in_scoped_cidr(ip, *c))
+    {
+        return true;
     }
     match std::env::var("DITING_ALLOW_NETWORK") {
         Ok(spec) => parse_scoped_cidrs(&spec)
@@ -326,7 +326,8 @@ pub(crate) mod file_access_test {
     impl Drop for FileAccessGuard {
         fn drop(&mut self) {
             super::FILE_ACCESS_FLAG.store(self.1, Ordering::Relaxed);
-            std::env::remove_var("DITING_ALLOW_FILE_ACCESS");
+            // SAFETY: serialized test-only process env mutation.
+            unsafe { std::env::remove_var("DITING_ALLOW_FILE_ACCESS") };
         }
     }
     pub(crate) fn file_access_guard(enabled: bool) -> impl Drop {
@@ -335,7 +336,8 @@ pub(crate) mod file_access_test {
             .unwrap_or_else(|e| e.into_inner());
         let prev = super::FILE_ACCESS_FLAG.load(Ordering::Relaxed);
         super::FILE_ACCESS_FLAG.store(enabled, Ordering::Relaxed);
-        std::env::remove_var("DITING_ALLOW_FILE_ACCESS");
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::remove_var("DITING_ALLOW_FILE_ACCESS") };
         FileAccessGuard(guard, prev)
     }
 
@@ -344,7 +346,8 @@ pub(crate) mod file_access_test {
         let _guard = crate::PRIVATE_NET_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
         assert!(
             super::validate_url(&url::Url::parse("http://localhost./").unwrap(), false).is_err()
         );

@@ -24,7 +24,7 @@ use std::time::Duration;
 use diting::diting_js::runtime::{
     EvalOutcome, ExceptionInfo, InspectorInterruptHandle, IsolateHandle, RemoteObjectInfo,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::oneshot;
 
 use super::super::commands::{InspectorHandle, SessionCommand};
@@ -85,10 +85,10 @@ tokio::task_local! {
 
 pub(crate) fn notify_enqueued() {
     let _ = ENQUEUED_SIGNAL.try_with(|cell| {
-        if let Ok(mut guard) = cell.lock() {
-            if let Some(tx) = guard.take() {
-                let _ = tx.send(());
-            }
+        if let Ok(mut guard) = cell.lock()
+            && let Some(tx) = guard.take()
+        {
+            let _ = tx.send(());
         }
     });
 }
@@ -104,13 +104,12 @@ pub(crate) fn register_worker_active_session_gen(
             (actor_gen, Arc::clone(&active_session)),
         );
     }
-    if let Ok(mut map) = ISOLATE_INTERRUPTS.write() {
-        if let Some(entry) = map.get_mut(engine_session) {
-            if entry.actor_gen == actor_gen || entry.actor_gen == 0 {
-                entry.actor_gen = actor_gen;
-                entry.worker_active_session = Some(active_session);
-            }
-        }
+    if let Ok(mut map) = ISOLATE_INTERRUPTS.write()
+        && let Some(entry) = map.get_mut(engine_session)
+        && (entry.actor_gen == actor_gen || entry.actor_gen == 0)
+    {
+        entry.actor_gen = actor_gen;
+        entry.worker_active_session = Some(active_session);
     }
 }
 
@@ -123,13 +122,12 @@ pub(crate) fn register_worker_active_session(
 }
 
 pub(crate) fn clear_worker_active_session_if_gen(engine_session: &str, actor_gen: u64) {
-    if let Ok(mut map) = WORKER_ACTIVE_SESSIONS.write() {
-        if map
+    if let Ok(mut map) = WORKER_ACTIVE_SESSIONS.write()
+        && map
             .get(engine_session)
             .is_some_and(|(g, _)| *g == actor_gen)
-        {
-            map.remove(engine_session);
-        }
+    {
+        map.remove(engine_session);
     }
 }
 
@@ -249,23 +247,21 @@ pub(crate) fn attach_inspector_interrupt_handle_gen(
     actor_gen: u64,
     inspector: InspectorInterruptHandle,
 ) {
-    if let Ok(mut map) = ISOLATE_INTERRUPTS.write() {
-        if let Some(entry) = map.get_mut(engine_session) {
-            if entry.actor_gen == actor_gen || entry.actor_gen == 0 {
-                entry.inspector = Some(inspector);
-            }
-        }
+    if let Ok(mut map) = ISOLATE_INTERRUPTS.write()
+        && let Some(entry) = map.get_mut(engine_session)
+        && (entry.actor_gen == actor_gen || entry.actor_gen == 0)
+    {
+        entry.inspector = Some(inspector);
     }
 }
 
 pub(crate) fn clear_isolate_handle_if_gen(engine_session: &str, actor_gen: u64) {
-    if let Ok(mut map) = ISOLATE_INTERRUPTS.write() {
-        if map
+    if let Ok(mut map) = ISOLATE_INTERRUPTS.write()
+        && map
             .get(engine_session)
             .is_some_and(|e| e.actor_gen == actor_gen)
-        {
-            map.remove(engine_session);
-        }
+    {
+        map.remove(engine_session);
     }
 }
 
@@ -374,18 +370,17 @@ pub(crate) fn terminate_execution(engine_session: &str) -> bool {
         false
     };
     drop(_worker_turn_guard);
-    if let Ok(map) = PAUSE_HANDLES.read() {
-        if let Some(((tx, paused), _, _)) = map.get(engine_session) {
-            if paused.load(Ordering::SeqCst) {
-                let call_id = PAUSE_EVAL_CALL_ID.fetch_add(1, Ordering::Relaxed);
-                let (reply_tx, _reply_rx) = std::sync::mpsc::channel();
-                let _ = tx.send(diting::diting_js::InspectorCommand {
-                    call_id,
-                    message: "\x00S:__all__\n__RESUME_ALL__".to_string(),
-                    reply: reply_tx,
-                });
-            }
-        }
+    if let Ok(map) = PAUSE_HANDLES.read()
+        && let Some(((tx, paused), _, _)) = map.get(engine_session)
+        && paused.load(Ordering::SeqCst)
+    {
+        let call_id = PAUSE_EVAL_CALL_ID.fetch_add(1, Ordering::Relaxed);
+        let (reply_tx, _reply_rx) = std::sync::mpsc::channel();
+        let _ = tx.send(diting::diting_js::InspectorCommand {
+            call_id,
+            message: "\x00S:__all__\n__RESUME_ALL__".to_string(),
+            reply: reply_tx,
+        });
     }
     terminated
 }
@@ -428,10 +423,10 @@ pub(crate) fn register_pause_handle(engine_session: &str, handle: InspectorHandl
 }
 
 pub(crate) fn set_normal_paused(engine_session: &str, active: bool) {
-    if let Ok(map) = PAUSE_HANDLES.read() {
-        if let Some((_, normal, _)) = map.get(engine_session) {
-            normal.store(active, Ordering::SeqCst);
-        }
+    if let Ok(map) = PAUSE_HANDLES.read()
+        && let Some((_, normal, _)) = map.get(engine_session)
+    {
+        normal.store(active, Ordering::SeqCst);
     }
 }
 

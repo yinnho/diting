@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::font_metrics_cache::{
-    def_tbl, get_adv, get_ak_map, get_cfkt, get_kern, get_tri, ligap_get, ligap_slice,
-    lookup_family, lookup_generic, lookup_genq, midf_get, resolve_face, xp_index, FontTbl, Krb,
+    FontTbl, Krb, def_tbl, get_adv, get_ak_map, get_cfkt, get_kern, get_tri, ligap_get,
+    ligap_slice, lookup_family, lookup_generic, lookup_genq, midf_get, resolve_face, xp_index,
 };
 use super::font_metrics_consts::{
     AKC, AKCE, AKS_DG, AKS_DL, AKS_P, AKS_TA, AKS_TB, CF_ZW, SB_ARCH_A, SB_ARCH_F, SB_ARCH_HI,
@@ -32,11 +32,7 @@ pub(crate) fn js_round(n: f64) -> f64 {
         return 0.0;
     }
     let f = n.floor();
-    if n - f >= 0.5 {
-        f + 1.0
-    } else {
-        f
-    }
+    if n - f >= 0.5 { f + 1.0 } else { f }
 }
 
 pub(super) fn num_key(s: &str) -> Option<u32> {
@@ -104,10 +100,10 @@ fn sb_add(i: usize, px: f64, tbl: &FontTbl) -> f64 {
             f_arr[j] + (f_arr[j + 1] - f_arr[j]) * (t - j_f)
         };
         let mut a = a_arr.get(i).copied().unwrap_or(0.0);
-        if let Some(sba) = &tbl.sba {
-            if let Some(&ov) = sba[r].get(&i) {
-                a = ov;
-            }
+        if let Some(sba) = &tbl.sba
+            && let Some(&ov) = sba[r].get(&i)
+        {
+            a = ov;
         }
         d += a * fi;
     }
@@ -160,24 +156,22 @@ fn interp_as(
                 }
             }
             (None, Some(hv)) => {
-                if scq_lv((lo2 + 2.0) / 2.0) == l {
-                    if let Some(&p2) = as_map
+                if scq_lv((lo2 + 2.0) / 2.0) == l
+                    && let Some(&p2) = as_map
                         .get(&px_bits((lo2 + 2.0) / 2.0))
                         .and_then(|r| r.get(&col))
-                    {
-                        return Some((hv + (p2 - hv) * ((px - (lo2 + 1.0) / 2.0) / 0.5)) * px);
-                    }
+                {
+                    return Some((hv + (p2 - hv) * ((px - (lo2 + 1.0) / 2.0) / 0.5)) * px);
                 }
                 return Some(hv * px);
             }
             (Some(lv), None) => {
-                if scq_lv((lo2 - 1.0) / 2.0) == l {
-                    if let Some(&pm) = as_map
+                if scq_lv((lo2 - 1.0) / 2.0) == l
+                    && let Some(&pm) = as_map
                         .get(&px_bits((lo2 - 1.0) / 2.0))
                         .and_then(|r| r.get(&col))
-                    {
-                        return Some((lv + (lv - pm) * ((px - lo2 / 2.0) / 0.5)) * px);
-                    }
+                {
+                    return Some((lv + (lv - pm) * ((px - lo2 / 2.0) / 0.5)) * px);
                 }
                 return Some(lv * px);
             }
@@ -199,10 +193,10 @@ fn x_adv(tbl: &FontTbl, i: usize, px: f64) -> f64 {
     if let Some(&v) = tbl.xp.as_ref().and_then(|m| m.get(&i)) {
         return v * px;
     }
-    if let Some(as_map) = &tbl.as_map {
-        if let Some(v) = interp_as(as_map, 95 + i, px, tbl.scq && scq_l(XP[i] as i32)) {
-            return v;
-        }
+    if let Some(as_map) = &tbl.as_map
+        && let Some(v) = interp_as(as_map, 95 + i, px, tbl.scq && scq_l(XP[i] as i32))
+    {
+        return v;
     }
     if let Some(xk) = &tbl.xk {
         let s = &xk.s;
@@ -231,10 +225,10 @@ fn x_adv(tbl: &FontTbl, i: usize, px: f64) -> f64 {
 }
 
 fn adv(tbl: &FontTbl, c: u32, px: f64) -> f64 {
-    if c > 126 {
-        if let Some(xi) = xp_index(c) {
-            return x_adv(tbl, xi, px);
-        }
+    if c > 126
+        && let Some(xi) = xp_index(c)
+    {
+        return x_adv(tbl, xi, px);
     }
     if is_cjk(c) {
         return px;
@@ -249,10 +243,10 @@ fn adv(tbl: &FontTbl, c: u32, px: f64) -> f64 {
         return get_adv(def_tbl().t)[FALLBACK] * px;
     }
     let i = (c - 32) as usize;
-    if let Some(as_map) = &tbl.as_map {
-        if let Some(v) = interp_as(as_map, i, px, tbl.scq && scq_l(c as i32)) {
-            return v;
-        }
+    if let Some(as_map) = &tbl.as_map
+        && let Some(v) = interp_as(as_map, i, px, tbl.scq && scq_l(c as i32))
+    {
+        return v;
     }
     if let Some(kl) = &tbl.k {
         let s = &kl.s;
@@ -276,20 +270,21 @@ fn adv(tbl: &FontTbl, c: u32, px: f64) -> f64 {
         }
         return v;
     }
-    if let Some(es) = &tbl.es {
-        if es.x.get(i).copied().unwrap_or(false) && px < es.f + es.l.len() as f64 {
-            let t = px - es.f;
-            if t <= 0.0 {
-                return es.l[0];
-            }
-            let lo_f = t.floor();
-            let lo = lo_f as usize;
-            return if lo >= es.l.len() - 1 {
-                es.l[es.l.len() - 1]
-            } else {
-                es.l[lo] + (es.l[lo + 1] - es.l[lo]) * (t - lo_f)
-            };
+    if let Some(es) = &tbl.es
+        && es.x.get(i).copied().unwrap_or(false)
+        && px < es.f + es.l.len() as f64
+    {
+        let t = px - es.f;
+        if t <= 0.0 {
+            return es.l[0];
         }
+        let lo_f = t.floor();
+        let lo = lo_f as usize;
+        return if lo >= es.l.len() - 1 {
+            es.l[es.l.len() - 1]
+        } else {
+            es.l[lo] + (es.l[lo + 1] - es.l[lo]) * (t - lo_f)
+        };
     }
     get_adv(tbl.t)[i] * px
 }
@@ -394,10 +389,10 @@ fn sparse_half_grid(
             return Some(vb / 100.0);
         }
     } else if let Some(va) = a {
-        if let Some(vb2) = b2 {
-            if t > 0.0 {
-                return Some((va + (vb2 - va) * t) / 100.0);
-            }
+        if let Some(vb2) = b2
+            && t > 0.0
+        {
+            return Some((va + (vb2 - va) * t) / 100.0);
         }
         if t > 0.0 {
             return Some(lad(px) + (va / 100.0 - lad(lo / 2.0)) * (1.0 - t));
@@ -454,37 +449,36 @@ fn kern_of(
     };
     match kb_m {
         Some(Krb::Sparse(sm)) => {
-            if px < 81.0 {
-                if let Some(b_map) = sm.get(&key) {
-                    if let Some(res) = sparse_half_grid(b_map, px, sc, lad) {
-                        return res;
-                    }
-                }
+            if px < 81.0
+                && let Some(b_map) = sm.get(&key)
+                && let Some(res) = sparse_half_grid(b_map, px, sc, lad)
+            {
+                return res;
             }
         }
         Some(Krb::Band(bm)) => {
-            if let Some(band) = bm.get(&key) {
-                if px < 6.0 + band.len() as f64 / 2.0 {
-                    if px <= 6.0 {
-                        return band[0] * px / 600.0;
-                    }
-                    let t = (px - 6.0) * 2.0;
-                    let lo_f = t.floor();
-                    let lo = lo_f as usize;
-                    if lo >= band.len() - 1 {
-                        let last_px = 6.0 + (band.len() - 1) as f64 / 2.0;
-                        let kb_v = band[band.len() - 1] / 100.0;
-                        let pn = 6.0 + band.len() as f64 / 2.0;
-                        let kn = match k_opt {
-                            Some(k) if pn < 28.0 => {
-                                (k[2] + (v - k[2]) * (pn - 24.0) / 4.0) * pn / 10000.0
-                            }
-                            _ => v * pn / 10000.0,
-                        };
-                        return kb_v + (kn - kb_v) * (px - last_px);
-                    }
-                    return (band[lo] + (band[lo + 1] - band[lo]) * (t - lo_f)) / 100.0;
+            if let Some(band) = bm.get(&key)
+                && px < 6.0 + band.len() as f64 / 2.0
+            {
+                if px <= 6.0 {
+                    return band[0] * px / 600.0;
                 }
+                let t = (px - 6.0) * 2.0;
+                let lo_f = t.floor();
+                let lo = lo_f as usize;
+                if lo >= band.len() - 1 {
+                    let last_px = 6.0 + (band.len() - 1) as f64 / 2.0;
+                    let kb_v = band[band.len() - 1] / 100.0;
+                    let pn = 6.0 + band.len() as f64 / 2.0;
+                    let kn = match k_opt {
+                        Some(k) if pn < 28.0 => {
+                            (k[2] + (v - k[2]) * (pn - 24.0) / 4.0) * pn / 10000.0
+                        }
+                        _ => v * pn / 10000.0,
+                    };
+                    return kb_v + (kn - kb_v) * (px - last_px);
+                }
+                return (band[lo] + (band[lo + 1] - band[lo]) * (t - lo_f)) / 100.0;
             }
         }
         None => {}
@@ -522,14 +516,12 @@ fn kern_face(
             k[0] * p / 10000.0
         }
     };
-    if px < 100.0 {
-        if let Some(Krb::Sparse(sm)) = kb_m {
-            if let Some(o_map) = sm.get(&key) {
-                if let Some(res) = sparse_half_grid(o_map, px, sc, lad) {
-                    return res;
-                }
-            }
-        }
+    if px < 100.0
+        && let Some(Krb::Sparse(sm)) = kb_m
+        && let Some(o_map) = sm.get(&key)
+        && let Some(res) = sparse_half_grid(o_map, px, sc, lad)
+    {
+        return res;
     }
     lad(px)
 }
@@ -684,28 +676,28 @@ fn sum_width(tbl: &FontTbl, raw_text: &[u16], px: f64) -> f64 {
         let g2 = gaps.as_ref().map(|g| g[vp]).unwrap_or(0);
 
         let mut ct_hit = false;
-        if gaps.is_some() && p1 >= 0 && c_bmp {
-            if let Some(tm_map) = tm.as_deref() {
-                if p2 >= 0
+        if gaps.is_some()
+            && p1 >= 0
+            && c_bmp
+            && let Some(tm_map) = tm.as_deref()
+        {
+            if p2 >= 0
+                && tm_map.contains_key(&(((p2 as u64) << 32) | ((p1 as u64) << 16) | u64::from(c)))
+            {
+                ct_hit = true;
+            } else if g2 != 0 && i + 1 < text.len() {
+                let mut nk = u32::from(text[i + 1]);
+                if (0xD800..=0xDBFF).contains(&nk) && i + 2 < text.len() {
+                    let lo2 = u32::from(text[i + 2]);
+                    if (0xDC00..=0xDFFF).contains(&lo2) {
+                        nk = 0x10000 + ((nk - 0xD800) << 10) + (lo2 - 0xDC00);
+                    }
+                }
+                if nk < 0x10000
                     && tm_map
-                        .contains_key(&(((p2 as u64) << 32) | ((p1 as u64) << 16) | u64::from(c)))
+                        .contains_key(&(((p1 as u64) << 32) | (u64::from(c) << 16) | u64::from(nk)))
                 {
                     ct_hit = true;
-                } else if g2 != 0 && i + 1 < text.len() {
-                    let mut nk = u32::from(text[i + 1]);
-                    if (0xD800..=0xDBFF).contains(&nk) && i + 2 < text.len() {
-                        let lo2 = u32::from(text[i + 2]);
-                        if (0xDC00..=0xDFFF).contains(&lo2) {
-                            nk = 0x10000 + ((nk - 0xD800) << 10) + (lo2 - 0xDC00);
-                        }
-                    }
-                    if nk < 0x10000
-                        && tm_map.contains_key(
-                            &(((p1 as u64) << 32) | (u64::from(c) << 16) | u64::from(nk)),
-                        )
-                    {
-                        ct_hit = true;
-                    }
                 }
             }
         }
@@ -759,19 +751,19 @@ fn sum_width(tbl: &FontTbl, raw_text: &[u16], px: f64) -> f64 {
             } else {
                 tm.as_deref().and_then(|x| x.get(&q).copied())
             };
-            if let Some(sp) = k3s.and_then(|x| x.get(&q)) {
-                if px <= 28.0 {
-                    let fi = px - 5.0;
-                    let ii = fi as i32;
-                    tv = Some(if fi <= 0.0 {
-                        sp[0]
-                    } else if ii >= 23 {
-                        sp[23]
-                    } else {
-                        let u = ii as usize;
-                        sp[u] + (sp[u + 1] - sp[u]) * (fi - ii as f64)
-                    });
-                }
+            if let Some(sp) = k3s.and_then(|x| x.get(&q))
+                && px <= 28.0
+            {
+                let fi = px - 5.0;
+                let ii = fi as i32;
+                tv = Some(if fi <= 0.0 {
+                    sp[0]
+                } else if ii >= 23 {
+                    sp[23]
+                } else {
+                    let u = ii as usize;
+                    sp[u] + (sp[u + 1] - sp[u]) * (fi - ii as f64)
+                });
             }
             if tv.is_some() && text.len() != 3 {
                 let fv = k3g
@@ -785,25 +777,26 @@ fn sum_width(tbl: &FontTbl, raw_text: &[u16], px: f64) -> f64 {
                 tv = None;
             }
             let mut cd = 0.0;
-            if gaps.is_some() && (g1 != 0 || g2 != 0) {
-                if let Some(ct) = ctm.as_deref().and_then(|x| x.get(&q)) {
-                    let leg = |g: u8| -> Option<usize> {
-                        if (g & 1) != 0 {
-                            Some(0)
-                        } else if (g & 4) != 0 {
-                            Some(2)
-                        } else if (g & 2) != 0 {
-                            Some(1)
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(l1) = leg(g1) {
-                        cd += ct[l1];
+            if gaps.is_some()
+                && (g1 != 0 || g2 != 0)
+                && let Some(ct) = ctm.as_deref().and_then(|x| x.get(&q))
+            {
+                let leg = |g: u8| -> Option<usize> {
+                    if (g & 1) != 0 {
+                        Some(0)
+                    } else if (g & 4) != 0 {
+                        Some(2)
+                    } else if (g & 2) != 0 {
+                        Some(1)
+                    } else {
+                        None
                     }
-                    if let Some(l2) = leg(g2) {
-                        cd += ct[3 + l2];
-                    }
+                };
+                if let Some(l1) = leg(g1) {
+                    cd += ct[l1];
+                }
+                if let Some(l2) = leg(g2) {
+                    cd += ct[3 + l2];
                 }
             }
             if let Some(tv_v) = tv {

@@ -5,9 +5,9 @@
 use v8::Local;
 
 use super::anim_interp::{
-    el_nid, flush_ancestors_transitions, flush_pending_transitions, get_actx, get_or_init_set,
-    is_in_flush, list_registered_prop_entries, sample_waapi_prop, sample_waapi_prop_inner,
-    set_in_flush, PRIV_TRANS_BEFORE,
+    PRIV_TRANS_BEFORE, el_nid, flush_ancestors_transitions, flush_pending_transitions, get_actx,
+    get_or_init_set, is_in_flush, list_registered_prop_entries, sample_waapi_prop,
+    sample_waapi_prop_inner, set_in_flush,
 };
 use super::anim_state::{eff_slot_of, is_relevant};
 use crate::webidl::core::v8_util::{priv_get_obj, priv_key, priv_set, set_prop_f64};
@@ -132,7 +132,7 @@ fn cached_doc_reg_snap<'s>(
             .and_then(|v| v.number_value(scope))
             .unwrap_or(-1.0);
         if c_sep == sep && c_jlen == jlen {
-            let gen = arr
+            let reg_gen = arr
                 .get_index(scope, 2)
                 .and_then(|v| v.number_value(scope))
                 .unwrap_or(0.0);
@@ -145,7 +145,7 @@ fn cached_doc_reg_snap<'s>(
             let snap = arr
                 .get_index(scope, 5)
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok());
-            return (gen, has_any, has_inh, snap);
+            return (reg_gen, has_any, has_inh, snap);
         }
         let prev_gen = arr
             .get_index(scope, 2)
@@ -228,7 +228,8 @@ fn seed_ancestors_registered_props(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) {
-    let (gen, has_any, has_inherited, Some(reg_snap)) = cached_doc_reg_snap(scope, global) else {
+    let (reg_gen, has_any, has_inherited, Some(reg_snap)) = cached_doc_reg_snap(scope, global)
+    else {
         return;
     };
     if !has_any {
@@ -239,11 +240,11 @@ fn seed_ancestors_registered_props(
         .get_private(scope, seeded_k)
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0);
-    if el_gen == gen {
+    if el_gen == reg_gen {
         return;
     }
     let now_ep = crate::webidl::core::bootstrap::current_mutation_epoch(scope, global);
-    let gen_v: Local<v8::Value> = v8::Number::new(scope, gen).into();
+    let gen_v: Local<v8::Value> = v8::Number::new(scope, reg_gen).into();
     let max_depth = if has_inherited { 32 } else { 1 };
     let mut cur = Some(el);
     for _ in 0..max_depth {
@@ -252,37 +253,36 @@ fn seed_ancestors_registered_props(
             .get_private(scope, seeded_k)
             .and_then(|v| v.number_value(scope))
             .unwrap_or(0.0);
-        if node_gen == gen {
+        if node_gen == reg_gen {
             break;
         }
         let _ = node.set_private(scope, seeded_k, gen_v);
-        if priv_get_obj(scope, node, PRIV_TRANS_BEFORE).is_none() {
-            if let Some(nid) = el_nid(scope, node) {
-                let connected = crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(nid))
-                    .unwrap_or(false);
-                if connected {
-                    let rec = v8::Object::new(scope);
-                    let vals = v8::Object::new(scope);
-                    set_prop(scope, rec, "vals", vals.into());
-                    set_prop(scope, rec, "baseRegSnap", reg_snap.into());
-                    set_prop_f64(scope, rec, "_epoch", now_ep);
-                    if let Some(overrides) = crate::layout_host::with_layout_host(scope, |h| {
-                        h.dom_custom_props_all_for(nid, "|reg_only")
-                    }) {
-                        for (prop, val) in overrides {
-                            let pk = v8_str(scope, &prop);
-                            let vv = v8_str(scope, &val);
-                            let _ = vals.set(scope, pk.into(), vv.into());
-                        }
+        if priv_get_obj(scope, node, PRIV_TRANS_BEFORE).is_none()
+            && let Some(nid) = el_nid(scope, node)
+        {
+            let connected =
+                crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(nid)).unwrap_or(false);
+            if connected {
+                let rec = v8::Object::new(scope);
+                let vals = v8::Object::new(scope);
+                set_prop(scope, rec, "vals", vals.into());
+                set_prop(scope, rec, "baseRegSnap", reg_snap.into());
+                set_prop_f64(scope, rec, "_epoch", now_ep);
+                if let Some(overrides) = crate::layout_host::with_layout_host(scope, |h| {
+                    h.dom_custom_props_all_for(nid, "|reg_only")
+                }) {
+                    for (prop, val) in overrides {
+                        let pk = v8_str(scope, &prop);
+                        let vv = v8_str(scope, &val);
+                        let _ = vals.set(scope, pk.into(), vv.into());
                     }
-                    priv_set(scope, node, PRIV_TRANS_BEFORE, rec.into());
-                    if let Some(seeded) = get_or_init_set(scope, global, "diting:trans_seeded_els")
-                    {
-                        let _ = seeded.add(scope, node.into());
-                        let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
-                            st.has_waapi_or_reg_props.set(true);
-                        });
-                    }
+                }
+                priv_set(scope, node, PRIV_TRANS_BEFORE, rec.into());
+                if let Some(seeded) = get_or_init_set(scope, global, "diting:trans_seeded_els") {
+                    let _ = seeded.add(scope, node.into());
+                    let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+                        st.has_waapi_or_reg_props.set(true);
+                    });
                 }
             }
         }
@@ -359,22 +359,22 @@ pub(crate) fn sync_live_custom_anim_overrides(
                 st.reg_sheet_has_any.get(),
             )
         })
+        && !was_pushed_r
+        && !has_waapi
     {
-        if !was_pushed_r && !has_waapi {
-            let cur_sep = current_reg_sheet_sig(scope, global);
-            let has_sheet_reg = if checked_ep == cur_sep {
-                sheet_has_any
-            } else {
-                let any = !list_registered_prop_entries(scope, global).is_empty();
-                let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
-                    st.reg_sheet_checked_epoch.set(cur_sep);
-                    st.reg_sheet_has_any.set(any);
-                });
-                any
-            };
-            if !has_sheet_reg {
-                return false;
-            }
+        let cur_sep = current_reg_sheet_sig(scope, global);
+        let has_sheet_reg = if checked_ep == cur_sep {
+            sheet_has_any
+        } else {
+            let any = !list_registered_prop_entries(scope, global).is_empty();
+            let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+                st.reg_sheet_checked_epoch.set(cur_sep);
+                st.reg_sheet_has_any.set(any);
+            });
+            any
+        };
+        if !has_sheet_reg {
+            return false;
         }
     }
     let pushed_k = priv_key(scope, "diting:anim_custom_pushed");
@@ -395,10 +395,10 @@ pub(crate) fn sync_live_custom_anim_overrides(
     if let Some(el) = el_opt {
         seed_ancestors_registered_props(scope, global, el);
         flush_ancestors_transitions(scope, global, el);
-    } else if let Some(seeded) = get_or_init_set(scope, global, "diting:trans_seeded_els") {
-        if seeded.size() > 0 {
-            flush_pending_transitions(scope, global, None);
-        }
+    } else if let Some(seeded) = get_or_init_set(scope, global, "diting:trans_seeded_els")
+        && seeded.size() > 0
+    {
+        flush_pending_transitions(scope, global, None);
     }
     let clear_pushed = |sc: &mut v8::PinScope<'_, '_>| {
         if was_pushed {

@@ -7,7 +7,7 @@
 use super::match_index::LAST_REMAP_FRESH;
 use crate::tree::{Attribute, DomTree, NodeData, NodeId};
 use crate::tree_sink::parse_html;
-use diting_html5ever::{ns, LocalName, Namespace, QualName};
+use diting_html5ever::{LocalName, Namespace, QualName, ns};
 
 /// Selector pool rule lists draw from: keyed, unkeyed, combinators,
 /// structural pseudos, :has, pseudo-element routing, quirks-case twins, a

@@ -8,8 +8,8 @@ use tokio::sync::RwLock;
 
 use url::Url;
 
-use super::metadata::ResourceType;
 use super::Response;
+use super::metadata::ResourceType;
 
 /// CDP Fetch-domain resolution: what a client answers a paused request
 /// with. Produced by the CDP bridge's `Fetch.continueRequest` /

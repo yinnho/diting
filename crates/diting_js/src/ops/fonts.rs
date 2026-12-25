@@ -23,8 +23,8 @@ use diting_dom::DomTree;
 use diting_dom::NodeId;
 #[cfg(feature = "screenshot")]
 use diting_layout::web_fonts::{
-    decode_data_url_font, decode_font_bytes, parse_stretch_range, parse_style_range,
-    parse_unicode_ranges, parse_weight_range, resolve_local_font, WebFontFace, WebFontStyle,
+    WebFontFace, WebFontStyle, decode_data_url_font, decode_font_bytes, parse_stretch_range,
+    parse_style_range, parse_unicode_ranges, parse_weight_range, resolve_local_font,
 };
 #[cfg(feature = "screenshot")]
 use url::Url;
@@ -178,10 +178,10 @@ impl WebFontRegistry {
         } else {
             Arc::new(Vec::new())
         };
-        if self.sheet_rules_cache.len() >= MAX_SHEET_RULES_CACHE {
-            if let Some(oldest) = self.sheet_rules_order.pop_front() {
-                self.sheet_rules_cache.remove(&oldest);
-            }
+        if self.sheet_rules_cache.len() >= MAX_SHEET_RULES_CACHE
+            && let Some(oldest) = self.sheet_rules_order.pop_front()
+        {
+            self.sheet_rules_cache.remove(&oldest);
         }
         self.sheet_rules_order.push_back(key);
         self.sheet_rules_cache.insert(key, Arc::clone(&parsed));
@@ -446,15 +446,15 @@ fn collect_doc_sheets<'a>(
                 _ => {}
             }
         }
-        if let Some(adopted) = ext.get("\u{0}adopted") {
-            if !adopted.is_empty() {
-                out.push((
-                    "adopted".to_string(),
-                    base_str,
-                    Cow::Borrowed(adopted.as_str()),
-                    true,
-                ));
-            }
+        if let Some(adopted) = ext.get("\u{0}adopted")
+            && !adopted.is_empty()
+        {
+            out.push((
+                "adopted".to_string(),
+                base_str,
+                Cow::Borrowed(adopted.as_str()),
+                true,
+            ));
         }
     } else {
         // Pre-order walk of iframe subtree preserving document order.
@@ -1249,10 +1249,11 @@ pub(crate) fn active_faces_for_layout_keyed(
 ) -> Arc<Vec<WebFontFace>> {
     if let Some(hkey) = layout_hint_key {
         let reg = gs.web_fonts.borrow();
-        if let Some((stored_key, stored_gen, faces)) = reg.layout_faces_cache.get(&doc_nid) {
-            if *stored_key == FontCacheKey::LayoutHint(hkey) && *stored_gen == reg.sync_gen {
-                return Arc::clone(faces);
-            }
+        if let Some((stored_key, stored_gen, faces)) = reg.layout_faces_cache.get(&doc_nid)
+            && *stored_key == FontCacheKey::LayoutHint(hkey)
+            && *stored_gen == reg.sync_gen
+        {
+            return Arc::clone(faces);
         }
     }
 
@@ -1275,10 +1276,11 @@ pub(crate) fn active_faces_for_layout_keyed(
         Some(hkey) => FontCacheKey::LayoutHint(hkey),
         None => FontCacheKey::DocSheets(doc_hasher.finish()),
     };
-    if let Some((stored_key, stored_gen, faces)) = reg.layout_faces_cache.get(&doc_nid) {
-        if *stored_key == cache_key && *stored_gen == reg.sync_gen {
-            return Arc::clone(faces);
-        }
+    if let Some((stored_key, stored_gen, faces)) = reg.layout_faces_cache.get(&doc_nid)
+        && *stored_key == cache_key
+        && *stored_gen == reg.sync_gen
+    {
+        return Arc::clone(faces);
     }
 
     let synced_doc = reg.per_doc.get(&doc_nid).cloned().unwrap_or_default();
@@ -1384,9 +1386,9 @@ pub(crate) fn active_faces_for_layout_keyed(
     {
         reg.layout_faces_cache.clear();
     }
-    let gen = reg.sync_gen;
+    let sync_gen = reg.sync_gen;
     reg.layout_faces_cache
-        .insert(doc_nid, (cache_key, gen, Arc::clone(&arc)));
+        .insert(doc_nid, (cache_key, sync_gen, Arc::clone(&arc)));
     arc
 }
 

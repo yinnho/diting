@@ -145,10 +145,10 @@ pub(crate) fn code_language<'a, D: Dom + ?Sized>(
     default: Option<&'a str>,
 ) -> Option<&'a str> {
     for id in dom.children(node) {
-        if dom.node_kind(id) == NodeKind::Element("code") {
-            if let Some(language) = class_language(dom.attribute(id, "class")) {
-                return Some(language);
-            }
+        if dom.node_kind(id) == NodeKind::Element("code")
+            && let Some(language) = class_language(dom.attribute(id, "class"))
+        {
+            return Some(language);
         }
     }
     class_language(dom.attribute(node, "class")).or(default)

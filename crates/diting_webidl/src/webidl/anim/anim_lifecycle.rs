@@ -24,7 +24,7 @@ use crate::webidl::core::v8_util::{
 };
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::{
-    alloc_patch_slot, make_native_fn, read_patch_slot, RawCb,
+    RawCb, alloc_patch_slot, make_native_fn, read_patch_slot,
 };
 use v8::{Local, PropertyAttribute};
 
@@ -729,30 +729,30 @@ fn animation_check_one(
         priv_set(scope, el, PRIV_ANIM_STARTED, u);
         return;
     }
-    if let Some(ref name) = facts.name {
-        if existing.is_none() || existing_name.as_deref() != Some(name.as_str()) {
-            if existing.is_none() {
-                if let Some(p) = prev {
-                    let pname = prop_str_lossy(scope, p, "name");
-                    if pname.as_deref() == Some(name.as_str()) {
-                        let last_ins = priv_get(scope, el, PRIV_ANIM_LAST_INS)
-                            .and_then(|v| v.int32_value(scope))
-                            .unwrap_or(0);
-                        let pgen = prop_i32(scope, p, "gen").unwrap_or(0);
-                        if last_ins <= pgen {
-                            return;
-                        }
-                    }
+    if let Some(ref name) = facts.name
+        && (existing.is_none() || existing_name.as_deref() != Some(name.as_str()))
+    {
+        if existing.is_none()
+            && let Some(p) = prev
+        {
+            let pname = prop_str_lossy(scope, p, "name");
+            if pname.as_deref() == Some(name.as_str()) {
+                let last_ins = priv_get(scope, el, PRIV_ANIM_LAST_INS)
+                    .and_then(|v| v.int32_value(scope))
+                    .unwrap_or(0);
+                let pgen = prop_i32(scope, p, "gen").unwrap_or(0);
+                if last_ins <= pgen {
+                    return;
                 }
             }
-            let rec = v8::Object::new(scope);
-            set_prop_str(scope, rec, "name", name);
-            let cur_gen = st_i32(scope, state, ST_ANIM_INSERT_GEN);
-            set_prop_i32(scope, rec, "gen", cur_gen);
-            set_prop_i32(scope, rec, "epoch", started_epoch);
-            priv_set(scope, el, PRIV_ANIM_STARTED, rec.into());
-            start_animation(scope, global, state, el, name, &facts);
         }
+        let rec = v8::Object::new(scope);
+        set_prop_str(scope, rec, "name", name);
+        let cur_gen = st_i32(scope, state, ST_ANIM_INSERT_GEN);
+        set_prop_i32(scope, rec, "gen", cur_gen);
+        set_prop_i32(scope, rec, "epoch", started_epoch);
+        priv_set(scope, el, PRIV_ANIM_STARTED, rec.into());
+        start_animation(scope, global, state, el, name, &facts);
     }
 }
 
@@ -850,15 +850,13 @@ pub(crate) fn animation_check_in(
         return;
     }
     if !animation_css_gate(scope, global, state) {
-        if let Some(tracked) = st_map(scope, state, ST_ANIM_TRACKED) {
-            if tracked.size() > 0 {
-                if let Some(de) = prop_obj(scope, global, "document")
-                    .and_then(|d| get_prop(scope, d, "documentElement"))
-                    .and_then(as_obj)
-                {
-                    cancel_animations_in_subtree(scope, global, state, de, None);
-                }
-            }
+        if let Some(tracked) = st_map(scope, state, ST_ANIM_TRACKED)
+            && tracked.size() > 0
+            && let Some(de) = prop_obj(scope, global, "document")
+                .and_then(|d| get_prop(scope, d, "documentElement"))
+                .and_then(as_obj)
+        {
+            cancel_animations_in_subtree(scope, global, state, de, None);
         }
         let next_ep = st_i32(scope, state, ST_ANIM_STARTED_EPOCH).wrapping_add(1);
         st_set_i32(scope, state, ST_ANIM_STARTED_EPOCH, next_ep);
@@ -869,17 +867,16 @@ pub(crate) fn animation_check_in(
         if let Some(de) = prop_obj(scope, global, "document")
             .and_then(|d| get_prop(scope, d, "documentElement"))
             .and_then(as_obj)
+            && !root.strict_equals(de.into())
         {
-            if !root.strict_equals(de.into()) {
-                st_set_i32(scope, state, ST_ANIM_SCAN_DEPTH, 1);
-                {
-                    v8::tc_scope!(let tc, scope);
-                    animation_check_in(tc, global, state, de, false);
-                }
-                st_set_i32(scope, state, ST_ANIM_SCAN_DEPTH, 0);
-                drain_deferred_animation_checks(scope, global, state);
-                return;
+            st_set_i32(scope, state, ST_ANIM_SCAN_DEPTH, 1);
+            {
+                v8::tc_scope!(let tc, scope);
+                animation_check_in(tc, global, state, de, false);
             }
+            st_set_i32(scope, state, ST_ANIM_SCAN_DEPTH, 0);
+            drain_deferred_animation_checks(scope, global, state);
+            return;
         }
     }
     st_set_i32(scope, state, ST_ANIM_SCAN_DEPTH, 1);
@@ -895,42 +892,38 @@ pub(crate) fn animation_check_in(
                 .and_then(|v| v.int32_value(tc))
                 .unwrap_or(0)
         };
-        if !solo {
-            if let Some(rnid_i) =
+        if !solo
+            && let Some(rnid_i) =
                 crate::dom_wrapper::dom_node_nid_opt(tc, root).and_then(|v| v.int32_value(tc))
-            {
-                let has_elem_child =
-                    crate::dom_direct::with_dom_tree_ref(tc, |h| h.element_nav(rnid_i, 3))
-                        .unwrap_or(1)
-                        != 0;
-                if has_elem_child {
-                    for sel in ["[class]", "[style]"] {
-                        if let Some(Ok(ids)) = crate::dom_direct::with_dom_tree_ref(tc, |h| {
-                            h.query_selector_all(rnid_i, sel)
-                        }) {
-                            for id in ids {
-                                if wlen >= 128 {
-                                    break;
-                                }
-                                let nv = v8::Integer::new(tc, id);
-                                if let Some(el) =
-                                    crate::webidl::dom::dom_wrap_sel::wrap_el_val_fast(
-                                        tc,
-                                        global,
-                                        nv.into(),
-                                    )
-                                    .map::<Local<v8::Value>, _>(Into::into)
-                                {
-                                    if !el.is_null_or_undefined() {
-                                        walk.set_index(tc, wlen, el);
-                                        wlen += 1;
-                                    }
-                                }
+        {
+            let has_elem_child =
+                crate::dom_direct::with_dom_tree_ref(tc, |h| h.element_nav(rnid_i, 3)).unwrap_or(1)
+                    != 0;
+            if has_elem_child {
+                for sel in ["[class]", "[style]"] {
+                    if let Some(Ok(ids)) = crate::dom_direct::with_dom_tree_ref(tc, |h| {
+                        h.query_selector_all(rnid_i, sel)
+                    }) {
+                        for id in ids {
+                            if wlen >= 128 {
+                                break;
+                            }
+                            let nv = v8::Integer::new(tc, id);
+                            if let Some(el) = crate::webidl::dom::dom_wrap_sel::wrap_el_val_fast(
+                                tc,
+                                global,
+                                nv.into(),
+                            )
+                            .map::<Local<v8::Value>, _>(Into::into)
+                                && !el.is_null_or_undefined()
+                            {
+                                walk.set_index(tc, wlen, el);
+                                wlen += 1;
                             }
                         }
-                        if wlen >= 128 {
-                            break;
-                        }
+                    }
+                    if wlen >= 128 {
+                        break;
                     }
                 }
             }

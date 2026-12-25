@@ -5,9 +5,9 @@ use super::cors::{
     is_cors_safelisted_request_header, parse_cors_header_list, preflight_allows_header,
     preflight_allows_method,
 };
-use super::crypto_secret::{pbkdf2_derive, PBKDF2_MAX_ITERATIONS, PBKDF2_MAX_OUTPUT_BYTES};
+use super::crypto_secret::{PBKDF2_MAX_ITERATIONS, PBKDF2_MAX_OUTPUT_BYTES, pbkdf2_derive};
 use super::image_info::image_header_dimensions;
-use super::{validate_fetch_url, FetchCredentials};
+use super::{FetchCredentials, validate_fetch_url};
 use diting_webidl::media_probe::probe_media_header as video_header_meta;
 
 /// Header-only dimension parsing for the four formats op_image_info
@@ -445,7 +445,7 @@ fn on_demand_burst_borrowed_layout_resolves_fresh_after_cooldown_expires() {
             .as_ref()
             .unwrap()
             .1
-             .0
+            .0
             .contains_key(&extra),
         "borrowed run predates the appended child"
     );
@@ -466,7 +466,7 @@ fn on_demand_burst_borrowed_layout_resolves_fresh_after_cooldown_expires() {
             .as_ref()
             .unwrap()
             .1
-             .0
+            .0
             .contains_key(&extra),
         "fresh post-cooldown solve must include the appended child"
     );
@@ -632,17 +632,22 @@ fn storage_file_is_none_under_ephemeral() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
 
-    std::env::remove_var("DITING_EPHEMERAL");
+    // SAFETY: serialized test-only process env mutation.
+
+    unsafe { std::env::remove_var("DITING_EPHEMERAL") };
     assert!(super::storage_file("https://example.com").is_some());
 
-    std::env::set_var("DITING_EPHEMERAL", "1");
+    // SAFETY: serialized test-only process env mutation.
+
+    unsafe { std::env::set_var("DITING_EPHEMERAL", "1") };
     assert_eq!(super::storage_file("https://example.com"), None);
     assert_eq!(
         super::storage_file("https://login.taobao.com"),
         None,
         "the gate must sit above every origin"
     );
-    std::env::remove_var("DITING_EPHEMERAL");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_EPHEMERAL") };
 }
 
 // obscura "enforce CORS preflight permissions" (04f0475) same-hole port:
@@ -792,7 +797,8 @@ fn fetch_scheme_gate_rejects_file_up_front() {
 fn fetch_gate_shares_navigation_deny_set() {
     let _lock = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
     let prev = std::env::var("DITING_ALLOW_PRIVATE_NETWORK").ok();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     for bad in [
         "http://198.18.0.1/",         // benchmarking range
@@ -809,7 +815,8 @@ fn fetch_gate_shares_navigation_deny_set() {
     assert!(validate_fetch_url(&url::Url::parse("http://example.com/x").unwrap()).is_ok());
 
     if let Some(v) = prev {
-        std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", v);
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", v) };
     }
 }
 
@@ -1169,7 +1176,7 @@ fn round52_ext_sheet_put_caps_and_hit_test_rejects_nan() {
 #[test]
 fn round53_xfo_fail_closed_csp_cap_and_sw_origin_gate() {
     use super::nav::sw_origin_matches_doc;
-    use crate::security::{check_x_frame_options, CspPolicyList};
+    use crate::security::{CspPolicyList, check_x_frame_options};
 
     // Unparseable frame URL with DENY / SAMEORIGIN must fail closed.
     assert!(!check_x_frame_options("DENY", None, &[]));
@@ -1211,7 +1218,7 @@ fn round53_xfo_fail_closed_csp_cap_and_sw_origin_gate() {
 
 #[test]
 fn phase3_cors_preflight_cache_and_safelist_rules() {
-    use super::cors::{cors_unsafe_request_header_names, CorsPreflightCache};
+    use super::cors::{CorsPreflightCache, cors_unsafe_request_header_names};
     use diting_net::wire::Method;
     use std::collections::HashMap;
 

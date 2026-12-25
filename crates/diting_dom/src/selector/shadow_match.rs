@@ -9,7 +9,7 @@ use diting_selectors::matching::{
 use diting_selectors::parser::SelectorList;
 
 use super::bloom::AncestorBloom;
-use super::match_index::{matched_selector_specificity, RuleIndex, RuleMatchSets};
+use super::match_index::{RuleIndex, RuleMatchSets, matched_selector_specificity};
 use super::rule_compile::selector_has_slotted;
 use super::{DitingSelector, DomElement};
 use crate::tree::{DomTree, NodeId};
@@ -149,12 +149,11 @@ impl DomTree {
                 ctx.with_shadow_host(Some(host_el), |ctx| {
                     for &ri in &candidates {
                         let rh = &index.rule_hashes[ri];
-                        if let Some(list) = index.rules[ri].plain.as_ref() {
-                            if let Some(spec) =
+                        if let Some(list) = index.rules[ri].plain.as_ref()
+                            && let Some(spec) =
                                 matched_selector_specificity(list, &rh.plain, element, ctx, false)
-                            {
-                                record_hit(hits.entry(ri).or_default(), desc_id.index(), spec);
-                            }
+                        {
+                            record_hit(hits.entry(ri).or_default(), desc_id.index(), spec);
                         }
                         if let Some(routing) = index.rules[ri].routing.as_ref() {
                             let slots = [
@@ -162,16 +161,16 @@ impl DomTree {
                                 (routing.after.as_ref(), rh.after.as_slice()),
                             ];
                             for (slot, (list, hashes)) in slots.into_iter().enumerate() {
-                                if let Some(list) = list {
-                                    if let Some(spec) = matched_selector_specificity(
+                                if let Some(list) = list
+                                    && let Some(spec) = matched_selector_specificity(
                                         list, hashes, element, ctx, false,
-                                    ) {
-                                        record_hit(
-                                            &mut pseudo_hits.entry(ri).or_default()[slot],
-                                            desc_id.index(),
-                                            spec,
-                                        );
-                                    }
+                                    )
+                                {
+                                    record_hit(
+                                        &mut pseudo_hits.entry(ri).or_default()[slot],
+                                        desc_id.index(),
+                                        spec,
+                                    );
                                 }
                             }
                         }
@@ -251,25 +250,24 @@ fn probe_shadow_rules(
 ) {
     for &ri in rule_indices {
         let rule = &index.rules[ri];
-        if let Some(list) = rule.plain.as_ref() {
-            if let Some(spec) = matched_shadow_specificity(list, element, ctx, slotted_only) {
-                record_hit(hits.entry(ri).or_default(), node_id.index(), spec);
-            }
+        if let Some(list) = rule.plain.as_ref()
+            && let Some(spec) = matched_shadow_specificity(list, element, ctx, slotted_only)
+        {
+            record_hit(hits.entry(ri).or_default(), node_id.index(), spec);
         }
         if let Some(routing) = rule.routing.as_ref() {
             for (slot, list_opt) in [routing.before.as_ref(), routing.after.as_ref()]
                 .into_iter()
                 .enumerate()
             {
-                if let Some(list) = list_opt {
-                    if let Some(spec) = matched_shadow_specificity(list, element, ctx, slotted_only)
-                    {
-                        record_hit(
-                            &mut pseudo_hits.entry(ri).or_default()[slot],
-                            node_id.index(),
-                            spec,
-                        );
-                    }
+                if let Some(list) = list_opt
+                    && let Some(spec) = matched_shadow_specificity(list, element, ctx, slotted_only)
+                {
+                    record_hit(
+                        &mut pseudo_hits.entry(ri).or_default()[slot],
+                        node_id.index(),
+                        spec,
+                    );
                 }
             }
         }
@@ -305,7 +303,7 @@ fn matched_shadow_specificity(
 
 #[cfg(test)]
 mod tests {
-    use crate::{parse_html, ShadowRootMode};
+    use crate::{ShadowRootMode, parse_html};
 
     #[test]
     fn round32_outer_document_incremental_matches_full_and_shadow_filters_host_slotted() {

@@ -6,11 +6,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use url::Url;
 
+use super::super::Page;
 use super::super::load::subresource_allowed;
 use super::super::scripts_security::{
-    normalize_newlines, open_tag_has_duplicate_or_unsafe_attr, scan_raw_html_tags, PrefetchedModule,
+    PrefetchedModule, normalize_newlines, open_tag_has_duplicate_or_unsafe_attr, scan_raw_html_tags,
 };
-use super::super::Page;
 
 /// Module evaluation budget (ms): the timeout driving a module's load + eval
 /// to completion during the script phase. Default 10s;
@@ -594,9 +594,9 @@ impl Page {
                     let rt = diting_net::ResourceType::for_script(true, crossorigin.as_deref());
                     let mut fetched_deps = Vec::new();
                     for dep_url in inline_deps {
-                        if let Ok(spec) = Url::parse(&dep_url) {
-                            if let Ok(resp) = transport.fetch(&spec, rt, referrer.as_deref(), false).await {
-                                if (200..=299).contains(&resp.status) {
+                        if let Ok(spec) = Url::parse(&dep_url)
+                            && let Ok(resp) = transport.fetch(&spec, rt, referrer.as_deref(), false).await
+                                && (200..=299).contains(&resp.status) {
                                     fetched_deps.push((
                                         dep_url,
                                         resp.url.to_string(),
@@ -604,8 +604,6 @@ impl Page {
                                         decode_utf8_bom_only(&resp.body),
                                     ));
                                 }
-                            }
-                        }
                     }
                     (idx, fetched_deps, None)
                 }

@@ -1,7 +1,7 @@
 //! Native WebIDL `AnimationTimeline`, `DocumentTimeline`, `AnimationEffect`,
 //! `KeyframeEffect`, and `AnimationPlaybackEvent` (Phase C3c-3).
 
-use super::anim_math::{compute_timing_js, dbl, kf_out, parse_keyframes, parse_timing, Timing};
+use super::anim_math::{Timing, compute_timing_js, dbl, kf_out, parse_keyframes, parse_timing};
 use super::anim_state::{anim_changed, anim_current_time};
 use crate::webidl::core::convert::{dom_string, fail, illegal_invocation, new_dom_exception};
 use crate::webidl::core::v8_helpers::{rv_opt, set_istr};
@@ -54,11 +54,7 @@ pub(crate) fn pnow(scope: &mut v8::PinScope<'_, '_>) -> f64 {
     let n = call_method(scope, perf, "now", &[])
         .and_then(|v| v.number_value(scope))
         .unwrap_or(0.0);
-    if n > 0.0 {
-        n
-    } else {
-        0.0
-    }
+    if n > 0.0 { n } else { 0.0 }
 }
 
 pub(crate) fn document_timeline<'s>(
@@ -133,16 +129,15 @@ fn clone_keyframes_js<'s>(
             }
         }
         let pcopy = v8::Object::new(scope);
-        if let Some(props) = item.get(scope, pk.into()).and_then(as_obj) {
-            if let Some(keys) =
+        if let Some(props) = item.get(scope, pk.into()).and_then(as_obj)
+            && let Some(keys) =
                 props.get_own_property_names(scope, v8::GetPropertyNamesArgs::default())
-            {
-                for j in 0..keys.length() {
-                    if let Some(kv) = keys.get_index(scope, j) {
-                        if let Some(vv) = props.get(scope, kv) {
-                            pcopy.set(scope, kv, vv);
-                        }
-                    }
+        {
+            for j in 0..keys.length() {
+                if let Some(kv) = keys.get_index(scope, j)
+                    && let Some(vv) = props.get(scope, kv)
+                {
+                    pcopy.set(scope, kv, vv);
                 }
             }
         }
@@ -174,10 +169,10 @@ fn get_eff_slot<'s>(
     _actx: Local<'_, v8::Array>,
     this: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Object>> {
-    if this.is_object() {
-        if let Some(o) = priv_get_val_obj(scope, this, PRIV_ANIM_EFF) {
-            return Some(o);
-        }
+    if this.is_object()
+        && let Some(o) = priv_get_val_obj(scope, this, PRIV_ANIM_EFF)
+    {
+        return Some(o);
     }
     illegal_invocation(scope);
     None
@@ -344,8 +339,8 @@ webidl_cb!(fn cb_ke_ctor(scope, args, mut rv) -> Option<()> {
     let actx = super::anim_api::get_actx(scope)?;
     let target = args.get(0);
     // Copy constructor: new KeyframeEffect(existingEffect)
-    if args.length() == 1 && target.is_object() {
-        if let Some(src) = priv_get_val_obj(scope, target, PRIV_ANIM_EFF) {
+    if args.length() == 1 && target.is_object()
+        && let Some(src) = priv_get_val_obj(scope, target, PRIV_ANIM_EFF) {
             let tgk = istr(scope, b"target");
             let kfk = istr(scope, b"keyframes");
             let tmk = istr(scope, b"timing");
@@ -396,7 +391,6 @@ webidl_cb!(fn cb_ke_ctor(scope, args, mut rv) -> Option<()> {
             }
             return None;
         }
-    }
 
     let global = scope.get_current_context().global(scope);
     if !target.is_null() && !is_instance_of_global(scope, global, target, "Element") {
@@ -840,10 +834,9 @@ pub(crate) fn install_anim_support<'s>(
         .and_then(as_obj)
         .and_then(|c| c.get(scope, pk.into()))
         .and_then(as_obj)
+        && let Some(g) = make_native_fn(scope, cb_doc_timeline_get, "get timeline", 0, None)
     {
-        if let Some(g) = make_native_fn(scope, cb_doc_timeline_get, "get timeline", 0, None) {
-            let tk: Local<Name> = istr(scope, b"timeline").into();
-            define_accessor(scope, &h, dp, tk, Some(g), None, true, true);
-        }
+        let tk: Local<Name> = istr(scope, b"timeline").into();
+        define_accessor(scope, &h, dp, tk, Some(g), None, true, true);
     }
 }

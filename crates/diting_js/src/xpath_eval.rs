@@ -6,7 +6,7 @@
 
 use diting_dom::{DomTree, NodeData, NodeId};
 use diting_xpath::{
-    evaluate_parsed_snapshot_xpath, parse, SnapshotBuilder, SnapshotNodeId, SnapshotValue,
+    SnapshotBuilder, SnapshotNodeId, SnapshotValue, evaluate_parsed_snapshot_xpath, parse,
 };
 
 /// A snapshot node that maps back to the live tree — elements/text/etc. by
@@ -43,11 +43,10 @@ fn qual_parts(name: &diting_html5ever::QualName) -> (String, Option<String>, Opt
         && ns
             .as_deref()
             .is_some_and(|u| u != "http://www.w3.org/1999/xhtml")
+        && let Some((p, l)) = local.split_once(':')
     {
-        if let Some((p, l)) = local.split_once(':') {
-            prefix = Some(p.to_string());
-            local = l.to_string();
-        }
+        prefix = Some(p.to_string());
+        local = l.to_string();
     }
     (local, prefix, ns)
 }
@@ -279,7 +278,7 @@ pub fn evaluate(tree: &DomTree, expr_src: &str, context: NodeId) -> Result<EvalO
 mod tests {
     use super::*;
     use diting_dom::NodeData;
-    use diting_html5ever::{ns, LocalName, Namespace, QualName};
+    use diting_html5ever::{LocalName, Namespace, QualName, ns};
 
     fn el(tree: &DomTree, local: &str) -> NodeId {
         tree.new_node(NodeData::Element {

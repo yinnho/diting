@@ -6,9 +6,9 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
 
+use crate::AppError;
 use crate::robots;
 use crate::server;
-use crate::AppError;
 
 /// /screenshot request: render a page's JS-rendered DOM to a PNG.
 #[cfg(feature = "screenshot")]

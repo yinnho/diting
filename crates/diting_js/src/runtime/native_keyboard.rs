@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use v8::Local;
 
+use super::JsRuntime;
 use super::native_interact::{dispatch_native_event, mark_trusted};
 use super::native_keyboard_edit::{
     dispatch_synthetic_activation_click, handle_contenteditable_delete, is_enter_activatable,
@@ -23,7 +24,6 @@ use super::native_mouse::{get_input_natives, get_native_ctor};
 use super::subresource_boot::{
     call_method, el_get_attr, get_bool, get_fn, get_obj, get_prop, get_str_opt, s_val, set_prop,
 };
-use super::JsRuntime;
 
 /// Map a canonical or shorthand DOM key name to its `(KeyboardEvent.code, keyCode)` pair.
 pub fn dom_key_code(key: &str) -> (String, u32) {
@@ -104,43 +104,39 @@ pub(super) fn resolve_active<'s>(
 
     if let Some(tracked) = diting_webidl::global_priv_get(scope, global, b"diting#g:tiFocused")
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        && get_bool(scope, tracked, "isConnected")
+        && let Some(od) = get_obj(scope, tracked, "ownerDocument")
+        && !od.same_value(main_doc.into())
     {
-        if get_bool(scope, tracked, "isConnected") {
-            if let Some(od) = get_obj(scope, tracked, "ownerDocument") {
-                if !od.same_value(main_doc.into()) {
-                    let sel = s_val(scope, "iframe");
-                    if let Some(iframes) =
-                        call_method(scope, main_doc, "querySelectorAll", &[sel.into()])
-                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                    {
-                        let len = get_prop(scope, iframes, "length")
-                            .and_then(|v| v.uint32_value(scope))
-                            .unwrap_or(0);
-                        for i in 0..len {
-                            let Some(ifr) = iframes
-                                .get_index(scope, i)
-                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                            else {
-                                continue;
-                            };
-                            let idoc = get_obj(scope, ifr, "contentDocument")
-                                .or_else(|| diting_webidl::get_iframe_doc(scope, ifr));
-                            if let Some(idoc) = idoc {
-                                if idoc.same_value(od.into()) {
-                                    let iwin = get_obj(scope, idoc, "defaultView")
-                                        .or_else(|| get_obj(scope, ifr, "contentWindow"))
-                                        .or_else(|| diting_webidl::get_iframe_win(scope, ifr))
-                                        .unwrap_or(global);
-                                    return Some(ActiveCtx {
-                                        el: Some(tracked),
-                                        doc: idoc,
-                                        win: iwin,
-                                        frame: Some(ifr),
-                                    });
-                                }
-                            }
-                        }
-                    }
+        let sel = s_val(scope, "iframe");
+        if let Some(iframes) = call_method(scope, main_doc, "querySelectorAll", &[sel.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let len = get_prop(scope, iframes, "length")
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0);
+            for i in 0..len {
+                let Some(ifr) = iframes
+                    .get_index(scope, i)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                else {
+                    continue;
+                };
+                let idoc = get_obj(scope, ifr, "contentDocument")
+                    .or_else(|| diting_webidl::get_iframe_doc(scope, ifr));
+                if let Some(idoc) = idoc
+                    && idoc.same_value(od.into())
+                {
+                    let iwin = get_obj(scope, idoc, "defaultView")
+                        .or_else(|| get_obj(scope, ifr, "contentWindow"))
+                        .or_else(|| diting_webidl::get_iframe_win(scope, ifr))
+                        .unwrap_or(global);
+                    return Some(ActiveCtx {
+                        el: Some(tracked),
+                        doc: idoc,
+                        win: iwin,
+                        frame: Some(ifr),
+                    });
                 }
             }
         }
@@ -221,10 +217,10 @@ fn get_ctor_in_realm<'s>(
     global: Local<'_, v8::Object>,
     name: &str,
 ) -> Option<Local<'s, v8::Function>> {
-    if !win.same_value(global.into()) {
-        if let Some(c) = get_native_ctor(scope, win, name) {
-            return Some(c);
-        }
+    if !win.same_value(global.into())
+        && let Some(c) = get_native_ctor(scope, win, name)
+    {
+        return Some(c);
     }
     get_native_ctor(scope, global, name)
 }
@@ -239,10 +235,9 @@ pub(super) fn dispatch_native(
     let ev = mark_trusted(scope, global, ev);
     if let Some(w) =
         get_obj(scope, target, "ownerDocument").and_then(|d| get_obj(scope, d, "defaultView"))
+        && !w.same_value(global.into())
     {
-        if !w.same_value(global.into()) {
-            let _ = mark_trusted(scope, w, ev);
-        }
+        let _ = mark_trusted(scope, w, ev);
     }
     dispatch_native_event(scope, global, target, ev)
 }
@@ -412,10 +407,10 @@ fn still_live(
     if !get_obj(scope, el, "ownerDocument").is_some_and(|d| d.same_value(orig_doc.into())) {
         return false;
     }
-    if let Some(f) = frame {
-        if !get_bool(scope, f, "isConnected") {
-            return false;
-        }
+    if let Some(f) = frame
+        && !get_bool(scope, f, "isConnected")
+    {
+        return false;
     }
     if is_text_control(scope, el) {
         !get_bool(scope, el, "disabled") && !get_bool(scope, el, "readOnly")
@@ -560,18 +555,17 @@ fn run_text_insert(
             enter_type,
             None,
             true,
-        ) {
-            if !dispatch_native(scope, global, el, bi) {
-                return;
-            }
+        ) && !dispatch_native(scope, global, el, bi)
+        {
+            return;
         }
         if !still_live(scope, el, ctx.doc, ctx.frame) {
             return;
         }
-        if let Some(ti) = make_text_event(scope, global, ctx.win, "\n") {
-            if !dispatch_native(scope, global, el, ti) {
-                return;
-            }
+        if let Some(ti) = make_text_event(scope, global, ctx.win, "\n")
+            && !dispatch_native(scope, global, el, ti)
+        {
+            return;
         }
         if !still_live(scope, el, ctx.doc, ctx.frame) {
             return;
@@ -653,24 +647,22 @@ fn run_text_insert(
         "insertText",
         Some(&text),
         true,
-    ) {
-        if !dispatch_native(scope, global, el, bi) {
-            return;
-        }
+    ) && !dispatch_native(scope, global, el, bi)
+    {
+        return;
     }
-    if from_insert_text {
-        if let Some(post_bi) = resolve_active(scope, global) {
-            if let Some(pel) = post_bi.el {
-                if !pel.same_value(el.into()) && is_editable_target(scope, pel) {
-                    el = pel;
-                    ctx.doc = post_bi.doc;
-                    ctx.win = post_bi.win;
-                    ctx.frame = post_bi.frame;
-                    is_ctrl = is_text_control(scope, el);
-                    was_readonly = is_ctrl && get_bool(scope, el, "readOnly");
-                }
-            }
-        }
+    if from_insert_text
+        && let Some(post_bi) = resolve_active(scope, global)
+        && let Some(pel) = post_bi.el
+        && !pel.same_value(el.into())
+        && is_editable_target(scope, pel)
+    {
+        el = pel;
+        ctx.doc = post_bi.doc;
+        ctx.win = post_bi.win;
+        ctx.frame = post_bi.frame;
+        is_ctrl = is_text_control(scope, el);
+        was_readonly = is_ctrl && get_bool(scope, el, "readOnly");
     }
     if !was_readonly && !still_live(scope, el, ctx.doc, ctx.frame) {
         return;
@@ -695,10 +687,10 @@ fn run_text_insert(
     } else {
         (0, 0)
     };
-    if let Some(ti) = make_text_event(scope, global, ctx.win, &text) {
-        if !dispatch_native(scope, global, el, ti) {
-            return;
-        }
+    if let Some(ti) = make_text_event(scope, global, ctx.win, &text)
+        && !dispatch_native(scope, global, el, ti)
+    {
+        return;
     }
     if was_readonly {
         return;
@@ -708,17 +700,16 @@ fn run_text_insert(
     let mut edit_doc = ctx.doc;
     let mut edit_win = ctx.win;
     let mut edit_frame = ctx.frame;
-    if !is_ctrl {
-        if let Some(post_ti) = resolve_active(scope, global) {
-            if let Some(pel) = post_ti.el {
-                if !pel.same_value(el.into()) && is_editable_target(scope, pel) {
-                    edit_el = pel;
-                    edit_doc = post_ti.doc;
-                    edit_win = post_ti.win;
-                    edit_frame = post_ti.frame;
-                }
-            }
-        }
+    if !is_ctrl
+        && let Some(post_ti) = resolve_active(scope, global)
+        && let Some(pel) = post_ti.el
+        && !pel.same_value(el.into())
+        && is_editable_target(scope, pel)
+    {
+        edit_el = pel;
+        edit_doc = post_ti.doc;
+        edit_win = post_ti.win;
+        edit_frame = post_ti.frame;
     }
     if !still_live(scope, edit_el, edit_doc, edit_frame) {
         return;
@@ -1036,10 +1027,9 @@ fn do_delete(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>, fo
         input_type,
         None,
         true,
-    ) {
-        if !dispatch_native(scope, global, el, bi) {
-            return;
-        }
+    ) && !dispatch_native(scope, global, el, bi)
+    {
+        return;
     }
     let next = splice_utf16(&cur, s, e, &[]);
     set_control_val_native(scope, global, el, &next);

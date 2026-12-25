@@ -5,11 +5,11 @@
 
 use diting_css::{TextAlign, TextDecorations, TextShadow, WhiteSpace};
 
+use crate::Rect;
 use crate::image::DecodedImage;
 use crate::svg;
 use crate::text;
 use crate::text_src;
-use crate::Rect;
 
 /// How a form control lays its text run out inside the replaced box (form
 /// paint polish batch): Chrome's control padding plus vertical centering

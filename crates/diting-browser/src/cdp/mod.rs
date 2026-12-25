@@ -79,17 +79,17 @@ mod workers;
 
 use std::sync::atomic::AtomicU64;
 
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::Path;
 use axum::extract::State;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use crate::session::{send_command, CallOnRequest, SessionCommand};
+use crate::session::{CallOnRequest, SessionCommand, send_command};
 
 use params::boolean;
 
@@ -696,7 +696,7 @@ async fn page_method(
                 Some(other) => {
                     return Err(params::invalid(&format!(
                         "Invalid includeWhitespace value: {other}"
-                    )))
+                    )));
                 }
             };
             if let Some(slot) = hub.lock().await.sessions.get_mut(session) {
@@ -1303,28 +1303,27 @@ fn deliver(
     method: &str,
     params: Value,
 ) {
-    if let Some(sid) = to.1.as_deref() {
-        if let Some(slot) = hub.sessions.get(sid) {
-            if !slot.flat {
-                let inner = event(None, method, params);
-                let parent = hub.parent_level(slot);
-                let wrapped = event(
-                    parent.1.as_deref(),
-                    "Target.receivedMessageFromTarget",
-                    json!({
-                        "sessionId": slot.id,
-                        "message": inner,
-                        "targetId": slot.attached.id(),
-                    }),
-                );
-                if parent.0 == local {
-                    out.frames.push(wrapped);
-                } else if let Some(c) = hub.clients.get(&parent.0) {
-                    out.spill.push((c.outbox.clone(), wrapped));
-                }
-                return;
-            }
+    if let Some(sid) = to.1.as_deref()
+        && let Some(slot) = hub.sessions.get(sid)
+        && !slot.flat
+    {
+        let inner = event(None, method, params);
+        let parent = hub.parent_level(slot);
+        let wrapped = event(
+            parent.1.as_deref(),
+            "Target.receivedMessageFromTarget",
+            json!({
+                "sessionId": slot.id,
+                "message": inner,
+                "targetId": slot.attached.id(),
+            }),
+        );
+        if parent.0 == local {
+            out.frames.push(wrapped);
+        } else if let Some(c) = hub.clients.get(&parent.0) {
+            out.spill.push((c.outbox.clone(), wrapped));
         }
+        return;
     }
     let frame = event(to.1.as_deref(), method, params);
     if to.0 == local {

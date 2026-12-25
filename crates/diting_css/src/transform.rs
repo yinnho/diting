@@ -4,8 +4,8 @@
 //! length arithmetic a function list composes with.
 
 use crate::calc::eval_math_call;
-use crate::geom::{parse_css_length, resolve_len, FontCtx, Length, Transform2D};
-use crate::len_parse::{split_sides, CssF32};
+use crate::geom::{FontCtx, Length, Transform2D, parse_css_length, resolve_len};
+use crate::len_parse::{CssF32, split_sides};
 use crate::transition::{add_len, mul_len, parse_angle_deg};
 
 /// Parse `transform-origin`. Keywords become percentages (left/top 0%,

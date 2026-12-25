@@ -108,7 +108,8 @@ mod tests {
         use crate::client::validate_url;
         // The switch is process-wide: hold it off for the assertions.
         let _guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-        std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+        // SAFETY: serialized test-only process env mutation.
+        unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
         // Loopback is refused by the private-network policy; port 9 by the
         // browser's list. The operator still reads the opt-in hint, and the
         // kind says what a browser would have said.

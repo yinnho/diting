@@ -10,8 +10,8 @@
 use v8::{self, Local, PropertyAttribute};
 
 use super::iframe_context::{
-    call_decl_in_target_context, ctx_id_of_win, ensure_iframe_ctx_reg, iframe_ctx_reg,
-    run_script_in_target_context, PRIV_IFRAME_CHILD_TOP_GLOBAL,
+    PRIV_IFRAME_CHILD_TOP_GLOBAL, call_decl_in_target_context, ctx_id_of_win,
+    ensure_iframe_ctx_reg, iframe_ctx_reg, run_script_in_target_context,
 };
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{as_obj, priv_get, priv_set, prop_obj, webidl_cb};
@@ -60,14 +60,12 @@ fn ensure_isolated_world_context<'s>(
         // `Object.prototype` so `window instanceof Object`, `String(window)`,
         // `window.toString()`, and `window.hasOwnProperty` work without ever
         // exposing main-world `Object.prototype` mutations.
-        if let Some(obj_ctor) = prop_obj(cscope, iso_proxy, "Object") {
-            if let Some(iso_obj_proto) = prop_obj(cscope, obj_ctor, "prototype") {
-                if let Ok(proxy) = Local::<v8::Proxy>::try_from(proto_proxy) {
-                    if let Some(target_obj) = as_obj(proxy.get_target(cscope)) {
-                        let _ = target_obj.set_prototype(cscope, iso_obj_proto.into());
-                    }
-                }
-            }
+        if let Some(obj_ctor) = prop_obj(cscope, iso_proxy, "Object")
+            && let Some(iso_obj_proto) = prop_obj(cscope, obj_ctor, "prototype")
+            && let Ok(proxy) = Local::<v8::Proxy>::try_from(proto_proxy)
+            && let Some(target_obj) = as_obj(proxy.get_target(cscope))
+        {
+            let _ = target_obj.set_prototype(cscope, iso_obj_proto.into());
         }
         let _ = iso_proxy.set_prototype(cscope, proto_proxy.into());
         let iso_flag = v8::Boolean::new(cscope, true);

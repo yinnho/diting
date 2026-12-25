@@ -36,16 +36,16 @@ pub mod convert {
 
 // Public types needed by generated `webapi/*_gen.rs` tables and `diting_js`
 pub use canvas::canvas2d_text::{
-    register_font_metrics_host, FontMeasureOut, FontMeasureReq, FontMetricsHost,
+    FontMeasureOut, FontMeasureReq, FontMetricsHost, register_font_metrics_host,
 };
 pub use core::desc::{
-    attr_flags, CtorFn, CtorKind, GetterFn, IfaceDesc, IfaceFlags, MemberDesc, MemberHandler,
-    MemberKey, MethodFn, SetterFn, SlotDefault, SlotDesc, SlotVal, StubReturn, WebIdlRegistry,
-    WellKnownSymbol, WindowEntry,
+    CtorFn, CtorKind, GetterFn, IfaceDesc, IfaceFlags, MemberDesc, MemberHandler, MemberKey,
+    MethodFn, SetterFn, SlotDefault, SlotDesc, SlotVal, StubReturn, WebIdlRegistry,
+    WellKnownSymbol, WindowEntry, attr_flags,
 };
 pub use core::dispatch::{external_refs, is_brand, is_iface_instance, read_handle, write_handle};
 pub use core::install::{install_all, install_segment, patch_missing_segment};
-pub use core::registry::{register_segment, SEG_BUILTIN, SEG_EMBEDDER};
+pub use core::registry::{SEG_BUILTIN, SEG_EMBEDDER, register_segment};
 pub use cssom::computed_style::cs_cache_has_elem_nid;
 pub use cssom::css_rules_parse::split_css_decls;
 pub use cssom::cssom_sheets::clear_cascade_cache;
@@ -81,10 +81,10 @@ pub use worker::worker_csp::clear_inherited_local_worker_csp;
 pub mod worker_runtime {
     pub use super::worker::worker_isolate_shared::dispatch_shared_worker_connect_port;
     pub use super::worker::worker_threaded::{
-        close_dedicated_worker_scope_ports_and_children, dispatch_dedicated_worker_inbound_message,
-        dress_dedicated_worker_global_scope, eval_dedicated_classic_top_level,
-        flush_worker_csp_violations, poll_realm_worker_bridges, report_dedicated_worker_exception,
-        start_dedicated_worker_cdp_eval, SyncImportFetcher, WorkerGlobalInit,
+        SyncImportFetcher, WorkerGlobalInit, close_dedicated_worker_scope_ports_and_children,
+        dispatch_dedicated_worker_inbound_message, dress_dedicated_worker_global_scope,
+        eval_dedicated_classic_top_level, flush_worker_csp_violations, poll_realm_worker_bridges,
+        report_dedicated_worker_exception, start_dedicated_worker_cdp_eval,
     };
 }
 

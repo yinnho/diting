@@ -7,8 +7,8 @@
 
 use diting_css::{Color, UsedScrollbar};
 
-use crate::paint_items::PaintItem;
 use crate::Rect;
+use crate::paint_items::PaintItem;
 
 /// Chromium's default (non-`scrollbar-color`) classic look.
 const DEFAULT_TRACK: [u8; 4] = [252, 252, 252, 255];

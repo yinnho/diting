@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use diting_css::{ComputedStyle, Display as CssDisplay, WhiteSpace};
 use diting_dom::tree::{DomTree, NodeId};
 use diting_taffy::prelude::{
-    auto, percent, AlignItems, Dimension, Display, FlexDirection, FlexWrap, JustifyContent,
-    LengthPercentageAuto, Size, Style,
+    AlignItems, Dimension, Display, FlexDirection, FlexWrap, JustifyContent, LengthPercentageAuto,
+    Size, Style, auto, percent,
 };
 
 use crate::composed::render_children;
@@ -22,8 +22,8 @@ use crate::style_map::to_taffy_style;
 use crate::table::TableBuildMeta;
 use crate::text::FontBook;
 use crate::text_run::{
-    collapse_adjacent_sibling_margins, is_alignment_promote,
-    stretch_block_children_in_aligned_parent, TextLeaf,
+    TextLeaf, collapse_adjacent_sibling_margins, is_alignment_promote,
+    stretch_block_children_in_aligned_parent,
 };
 
 /// Rough content-height estimate for a float (8g; upstream
@@ -639,8 +639,8 @@ fn float_zone_walk(
         let float_right =
             styles.get(&float_dom).and_then(|s| s.float_side) == Some(diting_css::FloatSide::Right);
         let mut row_children: Vec<diting_taffy::tree::NodeId> = Vec::new();
-        if !flow_children.is_empty() {
-            if let Ok(column) = taffy_tree.new_with_children(
+        if !flow_children.is_empty()
+            && let Ok(column) = taffy_tree.new_with_children(
                 Style {
                     display: Display::Block,
                     flex_grow: 1.0,
@@ -660,9 +660,9 @@ fn float_zone_walk(
                     ..Default::default()
                 },
                 &flow_children,
-            ) {
-                row_children.push(column);
-            }
+            )
+        {
+            row_children.push(column);
         }
         // A right float hugs the container's right edge — the row's LAST
         // item (CSS places right floats at the inline-end).

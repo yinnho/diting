@@ -9,8 +9,8 @@ use std::collections::HashSet;
 use v8::Local;
 
 use self::snapshot::{
-    call_custom_op, perspective_origin_local_wh, refresh_rendered, try_fast_prop_lookup,
-    FastPropOutcome,
+    FastPropOutcome, call_custom_op, perspective_origin_local_wh, refresh_rendered,
+    try_fast_prop_lookup,
 };
 pub(crate) use self::snapshot::{current_snapshot_epoch, refresh_rendered_for_ctx};
 use super::computed_style_norm::{
@@ -183,58 +183,57 @@ pub(crate) fn get_snapshot_obj<'s>(
     };
     if let Some(nid) =
         crate::dom_wrapper::dom_node_nid(scope, el_obj).and_then(|n| u32::try_from(n).ok())
+        && let Some(realm) = crate::realm_state::realm_from_scope(scope)
     {
-        if let Some(realm) = crate::realm_state::realm_from_scope(scope) {
-            if let Some(pn) = pseudo_name {
-                let per_pseudo_opt = realm
-                    .cs_cache
-                    .borrow()
-                    .pseudo
-                    .get(nid)
-                    .map(|g| v8::Local::new(scope, g))
-                    .and_then(as_map);
-                let per_pseudo = match per_pseudo_opt {
-                    Some(m) => m,
-                    None => {
-                        let m = v8::Map::new(scope);
-                        let m_obj: Local<v8::Object> = m.into();
-                        realm
-                            .cs_cache
-                            .borrow_mut()
-                            .pseudo
-                            .insert(nid, v8::Global::new(scope, m_obj));
-                        m
-                    }
-                };
-                let pk = v8_str(scope, pn);
-                if let Some(hit) = per_pseudo
-                    .get(scope, pk.into())
-                    .filter(|v| !v.is_undefined())
-                    .and_then(as_obj)
-                {
-                    return hit;
-                }
-                let snap = new_empty_snapshot(scope);
-                let _ = per_pseudo.set(scope, pk.into(), snap.into());
-                return snap;
-            }
-            if let Some(hit) = realm
+        if let Some(pn) = pseudo_name {
+            let per_pseudo_opt = realm
                 .cs_cache
                 .borrow()
-                .elem
+                .pseudo
                 .get(nid)
                 .map(|g| v8::Local::new(scope, g))
+                .and_then(as_map);
+            let per_pseudo = match per_pseudo_opt {
+                Some(m) => m,
+                None => {
+                    let m = v8::Map::new(scope);
+                    let m_obj: Local<v8::Object> = m.into();
+                    realm
+                        .cs_cache
+                        .borrow_mut()
+                        .pseudo
+                        .insert(nid, v8::Global::new(scope, m_obj));
+                    m
+                }
+            };
+            let pk = v8_str(scope, pn);
+            if let Some(hit) = per_pseudo
+                .get(scope, pk.into())
+                .filter(|v| !v.is_undefined())
+                .and_then(as_obj)
             {
                 return hit;
             }
             let snap = new_empty_snapshot(scope);
-            realm
-                .cs_cache
-                .borrow_mut()
-                .elem
-                .insert(nid, v8::Global::new(scope, snap));
+            let _ = per_pseudo.set(scope, pk.into(), snap.into());
             return snap;
         }
+        if let Some(hit) = realm
+            .cs_cache
+            .borrow()
+            .elem
+            .get(nid)
+            .map(|g| v8::Local::new(scope, g))
+        {
+            return hit;
+        }
+        let snap = new_empty_snapshot(scope);
+        realm
+            .cs_cache
+            .borrow_mut()
+            .elem
+            .insert(nid, v8::Global::new(scope, snap));
+        return snap;
     }
     // Non-DOM fallback objects (no `nid` or unattached bare Vm): private slot on `el_obj`.
     if let Some(pn) = pseudo_name {
@@ -413,8 +412,8 @@ pub(crate) fn lookup_prop(
         }
         return base;
     }
-    if let Some(snapshot) = idx_obj(scope, ctx, 3) {
-        if let Some(anim_v) = crate::webidl::anim::anim_interp::flush_and_sample(
+    if let Some(snapshot) = idx_obj(scope, ctx, 3)
+        && let Some(anim_v) = crate::webidl::anim::anim_interp::flush_and_sample(
             scope,
             global,
             el,
@@ -422,9 +421,9 @@ pub(crate) fn lookup_prop(
             &kebab,
             &base,
             snapshot,
-        ) {
-            return anim_v;
-        }
+        )
+    {
+        return anim_v;
     }
     base
 }
@@ -517,10 +516,9 @@ fn lookup_prop_base(
             kebab.as_str(),
             "background-image" | "mask-image" | "list-style-image" | "border-image-source"
         )
+        && let Some(resolved) = super::css_dom::inline_url_prop_resolved(scope, el, &kebab)
     {
-        if let Some(resolved) = super::css_dom::inline_url_prop_resolved(scope, el, &kebab) {
-            return resolved;
-        }
+        return resolved;
     }
     let need_layout = super::computed_style_proxy::prop_needs_layout(&kebab);
     match try_fast_prop_lookup(scope, global, el, pseudo_ref, snapshot, &kebab, need_layout) {
@@ -560,99 +558,100 @@ fn lookup_prop_base(
             Some(&kebab),
         )
         .unwrap_or_default();
-        if !val.is_empty() {
-            if let Some(rend) = prop_obj(scope, snapshot, "rendered") {
-                set_prop_str(scope, rend, &kebab, &val);
-            }
+        if !val.is_empty()
+            && let Some(rend) = prop_obj(scope, snapshot, "rendered")
+        {
+            set_prop_str(scope, rend, &kebab, &val);
         }
         return val;
     }
 
-    if pseudo_ref.is_none() && matches!(kebab.as_str(), "left" | "top" | "right" | "bottom") {
-        if let Some(dim) = dimension_for(scope, el, &kebab) {
-            return dim;
-        }
+    if pseudo_ref.is_none()
+        && matches!(kebab.as_str(), "left" | "top" | "right" | "bottom")
+        && let Some(dim) = dimension_for(scope, el, &kebab)
+    {
+        return dim;
     }
 
-    if pseudo_ref.is_none() {
-        if let Some(used_fn) = prop_fn(scope, global, "__usedSize") {
-            let used_kebab = match kebab.as_str() {
-                "inline-size" | "block-size" => {
-                    let wm = lookup_prop(scope, global, ctx, "writing-mode");
-                    let vertical = matches!(
-                        wm.as_str(),
-                        "vertical-rl" | "vertical-lr" | "sideways-rl" | "sideways-lr"
-                    );
-                    if (kebab == "inline-size") != vertical {
-                        "width"
-                    } else {
-                        "height"
-                    }
+    if pseudo_ref.is_none()
+        && let Some(used_fn) = prop_fn(scope, global, "__usedSize")
+    {
+        let used_kebab = match kebab.as_str() {
+            "inline-size" | "block-size" => {
+                let wm = lookup_prop(scope, global, ctx, "writing-mode");
+                let vertical = matches!(
+                    wm.as_str(),
+                    "vertical-rl" | "vertical-lr" | "sideways-rl" | "sideways-lr"
+                );
+                if (kebab == "inline-size") != vertical {
+                    "width"
+                } else {
+                    "height"
                 }
-                other => other,
-            };
-            let kv = v8_str(scope, used_kebab);
-            let lfn = ctx
-                .get_index(scope, 4)
-                .filter(|v| v.is_function())
-                .unwrap_or_else(|| {
-                    if let Some(f) = v8::Function::builder_raw(cb_cs_lookup_fn)
-                        .data(ctx.into())
-                        .constructor_behavior(v8::ConstructorBehavior::Throw)
-                        .build(scope)
-                    {
-                        ctx.set_index(scope, 4, f.into());
-                        f.into()
-                    } else {
-                        v8::undefined(scope).into()
-                    }
-                });
-            let used_v = used_fn.call(scope, global.into(), &[el, kv.into(), lfn]);
-            if let Some(uv) = used_v.filter(|v| !v.is_null_or_undefined()) {
-                let raw_used = uv
-                    .to_string(scope)
-                    .map(|s| s.to_rust_string_lossy(scope))
-                    .unwrap_or_default();
-                if let Some(px_str) = raw_used.strip_suffix("px") {
-                    if let (Ok(px), Some(z)) = (
-                        px_str.parse::<f64>(),
-                        rendered_raw_prop(scope, snapshot, "_zoom_accum")
-                            .and_then(|s| s.parse::<f64>().ok())
-                            .filter(|z| z.is_finite() && *z > 0.0 && (*z - 1.0).abs() > 1e-6),
-                    ) {
-                        return super::computed_style_proxy::unzoom_used_size(
-                            scope, snapshot, used_kebab, px, z,
-                        );
-                    }
-                }
-                return raw_used;
             }
+            other => other,
+        };
+        let kv = v8_str(scope, used_kebab);
+        let lfn = ctx
+            .get_index(scope, 4)
+            .filter(|v| v.is_function())
+            .unwrap_or_else(|| {
+                if let Some(f) = v8::Function::builder_raw(cb_cs_lookup_fn)
+                    .data(ctx.into())
+                    .constructor_behavior(v8::ConstructorBehavior::Throw)
+                    .build(scope)
+                {
+                    ctx.set_index(scope, 4, f.into());
+                    f.into()
+                } else {
+                    v8::undefined(scope).into()
+                }
+            });
+        let used_v = used_fn.call(scope, global.into(), &[el, kv.into(), lfn]);
+        if let Some(uv) = used_v.filter(|v| !v.is_null_or_undefined()) {
+            let raw_used = uv
+                .to_string(scope)
+                .map(|s| s.to_rust_string_lossy(scope))
+                .unwrap_or_default();
+            if let Some(px_str) = raw_used.strip_suffix("px")
+                && let (Ok(px), Some(z)) = (
+                    px_str.parse::<f64>(),
+                    rendered_raw_prop(scope, snapshot, "_zoom_accum")
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|z| z.is_finite() && *z > 0.0 && (*z - 1.0).abs() > 1e-6),
+                )
+            {
+                return super::computed_style_proxy::unzoom_used_size(
+                    scope, snapshot, used_kebab, px, z,
+                );
+            }
+            return raw_used;
         }
     }
 
     if pseudo_ref.is_none() {
         let inline_val = read_inline_prop(scope, target, &kebab);
         if !inline_val.is_empty() && !is_css_wide_kw(&inline_val) && !is_rebuilt_shorthand(&kebab) {
-            if kebab == "line-height" {
-                if let Ok(n) = inline_val.trim().parse::<f64>() {
-                    if n.is_finite() && n >= 0.0 {
-                        let fs = lookup_prop(scope, global, ctx, "font-size")
-                            .strip_suffix("px")
-                            .and_then(|s| s.parse::<f64>().ok())
-                            .unwrap_or(16.0);
-                        let px = ((n * fs) * 1000.0).round() / 1000.0;
-                        return if px.fract() == 0.0 {
-                            format!("{}px", px as i64)
-                        } else {
-                            format!("{px}px")
-                        };
-                    }
-                }
+            if kebab == "line-height"
+                && let Ok(n) = inline_val.trim().parse::<f64>()
+                && n.is_finite()
+                && n >= 0.0
+            {
+                let fs = lookup_prop(scope, global, ctx, "font-size")
+                    .strip_suffix("px")
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(16.0);
+                let px = ((n * fs) * 1000.0).round() / 1000.0;
+                return if px.fract() == 0.0 {
+                    format!("{}px", px as i64)
+                } else {
+                    format!("{px}px")
+                };
             }
-            if is_computed_color_prop(&kebab) {
-                if let Some(painted) = css_computed_color(&inline_val) {
-                    return painted;
-                }
+            if is_computed_color_prop(&kebab)
+                && let Some(painted) = css_computed_color(&inline_val)
+            {
+                return painted;
             }
             if let Some(folded) = css_computed_keyword(&kebab, &inline_val) {
                 return folded;
@@ -699,10 +698,9 @@ fn lookup_prop_base(
     if matches!(
         kebab.as_str(),
         "border-top" | "border-right" | "border-bottom" | "border-left"
-    ) {
-        if let Some(v) = lookup_edge_tri(scope, global, ctx, &kebab) {
-            return v;
-        }
+    ) && let Some(v) = lookup_edge_tri(scope, global, ctx, &kebab)
+    {
+        return v;
     }
 
     if kebab == "border-width" || kebab == "border-style" || kebab == "border-color" {
@@ -761,36 +759,36 @@ fn lookup_prop_base(
         }
     }
 
-    if kebab == "flex" {
-        if let Some([g, s, b]) = lookup_all(
+    if kebab == "flex"
+        && let Some([g, s, b]) = lookup_all(
             scope,
             global,
             ctx,
             ["flex-grow", "flex-shrink", "flex-basis"],
-        ) {
-            return format!("{g} {s} {b}");
-        }
+        )
+    {
+        return format!("{g} {s} {b}");
     }
 
-    if kebab == "flex-flow" {
-        if let Some([d, w]) = lookup_all(scope, global, ctx, ["flex-direction", "flex-wrap"]) {
-            return format!("{d} {w}");
-        }
+    if kebab == "flex-flow"
+        && let Some([d, w]) = lookup_all(scope, global, ctx, ["flex-direction", "flex-wrap"])
+    {
+        return format!("{d} {w}");
     }
 
-    if kebab == "list-style" {
-        if let Some([t, p, i]) = lookup_all(
+    if kebab == "list-style"
+        && let Some([t, p, i]) = lookup_all(
             scope,
             global,
             ctx,
             ["list-style-type", "list-style-position", "list-style-image"],
-        ) {
-            return format!("{p} {i} {t}");
-        }
+        )
+    {
+        return format!("{p} {i} {t}");
     }
 
-    if kebab == "background" {
-        if let Some([c, img, rep, att, pos, size, origin, clip]) = lookup_all(
+    if kebab == "background"
+        && let Some([c, img, rep, att, pos, size, origin, clip]) = lookup_all(
             scope,
             global,
             ctx,
@@ -804,13 +802,13 @@ fn lookup_prop_base(
                 "background-origin",
                 "background-clip",
             ],
-        ) {
-            return format!("{c} {img} {rep} {att} {pos} / {size} {origin} {clip}");
-        }
+        )
+    {
+        return format!("{c} {img} {rep} {att} {pos} / {size} {origin} {clip}");
     }
 
-    if kebab == "animation" {
-        if let Some([dur, ease, delay, iter, dir, fill, play, name]) = lookup_all(
+    if kebab == "animation"
+        && let Some([dur, ease, delay, iter, dir, fill, play, name]) = lookup_all(
             scope,
             global,
             ctx,
@@ -824,13 +822,13 @@ fn lookup_prop_base(
                 "animation-play-state",
                 "animation-name",
             ],
-        ) {
-            return css_animation_shorthand(&dur, &ease, &delay, &iter, &dir, &fill, &play, &name);
-        }
+        )
+    {
+        return css_animation_shorthand(&dur, &ease, &delay, &iter, &dir, &fill, &play, &name);
     }
 
-    if kebab == "transition" {
-        if let Some([prop, dur, ease, delay, behavior]) = lookup_all(
+    if kebab == "transition"
+        && let Some([prop, dur, ease, delay, behavior]) = lookup_all(
             scope,
             global,
             ctx,
@@ -841,9 +839,9 @@ fn lookup_prop_base(
                 "transition-delay",
                 "transition-behavior",
             ],
-        ) {
-            return css_transition_shorthand(&prop, &dur, &ease, &delay, &behavior);
-        }
+        )
+    {
+        return css_transition_shorthand(&prop, &dur, &ease, &delay, &behavior);
     }
 
     if let Some((a_nm, b_nm)) = match kebab.as_str() {
@@ -870,34 +868,31 @@ fn lookup_prop_base(
         return rest;
     }
 
-    if kebab == "perspective-origin" {
-        if let Some(el_o) = as_obj(el).filter(|_| !el.is_null_or_undefined()) {
-            if let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(scope, el_o) {
-                let nid = nid_v.int32_value(scope).unwrap_or(0);
-                let geom_opt = perspective_origin_local_wh(scope, global, nid);
-                if let Some((w, h)) = geom_opt {
-                    let fmt = |n: f64| {
-                        let r = ((n * 100.0) + 0.5).floor() / 100.0;
-                        let rnd = (r + 0.5).floor();
-                        if (r - rnd).abs() < 1e-6 {
-                            format!("{}", rnd as i64)
-                        } else {
-                            format!("{r}")
-                        }
-                    };
-                    return format!("{}px {}px", fmt(w / 2.0), fmt(h / 2.0));
+    if kebab == "perspective-origin"
+        && let Some(el_o) = as_obj(el).filter(|_| !el.is_null_or_undefined())
+        && let Some(nid_v) = crate::dom_wrapper::dom_node_nid_opt(scope, el_o)
+    {
+        let nid = nid_v.int32_value(scope).unwrap_or(0);
+        let geom_opt = perspective_origin_local_wh(scope, global, nid);
+        if let Some((w, h)) = geom_opt {
+            let fmt = |n: f64| {
+                let r = ((n * 100.0) + 0.5).floor() / 100.0;
+                let rnd = (r + 0.5).floor();
+                if (r - rnd).abs() < 1e-6 {
+                    format!("{}", rnd as i64)
+                } else {
+                    format!("{r}")
                 }
-            }
+            };
+            return format!("{}px {}px", fmt(w / 2.0), fmt(h / 2.0));
         }
     }
 
-    if kebab == "display" {
-        if let Some(eo) = as_obj(el) {
-            if get_prop(scope, eo, "tagName").is_some_and(|v| v.to_rust_string_lossy(scope) == "LI")
-            {
-                return "list-item".to_string();
-            }
-        }
+    if kebab == "display"
+        && let Some(eo) = as_obj(el)
+        && get_prop(scope, eo, "tagName").is_some_and(|v| v.to_rust_string_lossy(scope) == "LI")
+    {
+        return "list-item".to_string();
     }
     if let Some(d) = default_kebab(raw_prop) {
         return d.to_string();
@@ -988,10 +983,10 @@ fn lookup_more_shorthands(
     }
 
     if kebab == "scroll-margin" || kebab == "scroll-padding" {
-        if let Some(spec) = inline_non_wide(scope, target, pseudo_ref, kebab) {
-            if let Some(sides) = css_expand4(&spec) {
-                return Some(css_collapse4(&sides[0], &sides[1], &sides[2], &sides[3]));
-            }
+        if let Some(spec) = inline_non_wide(scope, target, pseudo_ref, kebab)
+            && let Some(sides) = css_expand4(&spec)
+        {
+            return Some(css_collapse4(&sides[0], &sides[1], &sides[2], &sides[3]));
         }
         return Some(lookup_sides4(scope, global, ctx, kebab));
     }
@@ -1037,11 +1032,11 @@ fn lookup_more_shorthands(
     }
 
     if kebab == "columns" {
-        if rendered_own_prop(scope, snapshot, "column-width").is_none() {
-            if let Some(spec) = inline_non_wide(scope, target, pseudo_ref, kebab) {
-                let (w, c) = parse_columns(&spec);
-                return Some(columns_string(&w, &c));
-            }
+        if rendered_own_prop(scope, snapshot, "column-width").is_none()
+            && let Some(spec) = inline_non_wide(scope, target, pseudo_ref, kebab)
+        {
+            let (w, c) = parse_columns(&spec);
+            return Some(columns_string(&w, &c));
         }
         let w = lookup_prop(scope, global, ctx, "column-width");
         let c = lookup_prop(scope, global, ctx, "column-count");
@@ -1244,15 +1239,15 @@ fn lookup_more_shorthands(
     }
 
     if kebab == "outline" {
-        if rendered_own_prop(scope, snapshot, "outline-style").is_none() {
-            if let Some(spec) = inline_non_wide(scope, target, pseudo_ref, "outline") {
-                let (mut width, mut style, mut color) = parse_border_edge(&spec);
-                fill_prop(&mut color, scope, global, ctx, "outline-color");
-                fill_prop(&mut style, scope, global, ctx, "outline-style");
-                fill_prop(&mut width, scope, global, ctx, "outline-width");
-                if !color.is_empty() && !style.is_empty() && !width.is_empty() {
-                    return Some(format!("{color} {style} {width}"));
-                }
+        if rendered_own_prop(scope, snapshot, "outline-style").is_none()
+            && let Some(spec) = inline_non_wide(scope, target, pseudo_ref, "outline")
+        {
+            let (mut width, mut style, mut color) = parse_border_edge(&spec);
+            fill_prop(&mut color, scope, global, ctx, "outline-color");
+            fill_prop(&mut style, scope, global, ctx, "outline-style");
+            fill_prop(&mut width, scope, global, ctx, "outline-width");
+            if !color.is_empty() && !style.is_empty() && !width.is_empty() {
+                return Some(format!("{color} {style} {width}"));
             }
         }
         return lookup_all(

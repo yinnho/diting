@@ -286,11 +286,11 @@ pub(super) fn size_table(
             }
         }
         for (grid_row, row_node, _) in row_wrappers.iter() {
-            if raised[*grid_row] {
-                if let Ok(mut st) = taffy_tree.style(*row_node).cloned() {
-                    st.min_size.height = LengthPercentageAuto::length(row_h[*grid_row]);
-                    let _ = taffy_tree.set_style(*row_node, st);
-                }
+            if raised[*grid_row]
+                && let Ok(mut st) = taffy_tree.style(*row_node).cloned()
+            {
+                st.min_size.height = LengthPercentageAuto::length(row_h[*grid_row]);
+                let _ = taffy_tree.set_style(*row_node, st);
             }
         }
     }
@@ -388,12 +388,12 @@ pub(super) fn size_table(
             measure_cell(taffy_tree, c, AvailableSpace::MinContent).0
         });
         let shrink = (col_max.iter().sum::<f32>() + gaps).max(cap_min);
-        if shrink > 0.0 {
-            if let Ok(mut st) = taffy_tree.style(table_node).cloned() {
-                st.size.width = Dimension::length(shrink);
-                st.max_size.width = LengthPercentageAuto::percent(1.0);
-                let _ = taffy_tree.set_style(table_node, st);
-            }
+        if shrink > 0.0
+            && let Ok(mut st) = taffy_tree.style(table_node).cloned()
+        {
+            st.size.width = Dimension::length(shrink);
+            st.max_size.width = LengthPercentageAuto::percent(1.0);
+            let _ = taffy_tree.set_style(table_node, st);
         }
     }
 }

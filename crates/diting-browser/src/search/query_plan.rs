@@ -202,14 +202,13 @@ impl QueryPlan {
                 .strip_prefix("site:")
                 .or_else(|| core.strip_prefix("SITE:"))
                 .or_else(|| core.strip_prefix("Site:"))
+                && let Some(dom) = clean_site_domain(rest)
             {
-                if let Some(dom) = clean_site_domain(rest) {
-                    if !site_domains.contains(&dom) {
-                        site_domains.push(dom);
-                    }
-                    prev_was_site = true;
-                    continue;
+                if !site_domains.contains(&dom) {
+                    site_domains.push(dom);
                 }
+                prev_was_site = true;
+                continue;
             }
             // Drop boolean `OR` connectors or lone parens between `site:` clauses.
             if prev_was_site && (tok.eq_ignore_ascii_case("OR") || tok == "(" || tok == ")") {

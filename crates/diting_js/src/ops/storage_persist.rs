@@ -5,9 +5,9 @@ use std::collections::HashSet;
 use std::sync::PoisonError;
 
 use super::{
-    maybe_prune_storage_dirs, write_storage_entries, IDB_DIRTY, IDB_STORAGE, IDB_STORAGE_LOADED,
-    LOCAL_STORAGE, LOCAL_STORAGE_LOADED, PENDING_EVICTED_IDB, PENDING_EVICTED_LOCAL, STORAGE_DIRTY,
-    STORAGE_FLUSH_DEBOUNCE, STORAGE_FLUSH_IO,
+    IDB_DIRTY, IDB_STORAGE, IDB_STORAGE_LOADED, LOCAL_STORAGE, LOCAL_STORAGE_LOADED,
+    PENDING_EVICTED_IDB, PENDING_EVICTED_LOCAL, STORAGE_DIRTY, STORAGE_FLUSH_DEBOUNCE,
+    STORAGE_FLUSH_IO, maybe_prune_storage_dirs, write_storage_entries,
 };
 
 const STORAGE_FLUSH_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(5);
@@ -45,7 +45,9 @@ pub(super) fn mark_idb_dirty(origin: &str, path: std::path::PathBuf) {
 /// dirty for retry instead of silently dropping data.
 pub fn flush_local_storage_now() {
     if flush_local_storage_now_checked() {
-        tracing::warn!("storage persist: one or more origins failed synchronous flush and remain dirty for retry");
+        tracing::warn!(
+            "storage persist: one or more origins failed synchronous flush and remain dirty for retry"
+        );
         schedule_storage_flush();
     }
 }
@@ -178,10 +180,8 @@ fn flush_local_storage_with_io_lock(
             d.entry(origin).or_insert(path);
         }
     }
-    if any_wrote {
-        if let Some(root) = diting_env::atomic_fs::StorageRoot::resolve().root_dir() {
-            maybe_prune_storage_dirs(root);
-        }
+    if any_wrote && let Some(root) = diting_env::atomic_fs::StorageRoot::resolve().root_dir() {
+        maybe_prune_storage_dirs(root);
     }
     (failed_local, failed_idb)
 }

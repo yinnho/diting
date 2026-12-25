@@ -336,13 +336,13 @@ pub fn validate_workflow(spec: &WorkflowSpec) -> Vec<String> {
         if lane.label.trim().is_empty() {
             problems.push(format!("lane \"{}\" must have a label", lane.id));
         }
-        if let Some(v) = &lane.variant {
-            if v != "exception" {
-                problems.push(format!(
-                    "lane \"{}\" has unknown variant \"{v}\" (only \"exception\")",
-                    lane.id
-                ));
-            }
+        if let Some(v) = &lane.variant
+            && v != "exception"
+        {
+            problems.push(format!(
+                "lane \"{}\" has unknown variant \"{v}\" (only \"exception\")",
+                lane.id
+            ));
         }
     }
 
@@ -466,13 +466,13 @@ pub fn validate_workflow(spec: &WorkflowSpec) -> Vec<String> {
         if group.label.trim().is_empty() {
             problems.push(format!("group \"{}\" must have a label", group.id));
         }
-        if let Some(v) = &group.variant {
-            if v != "security" {
-                problems.push(format!(
-                    "group \"{}\" has unknown variant \"{v}\" (only \"security\")",
-                    group.id
-                ));
-            }
+        if let Some(v) = &group.variant
+            && v != "security"
+        {
+            problems.push(format!(
+                "group \"{}\" has unknown variant \"{v}\" (only \"security\")",
+                group.id
+            ));
         }
         let has_member = spec
             .nodes
@@ -956,12 +956,12 @@ pub(super) fn check_kind_and_label(
 }
 
 fn check_y_offset(problems: &mut Vec<String>, id: &str, y_offset: Option<i32>) {
-    if let Some(yo) = y_offset {
-        if !(-MAX_Y_OFFSET..=MAX_Y_OFFSET).contains(&yo) {
-            problems.push(format!(
-                "node \"{id}\" yOffset {yo} out of range (-{MAX_Y_OFFSET}..={MAX_Y_OFFSET})"
-            ));
-        }
+    if let Some(yo) = y_offset
+        && !(-MAX_Y_OFFSET..=MAX_Y_OFFSET).contains(&yo)
+    {
+        problems.push(format!(
+            "node \"{id}\" yOffset {yo} out of range (-{MAX_Y_OFFSET}..={MAX_Y_OFFSET})"
+        ));
     }
 }
 
@@ -1007,31 +1007,31 @@ pub(super) fn check_relation(
         }
         _ => {}
     }
-    if let Some(r) = route {
-        if !allowed_routes.contains(&r) {
-            problems.push(format!(
-                "{relation} \"{name}\" has unknown route \"{r}\" (one of: {})",
-                allowed_routes.join(", ")
-            ));
-        }
+    if let Some(r) = route
+        && !allowed_routes.contains(&r)
+    {
+        problems.push(format!(
+            "{relation} \"{name}\" has unknown route \"{r}\" (one of: {})",
+            allowed_routes.join(", ")
+        ));
     }
     for (field, side) in [("fromSide", from_side), ("toSide", to_side)] {
-        if let Some(side) = side {
-            if !ENDPOINT_SIDES.contains(&side.as_str()) {
-                problems.push(format!(
-                    "{relation} \"{name}\" has unknown {field} \"{side}\" (one of: {})",
-                    ENDPOINT_SIDES.join(", ")
-                ));
-            }
-        }
-    }
-    if let Some(v) = variant {
-        if !allowed_variants.contains(&v) {
+        if let Some(side) = side
+            && !ENDPOINT_SIDES.contains(&side.as_str())
+        {
             problems.push(format!(
-                "{relation} \"{name}\" has unknown variant \"{v}\" (one of: {})",
-                allowed_variants.join(", ")
+                "{relation} \"{name}\" has unknown {field} \"{side}\" (one of: {})",
+                ENDPOINT_SIDES.join(", ")
             ));
         }
+    }
+    if let Some(v) = variant
+        && !allowed_variants.contains(&v)
+    {
+        problems.push(format!(
+            "{relation} \"{name}\" has unknown variant \"{v}\" (one of: {})",
+            allowed_variants.join(", ")
+        ));
     }
 }
 

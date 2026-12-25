@@ -217,10 +217,12 @@ impl super::JsRuntime {
     /// `returnByValue` payloads match Chrome's wire form for non-JS clients
     /// too (serde_json would print 2.0).
     pub(super) fn chrome_number_value(n: &serde_json::Number) -> serde_json::Value {
-        if let Some(f) = n.as_f64() {
-            if f.is_finite() && f.fract() == 0.0 && f.abs() < i64::MAX as f64 {
-                return serde_json::Value::Number(serde_json::Number::from(f as i64));
-            }
+        if let Some(f) = n.as_f64()
+            && f.is_finite()
+            && f.fract() == 0.0
+            && f.abs() < i64::MAX as f64
+        {
+            return serde_json::Value::Number(serde_json::Number::from(f as i64));
         }
         serde_json::Value::Number(n.clone())
     }

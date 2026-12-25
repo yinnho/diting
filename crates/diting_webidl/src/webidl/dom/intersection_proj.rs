@@ -8,7 +8,7 @@
 use v8::Local;
 
 use super::intersection_geom::{
-    cs_px, cs_str, flat_tree_parent, query_local_geom_full, rect_nums, RootClipContext, TargetGeom,
+    RootClipContext, TargetGeom, cs_px, cs_str, flat_tree_parent, query_local_geom_full, rect_nums,
 };
 use crate::webidl::core::v8_util::{
     as_obj, idx_obj, prop_bool, prop_f64, prop_i32, prop_obj, prop_u32,
@@ -412,10 +412,10 @@ pub(crate) fn parse_clip_path_bbox_for_el(
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
         return None;
     }
-    if trimmed.to_ascii_lowercase().contains("url(") {
-        if let Some(bb) = resolve_svg_url_clip_path(scope, el, trimmed) {
-            return Some(bb);
-        }
+    if trimmed.to_ascii_lowercase().contains("url(")
+        && let Some(bb) = resolve_svg_url_clip_path(scope, el, trimmed)
+    {
+        return Some(bb);
     }
     parse_clip_path_bbox(trimmed, bx, by, bw, bh)
 }
@@ -900,20 +900,19 @@ pub(crate) fn untransformed_frame_vp_box(
     // parent iframe's own root scroll and scroller chain — NEVER subtract the
     // top-level document's `root_scroll_xy` here!).
     if crate::webidl::cssom::font_presence::is_iframe_doc_fast(scope, global, frame_el) {
-        if let Some(nid) = super::domcore_node::nid_i32(scope, frame_el) {
-            if let Some(ivp) =
+        if let Some(nid) = super::domcore_node::nid_i32(scope, frame_el)
+            && let Some(ivp) =
                 call_global(scope, global, "_ditingIframeViewport", &[frame_el.into()])
                     .and_then(as_obj)
+        {
+            let iw = prop_f64(scope, ivp, "w").unwrap_or(300.0) as f32;
+            let ih = prop_f64(scope, ivp, "h").unwrap_or(150.0) as f32;
+            if let Some(r) = crate::layout_host::with_layout_host_ref(scope, |h| {
+                h.layout_rect(nid, Some((iw, ih)))
+            })
+            .flatten()
             {
-                let iw = prop_f64(scope, ivp, "w").unwrap_or(300.0) as f32;
-                let ih = prop_f64(scope, ivp, "h").unwrap_or(150.0) as f32;
-                if let Some(r) = crate::layout_host::with_layout_host_ref(scope, |h| {
-                    h.layout_rect(nid, Some((iw, ih)))
-                })
-                .flatten()
-                {
-                    return (r[0], r[1], r[2], r[3]);
-                }
+                return (r[0], r[1], r[2], r[3]);
             }
         }
         let bcr = call_method(scope, frame_el, "getBoundingClientRect", &[]).and_then(as_obj);
@@ -997,17 +996,16 @@ pub(crate) fn evaluate_iframe_chain_projection(
     let (rx, ry, rw, rh) =
         super::intersection_root::expand_svg_stroke_rect(scope, global, to, rx, ry, rw, rh);
     let mut rect = (rx, ry, rx + rw, ry + rh);
-    if let Some(ref cp_raw) = tstyle.clip_path {
-        if let Some((px0, py0, px1, py1)) =
+    if let Some(ref cp_raw) = tstyle.clip_path
+        && let Some((px0, py0, px1, py1)) =
             parse_clip_path_bbox_for_el(scope, to, cp_raw, rx, ry, rw, rh)
-        {
-            rect = (
-                rect.0.max(px0),
-                rect.1.max(py0),
-                rect.2.min(px1),
-                rect.3.min(py1),
-            );
-        }
+    {
+        rect = (
+            rect.0.max(px0),
+            rect.1.max(py0),
+            rect.2.min(px1),
+            rect.3.min(py1),
+        );
     }
 
     let mut cur_el = to;
@@ -1128,10 +1126,10 @@ pub(crate) fn evaluate_iframe_chain_projection(
             }
         }
 
-        if let Some(r_el) = root_ctx.root_el {
-            if frame_el.strict_equals(r_el.into()) {
-                break;
-            }
+        if let Some(r_el) = root_ctx.root_el
+            && frame_el.strict_equals(r_el.into())
+        {
+            break;
         }
         cur_el = frame_el;
         let Some(parent_doc) = doc_of_node(scope, frame_el) else {

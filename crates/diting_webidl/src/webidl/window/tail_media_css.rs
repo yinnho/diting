@@ -53,8 +53,8 @@ webidl_cb!(fn cb_slot_lazy_get(scope, global, args, mut rv) -> Option<()> {
     let kind = args.data().int32_value(scope).unwrap_or(-1) as usize;
     let &key = LAZY_KEYS.get(kind)?;
     let vbag = bag_sub(scope, this.into(), "v")?;
-    if let Some(v) = get_prop(scope, vbag, key) {
-        if if kind == 10 {
+    if let Some(v) = get_prop(scope, vbag, key)
+        && if kind == 10 {
             !v.is_undefined()
         } else {
             v.boolean_value(scope)
@@ -62,7 +62,6 @@ webidl_cb!(fn cb_slot_lazy_get(scope, global, args, mut rv) -> Option<()> {
             rv.set(v);
             return None;
         }
-    }
     let created: Option<Local<v8::Value>> = match kind {
         0 => Some(v8::Array::new(scope, 0).into()),
         1 | 2 => new_global(scope, global, "ReadableStream", &[]).map(Into::into),
@@ -116,11 +115,9 @@ webidl_cb!(fn cb_slot_lazy_get(scope, global, args, mut rv) -> Option<()> {
                         v8::tc_scope!(let tc, scope);
                         if let (Some(src), Some(dst)) =
                             (get_obj(tc, this, "style"), get_obj(tc, el, "style"))
-                        {
-                            if let Some(ct) = get_prop(tc, src, "cssText") {
+                            && let Some(ct) = get_prop(tc, src, "cssText") {
                                 set_prop(tc, dst, "cssText", ct);
                             }
-                        }
                         if tc.has_caught() {
                             tc.reset();
                         }
@@ -233,14 +230,13 @@ webidl_cb!(fn cb_ms_get_track_by_id(scope, args, mut rv) -> Option<()> {
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
     {
         for i in 0..arr.length() {
-            if let Some(t) = arr.get_index(scope, i).and_then(as_obj) {
-                if get_prop(scope, t, "id")
+            if let Some(t) = arr.get_index(scope, i).and_then(as_obj)
+                && get_prop(scope, t, "id")
                     .is_some_and(|v| v.is_string() && v.to_rust_string_lossy(scope) == want)
                 {
                     rv.set(t.into());
                     return None;
                 }
-            }
         }
     }
     rv.set_null();
@@ -316,11 +312,10 @@ webidl_cb!(fn cb_to_json(scope, global, args, mut rv) {
         6 => Some("InteractionContentfulPaint"),
         _ => None,
     };
-    if let Some(cn) = brand {
-        if !check_brand(scope, global, this.into(), cn) {
+    if let Some(cn) = brand
+        && !check_brand(scope, global, this.into(), cn) {
             return;
         }
-    }
     match kind {
         1 => {
             let out = v8::Object::new(scope);

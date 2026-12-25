@@ -22,14 +22,14 @@ mod visibility;
 mod writer;
 
 pub use boilerplate::{
-    convert_main_content, full_markdown_len_upper_bound, has_main_landmark, prune_boilerplate,
-    should_keep_pruned, Pruned,
+    Pruned, convert_main_content, full_markdown_len_upper_bound, has_main_landmark,
+    prune_boilerplate, should_keep_pruned,
 };
-pub use chunks::{chunk_markdown, MarkdownChunk, DEFAULT_CHUNK_MAX_CHARS};
-pub use citations::{fold_reference_links, CitedMarkdown, LinkReference};
-pub use converter::{convert, Converter};
+pub use chunks::{DEFAULT_CHUNK_MAX_CHARS, MarkdownChunk, chunk_markdown};
+pub use citations::{CitedMarkdown, LinkReference, fold_reference_links};
+pub use converter::{Converter, convert};
 pub use dom::{Dom, NodeKind};
-pub use media::{parse_srcset, resource_url_attributes, SrcsetCandidate};
+pub use media::{SrcsetCandidate, parse_srcset, resource_url_attributes};
 pub use options::Options;
 
 #[cfg(test)]

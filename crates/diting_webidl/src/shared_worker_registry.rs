@@ -61,10 +61,10 @@ impl SharedWorkerLifecycle {
                 .entry(owner_id.to_string())
                 .and_modify(|(_, count)| *count = count.saturating_add(1))
                 .or_insert_with(|| (realm_id.to_string(), 1));
-            if !self.bootstrap_settled.load(Ordering::SeqCst) {
-                if let Some(w) = waker {
-                    g.error_wakers.push(w);
-                }
+            if !self.bootstrap_settled.load(Ordering::SeqCst)
+                && let Some(w) = waker
+            {
+                g.error_wakers.push(w);
             }
         }
     }

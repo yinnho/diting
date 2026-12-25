@@ -139,8 +139,7 @@ pub(crate) fn req_ctor_impl(
     let init_obj = if init.is_undefined() || init.is_null() {
         v8::Object::new(scope)
     } else if init.is_object() || init.is_function() {
-        let o = as_obj(init)?;
-        o
+        as_obj(init)?
     } else {
         fail(
             scope,
@@ -411,13 +410,13 @@ pub(crate) fn req_ctor_impl(
             return None;
         }
         let so = as_obj(signal_v)?;
-        let fs = follow_signal(scope, so)?;
-        fs
+
+        follow_signal(scope, so)?
     } else if signal_v.is_undefined() && from.is_some() {
         let sk = istr(scope, b"signal");
         let prev_s = from.unwrap().get(scope, sk.into()).and_then(as_obj)?;
-        let fs = follow_signal(scope, prev_s)?;
-        fs
+
+        follow_signal(scope, prev_s)?
     } else {
         let ack = istr(scope, b"AbortController");
         let ac = global
@@ -436,17 +435,16 @@ pub(crate) fn req_ctor_impl(
         "request"
     };
     let headers = if !headers_init.is_undefined() {
-        let h = headers_make(scope, hctx, headers_init, guard, RPRE)?;
-        h
+        headers_make(scope, hctx, headers_init, guard, RPRE)?
     } else if let Some(f) = from {
         let hk = istr(scope, b"headers");
         let fh = f.get(scope, hk.into()).and_then(as_obj)?;
-        let h = headers_copy(scope, hctx, fh, Some(guard))?;
-        h
+
+        headers_copy(scope, hctx, fh, Some(guard))?
     } else {
         let u: Local<v8::Value> = v8::undefined(scope).into();
-        let h = headers_make(scope, hctx, u, guard, RPRE)?;
-        h
+
+        headers_make(scope, hctx, u, guard, RPRE)?
     };
 
     let mut implied_ct: Option<String> = None;
@@ -526,12 +524,11 @@ pub(crate) fn req_ctor_impl(
         make_rec(scope, None)
     };
 
-    if let Some(ct) = implied_ct {
-        if !headers_has_raw(scope, hctx, headers, "content-type")
-            && (mode != "no-cors" || is_cors_safelisted_ct(&ct))
-        {
-            headers_add_raw(scope, hctx, headers, "content-type", &ct);
-        }
+    if let Some(ct) = implied_ct
+        && !headers_has_raw(scope, hctx, headers, "content-type")
+        && (mode != "no-cors" || is_cors_safelisted_ct(&ct))
+    {
+        headers_add_raw(scope, hctx, headers, "content-type", &ct);
     }
 
     let self_v = reflect_construct(scope, global, "Object", &[], args.new_target())?;
@@ -559,41 +556,40 @@ pub(crate) fn req_ctor_impl(
     set_istr(scope, slot, b"signal", signal);
     set_istr(scope, slot, b"rec", rec.into());
     set_req_slot(scope, self_v, slot);
-    if url.len() >= 5 && url.as_bytes()[..5].eq_ignore_ascii_case(b"blob:") {
-        if let Some(self_o) = as_obj(self_v) {
-            let snap_k = istr(scope, b"_blobSnap");
-            let inherited = as_obj(args.get(0))
-                .and_then(|o| o.get(scope, snap_k.into()))
-                .filter(|v| v.is_object());
-            let snap = inherited.or_else(|| {
-                let (co, cp) =
-                    crate::webidl::worker::worker_core::context_partition_key(scope, global);
-                let entry =
-                    crate::worker_bridge::blob_registry_get_for_context(scope, &url, &co, &cp)?;
-                let sb = v8::Object::new(scope);
-                let ab = v8::ArrayBuffer::new(scope, entry.bytes.len());
-                if !entry.bytes.is_empty() {
-                    let store = ab.get_backing_store();
-                    for (i, &b) in entry.bytes.iter().enumerate() {
-                        store[i].set(b);
-                    }
+    if url.len() >= 5
+        && url.as_bytes()[..5].eq_ignore_ascii_case(b"blob:")
+        && let Some(self_o) = as_obj(self_v)
+    {
+        let snap_k = istr(scope, b"_blobSnap");
+        let inherited = as_obj(args.get(0))
+            .and_then(|o| o.get(scope, snap_k.into()))
+            .filter(|v| v.is_object());
+        let snap = inherited.or_else(|| {
+            let (co, cp) = crate::webidl::worker::worker_core::context_partition_key(scope, global);
+            let entry = crate::worker_bridge::blob_registry_get_for_context(scope, &url, &co, &cp)?;
+            let sb = v8::Object::new(scope);
+            let ab = v8::ArrayBuffer::new(scope, entry.bytes.len());
+            if !entry.bytes.is_empty() {
+                let store = ab.get_backing_store();
+                for (i, &b) in entry.bytes.iter().enumerate() {
+                    store[i].set(b);
                 }
-                let u8a = v8::Uint8Array::new(scope, ab, 0, entry.bytes.len())?;
-                let bk = istr(scope, b"_bytes");
-                let tk = istr(scope, b"type");
-                let tv = v8::String::new(scope, &entry.mime).unwrap();
-                let _ = sb.set(scope, bk.into(), u8a.into());
-                let _ = sb.set(scope, tk.into(), tv.into());
-                Some(sb.into())
-            });
-            if let Some(sv) = snap {
-                let _ = self_o.define_own_property(
-                    scope,
-                    snap_k.into(),
-                    sv,
-                    v8::PropertyAttribute::DONT_ENUM,
-                );
             }
+            let u8a = v8::Uint8Array::new(scope, ab, 0, entry.bytes.len())?;
+            let bk = istr(scope, b"_bytes");
+            let tk = istr(scope, b"type");
+            let tv = v8::String::new(scope, &entry.mime).unwrap();
+            let _ = sb.set(scope, bk.into(), u8a.into());
+            let _ = sb.set(scope, tk.into(), tv.into());
+            Some(sb.into())
+        });
+        if let Some(sv) = snap {
+            let _ = self_o.define_own_property(
+                scope,
+                snap_k.into(),
+                sv,
+                v8::PropertyAttribute::DONT_ENUM,
+            );
         }
     }
     rv.set(self_v);

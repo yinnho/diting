@@ -13,23 +13,23 @@ pub(crate) mod worker_thread;
 pub mod ws;
 pub mod xpath_eval;
 
-pub use diting_css::{media_query_applies_with, CssMediaType, MediaOverrides};
+pub use diting_css::{CssMediaType, MediaOverrides, media_query_applies_with};
 pub use diting_runtime::inspector::{InspectorCommand, NotificationSink};
 pub use diting_runtime::modules::ScriptHostOptions;
 pub use diting_runtime::vm::LifecycleTarget;
-pub use diting_runtime::{whatwg_url_origin, whatwg_url_origin_str, ModuleId};
+pub use diting_runtime::{ModuleId, whatwg_url_origin, whatwg_url_origin_str};
 pub use diting_webidl::worker_bridge::SharedOriginContext;
 pub use diting_webidl::{
-    lookup_blob_csp_snapshot, parse_meta_refresh_seconds, tao_header_allows, BlobCspSnapshot,
-    Document, NavActivation, NavigationNetworkTiming,
+    BlobCspSnapshot, Document, NavActivation, NavigationNetworkTiming, lookup_blob_csp_snapshot,
+    parse_meta_refresh_seconds, tao_header_allows,
 };
 pub use import_map::ImportMap;
 pub use layout_policy::LayoutPolicy;
 pub use ops::ed25519::verify_ed25519;
 pub use runtime::{
-    cancel_current_shared_isolate_termination, dom_key_code, enter_shared_isolate_scope,
     MarkdownStyle, NativeDragKind, NativeInputOp, NativeKeyEvent, NativeKeyKind, NativeMouseEvent,
     NativeMouseKind, NativeTouchKind, NativeTouchPoint, SharedIsolateScope,
+    cancel_current_shared_isolate_termination, dom_key_code, enter_shared_isolate_scope,
 };
 pub use worker_thread::{set_worker_cpu_profiler_active, stop_and_harvest_worker_cpu_profiles};
 

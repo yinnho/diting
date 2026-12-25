@@ -1,8 +1,8 @@
 //! Native form-control painting (checkables, selects, text fields with
 //! their caret). Split from paint.rs — ARCHITECTURE.md §6 P2 god-file
 //! ratchet (#86).
-use super::paint::{alpha_color, est_width, Canvas};
-use super::text::{greedy_wrap, tokens_of, FontBook};
+use super::paint::{Canvas, alpha_color, est_width};
+use super::text::{FontBook, greedy_wrap, tokens_of};
 use super::{FormRun, FormWidget};
 use diting_css::WhiteSpace;
 
@@ -267,89 +267,89 @@ pub(super) fn paint_form_control(
     // blink would make the caret randomly vanish from captures. Chrome
     // colors it caret-color (default: the used color); collect passes
     // the ink so the placeholder gray can never leak into the bar.
-    if let Some((off, ink)) = caret {
-        if matches!(form, FormRun::Input | FormRun::Textarea) {
-            let tokens = tokens_of(
-                text,
-                font_size,
-                bold,
-                fonts,
-                false,
-                0.0,
-                WhiteSpace::Normal,
-                false,
-                None,
-            );
-            let lines = greedy_wrap(&tokens, Some(wrap_at.max(1) as f32), WhiteSpace::Normal);
-            // tokens_of tokenizes the TRIMMED text: map the offset into
-            // trimmed coordinates. A caret inside the leading whitespace
-            // pins to the line start — accepted v1 imprecision.
-            let leading = text.chars().count() - text.trim_start().chars().count();
-            let off = off.saturating_sub(leading);
-            // Which wrapped line holds the offset, and the ink width
-            // before it on that line: consume whole tokens while their
-            // cumulative chars stay at/below the offset; a mid-token
-            // landing takes the proportional slice of that token's
-            // advance. Walking painted tokens only (greedy_wrap drops
-            // whitespace before breaks) keeps the caret glued to the
-            // glyphs actually on screen.
-            let mut line = 0usize;
-            let mut x_before = 0.0f32;
-            let mut cum = 0usize;
-            'lines: for (li, l) in lines.iter().enumerate() {
-                line = li;
-                x_before = 0.0;
-                for &ti in &l.token_idx {
-                    let tok = &tokens[ti];
-                    let n = tok.text.chars().count();
-                    if cum + n <= off {
-                        x_before += tok.width;
-                        cum += n;
-                    } else {
-                        if off > cum {
-                            x_before += tok.width * (off - cum) as f32 / n as f32;
-                        }
-                        break 'lines;
-                    }
-                }
-            }
-            // Input never wraps in Chrome (the text scrolls); the engine
-            // has no text scroll, so a caret that wrapped past the first
-            // line clamps to the scroll edge's padding — the RIGHT side in
-            // LTR, the LEFT side in RTL (the mirror base below rides the
-            // same right-anchored line the ink paints on). Every bar clamps
-            // into the field regardless.
-            let line_w = lines
-                .get(line)
-                .map(|l| l.token_idx.iter().map(|&ti| tokens[ti].width).sum::<f32>())
-                .unwrap_or(0.0);
-            let rx = x as f32 + w as f32 - 2.0;
-            let bar_x = if rtl {
-                if form == FormRun::Input && line > 0 {
-                    x as f32 + 2.0
+    if let Some((off, ink)) = caret
+        && matches!(form, FormRun::Input | FormRun::Textarea)
+    {
+        let tokens = tokens_of(
+            text,
+            font_size,
+            bold,
+            fonts,
+            false,
+            0.0,
+            WhiteSpace::Normal,
+            false,
+            None,
+        );
+        let lines = greedy_wrap(&tokens, Some(wrap_at.max(1) as f32), WhiteSpace::Normal);
+        // tokens_of tokenizes the TRIMMED text: map the offset into
+        // trimmed coordinates. A caret inside the leading whitespace
+        // pins to the line start — accepted v1 imprecision.
+        let leading = text.chars().count() - text.trim_start().chars().count();
+        let off = off.saturating_sub(leading);
+        // Which wrapped line holds the offset, and the ink width
+        // before it on that line: consume whole tokens while their
+        // cumulative chars stay at/below the offset; a mid-token
+        // landing takes the proportional slice of that token's
+        // advance. Walking painted tokens only (greedy_wrap drops
+        // whitespace before breaks) keeps the caret glued to the
+        // glyphs actually on screen.
+        let mut line = 0usize;
+        let mut x_before = 0.0f32;
+        let mut cum = 0usize;
+        'lines: for (li, l) in lines.iter().enumerate() {
+            line = li;
+            x_before = 0.0;
+            for &ti in &l.token_idx {
+                let tok = &tokens[ti];
+                let n = tok.text.chars().count();
+                if cum + n <= off {
+                    x_before += tok.width;
+                    cum += n;
                 } else {
-                    rx - line_w + x_before
+                    if off > cum {
+                        x_before += tok.width * (off - cum) as f32 / n as f32;
+                    }
+                    break 'lines;
                 }
-            } else if form == FormRun::Input && line > 0 {
-                x as f32 + w as f32 - 3.0
-            } else {
-                tx + x_before
             }
-            .round();
-            let lo = x as f32 + 2.0;
-            let hi = (x as f32 + w as f32 - 3.0).max(lo);
-            let bar_x = bar_x.max(lo).min(hi) as i64;
-            let bar_y = (ty + line as f32 * line_height).round() as i64;
-            let bar_h = line_height.ceil().max(1.0) as i64;
-            out.push_clip(
-                x.saturating_add(1),
-                y.saturating_add(1),
-                x.saturating_add(w).saturating_sub(1),
-                y.saturating_add(h).saturating_sub(1),
-            );
-            out.fill_rect(bar_x, bar_y, 1, bar_h, alpha_color(ink, alpha));
-            out.pop_clip();
         }
+        // Input never wraps in Chrome (the text scrolls); the engine
+        // has no text scroll, so a caret that wrapped past the first
+        // line clamps to the scroll edge's padding — the RIGHT side in
+        // LTR, the LEFT side in RTL (the mirror base below rides the
+        // same right-anchored line the ink paints on). Every bar clamps
+        // into the field regardless.
+        let line_w = lines
+            .get(line)
+            .map(|l| l.token_idx.iter().map(|&ti| tokens[ti].width).sum::<f32>())
+            .unwrap_or(0.0);
+        let rx = x as f32 + w as f32 - 2.0;
+        let bar_x = if rtl {
+            if form == FormRun::Input && line > 0 {
+                x as f32 + 2.0
+            } else {
+                rx - line_w + x_before
+            }
+        } else if form == FormRun::Input && line > 0 {
+            x as f32 + w as f32 - 3.0
+        } else {
+            tx + x_before
+        }
+        .round();
+        let lo = x as f32 + 2.0;
+        let hi = (x as f32 + w as f32 - 3.0).max(lo);
+        let bar_x = bar_x.max(lo).min(hi) as i64;
+        let bar_y = (ty + line as f32 * line_height).round() as i64;
+        let bar_h = line_height.ceil().max(1.0) as i64;
+        out.push_clip(
+            x.saturating_add(1),
+            y.saturating_add(1),
+            x.saturating_add(w).saturating_sub(1),
+            y.saturating_add(h).saturating_sub(1),
+        );
+        out.fill_rect(bar_x, bar_y, 1, bar_h, alpha_color(ink, alpha));
+        out.pop_clip();
     }
 }
 

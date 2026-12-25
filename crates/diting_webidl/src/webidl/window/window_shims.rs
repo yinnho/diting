@@ -12,7 +12,7 @@ use crate::webidl::core::v8_util::{
     as_arr, as_fn, as_obj, idx_fn, idx_obj, istr, priv_get_set, priv_set_bool, webidl_cb,
 };
 use crate::webidl::finalize::finalize_core::obj_helpers;
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 use crate::webidl::html::htmlelement_api::get_own_desc;
 use v8::{Local, Name, PropertyAttribute};
 
@@ -664,39 +664,37 @@ fn loc_go_raw(
     let rs = v8::String::new(scope, &r).unwrap();
     global.set(scope, vk.into(), rs.into());
     let ops = crate::webidl::core::v8_util::ops_obj(scope, global);
-    if !from_click {
-        if let Some(ops) = ops {
-            v8::tc_scope!(let tc, scope);
-            let ck = istr(tc, b"op_console_msg");
-            if let Some(cf) = ops.get(tc, ck.into()).and_then(as_fn) {
-                let payload = v8::Object::new(tc);
-                let mk = istr(tc, b"method");
-                let pk = istr(tc, b"params");
-                let mv = istr(tc, b"Page.frameRequestedNavigation");
-                let params = v8::Object::new(tc);
-                let rsk = istr(tc, b"reason");
-                let uk = istr(tc, b"url");
-                let dk = istr(tc, b"disposition");
-                let rsv = istr(tc, b"scriptInitiated");
-                let dv = istr(tc, b"currentTab");
-                if let Some(r_js) = v8::String::new(tc, &r) {
-                    params.set(tc, rsk.into(), rsv.into());
-                    params.set(tc, uk.into(), r_js.into());
-                    params.set(tc, dk.into(), dv.into());
-                    payload.set(tc, mk.into(), mv.into());
-                    payload.set(tc, pk.into(), params.into());
-                    if let Some(j) = v8::json::stringify(tc, payload.into()) {
-                        let msg = format!("\0__diting_cdp_ev__:{}", j.to_rust_string_lossy(tc));
-                        if let Some(ms) = v8::String::new(tc, &msg) {
-                            let dbg = istr(tc, b"debug");
-                            let _ = cf.call(tc, ops.into(), &[dbg.into(), ms.into()]);
-                        }
+    if !from_click && let Some(ops) = ops {
+        v8::tc_scope!(let tc, scope);
+        let ck = istr(tc, b"op_console_msg");
+        if let Some(cf) = ops.get(tc, ck.into()).and_then(as_fn) {
+            let payload = v8::Object::new(tc);
+            let mk = istr(tc, b"method");
+            let pk = istr(tc, b"params");
+            let mv = istr(tc, b"Page.frameRequestedNavigation");
+            let params = v8::Object::new(tc);
+            let rsk = istr(tc, b"reason");
+            let uk = istr(tc, b"url");
+            let dk = istr(tc, b"disposition");
+            let rsv = istr(tc, b"scriptInitiated");
+            let dv = istr(tc, b"currentTab");
+            if let Some(r_js) = v8::String::new(tc, &r) {
+                params.set(tc, rsk.into(), rsv.into());
+                params.set(tc, uk.into(), r_js.into());
+                params.set(tc, dk.into(), dv.into());
+                payload.set(tc, mk.into(), mv.into());
+                payload.set(tc, pk.into(), params.into());
+                if let Some(j) = v8::json::stringify(tc, payload.into()) {
+                    let msg = format!("\0__diting_cdp_ev__:{}", j.to_rust_string_lossy(tc));
+                    if let Some(ms) = v8::String::new(tc, &msg) {
+                        let dbg = istr(tc, b"debug");
+                        let _ = cf.call(tc, ops.into(), &[dbg.into(), ms.into()]);
                     }
                 }
             }
-            if tc.has_caught() {
-                tc.reset();
-            }
+        }
+        if tc.has_caught() {
+            tc.reset();
         }
     }
     priv_set_bool(scope, global, b"diting#g:nav_replace", replace);
@@ -1078,8 +1076,8 @@ webidl_cb!(fn cb_win_open(scope, global, args, mut rv) {
     {
         v8::tc_scope!(let tc, scope);
         let ck = istr(tc, b"op_console_msg");
-        if let Some(ops) = crate::webidl::core::v8_util::ops_obj(tc, global) {
-            if let Some(cf) = ops.get(tc, ck.into()).and_then(as_fn) {
+        if let Some(ops) = crate::webidl::core::v8_util::ops_obj(tc, global)
+            && let Some(cf) = ops.get(tc, ck.into()).and_then(as_fn) {
                 let payload = v8::Object::new(tc);
                 let params = v8::Object::new(tc);
                 let mk = istr(tc, b"method");
@@ -1110,7 +1108,6 @@ webidl_cb!(fn cb_win_open(scope, global, args, mut rv) {
                     }
                 }
             }
-        }
         if tc.has_caught() {
             tc.reset();
         }

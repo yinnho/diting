@@ -5,8 +5,8 @@
 //! the legacy pilot `native/{declare,geometry,exceptions}.rs`.
 
 use crate::webidl::{
-    attr_flags, CtorKind, IfaceDesc, IfaceFlags, MemberDesc, MemberHandler, MemberKey, SlotDefault,
-    SlotDesc, SlotVal, WebIdlRegistry,
+    CtorKind, IfaceDesc, IfaceFlags, MemberDesc, MemberHandler, MemberKey, SlotDefault, SlotDesc,
+    SlotVal, WebIdlRegistry, attr_flags,
 };
 use v8::{FunctionCallbackArguments, Local, ReturnValue};
 
@@ -236,17 +236,17 @@ fn quota_exceeded_ctor<'s, 'i>(
         let Some(r) = quota_parse_opt_double(scope, opts, "requested") else {
             return;
         };
-        if let (Some(qv), Some(rv_n)) = (q, r) {
-            if rv_n < qv {
-                let msg = v8::String::new(
+        if let (Some(qv), Some(rv_n)) = (q, r)
+            && rv_n < qv
+        {
+            let msg = v8::String::new(
                     scope,
                     "Failed to construct 'QuotaExceededError': 'requested' must be greater than or equal to 'quota'.",
                 )
                 .unwrap();
-                let err = v8::Exception::range_error(scope, msg);
-                scope.throw_exception(err);
-                return;
-            }
+            let err = v8::Exception::range_error(scope, msg);
+            scope.throw_exception(err);
+            return;
         }
         quota_opt = q;
         req_opt = r;

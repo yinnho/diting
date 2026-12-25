@@ -6,8 +6,8 @@ use diting_dom::{DomTree, NodeData, NodeId};
 
 use crate::layout_host::DomScanPayload;
 
-use super::named_reg::NamedDelta;
 use super::CeNodeState;
+use super::named_reg::NamedDelta;
 
 pub(crate) fn scan_insertion(
     dom: &DomTree,
@@ -110,15 +110,15 @@ pub(crate) fn snapshot_affected_shadow_slots(dom: &DomTree, nodes: &[NodeId]) ->
     }
     let mut roots: Vec<NodeId> = Vec::new();
     for &n in nodes {
-        if let Some(sr) = dom.shadow_root(n) {
-            if !roots.contains(&sr) {
-                roots.push(sr);
-            }
+        if let Some(sr) = dom.shadow_root(n)
+            && !roots.contains(&sr)
+        {
+            roots.push(sr);
         }
-        if let Some(sr) = dom.containing_shadow_root(n) {
-            if !roots.contains(&sr) {
-                roots.push(sr);
-            }
+        if let Some(sr) = dom.containing_shadow_root(n)
+            && !roots.contains(&sr)
+        {
+            roots.push(sr);
         }
     }
     roots
@@ -235,10 +235,10 @@ pub(crate) fn scan_families(
             for nid in dom.descendants_iter(sr) {
                 all.push(nid.raw() as i32);
                 dom.with_node(nid, |node| {
-                    if let NodeData::Element { name, .. } = &node.data {
-                        if matches!(name.local.as_str(), "iframe" | "frame") {
-                            iframes.push(nid.raw() as i32);
-                        }
+                    if let NodeData::Element { name, .. } = &node.data
+                        && matches!(name.local.as_str(), "iframe" | "frame")
+                    {
+                        iframes.push(nid.raw() as i32);
                     }
                 });
                 if let Some(nested) = dom.shadow_root(nid) {
@@ -319,16 +319,16 @@ pub(crate) fn scan_removal(
         while let Some(sr) = stack.pop() {
             for nid in dom.descendants_iter(sr) {
                 all.push(nid.raw() as i32);
-                if let Some(node) = dom.get_node(nid) {
-                    if let NodeData::Element { name, .. } = &node.data {
-                        match name.local.as_str() {
-                            "dialog" => has_dialog = true,
-                            "link" => has_link = true,
-                            "details" => has_details = true,
-                            _ => {}
-                        }
-                        elements.push(nid.raw() as i32);
+                if let Some(node) = dom.get_node(nid)
+                    && let NodeData::Element { name, .. } = &node.data
+                {
+                    match name.local.as_str() {
+                        "dialog" => has_dialog = true,
+                        "link" => has_link = true,
+                        "details" => has_details = true,
+                        _ => {}
                     }
+                    elements.push(nid.raw() as i32);
                 }
                 if let Some(nested) = dom.shadow_root(nid) {
                     stack.push(nested);

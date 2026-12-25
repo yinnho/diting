@@ -226,10 +226,10 @@ fn parser_created(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>) -> bo
         return false;
     }
     let nk_ne = istr(scope, b"__parserNonExecScripts");
-    if let Some(ne) = global.get(scope, nk_ne.into()).and_then(as_obj) {
-        if call_m(scope, ne, "has", &[nid]).is_some_and(|v| v.boolean_value(scope)) {
-            return false;
-        }
+    if let Some(ne) = global.get(scope, nk_ne.into()).and_then(as_obj)
+        && call_m(scope, ne, "has", &[nid]).is_some_and(|v| v.boolean_value(scope))
+    {
+        return false;
     }
     call_m(scope, idx, "has", &[nid])
         .map(|v| v.boolean_value(scope))
@@ -246,10 +246,10 @@ fn ref_get<'s>(
     let pk = hr_priv(scope, PRIV_HR_REF);
     if let Some(map) = el_raw.get_private(scope, pk).and_then(as_map) {
         let kk = v8::String::new(scope, key).unwrap();
-        if map.has(scope, kk.into()) == Some(true) {
-            if let Some(v) = map.get(scope, kk.into()) {
-                return v;
-            }
+        if map.has(scope, kk.into()) == Some(true)
+            && let Some(v) = map.get(scope, kk.into())
+        {
+            return v;
         }
     }
     match get_attr(scope, el, attr) {
@@ -393,15 +393,13 @@ fn img_dim(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, attr: &str) 
             .filter(|v| v.is_string())
             .map(|v| v.to_rust_string_lossy(scope))
             .unwrap_or_default();
-        if !css_raw.trim().is_empty() {
-            if let Some(rect) = call_m(scope, el, "getBoundingClientRect", &[]).and_then(as_obj) {
-                if let Some(v) = get_prop(scope, rect, attr)
-                    .and_then(|v| v.number_value(scope))
-                    .filter(|v| v.is_finite())
-                {
-                    return v.round().max(0.0);
-                }
-            }
+        if !css_raw.trim().is_empty()
+            && let Some(rect) = call_m(scope, el, "getBoundingClientRect", &[]).and_then(as_obj)
+            && let Some(v) = get_prop(scope, rect, attr)
+                .and_then(|v| v.number_value(scope))
+                .filter(|v| v.is_finite())
+        {
+            return v.round().max(0.0);
         }
     }
     let (rw, rh) = match (aw, ah) {
@@ -416,11 +414,7 @@ fn img_dim(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, attr: &str) 
         ),
         (None, None) => (nat_w.unwrap_or(0.0), nat_h.unwrap_or(0.0)),
     };
-    if attr == "width" {
-        rw
-    } else {
-        rh
-    }
+    if attr == "width" { rw } else { rh }
 }
 
 fn set_ulong_attr(
@@ -453,11 +447,7 @@ fn meter_low(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>) -> f64 {
 }
 fn prog_max(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>) -> f64 {
     let n = f_attr(scope, el, "max", 1.0);
-    if n > 0.0 {
-        n
-    } else {
-        1.0
-    }
+    if n > 0.0 { n } else { 1.0 }
 }
 fn prog_val(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>) -> f64 {
     let n = f_attr(scope, el, "value", 0.0);
@@ -590,20 +580,17 @@ match tag {
                     .and_then(|v| v.uint32_value(scope))
                     .unwrap_or(0);
                 for i in 0..len {
-                    if let Some(child) = idx_obj(scope, cn, i) {
-                        if matches!(
+                    if let Some(child) = idx_obj(scope, cn, i)
+                        && matches!(
                             child
                                 .get(scope, ntk.into())
                                 .and_then(|v| v.int32_value(scope)),
                             Some(3 | 4)
-                        ) {
-                            if let Some(dv) = child.get(scope, dk.into()) {
-                                if !dv.is_null_or_undefined() {
+                        )
+                            && let Some(dv) = child.get(scope, dk.into())
+                                && !dv.is_null_or_undefined() {
                                     out.push_str(&dv.to_rust_string_lossy(scope));
                                 }
-                            }
-                        }
-                    }
                 }
             }
             rv.set(v8::String::new(scope, &out).unwrap().into());
@@ -730,12 +717,11 @@ match tag {
                         .unwrap_or(0);
                     idx = -1;
                     for i in 0..len {
-                        if let Some(it) = opts.get_index(scope, i) {
-                            if it.strict_equals(el.into()) {
+                        if let Some(it) = opts.get_index(scope, i)
+                            && it.strict_equals(el.into()) {
                                 idx = i as i32;
                                 break;
                             }
-                        }
                     }
                 }
             }
@@ -825,12 +811,11 @@ match tag {
             } else {
                 b"diting:map_areas"
             };
-            if let Some(cached) = crate::webidl::core::v8_util::priv_get(scope, el, slot_key) {
-                if cached.is_object() {
+            if let Some(cached) = crate::webidl::core::v8_util::priv_get(scope, el, slot_key)
+                && cached.is_object() {
                     rv.set(cached);
                     return None;
                 }
-            }
             let sel = if tag == 27 {
                 "button, fieldset, input:not([type=\"image\" i]), object, output, select, textarea"
             } else {
@@ -1009,13 +994,11 @@ webidl_cb!(pub(crate) fn cb_hr_set(scope, args) -> Option<()> {
                 cur += 1;
             }
             while cur > n {
-                if let Some(opts2) = el.get(scope, ok.into()).and_then(as_obj) {
-                    if let Some(o) = idx_obj(scope, opts2, cur - 1) {
-                        if let Some(p) = o.get(scope, pk.into()).and_then(as_obj) {
+                if let Some(opts2) = el.get(scope, ok.into()).and_then(as_obj)
+                    && let Some(o) = idx_obj(scope, opts2, cur - 1)
+                        && let Some(p) = o.get(scope, pk.into()).and_then(as_obj) {
                             let _ = call_m(scope, p, "removeChild", &[o.into()]);
                         }
-                    }
-                }
                 cur -= 1;
             }
         }
@@ -1033,11 +1016,10 @@ webidl_cb!(pub(crate) fn cb_hr_set(scope, args) -> Option<()> {
                 .map(|x| x.boolean_value(scope))
                 .unwrap_or(false)
             {
-                if let Some(gf) = tc_fn(scope, PRIV_HR_TC_GET) {
-                    if let Some(cur) = gf.call(scope, el.into(), &[]) {
+                if let Some(gf) = tc_fn(scope, PRIV_HR_TC_GET)
+                    && let Some(cur) = gf.call(scope, el.into(), &[]) {
                         s.set(scope, dk.into(), cur);
                     }
-                }
                 let tv: Local<v8::Value> = v8::Boolean::new(scope, true).into();
                 s.set(scope, ok.into(), tv);
             }
@@ -1066,16 +1048,14 @@ webidl_cb!(pub(crate) fn cb_hr_set(scope, args) -> Option<()> {
             }
             let sv = v8::String::new(scope, &val).unwrap();
             s.set(scope, dk.into(), sv.into());
-            if is_reset
+            if (is_reset
                 || !s
                     .get(scope, ok.into())
                     .map(|x| x.boolean_value(scope))
-                    .unwrap_or(false)
-            {
-                if let Some(sf) = tc_fn(scope, PRIV_HR_TC_SET) {
+                    .unwrap_or(false))
+                && let Some(sf) = tc_fn(scope, PRIV_HR_TC_SET) {
                     let _ = sf.call(scope, el.into(), &[sv.into()]);
                 }
-            }
         }
         17 => {
             let pre = "Failed to set the 'loop' property on 'HTMLMarqueeElement'";
@@ -1250,7 +1230,9 @@ fn run_show_picker(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, is_s
         throw_dom_ex_in_view(
             scope,
             dv,
-            &format!("Failed to execute 'showPicker' on '{iface}': showPicker() cannot be used on immutable controls."),
+            &format!(
+                "Failed to execute 'showPicker' on '{iface}': showPicker() cannot be used on immutable controls."
+            ),
             "InvalidStateError",
         );
         return;
@@ -1348,7 +1330,9 @@ fn run_show_picker(scope: &mut v8::PinScope<'_, '_>, el: Local<v8::Object>, is_s
             throw_dom_ex_in_view(
                 scope,
                 dv,
-                &format!("Failed to execute 'showPicker' on '{iface}': showPicker() called from cross-origin iframe."),
+                &format!(
+                    "Failed to execute 'showPicker' on '{iface}': showPicker() called from cross-origin iframe."
+                ),
                 "SecurityError",
             );
             return;
@@ -1418,27 +1402,25 @@ fn is_element_being_rendered(
     while let Some(node) = cur {
         let mut disp = String::new();
         let mut cv = String::new();
-        if let Some(f) = gcs {
-            if let Some(cs) = f
+        if let Some(f) = gcs
+            && let Some(cs) = f
                 .call(scope, global.into(), &[node.into()])
                 .and_then(as_obj)
+        {
+            if let Some(v) = call_m(scope, cs, "getPropertyValue", &[disp_k.into()]) {
+                disp = v.to_rust_string_lossy(scope).trim().to_ascii_lowercase();
+            }
+            if depth > 0
+                && let Some(v) = call_m(scope, cs, "getPropertyValue", &[cv_k.into()])
             {
-                if let Some(v) = call_m(scope, cs, "getPropertyValue", &[disp_k.into()]) {
-                    disp = v.to_rust_string_lossy(scope).trim().to_ascii_lowercase();
-                }
-                if depth > 0 {
-                    if let Some(v) = call_m(scope, cs, "getPropertyValue", &[cv_k.into()]) {
-                        cv = v.to_rust_string_lossy(scope).trim().to_ascii_lowercase();
-                    }
-                }
+                cv = v.to_rust_string_lossy(scope).trim().to_ascii_lowercase();
             }
         }
-        if disp.is_empty() {
-            if let Some(st) = prop_obj(scope, node, "style") {
-                if let Some(v) = get_prop(scope, st, "display") {
-                    disp = v.to_rust_string_lossy(scope).trim().to_ascii_lowercase();
-                }
-            }
+        if disp.is_empty()
+            && let Some(st) = prop_obj(scope, node, "style")
+            && let Some(v) = get_prop(scope, st, "display")
+        {
+            disp = v.to_rust_string_lossy(scope).trim().to_ascii_lowercase();
         }
         if disp == "none" {
             return false;

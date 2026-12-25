@@ -3,9 +3,9 @@
 //! `/session/{id}/click` and `/input` already use. HTTP-first Obscura /
 //! Playwright-a11y style surface — no MCP. Built on
 //! [`super::interact::collect_interactive_raw`].
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
-use super::interact::{collect_interactive_raw, ElementRefMeta};
+use super::interact::{ElementRefMeta, collect_interactive_raw};
 use crate::page::Page;
 use std::collections::HashMap;
 
@@ -51,32 +51,32 @@ pub(crate) fn format_snapshot_text(snap: &Value) -> String {
             if let Some(chk) = el.get("checked").and_then(|v| v.as_bool()) {
                 line.push_str(if chk { " checked" } else { " unchecked" });
             }
-            if let Some(sel) = el.get("selectedText").and_then(|v| v.as_str()) {
-                if !sel.is_empty() {
-                    line.push_str(&format!(" selected=\"{}\"", escape_name(sel)));
-                }
+            if let Some(sel) = el.get("selectedText").and_then(|v| v.as_str())
+                && !sel.is_empty()
+            {
+                line.push_str(&format!(" selected=\"{}\"", escape_name(sel)));
             }
-            if let Some(v) = el.get("value").and_then(|v| v.as_str()) {
-                if !v.is_empty() {
-                    line.push_str(&format!(" value=\"{}\"", escape_name(v)));
-                }
+            if let Some(v) = el.get("value").and_then(|v| v.as_str())
+                && !v.is_empty()
+            {
+                line.push_str(&format!(" value=\"{}\"", escape_name(v)));
             }
-            if let Some(ph) = el.get("placeholder").and_then(|v| v.as_str()) {
-                if !ph.is_empty() {
-                    line.push_str(&format!(" placeholder=\"{}\"", escape_name(ph)));
-                }
+            if let Some(ph) = el.get("placeholder").and_then(|v| v.as_str())
+                && !ph.is_empty()
+            {
+                line.push_str(&format!(" placeholder=\"{}\"", escape_name(ph)));
             }
-            if let Some(fp) = el.get("framePath").and_then(|v| v.as_array()) {
-                if !fp.is_empty() {
-                    let joined: Vec<&str> = fp.iter().filter_map(Value::as_str).collect();
-                    line.push_str(&format!(" frame=\"{}\"", escape_name(&joined.join(">"))));
-                }
+            if let Some(fp) = el.get("framePath").and_then(|v| v.as_array())
+                && !fp.is_empty()
+            {
+                let joined: Vec<&str> = fp.iter().filter_map(Value::as_str).collect();
+                line.push_str(&format!(" frame=\"{}\"", escape_name(&joined.join(">"))));
             }
-            if let Some(sp) = el.get("shadowPath").and_then(|v| v.as_array()) {
-                if !sp.is_empty() {
-                    let joined: Vec<&str> = sp.iter().filter_map(Value::as_str).collect();
-                    line.push_str(&format!(" shadow=\"{}\"", escape_name(&joined.join(">"))));
-                }
+            if let Some(sp) = el.get("shadowPath").and_then(|v| v.as_array())
+                && !sp.is_empty()
+            {
+                let joined: Vec<&str> = sp.iter().filter_map(Value::as_str).collect();
+                line.push_str(&format!(" shadow=\"{}\"", escape_name(&joined.join(">"))));
             }
             out.push_str(&line);
             out.push('\n');
@@ -127,34 +127,33 @@ fn format_snapshot_json(parsed: &Value) -> Value {
             if let Some(chk) = el.get("checked").and_then(|v| v.as_bool()) {
                 obj["checked"] = json!(chk);
             }
-            if let Some(v) = el.get("value") {
-                if !v.as_str().unwrap_or("").is_empty() {
-                    obj["value"] = v.clone();
-                }
+            if let Some(v) = el.get("value")
+                && !v.as_str().unwrap_or("").is_empty()
+            {
+                obj["value"] = v.clone();
             }
-            if let Some(sel_text) = el.get("selectedText").and_then(|v| v.as_str()) {
-                if !sel_text.is_empty() {
-                    obj["selectedText"] = json!(sel_text);
-                }
+            if let Some(sel_text) = el.get("selectedText").and_then(|v| v.as_str())
+                && !sel_text.is_empty()
+            {
+                obj["selectedText"] = json!(sel_text);
             }
-            if let Some(sp) = el.get("shadowPath").and_then(|v| v.as_array()) {
-                if !sp.is_empty() {
-                    obj["shadowPath"] = json!(sp);
-                }
+            if let Some(sp) = el.get("shadowPath").and_then(|v| v.as_array())
+                && !sp.is_empty()
+            {
+                obj["shadowPath"] = json!(sp);
             }
-            if let Some(fp) = el.get("framePath").and_then(|v| v.as_array()) {
-                if !fp.is_empty() {
-                    obj["framePath"] = json!(fp);
-                }
+            if let Some(fp) = el.get("framePath").and_then(|v| v.as_array())
+                && !fp.is_empty()
+            {
+                obj["framePath"] = json!(fp);
             }
             if let Some(attrs) = attrs {
                 for key in ["href", "type", "placeholder", "name", "id"] {
-                    if let Some(v) = attrs.get(key) {
-                        if let Some(s) = v.as_str() {
-                            if !s.is_empty() {
-                                obj[key] = json!(s);
-                            }
-                        }
+                    if let Some(v) = attrs.get(key)
+                        && let Some(s) = v.as_str()
+                        && !s.is_empty()
+                    {
+                        obj[key] = json!(s);
                     }
                 }
                 if obj.get("checked").is_none() && attrs.contains_key("checked") {

@@ -41,8 +41,7 @@ type FallbackArena = Rc<RefCell<NativeArena<up::UrlPattern>>>;
 
 fn write_state(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>, pat: up::UrlPattern) {
     let handle = if let Some(realm) = crate::realm_state::ensure_realm_from_scope(scope) {
-        let h = realm.url_patterns.borrow_mut().alloc(scope, this, pat);
-        h
+        realm.url_patterns.borrow_mut().alloc(scope, this, pat)
     } else {
         let arena = if let Some(a) = scope.get_slot::<FallbackArena>() {
             a.clone()
@@ -51,8 +50,8 @@ fn write_state(scope: &mut v8::PinScope<'_, '_>, this: Local<v8::Object>, pat: u
             scope.set_slot::<FallbackArena>(a.clone());
             a
         };
-        let h = arena.borrow_mut().alloc(scope, this, pat);
-        h
+
+        arena.borrow_mut().alloc(scope, this, pat)
     };
     this.set_internal_field(0, v8::Integer::new(scope, FAMILY).into());
     this.set_internal_field(1, v8::Integer::new(scope, handle.raw()).into());

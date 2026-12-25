@@ -51,10 +51,10 @@ impl Signals {
         let take_arr = |key: &str, into: &mut Vec<String>| {
             if let Some(arr) = v.get(key).and_then(|a| a.as_array()) {
                 for item in arr {
-                    if let Some(n) = item.as_str() {
-                        if !n.is_empty() {
-                            into.push(n.to_string());
-                        }
+                    if let Some(n) = item.as_str()
+                        && !n.is_empty()
+                    {
+                        into.push(n.to_string());
                     }
                 }
             }

@@ -7,7 +7,7 @@ use v8::{self, Local};
 use crate::webidl::core::convert::{throw_dom_exception, throw_type_error};
 use crate::webidl::dom::dom_wrap_sel::{def_acc_data, mk_fn};
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
-use crate::webidl::perf::nav_core::{nav_meta_for, PRIV_NAV_WRAPPER};
+use crate::webidl::perf::nav_core::{PRIV_NAV_WRAPPER, nav_meta_for};
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_fnav_prop, cb_fnav_on_get, cb_fnav_on_set, cb_fnav_method, cb_fnav_entry_prop,
@@ -107,10 +107,10 @@ fn fnav_ensure_activation<'s>(
     global: Local<'_, v8::Object>,
     st: Local<'s, v8::Array>,
 ) -> Local<'s, v8::Value> {
-    if let Some(existing) = st.get_index(scope, 6) {
-        if existing.is_object() {
-            return existing;
-        }
+    if let Some(existing) = st.get_index(scope, 6)
+        && existing.is_object()
+    {
+        return existing;
     }
     let entry_v = fnav_current_entry(scope, global, st);
     let act = v8::Object::new(scope);
@@ -340,12 +340,11 @@ webidl_cb!(fn cb_fnav_prop(scope, global, args, mut rv) -> Option<()> {
 });
 
 webidl_cb!(fn cb_fnav_on_get(scope, args, mut rv) {
-    if let Some(st) = as_arr(args.data()) {
-        if let Some(v) = st.get_index(scope, 5) {
+    if let Some(st) = as_arr(args.data())
+        && let Some(v) = st.get_index(scope, 5) {
             rv.set(v);
             return;
         }
-    }
     rv.set_null();
 });
 
@@ -389,22 +388,20 @@ webidl_cb!(fn cb_fnav_async(scope, global, args) -> Option<()> {
             if let Some(flag) = idx_arr(scope, ctx, 3) {
                 flag.set_index(scope, 0, v8::Boolean::new(scope, true).into());
             }
-            if let (Some(opts), Some(handlers)) = (as_obj(args.get(0)), idx_arr(scope, ctx, 2)) {
-                if let Some(h) = get_prop(scope, opts, "handler").filter(|v| v.is_function()) {
+            if let (Some(opts), Some(handlers)) = (as_obj(args.get(0)), idx_arr(scope, ctx, 2))
+                && let Some(h) = get_prop(scope, opts, "handler").filter(|v| v.is_function()) {
                     let len = handlers.length();
                     handlers.set_index(scope, len, h);
                 }
-            }
         }
         5 => {}
         6 | 7 => {
             let st = idx_arr(scope, ctx, 1)?;
             let ac = ctx.get_index(scope, 2);
-            if let Some(ac_v) = ac {
-                if st.get_index(scope, 8).is_some_and(|cur| cur.strict_equals(ac_v)) {
+            if let Some(ac_v) = ac
+                && st.get_index(scope, 8).is_some_and(|cur| cur.strict_equals(ac_v)) {
                     st.set_index(scope, 8, v8::null(scope).into());
                 }
-            }
             if let Some(cb) = idx_fn(scope, ctx, 3) {
                 let undef: Local<v8::Value> = v8::undefined(scope).into();
                 if kind == 6 {
@@ -564,8 +561,8 @@ webidl_cb!(fn cb_fnav_method(scope, global, args, mut rv) -> Option<()> {
             let cloned_state = if opt_state.is_undefined() {
                 opt_state
             } else {
-                let cl = crate::webidl::worker::clone_worker::structured_clone_value(scope, global, opt_state)?;
-                cl
+
+                crate::webidl::worker::clone_worker::structured_clone_value(scope, global, opt_state)?
             };
             let (res_obj, res_c, res_f) = fnav_new_result(scope, global)?;
             let can_intercept = same_doc
@@ -745,8 +742,8 @@ webidl_cb!(fn cb_fnav_method(scope, global, args, mut rv) -> Option<()> {
                             }
                         }
                         super::iframe_nav::restore_incumbent_window(scope, global, saved_inc);
-                        if let Some(pctor) = prop_obj(scope, global, "Promise") {
-                            if let Some(all_p) =
+                        if let Some(pctor) = prop_obj(scope, global, "Promise")
+                            && let Some(all_p) =
                                 call_method(scope, pctor, "all", &[proms.into()]).and_then(as_obj)
                             {
                                 let ok_ctx = v8::Array::new(scope, 4);
@@ -768,11 +765,10 @@ webidl_cb!(fn cb_fnav_method(scope, global, args, mut rv) -> Option<()> {
                                     &[ok_cb.into(), er_cb.into()],
                                 );
                             }
-                        }
                     }
                 } else {
-                    if let Some(pctor) = prop_obj(scope, global, "Promise") {
-                        if let Some(pr_ok) =
+                    if let Some(pctor) = prop_obj(scope, global, "Promise")
+                        && let Some(pr_ok) =
                             call_method(scope, pctor, "resolve", &[]).and_then(as_obj)
                         {
                             let fin_ctx = v8::Array::new(scope, 3);
@@ -782,7 +778,6 @@ webidl_cb!(fn cb_fnav_method(scope, global, args, mut rv) -> Option<()> {
                             let fin_cb = mk_fn(scope, cb_fnav_async, "", 0, fin_ctx.into());
                             let _ = call_method(scope, pr_ok, "then", &[fin_cb.into()]);
                         }
-                    }
                     let hc_ctx = v8::Array::new(scope, 4);
                     hc_ctx.set_index(scope, 0, v8::Integer::new(scope, 0).into());
                     hc_ctx.set_index(scope, 1, win.into());

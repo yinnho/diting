@@ -10,11 +10,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use diting_net::{NetError, ResourceType, Response};
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{Semaphore, watch};
 use url::Url;
 
-use super::net::classify_subresource_error;
 use super::Page;
+use super::net::classify_subresource_error;
 
 struct DeferredMediaOutcome {
     url: String,
@@ -105,12 +105,12 @@ fn extract_attr(tag: &str, tag_lower: &str, name: &str) -> Option<String> {
     let needle = format!("{name}=");
     let idx = tag_lower.find(&needle)?;
     let rest = tag[idx + needle.len()..].trim_start();
-    if let Some(q) = rest.as_bytes().first().copied() {
-        if q == b'"' || q == b'\'' {
-            let inner = &rest[1..];
-            let end = inner.find(q as char)?;
-            return Some(inner[..end].to_string());
-        }
+    if let Some(q) = rest.as_bytes().first().copied()
+        && (q == b'"' || q == b'\'')
+    {
+        let inner = &rest[1..];
+        let end = inner.find(q as char)?;
+        return Some(inner[..end].to_string());
     }
     let end = rest
         .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')

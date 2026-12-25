@@ -247,10 +247,10 @@ fn get_or_create_live_table_collection<'s>(
     };
     let pk_name = v8_str(scope, priv_name);
     let pk = v8::Private::for_api(scope, Some(pk_name));
-    if let Some(cached) = owner.get_private(scope, pk) {
-        if cached.is_object() {
-            return Some(cached);
-        }
+    if let Some(cached) = owner.get_private(scope, pk)
+        && cached.is_object()
+    {
+        return Some(cached);
     }
     let hc_proto = prop_obj(scope, global, "HTMLCollection")
         .and_then(|c| get_prop(scope, c, "prototype"))
@@ -359,11 +359,11 @@ fn handle_live_table_col_op(
                     rv.set(val);
                     return;
                 }
-                if !target.has(scope, k).unwrap_or(false) {
-                    if let Some(hit) = find_named_item(scope, &items, &ks) {
-                        rv.set(hit.into());
-                        return;
-                    }
+                if !target.has(scope, k).unwrap_or(false)
+                    && let Some(hit) = find_named_item(scope, &items, &ks)
+                {
+                    rv.set(hit.into());
+                    return;
                 }
             }
             if let Some(rf) = reflect {
@@ -397,10 +397,10 @@ fn handle_live_table_col_op(
                 rv.set_bool(found);
                 return;
             }
-            if let Some(rf) = reflect {
-                if let Some(v) = call_method(scope, rf, "has", &[target.into(), k]) {
-                    rv.set(v);
-                }
+            if let Some(rf) = reflect
+                && let Some(v) = call_method(scope, rf, "has", &[target.into(), k])
+            {
+                rv.set(v);
             }
         }
         // 102: Proxy ownKeys(target)
@@ -420,15 +420,14 @@ fn handle_live_table_col_op(
                 out.set_index(scope, n, ns.into());
                 n += 1;
             }
-            if let Some(rf) = reflect {
-                if let Some(own) =
+            if let Some(rf) = reflect
+                && let Some(own) =
                     call_method(scope, rf, "ownKeys", &[target.into()]).and_then(as_arr)
-                {
-                    for i in 0..own.length() {
-                        if let Some(k) = own.get_index(scope, i) {
-                            out.set_index(scope, n, k);
-                            n += 1;
-                        }
+            {
+                for i in 0..own.length() {
+                    if let Some(k) = own.get_index(scope, i) {
+                        out.set_index(scope, n, k);
+                        n += 1;
                     }
                 }
             }
@@ -466,15 +465,13 @@ fn handle_live_table_col_op(
                     }
                     return;
                 }
-                if let Some(rf) = reflect {
-                    if let Some(own) =
+                if let Some(rf) = reflect
+                    && let Some(own) =
                         call_method(scope, rf, "getOwnPropertyDescriptor", &[target.into(), k])
-                    {
-                        if !own.is_undefined() {
-                            rv.set(own);
-                            return;
-                        }
-                    }
+                    && !own.is_undefined()
+                {
+                    rv.set(own);
+                    return;
                 }
                 if let Some(hit) = find_named_item(scope, &items, &ks) {
                     let d = mk_desc(scope, hit.into(), false);
@@ -484,12 +481,11 @@ fn handle_live_table_col_op(
                 rv.set_undefined();
                 return;
             }
-            if let Some(rf) = reflect {
-                if let Some(v) =
+            if let Some(rf) = reflect
+                && let Some(v) =
                     call_method(scope, rf, "getOwnPropertyDescriptor", &[target.into(), k])
-                {
-                    rv.set(v);
-                }
+            {
+                rv.set(v);
             }
         }
         // 104: item(index)
@@ -536,10 +532,10 @@ fn handle_live_table_col_op(
                 arr.set_index(scope, i as u32, el.into());
             }
             let sym = v8::Symbol::get_iterator(scope);
-            if let Some(iter_fn) = arr.get(scope, sym.into()).and_then(as_fn) {
-                if let Some(it) = iter_fn.call(scope, arr.into(), &[]) {
-                    rv.set(it);
-                }
+            if let Some(iter_fn) = arr.get(scope, sym.into()).and_then(as_fn)
+                && let Some(it) = iter_fn.call(scope, arr.into(), &[])
+            {
+                rv.set(it);
             }
         }
         _ => {}
@@ -796,8 +792,8 @@ webidl_cb!(fn cb_table_method(scope, global, args, mut rv) {
                 rv.set(h);
                 return;
             }
-            if let Some(doc) = owner_doc_of(scope, global, this) {
-                if let Some(created) = create_html_el(scope, doc, "thead") {
+            if let Some(doc) = owner_doc_of(scope, global, this)
+                && let Some(created) = create_html_el(scope, doc, "thead") {
                     let ref_el = collect_children(scope, this)
                         .into_iter()
                         .find(|&c| {
@@ -808,7 +804,6 @@ webidl_cb!(fn cb_table_method(scope, global, args, mut rv) {
                     let _ = call_method(scope, this, "insertBefore", &[created, ref_el]);
                     rv.set(created);
                 }
-            }
         }
         // 1: deleteTHead
         1 => {
@@ -822,12 +817,11 @@ webidl_cb!(fn cb_table_method(scope, global, args, mut rv) {
                 rv.set(f);
                 return;
             }
-            if let Some(doc) = owner_doc_of(scope, global, this) {
-                if let Some(created) = create_html_el(scope, doc, "tfoot") {
+            if let Some(doc) = owner_doc_of(scope, global, this)
+                && let Some(created) = create_html_el(scope, doc, "tfoot") {
                     let _ = call_method(scope, this, "appendChild", &[created]);
                     rv.set(created);
                 }
-            }
         }
         // 3: deleteTFoot
         3 => {
@@ -837,8 +831,8 @@ webidl_cb!(fn cb_table_method(scope, global, args, mut rv) {
         }
         // 4: createTBody
         4 => {
-            if let Some(doc) = owner_doc_of(scope, global, this) {
-                if let Some(created) = create_html_el(scope, doc, "tbody") {
+            if let Some(doc) = owner_doc_of(scope, global, this)
+                && let Some(created) = create_html_el(scope, doc, "tbody") {
                     if let Some(last_tb) = collect_table_tbodies(scope, this).pop() {
                         let ref_node = get_prop(scope, last_tb, "nextSibling")
                             .unwrap_or_else(|| v8::null(scope).into());
@@ -848,7 +842,6 @@ webidl_cb!(fn cb_table_method(scope, global, args, mut rv) {
                     }
                     rv.set(created);
                 }
-            }
         }
         // 5: createCaption
         5 => {
@@ -856,14 +849,13 @@ webidl_cb!(fn cb_table_method(scope, global, args, mut rv) {
                 rv.set(c);
                 return;
             }
-            if let Some(doc) = owner_doc_of(scope, global, this) {
-                if let Some(created) = create_html_el(scope, doc, "caption") {
+            if let Some(doc) = owner_doc_of(scope, global, this)
+                && let Some(created) = create_html_el(scope, doc, "caption") {
                     let first = get_prop(scope, this, "firstChild")
                         .unwrap_or_else(|| v8::null(scope).into());
                     let _ = call_method(scope, this, "insertBefore", &[created, first]);
                     rv.set(created);
                 }
-            }
         }
         // 6: deleteCaption
         6 => {
@@ -989,8 +981,8 @@ webidl_cb!(fn cb_row_method(scope, args, mut rv) -> Option<()> {
         let i32_idx = args.get(0).int32_value(scope)?;
         i32_idx as i64
     } else {
-        let idx = parse_table_index(scope, args.get(0))?;
-        idx
+
+        parse_table_index(scope, args.get(0))?
     };
     let cells = collect_row_cells(scope, this);
     match kind {
@@ -1003,8 +995,8 @@ webidl_cb!(fn cb_row_method(scope, args, mut rv) -> Option<()> {
                 throw_dom_exception(scope, &msg, "IndexSizeError");
                 return None;
             }
-            if let Some(doc) = owner_doc_of(scope, global, this) {
-                if let Some(cell) = create_html_el(scope, doc, "td") {
+            if let Some(doc) = owner_doc_of(scope, global, this)
+                && let Some(cell) = create_html_el(scope, doc, "td") {
                     if index == -1 || index == cells.len() as i64 {
                         let _ = call_method(scope, this, "appendChild", &[cell]);
                     } else {
@@ -1017,7 +1009,6 @@ webidl_cb!(fn cb_row_method(scope, args, mut rv) -> Option<()> {
                     }
                     rv.set(cell);
                 }
-            }
         }
         // 1: deleteCell
         1 => {

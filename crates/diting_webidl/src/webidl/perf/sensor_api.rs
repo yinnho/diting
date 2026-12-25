@@ -13,7 +13,7 @@ use crate::webidl::core::value_families::{
     build_sub_iface, call_method, define_method_on, is_instance_of_global, parse_optional_dict,
     reflect_construct, require_args, require_new, seal_iface,
 };
-use crate::webidl::finalize::finalize_core::{obj_helpers, ObjHelpers};
+use crate::webidl::finalize::finalize_core::{ObjHelpers, obj_helpers};
 use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn};
 use v8::{Local, Name};
 
@@ -138,11 +138,10 @@ webidl_cb!(fn cb_sensor_start(scope, args) {
         return;
     };
     let kt = istr(scope, b"t");
-    if let Some(cur) = st.get(scope, kt.into()) {
-        if !cur.is_null() && !cur.is_undefined() {
+    if let Some(cur) = st.get(scope, kt.into())
+        && !cur.is_null() && !cur.is_undefined() {
             return;
         }
-    }
     let pair = v8::Array::new(scope, 2);
     pair.set_index(scope, 0, this.into());
     pair.set_index(scope, 1, st.into());
@@ -166,13 +165,12 @@ webidl_cb!(fn cb_sensor_stop(scope, args) {
         return;
     };
     let kt = istr(scope, b"t");
-    if let Some(tid) = st.get(scope, kt.into()) {
-        if !tid.is_null() && !tid.is_undefined() {
+    if let Some(tid) = st.get(scope, kt.into())
+        && !tid.is_null() && !tid.is_undefined() {
             let global = scope.get_current_context().global(scope);
             let _ = call_method(scope, global, "clearTimeout", &[tid]);
             let _ = st.set(scope, kt.into(), v8::null(scope).into());
         }
-    }
 });
 
 fn check_sensor_kind(
@@ -226,9 +224,9 @@ webidl_cb!(fn cb_orient_populate_matrix(scope, args) {
         );
         return;
     }
-    if is_arr {
-        if let Ok(ta) = Local::<v8::TypedArray>::try_from(m) {
-            if ta.length() < 16 {
+    if is_arr
+        && let Ok(ta) = Local::<v8::TypedArray>::try_from(m)
+            && ta.length() < 16 {
                 fail(
                     scope,
                     "Target buffer must have at least 16 elements.",
@@ -236,8 +234,6 @@ webidl_cb!(fn cb_orient_populate_matrix(scope, args) {
                 );
                 return;
             }
-        }
-    }
     throw_dom_exception(
         scope,
         &format!("{PRE}: Sensor data is not available."),

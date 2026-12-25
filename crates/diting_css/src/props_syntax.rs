@@ -539,10 +539,10 @@ pub(crate) fn contains_unit_in(v: &str, units: &[&str]) -> bool {
                 end += 1;
             }
             let tok = &clean[i..end];
-            if let Some((_, u)) = super::props::split_num(tok) {
-                if units.contains(&u.to_ascii_lowercase().as_str()) {
-                    return true;
-                }
+            if let Some((_, u)) = super::props::split_num(tok)
+                && units.contains(&u.to_ascii_lowercase().as_str())
+            {
+                return true;
             }
             i = end;
             continue;

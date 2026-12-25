@@ -21,7 +21,7 @@ use v8::{Local, Name};
 #[path = "observer_cache.rs"]
 pub(crate) mod observer_cache;
 pub(crate) use observer_cache::{
-    box_reflect_rect, matched_box_reflect, svg_elem_vp_rect, IoPassCache,
+    IoPassCache, box_reflect_rect, matched_box_reflect, svg_elem_vp_rect,
 };
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -275,19 +275,19 @@ fn fire_observer(
         if !is_initial && prev_key.as_deref() == Some(key_str.as_str()) {
             continue;
         }
-        if !is_initial && delay_ms > 0.0 && prev_key.is_some() {
-            if let Some(lt_map) = last_times_map {
-                if let Some(prev_t) = lt_map
-                    .get(scope, target)
-                    .and_then(|v| v.number_value(scope))
-                {
-                    let elapsed = now_ms - prev_t;
-                    if elapsed < delay_ms {
-                        let rem = (delay_ms - elapsed).max(1.0);
-                        min_wait_ms = Some(min_wait_ms.map_or(rem, |m| m.min(rem)));
-                        continue;
-                    }
-                }
+        if !is_initial
+            && delay_ms > 0.0
+            && prev_key.is_some()
+            && let Some(lt_map) = last_times_map
+            && let Some(prev_t) = lt_map
+                .get(scope, target)
+                .and_then(|v| v.number_value(scope))
+        {
+            let elapsed = now_ms - prev_t;
+            if elapsed < delay_ms {
+                let rem = (delay_ms - elapsed).max(1.0);
+                min_wait_ms = Some(min_wait_ms.map_or(rem, |m| m.min(rem)));
+                continue;
             }
         }
         let kv: Local<v8::Value> = v8::String::new(scope, &key_str).unwrap().into();
@@ -619,8 +619,8 @@ webidl_cb!(fn cb_io_prop_get(scope, args, mut rv) {
     let Some(val) = st.get(scope, k.into()) else {
         return;
     };
-    if prop == "thresholds" {
-        if let Some(src) = as_arr(val) {
+    if prop == "thresholds"
+        && let Some(src) = as_arr(val) {
             let copy = v8::Array::new(scope, src.length() as i32);
             for i in 0..src.length() {
                 if let Some(el) = src.get_index(scope, i) {
@@ -637,7 +637,6 @@ webidl_cb!(fn cb_io_prop_get(scope, args, mut rv) {
             rv.set(frozen);
             return;
         }
-    }
     rv.set(val);
 });
 
@@ -763,10 +762,10 @@ pub(crate) fn deliver_intersection_observations_on_frame(
         pset.clear();
         let mut batch = Vec::with_capacity(parr.length() as usize);
         for i in 0..parr.length() {
-            if let Some(el) = parr.get_index(scope, i) {
-                if tset.has(scope, el).unwrap_or(false) {
-                    batch.push(el);
-                }
+            if let Some(el) = parr.get_index(scope, i)
+                && tset.has(scope, el).unwrap_or(false)
+            {
+                batch.push(el);
             }
         }
         if batch.is_empty() {
@@ -1063,12 +1062,11 @@ webidl_cb!(fn cb_io_observe(scope, args) {
     let _ = tset.add(scope, el);
     set_st_str(scope, st, "lastStamp", "");
     ctx_arr.set_index(scope, 3, v8::String::empty(scope).into());
-    if let Some(el_obj) = as_obj(el) {
-        if observer_cache::is_node_in_other_doc(scope, global, el_obj) {
+    if let Some(el_obj) = as_obj(el)
+        && observer_cache::is_node_in_other_doc(scope, global, el_obj) {
             let hit_k = istr(scope, b"hasIframeTarget");
             let _ = st.set(scope, hit_k.into(), v8::Boolean::new(scope, true).into());
         }
-    }
     let pk = istr(scope, b"pending");
     if let Some(pset) = st.get(scope, pk.into()).and_then(as_set) {
         let _ = pset.add(scope, el);
@@ -1132,8 +1130,8 @@ webidl_cb!(fn cb_io_unobserve(scope, args) {
         let _ = st.set(scope, hit_k.into(), v8::Boolean::new(scope, false).into());
         let qk = istr(scope, b"queued");
         let _ = st.set(scope, qk.into(), v8::Boolean::new(scope, false).into());
-        if let Some(ctx_arr) = priv_get_arr(scope, global, b"diting#g:io_ctx") {
-            if let Some(live_arr) = idx_arr(scope, ctx_arr, 0) {
+        if let Some(ctx_arr) = priv_get_arr(scope, global, b"diting#g:io_ctx")
+            && let Some(live_arr) = idx_arr(scope, ctx_arr, 0) {
                 let this = args.this();
                 let idx_v = call_method(scope, live_arr.into(), "indexOf", &[this.into()])
                     .and_then(|v| v.int32_value(scope))
@@ -1144,7 +1142,6 @@ webidl_cb!(fn cb_io_unobserve(scope, args) {
                     let _ = call_method(scope, live_arr.into(), "splice", &[iv, one]);
                 }
             }
-        }
     }
 });
 

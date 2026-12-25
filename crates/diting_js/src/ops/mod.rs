@@ -4,9 +4,9 @@
 //! 声明、桩和注册行——别再往这文件里写函数体（god-file 棘轮已退役 #75）。
 pub(crate) use cors::{combined_cors_header_value, cors_response_allows};
 pub(crate) use fetch_ops::{
-    effective_js_body_limits, glob_match, op_fetch_url_body, trim_js_network_response_bodies,
-    FetchCredentials, FetchSettlements, FETCH_REDIRECT_LIMIT,
-    IDLE_NON_CDP_JS_BODY_TOTAL_BYTE_LIMIT, NON_CDP_JS_BODY_ENTRY_LIMIT,
+    FETCH_REDIRECT_LIMIT, FetchCredentials, FetchSettlements,
+    IDLE_NON_CDP_JS_BODY_TOTAL_BYTE_LIMIT, NON_CDP_JS_BODY_ENTRY_LIMIT, effective_js_body_limits,
+    glob_match, op_fetch_url_body, trim_js_network_response_bodies,
 };
 #[cfg(feature = "screenshot")]
 pub(crate) use layout_run::clear_thread_sheet_piece_cache;
@@ -15,12 +15,12 @@ pub use layout_run::text_ink_extent;
 #[cfg(feature = "screenshot")]
 pub(crate) use layout_run::{export_computed_styles_map, with_computed_styles_map};
 pub use nav::clear_sw_partition;
-pub(crate) use state::{fetch_body_byte_limit, RetainedNetworkBody};
 pub use state::{
-    AbortOnDrop, DialogPause, DocumentPreloadOutcome, DocumentScriptPreload, InterceptResolution,
-    InterceptedRequest, JsNetworkEvent, JsState, ResourceTimingRecord, SharedState,
-    StoredNetworkResponseBody, StoredSwRegistration, INTERCEPT_RESOLUTION_TIMEOUT_MS,
+    AbortOnDrop, DialogPause, DocumentPreloadOutcome, DocumentScriptPreload,
+    INTERCEPT_RESOLUTION_TIMEOUT_MS, InterceptResolution, InterceptedRequest, JsNetworkEvent,
+    JsState, ResourceTimingRecord, SharedState, StoredNetworkResponseBody, StoredSwRegistration,
 };
+pub(crate) use state::{RetainedNetworkBody, fetch_body_byte_limit};
 pub use storage::clear_storage_partition;
 pub(crate) use storage::flush_and_evict_idle_storage;
 pub use storage::flush_local_storage_now;
@@ -30,7 +30,7 @@ pub(crate) use storage::reset_local_storage_for_tests;
 use storage::storage_file;
 #[cfg(feature = "screenshot")]
 pub use storage::store_image_bytes;
-pub(crate) use timers::{op_sleep_body, MAX_SLEEP_MS};
+pub(crate) use timers::{MAX_SLEEP_MS, op_sleep_body};
 
 mod anim_selectors;
 mod band;
@@ -60,8 +60,9 @@ mod webmcp;
 
 #[cfg(feature = "screenshot")]
 pub use band::{
-    band_frame, band_frame_cut, band_frame_cut_with_text, band_frame_scaled, band_frame_subdoc,
-    blit_rgba_clipped, capture_live_rgba, BandFrame, LiveCaptureFrame, LiveCaptureOptions,
+    BandFrame, LiveCaptureFrame, LiveCaptureOptions, band_frame, band_frame_cut,
+    band_frame_cut_with_text, band_frame_scaled, band_frame_subdoc, blit_rgba_clipped,
+    capture_live_rgba,
 };
 pub(crate) use canvas::{op_canvas_jpeg, op_canvas_png};
 #[cfg(feature = "screenshot")]

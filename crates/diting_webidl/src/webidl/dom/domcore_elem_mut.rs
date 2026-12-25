@@ -220,8 +220,8 @@ webidl_cb!(pub(crate) fn cb_el_replace_children(scope, global, args) -> Option<(
         }
         Some(frag)
     };
-    if let Some(candidate) = single_or_frag {
-        if !super::domcore_node_tree::check_pre_insert_valid(
+    if let Some(candidate) = single_or_frag
+        && !super::domcore_node_tree::check_pre_insert_valid(
             scope,
             global,
             this,
@@ -233,7 +233,6 @@ webidl_cb!(pub(crate) fn cb_el_replace_children(scope, global, args) -> Option<(
         ) {
             return None;
         }
-    }
     if !prop_bool(scope, global, "__moCount") {
         let mut prev: Option<Local<v8::Value>> = None;
         let mut steps = 0usize;
@@ -288,11 +287,10 @@ webidl_cb!(pub(crate) fn cb_el_replace_children(scope, global, args) -> Option<(
     }
     // Emit normal removal from any OTHER parent (outside `this`) before replacing.
     for n in &flat_added {
-        if let Some(op) = prop_obj(scope, *n, "parentNode") {
-            if !op.strict_equals(this.into()) && prop_i32(scope, op, "nodeType") != Some(11) {
+        if let Some(op) = prop_obj(scope, *n, "parentNode")
+            && !op.strict_equals(this.into()) && prop_i32(scope, op, "nodeType") != Some(11) {
                 call_method(scope, op, "removeChild", &[(*n).into()])?;
             }
-        }
     }
     let bt = v8::Boolean::new(scope, true);
     let mut prev: Option<Local<v8::Value>> = None;

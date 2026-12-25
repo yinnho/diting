@@ -28,10 +28,10 @@ fn abs_url_fallback(
             .and_then(|doc| {
                 let bk = istr(scope, b"baseURI");
                 let uk = istr(scope, b"URL");
-                if let Some(bv) = doc.get(scope, bk.into()) {
-                    if bv.boolean_value(scope) {
-                        return Some(bv);
-                    }
+                if let Some(bv) = doc.get(scope, bk.into())
+                    && bv.boolean_value(scope)
+                {
+                    return Some(bv);
                 }
                 doc.get(scope, uk.into())
             });
@@ -195,8 +195,8 @@ webidl_cb!(pub(crate) fn cb_sgl_add_str(scope, args) -> Option<()> {
     let w = if args.length() < 2 || args.get(1).is_undefined() {
         1.0_f32
     } else {
-        let f = float(scope, args.get(1), PRE)?;
-        f
+
+        float(scope, args.get(1), PRE)?
     };
     let global = scope.get_current_context().global(scope);
     let ek = istr(scope, b"encodeURIComponent");
@@ -233,8 +233,8 @@ webidl_cb!(pub(crate) fn cb_sgl_add_uri(scope, args) -> Option<()> {
     let w = if args.length() < 2 || args.get(1).is_undefined() {
         1.0_f32
     } else {
-        let f = float(scope, args.get(1), PRE)?;
-        f
+
+        float(scope, args.get(1), PRE)?
     };
     let global = scope.get_current_context().global(scope);
     let resolved = abs_url_fallback(scope, global, &s);
@@ -254,12 +254,11 @@ webidl_cb!(pub(crate) fn cb_sgl_item(scope, args, mut rv) {
         return;
     };
     let i = i_f as u32;
-    if i < items.length() {
-        if let Some(el) = items.get_index(scope, i) {
+    if i < items.length()
+        && let Some(el) = items.get_index(scope, i) {
             rv.set(el);
             return;
         }
-    }
     rv.set_null();
 });
 

@@ -191,10 +191,10 @@ pub(crate) fn unescape_css_string(inner: &str) -> String {
         if let Some(cp) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
             out.push(cp);
         }
-        if let Some(t) = term {
-            if !t.is_ascii_whitespace() {
-                out.push(t);
-            }
+        if let Some(t) = term
+            && !t.is_ascii_whitespace()
+        {
+            out.push(t);
         }
     }
     out

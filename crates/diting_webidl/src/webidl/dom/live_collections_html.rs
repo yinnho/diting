@@ -24,32 +24,30 @@ pub(crate) fn collect_descendant_elements_sel<'s>(
     let mut out = Vec::new();
     let has_js_root = prop_i32(scope, root, "nodeType") == Some(9)
         && get_prop(scope, root, "_root").is_some_and(|v| !v.is_undefined());
-    if let Some(root_nid) = nid.is_number().then(|| nid.int32_value(scope)).flatten() {
-        if !has_js_root {
-            if let Some(Ok(ids)) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
-                h.query_selector_all(root_nid, selector)
-            }) {
-                let filter = super::domcore_elem_query::parser_script_filter(scope, global);
-                for id in ids {
-                    if scope.is_execution_terminating() {
-                        return Vec::new();
-                    }
-                    let iv: Local<v8::Value> = v8::Integer::new(scope, id).into();
-                    if let Some((ceil, map_v)) = filter {
-                        if super::domcore_elem_query::parser_map_idx(scope, map_v, iv)
-                            .is_some_and(|idx| idx > ceil)
-                        {
-                            continue;
-                        }
-                    }
-                    let w = wrap_elem(scope, global, iv);
-                    if let Some(eo) = as_obj(w) {
-                        out.push(eo);
-                    }
-                }
-                return out;
+    if let Some(root_nid) = nid.is_number().then(|| nid.int32_value(scope)).flatten()
+        && !has_js_root
+        && let Some(Ok(ids)) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+            h.query_selector_all(root_nid, selector)
+        })
+    {
+        let filter = super::domcore_elem_query::parser_script_filter(scope, global);
+        for id in ids {
+            if scope.is_execution_terminating() {
+                return Vec::new();
+            }
+            let iv: Local<v8::Value> = v8::Integer::new(scope, id).into();
+            if let Some((ceil, map_v)) = filter
+                && super::domcore_elem_query::parser_map_idx(scope, map_v, iv)
+                    .is_some_and(|idx| idx > ceil)
+            {
+                continue;
+            }
+            let w = wrap_elem(scope, global, iv);
+            if let Some(eo) = as_obj(w) {
+                out.push(eo);
             }
         }
+        return out;
     }
     // Fallback tree walk for detached/non-DomTree roots (e.g. DOMParser doc)
     let mut stack: Vec<Local<'s, v8::Object>> = Vec::new();
@@ -155,10 +153,10 @@ pub(crate) fn eval_live_spec<'s>(
         return Some(cached);
     }
     let res = eval_live_spec_uncached(scope, global, owner, spec, &kind)?;
-    if let Some(s) = stamp {
-        if !scope.is_execution_terminating() {
-            store_cached_array(scope, st, s, res);
-        }
+    if let Some(s) = stamp
+        && !scope.is_execution_terminating()
+    {
+        store_cached_array(scope, st, s, res);
     }
     Some(res)
 }
@@ -221,27 +219,26 @@ fn eval_live_spec_uncached<'s>(
         }
         "children" => {
             let nid = nid_val(scope, owner);
-            if let Some(nid_i) = nid.is_number().then(|| nid.int32_value(scope)).flatten() {
-                if let Some(ids) =
+            if let Some(nid_i) = nid.is_number().then(|| nid.int32_value(scope)).flatten()
+                && let Some(ids) =
                     crate::dom_direct::with_dom_tree_ref(scope, |h| h.element_children(nid_i))
-                {
-                    for id in ids {
-                        let id_v: Local<v8::Value> = v8::Integer::new(scope, id).into();
-                        let w = wrap_elem(scope, global, id_v);
-                        if w.boolean_value(scope) {
-                            out.set_index(scope, oi, w);
-                            oi += 1;
-                        }
-                    }
-                    return Some(out);
-                }
-            }
-            for child in live_children_of(scope, global, owner) {
-                if let Some(co) = as_obj(child) {
-                    if prop_i32(scope, co, "nodeType") == Some(1) {
-                        out.set_index(scope, oi, co.into());
+            {
+                for id in ids {
+                    let id_v: Local<v8::Value> = v8::Integer::new(scope, id).into();
+                    let w = wrap_elem(scope, global, id_v);
+                    if w.boolean_value(scope) {
+                        out.set_index(scope, oi, w);
                         oi += 1;
                     }
+                }
+                return Some(out);
+            }
+            for child in live_children_of(scope, global, owner) {
+                if let Some(co) = as_obj(child)
+                    && prop_i32(scope, co, "nodeType") == Some(1)
+                {
+                    out.set_index(scope, oi, co.into());
+                    oi += 1;
                 }
             }
             Some(out)
@@ -289,11 +286,7 @@ fn eval_live_spec_uncached<'s>(
             let want_ns: Option<String> = match ns_raw {
                 Some(v) if !v.is_null_or_undefined() => {
                     let s = v.to_rust_string_lossy(scope);
-                    if s.is_empty() {
-                        None
-                    } else {
-                        Some(s)
-                    }
+                    if s.is_empty() { None } else { Some(s) }
                 }
                 _ => None,
             };

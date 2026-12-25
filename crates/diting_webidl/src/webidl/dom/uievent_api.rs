@@ -4,8 +4,8 @@
 //! Replaces `platform/uievent.impl.js`.
 
 use super::uievent_defs::{
-    chain_for, conv_event_target, conv_window, convert_ui_val, default_to_js, kind_for,
-    spherical_to_tilt, tilt_to_spherical, wrap_int, CLS_NAMES,
+    CLS_NAMES, chain_for, conv_event_target, conv_window, convert_ui_val, default_to_js, kind_for,
+    spherical_to_tilt, tilt_to_spherical, wrap_int,
 };
 use crate::webidl::core::convert::{dom_string, fail, illegal_invocation};
 use crate::webidl::core::v8_helpers::{priv_set_fn, set_istr};
@@ -17,7 +17,7 @@ use crate::webidl::core::value_families::{
     build_sub_iface, call_method, define_method_on, require_args, require_new, seal_iface,
 };
 use crate::webidl::finalize::finalize_core::obj_helpers;
-use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, define_accessor, make_native_fn};
 use v8::{FunctionCallbackArguments, Local, Name, PropertyAttribute};
 
 const PRIV_UIEVENT_SLOT: &[u8] = b"diting#uievent_slot";
@@ -50,12 +50,11 @@ fn scroll_offset(scope: &mut v8::PinScope<'_, '_>, x: bool) -> f64 {
     };
     for k in [k1, k2] {
         let sk = v8::String::new(scope, k).unwrap();
-        if let Some(v) = global.get(scope, sk.into()) {
-            if v.boolean_value(scope) {
-                if let Some(n) = v.number_value(scope) {
-                    return n;
-                }
-            }
+        if let Some(v) = global.get(scope, sk.into())
+            && v.boolean_value(scope)
+            && let Some(n) = v.number_value(scope)
+        {
+            return n;
         }
     }
     0.0
@@ -150,8 +149,8 @@ webidl_cb!(fn cb_uievent_ctor(scope, args, mut rv) -> Option<()> {
         for field in dict.fields {
             let fk = v8::String::new(scope, field.name).unwrap();
             let raw = if let Some(io) = init_obj {
-                let v = io.get(scope, fk.into())?;
-                v
+
+                io.get(scope, fk.into())?
             } else {
                 v8::undefined(scope).into()
             };
@@ -162,8 +161,8 @@ webidl_cb!(fn cb_uievent_ctor(scope, args, mut rv) -> Option<()> {
                     "{pre}: Failed to read the '{}' property from '{}'",
                     field.name, dict.dict_name
                 );
-                let c = convert_ui_val(scope, field.conv, raw, &fpre)?;
-                c
+
+                convert_ui_val(scope, field.conv, raw, &fpre)?
             };
             s.set(scope, fk.into(), val);
         }
@@ -528,8 +527,8 @@ webidl_cb!(fn cb_uievent_init_comp(scope, args) -> Option<()> {
     let data = if args.get(4).is_undefined() {
         String::new()
     } else {
-        let d = dom_string(scope, args.get(4), "")?;
-        d
+
+        dom_string(scope, args.get(4), "")?
     };
     let vk = istr(scope, b"view");
     let dk = istr(scope, b"data");
@@ -881,11 +880,11 @@ pub fn install_uievent_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::O
                 continue;
             };
             for (idx, &(nc, np)) in new_ctors.iter().enumerate() {
-                if let Some(op) = old_protos[idx] {
-                    if proto_of_cp.strict_equals(op.into()) {
-                        let _ = cp_o.set_prototype(&tc, np.into());
-                        let _ = cf.set_prototype(&tc, nc.into());
-                    }
+                if let Some(op) = old_protos[idx]
+                    && proto_of_cp.strict_equals(op.into())
+                {
+                    let _ = cp_o.set_prototype(&tc, np.into());
+                    let _ = cf.set_prototype(&tc, nc.into());
                 }
             }
         }

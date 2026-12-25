@@ -16,8 +16,8 @@ use diting_css::{ComputedStyle, Display as CssDisplay, TextAlign, WhiteSpace};
 use super::flow_tree::FlowTree as TaffyTree;
 use super::replaced::is_replaced_tag;
 use super::style_map::to_taffy_style;
-use super::text_run::{effective_line_height, own_decorations, run_wrapper_style, TextLeaf};
-use super::{float_flow, FontBook};
+use super::text_run::{TextLeaf, effective_line_height, own_decorations, run_wrapper_style};
+use super::{FontBook, float_flow};
 
 /// The ComputedStyle of a [`TextLeaf::Pseudo`] leaf — resolved through its
 /// HOST's styles entry, the `before` flag picking which side of the pair.
@@ -209,8 +209,8 @@ fn pseudo_leaf(
             } else {
                 children.len().saturating_sub(1)
             };
-            if let Some(&adj) = children.get(adj_idx) {
-                if let Some(TextLeaf::Run {
+            if let Some(&adj) = children.get(adj_idx)
+                && let Some(TextLeaf::Run {
                     text,
                     font_size,
                     bold,
@@ -229,84 +229,81 @@ fn pseudo_leaf(
                     clip_src,
                     ..
                 }) = taffy_tree.get_node_context(adj)
-                {
-                    let ws_run = *ws;
-                    if pseudo_text_style_matches(p, *color, *font_size, *bold, *mono) {
-                        let merged = if is_before {
-                            format!("{}{}", content, text)
-                        } else {
-                            format!("{}{}", text, content)
-                        };
-                        let leaf = taffy_tree
-                            .new_leaf_with_context(
-                                Style::default(),
-                                TextLeaf::Run {
-                                    text: merged,
-                                    font_size: *font_size,
-                                    bold: *bold,
-                                    color: *color,
-                                    line_height: *line_height,
-                                    decorations: *decorations,
-                                    baseline_shift: *baseline_shift,
-                                    mono: *mono,
-                                    word_spacing: *word_spacing,
-                                    ws: *ws,
-                                    atomic: false,
-                                    align: *align,
-                                    ellipsis: *ellipsis,
-                                    line_clamp: *line_clamp,
-                                    tokens: std::cell::RefCell::new(None),
-                                    small_caps: *small_caps,
-                                    han: *han,
-                                    clip_src: *clip_src,
-                                },
-                            )
-                            .ok();
-                        if let Some(leaf) = leaf {
-                            let _ = taffy_tree.remove(adj);
-                            children[adj_idx] = leaf;
-                            return true;
-                        }
-                        return false;
-                    }
-                    // Style diverges — build the pseudo's own leaf and keep
-                    // it on the same line: when the neighbor is a mixed
-                    // inline run-wrapper splice into its boundary, else
-                    // (bare run) regroup [pseudo, run] into a wrapping flex
-                    // row at the run's slot. A bare sibling leaf would stack
-                    // as its own block line under a block host.
-                    if let Some(leaf) =
-                        pseudo_inline_run_leaf(taffy_tree, p, fonts, content, ws_run)
-                    {
-                        let wrapper_shape = taffy_tree.get_node_context(adj).is_none()
-                            && taffy_tree.style(adj).is_ok_and(|s| {
-                                s.display == Display::Flex && s.flex_direction == FlexDirection::Row
-                            })
-                            && taffy_tree.children(adj).is_ok_and(|kids| !kids.is_empty());
-                        if wrapper_shape {
-                            let mut kids = taffy_tree.children(adj).unwrap_or_default().to_vec();
-                            if is_before {
-                                kids.insert(0, leaf);
-                            } else {
-                                kids.push(leaf);
-                            }
-                            let _ = taffy_tree.set_children(adj, &kids);
-                            return true;
-                        }
-                        let pair = if is_before {
-                            vec![leaf, adj]
-                        } else {
-                            vec![adj, leaf]
-                        };
-                        if let Ok(wrapper) =
-                            taffy_tree.new_with_children(run_wrapper_style(ws_run), &pair)
-                        {
-                            children[adj_idx] = wrapper;
-                            return true;
-                        }
+            {
+                let ws_run = *ws;
+                if pseudo_text_style_matches(p, *color, *font_size, *bold, *mono) {
+                    let merged = if is_before {
+                        format!("{}{}", content, text)
+                    } else {
+                        format!("{}{}", text, content)
+                    };
+                    let leaf = taffy_tree
+                        .new_leaf_with_context(
+                            Style::default(),
+                            TextLeaf::Run {
+                                text: merged,
+                                font_size: *font_size,
+                                bold: *bold,
+                                color: *color,
+                                line_height: *line_height,
+                                decorations: *decorations,
+                                baseline_shift: *baseline_shift,
+                                mono: *mono,
+                                word_spacing: *word_spacing,
+                                ws: *ws,
+                                atomic: false,
+                                align: *align,
+                                ellipsis: *ellipsis,
+                                line_clamp: *line_clamp,
+                                tokens: std::cell::RefCell::new(None),
+                                small_caps: *small_caps,
+                                han: *han,
+                                clip_src: *clip_src,
+                            },
+                        )
+                        .ok();
+                    if let Some(leaf) = leaf {
+                        let _ = taffy_tree.remove(adj);
+                        children[adj_idx] = leaf;
+                        return true;
                     }
                     return false;
                 }
+                // Style diverges — build the pseudo's own leaf and keep
+                // it on the same line: when the neighbor is a mixed
+                // inline run-wrapper splice into its boundary, else
+                // (bare run) regroup [pseudo, run] into a wrapping flex
+                // row at the run's slot. A bare sibling leaf would stack
+                // as its own block line under a block host.
+                if let Some(leaf) = pseudo_inline_run_leaf(taffy_tree, p, fonts, content, ws_run) {
+                    let wrapper_shape = taffy_tree.get_node_context(adj).is_none()
+                        && taffy_tree.style(adj).is_ok_and(|s| {
+                            s.display == Display::Flex && s.flex_direction == FlexDirection::Row
+                        })
+                        && taffy_tree.children(adj).is_ok_and(|kids| !kids.is_empty());
+                    if wrapper_shape {
+                        let mut kids = taffy_tree.children(adj).unwrap_or_default().to_vec();
+                        if is_before {
+                            kids.insert(0, leaf);
+                        } else {
+                            kids.push(leaf);
+                        }
+                        let _ = taffy_tree.set_children(adj, &kids);
+                        return true;
+                    }
+                    let pair = if is_before {
+                        vec![leaf, adj]
+                    } else {
+                        vec![adj, leaf]
+                    };
+                    if let Ok(wrapper) =
+                        taffy_tree.new_with_children(run_wrapper_style(ws_run), &pair)
+                    {
+                        children[adj_idx] = wrapper;
+                        return true;
+                    }
+                }
+                return false;
             }
             match pseudo_inline_run_leaf(
                 taffy_tree,

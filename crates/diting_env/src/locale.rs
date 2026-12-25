@@ -19,10 +19,10 @@ pub fn default_accept_language() -> String {
         }
     }
     for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-        if let Ok(raw) = std::env::var(key) {
-            if let Some(header) = accept_language_from_posix_locale(&raw) {
-                return header;
-            }
+        if let Ok(raw) = std::env::var(key)
+            && let Some(header) = accept_language_from_posix_locale(&raw)
+        {
+            return header;
         }
     }
     FALLBACK_ACCEPT_LANGUAGE.to_string()
@@ -47,26 +47,27 @@ pub fn accept_language_from_posix_locale(raw: &str) -> Option<String> {
     if !lang.chars().all(|c| c.is_ascii_alphabetic()) || !(2..=3).contains(&lang.len()) {
         return None;
     }
-    if let Some(region) = parts.next() {
-        if region.chars().all(|c| c.is_ascii_alphanumeric()) && (2..=4).contains(&region.len()) {
-            let region_fmt = if region.len() == 2 {
-                region.to_ascii_uppercase()
-            } else {
-                // Script subtag like Hans/Hant -> Title case.
-                let mut chs = region.chars();
-                match chs.next() {
-                    Some(first) => {
-                        format!(
-                            "{}{}",
-                            first.to_ascii_uppercase(),
-                            chs.as_str().to_ascii_lowercase()
-                        )
-                    }
-                    None => String::new(),
+    if let Some(region) = parts.next()
+        && region.chars().all(|c| c.is_ascii_alphanumeric())
+        && (2..=4).contains(&region.len())
+    {
+        let region_fmt = if region.len() == 2 {
+            region.to_ascii_uppercase()
+        } else {
+            // Script subtag like Hans/Hant -> Title case.
+            let mut chs = region.chars();
+            match chs.next() {
+                Some(first) => {
+                    format!(
+                        "{}{}",
+                        first.to_ascii_uppercase(),
+                        chs.as_str().to_ascii_lowercase()
+                    )
                 }
-            };
-            return Some(format!("{lang}-{region_fmt},{lang};q=0.9"));
-        }
+                None => String::new(),
+            }
+        };
+        return Some(format!("{lang}-{region_fmt},{lang};q=0.9"));
     }
     Some(lang)
 }

@@ -3,12 +3,12 @@
 
 use std::collections::HashMap;
 
-use diting_runtime::op_glue::{
-    to_string, v8_obj_get_bool, v8_obj_get_map, v8_obj_get_str, v8_obj_get_u64, v8_set_bool,
-    v8_set_f64, v8_set_str, v8_set_u32, v8_set_val, v8_str_array, v8_str_map_obj, EncodeError,
-    FromV8Arg, ToV8Object,
-};
 use diting_runtime::AsyncV8Value;
+use diting_runtime::op_glue::{
+    EncodeError, FromV8Arg, ToV8Object, to_string, v8_obj_get_bool, v8_obj_get_map, v8_obj_get_str,
+    v8_obj_get_u64, v8_set_bool, v8_set_f64, v8_set_str, v8_set_u32, v8_set_val, v8_str_array,
+    v8_str_map_obj,
+};
 
 use crate::security::QueuedCspViolation;
 
@@ -141,31 +141,32 @@ pub(super) enum PolicyCheckInput {
 
 impl FromV8Arg for PolicyCheckInput {
     fn from_v8_arg(scope: &mut v8::PinScope<'_, '_>, val: v8::Local<'_, v8::Value>) -> Self {
-        if val.is_object() && !val.is_null_or_undefined() {
-            if let Ok(obj) = v8::Local::<v8::Object>::try_from(val) {
-                let raw_hdrs = v8_obj_get_map(scope, obj, "headers");
-                let mut headers = HashMap::with_capacity(raw_hdrs.len());
-                for (k, v) in raw_hdrs {
-                    headers.insert(k.to_ascii_lowercase(), v);
-                }
-                return Self::Obj(Box::new(PolicyCheckObj {
-                    headers,
-                    body_base64: v8_obj_get_str(scope, obj, "bodyBase64"),
-                    body: v8_obj_get_str(scope, obj, "body"),
-                    status: v8_obj_get_u64(scope, obj, "status").unwrap_or(200) as u16,
-                    url: v8_obj_get_str(scope, obj, "url"),
-                    integrity: v8_obj_get_str(scope, obj, "integrity"),
-                    is_cors_or_same_origin: v8_obj_get_bool(scope, obj, "isCorsOrSameOrigin")
-                        .unwrap_or(true),
-                    parent_req: v8_obj_get_str(scope, obj, "parentReq"),
-                    child_attr: v8_obj_get_str(scope, obj, "childAttr"),
-                    target_url: v8_obj_get_str(scope, obj, "targetUrl"),
-                    enforce: v8_obj_get_str(scope, obj, "enforce"),
-                    report_only: v8_obj_get_str(scope, obj, "reportOnly"),
-                    dest: v8_obj_get_str(scope, obj, "dest"),
-                    has_cors: v8_obj_get_bool(scope, obj, "hasCors").unwrap_or(false),
-                }));
+        if val.is_object()
+            && !val.is_null_or_undefined()
+            && let Ok(obj) = v8::Local::<v8::Object>::try_from(val)
+        {
+            let raw_hdrs = v8_obj_get_map(scope, obj, "headers");
+            let mut headers = HashMap::with_capacity(raw_hdrs.len());
+            for (k, v) in raw_hdrs {
+                headers.insert(k.to_ascii_lowercase(), v);
             }
+            return Self::Obj(Box::new(PolicyCheckObj {
+                headers,
+                body_base64: v8_obj_get_str(scope, obj, "bodyBase64"),
+                body: v8_obj_get_str(scope, obj, "body"),
+                status: v8_obj_get_u64(scope, obj, "status").unwrap_or(200) as u16,
+                url: v8_obj_get_str(scope, obj, "url"),
+                integrity: v8_obj_get_str(scope, obj, "integrity"),
+                is_cors_or_same_origin: v8_obj_get_bool(scope, obj, "isCorsOrSameOrigin")
+                    .unwrap_or(true),
+                parent_req: v8_obj_get_str(scope, obj, "parentReq"),
+                child_attr: v8_obj_get_str(scope, obj, "childAttr"),
+                target_url: v8_obj_get_str(scope, obj, "targetUrl"),
+                enforce: v8_obj_get_str(scope, obj, "enforce"),
+                report_only: v8_obj_get_str(scope, obj, "reportOnly"),
+                dest: v8_obj_get_str(scope, obj, "dest"),
+                has_cors: v8_obj_get_bool(scope, obj, "hasCors").unwrap_or(false),
+            }));
         }
         Self::Str(to_string(scope, &val))
     }
@@ -230,15 +231,16 @@ pub(super) enum DocRoTargetInput {
 
 impl FromV8Arg for DocRoTargetInput {
     fn from_v8_arg(scope: &mut v8::PinScope<'_, '_>, val: v8::Local<'_, v8::Value>) -> Self {
-        if val.is_object() && !val.is_null_or_undefined() {
-            if let Ok(obj) = v8::Local::<v8::Object>::try_from(val) {
-                return Self::Obj(ReportHashObj {
-                    url: v8_obj_get_str(scope, obj, "url"),
-                    is_opaque: v8_obj_get_bool(scope, obj, "isOpaque").unwrap_or(false),
-                    body_base64: v8_obj_get_str(scope, obj, "bodyBase64"),
-                    body: v8_obj_get_str(scope, obj, "body"),
-                });
-            }
+        if val.is_object()
+            && !val.is_null_or_undefined()
+            && let Ok(obj) = v8::Local::<v8::Object>::try_from(val)
+        {
+            return Self::Obj(ReportHashObj {
+                url: v8_obj_get_str(scope, obj, "url"),
+                is_opaque: v8_obj_get_bool(scope, obj, "isOpaque").unwrap_or(false),
+                body_base64: v8_obj_get_str(scope, obj, "bodyBase64"),
+                body: v8_obj_get_str(scope, obj, "body"),
+            });
         }
         Self::Str(to_string(scope, &val))
     }

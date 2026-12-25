@@ -21,8 +21,8 @@
 
 use std::sync::Arc;
 
-use crate::text::FontBook;
 use crate::FaceBytes;
+use crate::text::FontBook;
 
 static REGULAR: &[u8] = include_bytes!("diting_fonts/diting-cjk-regular.ttf");
 static BOLD: &[u8] = include_bytes!("diting_fonts/diting-cjk-bold.ttf");
@@ -567,7 +567,7 @@ mod tests {
     /// Linux noto ttcs claim by name token ("CJK JP" / "KR" / "TC").
     #[test]
     fn script_cjk_rows_claim_their_han_slots() {
-        use crate::text::{face_han_slot, HanSlot};
+        use crate::text::{HanSlot, face_han_slot};
         for (script, want) in [
             ("ja", HanSlot::Japanese),
             ("ko", HanSlot::Korean),

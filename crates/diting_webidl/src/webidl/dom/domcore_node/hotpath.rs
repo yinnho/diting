@@ -35,10 +35,10 @@ pub(crate) fn foreign_doc_state(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> Option<i32> {
-    if let Some((fs, _)) = crate::dom_wrapper::cached_realm_doc_flags(scope) {
-        if fs >= 0 {
-            return Some(i32::from(fs));
-        }
+    if let Some((fs, _)) = crate::dom_wrapper::cached_realm_doc_flags(scope)
+        && fs >= 0
+    {
+        return Some(i32::from(fs));
     }
     let pk = foreign_doc_priv_key(scope);
     let val = global
@@ -118,18 +118,18 @@ pub(crate) fn main_doc_is_html_fast(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
 ) -> bool {
-    if let Some((_, mh)) = crate::dom_wrapper::cached_realm_doc_flags(scope) {
-        if mh >= 0 {
-            return mh != 0;
-        }
+    if let Some((_, mh)) = crate::dom_wrapper::cached_realm_doc_flags(scope)
+        && mh >= 0
+    {
+        return mh != 0;
     }
     let pk = main_doc_is_html_priv_key(scope);
-    if let Some(v) = global.get_private(scope, pk) {
-        if v.is_boolean() {
-            let is_html = v.is_true();
-            crate::dom_wrapper::set_cached_main_doc_is_html(scope, is_html);
-            return is_html;
-        }
+    if let Some(v) = global.get_private(scope, pk)
+        && v.is_boolean()
+    {
+        let is_html = v.is_true();
+        crate::dom_wrapper::set_cached_main_doc_is_html(scope, is_html);
+        return is_html;
     }
     let dk = istr(scope, b"document");
     let Some(doc) = global
@@ -171,15 +171,13 @@ pub(crate) fn elem_tag_name_v8_fast<'s>(
                 let doc_is_html = main_doc_is_html_fast(scope, global);
                 return crate::dom_wrapper::cached_html_tag_str(scope, tag_id, doc_is_html);
             }
-            if fstate == Some(FOREIGN_DOC_DETACHED) {
-                if let Some(nid) = nid_i32(scope, this) {
-                    if crate::dom_direct::with_dom_tree_ref(scope, |h| h.is_connected(nid))
-                        == Some(true)
-                    {
-                        let doc_is_html = main_doc_is_html_fast(scope, global);
-                        return crate::dom_wrapper::cached_html_tag_str(scope, tag_id, doc_is_html);
-                    }
-                }
+            if fstate == Some(FOREIGN_DOC_DETACHED)
+                && let Some(nid) = nid_i32(scope, this)
+                && crate::dom_direct::with_dom_tree_ref(scope, |h| h.is_connected(nid))
+                    == Some(true)
+            {
+                let doc_is_html = main_doc_is_html_fast(scope, global);
+                return crate::dom_wrapper::cached_html_tag_str(scope, tag_id, doc_is_html);
             }
             let doc_is_html = match resolve_foreign_owner_doc(scope, global, this) {
                 Some(od) => crate::webidl::dom::live_collections::is_html_document(scope, od),
@@ -210,11 +208,7 @@ pub(crate) fn elem_tag_name_fast(
     let fstate = foreign_doc_state(scope, global);
     if fstate == Some(FOREIGN_DOC_NONE) {
         let doc_is_html = if let Some((_, mh)) = crate::dom_wrapper::cached_realm_doc_flags(scope) {
-            if mh >= 0 {
-                Some(mh != 0)
-            } else {
-                None
-            }
+            if mh >= 0 { Some(mh != 0) } else { None }
         } else {
             None
         };
@@ -278,12 +272,11 @@ pub(super) fn host_or_prop_node_type(
             return nt;
         }
     }
-    if let Some(nid) = nid_i32(scope, this).filter(|&n| n >= 0) {
-        if let Some(nt) =
+    if let Some(nid) = nid_i32(scope, this).filter(|&n| n >= 0)
+        && let Some(nt) =
             crate::dom_direct::with_dom_tree_ref(scope, |h| h.node_type(nid)).filter(|&nt| nt != 0)
-        {
-            return nt;
-        }
+    {
+        return nt;
     }
     get_prop(scope, this, "nodeType")
         .and_then(|v| v.int32_value(scope))
@@ -382,35 +375,34 @@ pub(super) fn resolve_foreign_owner_doc<'s>(
     }
 
     if start_nid.is_number() && !has_own_prop_bytes(scope, start, b"_isIframeDocRoot") {
-        if let Some(start_i) = start_nid.int32_value(scope) {
-            if let Some(mut pn) =
+        if let Some(start_i) = start_nid.int32_value(scope)
+            && let Some(mut pn) =
                 crate::dom_direct::with_dom_tree_ref(scope, |h| h.parent_node(start_i))
-            {
+        {
+            if pn < 0 {
+                return None;
+            }
+            for _ in 0..255 {
                 if pn < 0 {
-                    return None;
+                    break;
                 }
-                for _ in 0..255 {
-                    if pn < 0 {
-                        break;
+                if let Some(node_obj) = crate::dom_wrapper::wrapper_get_fast(scope, pn) {
+                    if let Some(d) = own_owner_doc(scope, node_obj, k_od) {
+                        return Some(d);
                     }
-                    if let Some(node_obj) = crate::dom_wrapper::wrapper_get_fast(scope, pn) {
-                        if let Some(d) = own_owner_doc(scope, node_obj, k_od) {
-                            return Some(d);
-                        }
-                        if let Some(d) =
-                            crate::webidl::core::v8_util::owner_doc_get(scope, node_obj.into())
-                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        {
-                            return Some(d);
-                        }
+                    if let Some(d) =
+                        crate::webidl::core::v8_util::owner_doc_get(scope, node_obj.into())
+                            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        return Some(d);
                     }
-                    let Some(next_pn) =
-                        crate::dom_direct::with_dom_tree_ref(scope, |h| h.parent_node(pn))
-                    else {
-                        break;
-                    };
-                    pn = next_pn;
                 }
+                let Some(next_pn) =
+                    crate::dom_direct::with_dom_tree_ref(scope, |h| h.parent_node(pn))
+                else {
+                    break;
+                };
+                pn = next_pn;
             }
         }
         return None;
@@ -551,30 +543,30 @@ pub(super) fn node_name_get_impl_lazy(
             return;
         }
     }
-    if let Some(nid) = nid_i32(scope, this) {
-        if let Some(res) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+    if let Some(nid) = nid_i32(scope, this)
+        && let Some(res) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
             if h.node_type(nid) == 1 {
                 None
             } else {
                 Some(h.node_name(nid))
             }
-        }) {
-            match res {
-                Some(name) => {
-                    rv.set(if name.is_empty() {
-                        v8::String::empty(scope).into()
-                    } else {
-                        v8_str(scope, &name).into()
-                    });
-                }
-                None => {
-                    if let Some(tag) = elem_tag_name_v8_fast(scope, this, brand) {
-                        rv.set(tag.into());
-                    }
+        })
+    {
+        match res {
+            Some(name) => {
+                rv.set(if name.is_empty() {
+                    v8::String::empty(scope).into()
+                } else {
+                    v8_str(scope, &name).into()
+                });
+            }
+            None => {
+                if let Some(tag) = elem_tag_name_v8_fast(scope, this, brand) {
+                    rv.set(tag.into());
                 }
             }
-            return;
         }
+        return;
     }
     rv.set(v8::String::empty(scope).into());
 }
@@ -620,8 +612,8 @@ pub(super) fn node_is_connected_get_impl(
         rv.set_bool(false);
         return;
     }
-    if let Some(nid_i) = nid.int32_value(scope) {
-        if let Some((connected, top_is_frag)) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+    if let Some(nid_i) = nid.int32_value(scope)
+        && let Some((connected, top_is_frag)) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
             if h.is_connected(nid_i) {
                 return (true, false);
             }
@@ -641,13 +633,13 @@ pub(super) fn node_is_connected_get_impl(
                 top_type = h.node_type(cur);
             }
             (false, top_type == 11)
-        }) {
-            let ok = connected
-                || ((top_is_frag || foreign_doc_state(scope, global) != Some(FOREIGN_DOC_NONE))
-                    && is_foreign_doc_connected_v2(scope, global, this));
-            rv.set_bool(ok);
-            return;
-        }
+        })
+    {
+        let ok = connected
+            || ((top_is_frag || foreign_doc_state(scope, global) != Some(FOREIGN_DOC_NONE))
+                && is_foreign_doc_connected_v2(scope, global, this));
+        rv.set_bool(ok);
+        return;
     }
     let ok = foreign_doc_state(scope, global) != Some(FOREIGN_DOC_NONE)
         && is_foreign_doc_connected_v2(scope, global, this);
@@ -667,19 +659,16 @@ pub(crate) fn node_text_content_get_impl_lazy(
             rv.set_null();
             return;
         }
-        if nt != 0 {
-            if let Some(nid) = nid_i32(scope, this).filter(|&n| n >= 0) {
-                if let Some(s) =
-                    crate::dom_direct::with_dom_tree_ref(scope, |h| h.text_content(nid))
-                {
-                    rv.set(v8_text_str(scope, &s).into());
-                    return;
-                }
-            }
+        if nt != 0
+            && let Some(nid) = nid_i32(scope, this).filter(|&n| n >= 0)
+            && let Some(s) = crate::dom_direct::with_dom_tree_ref(scope, |h| h.text_content(nid))
+        {
+            rv.set(v8_text_str(scope, &s).into());
+            return;
         }
     }
-    if let Some(nid) = nid_i32(scope, this).filter(|&n| n >= 0) {
-        if let Some(res) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+    if let Some(nid) = nid_i32(scope, this).filter(|&n| n >= 0)
+        && let Some(res) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
             let nt = h.node_type(nid);
             if nt == 0 {
                 None
@@ -690,13 +679,12 @@ pub(crate) fn node_text_content_get_impl_lazy(
             }
         })
         .flatten()
-        {
-            match res {
-                Some(s) => rv.set(v8_text_str(scope, &s).into()),
-                None => rv.set_null(),
-            }
-            return;
+    {
+        match res {
+            Some(s) => rv.set(v8_text_str(scope, &s).into()),
+            None => rv.set_null(),
         }
+        return;
     }
     let nt = get_prop(scope, this, "nodeType")
         .and_then(|v| v.int32_value(scope))
@@ -732,8 +720,8 @@ pub(super) fn node_value_get_impl_lazy(
             return;
         }
     }
-    if let Some(nid) = nid_i32(scope, this).filter(|&n| n >= 0) {
-        if let Some(res) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+    if let Some(nid) = nid_i32(scope, this).filter(|&n| n >= 0)
+        && let Some(res) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
             let nt = h.node_type(nid);
             if nt == 0 {
                 None
@@ -744,13 +732,12 @@ pub(super) fn node_value_get_impl_lazy(
             }
         })
         .flatten()
-        {
-            match res {
-                Some(s) => rv.set(v8_text_str(scope, &s).into()),
-                None => rv.set_null(),
-            }
-            return;
+    {
+        match res {
+            Some(s) => rv.set(v8_text_str(scope, &s).into()),
+            None => rv.set_null(),
         }
+        return;
     }
     let t = get_prop(scope, this, "nodeType")
         .and_then(|v| v.int32_value(scope))
@@ -841,15 +828,15 @@ pub(super) fn node_parent_node_get_impl_lazy(
             }
         }
     }
-    if let Some(nid_i) = nid_i32(scope, this) {
-        if let Some(p) = crate::dom_direct::with_dom_tree_ref(scope, |h| h.parent_node(nid_i)) {
-            if p >= 0 {
-                rv.set(wrap_node_lazy(scope, p));
-            } else {
-                rv.set_null();
-            }
-            return;
+    if let Some(nid_i) = nid_i32(scope, this)
+        && let Some(p) = crate::dom_direct::with_dom_tree_ref(scope, |h| h.parent_node(nid_i))
+    {
+        if p >= 0 {
+            rv.set(wrap_node_lazy(scope, p));
+        } else {
+            rv.set_null();
         }
+        return;
     }
     rv.set_null();
 }
@@ -880,32 +867,26 @@ pub(super) fn node_parent_elem_get_impl_lazy(
         foreign_doc_state(scope, global) != Some(FOREIGN_DOC_NONE)
             && has_own_prop_bytes(scope, this, b"_isIframeDocRoot")
     };
-    if !maybe_iframe_root {
-        if let Some(nid) = nid_i32(scope, this) {
-            if let Some(p) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
-                let p = h.parent_node(nid);
-                if p >= 0 && h.node_type(p) == 1 {
-                    p
-                } else {
-                    -1
-                }
-            }) {
-                if p >= 0 {
-                    rv.set(wrap_node_lazy(scope, p));
-                } else {
-                    rv.set_null();
-                }
-                return;
-            }
+    if !maybe_iframe_root
+        && let Some(nid) = nid_i32(scope, this)
+        && let Some(p) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+            let p = h.parent_node(nid);
+            if p >= 0 && h.node_type(p) == 1 { p } else { -1 }
+        })
+    {
+        if p >= 0 {
+            rv.set(wrap_node_lazy(scope, p));
+        } else {
+            rv.set_null();
         }
+        return;
     }
     if let Some(po) =
         get_prop(scope, this, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        && host_or_prop_node_type(scope, po) == 1
     {
-        if host_or_prop_node_type(scope, po) == 1 {
-            rv.set(po.into());
-            return;
-        }
+        rv.set(po.into());
+        return;
     }
     rv.set_null();
 }

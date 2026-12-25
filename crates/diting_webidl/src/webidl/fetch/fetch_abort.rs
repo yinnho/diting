@@ -36,10 +36,10 @@ fn attach_response_abort_signal(
     resp_val: Local<'_, v8::Value>,
     sig_val: Option<Local<'_, v8::Value>>,
 ) {
-    if let (Ok(ro), Some(sv)) = (Local::<v8::Object>::try_from(resp_val), sig_val) {
-        if sv.is_object() {
-            install_hidden_val(scope, ro, "__diting_abortSignal", sv);
-        }
+    if let (Ok(ro), Some(sv)) = (Local::<v8::Object>::try_from(resp_val), sig_val)
+        && sv.is_object()
+    {
+        install_hidden_val(scope, ro, "__diting_abortSignal", sv);
     }
 }
 
@@ -662,11 +662,10 @@ webidl_cb!(pub(crate) fn cb_fetch_step(scope, args, mut rv) -> Option<()> {
                         empty.into(),
                         empty.into(),
                     ],
-                ) {
-                    if let Ok(pr) = Local::<v8::Promise>::try_from(p) {
+                )
+                    && let Ok(pr) = Local::<v8::Promise>::try_from(p) {
                         pr.mark_as_handled();
                     }
-                }
             }
         }
         // 10: lazy pull() callback for responses with invalid Content-Encoding

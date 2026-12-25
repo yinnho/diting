@@ -53,11 +53,7 @@ pub(crate) fn primary_alternative<D: Dom + ?Sized>(
         }
         primary = Some(found?);
     }
-    if alternative {
-        primary
-    } else {
-        None
-    }
+    if alternative { primary } else { None }
 }
 
 pub(crate) fn is_hidden_alternative<D: Dom + ?Sized>(dom: &D, node: D::NodeId) -> bool {
@@ -98,10 +94,9 @@ pub(crate) fn render_tex<D: Dom + ?Sized>(
         .attribute(root, "alttext")
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        && let Some(formatted) = crate::math::format_tex(alt, is_display)
     {
-        if let Some(formatted) = crate::math::format_tex(alt, is_display) {
-            return Some(formatted);
-        }
+        return Some(formatted);
     }
 
     let mut out = String::new();

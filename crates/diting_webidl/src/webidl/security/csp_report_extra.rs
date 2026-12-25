@@ -17,15 +17,15 @@ pub(crate) use fetch_hook::{
     check_iframe_script_attr_csp, ensure_ops_fetch_hooked, record_inserted_subresource_meta,
     record_pending_iframe_csp, record_pending_img_meta,
 };
+pub use iframe_csp::{BlobCspSnapshot, lookup_blob_csp_snapshot};
 pub(crate) use iframe_csp::{
     append_iframe_meta_csp, capture_blob_csp_for_url, check_iframe_subresource_csp,
     check_iframe_timer_csp, check_iframe_wasm_eval_csp, init_iframe_csp_for_el,
 };
-pub use iframe_csp::{lookup_blob_csp_snapshot, BlobCspSnapshot};
 
 use super::{
-    cb_report_to_json, check_element_csp, get_priv, mk_runtime_fn, push_typed_report_to_observers,
-    set_priv, PRIV_IV_BODY, PRIV_REPORT_BODY_BRAND,
+    PRIV_IV_BODY, PRIV_REPORT_BODY_BRAND, cb_report_to_json, check_element_csp, get_priv,
+    mk_runtime_fn, push_typed_report_to_observers, set_priv,
 };
 use crate::webidl::core::convert::{illegal_invocation, throw_type_error};
 use crate::webidl::core::v8_helpers::rv_opt;
@@ -35,9 +35,9 @@ use crate::webidl::core::v8_util::{
     set_prop_str, webidl_cb,
 };
 use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_core::{get_own_desc, obj_helpers, ObjHelpers};
+use crate::webidl::finalize::finalize_core::{ObjHelpers, get_own_desc, obj_helpers};
 use crate::webidl::finalize::finalize_window::{
-    alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot, RawCb,
+    RawCb, alloc_patch_slot, define_accessor, make_native_fn, read_patch_slot,
 };
 use crate::webidl::worker::worker_core::call_method;
 use v8::{Local, Name, PropertyAttribute};
@@ -206,13 +206,13 @@ pub(super) fn consume_next_spv_overrides<'s>(
         None
     };
     let (mut eff_line, mut eff_col) = (line_override, col_override);
-    if eff_line == 0 {
-        if let Some(loc_arr) = priv_get_arr(scope, global, b"diting#g:nextSpvLoc") {
-            eff_line = idx_u32(scope, loc_arr, 0).unwrap_or(0);
-            eff_col = idx_u32(scope, loc_arr, 1).unwrap_or(0);
-            let undef: Local<v8::Value> = v8::undefined(scope).into();
-            priv_set(scope, global, b"diting#g:nextSpvLoc", undef);
-        }
+    if eff_line == 0
+        && let Some(loc_arr) = priv_get_arr(scope, global, b"diting#g:nextSpvLoc")
+    {
+        eff_line = idx_u32(scope, loc_arr, 0).unwrap_or(0);
+        eff_col = idx_u32(scope, loc_arr, 1).unwrap_or(0);
+        let undef: Local<v8::Value> = v8::undefined(scope).into();
+        priv_set(scope, global, b"diting#g:nextSpvLoc", undef);
     }
     (next_tgt, eff_line, eff_col)
 }
@@ -383,12 +383,10 @@ pub(crate) fn scan_shadow_root_csp(
                         &framed,
                         Some(el),
                     );
-                    if !ok {
-                        if let Some(m) = checked_handlers {
-                            let av_k = v8_str(scope, &av);
-                            let fv = v8::Boolean::new(scope, false);
-                            let _ = m.set(scope, av_k.into(), fv.into());
-                        }
+                    if !ok && let Some(m) = checked_handlers {
+                        let av_k = v8_str(scope, &av);
+                        let fv = v8::Boolean::new(scope, false);
+                        let _ = m.set(scope, av_k.into(), fv.into());
                     }
                 }
             }
@@ -832,29 +830,29 @@ pub(super) fn install_csp_extra_wrappers(
             ),
         ] {
             let pk: Local<Name> = v8_str(scope, prop).into();
-            if let Some(d) = get_own_desc(scope, &h, iframe_proto, pk) {
-                if let Some(orig_g) = d.get(scope, gk.into()).and_then(as_fn) {
-                    let orig_s = d.get(scope, sk.into()).and_then(as_fn);
-                    let enum_b = d
-                        .get(scope, ek.into())
-                        .is_none_or(|v| v.boolean_value(scope));
-                    let cfg_b = d
-                        .get(scope, ck.into())
-                        .is_none_or(|v| v.boolean_value(scope));
-                    let slot = alloc_patch_slot(scope, global, orig_g.into());
-                    if let Some(new_g) = make_native_fn(scope, cb, gname, 0, Some(slot)) {
-                        let k: Local<Name> = v8_str(scope, prop).into();
-                        define_accessor(
-                            scope,
-                            &h,
-                            iframe_proto,
-                            k,
-                            Some(new_g),
-                            orig_s,
-                            enum_b,
-                            cfg_b,
-                        );
-                    }
+            if let Some(d) = get_own_desc(scope, &h, iframe_proto, pk)
+                && let Some(orig_g) = d.get(scope, gk.into()).and_then(as_fn)
+            {
+                let orig_s = d.get(scope, sk.into()).and_then(as_fn);
+                let enum_b = d
+                    .get(scope, ek.into())
+                    .is_none_or(|v| v.boolean_value(scope));
+                let cfg_b = d
+                    .get(scope, ck.into())
+                    .is_none_or(|v| v.boolean_value(scope));
+                let slot = alloc_patch_slot(scope, global, orig_g.into());
+                if let Some(new_g) = make_native_fn(scope, cb, gname, 0, Some(slot)) {
+                    let k: Local<Name> = v8_str(scope, prop).into();
+                    define_accessor(
+                        scope,
+                        &h,
+                        iframe_proto,
+                        k,
+                        Some(new_g),
+                        orig_s,
+                        enum_b,
+                        cfg_b,
+                    );
                 }
             }
         }
@@ -869,31 +867,31 @@ pub(super) fn install_csp_extra_wrappers(
         // Wrap `HTMLIFrameElement.prototype.src` setter so changing `src` on an already-connected
         // iframe records `Sec-Required-CSP` before navigation.
         let src_k: Local<Name> = v8_str(scope, "src").into();
-        if let Some(d) = get_own_desc(scope, &h, iframe_proto, src_k) {
-            if let Some(orig_s) = d.get(scope, sk.into()).and_then(as_fn) {
-                let orig_g = d.get(scope, gk.into()).and_then(as_fn);
-                let enum_b = d
-                    .get(scope, ek.into())
-                    .is_none_or(|v| v.boolean_value(scope));
-                let cfg_b = d
-                    .get(scope, ck.into())
-                    .is_none_or(|v| v.boolean_value(scope));
-                let slot = alloc_patch_slot(scope, global, orig_s.into());
-                if let Some(new_s) =
-                    make_native_fn(scope, cb_csp_iframe_src_set, "set src", 1, Some(slot))
-                {
-                    let k: Local<Name> = v8_str(scope, "src").into();
-                    define_accessor(
-                        scope,
-                        &h,
-                        iframe_proto,
-                        k,
-                        orig_g,
-                        Some(new_s),
-                        enum_b,
-                        cfg_b,
-                    );
-                }
+        if let Some(d) = get_own_desc(scope, &h, iframe_proto, src_k)
+            && let Some(orig_s) = d.get(scope, sk.into()).and_then(as_fn)
+        {
+            let orig_g = d.get(scope, gk.into()).and_then(as_fn);
+            let enum_b = d
+                .get(scope, ek.into())
+                .is_none_or(|v| v.boolean_value(scope));
+            let cfg_b = d
+                .get(scope, ck.into())
+                .is_none_or(|v| v.boolean_value(scope));
+            let slot = alloc_patch_slot(scope, global, orig_s.into());
+            if let Some(new_s) =
+                make_native_fn(scope, cb_csp_iframe_src_set, "set src", 1, Some(slot))
+            {
+                let k: Local<Name> = v8_str(scope, "src").into();
+                define_accessor(
+                    scope,
+                    &h,
+                    iframe_proto,
+                    k,
+                    orig_g,
+                    Some(new_s),
+                    enum_b,
+                    cfg_b,
+                );
             }
         }
     }
@@ -903,22 +901,21 @@ pub(super) fn install_csp_extra_wrappers(
         .and_then(as_obj)
     {
         let sk_name: Local<Name> = v8_str(scope, "src").into();
-        if let Some(d) = get_own_desc(scope, &h, img_proto, sk_name) {
-            if let Some(orig_s) = d.get(scope, sk.into()).and_then(as_fn) {
-                let orig_g = d.get(scope, gk.into()).and_then(as_fn);
-                let enum_b = d
-                    .get(scope, ek.into())
-                    .is_none_or(|v| v.boolean_value(scope));
-                let cfg_b = d
-                    .get(scope, ck.into())
-                    .is_none_or(|v| v.boolean_value(scope));
-                let slot = alloc_patch_slot(scope, global, orig_s.into());
-                if let Some(new_s) =
-                    make_native_fn(scope, cb_csp_img_src_set, "set src", 1, Some(slot))
-                {
-                    let k: Local<Name> = v8_str(scope, "src").into();
-                    define_accessor(scope, &h, img_proto, k, orig_g, Some(new_s), enum_b, cfg_b);
-                }
+        if let Some(d) = get_own_desc(scope, &h, img_proto, sk_name)
+            && let Some(orig_s) = d.get(scope, sk.into()).and_then(as_fn)
+        {
+            let orig_g = d.get(scope, gk.into()).and_then(as_fn);
+            let enum_b = d
+                .get(scope, ek.into())
+                .is_none_or(|v| v.boolean_value(scope));
+            let cfg_b = d
+                .get(scope, ck.into())
+                .is_none_or(|v| v.boolean_value(scope));
+            let slot = alloc_patch_slot(scope, global, orig_s.into());
+            if let Some(new_s) = make_native_fn(scope, cb_csp_img_src_set, "set src", 1, Some(slot))
+            {
+                let k: Local<Name> = v8_str(scope, "src").into();
+                define_accessor(scope, &h, img_proto, k, orig_g, Some(new_s), enum_b, cfg_b);
             }
         }
     }
@@ -1080,16 +1077,15 @@ pub(super) fn sync_reporting_frame_globals(
         };
         let mut updated = false;
         for i in 0..fg.length() {
-            if let Some(pair) = idx_arr(scope, fg, i) {
-                if pair
+            if let Some(pair) = idx_arr(scope, fg, i)
+                && pair
                     .get_index(scope, 0)
                     .filter(|v| v.is_string())
                     .is_some_and(|v| v.to_rust_string_lossy(scope) == name)
-                {
-                    pair.set_index(scope, 1, desc.into());
-                    updated = true;
-                    break;
-                }
+            {
+                pair.set_index(scope, 1, desc.into());
+                updated = true;
+                break;
             }
         }
         if !updated {

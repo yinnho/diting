@@ -1,4 +1,4 @@
-use crate::{output::Output, writer::is_space, Dom, NodeKind};
+use crate::{Dom, NodeKind, output::Output, writer::is_space};
 use std::collections::VecDeque;
 
 pub(crate) struct Cell<Id> {

@@ -214,11 +214,7 @@ fn p2d_ellipse(
         -tau
     } else {
         let d = (start - end).rem_euclid(tau);
-        if d == 0.0 {
-            0.0
-        } else {
-            -d
-        }
+        if d == 0.0 { 0.0 } else { -d }
     };
     let cos_r = rot.cos();
     let sin_r = rot.sin();
@@ -603,8 +599,8 @@ webidl_cb!(fn cb_p2d_method(scope, args) -> Option<()> {
         ("moveTo", 2), ("lineTo", 2), ("closePath", 0), ("rect", 4), ("bezierCurveTo", 6),
         ("quadraticCurveTo", 4), ("arc", 5), ("ellipse", 7), ("arcTo", 5), ("addPath", 1),
     ];
-    if let Some(&(mname, min_args)) = P2D_ARITY.get(kind as usize) {
-        if min_args > 0
+    if let Some(&(mname, min_args)) = P2D_ARITY.get(kind as usize)
+        && min_args > 0
             && !crate::webidl::finalize::finalize_ladders::check_min_args(
                 scope,
                 args.length(),
@@ -615,7 +611,6 @@ webidl_cb!(fn cb_p2d_method(scope, args) -> Option<()> {
         {
             return None;
         }
-    }
     let st = p2d_state(scope, args.this())?;
     let arg_f = |sc: &mut v8::PinScope<'_, '_>, idx: i32| -> Option<f64> {
         let v = args.get(idx);

@@ -10,7 +10,7 @@ use crate::webidl::core::v8_util::{
 };
 use crate::webidl::core::value_families::{build_iface, call_method, seal_iface};
 use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 use std::collections::HashSet;
 use v8::{Local, PropertyAttribute};
 
@@ -26,12 +26,11 @@ pub(crate) fn node_type(scope: &mut v8::PinScope<'_, '_>, n: Local<'_, v8::Objec
             return t;
         }
     }
-    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, n).filter(|&id| id >= 0) {
-        if let Some(t) = crate::dom_direct::with_dom_tree_ref(scope, |d| d.node_type(nid)) {
-            if t > 0 {
-                return t;
-            }
-        }
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, n).filter(|&id| id >= 0)
+        && let Some(t) = crate::dom_direct::with_dom_tree_ref(scope, |d| d.node_type(nid))
+        && t > 0
+    {
+        return t;
     }
     prop_i32(scope, n, "nodeType").unwrap_or(0)
 }
@@ -48,12 +47,12 @@ pub(crate) fn node_nid(scope: &mut v8::PinScope<'_, '_>, n: Local<'_, v8::Object
 pub(crate) fn rng_node_length(scope: &mut v8::PinScope<'_, '_>, n: Local<'_, v8::Object>) -> u32 {
     let t = node_type(scope, n);
     if t == 3 || t == 4 || t == 8 || t == 7 {
-        if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, n).filter(|&id| id >= 0) {
-            if let Some(len) = crate::dom_direct::with_dom_tree_ref(scope, |d| {
+        if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, n).filter(|&id| id >= 0)
+            && let Some(len) = crate::dom_direct::with_dom_tree_ref(scope, |d| {
                 d.text_content(nid).encode_utf16().count() as u32
-            }) {
-                return len;
-            }
+            })
+        {
+            return len;
         }
         let data = get_prop(scope, n, "data")
             .filter(|v| v.boolean_value(scope))
@@ -62,12 +61,11 @@ pub(crate) fn rng_node_length(scope: &mut v8::PinScope<'_, '_>, n: Local<'_, v8:
             .map(|v| v.to_rust_string_lossy(scope).encode_utf16().count() as u32)
             .unwrap_or(0);
     }
-    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, n).filter(|&id| id >= 0) {
-        if let Some(cnt) = crate::dom_direct::with_dom_tree_ref(scope, |d| d.child_count(nid)) {
-            if cnt >= 0 {
-                return cnt as u32;
-            }
-        }
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, n).filter(|&id| id >= 0)
+        && let Some(cnt) = crate::dom_direct::with_dom_tree_ref(scope, |d| d.child_count(nid))
+        && cnt >= 0
+    {
+        return cnt as u32;
     }
     prop_obj(scope, n, "childNodes")
         .and_then(|cn| get_prop(scope, cn, "length"))
@@ -81,13 +79,11 @@ pub(crate) fn rng_node_index(
     n: Local<'_, v8::Object>,
 ) -> u32 {
     let nid = node_nid(scope, n);
-    if nid >= 0 {
-        if let Some(idx) = crate::dom_direct::with_dom_tree_ref(scope, |d| d.node_index(nid as i32))
-        {
-            if idx >= 0 {
-                return idx as u32;
-            }
-        }
+    if nid >= 0
+        && let Some(idx) = crate::dom_direct::with_dom_tree_ref(scope, |d| d.node_index(nid as i32))
+        && idx >= 0
+    {
+        return idx as u32;
     }
     let Some(par) = prop_obj(scope, n, "parentNode") else {
         return 0;
@@ -95,10 +91,10 @@ pub(crate) fn rng_node_index(
     if let Some(kids) = prop_obj(scope, par, "childNodes") {
         let len = prop_u32(scope, kids, "length").unwrap_or(0);
         for i in 0..len {
-            if let Some(ch) = kids.get_index(scope, i) {
-                if rng_same(scope, ch, n.into()) {
-                    return i;
-                }
+            if let Some(ch) = kids.get_index(scope, i)
+                && rng_same(scope, ch, n.into())
+            {
+                return i;
             }
         }
     }
@@ -116,13 +112,11 @@ pub(crate) fn rng_same(
     if let (Ok(ao), Ok(bo)) = (
         Local::<v8::Object>::try_from(a),
         Local::<v8::Object>::try_from(b),
+    ) && let (Some(na), Some(nb)) = (
+        crate::dom_wrapper::dom_node_nid_opt(scope, ao),
+        crate::dom_wrapper::dom_node_nid_opt(scope, bo),
     ) {
-        if let (Some(na), Some(nb)) = (
-            crate::dom_wrapper::dom_node_nid_opt(scope, ao),
-            crate::dom_wrapper::dom_node_nid_opt(scope, bo),
-        ) {
-            return na.strict_equals(nb);
-        }
+        return na.strict_equals(nb);
     }
     false
 }
@@ -201,8 +195,10 @@ pub(crate) fn rng_cmp_same_tree(
     }
     let nid_a = node_nid(scope, na) as i32;
     let nid_b = node_nid(scope, nb) as i32;
-    if nid_a >= 0 && nid_b >= 0 && nid_a != nid_b {
-        if let Some(res) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
+    if nid_a >= 0
+        && nid_b >= 0
+        && nid_a != nid_b
+        && let Some(res) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
             let ca = nid_chain_host(h, nid_a);
             let cb = nid_chain_host(h, nid_b);
             if ca.last() != cb.last() {
@@ -245,9 +241,9 @@ pub(crate) fn rng_cmp_same_tree(
                 }
             }
             Some(0)
-        }) {
-            return res;
-        }
+        })
+    {
+        return res;
     }
     if !super::selection_text::same_tree_root(scope, global, na, nb) {
         return None;
@@ -561,10 +557,10 @@ fn walk_range_text_depth(
         && rng_cmp(scope, global, node, 0, sc, so) >= 0
     {
         let nlen = rng_node_length(scope, node);
-        if rng_cmp(scope, global, node, nlen, ec, eo) <= 0 {
-            if let Some(d) = get_prop(scope, node, "data").filter(|v| v.boolean_value(scope)) {
-                out.push_str(&d.to_rust_string_lossy(scope));
-            }
+        if rng_cmp(scope, global, node, nlen, ec, eo) <= 0
+            && let Some(d) = get_prop(scope, node, "data").filter(|v| v.boolean_value(scope))
+        {
+            out.push_str(&d.to_rust_string_lossy(scope));
         }
     }
     if let Some(kids) = prop_obj(scope, node, "childNodes") {
@@ -596,12 +592,11 @@ webidl_cb!(fn cb_range_ctor(scope, global, args, mut rv) {
     let _ = this.define_own_property(scope, k_so.into(), zero, PropertyAttribute::DONT_ENUM);
     let _ = this.define_own_property(scope, k_ec.into(), d, PropertyAttribute::DONT_ENUM);
     let _ = this.define_own_property(scope, k_eo.into(), zero, PropertyAttribute::DONT_ENUM);
-    if let Some(inc) = crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global) {
-        if !inc.strict_equals(global.into()) {
+    if let Some(inc) = crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global)
+        && !inc.strict_equals(global.into()) {
             let pk = range_realm_priv(scope);
             let _ = this.set_private(scope, pk, inc.into());
         }
-    }
     rv.set(this.into());
 });
 
@@ -633,12 +628,11 @@ webidl_cb!(fn cb_range_getter(scope, args, mut rv) {
         5 => {
             let sc = prop_obj(scope, this, "_sc");
             let ec = prop_obj(scope, this, "_ec");
-            if let (Some(sc), Some(ec)) = (sc, ec) {
-                if let Some(cac) = common_ancestor(scope, sc, ec) {
+            if let (Some(sc), Some(ec)) = (sc, ec)
+                && let Some(cac) = common_ancestor(scope, sc, ec) {
                     rv.set(cac.into());
                     return;
                 }
-            }
             rv.set_null();
         }
         _ => {}
@@ -1038,12 +1032,12 @@ pub(crate) fn sel_modify_impl<'s>(
                 }
                 if i as u32 > cur_u32 {
                     apply_target(scope, cur_node, i as u32);
-                } else if let Some(idx) = cur_idx_opt {
-                    if idx + 1 < entries.len() {
-                        let FlowEntry::Text(nxt, _, _) = entries[idx + 1];
-                        let nlen = rng_node_length(scope, nxt);
-                        apply_target(scope, nxt, nlen);
-                    }
+                } else if let Some(idx) = cur_idx_opt
+                    && idx + 1 < entries.len()
+                {
+                    let FlowEntry::Text(nxt, _, _) = entries[idx + 1];
+                    let nlen = rng_node_length(scope, nxt);
+                    apply_target(scope, nxt, nlen);
                 }
             } else {
                 let mut i = (cur_u32 as usize).min(units.len());
@@ -1058,11 +1052,11 @@ pub(crate) fn sel_modify_impl<'s>(
                 }
                 if (i as u32) < cur_u32 {
                     apply_target(scope, cur_node, i as u32);
-                } else if let Some(idx) = cur_idx_opt {
-                    if idx > 0 {
-                        let FlowEntry::Text(prev, _, _) = entries[idx - 1];
-                        apply_target(scope, prev, 0);
-                    }
+                } else if let Some(idx) = cur_idx_opt
+                    && idx > 0
+                {
+                    let FlowEntry::Text(prev, _, _) = entries[idx - 1];
+                    apply_target(scope, prev, 0);
                 }
             }
         }

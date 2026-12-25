@@ -4,8 +4,8 @@
 
 use super::worker_core::call_method;
 use super::worker_csp::{
-    emit_violations, resolve_url_against, str_prop_nonempty, str_prop_or_empty, CTX_ET, CTX_OWNER,
-    CTX_SURF,
+    CTX_ET, CTX_OWNER, CTX_SURF, emit_violations, resolve_url_against, str_prop_nonempty,
+    str_prop_or_empty,
 };
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
@@ -71,19 +71,18 @@ fn check_policy_and_emit(
         &[pv.into(), bv.into(), kv.into(), tv.into()],
     )
     .and_then(as_arr)
+        && list.length() > 0
     {
-        if list.length() > 0 {
-            emit_violations(
-                scope,
-                global,
-                ctx,
-                list,
-                req.disposition,
-                req.doc_uri,
-                req.fallback_blocked_uri,
-            );
-            return true;
-        }
+        emit_violations(
+            scope,
+            global,
+            ctx,
+            list,
+            req.disposition,
+            req.doc_uri,
+            req.fallback_blocked_uri,
+        );
+        return true;
     }
     false
 }
@@ -445,10 +444,10 @@ fn is_doc_loaded_script(
                 .and_then(|v| v.uint32_value(tc))
                 .unwrap_or(0);
             for i in 0..len {
-                if let Some(el) = sc.get_index(tc, i).and_then(as_obj) {
-                    if str_prop_nonempty(tc, el, "src").as_deref() == Some(u) {
-                        return true;
-                    }
+                if let Some(el) = sc.get_index(tc, i).and_then(as_obj)
+                    && str_prop_nonempty(tc, el, "src").as_deref() == Some(u)
+                {
+                    return true;
                 }
             }
             false
@@ -512,16 +511,16 @@ fn sw_tt_compliant(
     if let Some(def_pol) = tt.and_then(|tto| prop_obj(scope, tto, "defaultPolicy")) {
         let sym_k = v8_str(scope, "diting.tt.policy");
         let policy_sym = v8::Symbol::for_key(scope, sym_k);
-        if let Some(rec) = def_pol.get(scope, policy_sym.into()).and_then(as_obj) {
-            if let Some(cb) = prop_fn(scope, rec, slot_name) {
-                let sv = v8_str(scope, &s);
-                let tv = v8_str(scope, type_name);
-                let snv = v8_str(scope, sink_name);
-                let out = cb.call(scope, rec.into(), &[sv.into(), tv.into(), snv.into()])?;
-                if !out.is_null_or_undefined() {
-                    let out_s = out.to_string(scope)?.to_rust_string_lossy(scope);
-                    return Some((out_s, enforced));
-                }
+        if let Some(rec) = def_pol.get(scope, policy_sym.into()).and_then(as_obj)
+            && let Some(cb) = prop_fn(scope, rec, slot_name)
+        {
+            let sv = v8_str(scope, &s);
+            let tv = v8_str(scope, type_name);
+            let snv = v8_str(scope, sink_name);
+            let out = cb.call(scope, rec.into(), &[sv.into(), tv.into(), snv.into()])?;
+            if !out.is_null_or_undefined() {
+                let out_s = out.to_string(scope)?.to_rust_string_lossy(scope);
+                return Some((out_s, enforced));
             }
         }
     }
@@ -581,11 +580,11 @@ webidl_cb!(fn cb_fetch_redirect_ok(scope, global, args, mut rv) {
     let resp = args.get(0);
     if let Some(meta) = as_arr(args.data()) {
         let req_url = idx_str_lossy(scope, meta, 1).unwrap_or_default();
-        if !req_url.is_empty() {
-            if let Some(ro) = as_obj(resp) {
-                if prop_bool(scope, ro, "redirected") {
-                    if let Some(resp_url) = str_prop_nonempty(scope, ro, "url") {
-                        if resp_url != req_url {
+        if !req_url.is_empty()
+            && let Some(ro) = as_obj(resp)
+                && prop_bool(scope, ro, "redirected")
+                    && let Some(resp_url) = str_prop_nonempty(scope, ro, "url")
+                        && resp_url != req_url {
                             let ctx_opt = meta.get_index(scope, 0).and_then(as_arr);
                             if !invoke_fetch_csp_check(scope, global, ctx_opt, &resp_url, &req_url)
                             {
@@ -598,10 +597,6 @@ webidl_cb!(fn cb_fetch_redirect_ok(scope, global, args, mut rv) {
                                 return;
                             }
                         }
-                    }
-                }
-            }
-        }
     }
     rv.set(resp);
 });
@@ -613,13 +608,11 @@ webidl_cb!(fn cb_fetch_probe_ok(scope, global, args) -> Option<()> {
     let orig_err = pack
         .get_index(scope, 2)
         .unwrap_or_else(|| v8::undefined(scope).into());
-    if let Some(info) = as_obj(args.get(0)) {
-        if let Some(url) = str_prop_nonempty(scope, info, "url") {
-            if url != req_url {
+    if let Some(info) = as_obj(args.get(0))
+        && let Some(url) = str_prop_nonempty(scope, info, "url")
+            && url != req_url {
                 let _ = invoke_fetch_csp_check(scope, global, ctx_opt, &url, &req_url);
             }
-        }
-    }
     scope.throw_exception(orig_err);
 });
 
@@ -643,9 +636,8 @@ webidl_cb!(fn cb_fetch_redirect_err(scope, global, args, mut rv) {
                 || !str_prop_or_empty(scope, global, "_respCspReportOnly").is_empty()
         };
         if has_csp && !req_url.is_empty() && !worker_origin.is_empty() && req_origin == worker_origin
-        {
-            if let Some(ops) = prop_obj(scope, global, "_OPS") {
-                if let Some(op_fn) = prop_fn(scope, ops, "op_csp_fetch_url") {
+            && let Some(ops) = prop_obj(scope, global, "_OPS")
+                && let Some(op_fn) = prop_fn(scope, ops, "op_csp_fetch_url") {
                     let uv = v8_str(scope, &req_url);
                     let empty = v8_str(scope, "");
                     let cred = v8_str(scope, "same-origin");
@@ -663,9 +655,9 @@ webidl_cb!(fn cb_fetch_redirect_err(scope, global, args, mut rv) {
                             worig.into(),
                             ref_v.into(),
                         ],
-                    ) {
-                        if let Some(prom_ctor) = prop_obj(scope, global, "Promise") {
-                            if let Some(p_obj) =
+                    )
+                        && let Some(prom_ctor) = prop_obj(scope, global, "Promise")
+                            && let Some(p_obj) =
                                 call_method(scope, prom_ctor, "resolve", &[res]).and_then(as_obj)
                             {
                                 let pack = v8::Array::new(scope, 3);
@@ -687,11 +679,7 @@ webidl_cb!(fn cb_fetch_redirect_err(scope, global, args, mut rv) {
                                     return;
                                 }
                             }
-                        }
-                    }
                 }
-            }
-        }
     }
     scope.throw_exception(err);
 });
@@ -1095,14 +1083,13 @@ pub(crate) fn install_worker_csp_checker_native(
         }
         if let Some(swc) =
             prop_obj(scope, surf, "navigator").and_then(|n| prop_obj(scope, n, "serviceWorker"))
+            && let Some(orig_reg) = prop_fn(scope, swc, "register")
         {
-            if let Some(orig_reg) = prop_fn(scope, swc, "register") {
-                let pack = v8::Array::new(scope, 2);
-                let _ = pack.set_index(scope, 0, ctx.into());
-                let _ = pack.set_index(scope, 1, orig_reg.into());
-                let wrapped = mk_fn(scope, cb_sw_swc_register, "register", 1, pack.into());
-                set_prop(scope, swc, "register", wrapped.into());
-            }
+            let pack = v8::Array::new(scope, 2);
+            let _ = pack.set_index(scope, 0, ctx.into());
+            let _ = pack.set_index(scope, 1, orig_reg.into());
+            let wrapped = mk_fn(scope, cb_sw_swc_register, "register", 1, pack.into());
+            set_prop(scope, swc, "register", wrapped.into());
         }
         for (timer_prop, sink_name) in [
             ("setTimeout", "WorkerGlobalScope setTimeout"),
@@ -1189,8 +1176,7 @@ webidl_cb!(fn cb_dw_fetch(scope, global, args, mut rv) -> Option<()> {
                 .as_bytes()
                 .get(..6)
                 .is_some_and(|p| p.eq_ignore_ascii_case(b"https:")))
-    {
-        if let Some(map) = priv_get_map(scope, global, b"diting#g:pendingFetchInteg")
+        && let Some(map) = priv_get_map(scope, global, b"diting#g:pendingFetchInteg")
         {
             let uk = v8_str(scope, &req_url);
             let q = map
@@ -1202,7 +1188,6 @@ webidl_cb!(fn cb_dw_fetch(scope, global, args, mut rv) -> Option<()> {
             let _ = q.set_index(scope, next_i, iv.into());
             let _ = map.set(scope, uk.into(), q.into());
         }
-    }
     let mut fwd = Vec::with_capacity(args.length() as usize);
     for i in 0..args.length() {
         fwd.push(args.get(i));

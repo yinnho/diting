@@ -9,7 +9,7 @@ use crate::webidl::core::v8_helpers::{def_fn_ne, rv_opt};
 use crate::webidl::core::value_families::{
     build_iface, build_sub_iface, define_method_on, seal_iface,
 };
-use crate::webidl::finalize::finalize_core::{obj_helpers, ObjHelpers};
+use crate::webidl::finalize::finalize_core::{ObjHelpers, obj_helpers};
 use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn};
 use v8::{Local, Name, PropertyAttribute};
 

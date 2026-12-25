@@ -8,13 +8,13 @@ use std::time::Duration;
 
 use v8::Local;
 
+use super::JsRuntime;
 use super::native_interact::{dispatch_native_event, frame_scope_of, in_frame_scope, mark_trusted};
 use super::native_mouse::{get_native_ctor, hit_target, map_to_el_frame};
 use super::native_mouse_forms::listbox_select_touch_tap;
 use super::subresource_boot::{
     call_method, get_bool, get_fn, get_obj, get_prop, get_str_opt, s_val, set_prop,
 };
-use super::JsRuntime;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeTouchKind {
@@ -55,20 +55,17 @@ fn is_scrollable_el(
         .and_then(|v| Local::<v8::Function>::try_from(v).ok())
     {
         let mut a2 = String::new();
-        if in_iframe {
-            if let Some(ivp_fn) = get_fn(scope, global, "_ditingIframeViewport") {
-                v8::tc_scope!(let tc, scope);
-                if let Some(ivp) = ivp_fn
-                    .call(tc, global.into(), &[cur.into()])
-                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    if let Some(arg) = get_str_opt(tc, ivp, "arg") {
-                        a2 = arg;
-                    }
-                }
-                if tc.has_caught() {
-                    tc.reset();
-                }
+        if in_iframe && let Some(ivp_fn) = get_fn(scope, global, "_ditingIframeViewport") {
+            v8::tc_scope!(let tc, scope);
+            if let Some(ivp) = ivp_fn
+                .call(tc, global.into(), &[cur.into()])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                && let Some(arg) = get_str_opt(tc, ivp, "arg")
+            {
+                a2 = arg;
+            }
+            if tc.has_caught() {
+                tc.reset();
             }
         }
         v8::tc_scope!(let tc, scope);
@@ -92,24 +89,21 @@ fn is_scrollable_el(
             return true;
         }
     }
-    if !in_iframe {
-        if let Some(gcs) = get_fn(scope, global, "getComputedStyle") {
-            v8::tc_scope!(let tc, scope);
-            if let Some(cs) = gcs
-                .call(tc, global.into(), &[cur.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+    if !in_iframe && let Some(gcs) = get_fn(scope, global, "getComputedStyle") {
+        v8::tc_scope!(let tc, scope);
+        if let Some(cs) = gcs
+            .call(tc, global.into(), &[cur.into()])
+            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        {
+            let oy = get_str_opt(tc, cs, "overflowY").unwrap_or_default();
+            let ox = get_str_opt(tc, cs, "overflowX").unwrap_or_default();
+            if matches!(oy.as_str(), "auto" | "scroll") || matches!(ox.as_str(), "auto" | "scroll")
             {
-                let oy = get_str_opt(tc, cs, "overflowY").unwrap_or_default();
-                let ox = get_str_opt(tc, cs, "overflowX").unwrap_or_default();
-                if matches!(oy.as_str(), "auto" | "scroll")
-                    || matches!(ox.as_str(), "auto" | "scroll")
-                {
-                    return true;
-                }
+                return true;
             }
-            if tc.has_caught() {
-                tc.reset();
-            }
+        }
+        if tc.has_caught() {
+            tc.reset();
         }
     }
     false
@@ -390,10 +384,10 @@ impl JsRuntime {
                 {
                     // Invalidate transaction latch if the target lost its layout box
                     // (`display: none` / `display: contents`) or was moved in the DOM.
-                    if let Some(disp) = wheel_computed_style_props(tc, global, t, &["display"]) {
-                        if matches!(disp[0].as_str(), "none" | "contents") {
-                            return None;
-                        }
+                    if let Some(disp) = wheel_computed_style_props(tc, global, t, &["display"])
+                        && matches!(disp[0].as_str(), "none" | "contents")
+                    {
+                        return None;
                     }
                     let same_val = |a: Option<Local<'_, v8::Value>>,
                                     b: Option<Local<'_, v8::Value>>|
@@ -754,21 +748,22 @@ impl JsRuntime {
                             changed.push(st);
                         }
                     }
-                    if changed.is_empty() && !points.is_empty() {
-                        if let Some(&st) = active_map.get(&points[0].id) {
-                            changed.push(st);
-                        }
+                    if changed.is_empty()
+                        && !points.is_empty()
+                        && let Some(&st) = active_map.get(&points[0].id)
+                    {
+                        changed.push(st);
                     }
                 }
                 NativeTouchKind::Move => {
                     let mut moved_ids = std::collections::HashSet::new();
                     for pt in points {
                         let (mut mid, mut sm) = (pt.id, active_map.get(&pt.id).copied());
-                        if sm.is_none() {
-                            if let Some((&first_id, &first_st)) = active_map.iter().next() {
-                                mid = first_id;
-                                sm = Some(first_st);
-                            }
+                        if sm.is_none()
+                            && let Some((&first_id, &first_st)) = active_map.iter().next()
+                        {
+                            mid = first_id;
+                            sm = Some(first_st);
                         }
                         let st = match sm {
                             Some(s) => s,

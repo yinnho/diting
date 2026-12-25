@@ -4,9 +4,9 @@ use crate::webidl::core::v8_helpers::rv_opt;
 use v8::{Local, PropertyAttribute};
 
 use super::idb_keys::{
-    cb_idb_illegal_ctor, def_pub_method, idb_argc, idb_brand, idb_err, idb_get_obj, idb_set,
-    idb_str_list, inherit_iface, install_idb_handlers, js_to_v8_string, mint_proto_obj,
-    throw_idb_err, throw_idb_ex, WM_IX, WM_OS, WM_PARENTS, WM_RQ, WM_TX,
+    WM_IX, WM_OS, WM_PARENTS, WM_RQ, WM_TX, cb_idb_illegal_ctor, def_pub_method, idb_argc,
+    idb_brand, idb_err, idb_get_obj, idb_set, idb_str_list, inherit_iface, install_idb_handlers,
+    js_to_v8_string, mint_proto_obj, throw_idb_err, throw_idb_ex,
 };
 use super::idb_range::{
     enqueue_mt, enqueue_task, idb_err_event, idb_fire, idb_new_event, idb_schedule_deactivate,
@@ -18,7 +18,7 @@ use crate::webidl::core::v8_util::{
 };
 use crate::webidl::core::value_families::{build_iface, seal_iface};
 use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 use crate::webidl::media::audio_nodes::def_acc_on;
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -115,26 +115,24 @@ webidl_cb!(fn cb_idb_queue_mt(scope, args) -> Option<()> {
             let listener_threw =
                 super::idb_range::idb_fire_in_tx(scope, global, req, ev, tx_opt, t_opt);
             let prevented = prop_bool(scope, ev, "defaultPrevented");
-            if !listener_threw {
-                if let (Some(tx), Some(t)) = (tx_opt, t_opt) {
+            if !listener_threw
+                && let (Some(tx), Some(t)) = (tx_opt, t_opt) {
                     let still_open =
                         !prop_bool(scope, t, "aborted") && !prop_bool(scope, t, "done");
                     if !prevented && still_open {
                         idb_abort(scope, global, tx, Some(err));
                     }
                 }
-            }
         }
     } else if let Some(ev) = idb_new_event(scope, global, "success", false, false) {
         let _ = super::idb_range::idb_fire_in_tx(scope, global, req, ev, tx_opt, t_opt);
     }
 
     if let (Some(tx), Some(t)) = (tx_opt, t_opt) {
-        if prop_bool(scope, rs, "done") {
-            if let Some(live) = prop_set(scope, t, "live") {
+        if prop_bool(scope, rs, "done")
+            && let Some(live) = prop_set(scope, t, "live") {
                 let _ = live.delete(scope, req.into());
             }
-        }
         idb_maybe_complete(scope, global, tx);
     }
 });
@@ -157,10 +155,10 @@ fn idb_tx_overlaps(
     };
     let arr = sa.as_array(scope);
     for i in 0..arr.length() {
-        if let Some(k) = arr.get_index(scope, i) {
-            if sb.has(scope, k).unwrap_or(false) {
-                return true;
-            }
+        if let Some(k) = arr.get_index(scope, i)
+            && sb.has(scope, k).unwrap_or(false)
+        {
+            return true;
         }
     }
     false
@@ -211,11 +209,11 @@ fn idb_tx_release(
     let kept = v8::Array::new(scope, 0);
     let mut klen = 0u32;
     for i in 0..q.length() {
-        if let Some(el) = q.get_index(scope, i) {
-            if !el.strict_equals(finished_tx.into()) {
-                kept.set_index(scope, klen, el);
-                klen += 1;
-            }
+        if let Some(el) = q.get_index(scope, i)
+            && !el.strict_equals(finished_tx.into())
+        {
+            kept.set_index(scope, klen, el);
+            klen += 1;
         }
     }
     set_prop(scope, rec, "activeTx", kept.into());
@@ -229,20 +227,20 @@ fn idb_tx_release(
         if idb_tx_blocked(scope, global, tx2, t2) {
             continue;
         }
-        if let Some(wq) = prop_arr(scope, t2, "waitQ") {
-            if wq.length() > 0 {
-                let empty = v8::Array::new(scope, 0);
-                set_prop(scope, t2, "waitQ", empty.into());
-                for j in 0..wq.length() {
-                    if let Some(ctx) = wq.get_index(scope, j) {
-                        let is_internal = as_arr(ctx)
-                            .and_then(|a| a.get_index(scope, 2))
-                            .is_some_and(|v| v.boolean_value(scope));
-                        if is_internal {
-                            enqueue_task(scope, global, cb_idb_internal_step_mt, ctx);
-                        } else {
-                            enqueue_task(scope, global, cb_idb_queue_mt, ctx);
-                        }
+        if let Some(wq) = prop_arr(scope, t2, "waitQ")
+            && wq.length() > 0
+        {
+            let empty = v8::Array::new(scope, 0);
+            set_prop(scope, t2, "waitQ", empty.into());
+            for j in 0..wq.length() {
+                if let Some(ctx) = wq.get_index(scope, j) {
+                    let is_internal = as_arr(ctx)
+                        .and_then(|a| a.get_index(scope, 2))
+                        .is_some_and(|v| v.boolean_value(scope));
+                    if is_internal {
+                        enqueue_task(scope, global, cb_idb_internal_step_mt, ctx);
+                    } else {
+                        enqueue_task(scope, global, cb_idb_queue_mt, ctx);
                     }
                 }
             }
@@ -292,11 +290,11 @@ pub(crate) fn idb_queue_internal(
         if let Some(live) = prop_set(scope, t, "live") {
             let _ = live.add(scope, token.into());
         }
-        if idb_tx_blocked(scope, global, tx, t) {
-            if let Some(wq) = prop_arr(scope, t, "waitQ") {
-                wq.set_index(scope, wq.length(), ctx.into());
-                return;
-            }
+        if idb_tx_blocked(scope, global, tx, t)
+            && let Some(wq) = prop_arr(scope, t, "waitQ")
+        {
+            wq.set_index(scope, wq.length(), ctx.into());
+            return;
         }
     }
     enqueue_task(scope, global, cb_idb_internal_step_mt, ctx.into());
@@ -311,22 +309,20 @@ pub(crate) fn idb_queue(
     let ctx = v8::Array::new(scope, 2);
     ctx.set_index(scope, 0, req.into());
     ctx.set_index(scope, 1, produce.into());
-    if let Some(rs) = idb_get_obj(scope, WM_RQ, req.into()) {
-        if let Some(tx) = get_prop(scope, rs, "tx")
+    if let Some(rs) = idb_get_obj(scope, WM_RQ, req.into())
+        && let Some(tx) = get_prop(scope, rs, "tx")
             .filter(|v| !v.is_null_or_undefined())
             .and_then(as_obj)
+        && let Some(t) = idb_get_obj(scope, WM_TX, tx.into())
+    {
+        if let Some(live) = prop_set(scope, t, "live") {
+            let _ = live.add(scope, req.into());
+        }
+        if idb_tx_blocked(scope, global, tx, t)
+            && let Some(wq) = prop_arr(scope, t, "waitQ")
         {
-            if let Some(t) = idb_get_obj(scope, WM_TX, tx.into()) {
-                if let Some(live) = prop_set(scope, t, "live") {
-                    let _ = live.add(scope, req.into());
-                }
-                if idb_tx_blocked(scope, global, tx, t) {
-                    if let Some(wq) = prop_arr(scope, t, "waitQ") {
-                        wq.set_index(scope, wq.length(), ctx.into());
-                        return;
-                    }
-                }
-            }
+            wq.set_index(scope, wq.length(), ctx.into());
+            return;
         }
     }
     enqueue_task(scope, global, cb_idb_queue_mt, ctx.into());
@@ -346,11 +342,10 @@ webidl_cb!(fn cb_idb_complete_mt(scope, args) -> Option<()> {
     set_prop_bool(scope, t, "active", false);
     set_prop_bool(scope, t, "done", true);
     freeze_vc_tx_scope(scope, t);
-    if get_prop(scope, t, "mode").is_some_and(|v| v.to_rust_string_lossy(scope) == "readwrite") {
-        if let Some(rec) = prop_obj(scope, t, "rec") {
+    if get_prop(scope, t, "mode").is_some_and(|v| v.to_rust_string_lossy(scope) == "readwrite")
+        && let Some(rec) = prop_obj(scope, t, "rec") {
             super::idb_range::idb_persist_meta(scope, global, rec);
         }
-    }
     if let Some(ev) = idb_new_event(scope, global, "complete", false, false) {
         idb_fire(scope, tx, ev);
     }
@@ -491,12 +486,11 @@ webidl_cb!(fn cb_idb_snap_undo(scope, args) -> Option<()> {
             }
             2 => {
                 // Undo store deletion: [2, os_bag]
-                if let Some(os) = idx_obj(scope, ctx, 1) {
-                    if !prop_bool(scope, os, "createdInTx") {
+                if let Some(os) = idx_obj(scope, ctx, 1)
+                    && !prop_bool(scope, os, "createdInTx") {
                         set_prop_bool(scope, os, "deleted", false);
                         mark_os_indexes_deleted(scope, global, os, false, true);
                     }
-                }
             }
             3 => {
                 // Undo store rename: [3, os_bag, srec, old_name]
@@ -504,12 +498,11 @@ webidl_cb!(fn cb_idb_snap_undo(scope, args) -> Option<()> {
                     idx_obj(scope, ctx, 1),
                     idx_obj(scope, ctx, 2),
                     ctx.get_index(scope, 3),
-                ) {
-                    if !prop_bool(scope, os, "createdInTx") {
+                )
+                    && !prop_bool(scope, os, "createdInTx") {
                         set_prop(scope, srec, "name", old_n);
                         set_prop(scope, os, "name", old_n);
                     }
-                }
             }
             4 => {
                 // Undo index rename: [4, ix_bag, irec, old_name]
@@ -517,12 +510,11 @@ webidl_cb!(fn cb_idb_snap_undo(scope, args) -> Option<()> {
                     idx_obj(scope, ctx, 1),
                     idx_obj(scope, ctx, 2),
                     ctx.get_index(scope, 3),
-                ) {
-                    if !prop_bool(scope, ix, "createdInTx") {
+                )
+                    && !prop_bool(scope, ix, "createdInTx") {
                         set_prop(scope, irec, "name", old_n);
                         set_prop(scope, ix, "name", old_n);
                     }
-                }
             }
             _ => {}
         }
@@ -555,10 +547,9 @@ pub(crate) fn mark_os_indexes_deleted(
         if let Some(ix_bag) = arr
             .get_index(scope, i)
             .and_then(|inst| idb_get_obj(scope, WM_IX, inst))
+            && (!skip_created_in_tx || !prop_bool(scope, ix_bag, "createdInTx"))
         {
-            if !skip_created_in_tx || !prop_bool(scope, ix_bag, "createdInTx") {
-                set_prop_bool(scope, ix_bag, "deleted", deleted);
-            }
+            set_prop_bool(scope, ix_bag, "deleted", deleted);
         }
         i += 2;
     }

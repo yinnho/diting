@@ -4,7 +4,7 @@
 //! `socks5://` → `socks5h://` and tearing down on `flush_runtime_pools`).
 
 use diting_net::client::pool::{
-    get_or_build_strict, ClientPoolRoute, ClientPoolSpec, ClientTlsProfile,
+    ClientPoolRoute, ClientPoolSpec, ClientTlsProfile, get_or_build_strict,
 };
 
 fn fetch_read_timeout_ms() -> u64 {

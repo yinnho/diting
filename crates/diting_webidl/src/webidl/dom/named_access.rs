@@ -123,14 +123,12 @@ webidl_cb!(fn cb_live_trap(scope, args, mut rv) -> Option<()> {
             let k = args.get(1);
             if let Some(v) = call_method(scope, refl, "get", &[fresh.into(), k]) {
                 let is_ctor = k.is_string() && k.to_rust_string_lossy(scope) == "constructor";
-                if v.is_function() && !is_ctor {
-                    if let Some(fo) = as_obj(v) {
-                        if let Some(bound) = call_method(scope, fo, "bind", &[fresh.into()]) {
+                if v.is_function() && !is_ctor
+                    && let Some(fo) = as_obj(v)
+                        && let Some(bound) = call_method(scope, fo, "bind", &[fresh.into()]) {
                             rv.set(bound);
                             return None;
                         }
-                    }
-                }
                 rv.set(v);
             }
         }
@@ -173,10 +171,10 @@ fn call_primordial_reflect<'s>(
     fallback_name: &str,
     call_args: &[Local<'s, v8::Value>],
 ) -> Option<Local<'s, v8::Value>> {
-    if let Some(st) = na_state(scope, global, slot) {
-        if let (Some(refl), Some(f)) = (idx_obj(scope, st, 5), idx_fn(scope, st, fn_idx)) {
-            return f.call(scope, refl.into(), call_args);
-        }
+    if let Some(st) = na_state(scope, global, slot)
+        && let (Some(refl), Some(f)) = (idx_obj(scope, st, 5), idx_fn(scope, st, fn_idx))
+    {
+        return f.call(scope, refl.into(), call_args);
     }
     prop_obj(scope, global, "Reflect")
         .and_then(|refl| call_method(scope, refl, fallback_name, call_args))
@@ -305,12 +303,11 @@ webidl_cb!(fn cb_gate_gopd(scope, args, mut rv) -> Option<()> {
         8,
         "getOwnPropertyDescriptor",
         &[target.into(), prop],
-    ) {
-        if !own_desc.is_undefined() {
+    )
+        && !own_desc.is_undefined() {
             rv.set(own_desc);
             return None;
         }
-    }
     if prop.is_string() && !target.has(scope, prop).unwrap_or(false) {
         let name_s = prop.to_rust_string_lossy(scope);
         if let Some(val) = resolve_window_named_val(scope, global, prop, &name_s) {
@@ -368,12 +365,11 @@ fn doc_stamp_resolved<'s>(
         };
         col
     };
-    if !ours {
-        if let Ok(k) = Local::<v8::Name>::try_from(name) {
-            if doc.has_own_property(scope, k).unwrap_or(false) {
-                return;
-            }
-        }
+    if !ours
+        && let Ok(k) = Local::<v8::Name>::try_from(name)
+        && doc.has_own_property(scope, k).unwrap_or(false)
+    {
+        return;
     }
     if let Ok(name_k) = Local::<v8::Name>::try_from(name) {
         v8::tc_scope!(let tc, scope);
@@ -508,22 +504,21 @@ pub fn install_named_access(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, 
         v8::tc_scope!(let tc, scope);
         if let Some(p0) =
             call_method(tc, oc, "getPrototypeOf", &[global.into()]).filter(|v| v.boolean_value(tc))
+            && let Some(h) = call_method(tc, oc, "create", &[p0]).and_then(as_obj)
         {
-            if let Some(h) = call_method(tc, oc, "create", &[p0]).and_then(as_obj) {
-                let handler = v8::Object::new(tc);
-                let f_get = mk_fn(tc, cb_gate_get, "get", 3, slot_v);
-                let f_has = mk_fn(tc, cb_gate_has, "has", 2, slot_v);
-                let f_set = mk_fn(tc, cb_gate_set, "set", 4, slot_v);
-                let f_gopd = mk_fn(tc, cb_gate_gopd, "getOwnPropertyDescriptor", 2, slot_v);
-                set_prop(tc, handler, "get", f_get.into());
-                set_prop(tc, handler, "has", f_has.into());
-                set_prop(tc, handler, "set", f_set.into());
-                set_prop(tc, handler, "getOwnPropertyDescriptor", f_gopd.into());
-                if let Some(gate) = v8::Proxy::new(tc, h, handler) {
-                    let _ = call_method(tc, oc, "setPrototypeOf", &[global.into(), gate.into()]);
-                    priv_set(tc, global, b"diting#g:namedHolder", h.into());
-                    state.set_index(tc, 1, h.into());
-                }
+            let handler = v8::Object::new(tc);
+            let f_get = mk_fn(tc, cb_gate_get, "get", 3, slot_v);
+            let f_has = mk_fn(tc, cb_gate_has, "has", 2, slot_v);
+            let f_set = mk_fn(tc, cb_gate_set, "set", 4, slot_v);
+            let f_gopd = mk_fn(tc, cb_gate_gopd, "getOwnPropertyDescriptor", 2, slot_v);
+            set_prop(tc, handler, "get", f_get.into());
+            set_prop(tc, handler, "has", f_has.into());
+            set_prop(tc, handler, "set", f_set.into());
+            set_prop(tc, handler, "getOwnPropertyDescriptor", f_gopd.into());
+            if let Some(gate) = v8::Proxy::new(tc, h, handler) {
+                let _ = call_method(tc, oc, "setPrototypeOf", &[global.into(), gate.into()]);
+                priv_set(tc, global, b"diting#g:namedHolder", h.into());
+                state.set_index(tc, 1, h.into());
             }
         }
     }

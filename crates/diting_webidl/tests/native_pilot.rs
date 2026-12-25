@@ -7,7 +7,7 @@
 //! the snapshot path (bake -> restore) and the fresh-VM path. Every probe
 //! must equal Chrome's, except the documented bare-isolate allowances.
 
-use diting_runtime::vm::{create_snapshot, Vm};
+use diting_runtime::vm::{Vm, create_snapshot};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 

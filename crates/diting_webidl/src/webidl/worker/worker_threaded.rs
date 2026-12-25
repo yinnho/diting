@@ -18,17 +18,17 @@ use super::worker_csp::{check_doc_worker_csp, check_worker_csp_rust};
 use super::worker_net::{close_worker_owned_ports, terminate_child_workers};
 use crate::webidl::fetch::blob_form::{call_global, get_prop, set_prop, v8_str};
 use crate::worker_bridge::{
-    blob_registry_get_for_context, with_realm_bridge, worker_host_of, SharedBlobEntry,
-    WorkerInboundCmd, WorkerNavigatorInit, WorkerOutboundEvent, WorkerSpawnSpec,
+    SharedBlobEntry, WorkerInboundCmd, WorkerNavigatorInit, WorkerOutboundEvent, WorkerSpawnSpec,
+    blob_registry_get_for_context, with_realm_bridge, worker_host_of,
 };
 use crate::worker_wire::{deserialize_wire_value, serialize_wire_value};
 use diting_runtime::modules::is_javascript_mime_essence as is_worker_js_mime;
 
 pub use super::worker_isolate::{
-    close_dedicated_worker_scope_ports_and_children, dispatch_dedicated_worker_inbound_message,
-    dress_dedicated_worker_global_scope, eval_dedicated_classic_top_level,
-    report_dedicated_worker_exception, start_dedicated_worker_cdp_eval, SyncImportFetcher,
-    WorkerGlobalInit,
+    SyncImportFetcher, WorkerGlobalInit, close_dedicated_worker_scope_ports_and_children,
+    dispatch_dedicated_worker_inbound_message, dress_dedicated_worker_global_scope,
+    eval_dedicated_classic_top_level, report_dedicated_worker_exception,
+    start_dedicated_worker_cdp_eval,
 };
 
 pub(crate) use crate::webidl::core::v8_util::priv_key;
@@ -115,15 +115,16 @@ pub(crate) fn snapshot_navigator_init(
     if let Some(s) = get_prop(scope, nav, "platform").filter(|v| v.is_string()) {
         out.platform = s.to_rust_string_lossy(scope);
     }
-    if let Some(n) = prop_u32(scope, nav, "hardwareConcurrency") {
-        if n > 0 {
-            out.hardware_concurrency = n;
-        }
+    if let Some(n) = prop_u32(scope, nav, "hardwareConcurrency")
+        && n > 0
+    {
+        out.hardware_concurrency = n;
     }
-    if let Some(n) = prop_f64(scope, nav, "deviceMemory") {
-        if n.is_finite() && n > 0.0 {
-            out.device_memory = n;
-        }
+    if let Some(n) = prop_f64(scope, nav, "deviceMemory")
+        && n.is_finite()
+        && n > 0.0
+    {
+        out.device_memory = n;
     }
     if let Some(s) = get_prop(scope, nav, "language").filter(|v| v.is_string()) {
         out.language = s.to_rust_string_lossy(scope);
@@ -191,14 +192,13 @@ pub(crate) fn snapshot_creator_csp_for_module_worker(
     let mut csp_ro = String::new();
     let mut ep = String::new();
     let mut rt = String::new();
-    if let Some(ops) = crate::webidl::core::v8_util::ops_obj(scope, global) {
-        if let Some(parsed) = call_method(scope, ops, "op_csp_get_serialized", &[]).and_then(as_obj)
-        {
-            csp = prop_str(scope, parsed, "csp").unwrap_or_default();
-            csp_ro = prop_str(scope, parsed, "cspRo").unwrap_or_default();
-            ep = prop_str(scope, parsed, "ep").unwrap_or_default();
-            rt = prop_str(scope, parsed, "rt").unwrap_or_default();
-        }
+    if let Some(ops) = crate::webidl::core::v8_util::ops_obj(scope, global)
+        && let Some(parsed) = call_method(scope, ops, "op_csp_get_serialized", &[]).and_then(as_obj)
+    {
+        csp = prop_str(scope, parsed, "csp").unwrap_or_default();
+        csp_ro = prop_str(scope, parsed, "cspRo").unwrap_or_default();
+        ep = prop_str(scope, parsed, "ep").unwrap_or_default();
+        rt = prop_str(scope, parsed, "rt").unwrap_or_default();
     }
     let mut referrer = String::new();
     if let Some(doc) = prop_obj(scope, global, "document") {
@@ -463,12 +463,12 @@ pub(crate) fn try_threaded_worker_terminate(
     }
     let revoked =
         crate::worker_bridge::blob_registry_remove_by_owner(scope, &format!("worker:{wid}"));
-    if !revoked.is_empty() {
-        if let Some(objs) = prop_obj(scope, global, "__blobObjs") {
-            for u in &revoked {
-                let uk = v8_str(scope, u);
-                let _ = objs.delete(scope, uk.into());
-            }
+    if !revoked.is_empty()
+        && let Some(objs) = prop_obj(scope, global, "__blobObjs")
+    {
+        for u in &revoked {
+            let uk = v8_str(scope, u);
+            let _ = objs.delete(scope, uk.into());
         }
     }
     if let Some(map) = priv_get_map(scope, global, b"diting#g:threadedWorkers") {
@@ -628,19 +628,16 @@ pub fn poll_realm_worker_bridges(scope: &mut v8::PinScope<'_, '_>) -> usize {
             continue;
         }
         let mut moved = 0usize;
-        if let Ok(rx) = ctrl.evt_rx.lock() {
-            if let Ok(mut staging) = ctrl.parent_staging.lock() {
-                while let Ok(ev) = rx.try_recv() {
-                    if staging.len() < crate::worker_bridge::MAX_PARENT_STAGING {
-                        staging.push_back(ev);
-                        moved += 1;
-                    } else {
-                        crate::worker_bridge::release_bytes(
-                            &ctrl.outbound_bytes,
-                            ev.approx_bytes(),
-                        );
-                        ctrl.dec_pending_out_event();
-                    }
+        if let Ok(rx) = ctrl.evt_rx.lock()
+            && let Ok(mut staging) = ctrl.parent_staging.lock()
+        {
+            while let Ok(ev) = rx.try_recv() {
+                if staging.len() < crate::worker_bridge::MAX_PARENT_STAGING {
+                    staging.push_back(ev);
+                    moved += 1;
+                } else {
+                    crate::worker_bridge::release_bytes(&ctrl.outbound_bytes, ev.approx_bytes());
+                    ctrl.dec_pending_out_event();
                 }
             }
         }

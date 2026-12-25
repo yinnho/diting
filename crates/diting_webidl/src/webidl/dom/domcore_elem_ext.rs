@@ -14,7 +14,7 @@ use crate::webidl::core::v8_util::{
 use crate::webidl::crypto::crypto_keys::{set_bool, set_str};
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::{
-    alloc_patch_slot, make_native_fn, read_patch_slot, RawCb,
+    RawCb, alloc_patch_slot, make_native_fn, read_patch_slot,
 };
 use crate::webidl::html::htmlelem_core::def_own_hidden;
 use crate::webidl::svg::svg_lists::reflect_get;
@@ -101,7 +101,7 @@ webidl_cb!(fn cb_el_click(scope, args) {
             if record_file_chooser_if_intercepted(scope, global, this) {
                 return;
             }
-            let gen = prop_obj(scope, global, "__ditingFileChooser")
+            let fc_gen = prop_obj(scope, global, "__ditingFileChooser")
                 .and_then(|o| get_prop(scope, o, "gen"))
                 .and_then(|v| v.number_value(scope))
                 .filter(|n| !n.is_nan())
@@ -114,7 +114,7 @@ webidl_cb!(fn cb_el_click(scope, args) {
             let rec = v8::Object::new(scope);
             set_prop(scope, rec, "el", this.into());
             set_num(scope, rec, "at", now);
-            set_num(scope, rec, "gen", gen);
+            set_num(scope, rec, "gen", fc_gen);
             set_prop(scope, global, "__ditingFileChooser", rec.into());
         }
     }
@@ -546,13 +546,12 @@ webidl_cb!(fn cb_show_popover(scope, args) {
         return;
     }
     let global = scope.get_current_context().global(scope);
-    if let Some(bev) = make_pop_toggle_ev(scope, global, "beforetoggle", "closed", "open", true) {
-        if !call_method(scope, this, "dispatchEvent", &[bev.into()])
+    if let Some(bev) = make_pop_toggle_ev(scope, global, "beforetoggle", "closed", "open", true)
+        && !call_method(scope, this, "dispatchEvent", &[bev.into()])
             .is_some_and(|v| v.boolean_value(scope))
         {
             return;
         }
-    }
     if check_popover_validity(scope, this, false) != Some(true) {
         return;
     }
@@ -675,14 +674,13 @@ fn data_attr_to_camel(attr: &str) -> String {
     let mut out = String::with_capacity(rest.len());
     let mut it = rest.chars().peekable();
     while let Some(c) = it.next() {
-        if c == '-' {
-            if let Some(&nx) = it.peek() {
-                if nx.is_ascii_lowercase() {
-                    out.push(nx.to_ascii_uppercase());
-                    it.next();
-                    continue;
-                }
-            }
+        if c == '-'
+            && let Some(&nx) = it.peek()
+            && nx.is_ascii_lowercase()
+        {
+            out.push(nx.to_ascii_uppercase());
+            it.next();
+            continue;
         }
         out.push(c);
     }
@@ -706,8 +704,8 @@ webidl_cb!(fn cb_ds_px_get(scope, args, mut rv) {
     let target = args.get(0);
     let k = args.get(1);
     let receiver = args.get(2);
-    if k.is_string() {
-        if let (Some(el), Some(ks)) = (ds_elem(scope, target), k.to_string(scope)) {
+    if k.is_string()
+        && let (Some(el), Some(ks)) = (ds_elem(scope, target), k.to_string(scope)) {
             let key_str = ks.to_rust_string_lossy(scope);
             if !has_hyphen_ascii_lower(&key_str) {
                 let an = camel_to_data_attr(&key_str);
@@ -720,7 +718,6 @@ webidl_cb!(fn cb_ds_px_get(scope, args, mut rv) {
                 }
             }
         }
-    }
     let global = scope.get_current_context().global(scope);
     if let Some(to) = as_obj(target) {
         rv_opt(&mut rv, reflect_get(scope, global, to, k, receiver));
@@ -777,8 +774,8 @@ webidl_cb!(fn cb_ds_px_set(scope, args, mut rv) {
 webidl_cb!(fn cb_ds_px_has(scope, args, mut rv) {
     let target = args.get(0);
     let k = args.get(1);
-    if k.is_string() {
-        if let (Some(el), Some(ks)) = (ds_elem(scope, target), k.to_string(scope)) {
+    if k.is_string()
+        && let (Some(el), Some(ks)) = (ds_elem(scope, target), k.to_string(scope)) {
             let key_str = ks.to_rust_string_lossy(scope);
             if !has_hyphen_ascii_lower(&key_str) {
                 let an = camel_to_data_attr(&key_str);
@@ -791,7 +788,6 @@ webidl_cb!(fn cb_ds_px_has(scope, args, mut rv) {
                 }
             }
         }
-    }
     let global = scope.get_current_context().global(scope);
     let ok = prop_obj(scope, global, "Reflect")
         .and_then(|r| call_method(scope, r, "has", &[target, k]))
@@ -826,8 +822,8 @@ webidl_cb!(fn cb_ds_px_del(scope, args, mut rv) {
 
 webidl_cb!(fn cb_ds_px_keys(scope, args, mut rv) {
     let out = v8::Array::new(scope, 0);
-    if let Some(el) = ds_elem(scope, args.get(0)) {
-        if let Some(nid_i) = nid_i32(scope, el) {
+    if let Some(el) = ds_elem(scope, args.get(0))
+        && let Some(nid_i) = nid_i32(scope, el) {
             let names = crate::dom_direct::with_dom_tree_ref(scope, |h| h.attribute_names(nid_i)).unwrap_or_default();
             let mut oi = 0u32;
             for s in names {
@@ -838,15 +834,14 @@ webidl_cb!(fn cb_ds_px_keys(scope, args, mut rv) {
                 }
             }
         }
-    }
     rv.set(out.into());
 });
 
 webidl_cb!(fn cb_ds_px_gopd(scope, args, mut rv) {
     let target = args.get(0);
     let k = args.get(1);
-    if k.is_string() {
-        if let (Some(el), Some(ks)) = (ds_elem(scope, target), k.to_string(scope)) {
+    if k.is_string()
+        && let (Some(el), Some(ks)) = (ds_elem(scope, target), k.to_string(scope)) {
             let key_str = ks.to_rust_string_lossy(scope);
             if !has_hyphen_ascii_lower(&key_str) {
                 let an = camel_to_data_attr(&key_str);
@@ -864,7 +859,6 @@ webidl_cb!(fn cb_ds_px_gopd(scope, args, mut rv) {
                 }
             }
         }
-    }
     let global = scope.get_current_context().global(scope);
     if let Some(refl) = prop_obj(scope, global, "Reflect") {
         rv_opt(&mut rv, call_method(scope, refl, "getOwnPropertyDescriptor", &[target, k]));

@@ -5,9 +5,9 @@
 //! Blend modes live in `paint/blend.rs`.
 
 #[cfg(test)]
-use super::text::{tokens_of, TextRaster, Token};
-#[cfg(test)]
 use super::TextGradient;
+#[cfg(test)]
+use super::text::{TextRaster, Token, tokens_of};
 use super::{FontBook, PaintItem, Rect};
 #[cfg(test)]
 use diting_css::{MixBlendMode, TextDecorations, TextShadow, WhiteSpace};
@@ -291,14 +291,14 @@ mod text_deco;
 #[cfg(test)]
 use band::box_blur_alpha;
 pub use band::execute_band;
-pub use pdf_text::{pdf_ops_translate, pdf_text_ops, PdfLine, PdfOp};
+pub use pdf_text::{PdfLine, PdfOp, pdf_ops_translate, pdf_text_ops};
 #[cfg(test)]
 use text_deco::paint_text_decorations;
 mod canvas;
 #[cfg(test)]
 use band::MAX_SHADOW_BLUR;
-pub(crate) use canvas::canvas_fits_budget;
 pub use canvas::Canvas;
+pub(crate) use canvas::canvas_fits_budget;
 #[cfg(test)]
 pub(crate) use geom::gradient_stop_color;
 #[cfg(test)]

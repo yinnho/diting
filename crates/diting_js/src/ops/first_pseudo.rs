@@ -8,7 +8,7 @@
 //! without generating extra layout boxes.
 
 #[cfg(feature = "screenshot")]
-use diting_css::{cascade_element, ComputedStyle, Display, ParsedRule};
+use diting_css::{ComputedStyle, Display, ParsedRule, cascade_element};
 #[cfg(feature = "screenshot")]
 use diting_dom::{DomTree, NodeId};
 

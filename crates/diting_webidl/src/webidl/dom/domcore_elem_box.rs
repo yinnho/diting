@@ -99,20 +99,20 @@ pub(crate) fn is_viewport_root(
 ) -> bool {
     let mut tag_is_html = false;
     let mut tag_is_body = false;
-    if let Some(nid) = nid_i32(scope, el) {
-        if let Some((h, b)) = crate::dom_direct::with_dom_tree(scope, |h| {
+    if let Some(nid) = nid_i32(scope, el)
+        && let Some((h, b)) = crate::dom_direct::with_dom_tree(scope, |h| {
             let tag = h.raw_tag_name(nid);
             (
                 tag.eq_ignore_ascii_case("html"),
                 tag.eq_ignore_ascii_case("body"),
             )
-        }) {
-            if !h && !b {
-                return false;
-            }
-            tag_is_html = h;
-            tag_is_body = b;
+        })
+    {
+        if !h && !b {
+            return false;
         }
+        tag_is_html = h;
+        tag_is_body = b;
     }
     if !tag_is_html && !tag_is_body {
         match get_prop(scope, el, "tagName")
@@ -239,13 +239,12 @@ fn iframe_vp_arg<'s>(
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Value> {
-    if is_iframe_doc_fast(scope, global, el) {
-        if let Some(arg) = call_global(scope, global, "_ditingIframeViewport", &[el.into()])
+    if is_iframe_doc_fast(scope, global, el)
+        && let Some(arg) = call_global(scope, global, "_ditingIframeViewport", &[el.into()])
             .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             .and_then(|ivp| get_prop(scope, ivp, "arg"))
-        {
-            return arg;
-        }
+    {
+        return arg;
     }
     v8_str(scope, "").into()
 }
@@ -446,14 +445,13 @@ pub(crate) fn el_extent(
 ) -> f64 {
     let axis_k = if axis_w { "w" } else { "h" };
     if is_viewport_root(scope, el) {
-        if is_iframe_doc_fast(scope, global, el) {
-            if let Some(ivp) = call_global(scope, global, "_ditingIframeViewport", &[el.into()])
+        if is_iframe_doc_fast(scope, global, el)
+            && let Some(ivp) = call_global(scope, global, "_ditingIframeViewport", &[el.into()])
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            {
-                return get_prop(scope, ivp, axis_k)
-                    .and_then(|v| v.number_value(scope))
-                    .unwrap_or(fallback);
-            }
+        {
+            return get_prop(scope, ivp, axis_k)
+                .and_then(|v| v.number_value(scope))
+                .unwrap_or(fallback);
         }
         return win_dim(scope, global, axis_w);
     }
@@ -468,23 +466,21 @@ pub(crate) fn el_extent(
             if let Some(lb) = call_global(scope, global, helper, &[el.into()])
                 .filter(|v| v.boolean_value(scope))
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                && let Some(n) = get_prop(scope, lb, axis_k).and_then(|v| v.number_value(scope))
             {
-                if let Some(n) = get_prop(scope, lb, axis_k).and_then(|v| v.number_value(scope)) {
-                    let z = query_current_css_zoom(scope, global, el);
-                    let unzoomed = if (z - 1.0).abs() > 1e-6 { n / z } else { n };
-                    return unzoomed.round();
-                }
+                let z = query_current_css_zoom(scope, global, el);
+                let unzoomed = if (z - 1.0).abs() > 1e-6 { n / z } else { n };
+                return unzoomed.round();
             }
         }
-    } else if let Some(nid) = nid_i32(scope, el) {
-        if let Some((_, _, w, h)) =
+    } else if let Some(nid) = nid_i32(scope, el)
+        && let Some((_, _, w, h)) =
             query_local_rect_fast(scope, nid).or_else(|| query_layout_rect_fast(scope, nid))
-        {
-            let raw = if axis_w { w } else { h };
-            let z = query_current_css_zoom(scope, global, el);
-            let unzoomed = if (z - 1.0).abs() > 1e-6 { raw / z } else { raw };
-            return unzoomed.round();
-        }
+    {
+        let raw = if axis_w { w } else { h };
+        let z = query_current_css_zoom(scope, global, el);
+        let unzoomed = if (z - 1.0).abs() > 1e-6 { raw / z } else { raw };
+        return unzoomed.round();
     }
     let eff_fallback = if axis_w
         && fallback == 100.0
@@ -812,9 +808,9 @@ webidl_cb!(fn cb_el_gbcr(scope, args, mut rv) {
     // 1. Fabricated iframe documents measure in the iframe's own viewport.
     let nid_opt = nid_i32(scope, this);
     let is_iframe = nid_opt.is_some() && is_iframe_doc_fast(scope, global, this);
-    if is_iframe {
-        if let Some(nid) = nid_opt {
-            if let Some(ivp) = call_global(scope, global, "_ditingIframeViewport", &[this.into()])
+    if is_iframe
+        && let Some(nid) = nid_opt
+            && let Some(ivp) = call_global(scope, global, "_ditingIframeViewport", &[this.into()])
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
             {
                 let iw = get_prop(scope, ivp, "w")
@@ -841,8 +837,6 @@ webidl_cb!(fn cb_el_gbcr(scope, args, mut rv) {
                     return;
                 }
             }
-        }
-    }
 
     // html/body report the window rect — unless the viewport reserves
     // classic scrollbar/gutter room, which shrinks (and offsets) their boxes.
@@ -877,12 +871,11 @@ webidl_cb!(fn cb_el_gbcr(scope, args, mut rv) {
         })
         .flatten()
         {
-            if w == 0.0 && h == 0.0 {
-                if let Some((ox, oy, ow, oh)) = listbox_option_rect(scope, global, this) {
+            if w == 0.0 && h == 0.0
+                && let Some((ox, oy, ow, oh)) = listbox_option_rect(scope, global, this) {
                     rv_opt(&mut rv, new_dom_rect(scope, global, ox, oy, ow, oh));
                     return;
                 }
-            }
             rv_opt(&mut rv, new_dom_rect(scope, global, x, y, w, h));
             return;
         }
@@ -1131,12 +1124,10 @@ fn check_vis_flat_parent<'s>(
     }
     if let Some(pn) =
         get_prop(scope, node, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-    {
-        if let Some(host) =
+        && let Some(host) =
             get_prop(scope, pn, "host").and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        {
-            return Some(Some(host));
-        }
+    {
+        return Some(Some(host));
     }
     Some(None)
 }
@@ -1247,8 +1238,8 @@ webidl_cb!(fn cb_el_check_visibility(scope, args, mut rv) {
                 rv.set_bool(false);
                 return;
             }
-            if cv_on && cv == "auto" {
-                if let Some(r) = call_method(scope, node, "getBoundingClientRect", &[])
+            if cv_on && cv == "auto"
+                && let Some(r) = call_method(scope, node, "getBoundingClientRect", &[])
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 {
                     let top = get_prop(scope, r, "top")
@@ -1269,13 +1260,11 @@ webidl_cb!(fn cb_el_check_visibility(scope, args, mut rv) {
                         return;
                     }
                 }
-            }
         }
-        if let Ok(op) = cs_prop(scope, cs, "opacity").parse::<f64>() {
-            if op.is_finite() {
+        if let Ok(op) = cs_prop(scope, cs, "opacity").parse::<f64>()
+            && op.is_finite() {
                 opacity *= op;
             }
-        }
         let Some(next_opt) = check_vis_flat_parent(scope, node) else {
             rv.set_bool(false);
             return;

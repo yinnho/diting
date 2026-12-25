@@ -5,12 +5,12 @@
 //! `transitionrun`/`transitionstart`/`transitionend`/`transitioncancel`.
 
 use super::anim_lifecycle::{
-    anim_node_in_subtree, date_now, mutation_epoch, node_in_document, read_state, st_bool, st_f64,
-    st_i32, st_map, st_set, st_set_bool, st_set_f64, st_set_i32, PRIV_TRANS_LAST,
-    ST_ANIM_CSSOM_GEN, ST_ANIM_CSS_HAS_SHEET, ST_ANIM_CSS_POSSIBLE, ST_ANIM_CSS_PROBE_EPOCH,
-    ST_ANIM_CSS_SHEET_EPOCH, ST_ANIM_CSS_TRANSITION, ST_ANIM_SEL, ST_ANIM_SEL_ADOPTED_SIG,
-    ST_ANIM_SEL_CSSOM_GEN, ST_ANIM_SEL_EPOCH, ST_ANIM_SEL_SHEET_EPOCH, ST_ANIM_SEL_SIG,
-    ST_TRANS_PENDING, ST_TRANS_SEL, ST_TRANS_TRACKED,
+    PRIV_TRANS_LAST, ST_ANIM_CSS_HAS_SHEET, ST_ANIM_CSS_POSSIBLE, ST_ANIM_CSS_PROBE_EPOCH,
+    ST_ANIM_CSS_SHEET_EPOCH, ST_ANIM_CSS_TRANSITION, ST_ANIM_CSSOM_GEN, ST_ANIM_SEL,
+    ST_ANIM_SEL_ADOPTED_SIG, ST_ANIM_SEL_CSSOM_GEN, ST_ANIM_SEL_EPOCH, ST_ANIM_SEL_SHEET_EPOCH,
+    ST_ANIM_SEL_SIG, ST_TRANS_PENDING, ST_TRANS_SEL, ST_TRANS_TRACKED, anim_node_in_subtree,
+    date_now, mutation_epoch, node_in_document, read_state, st_bool, st_f64, st_i32, st_map,
+    st_set, st_set_bool, st_set_f64, st_set_i32,
 };
 use crate::layout_host::with_layout_host;
 use crate::webidl::core::v8_util::{
@@ -710,11 +710,7 @@ pub(crate) fn css_seconds(raw: &str) -> f64 {
     if n.is_nan() {
         return 0.0;
     }
-    if s.ends_with("ms") {
-        n / 1000.0
-    } else {
-        n
-    }
+    if s.ends_with("ms") { n / 1000.0 } else { n }
 }
 
 pub(crate) fn contains_ascii_ci(hay: &str, needle: &str) -> bool {
@@ -858,10 +854,10 @@ fn read_cached_selector(
     if v.is_null_or_undefined() {
         return None;
     }
-    if let Ok(s) = Local::<v8::String>::try_from(v) {
-        if s.length() == 0 {
-            return Some(String::new());
-        }
+    if let Ok(s) = Local::<v8::String>::try_from(v)
+        && s.length() == 0
+    {
+        return Some(String::new());
     }
     Some(v.to_rust_string_lossy(scope))
 }
@@ -1070,11 +1066,7 @@ fn rebuild_anim_candidate_selectors(
                 let rules_opt = {
                     v8::tc_scope!(let tc2, tc);
                     let r = get_prop(tc2, sh, "cssRules");
-                    if tc2.has_caught() {
-                        None
-                    } else {
-                        Some(r)
-                    }
+                    if tc2.has_caught() { None } else { Some(r) }
                 };
                 let Some(r_inner) = rules_opt else {
                     ok = false;
@@ -1084,16 +1076,14 @@ fn rebuild_anim_candidate_selectors(
                     collect_rule_selectors(tc, probe_el, rules, &mut sels, &mut tsels);
                 }
             }
-            if ok {
-                if let Some(adopted) = adopted_sheets_obj_fast(tc, doc) {
-                    let alen = prop_u32(tc, adopted, "length").unwrap_or(0);
-                    for i in 0..alen {
-                        let Some(sh) = idx_obj(tc, adopted, i) else {
-                            continue;
-                        };
-                        if let Some(rules) = prop_obj(tc, sh, "cssRules") {
-                            collect_rule_selectors(tc, probe_el, rules, &mut sels, &mut tsels);
-                        }
+            if ok && let Some(adopted) = adopted_sheets_obj_fast(tc, doc) {
+                let alen = prop_u32(tc, adopted, "length").unwrap_or(0);
+                for i in 0..alen {
+                    let Some(sh) = idx_obj(tc, adopted, i) else {
+                        continue;
+                    };
+                    if let Some(rules) = prop_obj(tc, sh, "cssRules") {
+                        collect_rule_selectors(tc, probe_el, rules, &mut sels, &mut tsels);
                     }
                 }
             }
@@ -1124,7 +1114,7 @@ pub(crate) fn anim_candidate_selector(
     trans: bool,
 ) -> Option<String> {
     let pick_idx = if trans { ST_TRANS_SEL } else { ST_ANIM_SEL };
-    let gen = st_i32(scope, state, ST_ANIM_CSSOM_GEN);
+    let cssom_gen = st_i32(scope, state, ST_ANIM_CSSOM_GEN);
 
     // Fast path when LayoutStyleHost is installed: validate cache in O(1) against
     // (stylesheet_epoch, cssom_gen, adopted_sig_fast) with ZERO querySelectorAll,
@@ -1142,24 +1132,24 @@ pub(crate) fn anim_candidate_selector(
         let sheet_ep_f = sheet_ep as f64;
         let adopted_sig = adopted_sig_fast(scope, doc) as f64;
         if st_f64(scope, state, ST_ANIM_SEL_SHEET_EPOCH) == sheet_ep_f
-            && st_i32(scope, state, ST_ANIM_SEL_CSSOM_GEN) == gen
+            && st_i32(scope, state, ST_ANIM_SEL_CSSOM_GEN) == cssom_gen
             && st_f64(scope, state, ST_ANIM_SEL_ADOPTED_SIG) == adopted_sig
         {
             return read_cached_selector(scope, state, pick_idx);
         }
         st_set_f64(scope, state, ST_ANIM_SEL_SHEET_EPOCH, sheet_ep_f);
-        st_set_i32(scope, state, ST_ANIM_SEL_CSSOM_GEN, gen);
+        st_set_i32(scope, state, ST_ANIM_SEL_CSSOM_GEN, cssom_gen);
         st_set_f64(scope, state, ST_ANIM_SEL_ADOPTED_SIG, adopted_sig);
-        if gen == 0 && adopted_sig == 0.0 {
-            if let Some(Some((anim_joined, trans_joined))) =
+        if cssom_gen == 0
+            && adopted_sig == 0.0
+            && let Some(Some((anim_joined, trans_joined))) =
                 with_layout_host(scope, |h| h.anim_candidate_selectors())
-            {
-                let av = v8_str(scope, &anim_joined);
-                let tv = v8_str(scope, &trans_joined);
-                state.set_index(scope, ST_ANIM_SEL, av.into());
-                state.set_index(scope, ST_TRANS_SEL, tv.into());
-                return Some(if trans { trans_joined } else { anim_joined });
-            }
+        {
+            let av = v8_str(scope, &anim_joined);
+            let tv = v8_str(scope, &trans_joined);
+            state.set_index(scope, ST_ANIM_SEL, av.into());
+            state.set_index(scope, ST_TRANS_SEL, tv.into());
+            return Some(if trans { trans_joined } else { anim_joined });
         }
         return rebuild_anim_candidate_selectors(scope, doc, state, trans);
     }
@@ -1167,13 +1157,13 @@ pub(crate) fn anim_candidate_selector(
     // Fallback when LayoutStyleHost is absent (standalone runtime tests / snapshot bake).
     let epoch = mutation_epoch(scope, global);
     if st_f64(scope, state, ST_ANIM_SEL_EPOCH) == epoch
-        && st_i32(scope, state, ST_ANIM_SEL_CSSOM_GEN) == gen
+        && st_i32(scope, state, ST_ANIM_SEL_CSSOM_GEN) == cssom_gen
     {
         return read_cached_selector(scope, state, pick_idx);
     }
     st_set_f64(scope, state, ST_ANIM_SEL_EPOCH, epoch);
-    st_set_i32(scope, state, ST_ANIM_SEL_CSSOM_GEN, gen);
-    let mut sig = gen.to_string();
+    st_set_i32(scope, state, ST_ANIM_SEL_CSSOM_GEN, cssom_gen);
+    let mut sig = cssom_gen.to_string();
     let Some(doc) = prop_obj(scope, global, "document") else {
         let null_v: Local<v8::Value> = v8::null(scope).into();
         state.set_index(scope, ST_ANIM_SEL_SIG, null_v);
@@ -1260,12 +1250,10 @@ pub(crate) fn anim_cannot_animate(
         if let Some(inline) = call_method(scope, el, "getAttribute", &[sk.into()])
             .filter(|v| !v.is_null_or_undefined())
             .map(|v| v.to_rust_string_lossy(scope))
+            && !inline.is_empty()
+            && contains_ascii_ci(&inline, if trans { "transition" } else { "animation" })
         {
-            if !inline.is_empty()
-                && contains_ascii_ci(&inline, if trans { "transition" } else { "animation" })
-            {
-                return false;
-            }
+            return false;
         }
     }
     if sel.is_empty() {

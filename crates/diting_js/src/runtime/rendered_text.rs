@@ -9,10 +9,10 @@
 use std::collections::VecDeque;
 use v8::Local;
 
+use super::JsRuntime;
 use super::subresource_boot::{
     call_method, el_get_attr, el_has_attr, get_fn, get_obj, get_prop, get_str_opt, s_val, set_prop,
 };
-use super::JsRuntime;
 
 fn trim_probe(s: &str) -> String {
     s.trim().chars().take(80).collect()
@@ -158,14 +158,11 @@ fn collect_frames<'s>(
                 if let Some(el) = all
                     .get_index(tc, j)
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                {
-                    if let Some(sr) =
+                    && let Some(sr) =
                         get_obj(tc, el, "_shadowRoot").or_else(|| get_obj(tc, el, "shadowRoot"))
-                    {
-                        if !seen.has(tc, sr.into()).unwrap_or(false) {
-                            rq.push_back(Local::new(tc, sr));
-                        }
-                    }
+                    && !seen.has(tc, sr.into()).unwrap_or(false)
+                {
+                    rq.push_back(Local::new(tc, sr));
                 }
             }
         }
@@ -265,8 +262,8 @@ impl JsRuntime {
                         continue;
                     };
                     let mut lt = get_str_opt(tc, el, "innerText").unwrap_or_default();
-                    if lt.trim().is_empty() {
-                        if let Some(f) = gcs {
+                    if lt.trim().is_empty()
+                        && let Some(f) = gcs {
                             if let Some(lcs) = f
                                 .call(tc, global.into(), &[el.into()])
                                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -283,7 +280,6 @@ impl JsRuntime {
                                 tc.reset();
                             }
                         }
-                    }
                     let lprobe = trim_probe(&lt);
                     if !lprobe.is_empty() && !b.contains(&lprobe) {
                         b.push('\n');
@@ -292,8 +288,8 @@ impl JsRuntime {
                 }
             }
 
-            if collapsed_len(&b) < 200 {
-                if let (Some(body), Some(f)) = (get_obj(tc, doc, "body"), gcs) {
+            if collapsed_len(&b) < 200
+                && let (Some(body), Some(f)) = (get_obj(tc, doc, "body"), gcs) {
                     let blk_sel = s_val(tc, "div, section, main, article");
                     let skip_sel = s_val(
                         tc,
@@ -347,7 +343,6 @@ impl JsRuntime {
                         }
                     }
                 }
-            }
 
             let title = get_str_opt(tc, doc, "title")
                 .unwrap_or_default()
@@ -477,12 +472,12 @@ impl JsRuntime {
                     .and_then(|v| v.int32_value(tc))
                     .unwrap_or(0);
                 if nt == 3 {
-                    if let Some(d) = get_str_opt(tc, n, "data") {
-                        if !d.is_empty() {
-                            acc.push_str(&d);
-                            if acc.trim().chars().count() > 300 {
-                                return false;
-                            }
+                    if let Some(d) = get_str_opt(tc, n, "data")
+                        && !d.is_empty()
+                    {
+                        acc.push_str(&d);
+                        if acc.trim().chars().count() > 300 {
+                            return false;
                         }
                     }
                     continue;

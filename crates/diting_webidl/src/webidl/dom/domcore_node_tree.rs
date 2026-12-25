@@ -20,10 +20,10 @@ use super::domcore_move_before::{
     validate_fragment_for_doc,
 };
 use super::domcore_node::{
-    elem_special_kind, has_proto_fast, is_native_shadow_root, is_style_elem_fast,
-    maybe_mark_parser_script_started_before_mutation, nid_i32, nid_val,
-    notify_element_children_changed, sr_slot_arr, throw_dom_in_node_realm, wrap_node,
-    ELEM_KIND_OTHER, ELEM_KIND_SCRIPT, ELEM_KIND_STYLE,
+    ELEM_KIND_OTHER, ELEM_KIND_SCRIPT, ELEM_KIND_STYLE, elem_special_kind, has_proto_fast,
+    is_native_shadow_root, is_style_elem_fast, maybe_mark_parser_script_started_before_mutation,
+    nid_i32, nid_val, notify_element_children_changed, sr_slot_arr, throw_dom_in_node_realm,
+    wrap_node,
 };
 pub(crate) use super::domcore_node_query::{
     cb_node_clone_node, cb_node_compare_doc_pos, cb_node_contains, cb_node_has_child_nodes,
@@ -35,8 +35,8 @@ pub(crate) use super::domcore_scan::{
     run_post_scan_csp_and_prefetch, run_pre_script_exec_hooks, scan_has_bit, sync_doc_base_uri,
 };
 use crate::dom_wrapper::{
-    cached_realm_doc_flags, dom_brand_to_node_type, dom_node_brand, dom_node_nid_and_brand,
-    DOM_BRAND_ELEMENT, DOM_BRAND_FRAGMENT, DOM_BRAND_SHADOW_ROOT,
+    DOM_BRAND_ELEMENT, DOM_BRAND_FRAGMENT, DOM_BRAND_SHADOW_ROOT, cached_realm_doc_flags,
+    dom_brand_to_node_type, dom_node_brand, dom_node_nid_and_brand,
 };
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, v8_str};
 
@@ -63,12 +63,11 @@ fn node_type_fast(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>) 
             return t;
         }
     }
-    if let Some(id) = nid_i32(scope, obj).filter(|&n| n >= 0) {
-        if let Some(t) =
+    if let Some(id) = nid_i32(scope, obj).filter(|&n| n >= 0)
+        && let Some(t) =
             crate::dom_direct::with_dom_tree_ref(scope, |h| h.node_type(id)).filter(|&t| t > 0)
-        {
-            return t;
-        }
+    {
+        return t;
     }
     get_prop(scope, obj, "nodeType")
         .and_then(|v| v.int32_value(scope))
@@ -232,10 +231,10 @@ pub(crate) fn check_pre_insert_valid(
         return false;
     }
     // Step 3: If child is non-null and its parent is not parent -> NotFoundError.
-    if let Some(ch) = child_opt {
-        if !check_is_child(scope, global, parent, ch, mth) {
-            return false;
-        }
+    if let Some(ch) = child_opt
+        && !check_is_child(scope, global, parent, ch, mth)
+    {
+        return false;
     }
     let nt = match probe {
         Some((_, t)) if t != 0 => t as i32,
@@ -258,7 +257,9 @@ pub(crate) fn check_pre_insert_valid(
             throw_dom_in_node_realm(
                 scope,
                 parent,
-                &format!("Failed to execute '{mth}' on 'Node': Nodes of type '#document-type' may not be inserted inside nodes of type 'Element'."),
+                &format!(
+                    "Failed to execute '{mth}' on 'Node': Nodes of type '#document-type' may not be inserted inside nodes of type 'Element'."
+                ),
                 "HierarchyRequestError",
             );
             return false;
@@ -271,7 +272,9 @@ pub(crate) fn check_pre_insert_valid(
             throw_dom_in_node_realm(
                 scope,
                 parent,
-                &format!("Failed to execute '{mth}' on 'Node': Only a Document may contain a DocumentType."),
+                &format!(
+                    "Failed to execute '{mth}' on 'Node': Only a Document may contain a DocumentType."
+                ),
                 "HierarchyRequestError",
             );
             return false;
@@ -283,7 +286,9 @@ pub(crate) fn check_pre_insert_valid(
         throw_dom_in_node_realm(
             scope,
             parent,
-            &format!("Failed to execute '{mth}' on 'Node': Nodes of type '#text' may not be inserted inside nodes of type '#document'."),
+            &format!(
+                "Failed to execute '{mth}' on 'Node': Nodes of type '#text' may not be inserted inside nodes of type '#document'."
+            ),
             "HierarchyRequestError",
         );
         return false;
@@ -317,23 +322,26 @@ pub(crate) fn check_pre_insert_valid(
                     throw_dom_in_node_realm(
                         scope,
                         parent,
-                        &format!("Failed to execute '{mth}' on 'Node': Only one element on document allowed."),
+                        &format!(
+                            "Failed to execute '{mth}' on 'Node': Only one element on document allowed."
+                        ),
                         "HierarchyRequestError",
                     );
                     return false;
                 }
-                if kt == 10 {
-                    if let Some(rp) = ref_pos {
-                        if (!is_replace && idx >= rp) || (is_replace && idx > rp) {
-                            throw_dom_in_node_realm(
-                                scope,
-                                parent,
-                                &format!("Failed to execute '{mth}' on 'Node': A DocumentType cannot follow an Element."),
-                                "HierarchyRequestError",
-                            );
-                            return false;
-                        }
-                    }
+                if kt == 10
+                    && let Some(rp) = ref_pos
+                    && ((!is_replace && idx >= rp) || (is_replace && idx > rp))
+                {
+                    throw_dom_in_node_realm(
+                        scope,
+                        parent,
+                        &format!(
+                            "Failed to execute '{mth}' on 'Node': A DocumentType cannot follow an Element."
+                        ),
+                        "HierarchyRequestError",
+                    );
+                    return false;
                 }
             }
         } else {
@@ -349,7 +357,9 @@ pub(crate) fn check_pre_insert_valid(
                     throw_dom_in_node_realm(
                         scope,
                         parent,
-                        &format!("Failed to execute '{mth}' on 'Node': Only one doctype on document allowed."),
+                        &format!(
+                            "Failed to execute '{mth}' on 'Node': Only one doctype on document allowed."
+                        ),
                         "HierarchyRequestError",
                     );
                     return false;
@@ -363,7 +373,9 @@ pub(crate) fn check_pre_insert_valid(
                         throw_dom_in_node_realm(
                             scope,
                             parent,
-                            &format!("Failed to execute '{mth}' on 'Node': A DocumentType cannot follow an Element."),
+                            &format!(
+                                "Failed to execute '{mth}' on 'Node': A DocumentType cannot follow an Element."
+                            ),
                             "HierarchyRequestError",
                         );
                         return false;
@@ -545,10 +557,10 @@ fn append_child_single(
         return false;
     }
     let cnid = nid_val(scope, c);
-    if super::selection_text::has_live_ranges(scope, global) {
-        if let Some(old_p) = parent_obj_for_range(scope, global, cnid, c) {
-            super::selection_text::adjust_ranges_for_pre_remove(scope, global, old_p, c, None);
-        }
+    if super::selection_text::has_live_ranges(scope, global)
+        && let Some(old_p) = parent_obj_for_range(scope, global, cnid, c)
+    {
+        super::selection_text::adjust_ranges_for_pre_remove(scope, global, old_p, c, None);
     }
     let this_kind = if this_is_elem {
         elem_special_kind(scope, global, sr_arr, this)
@@ -594,13 +606,13 @@ pub(crate) fn node_append_child_direct<'s>(
     rv: &mut ReturnValue<v8::Value>,
 ) {
     let this = args.this();
-    if args.length() >= 1 && matches!(cached_realm_doc_flags(scope), Some((0, _))) {
-        if let Ok(c_fast) = Local::<v8::Object>::try_from(args.get(0)) {
-            if super::dom_tokens_life::try_append_child_detached_fast(scope, this, c_fast) {
-                rv.set(c_fast.into());
-                return;
-            }
-        }
+    if args.length() >= 1
+        && matches!(cached_realm_doc_flags(scope), Some((0, _)))
+        && let Ok(c_fast) = Local::<v8::Object>::try_from(args.get(0))
+        && super::dom_tokens_life::try_append_child_detached_fast(scope, this, c_fast)
+    {
+        rv.set(c_fast.into());
+        return;
     }
     let global = scope.get_current_context().global(scope);
     let sr_arr = sr_slot_arr(scope, global);
@@ -643,11 +655,11 @@ pub(crate) fn node_append_child_direct<'s>(
         return;
     }
     if is_unwrappable_fragment(scope, global, c, c_is_elem) {
-        if let (Some((p_id, p_b)), Some((c_id, c_b))) = (p_nb, dom_node_nid_and_brand(scope, c)) {
-            if try_append_fragment_bulk(scope, global, sr_arr, this, p_id, p_b, c_id, c_b) {
-                rv.set(c_v);
-                return;
-            }
+        if let (Some((p_id, p_b)), Some((c_id, c_b))) = (p_nb, dom_node_nid_and_brand(scope, c))
+            && try_append_fragment_bulk(scope, global, sr_arr, this, p_id, p_b, c_id, c_b)
+        {
+            rv.set(c_v);
+            return;
         }
         if !check_pre_insert_valid(
             scope,
@@ -845,8 +857,8 @@ webidl_cb!(pub(crate) fn cb_node_remove_child(scope, global, args, mut rv) -> Op
     }
     if c_is_elem && elem_special_kind(scope, global, sr_arr, c) == ELEM_KIND_STYLE {
         crate::webidl::cssom::cssom_sheets::detach_style_sheet_obj(scope, global, c);
-    } else if (bits & 0x020) != 0 {
-        if let Some(y_arr) = scan_ok
+    } else if (bits & 0x020) != 0
+        && let Some(y_arr) = scan_ok
             .and_then(|o| get_prop(scope, o, "y"))
             .and_then(|v| Local::<v8::Array>::try_from(v).ok())
         {
@@ -862,7 +874,6 @@ webidl_cb!(pub(crate) fn cb_node_remove_child(scope, global, args, mut rv) -> Op
                 }
             }
         }
-    }
     if this_kind == ELEM_KIND_STYLE {
         crate::webidl::cssom::cssom_sheets::detach_style_sheet_obj(scope, global, this);
     }
@@ -1131,11 +1142,10 @@ webidl_cb!(pub(crate) fn cb_node_replace_child(scope, global, args, mut rv) -> O
         "__disconnectCustomElementsIn",
         &[old_v, out_arg],
     );
-    if let Some(sc) = out_ok {
-        if let Some(nd) = get_prop(scope, sc, "nd") {
+    if let Some(sc) = out_ok
+        && let Some(nd) = get_prop(scope, sc, "nd") {
             let _ = call_global(scope, global, "_namedDelta", &[nd]);
         }
-    }
     if has_mo {
         let nl: Local<v8::Value> = v8::null(scope).into();
         let cl = v8_str(scope, "childList");

@@ -247,34 +247,32 @@ impl JsRuntime {
         let doc_url_str = gs.document.url();
         let referrer = gs.document.referrer();
         let doc_url = url::Url::parse(&doc_url_str).ok();
-        if csp.has_header_policy() {
-            if let Some(dom) = gs.dom.as_ref() {
-                for nid in dom.descendants(dom.document()) {
-                    if dom.get_node(nid).is_some_and(|n| n.is_element()) {
-                        dom.hide_nonce_if_present(nid);
-                    }
+        if csp.has_header_policy()
+            && let Some(dom) = gs.dom.as_ref()
+        {
+            for nid in dom.descendants(dom.document()) {
+                if dom.get_node(nid).is_some_and(|n| n.is_element()) {
+                    dom.hide_nonce_if_present(nid);
                 }
             }
         }
-        if let Some(dom) = gs.dom.as_ref().filter(|d| d.may_have_base()) {
-            if let Some(href) = dom
+        if let Some(dom) = gs.dom.as_ref().filter(|d| d.may_have_base())
+            && let Some(href) = dom
                 .query_selector("base[href]")
                 .ok()
                 .flatten()
                 .and_then(|nid| dom.get_node(nid)?.get_attribute("href").map(str::to_string))
-            {
-                if let Some(target) = doc_url.as_ref().and_then(|du| du.join(&href).ok()) {
-                    let ctx = crate::security::ViolationCtx {
-                        doc_url: doc_url.as_ref(),
-                        doc_uri: &doc_url_str,
-                        referrer: &referrer,
-                        source_file: "",
-                        line: 0,
-                        col: 0,
-                    };
-                    csp.check_url_and_record(ctx, "base-uri", &target, None, false);
-                }
-            }
+            && let Some(target) = doc_url.as_ref().and_then(|du| du.join(&href).ok())
+        {
+            let ctx = crate::security::ViolationCtx {
+                doc_url: doc_url.as_ref(),
+                doc_uri: &doc_url_str,
+                referrer: &referrer,
+                source_file: "",
+                line: 0,
+                col: 0,
+            };
+            csp.check_url_and_record(ctx, "base-uri", &target, None, false);
         }
         *gs.csp.borrow_mut() = csp;
     }
@@ -441,10 +439,10 @@ impl JsRuntime {
     }
 
     pub fn push_async_rt(&self, rec: crate::ops::ResourceTimingRecord) {
-        if let Ok(mut q) = self.state.borrow().pending_async_rt.lock() {
-            if q.len() < 2048 {
-                q.push(rec);
-            }
+        if let Ok(mut q) = self.state.borrow().pending_async_rt.lock()
+            && q.len() < 2048
+        {
+            q.push(rec);
         }
     }
 
@@ -855,17 +853,16 @@ impl JsRuntime {
     /// True when the document has any enforced or report-only CSP policy.
     pub fn has_csp(&self) -> bool {
         let gs = self.state.borrow();
-        let has =
-            !gs.csp.borrow().is_empty() || !gs.csp_report_only_headers.borrow().0.trim().is_empty();
-        has
+
+        !gs.csp.borrow().is_empty() || !gs.csp_report_only_headers.borrow().0.trim().is_empty()
     }
 
     /// True when the document's CSP policy list has queued violations waiting
     /// to be flushed to JS `SecurityPolicyViolationEvent` / ReportingObserver.
     pub fn has_csp_violations(&self) -> bool {
         let gs = self.state.borrow();
-        let has = gs.csp.borrow().has_pending_violations();
-        has
+
+        gs.csp.borrow().has_pending_violations()
     }
 
     /// Push a script execution context `(base_url, nonce)` directly onto the
@@ -1105,12 +1102,11 @@ impl JsRuntime {
             if let Some(f) = v8::String::new(tc, "__fireParserScriptEvent")
                 .and_then(|k| g.get(tc, k.into()))
                 .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+                && let Some(ev_v) = v8::String::new(tc, event_name)
             {
-                if let Some(ev_v) = v8::String::new(tc, event_name) {
-                    let nv: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(tc, nid).into();
-                    let av: v8::Local<v8::Value> = v8::Boolean::new(tc, with_anchor).into();
-                    let _ = f.call(tc, g.into(), &[nv, ev_v.into(), av]);
-                }
+                let nv: v8::Local<v8::Value> = v8::Integer::new_from_unsigned(tc, nid).into();
+                let av: v8::Local<v8::Value> = v8::Boolean::new(tc, with_anchor).into();
+                let _ = f.call(tc, g.into(), &[nv, ev_v.into(), av]);
             }
             if tc.has_caught() {
                 tc.reset();

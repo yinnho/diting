@@ -164,20 +164,20 @@ pub(crate) fn ce_registry_id(
     slot: i32,
     reg: Local<v8::Object>,
 ) -> i64 {
-    if let Some(existing) = get_prop(scope, reg, "_ceRid") {
-        if existing.boolean_value(scope) {
-            return existing.number_value(scope).unwrap_or(0.0) as i64;
-        }
+    if let Some(existing) = get_prop(scope, reg, "_ceRid")
+        && existing.boolean_value(scope)
+    {
+        return existing.number_value(scope).unwrap_or(0.0) as i64;
     }
     let rid = crate::dom_core::with_dom_core_ref(scope, |c| i64::from(c.ce_registry_alloc()))
         .unwrap_or(0);
     let rv = v8::Number::new(scope, rid as f64);
     let key = v8_str(scope, "_ceRid");
     let _ = call_global(scope, global, "__def", &[reg.into(), key.into(), rv.into()]);
-    if let Some(st) = get_state(scope, slot) {
-        if let Some(map) = idx_obj(scope, st, ST_REG_OBJECTS) {
-            let _ = call_method(scope, map, "set", &[rv.into(), reg.into()]);
-        }
+    if let Some(st) = get_state(scope, slot)
+        && let Some(map) = idx_obj(scope, st, ST_REG_OBJECTS)
+    {
+        let _ = call_method(scope, map, "set", &[rv.into(), reg.into()]);
     }
     rid
 }
@@ -204,11 +204,7 @@ pub(crate) fn custom_registry_map<'s>(
     let ce = prop_obj(scope, global, "customElements")?;
     let reg = prop_obj(scope, ce, "_registry")?;
     let size = prop_i32(scope, reg, "size").unwrap_or(0);
-    if size > 0 {
-        Some(reg)
-    } else {
-        None
-    }
+    if size > 0 { Some(reg) } else { None }
 }
 
 pub(crate) fn ce_name_registered(
@@ -267,14 +263,14 @@ pub(crate) fn ce_get_binding<'s>(
     if r == 0 {
         return v8::null(scope).into();
     }
-    if let Some(st) = get_state(scope, slot) {
-        if let Some(map) = idx_obj(scope, st, ST_REG_OBJECTS) {
-            let rv = v8::Number::new(scope, r as f64);
-            if let Some(found) = call_method(scope, map, "get", &[rv.into()]) {
-                if !found.is_undefined() {
-                    return found;
-                }
-            }
+    if let Some(st) = get_state(scope, slot)
+        && let Some(map) = idx_obj(scope, st, ST_REG_OBJECTS)
+    {
+        let rv = v8::Number::new(scope, r as f64);
+        if let Some(found) = call_method(scope, map, "get", &[rv.into()])
+            && !found.is_undefined()
+        {
+            return found;
         }
     }
     v8::null(scope).into()
@@ -385,11 +381,13 @@ pub(crate) fn upgrade_element(
         if !attrs.is_empty() && priv_get_fn(tc, global, b"diting#g:ceAttrInvoke").is_some() {
             let nl: Local<v8::Value> = v8::null(tc).into();
             for (local, mut val, ns) in attrs {
-                if local == "nonce" && ns.is_none() && val.is_empty() {
-                    if let Some(ref orig) = pending_nonce {
-                        val = orig.clone();
-                        deferred_nonce_hide = Some(orig.clone());
-                    }
+                if local == "nonce"
+                    && ns.is_none()
+                    && val.is_empty()
+                    && let Some(ref orig) = pending_nonce
+                {
+                    val = orig.clone();
+                    deferred_nonce_hide = Some(orig.clone());
                 }
                 let a0: Local<v8::Value> = v8_str(tc, &local).into();
                 let a2: Local<v8::Value> = v8_str(tc, &val).into();

@@ -5,9 +5,9 @@ use std::borrow::Cow;
 
 use super::props::split_num;
 use super::props_syntax::{
-    extract_valid_url_inner, is_css_wide_or_default, is_valid_transform_fn_name_and_arity,
+    Alt, extract_valid_url_inner, is_css_wide_or_default, is_valid_transform_fn_name_and_arity,
     parse_css_string_token, parse_single_ident, serialize_css_string, strip_css_comments,
-    trim_css_ws, Alt,
+    trim_css_ws,
 };
 use super::{Color, FontCtx};
 
@@ -1059,12 +1059,12 @@ pub(crate) fn resolve_urls_in_image_list<'a>(v: &'a str, base_url: Option<&str>)
                 }
                 j += 1;
             }
-            if let Some(end) = found {
-                if let Some(norm) = normalize_url_token(&v[i..=end], Some(base)) {
-                    out.push_str(&norm);
-                    i = end + 1;
-                    continue;
-                }
+            if let Some(end) = found
+                && let Some(norm) = normalize_url_token(&v[i..=end], Some(base))
+            {
+                out.push_str(&norm);
+                i = end + 1;
+                continue;
             }
         }
         let ch = v[i..].chars().next().unwrap();

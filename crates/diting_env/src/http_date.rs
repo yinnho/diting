@@ -119,18 +119,19 @@ pub fn parse_http_date(s: &str) -> Option<u64> {
         if tok.is_empty() {
             continue;
         }
-        if found_time.is_none() {
-            if let Some(t) = parse_time_token(tok) {
-                found_time = Some(t);
-                continue;
-            }
+        if found_time.is_none()
+            && let Some(t) = parse_time_token(tok)
+        {
+            found_time = Some(t);
+            continue;
         }
         let digits = leading_ascii_digits(tok);
-        if found_day.is_none() && (1..=2).contains(&digits.len()) {
-            if let Ok(d) = digits.parse::<u64>() {
-                found_day = Some(d);
-                continue;
-            }
+        if found_day.is_none()
+            && (1..=2).contains(&digits.len())
+            && let Ok(d) = digits.parse::<u64>()
+        {
+            found_day = Some(d);
+            continue;
         }
         if found_month.is_none() && tok.len() >= 3 {
             let prefix = tok.get(..3).unwrap_or("").to_ascii_lowercase();
@@ -139,11 +140,12 @@ pub fn parse_http_date(s: &str) -> Option<u64> {
                 continue;
             }
         }
-        if found_year.is_none() && (2..=4).contains(&digits.len()) {
-            if let Ok(y) = digits.parse::<u64>() {
-                found_year = Some(y);
-                continue;
-            }
+        if found_year.is_none()
+            && (2..=4).contains(&digits.len())
+            && let Ok(y) = digits.parse::<u64>()
+        {
+            found_year = Some(y);
+            continue;
         }
     }
 

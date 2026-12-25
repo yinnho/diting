@@ -10,7 +10,8 @@ use super::common::{setup_runtime, setup_runtime_with_cookies};
 #[tokio::test(flavor = "current_thread")]
 async fn fetch_reports_final_url_and_redirected_flag() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -48,7 +49,8 @@ async fn fetch_reports_final_url_and_redirected_flag() {
         )
         .await
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     assert_eq!(
         result.value.unwrap(),
@@ -69,7 +71,8 @@ async fn fetch_reports_final_url_and_redirected_flag() {
 #[tokio::test(flavor = "current_thread")]
 async fn fetch_honors_abort_signal() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -137,7 +140,8 @@ async fn fetch_honors_abort_signal() {
         )
         .await
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     assert_eq!(
         result.value.unwrap(),
@@ -168,7 +172,8 @@ async fn fetch_honors_abort_signal() {
 #[tokio::test(flavor = "current_thread")]
 async fn fetch_promise_survives_parked_watchdog_fire() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -213,7 +218,8 @@ async fn fetch_promise_survives_parked_watchdog_fire() {
     // hanging forever.
     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), rt.run_event_loop()).await;
     let fired = rt.disarm_watchdog(wd);
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     assert!(
         fired,
@@ -241,7 +247,8 @@ async fn fetch_promise_survives_parked_watchdog_fire() {
 #[ignore = "#63: live race repro; run with --ignored to see the churn signature"]
 async fn fetch_storm_with_sync_overrun_bait_stays_healthy() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -511,7 +518,8 @@ async fn fetch_storm_with_sync_overrun_bait_stays_healthy() {
         }
     }
     assert!(probed, "probe timer never fired after the storm");
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 }
 
 /// #240 face-2 detector: a fetch whose op settled (opok) but whose
@@ -596,7 +604,8 @@ async fn fetch_ring_stall_detector_names_lost_continuation() {
 #[tokio::test(flavor = "current_thread")]
 async fn fetch_fire_and_forget_survives_pump_cancellation_storm() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
     const N: usize = 40;
 
     // Slow responder: 200-500ms think time, so settlements arrive
@@ -696,7 +705,8 @@ async fn fetch_fire_and_forget_survives_pump_cancellation_storm() {
 #[tokio::test(flavor = "current_thread")]
 async fn scripted_fetch_event_records_dispatch_before_completion() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -727,7 +737,8 @@ async fn scripted_fetch_event_records_dispatch_before_completion() {
         )
         .await
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
     assert_eq!(result.value.unwrap(), serde_json::json!("ok"));
 
     let events = rt.take_js_network_events();
@@ -809,7 +820,8 @@ async fn fetch_data_and_blob_urls_resolve_locally() {
 #[tokio::test(flavor = "current_thread")]
 async fn transport_error_fetch_rejects_with_chrome_typeerror_face() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     // Bind then drop: a port nothing listens on, so the connection is
     // refused at the transport layer (no CORS leg involved — simple GET).
@@ -845,7 +857,8 @@ async fn transport_error_fetch_rejects_with_chrome_typeerror_face() {
         .as_str()
         .unwrap_or_default()
         .to_string();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
     assert_eq!(face, "TypeError|Failed to fetch|true", "got: {face}");
 
     // The observability split Chrome achieves with the console, we keep in
@@ -865,7 +878,8 @@ async fn test_fetch_url_input_decodes_binary_body_base64() {
     // JS. URL-object input resolves against document.URL, and the binary
     // body must reach JS intact via the op's base64 envelope.
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -906,7 +920,8 @@ async fn test_fetch_url_input_decodes_binary_body_base64() {
         )
         .await
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     assert_eq!(
         result.value.unwrap(),
@@ -935,7 +950,8 @@ async fn test_fetch_url_input_decodes_binary_body_base64() {
 #[tokio::test(flavor = "current_thread")]
 async fn fetch_redirect_count_matches_wpt_pair() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     // /r/N → 302 → /r/{N-1}; /r/0 is the terminal document.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -992,7 +1008,8 @@ async fn fetch_redirect_count_matches_wpt_pair() {
         )
         .await
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     let outcomes = result.value.unwrap();
     assert_eq!(
@@ -1016,8 +1033,10 @@ async fn fetch_redirect_count_matches_wpt_pair() {
 #[tokio::test(flavor = "current_thread")]
 async fn fetch_rejects_response_body_over_limit() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
-    std::env::set_var("DITING_FETCH_BODY_LIMIT", "1024");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_FETCH_BODY_LIMIT", "1024") };
 
     // Advertised Content-Length over the cap: rejected before buffering.
     {
@@ -1095,8 +1114,11 @@ async fn fetch_rejects_response_body_over_limit() {
         );
     }
 
-    std::env::remove_var("DITING_FETCH_BODY_LIMIT");
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+
+    unsafe { std::env::remove_var("DITING_FETCH_BODY_LIMIT") };
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 }
 
 /// Browsers send Origin on every non-GET/HEAD request, including
@@ -1106,7 +1128,8 @@ async fn fetch_rejects_response_body_over_limit() {
 #[tokio::test(flavor = "current_thread")]
 async fn fetch_same_origin_post_sends_origin_header() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1152,7 +1175,8 @@ async fn fetch_same_origin_post_sends_origin_header() {
         )
         .await
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     assert_eq!(result.value.unwrap(), serde_json::json!({ "status": 200 }));
     let origin_line = hdr_rx
@@ -1173,7 +1197,8 @@ async fn fetch_same_origin_post_sends_origin_header() {
 #[tokio::test(flavor = "current_thread")]
 async fn fetch_same_origin_post_sends_fetch_metadata_headers() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1234,7 +1259,8 @@ async fn fetch_same_origin_post_sends_fetch_metadata_headers() {
         )
         .await
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     assert_eq!(result.value.unwrap(), serde_json::json!({ "status": 200 }));
     let hdrs = hdr_rx
@@ -1266,10 +1292,11 @@ async fn fetch_same_origin_post_sends_fetch_metadata_headers() {
         "sec-ch-ua missing, got: {:?}",
         hdrs.get("sec-ch-ua")
     );
-    assert!(hdrs
-        .get("accept")
-        .map(|s| s.contains("*/*"))
-        .unwrap_or(false));
+    assert!(
+        hdrs.get("accept")
+            .map(|s| s.contains("*/*"))
+            .unwrap_or(false)
+    );
 }
 
 /// The Fetch standard allows 20 redirect hops and rejects the 21st
@@ -1278,7 +1305,8 @@ async fn fetch_same_origin_post_sends_fetch_metadata_headers() {
 #[tokio::test(flavor = "current_thread")]
 async fn fetch_follows_twenty_redirects_and_rejects_twenty_one() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     fn chain_server(hops: usize) -> u16 {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1347,7 +1375,9 @@ async fn fetch_follows_twenty_redirects_and_rejects_twenty_one() {
         serde_json::json!("error:Failed to fetch")
     );
 
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 }
 
 /// fetch() must serialize FormData (incl. File parts with filename and
@@ -1356,7 +1386,8 @@ async fn fetch_follows_twenty_redirects_and_rejects_twenty_one() {
 #[tokio::test(flavor = "current_thread")]
 async fn fetch_serializes_formdata_blob_and_typed_bodies() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1378,23 +1409,21 @@ async fn fetch_serializes_formdata_blob_and_typed_bodies() {
                     break;
                 }
                 raw.extend_from_slice(&buf[..n]);
-                if header_end.is_none() {
-                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                        header_end = Some(pos + 4);
-                        let head = String::from_utf8_lossy(&raw[..pos]);
-                        for line in head.lines() {
-                            if let Some(v) =
-                                line.to_ascii_lowercase().strip_prefix("content-length:")
-                            {
-                                content_len = v.trim().parse().unwrap_or(0);
-                            }
+                if header_end.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let head = String::from_utf8_lossy(&raw[..pos]);
+                    for line in head.lines() {
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            content_len = v.trim().parse().unwrap_or(0);
                         }
                     }
                 }
-                if let Some(end) = header_end {
-                    if raw.len() >= end + content_len {
-                        break;
-                    }
+                if let Some(end) = header_end
+                    && raw.len() >= end + content_len
+                {
+                    break;
                 }
             }
             req_tx.send(raw).unwrap();
@@ -1425,7 +1454,8 @@ async fn fetch_serializes_formdata_blob_and_typed_bodies() {
             true,
             true,
         ).await.unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
     assert_eq!(
         result.value.unwrap(),
         serde_json::json!("plain:200|fd:200|blob:200|typed:200")
@@ -1501,7 +1531,8 @@ async fn fetch_serializes_formdata_blob_and_typed_bodies() {
 #[tokio::test(flavor = "current_thread")]
 async fn fetch_binary_bodies_are_byte_exact() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -1522,23 +1553,21 @@ async fn fetch_binary_bodies_are_byte_exact() {
                     break;
                 }
                 raw.extend_from_slice(&buf[..n]);
-                if header_end.is_none() {
-                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                        header_end = Some(pos + 4);
-                        let head = String::from_utf8_lossy(&raw[..pos]);
-                        for line in head.lines() {
-                            if let Some(v) =
-                                line.to_ascii_lowercase().strip_prefix("content-length:")
-                            {
-                                content_len = v.trim().parse().unwrap_or(0);
-                            }
+                if header_end.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let head = String::from_utf8_lossy(&raw[..pos]);
+                    for line in head.lines() {
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            content_len = v.trim().parse().unwrap_or(0);
                         }
                     }
                 }
-                if let Some(end) = header_end {
-                    if raw.len() >= end + content_len {
-                        break;
-                    }
+                if let Some(end) = header_end
+                    && raw.len() >= end + content_len
+                {
+                    break;
                 }
             }
             req_tx.send(raw).unwrap();
@@ -1566,7 +1595,8 @@ async fn fetch_binary_bodies_are_byte_exact() {
             true,
             true,
         ).await.unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
     assert_eq!(result.value.unwrap(), serde_json::json!("ok"));
 
     let body_bytes = |raw: &[u8]| -> Vec<u8> {
@@ -1700,7 +1730,8 @@ async fn request_response_formdata_parse() {
 #[tokio::test(flavor = "current_thread")]
 async fn fetch_honors_request_credentials_across_origins() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     use std::io::{Read, Write};
     fn read_request(stream: &mut std::net::TcpStream) -> String {
@@ -1781,7 +1812,8 @@ async fn fetch_honors_request_credentials_across_origins() {
             true,
             true,
         ).await.unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     let expected = "r1:200|r2:200|r3:200|c:Failed to fetch".to_string();
     assert_eq!(result.value.unwrap(), serde_json::json!(expected));
@@ -1803,10 +1835,11 @@ async fn fetch_honors_request_credentials_across_origins() {
         c3
     );
     let b_url = url::Url::parse(&format!("http://127.0.0.1:{}/", port_b)).unwrap();
-    assert!(jar
-        .get_cookie_header(&b_url)
-        .split("; ")
-        .any(|c| c == "b=1"));
+    assert!(
+        jar.get_cookie_header(&b_url)
+            .split("; ")
+            .any(|c| c == "b=1")
+    );
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -1934,7 +1967,8 @@ async fn test_local_fetch_resolves_on_task_boundary() {
 #[tokio::test(flavor = "current_thread")]
 async fn fetch_sec_fetch_site_uses_site_not_origin() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let probe = |host: &str| {
         let listener = std::net::TcpListener::bind((host, 0)).unwrap();
@@ -1985,7 +2019,8 @@ async fn fetch_sec_fetch_site_uses_site_not_origin() {
         )
         .await
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     assert_eq!(result.value.unwrap(), serde_json::json!(1));
     let sibling_req = sibling_rx
@@ -2155,7 +2190,8 @@ async fn reqres_match_chrome_truth() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_body_that_ends_short_leaves_a_failed_row_with_its_kind() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -2188,7 +2224,8 @@ async fn a_body_that_ends_short_leaves_a_failed_row_with_its_kind() {
         )
         .await
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
     assert_eq!(result.value.unwrap(), serde_json::json!("rejected"));
 
     let rows = rt.take_js_network_events();
@@ -2209,7 +2246,8 @@ async fn round21_fetch_cors_redirect_modes_response_types_expose_headers_and_mul
     use std::io::{Read, Write};
 
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     // Origin A (page origin), Origin B (first cross-origin), Origin C (second cross-origin)
     let listener_a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2234,28 +2272,28 @@ async fn round21_fetch_cors_redirect_modes_response_types_expose_headers_and_mul
                 break;
             }
             buf.extend_from_slice(&tmp[..n]);
-            if header_end.is_none() {
-                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    header_end = Some(pos + 4);
-                    let hdr_str = String::from_utf8_lossy(&buf[..pos]);
-                    content_len = Some(
-                        hdr_str
-                            .lines()
-                            .find_map(|l| {
-                                let (k, v) = l.split_once(':')?;
-                                k.trim()
-                                    .eq_ignore_ascii_case("content-length")
-                                    .then(|| v.trim().parse::<usize>().ok())
-                                    .flatten()
-                            })
-                            .unwrap_or(0),
-                    );
-                }
+            if header_end.is_none()
+                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                header_end = Some(pos + 4);
+                let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                content_len = Some(
+                    hdr_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0),
+                );
             }
-            if let (Some(he), Some(cl)) = (header_end, content_len) {
-                if buf.len() >= he + cl {
-                    break;
-                }
+            if let (Some(he), Some(cl)) = (header_end, content_len)
+                && buf.len() >= he + cl
+            {
+                break;
             }
         }
         buf
@@ -2450,7 +2488,8 @@ async fn round21_fetch_cors_redirect_modes_response_types_expose_headers_and_mul
         .call_function_on_remote(&script, None, &[], true, true)
         .await
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     for port in [port_a, port_b, port_c] {
         if let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) {
@@ -2564,7 +2603,8 @@ async fn phase3_fetch_and_eventsource_spec_edges() {
 #[tokio::test(flavor = "current_thread")]
 async fn fetch_settlement_does_not_starve_behind_deep_macrotask_queue() {
     let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
-    std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -2633,7 +2673,8 @@ async fn fetch_settlement_does_not_starve_behind_deep_macrotask_queue() {
         )
         .await
         .unwrap();
-    std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK");
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
 
     let v = out.value.unwrap();
     assert_eq!(v["xhrStatus"], 202, "{v}");

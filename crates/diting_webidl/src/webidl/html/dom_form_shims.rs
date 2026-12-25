@@ -115,12 +115,11 @@ webidl_cb!(pub(crate) fn cb_filelist_item(scope, args, mut rv) -> Option<()> {
         .get(scope, lk.into())
         .and_then(|v| v.uint32_value(scope))
         .unwrap_or(0);
-    if i < len {
-        if let Some(v) = s.get_index(scope, i) {
+    if i < len
+        && let Some(v) = s.get_index(scope, i) {
             rv.set(v);
             return None;
         }
-    }
     rv.set_null();
 });
 
@@ -276,11 +275,7 @@ pub(crate) fn iso_week1_monday_ms(y: i64) -> i64 {
 pub(crate) fn iso_weeks_in_year(y: i64) -> u32 {
     let p =
         |yy: i64| (yy + yy.div_euclid(4) - yy.div_euclid(100) + yy.div_euclid(400)).rem_euclid(7);
-    if p(y) == 4 || p(y - 1) == 3 {
-        53
-    } else {
-        52
-    }
+    if p(y) == 4 || p(y - 1) == 3 { 53 } else { 52 }
 }
 
 fn parse_u32_exact(s: &str, min_len: usize, max_len: usize) -> Option<u32> {

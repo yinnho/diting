@@ -12,18 +12,18 @@
 //!   `Page.enable` for the navigation, `Runtime.enable` for the contexts,
 //!   `Page.setLifecycleEventsEnabled` for the lifecycle.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::params::{
-    boolean, invalid, kinds, optional_boolean, optional_integer, optional_string, string,
-    valid_proxy_server, validate_target_filter, validate_target_url, Kind,
+    Kind, boolean, invalid, kinds, optional_boolean, optional_integer, optional_string, string,
+    valid_proxy_server, validate_target_filter, validate_target_url,
 };
 use super::{
-    browser_id, cdp_user_agent, context_of, event, info_of, lifecycle, loader_of, local_of, new_id,
-    now_secs, ok, page_of, page_of_mut, product, session_msg, to_sessions, Attached, Failure, Hub,
-    Out, PageSlot, SessionSlot, SharedHub, CONTEXT_ID,
+    Attached, CONTEXT_ID, Failure, Hub, Out, PageSlot, SessionSlot, SharedHub, browser_id,
+    cdp_user_agent, context_of, event, info_of, lifecycle, loader_of, local_of, new_id, now_secs,
+    ok, page_of, page_of_mut, product, session_msg, to_sessions,
 };
-use crate::session::{close_session_and_wait, send_command, SessionCommand, SESSIONS};
+use crate::session::{SESSIONS, SessionCommand, close_session_and_wait, send_command};
 
 pub(super) use super::navigation::{
     nav_events, navigate, navigate_to_entry, navigation_history, reload, same_document_events,
@@ -251,10 +251,10 @@ pub(super) async fn browser_method(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            if let Some(ref p) = proxy_server {
-                if !valid_proxy_server(p) {
-                    return Err(invalid("Invalid proxyServer"));
-                }
+            if let Some(ref p) = proxy_server
+                && !valid_proxy_server(p)
+            {
+                return Err(invalid("Invalid proxyServer"));
             }
             let mut hub = hub.lock().await;
             if hub.contexts.non_default_len() >= MAX_BROWSER_CONTEXTS {
@@ -365,23 +365,22 @@ async fn set_auto_attach(
     validate_target_filter(params)?;
     let mut hub = hub.lock().await;
     // Tab-level `Target.setAutoAttach`: reconcile child page target against `filter`.
-    if let Some(sid) = session {
-        if let Some(Attached::Tab(page_target)) = hub.sessions.get(sid).map(|s| s.attached.clone())
-        {
-            let mut out = Out::default();
-            if auto_attach && filter_allows(params, "page") {
-                let already = hub.sessions.values().any(|s| {
-                    s.client == client
-                        && s.parent.as_deref() == Some(sid)
-                        && matches!(&s.attached, Attached::Page(tid) if tid == &page_target)
-                });
-                if !already {
-                    hub.attach_page(&page_target, client, Some(sid), true, waiting, &mut out)?;
-                }
+    if let Some(sid) = session
+        && let Some(Attached::Tab(page_target)) = hub.sessions.get(sid).map(|s| s.attached.clone())
+    {
+        let mut out = Out::default();
+        if auto_attach && filter_allows(params, "page") {
+            let already = hub.sessions.values().any(|s| {
+                s.client == client
+                    && s.parent.as_deref() == Some(sid)
+                    && matches!(&s.attached, Attached::Page(tid) if tid == &page_target)
+            });
+            if !already {
+                hub.attach_page(&page_target, client, Some(sid), true, waiting, &mut out)?;
             }
-            out.frames.push(ok(id, Some(sid), json!({})));
-            return Ok(out);
         }
+        out.frames.push(ok(id, Some(sid), json!({})));
+        return Ok(out);
     }
     if auto_attach && flatten != Some(true) {
         return Err(invalid(
@@ -1285,51 +1284,51 @@ pub(super) async fn run_if_waiting(
             .unwrap_or(false);
         if was_waiting {
             let local = local_of(&guard, session);
-            if let Ok(page) = page_of_mut(&mut guard, session) {
-                if let Some(url) = page.pending_popup_url.take() {
-                    deferred_popup_nav = Some((page.target_id.clone(), url));
-                }
+            if let Ok(page) = page_of_mut(&mut guard, session)
+                && let Some(url) = page.pending_popup_url.take()
+            {
+                deferred_popup_nav = Some((page.target_id.clone(), url));
             }
-            if deferred_popup_nav.is_none() {
-                if let Ok(page) = page_of(&guard, session) {
-                    if !page.url.is_empty() && page.url != "about:blank" {
-                        let ts = now_secs();
-                        let loader = loader_of(page);
-                        let fid = page.target_id.clone();
-                        let is_this = |slot: &SessionSlot| slot.id == session;
-                        let page_on = |slot: &SessionSlot| is_this(slot) && slot.page_on;
-                        let life_on = |slot: &SessionSlot| is_this(slot) && slot.lifecycle_on;
-                        for name in ["init", "DOMContentLoaded", "load"] {
-                            to_sessions(
-                                &guard,
-                                &mut out,
-                                local,
-                                &fid,
-                                life_on,
-                                "Page.lifecycleEvent",
-                                || lifecycle(&fid, &loader, name, ts),
-                            );
-                        }
-                        to_sessions(
-                            &guard,
-                            &mut out,
-                            local,
-                            &fid,
-                            page_on,
-                            "Page.domContentEventFired",
-                            || json!({ "timestamp": ts }),
-                        );
-                        to_sessions(
-                            &guard,
-                            &mut out,
-                            local,
-                            &fid,
-                            page_on,
-                            "Page.loadEventFired",
-                            || json!({ "timestamp": ts }),
-                        );
-                    }
+            if deferred_popup_nav.is_none()
+                && let Ok(page) = page_of(&guard, session)
+                && !page.url.is_empty()
+                && page.url != "about:blank"
+            {
+                let ts = now_secs();
+                let loader = loader_of(page);
+                let fid = page.target_id.clone();
+                let is_this = |slot: &SessionSlot| slot.id == session;
+                let page_on = |slot: &SessionSlot| is_this(slot) && slot.page_on;
+                let life_on = |slot: &SessionSlot| is_this(slot) && slot.lifecycle_on;
+                for name in ["init", "DOMContentLoaded", "load"] {
+                    to_sessions(
+                        &guard,
+                        &mut out,
+                        local,
+                        &fid,
+                        life_on,
+                        "Page.lifecycleEvent",
+                        || lifecycle(&fid, &loader, name, ts),
+                    );
                 }
+                to_sessions(
+                    &guard,
+                    &mut out,
+                    local,
+                    &fid,
+                    page_on,
+                    "Page.domContentEventFired",
+                    || json!({ "timestamp": ts }),
+                );
+                to_sessions(
+                    &guard,
+                    &mut out,
+                    local,
+                    &fid,
+                    page_on,
+                    "Page.loadEventFired",
+                    || json!({ "timestamp": ts }),
+                );
             }
         }
     }

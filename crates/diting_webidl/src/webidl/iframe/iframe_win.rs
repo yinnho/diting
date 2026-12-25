@@ -154,15 +154,12 @@ webidl_cb!(fn cb_iframe_win_vp(scope, global, args, mut rv) -> Option<()> {
         .get_index(scope, 1)
         .map(|v| v.boolean_value(scope))
         .unwrap_or(true);
-    if let Some(de) = get_prop(scope, doc, "documentElement") {
-        if let Some(ivp) =
+    if let Some(de) = get_prop(scope, doc, "documentElement")
+        && let Some(ivp) =
             call_global(scope, global, "_ditingIframeViewport", &[de]).and_then(as_obj)
-        {
-            if let Some(val) = get_prop(scope, ivp, if is_w { "w" } else { "h" }) {
+            && let Some(val) = get_prop(scope, ivp, if is_w { "w" } else { "h" }) {
                 rv.set(val);
             }
-        }
-    }
 });
 
 pub(crate) use super::iframe_proxy::{eval_code_in_iframe_window, is_iframe_win_live};
@@ -194,12 +191,11 @@ webidl_cb!(fn cb_iframe_win_forced_get(scope, global, args, mut rv) -> Option<()
     let kind = idx_i32(scope, cfg, 1).unwrap_or(-1);
     match kind {
         0 => {
-            if let Some(gf) = idx_fn(scope, cfg, 0) {
-                if let Some(r) = gf.call(scope, global.into(), &[]) {
+            if let Some(gf) = idx_fn(scope, cfg, 0)
+                && let Some(r) = gf.call(scope, global.into(), &[]) {
                     rv.set(r);
                     return None;
                 }
-            }
         }
         1 | 2 => {
             let this = super::iframe_context::unwrap_iframe_win(scope, args.this());
@@ -235,14 +231,12 @@ webidl_cb!(fn cb_iframe_win_forced_get(scope, global, args, mut rv) -> Option<()
 webidl_cb!(fn cb_iframe_win_on_get(scope, args, mut rv) {
     let k = args.data().to_rust_string_lossy(scope);
     let target = super::iframe_context::unwrap_iframe_win(scope, args.this());
-    if let Some(m) = priv_get_obj(scope, target, PRIV_FRAME_ON) {
-        if let Some(v) = get_prop(scope, m, &k) {
-            if !v.is_undefined() {
+    if let Some(m) = priv_get_obj(scope, target, PRIV_FRAME_ON)
+        && let Some(v) = get_prop(scope, m, &k)
+            && !v.is_undefined() {
                 rv.set(v);
                 return;
             }
-        }
-    }
     rv.set_null();
 });
 
@@ -506,8 +500,8 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
             );
         }
     }
-    if let Some(cer_ctor) = prop_fn(scope, global, "CustomElementRegistry") {
-        if let Some(fresh_cer) = cer_ctor.new_instance(scope, &[]) {
+    if let Some(cer_ctor) = prop_fn(scope, global, "CustomElementRegistry")
+        && let Some(fresh_cer) = cer_ctor.new_instance(scope, &[]) {
             set_prop(scope, fresh_cer, "_ownerDoc", doc);
             crate::webidl::dom::domcore_node::raise_foreign_doc_state(
                 scope,
@@ -519,7 +513,6 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
                 set_prop(scope, dobj, "_customElementRegistry", fresh_cer.into());
             }
         }
-    }
     crate::webidl::storage::storage_api::install_window_storage_accessors(scope, global, this);
     if let Some(idb) =
         crate::webidl::storage::idb_factory::make_window_idb_factory(scope, global, this)
@@ -760,11 +753,10 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
     }
 
     for cname in ["Text", "Comment"] {
-        if let Some(base_c) = prop_obj(scope, global, cname) {
-            if let Some(proxied) = make_iframe_doc_ctor_proxy(scope, base_c, this) {
+        if let Some(base_c) = prop_obj(scope, global, cname)
+            && let Some(proxied) = make_iframe_doc_ctor_proxy(scope, base_c, this) {
                 set_prop(scope, this, cname, proxied);
             }
-        }
     }
     let iframe_dp = crate::webidl::dom::domparser::make_iframe_domparser(scope, this);
     set_prop(scope, this, "DOMParser", iframe_dp.into());
@@ -776,8 +768,7 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
         if let Some(main_proto) = prop_obj(scope, global, css_iface)
             .and_then(|c| get_prop(scope, c, "prototype"))
             .filter(|v| v.is_object())
-        {
-            if let Some(sub_ctor) =
+            && let Some(sub_ctor) =
                 make_native_fn(scope, cb_iframe_css_illegal_ctor, css_iface, 0, None)
             {
                 let sub_proto = v8::Object::new(scope);
@@ -800,7 +791,6 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
                 );
                 set_prop(scope, this, css_iface, sub_ctor.into());
             }
-        }
     }
 
     let _ = call_global(scope, global, "__hideOwn", &[this.into()]);
@@ -1072,11 +1062,10 @@ webidl_cb!(fn cb_iframe_blank_reset(scope, args) {
 webidl_cb!(fn cb_iframe_blank_load(scope, global, args) -> Option<()> {
     let f = as_obj(args.get(0))?;
     let parent = get_prop(scope, f, "parentNode").unwrap_or_else(|| v8::undefined(scope).into());
-    if let Some(prev) = get_prop(scope, f, "_blankLoadedIn") {
-        if prev.strict_equals(parent) {
+    if let Some(prev) = get_prop(scope, f, "_blankLoadedIn")
+        && prev.strict_equals(parent) {
             return None;
         }
-    }
     let bk = v8_str(scope, "_blankLoadedIn");
     let _ = call_global(scope, global, "__def", &[f.into(), bk.into(), parent]);
     if let Some(cb) = make_native_fn(scope, cb_iframe_blank_reset, "", 0, Some(f.into())) {

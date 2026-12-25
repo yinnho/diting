@@ -22,9 +22,9 @@ use crate::webidl::worker::worker_core::call_method;
 use v8::Local;
 
 use super::{
-    call_orig_fetch_simple, call_policy_op, dispatch_simple_event, elem_attr_str, elem_has_attr,
-    elem_tag_lower, get_header_ci, is_http_url, mk_rt_fn, op_check_el, parse_reporting_endpoints,
-    post_json_report, resolve_url_str, truthy_str, val_or_empty_str, SimpleFetchReq,
+    SimpleFetchReq, call_orig_fetch_simple, call_policy_op, dispatch_simple_event, elem_attr_str,
+    elem_has_attr, elem_tag_lower, get_header_ci, is_http_url, mk_rt_fn, op_check_el,
+    parse_reporting_endpoints, post_json_report, resolve_url_str, truthy_str, val_or_empty_str,
 };
 
 const PRIV_BLOCKED_FRAME_SEQ: &str = "diting:blocked_frame_seq";
@@ -339,10 +339,10 @@ fn finish_post_response<'s>(
         set_prop_str(scope, req, "url", &fin_url);
         set_prop_str(scope, req, "integrity", &integrity);
         set_prop_bool(scope, req, "isCorsOrSameOrigin", !is_opaque);
-        if let Some(sri_err) = call_policy_op(scope, ops, req.into(), "__sri_check_response__") {
-            if let Some(bj) = blocked_resp_json(scope, &sri_err) {
-                return bj;
-            }
+        if let Some(sri_err) = call_policy_op(scope, ops, req.into(), "__sri_check_response__")
+            && let Some(bj) = blocked_resp_json(scope, &sri_err)
+        {
+            return bj;
         }
     }
 
@@ -362,79 +362,81 @@ fn finish_post_response<'s>(
     }
 
     // CSP3 `'report-sha256'` / `'report-sha384'` / `'report-sha512'` (`csp-hash` reports)
-    if is_script_dest && doc_has_report_hash && (200.0..=299.0).contains(&status) {
-        if let Some(ro_fn) = prop_fn(scope, ops, "op_csp_doc_report_only_check") {
-            let is_opaque = is_opaque_response(scope, parsed, &mode_str, elem_meta);
-            let mut sri_passes = true;
-            let trim_integ = integrity.trim();
-            if !trim_integ.is_empty() {
-                let iv = v8_str(scope, trim_integ);
-                if is_opaque
-                    && call_policy_op(scope, ops, iv.into(), "__sri_has_valid_metadata__").is_some()
+    if is_script_dest
+        && doc_has_report_hash
+        && (200.0..=299.0).contains(&status)
+        && let Some(ro_fn) = prop_fn(scope, ops, "op_csp_doc_report_only_check")
+    {
+        let is_opaque = is_opaque_response(scope, parsed, &mode_str, elem_meta);
+        let mut sri_passes = true;
+        let trim_integ = integrity.trim();
+        if !trim_integ.is_empty() {
+            let iv = v8_str(scope, trim_integ);
+            if is_opaque
+                && call_policy_op(scope, ops, iv.into(), "__sri_has_valid_metadata__").is_some()
+            {
+                sri_passes = false;
+            } else if let Some(ver_fn) = prop_fn(scope, ops, "op_sri_verify") {
+                let b64_s = truthy_str(scope, parsed, "bodyBase64");
+                let is_b64 = !b64_s.is_empty();
+                let payload = if is_b64 {
+                    b64_s
+                } else {
+                    truthy_str(scope, parsed, "body")
+                };
+                let pv = v8_str(scope, &payload);
+                let bv = v8::Boolean::new(scope, is_b64);
+                if !ver_fn
+                    .call(scope, ops.into(), &[pv.into(), bv.into(), iv.into()])
+                    .is_some_and(|v| v.boolean_value(scope))
                 {
                     sri_passes = false;
-                } else if let Some(ver_fn) = prop_fn(scope, ops, "op_sri_verify") {
-                    let b64_s = truthy_str(scope, parsed, "bodyBase64");
-                    let is_b64 = !b64_s.is_empty();
-                    let payload = if is_b64 {
-                        b64_s
-                    } else {
-                        truthy_str(scope, parsed, "body")
-                    };
-                    let pv = v8_str(scope, &payload);
-                    let bv = v8::Boolean::new(scope, is_b64);
-                    if !ver_fn
-                        .call(scope, ops.into(), &[pv.into(), bv.into(), iv.into()])
-                        .is_some_and(|v| v.boolean_value(scope))
-                    {
-                        sri_passes = false;
-                    }
                 }
             }
-            if sri_passes {
-                let req = v8::Object::new(scope);
-                set_prop_str(scope, req, "url", &fin_url);
-                let b64_v = truthy_str(scope, parsed, "bodyBase64");
-                let body_v = truthy_str(scope, parsed, "body");
-                set_prop_str(scope, req, "bodyBase64", &b64_v);
-                set_prop_str(scope, req, "body", &body_v);
-                set_prop_bool(scope, req, "isOpaque", is_opaque);
-                let k = v8_str(scope, "__doc_report_hash__");
-                if let Some(posts) = ro_fn
-                    .call(scope, ops.into(), &[k.into(), req.into()])
-                    .and_then(as_arr)
-                {
-                    v8::tc_scope!(let tc, scope);
-                    let ua = prop_obj(tc, global, "navigator")
-                        .map(|n| truthy_str(tc, n, "userAgent"))
-                        .unwrap_or_default();
-                    for i in 0..posts.length() {
-                        let Some(item) = idx_obj(tc, posts, i) else {
-                            continue;
-                        };
-                        let ep = truthy_str(tc, item, "endpoint");
-                        let du = truthy_str(tc, item, "docUrl");
-                        let body = v8::Object::new(tc);
-                        set_prop_str(tc, body, "documentURL", &du);
-                        let sub_u = truthy_str(tc, item, "subresourceUrl");
-                        let hash_s = truthy_str(tc, item, "hash");
-                        set_prop_str(tc, body, "subresourceURL", &sub_u);
-                        set_prop_str(tc, body, "hash", &hash_s);
-                        set_prop_str(tc, body, "type", "subresource");
-                        set_prop_str(tc, body, "destination", "script");
-                        let entry = v8::Object::new(tc);
-                        set_prop_i32(tc, entry, "age", 0);
-                        set_prop_str(tc, entry, "type", "csp-hash");
-                        set_prop_str(tc, entry, "url", &du);
-                        set_prop_str(tc, entry, "user_agent", &ua);
-                        set_prop(tc, entry, "body", body.into());
-                        let arr = v8::Array::new(tc, 1);
-                        arr.set_index(tc, 0, entry.into());
-                        post_json_report(tc, global, &ep, arr.into());
-                    }
-                    if tc.has_caught() {
-                        tc.reset();
-                    }
+        }
+        if sri_passes {
+            let req = v8::Object::new(scope);
+            set_prop_str(scope, req, "url", &fin_url);
+            let b64_v = truthy_str(scope, parsed, "bodyBase64");
+            let body_v = truthy_str(scope, parsed, "body");
+            set_prop_str(scope, req, "bodyBase64", &b64_v);
+            set_prop_str(scope, req, "body", &body_v);
+            set_prop_bool(scope, req, "isOpaque", is_opaque);
+            let k = v8_str(scope, "__doc_report_hash__");
+            if let Some(posts) = ro_fn
+                .call(scope, ops.into(), &[k.into(), req.into()])
+                .and_then(as_arr)
+            {
+                v8::tc_scope!(let tc, scope);
+                let ua = prop_obj(tc, global, "navigator")
+                    .map(|n| truthy_str(tc, n, "userAgent"))
+                    .unwrap_or_default();
+                for i in 0..posts.length() {
+                    let Some(item) = idx_obj(tc, posts, i) else {
+                        continue;
+                    };
+                    let ep = truthy_str(tc, item, "endpoint");
+                    let du = truthy_str(tc, item, "docUrl");
+                    let body = v8::Object::new(tc);
+                    set_prop_str(tc, body, "documentURL", &du);
+                    let sub_u = truthy_str(tc, item, "subresourceUrl");
+                    let hash_s = truthy_str(tc, item, "hash");
+                    set_prop_str(tc, body, "subresourceURL", &sub_u);
+                    set_prop_str(tc, body, "hash", &hash_s);
+                    set_prop_str(tc, body, "type", "subresource");
+                    set_prop_str(tc, body, "destination", "script");
+                    let entry = v8::Object::new(tc);
+                    set_prop_i32(tc, entry, "age", 0);
+                    set_prop_str(tc, entry, "type", "csp-hash");
+                    set_prop_str(tc, entry, "url", &du);
+                    set_prop_str(tc, entry, "user_agent", &ua);
+                    set_prop(tc, entry, "body", body.into());
+                    let arr = v8::Array::new(tc, 1);
+                    arr.set_index(tc, 0, entry.into());
+                    post_json_report(tc, global, &ep, arr.into());
+                }
+                if tc.has_caught() {
+                    tc.reset();
                 }
             }
         }
@@ -500,8 +502,8 @@ webidl_cb!(pub(super) fn cb_drain_stream_step(scope, global, args, mut rv) -> Op
 
     let mut done = true;
     let chunk_raw = args.get(0);
-    if let Some(msg) = crate::webidl::core::v8_util::as_obj_or_parse_json(scope, chunk_raw) {
-        if !prop_bool(scope, msg, "error") && !prop_bool(scope, msg, "aborted") {
+    if let Some(msg) = crate::webidl::core::v8_util::as_obj_or_parse_json(scope, chunk_raw)
+        && !prop_bool(scope, msg, "error") && !prop_bool(scope, msg, "aborted") {
             if let Some(u8v) = get_prop(scope, msg, "chunk").filter(|v| v.is_uint8_array()) {
                 let len = chunks.length();
                 chunks.set_index(scope, len, u8v);
@@ -515,14 +517,12 @@ webidl_cb!(pub(super) fn cb_drain_stream_step(scope, global, args, mut rv) -> Op
                 done = false;
             }
         }
-    }
 
-    if !done {
-        if let Some(next_p) = schedule_stream_read(scope, global, state) {
+    if !done
+        && let Some(next_p) = schedule_stream_read(scope, global, state) {
             rv.set(next_p);
             return None;
         }
-    }
 
     let mut full: Vec<u8> = Vec::new();
     for i in 0..chunks.length() {
@@ -664,11 +664,9 @@ webidl_cb!(pub(super) fn cb_fetch_post_resp(scope, global, args, mut rv) {
                     .filter(|v| v.boolean_value(scope))
                     .and_then(|v| v.to_string(scope))
                     .map(|s| s.to_rust_string_lossy(scope))
-                {
-                    if !(idx == 0 && u == url_str) {
+                    && !(idx == 0 && u == url_str) {
                         hops.push(u);
                     }
-                }
             }
         }
         if !fin_redir_url.is_empty()
@@ -826,12 +824,11 @@ webidl_cb!(pub(super) fn cb_fetch_post_resp(scope, global, args, mut rv) {
                 }
             }
         }
-        if modified {
-            if let Some(out) = v8::json::stringify(scope, parsed.into()) {
+        if modified
+            && let Some(out) = v8::json::stringify(scope, parsed.into()) {
                 rv.set(out.into());
                 return;
             }
-        }
         rv.set(raw);
         return;
     }
@@ -889,36 +886,36 @@ fn decode_html_attr_entities(s: &str) -> String {
     let mut out = String::with_capacity(bytes.len());
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'&' {
-            if let Some(rel) = bytes[i + 1..].iter().position(|&b| b == b';') {
-                let body = &s[i + 1..i + 1 + rel];
-                let decoded =
-                    if let Some(h) = body.strip_prefix("#x").or_else(|| body.strip_prefix("#X")) {
-                        (!h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
-                            .then(|| u32::from_str_radix(h, 16).ok().and_then(char::from_u32))
-                            .flatten()
-                    } else if let Some(d) = body.strip_prefix('#') {
-                        (!d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
-                            .then(|| d.parse::<u32>().ok().and_then(char::from_u32))
-                            .flatten()
-                    } else if body.eq_ignore_ascii_case("apos") {
-                        Some('\'')
-                    } else if body.eq_ignore_ascii_case("quot") {
-                        Some('"')
-                    } else if body.eq_ignore_ascii_case("lt") {
-                        Some('<')
-                    } else if body.eq_ignore_ascii_case("gt") {
-                        Some('>')
-                    } else if body.eq_ignore_ascii_case("amp") {
-                        Some('&')
-                    } else {
-                        None
-                    };
-                if let Some(ch) = decoded {
-                    out.push(ch);
-                    i += rel + 2;
-                    continue;
-                }
+        if bytes[i] == b'&'
+            && let Some(rel) = bytes[i + 1..].iter().position(|&b| b == b';')
+        {
+            let body = &s[i + 1..i + 1 + rel];
+            let decoded =
+                if let Some(h) = body.strip_prefix("#x").or_else(|| body.strip_prefix("#X")) {
+                    (!h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .then(|| u32::from_str_radix(h, 16).ok().and_then(char::from_u32))
+                        .flatten()
+                } else if let Some(d) = body.strip_prefix('#') {
+                    (!d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+                        .then(|| d.parse::<u32>().ok().and_then(char::from_u32))
+                        .flatten()
+                } else if body.eq_ignore_ascii_case("apos") {
+                    Some('\'')
+                } else if body.eq_ignore_ascii_case("quot") {
+                    Some('"')
+                } else if body.eq_ignore_ascii_case("lt") {
+                    Some('<')
+                } else if body.eq_ignore_ascii_case("gt") {
+                    Some('>')
+                } else if body.eq_ignore_ascii_case("amp") {
+                    Some('&')
+                } else {
+                    None
+                };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                i += rel + 2;
+                continue;
             }
         }
         let Some(ch) = s[i..].chars().next() else {
@@ -1006,18 +1003,16 @@ pub(in super::super) fn extract_raw_meta_csp(html: &str) -> Vec<String> {
                     attr_end -= 1;
                 }
                 let attrs = &cleaned[attr_start..attr_end];
-                if let Some(raw_he) = find_meta_attr_value(attrs, "http-equiv") {
-                    if decode_html_attr_entities(raw_he)
+                if let Some(raw_he) = find_meta_attr_value(attrs, "http-equiv")
+                    && decode_html_attr_entities(raw_he)
                         .trim()
                         .eq_ignore_ascii_case("content-security-policy")
-                    {
-                        if let Some(raw_c) = find_meta_attr_value(attrs, "content") {
-                            let decoded = decode_html_attr_entities(raw_c);
-                            let t = decoded.trim();
-                            if !t.is_empty() {
-                                out.push(t.to_string());
-                            }
-                        }
+                    && let Some(raw_c) = find_meta_attr_value(attrs, "content")
+                {
+                    let decoded = decode_html_attr_entities(raw_c);
+                    let t = decoded.trim();
+                    if !t.is_empty() {
+                        out.push(t.to_string());
                     }
                 }
                 i = attr_start + rel_gt + 1;
@@ -1046,8 +1041,8 @@ webidl_cb!(pub(in super::super) fn cb_op_fetch_url_sync_wrap(scope, global, args
     };
     let fwd: Vec<Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
     let raw_val = orig_sync.call(scope, ops.into(), &fwd)?;
-    if let Some(parsed) = crate::webidl::core::v8_util::as_obj_or_parse_json(scope, raw_val) {
-        if prop_bool(scope, parsed, "redirected") && has_doc_csp_local(scope, ops) {
+    if let Some(parsed) = crate::webidl::core::v8_util::as_obj_or_parse_json(scope, raw_val)
+        && prop_bool(scope, parsed, "redirected") && has_doc_csp_local(scope, ops) {
             let url_str = val_or_empty_str(scope, args.get(0));
             let fin = [
                 truthy_str(scope, parsed, "final_url"),
@@ -1085,7 +1080,6 @@ webidl_cb!(pub(in super::super) fn cb_op_fetch_url_sync_wrap(scope, global, args
                 }
             }
         }
-    }
     rv.set(raw_val);
 });
 
@@ -1244,10 +1238,9 @@ fn handle_prefetch_link_el(
     if let (Some(then_cb), Some(catch_cb)) = (
         mk_rt_fn(scope, cb_prefetch_fetch_then, cfg.into(), 1),
         mk_rt_fn(scope, cb_prefetch_blocked_or_err, cfg.into(), 1),
-    ) {
-        if let Some(p2) = call_method(scope, p, "then", &[then_cb.into()]).and_then(as_obj) {
-            let _ = call_method(scope, p2, "catch", &[catch_cb.into()]);
-        }
+    ) && let Some(p2) = call_method(scope, p, "then", &[then_cb.into()]).and_then(as_obj)
+    {
+        let _ = call_method(scope, p2, "catch", &[catch_cb.into()]);
     }
 }
 

@@ -49,12 +49,11 @@ crate::webidl::core::v8_util::ext_refs!(=>
 // 18: activation (Object | null)
 
 pub(crate) fn nav_uuid(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> String {
-    if let Some(c) = prop_obj(scope, global, "crypto") {
-        if get_prop(scope, c, "randomUUID").is_some_and(|v| v.is_function()) {
-            if let Some(u) = call_method(scope, c, "randomUUID", &[]) {
-                return u.to_rust_string_lossy(scope);
-            }
-        }
+    if let Some(c) = prop_obj(scope, global, "crypto")
+        && get_prop(scope, c, "randomUUID").is_some_and(|v| v.is_function())
+        && let Some(u) = call_method(scope, c, "randomUUID", &[])
+    {
+        return u.to_rust_string_lossy(scope);
     }
     let r = prop_obj(scope, global, "Math")
         .and_then(|m| call_method(scope, m, "random", &[]))
@@ -127,10 +126,10 @@ pub(crate) fn nav_entry_url(
     global: Local<'_, v8::Object>,
     entry: Local<'_, v8::Object>,
 ) -> String {
-    if let Some(u) = get_prop(scope, entry, "url") {
-        if u.boolean_value(scope) {
-            return u.to_rust_string_lossy(scope);
-        }
+    if let Some(u) = get_prop(scope, entry, "url")
+        && u.boolean_value(scope)
+    {
+        return u.to_rust_string_lossy(scope);
     }
     nav_loc_href(scope, global)
 }
@@ -421,12 +420,12 @@ fn nav_dispatch_trusted(
     nav: Local<'_, v8::Object>,
     ev: Local<'_, v8::Value>,
 ) -> bool {
-    if let Some((_, state)) = nav_state_for_global(scope, global) {
-        if let Some(orig_disp) = idx_fn(scope, state, 17) {
-            return orig_disp
-                .call(scope, nav.into(), &[ev])
-                .is_none_or(|v| v.boolean_value(scope));
-        }
+    if let Some((_, state)) = nav_state_for_global(scope, global)
+        && let Some(orig_disp) = idx_fn(scope, state, 17)
+    {
+        return orig_disp
+            .call(scope, nav.into(), &[ev])
+            .is_none_or(|v| v.boolean_value(scope));
     }
     call_method(scope, nav, "dispatchEvent", &[ev]).is_none_or(|v| v.boolean_value(scope))
 }
@@ -446,29 +445,28 @@ fn nav_fire(
     let Some(ev) = ev_ctor.new_instance(scope, &[ts.into()]) else {
         return;
     };
-    if let Some(pname) = proto_ctor_name {
-        if let Some(p) =
+    if let Some(pname) = proto_ctor_name
+        && let Some(p) =
             prop_obj(scope, global, pname).and_then(|c| get_prop(scope, c, "prototype"))
-        {
-            ev.set_prototype(scope, p);
-        }
+    {
+        ev.set_prototype(scope, p);
     }
-    if !init.is_empty() {
-        if let Some(oc) = prop_obj(scope, global, "Object") {
-            let t = v8::Boolean::new(scope, true);
-            for (k, val) in init {
-                let desc = v8::Object::new(scope);
-                set_prop(scope, desc, "value", *val);
-                set_prop(scope, desc, "enumerable", t.into());
-                set_prop(scope, desc, "configurable", t.into());
-                let ks = v8_str(scope, k);
-                let _ = call_method(
-                    scope,
-                    oc,
-                    "defineProperty",
-                    &[ev.into(), ks.into(), desc.into()],
-                );
-            }
+    if !init.is_empty()
+        && let Some(oc) = prop_obj(scope, global, "Object")
+    {
+        let t = v8::Boolean::new(scope, true);
+        for (k, val) in init {
+            let desc = v8::Object::new(scope);
+            set_prop(scope, desc, "value", *val);
+            set_prop(scope, desc, "enumerable", t.into());
+            set_prop(scope, desc, "configurable", t.into());
+            let ks = v8_str(scope, k);
+            let _ = call_method(
+                scope,
+                oc,
+                "defineProperty",
+                &[ev.into(), ks.into(), desc.into()],
+            );
         }
     }
     let _ = crate::webidl::core::v8_util::priv_call(
@@ -633,14 +631,12 @@ webidl_cb!(pub(crate) fn cb_nav_runtime_helper(scope, global, args, mut rv) -> O
                 let tv = v8::Boolean::new(scope, true);
                 flag.set_index(scope, 0, tv.into());
             }
-            if let Some(o) = as_obj(args.get(0)) {
-                if let Some(h) = get_prop(scope, o, "handler").filter(|v| v.is_function()) {
-                    if let Some(arr) = idx_arr(scope, ctx, 4) {
+            if let Some(o) = as_obj(args.get(0))
+                && let Some(h) = get_prop(scope, o, "handler").filter(|v| v.is_function())
+                    && let Some(arr) = idx_arr(scope, ctx, 4) {
                         let len = arr.length();
                         arr.set_index(scope, len, h);
                     }
-                }
-            }
         }
         2 => {}
         3 => {

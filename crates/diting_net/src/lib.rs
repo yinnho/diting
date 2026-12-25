@@ -18,19 +18,18 @@ pub mod wreq_client;
 pub use diting_wire as wire;
 
 pub use client::{
-    cache_fetch, cache_policy, env_allows_private_network, CallbackRegistry, FetchCacheEntry,
-    FetchCacheLookup, FetchCacheStore, HttpCache, HttpClient, InFlightScripted,
-    InterceptResolution, InterceptedRequest, NetError, RedirectHop, RequestCallback, RequestInfo,
-    ResourceType, Response, ResponseCallback, StreamFetchResponse, WireProfile,
-    INTERCEPT_RESOLUTION_TIMEOUT_MS,
+    CallbackRegistry, FetchCacheEntry, FetchCacheLookup, FetchCacheStore, HttpCache, HttpClient,
+    INTERCEPT_RESOLUTION_TIMEOUT_MS, InFlightScripted, InterceptResolution, InterceptedRequest,
+    NetError, RedirectHop, RequestCallback, RequestInfo, ResourceType, Response, ResponseCallback,
+    StreamFetchResponse, WireProfile, cache_fetch, cache_policy, env_allows_private_network,
 };
 pub use cookies::CookieJar;
 pub use encoding::{
-    decode_css_stylesheet, decode_devtools_body, decode_iframe_document, decode_non_html,
-    decode_response_with_name, decode_with_label, form_urlencode_pairs, label_name,
-    url_encode_query, StreamTextDecoder,
+    StreamTextDecoder, decode_css_stylesheet, decode_devtools_body, decode_iframe_document,
+    decode_non_html, decode_response_with_name, decode_with_label, form_urlencode_pairs,
+    label_name, url_encode_query,
 };
-pub use failure::{classify_transport, NetFailure};
+pub use failure::{NetFailure, classify_transport};
 pub use pipeline::{
     is_redirect_status, resolve_redirect_url, response_body_byte_limit,
     validate_content_encoding_layers,
@@ -113,11 +112,11 @@ fn collect_response_headers_inner(
         })
         .collect()
 }
-pub use wreq_client::{
-    chrome_client_builder, emulation_os_for_ua, parse_tls_fingerprint, warn_on_ua_tls_mismatch,
-    StealthHttpClient, STEALTH_USER_AGENT,
-};
 pub use wreq_client::{CLAIMED_CHROME_MAJOR, DEFAULT_TLS_FINGERPRINT};
+pub use wreq_client::{
+    STEALTH_USER_AGENT, StealthHttpClient, chrome_client_builder, emulation_os_for_ua,
+    parse_tls_fingerprint, warn_on_ua_tls_mismatch,
+};
 
 /// Drop all idle pooled HTTP/TLS clients (`client::pool`) and SSRF DNS verdict
 /// caches so idle daemons release BoringSSL `SSL_CTX`s, TLS session caches,

@@ -17,14 +17,14 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use crate::CustomProps;
 use crate::props_compute::PropComputeCtx;
 #[cfg(test)]
 use crate::props_syntax::is_css_wide;
 use crate::props_syntax::{
-    contains_unit_in, parse_at_property_rule, parse_syntax, validate_initial_value, Alt,
-    VIEWPORT_LEN,
+    Alt, VIEWPORT_LEN, contains_unit_in, parse_at_property_rule, parse_syntax,
+    validate_initial_value,
 };
-use crate::CustomProps;
 
 #[derive(Clone, Debug, PartialEq)]
 struct RegProp {
@@ -398,12 +398,12 @@ pub fn compute_registered(
 }
 
 fn resolve_initial(p: &RegProp, fonts: &super::FontCtx) -> Option<String> {
-    if p.has_vp_unit {
-        if let (Some(alts), Some(raw)) = (&p.alts, &p.raw_initial) {
-            let ctx = PropComputeCtx::from_fonts(fonts);
-            if let Some(norm) = super::props_compute::compute_registered_value(alts, raw, &ctx) {
-                return Some(norm);
-            }
+    if p.has_vp_unit
+        && let (Some(alts), Some(raw)) = (&p.alts, &p.raw_initial)
+    {
+        let ctx = PropComputeCtx::from_fonts(fonts);
+        if let Some(norm) = super::props_compute::compute_registered_value(alts, raw, &ctx) {
+            return Some(norm);
         }
     }
     p.initial.clone()

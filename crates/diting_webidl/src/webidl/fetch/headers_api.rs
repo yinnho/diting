@@ -2,7 +2,7 @@
 //! (Wave 9B: zero `WeakMap`s, zero nested V8 array marshaling, declarative
 //! method binding via `webidl_methods!`).
 
-use crate::arena::{get_arena_handle, set_arena_handle, ArenaHandle};
+use crate::arena::{ArenaHandle, get_arena_handle, set_arena_handle};
 use crate::realm_state::{ensure_realm_from_scope, realm_from_scope};
 use crate::webidl::core::v8_util::{
     as_arr, as_fn, as_obj, ctx_obj, istr, priv_get_arr, priv_set, webidl_cb,
@@ -418,8 +418,7 @@ fn fill_headers(
     if init.is_undefined() {
         return true;
     }
-    let not_msg =
-        "The provided value is not of type '(record<ByteString, ByteString> or sequence<sequence<ByteString>>)'.";
+    let not_msg = "The provided value is not of type '(record<ByteString, ByteString> or sequence<sequence<ByteString>>)'.";
     if init.is_null() || (!init.is_object() && !init.is_function()) {
         fail(scope, not_msg, Some(pre));
         return false;
@@ -440,15 +439,14 @@ fn fill_headers(
             .and_then(|ctx| ctx_obj(scope, ctx, HCTX_HP))
             .and_then(|hp| hp.get(scope, sym_iter));
         let cur_iter = init_obj.get(scope, sym_iter);
-        if let (Some(di), Some(ci)) = (default_iter, cur_iter) {
-            if di.strict_equals(ci) {
-                if let Some(src_entries) = with_headers(scope, src_h, |st| st.entries.clone()) {
-                    for (n, v, orig) in src_entries {
-                        append_guarded_vec(entries, guard, &n, &v, &orig);
-                    }
-                    return true;
-                }
+        if let (Some(di), Some(ci)) = (default_iter, cur_iter)
+            && di.strict_equals(ci)
+            && let Some(src_entries) = with_headers(scope, src_h, |st| st.entries.clone())
+        {
+            for (n, v, orig) in src_entries {
+                append_guarded_vec(entries, guard, &n, &v, &orig);
             }
+            return true;
         }
     }
     let Some(iter_prop) = init_obj.get(scope, sym_iter) else {

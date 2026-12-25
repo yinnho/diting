@@ -46,10 +46,10 @@ fn wipe_face<'s>(
         let k_nm: Local<Name> = k_js.into();
         let desc = proto.get_own_property_descriptor(scope, k_nm);
         for &kp in keep {
-            if kp == k_str {
-                if let Some(d) = desc.filter(|v| !v.is_undefined()) {
-                    saved.push((kp, d));
-                }
+            if kp == k_str
+                && let Some(d) = desc.filter(|v| !v.is_undefined())
+            {
+                saved.push((kp, d));
             }
         }
         if k_str != "constructor" {

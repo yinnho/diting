@@ -582,9 +582,9 @@ pub(crate) fn last_pseudo_stats(tree: &DomTree) -> (usize, usize) {
 mod tests {
     use super::*;
     use crate::compute_styles_timed;
-    use diting_css::{parse_stylesheet_full, CssMediaType};
+    use diting_css::{CssMediaType, parse_stylesheet_full};
     use diting_dom::tree_sink::parse_html;
-    use diting_html5ever::{ns, LocalName, Namespace, Prefix, QualName};
+    use diting_html5ever::{LocalName, Namespace, Prefix, QualName, ns};
 
     fn mk_attr(ns: Namespace, prefix: Option<&str>, local: &str, value: &str) -> Attribute {
         Attribute {
@@ -887,12 +887,13 @@ mod tests {
         {
             let boxed = tree.take_style_memo().expect("memo stored");
             let memo = boxed.downcast_ref::<StyleMemo>().expect("StyleMemo");
-            assert!(memo
-                .face
-                .as_ref()
-                .unwrap()
-                .entries
-                .contains_key(&(drop_id.index() as u32)));
+            assert!(
+                memo.face
+                    .as_ref()
+                    .unwrap()
+                    .entries
+                    .contains_key(&(drop_id.index() as u32))
+            );
             tree.set_style_memo(boxed);
         }
 

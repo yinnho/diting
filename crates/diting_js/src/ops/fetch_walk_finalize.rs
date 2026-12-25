@@ -8,16 +8,16 @@ use std::sync::Arc;
 
 use url::Url;
 
+use super::FetchCredentials;
 use super::cors::{cors_response_allows, request_origin};
 use super::fetch_intercept::apply_sw_initial_hop;
 use super::fetch_ops::fetch_ops_preload::{
-    build_stream_walk_resp, build_terminal_walk_resp, decode_and_encode_walk_body,
-    decode_buffered_wire_body, has_non_identity_encoding, read_live_response_body,
-    tao_hop_allows_ex, FetchNetworkEvent, FetchWalkOutcome,
+    FetchNetworkEvent, FetchWalkOutcome, build_stream_walk_resp, build_terminal_walk_resp,
+    decode_and_encode_walk_body, decode_buffered_wire_body, has_non_identity_encoding,
+    read_live_response_body, tao_hop_allows_ex,
 };
 use super::fetch_types::{FetchOpResponse, FetchWalkDeps};
 use super::fetch_walk::OpFetchOutcome;
-use super::FetchCredentials;
 use diting_net::{FetchCacheEntry, FetchCacheStore};
 
 pub(super) struct TerminalWalkState {
@@ -159,28 +159,28 @@ pub(super) async fn finalize_fetch_walk_response(
             }
             out
         };
-    if status == 304 {
-        if let Some(base) = revalidate_entry.take() {
-            let store_req_headers = build_store_req_headers(&custom_headers);
-            let merged = deps.http_cache.merge_304_fetch(
-                &page_origin,
-                &current_url,
-                final_cookie_fp,
-                &base,
-                &resp_headers,
-                &store_req_headers,
-                tao_passed,
-                &wire_meta.next_hop_protocol,
-            );
-            status = merged.status;
-            resp_headers = merged.headers;
-            wire_meta.status_text = Some(merged.status_text);
-            wire_meta.encoded_body_size = Some(merged.encoded_body_size);
-            cached_enc_size = Some(merged.encoded_body_size);
-            buffered_body = Some(merged.body);
-            already_decompressed = true;
-            revalidated_304 = true;
-        }
+    if status == 304
+        && let Some(base) = revalidate_entry.take()
+    {
+        let store_req_headers = build_store_req_headers(&custom_headers);
+        let merged = deps.http_cache.merge_304_fetch(
+            &page_origin,
+            &current_url,
+            final_cookie_fp,
+            &base,
+            &resp_headers,
+            &store_req_headers,
+            tao_passed,
+            &wire_meta.next_hop_protocol,
+        );
+        status = merged.status;
+        resp_headers = merged.headers;
+        wire_meta.status_text = Some(merged.status_text);
+        wire_meta.encoded_body_size = Some(merged.encoded_body_size);
+        cached_enc_size = Some(merged.encoded_body_size);
+        buffered_body = Some(merged.body);
+        already_decompressed = true;
+        revalidated_304 = true;
     }
 
     if status == 0 {
@@ -261,28 +261,30 @@ pub(super) async fn finalize_fetch_walk_response(
         }
     }
 
-    if !manual_redirect_hit && response_is_cors_tainted && mode == "no-cors" {
-        if let Ok(final_parsed) = Url::parse(&current_url) {
-            let eff_init = if tainted_origin {
-                "null"
-            } else {
-                page_origin.as_str()
-            };
-            if let Err(corp_err) =
-                crate::security::check_corp_headers(&resp_headers, eff_init, &final_parsed)
-            {
-                deps.push_failure(
-                    current_method.as_str(),
-                    corp_err.clone(),
-                    diting_net::NetFailure::Other,
-                    &current_url,
-                    &redirect_hops,
-                );
-                return Ok(FetchWalkOutcome {
-                    resp: FetchOpResponse::blocked_with_chain(url, corp_err, redirect_chain),
-                    network: None,
-                });
-            }
+    if !manual_redirect_hit
+        && response_is_cors_tainted
+        && mode == "no-cors"
+        && let Ok(final_parsed) = Url::parse(&current_url)
+    {
+        let eff_init = if tainted_origin {
+            "null"
+        } else {
+            page_origin.as_str()
+        };
+        if let Err(corp_err) =
+            crate::security::check_corp_headers(&resp_headers, eff_init, &final_parsed)
+        {
+            deps.push_failure(
+                current_method.as_str(),
+                corp_err.clone(),
+                diting_net::NetFailure::Other,
+                &current_url,
+                &redirect_hops,
+            );
+            return Ok(FetchWalkOutcome {
+                resp: FetchOpResponse::blocked_with_chain(url, corp_err, redirect_chain),
+                network: None,
+            });
         }
     }
 
@@ -424,13 +426,12 @@ pub(super) async fn finalize_fetch_walk_response(
     if let Some(len) = resp_headers
         .get("content-length")
         .and_then(|v| diting_net::parse_content_length_all_str(v))
+        && len > body_limit
     {
-        if len > body_limit {
-            return Err(deno_error::JsErrorBox::generic(format!(
-                "fetch response body too large: content-length {} exceeds limit {} bytes",
-                len, body_limit
-            )));
-        }
+        return Err(deno_error::JsErrorBox::generic(format!(
+            "fetch response body too large: content-length {} exceeds limit {} bytes",
+            len, body_limit
+        )));
     }
     let raw_bytes: Vec<u8> = match buffered_body {
         Some(bytes) => {

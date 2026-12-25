@@ -11,8 +11,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use diting_runtime::vm::{
-    get_or_init_realm_attachment, realm_attachment_from_context, realm_attachment_from_scope,
-    RealmAttachment, Vm,
+    RealmAttachment, Vm, get_or_init_realm_attachment, realm_attachment_from_context,
+    realm_attachment_from_scope,
 };
 
 use crate::arena::NativeArena;
@@ -441,10 +441,10 @@ pub(crate) fn ensure_realm_from_scope(
 
 /// Ensure `vm` has a [`WebidlRealmState`] attached and return its handle.
 pub fn attach_realm_state(vm: &mut Vm) -> Rc<WebidlRealmState> {
-    if let Some(att) = vm.realm_attachment() {
-        if let Some(st) = downcast_rc(att) {
-            return st;
-        }
+    if let Some(att) = vm.realm_attachment()
+        && let Some(st) = downcast_rc(att)
+    {
+        return st;
     }
     let st = Rc::new(WebidlRealmState::new());
     vm.set_realm_attachment(st.clone());
@@ -459,10 +459,10 @@ pub fn set_dom_core(vm: &mut Vm, core: Rc<DomCore>) {
 
 /// Update the shared [`DomCore`] on an already-attached `vm` using shared `&Vm`.
 pub fn set_dom_core_ref(vm: &Vm, core: Rc<DomCore>) {
-    if let Some(att) = vm.realm_attachment() {
-        if let Some(st) = downcast_rc(att) {
-            st.set_dom_core(core);
-        }
+    if let Some(att) = vm.realm_attachment()
+        && let Some(st) = downcast_rc(att)
+    {
+        st.set_dom_core(core);
     }
 }
 
@@ -482,10 +482,10 @@ pub fn set_dom_tree(vm: &mut Vm, dom: Option<diting_dom::DomTree>) {
 /// Update the live [`diting_dom::DomTree`] on an already-attached `vm` using
 /// shared `&Vm` access (used by `JsRuntime::set_dom` / `take_dom`).
 pub fn set_dom_tree_ref(vm: &Vm, dom: Option<diting_dom::DomTree>) {
-    if let Some(att) = vm.realm_attachment() {
-        if let Some(st) = downcast_rc(att) {
-            st.set_dom_tree(dom);
-        }
+    if let Some(att) = vm.realm_attachment()
+        && let Some(st) = downcast_rc(att)
+    {
+        st.set_dom_tree(dom);
     }
 }
 
@@ -497,19 +497,19 @@ pub fn set_realm_shared(vm: &mut Vm, handles: RealmSharedHandles) {
 
 /// Update the live [`Document`] handle on an already-attached `vm`.
 pub fn set_document_ref(vm: &Vm, doc: Rc<Document>) {
-    if let Some(att) = vm.realm_attachment() {
-        if let Some(st) = downcast_rc(att) {
-            st.set_document(doc);
-        }
+    if let Some(att) = vm.realm_attachment()
+        && let Some(st) = downcast_rc(att)
+    {
+        st.set_document(doc);
     }
 }
 
 /// Toggle `disable_css` on an already-attached `vm`.
 pub fn set_disable_css_ref(vm: &Vm, disabled: bool) {
-    if let Some(att) = vm.realm_attachment() {
-        if let Some(st) = downcast_rc(att) {
-            st.disable_css.set(disabled);
-        }
+    if let Some(att) = vm.realm_attachment()
+        && let Some(st) = downcast_rc(att)
+    {
+        st.disable_css.set(disabled);
     }
 }
 

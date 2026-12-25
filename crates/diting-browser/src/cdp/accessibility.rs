@@ -5,13 +5,13 @@
 //! engine in `diting_js::runtime::a11y` (Wave L2 — zero JS compilation, shared
 //! with `/snapshot` and `/state`).
 
-use diting::diting_js::runtime::{AxRequest, AxResponse, AxTarget, AX_NO_DOM_HELPER};
-use serde_json::{json, Value};
+use diting::diting_js::runtime::{AX_NO_DOM_HELPER, AxRequest, AxResponse, AxTarget};
+use serde_json::{Value, json};
 
 use super::params::{optional_boolean, optional_integer, optional_string};
-use super::runtime::{engine_failure, install_dom_helper, EITHER};
-use super::{ok, page_of_mut, session_msg, Failure, Out, SharedHub};
-use crate::session::{send_command, SessionCommand};
+use super::runtime::{EITHER, engine_failure, install_dom_helper};
+use super::{Failure, Out, SharedHub, ok, page_of_mut, session_msg};
+use crate::session::{SessionCommand, send_command};
 
 pub(super) fn handles(method: &str) -> bool {
     matches!(
@@ -187,10 +187,10 @@ pub(super) async fn handle(
     let resp = run_ax(&engine, req).await?;
     {
         let mut guard = hub.lock().await;
-        if let Ok(page) = page_of_mut(&mut guard, session) {
-            if resp.dom_next > page.dom_next {
-                page.dom_next = resp.dom_next;
-            }
+        if let Ok(page) = page_of_mut(&mut guard, session)
+            && resp.dom_next > page.dom_next
+        {
+            page.dom_next = resp.dom_next;
         }
     }
     let result = if root_only {

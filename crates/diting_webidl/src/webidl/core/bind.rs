@@ -7,7 +7,7 @@
 use v8::{Local, Name, PropertyAttribute, PropertyDescriptor};
 
 use super::v8_util::istr;
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 
 /// Declarative method entry for a WebIDL interface prototype or constructor.
 #[derive(Clone, Copy)]

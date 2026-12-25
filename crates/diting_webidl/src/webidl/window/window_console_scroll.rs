@@ -11,7 +11,7 @@ use super::tail_dom_canvas::{alloc_patch_slot, read_patch_slot};
 use super::window_console::{def_own_acc, json_stringify, mark_native};
 use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 
 // ============================================================================
 // 3. console_face.js
@@ -21,12 +21,11 @@ fn new_weak_set<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Value> {
-    if let Some(ws_v) = get_prop(scope, global, "WeakSet") {
-        if let Some(ws_ctor) = as_fn(ws_v) {
-            if let Some(inst) = ws_ctor.new_instance(scope, &[]) {
-                return inst.into();
-            }
-        }
+    if let Some(ws_v) = get_prop(scope, global, "WeakSet")
+        && let Some(ws_ctor) = as_fn(ws_v)
+        && let Some(inst) = ws_ctor.new_instance(scope, &[])
+    {
+        return inst.into();
     }
     v8::Object::new(scope).into()
 }
@@ -91,15 +90,14 @@ fn console_emit(
                     }
                     let _ = typed.set_index(tc, i as u32, obj.into());
                 }
-                if let Some(js) = json_stringify(tc, global, typed.into()) {
-                    if let Some(ops_v) = get_prop(tc, global, "_OPS") {
-                        if let Some(ops) = as_obj(ops_v) {
-                            let dl = v8_str(tc, "debug");
-                            let msg = format!("\x00__diting_cargs__:{js}");
-                            let mv = v8_str(tc, &msg);
-                            let _ = call_method(tc, ops, "op_console_msg", &[dl.into(), mv.into()]);
-                        }
-                    }
+                if let Some(js) = json_stringify(tc, global, typed.into())
+                    && let Some(ops_v) = get_prop(tc, global, "_OPS")
+                    && let Some(ops) = as_obj(ops_v)
+                {
+                    let dl = v8_str(tc, "debug");
+                    let msg = format!("\x00__diting_cargs__:{js}");
+                    let mv = v8_str(tc, &msg);
+                    let _ = call_method(tc, ops, "op_console_msg", &[dl.into(), mv.into()]);
                 }
             }
         }
@@ -125,12 +123,12 @@ fn console_emit(
             } else {
                 final_str
             };
-        if let Some(ops_v) = get_prop(tc, global, "_OPS") {
-            if let Some(ops) = as_obj(ops_v) {
-                let lv = v8_str(tc, level);
-                let mv = v8_str(tc, &safe_str);
-                let _ = call_method(tc, ops, "op_console_msg", &[lv.into(), mv.into()]);
-            }
+        if let Some(ops_v) = get_prop(tc, global, "_OPS")
+            && let Some(ops) = as_obj(ops_v)
+        {
+            let lv = v8_str(tc, level);
+            let mv = v8_str(tc, &safe_str);
+            let _ = call_method(tc, ops, "op_console_msg", &[lv.into(), mv.into()]);
         }
         if tc.has_caught() && !tc.has_terminated() {
             tc.reset();
@@ -212,8 +210,8 @@ webidl_cb!(pub(crate) fn cb_console_noop(scope, args) {
 
 webidl_cb!(pub(crate) fn cb_console_profile(scope, global, args, mut rv) {
     let slot = args.data().int32_value(scope).unwrap_or(-1);
-    if let Some(orig) = read_patch_slot(scope, global, slot) {
-        if let Some(func) = as_fn(orig) {
+    if let Some(orig) = read_patch_slot(scope, global, slot)
+        && let Some(func) = as_fn(orig) {
             let n = args.length();
             let mut argv = Vec::with_capacity(n as usize);
             for i in 0..n {
@@ -221,7 +219,6 @@ webidl_cb!(pub(crate) fn cb_console_profile(scope, global, args, mut rv) {
             }
             rv_opt(&mut rv, func.call(scope, args.this().into(), &argv));
         }
-    }
 });
 
 webidl_cb!(pub(crate) fn cb_console_assert(scope, args) {
@@ -340,15 +337,12 @@ webidl_cb!(pub(crate) fn cb_console_context(scope, args, mut rv) {
         "clear",
         "assert",
     ] {
-        if let Some(mv) = get_prop(scope, this, m) {
-            if let Some(mf) = as_obj(mv) {
-                if mv.is_function() {
-                    if let Some(bound) = call_method(scope, mf, "bind", &[this.into()]) {
+        if let Some(mv) = get_prop(scope, this, m)
+            && let Some(mf) = as_obj(mv)
+                && mv.is_function()
+                    && let Some(bound) = call_method(scope, mf, "bind", &[this.into()]) {
                         set_prop(scope, ctx, m, bound);
                     }
-                }
-            }
-        }
     }
     rv.set(ctx.into());
 });
@@ -415,14 +409,12 @@ pub fn install_console_face(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::
     }
 
     // Prototype: Object.create(Object.prototype)
-    if let Some(obj_ctor_v) = get_prop(scope, global, "Object") {
-        if let Some(obj_ctor) = as_obj(obj_ctor_v) {
-            if let Some(obj_proto) = get_prop(scope, obj_ctor, "prototype") {
-                if let Some(proto) = call_method(scope, obj_ctor, "create", &[obj_proto]) {
-                    let _ = con.set_prototype(scope, proto);
-                }
-            }
-        }
+    if let Some(obj_ctor_v) = get_prop(scope, global, "Object")
+        && let Some(obj_ctor) = as_obj(obj_ctor_v)
+        && let Some(obj_proto) = get_prop(scope, obj_ctor, "prototype")
+        && let Some(proto) = call_method(scope, obj_ctor, "create", &[obj_proto])
+    {
+        let _ = con.set_prototype(scope, proto);
     }
     set_prop(scope, global, "console", con.into());
 
@@ -462,11 +454,7 @@ fn scroll_root<'s>(
 
 fn num_or_zero(scope: &mut v8::PinScope<'_, '_>, v: Option<Local<'_, v8::Value>>) -> f64 {
     let n = v.and_then(|x| x.number_value(scope)).unwrap_or(0.0);
-    if n.is_nan() {
-        0.0
-    } else {
-        n
-    }
+    if n.is_nan() { 0.0 } else { n }
 }
 
 fn num_prop_or_zero(

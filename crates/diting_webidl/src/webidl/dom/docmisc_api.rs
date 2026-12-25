@@ -9,7 +9,7 @@ use crate::webidl::core::value_families::{
     seal_iface,
 };
 use crate::webidl::finalize::finalize_core::{get_proto, obj_helpers};
-use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, define_accessor, make_native_fn};
 use v8::{Local, Name};
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -137,14 +137,12 @@ webidl_cb!(fn cb_dm_live_get(scope, args, mut rv) -> Option<()> {
     let c = fresh_live_collection(scope, sel)?;
     let k = args.get(1);
     let v = reflect_call(scope, "get", &[c.into(), k])?;
-    if let Some(f) = as_obj(v) {
-        if v.is_function() {
-            if let Some(bound) = call_method(scope, f, "bind", &[c.into()]) {
+    if let Some(f) = as_obj(v)
+        && v.is_function()
+            && let Some(bound) = call_method(scope, f, "bind", &[c.into()]) {
                 rv.set(bound);
                 return None;
             }
-        }
-    }
     rv.set(v);
 });
 
@@ -182,12 +180,11 @@ webidl_cb!(fn cb_dm_live_coll_get(scope, args, mut rv) -> Option<()> {
     let tag = args.data().int32_value(scope).unwrap_or(0);
     let slot_idx = tag as u32;
     let cache = dm_state(scope).and_then(|st| idx_arr(scope, st, 0))?;
-    if let Some(existing) = cache.get_index(scope, slot_idx) {
-        if !existing.is_undefined() {
+    if let Some(existing) = cache.get_index(scope, slot_idx)
+        && !existing.is_undefined() {
             rv.set(existing);
             return None;
         }
-    }
     let global = scope.get_current_context().global(scope);
     let empty: Local<v8::Value> = v8::Array::new(scope, 0).into();
     let target_v = priv_call(scope, global, b"diting#g:mkCollection", &[empty])?;
@@ -217,12 +214,11 @@ webidl_cb!(fn cb_dm_applets_get(scope, args, mut rv) -> Option<()> {
         return None;
     }
     let cache = dm_state(scope).and_then(|st| idx_arr(scope, st, 0))?;
-    if let Some(existing) = cache.get_index(scope, 2) {
-        if !existing.is_undefined() {
+    if let Some(existing) = cache.get_index(scope, 2)
+        && !existing.is_undefined() {
             rv.set(existing);
             return None;
         }
-    }
     let global = scope.get_current_context().global(scope);
     let empty: Local<v8::Value> = v8::Array::new(scope, 0).into();
     if let Some(c) = priv_call(scope, global, b"diting#g:mkCollection", &[empty]) {
@@ -235,12 +231,11 @@ webidl_cb!(fn cb_dm_design_mode_get(scope, args, mut rv) {
     if !check_doc(scope, args.this()) {
         return;
     }
-    if let Some(v) = dm_state(scope).and_then(|st| st.get_index(scope, 1)) {
-        if !v.is_undefined() {
+    if let Some(v) = dm_state(scope).and_then(|st| st.get_index(scope, 1))
+        && !v.is_undefined() {
             rv.set(v);
             return;
         }
-    }
     rv.set(istr(scope, b"off").into());
 });
 
@@ -254,11 +249,10 @@ webidl_cb!(fn cb_dm_design_mode_set(scope, args) -> Option<()> {
         "Failed to set the 'designMode' property on 'Document'",
     )?;
     let low = s.to_ascii_lowercase();
-    if low == "on" || low == "off" {
-        if let Some(st) = dm_state(scope) {
+    if (low == "on" || low == "off")
+        && let Some(st) = dm_state(scope) {
             st.set_index(scope, 1, v8::String::new(scope, &low).unwrap().into());
         }
-    }
 });
 
 const COLOR_ATTRS: &[(&str, &str)] = &[
@@ -280,12 +274,11 @@ webidl_cb!(fn cb_dm_color_get(scope, args, mut rv) {
     let global = scope.get_current_context().global(scope);
     if let Some(b) = doc_body(scope, global) {
         let av: Local<v8::Value> = v8::String::new(scope, attr).unwrap().into();
-        if let Some(v) = call_method(scope, b, "getAttribute", &[av]) {
-            if !v.is_null() {
+        if let Some(v) = call_method(scope, b, "getAttribute", &[av])
+            && !v.is_null() {
                 rv.set(v);
                 return;
             }
-        }
     }
     rv.set(v8::String::empty(scope).into());
 });
@@ -401,12 +394,11 @@ webidl_cb!(fn cb_dm_caret_rect(scope, args, mut rv) {
     if let Some(n) = node {
         let ntk = istr(scope, b"nodeType");
         let nt = n.get(scope, ntk.into()).and_then(|v| v.int32_value(scope)).unwrap_or(0);
-        if nt == 3 || nt == 4 {
-            if let Some(nid_i) = crate::dom_wrapper::dom_node_nid(scope, n) {
-                if let Some(rects) =
+        if (nt == 3 || nt == 4)
+            && let Some(nid_i) = crate::dom_wrapper::dom_node_nid(scope, n)
+                && let Some(rects) =
                     crate::webidl::cssom::css_rects::ask_rects(scope, true, nid_i, offset, offset)
-                {
-                    if let Some(r0) = rects.first() {
+                    && let Some(r0) = rects.first() {
                         let fixed = crate::webidl::dom::domcore_elem_box::is_node_viewport_fixed(
                             scope, global, nid_i,
                         );
@@ -424,17 +416,14 @@ webidl_cb!(fn cb_dm_caret_rect(scope, args, mut rv) {
                             return;
                         }
                     }
-                }
-            }
-        }
         let el = if nt == 1 {
             Some(n)
         } else {
             let pek = istr(scope, b"parentElement");
             n.get(scope, pek.into()).and_then(as_obj)
         };
-        if let Some(e) = el {
-            if let Some(rect) = call_method(scope, e, "getBoundingClientRect", &[]).and_then(as_obj)
+        if let Some(e) = el
+            && let Some(rect) = call_method(scope, e, "getBoundingClientRect", &[]).and_then(as_obj)
             {
                 let x = prop_f64(scope, rect, "x").unwrap_or(0.0);
                 let y = prop_f64(scope, rect, "y").unwrap_or(0.0);
@@ -444,7 +433,6 @@ webidl_cb!(fn cb_dm_caret_rect(scope, args, mut rv) {
                     return;
                 }
             }
-        }
     }
     rv.set_null();
 });
@@ -816,20 +804,19 @@ fn caret_text_node_offset(
     for (ci, ch) in data.chars().enumerate().take(4096) {
         if let Some(crs) =
             crate::webidl::cssom::css_rects::ask_rects(scope, true, nid_i, ci as u32, ci as u32 + 1)
+            && let Some(r0) = crs.first()
         {
-            if let Some(r0) = crs.first() {
-                let cr = [r0[0] - sx, r0[1] - sy, r0[2], r0[3]];
-                let d = rect_point_dist_sq(cr, x, y);
-                if d < best_char_dist {
-                    best_char_dist = d;
-                    best_off = if x < cr[0] + cr[2] * 0.5 {
-                        u16_off
-                    } else {
-                        u16_off + ch.len_utf16() as i32
-                    };
-                    if d == 0.0 {
-                        return Some((best_off, 0.0));
-                    }
+            let cr = [r0[0] - sx, r0[1] - sy, r0[2], r0[3]];
+            let d = rect_point_dist_sq(cr, x, y);
+            if d < best_char_dist {
+                best_char_dist = d;
+                best_off = if x < cr[0] + cr[2] * 0.5 {
+                    u16_off
+                } else {
+                    u16_off + ch.len_utf16() as i32
+                };
+                if d == 0.0 {
+                    return Some((best_off, 0.0));
                 }
             }
         }
@@ -883,22 +870,21 @@ fn resolve_caret_in_element<'s>(
                     best_text = Some((child.into(), off, dist));
                 }
             }
-        } else if nt == 1 {
-            if let Some(r) = caret_bcr(scope, child) {
-                if r[2] > 0.0 || r[3] > 0.0 {
-                    let dist = rect_point_dist_sq(r, x, y);
-                    if best_child.as_ref().is_none_or(|c| dist < c.1) {
-                        best_child = Some((child, dist));
-                    }
-                }
+        } else if nt == 1
+            && let Some(r) = caret_bcr(scope, child)
+            && (r[2] > 0.0 || r[3] > 0.0)
+        {
+            let dist = rect_point_dist_sq(r, x, y);
+            if best_child.as_ref().is_none_or(|c| dist < c.1) {
+                best_child = Some((child, dist));
             }
         }
     }
-    if let Some((child_el, cdist)) = best_child {
-        if best_text.as_ref().is_none_or(|t| cdist <= t.2) {
-            let sub = resolve_caret_in_element(scope, global, child_el, x, y, depth + 1);
-            return sub;
-        }
+    if let Some((child_el, cdist)) = best_child
+        && best_text.as_ref().is_none_or(|t| cdist <= t.2)
+    {
+        let sub = resolve_caret_in_element(scope, global, child_el, x, y, depth + 1);
+        return sub;
     }
     if let Some((tn, off, _)) = best_text {
         return (tn, off);
@@ -945,8 +931,8 @@ webidl_cb!(fn cb_dm_caret_from_point(scope, args, mut rv) -> Option<()> {
         return None;
     };
     // Pierce shadow roots listed in optional `options.shadowRoots`.
-    if args.length() >= 3 {
-        if let Some(opts) = as_obj(args.get(2)) {
+    if args.length() >= 3
+        && let Some(opts) = as_obj(args.get(2)) {
             let srk = istr(scope, b"shadowRoots");
             if let Some(roots) = opts.get(scope, srk.into()).and_then(as_obj) {
                 let lk = istr(scope, b"length");
@@ -980,7 +966,6 @@ webidl_cb!(fn cb_dm_caret_from_point(scope, args, mut rv) -> Option<()> {
                 }
             }
         }
-    }
 
     let tag = caret_tag_lower(scope, el);
     let (off_node, off_idx): (Local<v8::Value>, i32) = if tag == "audio" || tag == "video" {
@@ -1227,18 +1212,16 @@ webidl_cb!(fn cb_dm_frag_directive_get(scope, args, mut rv) -> Option<()> {
         return None;
     }
     let st = dm_state(scope)?;
-    if let Some(existing) = st.get_index(scope, 4) {
-        if !existing.is_undefined() {
+    if let Some(existing) = st.get_index(scope, 4)
+        && !existing.is_undefined() {
             rv.set(existing);
             return None;
         }
-    }
-    if let Some(fp) = idx_obj(scope, st, 3) {
-        if let Some(fd) = object_create(scope, fp) {
+    if let Some(fp) = idx_obj(scope, st, 3)
+        && let Some(fd) = object_create(scope, fp) {
             st.set_index(scope, 4, fd.into());
             rv.set(fd.into());
         }
-    }
 });
 
 webidl_cb!(fn cb_dm_privacy_method(scope, args, mut rv) {

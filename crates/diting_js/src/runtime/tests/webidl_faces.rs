@@ -3514,7 +3514,9 @@ fn table_rows_attr_ns_webkit_computed_and_form_submit_zero_arg_invariants() {
 
 #[test]
 fn round6_matchmedia_cssom_svg_exception_and_arity_guards() {
-    let mut rt = setup_runtime("<html><head><style id='s'>.a { color: red; }</style></head><body><svg id='svg'></svg></body></html>");
+    let mut rt = setup_runtime(
+        "<html><head><style id='s'>.a { color: red; }</style></head><body><svg id='svg'></svg></body></html>",
+    );
     let out = rt
         .evaluate(
             r#"(() => {
@@ -3880,10 +3882,10 @@ fn round25_trusted_types_full_surface_and_toggle_attribute_undefined() {
 /// Chrome 157 capture; compare the probe without them.
 fn engine_ignoring_webmcp(key: &str, v: &serde_json::Value) -> serde_json::Value {
     let mut v = v.clone();
-    if key == "submit.event" {
-        if let Some(names) = v.get_mut(3).and_then(|n| n.as_array_mut()) {
-            names.retain(|n| !matches!(n.as_str(), Some("agentInvoked" | "respondWith")));
-        }
+    if key == "submit.event"
+        && let Some(names) = v.get_mut(3).and_then(|n| n.as_array_mut())
+    {
+        names.retain(|n| !matches!(n.as_str(), Some("agentInvoked" | "respondWith")));
     }
     v
 }

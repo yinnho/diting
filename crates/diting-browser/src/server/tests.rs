@@ -322,13 +322,13 @@ mod cookie_store_tests {
     struct UnsetEnv(&'static str);
     impl UnsetEnv {
         fn now(name: &'static str) -> Self {
-            std::env::remove_var(name);
+            crate::test_support::remove_env(name);
             Self(name)
         }
     }
     impl Drop for UnsetEnv {
         fn drop(&mut self) {
-            std::env::remove_var(self.0);
+            crate::test_support::remove_env(self.0);
         }
     }
 
@@ -364,14 +364,14 @@ mod cookie_store_tests {
         let dir = std::env::temp_dir().join(format!("diting-cookie-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::env::set_var("DITING_COOKIE_STORE_DIR", &dir);
+        crate::test_support::set_env("DITING_COOKIE_STORE_DIR", &dir);
         let _ephemeral_off = UnsetEnv::now("DITING_EPHEMERAL");
 
         persist_shared_cookies();
         let store = dir.join("cookie-store.json");
         assert!(store.exists(), "default mode persists the shared jar");
 
-        std::env::set_var("DITING_EPHEMERAL", "1");
+        crate::test_support::set_env("DITING_EPHEMERAL", "1");
         std::fs::remove_file(&store).unwrap();
         persist_shared_cookies();
         assert!(
@@ -379,7 +379,7 @@ mod cookie_store_tests {
             "ephemeral mode must leave no credential file on disk"
         );
 
-        std::env::remove_var("DITING_COOKIE_STORE_DIR");
+        crate::test_support::remove_env("DITING_COOKIE_STORE_DIR");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -502,8 +502,8 @@ mod cookie_injection_tests {
 /// (the engine served; there simply is nothing for this query).
 #[cfg(test)]
 mod search_fallback_tests {
-    use crate::server::*;
     use crate::SearchRequest;
+    use crate::server::*;
     use std::sync::Arc;
 
     enum MockBehavior {
@@ -764,11 +764,10 @@ mod cost_knob_tests {
     use crate::server::test_util::{net_env_guard, recording_server};
     use crate::server::*;
     use crate::{FetchRequest, OutputFormat, RenderTier};
-    use base64::{engine::general_purpose::STANDARD, Engine};
+    use base64::{Engine, engine::general_purpose::STANDARD};
 
     /// 7×5 solid-red PNG (75 bytes) — known dimensions for the decode claim.
-    const DOT_PNG_B64: &str =
-        "iVBORw0KGgoAAAANSUhEUgAAAAcAAAAFCAIAAAAG+GGPAAAAEklEQVR4nGP4z8CAibAIUUUUAKEvIt57lX2fAAAAAElFTkSuQmCC";
+    const DOT_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAcAAAAFCAIAAAAG+GGPAAAAEklEQVR4nGP4z8CAibAIUUUUAKEvIt57lX2fAAAAAElFTkSuQmCC";
 
     fn knob_req(url: String, layout: bool, resources: bool) -> FetchRequest {
         FetchRequest {
@@ -946,9 +945,9 @@ static STARVE_PROXY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod starve_before_commit_tests {
+    use crate::FetchRequest;
     use crate::server::do_fetch;
     use crate::server::test_util::net_env_guard;
-    use crate::FetchRequest;
     use std::io::{Read as _, Write as _};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1092,9 +1091,9 @@ mod starve_before_commit_tests {
 /// `starve_before_commit_tests` plus the engine-counter unit pins.
 #[cfg(test)]
 mod starve_zero_progress_tests {
+    use crate::FetchRequest;
     use crate::server::do_fetch;
     use crate::server::test_util::net_env_guard;
-    use crate::FetchRequest;
     use std::io::{Read as _, Write as _};
     use std::sync::{Arc, Mutex};
 

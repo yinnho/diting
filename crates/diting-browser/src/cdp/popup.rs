@@ -3,12 +3,12 @@
 
 use serde_json::Value;
 
+use super::Hub;
 use super::popup_spawn::{
     close_popup_target, deliver_popup_postmessage, enqueue_postmsg_fifo, navigate_popup_target,
     open_popup_target,
 };
-use super::Hub;
-use crate::session::{send_command, SessionCommand};
+use crate::session::{SessionCommand, send_command};
 
 /// Init script installed on every CDP page target so `window.open(...)` and
 /// `window.close()` signal the CDP hub via the hidden `CDP_EVENT_PREFIX` channel.
@@ -1143,15 +1143,13 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
             if let (Some(url), Some(m)) = (
                 params.get("url").and_then(Value::as_str),
                 params.get("method").and_then(Value::as_str),
-            ) {
-                if let Some(page) = hub.pages.get(target_id) {
-                    if let Ok(mut q) = page.pending_xhr_hints.lock() {
-                        if q.len() >= 128 {
-                            q.pop_front();
-                        }
-                        q.push_back((url.to_string(), m.to_ascii_uppercase()));
-                    }
+            ) && let Some(page) = hub.pages.get(target_id)
+                && let Ok(mut q) = page.pending_xhr_hints.lock()
+            {
+                if q.len() >= 128 {
+                    q.pop_front();
                 }
+                q.push_back((url.to_string(), m.to_ascii_uppercase()));
             }
             true
         }
@@ -1285,11 +1283,7 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
                 let opener_eng = hub.pages.get(&opener_id)?.engine_session.clone();
                 let sender_origin = {
                     let o = super::security_origin(&p.url);
-                    if o == "://" {
-                        String::new()
-                    } else {
-                        o
-                    }
+                    if o == "://" { String::new() } else { o }
                 };
                 let popup_id = p.popup_id.clone().unwrap_or_default();
                 Some((opener_id, opener_eng, sender_origin, popup_id))

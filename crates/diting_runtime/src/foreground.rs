@@ -254,7 +254,7 @@ pub(crate) fn wake_other_wakers(entry: &ForegroundEntry, except_context_id: i32)
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .iter()
-        .filter(|(&id, _)| id != except_context_id)
+        .filter(|(id, _)| **id != except_context_id)
         .map(|(_, w)| w.clone())
         .collect();
     for waker in wakers {

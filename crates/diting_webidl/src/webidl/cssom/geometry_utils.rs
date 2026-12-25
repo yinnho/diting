@@ -147,11 +147,11 @@ fn node_owner_doc<'s>(
     if prop_i32(scope, node, "nodeType") == Some(9) {
         return Some(Local::new(scope, node));
     }
-    if is_instance_of_global(scope, global, node.into(), "CSSPseudoElement") {
-        if let Some(host) = prop_obj(scope, node, "element") {
-            return prop_obj(scope, host, "ownerDocument")
-                .or_else(|| prop_obj(scope, global, "document"));
-        }
+    if is_instance_of_global(scope, global, node.into(), "CSSPseudoElement")
+        && let Some(host) = prop_obj(scope, node, "element")
+    {
+        return prop_obj(scope, host, "ownerDocument")
+            .or_else(|| prop_obj(scope, global, "document"));
     }
     prop_obj(scope, node, "ownerDocument").or_else(|| prop_obj(scope, global, "document"))
 }
@@ -238,14 +238,13 @@ fn check_same_origin_geometry_path(
     }
     let mut cross = false;
     for (doc, ife_opt) in c1.iter().take(lca1).chain(c2.iter().take(lca2)) {
-        if let Some(ife) = ife_opt {
-            if !crate::webidl::dom::domcore_elem_scroll::cross_frame::is_same_origin_with_parent_iframe(
+        if let Some(ife) = ife_opt
+            && !crate::webidl::dom::domcore_elem_scroll::cross_frame::is_same_origin_with_parent_iframe(
                 scope, global, *ife, *doc,
             ) {
                 cross = true;
                 break;
             }
-        }
     }
     if cross {
         throw_receiver_dom_exception(
@@ -267,11 +266,9 @@ fn node_computed_style<'s>(
 ) -> Option<Local<'s, v8::Object>> {
     if let Some(win) =
         prop_obj(scope, el, "ownerDocument").and_then(|d| prop_obj(scope, d, "defaultView"))
+        && let Some(cs) = call_method(scope, win, "getComputedStyle", &[el.into()]).and_then(as_obj)
     {
-        if let Some(cs) = call_method(scope, win, "getComputedStyle", &[el.into()]).and_then(as_obj)
-        {
-            return Some(cs);
-        }
+        return Some(cs);
     }
     call_global(scope, global, "getComputedStyle", &[el.into()]).and_then(as_obj)
 }
@@ -503,10 +500,10 @@ fn node_viewport_quads(
         if !conn {
             return (Vec::new(), Affine2D::IDENTITY);
         }
-        if let Some(pe) = prop_obj(scope, node, "parentElement") {
-            if has_display_none_in_chain(scope, global, pe) {
-                return (Vec::new(), Affine2D::IDENTITY);
-            }
+        if let Some(pe) = prop_obj(scope, node, "parentElement")
+            && has_display_none_in_chain(scope, global, pe)
+        {
+            return (Vec::new(), Affine2D::IDENTITY);
         }
         let doc =
             prop_obj(scope, node, "ownerDocument").or_else(|| prop_obj(scope, global, "document"));
@@ -805,11 +802,10 @@ webidl_cb!(fn cb_gu_get_box_quads(scope, global, args, mut rv) -> Option<()> {
         None
     };
 
-    if let Some(rel) = rel_node {
-        if !check_same_origin_geometry_path(scope, global, this, rel, PRE) {
+    if let Some(rel) = rel_node
+        && !check_same_origin_geometry_path(scope, global, this, rel, PRE) {
             return None;
         }
-    }
     let (quads, _) = node_viewport_quads(scope, global, this, css_box);
     if quads.is_empty() {
         rv.set(v8::Array::new(scope, 0).into());
@@ -932,8 +928,8 @@ webidl_cb!(fn cb_gu_convert_quad(scope, global, args, mut rv) -> Option<()> {
     for (i, k) in ["p1", "p2", "p3", "p4"].iter().enumerate() {
         let pv = if let Some(qo) = as_obj(q_val) {
             let ks = v8_str(scope, k);
-            let v = qo.get(scope, ks.into())?;
-            v
+
+            qo.get(scope, ks.into())?
         } else {
             v8::undefined(scope).into()
         };

@@ -6,7 +6,7 @@
 mod tree_tests {
 
     use crate::tree::*;
-    use diting_html5ever::{local_name, ns, LocalName, Namespace, QualName};
+    use diting_html5ever::{LocalName, Namespace, QualName, local_name, ns};
 
     fn element(tree: &DomTree, local: &str) -> NodeId {
         tree.new_node(NodeData::Element {
@@ -1105,10 +1105,11 @@ mod tree_tests {
             // Bare `:scope` from an element root matches nothing: the scope
             // element itself is not among its own descendants.
             assert!(tree.query_selector_from(a, ":scope").unwrap().is_none());
-            assert!(tree
-                .query_selector_all_from(a, ":scope")
-                .unwrap()
-                .is_empty());
+            assert!(
+                tree.query_selector_all_from(a, ":scope")
+                    .unwrap()
+                    .is_empty()
+            );
         }
 
         #[test]
@@ -1340,9 +1341,10 @@ mod tree_tests {
                 2
             );
             // Compound subject: .control:is(...) narrows by both parts.
-            assert!(tree
-                .query_selector_all(r#"input:is([class="field"])"#.trim_end_matches('"'))
-                .is_ok());
+            assert!(
+                tree.query_selector_all(r#"input:is([class="field"])"#.trim_end_matches('"'))
+                    .is_ok()
+            );
             assert_eq!(
                 tree.query_selector_all("button:where(.btn)").unwrap().len(),
                 1
@@ -1797,9 +1799,9 @@ mod tree_tests {
         /// cross-key drops. Deterministic LCG: a failure names its seed.
         #[test]
         fn incremental_match_survives_random_mutation_storms() {
-            use crate::tree::{Attribute, DomTree, NodeData};
             use crate::NodeId;
-            use diting_html5ever::{ns, LocalName, Namespace, QualName};
+            use crate::tree::{Attribute, DomTree, NodeData};
+            use diting_html5ever::{LocalName, Namespace, QualName, ns};
 
             struct Rng(u64);
             impl Rng {
@@ -1914,9 +1916,9 @@ mod tree_tests {
                             let only_full: Vec<(usize, u32)> =
                                 b.iter().copied().filter(|i| !a.contains(i)).collect();
                             panic!(
-                            "seed {seed} diverged at `{stage}` rule {ri} `{sel}`: \
+                                "seed {seed} diverged at `{stage}` rule {ri} `{sel}`: \
                              incremental-missing(attached)={only_full:?} incremental-extra(attached)={only_inc:?}"
-                        );
+                            );
                         }
                     }
                 };
@@ -2355,14 +2357,16 @@ mod tree_tests {
             assert_eq!(def_hits, vec!["inp_chk", "opt2", "btn_sub1"]);
 
             // :autofill and :-webkit-autofill parse cleanly without dropping selector lists
-            assert!(tree
-                .query_selector_all("input:autofill")
-                .unwrap()
-                .is_empty());
-            assert!(tree
-                .query_selector_all("input:-webkit-autofill")
-                .unwrap()
-                .is_empty());
+            assert!(
+                tree.query_selector_all("input:autofill")
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                tree.query_selector_all("input:-webkit-autofill")
+                    .unwrap()
+                    .is_empty()
+            );
             assert_eq!(
                 tree.query_selector_all("input:-webkit-autofill, #plain_div")
                     .unwrap(),

@@ -53,14 +53,13 @@ pub(super) fn serialize_css_props(entries: &[(String, String, bool)]) -> String 
         .iter()
         .enumerate()
         .filter(|&(entry_idx, (k, v, imp))| {
-            if let Some((all_idx, all_v, all_imp)) = all_entry {
-                if entry_idx > all_idx
-                    && !super::is_all_excluded_prop(k)
-                    && v == all_v
-                    && *imp == all_imp
-                {
-                    return false;
-                }
+            if let Some((all_idx, all_v, all_imp)) = all_entry
+                && entry_idx > all_idx
+                && !super::is_all_excluded_prop(k)
+                && v == all_v
+                && *imp == all_imp
+            {
+                return false;
             }
             true
         })
@@ -153,38 +152,37 @@ pub(super) fn serialize_css_props(entries: &[(String, String, bool)]) -> String 
         if merge_border && matches!(sh, "border-width" | "border-style" | "border-color") {
             continue;
         }
-        if let Some(lhs) = shorthand_longhands(sh) {
-            if lhs
+        if let Some(lhs) = shorthand_longhands(sh)
+            && lhs
                 .iter()
                 .all(|lh| map.get(lh).is_some_and(|(v, _)| !v.is_empty()))
-            {
-                let (v0, p0) = map[lhs[0]];
-                let prios_ok = lhs[1..].iter().all(|lh| map[lh].1 == p0);
-                let any_wide = lhs.iter().any(|lh| is_css_wide_keyword(map[lh].0));
-                let wide_ok = !any_wide || lhs.iter().all(|lh| map[lh].0 == v0);
-                // CSSOM §6.7.2: shorthands cannot merge if another property in
-                // the same logical property group appears between its longhands.
-                let group_ok = match helpers::logical_prop_group(lhs[0]) {
-                    Some((gid, _)) => {
-                        let mut lo = usize::MAX;
-                        let mut hi = 0usize;
-                        for (idx, (ek, _, _)) in effective_entries.iter().enumerate() {
-                            if lhs.contains(&ek.as_str()) {
-                                lo = lo.min(idx);
-                                hi = hi.max(idx);
-                            }
+        {
+            let (v0, p0) = map[lhs[0]];
+            let prios_ok = lhs[1..].iter().all(|lh| map[lh].1 == p0);
+            let any_wide = lhs.iter().any(|lh| is_css_wide_keyword(map[lh].0));
+            let wide_ok = !any_wide || lhs.iter().all(|lh| map[lh].0 == v0);
+            // CSSOM §6.7.2: shorthands cannot merge if another property in
+            // the same logical property group appears between its longhands.
+            let group_ok = match helpers::logical_prop_group(lhs[0]) {
+                Some((gid, _)) => {
+                    let mut lo = usize::MAX;
+                    let mut hi = 0usize;
+                    for (idx, (ek, _, _)) in effective_entries.iter().enumerate() {
+                        if lhs.contains(&ek.as_str()) {
+                            lo = lo.min(idx);
+                            hi = hi.max(idx);
                         }
-                        !(lo..=hi).any(|idx| {
-                            let ek = effective_entries[idx].0.as_str();
-                            !lhs.contains(&ek)
-                                && helpers::logical_prop_group(ek).is_some_and(|(g, _)| g == gid)
-                        })
                     }
-                    None => true,
-                };
-                if prios_ok && wide_ok && group_ok {
-                    box_merge[bi] = true;
+                    !(lo..=hi).any(|idx| {
+                        let ek = effective_entries[idx].0.as_str();
+                        !lhs.contains(&ek)
+                            && helpers::logical_prop_group(ek).is_some_and(|(g, _)| g == gid)
+                    })
                 }
+                None => true,
+            };
+            if prios_ok && wide_ok && group_ok {
+                box_merge[bi] = true;
             }
         }
     }
@@ -195,13 +193,16 @@ pub(super) fn serialize_css_props(entries: &[(String, String, bool)]) -> String 
         for (si, &(_, w_k, s_k, c_k)) in BORDER_SIDE_GROUPS.iter().enumerate() {
             if let (Some(&(w, pw)), Some(&(s, ps)), Some(&(c, pc))) =
                 (map.get(w_k), map.get(s_k), map.get(c_k))
+                && !w.is_empty()
+                && !s.is_empty()
+                && !c.is_empty()
+                && pw == ps
+                && pw == pc
             {
-                if !w.is_empty() && !s.is_empty() && !c.is_empty() && pw == ps && pw == pc {
-                    let any_wide =
-                        is_css_wide_keyword(w) || is_css_wide_keyword(s) || is_css_wide_keyword(c);
-                    if !any_wide || (w == s && s == c) {
-                        side_merge[si] = true;
-                    }
+                let any_wide =
+                    is_css_wide_keyword(w) || is_css_wide_keyword(s) || is_css_wide_keyword(c);
+                if !any_wide || (w == s && s == c) {
+                    side_merge[si] = true;
                 }
             }
         }
@@ -308,26 +309,26 @@ pub(super) fn serialize_css_props(entries: &[(String, String, bool)]) -> String 
             if !box_merge[bi] {
                 continue;
             }
-            if let Some(lhs) = shorthand_longhands(sh) {
-                if lhs.contains(&k.as_str()) {
-                    handled_box = true;
-                    if !box_emitted[bi] {
-                        box_emitted[bi] = true;
-                        let vals: Vec<&str> = lhs.iter().map(|lh| map[lh].0).collect();
-                        let sh_val = reconstruct_box_shorthand(&vals);
-                        if count > 0 {
-                            out.push_str("; ");
-                        }
-                        count += 1;
-                        out.push_str(sh);
-                        out.push_str(": ");
-                        out.push_str(&sh_val);
-                        if map[lhs[0]].1 {
-                            out.push_str(" !important");
-                        }
+            if let Some(lhs) = shorthand_longhands(sh)
+                && lhs.contains(&k.as_str())
+            {
+                handled_box = true;
+                if !box_emitted[bi] {
+                    box_emitted[bi] = true;
+                    let vals: Vec<&str> = lhs.iter().map(|lh| map[lh].0).collect();
+                    let sh_val = reconstruct_box_shorthand(&vals);
+                    if count > 0 {
+                        out.push_str("; ");
                     }
-                    break;
+                    count += 1;
+                    out.push_str(sh);
+                    out.push_str(": ");
+                    out.push_str(&sh_val);
+                    if map[lhs[0]].1 {
+                        out.push_str(" !important");
+                    }
                 }
+                break;
             }
         }
         if handled_box {
@@ -688,23 +689,23 @@ pub(crate) fn canonicalize_content_value(trimmed: &str) -> String {
         } else {
             None
         };
-        if let Some(fl) = fn_len {
-            if let Some(close_rel) = with_urls[i + fl..].find(')') {
-                let inner = &with_urls[i + fl..i + fl + close_rel];
-                let fname = with_urls[i..i + fl].to_ascii_lowercase();
-                let mut parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-                let is_counters = fl == 9;
-                if (!is_counters && parts.len() == 2 && parts[1].eq_ignore_ascii_case("decimal"))
-                    || (is_counters && parts.len() == 3 && parts[2].eq_ignore_ascii_case("decimal"))
-                {
-                    parts.pop();
-                }
-                out.push_str(&fname);
-                out.push_str(&parts.join(", "));
-                out.push(')');
-                i += fl + close_rel + 1;
-                continue;
+        if let Some(fl) = fn_len
+            && let Some(close_rel) = with_urls[i + fl..].find(')')
+        {
+            let inner = &with_urls[i + fl..i + fl + close_rel];
+            let fname = with_urls[i..i + fl].to_ascii_lowercase();
+            let mut parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+            let is_counters = fl == 9;
+            if (!is_counters && parts.len() == 2 && parts[1].eq_ignore_ascii_case("decimal"))
+                || (is_counters && parts.len() == 3 && parts[2].eq_ignore_ascii_case("decimal"))
+            {
+                parts.pop();
             }
+            out.push_str(&fname);
+            out.push_str(&parts.join(", "));
+            out.push(')');
+            i += fl + close_rel + 1;
+            continue;
         }
         let ch = with_urls[i..].chars().next().unwrap();
         out.push(ch);
@@ -1382,13 +1383,13 @@ fn unescape_css_ident(raw: &str) -> Option<String> {
                 let mut val = 0u32;
                 let mut digits = 0;
                 while digits < 6 {
-                    if let Some(&h) = chars.peek() {
-                        if let Some(d) = h.to_digit(16) {
-                            val = (val << 4) | d;
-                            digits += 1;
-                            chars.next();
-                            continue;
-                        }
+                    if let Some(&h) = chars.peek()
+                        && let Some(d) = h.to_digit(16)
+                    {
+                        val = (val << 4) | d;
+                        digits += 1;
+                        chars.next();
+                        continue;
                     }
                     break;
                 }

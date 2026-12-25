@@ -490,10 +490,10 @@ fn moov_meta(moov: &[u8]) -> Option<MediaHeaderMeta> {
             match mdia.kind {
                 TrackKind::Video => {
                     has_video = true;
-                    if size.is_none() {
-                        if let Some((w, h)) = tkhd_dims.or(mdia.stsd_dims) {
-                            size = Some(if rotated_90 { (h, w) } else { (w, h) });
-                        }
+                    if size.is_none()
+                        && let Some((w, h)) = tkhd_dims.or(mdia.stsd_dims)
+                    {
+                        size = Some(if rotated_90 { (h, w) } else { (w, h) });
                     }
                 }
                 TrackKind::Audio => {
@@ -510,10 +510,10 @@ fn moov_meta(moov: &[u8]) -> Option<MediaHeaderMeta> {
                 TrackKind::Other => {}
             }
 
-            if !matches!(mdia.kind, TrackKind::Other) {
-                if let Some(d) = mdia.duration_secs {
-                    max_mdhd_secs = Some(max_mdhd_secs.map_or(d, |cur| cur.max(d)));
-                }
+            if !matches!(mdia.kind, TrackKind::Other)
+                && let Some(d) = mdia.duration_secs
+            {
+                max_mdhd_secs = Some(max_mdhd_secs.map_or(d, |cur| cur.max(d)));
             }
         }
         if bx.end <= i {

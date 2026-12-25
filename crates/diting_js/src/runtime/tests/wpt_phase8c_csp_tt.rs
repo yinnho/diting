@@ -59,8 +59,8 @@ fn csp3_strict_parser_meta_rules_and_unsafe_hashes() {
     assert!(vi[0].report_uris.is_empty());
 
     // `'unsafe-hashes'` allows inline attribute matching SHA-256 hash, blocks without keyword.
-    use base64::engine::general_purpose::STANDARD;
     use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
     use sha2::{Digest, Sha256};
     let handler = "foo()";
     let h = STANDARD.encode(Sha256::digest(handler.as_bytes()));

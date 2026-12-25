@@ -32,8 +32,8 @@ webidl_cb!(pub(super) fn cb_iframe_win_method(scope, global, args, mut rv) {
                 if let Some(eo) = as_obj(err) {
                     let is_dom_ex = prop_obj(scope, global, "DOMException")
                         .is_some_and(|c| err.instance_of(scope, c).unwrap_or(false));
-                    if is_dom_ex {
-                        if let Some(child_ctor) = prop_fn(scope, this, "DOMException") {
+                    if is_dom_ex
+                        && let Some(child_ctor) = prop_fn(scope, this, "DOMException") {
                             let msg = get_prop(scope, eo, "message")
                                 .unwrap_or_else(|| v8_str(scope, "").into());
                             let nm = get_prop(scope, eo, "name")
@@ -43,7 +43,6 @@ webidl_cb!(pub(super) fn cb_iframe_win_method(scope, global, args, mut rv) {
                                 return;
                             }
                         }
-                    }
                 }
                 scope.throw_exception(err);
             };
@@ -141,15 +140,14 @@ webidl_cb!(pub(super) fn cb_iframe_win_method(scope, global, args, mut rv) {
                     {
                         return;
                     }
-                } else if let Some(req_origin) = req_origin_opt {
-                    if req_origin.is_empty()
+                } else if let Some(req_origin) = req_origin_opt
+                    && (req_origin.is_empty()
                         || req_origin == "null"
                         || target_origin == "null"
-                        || req_origin != target_origin
+                        || req_origin != target_origin)
                     {
                         return;
                     }
-                }
             }
             let wasm_blocked = has_wasm
                 && !crate::webidl::security::csp_report::check_iframe_wasm_eval_csp(
@@ -419,8 +417,8 @@ webidl_cb!(pub(super) fn cb_iframe_win_method(scope, global, args, mut rv) {
                     .map(|u| u.to_string())
                     .unwrap_or_else(|| trimmed.to_string())
             };
-            if target == "_self" && is_js {
-                if let Some(self_fe) = super::iframe_nav::frame_el_of_win(scope, this) {
+            if target == "_self" && is_js
+                && let Some(self_fe) = super::iframe_nav::frame_el_of_win(scope, this) {
                     let saved = super::iframe_nav::swap_incumbent_window(scope, global, this.into());
                     crate::webidl::perf::js_nav::schedule_js_url_nav_iframe(
                         scope, global, self_fe, trimmed,
@@ -429,11 +427,9 @@ webidl_cb!(pub(super) fn cb_iframe_win_method(scope, global, args, mut rv) {
                     rv.set(this.into());
                     return;
                 }
-            }
             if !target.is_empty()
                 && !matches!(target.as_str(), "_blank" | "_self" | "_parent" | "_top")
-            {
-                if let Some(doc) = prop_obj(scope, global, "document") {
+                && let Some(doc) = prop_obj(scope, global, "document") {
                     let sel = v8_str(scope, "iframe,frame");
                     if let Some(list) =
                         call_method(scope, doc, "querySelectorAll", &[sel.into()]).and_then(as_obj)
@@ -484,15 +480,13 @@ webidl_cb!(pub(super) fn cb_iframe_win_method(scope, global, args, mut rv) {
                         }
                     }
                 }
-            }
-            if is_local {
-                if let Some(res) = crate::webidl::perf::perf_popup::open_local_iframe_popup(
+            if is_local
+                && let Some(res) = crate::webidl::perf::perf_popup::open_local_iframe_popup(
                     scope, global, this, trimmed, &target, &features, &base_url,
                 ) {
                     rv.set(res);
                     return;
                 }
-            }
             let uv = v8_str(scope, &resolved);
             let tv = v8_str(scope, &target);
             let fv = args.get(2);

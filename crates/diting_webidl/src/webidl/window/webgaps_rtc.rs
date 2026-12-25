@@ -10,7 +10,7 @@ use crate::webidl::core::v8_util::{
     set_prop_f64, set_prop_str, webidl_cb,
 };
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 use crate::webidl::media::audio_nodes::def_acc_on;
 use crate::webidl::media::webrtc_media::lift_slot;
 use v8::{Local, PropertyAttribute};
@@ -680,12 +680,11 @@ fn rebind_rtc_event_class(
     );
     if let (Some(op), Some(sa)) = (old_proto, syms) {
         for i in 0..sa.length() {
-            if let Some(sym) = sa.get_index(scope, i) {
-                if let Some(ds) =
+            if let Some(sym) = sa.get_index(scope, i)
+                && let Some(ds) =
                     call_method(scope, oc, "getOwnPropertyDescriptor", &[op.into(), sym])
-                {
-                    let _ = call_method(scope, oc, "defineProperty", &[p.into(), sym, ds]);
-                }
+            {
+                let _ = call_method(scope, oc, "defineProperty", &[p.into(), sym, ds]);
             }
         }
     }
@@ -694,119 +693,119 @@ fn rebind_rtc_event_class(
 
 pub(crate) fn install_webgaps_rtc(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     // 1. RTCDataChannel.prototype
-    if let Some(dc_ctor) = prop_obj(scope, global, "RTCDataChannel") {
-        if let Some(p) = prop_obj(scope, dc_ctor, "prototype") {
-            clear_own_names(scope, p);
-            for (name, gop, sop) in [
-                ("label", 0, None),
-                ("ordered", 1, None),
-                ("maxPacketLifeTime", 2, None),
-                ("maxRetransmits", 3, None),
-                ("protocol", 4, None),
-                ("negotiated", 5, None),
-                ("id", 6, None),
-                ("readyState", 7, None),
-                ("bufferedAmount", 8, None),
-                ("bufferedAmountLowThreshold", 9, Some(10)),
-            ] {
-                let gov = v8::Integer::new(scope, gop);
-                if let Some(gf) = make_native_fn(scope, cb_dc_member, name, 0, Some(gov.into())) {
-                    let sf = sop.and_then(|so| {
-                        let sov = v8::Integer::new(scope, so);
-                        make_native_fn(scope, cb_dc_member, name, 1, Some(sov.into()))
-                    });
-                    def_acc_on(scope, global, p, name, gf, sf);
-                }
+    if let Some(dc_ctor) = prop_obj(scope, global, "RTCDataChannel")
+        && let Some(p) = prop_obj(scope, dc_ctor, "prototype")
+    {
+        clear_own_names(scope, p);
+        for (name, gop, sop) in [
+            ("label", 0, None),
+            ("ordered", 1, None),
+            ("maxPacketLifeTime", 2, None),
+            ("maxRetransmits", 3, None),
+            ("protocol", 4, None),
+            ("negotiated", 5, None),
+            ("id", 6, None),
+            ("readyState", 7, None),
+            ("bufferedAmount", 8, None),
+            ("bufferedAmountLowThreshold", 9, Some(10)),
+        ] {
+            let gov = v8::Integer::new(scope, gop);
+            if let Some(gf) = make_native_fn(scope, cb_dc_member, name, 0, Some(gov.into())) {
+                let sf = sop.and_then(|so| {
+                    let sov = v8::Integer::new(scope, so);
+                    make_native_fn(scope, cb_dc_member, name, 1, Some(sov.into()))
+                });
+                def_acc_on(scope, global, p, name, gf, sf);
             }
-            for (idx, name) in [
-                "onopen",
-                "onbufferedamountlow",
-                "onerror",
-                "onclosing",
-                "onclose",
-                "onmessage",
-            ]
-            .iter()
-            .enumerate()
-            {
-                let gop = v8::Integer::new(scope, (idx as i32) * 2);
-                let sop = v8::Integer::new(scope, (idx as i32) * 2 + 1);
-                if let (Some(gf), Some(sf)) = (
-                    make_native_fn(scope, cb_dc_on_acc, "", 0, Some(gop.into())),
-                    make_native_fn(scope, cb_dc_on_acc, "", 1, Some(sop.into())),
-                ) {
-                    def_acc_on(scope, global, p, name, gf, Some(sf));
-                }
-            }
-            for (name, gop, sop) in [("binaryType", 11, Some(12)), ("reliable", 13, None)] {
-                let gov = v8::Integer::new(scope, gop);
-                if let Some(gf) = make_native_fn(scope, cb_dc_member, name, 0, Some(gov.into())) {
-                    let sf = sop.and_then(|so| {
-                        let sov = v8::Integer::new(scope, so);
-                        make_native_fn(scope, cb_dc_member, name, 1, Some(sov.into()))
-                    });
-                    def_acc_on(scope, global, p, name, gf, sf);
-                }
-            }
-            for (name, len, op) in [("close", 0, 14), ("send", 1, 15)] {
-                let ov = v8::Integer::new(scope, op);
-                if let Some(f) = make_native_fn(scope, cb_dc_member, name, len, Some(ov.into())) {
-                    let _ = call_global(scope, global, "_markNative", &[f.into()]);
-                    set_prop(scope, p, name, f.into());
-                }
-            }
-            let ck = v8_str(scope, "constructor");
-            let _ = p.define_own_property(
-                scope,
-                ck.into(),
-                dc_ctor.into(),
-                PropertyAttribute::DONT_ENUM,
-            );
         }
+        for (idx, name) in [
+            "onopen",
+            "onbufferedamountlow",
+            "onerror",
+            "onclosing",
+            "onclose",
+            "onmessage",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let gop = v8::Integer::new(scope, (idx as i32) * 2);
+            let sop = v8::Integer::new(scope, (idx as i32) * 2 + 1);
+            if let (Some(gf), Some(sf)) = (
+                make_native_fn(scope, cb_dc_on_acc, "", 0, Some(gop.into())),
+                make_native_fn(scope, cb_dc_on_acc, "", 1, Some(sop.into())),
+            ) {
+                def_acc_on(scope, global, p, name, gf, Some(sf));
+            }
+        }
+        for (name, gop, sop) in [("binaryType", 11, Some(12)), ("reliable", 13, None)] {
+            let gov = v8::Integer::new(scope, gop);
+            if let Some(gf) = make_native_fn(scope, cb_dc_member, name, 0, Some(gov.into())) {
+                let sf = sop.and_then(|so| {
+                    let sov = v8::Integer::new(scope, so);
+                    make_native_fn(scope, cb_dc_member, name, 1, Some(sov.into()))
+                });
+                def_acc_on(scope, global, p, name, gf, sf);
+            }
+        }
+        for (name, len, op) in [("close", 0, 14), ("send", 1, 15)] {
+            let ov = v8::Integer::new(scope, op);
+            if let Some(f) = make_native_fn(scope, cb_dc_member, name, len, Some(ov.into())) {
+                let _ = call_global(scope, global, "_markNative", &[f.into()]);
+                set_prop(scope, p, name, f.into());
+            }
+        }
+        let ck = v8_str(scope, "constructor");
+        let _ = p.define_own_property(
+            scope,
+            ck.into(),
+            dc_ctor.into(),
+            PropertyAttribute::DONT_ENUM,
+        );
     }
 
     // 2. RTCRtpTransceiver.prototype
-    if let Some(tr_ctor) = prop_obj(scope, global, "RTCRtpTransceiver") {
-        if let Some(p) = prop_obj(scope, tr_ctor, "prototype") {
-            clear_own_names(scope, p);
-            for (name, gop, sop) in [
-                ("mid", 0, None),
-                ("sender", 1, None),
-                ("receiver", 2, None),
-                ("stopped", 3, None),
-                ("direction", 4, Some(5)),
-                ("currentDirection", 6, None),
-            ] {
-                let gov = v8::Integer::new(scope, gop);
-                if let Some(gf) = make_native_fn(scope, cb_tr_member, name, 0, Some(gov.into())) {
-                    let sf = sop.and_then(|so| {
-                        let sov = v8::Integer::new(scope, so);
-                        make_native_fn(scope, cb_tr_member, name, 1, Some(sov.into()))
-                    });
-                    def_acc_on(scope, global, p, name, gf, sf);
-                }
+    if let Some(tr_ctor) = prop_obj(scope, global, "RTCRtpTransceiver")
+        && let Some(p) = prop_obj(scope, tr_ctor, "prototype")
+    {
+        clear_own_names(scope, p);
+        for (name, gop, sop) in [
+            ("mid", 0, None),
+            ("sender", 1, None),
+            ("receiver", 2, None),
+            ("stopped", 3, None),
+            ("direction", 4, Some(5)),
+            ("currentDirection", 6, None),
+        ] {
+            let gov = v8::Integer::new(scope, gop);
+            if let Some(gf) = make_native_fn(scope, cb_tr_member, name, 0, Some(gov.into())) {
+                let sf = sop.and_then(|so| {
+                    let sov = v8::Integer::new(scope, so);
+                    make_native_fn(scope, cb_tr_member, name, 1, Some(sov.into()))
+                });
+                def_acc_on(scope, global, p, name, gf, sf);
             }
-            for (name, len, op) in [
-                ("getHeaderExtensionsToNegotiate", 0, 7),
-                ("getNegotiatedHeaderExtensions", 0, 8),
-                ("setCodecPreferences", 1, 9),
-                ("setHeaderExtensionsToNegotiate", 1, 10),
-                ("stop", 0, 11),
-            ] {
-                let ov = v8::Integer::new(scope, op);
-                if let Some(f) = make_native_fn(scope, cb_tr_member, name, len, Some(ov.into())) {
-                    let _ = call_global(scope, global, "_markNative", &[f.into()]);
-                    set_prop(scope, p, name, f.into());
-                }
-            }
-            let ck = v8_str(scope, "constructor");
-            let _ = p.define_own_property(
-                scope,
-                ck.into(),
-                tr_ctor.into(),
-                PropertyAttribute::DONT_ENUM,
-            );
         }
+        for (name, len, op) in [
+            ("getHeaderExtensionsToNegotiate", 0, 7),
+            ("getNegotiatedHeaderExtensions", 0, 8),
+            ("setCodecPreferences", 1, 9),
+            ("setHeaderExtensionsToNegotiate", 1, 10),
+            ("stop", 0, 11),
+        ] {
+            let ov = v8::Integer::new(scope, op);
+            if let Some(f) = make_native_fn(scope, cb_tr_member, name, len, Some(ov.into())) {
+                let _ = call_global(scope, global, "_markNative", &[f.into()]);
+                set_prop(scope, p, name, f.into());
+            }
+        }
+        let ck = v8_str(scope, "constructor");
+        let _ = p.define_own_property(
+            scope,
+            ck.into(),
+            tr_ctor.into(),
+            PropertyAttribute::DONT_ENUM,
+        );
     }
 
     // 3. RTCTrackEvent & RTCPeerConnectionIceErrorEvent

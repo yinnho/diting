@@ -57,12 +57,13 @@ fn decode_fragment(raw: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
         }
         out.push(bytes[i]);
         i += 1;
@@ -239,11 +240,11 @@ impl DomTree {
     /// where attribute and tag selector names preserve ASCII case.
     pub fn is_xml_document(&self) -> bool {
         let inner = self.inner.borrow();
-        let gen = inner.mutate_gen;
-        if let Some((cached_gen, cached_val)) = inner.xml_doc_cache.get() {
-            if cached_gen == gen {
-                return cached_val;
-            }
+        let mutate_gen = inner.mutate_gen;
+        if let Some((cached_gen, cached_val)) = inner.xml_doc_cache.get()
+            && cached_gen == mutate_gen
+        {
+            return cached_val;
         }
         let doc = inner.document;
         let is_xml = if has_internal_flag(&inner, doc, KEY_XML_DOCUMENT) {
@@ -270,7 +271,7 @@ impl DomTree {
             }
             found
         };
-        inner.xml_doc_cache.set(Some((gen, is_xml)));
+        inner.xml_doc_cache.set(Some((mutate_gen, is_xml)));
         is_xml
     }
 
@@ -1074,17 +1075,15 @@ impl DomTree {
                                     }
                                     if let Some(min) =
                                         n.get_attribute("min").and_then(|s| s.parse::<f64>().ok())
+                                        && num < min
                                     {
-                                        if num < min {
-                                            return Check::Invalid;
-                                        }
+                                        return Check::Invalid;
                                     }
                                     if let Some(max) =
                                         n.get_attribute("max").and_then(|s| s.parse::<f64>().ok())
+                                        && num > max
                                     {
-                                        if num > max {
-                                            return Check::Invalid;
-                                        }
+                                        return Check::Invalid;
                                     }
                                 }
                                 Check::Ok

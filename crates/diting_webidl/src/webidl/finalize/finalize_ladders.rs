@@ -1,7 +1,7 @@
 //! Native Rust constructor argument-ladder pass & shared WebIDL required-argument
 //! check helpers (Phase B3b Batch 1).
 
-use super::finalize_core::{get_own_desc, get_proto, obj_helpers, own_prop_names, ObjHelpers};
+use super::finalize_core::{ObjHelpers, get_own_desc, get_proto, obj_helpers, own_prop_names};
 use super::finalize_window::{alloc_patch_slot, read_patch_slot};
 use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::core::v8_util::{
@@ -235,27 +235,27 @@ fn wrap_ctor(
     w_fn.set_name(name_s);
     let w_obj: Local<v8::Object> = w_fn.into();
 
-    if let Some(keys_v) = own_keys_fn.call(scope, reflect.into(), &[orig_obj.into()]) {
-        if let Some(keys_arr) = as_arr(keys_v) {
-            for i in 0..keys_arr.length() {
-                let Some(kv) = keys_arr.get_index(scope, i) else {
+    if let Some(keys_v) = own_keys_fn.call(scope, reflect.into(), &[orig_obj.into()])
+        && let Some(keys_arr) = as_arr(keys_v)
+    {
+        for i in 0..keys_arr.length() {
+            let Some(kv) = keys_arr.get_index(scope, i) else {
+                continue;
+            };
+            if let Ok(ks) = Local::<v8::String>::try_from(kv) {
+                let s = ks.to_rust_string_lossy(scope);
+                if matches!(s.as_str(), "length" | "name" | "prototype") {
                     continue;
-                };
-                if let Ok(ks) = Local::<v8::String>::try_from(kv) {
-                    let s = ks.to_rust_string_lossy(scope);
-                    if matches!(s.as_str(), "length" | "name" | "prototype") {
-                        continue;
-                    }
                 }
-                let Ok(kn) = Local::<Name>::try_from(kv) else {
-                    continue;
-                };
-                if let Some(d) = get_own_desc(scope, h, orig_obj, kn) {
-                    v8::tc_scope!(let tc, scope);
-                    let _ = h
-                        .def
-                        .call(tc, h.object.into(), &[w_obj.into(), kn.into(), d.into()]);
-                }
+            }
+            let Ok(kn) = Local::<Name>::try_from(kv) else {
+                continue;
+            };
+            if let Some(d) = get_own_desc(scope, h, orig_obj, kn) {
+                v8::tc_scope!(let tc, scope);
+                let _ = h
+                    .def
+                    .call(tc, h.object.into(), &[w_obj.into(), kn.into(), d.into()]);
             }
         }
     }
@@ -335,14 +335,13 @@ fn wrap_ctor(
             let _ = h
                 .def
                 .call(tc, h.object.into(), &[global.into(), gk.into(), nd.into()]);
-        } else if let Some(sub_obj) = as_obj(v) {
-            if sub_obj
+        } else if let Some(sub_obj) = as_obj(v)
+            && sub_obj
                 .get_prototype(scope)
                 .is_some_and(|p| p.strict_equals(orig_obj.into()))
-            {
-                v8::tc_scope!(let tc, scope);
-                let _ = sub_obj.set_prototype(tc, w_obj.into());
-            }
+        {
+            v8::tc_scope!(let tc, scope);
+            let _ = sub_obj.set_prototype(tc, w_obj.into());
         }
     }
 

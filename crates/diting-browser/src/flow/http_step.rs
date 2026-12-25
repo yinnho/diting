@@ -7,14 +7,14 @@
 
 use base64::Engine as _;
 use diting::diting_net::client::ssrf::{
-    apply_auto_proxy_vet_to_plan, pre_vet_auto_proxy_host, AutoProxyVet,
+    AutoProxyVet, apply_auto_proxy_vet_to_plan, pre_vet_auto_proxy_host,
 };
 use diting::diting_net::client::validate_url;
 use diting::diting_net::hedge::{
-    is_failover_worthy, plan_auto_hop, race_or_failover, record_hop_outcome, HopPlan,
+    HopPlan, is_failover_worthy, plan_auto_hop, race_or_failover, record_hop_outcome,
 };
 use diting::diting_net::{self, CookieJar, HttpClient};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::str::FromStr;
 
 use super::subst::{json_interpolate, substitute};

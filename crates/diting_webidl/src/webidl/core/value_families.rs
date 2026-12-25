@@ -15,12 +15,12 @@ use super::convert::{
     unsigned_long, usv_string,
 };
 use super::v8_util::{
-    as_arr, as_fn, as_obj, istr, priv_get, priv_get_obj, priv_set, webidl_cb, PRIV_TOM_STATE,
+    PRIV_TOM_STATE, as_arr, as_fn, as_obj, istr, priv_get, priv_get_obj, priv_set, webidl_cb,
 };
 use crate::webidl::core::v8_helpers::{priv_set_fn, rv_opt};
 use crate::webidl::core::v8_util::priv_get_arr;
-use crate::webidl::finalize::finalize_core::{obj_helpers, ObjHelpers};
-use crate::webidl::finalize::finalize_window::{define_accessor, make_native_fn, RawCb};
+use crate::webidl::finalize::finalize_core::{ObjHelpers, obj_helpers};
+use crate::webidl::finalize::finalize_window::{RawCb, define_accessor, make_native_fn};
 
 const PRIV_RECT_LIST: &[u8] = b"diting#dom_rect_list";
 const PRIV_SHEET_LIST: &[u8] = b"diting#style_sheet_list";
@@ -388,13 +388,12 @@ fn collect_live_doc_sheets<'s>(
                 let nt = get_prop(scope, child, "nodeType")
                     .and_then(|v| v.int32_value(scope))
                     .unwrap_or(0);
-                if nt == 7 {
-                    if let Some(sh) = get_prop(scope, child, "sheet")
+                if nt == 7
+                    && let Some(sh) = get_prop(scope, child, "sheet")
                         .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-                    {
-                        out.set_index(scope, oi, sh);
-                        oi += 1;
-                    }
+                {
+                    out.set_index(scope, oi, sh);
+                    oi += 1;
                 }
             }
         }
@@ -405,13 +404,12 @@ fn collect_live_doc_sheets<'s>(
             .and_then(|v| v.uint32_value(scope))
             .unwrap_or(0);
         for i in 0..len {
-            if let Some(el) = nl.get_index(scope, i) {
-                if let Some(sh) = call_global(scope, global, "_elementSheet", &[el])
+            if let Some(el) = nl.get_index(scope, i)
+                && let Some(sh) = call_global(scope, global, "_elementSheet", &[el])
                     .filter(|v| v.boolean_value(scope))
-                {
-                    out.set_index(scope, oi, sh);
-                    oi += 1;
-                }
+            {
+                out.set_index(scope, oi, sh);
+                oi += 1;
             }
         }
     }
@@ -444,8 +442,8 @@ webidl_cb!(fn cb_live_sheets_get(scope, global, args, mut rv) {
     let recv = args.get(2);
     if prop.is_string() {
         let s = prop.to_rust_string_lossy(scope);
-        if let Some(idx) = parse_sheet_index(&s) {
-            if let Some(doc) = priv_get_obj(scope, target, PRIV_SHEET_LIST_DOC) {
+        if let Some(idx) = parse_sheet_index(&s)
+            && let Some(doc) = priv_get_obj(scope, target, PRIV_SHEET_LIST_DOC) {
                 let sheets = collect_live_doc_sheets(scope, global, doc);
                 if idx < sheets.length() {
                     rv_opt(&mut rv, sheets.get_index(scope, idx));
@@ -454,15 +452,13 @@ webidl_cb!(fn cb_live_sheets_get(scope, global, args, mut rv) {
                 rv.set_undefined();
                 return;
             }
-        }
     }
     let rk = istr(scope, b"Reflect");
     let gk = istr(scope, b"get");
-    if let Some(rf) = global.get(scope, rk.into()).and_then(as_obj) {
-        if let Some(gf) = rf.get(scope, gk.into()).and_then(as_fn) {
+    if let Some(rf) = global.get(scope, rk.into()).and_then(as_obj)
+        && let Some(gf) = rf.get(scope, gk.into()).and_then(as_fn) {
             rv_opt(&mut rv, gf.call(scope, rf.into(), &[target.into(), prop, recv]));
         }
-    }
 });
 
 webidl_cb!(fn cb_live_sheets_has(scope, global, args, mut rv) {
@@ -473,28 +469,26 @@ webidl_cb!(fn cb_live_sheets_has(scope, global, args, mut rv) {
     let prop = args.get(1);
     if prop.is_string() {
         let s = prop.to_rust_string_lossy(scope);
-        if let Some(idx) = parse_sheet_index(&s) {
-            if let Some(doc) = priv_get_obj(scope, target, PRIV_SHEET_LIST_DOC) {
+        if let Some(idx) = parse_sheet_index(&s)
+            && let Some(doc) = priv_get_obj(scope, target, PRIV_SHEET_LIST_DOC) {
                 let sheets = collect_live_doc_sheets(scope, global, doc);
                 rv.set_bool(idx < sheets.length());
                 return;
             }
-        }
     }
     rv.set_bool(target.has(scope, prop).unwrap_or(false));
 });
 
 webidl_cb!(fn cb_live_sheets_own_keys(scope, global, args, mut rv) {
     let out = v8::Array::new(scope, 0);
-    if let Some(target) = as_obj(args.get(0)) {
-        if let Some(doc) = priv_get_obj(scope, target, PRIV_SHEET_LIST_DOC) {
+    if let Some(target) = as_obj(args.get(0))
+        && let Some(doc) = priv_get_obj(scope, target, PRIV_SHEET_LIST_DOC) {
             let sheets = collect_live_doc_sheets(scope, global, doc);
             for i in 0..sheets.length() {
                 let ks = v8::String::new(scope, &i.to_string()).unwrap();
                 out.set_index(scope, i, ks.into());
             }
         }
-    }
     rv.set(out.into());
 });
 
@@ -505,11 +499,11 @@ webidl_cb!(fn cb_live_sheets_gopd(scope, global, args, mut rv) {
     let prop = args.get(1);
     if prop.is_string() {
         let s = prop.to_rust_string_lossy(scope);
-        if let Some(idx) = parse_sheet_index(&s) {
-            if let Some(doc) = priv_get_obj(scope, target, PRIV_SHEET_LIST_DOC) {
+        if let Some(idx) = parse_sheet_index(&s)
+            && let Some(doc) = priv_get_obj(scope, target, PRIV_SHEET_LIST_DOC) {
                 let sheets = collect_live_doc_sheets(scope, global, doc);
-                if idx < sheets.length() {
-                    if let Some(val) = sheets.get_index(scope, idx) {
+                if idx < sheets.length()
+                    && let Some(val) = sheets.get_index(scope, idx) {
                         let d = v8::Object::new(scope);
                         let tr = v8::Boolean::new(scope, true);
                         let fl = v8::Boolean::new(scope, false);
@@ -524,19 +518,16 @@ webidl_cb!(fn cb_live_sheets_gopd(scope, global, args, mut rv) {
                         rv.set(d.into());
                         return;
                     }
-                }
                 rv.set_undefined();
                 return;
             }
-        }
     }
     let rk = istr(scope, b"Reflect");
     let gk = istr(scope, b"getOwnPropertyDescriptor");
-    if let Some(rf) = global.get(scope, rk.into()).and_then(as_obj) {
-        if let Some(gf) = rf.get(scope, gk.into()).and_then(as_fn) {
+    if let Some(rf) = global.get(scope, rk.into()).and_then(as_obj)
+        && let Some(gf) = rf.get(scope, gk.into()).and_then(as_fn) {
             rv_opt(&mut rv, gf.call(scope, rf.into(), &[target.into(), prop]));
         }
-    }
 });
 
 pub(crate) fn make_live_sheet_list<'s>(
@@ -544,10 +535,10 @@ pub(crate) fn make_live_sheet_list<'s>(
     global: Local<'_, v8::Object>,
     doc: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Value>> {
-    if let Some(cached) = priv_get(scope, doc, b"diting#live_sheet_list") {
-        if cached.is_object() {
-            return Some(cached);
-        }
+    if let Some(cached) = priv_get(scope, doc, b"diting#live_sheet_list")
+        && cached.is_object()
+    {
+        return Some(cached);
     }
     let proto = priv_get_obj(scope, global, b"diting#s:sheet_list_proto")?;
     let target = object_create(scope, proto)?;
@@ -577,14 +568,13 @@ webidl_cb!(fn cb_list_len_get(scope, args, mut rv) {
         illegal_invocation(scope);
         return;
     };
-    if tag == 1 {
-        if let Some(doc) = live_sheets_doc(scope, args.this()) {
+    if tag == 1
+        && let Some(doc) = live_sheets_doc(scope, args.this()) {
             let global = scope.get_current_context().global(scope);
             let sheets = collect_live_doc_sheets(scope, global, doc);
             rv.set_uint32(sheets.length());
             return;
         }
-    }
     let Some(val) = priv_get(scope, args.this(), pk) else {
         illegal_invocation(scope);
         return;
@@ -869,8 +859,8 @@ webidl_cb!(fn cb_phrase_ctor(scope, args) -> Option<()> {
     let boost = if args.length() < 2 || args.get(1).is_undefined() {
         1.0_f32
     } else {
-        let b = float(scope, args.get(1), CTX)?;
-        b
+
+        float(scope, args.get(1), CTX)?
     };
     if !(0.0..=10.0).contains(&boost) {
         throw_dom_exception(

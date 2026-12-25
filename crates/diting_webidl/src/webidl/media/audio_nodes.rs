@@ -227,9 +227,9 @@ webidl_cb!(pub(crate) fn cb_an_connect(scope, args, mut rv) {
     let dest = args.get(0);
     {
         v8::tc_scope!(let tc, scope);
-        if let Some(ctx) = get_prop(tc, this, "context") {
-            if ctx.boolean_value(tc) {
-                if let Some(b) = ctx_bag(tc, ctx) {
+        if let Some(ctx) = get_prop(tc, this, "context")
+            && ctx.boolean_value(tc)
+                && let Some(b) = ctx_bag(tc, ctx) {
                     set_prop_bool(tc, b, "__graph", true);
                     let nodes = match prop_arr(tc, b, "__nodes") {
                         Some(a) => a,
@@ -250,8 +250,6 @@ webidl_cb!(pub(crate) fn cb_an_connect(scope, args, mut rv) {
                         set_prop_bool(tc, b, "__toDest", true);
                     }
                 }
-            }
-        }
         if tc.has_caught() {
             tc.reset();
         }
@@ -376,8 +374,8 @@ webidl_cb!(pub(crate) fn cb_ab_method(scope, global, args, mut rv) -> Option<()>
             if let (Ok(d_arr), Ok(s_arr)) = (
                 Local::<v8::Float32Array>::try_from(dest),
                 Local::<v8::Float32Array>::try_from(src),
-            ) {
-                if let (Some(dab), Some(sab)) = (d_arr.buffer(scope), s_arr.buffer(scope)) {
+            )
+                && let (Some(dab), Some(sab)) = (d_arr.buffer(scope), s_arr.buffer(scope)) {
                     let dstore = dab.get_backing_store();
                     let sstore = sab.get_backing_store();
                     let db = d_arr.byte_offset();
@@ -392,7 +390,6 @@ webidl_cb!(pub(crate) fn cb_ab_method(scope, global, args, mut rv) -> Option<()>
                     }
                     return None;
                 }
-            }
             for i in 0..n {
                 if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
                     break;
@@ -416,8 +413,8 @@ webidl_cb!(pub(crate) fn cb_ab_method(scope, global, args, mut rv) -> Option<()>
             if let (Ok(s_arr), Ok(d_arr)) = (
                 Local::<v8::Float32Array>::try_from(src),
                 Local::<v8::Float32Array>::try_from(dst),
-            ) {
-                if let (Some(sab), Some(dab)) = (s_arr.buffer(scope), d_arr.buffer(scope)) {
+            )
+                && let (Some(sab), Some(dab)) = (s_arr.buffer(scope), d_arr.buffer(scope)) {
                     let sstore = sab.get_backing_store();
                     let dstore = dab.get_backing_store();
                     let sb = s_arr.byte_offset();
@@ -432,7 +429,6 @@ webidl_cb!(pub(crate) fn cb_ab_method(scope, global, args, mut rv) -> Option<()>
                     }
                     return None;
                 }
-            }
             for i in 0..n {
                 if (i & 0x3ff) == 0 && scope.is_execution_terminating() {
                     break;
@@ -460,12 +456,11 @@ webidl_cb!(pub(crate) fn cb_ab_method(scope, global, args, mut rv) -> Option<()>
                 );
                 return None;
             }
-            if let Some(existing) = chs.get_index(scope, c) {
-                if existing.boolean_value(scope) {
+            if let Some(existing) = chs.get_index(scope, c)
+                && existing.boolean_value(scope) {
                     rv.set(existing);
                     return None;
                 }
-            }
             if let Some(fc) = prop_fn(scope, global, "Float32Array") {
                 let len =
                     get_prop(scope, b, "len").unwrap_or_else(|| v8::Integer::new(scope, 0).into());

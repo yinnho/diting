@@ -65,11 +65,10 @@ webidl_cb!(pub(super) fn cb_file_op(scope, global, args, mut rv) -> Option<()> {
         }
         7 => {
             let call_args = collect_args(&args);
-            if let Some(f) = idx_fn(scope, ms, MS_ORIG_BLOB_SLICE) {
-                if let Some(r) = f.call(scope, real_file.into(), &call_args) {
+            if let Some(f) = idx_fn(scope, ms, MS_ORIG_BLOB_SLICE)
+                && let Some(r) = f.call(scope, real_file.into(), &call_args) {
                     rv.set(wrap_file(scope, global, ms, w, r));
                 }
-            }
         }
         _ => {}
     }
@@ -124,14 +123,12 @@ fn wrap_fd_val<'s>(
     w: Local<'s, v8::Array>,
     val: Local<'s, v8::Value>,
 ) -> Local<'s, v8::Value> {
-    if is_non_fn_obj(val) {
-        if let Some(obj) = as_obj(val) {
-            if proto_chain_matches(scope, global, obj, "Blob")
-                || proto_chain_matches(scope, global, obj, "File")
-            {
-                return wrap_file(scope, global, ms, w, val);
-            }
-        }
+    if is_non_fn_obj(val)
+        && let Some(obj) = as_obj(val)
+        && (proto_chain_matches(scope, global, obj, "Blob")
+            || proto_chain_matches(scope, global, obj, "File"))
+    {
+        return wrap_file(scope, global, ms, w, val);
     }
     val
 }
@@ -219,15 +216,14 @@ webidl_cb!(pub(super) fn cb_fd_op(scope, global, args, mut rv) -> Option<()> {
     let op = idx_i32(scope, ctx, 4).unwrap_or(-1);
     match op {
         0 => {
-            if let Some(f) = idx_fn(scope, ms, MS_ORIG_FD_GET) {
-                if let Some(r) = f.call(scope, real_fd.into(), &[args.get(0)]) {
+            if let Some(f) = idx_fn(scope, ms, MS_ORIG_FD_GET)
+                && let Some(r) = f.call(scope, real_fd.into(), &[args.get(0)]) {
                     rv.set(wrap_fd_val(scope, global, ms, w, r));
                 }
-            }
         }
         1 => {
-            if let Some(f) = idx_fn(scope, ms, MS_ORIG_FD_GET_ALL) {
-                if let Some(r) = f.call(scope, real_fd.into(), &[args.get(0)]) {
+            if let Some(f) = idx_fn(scope, ms, MS_ORIG_FD_GET_ALL)
+                && let Some(r) = f.call(scope, real_fd.into(), &[args.get(0)]) {
                     if let Some(arr) = as_arr(r) {
                         let len = arr.length();
                         let out = v8::Array::new(scope, len as i32);
@@ -242,7 +238,6 @@ webidl_cb!(pub(super) fn cb_fd_op(scope, global, args, mut rv) -> Option<()> {
                         rv.set(r);
                     }
                 }
-            }
         }
         2 | 3 => {
             let slot = if op == 2 {
@@ -451,8 +446,8 @@ webidl_cb!(pub(super) fn cb_el_method_call(scope, global, args, mut rv) -> Optio
     if p.is_string() {
         let ps = p.to_rust_string_lossy(scope);
         if ps == "addEventListener" {
-            if let Some(l) = call_args.get(1).copied() {
-                if let Some(fn_wraps) = ensure_el_fn_wraps(scope, el_arr, ec.ms) {
+            if let Some(l) = call_args.get(1).copied()
+                && let Some(fn_wraps) = ensure_el_fn_wraps(scope, el_arr, ec.ms) {
                     call_args[1] = dom::wrap_dom_listener(
                         scope,
                         ec.ms,
@@ -462,14 +457,11 @@ webidl_cb!(pub(super) fn cb_el_method_call(scope, global, args, mut rv) -> Optio
                         l,
                     );
                 }
-            }
-        } else if ps == "removeEventListener" {
-            if let Some(l) = call_args.get(1).copied() {
-                if let Some(fn_wraps) = idx_obj(scope, el_arr, 4) {
+        } else if ps == "removeEventListener"
+            && let Some(l) = call_args.get(1).copied()
+                && let Some(fn_wraps) = idx_obj(scope, el_arr, 4) {
                     call_args[1] = dom::lookup_dom_listener(scope, ec.ms, fn_wraps, l);
                 }
-            }
-        }
     }
 
     let call_this = args.this();
@@ -540,12 +532,11 @@ webidl_cb!(pub(super) fn cb_el_proxy_get(scope, global, args, mut rv) -> Option<
             let ps = p.to_rust_string_lossy(scope);
             let is_exotic = dom::parse_array_index(&ps).is_some()
                 || get_own_desc_val(scope, ec.ms, ec.real_el, p).is_some();
-            if is_exotic {
-                if let Some(v) = ec.real_el.get(scope, p) {
+            if is_exotic
+                && let Some(v) = ec.real_el.get(scope, p) {
                     rv.set(dom::maybe_wrap_dom_value(scope, global, ec.ms, ec.w, v));
                     return None;
                 }
-            }
         }
     }
     rv.set_undefined();
@@ -557,14 +548,13 @@ webidl_cb!(pub(super) fn cb_el_proxy_set(scope, args, mut rv) -> Option<()> {
     let ec = unpack_el_ctx(scope, el_arr)?;
     let p = args.get(1);
     let v = args.get(2);
-    if let Some(d) = find_proto_desc(scope, ec.ms, ec.proto, p) {
-        if let Some(setter) = prop_fn(scope, d, "set") {
+    if let Some(d) = find_proto_desc(scope, ec.ms, ec.proto, p)
+        && let Some(setter) = prop_fn(scope, d, "set") {
             let uv = unwrap_val(scope, ec.ms, v);
             setter.call(scope, ec.real_el.into(), &[uv])?;
             rv.set_bool(true);
             return None;
         }
-    }
     if ec.real_el.is_proxy() && p.is_string() {
         let ps = p.to_rust_string_lossy(scope);
         if dom::parse_array_index(&ps).is_some() {
@@ -640,14 +630,12 @@ webidl_cb!(pub(super) fn cb_el_proxy_delete(scope, args, mut rv) -> Option<()> {
 });
 
 webidl_cb!(pub(super) fn cb_el_proxy_get_proto(scope, args, mut rv) {
-    if let Some(t) = as_obj(args.get(0)) {
-        if let Some(el_ctx) = el_ctx_of_target(scope, t) {
-            if let Some(proto) = el_ctx.get_index(scope, 3) {
+    if let Some(t) = as_obj(args.get(0))
+        && let Some(el_ctx) = el_ctx_of_target(scope, t)
+            && let Some(proto) = el_ctx.get_index(scope, 3) {
                 rv.set(proto);
                 return;
             }
-        }
-    }
     rv.set_null();
 });
 
@@ -736,19 +724,18 @@ webidl_cb!(pub(super) fn cb_ev_view_op(scope, global, args, mut rv) -> Option<()
         }
         6 | 7 => {
             let mname = if op == 6 { "intercept" } else { "scroll" };
-            if let Some(ev) = idx_obj(scope, ctx, 1) {
-                if let Some(f) = prop_fn(scope, ev, mname) {
+            if let Some(ev) = idx_obj(scope, ctx, 1)
+                && let Some(f) = prop_fn(scope, ev, mname) {
                     let one = [args.get(0)];
                     let call_args: &[Local<v8::Value>] = if op == 6 { &one } else { &[] };
                     rv_opt(&mut rv, f.call(scope, ev.into(), call_args));
                 }
-            }
         }
         8 | 9 => {
             let w_opt = idx_arr(scope, ctx, 1);
             let raw_opt = ctx.get_index(scope, 2);
-            if let (Some(w), Some(raw)) = (w_opt, raw_opt) {
-                if raw.boolean_value(scope) {
+            if let (Some(w), Some(raw)) = (w_opt, raw_opt)
+                && raw.boolean_value(scope) {
                     let wrapped = if op == 8 {
                         dom::maybe_wrap_dom_value(scope, global, ms, w, raw)
                     } else {
@@ -757,7 +744,6 @@ webidl_cb!(pub(super) fn cb_ev_view_op(scope, global, args, mut rv) -> Option<()
                     rv.set(wrapped);
                     return None;
                 }
-            }
             rv.set_null();
         }
         _ => {}
@@ -1030,12 +1016,11 @@ webidl_cb!(pub(super) fn cb_wrapped_listener(scope, global, args, mut rv) -> Opt
         (res, ex)
     };
 
-    if same_world {
-        if let (Some(ev_obj), Some(real_nav)) = (as_obj(ev), ms.get_index(scope, MS_REAL_NAV)) {
+    if same_world
+        && let (Some(ev_obj), Some(real_nav)) = (as_obj(ev), ms.get_index(scope, MS_REAL_NAV)) {
             let path = v8::Array::new_with_elements(scope, &[real_nav]);
             set_event_target(scope, ev_obj, real_nav, real_nav, path.into());
         }
-    }
 
     if let Some(ex) = caught_ex {
         scope.throw_exception(ex);
@@ -1332,16 +1317,14 @@ webidl_cb!(pub(super) fn cb_backing_proxy_delete(scope, args, mut rv) {
         return;
     };
     let prop = args.get(1);
-    if let Some(ms) = as_arr(args.data()) {
-        if let Some(worlds) = idx_obj(scope, ms, MS_WORLDS) {
-            if let Some(key) = if prop.is_symbol() {
+    if let Some(ms) = as_arr(args.data())
+        && let Some(worlds) = idx_obj(scope, ms, MS_WORLDS)
+            && let Some(key) = if prop.is_symbol() {
                 Some(prop)
             } else {
                 prop.to_string(scope).map(Into::into)
             } {
                 let _ = worlds.delete(scope, key);
             }
-        }
-    }
     rv.set_bool(t.delete(scope, prop).unwrap_or(true));
 });

@@ -7,7 +7,7 @@ use super::super::domcore_elem_box::{
     is_native_scroll_container, is_viewport_root, query_client_offset_geom,
 };
 use super::super::intersection_geom::{flat_tree_parent, implicit_root_viewport};
-use super::{promises, rect_quad, scroll_container_to_rect, ScrollAlignCfg};
+use super::{ScrollAlignCfg, promises, rect_quad, scroll_container_to_rect};
 use crate::webidl::cssom::font_presence::is_iframe_doc_fast;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, v8_str};
 
@@ -197,41 +197,42 @@ pub(super) fn propagate_scroll_into_view_to_parent<'s>(
             if node.strict_equals(root.into()) {
                 break;
             }
-            if is_native_scroll_container(scope, global, node) && !is_viewport_root(scope, node) {
-                if let Some((bt, bl, bw, bh)) = rect_quad(scope, node) {
-                    let (ct, cl, cw, ch) =
-                        if let Some(g) = query_client_offset_geom(scope, global, node, false) {
-                            (bt + g[0], bl + g[1], g[2], g[3])
-                        } else {
-                            (bt, bl, bw, bh)
-                        };
-                    if cw > 0.0 || ch > 0.0 {
-                        let cfg = ScrollAlignCfg {
-                            is_root: false,
-                            scrollport: (ct, cl, cw, ch),
-                            sm: (0.0, 0.0, 0.0, 0.0),
-                            pending_shift,
-                            block,
-                            inline,
-                            behavior,
-                        };
-                        let (delta, started) = scroll_container_to_rect(
-                            scope,
-                            global,
-                            node,
-                            target_rect,
-                            &cfg,
-                            Some(grp_pair),
-                        );
-                        if started {
-                            *smooth_count += 1;
-                            pending_shift.0 += delta.0;
-                            pending_shift.1 += delta.1;
-                        } else {
-                            // Instant scroll moved target_rect in parent viewport space.
-                            target_rect.0 -= delta.1;
-                            target_rect.1 -= delta.0;
-                        }
+            if is_native_scroll_container(scope, global, node)
+                && !is_viewport_root(scope, node)
+                && let Some((bt, bl, bw, bh)) = rect_quad(scope, node)
+            {
+                let (ct, cl, cw, ch) =
+                    if let Some(g) = query_client_offset_geom(scope, global, node, false) {
+                        (bt + g[0], bl + g[1], g[2], g[3])
+                    } else {
+                        (bt, bl, bw, bh)
+                    };
+                if cw > 0.0 || ch > 0.0 {
+                    let cfg = ScrollAlignCfg {
+                        is_root: false,
+                        scrollport: (ct, cl, cw, ch),
+                        sm: (0.0, 0.0, 0.0, 0.0),
+                        pending_shift,
+                        block,
+                        inline,
+                        behavior,
+                    };
+                    let (delta, started) = scroll_container_to_rect(
+                        scope,
+                        global,
+                        node,
+                        target_rect,
+                        &cfg,
+                        Some(grp_pair),
+                    );
+                    if started {
+                        *smooth_count += 1;
+                        pending_shift.0 += delta.0;
+                        pending_shift.1 += delta.1;
+                    } else {
+                        // Instant scroll moved target_rect in parent viewport space.
+                        target_rect.0 -= delta.1;
+                        target_rect.1 -= delta.0;
                     }
                 }
             }

@@ -8,8 +8,8 @@ use super::geom::{
     border_ring_contains, clamp_radii, clamp_radius, gradient_stop_color, mapped_bounds, mat_apply,
     mat_inv, mat_mul, rounded_contains, sd_rounded_box, shadow_corner_radius,
 };
-use crate::text::TextRaster;
 use crate::Rect;
+use crate::text::TextRaster;
 
 /// A straight-alpha RGBA8 image, row-major — our paint target.
 #[derive(Debug)]
@@ -807,10 +807,10 @@ impl Canvas {
             let row_base = (gy as f64 + 0.5 - ccy) * duy / len + 0.5;
             for gx in x.max(0).max(ax0)..x.saturating_add(w).min(self.width as i64).min(ax1) {
                 let (cx, cy) = (gx as f64 + 0.5, gy as f64 + 0.5);
-                if let Some(s) = &shape {
-                    if !s.accepts(cx, cy) {
-                        continue;
-                    }
+                if let Some(s) = &shape
+                    && !s.accepts(cx, cy)
+                {
+                    continue;
                 }
                 let t = ((cx - ccx) * col_a + row_base).clamp(0.0, 1.0) as f32;
                 let color = gradient_stop_color(stops, t);

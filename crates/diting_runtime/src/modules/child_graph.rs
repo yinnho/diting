@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use v8::Local;
 
 use super::{
-    parse_import_attributes, resolve_module_specifier_str, ImportMap, RequestedModuleType,
+    ImportMap, RequestedModuleType, parse_import_attributes, resolve_module_specifier_str,
 };
 
 pub type ChildModuleRequest = (String, RequestedModuleType, String);
@@ -79,10 +79,10 @@ impl ChildModuleGraph {
     /// Resolve a module specifier using this realm's `ImportMap` when present,
     /// or standard WHATWG HTML §8.1.6.1 specifier resolution otherwise.
     pub fn resolve_specifier(&mut self, specifier: &str, referrer: &str) -> Result<String, String> {
-        if let Some(ref mut map) = self.import_map {
-            if let Ok(ref_url) = url::Url::parse(referrer) {
-                return map.resolve(specifier, &ref_url).map(|u| u.to_string());
-            }
+        if let Some(ref mut map) = self.import_map
+            && let Ok(ref_url) = url::Url::parse(referrer)
+        {
+            return map.resolve(specifier, &ref_url).map(|u| u.to_string());
         }
         resolve_module_specifier_str(specifier, referrer)
     }
@@ -94,12 +94,12 @@ impl ChildModuleGraph {
         specifier: &str,
         referrer: &str,
     ) -> Result<String, String> {
-        if let Some(ref map) = self.import_map {
-            if let Ok(ref_url) = url::Url::parse(referrer) {
-                return map
-                    .resolve_readonly(specifier, &ref_url)
-                    .map(|u| u.to_string());
-            }
+        if let Some(ref map) = self.import_map
+            && let Ok(ref_url) = url::Url::parse(referrer)
+        {
+            return map
+                .resolve_readonly(specifier, &ref_url)
+                .map(|u| u.to_string());
         }
         resolve_module_specifier_str(specifier, referrer)
     }
@@ -174,18 +174,17 @@ impl ChildModuleGraph {
         cache_by_url: bool,
         host_opts: Option<&super::ScriptHostOptions>,
     ) -> Result<(usize, Vec<ChildModuleRequest>), ChildCompileError> {
-        if cache_by_url {
-            if let Some(&idx) = self
+        if cache_by_url
+            && let Some(&idx) = self
                 .by_key
                 .get(&(final_url.to_string(), RequestedModuleType::JavaScript))
                 .or_else(|| {
                     self.by_key
                         .get(&(req_url.to_string(), RequestedModuleType::JavaScript))
                 })
-            {
-                let reqs = self.modules[idx].requests.clone();
-                return Ok((idx, reqs));
-            }
+        {
+            let reqs = self.modules[idx].requests.clone();
+            return Ok((idx, reqs));
         }
 
         let name_s = v8_str(scope, final_url);

@@ -16,16 +16,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use base64::Engine as _;
-use serde_json::{json, Value};
-use tokio::sync::{mpsc, Mutex as AsyncMutex};
+use serde_json::{Value, json};
+use tokio::sync::{Mutex as AsyncMutex, mpsc};
 
 use diting::diting_js::ops::InterceptedRequest;
-use diting::diting_net::{url_pattern_matches, InterceptResolution};
+use diting::diting_net::{InterceptResolution, url_pattern_matches};
 
 use super::params::{
-    invalid, kinds, optional_boolean, optional_integer, optional_string, string, Kind,
+    Kind, invalid, kinds, optional_boolean, optional_integer, optional_string, string,
 };
-use super::{ack, deliver, ok, page_of, page_of_mut, Failure, Out, SharedHub};
+use super::{Failure, Out, SharedHub, ack, deliver, ok, page_of, page_of_mut};
 use crate::session::send_command;
 
 /// One `Fetch.enable` pattern, already read for kind.
@@ -202,15 +202,13 @@ pub(super) async fn disable(
     if let Some(pending) = old_pending {
         pending.lock().await.clear();
     }
-    if disarm {
-        if let Some(engine) = engine {
-            send_command(&engine, |reply| crate::session::SessionCommand::Page {
-                op: crate::session::PageOp::FetchIntercept { tx: None },
-                reply,
-            })
-            .await
-            .map_err(|err| super::runtime::engine_failure(super::session_msg(err)))?;
-        }
+    if disarm && let Some(engine) = engine {
+        send_command(&engine, |reply| crate::session::SessionCommand::Page {
+            op: crate::session::PageOp::FetchIntercept { tx: None },
+            reply,
+        })
+        .await
+        .map_err(|err| super::runtime::engine_failure(super::session_msg(err)))?;
     }
     Ok(ack(id, session))
 }
@@ -377,10 +375,10 @@ pub(super) async fn resolve(
         }
         "Fetch.continueResponse" => {
             let code = optional_integer(params, "responseCode")?;
-            if let Some(c) = code {
-                if !(100..=999).contains(&c) {
-                    return Err(invalid("Invalid parameters"));
-                }
+            if let Some(c) = code
+                && !(100..=999).contains(&c)
+            {
+                return Err(invalid("Invalid parameters"));
             }
             optional_string(params, "responsePhrase")?;
             let mut headers = header_entries(params)?;
@@ -465,12 +463,11 @@ pub(super) async fn resolve(
             let mut resolution = resolution;
             if let (InterceptResolution::Fulfill { headers, .. }, Some(jar)) =
                 (&resolution, context_jar.as_ref())
+                && let Ok(parsed_url) = url::Url::parse(&request.url)
             {
-                if let Ok(parsed_url) = url::Url::parse(&request.url) {
-                    for (name, value) in headers {
-                        if name.eq_ignore_ascii_case("set-cookie") {
-                            jar.set_cookie(value, &parsed_url);
-                        }
+                for (name, value) in headers {
+                    if name.eq_ignore_ascii_case("set-cookie") {
+                        jar.set_cookie(value, &parsed_url);
                     }
                 }
             }
@@ -491,21 +488,19 @@ pub(super) async fn resolve(
                 .any(|p| p.request_stage.eq_ignore_ascii_case("Response"));
             if request.response_status.is_none()
                 && (want_intercept_response || has_response_pattern)
-            {
-                if let InterceptResolution::Continue {
+                && let InterceptResolution::Continue {
                     ref mut headers, ..
                 } = resolution
-                {
-                    match headers {
-                        Some(h) => {
-                            h.insert("__diting_intercept_response".to_string(), "1".to_string());
-                        }
-                        None => {
-                            *headers = Some(HashMap::from([
-                                ("__diting_intercept_response".to_string(), "1".to_string()),
-                                ("__diting_headers_unspecified".to_string(), "1".to_string()),
-                            ]));
-                        }
+            {
+                match headers {
+                    Some(h) => {
+                        h.insert("__diting_intercept_response".to_string(), "1".to_string());
+                    }
+                    None => {
+                        *headers = Some(HashMap::from([
+                            ("__diting_intercept_response".to_string(), "1".to_string()),
+                            ("__diting_headers_unspecified".to_string(), "1".to_string()),
+                        ]));
                     }
                 }
             }
@@ -554,10 +549,10 @@ fn drain(
                 };
             let auth_job_id =
                 |row_id: &str, counter: &mut u64, map: &mut HashMap<String, String>| -> String {
-                    if !row_id.is_empty() {
-                        if let Some(existing) = map.get(row_id) {
-                            return existing.clone();
-                        }
+                    if !row_id.is_empty()
+                        && let Some(existing) = map.get(row_id)
+                    {
+                        return existing.clone();
                     }
                     fresh_job_id(row_id, counter, map)
                 };
@@ -813,13 +808,13 @@ fn drain(
                         }
                     }
                 };
-                if !page_extra.is_empty() {
-                    if let Some(hdrs) = paused["request"]["headers"].as_object_mut() {
-                        for (k, v) in &page_extra {
-                            let exists = hdrs.keys().any(|ek| ek.eq_ignore_ascii_case(k));
-                            if !exists {
-                                hdrs.insert(k.clone(), json!(v));
-                            }
+                if !page_extra.is_empty()
+                    && let Some(hdrs) = paused["request"]["headers"].as_object_mut()
+                {
+                    for (k, v) in &page_extra {
+                        let exists = hdrs.keys().any(|ek| ek.eq_ignore_ascii_case(k));
+                        if !exists {
+                            hdrs.insert(k.clone(), json!(v));
                         }
                     }
                 }
@@ -962,11 +957,10 @@ fn drain(
                             });
                             if !hop_method.eq_ignore_ascii_case("GET")
                                 && !hop_method.eq_ignore_ascii_case("HEAD")
+                                && let Some(pd) = hop_pd.filter(|s| !s.is_empty())
                             {
-                                if let Some(pd) = hop_pd.filter(|s| !s.is_empty()) {
-                                    req_obj["hasPostData"] = json!(true);
-                                    req_obj["postData"] = json!(pd);
-                                }
+                                req_obj["hasPostData"] = json!(true);
+                                req_obj["postData"] = json!(pd);
                             }
                             let redirect_resp = build_redirect_resp(i);
                             let mut wbs = json!({

@@ -127,7 +127,7 @@ pub(crate) async fn render_handler(
         other => {
             return Err(AppError::BadRequest(format!(
                 "unknown kind {other:?} — expected one of: cover, card, title"
-            )))
+            )));
         }
     };
     let theme: &'static Theme = match (&req.preset, &req.theme) {

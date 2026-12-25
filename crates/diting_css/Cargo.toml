@@ -2,7 +2,7 @@
 name = "diting_css"
 version.workspace = true
 rust-version.workspace = true
-edition = "2021"
+edition.workspace = true
 description = "Diting engine: CSS parse + cascade (ComputedStyle), hand-rolled over the DOM."
 license = "Apache-2.0"
 repository = "https://github.com/yinnho/diting"
