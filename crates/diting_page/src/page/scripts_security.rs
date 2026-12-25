@@ -620,8 +620,17 @@ pub(super) async fn fetch_module_sources_wave(
                     break;
                 }
             }
-            match tokio::time::timeout(tokio::time::Duration::from_millis(50), stream.next()).await
-            {
+            let next_wakeup = match async_only_since {
+                Some(since) => (since + async_grace).min(fetch_backstop),
+                None => {
+                    if now < script_deadline {
+                        script_deadline
+                    } else {
+                        fetch_backstop
+                    }
+                }
+            };
+            match tokio::time::timeout_at(next_wakeup, stream.next()).await {
                 Ok(Some((k, url, result))) => {
                     settled[k] = true;
                     handoff_preloads[k] = None;

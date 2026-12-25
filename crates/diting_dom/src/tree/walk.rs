@@ -168,36 +168,40 @@ impl DomTree {
 
     pub fn descendants(&self, node_id: NodeId) -> Vec<NodeId> {
         let inner = self.inner.borrow();
+        let max_nodes = inner.nodes.len();
         let mut result = Vec::new();
         let mut stack = Vec::new();
 
-        let mut first = inner
-            .nodes
-            .get(node_id.index())
-            .and_then(|n| n.as_ref())
-            .and_then(|n| n.first_child);
-        let mut children_to_push = Vec::new();
-        while let Some(child_id) = first {
-            children_to_push.push(child_id);
-            if children_to_push.len() > inner.nodes.len() {
-                let _ = std::io::Write::write_fmt(
-                    &mut std::io::stderr(),
-                    format_args!(
-                        "diting: sibling-chain cap hit at node {} - cycle\n",
-                        node_id.index()
-                    ),
-                );
-                break;
-            }
-            first = inner
-                .nodes
-                .get(child_id.index())
-                .and_then(|n| n.as_ref())
-                .and_then(|n| n.next_sibling);
-        }
-        for child_id in children_to_push.into_iter().rev() {
-            stack.push(child_id);
-        }
+        let push_children_rev =
+            |parent_id: NodeId, stack: &mut Vec<NodeId>, inner: &super::DomTreeInner| {
+                let mut child = inner
+                    .nodes
+                    .get(parent_id.index())
+                    .and_then(|n| n.as_ref())
+                    .and_then(|n| n.last_child);
+                let mut count = 0usize;
+                while let Some(child_id) = child {
+                    stack.push(child_id);
+                    count += 1;
+                    if count > max_nodes {
+                        let _ = std::io::Write::write_fmt(
+                            &mut std::io::stderr(),
+                            format_args!(
+                                "diting: sibling-chain cap hit at node {} - cycle\n",
+                                parent_id.index()
+                            ),
+                        );
+                        break;
+                    }
+                    child = inner
+                        .nodes
+                        .get(child_id.index())
+                        .and_then(|n| n.as_ref())
+                        .and_then(|n| n.prev_sibling);
+                }
+            };
+
+        push_children_rev(node_id, &mut stack, &inner);
 
         while let Some(current) = stack.pop() {
             result.push(current);
@@ -206,45 +210,18 @@ impl DomTree {
             // (which the append_child / insert_before guards prevent); stop rather
             // than grow the stack and result forever and wedge the engine. On a
             // valid tree this bound is never reached, so the hot path is unchanged.
-            if result.len() > inner.nodes.len() {
+            if result.len() > max_nodes {
                 let _ = std::io::Write::write_fmt(
                     &mut std::io::stderr(),
                     format_args!(
                         "diting: descendants() cap hit at node {} ({} nodes) - tree has a cycle\n",
                         node_id.index(),
-                        inner.nodes.len()
+                        max_nodes
                     ),
                 );
                 break;
             }
-
-            let mut child = inner
-                .nodes
-                .get(current.index())
-                .and_then(|n| n.as_ref())
-                .and_then(|n| n.first_child);
-            let mut children_to_push = Vec::new();
-            while let Some(child_id) = child {
-                children_to_push.push(child_id);
-                if children_to_push.len() > inner.nodes.len() {
-                    let _ = std::io::Write::write_fmt(
-                        &mut std::io::stderr(),
-                        format_args!(
-                            "diting: sibling-chain cap hit at node {} - cycle\n",
-                            current.index()
-                        ),
-                    );
-                    break;
-                }
-                child = inner
-                    .nodes
-                    .get(child_id.index())
-                    .and_then(|n| n.as_ref())
-                    .and_then(|n| n.next_sibling);
-            }
-            for child_id in children_to_push.into_iter().rev() {
-                stack.push(child_id);
-            }
+            push_children_rev(current, &mut stack, &inner);
         }
 
         result

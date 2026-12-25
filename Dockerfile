@@ -6,7 +6,9 @@ WORKDIR /src
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends cmake clang libclang-dev pkg-config libfontconfig1-dev \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && (rustc --version | grep -Eq 'rustc 1\.(10[1-9]|1[1-9][0-9]|[2-9][0-9][0-9])\.' \
+        || (rustup toolchain install 1.101.0 --profile minimal --no-self-update && rustup default 1.101.0))
 
 COPY Cargo.toml Cargo.lock README.md ./
 COPY crates ./crates
@@ -32,6 +34,7 @@ RUN apt-get update \
 COPY --from=builder /src/target/release/diting /usr/local/bin/diting
 
 ENV DITING_NO_PLUGINS=1 \
-    DITING_STORE=0
+    DITING_STORE=0 \
+    MALLOC_ARENA_MAX=2
 
 ENTRYPOINT ["/usr/local/bin/diting", "mcp"]

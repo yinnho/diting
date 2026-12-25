@@ -315,11 +315,12 @@ webidl_cb!(pub(crate) fn cb_win_slot_doc_set(scope, args) {
     crate::dom_wrapper::set_doc_override_active(scope, !val.is_undefined());
 });
 
-webidl_cb!(fn cb_win_doc_get(scope, global, _args, mut rv) -> Option<()> {
+webidl_cb!(fn cb_win_doc_get(scope, _args, mut rv) -> Option<()> {
     if let Some(doc) = crate::dom_wrapper::cached_main_doc_fast(scope) {
         rv.set(doc.into());
         return None;
     }
+    let global = scope.get_current_context().global(scope);
     let slot = priv_get_obj(scope, global, PRIV_WIN_SLOT)?;
     let hide = priv_get(scope, global, PRIV_WIN_SLOT_HIDE)?;
     let dk =

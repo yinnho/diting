@@ -46,7 +46,7 @@
 //! cannot make.
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use diting::diting_layout::image::{encode_png_rgba, DecodedImage};
+use diting::diting_layout::image::{encode_png_rgba, encode_png_rgba_fastest, DecodedImage};
 use serde_json::{json, Value};
 
 use super::params::{invalid, kinds, number, object, optional_boolean, optional_string, Kind};
@@ -132,6 +132,7 @@ pub(super) async fn capture(
         Some(clip) => Some(clip_of(clip)?),
     };
     let beyond = optional_boolean(params, "captureBeyondViewport")? == Some(true);
+    let optimize_for_speed = optional_boolean(params, "optimizeForSpeed")? == Some(true);
     // Chrome's words, in Chrome's order — before it looks at the format.
     if clip.is_some_and(|clip| clip.width == 0.0) {
         return Err("Cannot take screenshot with 0 width.".into());
@@ -184,7 +185,7 @@ pub(super) async fn capture(
     let data = match &take {
         Take::Plain(size) => {
             let size = *size;
-            tokio::task::spawn_blocking(move || white_base64(&size))
+            tokio::task::spawn_blocking(move || white_base64(&size, optimize_for_speed))
                 .await
                 .map_err(|err| {
                     Failure::from(format!("{METHOD}: screenshot task failed: {err}"))
@@ -193,7 +194,7 @@ pub(super) async fn capture(
         Take::Viewport => {
             let mut image = raster_rgba(&engine_session, false, scale).await?;
             composite_iframes_rgba(&engine_session, &mut image, false, scale).await?;
-            tokio::task::spawn_blocking(move || encoded(image))
+            tokio::task::spawn_blocking(move || encoded(image, optimize_for_speed))
                 .await
                 .map_err(|err| {
                     Failure::from(format!("{METHOD}: screenshot task failed: {err}"))
@@ -202,7 +203,7 @@ pub(super) async fn capture(
         Take::Document => {
             let mut image = raster_rgba(&engine_session, true, scale).await?;
             composite_iframes_rgba(&engine_session, &mut image, true, scale).await?;
-            tokio::task::spawn_blocking(move || encoded(image))
+            tokio::task::spawn_blocking(move || encoded(image, optimize_for_speed))
                 .await
                 .map_err(|err| {
                     Failure::from(format!("{METHOD}: screenshot task failed: {err}"))
@@ -212,7 +213,7 @@ pub(super) async fn capture(
             let mut image = raster_rgba(&engine_session, *whole_doc, scale).await?;
             composite_iframes_rgba(&engine_session, &mut image, *whole_doc, scale).await?;
             let cut = *cut;
-            tokio::task::spawn_blocking(move || encoded(cut_out(&image, &cut)))
+            tokio::task::spawn_blocking(move || encoded(cut_out(&image, &cut), optimize_for_speed))
                 .await
                 .map_err(|err| {
                     Failure::from(format!("{METHOD}: screenshot task failed: {err}"))
@@ -619,21 +620,25 @@ pub(super) async fn capture_viewport_rgba(
     })
 }
 
-fn encoded(image: DecodedImage) -> Result<String, String> {
-    let png = encode_png_rgba(image.width, image.height, &image.rgba)
-        .map_err(|err| format!("{METHOD}: {err}"))?;
+fn encoded(image: DecodedImage, fast: bool) -> Result<String, String> {
+    let png = if fast {
+        encode_png_rgba_fastest(image.width, image.height, &image.rgba)
+    } else {
+        encode_png_rgba(image.width, image.height, &image.rgba)
+    }
+    .map_err(|err| format!("{METHOD}: {err}"))?;
     Ok(STANDARD.encode(png))
 }
 
 /// A white image of `cut`'s size.
-fn white_base64(cut: &Cut) -> Result<String, String> {
+fn white_base64(cut: &Cut, fast: bool) -> Result<String, String> {
     let byte_len = (cut.width as usize)
         .checked_mul(cut.height as usize)
         .and_then(|n| n.checked_mul(4))
         .filter(|&b| (b / 4) as u64 <= MAX_PIXELS)
         .ok_or_else(|| "Unable to capture screenshot".to_string())?;
     let rgba = vec![255; byte_len];
-    encoded(DecodedImage::new(cut.width, cut.height, rgba))
+    encoded(DecodedImage::new(cut.width, cut.height, rgba), fast)
 }
 
 /// The part of `image` under `cut`, on a white field of `cut`'s size. What

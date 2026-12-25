@@ -74,6 +74,7 @@ fn ensure_isolated_world_context<'s>(
         priv_set(cscope, iso_proxy, PRIV_CDP_ISO_WORLD, iso_flag.into());
         // Link top global so `v8_util::ops_obj` resolves `_OPS` even when
         // entered directly with `current_context == iso_ctx`.
+        crate::dom_wrapper::mark_child_iframes_present(cscope);
         priv_set(
             cscope,
             iso_proxy,

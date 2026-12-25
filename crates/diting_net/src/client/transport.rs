@@ -209,7 +209,8 @@ impl HttpClient {
     }
 
     async fn resolve_fresh_or_pooled_direct(&self, profile: WireProfile) -> Arc<Client> {
-        if !self.fresh_pool {
+        let use_shared = !self.fresh_pool && (profile.is_emulated() || shared_plain_pool_enabled());
+        if use_shared {
             return self.resolve_direct_wire_client(profile);
         }
         self.fresh_direct_client
@@ -224,7 +225,8 @@ impl HttpClient {
         profile: WireProfile,
         is_auto: bool,
     ) -> Arc<Client> {
-        if !self.fresh_pool {
+        let use_shared = !self.fresh_pool && (profile.is_emulated() || shared_plain_pool_enabled());
+        if use_shared {
             return self.resolve_proxied_wire_client(proxy_url, profile);
         }
         let slot = if is_auto {

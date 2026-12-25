@@ -28,7 +28,7 @@
 
 pub use diting_imgcodec::{
     decode_data_url_dimensions, decode_image_dimensions, encode_jpeg_rgb, encode_png_rgba,
-    MAX_DECODED_PIXELS,
+    encode_png_rgba_fastest, MAX_DECODED_PIXELS,
 };
 use diting_imgcodec::{dims_within_budget, MAX_JPEG_SIDE};
 

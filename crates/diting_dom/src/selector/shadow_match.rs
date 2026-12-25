@@ -1,7 +1,7 @@
 //! Shadow-tree scoped rule matching (`:host`, `:host(...)`, `:host-context(...)`,
 //! `::slotted(...)`, and tree-scoped shadow descendants), W3C CSS Scoping L1 §3.1.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use diting_selectors::matching::{
     MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags,
@@ -119,6 +119,7 @@ impl DomTree {
                         n,
                         name.local.as_str(),
                         index.quirks,
+                        false,
                         &mut candidates,
                     );
                     Some(n.parent)
@@ -184,11 +185,12 @@ impl DomTree {
                 continue;
             }
             let mut slotted_els: Vec<NodeId> = Vec::new();
+            let mut slotted_seen: HashSet<NodeId> = HashSet::new();
             for slot_id in self.slots_in_shadow_root(sr) {
                 if let Some(assigned) = self.assigned_nodes(slot_id) {
                     for n in assigned {
                         if self.with_node(n, |nd| nd.is_element()).unwrap_or(false)
-                            && !slotted_els.contains(&n)
+                            && slotted_seen.insert(n)
                         {
                             slotted_els.push(n);
                         }
@@ -225,7 +227,8 @@ impl DomTree {
                 .values_mut()
                 .flat_map(|rule_slots| rule_slots.iter_mut()),
         ) {
-            rule_hits.sort_unstable_by_key(|&(i, _)| i);
+            rule_hits.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+            rule_hits.dedup_by_key(|(i, _)| *i);
         }
         RuleMatchSets {
             hits,
@@ -273,14 +276,9 @@ fn probe_shadow_rules(
     }
 }
 
+#[inline]
 fn record_hit(vec: &mut Vec<(usize, u32)>, idx: usize, spec: u32) {
-    if let Some((_, existing)) = vec.iter_mut().find(|(i, _)| *i == idx) {
-        if spec > *existing {
-            *existing = spec;
-        }
-    } else {
-        vec.push((idx, spec));
-    }
+    vec.push((idx, spec));
 }
 
 fn matched_shadow_specificity(

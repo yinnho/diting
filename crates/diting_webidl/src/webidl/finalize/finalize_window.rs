@@ -108,13 +108,20 @@ pub(crate) fn read_patch_slot<'s>(
         return Some(v8::Local::new(scope, idx_val));
     }
     let idx = idx_val.uint32_value(scope)?;
+    let has_child = crate::dom_wrapper::has_child_iframes(scope);
+    if !has_child {
+        if let Some(hit) = crate::dom_wrapper::cached_patch_slot(scope, idx as usize) {
+            return Some(hit);
+        }
+    }
     let global = scope.get_current_context().global(scope);
     // Child iframe realms allocate their own `PRIV_PATCH_SLOTS` starting at 0;
     // never share the top-frame flat `RealmState.dom_wrappers.patch_slots` cache
     // across child iframes or their slot 0 entries corrupt each other.
-    let is_child_realm =
-        crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global).is_some();
-    if !is_child_realm {
+    let is_child_realm = has_child
+        && crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+            .is_some();
+    if has_child && !is_child_realm {
         if let Some(hit) = crate::dom_wrapper::cached_patch_slot(scope, idx as usize) {
             return Some(hit);
         }

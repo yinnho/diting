@@ -27,6 +27,19 @@ pub fn dims_within_budget(w: u64, h: u64) -> bool {
 /// Encode an 8-bit straight-alpha RGBA frame as PNG — single shared encoder for
 /// screenshots, authoring page pumps, session frames, and HTML `<canvas>`.
 pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    encode_png_rgba_with_compression(width, height, rgba, diting_png::Compression::Fast)
+}
+
+pub fn encode_png_rgba_fastest(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    encode_png_rgba_with_compression(width, height, rgba, diting_png::Compression::Fastest)
+}
+
+fn encode_png_rgba_with_compression(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    compression: diting_png::Compression,
+) -> Result<Vec<u8>, String> {
     let expected = (width as usize)
         .checked_mul(height as usize)
         .and_then(|px| px.checked_mul(4))
@@ -49,6 +62,7 @@ pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, 
         let mut encoder = diting_png::Encoder::new(std::io::Cursor::new(&mut out), width, height);
         encoder.set_color(diting_png::ColorType::Rgba);
         encoder.set_depth(diting_png::BitDepth::Eight);
+        encoder.set_compression(compression);
         let mut writer = encoder
             .write_header()
             .map_err(|e| format!("png encode header: {e}"))?;

@@ -782,6 +782,7 @@ pub(crate) fn finalize_cdp_ns(scope: &mut v8::PinScope<'_, '_>, global: Local<'_
         "isoCleanProtos",
         b"diting#g:cdpIsoCleanProtos",
     );
+    cdp_ns_set_priv_accessor(scope, global, "getIsoProto", b"diting#g:cdpGetIsoProto");
     cdp_ns_set_write_once_priv_accessor(scope, global, "domInit", b"diting#g:cdpDomInit");
     for (name, len, cb) in [
         (

@@ -112,6 +112,7 @@ fn collect_selector_bucket_keys<'a>(
             RuleKey::Class(s) => BucketKey::Class(s),
             RuleKey::Attr(s) => BucketKey::Attr(s),
             RuleKey::Tag(s) => BucketKey::Tag(s),
+            RuleKey::Root => BucketKey::Root,
         });
         return true;
     }
@@ -659,10 +660,13 @@ impl DomTree {
         let mut need_sort = false;
         let raw_parent = self.with_node(nid, |n| {
             let name = n.as_element()?;
-            need_sort =
-                index
-                    .buckets
-                    .probe_element(n, name.local.as_str(), index.quirks, &mut candidates);
+            need_sort = index.buckets.probe_element(
+                n,
+                name.local.as_str(),
+                index.quirks,
+                false,
+                &mut candidates,
+            );
             Some(n.parent)
         });
         let Some(Some(raw_parent)) = raw_parent else {

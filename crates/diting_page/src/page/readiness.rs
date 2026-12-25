@@ -152,6 +152,20 @@ pub(crate) fn decide_readiness(signals: ReadinessSignals, elapsed: Duration) -> 
     {
         return ReadinessDecision::Ready;
     }
+    // Completely quiescent short page (no pending modules, no in-flight network,
+    // no timers/soon_work, no delayed oneshots, no empty router/main outlets,
+    // and steady across >= 2 slices with zero output growth): exit promptly
+    // instead of burning the 6,000ms EMPTY_TEXT_GRACE_MS budget.
+    if !signals.in_flight_network
+        && !signals.soon_work
+        && !signals.delayed_oneshot
+        && !signals.unfilled()
+        && !signals.non_success_status
+        && !signals.output_grew
+        && signals.steady_unchanged_slices >= 2
+    {
+        return ReadinessDecision::Ready;
+    }
     if signals.router_outlet_empty {
         ReadinessDecision::Wait("router_outlet_empty")
     } else if signals.soon_work || signals.delayed_oneshot {
@@ -615,7 +629,17 @@ impl Page {
                         text_bytes = signals.text_bytes,
                         "page readiness: waiting for rendered output"
                     );
-                    self.pump_event_loop_slice(rem_ms.min(250)).await;
+                    let quiet_grace_ms = if !signals.pending_module
+                        && !signals.in_flight_network
+                        && !signals.soon_work
+                        && !signals.delayed_oneshot
+                    {
+                        15
+                    } else {
+                        40
+                    };
+                    self.pump_event_loop_slice_with_grace(rem_ms.min(250), quiet_grace_ms)
+                        .await;
                 }
             }
         }

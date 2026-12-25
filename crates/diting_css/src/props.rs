@@ -146,8 +146,13 @@ fn build_cached(syntax: &str, inherits: bool, initial: Option<&str>) -> Option<R
 fn insert(name: &str, p: RegProp) {
     ACTIVE.with(|r| {
         let mut r = r.borrow_mut();
+        let inherits = p.inherits;
         r.map.insert(name.to_string(), p);
-        rebuild(&mut r);
+        if inherits {
+            r.non_inherit.retain(|n| n != name);
+        } else if !r.non_inherit.iter().any(|n| n == name) {
+            r.non_inherit.push(name.to_string());
+        }
     });
 }
 

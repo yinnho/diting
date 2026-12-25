@@ -56,7 +56,7 @@ pub(crate) fn harvest_static_positions(
     // mutation, so the main layout below starts from a clean cache.
     let mut static_pos: HashMap<NodeId, (f32, f32)> = HashMap::new();
     {
-        let needs_static: Vec<(diting_taffy::tree::NodeId, NodeId)> = node_map
+        let raw_candidates: Vec<(diting_taffy::tree::NodeId, NodeId)> = node_map
             .iter()
             .filter(|(_, dom_id)| {
                 styles.get(*dom_id).is_some_and(|s| {
@@ -69,185 +69,197 @@ pub(crate) fn harvest_static_positions(
             })
             .map(|(t, d)| (*t, *d))
             .collect();
-        if !needs_static.is_empty() {
-            let laid_out = taffy_tree
-                .compute_layout_with_block_measure(
-                    icb_node,
-                    available,
-                    |inputs, id, ctx, style, block| {
-                        float_lines::measure_node(fonts, inputs, id, ctx, style, block)
-                    },
-                )
-                .is_ok();
-            if laid_out {
-                let mut now: HashMap<diting_taffy::tree::NodeId, Rect> = HashMap::new();
-                abs_rects::collect(
-                    taffy_tree,
-                    styles,
-                    node_map,
-                    icb_node,
-                    (0.0, 0.0),
-                    (0.0, 0.0),
-                    &mut now,
-                );
-                let dom_of: HashMap<NodeId, diting_taffy::tree::NodeId> =
-                    node_map.iter().map(|(k, v)| (*v, *k)).collect();
-                let find_cb_tnid = |dom_id: NodeId| -> diting_taffy::tree::NodeId {
-                    let fixed = styles
-                        .get(&dom_id)
-                        .is_some_and(|s| s.position == Some(PositionMode::Fixed));
-                    let mut cur = tree.with_node(dom_id, |n| n.parent).flatten();
-                    while let Some(nid) = cur {
-                        let ancestor = styles.get(&nid);
-                        let transformed =
-                            ancestor.is_some_and(|s| s.creates_fixed_containing_block());
-                        if transformed
-                            || (!fixed
-                                && ancestor.is_some_and(|s| {
-                                    matches!(
-                                        s.position,
-                                        Some(PositionMode::Relative)
-                                            | Some(PositionMode::Absolute)
-                                            | Some(PositionMode::Fixed)
-                                    )
-                                }))
-                        {
-                            break;
-                        }
-                        cur = tree.with_node(nid, |n| n.parent).flatten();
+        if !raw_candidates.is_empty() {
+            let dom_of: HashMap<NodeId, diting_taffy::tree::NodeId> =
+                node_map.iter().map(|(k, v)| (*v, *k)).collect();
+            let find_cb_tnid = |dom_id: NodeId| -> diting_taffy::tree::NodeId {
+                let fixed = styles
+                    .get(&dom_id)
+                    .is_some_and(|s| s.position == Some(PositionMode::Fixed));
+                let mut cur = tree.with_node(dom_id, |n| n.parent).flatten();
+                while let Some(nid) = cur {
+                    let ancestor = styles.get(&nid);
+                    let transformed = ancestor.is_some_and(|s| s.creates_fixed_containing_block());
+                    if transformed
+                        || (!fixed
+                            && ancestor.is_some_and(|s| {
+                                matches!(
+                                    s.position,
+                                    Some(PositionMode::Relative)
+                                        | Some(PositionMode::Absolute)
+                                        | Some(PositionMode::Fixed)
+                                )
+                            }))
+                    {
+                        break;
                     }
-                    cur.and_then(|d| dom_of.get(&d).copied())
-                        .unwrap_or(icb_node)
-                };
-                for (tnid, dom_id) in &needs_static {
-                    let cb_tnid = find_cb_tnid(*dom_id);
-                    let current_parent = taffy_tree.parent(*tnid);
+                    cur = tree.with_node(nid, |n| n.parent).flatten();
+                }
+                cur.and_then(|d| dom_of.get(&d).copied())
+                    .unwrap_or(icb_node)
+            };
+            // Filter BEFORE running an extra full-tree Taffy solve: only nodes
+            // reparented to a different containing block (or flex/grid children
+            // needing self-alignment fixup) require a harvested static position.
+            let needs_static: Vec<(
+                diting_taffy::tree::NodeId,
+                NodeId,
+                diting_taffy::tree::NodeId,
+            )> = raw_candidates
+                .into_iter()
+                .filter_map(|(tnid, dom_id)| {
+                    let cb_tnid = find_cb_tnid(dom_id);
+                    let current_parent = taffy_tree.parent(tnid);
                     let parent_is_flex_or_grid = tree
-                        .with_node(*dom_id, |n| n.parent)
+                        .with_node(dom_id, |n| n.parent)
                         .flatten()
                         .and_then(|pd| styles.get(&pd))
                         .is_some_and(|p| {
                             matches!(p.display, Some(CssDisplay::Flex) | Some(CssDisplay::Grid))
                         });
-                    // Only nodes that will actually be reparented to a different
-                    // containing block (or flex/grid children needing self-alignment
-                    // fixup) require a harvested static position; nodes staying
-                    // under their existing CB let Taffy compute their exact
-                    // post-reparent flow offset natively.
                     if current_parent == Some(cb_tnid) && !parent_is_flex_or_grid {
-                        continue;
+                        None
+                    } else {
+                        Some((tnid, dom_id, cb_tnid))
                     }
-                    if let Some(r) = now.get(tnid) {
+                })
+                .collect();
+            if !needs_static.is_empty() {
+                let laid_out = taffy_tree
+                    .compute_layout_with_block_measure(
+                        icb_node,
+                        available,
+                        |inputs, id, ctx, style, block| {
+                            float_lines::measure_node(fonts, inputs, id, ctx, style, block)
+                        },
+                    )
+                    .is_ok();
+                if laid_out {
+                    let mut now: HashMap<diting_taffy::tree::NodeId, Rect> = HashMap::new();
+                    abs_rects::collect(
+                        taffy_tree,
+                        styles,
+                        node_map,
+                        icb_node,
+                        (0.0, 0.0),
+                        (0.0, 0.0),
+                        &mut now,
+                    );
+                    for &(tnid, dom_id, cb_tnid) in &needs_static {
+                        if let Some(r) = now.get(&tnid) {
+                            let cb_orig = if cb_tnid == icb_node {
+                                (0.0, 0.0)
+                            } else {
+                                now.get(&cb_tnid).map_or((0.0, 0.0), |cr| (cr.x, cr.y))
+                            };
+                            static_pos.insert(dom_id, (r.x - cb_orig.0, r.y - cb_orig.1));
+                        }
+                    }
+
+                    // #188-2 (blitz#977): the SELF-alignment of the out-of-flow
+                    // box. This taffy rev (pre-OofItemStyle, taffy#1206) places
+                    // an absolute child of a flex container using the
+                    // container's align-items only — the child's own align-self
+                    // is never consulted — and a grid container doesn't place
+                    // its abspos children at all (everything lands at 0,0).
+                    // CSS resolves an out-of-flow child's static position as
+                    // "the sole item of its flow parent" (css-flexbox §4.1;
+                    // css-grid §9.2: a grid area spanning the container's
+                    // content edges), so the child's own self-alignment resolves
+                    // against the parent's content box. Recompute each axis
+                    // whose insets are both auto; the harvested position stands
+                    // everywhere else.
+                    for &(tnid, dom_id, cb_tnid) in &needs_static {
+                        let (Some(style), Some(parent_dom), Some(entry)) = (
+                            styles.get(&dom_id),
+                            tree.with_node(dom_id, |n| n.parent).flatten(),
+                            static_pos.get_mut(&dom_id),
+                        ) else {
+                            continue;
+                        };
+                        let parent = styles.get(&parent_dom);
+                        let is_flex =
+                            matches!(parent.and_then(|p| p.display), Some(CssDisplay::Flex));
+                        let is_grid =
+                            matches!(parent.and_then(|p| p.display), Some(CssDisplay::Grid));
+                        if !is_flex && !is_grid {
+                            continue;
+                        }
+                        let Some(&parent_tnid) = dom_of.get(&parent_dom) else {
+                            continue;
+                        };
+                        let (Some(prect), Some(crect), Ok(playout), Ok(clayout)) = (
+                            now.get(&parent_tnid),
+                            now.get(&tnid),
+                            taffy_tree.layout(parent_tnid),
+                            taffy_tree.layout(tnid),
+                        ) else {
+                            continue;
+                        };
                         let cb_orig = if cb_tnid == icb_node {
                             (0.0, 0.0)
                         } else {
                             now.get(&cb_tnid).map_or((0.0, 0.0), |cr| (cr.x, cr.y))
                         };
-                        static_pos.insert(*dom_id, (r.x - cb_orig.0, r.y - cb_orig.1));
-                    }
-                }
+                        // The parent's content box relative to this node's containing block.
+                        let (pb, pp) = (playout.border, playout.padding);
+                        let ox = prect.x - cb_orig.0 + pb.left + pp.left;
+                        let oy = prect.y - cb_orig.1 + pb.top + pp.top;
+                        let cw =
+                            (playout.size.width - pb.left - pb.right - pp.left - pp.right).max(0.0);
+                        let ch = (playout.size.height - pb.top - pb.bottom - pp.top - pp.bottom)
+                            .max(0.0);
+                        let m = clayout.margin;
+                        let x_auto = style.left.is_none() && style.right.is_none();
+                        let y_auto = style.top.is_none() && style.bottom.is_none();
 
-                // #188-2 (blitz#977): the SELF-alignment of the out-of-flow
-                // box. This taffy rev (pre-OofItemStyle, taffy#1206) places
-                // an absolute child of a flex container using the
-                // container's align-items only — the child's own align-self
-                // is never consulted — and a grid container doesn't place
-                // its abspos children at all (everything lands at 0,0).
-                // CSS resolves an out-of-flow child's static position as
-                // "the sole item of its flow parent" (css-flexbox §4.1;
-                // css-grid §9.2: a grid area spanning the container's
-                // content edges), so the child's own self-alignment resolves
-                // against the parent's content box. Recompute each axis
-                // whose insets are both auto; the harvested position stands
-                // everywhere else.
-                for (tnid, dom_id) in &needs_static {
-                    let (Some(style), Some(parent_dom), Some(entry)) = (
-                        styles.get(dom_id),
-                        tree.with_node(*dom_id, |n| n.parent).flatten(),
-                        static_pos.get_mut(dom_id),
-                    ) else {
-                        continue;
-                    };
-                    let parent = styles.get(&parent_dom);
-                    let is_flex = matches!(parent.and_then(|p| p.display), Some(CssDisplay::Flex));
-                    let is_grid = matches!(parent.and_then(|p| p.display), Some(CssDisplay::Grid));
-                    if !is_flex && !is_grid {
-                        continue;
-                    }
-                    let Some(&parent_tnid) = dom_of.get(&parent_dom) else {
-                        continue;
-                    };
-                    let (Some(prect), Some(crect), Ok(playout), Ok(clayout)) = (
-                        now.get(&parent_tnid),
-                        now.get(tnid),
-                        taffy_tree.layout(parent_tnid),
-                        taffy_tree.layout(*tnid),
-                    ) else {
-                        continue;
-                    };
-                    let cb_tnid = find_cb_tnid(*dom_id);
-                    let cb_orig = if cb_tnid == icb_node {
-                        (0.0, 0.0)
-                    } else {
-                        now.get(&cb_tnid).map_or((0.0, 0.0), |cr| (cr.x, cr.y))
-                    };
-                    // The parent's content box relative to this node's containing block.
-                    let (pb, pp) = (playout.border, playout.padding);
-                    let ox = prect.x - cb_orig.0 + pb.left + pp.left;
-                    let oy = prect.y - cb_orig.1 + pb.top + pp.top;
-                    let cw =
-                        (playout.size.width - pb.left - pb.right - pp.left - pp.right).max(0.0);
-                    let ch =
-                        (playout.size.height - pb.top - pb.bottom - pp.top - pp.bottom).max(0.0);
-                    let m = clayout.margin;
-                    let x_auto = style.left.is_none() && style.right.is_none();
-                    let y_auto = style.top.is_none() && style.bottom.is_none();
-
-                    if is_grid {
-                        // Grid: the static-position area is the container's
-                        // whole content box (css-grid §9.2); each axis
-                        // resolves the child's self-alignment first, falling
-                        // back to the container's items-level default
-                        // (justify-items inline, align-items block; stretch
-                        // ≈ start under §10.3.7).
-                        if x_auto {
-                            let mode = style
-                                .justify_self
-                                .or(parent.and_then(|p| p.justify_items))
-                                .unwrap_or(JustifyMode::FlexStart);
-                            let free = cw - m.left - m.right - crect.width;
-                            entry.0 = ox + m.left + mode.static_offset(free);
-                        }
-                        if y_auto {
-                            let mode = style
-                                .align_self
-                                .or(parent.and_then(|p| p.align_items))
-                                .unwrap_or(AlignMode::Stretch);
-                            let free = ch - m.top - m.bottom - crect.height;
-                            entry.1 = oy + m.top + mode.static_offset(free);
-                        }
-                    } else {
-                        // Flex: justify-self does not apply to flex items
-                        // (css-flexbox §4) — the main axis keeps taffy's
-                        // placement, which already carries the container's
-                        // justify-content. Only the cross axis re-resolves,
-                        // and only when the child states its own align-self
-                        // (unset defers to the container's align-items,
-                        // already honored by the harvest above).
-                        let column = matches!(
-                            parent.and_then(|p| p.flex_direction),
-                            Some(CssFlexDirection::Column) | Some(CssFlexDirection::ColumnReverse)
-                        );
-                        if column && x_auto {
-                            if let Some(mode) = style.align_self {
+                        if is_grid {
+                            // Grid: the static-position area is the container's
+                            // whole content box (css-grid §9.2); each axis
+                            // resolves the child's self-alignment first, falling
+                            // back to the container's items-level default
+                            // (justify-items inline, align-items block; stretch
+                            // ≈ start under §10.3.7).
+                            if x_auto {
+                                let mode = style
+                                    .justify_self
+                                    .or(parent.and_then(|p| p.justify_items))
+                                    .unwrap_or(JustifyMode::FlexStart);
                                 let free = cw - m.left - m.right - crect.width;
                                 entry.0 = ox + m.left + mode.static_offset(free);
                             }
-                        }
-                        if !column && y_auto {
-                            if let Some(mode) = style.align_self {
+                            if y_auto {
+                                let mode = style
+                                    .align_self
+                                    .or(parent.and_then(|p| p.align_items))
+                                    .unwrap_or(AlignMode::Stretch);
                                 let free = ch - m.top - m.bottom - crect.height;
                                 entry.1 = oy + m.top + mode.static_offset(free);
+                            }
+                        } else {
+                            // Flex: justify-self does not apply to flex items
+                            // (css-flexbox §4) — the main axis keeps taffy's
+                            // placement, which already carries the container's
+                            // justify-content. Only the cross axis re-resolves,
+                            // and only when the child states its own align-self
+                            // (unset defers to the container's align-items,
+                            // already honored by the harvest above).
+                            let column = matches!(
+                                parent.and_then(|p| p.flex_direction),
+                                Some(CssFlexDirection::Column)
+                                    | Some(CssFlexDirection::ColumnReverse)
+                            );
+                            if column && x_auto {
+                                if let Some(mode) = style.align_self {
+                                    let free = cw - m.left - m.right - crect.width;
+                                    entry.0 = ox + m.left + mode.static_offset(free);
+                                }
+                            }
+                            if !column && y_auto {
+                                if let Some(mode) = style.align_self {
+                                    let free = ch - m.top - m.bottom - crect.height;
+                                    entry.1 = oy + m.top + mode.static_offset(free);
+                                }
                             }
                         }
                     }

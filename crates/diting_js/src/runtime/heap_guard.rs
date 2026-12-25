@@ -241,7 +241,7 @@ fn uninstall_heap_limit_guard(runtime: &mut Vm, restore_limit: usize) {
 /// `low_memory_notification()`. Lowered from 48 MiB so moderate SPA settles
 /// (20–40 MiB heaps) compact immediately instead of staying un-compacted
 /// indefinitely (#307).
-const TRIM_HEAP_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
+const TRIM_HEAP_THRESHOLD_BYTES: usize = 64 * 1024 * 1024;
 
 /// Safe-point heap-limit recovery shared between [`JsRuntime`] and Dedicated
 /// Web Workers. Returns `true` when either pressure or termination was handled.
@@ -430,7 +430,7 @@ mod tests {
 
     #[test]
     fn trim_heap_threshold_and_sync_external_memory_track_js_state() {
-        assert_eq!(TRIM_HEAP_THRESHOLD_BYTES, 16 * 1024 * 1024);
+        assert_eq!(TRIM_HEAP_THRESHOLD_BYTES, 64 * 1024 * 1024);
 
         let mut rt = JsRuntime::new();
         let base = rt.adjust_external_memory(0);

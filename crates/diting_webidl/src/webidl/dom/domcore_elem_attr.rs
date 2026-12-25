@@ -71,13 +71,16 @@ pub(crate) fn sync_raw_attr_surrogate(
                     m
                 }
             };
+        crate::dom_wrapper::mark_surrogate_attrs_present(scope);
         let k = v8_str(scope, attr_lower);
         let _ = map.set(scope, k.into(), val_s.into());
-    } else if let Some(map) =
-        crate::webidl::core::v8_util::priv_get_obj(scope, el, PRIV_RAW_SURROGATE_ATTRS)
-    {
-        let k = v8_str(scope, attr_lower);
-        let _ = map.delete(scope, k.into());
+    } else if crate::dom_wrapper::has_surrogate_attrs(scope) {
+        if let Some(map) =
+            crate::webidl::core::v8_util::priv_get_obj(scope, el, PRIV_RAW_SURROGATE_ATTRS)
+        {
+            let k = v8_str(scope, attr_lower);
+            let _ = map.delete(scope, k.into());
+        }
     }
 }
 
@@ -86,6 +89,9 @@ pub(crate) fn clear_raw_attr_surrogate(
     el: Local<'_, v8::Object>,
     attr_lower: &str,
 ) {
+    if !crate::dom_wrapper::has_surrogate_attrs(scope) {
+        return;
+    }
     if let Some(map) =
         crate::webidl::core::v8_util::priv_get_obj(scope, el, PRIV_RAW_SURROGATE_ATTRS)
     {
@@ -99,6 +105,9 @@ pub(crate) fn get_raw_attr_surrogate<'s>(
     el: Local<'_, v8::Object>,
     attr_lower: &str,
 ) -> Option<Local<'s, v8::Value>> {
+    if !crate::dom_wrapper::has_surrogate_attrs(scope) {
+        return None;
+    }
     let map = crate::webidl::core::v8_util::priv_get_obj(scope, el, PRIV_RAW_SURROGATE_ATTRS)?;
     let k = v8_str(scope, attr_lower);
     map.get(scope, k.into()).filter(|v| v.is_string())
@@ -176,13 +185,15 @@ fn get_element_attr_impl<'s>(
     let Some(val_s) = val_opt else {
         return Some(v8::null(scope).into());
     };
-    let attr_key = if is_html_brand {
-        Cow::Owned(n_rust.to_ascii_lowercase())
-    } else {
-        Cow::Borrowed(n_rust.as_ref())
-    };
-    if let Some(raw_v) = get_raw_attr_surrogate(scope, this, &attr_key) {
-        return Some(raw_v);
+    if crate::dom_wrapper::has_surrogate_attrs(scope) {
+        let attr_key = if is_html_brand && n_rust.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(n_rust.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(n_rust.as_ref())
+        };
+        if let Some(raw_v) = get_raw_attr_surrogate(scope, this, &attr_key) {
+            return Some(raw_v);
+        }
     }
     let res: Local<v8::Value> = v8_text_str(scope, &val_s).into();
     // Preserve [[CryptographicNonce]] slot if not yet seeded; actual DOM attribute

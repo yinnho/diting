@@ -118,14 +118,17 @@ fn parse_pseudo_vp_and_mode(arg2: &str) -> (u8, &str, Option<&str>, bool) {
 
 #[cfg(feature = "screenshot")]
 fn is_iframe_subtree(dom: &DomTree, nid: NodeId, vp_override: Option<&str>) -> (NodeId, bool) {
+    if vp_override.is_none() {
+        return (nid, false);
+    }
     let mut tree_root = nid;
-    while let Some(p) = dom.get_node(tree_root).and_then(|n| n.parent) {
+    while let Some(p) = dom.with_node(tree_root, |n| n.parent).flatten() {
         tree_root = p;
     }
     // Shadow-DOM nodes stop at their ShadowRoot (`parent == None`) even though
     // `dom.is_connected(nid)` is true — only treat orphan iframe subtrees (which
     // also pass `|vp=w,h` from `computed_style_d1q.rs`) as iframe nodes.
-    let is_iframe = vp_override.is_some() && !dom.is_connected(nid) && tree_root != dom.document();
+    let is_iframe = !dom.is_connected(nid) && tree_root != dom.document();
     (tree_root, is_iframe)
 }
 

@@ -37,7 +37,7 @@ use super::{
 /// V8 heap threshold (16 MiB) above which disposing a context on a shared
 /// isolate triggers a full `low_memory_notification()` immediately rather than
 /// waiting for the periodic every-4-disposals cadence.
-const SHARED_DISPOSE_LOW_MEM_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
+const SHARED_DISPOSE_LOW_MEM_THRESHOLD_BYTES: usize = 64 * 1024 * 1024;
 
 /// Periodic full-GC cadence on a shared isolate when contexts are disposed
 /// while sibling contexts remain alive.

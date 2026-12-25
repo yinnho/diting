@@ -397,32 +397,40 @@ impl Page {
             }
         }
 
-        let has_custom_referrer_or_base = response
+        let header_ref_policy = response
             .header("referrer-policy")
-            .and_then(diting_js::ops::last_valid_referrer_token)
-            .is_some()
-            || sheet_base != response.url
-            || dom
-                .query_selector_all("meta[name]")
-                .unwrap_or_default()
-                .into_iter()
-                .any(|nid| {
-                    dom.get_node(nid).is_some_and(|n| {
-                        n.get_attribute("name")
-                            .is_some_and(|v| v.eq_ignore_ascii_case("referrer"))
-                    })
-                })
+            .and_then(diting_js::ops::last_valid_referrer_token);
+        let mut meta_ref_policy: Option<String> = None;
+        for nid in dom.query_selector_all("meta[name]").unwrap_or_default() {
+            let meta_tok = dom.with_node(nid, |n| {
+                if n.get_attribute("name")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("referrer"))
+                {
+                    n.get_attribute("content")
+                        .and_then(diting_js::ops::last_valid_referrer_token)
+                } else {
+                    None
+                }
+            });
+            if let Some(Some(tok)) = meta_tok {
+                meta_ref_policy = Some(tok);
+                break;
+            }
+        }
+        let doc_referrer_policy = header_ref_policy.or(meta_ref_policy).unwrap_or_default();
+        let has_custom_per_el_referrer_or_base = sheet_base != response.url
             || dom
                 .query_selector_all("script[referrerpolicy],link[referrerpolicy]")
                 .unwrap_or_default()
                 .into_iter()
                 .any(|nid| {
-                    dom.get_node(nid).is_some_and(|n| {
+                    dom.with_node(nid, |n| {
                         n.get_attribute("referrerpolicy")
                             .is_some_and(|v| !v.trim().is_empty())
                     })
+                    .unwrap_or(false)
                 });
-        let preload_script_urls = if has_custom_referrer_or_base {
+        let preload_script_urls = if has_custom_per_el_referrer_or_base {
             Vec::new()
         } else {
             super::preload::collect_preload_script_urls(
@@ -445,8 +453,8 @@ impl Page {
                     .as_millis() as u64;
                 (rem_ms / 2).clamp(1_000, 4_000)
             });
-        const SUBRESOURCE_FETCH_CONCURRENCY: usize = 12;
-        const MAX_CSS_PRECLAIM: usize = 8;
+        const SUBRESOURCE_FETCH_CONCURRENCY: usize = 16;
+        const MAX_CSS_PRECLAIM: usize = 6;
         let subresource_sem =
             std::sync::Arc::new(tokio::sync::Semaphore::new(SUBRESOURCE_FETCH_CONCURRENCY));
         let is_quirks_doc = dom.is_quirks();
@@ -706,18 +714,10 @@ impl Page {
             .any(|(_, rt)| *rt == diting_net::ResourceType::ModuleScript);
         let module_graph = if has_module_preloads && transport.callbacks.intercept_tx().is_none() {
             let import_map = super::preload::extract_document_import_map(dom, Some(&sheet_base));
-            let doc_csp = if self.bypass_csp {
-                std::sync::Arc::new(diting_js::security::CspPolicyList::default())
-            } else {
-                std::sync::Arc::new(super::scripts_security::extract_document_csp(
-                    &response.headers,
-                    dom,
-                ))
-            };
             Some(super::preload::PreloadedModuleGraph::new(
                 Some(response.url.clone()),
                 import_map,
-                doc_csp,
+                std::sync::Arc::new(doc_csp.clone()),
                 self.blocked_urls.clone(),
                 transport.clone(),
                 30_000,
@@ -730,7 +730,8 @@ impl Page {
         self.preloaded_scripts = super::preload::spawn_script_prefetches(
             preload_script_urls,
             transport,
-            doc_referrer,
+            Some(response.url.clone()),
+            doc_referrer_policy,
             30_000,
             subresource_sem,
             module_graph.as_ref(),

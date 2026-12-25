@@ -92,13 +92,14 @@ impl DomTree {
         }
         let has_match_cache = inner.match_cache.is_some();
         let track_style_attr = name.eq_ignore_ascii_case("style");
+        let is_id_attr = name == "id";
         let (old, parent, was_style_attr, now_style_attr, is_ss_elem) = {
             let Some(Some(node)) = inner.nodes.get_mut(id.index()) else {
                 return (None, false);
             };
             let was_sa = track_style_attr && super::style_epoch::node_has_inline_style(node);
             let ss_el = super::style_epoch::is_stylesheet_element(node);
-            let old = if need_old || has_match_cache {
+            let old = if need_old || has_match_cache || is_id_attr {
                 node.get_attribute(name).map(str::to_string)
             } else {
                 None
@@ -108,6 +109,9 @@ impl DomTree {
             let now_sa = track_style_attr && super::style_epoch::node_has_inline_style(node);
             (old, parent, was_sa, now_sa, ss_el)
         };
+        if is_id_attr {
+            super::id_index::update_id_index_inner(&mut inner, id, old.as_deref(), Some(value));
+        }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
         if has_match_cache {
             inner

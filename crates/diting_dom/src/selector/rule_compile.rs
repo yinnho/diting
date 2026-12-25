@@ -27,7 +27,10 @@ pub(super) struct CompiledRule {
 impl CompiledRule {
     /// Visit each parsed selector list in this rule (`plain`, then `::before`,
     /// then `::after`) in canonical compilation order.
-    pub(super) fn for_each_selector_list(&self, mut f: impl FnMut(&SelectorList<DitingSelector>)) {
+    pub(super) fn for_each_selector_list<'a>(
+        &'a self,
+        mut f: impl FnMut(&'a SelectorList<DitingSelector>),
+    ) {
         if let Some(list) = self.plain.as_ref() {
             f(list);
         }
@@ -41,12 +44,22 @@ impl CompiledRule {
         }
     }
 
-    /// Visit each sub-selector's rightmost-compound bucketing key without
-    /// storing a persistent `Vec<Option<RuleKey>>` on every rule.
-    pub(super) fn for_each_rightmost_key(&self, mut f: impl FnMut(Option<RuleKey<'_>>)) {
+    /// Visit each sub-selector's rightmost-compound bucketing key(s), unpacking
+    /// `:root`, `:is(...)`, and `:where(...)` so modern utility stylesheets
+    /// (Tailwind v4 / Bootstrap / Material) bucket cleanly instead of falling
+    /// into the O(N·M) `unkeyed` scan.
+    pub(super) fn for_each_rightmost_key<'a>(&'a self, mut f: impl FnMut(Option<RuleKey<'a>>)) {
+        let mut scratch: Vec<RuleKey<'a>> = Vec::new();
         self.for_each_selector_list(|list| {
             for sel in list.slice() {
-                f(rightmost_key(sel));
+                scratch.clear();
+                if collect_rightmost_keys(sel, &mut scratch, 0) {
+                    for k in scratch.drain(..) {
+                        f(Some(k));
+                    }
+                } else {
+                    f(None);
+                }
             }
         });
     }
@@ -91,6 +104,7 @@ pub(super) enum RuleKey<'a> {
     Tag(&'a str),
     Class(&'a str),
     Id(&'a str),
+    Root,
 }
 
 impl RuleKey<'_> {
@@ -101,6 +115,7 @@ impl RuleKey<'_> {
             RuleKey::Attr(_) => 2,
             RuleKey::Class(_) => 3,
             RuleKey::Id(_) => 4,
+            RuleKey::Root => 5,
         }
     }
 }
@@ -384,6 +399,50 @@ fn ascii_lower_cow(s: &str) -> Cow<'_, str> {
     } else {
         Cow::Borrowed(s)
     }
+}
+
+/// Collect rightmost-compound keys for `selector`, recursively unpacking
+/// `:root`, `:is(...)`, and `:where(...)` up to depth 2. Returns `true` only
+/// when every branch of the chosen selector/functional pseudo-class is keyed.
+fn collect_rightmost_keys<'a>(
+    selector: &'a parser::Selector<DitingSelector>,
+    out: &mut Vec<RuleKey<'a>>,
+    depth: u8,
+) -> bool {
+    if let Some(rk) = rightmost_key(selector) {
+        out.push(rk);
+        return true;
+    }
+    let mut is_where_lists: Vec<&'a SelectorList<DitingSelector>> = Vec::new();
+    for comp in selector.iter() {
+        match comp {
+            parser::Component::NonTSPseudoClass(super::PseudoClass::Root) => {
+                out.push(RuleKey::Root);
+                return true;
+            }
+            parser::Component::Is(list) | parser::Component::Where(list)
+                if depth < 2 && !list.slice().is_empty() =>
+            {
+                is_where_lists.push(list);
+            }
+            _ => {}
+        }
+    }
+    for list in is_where_lists {
+        let mark = out.len();
+        let mut all_ok = true;
+        for sub in list.slice() {
+            if !collect_rightmost_keys(sub, out, depth + 1) {
+                all_ok = false;
+                break;
+            }
+        }
+        if all_ok && out.len() > mark {
+            return true;
+        }
+        out.truncate(mark);
+    }
+    false
 }
 
 /// Extract the key from one parsed selector's rightmost compound.

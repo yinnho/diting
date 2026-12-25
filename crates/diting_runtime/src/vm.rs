@@ -814,6 +814,9 @@ impl Vm {
         let Some(map) = self.realm_slots.modules.borrow().clone() else {
             return Ok(());
         };
+        if !map.has_pending_dynamic_imports() && !map.has_pending_module_evaluation() {
+            return Ok(());
+        }
         let r = {
             let ctx = self.context.as_ref().expect("Vm context is alive");
             let mut shared = self.shared.borrow_mut();

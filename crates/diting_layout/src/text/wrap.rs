@@ -129,42 +129,40 @@ pub fn tokens_of(
     small_caps: bool,
     han: Option<super::HanSlot>,
 ) -> Vec<Token> {
-    crate::text_run::tokenize_ws(text, ws)
-        .into_iter()
-        .flat_map(|t| {
-            let is_break = t == "\n";
-            let is_shy = t == "\u{00AD}";
-            let is_space = !is_break && !is_shy && t.trim().is_empty();
-            if is_break || is_space || is_shy || !small_caps {
-                let hyphen_width = if is_shy {
-                    fonts.advance_width("-", font_size, bold, mono, han)
-                } else {
-                    0.0
-                };
-                vec![Token {
-                    is_space,
-                    is_break,
-                    is_ellipsis: false,
-                    is_shy,
-                    hyphen_width,
-                    width: if is_break || is_shy {
-                        0.0
-                    } else {
-                        fonts.advance_width(&t, font_size, bold, mono, han)
-                            + if is_space { word_spacing } else { 0.0 }
-                    },
-                    text: t,
-                    scale: 1.0,
-                }]
+    let raw = crate::text_run::tokenize_ws(text, ws);
+    let mut out = Vec::with_capacity(raw.len());
+    for t in raw {
+        let is_break = t == "\n";
+        let is_shy = t == "\u{00AD}";
+        let is_space = !is_break && !is_shy && t.trim().is_empty();
+        if is_break || is_space || is_shy || !small_caps {
+            let hyphen_width = if is_shy {
+                fonts.advance_width("-", font_size, bold, mono, han)
             } else {
-                let mut out: Vec<Token> = Vec::new();
-                for (seg, lower) in caps_case_runs(&t) {
-                    push_caps_segment(&seg, lower, fonts, font_size, bold, mono, han, &mut out);
-                }
-                out
+                0.0
+            };
+            out.push(Token {
+                is_space,
+                is_break,
+                is_ellipsis: false,
+                is_shy,
+                hyphen_width,
+                width: if is_break || is_shy {
+                    0.0
+                } else {
+                    fonts.advance_width(&t, font_size, bold, mono, han)
+                        + if is_space { word_spacing } else { 0.0 }
+                },
+                text: t,
+                scale: 1.0,
+            });
+        } else {
+            for (seg, lower) in caps_case_runs(&t) {
+                push_caps_segment(&seg, lower, fonts, font_size, bold, mono, han, &mut out);
             }
-        })
-        .collect()
+        }
+    }
+    out
 }
 
 /// One greedy-wrapped line: which tokens committed to it and the total

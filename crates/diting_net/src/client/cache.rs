@@ -11,14 +11,14 @@ use super::cache_policy::{
 };
 use super::{HttpClient, ResourceType, Response};
 
-pub(super) const MAX_ENTRIES: usize = 256;
+pub(super) const MAX_ENTRIES: usize = 512;
 pub(super) const MAX_VARIANTS_PER_URL: usize = 4;
-const MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
-const MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_TOTAL_BYTES: usize = 24 * 1024 * 1024;
+const MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 /// Tighter live limits for standalone single-tab `HttpClient` instances (where
 /// `memory_cache` aliases `http_cache` and is not shared across tabs).
-const STANDALONE_MAX_TOTAL_BYTES: usize = 2 * 1024 * 1024;
-const STANDALONE_MAX_ENTRY_BYTES: usize = 512 * 1024;
+const STANDALONE_MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+const STANDALONE_MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
 /// Tighter limits for the per-tab `memory_cache` when a shared context cache is attached.
 const MEMORY_CACHE_MAX_TOTAL_BYTES: usize = 1024 * 1024;
 const MEMORY_CACHE_MAX_ENTRY_BYTES: usize = 256 * 1024;
@@ -425,18 +425,40 @@ impl HttpCache {
                 |v| v.expires_at.is_some_and(|exp| now < exp),
                 false,
             );
-            if self.entry_count.load(Ordering::Relaxed) >= MAX_ENTRIES
+            while self.entry_count.load(Ordering::Relaxed) >= MAX_ENTRIES
                 || self
                     .total_bytes
                     .load(Ordering::Relaxed)
                     .saturating_add(entry_bytes)
                     > max_total_bytes
             {
-                map.clear();
-                map.shrink_to_fit();
-                self.total_bytes.store(0, Ordering::Relaxed);
-                self.entry_count.store(0, Ordering::Relaxed);
-            } else if map.capacity() > map.len().saturating_mul(2).max(16) {
+                // Evict the entry with the earliest expiration (or largest entry
+                // when expirations tie) instead of wiping the whole cache.
+                let victim = map
+                    .iter()
+                    .filter_map(|(k, vs)| {
+                        vs.iter()
+                            .enumerate()
+                            .min_by_key(|(_, v)| v.expires_at)
+                            .map(|(idx, v)| (k.clone(), idx, v.expires_at, v.entry_bytes))
+                    })
+                    .min_by(|a, b| a.2.cmp(&b.2).then_with(|| b.3.cmp(&a.3)));
+                let Some((vk, vidx, _, _)) = victim else {
+                    break;
+                };
+                if let Some(vs) = map.get_mut(&vk) {
+                    if vidx < vs.len() {
+                        let ev = vs.remove(vidx);
+                        self.total_bytes
+                            .fetch_sub(ev.entry_bytes, Ordering::Relaxed);
+                        self.entry_count.fetch_sub(1, Ordering::Relaxed);
+                    }
+                    if vs.is_empty() {
+                        map.remove(&vk);
+                    }
+                }
+            }
+            if map.capacity() > map.len().saturating_mul(2).max(16) {
                 map.shrink_to_fit();
             }
         }
@@ -1085,10 +1107,10 @@ mod tests {
     }
 
     #[test]
-    fn http_cache_enforces_8mib_default_total_byte_cap() {
+    fn http_cache_enforces_default_total_byte_cap() {
         let cache = HttpCache::new();
-        let payload = vec![b'a'; 1_900_000];
-        for i in 0..6 {
+        let payload = vec![b'a'; 3_500_000];
+        for i in 0..9 {
             let url = format!("https://cdn.example.com/chunk-{i}.js");
             cache.maybe_store_with_req(
                 &url,
@@ -1097,13 +1119,14 @@ mod tests {
             );
             assert!(
                 cache.total_bytes.load(Ordering::Relaxed) <= MAX_TOTAL_BYTES,
-                "cache exceeded 8 MiB cap: {}",
+                "cache exceeded 24 MiB cap: {}",
                 cache.total_bytes.load(Ordering::Relaxed)
             );
         }
-        assert_eq!(MAX_TOTAL_BYTES, 8 * 1024 * 1024);
+        assert_eq!(MAX_TOTAL_BYTES, 24 * 1024 * 1024);
+        assert_eq!(STANDALONE_MAX_TOTAL_BYTES, 8 * 1024 * 1024);
         assert!(matches!(
-            cache.lookup("https://cdn.example.com/chunk-5.js", None),
+            cache.lookup("https://cdn.example.com/chunk-8.js", None),
             CacheLookup::Fresh(_)
         ));
     }

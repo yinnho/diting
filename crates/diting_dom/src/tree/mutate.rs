@@ -106,6 +106,9 @@ impl DomTree {
                 anc.inside_style,
             );
         }
+        if inner.id_index_detached_any {
+            inner.id_index_complete = false;
+        }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
     }
 
@@ -371,6 +374,9 @@ impl DomTree {
         self.detach(node_id);
 
         let mut inner = self.inner.borrow_mut();
+        if !ids_to_remove.is_empty() {
+            inner.id_index_detached_any = true;
+        }
         for id_str in &ids_to_remove {
             inner.id_index.remove(id_str);
         }

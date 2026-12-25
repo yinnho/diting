@@ -22,7 +22,6 @@
 //! `#[serde]` 返回（canvas 文字瓦片，换成手写的 [`ToV8Object`]）。
 
 use std::borrow::Cow;
-use std::cell::RefCell;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ops::Range;
@@ -112,35 +111,8 @@ pub fn to_f64_option(number: &v8::Value) -> Option<f64> {
     None
 }
 
-/// Upper bound on capacity retained in the thread-local string decode buffer
-/// used by [`to_string`]. Larger transient strings (e.g. megabyte stylesheets
-/// or `outerHTML` snapshots) are moved directly out to the caller and the TLS
-/// buffer is reset so multi-MB allocations do not stay pinned per thread.
-const MAX_TLS_STRING_BUF_CAPACITY: usize = 64 * 1024;
-
-thread_local! {
-    static TO_STRING_BUF: RefCell<String> = const { RefCell::new(String::new()) };
-}
-
-#[inline(always)]
-fn extract_tls_string_buf(buf: &mut String) -> String {
-    if buf.capacity() > MAX_TLS_STRING_BUF_CAPACITY {
-        let mut out = std::mem::take(buf);
-        if out.capacity() > out.len().saturating_add(MAX_TLS_STRING_BUF_CAPACITY) {
-            out.shrink_to_fit();
-        }
-        out
-    } else {
-        buf.clone()
-    }
-}
-
-/// Converts a [`v8::Value`] to an owned string.
-///
-/// Uses a thread-local reusable buffer with [`v8::String::write_utf8_into`] to
-/// avoid repeated heap allocation for ordinary strings (<= 64 KiB). Oversized
-/// strings transfer ownership directly out of the TLS buffer and reset it so
-/// multi-MB buffers do not remain pinned on worker threads.
+/// Converts a [`v8::Value`] to an owned string in a single direct allocation
+/// (avoiding TLS double-copy overhead and avoiding pinning large per-thread buffers).
 #[inline(always)]
 pub fn to_string(scope: &mut v8::Isolate, string: &v8::Value) -> String {
     if !string.is_string() {
@@ -150,12 +122,7 @@ pub fn to_string(scope: &mut v8::Isolate, string: &v8::Value) -> String {
     // SAFETY: `is_string()` checked above; `v8::String` and `v8::Value` are
     // both transparent wrappers around the same V8 slot representation.
     let string: &v8::String = unsafe { std::mem::transmute(string) };
-
-    TO_STRING_BUF.with(|buf| {
-        let mut buf = buf.borrow_mut();
-        string.write_utf8_into(scope, &mut buf);
-        extract_tls_string_buf(&mut buf)
-    })
+    string.to_rust_string_lossy(scope)
 }
 
 /// Converts a [`v8::String`] to either an owned string, or a borrowed string, depending on whether it fits into the
@@ -716,42 +683,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tls_string_buffer_caps_oversized_capacity() {
+    fn to_string_decodes_small_huge_and_non_string_values() {
         let mut vm = crate::vm::Vm::new();
         let small = "hello world";
-        let huge = "x".repeat(MAX_TLS_STRING_BUF_CAPACITY * 4);
+        let huge = "x".repeat(256 * 1024);
 
-        let (got_small, cap_after_small, got_huge, cap_after_huge, got_small_again, cap_after_next) =
-            vm.with_scope(|scope| {
-                let s_v8: v8::Local<v8::Value> = v8::String::new(scope, small).unwrap().into();
-                let got_small = to_string(scope.as_mut(), &s_v8);
-                let cap_after_small = TO_STRING_BUF.with(|b| b.borrow().capacity());
+        let (got_small, got_huge, got_small_again, got_non_str) = vm.with_scope(|scope| {
+            let s_v8: v8::Local<v8::Value> = v8::String::new(scope, small).unwrap().into();
+            let got_small = to_string(scope.as_mut(), &s_v8);
 
-                let h_v8: v8::Local<v8::Value> = v8::String::new(scope, &huge).unwrap().into();
-                let got_huge = to_string(scope.as_mut(), &h_v8);
-                let cap_after_huge = TO_STRING_BUF.with(|b| b.borrow().capacity());
+            let h_v8: v8::Local<v8::Value> = v8::String::new(scope, &huge).unwrap().into();
+            let got_huge = to_string(scope.as_mut(), &h_v8);
 
-                let got_small_again = to_string(scope.as_mut(), &s_v8);
-                let cap_after_next = TO_STRING_BUF.with(|b| b.borrow().capacity());
+            let got_small_again = to_string(scope.as_mut(), &s_v8);
 
-                (
-                    got_small,
-                    cap_after_small,
-                    got_huge,
-                    cap_after_huge,
-                    got_small_again,
-                    cap_after_next,
-                )
-            });
+            let num_v8: v8::Local<v8::Value> = v8::Integer::new(scope, 42).into();
+            let got_non_str = to_string(scope.as_mut(), &num_v8);
+
+            (got_small, got_huge, got_small_again, got_non_str)
+        });
 
         assert_eq!(got_small, small);
-        assert!(cap_after_small <= MAX_TLS_STRING_BUF_CAPACITY);
         assert_eq!(got_huge, huge);
-        assert_eq!(
-            cap_after_huge, 0,
-            "oversized string must reset TLS buffer instead of pinning multi-MB capacity"
-        );
         assert_eq!(got_small_again, small);
-        assert!(cap_after_next <= MAX_TLS_STRING_BUF_CAPACITY);
+        assert!(got_non_str.is_empty());
     }
 }

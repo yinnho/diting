@@ -236,6 +236,7 @@ pub fn mark_membrane_object_backing(
     backing: Local<'_, v8::Object>,
 ) {
     if !wrapper.is_proxy() {
+        crate::dom_wrapper::mark_membrane_objects_present(scope);
         let key = platform_proxy_priv_key(scope);
         let _ = wrapper.set_private(scope, key, backing.into());
     }
@@ -280,6 +281,9 @@ pub fn unwrap_platform_proxy<'s>(
                 obj = as_obj(priv_val)?;
             }
             continue;
+        }
+        if !crate::dom_wrapper::has_membrane_objects(scope) {
+            return Some(obj);
         }
         let key = platform_proxy_priv_key(scope);
         if let Some(backing) = obj.get_private(scope, key).and_then(as_obj) {

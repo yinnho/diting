@@ -1019,12 +1019,13 @@ impl Page {
             self.settle_pending_work_until(pre_load_ceil, Some(200), false)
                 .await;
         }
-        if let Some(js) = &self.js {
+        if let Some(js) = &mut self.js {
             js.set_document_script_preloads(HashMap::new());
             js.clear_pending_module_preloads();
             if !js.has_pending_dynamic_imports() {
                 js.clear_module_source_cache();
             }
+            js.trim_heap();
         }
     }
 }

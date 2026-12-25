@@ -17,7 +17,7 @@ use super::Page;
 #[cfg(test)]
 pub(super) use helpers::{env_init_script_from, module_eval_budget_from};
 
-const ASYNC_ONLY_GRACE: tokio::time::Duration = tokio::time::Duration::from_millis(400);
+const ASYNC_ONLY_GRACE: tokio::time::Duration = tokio::time::Duration::from_millis(50);
 
 fn rem_before_deadline(nav_deadline: tokio::time::Instant, reserve_ms: u64) -> u64 {
     (nav_deadline

@@ -163,13 +163,16 @@ const MAX_POOLED_CLIENTS: usize = 128;
 static CLIENT_POOL: LazyLock<Mutex<ClientPoolCache>> =
     LazyLock::new(|| Mutex::new(ClientPoolCache::new()));
 
-/// Whether `DITING_SHARED_POOL=1` routes plain `HttpClient` wire legs through
-/// the process-global pool (stealth, JS fetch, and search always pool).
+/// Shared TLS session ticket cache across pooled clients (64 tickets per host
+/// instead of the default private 8-entry cache per Client, enabling 1-RTT TLS
+/// resumption across Tier 1/2, redirects, and multi-origin pages).
+static SHARED_TLS_SESSION_CACHE: LazyLock<Arc<diting_wire::tls::session::LruTlsSessionCache>> =
+    LazyLock::new(|| Arc::new(diting_wire::tls::session::LruTlsSessionCache::new(64)));
+
+/// Whether plain `HttpClient` wire legs route through the process-global pool
+/// (default `true`; opt out with `DITING_SHARED_POOL=0`).
 pub fn shared_plain_pool_enabled() -> bool {
-    diting_env::env_knobs::parse_env_bool(
-        std::env::var("DITING_SHARED_POOL").ok().as_deref(),
-        false,
-    )
+    diting_env::env_knobs::parse_env_bool(std::env::var("DITING_SHARED_POOL").ok().as_deref(), true)
 }
 
 /// Drop all cached `diting_wire::Client` entries across every profile (stealth,
@@ -221,9 +224,10 @@ fn build_client_inner(
                 .ignore_invalid_headers_in_responses(true)
                 .build(),
         )
-        .pool_idle_timeout(Duration::from_secs(20))
-        .pool_max_idle_per_host(6)
-        .tcp_keepalive(Duration::from_secs(30));
+        .pool_idle_timeout(Duration::from_secs(60))
+        .pool_max_idle_per_host(12)
+        .tcp_keepalive(Duration::from_secs(30))
+        .tls_session_cache(Arc::clone(&*SHARED_TLS_SESSION_CACHE));
 
     builder = match spec.timeouts {
         ClientTimeouts::Stream {

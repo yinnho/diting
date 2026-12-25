@@ -266,6 +266,7 @@ fn invoke<'a>(
     phase: i32,
     capture_pass: bool,
     hide_win_event: bool,
+    host_empty_stack: &mut Option<bool>,
 ) {
     let found = invoke_for_type(
         scope,
@@ -276,6 +277,7 @@ fn invoke<'a>(
         phase,
         capture_pass,
         hide_win_event,
+        host_empty_stack,
     );
     // DOM §2.9 "invoke" step 6: if no matching listener ran for a trusted
     // standard animation/transition event on this target, retry with its
@@ -294,6 +296,7 @@ fn invoke<'a>(
                 phase,
                 capture_pass,
                 hide_win_event,
+                host_empty_stack,
             );
             ev.set(scope, S_TYPE, ty.into());
         }
@@ -310,6 +313,7 @@ fn invoke_for_type<'a>(
     phase: i32,
     capture_pass: bool,
     hide_win_event: bool,
+    host_empty_stack: &mut Option<bool>,
 ) -> bool {
     // Listener bookkeeping is optional here: DOM §2.9's inner invoke stamps
     // phase/currentTarget and fires the event handler IDL attribute
@@ -331,6 +335,9 @@ fn invoke_for_type<'a>(
         }
         None => Vec::new(),
     };
+    if capture_pass && snapshot.is_empty() {
+        return false;
+    }
     ev.set_phase(scope, phase, target.into());
     // `window.onerror` keeps the legacy hook path: 5-argument spreading
     // `(message, source, line, col, error)` and its no-re-entry guard live in
@@ -471,12 +478,24 @@ fn invoke_for_type<'a>(
             }
         }
     }
+    if snapshot.is_empty() {
+        return found_listener;
+    }
     if let Some(h) = h {
         if let Some(f) = hook_fn(scope, h, "enter") {
             let u = v8::undefined(scope);
             f.call(scope, u.into(), &[]);
         }
     }
+    // HTML §8.1.4.4 "clean up after running script": microtask checkpoints run
+    // between listeners ONLY when the outer JS execution stack is empty (host
+    // dispatch). Memoize stack emptiness once per `dispatchEvent` rather than
+    // capturing a V8 stack trace after every listener call.
+    let need_host_mt_checkpoint = *host_empty_stack.get_or_insert_with(|| {
+        !scope.is_execution_terminating()
+            && v8::StackTrace::current_stack_trace(scope, 1)
+                .is_none_or(|st| st.get_frame_count() == 0)
+    });
     for e in snapshot {
         if flag(scope, e, E_REMOVED) || flag(scope, e, E_CAPTURE) != capture_pass {
             continue;
@@ -777,32 +796,30 @@ fn invoke_for_type<'a>(
         // event listener before invoking the next listener — EXCEPT during
         // `#report-the-error`, where all `error` listeners finish before the
         // checkpoint runs.
-        let in_error_report =
-            crate::webidl::core::v8_util::priv_get_bool(scope, global, b"diting#g:reporting")
-                || crate::webidl::core::v8_util::priv_get_bool(
-                    scope,
-                    global,
-                    b"diting#in_w_onerror",
-                );
-        if !in_error_report
-            && !scope.is_execution_terminating()
-            && v8::StackTrace::current_stack_trace(scope, 1)
-                .is_none_or(|st| st.get_frame_count() == 0)
-        {
-            // HTML §8.1.4.4 "clean up after running script": microtask
-            // checkpoints execute with an empty JS stack, so clear any outer
-            // Rust helper's `diting#g:incumbentWindow` / CPED (such as
-            // `cb_post_msg_microtask`) while draining microtasks.
-            let prev_mt_prop = global
-                .get_private(scope, ipk)
-                .unwrap_or_else(|| v8::undefined(scope).into());
-            let prev_mt_cont = scope.get_continuation_preserved_embedder_data();
-            let u: Local<v8::Value> = v8::undefined(scope).into();
-            global.set_private(scope, ipk, u);
-            scope.set_continuation_preserved_embedder_data(u);
-            diting_runtime::vm::perform_current_microtask_checkpoint(scope);
-            global.set_private(scope, ipk, prev_mt_prop);
-            scope.set_continuation_preserved_embedder_data(prev_mt_cont);
+        if need_host_mt_checkpoint && !scope.is_execution_terminating() {
+            let in_error_report =
+                crate::webidl::core::v8_util::priv_get_bool(scope, global, b"diting#g:reporting")
+                    || crate::webidl::core::v8_util::priv_get_bool(
+                        scope,
+                        global,
+                        b"diting#in_w_onerror",
+                    );
+            if !in_error_report {
+                // HTML §8.1.4.4 "clean up after running script": microtask
+                // checkpoints execute with an empty JS stack, so clear any outer
+                // Rust helper's `diting#g:incumbentWindow` / CPED (such as
+                // `cb_post_msg_microtask`) while draining microtasks.
+                let prev_mt_prop = global
+                    .get_private(scope, ipk)
+                    .unwrap_or_else(|| v8::undefined(scope).into());
+                let prev_mt_cont = scope.get_continuation_preserved_embedder_data();
+                let u: Local<v8::Value> = v8::undefined(scope).into();
+                global.set_private(scope, ipk, u);
+                scope.set_continuation_preserved_embedder_data(u);
+                diting_runtime::vm::perform_current_microtask_checkpoint(scope);
+                global.set_private(scope, ipk, prev_mt_prop);
+                scope.set_continuation_preserved_embedder_data(prev_mt_cont);
+            }
         }
         if ev.truthy(scope, S_IMMEDIATE) {
             break;
@@ -1009,20 +1026,51 @@ crate::webidl::core::v8_util::webidl_cb!(pub(super) fn dispatch(scope, args, mut
             })
             .filter(|v| !v.is_undefined() && !v.is_null());
 
+        let mut host_empty_stack: Option<bool> = None;
         if !has_shadow {
             // capture phase: root first
             for i in (1..path.len()).rev() {
                 if ev.truthy(scope, S_STOPPED) {
                     break;
                 }
-                invoke(scope, h, &ev, path[i], ty, 1, true, false);
+                invoke(
+                    scope,
+                    h,
+                    &ev,
+                    path[i],
+                    ty,
+                    1,
+                    true,
+                    false,
+                    &mut host_empty_stack,
+                );
             }
             // target: capture listeners, then bubble listeners
             if !ev.truthy(scope, S_STOPPED) {
-                invoke(scope, h, &ev, path[0], ty, 2, true, false);
+                invoke(
+                    scope,
+                    h,
+                    &ev,
+                    path[0],
+                    ty,
+                    2,
+                    true,
+                    false,
+                    &mut host_empty_stack,
+                );
             }
             if !ev.truthy(scope, S_STOPPED) {
-                invoke(scope, h, &ev, path[0], ty, 2, false, false);
+                invoke(
+                    scope,
+                    h,
+                    &ev,
+                    path[0],
+                    ty,
+                    2,
+                    false,
+                    false,
+                    &mut host_empty_stack,
+                );
             }
             // bubble phase
             if ev.truthy(scope, S_BUBBLES) {
@@ -1030,7 +1078,17 @@ crate::webidl::core::v8_util::webidl_cb!(pub(super) fn dispatch(scope, args, mut
                     if ev.truthy(scope, S_STOPPED) {
                         break;
                     }
-                    invoke(scope, h, &ev, cur, ty, 3, false, false);
+                    invoke(
+                        scope,
+                        h,
+                        &ev,
+                        cur,
+                        ty,
+                        3,
+                        false,
+                        false,
+                        &mut host_empty_stack,
+                    );
                 }
             }
         } else {
@@ -1056,9 +1114,29 @@ crate::webidl::core::v8_util::webidl_cb!(pub(super) fn dispatch(scope, args, mut
                     || crate::webidl::dom::event_hooks::is_in_shadow_tree(scope, rt);
                 let at_host_target = rt.strict_equals(cur.into());
                 let phase = if at_host_target { 2 } else { 1 };
-                invoke(scope, h, &ev, cur, ty, phase, true, hide);
+                invoke(
+                    scope,
+                    h,
+                    &ev,
+                    cur,
+                    ty,
+                    phase,
+                    true,
+                    hide,
+                    &mut host_empty_stack,
+                );
                 if at_host_target && !bubbles && !ev.truthy(scope, S_STOPPED) {
-                    invoke(scope, h, &ev, cur, ty, 2, false, hide);
+                    invoke(
+                        scope,
+                        h,
+                        &ev,
+                        cur,
+                        ty,
+                        2,
+                        false,
+                        hide,
+                        &mut host_empty_stack,
+                    );
                 }
             }
             // target: path[0]
@@ -1072,9 +1150,29 @@ crate::webidl::core::v8_util::webidl_cb!(pub(super) fn dispatch(scope, args, mut
                 );
                 ev.set(scope, S_TARGET, target.into());
                 ev.set(scope, S_PATH, vis.into());
-                invoke(scope, h, &ev, path[0], ty, 2, true, path_in_shadow[0]);
+                invoke(
+                    scope,
+                    h,
+                    &ev,
+                    path[0],
+                    ty,
+                    2,
+                    true,
+                    path_in_shadow[0],
+                    &mut host_empty_stack,
+                );
                 if !ev.truthy(scope, S_STOPPED) {
-                    invoke(scope, h, &ev, path[0], ty, 2, false, path_in_shadow[0]);
+                    invoke(
+                        scope,
+                        h,
+                        &ev,
+                        path[0],
+                        ty,
+                        2,
+                        false,
+                        path_in_shadow[0],
+                        &mut host_empty_stack,
+                    );
                 }
             }
             // bubble phase
@@ -1099,7 +1197,17 @@ crate::webidl::core::v8_util::webidl_cb!(pub(super) fn dispatch(scope, args, mut
                     let hide = path_in_shadow[i]
                         || crate::webidl::dom::event_hooks::is_in_shadow_tree(scope, rt);
                     let phase = if rt.strict_equals(cur.into()) { 2 } else { 3 };
-                    invoke(scope, h, &ev, cur, ty, phase, false, hide);
+                    invoke(
+                        scope,
+                        h,
+                        &ev,
+                        cur,
+                        ty,
+                        phase,
+                        false,
+                        hide,
+                        &mut host_empty_stack,
+                    );
                 }
             }
             if let Some(&root_item) = path.last() {

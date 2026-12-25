@@ -360,6 +360,15 @@ pub(crate) struct DomTreeInner {
     pub(crate) document: NodeId,
     pub(crate) id_index: HashMap<String, NodeId>,
     pub(crate) dup_ids: HashSet<String>,
+    /// True while `id_index` + `dup_ids` covers every element `id` reachable
+    /// from the document light tree, allowing `get_element_by_id` to answer
+    /// misses in O(1) without scanning all descendants.
+    pub(crate) id_index_complete: bool,
+    /// True once a node with an `id` was detached without freeing; cleared on
+    /// the next full `id_index` rebuild.
+    pub(crate) id_index_detached_any: bool,
+    /// Cached `(structure_epoch_gen, is_xml)` for `is_xml_document()`.
+    pub(crate) xml_doc_cache: std::cell::Cell<Option<(u64, bool)>>,
     /// Shadow roots are arena nodes with their own child list. They are kept
     /// outside the ordinary parent links so light-tree traversal never crosses
     /// into a shadow tree by accident.
@@ -554,6 +563,9 @@ impl DomTree {
                 document: NodeId(0),
                 id_index: HashMap::new(),
                 dup_ids: HashSet::new(),
+                id_index_complete: true,
+                id_index_detached_any: false,
+                xml_doc_cache: std::cell::Cell::new(None),
                 shadow_roots: HashMap::new(),
                 shadow_root_flags: HashMap::new(),
                 manual_slot_assignments: HashMap::new(),
@@ -1062,23 +1074,38 @@ impl DomTree {
         if inner.generations.get(id.index()).copied() != Some(id.generation()) {
             return None;
         }
-        let (was_style_attr, was_ss_elem, was_text) = {
+        let (was_style_attr, was_ss_elem, was_text, was_id_hash) = {
             let node = inner.nodes.get(id.index())?.as_ref()?;
+            let id_hash = if inner.id_index_complete {
+                node.get_attribute_ns("", "id").map(id_index::fnv1a_64)
+            } else {
+                None
+            };
             (
                 style_epoch::node_has_inline_style(node),
                 style_epoch::is_stylesheet_element(node),
                 node.is_text(),
+                id_hash,
             )
         };
         let out = inner.nodes.get_mut(id.index())?.as_mut().map(f)?;
-        let (now_style_attr, now_ss_elem, now_text) = {
+        let (now_style_attr, now_ss_elem, now_text, now_id_hash) = {
             let node = inner.nodes.get(id.index())?.as_ref()?;
+            let id_hash = if inner.id_index_complete {
+                node.get_attribute_ns("", "id").map(id_index::fnv1a_64)
+            } else {
+                None
+            };
             (
                 style_epoch::node_has_inline_style(node),
                 style_epoch::is_stylesheet_element(node),
                 node.is_text(),
+                id_hash,
             )
         };
+        if inner.id_index_complete && was_id_hash != now_id_hash {
+            inner.id_index_complete = false;
+        }
         let style_attr_changed = was_style_attr != now_style_attr;
         let ss_elem_touched = was_ss_elem || now_ss_elem;
         let text_may_affect_style = (was_text || now_text) && inner.stylesheet_elem_count > 0;

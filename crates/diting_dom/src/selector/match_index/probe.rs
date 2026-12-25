@@ -28,6 +28,7 @@ pub(in crate::selector) struct RuleBuckets {
     pub(in crate::selector) by_class: HashMap<String, Vec<u32>>,
     pub(in crate::selector) by_attr: HashMap<String, Vec<u32>>,
     pub(in crate::selector) by_tag: HashMap<String, Vec<u32>>,
+    pub(in crate::selector) root_only: Vec<u32>,
     pub(in crate::selector) unkeyed: Vec<u32>,
 }
 
@@ -54,11 +55,19 @@ impl RuleBuckets {
         insert_bucket(&mut self.by_tag, tag, ri_u32);
     }
 
+    pub(in crate::selector) fn insert_root(&mut self, ri_u32: u32) {
+        if self.root_only.last() != Some(&ri_u32) {
+            self.root_only.push(ri_u32);
+        }
+    }
+
     pub(in crate::selector) fn compact(&mut self) {
         compact_buckets(&mut self.by_id);
         compact_buckets(&mut self.by_class);
         compact_buckets(&mut self.by_attr);
         compact_buckets(&mut self.by_tag);
+        self.root_only.dedup();
+        self.root_only.shrink_to_fit();
         self.unkeyed.dedup();
         self.unkeyed.shrink_to_fit();
     }
@@ -71,11 +80,22 @@ impl RuleBuckets {
         node: &crate::tree::Node,
         local: &str,
         quirks: bool,
+        is_root: bool,
         candidates: &mut Vec<usize>,
     ) -> bool {
         let mut need_sort = false;
         if !self.unkeyed.is_empty() {
             candidates.extend(self.unkeyed.iter().map(|&r| r as usize));
+        }
+        if is_root && !self.root_only.is_empty() {
+            if !need_sort {
+                if let Some(&last) = candidates.last() {
+                    if (self.root_only[0] as usize) <= last {
+                        need_sort = true;
+                    }
+                }
+            }
+            candidates.extend(self.root_only.iter().map(|&r| r as usize));
         }
         let mut probe = |bucket: &HashMap<String, Vec<u32>>, key: &str| {
             if let Some(rules) = bucket.get(key) {
@@ -158,6 +178,10 @@ fn bucket_rule(rule: &CompiledRule, ri_u32: u32, quirks: bool, buckets: &mut Rul
             }
             Some(RuleKey::Tag(tag)) => {
                 buckets.insert_tag(tag, ri_u32);
+                bucketed = true;
+            }
+            Some(RuleKey::Root) => {
+                buckets.insert_root(ri_u32);
                 bucketed = true;
             }
             None => {
@@ -447,10 +471,12 @@ impl DomTree {
                         if in_shadow && !index.has_part_rules {
                             None
                         } else {
+                            let is_root = n.parent == Some(inner.document);
                             need_sort = index.buckets.probe_element(
                                 n,
                                 name.local.as_str(),
                                 index.quirks,
+                                is_root,
                                 &mut candidates,
                             );
                             let parent_elem = n.parent.filter(|&p| {

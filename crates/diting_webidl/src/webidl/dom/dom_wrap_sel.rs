@@ -920,7 +920,12 @@ webidl_cb!(fn cb_node_id(scope, _global, args, mut rv) {
     }
 });
 
-webidl_cb!(fn cb_doc_get(scope, global, args, mut rv) {
+webidl_cb!(fn cb_doc_get(scope, args, mut rv) {
+    if let Some(doc) = crate::dom_wrapper::cached_main_doc_fast(scope) {
+        rv.set(doc.into());
+        return;
+    }
+    let global = scope.get_current_context().global(scope);
     let slot = args.data().int32_value(scope).unwrap_or(-1);
     let Some(state) = read_slot_obj(scope, global, slot) else {
         rv.set_null();

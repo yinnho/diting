@@ -783,6 +783,7 @@ impl JsRuntime {
                     nodes: Vec::new(),
                 };
                 builder.build_node(tc, root_node, None, 0, anc);
+                accname::clear_label_for_cache(tc, target_doc);
                 let dom_next = builder.final_dom_next(tc);
                 if tc.has_caught() {
                     tc.reset();

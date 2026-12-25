@@ -1404,24 +1404,28 @@ impl<'a> Element for DomElement<'a> {
     }
 
     fn is_empty(&self) -> bool {
-        self.tree
-            .with_node(self.node_id, |node| {
-                let mut child = node.first_child;
-                while let Some(child_id) = child {
-                    if let Some(child_node) = self.tree.get_node(child_id) {
-                        match &child_node.data {
-                            NodeData::Element { .. } => return false,
-                            NodeData::Text { contents } if !contents.is_empty() => return false,
-                            _ => {}
-                        }
-                        child = child_node.next_sibling;
-                    } else {
-                        break;
-                    }
-                }
-                true
-            })
-            .unwrap_or(true)
+        let inner = self.tree.borrow_inner();
+        let Some(node) = inner
+            .nodes
+            .get(self.node_id.index())
+            .and_then(|s| s.as_ref())
+        else {
+            return true;
+        };
+        let mut child = node.first_child;
+        while let Some(child_id) = child {
+            let Some(child_node) = inner.nodes.get(child_id.index()).and_then(|s| s.as_ref())
+            else {
+                break;
+            };
+            match &child_node.data {
+                NodeData::Element { .. } => return false,
+                NodeData::Text { contents } if !contents.is_empty() => return false,
+                _ => {}
+            }
+            child = child_node.next_sibling;
+        }
+        true
     }
 
     fn is_root(&self) -> bool {

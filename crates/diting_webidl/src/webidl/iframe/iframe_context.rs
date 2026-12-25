@@ -609,6 +609,7 @@ pub(crate) fn ensure_child_context_for_win<'s>(
         } else {
             let _ = child_proxy.set_prototype(cscope, child_proto.into());
         }
+        crate::dom_wrapper::mark_child_iframes_present(cscope);
         priv_set(cscope, child_proxy, PRIV_IFRAME_CHILD_WIN, win.into());
         priv_set(
             cscope,

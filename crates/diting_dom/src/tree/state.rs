@@ -239,34 +239,39 @@ impl DomTree {
     /// where attribute and tag selector names preserve ASCII case.
     pub fn is_xml_document(&self) -> bool {
         let inner = self.inner.borrow();
-        let doc = inner.document;
-        if has_internal_flag(&inner, doc, KEY_XML_DOCUMENT) {
-            return true;
-        }
-        let mut cur = inner
-            .nodes
-            .get(doc.index())
-            .and_then(|s| s.as_ref())
-            .and_then(|n| n.first_child);
-        while let Some(cid) = cur {
-            let Some(node) = inner.nodes.get(cid.index()).and_then(|s| s.as_ref()) else {
-                break;
-            };
-            if let super::NodeData::Element { name, attrs, .. } = &node.data {
-                if name.ns != diting_html5ever::ns!(html) {
-                    return true;
-                }
-                if attrs
-                    .iter()
-                    .any(|a| a.name.ns == diting_html5ever::ns!(xmlns))
-                {
-                    return true;
-                }
-                return false;
+        let gen = inner.structure_epoch_gen;
+        if let Some((cached_gen, cached_val)) = inner.xml_doc_cache.get() {
+            if cached_gen == gen {
+                return cached_val;
             }
-            cur = node.next_sibling;
         }
-        false
+        let doc = inner.document;
+        let is_xml = if has_internal_flag(&inner, doc, KEY_XML_DOCUMENT) {
+            true
+        } else {
+            let mut cur = inner
+                .nodes
+                .get(doc.index())
+                .and_then(|s| s.as_ref())
+                .and_then(|n| n.first_child);
+            let mut found = false;
+            while let Some(cid) = cur {
+                let Some(node) = inner.nodes.get(cid.index()).and_then(|s| s.as_ref()) else {
+                    break;
+                };
+                if let super::NodeData::Element { name, attrs, .. } = &node.data {
+                    found = name.ns != diting_html5ever::ns!(html)
+                        || attrs
+                            .iter()
+                            .any(|a| a.name.ns == diting_html5ever::ns!(xmlns));
+                    break;
+                }
+                cur = node.next_sibling;
+            }
+            found
+        };
+        inner.xml_doc_cache.set(Some((gen, is_xml)));
+        is_xml
     }
 
     /// Explicit override for XML/XHTML document mode when constructed via DOM APIs.
@@ -274,6 +279,7 @@ impl DomTree {
         let mut inner = self.inner.borrow_mut();
         let doc = inner.document;
         set_internal_flag(&mut inner, doc, KEY_XML_DOCUMENT, is_xml);
+        inner.xml_doc_cache.set(None);
     }
 
     /// Per-element user-interacted bit backing `:user-valid` / `:user-invalid`.

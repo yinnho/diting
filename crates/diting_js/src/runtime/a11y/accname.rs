@@ -413,6 +413,87 @@ fn text_alt(
     String::new()
 }
 
+/// Clear the per-pass `label[for]` index attached to `doc` during AX tree builds.
+pub(super) fn clear_label_for_cache(scope: &mut v8::PinScope<'_, '_>, doc: Local<'_, v8::Object>) {
+    let pk_name = s_val(scope, "diting#axLabelCache");
+    let pk = v8::Private::for_api(scope, Some(pk_name));
+    let _ = doc.delete_private(scope, pk);
+}
+
+fn lookup_labels_for_id<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    doc: Local<'_, v8::Object>,
+    root: Local<'_, v8::Object>,
+    id: &str,
+) -> Option<Local<'s, v8::Array>> {
+    let pk_name = s_val(scope, "diting#axLabelCache");
+    let pk = v8::Private::for_api(scope, Some(pk_name));
+    let root_map = doc
+        .get_private(scope, pk)
+        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+        .unwrap_or_else(|| {
+            let m = v8::Map::new(scope);
+            let _ = doc.set_private(scope, pk, m.into());
+            m
+        });
+    let id_map = if let Some(existing) = root_map
+        .get(scope, root.into())
+        .and_then(|v| Local::<v8::Map>::try_from(v).ok())
+    {
+        existing
+    } else {
+        let m = v8::Map::new(scope);
+        let labels = {
+            v8::tc_scope!(let tc, scope);
+            let qv = s_val(tc, "label[for]");
+            let list = call_method(tc, root, "querySelectorAll", &[qv.into()])
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                .or_else(|| {
+                    let qv2 = s_val(tc, "label[for]");
+                    call_method(tc, doc, "querySelectorAll", &[qv2.into()])
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                });
+            if tc.has_caught() {
+                tc.reset();
+                None
+            } else {
+                list
+            }
+        };
+        if let Some(labels) = labels {
+            let len = get_prop(scope, labels, "length")
+                .and_then(|v| v.uint32_value(scope))
+                .unwrap_or(0);
+            for i in 0..len {
+                if let Some(lbl) = labels
+                    .get_index(scope, i)
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                {
+                    if let Some(for_id) = el_get_attr(scope, lbl, "for").filter(|s| !s.is_empty()) {
+                        let fk = s_val(scope, &for_id);
+                        let bucket = m
+                            .get(scope, fk.into())
+                            .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+                            .unwrap_or_else(|| {
+                                let a = v8::Array::new(scope, 0);
+                                let _ = m.set(scope, fk.into(), a.into());
+                                a
+                            });
+                        let blen = bucket.length();
+                        let _ = bucket.set_index(scope, blen, lbl.into());
+                    }
+                }
+            }
+        }
+        let _ = root_map.set(scope, root.into(), m.into());
+        m
+    };
+    let ik = s_val(scope, id);
+    id_map
+        .get(scope, ik.into())
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+}
+
 fn label_for_control(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -436,51 +517,30 @@ fn label_for_control(
     }
     .unwrap_or(doc);
     if let Some(id) = el_get_attr(scope, el, "id").filter(|s| !s.is_empty()) {
-        let labels = {
-            v8::tc_scope!(let tc, scope);
-            let qv = s_val(tc, "label[for]");
-            let list = call_method(tc, root, "querySelectorAll", &[qv.into()])
-                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                .or_else(|| {
-                    let qv2 = s_val(tc, "label[for]");
-                    call_method(tc, doc, "querySelectorAll", &[qv2.into()])
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                });
-            if tc.has_caught() {
-                tc.reset();
-                None
-            } else {
-                list
-            }
-        };
-        if let Some(labels) = labels {
-            let len = get_prop(scope, labels, "length")
-                .and_then(|v| v.uint32_value(scope))
-                .unwrap_or(0);
+        if let Some(labels) = lookup_labels_for_id(scope, doc, root, &id) {
+            let len = labels.length();
             let mut parts = Vec::new();
             for i in 0..len {
                 if let Some(lbl) = labels
                     .get_index(scope, i)
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                 {
-                    if el_get_attr(scope, lbl, "for").as_deref() == Some(id.as_str()) {
-                        let visited = v8::Set::new(scope);
-                        let _ = visited.add(scope, el.into());
-                        let consumed = v8::Set::new(scope);
-                        let mut env = NameEnv {
-                            global,
-                            doc,
-                            outer_root: lbl,
-                            consumed_text: consumed,
-                            nodes_budget: 0,
-                        };
-                        let raw = text_from_descendants(
-                            scope, &mut env, lbl, false, false, visited, false, false, 0,
-                        );
-                        let t = norm_ascii(&raw);
-                        if !t.is_empty() {
-                            parts.push(t);
-                        }
+                    let visited = v8::Set::new(scope);
+                    let _ = visited.add(scope, el.into());
+                    let consumed = v8::Set::new(scope);
+                    let mut env = NameEnv {
+                        global,
+                        doc,
+                        outer_root: lbl,
+                        consumed_text: consumed,
+                        nodes_budget: 0,
+                    };
+                    let raw = text_from_descendants(
+                        scope, &mut env, lbl, false, false, visited, false, false, 0,
+                    );
+                    let t = norm_ascii(&raw);
+                    if !t.is_empty() {
+                        parts.push(t);
                     }
                 }
             }

@@ -1102,7 +1102,8 @@ fn spawn_transitive_module_deps(
 pub(super) fn spawn_script_prefetches(
     urls: Vec<(String, ResourceType)>,
     transport: SubresourceTransport,
-    doc_referrer: Option<String>,
+    doc_url: Option<Url>,
+    doc_referrer_policy: String,
     budget_ms: u64,
     sem: Arc<tokio::sync::Semaphore>,
     module_graph: Option<&PreloadedModuleGraph>,
@@ -1110,10 +1111,12 @@ pub(super) fn spawn_script_prefetches(
     if urls.is_empty() || transport.callbacks.intercept_tx().is_some() {
         return HashMap::new();
     }
+    let policy_arc: Arc<str> = Arc::from(doc_referrer_policy);
     let mut out = HashMap::with_capacity(urls.len());
     for (url_str, resource_type) in urls {
         let transport = transport.clone();
-        let doc_referrer = doc_referrer.clone();
+        let doc_url = doc_url.clone();
+        let policy = Arc::clone(&policy_arc);
         let pre_permit = sem.clone().try_acquire_owned().ok();
         let sem = sem.clone();
         let graph_bg = if resource_type == ResourceType::ModuleScript {
@@ -1142,12 +1145,16 @@ pub(super) fn spawn_script_prefetches(
                         ));
                     }
                 };
+                let computed_ref = doc_url.as_ref().and_then(|du| {
+                    let r = diting_js::ops::fetch_referer(&policy, "about:client", du, &parsed);
+                    (!r.is_empty()).then_some(r)
+                });
                 let rt_t0 = std::time::Instant::now();
                 let fetched = diting_net::progress::track_response_start(
                     started_bg.clone(),
                     tokio::time::timeout(
                         tokio::time::Duration::from_millis(budget_ms),
-                        transport.fetch(&parsed, resource_type, doc_referrer.as_deref(), false),
+                        transport.fetch(&parsed, resource_type, computed_ref.as_deref(), false),
                     ),
                 )
                 .await;
@@ -1388,9 +1395,17 @@ pub(super) async fn fetch_classic_script_wave(
                 break;
             }
         }
-        match tokio::time::timeout(tokio::time::Duration::from_millis(50), fetch_stream.next())
-            .await
-        {
+        let next_wakeup = match async_only_since {
+            Some(since) => (since + async_grace).min(fetch_backstop),
+            None => {
+                if now < script_deadline {
+                    script_deadline
+                } else {
+                    fetch_backstop
+                }
+            }
+        };
+        match tokio::time::timeout_at(next_wakeup, fetch_stream.next()).await {
             Ok(Some((k, item))) => {
                 settled[k] = true;
                 if let Some(entry) = item {
@@ -1518,6 +1533,7 @@ mod tests {
             vec![(dead_url.clone(), ResourceType::Script)],
             transport,
             None,
+            String::new(),
             2_000,
             sem,
             None,
@@ -1604,7 +1620,8 @@ mod tests {
             let mut map = spawn_script_prefetches(
                 urls,
                 transport,
-                Some(page_url.to_string()),
+                Some(page_url.clone()),
+                String::new(),
                 5_000,
                 sem,
                 Some(&graph),
@@ -1776,7 +1793,8 @@ mod tests {
             let mut map = spawn_script_prefetches(
                 vec![(root_url.clone(), ResourceType::ModuleScript)],
                 transport,
-                Some(page_url.to_string()),
+                Some(page_url.clone()),
+                String::new(),
                 5_000,
                 sem,
                 Some(&graph),
@@ -1864,7 +1882,8 @@ mod tests {
             let mut map = spawn_script_prefetches(
                 vec![(victim_url.clone(), ResourceType::ModuleScript)],
                 transport,
-                Some(doc_url.to_string()),
+                Some(doc_url.clone()),
+                String::new(),
                 5_000,
                 sem,
                 None,

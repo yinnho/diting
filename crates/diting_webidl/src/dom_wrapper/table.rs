@@ -48,6 +48,19 @@ pub(crate) struct DomWrapperTable {
     main_doc_nid: i32,
     main_doc_ct_kind: i8,
     ce_binds_ever: bool,
+    /// True once any non-Proxy isolated-world membrane wrapper has been created
+    /// in this realm (`mark_membrane_object_backing`). When `false`,
+    /// `unwrap_platform_proxy` skips the `get_private` V8 FFI check for all
+    /// ordinary non-Proxy objects.
+    has_membrane_objects: bool,
+    /// True once any child iframe or isolated-world context has been attached
+    /// to this realm. When `false`, `read_patch_slot` skips checking
+    /// `top_global_for_child_global` before consulting `patch_slots`.
+    has_child_iframes: bool,
+    /// True once any unpaired UTF-16 surrogate attribute value has been written
+    /// in this realm. When `false`, `getAttribute`/`setAttribute`/`removeAttribute`
+    /// skip `PRIV_RAW_SURROGATE_ATTRS` V8 FFI lookups completely.
+    has_surrogate_attrs: bool,
     /// Root `NodeId`s of active `_IframeDocument` trees (`_isIframeDocRoot = true`)
     /// so wrappers inside live iframes stay `Strong` across GC cycles just like
     /// main-document connected nodes.
@@ -81,6 +94,9 @@ impl DomWrapperTable {
             main_doc_nid: -1,
             main_doc_ct_kind: -1,
             ce_binds_ever: false,
+            has_membrane_objects: false,
+            has_child_iframes: false,
+            has_surrogate_attrs: false,
             iframe_roots: HashSet::new(),
         }
     }
@@ -840,6 +856,42 @@ pub(crate) fn store_cached_main_doc(scope: &mut v8::PinScope<'_, '_>, doc: Local
 pub(crate) fn set_doc_override_active(scope: &v8::PinScope<'_, '_>, active: bool) {
     let _ = with_wrappers_ref(scope, |tbl| {
         tbl.borrow_mut().doc_override_set = active;
+    });
+}
+
+#[inline]
+pub(crate) fn has_membrane_objects(scope: &v8::PinScope<'_, '_>) -> bool {
+    with_wrappers_ref(scope, |tbl| tbl.borrow().has_membrane_objects).unwrap_or(true)
+}
+
+#[inline]
+pub(crate) fn mark_membrane_objects_present(scope: &v8::PinScope<'_, '_>) {
+    let _ = with_wrappers_ref(scope, |tbl| {
+        tbl.borrow_mut().has_membrane_objects = true;
+    });
+}
+
+#[inline]
+pub(crate) fn has_child_iframes(scope: &v8::PinScope<'_, '_>) -> bool {
+    with_wrappers_ref(scope, |tbl| tbl.borrow().has_child_iframes).unwrap_or(true)
+}
+
+#[inline]
+pub(crate) fn mark_child_iframes_present(scope: &v8::PinScope<'_, '_>) {
+    let _ = with_wrappers_ref(scope, |tbl| {
+        tbl.borrow_mut().has_child_iframes = true;
+    });
+}
+
+#[inline]
+pub(crate) fn has_surrogate_attrs(scope: &v8::PinScope<'_, '_>) -> bool {
+    with_wrappers_ref(scope, |tbl| tbl.borrow().has_surrogate_attrs).unwrap_or(true)
+}
+
+#[inline]
+pub(crate) fn mark_surrogate_attrs_present(scope: &v8::PinScope<'_, '_>) {
+    let _ = with_wrappers_ref(scope, |tbl| {
+        tbl.borrow_mut().has_surrogate_attrs = true;
     });
 }
 

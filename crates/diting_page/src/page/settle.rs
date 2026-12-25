@@ -195,7 +195,6 @@ impl Page {
                 }
             }
         }
-        js.trim_heap();
     }
 
     /// Drive the JS event loop for up to `max_ms`, returning early if the
