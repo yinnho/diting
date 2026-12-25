@@ -44,6 +44,7 @@ diting mcp                         # → 内置 MCP JSON-RPC 2.0 stdio 服务（
   <img src="web/charts/fig9-v0180-engine-comparison-zh.png" width="760" alt="主流 Agent 浏览器引擎实力对比：Diting v0.18、Crawl4AI、Lightpanda、Chrome/Playwright、Firecrawl 自托管、Browser Use 在低内存占用、页面加载速度、Token 省耗、网页兼容性、多标签并发密度、零依赖部署、内置 Agent 协议 7 项维度的横向对比。同任务实测对比 Chrome：冷启动 11.8 MB vs 820 MB RSS、LLM Token -92.0%、提取可用正文快 7.6 倍、Lexbench 99.9% / WPT 81.2% 且零 Chromium。">
 </p>
 
+- **第三方独立评测 [WebStone](https://webstone.lexmount.io/?track=webfetch) 官方双榜第一（维护者基于 `v0.18.2` 实测）**：**WebMainBench（545 页冻存 HTML）全部 6 款浏览器第 1 名**，综合 **67.53**（领先 Moli 1.1.31 `55.53` 整整 **+12.00 分**、领先 Chromium 156 `49.86` **+17.67 分**、领先 Lightpanda `47.27` **+20.26 分**；公式 `86.70` / 正文 `60.33` / 代码 `91.13`，p50 仅 **103 ms**，比 Moli 快 **4.4×**、比 Chromium 快 **14.2×**，见 [`webstone-site#56`](https://github.com/lexmount/webstone-site/pull/56#issuecomment-7979093738)）；**LexBench Web Fetch（532 题在线实测）全部 6 个本地配置第 1 名**，Full content **69.2%** / Main content **83.3%**（[`webstone#515`](https://github.com/lexmount/webstone/pull/515)）
 - **7.1 MB 冷启动，10 路并发 V8 会话仅 56.2 MB**（对比 Headless Chrome `~1.8+ GB` 省 **96%** 内存），全关回落至 `14.9–15.3 MB`
 - **比 Headless Chrome 快 5.4× ～ 7.6×** 直出干净 Markdown / 编号引用，多步 Agent 任务**节省 92.0% 模型上下文 Token**（`1,517` vs `18,907`）
 - **一行命令接通全协议栈**：`diting setup <客户端>` 自动把**内置 16 工具 MCP**（零 Node.js）写入 Claude Code / Cursor / OpenCode / Codex / Windsurf / VS Code / Claude Desktop；同一进程 `:8089` 同时提供 **Firecrawl v1/v2 兼容层**、**Playwright CDP**（Lexbench 0.4.2 99.90%）、**21 引擎元搜索**与**原生 WebMCP**
@@ -156,7 +157,9 @@ Agent 的总成本 = 信息引擎效率 × 模型效率。这里是引擎那一�
   ![Diting 在 moli-wpt-compat 1,311 项夹具集（不是完整上游 WPT）上的自身通过率演进，从 Wave 7C 到 Wave 7G / v0.13.0：默认 15s 档从 68.57% 到 97.48%，60s 档 97.64%。仅 Diting 自身成绩，该夹具集上没有可比的竞品成绩。](web/charts/fig2-wpt-compat-evolution.png)
 - **原生 WebMCP（默认开启）**：完整实现命令式 API（`document.modelContext`）、零 JS 侵入的声明式 HTML 表单工具自动发现（`<form toolname=...>`、`SubmitEvent.agentInvoked` / `respondWith()`、`:tool-form-active` / `:tool-submit-active`）及 CDP `WebMCP` 协议域（`enable` / `disable` / `invokeTool` / `cancelInvocation` 及生命周期事件）——默认 15s 档 **69 / 71（97.18%）**，60s 档 **71 / 71（100%）**（实战示例见 [`examples/webmcp-demo/`](examples/webmcp-demo/)）。
 - **CDP 深度语义冒烟（`final12_cdp_smoke_65`）**：可运行引擎能力组 **62 / 62（100.0%）** 全过（总 65 组中仅剔除 3 组有意保留的安全/策略差异，含完整收口的 `scrollbar-visibility`），0 panic；6 大核心组 **269 / 269（100%）**。
-- **WebMainBench（545 样本，`use_llm=False`）**：官方上游已合入 `opendatalab/WebMainBench#78`（`corrected-545`：综合 43.17%、`code_edit` 90.43%，n=110）；本地最新复测严格全量综合 **44.62%** / 有效 GT 综合 **68.40%**（`code_edit` **93.43%**，n=107），单页 **p50 12.3 ms**。
+- **第三方独立评测 WebStone 官方实测（维护者基于 `v0.18.2` 复测发布）**：
+  - **WebMainBench（545 页冻存 HTML，[`webstone-site#56`](https://github.com/lexmount/webstone-site/pull/56#issuecomment-7979093738)）**：**6 款浏览器排名第 1**，综合 **67.53**（正文 `60.33`、代码 `91.13`、公式 `86.70`、表格内容 `55.79`、表格结构 `43.70`），中位耗时 **103 ms**——大幅领先 Moli 1.1.31（`55.53`、`450 ms` p50）、Chromium 156（`49.86`、`1,463 ms` p50）、Lightpanda 1.0.6（`47.27`、`378 ms` p50）、Kitesurf Beta（`46.19`、`580 ms` p50）与 Obscura 0.2.8（`39.04`、`452 ms` p50）。（注：另已合入上游 `opendatalab/WebMainBench#78`。）
+  - **LexBench Web Fetch（532 题在线，[官方榜单](https://webstone.lexmount.io/?track=webfetch) · [`webstone#515`](https://github.com/lexmount/webstone/pull/515)）**：**全部 6 个本地配置排名第 1**，Full content **69.2%**、Main content **83.3%**（测于 `v0.18.2`，尚未计入 `v0.18.5`/`v0.19.0` 的大幅优化）。
 - **空载功耗**：0–1 个空闲会话 **CPU 0.00%**，5 个空闲会话 **0.25%**（消除空闲标签页周期性 V8 GC 轮询）。
 
 ## 它能做什么

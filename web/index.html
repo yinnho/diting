@@ -252,10 +252,10 @@ footer a { color: var(--accent); }
     </div>
 
     <div class="stats">
+      <div><b>#1 WebStone</b> WebMainBench 67.53 (+12 vs Moli · 103 ms p50)</div>
       <div><b>92.40%</b> 47-suite upstream WPT (11 suites 100% · 14m33s)</div>
       <div><b>5.25×</b> Tailwind 4K &amp; 10× dispatchEvent (Rust 1.101 + V8 15.8)</div>
-      <div><b>7.1 MB</b> cold footprint (+3.74 MB/tab · 10 tabs in 56 MB)</div>
-      <div><b>-92.0%</b> agent context tokens · 0 Chromium</div>
+      <div><b>7.1 MB</b> cold footprint · -92.0% tokens · 0 Chromium</div>
     </div>
   </div>
 </header>
@@ -267,9 +267,9 @@ footer a { color: var(--accent); }
 
     <div class="bench-grid">
       <div class="bench-card">
-        <div class="k">Memory &amp; 1→N V8 Pooling (<code>v0.18.2</code>)</div>
-        <div class="v green">7.3 MB Cold</div>
-        <p><strong>12.2 MB RSS</strong> (12T, <strong>-77.5%</strong> PhysFP vs. pre-pooling). <strong>10 concurrent V8 sessions</strong> fit in <strong>48.4 MB</strong> (<code>K=4</code>, +4.11 MB/session) / <strong>43.6 MB</strong> (<code>K=8</code>, +3.63 MB/session) and reclaim to <strong>10.6 MB</strong> post-close.</p>
+        <div class="k">Independent Third-Party WebStone (<code>v0.18.2</code>)</div>
+        <div class="v green">#1 of 6 Browsers</div>
+        <p><strong>WebMainBench 67.53</strong> (+12.00 over Moli 55.53, +17.67 over Chromium 156 49.86; Formulas 86.70, <strong>103 ms p50</strong> = 4.4× faster than Moli / 14.2× than Chromium) &amp; <strong>#1 local on LexBench Web Fetch</strong> (<strong>69.2% Full / 83.3% Main</strong> across 532 tasks — <a href="https://webstone.lexmount.io/?track=webfetch">live board</a>).</p>
       </div>
       <div class="bench-card">
         <div class="k">Upstream WPT Tier-A (47 Suites · <code>v0.19.0</code>)</div>
@@ -592,6 +592,7 @@ function copyInstall() {
         repo: 'https://github.com/yinnho/diting',
         scorecard: 'https://diting.aginx.net/wpt.html',
         wpt_tier_a_47: '9394/10167 (92.40%), subtests 1462750/1471188 (99.43%), non-encoding 91.36%, 11 suites 100% incl. WebCryptoAPI 338/338, workers 236/236, url 79/79 & cors 25/25, 36 >=90%, 14m33s [measured on v0.19.0 / fbcd5f12]',
+        webstone_official_v0182: 'Independent third-party WebStone: #1 of 6 browsers on WebMainBench 545 pages (67.53 overall vs Moli 55.53 / Chromium 49.86 / Lightpanda 47.27, p50 103ms) and #1 of 6 local configs on LexBench Web Fetch 532 tasks (69.2% Full / 83.3% Main)',
         webstone_headless: 'L2 web_platform 181/181 (100.0%), L1 raw_cdp 374/375 (99.7%), Playwright L1+L2 133/133 (100.0%)',
         perf_v0190: 'Tailwind 4K 108.7ms (5.25x), dispatchEvent 5K 19.25ms (10.0x), getComputedStyle 1500 15.75ms (2.52x), Reflow 5x 67.5ms (-37.7%), viewport PNG 11.3ms, 0 leaked host paths',
         agent_e2e_tokens: '1517 vs 18907 (-92.0%)',
