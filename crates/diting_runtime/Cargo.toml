@@ -8,7 +8,7 @@ license = "Apache-2.0"
 repository = "https://github.com/yinnho/diting"
 publish = false
 
-# One dependency, by design: V8 itself, pinned (same =152.2.0 as the rest of
+# One dependency, by design: V8 itself, pinned (same =158.1.0 as the rest of
 # the workspace — one build, and version moves stay our decision, aligned with
 # UA/TLS fingerprint declarations). Feature-for-feature the same declaration
 # deno_core uses (simdutf, no defaults): a `-p diting_runtime` solo build
@@ -16,7 +16,7 @@ publish = false
 # v8's build script shares one gn_out/obj path per target dir, and two
 # variants would clobber each other on every alternation.
 [dependencies]
-v8 = { version = "=152.2.0", default-features = false, features = ["simdutf"] }
+v8 = { version = "=158.1.0", default-features = false, features = ["simdutf"] }
 # deno_error: op error classification (JsErrorBox/JsErrorClass); the
 # crypto/fetch op bodies spell it in ~60 signatures. serde_v8 (and serde for
 # its return face) was absorbed into op_glue on the v8 152 bump — it pinned
@@ -29,13 +29,13 @@ url = "2"
 serde_json = "1"
 
 # Enable V8 pointer compression (32-bit tagged pointers in a 4 GiB cage) on the
-# 3 targets where denoland/rusty_v8 v152.2.0 publishes prebuilt `_ptrcomp`
+# 3 targets where denoland/rusty_v8 v158.1.0 publishes prebuilt `_ptrcomp`
 # archives: aarch64-apple-darwin, x86_64-apple-darwin, and x86_64-unknown-linux-gnu.
 # Windows (x86_64-pc-windows-msvc) and Linux arm64 (host aarch64-gnu / target
 # aarch64-musl) stay non-ptrcomp so host == target snapshot ABI matches across
 # all 5 release legs.
 [target.'cfg(any(target_os = "macos", all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")))'.dependencies]
-v8 = { version = "=152.2.0", default-features = false, features = ["simdutf", "v8_enable_pointer_compression"] }
+v8 = { version = "=158.1.0", default-features = false, features = ["simdutf", "v8_enable_pointer_compression"] }
 
 [dev-dependencies]
 # Integration tests define #[diting_op] ops and install them into a bare Vm.
