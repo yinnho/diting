@@ -27,9 +27,9 @@ DITING_BIND=127.0.0.1:8089 diting  # → HTTP, CDP, Firecrawl v1/v2 & native Web
 diting mcp                         # → built-in MCP JSON-RPC 2.0 stdio server (16 tools, zero Node.js)
 ```
 
-![Diting v0.18.4 vs Headless Chrome/Playwright (rendered locally by Diting /video, zero Chromium): 56 MB vs 1.8 GB across 10 concurrent tabs, -92% LLM tokens, 1-command diting setup for 16 built-in MCP tools, drop-in local Firecrawl v1/v2 and Playwright CDP, 88.02% upstream WPT Tier-A with standard wptreport.json](https://diting.aginx.net/videos/v0184-agent-demo.gif)
+[![Diting v0.19.0 — 103 Milliseconds: Rust 1.101.0 (Edition 2024) + V8 15.8 (Chrome 158) in one binary, zero Chromium, 7.1 MB cold RAM / 56.2 MB for 10 concurrent V8 tabs, 5.25x Tailwind 4K, 92.40% upstream WPT Tier-A (47 suites), and #1 on independent WebStone WebMainBench (67.53, 103 ms p50 = 14.2x faster than Chromium 156)](https://diting.aginx.net/videos/v0190-film-b-103ms.gif)](https://diting.aginx.net/videos/diting-v0190-film-b-103-milliseconds-en.mp4)
 
-*Demo MP4: [1080p Overview (16s)](https://diting.aginx.net/videos/v0184-agent-demo.mp4) · [v0.17.0 Film EN](https://diting.aginx.net/videos/diting-v0170-launch-en.mp4) / [中文](https://diting.aginx.net/videos/diting-v0170-launch-zh.mp4) · Live 47-suite WPT scorecard (`v0.19.0`: **92.40%** / `9,394 / 10,167`, **11 suites 100%**, **36 ≥ 90%**, **14m33s**): [diting.aginx.net/wpt.html](https://diting.aginx.net/wpt.html) · [SCORECARD.md](tools/diting-wpt-runner/SCORECARD.md) · [Homepage](https://diting.aginx.net/)*
+*v0.19.0 Launch Films (1080p MP4): [**103 Milliseconds (28s)**](https://diting.aginx.net/videos/diting-v0190-film-b-103-milliseconds-en.mp4) ([X post](https://x.com/aginxbrowser/status/2136498334604902588)) · [Inside One Binary (32s)](https://diting.aginx.net/videos/diting-v0190-film-a-inside-one-binary-en.mp4) · [10 Agents, 56 MB (34s)](https://diting.aginx.net/videos/diting-v0190-film-c-10-agents-56mb-en.mp4) · [v0.18.4 Overview](https://diting.aginx.net/videos/v0184-agent-demo.mp4) · Live 47-suite WPT scorecard (`v0.19.0`: **92.40%** / `9,394 / 10,167`, **11 suites 100%**, **36 ≥ 90%**, **14m33s**): [diting.aginx.net/wpt.html](https://diting.aginx.net/wpt.html) · [SCORECARD.md](tools/diting-wpt-runner/SCORECARD.md) · [Homepage](https://diting.aginx.net/)*
 
 ## Why agents need their own information engine
 

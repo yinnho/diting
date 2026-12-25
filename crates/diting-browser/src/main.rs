@@ -569,7 +569,13 @@ async fn async_main(nofile_raised: Option<(u64, u64)>) -> anyhow::Result<()> {
     // surface for the whole network until someone remembered the env var.
     // LAN/container deployments set DITING_BIND explicitly.
     let bind_addr = std::env::var("DITING_BIND").unwrap_or_else(|_| "127.0.0.1:8089".to_string());
-    let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
+    let listener = match tokio::net::TcpListener::bind(&bind_addr).await {
+        Ok(l) => l,
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            anyhow::bail!("{}", doctor_cli::bind_conflict_hint(&bind_addr).await);
+        }
+        Err(e) => return Err(e.into()),
+    };
     let host_url = plugins::loopback_host_url(listener.local_addr()?);
     let plugin_mgr = plugins::init_plugins(host_url).map_err(anyhow::Error::msg)?;
 
@@ -579,6 +585,7 @@ async fn async_main(nofile_raised: Option<(u64, u64)>) -> anyhow::Result<()> {
         .with_state(plugin_mgr.clone());
     let app = app
         .merge(plugin_introspection)
+        .fallback(unknown_route_handler)
         .layer(axum::middleware::from_fn_with_state(
             plugin_mgr.clone(),
             plugins::proxy_middleware,
@@ -763,7 +770,11 @@ pub(crate) fn build_core_router() -> Router {
         .route("/import/curl", post(import_curl_handler))
         .route("/session/list", get(session_list_handler))
         .route("/session/:id/navigate", post(session_navigate_handler))
-        .route("/session/:id/preload", post(session_preload_handler))
+        .route(
+            "/session/:id/preload",
+            post(session_preload_handler)
+                .layer(axum::extract::DefaultBodyLimit::max(max_body_bytes())),
+        )
         .route("/session/:id/state", post(session_state_handler))
         .route(
             "/session/:id/snapshot",
@@ -790,11 +801,21 @@ pub(crate) fn build_core_router() -> Router {
         .route("/session/:id/click", post(session_click_handler))
         .route("/session/:id/click_xy", post(session_click_xy_handler))
         .route("/session/:id/drag", post(session_drag_handler))
-        .route("/session/:id/input", post(session_input_handler))
+        .route(
+            "/session/:id/input",
+            post(session_input_handler)
+                .layer(axum::extract::DefaultBodyLimit::max(max_body_bytes())),
+        )
         // File content rides in the JSON body as base64 — the axum default
-        // 2 MiB cap would reject real product images outright.
+        // 2 MiB cap would reject real product images/videos outright. Accept
+        // both `/files` and `/set_files` so callers never hit a surprise 404.
         .route(
             "/session/:id/files",
+            post(session_set_files_handler)
+                .layer(axum::extract::DefaultBodyLimit::max(max_body_bytes())),
+        )
+        .route(
+            "/session/:id/set_files",
             post(session_set_files_handler)
                 .layer(axum::extract::DefaultBodyLimit::max(max_body_bytes())),
         )
@@ -1225,39 +1246,34 @@ async fn doctor_handler(Query(params): Query<DoctorParams>) -> impl IntoResponse
             }
         })
         .collect();
-    let endpoints: Vec<&str> = [
-        "/health",
-        "/doctor",
-        "/engines",
-        "/fetch",
-        "/click",
-        "/eval",
-        "/search",
-        "/download",
-        "/v1/scrape",
-        "/v1/search",
-        "/v1/map",
-        "/v2/scrape",
-        "/v2/search",
-        "/v2/map",
-        "/session/create",
-        "/session/list",
-        "/import/curl",
-    ]
-    .into_iter()
-    .chain(cfg!(feature = "authoring").then_some("/render_markdown"))
-    .collect();
     Json(serde_json::json!({
         "status": "ok",
         "engine": "diting",
         "version": env!("CARGO_PKG_VERSION"),
+        "commit": diting::BUILD_COMMIT,
+        "v8": diting::diting_js::v8_version(),
         "capabilities": capabilities,
         "search_engines": search_engines,
         "available_engines": available_engines,
         "search_obs": crate::search::search_obs_snapshot(),
-        "endpoints": endpoints,
+        "endpoints": doctor_cli::doctor_endpoints(),
+        "session_endpoints": doctor_cli::doctor_session_endpoints(),
         "probe": probe,
     }))
+}
+
+async fn unknown_route_handler(
+    method: axum::http::Method,
+    uri: axum::http::Uri,
+) -> impl IntoResponse {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({
+            "error": format!("unknown route: {} {}", method, uri.path()),
+            "error_kind": "not_found",
+            "hint": "GET /doctor for available endpoints and session_endpoints",
+        })),
+    )
 }
 
 /// Lazy-initialized TTL read from env (parsed once, then cached). Shared by
@@ -1409,5 +1425,28 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(body["error_kind"], "rate_limited");
+    }
+
+    #[tokio::test]
+    async fn unknown_route_returns_structured_json_404_and_doctor_lists_session_routes() {
+        use http_body_util::BodyExt as _;
+        let resp = unknown_route_handler(
+            axum::http::Method::POST,
+            "/session/s_1/typo_route".parse().unwrap(),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error_kind"], "not_found");
+        assert!(
+            body["hint"].as_str().unwrap_or("").contains("/doctor"),
+            "{body}"
+        );
+        let sess_eps = doctor_cli::doctor_session_endpoints();
+        assert!(sess_eps.contains(&"/session/:id/files"));
+        assert!(sess_eps.contains(&"/session/:id/set_files"));
+        assert!(sess_eps.contains(&"/session/:id/verdict"));
     }
 }

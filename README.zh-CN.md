@@ -32,9 +32,9 @@ DITING_BIND=127.0.0.1:8089 diting  # → HTTP、CDP、Firecrawl v1/v2 与原生 
 diting mcp                         # → 内置 MCP JSON-RPC 2.0 stdio 服务（16 工具，零 Node.js）
 ```
 
-![Diting v0.18.4 vs Headless Chrome/Playwright（由 Diting /video 本地无 Chromium 渲染）：10 并发标签 56 MB vs 1.8 GB、节省 92% Token、diting setup 一键接入 16 工具 MCP、本地零费用 Firecrawl 与 Playwright CDP、47 套件官方 WPT 88.02%](https://diting.aginx.net/videos/v0184-agent-demo.gif)
+[![Diting v0.19.0 — 103 毫秒发布片：Rust 1.101.0 (Edition 2024) + Chrome 158 同源 V8 15.8 单文件零 Chromium，冷启动 7.1 MB / 10 并发 V8 仅 56.2 MB、Tailwind 4K 5.25x、47 套件官方 WPT 92.40%、独立第三方 WebStone WebMainBench #1（67.53 分，103 ms 中位耗时较 Chromium 156 快 14.2 倍）](https://diting.aginx.net/videos/v0190-film-b-103ms.gif)](https://diting.aginx.net/videos/diting-v0190-film-b-103-milliseconds-en.mp4)
 
-*演示 MP4：[1080p 总览片 (16s)](https://diting.aginx.net/videos/v0184-agent-demo.mp4) · [v0.17.0 中文片](https://diting.aginx.net/videos/diting-v0170-launch-zh.mp4) / [EN](https://diting.aginx.net/videos/diting-v0170-launch-en.mp4) · 47 套件交互式 WPT 看板（`v0.19.0` 实测 **92.40%** / `9,394 / 10,167`，**11 套件 100%**、**36 套件 ≥ 90%**、**14m33s**）：[diting.aginx.net/wpt.html](https://diting.aginx.net/wpt.html) · [SCORECARD.md](tools/diting-wpt-runner/SCORECARD.md) · [官网](https://diting.aginx.net/)*
+*v0.19.0 发布片（1080p MP4）：[**103 Milliseconds (28s)**](https://diting.aginx.net/videos/diting-v0190-film-b-103-milliseconds-en.mp4)（[X 首发](https://x.com/aginxbrowser/status/2136498334604902588)）· [Inside One Binary (32s)](https://diting.aginx.net/videos/diting-v0190-film-a-inside-one-binary-en.mp4) · [10 Agents, 56 MB (34s)](https://diting.aginx.net/videos/diting-v0190-film-c-10-agents-56mb-en.mp4) · [v0.18.4 总览片](https://diting.aginx.net/videos/v0184-agent-demo.mp4) · 47 套件交互式 WPT 看板（`v0.19.0` 实测 **92.40%** / `9,394 / 10,167`，**11 套件 100%**、**36 套件 ≥ 90%**、**14m33s**）：[diting.aginx.net/wpt.html](https://diting.aginx.net/wpt.html) · [SCORECARD.md](tools/diting-wpt-runner/SCORECARD.md) · [官网](https://diting.aginx.net/)*
 
 ## 为什么 agent 需要自己的信息引擎
 

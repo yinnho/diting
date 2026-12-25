@@ -306,6 +306,227 @@ fn env_checks() -> Vec<Check> {
     out
 }
 
+/// Snapshot of a live daemon's `/health` payload on the local bind port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningDaemon {
+    pub engine: String,
+    pub version: String,
+    pub commit: String,
+    pub v8: String,
+}
+
+/// Convert a server bind string (`0.0.0.0:8089`, `[::]:8089`, `127.0.0.1:8089`)
+/// into a connectable loopback `host:port` for local `/health` probes.
+pub fn probe_host_for_bind(bind_addr: &str) -> String {
+    let trimmed = bind_addr.trim();
+    if let Some(port) = trimmed.strip_prefix("0.0.0.0:") {
+        format!("127.0.0.1:{port}")
+    } else if let Some(port) = trimmed.strip_prefix("[::]:") {
+        format!("[::1]:{port}")
+    } else if let Some(port) = trimmed.strip_prefix("::") {
+        if let Some(p) = port.strip_prefix(':') {
+            format!("[::1]:{p}")
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Probe `http://<bind>/health` with a tight loopback timeout to detect an
+/// already-running daemon (and whether it is an older build than this binary).
+pub async fn probe_running_daemon(bind_addr: &str, timeout: Duration) -> Option<RunningDaemon> {
+    let host = probe_host_for_bind(bind_addr);
+    let url = format!("http://{host}/health");
+    let client = diting::diting_net::chrome_client_builder()
+        .timeout(timeout)
+        .user_agent(format!("diting-doctor/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .ok()?;
+    let resp = client.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    let body: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let engine = body
+        .get("engine")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let version = body
+        .get("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let commit = body
+        .get("commit")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let v8 = body
+        .get("v8")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    Some(RunningDaemon {
+        engine,
+        version,
+        commit,
+        v8,
+    })
+}
+
+/// Pure classifier for `diting doctor`'s local daemon check — warns loudly
+/// when an older daemon is still listening on `DITING_BIND` after an upgrade.
+pub fn classify_daemon_check(
+    bind_addr: &str,
+    found: Option<&RunningDaemon>,
+    bin_version: &str,
+    bin_commit: &str,
+) -> Check {
+    let Some(d) = found else {
+        return check(
+            Status::Info,
+            "daemon",
+            format!("no server listening on {bind_addr} (start with: diting)"),
+        );
+    };
+    let same_ver = d.version == bin_version;
+    let same_commit = d.commit == bin_commit || d.commit == "unknown" || bin_commit == "unknown";
+    if same_ver && same_commit {
+        check(
+            Status::Ok,
+            "daemon",
+            format!(
+                "running on {bind_addr} (v{} · {}, V8 {})",
+                d.version, d.commit, d.v8
+            ),
+        )
+    } else {
+        check(
+            Status::Warn,
+            "daemon",
+            format!(
+                "stale server on {bind_addr} is {} v{} ({}), this binary is v{bin_version} ({bin_commit}) — restart the daemon to use the new engine",
+                d.engine, d.version, d.commit
+            ),
+        )
+    }
+}
+
+async fn daemon_check() -> Check {
+    let bind = std::env::var("DITING_BIND").unwrap_or_else(|_| "127.0.0.1:8089".into());
+    let found = probe_running_daemon(&bind, Duration::from_millis(800)).await;
+    classify_daemon_check(
+        &bind,
+        found.as_ref(),
+        env!("CARGO_PKG_VERSION"),
+        diting::BUILD_COMMIT,
+    )
+}
+
+/// Actionable bind-conflict message when `TcpListener::bind` hits `AddrInUse`.
+pub async fn bind_conflict_hint(bind_addr: &str) -> String {
+    if let Some(d) = probe_running_daemon(bind_addr, Duration::from_millis(400)).await {
+        format!(
+            "cannot bind {bind_addr}: already in use by {} v{} ({}); \
+             stop the existing daemon or set DITING_BIND=127.0.0.1:<port>",
+            d.engine, d.version, d.commit
+        )
+    } else {
+        format!(
+            "cannot bind {bind_addr}: address already in use; \
+             stop the process holding that port or set DITING_BIND=127.0.0.1:<port>"
+        )
+    }
+}
+
+/// Complete top-level HTTP endpoints advertised by `GET /doctor`.
+pub fn doctor_endpoints() -> Vec<&'static str> {
+    let mut out = vec![
+        "/health",
+        "/doctor",
+        "/engines",
+        "/fetch",
+        "/click",
+        "/eval",
+        "/search",
+        "/download",
+        "/v1/scrape",
+        "/v1/search",
+        "/v1/map",
+        "/v2/scrape",
+        "/v2/search",
+        "/v2/map",
+        "/session/create",
+        "/session/list",
+        "/sessions",
+        "/import/curl",
+        "/flow/run",
+        "/accounts",
+        "/account/verify",
+        "/account/login",
+        "/account/import_browser",
+        "/live",
+        "/plugins",
+        "/json/version",
+        "/json/list",
+    ];
+    #[cfg(feature = "screenshot")]
+    out.push("/screenshot");
+    #[cfg(feature = "authoring")]
+    {
+        out.push("/render");
+        out.push("/render_markdown");
+    }
+    #[cfg(all(feature = "screenshot", feature = "authoring"))]
+    {
+        out.push("/video");
+        out.push("/pdf");
+    }
+    out
+}
+
+/// Per-session HTTP sub-routes advertised by `GET /doctor` so agents never
+/// have to guess route names (e.g. `/files` vs `/set_files`).
+pub fn doctor_session_endpoints() -> Vec<&'static str> {
+    vec![
+        "/session/:id/navigate",
+        "/session/:id/preload",
+        "/session/:id/snapshot",
+        "/session/:id/state",
+        "/session/:id/click",
+        "/session/:id/click_xy",
+        "/session/:id/drag",
+        "/session/:id/input",
+        "/session/:id/files",
+        "/session/:id/set_files",
+        "/session/:id/scroll",
+        "/session/:id/viewport",
+        "/session/:id/screenshot",
+        "/session/:id/wait",
+        "/session/:id/eval",
+        "/session/:id/verdict",
+        "/session/:id/challenges",
+        "/session/:id/network",
+        "/session/:id/net-watch",
+        "/session/:id/net-watch/hits",
+        "/session/:id/har",
+        "/session/:id/console",
+        "/session/:id/dialog",
+        "/session/:id/cookies",
+        "/session/:id/cookie_trace",
+        "/session/:id/storage",
+        "/session/:id/export",
+        "/session/:id/clone",
+        "/session/:id/qr",
+        "/session/:id/qr/live",
+        "/session/:id/close",
+    ]
+}
+
 /// One real HTTPS round trip — the difference between "instance broken" and
 /// "network blocked". 10s cap so a firewalled box doesn't hang the doctor.
 async fn egress_check() -> Check {
@@ -377,6 +598,7 @@ pub async fn run() -> i32 {
         robots_check(),
     ];
     checks.extend(env_checks());
+    checks.push(daemon_check().await);
     checks.push(egress_check().await);
     let code = if checks.iter().any(|c| c.status == Status::Fail) {
         1
@@ -487,5 +709,40 @@ mod tests {
         let c = ffmpeg_check();
         assert!(matches!(c.status, Status::Ok | Status::Warn));
         assert!(c.detail.contains("video"), "{}", c.detail);
+    }
+
+    #[test]
+    fn probe_host_maps_wildcard_binds_to_loopback() {
+        assert_eq!(probe_host_for_bind("0.0.0.0:8089"), "127.0.0.1:8089");
+        assert_eq!(probe_host_for_bind("[::]:8089"), "[::1]:8089");
+        assert_eq!(probe_host_for_bind("127.0.0.1:18989"), "127.0.0.1:18989");
+    }
+
+    #[test]
+    fn classify_daemon_check_warns_on_stale_server() {
+        let none = classify_daemon_check("127.0.0.1:8089", None, "0.19.0", "6e644b06");
+        assert_eq!(none.status, Status::Info);
+        assert!(none.detail.contains("no server listening"));
+
+        let fresh = RunningDaemon {
+            engine: "diting".into(),
+            version: "0.19.0".into(),
+            commit: "6e644b06".into(),
+            v8: "15.8.62.23-rusty".into(),
+        };
+        let ok = classify_daemon_check("127.0.0.1:8089", Some(&fresh), "0.19.0", "6e644b06");
+        assert_eq!(ok.status, Status::Ok);
+        assert!(ok.detail.contains("v0.19.0"));
+
+        let stale = RunningDaemon {
+            engine: "diting".into(),
+            version: "0.6.0".into(),
+            commit: "e8bdc0f".into(),
+            v8: "15.0.245.2-rusty".into(),
+        };
+        let warn = classify_daemon_check("127.0.0.1:8089", Some(&stale), "0.19.0", "6e644b06");
+        assert_eq!(warn.status, Status::Warn);
+        assert!(warn.detail.contains("stale server"), "{}", warn.detail);
+        assert!(warn.detail.contains("0.6.0"), "{}", warn.detail);
     }
 }

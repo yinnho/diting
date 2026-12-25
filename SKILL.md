@@ -49,9 +49,10 @@ Start and verify:
 
 ```bash
 DITING_BIND=127.0.0.1:8089 diting &   # HTTP / CDP / Firecrawl v1/v2 / WebMCP on :8089
-diting doctor                         # verify local capabilities and health
+diting doctor                         # verify capabilities, egress & running daemon version
 
-# Or launch the built-in 16-tool MCP JSON-RPC 2.0 stdio server directly (zero Node.js)
+# Wire the built-in 16-tool MCP JSON-RPC 2.0 stdio server in one command (zero Node.js)
+diting setup claude-code              # also: cursor, opencode, codex, windsurf, vscode, claude-desktop
 diting mcp
 ```
 
@@ -93,12 +94,14 @@ diting mcp
 | Image search (direct image URLs) | `BASE/search` | `categories:"images"`, results' `url` is `curl -o`-able |
 | Discover URLs on a site (sitemap + BFS) | `BASE/v1/map` (`BASE/v2/map`) | `url`, `limit`, `search`, `includeSubdomains` |
 | Firecrawl-compatible clients (v1/v2) | `BASE/v1/scrape`, `BASE/v1/search`, `BASE/v1/map` (and `/v2/*`) | `formats` (`markdown`/`citations`/`html`/`links`), `onlyMainContent`, `includeTags`, `excludeTags`, `waitFor`, `actions` |
-| Built-in MCP stdio server (16 tools) | `diting mcp` | Zero Node.js JSON-RPC 2.0 stdio server (`diting_fetch`, `diting_download`, `diting_search`, `diting_map`, sessions, WebMCP, etc.) |
+| Built-in MCP stdio server (16 tools) | `diting setup <client>` / `diting mcp` | One-command setup for Claude Code, Cursor, OpenCode, Codex, Windsurf, VS Code, Claude Desktop; zero Node.js JSON-RPC 2.0 stdio (`diting_fetch`, `diting_download`, `diting_search`, `diting_map`, sessions, WebMCP, etc.) |
 | Run JS on a page (one-shot) | `BASE/eval` | `url`, `script`(async/Promise supported) |
 | Click one element, done | `BASE/click` | `url`, `selector` |
 | Screenshot as visual input | `BASE/screenshot` | `url`, `full_page`, `wait_secs`, `selector`(crop / element rects) |
-| Multi-step interaction (login/form/paginate) | `BASE/session/create` → `BASE/session/{id}/snapshot` → `/click` `/input` by `ref` → … → `/close` | prefer `ref=eN` from `/snapshot` (same map as `/state` index `[N]`); `/input` fills `<input>`, `<textarea>`, and `<select>` (`value` or option label); `/click` returns `text_after` |
-| Reuse a logged-in session | `session/create{cookies:[...]}` + `GET BASE/session/{id}/cookies` export | `cookies` array round-trips |
+| Multi-step interaction (login/form/paginate) | `BASE/session/create` → `BASE/session/{id}/snapshot` → `/click` `/input` `/drag` by `ref` → … → `/close` | prefer `ref=eN` from `/snapshot` (same map as `/state` index `[N]`); `/input` fills `<input>`, `<textarea>`, and `<select>` (`value` or option label); `/click` returns `text_after` |
+| Upload images / videos / files in a session | `POST BASE/session/{id}/files` (alias `/set_files`) | `{selector?, files:[{name, content_base64, mime_type?}]}` (up to 64 MiB default via `DITING_MAX_BODY_BYTES`; omit `selector` to feed the most recently clicked file chooser) |
+| Inspect session outcome / challenges / human takeover | `GET BASE/session/{id}/verdict`, `GET BASE/session/{id}/challenges`, `BASE/live?session={id}` | code-only landing verdict (`landed`/`challenge`/`captcha`/`login`/`empty`), active risk signals, and interactive `/live` human takeover canvas |
+| Reuse a saved account or logged-in session | `GET BASE/accounts`, `session/create{account:"<name>"}` or `{cookies:[...]}` + `GET BASE/session/{id}/cookies` | named account store persists cookies/persona across restarts; `cookies` array round-trips |
 | Human logs in, agent takes over | `BASE/import/curl` -> session_id carries the login | paste DevTools "Copy as cURL" |
 | Run a recorded interaction again (zero tokens) | `BASE/flow/run` | `name` (installed workflow) or `flow` (inline doc), `vars`, `session_id` |
 | A task you'll repeat: turn it into a flow | `GET BASE/session/{id}/export{format:"json"}` -> curate -> `flow/run` | prune probes, `{{var}}` the URLs, hand-add `wait`s |
@@ -149,8 +152,10 @@ POST /fetch
 #    (or format=json for role/name/bbox; same map as /state indexes)
 # 3. POST /session/$ID/input  {"ref":"e1","text":"user"}
 # 4. POST /session/$ID/input  {"ref":"e2","text":"pass"}
-# 5. POST /session/$ID/click  {"ref":"e3"}                  -> submit (returns text_after)
-# 6. POST /session/$ID/close
+# 5. POST /session/$ID/files  {"selector":"input[type=file]","files":[{"name":"demo.mp4","content_base64":"...","mime_type":"video/mp4"}]}
+# 6. POST /session/$ID/click  {"ref":"e3"}                  -> submit (returns text_after)
+# 7. GET  /session/$ID/verdict                              -> landed / login / challenge / captcha
+# 8. POST /session/$ID/close
 ```
 
 ## Why diting
@@ -198,4 +203,4 @@ POST /fetch
   operations. Page-run JS executes in a sandboxed V8 bounded by a watchdog
   timeout and the SSRF guard.
 
-Field-level detail: the running engine answers `GET /doctor` (capabilities, workflow directory) and `GET /flow/info?name=<flow>` (a flow's args, vars and manual).
+Field-level detail: `diting doctor` checks local capabilities, egress, and whether a running daemon on `DITING_BIND` matches the installed binary version; the running engine answers `GET /doctor` (`capabilities`, `endpoints`, `session_endpoints`, `workflow_dir`) and `GET /flow/info?name=<flow>` (a flow's args, vars and manual).
