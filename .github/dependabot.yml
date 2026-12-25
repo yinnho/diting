@@ -28,6 +28,10 @@ updates:
         update-types: ["version-update:semver-major"]
       - dependency-name: "cssparser"
         update-types: ["version-update:semver-major"]
+      # Vendored crates/diting_cssparser calls dtoa_short::write expecting
+      # std::fmt::Error; 0.4.0 introduces distinct dtoa_short::Error (#117).
+      - dependency-name: "dtoa-short"
+        update-types: ["version-update:semver-major"]
       # Exact-pinned in crates/diting_js/Cargo.toml (`=0.10.0-rc.21` hazmat API
       # and `=158.1.0` rusty_v8 archive); cargo-minor bumps break compilation.
       - dependency-name: "rsa"
