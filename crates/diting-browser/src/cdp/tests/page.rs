@@ -578,11 +578,15 @@ async fn post_click_call_function_on_does_not_block_behind_slow_navigation() {
             on,
         )
         .await;
+    let _ = client
+        .run("Runtime.releaseObject", json!({ "objectId": handle }), on)
+        .await;
+    let _ = client.run("Page.enable", json!({}), on).await;
     let total_ms = t0.elapsed().as_millis();
     assert_eq!(stop_reply["result"]["value"], "stopped");
     assert!(
         total_ms < 800,
-        "post-click CallOn blocked for {total_ms}ms behind 1200ms link navigation"
+        "post-click CallOn + ReleaseObject + Page.enable blocked for {total_ms}ms behind 1200ms link navigation"
     );
     assert_eq!(client.eval("document.title", &session).await, "LandedSlow2");
     server.abort();

@@ -374,9 +374,12 @@ pub(crate) async fn run_session_actor_task(
                 let mut close_reply: Option<oneshot::Sender<()>> = None;
                 // Brief grace window after `DispatchInput` queues a navigation
                 // so Playwright's immediate post-click `Runtime.callFunctionOn`
-                // interceptor teardown (`(h) => h.stop()`) executes on the
-                // outgoing document instead of stalling behind a slow HTTP nav.
-                let mut deferred_input_nav: Option<std::time::Instant> = None;
+                // interceptor teardown (`(h) => h.stop()`), `Runtime.releaseObject`,
+                // and `Page.enable` barrier execute on the outgoing document
+                // instead of stalling behind a slow HTTP nav. Tuple is
+                // `(deadline, allow_one_call_on)`: at most one `CallOn` (plus
+                // handle releases) slips through before navigation flushes.
+                let mut deferred_input_nav: Option<(std::time::Instant, bool)> = None;
                 loop {
                     if actor.close_requested.load(std::sync::atomic::Ordering::Acquire) {
                         while let Some(queued) = actor.pending_replay.pop_front() {
@@ -486,7 +489,7 @@ pub(crate) async fn run_session_actor_task(
                         },
                         _ = async {
                             match deferred_input_nav {
-                                Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                                Some((deadline, _)) => tokio::time::sleep_until(deadline.into()).await,
                                 None => std::future::pending::<()>().await,
                             }
                         } => {
@@ -697,9 +700,15 @@ pub(crate) async fn run_session_actor_task(
                         cmd,
                         SessionCommand::CallOn { .. } | SessionCommand::CallOnPrivileged { .. }
                     );
-                    if deferred_input_nav.is_some() && !is_release_obj {
-                        deferred_input_nav = None;
-                        if !is_call_on {
+                    let mut keep_deferred_nav = false;
+                    if let Some((deadline, allow_one_call_on)) = deferred_input_nav {
+                        if is_release_obj {
+                            keep_deferred_nav = true;
+                        } else if is_call_on && allow_one_call_on {
+                            deferred_input_nav = Some((deadline, false));
+                            keep_deferred_nav = true;
+                        } else {
+                            deferred_input_nav = None;
                             actor.follow_page_navigation().await;
                             actor.sync_isolate_handle();
                         }
@@ -929,10 +938,12 @@ pub(crate) async fn run_session_actor_task(
                         && (actor.page.inner.has_pending_navigation()
                             || actor.page.inner.has_pending_history_jump())
                     {
-                        deferred_input_nav =
-                            Some(std::time::Instant::now() + std::time::Duration::from_millis(25));
+                        deferred_input_nav = Some((
+                            std::time::Instant::now() + std::time::Duration::from_millis(25),
+                            true,
+                        ));
                         actor.post_command_flush_no_nav().await;
-                    } else if is_release_obj && deferred_input_nav.is_some() {
+                    } else if keep_deferred_nav && deferred_input_nav.is_some() {
                         actor.post_command_flush_no_nav().await;
                     } else {
                         actor.post_command_flush().await;
