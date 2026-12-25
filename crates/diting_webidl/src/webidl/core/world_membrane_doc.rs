@@ -182,7 +182,13 @@ webidl_cb!(pub(super) fn cb_doc_method_call(scope, global, args, mut rv) -> Opti
             call_args[2] = wrap_node_filter_arg(scope, ms, w, call_args[2]);
         }
     }
-    if let Some(r) = method_fn.call(scope, real_doc.into(), &call_args) {
+    let call_this = args.this();
+    let recv: Local<v8::Value> = if call_this.strict_equals(doc_proxy) {
+        real_doc.into()
+    } else {
+        unwrap_val(scope, ms, call_this.into())
+    };
+    if let Some(r) = method_fn.call(scope, recv, &call_args) {
         rv.set(maybe_wrap_dom_value(scope, global, ms, w, r));
     }
 });

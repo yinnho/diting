@@ -239,7 +239,7 @@ impl DomTree {
     /// where attribute and tag selector names preserve ASCII case.
     pub fn is_xml_document(&self) -> bool {
         let inner = self.inner.borrow();
-        let gen = inner.structure_epoch_gen;
+        let gen = inner.mutate_gen;
         if let Some((cached_gen, cached_val)) = inner.xml_doc_cache.get() {
             if cached_gen == gen {
                 return cached_val;

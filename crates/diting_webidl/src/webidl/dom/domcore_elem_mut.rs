@@ -201,7 +201,9 @@ webidl_cb!(pub(crate) fn cb_el_prepend(scope, global, args) -> Option<()> {
 
 webidl_cb!(pub(crate) fn cb_el_replace_children(scope, global, args) -> Option<()> {
     let conv = convert_nodes(scope, global, &args)?;
-    let this = args.this();
+    let raw_this = args.this();
+    let this = crate::webidl::core::dispatch::unwrap_membrane_only(scope, raw_this)
+        .unwrap_or(raw_this);
     let this_is_elem = prop_i32(scope, this, "nodeType") == Some(1);
     // DOM §4.2.5 replaceChildren: validate pre-insertion of the converted
     // nodes/fragment BEFORE removing any existing children.

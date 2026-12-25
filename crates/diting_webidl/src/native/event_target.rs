@@ -162,9 +162,10 @@ pub(super) fn receiver<'a>(
     let raw = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, orig)?;
     // Preserve host platform Proxies (such as HTMLFormElement's named-access proxy)
     // as the returned EventTarget receiver so `ev.target === form` holds, while
-    // unwrapping isolated-world membrane Proxies to their backing host target.
+    // unwrapping ONLY the outer isolated-world membrane layer so
+    // `MembraneProxy(NativeFormProxy)` resolves to `NativeFormProxy` (not bare target).
     let ret = if crate::webidl::core::dispatch::membrane_world_of(scope, orig).is_some() {
-        raw
+        crate::webidl::core::dispatch::unwrap_membrane_only(scope, orig).unwrap_or(raw)
     } else {
         orig
     };

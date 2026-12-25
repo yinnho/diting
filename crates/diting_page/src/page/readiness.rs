@@ -525,8 +525,8 @@ impl Page {
         let pending_module = rt_signals.pending_module || pending_dynamic_imports;
         let in_flight_network =
             active_scripted_fetch || pending_module || rt_signals.pending_iframe_loads;
-        let quiet_effective =
-            rt_signals.quiet_within_window || (interval_steady && rt_signals.intervals_only);
+        let quiet_effective = rt_signals.quiet_within_window
+            || (interval_steady && rt_signals.intervals_only && text.len() >= SHELL_BYTES);
         let soon_work = pending_module || in_flight_network || !quiet_effective;
         let aria_busy = (soon_work || rt_signals.delayed_oneshot) && self.has_active_aria_busy();
         ReadinessSignals {

@@ -1423,20 +1423,26 @@ pub(super) async fn fetch_classic_script_wave(
                 break;
             }
         }
+        if now >= fetch_backstop {
+            cut = true;
+            break;
+        }
         if now >= script_deadline {
             let live = (0..total).any(|k| {
                 blocking[k] && !settled[k] && started[k].load(std::sync::atomic::Ordering::Relaxed)
             });
-            if !live || now >= fetch_backstop {
+            if !live {
                 cut = true;
                 break;
             }
         }
         let next_wakeup = match async_only_since {
-            Some(since) => (since + async_grace).min(fetch_backstop),
+            Some(since) => (since + async_grace)
+                .min(script_deadline)
+                .min(fetch_backstop),
             None => {
                 if now < script_deadline {
-                    script_deadline
+                    script_deadline.min(fetch_backstop)
                 } else {
                     fetch_backstop
                 }

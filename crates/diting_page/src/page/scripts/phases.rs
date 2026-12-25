@@ -282,13 +282,14 @@ impl Page {
             nav_deadline,
             lifecycle_close_reserve_ms,
         ));
-        let mod_script_deadline =
-            tokio::time::Instant::now() + tokio::time::Duration::from_millis(mod_fetch_ms);
         let mod_nav_cap = nav_deadline
             .checked_sub(tokio::time::Duration::from_millis(
                 lifecycle_close_reserve_ms,
             ))
             .unwrap_or(nav_deadline);
+        let mod_script_deadline = (tokio::time::Instant::now()
+            + tokio::time::Duration::from_millis(mod_fetch_ms))
+        .min(mod_nav_cap);
         let mod_fetch_backstop = fetch_backstop.max(mod_script_deadline).min(mod_nav_cap);
         let mut mod_tasks = Vec::with_capacity(network_urls.len());
         for (url, resource_type, blocking, nonce, referrer_policy) in network_urls {

@@ -132,7 +132,9 @@ impl DomTree {
                 child_id,
                 anc.inside_style,
             );
-            on_connected_id_attached(&mut inner, child_id);
+            if !anc.crossed_shadow {
+                on_connected_id_attached(&mut inner, child_id);
+            }
         }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
     }
@@ -241,7 +243,9 @@ impl DomTree {
                 new_sibling_id,
                 anc.inside_style,
             );
-            on_connected_id_attached(&mut inner, new_sibling_id);
+            if !anc.crossed_shadow {
+                on_connected_id_attached(&mut inner, new_sibling_id);
+            }
         }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
     }
@@ -383,13 +387,13 @@ impl DomTree {
             let inner = self.inner.borrow();
             let mut ids: Vec<(NodeId, String)> = Vec::new();
             if let Some(Some(node)) = inner.nodes.get(node_id.index()) {
-                if let Some(id_val) = node.get_attribute("id") {
+                if let Some(id_val) = node.get_attribute_ns("", "id") {
                     ids.push((node_id, id_val.to_string()));
                 }
             }
             for desc_id in &descendants {
                 if let Some(Some(node)) = inner.nodes.get(desc_id.index()) {
-                    if let Some(id_val) = node.get_attribute("id") {
+                    if let Some(id_val) = node.get_attribute_ns("", "id") {
                         ids.push((*desc_id, id_val.to_string()));
                     }
                 }
@@ -488,7 +492,7 @@ impl DomTree {
         let mut ids_to_remove: Vec<(NodeId, String)> = Vec::new();
         for &id in &nodes_to_remove {
             if let Some(Some(node)) = inner.nodes.get(id.index()) {
-                if let Some(id_val) = node.get_attribute("id") {
+                if let Some(id_val) = node.get_attribute_ns("", "id") {
                     ids_to_remove.push((id, id_val.to_string()));
                 }
             }
@@ -830,7 +834,9 @@ impl DomTree {
                     kid,
                     anc.inside_style,
                 );
-                on_connected_id_attached(&mut inner, kid);
+                if !anc.crossed_shadow {
+                    on_connected_id_attached(&mut inner, kid);
+                }
             }
             cur = next;
         }

@@ -1035,10 +1035,18 @@ webidl_cb!(fn cb_tb_live_acc(scope, args, mut rv) -> Option<()> {
             }
         }
         3 => {
+            if !diting_runtime::vm::is_cdp_bridge_privileged() {
+                return None;
+            }
             let v = args.get(0);
-            let n = v.number_value(scope).unwrap_or(0.0);
+            let n = v
+                .number_value(scope)
+                .filter(|x| x.is_finite())
+                .unwrap_or(0.0)
+                .max(0.0);
             if !super::timer_wheel::mt_depth_set(scope, n) {
-                set_prop(scope, sc, "mtDepth", v);
+                let nv = v8::Number::new(scope, n);
+                set_prop(scope, sc, "mtDepth", nv.into());
             }
         }
         4 => {

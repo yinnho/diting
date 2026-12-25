@@ -417,12 +417,15 @@ pub(crate) fn mo_has_pending_records(core: &DomCore) -> bool {
     reg.observers.iter().any(|(_, obs)| !obs.queue.is_empty())
 }
 
-pub(crate) fn mo_collect_pending_nids(core: &DomCore, out: &mut std::collections::HashSet<i32>) {
+pub(crate) fn mo_collect_pending_nids(
+    core: &DomCore,
+    out: &mut std::collections::HashSet<i32>,
+) -> bool {
     if !core.has_mo.get() {
-        return;
+        return true;
     }
     let Ok(reg) = core.mo_registry.try_borrow() else {
-        return;
+        return false;
     };
     for (_, obs) in &reg.observers {
         for r in &obs.queue {
@@ -441,6 +444,7 @@ pub(crate) fn mo_collect_pending_nids(core: &DomCore, out: &mut std::collections
             }
         }
     }
+    true
 }
 
 pub(crate) fn mo_flush_drain(core: &DomCore) -> Vec<DomMoBatch> {

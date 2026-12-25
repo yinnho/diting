@@ -821,7 +821,11 @@ webidl_cb!(pub(crate) fn cb_setter(scope, args) {
                 illegal_invocation(scope);
                 return;
             };
-            let Some(mut vals) = read_slots(scope, this, iface, slots) else {
+            let Some(target) = unwrap_platform_proxy(scope, this) else {
+                illegal_invocation(scope);
+                return;
+            };
+            let Some(mut vals) = read_slots(scope, target, iface, slots) else {
                 illegal_invocation(scope);
                 return;
             };
@@ -841,12 +845,12 @@ webidl_cb!(pub(crate) fn cb_setter(scope, args) {
             };
             vals[slot_idx as usize] = n;
             // Preserve the receiver's exact own brand_id (e.g. DOMRect stays DOMRect).
-            let current_brand = this
+            let current_brand = target
                 .get_internal_field(scope, 0)
                 .and_then(|f| Local::<v8::Value>::try_from(f).ok())
                 .and_then(|v| v.int32_value(scope))
                 .unwrap_or(i32::from(iface.brand_id)) as u16;
-            write_slots(scope, this, current_brand, &vals);
+            write_slots(scope, target, current_brand, &vals);
         }
         MemberHandler::StubGetSet(_) => {
             if !is_iface_instance(scope, this, iface) {

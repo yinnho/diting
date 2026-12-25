@@ -201,6 +201,11 @@ fn set_attribute_impl(
     let node_id = NodeId::new(nid.max(0) as u32);
     let ns_opt = (!ns.is_empty()).then_some(ns);
     let is_null_ns = ns_opt.is_none();
+    if is_null_ns && (name == "id" || name == "name") {
+        // Prime BEFORE mutating so `refresh_attr` sees the pre-mutation bearer
+        // name and emits removal deltas for replaced/cleared names.
+        core.named_reg.borrow_mut().ensure_primed(dom);
+    }
     if let Some(h) = host {
         if h.has_layout_observers() && is_null_ns {
             h.invalidate_attr_layout(nid, name, Some(value), ns_opt);
@@ -324,6 +329,11 @@ pub(crate) fn remove_attribute(
     let node_id = NodeId::new(nid.max(0) as u32);
     let ns_opt = (!ns.is_empty()).then_some(ns);
     let is_null_ns = !has_ns || ns_opt.is_none();
+    if is_null_ns && (name == "id" || name == "name") {
+        // Prime BEFORE removing the attribute so `refresh_attr` records the
+        // removed name in its delta.
+        core.named_reg.borrow_mut().ensure_primed(dom);
+    }
     if let Some(h) = host {
         if h.has_layout_observers() && is_null_ns {
             h.invalidate_attr_layout(nid, name, None, has_ns.then_some(ns));
@@ -1435,12 +1445,16 @@ pub(crate) fn append_fragment_bulk(
             h.invalidate_layout(parent_conn);
         }
     }
+    if parent_conn && has_named {
+        // Prime BEFORE splicing so newly appended fragment elements are not
+        // already counted during initial prime (which would suppress deltas).
+        core.named_reg.borrow_mut().ensure_primed(dom);
+    }
     if !dom.splice_fragment_children(parent_id, frag_id) {
         return None;
     }
     let nd_touched = if parent_conn && has_named {
         let mut reg = core.named_reg.borrow_mut();
-        reg.ensure_primed(dom);
         let mut nd = NamedDelta::default();
         for &k in &kids {
             nd.merge(reg.register_subtree(dom, k));

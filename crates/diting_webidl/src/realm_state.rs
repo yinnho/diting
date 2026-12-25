@@ -98,6 +98,7 @@ pub struct WebidlRealmState {
     pub(crate) anim_custom_pushed: Cell<bool>,
     pub(crate) reg_sheet_checked_epoch: Cell<u64>,
     pub(crate) reg_sheet_has_any: Cell<bool>,
+    pub(crate) cssom_anim_gen: Cell<u64>,
     pub(crate) mt_depth: Cell<f64>,
     pub(crate) perf_time_origin: Cell<f64>,
     pub(crate) perf_coi: Cell<bool>,
@@ -117,6 +118,13 @@ impl Default for WebidlRealmState {
 }
 
 impl WebidlRealmState {
+    /// Fast check for whether the active realm has any WAAPI animations or
+    /// JS-registered custom properties that could dynamically override static
+    /// computed styles (used by a11y precomputed style fast path).
+    pub fn has_waapi_or_reg_props(&self) -> bool {
+        self.has_waapi_or_reg_props.get()
+    }
+
     pub fn new() -> Self {
         let shared = RealmSharedHandles::default();
         Self {
@@ -163,6 +171,7 @@ impl WebidlRealmState {
             anim_custom_pushed: Cell::new(false),
             reg_sheet_checked_epoch: Cell::new(u64::MAX),
             reg_sheet_has_any: Cell::new(false),
+            cssom_anim_gen: Cell::new(0),
             mt_depth: Cell::new(0.0),
             perf_time_origin: Cell::new(f64::NAN),
             perf_coi: Cell::new(false),
@@ -226,6 +235,7 @@ impl WebidlRealmState {
         self.anim_custom_pushed.set(false);
         self.reg_sheet_checked_epoch.set(u64::MAX);
         self.reg_sheet_has_any.set(false);
+        self.cssom_anim_gen.set(0);
         self.mt_depth.set(0.0);
         self.perf_time_origin.set(f64::NAN);
         self.perf_coi.set(false);
@@ -571,4 +581,8 @@ pub(crate) fn enter_xo_child_guard(
             .set(r.xo_child_depth.get().saturating_add(1));
         XoChildGuard(r)
     })
+}
+
+pub fn realm_has_waapi_or_reg_props(scope: &v8::PinScope<'_, '_>) -> bool {
+    with_active_realm_ref(scope, |st| st.has_waapi_or_reg_props.get()).unwrap_or(true)
 }

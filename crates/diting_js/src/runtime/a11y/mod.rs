@@ -453,11 +453,7 @@ impl<'s> AxBuilder<'s> {
             } else {
                 false
             };
-            let cv = !fl.display_contents
-                && (fl.cv_hidden
-                    || el_get_attr(scope, node, "hidden")
-                        .unwrap_or_default()
-                        .eq_ignore_ascii_case("until-found"));
+            let cv = !fl.display_contents && fl.cv_hidden;
             (vis, disp_none, cv)
         } else {
             let cs = get_style(scope, self.global, node);
@@ -706,34 +702,41 @@ impl JsRuntime {
         // `window.getComputedStyle(el)` + `el.style` + `el.getRootNode()` V8 calls.
         #[cfg(feature = "screenshot")]
         let precomputed_ax_styles: HashMap<i32, AxStyleFlags> = {
-            let st = self.state.borrow();
-            crate::ops::with_computed_styles_map(&st, |dom, styles, _, _| {
-                if dom.has_shadow_roots() {
-                    return HashMap::new();
-                }
-                let mut out = HashMap::with_capacity(styles.len());
-                for (&nid, cs) in styles {
-                    out.insert(
-                        nid.raw() as i32,
-                        AxStyleFlags {
-                            display_none: cs.display == Some(diting_css::Display::None),
-                            display_contents: cs.display_contents,
-                            display_explicit: cs.display.is_some() || cs.display_contents,
-                            vis_hidden: cs.visibility.map(|v| {
-                                matches!(
-                                    v,
-                                    diting_css::Visibility::Hidden
-                                        | diting_css::Visibility::Collapse
-                                )
-                            }),
-                            cv_hidden: cs.content_visibility
-                                == Some(diting_css::ContentVisibility::Hidden),
-                        },
-                    );
-                }
-                out
-            })
-            .unwrap_or_default()
+            let has_waapi = self.runtime.with_active_scope(|scope| {
+                diting_webidl::realm_state::realm_has_waapi_or_reg_props(scope)
+            });
+            if has_waapi {
+                HashMap::new()
+            } else {
+                let st = self.state.borrow();
+                crate::ops::with_computed_styles_map(&st, |dom, styles, _, _| {
+                    if dom.has_shadow_roots() {
+                        return HashMap::new();
+                    }
+                    let mut out = HashMap::with_capacity(styles.len());
+                    for (&nid, cs) in styles {
+                        out.insert(
+                            nid.raw() as i32,
+                            AxStyleFlags {
+                                display_none: cs.display == Some(diting_css::Display::None),
+                                display_contents: cs.display_contents,
+                                display_explicit: cs.display.is_some() || cs.display_contents,
+                                vis_hidden: cs.visibility.map(|v| {
+                                    matches!(
+                                        v,
+                                        diting_css::Visibility::Hidden
+                                            | diting_css::Visibility::Collapse
+                                    )
+                                }),
+                                cv_hidden: cs.content_visibility
+                                    == Some(diting_css::ContentVisibility::Hidden),
+                            },
+                        );
+                    }
+                    out
+                })
+                .unwrap_or_default()
+            }
         };
         #[cfg(not(feature = "screenshot"))]
         let precomputed_ax_styles: HashMap<i32, AxStyleFlags> = HashMap::new();

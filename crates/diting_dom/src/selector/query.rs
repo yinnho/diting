@@ -387,10 +387,15 @@ impl DomTree {
     }
 }
 
+#[inline]
+fn trim_css_ascii_whitespace(s: &str) -> &str {
+    s.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0C'))
+}
+
 /// True when `selector` is a single bare ASCII type selector (e.g. `div`,
 /// `store-button`, `h1`) with no combinators, namespaces, escapes, or pseudos.
 fn simple_tag_selector(selector: &str) -> Option<&str> {
-    let tag = selector.trim();
+    let tag = trim_css_ascii_whitespace(selector);
     let first = tag.as_bytes().first().copied()?;
     if !first.is_ascii_alphabetic() {
         return None;
@@ -409,7 +414,7 @@ fn simple_tag_selector(selector: &str) -> Option<&str> {
 /// the `#`). Conservative: escapes, combinators, commas, whitespace, non-ASCII, or
 /// a non-letter/underscore first character fall through to the full selector engine.
 fn simple_id_selector(selector: &str) -> Option<&str> {
-    let id = selector.trim().strip_prefix('#')?;
+    let id = trim_css_ascii_whitespace(selector).strip_prefix('#')?;
     let first = id.as_bytes().first().copied()?;
     if !(first.is_ascii_alphabetic() || first == b'_') {
         return None;

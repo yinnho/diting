@@ -1319,7 +1319,7 @@ fn solve_pass(
     {
         return (SolvedGeometry::aborted(), false);
     }
-    let Ok(_box_repaired) = repair_box_sizes(
+    let Ok(box_repaired) = repair_box_sizes(
         styles,
         fonts,
         &mut taffy_tree,
@@ -1345,8 +1345,16 @@ fn solve_pass(
         return (SolvedGeometry::aborted(), false);
     }
     let has_table_spans = !table_meta.span_jobs.is_empty();
-    let can_fast_vp =
-        static_pos.is_empty() && !had_imgs && !floats_changed && !wrap_repaired && !has_table_spans;
+    let calc_repaired = !pre_resolved.is_empty() || !repaired.is_empty();
+    let has_floats = styles.values().any(|s| s.float_side.is_some());
+    let can_fast_vp = static_pos.is_empty()
+        && !had_imgs
+        && !floats_changed
+        && !has_floats
+        && !calc_repaired
+        && !box_repaired
+        && !wrap_repaired
+        && !has_table_spans;
     let t_fixup = t_s0.map(|t| t.elapsed()).unwrap_or_default();
     // Baseline alignment of inline runs (blitz#750 family): per-line shifts
     // computed against the FINAL layout, applied during the collect walk.

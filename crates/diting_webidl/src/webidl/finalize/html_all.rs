@@ -105,13 +105,32 @@ fn all_doc_of<'s>(
     as_obj(global.get(scope, dk.into())?)
 }
 
-/// Returns `Some(nid)` if `doc` is backed directly by `DomTree` (not a JS-only
-/// `DOMParser` / detached `_root` foreign document).
-fn direct_doc_nid(scope: &mut v8::PinScope<'_, '_>, doc: Local<'_, v8::Object>) -> Option<i32> {
-    if get_prop(scope, doc, "_root").is_some_and(|v| !v.is_undefined()) {
-        return None;
+enum DocAllSource {
+    /// Main or child document backed directly by `DomTree` (either a Document
+    /// node or an iframe/DOMParser `_root` Element node).
+    TreeRoot(i32),
+    /// Detached/empty iframe document whose `_root` is `null` (0 elements).
+    Empty,
+    /// Pure JS-only foreign mock document with no `DomTree` backing.
+    Foreign,
+}
+
+fn direct_doc_source(scope: &mut v8::PinScope<'_, '_>, doc: Local<'_, v8::Object>) -> DocAllSource {
+    if let Some(root_v) = get_prop(scope, doc, "_root").filter(|v| !v.is_undefined()) {
+        if root_v.is_null() {
+            return DocAllSource::Empty;
+        }
+        if let Some(root_obj) = as_obj(root_v) {
+            if let Some(nid) = dom_node_nid(scope, root_obj).filter(|&n| n >= 0) {
+                return DocAllSource::TreeRoot(nid);
+            }
+        }
+        return DocAllSource::Foreign;
     }
-    dom_node_nid(scope, doc).filter(|&n| n >= 0)
+    match dom_node_nid(scope, doc).filter(|&n| n >= 0) {
+        Some(nid) => DocAllSource::TreeRoot(nid),
+        None => DocAllSource::Foreign,
+    }
 }
 
 fn filter_nids_by_parser_ceiling(
@@ -146,14 +165,18 @@ fn doc_all_count(
     global: Local<'_, v8::Object>,
     doc: Local<'_, v8::Object>,
 ) -> u32 {
-    if let Some(root_nid) = direct_doc_nid(scope, doc) {
-        if parser_script_filter(scope, global).is_some() {
-            if let Some(nids) = with_dom_tree_ref(scope, |d| d.all_element_nids(root_nid)) {
-                return filter_nids_by_parser_ceiling(scope, global, nids).len() as u32;
+    match direct_doc_source(scope, doc) {
+        DocAllSource::Empty => return 0,
+        DocAllSource::TreeRoot(root_nid) => {
+            if parser_script_filter(scope, global).is_some() {
+                if let Some(nids) = with_dom_tree_ref(scope, |d| d.all_element_nids(root_nid)) {
+                    return filter_nids_by_parser_ceiling(scope, global, nids).len() as u32;
+                }
+            } else if let Some(n) = with_dom_tree_ref(scope, |d| d.all_element_count(root_nid)) {
+                return n;
             }
-        } else if let Some(n) = with_dom_tree_ref(scope, |d| d.all_element_count(root_nid)) {
-            return n;
         }
+        DocAllSource::Foreign => {}
     }
     if let Some(list) = fallback_all_elements(scope, doc) {
         let lk = istr(scope, b"length");
@@ -173,17 +196,21 @@ fn doc_all_at<'s>(
     doc: Local<'_, v8::Object>,
     idx: u32,
 ) -> Option<Local<'s, v8::Value>> {
-    if let Some(root_nid) = direct_doc_nid(scope, doc) {
-        let hit_nid = if parser_script_filter(scope, global).is_some() {
-            let nids = with_dom_tree_ref(scope, |d| d.all_element_nids(root_nid))?;
-            let filtered = filter_nids_by_parser_ceiling(scope, global, nids);
-            filtered.get(idx as usize).copied()
-        } else {
-            with_dom_tree_ref(scope, |d| d.all_element_at(root_nid, idx)).flatten()
-        };
-        return hit_nid
-            .map(|nid| wrap_nid_fast(scope, global, nid))
-            .filter(|v| !v.is_null_or_undefined());
+    match direct_doc_source(scope, doc) {
+        DocAllSource::Empty => return None,
+        DocAllSource::TreeRoot(root_nid) => {
+            let hit_nid = if parser_script_filter(scope, global).is_some() {
+                let nids = with_dom_tree_ref(scope, |d| d.all_element_nids(root_nid))?;
+                let filtered = filter_nids_by_parser_ceiling(scope, global, nids);
+                filtered.get(idx as usize).copied()
+            } else {
+                with_dom_tree_ref(scope, |d| d.all_element_at(root_nid, idx)).flatten()
+            };
+            return hit_nid
+                .map(|nid| wrap_nid_fast(scope, global, nid))
+                .filter(|v| !v.is_null_or_undefined());
+        }
+        DocAllSource::Foreign => {}
     }
     let list = fallback_all_elements(scope, doc)?;
     let v = list.get_index(scope, idx)?;
@@ -217,17 +244,21 @@ fn doc_all_named<'s>(
     if want.is_empty() {
         return None;
     }
-    if let Some(root_nid) = direct_doc_nid(scope, doc) {
-        let raw_nids = with_dom_tree_ref(scope, |d| d.all_named_nids(root_nid, want))?;
-        let nids = filter_nids_by_parser_ceiling(scope, global, raw_nids);
-        let mut items = Vec::with_capacity(nids.len());
-        for nid in nids {
-            let w = wrap_nid_fast(scope, global, nid);
-            if !w.is_null_or_undefined() {
-                items.push(w);
+    match direct_doc_source(scope, doc) {
+        DocAllSource::Empty => return None,
+        DocAllSource::TreeRoot(root_nid) => {
+            let raw_nids = with_dom_tree_ref(scope, |d| d.all_named_nids(root_nid, want))?;
+            let nids = filter_nids_by_parser_ceiling(scope, global, raw_nids);
+            let mut items = Vec::with_capacity(nids.len());
+            for nid in nids {
+                let w = wrap_nid_fast(scope, global, nid);
+                if !w.is_null_or_undefined() {
+                    items.push(w);
+                }
             }
+            return wrap_named_result(scope, global, items);
         }
-        return wrap_named_result(scope, global, items);
+        DocAllSource::Foreign => {}
     }
     // Foreign JS-backed document fallback (DOMParser / detached _root).
     let list = fallback_all_elements(scope, doc)?;
@@ -277,12 +308,16 @@ fn doc_all_supported_names(
     global: Local<'_, v8::Object>,
     doc: Local<'_, v8::Object>,
 ) -> Vec<String> {
-    if let Some(root_nid) = direct_doc_nid(scope, doc) {
-        if parser_script_filter(scope, global).is_none() {
-            if let Some(names) = with_dom_tree_ref(scope, |d| d.all_supported_names(root_nid)) {
-                return names;
+    match direct_doc_source(scope, doc) {
+        DocAllSource::Empty => return Vec::new(),
+        DocAllSource::TreeRoot(root_nid) => {
+            if parser_script_filter(scope, global).is_none() {
+                if let Some(names) = with_dom_tree_ref(scope, |d| d.all_supported_names(root_nid)) {
+                    return names;
+                }
             }
         }
+        DocAllSource::Foreign => {}
     }
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -517,12 +552,14 @@ fn all_named_query(
             let Some(doc) = all_doc_of(rscope, global, holder.into()) else {
                 return v8::Intercepted::kNo;
             };
-            let exists = if let Some(root_nid) = direct_doc_nid(rscope, doc) {
-                let raw = with_dom_tree_ref(rscope, |d| d.all_named_nids(root_nid, &s))
-                    .unwrap_or_default();
-                !filter_nids_by_parser_ceiling(rscope, global, raw).is_empty()
-            } else {
-                doc_all_named(rscope, global, doc, &s).is_some()
+            let exists = match direct_doc_source(rscope, doc) {
+                DocAllSource::Empty => false,
+                DocAllSource::TreeRoot(root_nid) => {
+                    let raw = with_dom_tree_ref(rscope, |d| d.all_named_nids(root_nid, &s))
+                        .unwrap_or_default();
+                    !filter_nids_by_parser_ceiling(rscope, global, raw).is_empty()
+                }
+                DocAllSource::Foreign => doc_all_named(rscope, global, doc, &s).is_some(),
             };
             if exists {
                 // LegacyUnenumerableNamedProperties: READ_ONLY (1) | DONT_ENUM (2) = 3.

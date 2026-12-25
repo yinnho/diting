@@ -125,6 +125,9 @@ fn drain_sweep_slice(
 }
 
 webidl_cb!(pub(crate) fn cb_cssom_bump(scope, global, args) -> Option<()> {
+    let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+        st.cssom_anim_gen.set(st.cssom_anim_gen.get().wrapping_add(1));
+    });
     let state = read_state(scope, global, args.data())?;
     let g = st_i32(scope, state, ST_ANIM_CSSOM_GEN);
     st_set_i32(scope, state, ST_ANIM_CSSOM_GEN, g + 1);

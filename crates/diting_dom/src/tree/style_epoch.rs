@@ -41,26 +41,31 @@ pub(crate) fn node_has_inline_style(node: &Node) -> bool {
 pub(crate) struct AncestorInfo {
     pub(crate) connected: bool,
     pub(crate) inside_style: bool,
+    pub(crate) crossed_shadow: bool,
 }
 
 /// Single ancestor walk from `node` up to the root (crossing `ShadowRoot -> host`
-/// edges). Reports both whether `node` is connected to `inner.document` and
-/// whether `node` itself or any ancestor is a `<style>` element.
+/// edges). Reports whether `node` is connected to `inner.document`, whether
+/// `node` itself or any ancestor is a `<style>` element, and whether any
+/// `ShadowRoot -> host` boundary was crossed.
 pub(crate) fn ancestor_info_inner(inner: &DomTreeInner, node: NodeId) -> AncestorInfo {
     let doc = inner.document;
     let mut current = node;
     let mut inside_style = false;
+    let mut crossed_shadow = false;
     for _ in 0..=inner.nodes.len() {
         if current == doc {
             return AncestorInfo {
                 connected: true,
                 inside_style,
+                crossed_shadow,
             };
         }
         let Some(current_node) = inner.nodes.get(current.index()).and_then(|n| n.as_ref()) else {
             return AncestorInfo {
                 connected: false,
                 inside_style,
+                crossed_shadow,
             };
         };
         if is_style_element(current_node) {
@@ -69,17 +74,20 @@ pub(crate) fn ancestor_info_inner(inner: &DomTreeInner, node: NodeId) -> Ancesto
         if let Some(parent) = current_node.parent {
             current = parent;
         } else if let Some(root) = inner.shadow_roots.get(&current) {
+            crossed_shadow = true;
             current = root.host;
         } else {
             return AncestorInfo {
                 connected: false,
                 inside_style,
+                crossed_shadow,
             };
         }
     }
     AncestorInfo {
         connected: false,
         inside_style,
+        crossed_shadow,
     }
 }
 

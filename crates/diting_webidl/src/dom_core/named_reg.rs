@@ -152,7 +152,7 @@ fn document_order_connected(dom: &DomTree, nid: NodeId) -> bool {
     let mut cur = Some(nid);
     let mut steps = 0;
     while let Some(id) = cur {
-        if steps > 500 {
+        if steps > 100_000 {
             return false;
         }
         steps += 1;

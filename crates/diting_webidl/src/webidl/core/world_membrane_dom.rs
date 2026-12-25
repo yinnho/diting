@@ -147,12 +147,27 @@ pub(super) fn maybe_wrap_dom_value<'s>(
 // Collection (`NodeList`, `HTMLCollection`, `HTMLAllCollection`) membrane Proxy
 // ============================================================================
 
+fn is_live_table_col(scope: &mut v8::PinScope<'_, '_>, real_col: Local<'_, v8::Object>) -> bool {
+    if !real_col.is_proxy() {
+        return false;
+    }
+    let Some(raw) = super::super::dispatch::unwrap_platform_proxy(scope, real_col) else {
+        return false;
+    };
+    let k = v8_str(scope, "diting#live-table-col");
+    let pk = v8::Private::for_api(scope, Some(k));
+    raw.get_private(scope, pk).is_some_and(|v| v.is_true())
+}
+
 fn col_length<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     ms: Local<'_, v8::Array>,
     proto: Local<'s, v8::Value>,
     real_col: Local<'_, v8::Object>,
 ) -> u32 {
+    if is_live_table_col(scope, real_col) {
+        return prop_u32(scope, real_col, "length").unwrap_or(0);
+    }
     let lk = istr(scope, b"length");
     if let Some(d) = find_proto_desc(scope, ms, proto, lk.into()) {
         if let Some(g) = prop_fn(scope, d, "get") {
@@ -171,6 +186,10 @@ fn col_named_item<'s>(
     real_col: Local<'_, v8::Object>,
     prop: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
+    if is_live_table_col(scope, real_col) {
+        return call_method(scope, real_col, "namedItem", &[prop])
+            .filter(|v| !v.is_null_or_undefined());
+    }
     let nk = istr(scope, b"namedItem");
     if let Some(d) = find_proto_desc(scope, ms, proto, nk.into()) {
         if let Some(f) = get_prop(scope, d, "value").and_then(as_fn) {
@@ -326,6 +345,29 @@ webidl_cb!(pub(super) fn cb_col_proxy_get(scope, global, args, mut rv) -> Option
             }
             rv.set_undefined();
             return None;
+        }
+    }
+    if is_live_table_col(scope, real_col) {
+        let iter_sym = v8::Symbol::get_iterator(scope);
+        let is_table_method = p.strict_equals(iter_sym.into())
+            || (p.is_string()
+                && matches!(
+                    p.to_rust_string_lossy(scope).as_str(),
+                    "item" | "namedItem"
+                ));
+        if p.is_string() && p.to_rust_string_lossy(scope) == "length" {
+            rv_opt(&mut rv, real_col.get(scope, p));
+            return None;
+        }
+        if is_table_method {
+            if let Some(mfn) = real_col.get(scope, p).and_then(as_fn) {
+                let mctx = v8::Array::new_with_elements(scope, &[cctx.into(), mfn.into(), p]);
+                rv_opt(
+                    &mut rv,
+                    make_native_fn(scope, cb_col_method_call, "", 0, Some(mctx.into())),
+                );
+                return None;
+            }
         }
     }
     if let Some(d) = find_proto_desc(scope, ms, proto, p) {

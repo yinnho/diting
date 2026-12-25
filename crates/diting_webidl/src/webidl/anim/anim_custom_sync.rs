@@ -77,16 +77,40 @@ pub(super) fn resolve_waapi_kf_vars(
     diting_css::substitute_vars(raw, &custom, 0)
 }
 
+fn current_reg_sheet_sig(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> u64 {
+    let sep = crate::document::stylesheet_epoch(scope).unwrap_or_else(|| {
+        crate::webidl::core::bootstrap::current_mutation_epoch(scope, global) as u64
+    });
+    let (cssom_gen, has_adopted) = crate::realm_state::with_active_realm_ref(scope, |st| {
+        (st.cssom_anim_gen.get(), st.has_adopted_sheets.get())
+    })
+    .unwrap_or((0, true));
+    let adopted_sig = if has_adopted {
+        crate::dom_wrapper::cached_main_doc_fast(scope)
+            .or_else(|| crate::webidl::core::v8_util::prop_obj(scope, global, "document"))
+            .map_or(0u64, |doc| {
+                super::anim_transition::adopted_sig_fast(scope, doc)
+            })
+    } else {
+        0u64
+    };
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in [sep, cssom_gen, adopted_sig] {
+        h = (h ^ part).wrapping_mul(0x0100_0000_01b3);
+    }
+    // 53-bit exact-f64 non-MAX signature so it fits cleanly in V8 Number and
+    // never collides with `u64::MAX` sentinel in `reg_sheet_checked_epoch`.
+    ((h ^ (h >> 53)) & 0x001f_ffff_ffff_ffff).max(1)
+}
+
 /// Document-level cached snapshot of registered custom properties (`@property`
-/// and `CSS.registerProperty`), rebuilt only when `(stylesheet_epoch, js_reg_len)`
-/// advances. Returns `(gen, has_any, has_inherited, reg_snap_obj)`.
+/// and `CSS.registerProperty`), rebuilt only when `(stylesheet_epoch, cssom_gen,
+/// adoptedStyleSheets_sig, js_reg_len)` advances.
 fn cached_doc_reg_snap<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
 ) -> (f64, bool, bool, Option<Local<'s, v8::Object>>) {
-    let sep = crate::document::stylesheet_epoch(scope)
-        .map(|e| e as f64)
-        .unwrap_or_else(|| crate::webidl::core::bootstrap::current_mutation_epoch(scope, global));
+    let sep = current_reg_sheet_sig(scope, global) as f64;
     let jlen = {
         let rk = priv_key(scope, "diting:css_reg_map");
         global
@@ -337,7 +361,7 @@ pub(crate) fn sync_live_custom_anim_overrides(
         })
     {
         if !was_pushed_r && !has_waapi {
-            let cur_sep = crate::document::stylesheet_epoch(scope).unwrap_or(u64::MAX - 1);
+            let cur_sep = current_reg_sheet_sig(scope, global);
             let has_sheet_reg = if checked_ep == cur_sep {
                 sheet_has_any
             } else {

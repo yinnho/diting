@@ -472,7 +472,13 @@ webidl_cb!(pub(super) fn cb_el_method_call(scope, global, args, mut rv) -> Optio
         }
     }
 
-    if let Some(r) = method_fn.call(scope, ec.real_el.into(), &call_args) {
+    let call_this = args.this();
+    let recv: Local<v8::Value> = if call_this.strict_equals(ec.proxy_val) {
+        ec.real_el.into()
+    } else {
+        unwrap_val(scope, ec.ms, call_this.into())
+    };
+    if let Some(r) = method_fn.call(scope, recv, &call_args) {
         rv.set(dom::maybe_wrap_dom_value(scope, global, ec.ms, ec.w, r));
     }
 });
@@ -524,15 +530,21 @@ webidl_cb!(pub(super) fn cb_el_proxy_get(scope, global, args, mut rv) -> Option<
         return None;
     }
     // Exotic indexed/named properties on platform-proxied elements (`<form>`,
-    // `<select>`): delegate ONLY when `p` is NOT an own author expando on the
-    // unwrapped backing target so main-world expandos never leak.
-    if ec.real_el.is_proxy() {
+    // `<select>`): delegate ONLY for array indices or exotic own descriptors on
+    // `real_el` (and never when `p` is an own author expando on `raw_el`), so
+    // main-world expandos AND main-world prototype pollution never leak.
+    if ec.real_el.is_proxy() && p.is_string() {
         let raw_el = super::super::dispatch::unwrap_platform_proxy(scope, ec.real_el)
             .unwrap_or(ec.real_el);
         if !has_own(scope, raw_el, p) {
-            if let Some(v) = ec.real_el.get(scope, p) {
-                rv.set(dom::maybe_wrap_dom_value(scope, global, ec.ms, ec.w, v));
-                return None;
+            let ps = p.to_rust_string_lossy(scope);
+            let is_exotic = dom::parse_array_index(&ps).is_some()
+                || get_own_desc_val(scope, ec.ms, ec.real_el, p).is_some();
+            if is_exotic {
+                if let Some(v) = ec.real_el.get(scope, p) {
+                    rv.set(dom::maybe_wrap_dom_value(scope, global, ec.ms, ec.w, v));
+                    return None;
+                }
             }
         }
     }
@@ -579,11 +591,19 @@ webidl_cb!(pub(super) fn cb_el_proxy_has(scope, args, mut rv) -> Option<()> {
         rv.set_bool(true);
         return None;
     }
-    if ec.real_el.is_proxy() {
+    if ec.real_el.is_proxy() && p.is_string() {
         let raw_el = super::super::dispatch::unwrap_platform_proxy(scope, ec.real_el)
             .unwrap_or(ec.real_el);
         if !has_own(scope, raw_el, p) {
-            rv.set_bool(ec.real_el.has(scope, p).unwrap_or(false));
+            let ps = p.to_rust_string_lossy(scope);
+            let present = if dom::parse_array_index(&ps).is_some() {
+                ec.real_el
+                    .get(scope, p)
+                    .is_some_and(|v| !v.is_undefined())
+            } else {
+                get_own_desc_val(scope, ec.ms, ec.real_el, p).is_some()
+            };
+            rv.set_bool(present);
             return None;
         }
     }
@@ -1238,3 +1258,90 @@ pub(super) fn create_world_nav<'s>(
     w.set_index(scope, W_NAV, nav.into());
     Some(nav.into())
 }
+
+/// Record `iso_proxy` (the isolated world's `JSGlobalProxy`) on world `world_id`
+/// so `document.defaultView` and `window` event listeners wrap `host_win` -> `iso_proxy`.
+pub(crate) fn set_world_iso_win(
+    scope: &mut v8::PinScope<'_, '_>,
+    main_global: Local<'_, v8::Object>,
+    world_id: i64,
+    iso_proxy: Local<'_, v8::Object>,
+) {
+    let ms_sym = priv_sym(scope, "diting#iso_membrane_state");
+    let Some(ms) = main_global.get_private(scope, ms_sym).and_then(as_arr) else {
+        return;
+    };
+    let wid_v: Local<v8::Value> = v8::Number::new(scope, world_id as f64).into();
+    if let Some(w) = get_world(scope, ms, wid_v) {
+        w.set_index(scope, W_ISO_WIN, iso_proxy.into());
+    }
+}
+
+/// Wrap `val` into the isolated world identified by `pair = [ms, w]`.
+pub(crate) fn wrap_for_world_pair_arr<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    pair: Local<'_, v8::Array>,
+    val: Local<'s, v8::Value>,
+) -> Local<'s, v8::Value> {
+    let Some(ms) = idx_arr(scope, pair, 0) else {
+        return val;
+    };
+    let Some(w) = idx_arr(scope, pair, 1) else {
+        return val;
+    };
+    dom::maybe_wrap_dom_value(scope, global, ms, w, val)
+}
+
+/// If `receiver` is a world-membrane Proxy (e.g. `Document.prototype.querySelector.call(isoDoc, ...)`),
+/// wrap `val` back into `receiver`'s isolated world; otherwise return `val` unchanged.
+pub(crate) fn wrap_if_receiver_is_membrane<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    receiver: Local<'_, v8::Object>,
+    val: Local<'s, v8::Value>,
+) -> Local<'s, v8::Value> {
+    let Some(pair) = super::super::dispatch::membrane_world_of(scope, receiver) else {
+        return val;
+    };
+    wrap_for_world_pair_arr(scope, global, pair, val)
+}
+
+/// Remove `world_id` from `MS_WORLDS` when a CDP isolated world is disposed so
+/// long-lived pages with repeated world create/dispose cycles never retain dead
+/// wrapper WeakMaps and proxies.
+pub(crate) fn delete_world(
+    scope: &mut v8::PinScope<'_, '_>,
+    main_global: Local<'_, v8::Object>,
+    world_id: i64,
+) {
+    let ms_sym = priv_sym(scope, "diting#iso_membrane_state");
+    let Some(ms) = main_global.get_private(scope, ms_sym).and_then(as_arr) else {
+        return;
+    };
+    let Some(worlds) = idx_obj(scope, ms, MS_WORLDS) else {
+        return;
+    };
+    let key = v8_str(scope, &world_id.to_string());
+    let _ = worlds.delete(scope, key.into());
+}
+
+webidl_cb!(pub(super) fn cb_backing_proxy_delete(scope, args, mut rv) {
+    let Some(t) = as_obj(args.get(0)) else {
+        rv.set_bool(false);
+        return;
+    };
+    let prop = args.get(1);
+    if let Some(ms) = as_arr(args.data()) {
+        if let Some(worlds) = idx_obj(scope, ms, MS_WORLDS) {
+            if let Some(key) = if prop.is_symbol() {
+                Some(prop)
+            } else {
+                prop.to_string(scope).map(Into::into)
+            } {
+                let _ = worlds.delete(scope, key);
+            }
+        }
+    }
+    rv.set_bool(t.delete(scope, prop).unwrap_or(true));
+});

@@ -545,15 +545,42 @@ pub(crate) fn pre_check_viewport_vertical(
     if l.size.height <= viewport_height + EPS {
         return None;
     }
-    let has_in_flow_calc = styles.values().any(|s| {
-        !matches!(
+    let is_pct = |l: Option<Length>| matches!(l, Some(Length::Percent(_)));
+    let has_in_flow_reflow_risk = styles.values().any(|s| {
+        if matches!(
             s.position,
             Some(diting_css::PositionMode::Absolute | diting_css::PositionMode::Fixed)
-        ) && (matches!(s.width, Some(Length::Calc { .. }))
+        ) {
+            return false;
+        }
+        if s.float_side.is_some()
+            || matches!(s.display, Some(CssDisplay::Table | CssDisplay::TableCell))
+        {
+            return true;
+        }
+        if matches!(s.width, Some(Length::Calc { .. }))
             || matches!(s.min_width, Some(Length::Calc { .. }))
-            || matches!(s.max_width, Some(Length::Calc { .. })))
+            || matches!(s.max_width, Some(Length::Calc { .. }))
+        {
+            return true;
+        }
+        let content_box = !matches!(s.box_sizing, Some(diting_css::BoxSizing::BorderBox));
+        if content_box {
+            let pct_pad = is_pct(s.padding.left) || is_pct(s.padding.right);
+            let any_pb = pct_pad
+                || s.padding.left.is_some()
+                || s.padding.right.is_some()
+                || s.border_style.is_some();
+            if (is_pct(s.width) || is_pct(s.min_width) || is_pct(s.max_width)) && any_pb {
+                return true;
+            }
+            if matches!(s.width, Some(Length::Px(_))) && pct_pad {
+                return true;
+            }
+        }
+        false
     });
-    if has_in_flow_calc {
+    if has_in_flow_reflow_risk {
         return None;
     }
     let candidate = plan_axes(root_style, _ox, oy, (forced.0, true), false)?;

@@ -73,8 +73,22 @@ pub(crate) fn state_of<'a>(
     obj: Local<'a, v8::Object>,
 ) -> Option<Local<'a, v8::Array>> {
     let key = state_key(scope);
-    obj.get_private(scope, key)
+    if let Some(arr) = obj
+        .get_private(scope, key)
         .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        return Some(arr);
+    }
+    if obj.is_proxy() || crate::dom_wrapper::has_membrane_objects(scope) {
+        if let Some(raw) = crate::webidl::core::dispatch::unwrap_membrane_only(scope, obj) {
+            if !raw.strict_equals(obj.into()) {
+                return raw
+                    .get_private(scope, key)
+                    .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+            }
+        }
+    }
+    None
 }
 
 fn s<'a>(scope: &mut v8::PinScope<'a, '_>, text: &str) -> Local<'a, v8::String> {

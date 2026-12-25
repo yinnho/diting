@@ -46,7 +46,7 @@ pub(crate) fn eh_enter_direct(scope: &mut v8::PinScope<'_, '_>, global: Local<'_
 pub(crate) fn eh_exit_direct(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
     if !crate::webidl::perf::timer_wheel::mt_depth_add(scope, -1.0) {
         let cur = prop_f64(scope, global, "_mtDepth").unwrap_or(0.0);
-        set_prop_f64(scope, global, "_mtDepth", cur - 1.0);
+        set_prop_f64(scope, global, "_mtDepth", (cur - 1.0).max(0.0));
     }
 }
 

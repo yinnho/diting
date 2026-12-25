@@ -476,7 +476,16 @@ impl DomTree {
                         if in_shadow && !index.has_part_rules {
                             None
                         } else {
-                            let is_root = n.parent == Some(inner.document);
+                            let is_root = n.parent.is_some_and(|p| {
+                                p == inner.document
+                                    || (inner.generations.get(p.index()).copied()
+                                        == Some(p.generation())
+                                        && inner
+                                            .nodes
+                                            .get(p.index())
+                                            .and_then(|pn| pn.as_ref())
+                                            .is_some_and(|pn| pn.is_document()))
+                            });
                             need_sort = index.buckets.probe_element(
                                 n,
                                 name.local.as_str(),

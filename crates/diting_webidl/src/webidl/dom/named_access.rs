@@ -14,20 +14,25 @@ use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
 use crate::webidl::window::tail_dom_canvas::alloc_patch_slot;
 
 crate::webidl::core::v8_util::ext_refs!(=>
-    cb_gate_get, cb_gate_has, cb_gate_set, cb_live_trap, cb_named_delta, cb_named_boot,
+    cb_gate_get, cb_gate_has, cb_gate_set, cb_gate_gopd,
+    cb_live_trap, cb_named_delta, cb_named_boot,
 );
 
-// Shared state slot layout (Array len 5):
+// Shared state slot layout (Array len 9):
 // 0: unused (reserved)
 // 1: _namedHolder Object (raw target under gate Proxy)
 // 2: _docInstalled Set (names owned on document)
 // 3: _namedPrimed Boolean
 // 4: _OPS object
+// 5: primordial Reflect object
+// 6: primordial Reflect.get
+// 7: primordial Reflect.set
+// 8: primordial Reflect.getOwnPropertyDescriptor
 
 use crate::dom_core::with_dom_core_and_tree;
 use crate::webidl::core::v8_util::{
-    as_arr, as_obj, idx_bool, idx_i32, idx_set, prop_i32, prop_obj, read_slot_arr as na_state,
-    set_prop_bool, webidl_cb,
+    as_arr, as_obj, idx_bool, idx_fn, idx_i32, idx_obj, idx_set, prop_fn, prop_i32, prop_obj,
+    read_slot_arr as na_state, set_prop_bool, webidl_cb,
 };
 
 fn named_query(
@@ -160,6 +165,50 @@ fn is_valid_window_named_key(s: &str) -> bool {
     !s.is_empty() && !s.bytes().all(|b| b.is_ascii_digit())
 }
 
+fn call_primordial_reflect<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    slot: i32,
+    fn_idx: u32,
+    fallback_name: &str,
+    call_args: &[Local<'s, v8::Value>],
+) -> Option<Local<'s, v8::Value>> {
+    if let Some(st) = na_state(scope, global, slot) {
+        if let (Some(refl), Some(f)) = (idx_obj(scope, st, 5), idx_fn(scope, st, fn_idx)) {
+            return f.call(scope, refl.into(), call_args);
+        }
+    }
+    prop_obj(scope, global, "Reflect")
+        .and_then(|refl| call_method(scope, refl, fallback_name, call_args))
+}
+
+fn resolve_window_named_val<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    prop: Local<'s, v8::Value>,
+    name_s: &str,
+) -> Option<Local<'s, v8::Value>> {
+    if !is_valid_window_named_key(name_s) {
+        return None;
+    }
+    let matches = with_dom_core_and_tree(scope, |c, dom| c.named_lookup_ex(dom, name_s, false))
+        .unwrap_or_default();
+    if matches.is_empty() {
+        return None;
+    }
+    if matches.len() == 1 {
+        let (nid, is_name) = matches[0];
+        let nv = v8::Integer::new(scope, nid);
+        let el = crate::webidl::dom::dom_wrap_sel::wrap_el_val_fast(scope, global, nv.into())
+            .map::<Local<v8::Value>, _>(Into::into)
+            .filter(|v| v.boolean_value(scope))
+            .and_then(as_obj)?;
+        Some(named_unbox(scope, el, is_name))
+    } else {
+        named_live_collection(scope, global, prop, false)
+    }
+}
+
 // Lazy `WindowProperties` Proxy `get` trap: resolves prototype properties
 // first (`Window.prototype` -> `EventTarget.prototype` -> `Object.prototype`)
 // and only queries the DOM named-property index on miss — eliminating eager
@@ -168,41 +217,23 @@ webidl_cb!(fn cb_gate_get(scope, args, mut rv) -> Option<()> {
     let target = as_obj(args.get(0))?;
     let prop = args.get(1);
     let receiver = args.get(2);
+    let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
     if !prop.is_string() || target.has(scope, prop).unwrap_or(false) {
-        if let Some(refl) = prop_obj(scope, global, "Reflect") {
-            rv_opt(&mut rv, call_method(scope, refl, "get", &[target.into(), prop, receiver]));
+        if let Some(v) =
+            call_primordial_reflect(scope, global, slot, 6, "get", &[target.into(), prop, receiver])
+        {
+            rv.set(v);
         } else {
             rv_opt(&mut rv, target.get(scope, prop));
         }
         return None;
     }
     let name_s = prop.to_rust_string_lossy(scope);
-    if !is_valid_window_named_key(&name_s) {
+    if let Some(v) = resolve_window_named_val(scope, global, prop, &name_s) {
+        rv.set(v);
+    } else {
         rv.set_undefined();
-        return None;
-    }
-    let matches =
-        with_dom_core_and_tree(scope, |c, dom| c.named_lookup_ex(dom, &name_s, false))
-            .unwrap_or_default();
-    if matches.is_empty() {
-        rv.set_undefined();
-        return None;
-    }
-    if matches.len() == 1 {
-        let (nid, is_name) = matches[0];
-        let nv = v8::Integer::new(scope, nid);
-        let Some(el) = crate::webidl::dom::dom_wrap_sel::wrap_el_val_fast(scope, global, nv.into())
-            .map::<Local<v8::Value>, _>(Into::into)
-            .filter(|v| v.boolean_value(scope))
-            .and_then(as_obj)
-        else {
-            rv.set_undefined();
-            return None;
-        };
-        rv.set(named_unbox(scope, el, is_name));
-    } else if let Some(col) = named_live_collection(scope, global, prop, false) {
-        rv.set(col);
     }
 });
 
@@ -231,23 +262,68 @@ webidl_cb!(fn cb_gate_has(scope, args, mut rv) {
     rv.set_bool(false);
 });
 
-// Lazy `WindowProperties` Proxy `set` trap: forwards to `Reflect.set`, which
-// invokes inherited setters if present or defines an own data property on
-// `receiver` (`window`) to shadow the named element.
+// Lazy `WindowProperties` Proxy `set` trap: forwards to primordial `Reflect.set`,
+// which invokes inherited setters if present or defines an own data property on
+// `receiver` (`window`) to shadow the named element — immune to `delete window.Reflect`.
 webidl_cb!(fn cb_gate_set(scope, args, mut rv) {
+    let slot = args.data().int32_value(scope).unwrap_or(-1);
     let global = scope.get_current_context().global(scope);
-    if let Some(refl) = prop_obj(scope, global, "Reflect") {
-        let ok = call_method(
-            scope,
-            refl,
-            "set",
-            &[args.get(0), args.get(1), args.get(2), args.get(3)],
-        )
-        .is_some_and(|v| v.boolean_value(scope));
+    if let Some(v) = call_primordial_reflect(
+        scope,
+        global,
+        slot,
+        7,
+        "set",
+        &[args.get(0), args.get(1), args.get(2), args.get(3)],
+    ) {
+        rv.set_bool(v.boolean_value(scope));
+        return;
+    }
+    // Native fallback if `Reflect` was somehow unavailable at bootstrap.
+    if let (Some(recv), Ok(prop_k)) = (as_obj(args.get(3)), Local::<v8::Name>::try_from(args.get(1))) {
+        let ok = recv
+            .define_own_property(scope, prop_k, args.get(2), v8::PropertyAttribute::NONE)
+            .unwrap_or(false);
         rv.set_bool(ok);
     } else {
         rv.set_bool(false);
     }
+});
+
+// Lazy `WindowProperties` Proxy `getOwnPropertyDescriptor` trap: reflects
+// own target descriptors first, then synthesizes a configurable data descriptor
+// for live DOM named properties.
+webidl_cb!(fn cb_gate_gopd(scope, args, mut rv) -> Option<()> {
+    let target = as_obj(args.get(0))?;
+    let prop = args.get(1);
+    let slot = args.data().int32_value(scope).unwrap_or(-1);
+    let global = scope.get_current_context().global(scope);
+    if let Some(own_desc) = call_primordial_reflect(
+        scope,
+        global,
+        slot,
+        8,
+        "getOwnPropertyDescriptor",
+        &[target.into(), prop],
+    ) {
+        if !own_desc.is_undefined() {
+            rv.set(own_desc);
+            return None;
+        }
+    }
+    if prop.is_string() && !target.has(scope, prop).unwrap_or(false) {
+        let name_s = prop.to_rust_string_lossy(scope);
+        if let Some(val) = resolve_window_named_val(scope, global, prop, &name_s) {
+            let desc = v8::Object::new(scope);
+            set_prop(scope, desc, "value", val);
+            set_prop_bool(scope, desc, "writable", true);
+            set_prop_bool(scope, desc, "enumerable", false);
+            set_prop_bool(scope, desc, "configurable", true);
+            rv.set(desc.into());
+            return None;
+        }
+    }
+    rv.set_undefined();
 });
 
 fn doc_stamp_resolved<'s>(
@@ -406,7 +482,7 @@ webidl_cb!(fn cb_named_boot(scope, args) -> Option<()> {
 });
 
 pub fn install_named_access(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
-    let state = v8::Array::new(scope, 5);
+    let state = v8::Array::new(scope, 9);
     let doc_set = v8::Set::new(scope);
     let fv = v8::Boolean::new(scope, false);
     state.set_index(scope, 0, v8::undefined(scope).into());
@@ -415,6 +491,14 @@ pub fn install_named_access(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, 
     state.set_index(scope, 3, fv.into());
     if let Some(ops) = get_prop(scope, global, "_OPS") {
         state.set_index(scope, 4, ops);
+    }
+    if let Some(refl) = prop_obj(scope, global, "Reflect") {
+        state.set_index(scope, 5, refl.into());
+        for (idx, name) in [(6u32, "get"), (7, "set"), (8, "getOwnPropertyDescriptor")] {
+            if let Some(f) = prop_fn(scope, refl, name) {
+                state.set_index(scope, idx, f.into());
+            }
+        }
     }
     let slot = alloc_patch_slot(scope, global, state.into());
     let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();
@@ -430,9 +514,11 @@ pub fn install_named_access(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, 
                 let f_get = mk_fn(tc, cb_gate_get, "get", 3, slot_v);
                 let f_has = mk_fn(tc, cb_gate_has, "has", 2, slot_v);
                 let f_set = mk_fn(tc, cb_gate_set, "set", 4, slot_v);
+                let f_gopd = mk_fn(tc, cb_gate_gopd, "getOwnPropertyDescriptor", 2, slot_v);
                 set_prop(tc, handler, "get", f_get.into());
                 set_prop(tc, handler, "has", f_has.into());
                 set_prop(tc, handler, "set", f_set.into());
+                set_prop(tc, handler, "getOwnPropertyDescriptor", f_gopd.into());
                 if let Some(gate) = v8::Proxy::new(tc, h, handler) {
                     let _ = call_method(tc, oc, "setPrototypeOf", &[global.into(), gate.into()]);
                     priv_set(tc, global, b"diting#g:namedHolder", h.into());

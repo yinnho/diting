@@ -536,7 +536,9 @@ pub(super) fn page_side_frames(
         );
     }
     if write_nav {
-        let loader = {
+        let mut destroyed_worlds: Vec<(i64, Option<String>)> = Vec::new();
+        let mut dispose_iso: Vec<i64> = Vec::new();
+        let (loader, engine_sess) = {
             let Some(page) = hub.pages.get_mut(target) else {
                 return;
             };
@@ -546,6 +548,10 @@ pub(super) fn page_side_frames(
             page.worlds.retain(|w| {
                 if w.frame_id.is_some() {
                     dead_child_wids.push(w.id);
+                    destroyed_worlds.push((w.id, w.owner_session.clone()));
+                    if w.name.is_some() {
+                        dispose_iso.push(w.id);
+                    }
                     false
                 } else {
                     true
@@ -555,8 +561,24 @@ pub(super) fn page_side_frames(
                 page.object_worlds
                     .retain(|_, wid| !dead_child_wids.contains(wid));
             }
-            loader_of(page)
+            (loader_of(page), page.engine_session.clone())
         };
+        if !dispose_iso.is_empty() {
+            super::frames::spawn_dispose_iso_worlds(engine_sess, dispose_iso);
+        }
+        for (dead, owner_sess) in destroyed_worlds {
+            to_sessions(
+                hub,
+                out,
+                local,
+                target,
+                |slot| {
+                    slot.runtime_on && owner_sess.as_deref().is_none_or(|o| o == slot.id.as_str())
+                },
+                "Runtime.executionContextDestroyed",
+                || json!({ "executionContextId": dead, "executionContextUniqueId": super::unique_id(dead) }),
+            );
+        }
         let event_of = |name: &str| lifecycle(target, &loader, name, timestamp);
         to_sessions(
             hub,

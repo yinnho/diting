@@ -108,6 +108,15 @@ impl DomTree {
             if !re_dup {
                 return re_idx;
             }
+            // Fall through knowing `id` IS a duplicate after rebuild — never
+            // re-insert into `id_index` (must preserve `id_index ∩ dup_ids == ∅`).
+            return self
+                .descendants(self.document())
+                .into_iter()
+                .find(|node_id| {
+                    self.with_node(*node_id, |node| node.get_attribute_ns("", "id") == Some(id))
+                        .unwrap_or(false)
+                });
         }
 
         let found = self
@@ -118,11 +127,12 @@ impl DomTree {
                     .unwrap_or(false)
             });
         if !is_dup {
+            let mut inner = self.inner.borrow_mut();
             if let Some(node) = found {
-                self.inner
-                    .borrow_mut()
-                    .id_index
-                    .insert(id.to_string(), node);
+                inner.id_index.insert(id.to_string(), node);
+            } else {
+                // Evict stale detached entry so subsequent lookups hit O(1) miss.
+                inner.id_index.remove(id);
             }
         }
         found

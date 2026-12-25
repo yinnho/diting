@@ -11,7 +11,16 @@ impl<'a> DirectDom<'a> {
         let view = self.0.read_view();
         let cap = view.node_slot_count();
         let mut stack = Vec::new();
-        if let Some(fc) = view.get(root).and_then(|n| n.first_child) {
+        let Some(root_node) = view.get(root) else {
+            return;
+        };
+        // When `root_nid` points to an Element itself (e.g. a child iframe or
+        // DOMParser document's `_root` `<html>` element), visit `root` and its
+        // descendants without walking `root`'s siblings.
+        if root_node.is_element() && !visit(root.raw() as i32, root_node) {
+            return;
+        }
+        if let Some(fc) = root_node.first_child {
             stack.push(fc);
         }
         let mut steps = 0usize;

@@ -668,7 +668,7 @@ pub(super) fn handle_frame_event(
     }
 }
 
-fn spawn_dispose_iso_worlds(engine: String, wids: Vec<i64>) {
+pub(super) fn spawn_dispose_iso_worlds(engine: String, wids: Vec<i64>) {
     if wids.is_empty() {
         return;
     }

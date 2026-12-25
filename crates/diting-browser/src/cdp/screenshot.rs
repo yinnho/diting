@@ -215,7 +215,9 @@ pub(super) async fn capture(
                 // Direct clip-band rasterization: paint ONLY the intersection
                 // of `cut` with the document instead of allocating a full-page
                 // multi-thousand-pixel RGBA canvas just to crop a small rect.
-                let doc_w_px = (geom.view_width.clamp(1.0, 16_000.0) * scale).round() as i32;
+                let doc_w_px = (geom.content_width.max(geom.view_width).clamp(1.0, 16_000.0)
+                    * scale)
+                    .round() as i32;
                 let doc_h_px = (geom
                     .content_height
                     .max(geom.view_height)
@@ -600,28 +602,25 @@ async fn composite_iframes_rgba(
         let mut eff_scale = ((scale * ifr.scale_x) as f32).clamp(0.1, 4.0);
         let dst_x0 = ((ifr.x - origin_css.0) * scale).round();
         let dst_y0 = ((ifr.y - origin_css.1) * scale).round();
-        // Clip the requested iframe CSS extent to what can actually land inside
-        // the target image `(bw, bh)`, avoiding multi-gigabyte off-screen rasters.
-        let max_vis_w_px = ((bw as f64) - dst_x0).max(0.0);
-        let max_vis_h_px = ((bh as f64) - dst_y0).max(0.0);
-        let max_vis_cw = (max_vis_w_px / eff_scale as f64).ceil().max(1.0) as f32;
-        let max_vis_ch = (max_vis_h_px / eff_scale as f64).ceil().max(1.0) as f32;
-        let cw = (ifr.cw as f32).min(max_vis_cw).clamp(1.0, 4096.0);
-        let ch = (ifr.ch as f32).min(max_vis_ch).clamp(1.0, 4096.0);
+        // Keep the iframe's REAL CSS viewport `(cw, ch)` (clamped only to 4096)
+        // so clipped captures never distort responsive layout inside the iframe;
+        // `blit_rgba_clipped` handles clipping against the target `(bw, bh)` canvas.
+        let cw = (ifr.cw as f32).clamp(1.0, 4096.0);
+        let ch = (ifr.ch as f32).clamp(1.0, 4096.0);
+        let approx_w_full = (cw * eff_scale).ceil() as f64;
+        let approx_h_full = (ch * eff_scale).ceil() as f64;
+        if dst_x0 >= bw as f64
+            || dst_y0 >= bh as f64
+            || dst_x0 + approx_w_full <= 0.0
+            || dst_y0 + approx_h_full <= 0.0
+        {
+            continue;
+        }
         let est_px =
             ((cw * eff_scale).ceil() as u64).saturating_mul((ch * eff_scale).ceil() as u64);
         if est_px > MAX_IFRAME_COMPOSITE_PIXELS {
             let factor = (MAX_IFRAME_COMPOSITE_PIXELS as f64 / est_px as f64).sqrt();
             eff_scale = (eff_scale as f64 * factor).max(0.1) as f32;
-        }
-        let approx_w = (cw * eff_scale).ceil() as f64;
-        let approx_h = (ch * eff_scale).ceil() as f64;
-        if dst_x0 >= bw as f64
-            || dst_y0 >= bh as f64
-            || dst_x0 + approx_w <= 0.0
-            || dst_y0 + approx_h <= 0.0
-        {
-            continue;
         }
         // Rasterize ONE iframe at a time and blit immediately into the target
         // canvas so at most one iframe RGBA buffer lives in memory at once.

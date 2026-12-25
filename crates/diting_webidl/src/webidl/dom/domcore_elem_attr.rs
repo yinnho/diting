@@ -165,28 +165,30 @@ fn get_element_attr_impl<'s>(
             None => return Some(v8::null(scope).into()),
         },
     };
-    let Some((val_opt, is_nonce, host_conn)) = crate::dom_direct::with_dom_tree_ref(scope, |h| {
-        let is_html_lookup = is_html_brand || h.wrap_meta(nid).is_html_ns;
-        let val = if is_html_lookup && n_rust.bytes().any(|b| b.is_ascii_uppercase()) {
-            // DOM §4.9: on an HTML element in an HTML document, ASCII-lowercase
-            // the attribute name before lookup so uppercase `getAttribute("FOO")`
-            // does not match a namespaced uppercase `"FOO"` attribute.
-            let lower = n_rust.to_ascii_lowercase();
-            h.get_attribute(nid, &lower)
-        } else {
-            h.get_attribute(nid, &n_rust)
-        };
-        let is_nonce = val.is_some() && n_rust.eq_ignore_ascii_case("nonce");
-        let host_conn = is_nonce && h.is_connected(nid);
-        (val, is_nonce, host_conn)
-    }) else {
+    let Some((val_opt, is_nonce, host_conn, is_html_lookup)) =
+        crate::dom_direct::with_dom_tree_ref(scope, |h| {
+            let is_html_lookup = is_html_brand || h.wrap_meta(nid).is_html_ns;
+            let val = if is_html_lookup && n_rust.bytes().any(|b| b.is_ascii_uppercase()) {
+                // DOM §4.9: on an HTML element in an HTML document, ASCII-lowercase
+                // the attribute name before lookup so uppercase `getAttribute("FOO")`
+                // does not match a namespaced uppercase `"FOO"` attribute.
+                let lower = n_rust.to_ascii_lowercase();
+                h.get_attribute(nid, &lower)
+            } else {
+                h.get_attribute(nid, &n_rust)
+            };
+            let is_nonce = val.is_some() && n_rust.eq_ignore_ascii_case("nonce");
+            let host_conn = is_nonce && h.is_connected(nid);
+            (val, is_nonce, host_conn, is_html_lookup)
+        })
+    else {
         return Some(v8::null(scope).into());
     };
     let Some(val_s) = val_opt else {
         return Some(v8::null(scope).into());
     };
     if crate::dom_wrapper::has_surrogate_attrs(scope) {
-        let attr_key = if is_html_brand && n_rust.bytes().any(|b| b.is_ascii_uppercase()) {
+        let attr_key = if is_html_lookup && n_rust.bytes().any(|b| b.is_ascii_uppercase()) {
             Cow::Owned(n_rust.to_ascii_lowercase())
         } else {
             Cow::Borrowed(n_rust.as_ref())
@@ -523,6 +525,7 @@ fn set_element_attr_impl(
         s
     };
     let dom_val_s = val_s;
+    sync_raw_attr_surrogate(scope, this, n_s, dom_val_s);
     if n_s == "nonce" {
         crate::webidl::security::trusted_types::set_crypto_nonce_slot(scope, this, val_s.into());
     }
@@ -874,28 +877,34 @@ unsafe extern "C" fn fast_el_set_attr(
                                 crate::dom_wrapper::v8_str_ascii_fast(isolate, val_s, &mut buf)
                             {
                                 let addr = diting_runtime::isolate_identity(isolate);
-                                if let Some(w) = crate::dom_core::with_dom_core_tree_host_by_addr(
-                                    addr,
-                                    |c, dom, h| c.set_attribute(dom, h, nid, n_s, val_str, ""),
-                                ) {
-                                    if !w.has_reactions() && !w.sh {
+                                if !crate::dom_wrapper::has_surrogate_attrs_by_addr(addr) {
+                                    if let Some(w) =
+                                        crate::dom_core::with_dom_core_tree_host_by_addr(
+                                            addr,
+                                            |c, dom, h| {
+                                                c.set_attribute(dom, h, nid, n_s, val_str, "")
+                                            },
+                                        )
+                                    {
+                                        if !w.has_reactions() && !w.sh {
+                                            return;
+                                        }
+                                        // SAFETY: `opts` originates from this active Fast API callback.
+                                        v8::callback_scope!(unsafe scope, opts);
+                                        let global = resolve_elem_global_opt(scope, None, recv);
+                                        if w.has_reactions() {
+                                            handle_dom_attr_write(scope, global, recv, &w, true);
+                                        }
+                                        if w.sh {
+                                            let _ = call_global(
+                                                scope,
+                                                global,
+                                                "__prepareInsertedStylesheetLink",
+                                                &[recv.into()],
+                                            );
+                                        }
                                         return;
                                     }
-                                    // SAFETY: `opts` originates from this active Fast API callback.
-                                    v8::callback_scope!(unsafe scope, opts);
-                                    let global = resolve_elem_global_opt(scope, None, recv);
-                                    if w.has_reactions() {
-                                        handle_dom_attr_write(scope, global, recv, &w, true);
-                                    }
-                                    if w.sh {
-                                        let _ = call_global(
-                                            scope,
-                                            global,
-                                            "__prepareInsertedStylesheetLink",
-                                            &[recv.into()],
-                                        );
-                                    }
-                                    return;
                                 }
                             }
                         }
@@ -977,6 +986,12 @@ webidl_cb!(pub(crate) fn cb_el_set_attr_ns(scope, args) -> Option<()> {
     };
     let ns_str = norm_ns.as_deref().unwrap_or("");
     let nid_opt = nid_i32(scope, this).filter(|&n| n >= 0);
+    if norm_ns.is_none() {
+        sync_raw_attr_surrogate(scope, this, &qn_rust, v_s);
+        if local_lower != qn_rust {
+            clear_raw_attr_surrogate(scope, this, &local_lower);
+        }
+    }
     let w = nid_opt.and_then(|nid| {
         let mut v_buf = [MaybeUninit::<u8>::uninit(); 256];
         let v_rust = v_s.to_rust_cow_lossy(scope, &mut v_buf);
@@ -1110,6 +1125,7 @@ pub(crate) fn remove_element_attr_native(
                 crate::dom_direct::with_dom_tree_ref(scope, |h| h.get_attribute(nid, n_s).is_some())
             })
             .unwrap_or(false);
+    clear_raw_attr_surrogate(scope, this, n_s);
     let Some(w) = nid_opt.and_then(|nid| {
         crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
             c.remove_attribute(dom, h, nid, n_s, false, "")
@@ -1198,6 +1214,13 @@ webidl_cb!(pub(crate) fn cb_el_rm_attr_ns(scope, args) -> Option<()> {
         && nid_opt
             .and_then(|nid| crate::dom_direct::with_dom_tree_ref(scope, |h| h.get_attribute(nid, &n_rust).is_some()))
             .unwrap_or(false);
+    let is_null_ns = ns_arg.is_null_or_undefined() || ns_s.length() == 0;
+    if is_null_ns {
+        clear_raw_attr_surrogate(scope, this, &n_rust);
+        if ln != n_rust {
+            clear_raw_attr_surrogate(scope, this, &ln);
+        }
+    }
     let w = nid_opt.and_then(|nid| {
         let ns_rust = if ns_arg.is_null_or_undefined() {
             String::new()
@@ -1212,7 +1235,6 @@ webidl_cb!(pub(crate) fn cb_el_rm_attr_ns(scope, args) -> Option<()> {
         handle_dom_attr_write(scope, global, this, &w, false);
     }
     let is_conn = w.conn;
-    let is_null_ns = ns_arg.is_null_or_undefined() || ns_s.length() == 0;
     if is_null_ns && ln.starts_with("on") {
         super::domcore_elem_query::invalidate_inline_handler(
             scope,

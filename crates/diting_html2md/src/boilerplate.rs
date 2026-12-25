@@ -419,21 +419,56 @@ pub fn full_markdown_len_upper_bound<D: Dom + ?Sized>(dom: &D, root: D::NodeId) 
                     continue;
                 }
                 // Generous syntax overhead per element (brackets, pipes, headings,
-                // fences, list markers) + any link/media URL attributes.
+                // fences, list markers) + any link/media/form/ARIA attributes.
                 upper = upper.saturating_add(24);
-                for attr in ["href", "src", "alt", "title"] {
+                for attr in [
+                    "href",
+                    "src",
+                    "alt",
+                    "title",
+                    "srcset",
+                    "data-srcset",
+                    "data-src",
+                    "data-lazy-src",
+                    "data-original",
+                    "poster",
+                    "aria-label",
+                    "value",
+                ] {
                     if let Some(v) = dom.attribute(node, attr) {
                         upper = upper.saturating_add(v.chars().count().saturating_mul(2));
                     }
                 }
-                if depth < MAX_BOILERPLATE_DEPTH {
+                if let Some(cv) = dom.control_value(node) {
+                    upper = upper.saturating_add(cv.chars().count().saturating_mul(2));
+                }
+                if matches!(tag, "td" | "th") {
+                    for span_attr in ["colspan", "rowspan"] {
+                        if let Some(sv) = dom.attribute(node, span_attr) {
+                            if let Ok(n) = sv.trim().parse::<usize>() {
+                                if n > 2 {
+                                    upper = upper.saturating_add(n.min(1000).saturating_mul(4));
+                                }
+                            }
+                        }
+                    }
+                }
+                if depth >= MAX_BOILERPLATE_DEPTH {
+                    if dom.children(node).next().is_some() {
+                        return usize::MAX / 16;
+                    }
+                } else {
                     for child in dom.children(node) {
                         stack.push((child, depth + 1));
                     }
                 }
             }
             NodeKind::Document => {
-                if depth < MAX_BOILERPLATE_DEPTH {
+                if depth >= MAX_BOILERPLATE_DEPTH {
+                    if dom.children(node).next().is_some() {
+                        return usize::MAX / 16;
+                    }
+                } else {
                     for child in dom.children(node) {
                         stack.push((child, depth + 1));
                     }

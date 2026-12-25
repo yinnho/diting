@@ -821,7 +821,10 @@ pub(crate) fn has_any_anim_or_transition_source(
 /// Returns `0` in O(1) with zero allocations when empty (99% of pages); returns a
 /// non-zero 53-bit exact-f64 hash encoding length, sheet identities, rule counts,
 /// and disabled flags when non-empty.
-fn adopted_sig_fast(scope: &mut v8::PinScope<'_, '_>, doc: Local<'_, v8::Object>) -> u64 {
+pub(crate) fn adopted_sig_fast(
+    scope: &mut v8::PinScope<'_, '_>,
+    doc: Local<'_, v8::Object>,
+) -> u64 {
     let Some(adopted) = adopted_sheets_obj_fast(scope, doc) else {
         return 0;
     };

@@ -13,15 +13,19 @@ use super::domcore_node_tree::{collect_array_like, host_walk_up, is_iframe_doc_o
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, v8_str};
 
 webidl_cb!(pub(crate) fn cb_node_contains(scope, args, mut rv) {
-    let this = args.this();
+    let raw_this = args.this();
+    let this = crate::webidl::core::dispatch::unwrap_membrane_only(scope, raw_this)
+        .unwrap_or(raw_this);
     let global = scope.get_current_context().global(scope);
     let Ok(o_opt) = opt_dom_node_arg(scope, global, &args, 0, "Node", "contains", true) else {
         return;
     };
-    let Some(o) = o_opt else {
+    let Some(o_raw) = o_opt else {
         rv.set_bool(false);
         return;
     };
+    let o =
+        crate::webidl::core::dispatch::unwrap_membrane_only(scope, o_raw).unwrap_or(o_raw);
     let o_v: Local<v8::Value> = o.into();
     if o_v.strict_equals(this.into()) {
         rv.set_bool(true);
@@ -60,15 +64,18 @@ webidl_cb!(pub(crate) fn cb_node_contains(scope, args, mut rv) {
 });
 
 webidl_cb!(pub(crate) fn cb_node_has_child_nodes(scope, args, mut rv) {
-    if is_iframe_doc_obj(scope, args.this()) {
-        let has = get_prop(scope, args.this(), "_root")
+    let raw_this = args.this();
+    let this = crate::webidl::core::dispatch::unwrap_membrane_only(scope, raw_this)
+        .unwrap_or(raw_this);
+    if is_iframe_doc_obj(scope, this) {
+        let has = get_prop(scope, this, "_root")
             .is_some_and(|v| v.is_object() && !v.is_null())
-            || get_prop(scope, args.this(), "_doctype")
+            || get_prop(scope, this, "_doctype")
                 .is_some_and(|v| v.is_object() && !v.is_null());
         rv.set_bool(has);
         return;
     }
-    let a1 = nid_val(scope, args.this());
+    let a1 = nid_val(scope, this);
     if let Some(nid) = a1.int32_value(scope).filter(|&n| n >= 0) {
         let has = crate::dom_direct::with_dom_tree_ref(scope, |h| h.first_child(nid) >= 0)
             .unwrap_or(false);

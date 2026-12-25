@@ -99,7 +99,9 @@ impl DomTree {
             };
             let was_sa = track_style_attr && super::style_epoch::node_has_inline_style(node);
             let ss_el = super::style_epoch::is_stylesheet_element(node);
-            let old = if need_old || has_match_cache || is_id_attr {
+            let old = if is_id_attr {
+                node.get_attribute_ns("", "id").map(str::to_string)
+            } else if need_old || has_match_cache {
                 node.get_attribute(name).map(str::to_string)
             } else {
                 None

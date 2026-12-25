@@ -26,10 +26,14 @@ pub(crate) struct DomWrapperTable {
     overflow: HashMap<i32, WrapperSlot>,
     pending_gc: Rc<RefCell<Vec<i32>>>,
     pending_gc_flag: Rc<Cell<bool>>,
+    /// Detached subtree roots kept alive solely because a queued `MutationRecord`
+    /// still references them; parked out of `pending_gc` so normal allocations
+    /// do not re-scan them quadratically, then re-queued once MO records drain.
+    deferred_mo_gc: RefCell<Vec<i32>>,
     /// Nesting depth during which `drain_pending_gc_for_state` is deferred
     /// (e.g. while `MutationObserver` is materializing drained `DomMoRecord`s
     /// into V8 objects so detached targets are not freed mid-flush).
-    gc_defer_depth: Cell<u32>,
+    gc_defer_depth: Rc<Cell<u32>>,
     upper_tag_strings: Vec<Option<v8::Global<v8::String>>>,
     lower_tag_strings: Vec<Option<v8::Global<v8::String>>>,
     /// Per-realm cached C++ `ObjectTemplate` + paired ctor `Function` (keeps
@@ -89,7 +93,8 @@ impl DomWrapperTable {
             overflow: HashMap::new(),
             pending_gc: Rc::new(RefCell::new(Vec::new())),
             pending_gc_flag: Rc::new(Cell::new(false)),
-            gc_defer_depth: Cell::new(0),
+            deferred_mo_gc: RefCell::new(Vec::new()),
+            gc_defer_depth: Rc::new(Cell::new(0)),
             upper_tag_strings: Vec::new(),
             lower_tag_strings: Vec::new(),
             html_tag_templates: Vec::new(),
@@ -1267,20 +1272,55 @@ pub(crate) fn drain_pending_gc(scope: &v8::PinScope<'_, '_>) {
     drain_pending_gc_for_state(&state);
 }
 
-pub(crate) fn defer_pending_gc_enter(scope: &v8::PinScope<'_, '_>) {
-    let _ = with_wrappers_ref(scope, |tbl| {
+/// RAII guard for `gc_defer_depth` so early returns or unwinds never leave
+/// DOM subtree GC permanently disabled for the realm.
+pub(crate) struct GcDeferGuard {
+    depth: Option<Rc<Cell<u32>>>,
+}
+
+impl Drop for GcDeferGuard {
+    fn drop(&mut self) {
+        if let Some(d) = self.depth.take() {
+            d.set(d.get().saturating_sub(1));
+        }
+    }
+}
+
+pub(crate) fn defer_pending_gc_guard(scope: &v8::PinScope<'_, '_>) -> GcDeferGuard {
+    let depth = with_wrappers_ref(scope, |tbl| {
         let t = tbl.borrow();
         t.gc_defer_depth
             .set(t.gc_defer_depth.get().saturating_add(1));
+        Rc::clone(&t.gc_defer_depth)
+    });
+    GcDeferGuard { depth }
+}
+
+/// Move any MO-pinned subtree roots back onto `pending_gc` once MutationObserver
+/// records have drained, so the next GC pass reclaims them without quadratic
+/// rescans while records were queued.
+pub(crate) fn requeue_deferred_mo_gc(scope: &v8::PinScope<'_, '_>) {
+    let _ = with_wrappers_ref(scope, |tbl| {
+        let t = tbl.borrow();
+        let Ok(mut mo_q) = t.deferred_mo_gc.try_borrow_mut() else {
+            return;
+        };
+        if mo_q.is_empty() {
+            return;
+        }
+        if let Ok(mut q) = t.pending_gc.try_borrow_mut() {
+            q.extend(mo_q.drain(..));
+            t.pending_gc_flag.set(true);
+        };
     });
 }
 
-pub(crate) fn defer_pending_gc_exit(scope: &v8::PinScope<'_, '_>) {
-    let _ = with_wrappers_ref(scope, |tbl| {
-        let t = tbl.borrow();
-        t.gc_defer_depth
-            .set(t.gc_defer_depth.get().saturating_sub(1));
-    });
+#[inline]
+pub(crate) fn has_surrogate_attrs_by_addr(addr: usize) -> bool {
+    crate::realm_state::with_active_realm_addr(addr, |st| {
+        st.dom_wrappers.borrow().has_surrogate_attrs
+    })
+    .unwrap_or(true)
 }
 
 pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealmState) {
@@ -1290,7 +1330,7 @@ pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealm
             return;
         }
     }
-    let pending = state.dom_wrappers.borrow().take_pending_gc();
+    let mut pending = state.dom_wrappers.borrow().take_pending_gc();
     if pending.is_empty() {
         return;
     }
@@ -1302,13 +1342,30 @@ pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealm
         let core = state.dom_core.borrow();
         if core.mo_has_pending_records() {
             let mut set = HashSet::new();
-            core.mo_collect_pending_nids(&mut set);
+            if !core.mo_collect_pending_nids(&mut set) {
+                // `mo_registry` is mutably borrowed up the stack; re-queue
+                // `pending` and abort this drain so we never free an MO-pinned node.
+                let tbl = state.dom_wrappers.borrow();
+                if let Ok(mut q) = tbl.pending_gc.try_borrow_mut() {
+                    q.extend(pending);
+                    tbl.pending_gc_flag.set(true);
+                }
+                return;
+            }
             (!set.is_empty()).then_some(set)
         } else {
             None
         }
     };
-    let mut deferred_gc: Vec<i32> = Vec::new();
+    if mo_pinned.is_none() {
+        let tbl = state.dom_wrappers.borrow();
+        if let Ok(mut mo_q) = tbl.deferred_mo_gc.try_borrow_mut() {
+            if !mo_q.is_empty() {
+                pending.extend(mo_q.drain(..));
+            }
+        };
+    }
+    let mut deferred_mo: Vec<i32> = Vec::new();
     let mut checked_roots: HashSet<i32> = HashSet::new();
     for nid in pending {
         if nid < 0 {
@@ -1350,15 +1407,13 @@ pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealm
                 .borrow_mut()
                 .has_live_in_subtree(dom, root, None)
         {
-            deferred_gc.push(root);
+            deferred_mo.push(root);
         }
     }
-    if !deferred_gc.is_empty() {
+    if !deferred_mo.is_empty() {
         let tbl = state.dom_wrappers.borrow();
-        let res = tbl.pending_gc.try_borrow_mut();
-        if let Ok(mut q) = res {
-            q.extend(deferred_gc);
-            tbl.pending_gc_flag.set(true);
-        }
+        if let Ok(mut mo_q) = tbl.deferred_mo_gc.try_borrow_mut() {
+            mo_q.extend(deferred_mo);
+        };
     }
 }

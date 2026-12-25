@@ -90,7 +90,7 @@ impl ModuleCache {
         entry: CachedModuleEntry,
     ) {
         if let Some(ref rp) = entry.resp_referrer_policy {
-            if !rp.is_empty() {
+            if !rp.is_empty() && self.referrer_policies.len() < 2048 {
                 self.referrer_policies.insert(url.clone(), rp.clone());
                 if !entry.final_url.is_empty() && entry.final_url != url {
                     self.referrer_policies
@@ -371,6 +371,9 @@ impl DitingModuleLoader {
         cache.clear_ready();
         cache.preloaded.clear();
         cache.inflight.clear();
+        cache.referrer_policies.clear();
+        cache.import_credentials.clear();
+        cache.import_referrer_policies.clear();
     }
 
     fn snapshot_blob_url(&self, url: &str, base_url: &str) {

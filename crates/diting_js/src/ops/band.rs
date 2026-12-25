@@ -714,15 +714,27 @@ pub fn capture_live_rgba(
         apply_overflow_collapse,
     );
 
+    let eff_scale = if !opts.scale.is_finite() || opts.scale <= 0.0 {
+        1.0f32
+    } else {
+        opts.scale.clamp(1.0, 3.0)
+    };
     let mut out_rects: Vec<[f64; 4]> = Vec::new();
-    let mut crop: Option<(f32, f32, f32, f32)> = opts.clip.map(|(x, y, w, h)| {
-        (
-            x.max(0.0),
-            y.max(0.0),
-            w.clamp(0.5, MAX_DIM),
-            h.clamp(0.5, MAX_DIM),
-        )
-    });
+    let min_clip_css = (1.0f32 / eff_scale).min(0.5);
+    let mut crop: Option<(f32, f32, f32, f32)> = match opts.clip {
+        Some((x, y, w, h)) => {
+            if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+                return Err("screenshot clip coordinates must be finite".into());
+            }
+            Some((
+                x.max(0.0),
+                y.max(0.0),
+                w.clamp(min_clip_css, MAX_DIM),
+                h.clamp(min_clip_css, MAX_DIM),
+            ))
+        }
+        None => None,
+    };
     if let Some(sel) = opts.selector {
         let matched = dom
             .query_selector_all(sel)

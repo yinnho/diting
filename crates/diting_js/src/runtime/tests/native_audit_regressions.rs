@@ -3775,3 +3775,162 @@ async fn wave_m_p0_security_isolation_and_memory_safety() {
         "M5: javascript: iframe write must honor CSP: {csp_res}"
     );
 }
+
+#[tokio::test]
+async fn audit_round4_batch2_batch3_regressions() {
+    let mut rt = setup_runtime(
+        r#"<!doctype html><html><body>
+            <div id="box1">hello</div>
+            <div id="ufVis" hidden="until-found" style="content-visibility: visible">visible text</div>
+            <div id="ufHid" hidden="until-found">hidden text</div>
+        </body></html>"#,
+    );
+    rt.set_url("https://host.example/round4");
+
+    let res = rt
+        .call_function_on_remote(
+            r#"async () => {
+                // 1. P0-5: <template> + DocumentFragment host-including cycle must throw HierarchyRequestError.
+                let tmplCycleErr = '';
+                try {
+                    const t = document.createElement('template');
+                    const f = document.createDocumentFragment();
+                    f.appendChild(t);
+                    t.content.appendChild(f);
+                } catch (e) {
+                    tmplCycleErr = e && e.name ? e.name : String(e);
+                }
+
+                // 2. P0-8: iframe accessed ONLY via contentDocument still marks has_child_iframes.
+                const ifr = document.createElement('iframe');
+                ifr.srcdoc = '<style>#x{color:rgb(10, 20, 30)}</style><div id="x">hi</div>';
+                document.body.appendChild(ifr);
+                await new Promise(r => setTimeout(r, 25));
+                const idoc = ifr.contentDocument;
+                const ix = idoc && idoc.getElementById('x');
+                const iframeDocColor = ix ? getComputedStyle(ix).color : '';
+
+                // 3. P0-9: creating an iframe and touching contentWindow.performance must NOT reset main Event.timeStamp.
+                await new Promise(r => setTimeout(r, 15));
+                const tsBefore = new Event('a').timeStamp;
+                const ifr2 = document.createElement('iframe');
+                ifr2.srcdoc = '<p>perf</p>';
+                document.body.appendChild(ifr2);
+                const childNow = ifr2.contentWindow.performance.now();
+                const tsAfter = new Event('b').timeStamp;
+                const tsMonotonic = tsAfter >= tsBefore && tsBefore > 0 && Number.isFinite(childNow);
+
+                // 4. P1-12a: unpaired UTF-16 surrogate attributes round-trip & clear across fast/special/remove paths.
+                const se = document.createElement('div');
+                se.setAttribute('data-x', '\uD800');
+                const surrRead = se.getAttribute('data-x').charCodeAt(0);
+                se.setAttribute('data-x', 'plain');
+                const surrCleared = se.getAttribute('data-x');
+                se.setAttribute('title', '\uD801');
+                const titleSurr = se.getAttribute('title').charCodeAt(0);
+                se.removeAttribute('title');
+                se.setAttribute('title', 'ok');
+                const titleCleared = se.getAttribute('title');
+
+                // 5. P1-13a: secondary DOMParser Document :root matches its root element.
+                const parsed = new DOMParser().parseFromString('<!doctype html><html><body id="b">x</body></html>', 'text/html');
+                const secRootTag = parsed.querySelector(':root') ? parsed.querySelector(':root').tagName : '';
+
+                // 6. P2-10: non-ASCII NBSP (\u00A0) around bare id/tag must not be trimmed as CSS whitespace.
+                let nbspRejected = false;
+                try {
+                    const hit = document.querySelector('\u00A0#box1');
+                    nbspRejected = hit === null;
+                } catch (_) {
+                    nbspRejected = true;
+                }
+
+                // 7. P3: page script writing window._mtDepth = 999 cannot wedge timer/macrotask pump.
+                window._mtDepth = 999;
+                const timerRan = await new Promise(resolve => setTimeout(() => resolve(true), 5));
+
+                // 8. P1-7: WindowProperties traps work even after `delete window.Reflect`
+                // while keeping named properties invisible to `Object.getOwnPropertyNames(layer)` (Chrome 158).
+                const winProto = Object.getPrototypeOf(window);
+                const gopdBefore = Object.getOwnPropertyDescriptor(winProto, 'box1');
+                const ownHiddenOnProto = !Object.getOwnPropertyNames(winProto).includes('box1');
+                const savedReflect = window.Reflect;
+                delete window.Reflect;
+                let afterDeleteOk = false;
+                try {
+                    window.afterDelProp = 42;
+                    globalThis.afterDelProp2 = 99;
+                    afterDeleteOk = window.afterDelProp === 42
+                        && window.afterDelProp2 === 99
+                        && window.box1 === document.getElementById('box1')
+                        && ('box1' in window);
+                } finally {
+                    window.Reflect = savedReflect;
+                }
+
+                return {
+                    tmplCycleErr,
+                    iframeDocColor,
+                    tsMonotonic,
+                    surrRead,
+                    surrCleared,
+                    titleSurr,
+                    titleCleared,
+                    secRootTag,
+                    nbspRejected,
+                    timerRan,
+                    gopdHit: Boolean(gopdBefore && gopdBefore.value === document.getElementById('box1') && gopdBefore.enumerable === false),
+                    ownHiddenOnProto,
+                    afterDeleteOk,
+                };
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let v = res.value.expect("round4 test returned value");
+    assert_eq!(v["tmplCycleErr"], "HierarchyRequestError", "{v}");
+    assert_eq!(v["iframeDocColor"], "rgb(10, 20, 30)", "{v}");
+    assert_eq!(v["tsMonotonic"], true, "{v}");
+    assert_eq!(v["surrRead"], 0xD800, "{v}");
+    assert_eq!(v["surrCleared"], "plain", "{v}");
+    assert_eq!(v["titleSurr"], 0xD801, "{v}");
+    assert_eq!(v["titleCleared"], "ok", "{v}");
+    assert_eq!(v["secRootTag"], "HTML", "{v}");
+    assert_eq!(v["nbspRejected"], true, "{v}");
+    assert_eq!(v["timerRan"], true, "{v}");
+    assert_eq!(v["gopdHit"], true, "{v}");
+    assert_eq!(v["ownHiddenOnProto"], true, "{v}");
+    assert_eq!(v["afterDeleteOk"], true, "{v}");
+
+    // 9. P1-16a: hidden="until-found" with author `content-visibility: visible` must NOT be ignored in AX tree.
+    let ax = rt
+        .collect_ax_tree(
+            &crate::runtime::a11y::AxRequest {
+                target: crate::runtime::a11y::AxTarget::Document {
+                    child_frame_id: None,
+                },
+                frame_id: String::new(),
+                depth: None,
+                dom_next: 1,
+                query: None,
+                require_cdp_dom: false,
+            },
+            std::time::Duration::from_secs(5),
+        )
+        .expect("collect_ax_tree");
+    let has_visible = ax.nodes.iter().any(|n| {
+        n["ignored"] == false
+            && n["name"]["value"]
+                .as_str()
+                .is_some_and(|s| s.contains("visible text"))
+    });
+    assert!(
+        has_visible,
+        "hidden=until-found overridden by content-visibility:visible must remain exposed in AX tree: {:?}",
+        ax.nodes
+    );
+}

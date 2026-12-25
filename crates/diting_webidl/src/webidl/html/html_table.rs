@@ -257,6 +257,10 @@ fn get_or_create_live_table_collection<'s>(
         .and_then(as_obj)?;
     let oc = prop_obj(scope, global, "Object")?;
     let target = call_method(scope, oc, "create", &[hc_proto.into()]).and_then(as_obj)?;
+    let ltc_k = v8_str(scope, "diting#live-table-col");
+    let ltc_pk = v8::Private::for_api(scope, Some(ltc_k));
+    let tv = v8::Boolean::new(scope, true);
+    let _ = target.set_private(scope, ltc_pk, tv.into());
     let handler = v8::Object::new(scope);
     let mk_data = |sc: &mut v8::PinScope<'s, '_>, op: i32| -> Local<'s, v8::Value> {
         let a = v8::Array::new(sc, 3);

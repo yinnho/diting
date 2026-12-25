@@ -164,6 +164,10 @@ pub(crate) fn dispose_isolated_world_context(
         borrow.iso_contexts.remove(&world_id)
     };
     if let Some(iso_g) = removed {
+        let cur_global = scope.get_current_context().global(scope);
+        let main_global = super::iframe_context::top_global_for_child_global(scope, cur_global)
+            .unwrap_or(cur_global);
+        crate::webidl::core::world_membrane::delete_world(scope, main_global, world_id);
         let local_ctx = Local::new(scope, &iso_g);
         if local_ctx != scope.get_current_context() {
             local_ctx.clear_all_slots();

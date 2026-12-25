@@ -936,60 +936,67 @@ webidl_cb!(fn cb_mo_take_records(scope, global, args, mut rv) {
         rv.set(v8::Array::new(scope, 0).into());
         return;
     };
-    crate::dom_wrapper::defer_pending_gc_enter(scope);
-    let records = moid
-        .uint32_value(scope)
-        .and_then(|id| crate::dom_core::with_dom_core_ref(scope, |c| c.mo_take_records(id)))
-        .unwrap_or_default();
-    let mut cache = std::collections::HashMap::new();
-    let recs = crate::webidl::dom::intersection_api::observer_cache::mo_build_records_typed(
-        scope, global, &records, &mut cache,
-    );
-    crate::dom_wrapper::defer_pending_gc_exit(scope);
+    let recs = {
+        let _gc_guard = crate::dom_wrapper::defer_pending_gc_guard(scope);
+        let records = moid
+            .uint32_value(scope)
+            .and_then(|id| crate::dom_core::with_dom_core_ref(scope, |c| c.mo_take_records(id)))
+            .unwrap_or_default();
+        let mut cache = std::collections::HashMap::new();
+        crate::webidl::dom::intersection_api::observer_cache::mo_build_records_typed(
+            scope, global, &records, &mut cache,
+        )
+    };
+    crate::dom_wrapper::requeue_deferred_mo_gc(scope);
     rv.set(recs.into());
 });
 
 webidl_cb!(fn cb_mo_flush(scope, global, _) -> Option<()> {
     set_prop_bool(scope, global, "__moFlushArmed", false);
-    crate::dom_wrapper::defer_pending_gc_enter(scope);
-    let batches =
-        crate::dom_core::with_dom_core_ref(scope, |c| c.mo_flush_drain()).unwrap_or_default();
-    if batches.is_empty() {
-        crate::dom_wrapper::defer_pending_gc_exit(scope);
-        return None;
-    }
-    let Some(by_id) = prop_map(scope, global, "__moById") else {
-        crate::dom_wrapper::defer_pending_gc_exit(scope);
-        return None;
-    };
-    let pk_cb = mo_priv(scope, b"diting:mo_cb");
-    let mut shared_cache = std::collections::HashMap::new();
-    let mut deliveries: Vec<(Local<v8::Object>, Local<v8::Array>, Local<v8::Function>)> =
-        Vec::with_capacity(batches.len());
-    for batch in &batches {
-        let m_id: Local<v8::Value> = v8::Integer::new(scope, batch.moid as i32).into();
-        let Some(obs) = by_id.get(scope, m_id).and_then(as_obj) else {
-            continue;
+    let deliveries = {
+        let _gc_guard = crate::dom_wrapper::defer_pending_gc_guard(scope);
+        let batches =
+            crate::dom_core::with_dom_core_ref(scope, |c| c.mo_flush_drain()).unwrap_or_default();
+        if batches.is_empty() {
+            drop(_gc_guard);
+            crate::dom_wrapper::requeue_deferred_mo_gc(scope);
+            return None;
+        }
+        let Some(by_id) = prop_map(scope, global, "__moById") else {
+            drop(_gc_guard);
+            crate::dom_wrapper::requeue_deferred_mo_gc(scope);
+            return None;
         };
-        let records = if batch.signal_only {
-            v8::Array::new(scope, 0)
-        } else {
-            if batch.records.is_empty() {
+        let pk_cb = mo_priv(scope, b"diting:mo_cb");
+        let mut shared_cache = std::collections::HashMap::new();
+        let mut out: Vec<(Local<v8::Object>, Local<v8::Array>, Local<v8::Function>)> =
+            Vec::with_capacity(batches.len());
+        for batch in &batches {
+            let m_id: Local<v8::Value> = v8::Integer::new(scope, batch.moid as i32).into();
+            let Some(obs) = by_id.get(scope, m_id).and_then(as_obj) else {
                 continue;
-            }
-            crate::webidl::dom::intersection_api::observer_cache::mo_build_records_typed(
-                scope,
-                global,
-                &batch.records,
-                &mut shared_cache,
-            )
-        };
-        let Some(cb) = obs.get_private(scope, pk_cb).and_then(as_fn) else {
-            continue;
-        };
-        deliveries.push((obs, records, cb));
-    }
-    crate::dom_wrapper::defer_pending_gc_exit(scope);
+            };
+            let records = if batch.signal_only {
+                v8::Array::new(scope, 0)
+            } else {
+                if batch.records.is_empty() {
+                    continue;
+                }
+                crate::webidl::dom::intersection_api::observer_cache::mo_build_records_typed(
+                    scope,
+                    global,
+                    &batch.records,
+                    &mut shared_cache,
+                )
+            };
+            let Some(cb) = obs.get_private(scope, pk_cb).and_then(as_fn) else {
+                continue;
+            };
+            out.push((obs, records, cb));
+        }
+        out
+    };
+    crate::dom_wrapper::requeue_deferred_mo_gc(scope);
     for (obs, records, cb) in deliveries {
         let caught: Option<Local<v8::Value>> = {
             v8::tc_scope!(let tc, scope);

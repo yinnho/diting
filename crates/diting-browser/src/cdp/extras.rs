@@ -729,7 +729,7 @@ pub(super) async fn handle(
         "Runtime.removeBinding" => {
             let name = string(params, "name")?;
             let ident = format!("__binding:{name}");
-            let still_owned = {
+            let (still_owned, child_frame_ids) = {
                 let mut guard = hub.lock().await;
                 if let Some(slot) = guard.sessions.get_mut(session) {
                     slot.bindings.remove(name);
@@ -738,14 +738,16 @@ pub(super) async fn handle(
                     .sessions
                     .values()
                     .any(|s| s.on(&target_id) && s.bindings.contains(name));
+                let mut fids = Vec::new();
                 if !still {
                     if let Ok(page) = page_of_mut(&mut guard, session) {
                         page.bindings.remove(name);
                         page.init_scripts
                             .retain(|(_, _, eng_id, _)| eng_id != &ident);
+                        fids = page.child_frames.iter().map(|f| f.id.clone()).collect();
                     }
                 }
-                still
+                (still, fids)
             };
             if !still_owned {
                 let _ = send_command(&engine, |reply| SessionCommand::Page {
@@ -755,14 +757,28 @@ pub(super) async fn handle(
                 .await;
                 let name_lit =
                     serde_json::to_string(name).map_err(|e| Failure::from(e.to_string()))?;
+                let fids_lit = serde_json::to_string(&child_frame_ids)
+                    .map_err(|e| Failure::from(e.to_string()))?;
                 let _ = send_command(&engine, |reply| SessionCommand::EvalRemotePrivileged {
                     script: format!(
                         "(function(){{\
                             delete globalThis[{name_lit}];\
                             if (globalThis.__diting_bindings) delete globalThis.__diting_bindings[{name_lit}];\
                             if (globalThis.__diting_live_bindings) delete globalThis.__diting_live_bindings[{name_lit}];\
-                            var __gw = globalThis.__diting_cdp && globalThis.__diting_cdp.iso_worlds;\
+                            var __c = globalThis.__diting_cdp;\
+                            var __gw = __c && __c.iso_worlds;\
                             if (__gw) {{ for (var __k in __gw) {{ try {{ delete __gw[__k][{name_lit}]; }} catch (e) {{}} }} }}\
+                            var __fids = {fids_lit};\
+                            if (__c && __c.findIframeById && __c.iframeHandles) {{\
+                                for (var __i = 0; __i < __fids.length; __i++) {{\
+                                    try {{\
+                                        var __f = __c.findIframeById(__fids[__i]);\
+                                        var __h = __f && __c.iframeHandles(__f, false);\
+                                        var __w = (__h && __h.win) || (__f && __f.contentWindow);\
+                                        if (__w) delete __w[{name_lit}];\
+                                    }} catch (e) {{}}\
+                                }}\
+                            }}\
                         }})()"
                     ),
                     await_promise: false,
@@ -961,6 +977,8 @@ pub(super) async fn handle(
             let ts = now_secs();
             let (fid, loader, had_dom_bps) = {
                 let mut guard = hub.lock().await;
+                let mut destroyed_worlds: Vec<(i64, Option<String>)> = Vec::new();
+                let mut dispose_iso: Vec<i64> = Vec::new();
                 let (fid, loader, frame_val) = {
                     let page = page_of_mut(&mut guard, session)?;
                     if is_main {
@@ -971,6 +989,10 @@ pub(super) async fn handle(
                         page.worlds.retain(|w| {
                             if w.frame_id.is_some() {
                                 dead_child_wids.push(w.id);
+                                destroyed_worlds.push((w.id, w.owner_session.clone()));
+                                if w.name.is_some() {
+                                    dispose_iso.push(w.id);
+                                }
                                 false
                             } else {
                                 true
@@ -994,6 +1016,23 @@ pub(super) async fn handle(
                         (cf.id, loader, fval)
                     }
                 };
+                if !dispose_iso.is_empty() {
+                    super::frames::spawn_dispose_iso_worlds(engine.clone(), dispose_iso);
+                }
+                for (dead, owner_sess) in destroyed_worlds {
+                    to_sessions(
+                        &guard,
+                        &mut out,
+                        local,
+                        &target_id,
+                        |slot| {
+                            slot.runtime_on
+                                && owner_sess.as_deref().is_none_or(|o| o == slot.id.as_str())
+                        },
+                        "Runtime.executionContextDestroyed",
+                        || json!({ "executionContextId": dead, "executionContextUniqueId": super::unique_id(dead) }),
+                    );
+                }
                 let mut had_dom_bps = false;
                 if is_main {
                     for slot in guard.sessions.values_mut() {

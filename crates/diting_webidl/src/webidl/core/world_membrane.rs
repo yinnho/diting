@@ -38,7 +38,8 @@ crate::webidl::core::v8_util::ext_refs!(=>
     ops::cb_fd_foreach_cb, ops::cb_el_proxy_get, ops::cb_el_proxy_set, ops::cb_el_proxy_get_proto,
     ops::cb_el_proxy_has, ops::cb_el_proxy_gopd, ops::cb_el_proxy_ownkeys,
     ops::cb_el_proxy_delete, ops::cb_el_method_call, ops::cb_ev_view_op,
-    ops::cb_wrapped_listener, ops::cb_nav_op, dom::cb_col_iter_next, dom::cb_col_foreach_cb,
+    ops::cb_wrapped_listener, ops::cb_nav_op, ops::cb_backing_proxy_delete,
+    dom::cb_col_iter_next, dom::cb_col_foreach_cb,
     dom::cb_col_method_call, dom::cb_col_proxy_get, dom::cb_col_proxy_set, dom::cb_col_proxy_has,
     dom::cb_col_proxy_gopd, dom::cb_col_proxy_ownkeys, dom::cb_col_proxy_delete,
     dom::cb_ev_proxy_method, dom::cb_ev_proxy_get, dom::cb_ev_proxy_set,
@@ -1359,6 +1360,15 @@ fn init_membrane<'s>(
     let handler = v8::Object::new(scope);
     let set_fn = make_native_fn(scope, cb_backing_proxy_set, "set", 3, Some(ms.into()))?;
     set_prop(scope, handler, "set", set_fn.into());
+    if let Some(del_fn) = make_native_fn(
+        scope,
+        ops::cb_backing_proxy_delete,
+        "deleteProperty",
+        2,
+        Some(ms.into()),
+    ) {
+        set_prop(scope, handler, "deleteProperty", del_fn.into());
+    }
     let proxy = v8::Proxy::new(scope, backing, handler)?;
     let ms_sym = priv_sym(scope, "diting#iso_membrane_state");
     let _ = global.set_private(scope, ms_sym, ms.into());
@@ -1428,53 +1438,9 @@ webidl_cb!(pub(crate) fn cb_cdp_wrap_for_iso_world(scope, global, args, mut rv) 
     rv.set(val);
 });
 
-/// Record `iso_proxy` (the isolated world's `JSGlobalProxy`) on world `world_id`
-/// so `document.defaultView` and `window` event listeners wrap `host_win` -> `iso_proxy`.
-pub(crate) fn set_world_iso_win(
-    scope: &mut v8::PinScope<'_, '_>,
-    main_global: Local<'_, v8::Object>,
-    world_id: i64,
-    iso_proxy: Local<'_, v8::Object>,
-) {
-    let ms_sym = priv_sym(scope, "diting#iso_membrane_state");
-    let Some(ms) = main_global.get_private(scope, ms_sym).and_then(as_arr) else {
-        return;
-    };
-    let wid_v: Local<v8::Value> = v8::Number::new(scope, world_id as f64).into();
-    if let Some(w) = get_world(scope, ms, wid_v) {
-        w.set_index(scope, W_ISO_WIN, iso_proxy.into());
-    }
-}
-
-/// Wrap `val` into the isolated world identified by `pair = [ms, w]`.
-pub(crate) fn wrap_for_world_pair_arr<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'s, v8::Object>,
-    pair: Local<'_, v8::Array>,
-    val: Local<'s, v8::Value>,
-) -> Local<'s, v8::Value> {
-    let Some(ms) = idx_arr(scope, pair, 0) else {
-        return val;
-    };
-    let Some(w) = idx_arr(scope, pair, 1) else {
-        return val;
-    };
-    dom::maybe_wrap_dom_value(scope, global, ms, w, val)
-}
-
-/// If `receiver` is a world-membrane Proxy (e.g. `Document.prototype.querySelector.call(isoDoc, ...)`),
-/// wrap `val` back into `receiver`'s isolated world; otherwise return `val` unchanged.
-pub(crate) fn wrap_if_receiver_is_membrane<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    global: Local<'s, v8::Object>,
-    receiver: Local<'_, v8::Object>,
-    val: Local<'s, v8::Value>,
-) -> Local<'s, v8::Value> {
-    let Some(pair) = super::dispatch::membrane_world_of(scope, receiver) else {
-        return val;
-    };
-    wrap_for_world_pair_arr(scope, global, pair, val)
-}
+pub(crate) use ops::{
+    delete_world, set_world_iso_win, wrap_for_world_pair_arr, wrap_if_receiver_is_membrane,
+};
 
 pub(crate) fn install_world_membrane(
     scope: &mut v8::PinScope<'_, '_>,
