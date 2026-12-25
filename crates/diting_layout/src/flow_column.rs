@@ -103,7 +103,9 @@ pub(crate) fn subtree_paints_nothing(tree: &DomTree, id: NodeId) -> bool {
                 if matches!(
                     name.local.as_str(),
                     "link" | "meta" | "style" | "script" | "template"
-                ) {
+                ) || (name.local.as_str() == "noscript"
+                    && &*name.ns == "http://www.w3.org/1999/xhtml")
+                {
                     Step::Skip
                 } else {
                     Step::Descend

@@ -12,6 +12,20 @@ use diting_dom::tree::{DomTree, NodeId};
 /// never builds a box (display:contents equivalent). Everything else passes
 /// through unchanged; light-tree walks elsewhere must stay tree-scoped.
 const MAX_COMPOSED_DEPTH: usize = 256;
+const HTML_NS: &str = "http://www.w3.org/1999/xhtml";
+
+/// HTML Living Standard §15.3.1: in a scripting-enabled document, an HTML
+/// `<noscript>` element never generates a layout box even when author CSS
+/// sets `display: block !important`, while its computed `display` still
+/// reflects the CSS cascade (Chrome `HTMLNoScriptElement::LayoutObjectIsNeeded`).
+/// Non-HTML-namespace `<noscript>` elements render normally.
+pub(crate) fn is_suppressed_html_noscript(tree: &DomTree, id: NodeId) -> bool {
+    tree.with_node(id, |n| {
+        n.as_element()
+            .is_some_and(|e| e.local.as_str() == "noscript" && &*e.ns == HTML_NS)
+    })
+    .unwrap_or(false)
+}
 
 pub(crate) fn render_children(tree: &DomTree, id: NodeId) -> Vec<NodeId> {
     render_children_depth(tree, id, 0)
@@ -25,14 +39,25 @@ fn render_children_depth(tree: &DomTree, id: NodeId, depth: usize) -> Vec<NodeId
         Some(root) => tree.children(root),
         None => tree.children(id),
     };
-    if raw.is_empty() || !raw.iter().any(|&c| tree.is_html_slot_element(c)) {
+    if raw.is_empty()
+        || !raw
+            .iter()
+            .any(|&c| tree.is_html_slot_element(c) || is_suppressed_html_noscript(tree, c))
+    {
         return raw;
     }
     let mut out = Vec::with_capacity(raw.len());
     for child in raw {
+        if is_suppressed_html_noscript(tree, child) {
+            continue;
+        }
         if tree.is_html_slot_element(child) {
             match tree.assigned_nodes(child) {
-                Some(assigned) if !assigned.is_empty() => out.extend(assigned),
+                Some(assigned) if !assigned.is_empty() => out.extend(
+                    assigned
+                        .into_iter()
+                        .filter(|&c| !is_suppressed_html_noscript(tree, c)),
+                ),
                 _ => out.extend(render_children_depth(tree, child, depth + 1)),
             }
         } else {
@@ -290,6 +315,85 @@ mod tests {
                 ".y { color: blue; }".to_string(),
                 ".x { color: red; }".to_string()
             ]
+        );
+    }
+
+    #[test]
+    fn html_noscript_generates_no_box_under_author_display_block_important() {
+        let tree = parse_html(
+            "<!doctype html><style>body{margin:0}noscript{display:block!important;height:40px}</style>\
+             <body><noscript><b>Enable scripting</b></noscript><div id='marker'></div></body>",
+        );
+        // Add a non-HTML-namespace <noscript> element to verify namespace scoping.
+        let body = tree.query_selector("body").unwrap().unwrap();
+        let xml_ns = tree.new_node(NodeData::Element {
+            name: QualName::new(
+                None,
+                diting_html5ever::Namespace::from("http://example.com/ns"),
+                LocalName::from("noscript"),
+            ),
+            attrs: vec![],
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+            live_value: None,
+            live_checked: None,
+            live_indeterminate: false,
+        });
+        let xml_txt = tree.new_node(NodeData::Text {
+            contents: "xml".into(),
+        });
+        tree.append_child(xml_ns, xml_txt);
+        tree.append_child(body, xml_ns);
+
+        let html_ns = tree.query_selector("noscript").unwrap().unwrap();
+        let marker = tree.query_selector("#marker").unwrap().unwrap();
+
+        let css = "body{margin:0}noscript{display:block!important;height:40px}";
+        let rules = diting_css::parse_stylesheet_for(
+            css,
+            (1280.0, 720.0),
+            diting_css::CssMediaType::Screen,
+        );
+        let styles = crate::compute_styles(&tree, &rules, (1280.0, 720.0));
+        // Computed CSS display still follows author !important (Chrome parity).
+        assert_eq!(
+            styles.get(&html_ns).and_then(|s| s.display),
+            Some(diting_css::Display::Block)
+        );
+        let (boxes, items, _, _, _, _) = crate::layout_dom_with_paint_order_and_images(
+            &tree,
+            &styles,
+            &crate::diting_fonts::font_book(),
+            1280.0,
+            720.0,
+            None,
+            None,
+        );
+        // HTML <noscript> must not generate a layout box or paint text even under author !important.
+        assert!(
+            !boxes.contains_key(&html_ns),
+            "HTML <noscript> must not generate a box, got {:?}",
+            boxes.get(&html_ns)
+        );
+        assert!(
+            !items.iter().any(|it| matches!(
+                it,
+                crate::PaintItem::Text { text, .. } if text.contains("Enable scripting")
+            )),
+            "HTML <noscript> fallback text must not paint: {items:?}"
+        );
+        let marker_box = boxes.get(&marker).expect("marker box");
+        assert!(
+            marker_box.y.abs() < 0.5,
+            "marker must sit at y=0 without being pushed down by <noscript>, got y={}",
+            marker_box.y
+        );
+        // Non-HTML-namespace <noscript> keeps rendering normally.
+        let xml_box = boxes.get(&xml_ns).expect("non-HTML noscript box");
+        assert!(
+            xml_box.height >= 39.5,
+            "non-HTML <noscript> should still lay out with height:40px, got {}",
+            xml_box.height
         );
     }
 }

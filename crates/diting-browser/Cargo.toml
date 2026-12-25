@@ -13,7 +13,7 @@ description = "Pure server-side browser engine with built-in V8. HTTP API for sc
 license = "Apache-2.0"
 readme = "../../README.md"
 repository = "https://github.com/yinnho/diting"
-homepage = "https://browser.aginx.net"
+homepage = "https://diting.aginx.net"
 keywords = ["browser", "http-api", "web-scraping", "headless", "automation"]
 categories = ["web-programming", "network-programming", "command-line-utilities", "development-tools"]
 

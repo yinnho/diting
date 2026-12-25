@@ -94,7 +94,7 @@ diting mcp
 | Image search (direct image URLs) | `BASE/search` | `categories:"images"`, results' `url` is `curl -o`-able |
 | Discover URLs on a site (sitemap + BFS) | `BASE/v1/map` (`BASE/v2/map`) | `url`, `limit`, `search`, `includeSubdomains` |
 | Firecrawl-compatible clients (v1/v2) | `BASE/v1/scrape`, `BASE/v1/search`, `BASE/v1/map` (and `/v2/*`) | `formats` (`markdown`/`citations`/`html`/`links`), `onlyMainContent`, `includeTags`, `excludeTags`, `waitFor`, `actions` |
-| Built-in MCP stdio server (16 tools) | `diting setup <client>` / `diting mcp` | One-command setup for Claude Code, Cursor, OpenCode, Codex, Windsurf, VS Code, Claude Desktop; zero Node.js JSON-RPC 2.0 stdio (`diting_fetch`, `diting_download`, `diting_search`, `diting_map`, sessions, WebMCP, etc.) |
+| Built-in MCP stdio server (16 tools) | `diting setup <client>` / `diting mcp` | One-command setup for Claude Code, Cursor, OpenCode, Codex, Windsurf, VS Code, Claude Desktop; zero Node.js JSON-RPC 2.0 stdio (`diting_fetch` incl. batch `urls` + `concurrency`, `diting_download`, `diting_search`, `diting_map`, sessions, WebMCP, etc.) |
 | Run JS on a page (one-shot) | `BASE/eval` | `url`, `script`(async/Promise supported) |
 | Click one element, done | `BASE/click` | `url`, `selector` |
 | Screenshot as visual input | `BASE/screenshot` | `url`, `full_page`, `wait_secs`, `selector`(crop / element rects) |

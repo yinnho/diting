@@ -194,6 +194,7 @@ fn build_table_rows(
                 .flatten()
                 .is_none()
                 || styles.get(&cid).and_then(|s| s.display) == Some(CssDisplay::None)
+                || crate::composed::is_suppressed_html_noscript(tree, cid)
             {
                 continue;
             }
@@ -798,6 +799,7 @@ pub(crate) fn build_table(
             .unwrap_or(false)
         } else {
             styles.get(&child).and_then(|s| s.display) != Some(CssDisplay::None)
+                && !crate::composed::is_suppressed_html_noscript(tree, child)
         };
         match tag_of(child).as_str() {
             "tr" => {

@@ -115,10 +115,8 @@ fn inline_position_override(dom: &DomTree, nid: NodeId) -> Option<String> {
 fn is_inert_tag(dom: &DomTree, nid: NodeId) -> bool {
     dom.with_node(nid, |n| {
         n.as_element().is_none_or(|e| {
-            matches!(
-                e.local.as_str(),
-                "script" | "style" | "template" | "noscript"
-            )
+            matches!(e.local.as_str(), "script" | "style" | "template")
+                || (e.local.as_str() == "noscript" && &*e.ns == "http://www.w3.org/1999/xhtml")
         })
     })
     .unwrap_or(true)

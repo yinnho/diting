@@ -8,15 +8,22 @@
 //! Transport contract: newline-delimited JSON-RPC 2.0 on stdin/stdout.
 //! All tracing/diagnostics MUST go to stderr (wired in `main.rs`).
 
+use std::sync::Arc;
+
 use axum::{Router, body::Body};
+use futures::future::join_all;
 use http::{Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::Semaphore;
 use tower::ServiceExt;
 
 const SUPPORTED_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
+const MAX_BATCH_FETCH_URLS: usize = 32;
+const DEFAULT_BATCH_FETCH_CONCURRENCY: usize = 4;
+const MAX_BATCH_FETCH_CONCURRENCY: usize = 8;
 
 const SERVER_INSTRUCTIONS: &str = "\
 Diting is a single-binary Rust + V8 web & information engine for AI agents (zero Chromium). \
@@ -274,17 +281,97 @@ fn finish_http(res: Result<(StatusCode, Value), String>) -> ToolOutcome {
     }
 }
 
+async fn dispatch_fetch_batch(app: &Router, args: Value, urls_val: &Value) -> ToolOutcome {
+    let Some(arr) = urls_val.as_array() else {
+        return ToolOutcome::InvalidParams("'urls' must be an array of strings".to_string());
+    };
+    if arr.is_empty() || arr.len() > MAX_BATCH_FETCH_URLS {
+        return ToolOutcome::InvalidParams(format!(
+            "'urls' must contain between 1 and {MAX_BATCH_FETCH_URLS} non-empty strings"
+        ));
+    }
+    let mut urls = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(u) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return ToolOutcome::InvalidParams(format!("'urls[{idx}]' must be a non-empty string"));
+        };
+        urls.push(u.to_string());
+    }
+    let concurrency = args
+        .get("concurrency")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(1, MAX_BATCH_FETCH_CONCURRENCY))
+        .unwrap_or(DEFAULT_BATCH_FETCH_CONCURRENCY);
+    let mut base = args.as_object().cloned().unwrap_or_default();
+    base.remove("url");
+    base.remove("urls");
+    base.remove("concurrency");
+    let base = Arc::new(base);
+    let sem = Arc::new(Semaphore::new(concurrency));
+
+    let futs = urls.into_iter().map(|u| {
+        let sem = Arc::clone(&sem);
+        let base = Arc::clone(&base);
+        async move {
+            let _permit = sem.acquire_owned().await.ok();
+            let mut item = (*base).clone();
+            item.insert("url".to_string(), Value::String(u.clone()));
+            match oneshot_json(app, Method::POST, "/fetch", Some(Value::Object(item))).await {
+                Ok((status, val)) if status.is_success() => json!({
+                    "url": u,
+                    "ok": true,
+                    "status": status.as_u16(),
+                    "data": val,
+                }),
+                Ok((status, val)) => json!({
+                    "url": u,
+                    "ok": false,
+                    "status": status.as_u16(),
+                    "error": val,
+                }),
+                Err(e) => json!({
+                    "url": u,
+                    "ok": false,
+                    "error": e,
+                }),
+            }
+        }
+    });
+    let results = join_all(futs).await;
+    let ok_count = results
+        .iter()
+        .filter(|r| r.get("ok").and_then(Value::as_bool) == Some(true))
+        .count();
+    let payload = json!({
+        "count": results.len(),
+        "ok": ok_count,
+        "failed": results.len() - ok_count,
+        "results": results,
+    });
+    ToolOutcome::Ok(serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string()))
+}
+
 async fn dispatch_tool(app: &Router, name: &str, args: Value) -> ToolOutcome {
     match name {
         "diting_health" => finish_http(oneshot_json(app, Method::GET, "/health", None).await),
         "diting_fetch" => {
-            if args
+            let has_url = args
                 .get("url")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .is_none_or(str::is_empty)
-            {
-                return ToolOutcome::InvalidParams("missing required string 'url'".to_string());
+                .is_some_and(|s| !s.is_empty());
+            if let Some(urls_val) = args.get("urls").filter(|v| !v.is_null()).cloned() {
+                if has_url {
+                    return ToolOutcome::InvalidParams(
+                        "provide either 'url' or 'urls', not both".to_string(),
+                    );
+                }
+                return dispatch_fetch_batch(app, args, &urls_val).await;
+            }
+            if !has_url {
+                return ToolOutcome::InvalidParams(
+                    "missing required string 'url' (or non-empty array 'urls')".to_string(),
+                );
             }
             finish_http(oneshot_json(app, Method::POST, "/fetch", Some(args)).await)
         }
@@ -532,11 +619,17 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "diting_fetch",
-            "description": "Fetch a web page with tiered rendering (fast HTTP or built-in V8 SPA execution, zero Chromium) and return clean Markdown, text, or HTML, with optional JS global extraction and XHR capture.",
+            "description": "Fetch one web page ('url') or a batch of up to 32 pages concurrently ('urls') with tiered rendering (fast HTTP or built-in V8 SPA execution, zero Chromium) and return clean Markdown, text, or HTML, with optional JS global extraction and XHR capture.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "url": { "type": "string", "description": "Target HTTP/HTTPS URL to fetch." },
+                    "url": { "type": "string", "description": "Target HTTP/HTTPS URL to fetch (provide either 'url' or 'urls')." },
+                    "urls": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Batch of up to 32 HTTP/HTTPS URLs to fetch concurrently in input order (mutually exclusive with 'url')."
+                    },
+                    "concurrency": { "type": "integer", "description": "Max concurrent fetches when 'urls' is used (default 4, clamped to 1..=8)." },
                     "format": { "type": "string", "enum": ["markdown", "citations", "text", "html"], "description": "Output format (default: markdown; 'citations' folds inline links into numbered [text][1] references to cut body tokens)." },
                     "selector": { "type": "string", "description": "Optional CSS selector to scope extracted content." },
                     "exclude_selectors": {
@@ -584,8 +677,7 @@ fn tool_definitions() -> Value {
                         "items": { "type": "string" },
                         "description": "Capture background XHR/fetch bodies matching these URL substrings (empty array captures all)."
                     }
-                },
-                "required": ["url"]
+                }
             },
             "annotations": {
                 "title": "Fetch Page",
@@ -1208,6 +1300,131 @@ mod tests {
         if let Some(parent) = saved_path.parent() {
             let _ = std::fs::remove_dir(parent);
         }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_fetch_batch_urls_preserves_order_and_guards() {
+        let _net = crate::server::test_util::net_env_guard();
+        let app = test_router();
+
+        // Missing both url and urls -> -32602
+        let missing = handle_line(
+            &app,
+            r#"{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"diting_fetch","arguments":{}}}"#,
+        )
+        .await
+        .expect("missing reply");
+        assert_eq!(missing["error"]["code"], -32602);
+
+        // Empty urls array -> -32602
+        let empty = handle_line(
+            &app,
+            r#"{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"diting_fetch","arguments":{"urls":[]}}}"#,
+        )
+        .await
+        .expect("empty reply");
+        assert_eq!(empty["error"]["code"], -32602);
+
+        // Both url and urls -> -32602
+        let both = handle_line(
+            &app,
+            r#"{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"diting_fetch","arguments":{"url":"http://127.0.0.1/a","urls":["http://127.0.0.1/b"]}}}"#,
+        )
+        .await
+        .expect("both reply");
+        assert_eq!(both["error"]["code"], -32602);
+
+        // Local HTTP server serving 3 distinct pages
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for _ in 0..3 {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 1024];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/");
+                        let body = format!(
+                            "<!doctype html><html><head><title>Doc {path}</title></head><body>\
+                             <main><article><h1>Page {path}</h1>\
+                             <p>Detailed article content for {path}. Diting fetches multiple URLs \
+                             concurrently in one MCP tool call while preserving input order and \
+                             isolating per-URL failures so agents avoid repetitive round-trips.</p>\
+                             <p>Additional paragraph ensuring plain-HTTP tier-0 extraction has \
+                             plenty of body text to pass the SPA shell heuristic cleanly.</p>\
+                             </article></main></body></html>"
+                        );
+                        let resp = if path == "/missing" {
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found".to_string()
+                        } else {
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        };
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    });
+                }
+            }
+        });
+
+        let u1 = format!("http://127.0.0.1:{port}/one");
+        let u2 = format!("http://127.0.0.1:{port}/missing");
+        let u3 = format!("http://127.0.0.1:{port}/three");
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 33,
+            "method": "tools/call",
+            "params": {
+                "name": "diting_fetch",
+                "arguments": {
+                    "urls": [u1, u2, u3],
+                    "concurrency": 2,
+                    "render_tier": "http"
+                }
+            }
+        });
+        let reply = handle_line(&app, &req.to_string())
+            .await
+            .expect("batch reply");
+        assert_eq!(reply["result"]["isError"], false, "batch failed: {reply}");
+        let parsed: Value = serde_json::from_str(
+            reply["result"]["content"][0]["text"]
+                .as_str()
+                .expect("text"),
+        )
+        .expect("json");
+        assert_eq!(parsed["count"], 3, "parsed: {parsed}");
+        assert_eq!(parsed["ok"], 2, "parsed: {parsed}");
+        assert_eq!(parsed["failed"], 1, "parsed: {parsed}");
+        let items = parsed["results"].as_array().expect("results array");
+        assert_eq!(items.len(), 3);
+        assert!(items[0]["url"].as_str().unwrap().ends_with("/one"));
+        assert_eq!(items[0]["ok"], true);
+        assert!(
+            items[0]["data"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("/one")
+        );
+        assert!(items[1]["url"].as_str().unwrap().ends_with("/missing"));
+        assert_eq!(items[1]["ok"], false);
+        assert!(items[2]["url"].as_str().unwrap().ends_with("/three"));
+        assert_eq!(items[2]["ok"], true);
+        assert!(
+            items[2]["data"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("/three")
+        );
         server.abort();
     }
 }

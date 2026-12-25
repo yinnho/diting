@@ -14,7 +14,7 @@ use diting_css::{
 use diting_dom::tree::{DomTree, NodeId};
 use diting_taffy::prelude::{AlignItems, Display, FlexDirection, JustifyContent};
 
-use crate::composed::render_children;
+use crate::composed::{is_suppressed_html_noscript, render_children};
 use crate::counters::wrap_q_quotes;
 use crate::float_flow;
 use crate::float_zone::build_float_zone;
@@ -190,11 +190,15 @@ fn classify_child(
         })
         .unwrap_or((false, false, false, false));
     let style = styles.get(&child);
-    let display = style.and_then(|s| s.display).or(if is_text {
-        Some(CssDisplay::Inline)
+    let display = if !is_text && is_suppressed_html_noscript(tree, child) {
+        Some(CssDisplay::None)
     } else {
-        Some(CssDisplay::Block)
-    });
+        style.and_then(|s| s.display).or(if is_text {
+            Some(CssDisplay::Inline)
+        } else {
+            Some(CssDisplay::Block)
+        })
+    };
     let inline_level =
         matches!(display, Some(CssDisplay::Inline)) && style.is_none_or(|s| s.float_side.is_none());
     let out_of_flow = style.is_some_and(|s| {
@@ -1015,7 +1019,7 @@ fn build_element_inner(
     // hidden: a blank box beats leaked CSS text. The author-override path
     // (an explicit display present in the map) is untouched.
     let raw_style = styles.get(&id)?;
-    if raw_style.display == Some(CssDisplay::None) {
+    if raw_style.display == Some(CssDisplay::None) || is_suppressed_html_noscript(tree, id) {
         return None;
     }
     let style: std::borrow::Cow<'_, ComputedStyle> = if raw_style.display

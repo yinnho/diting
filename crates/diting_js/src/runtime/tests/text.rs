@@ -67,6 +67,43 @@ fn inner_text_excludes_script_and_style_bodies() {
     assert_eq!(t, serde_json::json!("visible"), "got: {t}");
 }
 
+#[cfg(feature = "screenshot")]
+#[test]
+fn html_noscript_author_display_block_generates_no_box_or_inner_text() {
+    let mut rt = setup_runtime(
+        "<!doctype html><style>body{margin:0}noscript{display:block!important;height:40px}</style>\
+         <body><noscript><b>Enable scripting</b></noscript><div id='marker'></div></body>",
+    );
+    let v = rt
+        .evaluate(
+            "(() => {\
+               const ns = document.querySelector('noscript');\
+               const m = document.querySelector('#marker');\
+               const before = {\
+                 disp: getComputedStyle(ns).display,\
+                 innerText: document.body.innerText,\
+                 nsH: ns.offsetHeight,\
+                 markerTop: m.offsetTop\
+               };\
+               const x = document.createElementNS('http://example.com/ns', 'noscript');\
+               x.textContent = 'xml';\
+               document.body.appendChild(x);\
+               return {\
+                 before,\
+                 xmlInnerText: document.body.innerText,\
+                 xmlH: x.getBoundingClientRect().height\
+               };\
+             })()",
+        )
+        .unwrap();
+    assert_eq!(v["before"]["disp"], "block", "got: {v}");
+    assert_eq!(v["before"]["innerText"], "", "got: {v}");
+    assert_eq!(v["before"]["nsH"], 0, "got: {v}");
+    assert_eq!(v["before"]["markerTop"], 0, "got: {v}");
+    assert_eq!(v["xmlInnerText"], "xml", "got: {v}");
+    assert_eq!(v["xmlH"], 40, "got: {v}");
+}
+
 #[test]
 fn inner_text_skips_display_none_subtree_and_hidden_text() {
     let mut rt = setup_runtime(

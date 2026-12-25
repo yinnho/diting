@@ -42,6 +42,11 @@ pub(crate) fn to_cdp_cookie(c: &CookieInfo) -> Value {
     } else {
         c.same_site.as_str()
     };
+    let (source_scheme, source_port) = if c.secure {
+        ("Secure", 443)
+    } else {
+        ("NonSecure", 80)
+    };
     json!({
         "name": c.name,
         "value": c.value,
@@ -53,6 +58,10 @@ pub(crate) fn to_cdp_cookie(c: &CookieInfo) -> Value {
         "secure": c.secure,
         "session": session,
         "sameSite": same_site,
+        "priority": "Medium",
+        "sameParty": false,
+        "sourceScheme": source_scheme,
+        "sourcePort": source_port,
     })
 }
 
@@ -211,6 +220,38 @@ mod tests {
         assert!(!is_trustworthy_cookie_url(
             &Url::parse("ftp://localhost/").unwrap()
         ));
+    }
+
+    #[test]
+    fn cdp_cookie_includes_chromiumoxide_required_fields() {
+        let secure_cookie = CookieInfo {
+            name: "sid".into(),
+            value: "abc".into(),
+            domain: "example.com".into(),
+            path: "/".into(),
+            secure: true,
+            http_only: true,
+            same_site: String::new(),
+            expires: None,
+            expires_f64: None,
+            host_only: Some(true),
+        };
+        let v = to_cdp_cookie(&secure_cookie);
+        assert_eq!(v["priority"], "Medium");
+        assert_eq!(v["sameParty"], false);
+        assert_eq!(v["sourceScheme"], "Secure");
+        assert_eq!(v["sourcePort"], 443);
+        assert_eq!(v["sameSite"], "Lax");
+
+        let plain_cookie = CookieInfo {
+            secure: false,
+            ..secure_cookie
+        };
+        let v2 = to_cdp_cookie(&plain_cookie);
+        assert_eq!(v2["priority"], "Medium");
+        assert_eq!(v2["sameParty"], false);
+        assert_eq!(v2["sourceScheme"], "NonSecure");
+        assert_eq!(v2["sourcePort"], 80);
     }
 
     #[test]

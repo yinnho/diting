@@ -395,7 +395,11 @@ fn inner_text_collect_rec(
         return;
     }
     let tag = prop_str(scope, node, "localName").unwrap_or_default();
-    if is_skip_tag(&tag) {
+    if is_skip_tag(&tag)
+        && (tag != "noscript"
+            || prop_str(scope, node, "namespaceURI")
+                .is_none_or(|ns| ns.is_empty() || ns == "http://www.w3.org/1999/xhtml"))
+    {
         return;
     }
     if tag == "br" {

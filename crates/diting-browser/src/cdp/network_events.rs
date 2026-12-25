@@ -200,24 +200,9 @@ pub(super) fn associated_cookies_json(hub: &Hub, page: &PageSlot, hop_url: &str)
         .associated_cookies_for(&parsed)
         .into_iter()
         .map(|(c, blocked)| {
-            let expires = c
-                .expires_f64
-                .or_else(|| c.expires.map(|e| e as f64))
-                .unwrap_or(-1.0);
             json!({
                 "blockedReasons": blocked,
-                "cookie": {
-                    "name": c.name,
-                    "value": c.value,
-                    "domain": c.domain,
-                    "path": c.path,
-                    "expires": expires,
-                    "size": c.name.len() + c.value.len(),
-                    "httpOnly": c.http_only,
-                    "secure": c.secure,
-                    "session": c.expires.is_none(),
-                    "sameSite": c.same_site,
-                }
+                "cookie": crate::session::to_cdp_cookie(&c),
             })
         })
         .collect();

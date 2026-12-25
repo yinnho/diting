@@ -163,22 +163,28 @@ fn collect(
         return;
     }
     *visited += 1;
-    let Some((is_text, text, tag, style_attr, hidden_attr)) =
+    let Some((is_text, text, tag, is_html_ns, style_attr, hidden_attr)) =
         dom.with_node(nid, |node| match &node.data {
-            NodeData::Text { contents } => {
-                (true, Some(contents.clone()), String::new(), None, false)
-            }
+            NodeData::Text { contents } => (
+                true,
+                Some(contents.clone()),
+                String::new(),
+                false,
+                None,
+                false,
+            ),
             NodeData::Element { name, attrs, .. } => (
                 false,
                 None,
                 name.local.as_str().to_ascii_lowercase(),
+                &*name.ns == "http://www.w3.org/1999/xhtml",
                 attrs
                     .iter()
                     .find(|a| a.qualified_name_eq("style"))
                     .map(|a| a.value.clone()),
                 attrs.iter().any(|a| a.qualified_name_eq("hidden")),
             ),
-            _ => (false, None, String::new(), None, false),
+            _ => (false, None, String::new(), false, None, false),
         })
     else {
         return;
@@ -261,7 +267,10 @@ fn collect(
         }
         return;
     }
-    if tag.is_empty() || matches!(tag.as_str(), "script" | "style" | "template" | "noscript") {
+    if tag.is_empty()
+        || matches!(tag.as_str(), "script" | "style" | "template")
+        || (tag == "noscript" && is_html_ns)
+    {
         return;
     }
     if tag == "br" {
