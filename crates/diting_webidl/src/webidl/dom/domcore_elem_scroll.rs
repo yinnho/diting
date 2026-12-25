@@ -265,20 +265,21 @@ webidl_cb!(pub(crate) fn cb_el_scroll_pos_get(scope, global, args, mut rv) {
         .and_then(|v| v.number_value(scope))
         .filter(|n| n.is_finite())
         .unwrap_or(0.0);
-    let pos_v = if nid.is_null_or_undefined() {
-        0.0
+    let ni_opt = if nid.is_null_or_undefined() {
+        None
     } else {
-        let is_main_vp = is_vp && !is_iframe_doc_fast(scope, global, t);
         nid.int32_value(scope)
-            .and_then(|ni| {
-                crate::layout_host::with_layout_host(scope, |h| {
-                    let (x, y) = h.scroll_pos(ni, is_main_vp);
-                    if is_x { x } else { y }
-                })
-            })
-            .filter(|n| n.is_finite())
-            .unwrap_or(0.0)
     };
+    let is_main_vp = is_vp && !is_iframe_doc_fast(scope, global, t);
+    let pos_v = ni_opt
+        .and_then(|ni| {
+            crate::layout_host::with_layout_host(scope, |h| {
+                let (x, y) = h.scroll_pos(ni, is_main_vp);
+                if is_x { x } else { y }
+            })
+        })
+        .filter(|n| n.is_finite())
+        .unwrap_or(0.0);
     // Unscrolled element on both positive and negative tracks always yields 0,
     // regardless of display:none, disconnected state, or RTL/writing-mode.
     if neg_v == 0.0 && pos_v == 0.0 {
@@ -290,10 +291,14 @@ webidl_cb!(pub(crate) fn cb_el_scroll_pos_get(scope, global, args, mut rv) {
         return;
     }
     if is_negative_scroll_axis(scope, global, t, is_x) {
-        rv.set_double(neg_v);
+        rv.set_double(cross_frame::clamp_neg_scroll_on_read(
+            scope, global, t, is_vp, is_x, pk, neg_v,
+        ));
         return;
     }
-    rv.set_double(pos_v);
+    rv.set_double(cross_frame::clamp_pos_scroll_on_read(
+        scope, global, t, is_vp, is_x, is_main_vp, ni_opt, pos_v,
+    ));
 });
 
 webidl_cb!(pub(crate) fn cb_el_scroll_pos_set(scope, args) -> Option<()> {

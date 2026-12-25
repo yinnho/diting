@@ -346,14 +346,35 @@ pub(crate) fn clamp_tracked_scrollers_on_frame(
         if !is_vp && super::has_no_layout_box(scope, global, el) {
             continue;
         }
-        let cur_l = get_prop(scope, el, "scrollLeft")
-            .and_then(|v| v.number_value(scope))
-            .filter(|n| n.is_finite())
-            .unwrap_or(0.0);
-        let cur_t = get_prop(scope, el, "scrollTop")
-            .and_then(|v| v.number_value(scope))
-            .filter(|n| n.is_finite())
-            .unwrap_or(0.0);
+        let storage = if is_vp {
+            super::viewport_storage_el(scope, global, el)
+        } else {
+            el
+        };
+        let is_main_vp = is_vp && !is_iframe_doc_fast(scope, global, el);
+        let (raw_pos_l, raw_pos_t) = crate::dom_wrapper::dom_node_nid(scope, storage)
+            .and_then(|ni| {
+                crate::layout_host::with_layout_host(scope, |h| h.scroll_pos(ni, is_main_vp))
+            })
+            .unwrap_or((0.0, 0.0));
+        let cur_l = if super::is_negative_scroll_axis(scope, global, el, true) {
+            let pk = super::neg_scroll_key(scope, true);
+            el.get_private(scope, pk)
+                .and_then(|v| v.number_value(scope))
+                .filter(|n| n.is_finite())
+                .unwrap_or(0.0)
+        } else {
+            raw_pos_l
+        };
+        let cur_t = if super::is_negative_scroll_axis(scope, global, el, false) {
+            let pk = super::neg_scroll_key(scope, false);
+            el.get_private(scope, pk)
+                .and_then(|v| v.number_value(scope))
+                .filter(|n| n.is_finite())
+                .unwrap_or(0.0)
+        } else {
+            raw_pos_t
+        };
         if cur_l == 0.0 && cur_t == 0.0 {
             let _ = set.delete(scope, el.into());
             continue;
@@ -408,4 +429,56 @@ pub(crate) fn clamp_tracked_scrollers_on_frame(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn clamp_pos_scroll_on_read<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    t: Local<'s, v8::Object>,
+    is_vp: bool,
+    is_x: bool,
+    is_main_vp: bool,
+    ni_opt: Option<i32>,
+    pos_v: f64,
+) -> f64 {
+    if pos_v <= 0.0 {
+        return pos_v;
+    }
+    let Some(mx) = super::scroll_max(scope, global, t, is_vp, is_x) else {
+        return pos_v;
+    };
+    let clamped = pos_v.min(mx).max(0.0);
+    if (clamped - pos_v).abs() > 1e-9 {
+        if let Some(ni) = ni_opt {
+            let _ = crate::layout_host::with_layout_host_ref(scope, |h| {
+                h.set_scroll_axis(ni, is_main_vp, !is_x, clamped)
+            });
+        }
+        return clamped;
+    }
+    pos_v
+}
+
+pub(super) fn clamp_neg_scroll_on_read<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    t: Local<'s, v8::Object>,
+    is_vp: bool,
+    is_x: bool,
+    pk: Local<'_, v8::Private>,
+    neg_v: f64,
+) -> f64 {
+    if neg_v >= 0.0 {
+        return neg_v;
+    }
+    let Some(mx) = super::scroll_max(scope, global, t, is_vp, is_x) else {
+        return neg_v;
+    };
+    let clamped = neg_v.max(-mx).min(0.0);
+    if (clamped - neg_v).abs() > 1e-9 {
+        let _ = t.set_private(scope, pk, v8::Number::new(scope, clamped).into());
+        return clamped;
+    }
+    neg_v
 }

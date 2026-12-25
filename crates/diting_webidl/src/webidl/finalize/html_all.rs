@@ -332,6 +332,24 @@ fn all_call_cb(
     });
 }
 
+#[inline]
+fn with_all_holder_realm<R>(
+    scope: &mut v8::PinScope<'_, '_>,
+    holder: Local<'_, v8::Object>,
+    f: impl FnOnce(&mut v8::PinScope<'_, '_>, Local<'_, v8::Object>) -> R,
+) -> R {
+    let cur_ctx = scope.get_current_context();
+    if let Some(owner_ctx) = holder.get_creation_context(scope) {
+        if owner_ctx != cur_ctx {
+            let cscope = &mut v8::ContextScope::new(scope, owner_ctx);
+            let global = owner_ctx.global(cscope);
+            return f(cscope, global);
+        }
+    }
+    let global = cur_ctx.global(scope);
+    f(scope, global)
+}
+
 fn all_idx_getter(
     scope: &mut v8::PinScope<'_, '_>,
     index: u32,
@@ -339,15 +357,17 @@ fn all_idx_getter(
     mut rv: v8::ReturnValue<v8::Value>,
 ) -> v8::Intercepted {
     diting_runtime::op_reg::guard_v8_boundary(v8::Intercepted::kNo, || {
-        let global = scope.get_current_context().global(scope);
-        let Some(doc) = all_doc_of(scope, global, args.holder().into()) else {
-            return v8::Intercepted::kNo;
-        };
-        if let Some(hit) = doc_all_at(scope, global, doc, index) {
-            rv.set(hit);
-            return v8::Intercepted::kYes;
-        }
-        v8::Intercepted::kNo
+        let holder = args.holder();
+        with_all_holder_realm(scope, holder, |rscope, global| {
+            let Some(doc) = all_doc_of(rscope, global, holder.into()) else {
+                return v8::Intercepted::kNo;
+            };
+            if let Some(hit) = doc_all_at(rscope, global, doc, index) {
+                rv.set(hit);
+                return v8::Intercepted::kYes;
+            }
+            v8::Intercepted::kNo
+        })
     })
 }
 
@@ -358,16 +378,18 @@ fn all_idx_query(
     mut rv: v8::ReturnValue<v8::Integer>,
 ) -> v8::Intercepted {
     diting_runtime::op_reg::guard_v8_boundary(v8::Intercepted::kNo, || {
-        let global = scope.get_current_context().global(scope);
-        let Some(doc) = all_doc_of(scope, global, args.holder().into()) else {
-            return v8::Intercepted::kNo;
-        };
-        if index < doc_all_count(scope, global, doc) {
-            // PropertyAttribute::READ_ONLY (writable=false, enumerable=true, configurable=true).
-            rv.set_int32(1);
-            return v8::Intercepted::kYes;
-        }
-        v8::Intercepted::kNo
+        let holder = args.holder();
+        with_all_holder_realm(scope, holder, |rscope, global| {
+            let Some(doc) = all_doc_of(rscope, global, holder.into()) else {
+                return v8::Intercepted::kNo;
+            };
+            if index < doc_all_count(rscope, global, doc) {
+                // PropertyAttribute::READ_ONLY (writable=false, enumerable=true, configurable=true).
+                rv.set_int32(1);
+                return v8::Intercepted::kYes;
+            }
+            v8::Intercepted::kNo
+        })
     })
 }
 
@@ -377,11 +399,13 @@ fn all_idx_enumerator(
     mut rv: v8::ReturnValue<v8::Array>,
 ) {
     diting_runtime::op_reg::guard_v8_boundary((), || {
-        let global = scope.get_current_context().global(scope);
-        let Some(doc) = all_doc_of(scope, global, args.holder().into()) else {
+        let holder = args.holder();
+        let len = with_all_holder_realm(scope, holder, |rscope, global| {
+            all_doc_of(rscope, global, holder.into()).map(|doc| doc_all_count(rscope, global, doc))
+        });
+        let Some(len) = len else {
             return;
         };
-        let len = doc_all_count(scope, global, doc);
         let out = v8::Array::new(scope, len as i32);
         for i in 0..len {
             let iv = v8::Integer::new_from_unsigned(scope, i);
@@ -402,15 +426,17 @@ fn all_named_getter(
         if s.is_empty() {
             return v8::Intercepted::kNo;
         }
-        let global = scope.get_current_context().global(scope);
-        let Some(doc) = all_doc_of(scope, global, args.holder().into()) else {
-            return v8::Intercepted::kNo;
-        };
-        if let Some(hit) = doc_all_named(scope, global, doc, &s) {
-            rv.set(hit);
-            return v8::Intercepted::kYes;
-        }
-        v8::Intercepted::kNo
+        let holder = args.holder();
+        with_all_holder_realm(scope, holder, |rscope, global| {
+            let Some(doc) = all_doc_of(rscope, global, holder.into()) else {
+                return v8::Intercepted::kNo;
+            };
+            if let Some(hit) = doc_all_named(rscope, global, doc, &s) {
+                rv.set(hit);
+                return v8::Intercepted::kYes;
+            }
+            v8::Intercepted::kNo
+        })
     })
 }
 
@@ -425,23 +451,25 @@ fn all_named_query(
         if s.is_empty() {
             return v8::Intercepted::kNo;
         }
-        let global = scope.get_current_context().global(scope);
-        let Some(doc) = all_doc_of(scope, global, args.holder().into()) else {
-            return v8::Intercepted::kNo;
-        };
-        let exists = if let Some(root_nid) = direct_doc_nid(scope, doc) {
-            let raw =
-                with_dom_tree_ref(scope, |d| d.all_named_nids(root_nid, &s)).unwrap_or_default();
-            !filter_nids_by_parser_ceiling(scope, global, raw).is_empty()
-        } else {
-            doc_all_named(scope, global, doc, &s).is_some()
-        };
-        if exists {
-            // LegacyUnenumerableNamedProperties: READ_ONLY (1) | DONT_ENUM (2) = 3.
-            rv.set_int32(3);
-            return v8::Intercepted::kYes;
-        }
-        v8::Intercepted::kNo
+        let holder = args.holder();
+        with_all_holder_realm(scope, holder, |rscope, global| {
+            let Some(doc) = all_doc_of(rscope, global, holder.into()) else {
+                return v8::Intercepted::kNo;
+            };
+            let exists = if let Some(root_nid) = direct_doc_nid(rscope, doc) {
+                let raw = with_dom_tree_ref(rscope, |d| d.all_named_nids(root_nid, &s))
+                    .unwrap_or_default();
+                !filter_nids_by_parser_ceiling(rscope, global, raw).is_empty()
+            } else {
+                doc_all_named(rscope, global, doc, &s).is_some()
+            };
+            if exists {
+                // LegacyUnenumerableNamedProperties: READ_ONLY (1) | DONT_ENUM (2) = 3.
+                rv.set_int32(3);
+                return v8::Intercepted::kYes;
+            }
+            v8::Intercepted::kNo
+        })
     })
 }
 
@@ -451,11 +479,14 @@ fn all_named_enumerator(
     mut rv: v8::ReturnValue<v8::Array>,
 ) {
     diting_runtime::op_reg::guard_v8_boundary((), || {
-        let global = scope.get_current_context().global(scope);
-        let Some(doc) = all_doc_of(scope, global, args.holder().into()) else {
+        let holder = args.holder();
+        let names = with_all_holder_realm(scope, holder, |rscope, global| {
+            all_doc_of(rscope, global, holder.into())
+                .map(|doc| doc_all_supported_names(rscope, global, doc))
+        });
+        let Some(names) = names else {
             return;
         };
-        let names = doc_all_supported_names(scope, global, doc);
         let out = v8::Array::new(scope, names.len() as i32);
         for (i, n) in names.into_iter().enumerate() {
             if let Some(ns) = v8::String::new(scope, &n) {

@@ -595,72 +595,77 @@ impl JsRuntime {
         let call_wd = self.arm_watchdog(Self::eval_watchdog_duration(DEFAULT_AWAIT_BUDGET_MS));
         let exec_res: Result<NativeExecOutcome, String> =
             self.runtime.with_active_scope(|scope| {
-                let global = scope.get_current_context().global(scope);
-                let explicit_this: Option<Local<v8::Value>> = match &resolved_this {
-                    ResolvedThis::Held(key) => {
-                        get_or_create_objects_table(scope).and_then(|t| get_obj_prop(scope, t, key))
-                    }
-                    ResolvedThis::NodeId(nid) => {
-                        v8::tc_scope!(let tc, scope);
-                        let res = get_obj_prop(tc, global, "_cacheLive")
-                            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                            .and_then(|f| {
-                                let n = v8::Number::new(tc, *nid as f64);
-                                f.call(tc, global.into(), &[n.into()])
-                            });
-                        if tc.has_caught() {
-                            tc.reset();
-                            Some(v8::null(tc).into())
-                        } else {
-                            Some(res.unwrap_or_else(|| v8::null(tc).into()))
+                // Match Chromium V8RuntimeAgentImpl::callFunctionOn: CDP/WebDriver
+                // remote function calls (e.g. Playwright UtilityScript.evaluate)
+                // bypass the host page's `unsafe-eval` CSP gate.
+                diting_runtime::vm::with_internal_codegen_allowed(scope, |scope| {
+                    let global = scope.get_current_context().global(scope);
+                    let explicit_this: Option<Local<v8::Value>> = match &resolved_this {
+                        ResolvedThis::Held(key) => {
+                            get_or_create_objects_table(scope).and_then(|t| get_obj_prop(scope, t, key))
                         }
-                    }
-                    ResolvedThis::Global => None,
-                };
-                let run = || match frame_nid {
-                    None => {
-                        let this_val = explicit_this.unwrap_or_else(|| global.into());
-                        let local_args: Vec<Local<v8::Value>> =
-                            arg_globals.iter().map(|g| Local::new(scope, g)).collect();
-                        Ok(call_function_native(
-                            scope,
-                            function_declaration,
-                            this_val,
-                            &local_args,
-                        ))
-                    }
-                    Some(nid) => {
-                        let Some(nid_i) = i32::try_from(nid).ok() else {
-                            return Err(format!(
-                                "frame callFunctionOn: iframe nid={nid} content not ready (detached or cross-origin)"
-                            ));
-                        };
-                        diting_webidl::with_iframe_child_context(scope, nid_i, |cscope| {
-                            let child_global = cscope.get_current_context().global(cscope);
-                            let this_val = explicit_this
-                                .map(|v| Local::new(cscope, v))
-                                .unwrap_or_else(|| child_global.into());
+                        ResolvedThis::NodeId(nid) => {
+                            v8::tc_scope!(let tc, scope);
+                            let res = get_obj_prop(tc, global, "_cacheLive")
+                                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                                .and_then(|f| {
+                                    let n = v8::Number::new(tc, *nid as f64);
+                                    f.call(tc, global.into(), &[n.into()])
+                                });
+                            if tc.has_caught() {
+                                tc.reset();
+                                Some(v8::null(tc).into())
+                            } else {
+                                Some(res.unwrap_or_else(|| v8::null(tc).into()))
+                            }
+                        }
+                        ResolvedThis::Global => None,
+                    };
+                    let run = || match frame_nid {
+                        None => {
+                            let this_val = explicit_this.unwrap_or_else(|| global.into());
                             let local_args: Vec<Local<v8::Value>> =
-                                arg_globals.iter().map(|g| Local::new(cscope, g)).collect();
-                            call_function_native(
-                                cscope,
+                                arg_globals.iter().map(|g| Local::new(scope, g)).collect();
+                            Ok(call_function_native(
+                                scope,
                                 function_declaration,
                                 this_val,
                                 &local_args,
-                            )
-                        })
-                        .ok_or_else(|| {
-                            format!(
-                                "frame callFunctionOn: iframe nid={nid} content not ready (detached or cross-origin)"
-                            )
-                        })
+                            ))
+                        }
+                        Some(nid) => {
+                            let Some(nid_i) = i32::try_from(nid).ok() else {
+                                return Err(format!(
+                                    "frame callFunctionOn: iframe nid={nid} content not ready (detached or cross-origin)"
+                                ));
+                            };
+                            diting_webidl::with_iframe_child_context(scope, nid_i, |cscope| {
+                                let child_global = cscope.get_current_context().global(cscope);
+                                let this_val = explicit_this
+                                    .map(|v| Local::new(cscope, v))
+                                    .unwrap_or_else(|| child_global.into());
+                                let local_args: Vec<Local<v8::Value>> =
+                                    arg_globals.iter().map(|g| Local::new(cscope, g)).collect();
+                                call_function_native(
+                                    cscope,
+                                    function_declaration,
+                                    this_val,
+                                    &local_args,
+                                )
+                            })
+                            .ok_or_else(|| {
+                                format!(
+                                    "frame callFunctionOn: iframe nid={nid} content not ready (detached or cross-origin)"
+                                )
+                            })
+                        }
+                    };
+                    if privileged {
+                        diting_runtime::vm::with_cdp_bridge_privileged(run)
+                    } else {
+                        diting_runtime::vm::without_cdp_bridge_privileged(run)
                     }
-                };
-                if privileged {
-                    diting_runtime::vm::with_cdp_bridge_privileged(run)
-                } else {
-                    diting_runtime::vm::without_cdp_bridge_privileged(run)
-                }
+                })
             });
         let call_fired = self.disarm_watchdog(call_wd);
         let exec = exec_res?;

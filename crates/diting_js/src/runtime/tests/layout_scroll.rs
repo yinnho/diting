@@ -765,4 +765,27 @@ async fn track_b1_scroll_overflow_coalescing_clamping_and_fixed_cb() {
         serde_json::json!(20),
         "rAF layout clamping must fire scrollend at clamped offset: {clamped}"
     );
+
+    // Synchronous read clamping when content shrinks without waiting for rAF
+    // (matches Chromium layout-on-scrollTop-read so infinite-scroll handlers
+    // comparing `scrollTop` vs `scrollHeight - clientHeight` stay in sync).
+    let sync_clamped = rt
+        .evaluate(
+            r#"(() => {
+                const box = document.getElementById('clamp-box');
+                const ch = document.getElementById('clamp-child');
+                ch.style.height = '400px';
+                box.scrollTop = 300;
+                const before = box.scrollTop;
+                ch.style.height = '180px';
+                const after = box.scrollTop;
+                return [before, after, box.scrollHeight - box.clientHeight];
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        sync_clamped,
+        serde_json::json!([300, 80, 80]),
+        "reading scrollTop after height shrink must re-clamp immediately: {sync_clamped}"
+    );
 }

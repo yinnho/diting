@@ -1677,7 +1677,10 @@ async fn every_routed_command_is_met_at_its_end() {
 async fn the_version_has_chromes_keys_and_names_this_engine() {
     let (mut client, addr) = connect(axum::Router::new()).await;
     let version = http_get(addr, "/json/version/").await;
-    let product = format!("diting/{}", env!("CARGO_PKG_VERSION"));
+    let product = format!(
+        "HeadlessChrome/{}",
+        diting::chrome_target::CHROME_FULL_VERSION
+    );
     assert_eq!(version["Browser"], product.as_str());
     assert_eq!(version["Protocol-Version"], "1.3");
     assert_eq!(version["V8-Version"], "diting");

@@ -353,6 +353,11 @@ pub(super) fn maybe_wrap_element<'s>(
 ) -> Local<'s, v8::Value> {
     if is_non_fn_obj(val) {
         if let Some(obj) = as_obj(val) {
+            if idx_obj(scope, ms, MS_REAL_DOC).is_some_and(|rd| rd.strict_equals(obj.into())) {
+                if let Some(doc_proxy) = w.get_index(scope, W_DOC).filter(|v| !v.is_null()) {
+                    return doc_proxy;
+                }
+            }
             if proto_chain_matches(scope, global, obj, "Element") {
                 return wrap_element(scope, ms, w, val);
             }
@@ -538,6 +543,7 @@ fn wrap_element<'s>(
     );
 
     let handler = v8::Object::new(scope);
+    super::super::dispatch::mark_membrane_proxy_handler(scope, handler, real_el);
     if let Some(f) = make_native_fn(scope, cb_el_proxy_get, "get", 3, Some(el_ctx.into())) {
         set_prop(scope, handler, "get", f.into());
     }

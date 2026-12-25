@@ -161,10 +161,29 @@ pub(crate) fn mark_platform_proxy_handler(
     }
 }
 
+/// Mark a CDP isolated-world membrane Proxy handler whose JS target is an
+/// isolated expando bag rather than the underlying native WebIDL object.
+/// [`unwrap_platform_proxy`] resolves this handler directly to `backing`
+/// without exposing `backing` to JS or invoking any Proxy traps.
+#[inline]
+pub(crate) fn mark_membrane_proxy_handler(
+    scope: &mut v8::PinScope<'_, '_>,
+    handler: Local<'_, v8::Object>,
+    backing: Local<'_, v8::Object>,
+) {
+    if !handler.is_proxy() {
+        let key = platform_proxy_priv_key(scope);
+        let _ = handler.set_private(scope, key, backing.into());
+    }
+}
+
 /// Resolve a JS object to its native WebIDL backing object:
 /// - Ordinary (non-Proxy) objects return `Some(obj)`.
 /// - Diting-owned platform Proxies unwrap to their underlying target without
 ///   invoking JS traps.
+/// - Diting-owned isolated-world membrane Proxies unwrap to their private
+///   backing object (and continue unwrapping if that backing object is itself
+///   a platform Proxy such as `<form>` or `<select>`).
 /// - Author `new Proxy(...)` and revoked Proxies return `None` without
 ///   invoking any `getPrototypeOf` / `get` traps.
 #[inline]
@@ -175,7 +194,7 @@ pub fn unwrap_platform_proxy<'s>(
     let mut obj = Local::new(scope, obj);
     let mut hops = 0u8;
     while obj.is_proxy() {
-        if hops >= 2 {
+        if hops >= 3 {
             return None;
         }
         hops += 1;
@@ -188,10 +207,12 @@ pub fn unwrap_platform_proxy<'s>(
             return None;
         }
         let key = platform_proxy_priv_key(scope);
-        if handler.has_private(scope, key) != Some(true) {
-            return None;
+        let priv_val = handler.get_private(scope, key)?;
+        if priv_val.is_boolean() && priv_val.boolean_value(scope) {
+            obj = as_obj(proxy.get_target(scope))?;
+        } else {
+            obj = as_obj(priv_val)?;
         }
-        obj = as_obj(proxy.get_target(scope))?;
     }
     Some(obj)
 }

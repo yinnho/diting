@@ -95,6 +95,7 @@ webidl_cb!(fn cb_child_named_has(scope, args, mut rv) -> Option<()> {
 const PRIV_IFRAME_CTX_ID: &[u8] = b"diting#iframeCtxId";
 const PRIV_IFRAME_CHILD_WIN: &[u8] = b"diting#iframeChildWin";
 const PRIV_IFRAME_CHILD_TOP_GLOBAL: &[u8] = b"diting#iframeChildTopGlobal";
+const PRIV_CDP_ISO_WORLD: &[u8] = b"diting#cdpIsoWorld";
 const PRIV_IFRAME_IS_XO_OR_SB: &[u8] = b"diting#iframeIsXoOrSb";
 const PRIV_PROXY_REALM_MAP: &[u8] = b"diting#g:proxyRealmMap";
 pub(crate) const PRIV_ORIG_CHILD_EVAL: &[u8] = b"diting#origChildEval";
@@ -391,6 +392,14 @@ pub(crate) fn win_for_child_global<'s>(
     obj: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
     priv_get_obj(scope, obj, PRIV_IFRAME_CHILD_WIN)
+}
+
+/// True when `obj` is the global proxy of a CDP isolated world `v8::Context`.
+pub(crate) fn is_isolated_world_global(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+) -> bool {
+    priv_get(scope, obj, PRIV_CDP_ISO_WORLD).is_some_and(|v| v.boolean_value(scope))
 }
 
 /// Look up the top-level main `Vm` global object associated with a child
@@ -1213,6 +1222,8 @@ fn ensure_isolated_world_context<'s>(
         let cscope = &mut v8::ContextScope::new(hs, iso_ctx_l);
         let iso_proxy = iso_ctx_l.global(cscope);
         let _ = iso_proxy.set_prototype(cscope, proto_proxy.into());
+        let iso_flag = v8::Boolean::new(cscope, true);
+        priv_set(cscope, iso_proxy, PRIV_CDP_ISO_WORLD, iso_flag.into());
         for alias in ["window", "self"] {
             let k = v8_str(cscope, alias);
             let _ = iso_proxy.define_own_property(

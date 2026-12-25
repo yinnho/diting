@@ -446,6 +446,28 @@ fn nl_native_alloc_cb(
 ) {
 }
 
+/// Run a live `NodeList` property interceptor in `holder`'s creation context.
+/// V8 invokes C++ `IndexedPropertyHandler` callbacks in the *caller*'s context
+/// (for example a CDP isolated world whose global lacks DOM wrapper tables),
+/// so cross-world reads must switch to `holder`'s owning realm.
+#[inline]
+fn with_nl_holder_realm<R>(
+    scope: &mut v8::PinScope<'_, '_>,
+    holder: Local<'_, v8::Object>,
+    f: impl FnOnce(&mut v8::PinScope<'_, '_>, Local<'_, v8::Object>) -> R,
+) -> R {
+    let cur_ctx = scope.get_current_context();
+    if let Some(owner_ctx) = holder.get_creation_context(scope) {
+        if owner_ctx != cur_ctx {
+            let cscope = &mut v8::ContextScope::new(scope, owner_ctx);
+            let global = owner_ctx.global(cscope);
+            return f(cscope, global);
+        }
+    }
+    let global = cur_ctx.global(scope);
+    f(scope, global)
+}
+
 fn nl_idx_getter(
     scope: &mut v8::PinScope<'_, '_>,
     index: u32,
@@ -457,15 +479,16 @@ fn nl_idx_getter(
         let Some((owner, kind)) = native_nl_parts(scope, holder) else {
             return v8::Intercepted::kNo;
         };
-        let global = scope.get_current_context().global(scope);
-        let arr = native_nl_array(scope, global, holder, owner, kind);
-        if index < arr.length() {
-            if let Some(v) = arr.get_index(scope, index) {
-                rv.set(v);
-                return v8::Intercepted::kYes;
+        with_nl_holder_realm(scope, holder, |rscope, global| {
+            let arr = native_nl_array(rscope, global, holder, owner, kind);
+            if index < arr.length() {
+                if let Some(v) = arr.get_index(rscope, index) {
+                    rv.set(v);
+                    return v8::Intercepted::kYes;
+                }
             }
-        }
-        v8::Intercepted::kNo
+            v8::Intercepted::kNo
+        })
     })
 }
 
@@ -481,8 +504,9 @@ fn native_nl_len(
             return n;
         }
     }
-    let global = scope.get_current_context().global(scope);
-    native_nl_array(scope, global, holder, owner, kind).length()
+    with_nl_holder_realm(scope, holder, |rscope, global| {
+        native_nl_array(rscope, global, holder, owner, kind).length()
+    })
 }
 
 fn nl_idx_query(
@@ -516,15 +540,16 @@ fn nl_idx_descriptor(
         let Some((owner, kind)) = native_nl_parts(scope, holder) else {
             return v8::Intercepted::kNo;
         };
-        let global = scope.get_current_context().global(scope);
-        let arr = native_nl_array(scope, global, holder, owner, kind);
-        if index < arr.length() {
-            if let Some(val) = arr.get_index(scope, index) {
-                rv.set(make_readonly_prop_desc(scope, val).into());
-                return v8::Intercepted::kYes;
+        with_nl_holder_realm(scope, holder, |rscope, global| {
+            let arr = native_nl_array(rscope, global, holder, owner, kind);
+            if index < arr.length() {
+                if let Some(val) = arr.get_index(rscope, index) {
+                    rv.set(make_readonly_prop_desc(rscope, val).into());
+                    return v8::Intercepted::kYes;
+                }
             }
-        }
-        v8::Intercepted::kNo
+            v8::Intercepted::kNo
+        })
     })
 }
 

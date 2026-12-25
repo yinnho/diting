@@ -513,7 +513,7 @@ async fn a_browser_session_speaks_for_the_browser() {
     assert!(frame["result"]["product"]
         .as_str()
         .unwrap()
-        .starts_with("diting/"));
+        .starts_with("HeadlessChrome/"));
     assert_eq!(
         client
             .ask(

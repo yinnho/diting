@@ -117,6 +117,7 @@ pub(super) fn record_object_tracking(
     session: &str,
     group: Option<&str>,
     child_frame: Option<&str>,
+    world_id: Option<i64>,
     oid: &str,
 ) {
     if let Some(group) = group {
@@ -136,5 +137,13 @@ pub(super) fn record_object_tracking(
             }
         }
         page.object_frames.insert(oid.to_string(), fid.to_string());
+    }
+    if let Some(wid) = world_id {
+        if page.object_worlds.len() >= MAX_OBJECT_FRAMES && !page.object_worlds.contains_key(oid) {
+            if let Some(victim) = page.object_worlds.keys().next().cloned() {
+                page.object_worlds.remove(&victim);
+            }
+        }
+        page.object_worlds.insert(oid.to_string(), wid);
     }
 }

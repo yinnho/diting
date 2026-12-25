@@ -516,12 +516,7 @@ pub(super) async fn handle(
                 }
                 let iso_target = if let Ok(page) = page_of_mut(&mut guard, session) {
                     let iso = ctx_id.and_then(|cid| {
-                        page.worlds.iter().find(|w| {
-                            w.id == cid
-                                && w.name.as_deref().is_some_and(|n| {
-                                    !n.starts_with("__playwright") && !n.starts_with("__puppeteer")
-                                })
-                        })
+                        page.worlds.iter().find(|w| w.id == cid && w.name.is_some())
                     });
                     if let Some(w) = iso {
                         let res = (w.id, w.frame_id.clone());

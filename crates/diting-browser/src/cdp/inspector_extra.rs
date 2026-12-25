@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 
 use super::params::{optional_boolean, optional_string, string};
 use super::{
-    ack, loader_of, new_id, ok, page_of, session_msg, to_sessions, Failure, Out, SharedHub,
+    ack, deliver, loader_of, new_id, ok, page_of, session_msg, to_sessions, Failure, Out, SharedHub,
 };
 use crate::session::{send_command, SessionCommand};
 
@@ -709,4 +709,72 @@ pub(super) async fn set_page_visibility(engine: &str, visible: bool) {
         reply,
     })
     .await;
+}
+
+/// `Page.bringToFront`: activate the session's page target and mark its
+/// `document.visibilityState` as `"visible"` (demoting any previously active
+/// target to `"hidden"`).
+pub(super) async fn bring_to_front(
+    hub: SharedHub,
+    id: &Value,
+    session: &str,
+) -> Result<Out, Failure> {
+    let mut out = Out::default();
+    let (prev_engine, next_engine) = {
+        let mut guard = hub.lock().await;
+        let client = guard
+            .sessions
+            .get(session)
+            .map(|s| s.client)
+            .ok_or(Failure::UnknownSession)?;
+        let target = page_of(&guard, session)?.target_id.clone();
+        let prev_id = guard.active_target.replace(target.clone());
+        guard.activation_order.retain(|tid| tid != &target);
+        guard.activation_order.push(target.clone());
+        let prev_eng = prev_id.as_deref().filter(|p| *p != target).and_then(|p| {
+            let sc: Vec<(u64, Option<String>)> = guard
+                .sessions
+                .values()
+                .filter(|s| s.on(p) && s.screencast_on)
+                .map(|s| (s.client, guard.level(Some(s.id.as_str()))))
+                .collect();
+            for to in sc {
+                deliver(
+                    &guard,
+                    &mut out,
+                    client,
+                    to,
+                    "Page.screencastVisibilityChanged",
+                    json!({ "visible": false }),
+                );
+            }
+            guard.pages.get(p).map(|pg| pg.engine_session.clone())
+        });
+        let sc: Vec<(u64, Option<String>)> = guard
+            .sessions
+            .values()
+            .filter(|s| s.on(&target) && s.screencast_on)
+            .map(|s| (s.client, guard.level(Some(s.id.as_str()))))
+            .collect();
+        for to in sc {
+            deliver(
+                &guard,
+                &mut out,
+                client,
+                to,
+                "Page.screencastVisibilityChanged",
+                json!({ "visible": true }),
+            );
+        }
+        let next_eng = guard.pages.get(&target).map(|pg| pg.engine_session.clone());
+        (prev_eng, next_eng)
+    };
+    if let Some(eng) = prev_engine {
+        set_page_visibility(&eng, false).await;
+    }
+    if let Some(eng) = next_engine {
+        set_page_visibility(&eng, true).await;
+    }
+    out.frames.push(ok(id, Some(session), json!({})));
+    Ok(out)
 }

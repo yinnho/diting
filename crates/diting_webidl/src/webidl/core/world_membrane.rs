@@ -959,9 +959,11 @@ fn create_world_history<'s>(
     if let Some(existing) = w.get_index(scope, W_HIST).filter(|v| !v.is_null()) {
         return Some(existing);
     }
+    let real_hist = idx_obj(scope, ms, MS_REAL_HIST)?;
     let target = obj_with_global_proto(scope, global, "History");
     let ctx = v8::Array::new_with_elements(scope, &[ms.into(), w.into()]);
     let handler = v8::Object::new(scope);
+    super::dispatch::mark_membrane_proxy_handler(scope, handler, real_hist);
     if let Some(f) = make_native_fn(scope, cb_hist_proxy_get, "get", 2, Some(ctx.into())) {
         set_prop(scope, handler, "get", f.into());
     }
@@ -969,6 +971,7 @@ fn create_world_history<'s>(
         set_prop(scope, handler, "set", f.into());
     }
     let proxy = v8::Proxy::new(scope, target, handler)?;
+    record_wrapper(scope, ms, w, real_hist, proxy.into());
     w.set_index(scope, W_HIST, proxy.into());
     Some(proxy.into())
 }
@@ -1005,15 +1008,19 @@ webidl_cb!(fn cb_doc_proxy_get(scope, global, args, mut rv) -> Option<()> {
         return None;
     }
     let v = real_doc.get(scope, p)?;
-    if let Some(method_fn) = as_fn(v) {
-        let mctx = v8::Array::new_with_elements(
-            scope,
-            &[ms.into(), w.into(), real_doc.into(), method_fn.into()],
-        );
-        if let Some(f) = make_native_fn(scope, cb_doc_method_call, "", 0, Some(mctx.into())) {
-            rv.set(f.into());
+    // Skip undetectable callable host objects like `document.all` (`typeof === "undefined"`).
+    let fn_ty = super::v8_util::istr(scope, b"function");
+    if v.type_of(scope).strict_equals(fn_ty.into()) {
+        if let Some(method_fn) = as_fn(v) {
+            let mctx = v8::Array::new_with_elements(
+                scope,
+                &[ms.into(), w.into(), real_doc.into(), method_fn.into()],
+            );
+            if let Some(f) = make_native_fn(scope, cb_doc_method_call, "", 0, Some(mctx.into())) {
+                rv.set(f.into());
+            }
+            return None;
         }
-        return None;
     }
     rv.set(ops::maybe_wrap_element(scope, global, ms, w, v));
 });
@@ -1042,6 +1049,7 @@ fn create_world_document<'s>(
     let target = obj_with_proto(scope, proto);
     let ctx = v8::Array::new_with_elements(scope, &[ms.into(), w.into()]);
     let handler = v8::Object::new(scope);
+    super::dispatch::mark_membrane_proxy_handler(scope, handler, real_doc);
     if let Some(f) = make_native_fn(scope, cb_doc_proxy_get, "get", 2, Some(ctx.into())) {
         set_prop(scope, handler, "get", f.into());
     }
@@ -1049,6 +1057,7 @@ fn create_world_document<'s>(
         set_prop(scope, handler, "set", f.into());
     }
     let proxy = v8::Proxy::new(scope, target, handler)?;
+    record_wrapper(scope, ms, w, real_doc, proxy.into());
     w.set_index(scope, W_DOC, proxy.into());
     Some(proxy.into())
 }

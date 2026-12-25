@@ -1395,3 +1395,41 @@ pub fn install_csp_report(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8
     extra::install_csp_extra_wrappers(scope, global);
     extra::sync_reporting_frame_globals(scope, global);
 }
+
+/// True when the active JS execution originated from a cross-origin or
+/// opaque-sandboxed child iframe — either synchronously (`xo_child_depth`),
+/// inside a child microtask (`entered_or_microtask_context`), under a child
+/// incumbent window, or with any XO child script frame on the JS call stack.
+pub(super) fn is_caller_in_xo_child(
+    scope: &mut v8::PinScope<'_, '_>,
+    cur_global: Local<'_, v8::Object>,
+) -> bool {
+    if crate::realm_state::is_in_xo_child(scope) {
+        return true;
+    }
+    let entered_global = scope.get_entered_or_microtask_context().global(scope);
+    if crate::webidl::iframe::iframe_context::is_global_xo_or_sb(scope, entered_global) {
+        return true;
+    }
+    if let Some(inc) = crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, cur_global)
+    {
+        if crate::webidl::iframe::iframe_context::is_win_xo_or_sb(scope, inc) {
+            return true;
+        }
+    }
+    if crate::realm_state::has_xo_child_script_ids(scope) {
+        if let Some(trace) = v8::StackTrace::current_stack_trace(scope, 32) {
+            let count = trace.get_frame_count().min(32);
+            for i in 0..count {
+                if let Some(frame) = trace.get_frame(scope, i) {
+                    if let Ok(sid) = i32::try_from(frame.get_script_id()) {
+                        if crate::realm_state::is_xo_child_script_id(scope, sid) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}

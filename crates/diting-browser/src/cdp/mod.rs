@@ -152,7 +152,10 @@ fn routes_inner(seed_initial: bool) -> Router {
 }
 
 fn product() -> String {
-    format!("diting/{}", env!("CARGO_PKG_VERSION"))
+    format!(
+        "HeadlessChrome/{}",
+        diting::chrome_target::CHROME_FULL_VERSION
+    )
 }
 
 fn cdp_user_agent() -> String {
@@ -643,6 +646,7 @@ async fn page_method(
             Ok(Out::from_frames(vec![ok(id, on, body)]))
         }
         "Page.handleJavaScriptDialog" => dialog::handle_dialog(hub, id, session, params).await,
+        "Page.bringToFront" => inspector_extra::bring_to_front(hub, id, session).await,
         "Runtime.runIfWaitingForDebugger" => target::run_if_waiting(hub, id, session).await,
         "Network.enable" | "Network.disable" | "Network.setCacheDisabled" => {
             emulation_extra::handle_network_session_op(hub, id, session, method, params).await
@@ -791,7 +795,6 @@ const STATELESS: &[&str] = &[
     "Inspector.enable",
     "Inspector.disable",
     "Performance.disable",
-    "Page.bringToFront",
     "CSS.disable",
     "Runtime.terminateExecution",
 ];
@@ -997,7 +1000,8 @@ async fn forward(
             .and_then(Value::as_str)
         {
             let group = params.get("objectGroup").and_then(Value::as_str);
-            if group.is_some() || child_frame.is_some() {
+            let iso_wid = isolated_world.as_ref().map(|(wid, _)| *wid);
+            if group.is_some() || child_frame.is_some() || iso_wid.is_some() {
                 let mut hub = hub.lock().await;
                 if let Ok(page) = page_of_mut(&mut hub, session) {
                     objects::record_object_tracking(
@@ -1005,6 +1009,7 @@ async fn forward(
                         session,
                         group,
                         child_frame.as_deref(),
+                        iso_wid,
                         oid,
                     );
                 }
@@ -1084,7 +1089,8 @@ async fn forward(
             .and_then(Value::as_str)
         {
             let group = params.get("objectGroup").and_then(Value::as_str);
-            if group.is_some() || child_frame.is_some() {
+            let iso_wid = isolated_world.as_ref().map(|(wid, _)| *wid);
+            if group.is_some() || child_frame.is_some() || iso_wid.is_some() {
                 let mut hub = hub.lock().await;
                 if let Ok(page) = page_of_mut(&mut hub, session) {
                     objects::record_object_tracking(
@@ -1092,6 +1098,7 @@ async fn forward(
                         session,
                         group,
                         child_frame.as_deref(),
+                        iso_wid,
                         oid,
                     );
                 }
@@ -1120,6 +1127,7 @@ async fn forward(
         let mut hub = hub.lock().await;
         if let Ok(page) = page_of_mut(&mut hub, session) {
             page.object_frames.remove(&released_id);
+            page.object_worlds.remove(&released_id);
         }
         return Ok(json!({}));
     }

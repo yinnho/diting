@@ -1298,6 +1298,9 @@ pub(crate) fn evaluate_codegen_from_strings<'s>(
         modified_source: None,
     };
     let cur_global = scope.get_current_context().global(scope);
+    if crate::webidl::iframe::iframe_context::is_isolated_world_global(scope, cur_global) {
+        return allow_as_is();
+    }
     let global = if let Some(child_win) =
         crate::webidl::iframe::iframe_context::win_for_child_global(scope, cur_global)
     {
@@ -1318,7 +1321,7 @@ pub(crate) fn evaluate_codegen_from_strings<'s>(
         }
         top_global
     } else {
-        if is_caller_in_xo_child(scope, cur_global) {
+        if super::csp_report::is_caller_in_xo_child(scope, cur_global) {
             // Cross-origin / opaque-sandboxed child iframe reached a parent-realm
             // `Function`/`eval` constructor (synchronously or via microtask/timer/
             // event callback): deny codegen inside the parent realm.
@@ -1414,6 +1417,9 @@ pub(crate) fn evaluate_wasm_codegen(
     source: Local<'_, v8::String>,
 ) -> bool {
     let cur_global = scope.get_current_context().global(scope);
+    if crate::webidl::iframe::iframe_context::is_isolated_world_global(scope, cur_global) {
+        return true;
+    }
     let global =
         crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, cur_global)
             .unwrap_or(cur_global);
@@ -1447,7 +1453,7 @@ pub(crate) fn evaluate_wasm_codegen(
             }
             return true;
         }
-    } else if is_caller_in_xo_child(scope, cur_global) {
+    } else if super::csp_report::is_caller_in_xo_child(scope, cur_global) {
         return false;
     }
     if let Some(sw_meta) = find_active_shared_worker_meta(scope, global) {
@@ -1459,42 +1465,4 @@ pub(crate) fn evaluate_wasm_codegen(
     }
     let sample = source.to_rust_string_lossy(scope);
     super::csp_report::check_eval_csp(scope, global, true, false, &sample)
-}
-
-/// True when the active JS execution originated from a cross-origin or
-/// opaque-sandboxed child iframe — either synchronously (`xo_child_depth`),
-/// inside a child microtask (`entered_or_microtask_context`), under a child
-/// incumbent window, or with any XO child script frame on the JS call stack.
-fn is_caller_in_xo_child(
-    scope: &mut v8::PinScope<'_, '_>,
-    cur_global: Local<'_, v8::Object>,
-) -> bool {
-    if crate::realm_state::is_in_xo_child(scope) {
-        return true;
-    }
-    let entered_global = scope.get_entered_or_microtask_context().global(scope);
-    if crate::webidl::iframe::iframe_context::is_global_xo_or_sb(scope, entered_global) {
-        return true;
-    }
-    if let Some(inc) = crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, cur_global)
-    {
-        if crate::webidl::iframe::iframe_context::is_win_xo_or_sb(scope, inc) {
-            return true;
-        }
-    }
-    if crate::realm_state::has_xo_child_script_ids(scope) {
-        if let Some(trace) = v8::StackTrace::current_stack_trace(scope, 32) {
-            let count = trace.get_frame_count().min(32);
-            for i in 0..count {
-                if let Some(frame) = trace.get_frame(scope, i) {
-                    if let Ok(sid) = i32::try_from(frame.get_script_id()) {
-                        if crate::realm_state::is_xo_child_script_id(scope, sid) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    false
 }

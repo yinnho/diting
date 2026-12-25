@@ -414,6 +414,7 @@ pub(super) struct PageSlot {
     pub(super) history_meta: super::history_meta::HistoryMeta,
     pub(super) object_groups: HashMap<String, Vec<String>>,
     pub(super) object_frames: HashMap<String, String>,
+    pub(super) object_worlds: HashMap<String, i64>,
     pub(super) dom_front_pushed: bool,
     pub(super) io_streams: fetch::StreamMap,
     pub(super) ignore_input_events: bool,

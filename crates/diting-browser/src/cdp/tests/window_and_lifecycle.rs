@@ -968,3 +968,215 @@ async fn disconnect_disposes_owned_browser_contexts_past_64_limit() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
+
+/// Regression: `Page.bringToFront` must activate the target and restore
+/// `document.visibilityState === "visible"` after another target became active.
+#[tokio::test]
+async fn page_bring_to_front_updates_visibility_state() {
+    let (mut client, _addr) = connect(axum::Router::new()).await;
+    let t1 = client
+        .run("Target.createTarget", json!({ "url": "about:blank" }), None)
+        .await["targetId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let s1 = client
+        .run(
+            "Target.attachToTarget",
+            json!({ "targetId": t1, "flatten": true }),
+            None,
+        )
+        .await["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let t2 = client
+        .run("Target.createTarget", json!({ "url": "about:blank" }), None)
+        .await["targetId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let s2 = client
+        .run(
+            "Target.attachToTarget",
+            json!({ "targetId": t2, "flatten": true }),
+            None,
+        )
+        .await["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Creating t2 made t1 hidden.
+    let v1_before = client
+        .run(
+            "Runtime.evaluate",
+            json!({ "expression": "document.visibilityState", "returnByValue": true }),
+            Some(&s1),
+        )
+        .await["result"]["value"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(v1_before, "hidden");
+
+    // Page.bringToFront on s1 restores s1 to visible and demotes s2 to hidden.
+    client.run("Page.bringToFront", json!({}), Some(&s1)).await;
+    let v1_after = client
+        .run(
+            "Runtime.evaluate",
+            json!({ "expression": "document.visibilityState", "returnByValue": true }),
+            Some(&s1),
+        )
+        .await["result"]["value"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let v2_after = client
+        .run(
+            "Runtime.evaluate",
+            json!({ "expression": "document.visibilityState", "returnByValue": true }),
+            Some(&s2),
+        )
+        .await["result"]["value"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(v1_after, "visible");
+    assert_eq!(v2_after, "hidden");
+}
+
+/// Regression: CDP isolated worlds (Playwright `UtilityScript`) must be exempt
+/// from host-page `Content-Security-Policy: script-src 'self'` eval blocks,
+/// while the page's main world still enforces CSP eval disallowance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn isolated_world_exempt_from_host_page_csp_eval_block() {
+    use axum::response::IntoResponse;
+    let _net = crate::server::test_util::net_env_guard();
+    let app = axum::Router::new()
+        .route(
+            "/strict-csp",
+            axum::routing::get(|| async {
+                (
+                    [(
+                        axum::http::header::CONTENT_SECURITY_POLICY,
+                        "default-src 'self'; script-src 'self'",
+                    )],
+                    axum::response::Html(
+                        "<!doctype html><html><body><h1 id='h'>CSP-OK</h1><script src='/probe.js'></script></body></html>",
+                    ),
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/probe.js",
+            axum::routing::get(|| async {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "application/javascript")],
+                    "window.__mainEvalErr = (() => { try { return eval('1+1'); } catch (e) { return e.name; } })();",
+                )
+                    .into_response()
+            }),
+        );
+    let (mut client, addr) = connect(app).await;
+    let t = client
+        .run("Target.createTarget", json!({ "url": "about:blank" }), None)
+        .await["targetId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sid = client
+        .run(
+            "Target.attachToTarget",
+            json!({ "targetId": t, "flatten": true }),
+            None,
+        )
+        .await["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.run("Page.enable", json!({}), Some(&sid)).await;
+    client.run("Runtime.enable", json!({}), Some(&sid)).await;
+    client
+        .run(
+            "Page.navigate",
+            json!({ "url": format!("http://{addr}/strict-csp") }),
+            Some(&sid),
+        )
+        .await;
+    let _ = client.next_event(Duration::from_millis(250)).await;
+
+    // Host page script's `eval` must still be blocked by strict CSP.
+    let main_eval = client
+        .run(
+            "Runtime.evaluate",
+            json!({ "expression": "window.__mainEvalErr", "returnByValue": true }),
+            Some(&sid),
+        )
+        .await;
+    assert_eq!(main_eval["result"]["value"], "EvalError", "{main_eval}");
+
+    // Isolated world `Runtime.evaluate` and `Runtime.callFunctionOn` (exact
+    // Playwright UtilityScript path) must bypass host-page `script-src` eval CSP.
+    let world_ctx = client
+        .run(
+            "Page.createIsolatedWorld",
+            json!({ "frameId": t, "worldName": "__playwright_utility_world__" }),
+            Some(&sid),
+        )
+        .await["executionContextId"]
+        .as_i64()
+        .unwrap();
+    let iso_eval = client
+        .run(
+            "Runtime.evaluate",
+            json!({
+                "contextId": world_ctx,
+                "expression": "eval('document.getElementById(\"h\").textContent')",
+                "returnByValue": true
+            }),
+            Some(&sid),
+        )
+        .await;
+    assert_eq!(iso_eval["result"]["value"], "CSP-OK", "{iso_eval}");
+
+    let iso_call = client
+        .run(
+            "Runtime.callFunctionOn",
+            json!({
+                "executionContextId": world_ctx,
+                "functionDeclaration": "function() { return (new Function('return document.getElementById(\"h\").textContent'))(); }",
+                "returnByValue": true
+            }),
+            Some(&sid),
+        )
+        .await;
+    assert_eq!(iso_call["result"]["value"], "CSP-OK", "{iso_call}");
+
+    // Isolated-world DOM membrane Proxies (`document` and `Element`) must unwrap
+    // cleanly for native WebIDL APIs (MutationObserver, IntersectionObserver,
+    // ResizeObserver, Range) that Playwright's InjectedScript calls inside its
+    // utility world, while preserving `el.ownerDocument === document` identity.
+    let iso_dom = client
+        .run(
+            "Runtime.evaluate",
+            json!({
+                "contextId": world_ctx,
+                "expression": "(() => { const el = document.getElementById('h'); new MutationObserver(() => {}).observe(document, { childList: true, subtree: true }); new MutationObserver(() => {}).observe(el, { attributes: true }); new IntersectionObserver(() => {}).observe(el); new ResizeObserver(() => {}).observe(el); const r = document.createRange(); r.selectNode(el); const cn = el.childNodes; const all0 = document.all[0]; return { ownerEq: el.ownerDocument === document, rootEq: el.getRootNode() === document, rangeTxt: r.toString(), cnLen: cn.length, cn0Type: cn[0] && cn[0].nodeType, cn0Val: cn[0] && cn[0].nodeValue, all0Type: all0 && all0.nodeType }; })()",
+                "returnByValue": true
+            }),
+            Some(&sid),
+        )
+        .await;
+    assert_eq!(iso_dom["result"]["value"]["ownerEq"], true, "{iso_dom}");
+    assert_eq!(iso_dom["result"]["value"]["rootEq"], true, "{iso_dom}");
+    assert_eq!(
+        iso_dom["result"]["value"]["rangeTxt"], "CSP-OK",
+        "{iso_dom}"
+    );
+    assert_eq!(iso_dom["result"]["value"]["cnLen"], 1, "{iso_dom}");
+    assert_eq!(iso_dom["result"]["value"]["cn0Type"], 3, "{iso_dom}");
+    assert_eq!(iso_dom["result"]["value"]["cn0Val"], "CSP-OK", "{iso_dom}");
+    assert_eq!(iso_dom["result"]["value"]["all0Type"], 1, "{iso_dom}");
+}

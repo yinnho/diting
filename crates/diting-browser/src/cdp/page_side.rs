@@ -647,6 +647,7 @@ impl super::PageSlot {
             history_meta: Default::default(),
             object_groups: Default::default(),
             object_frames: Default::default(),
+            object_worlds: Default::default(),
             dom_front_pushed: false,
             io_streams: std::sync::Arc::new(tokio::sync::Mutex::new(Default::default())),
             ignore_input_events: false,

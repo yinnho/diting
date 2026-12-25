@@ -52,12 +52,15 @@ pub(super) fn isolated_world_info(
     let ctx_id = params
         .get("contextId")
         .or_else(|| params.get("executionContextId"))
-        .and_then(Value::as_i64)?;
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            params
+                .get("objectId")
+                .and_then(Value::as_str)
+                .and_then(|oid| page.object_worlds.get(oid).copied())
+        })?;
     let w = page.worlds.iter().find(|w| w.id == ctx_id)?;
     let name = w.name.as_deref()?;
-    if name.starts_with("__playwright") || name.starts_with("__puppeteer") {
-        return None;
-    }
     let scripts: Vec<(String, String)> = page
         .init_world_scripts
         .iter()
@@ -935,6 +938,7 @@ pub(super) fn renew_worlds(page: &mut PageSlot) {
     page.child_frames.clear();
     page.object_groups.clear();
     page.object_frames.clear();
+    page.object_worlds.clear();
     page.worlds.retain(|world| world.frame_id.is_none());
     for world in &mut page.worlds {
         world.id = page.next_ctx;
