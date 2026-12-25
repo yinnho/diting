@@ -505,3 +505,85 @@ async fn mouse_click_on_slow_link_does_not_block_behind_navigation() {
     assert_eq!(client.eval("document.title", &session).await, "LandedSlow");
     server.abort();
 }
+
+/// Playwright's `Locator.click` sends `Runtime.callFunctionOn("(h) => h.stop()")`
+/// immediately after `Input.dispatchMouseEvent(mouseReleased)` to tear down its
+/// hit-target interceptor. That call must execute on the outgoing document
+/// without waiting behind a slow link navigation's HTTP fetch, while subsequent
+/// navigation still lands on the destination document.
+#[tokio::test]
+async fn post_click_call_function_on_does_not_block_behind_slow_navigation() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let _net = crate::server::test_util::net_env_guard();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let is_slow = req.starts_with("GET /slow2 ");
+                let body = if is_slow {
+                    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                    "<!doctype html><title>LandedSlow2</title><h1>slow2-ok</h1>"
+                } else {
+                    "<!doctype html><style>*{margin:0;padding:0}</style><a id=lnk href='/slow2' style='display:block;width:240px;height:80px'>Go</a>"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let (mut client, session) = bridge(&format!("http://127.0.0.1:{port}/")).await;
+    let on = Some(session.as_str());
+    let _ = client.run("Page.enable", json!({}), on).await;
+    let _ = client
+        .run(
+            "Page.setInterceptFileChooserDialog",
+            json!({ "enabled": true }),
+            on,
+        )
+        .await;
+    let handle = handle_of(&mut client, &session, "({ stop: () => 'stopped' })").await;
+    let _ = client
+        .ask(
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mousePressed", "x": 50, "y": 30, "button": "left", "clickCount": 1 }),
+            on,
+        )
+        .await;
+    let t0 = std::time::Instant::now();
+    let _ = client
+        .run(
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mouseReleased", "x": 50, "y": 30, "button": "left", "clickCount": 1 }),
+            on,
+        )
+        .await;
+    let stop_reply = client
+        .run(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": handle,
+                "functionDeclaration": "function() { return this.stop(); }",
+                "returnByValue": true
+            }),
+            on,
+        )
+        .await;
+    let total_ms = t0.elapsed().as_millis();
+    assert_eq!(stop_reply["result"]["value"], "stopped");
+    assert!(
+        total_ms < 800,
+        "post-click CallOn blocked for {total_ms}ms behind 1200ms link navigation"
+    );
+    assert_eq!(client.eval("document.title", &session).await, "LandedSlow2");
+    server.abort();
+}

@@ -488,6 +488,7 @@ impl SessionActor {
                 self.page.band_frame_cache = None;
             }
             self.pages_loaded += 1;
+            let _ = self.page.inner.spawn_pending_parser_media();
             self.sync_isolate_handle();
         }
         self.sync_live_url();
@@ -607,6 +608,15 @@ impl SessionActor {
     /// client cannot starve the idle pump arm.
     pub(super) async fn post_command_flush(&mut self) {
         self.follow_page_navigation().await;
+        self.post_command_flush_no_nav().await;
+    }
+
+    /// Flush non-navigation command-boundary side effects (live URL, console,
+    /// completed network rows, file choosers, pending awaits) without starting
+    /// a queued cross-document navigation yet. Used right after `DispatchInput`
+    /// so Playwright's immediate post-click `Runtime.callFunctionOn` teardown
+    /// runs on the still-live document instead of blocking behind a slow fetch.
+    pub(super) async fn post_command_flush_no_nav(&mut self) {
         self.sync_live_url();
         super::drain_console_publish(
             &mut self.page,

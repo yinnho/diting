@@ -372,6 +372,11 @@ pub(crate) async fn run_session_actor_task(
                 };
                 actor.sync_isolate_handle();
                 let mut close_reply: Option<oneshot::Sender<()>> = None;
+                // Brief grace window after `DispatchInput` queues a navigation
+                // so Playwright's immediate post-click `Runtime.callFunctionOn`
+                // interceptor teardown (`(h) => h.stop()`) executes on the
+                // outgoing document instead of stalling behind a slow HTTP nav.
+                let mut deferred_input_nav: Option<std::time::Instant> = None;
                 loop {
                     if actor.close_requested.load(std::sync::atomic::Ordering::Acquire) {
                         while let Some(queued) = actor.pending_replay.pop_front() {
@@ -476,6 +481,18 @@ pub(crate) async fn run_session_actor_task(
                             }
                         } => {
                             actor.finish_parser_media().await;
+                            drain_budget = drain_budget.max(200);
+                            continue;
+                        },
+                        _ = async {
+                            match deferred_input_nav {
+                                Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                                None => std::future::pending::<()>().await,
+                            }
+                        } => {
+                            deferred_input_nav = None;
+                            actor.follow_page_navigation().await;
+                            actor.sync_isolate_handle();
                             drain_budget = drain_budget.max(200);
                             continue;
                         },
@@ -674,6 +691,19 @@ pub(crate) async fn run_session_actor_task(
                     };
                     // Passive reads clear cancelled-pump host_wait only; working
                     // commands arm the #66 probe and lift background timer throttling.
+                    let is_dispatch_input = matches!(cmd, SessionCommand::DispatchInput { .. });
+                    let is_release_obj = matches!(cmd, SessionCommand::ReleaseObject { .. });
+                    let is_call_on = matches!(
+                        cmd,
+                        SessionCommand::CallOn { .. } | SessionCommand::CallOnPrivileged { .. }
+                    );
+                    if deferred_input_nav.is_some() && !is_release_obj {
+                        deferred_input_nav = None;
+                        if !is_call_on {
+                            actor.follow_page_navigation().await;
+                            actor.sync_isolate_handle();
+                        }
+                    }
                     let passive_read = cmd.is_passive_read();
                     #[cfg(feature = "screenshot")]
                     let is_screenshot = matches!(
@@ -895,7 +925,18 @@ pub(crate) async fn run_session_actor_task(
                         && let Some(js) = actor.page.inner.js.as_ref() {
                             js.set_cache_disabled(true);
                         }
-                    actor.post_command_flush().await;
+                    if is_dispatch_input
+                        && (actor.page.inner.has_pending_navigation()
+                            || actor.page.inner.has_pending_history_jump())
+                    {
+                        deferred_input_nav =
+                            Some(std::time::Instant::now() + std::time::Duration::from_millis(25));
+                        actor.post_command_flush_no_nav().await;
+                    } else if is_release_obj && deferred_input_nav.is_some() {
+                        actor.post_command_flush_no_nav().await;
+                    } else {
+                        actor.post_command_flush().await;
+                    }
                     actor.sync_isolate_handle();
                     if passive_read {
                         #[cfg(feature = "screenshot")]
