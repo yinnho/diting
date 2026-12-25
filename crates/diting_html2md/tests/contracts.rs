@@ -636,3 +636,54 @@ fn tables_preserve_rowspan_html_clean_cells_and_flatten_trivial_layout_boxes() {
     );
     assert_eq!(modal, "Visible article.");
 }
+
+#[test]
+fn html_fallback_preserves_multiline_transcript_and_br_breaks_in_prose_cells() {
+    // Multi-paragraph prose/transcript cells inside HTML fallback tables must
+    // preserve `<br>` speaker breaks and place `<p>` paragraphs on separate
+    // lines without introducing blank lines (`\n\n`) that terminate a
+    // CommonMark Type 6 HTML block.
+    let transcript = md("<table><tbody>\
+        <tr><td colspan='2'>Header</td></tr>\
+        <tr><td>\
+            <table><tr><td>Nav</td></tr></table>\
+            <p>CNN BREAKING NEWS</p>\
+            <p>Subhead</p>\
+            <p>Aired August 27, 2011</p>\
+            <p>RUSH TRANSCRIPT</p>\
+            <p><br>     ANCHOR A: First line.<br> <br>     ANCHOR B: Second line.<br> <br>     ANCHOR A: Third line.</p>\
+        </td></tr>\
+    </tbody></table>");
+    assert!(
+        transcript.contains("ANCHOR A: First line.<br>\n<br>\nANCHOR B: Second line.<br>\n<br>\nANCHOR A: Third line."),
+        "speaker line breaks inside multi-paragraph cell must survive HTML fallback:\n{transcript}"
+    );
+    assert!(
+        transcript.contains("\n<p>CNN BREAKING NEWS</p>\n<p>Subhead</p>"),
+        "retained <p> elements inside prose cells should sit on separate lines:\n{transcript}"
+    );
+    assert!(
+        !transcript.contains("\n\n"),
+        "HTML fallback table must not contain blank lines that split the CommonMark HTML block:\n{transcript}"
+    );
+
+    // Zero-<p> cells with >= 4 <br> breaks (forum posts, logs) also preserve <br>\n.
+    let br_only = md("<table><tbody>\
+        <tr><td rowspan='2'>Post</td><td>Line 1<br>Line 2<br>Line 3<br>Line 4<br>Line 5</td></tr>\
+        <tr><td>Reply</td></tr>\
+    </tbody></table>");
+    assert!(
+        br_only.contains("Line 1<br>\nLine 2<br>\nLine 3<br>\nLine 4<br>\nLine 5"),
+        "multi-break zero-<p> cell must preserve <br> newlines:\n{br_only}"
+    );
+
+    // Compact data-table cells with 1-3 <br> breaks keep collapsing to spaces.
+    let compact = md("<table><tbody>\
+        <tr><td rowspan='2'>Alice<br>CEO</td><td>Q1</td></tr>\
+        <tr><td>Q2</td></tr>\
+    </tbody></table>");
+    assert!(
+        compact.contains("<td rowspan=\"2\">Alice CEO</td>") && !compact.contains("<br>"),
+        "compact data-table cell with 1 <br> should stay clean single-line:\n{compact}"
+    );
+}

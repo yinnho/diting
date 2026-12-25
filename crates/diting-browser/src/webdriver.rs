@@ -463,7 +463,9 @@ async fn new_session(State(hub): State<WdHub>, Json(_body): Json<Value>) -> Resp
             },
         );
     }
-    let version = format!("diting/{}", env!("CARGO_PKG_VERSION"));
+    // Match `/json/version["Browser"]` (`cdp::product()`) while keeping
+    // `browserName: "diting"`, as required by native WebDriver identity checks.
+    let version = crate::cdp::product();
     let platform = if cfg!(target_os = "macos") {
         "mac"
     } else if cfg!(windows) {
@@ -1510,6 +1512,11 @@ mod tests {
         let app = routes();
         let (st, created) = call_json(&app, "POST", "/session", Some(json!({}))).await;
         assert_eq!(st, StatusCode::OK);
+        assert_eq!(created["value"]["capabilities"]["browserName"], "diting");
+        assert_eq!(
+            created["value"]["capabilities"]["browserVersion"],
+            crate::cdp::product()
+        );
         let sid = created["value"]["sessionId"].as_str().unwrap().to_string();
 
         // 1. Cyclic object returned from execute/sync must not stack-overflow __wdWrap.
@@ -1637,6 +1644,11 @@ mod tests {
         let app = routes();
         let (st, created) = call_json(&app, "POST", "/session", Some(json!({}))).await;
         assert_eq!(st, StatusCode::OK);
+        assert_eq!(created["value"]["capabilities"]["browserName"], "diting");
+        assert_eq!(
+            created["value"]["capabilities"]["browserVersion"],
+            crate::cdp::product()
+        );
         let sid = created["value"]["sessionId"].as_str().unwrap().to_string();
 
         // 1. file:// and javascript: navigation must be rejected cleanly.

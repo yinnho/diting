@@ -204,9 +204,10 @@ pub(crate) fn render<D: Dom + ?Sized>(
     let mut content = crate::content::Content::default();
     let mut table_modes = Vec::new();
     // Each entry corresponds to an open `<td>`/`<th>` and records whether `<p>`
-    // elements inside that cell should be preserved (true when the cell has
-    // multiple `<p>` paragraphs, false for single-`<p>` cell wrappers).
-    let mut cell_keep_p: Vec<bool> = Vec::new();
+    // paragraphs or `<br>` line breaks inside that cell should be preserved
+    // (true for multi-paragraph or multi-break prose/transcript cells, false
+    // for compact single-value data-table cells).
+    let mut cell_flags: Vec<CellFlags> = Vec::new();
     let mut picture_sources = Vec::new();
     let mut tasks = vec![Task::Node(root, depth, TextMode::Normal)];
     while let Some(task) = tasks.pop() {
@@ -238,7 +239,7 @@ pub(crate) fn render<D: Dom + ?Sized>(
                     in_link = false;
                 }
                 if matches!(tag.as_str(), "td" | "th") {
-                    cell_keep_p.pop();
+                    cell_flags.pop();
                     while output.ends_with(' ') {
                         output.pop();
                     }
@@ -278,7 +279,7 @@ pub(crate) fn render<D: Dom + ?Sized>(
                 if let NodeKind::Element(tag) = dom.node_kind(node) {
                     let owns_boundaries = allowed(tag) && crate::structure::owns_boundaries(tag);
                     if !code && dom.has_block_layout(node) && !owns_boundaries {
-                        if !cell_keep_p.is_empty() {
+                        if !cell_flags.is_empty() {
                             if !output.ends_with([' ', '\n', '>']) {
                                 output.push(' ');
                             }
@@ -383,7 +384,7 @@ pub(crate) fn render<D: Dom + ?Sized>(
                             }
                             let label = crate::content::image_label(dom, node);
                             let title = dom.attribute(node, "title");
-                            if !cell_keep_p.is_empty()
+                            if !cell_flags.is_empty()
                                 && label.is_empty()
                                 && title.is_none_or(|t| t.trim().is_empty())
                             {
@@ -492,14 +493,16 @@ pub(crate) fn render<D: Dom + ?Sized>(
                         } else {
                             None
                         };
-                        let keep_p = cell_keep_p.last().copied().unwrap_or(true);
-                        let unwrapped_in_cell = !cell_keep_p.is_empty()
+                        let flags = cell_flags.last().copied().unwrap_or(CellFlags {
+                            keep_p: true,
+                            keep_br: true,
+                        });
+                        let unwrapped_in_cell = !cell_flags.is_empty()
                             && !code
                             && (matches!(
                                 tag,
                                 "div"
                                     | "span"
-                                    | "br"
                                     | "b"
                                     | "strong"
                                     | "em"
@@ -509,7 +512,8 @@ pub(crate) fn render<D: Dom + ?Sized>(
                                     | "del"
                                     | "button"
                                     | "center"
-                            ) || (tag == "p" && !keep_p));
+                            ) || (tag == "p" && !flags.keep_p)
+                                || (tag == "br" && !flags.keep_br));
                         let retained = if expanded && matches!(tag, "colgroup" | "col") {
                             None
                         } else if expanded {
@@ -540,7 +544,7 @@ pub(crate) fn render<D: Dom + ?Sized>(
                             }
                             in_link |= tag == "a";
                             if matches!(tag, "td" | "th") {
-                                cell_keep_p.push(cell_has_multiple_paragraphs(
+                                cell_flags.push(cell_prose_flags(
                                     dom,
                                     node,
                                     limit.saturating_sub(depth),
@@ -552,7 +556,8 @@ pub(crate) fn render<D: Dom + ?Sized>(
                             if matches!(
                                 tag,
                                 "table" | "thead" | "tbody" | "tfoot" | "tr" | "caption"
-                            ) {
+                            ) || (tag == "p" && !cell_flags.is_empty())
+                            {
                                 begin_html_line(&mut output);
                             }
                             let targets: Vec<_> = anchor_targets
@@ -627,6 +632,10 @@ pub(crate) fn render<D: Dom + ?Sized>(
                                 output.push('\n');
                             }
                             if matches!(tag, "br" | "hr" | "img" | "col") {
+                                if tag == "br" && !cell_flags.is_empty() {
+                                    output.push('\n');
+                                    text_escaper.suppress_leading_space = true;
+                                }
                                 continue;
                             }
                             tasks.push(Task::Close(tag.to_owned()));
@@ -761,16 +770,23 @@ impl TextEscaper {
     }
 }
 
-fn cell_has_multiple_paragraphs<D: Dom + ?Sized>(
+#[derive(Clone, Copy)]
+struct CellFlags {
+    keep_p: bool,
+    keep_br: bool,
+}
+
+fn cell_prose_flags<D: Dom + ?Sized>(
     dom: &D,
     cell: D::NodeId,
     remaining_limit: usize,
-) -> bool {
-    let mut count = 0usize;
+) -> CellFlags {
+    let mut p_count = 0usize;
+    let mut br_count = 0usize;
     let mut stack = vec![(dom.children(cell), 1usize)];
     let mut visits = 0usize;
     while let Some((mut children, depth)) = stack.pop() {
-        if depth >= remaining_limit || visits > 512 {
+        if depth >= remaining_limit || visits > 2048 {
             continue;
         }
         let Some(node) = children.next() else {
@@ -785,15 +801,19 @@ fn cell_has_multiple_paragraphs<D: Dom + ?Sized>(
                 continue;
             }
             if tag == "p" {
-                count += 1;
-                if count >= 4 {
-                    return true;
-                }
+                p_count += 1;
+            } else if tag == "br" {
+                br_count += 1;
+            }
+            if p_count >= 4 && br_count >= 4 {
+                break;
             }
             stack.push((dom.children(node), depth + 1));
         }
     }
-    false
+    let keep_p = p_count >= 4;
+    let keep_br = keep_p || br_count >= 4;
+    CellFlags { keep_p, keep_br }
 }
 
 fn begin_html_line(output: &mut String) {

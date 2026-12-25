@@ -151,7 +151,7 @@ fn routes_inner(seed_initial: bool) -> Router {
         .layer(axum::Extension(seed))
 }
 
-fn product() -> String {
+pub(crate) fn product() -> String {
     format!(
         "HeadlessChrome/{}",
         diting::chrome_target::CHROME_FULL_VERSION
