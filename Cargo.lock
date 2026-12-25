@@ -2809,9 +2809,9 @@ dependencies = [
 
 [[package]]
 name = "servo_arc"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f121f129345b5201873a0e253f630413d750b9d799613e2873fb768e592c2a7"
+checksum = "826e62d583cf9fb7bdd724d1ec07db694839b807a20cf343fe3a7fb9b1fdfe82"
 dependencies = [
  "stable_deref_trait",
 ]

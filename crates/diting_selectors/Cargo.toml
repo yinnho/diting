@@ -28,7 +28,7 @@ log = "0.4"
 new_debug_unreachable = "1"
 precomputed-hash = "0.1"
 rustc-hash = "2.1.1"
-servo_arc = "0.6.0"
+servo_arc = "0.7.0"
 smallvec = "1.0"
 
 # Vendored-crate exemption is explicit: house clippy policy is not
