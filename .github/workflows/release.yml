@@ -94,7 +94,7 @@ jobs:
           sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev
           curl -fsSL https://ziglang.org/download/0.16.0/zig-aarch64-linux-0.16.0.tar.xz | sudo tar -xJ -C /opt
           echo "/opt/zig-aarch64-linux-0.16.0" >> "$GITHUB_PATH"
-      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2
+      - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
         if: matrix.zig
         with:
           tool: cargo-zigbuild
@@ -220,7 +220,7 @@ jobs:
           } >>"$GITHUB_OUTPUT"
       - name: Publish release
         if: env.PUBLISH == 'true'
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3
         with:
           tag_name: ${{ env.DITING_REF }}
           body: ${{ steps.notes.outputs.body }}
