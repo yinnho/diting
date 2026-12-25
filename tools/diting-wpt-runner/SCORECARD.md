@@ -1,73 +1,73 @@
-# Diting `v0.18.4` — Official Upstream WPT Tier-A 47-Suite Scorecard
+# Diting `v0.19.0` — Official Upstream WPT Tier-A 47-Suite Scorecard
 
-> **Measured Commit**: `ef74b575` (single full 47-suite unadjusted run, verified 2026-12-24; shipped in `v0.18.4`)
-> **Upstream WPT Checkout**: unmodified `web-platform-tests/wpt @ 006e026e82`, executed via [`tools/diting-wpt-runner`](README.md) (`--upstream-wpt`, official Python `wptserve` + HTTP/2, `--jobs 8 --recycle-every 80`, `DITING_NO_PLUGINS=1`, single unadjusted run in **18m38s / 1117.90s**, `-19.7%` vs `v0.18.1`'s `23m12s`)
+> **Measured Commit**: `fbcd5f12` (Rust 1.101.0 · Edition 2024 · V8 `15.8.62.23` / `rusty_v8 158.1.0`, single full 47-suite unadjusted run, verified 2026-12-25; shipped in `v0.19.0`)
+> **Upstream WPT Checkout**: unmodified `web-platform-tests/wpt @ 006e026e82`, executed via [`tools/diting-wpt-runner`](README.md) (`--upstream-wpt`, official Python `wptserve` + HTTP/2, `--jobs 8 --recycle-every 80`, single unadjusted run in **14m33s / 872.79s**, `-21.9%` vs `v0.18.4`'s `18m38s` and `-37.3%` vs `v0.18.1`'s `23m12s`)
 > **Scope Disclosure**: This scorecard measures **47 curated Tier-A core web-platform suites (`10,167` executable testharness cases; `1,757` non-testharness files excluded: 801 reftests, 273 crashtests, 485 print/ref, 81 manual/visual, 117 non-testharness)**. It is a core web-platform subset, **not** the full multi-ten-thousand-file upstream WPT repository, and represents Diting's own single-run verification rather than a competitor ranking.
 
 ## Headline Summary
 
 | Scope | Cases Passed | Case Rate | Subtests Passed | Subtest Rate | Delta vs. Baseline (`559af0f0`) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| **All 47 Tier-A suites (unadjusted)** | **8,949 / 10,167** | **88.02%** | **1,459,500 / 1,469,277** | **99.33%** | **+4,487 cases** (43.97% → 88.02%, **+486** vs `v0.18.1`, **+824** vs `v0.18.0`, **+693** vs `v0.16.0`) |
-| **Non-`encoding` 46 suites** | **7,646 / 8,855** | **86.35%** | **307,831 / 317,460** | **96.97%** | **+3,849 cases** (42.98% → 86.35%, **+483** vs `v0.18.1`, **+684** vs `v0.16.0`) |
+| **All 47 Tier-A suites (unadjusted)** | **9,394 / 10,167** | **92.40%** | **1,462,750 / 1,471,188** | **99.43%** | **+4,932 cases** (43.97% → 92.40%, **+445** vs `v0.18.4`, **+931** vs `v0.18.1`, **+1138** vs `v0.16.0`) |
+| **Non-`encoding` 46 suites** | **8,090 / 8,855** | **91.36%** | **311,140 / 319,371** | **97.42%** | **+4,293 cases** (42.98% → 91.36%, **+444** vs `v0.18.4`, **+927** vs `v0.18.1`) |
 | **18-suite baseline (`@ 645ac95d20`)** | **867 / 870** | **99.66%** | **65,660 / 65,664** | **99.99%** | Matches **100%** of Chrome 157's 867-case ceiling |
 | **`moli-wpt-compat` (1,311 fixtures, 60s cap)** | **1,281 / 1,311** | **97.71%** | **139,123 / 139,200** | **99.94%** | 34 core sub-suites at 100% |
 
-- **9 suites at 100.0% cases & 100.0% subtests**: `WebCryptoAPI` (338/338), `url` (79/79, **+23 new!**), `user-timing` (59/59), `compression` (38/38), `html/webappapis/timers` (27/27), `urlpattern` (10/10), `fetch/data-urls` (5/5), `html/webappapis/structured-clone` (3/3), `html/webappapis/atob` (2/2).
-- **29 suites ≥ 90%** (up from 16 in `v0.18.1`) · **37 suites ≥ 80%** (up from 29) · **27 suites gained vs. `v0.18.1` · 35 suites gained vs. `v0.18.0`** · **0 retries, 0 skipped, 0 custom exclusions**.
-- **Full 47-suite runtime**: **18m38s (`1117.90s`)** vs. `23m12s` (`1,392.5s`) on `v0.18.1` (**-19.7% faster** at identical `--jobs 8 --recycle-every 80`).
+- **11 suites at 100.0% cases & 100.0% subtests**: `WebCryptoAPI` (338/338), `workers` (236/236, **new!**), `url` (79/79), `user-timing` (59/59), `compression` (38/38), `html/webappapis/timers` (27/27), `cors` (25/25, **+3 new!**), `urlpattern` (10/10), `fetch/data-urls` (5/5), `html/webappapis/structured-clone` (3/3), `html/webappapis/atob` (2/2).
+- **36 suites ≥ 90%** (up from 29 in `v0.18.4` and 16 in `v0.18.1`) · **41 suites ≥ 80%** (up from 37) · **23 suites gained vs. `v0.18.4` (0 regressions!) · 33 suites gained vs. `v0.18.1`** · **0 retries, 0 skipped, 0 custom exclusions**.
+- **Full 47-suite runtime**: **14m33s (`872.79s`)** vs. `18m38s` (`1,117.9s`) on `v0.18.4` (**-21.9% faster**) and `23m12s` on `v0.18.1` (**-37.3% faster**) at identical `--jobs 8 --recycle-every 80`.
 
-## All 47 Suites — Full Breakdown (Sorted by `v0.18.4` Pass Rate)
+## All 47 Suites — Full Breakdown (Sorted by `v0.19.0` Pass Rate)
 
-| # | Upstream WPT Suite | Baseline (`559af0f0`) | `v0.18.1` (`ebf2d8cb`) | **`v0.18.4` (`ef74b575`)** | **Pass Rate** | Subtest Rate | vs. Baseline | vs. `v0.18.1` |
+| # | Upstream WPT Suite | Baseline (`559af0f0`) | `v0.18.4` (`ef74b575`) | **`v0.19.0` (`fbcd5f12`)** | **Pass Rate** | Subtest Rate | vs. Baseline | vs. `v0.18.4` |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1 | `WebCryptoAPI` | 223/336 | 338/338 | **338/338** | **100.0%** | 100.0% | +115 | +0 |
-| 2 | `url` | 48/79 | 56/79 | **79/79** | **100.0%** | 100.0% | +31 | +23 |
-| 3 | `user-timing` | 39/59 | 59/59 | **59/59** | **100.0%** | 100.0% | +20 | +0 |
-| 4 | `compression` | 0/38 | 38/38 | **38/38** | **100.0%** | 100.0% | +38 | +0 |
-| 5 | `html/webappapis/timers` | 27/27 | 27/27 | **27/27** | **100.0%** | 100.0% | +0 | +0 |
-| 6 | `urlpattern` | 6/10 | 10/10 | **10/10** | **100.0%** | 100.0% | +4 | +0 |
-| 7 | `fetch/data-urls` | 0/5 | 5/5 | **5/5** | **100.0%** | 100.0% | +5 | +0 |
-| 8 | `html/webappapis/structured-clone` | 1/3 | 3/3 | **3/3** | **100.0%** | 100.0% | +2 | +0 |
-| 9 | `html/webappapis/atob` | 0/2 | 2/2 | **2/2** | **100.0%** | 100.0% | +2 | +0 |
-| 10 | `workers` | 196/236 | 212/236 | **235/236** | **99.6%** | 99.8% | +39 | +23 |
-| 11 | `webmessaging` | 125/168 | 155/168 | **167/168** | **99.4%** | 99.4% | +42 | +12 |
-| 12 | `encoding` | 665/1312 | 1300/1312 | **1303/1312** | **99.3%** | 100.0% | +638 | +3 |
-| 13 | `trusted-types` | 34/240 | 211/240 | **238/240** | **99.2%** | 99.6% | +204 | +27 |
-| 14 | `webstorage` | 36/57 | 48/57 | **56/57** | **98.2%** | 99.9% | +20 | +8 |
-| 15 | `xhr` | 271/445 | 408/445 | **437/445** | **98.2%** | 99.0% | +166 | +29 |
-| 16 | `eventsource` | 91/105 | 103/105 | **103/105** | **98.1%** | 98.7% | +12 | +0 |
-| 17 | `resize-observer` | 13/37 | 24/37 | **36/37** | **97.3%** | 97.8% | +23 | +12 |
-| 18 | `FileAPI` | 78/109 | 93/109 | **106/109** | **97.2%** | 99.6% | +28 | +13 |
-| 19 | `domxpath` | 21/29 | 28/29 | **28/29** | **96.5%** | 13.2% | +7 | +0 |
-| 20 | `IndexedDB` | 287/460 | 428/462 | **433/462** | **93.7%** | 97.5% | +146 | +5 |
-| 21 | `css/css-properties-values-api` | 19/107 | 75/107 | **100/107** | **93.5%** | 97.9% | +81 | +25 |
-| 22 | `fetch/api` | 176/331 | 280/333 | **309/333** | **92.8%** | 97.1% | +133 | +29 |
-| 23 | `subresource-integrity` | 8/39 | 36/39 | **36/39** | **92.3%** | 98.4% | +28 | +0 |
-| 24 | `css/cssom` | 106/269 | 204/269 | **247/269** | **91.8%** | 90.8% | +141 | +43 |
-| 25 | `cookies` | 9/65 | 41/65 | **59/65** | **90.8%** | 94.3% | +50 | +18 |
-| 26 | `css/css-variables` | 20/65 | 37/65 | **59/65** | **90.8%** | 94.6% | +39 | +22 |
-| 27 | `streams` | 21/150 | 141/157 | **142/157** | **90.5%** | 96.6% | +121 | +1 |
-| 28 | `resource-timing` | 28/167 | 107/167 | **151/167** | **90.4%** | 96.9% | +123 | +44 |
-| 29 | `intersection-observer` | 40/164 | 115/164 | **148/164** | **90.2%** | 94.4% | +108 | +33 |
-| 30 | `content-security-policy` | 269/953 | 809/951 | **855/951** | **89.9%** | 94.9% | +586 | +46 |
-| 31 | `css/selectors` | 143/298 | 248/298 | **263/298** | **88.3%** | 98.0% | +120 | +15 |
-| 32 | `cors` | 14/25 | 23/25 | **22/25** | **88.0%** | 98.3% | +8 | -1 |
-| 33 | `html/semantics/tabular-data` | 13/32 | 28/32 | **28/32** | **87.5%** | 95.7% | +15 | +0 |
-| 34 | `css/cssom-view` | 78/234 | 149/234 | **198/234** | **84.6%** | 78.1% | +120 | +49 |
-| 35 | `dom` | 373/816 | 684/821 | **682/821** | **83.1%** | 97.6% | +309 | -2 |
-| 36 | `selection` | 49/146 | 118/146 | **121/146** | **82.9%** | 99.7% | +72 | +3 |
-| 37 | `webmcp` | 45/83 | 71/83 | **67/83** | **80.7%** | 91.8% | +22 | -4 |
-| 38 | `performance-timeline` | 33/64 | 50/64 | **51/64** | **79.7%** | 94.2% | +18 | +1 |
-| 39 | `console` | 10/18 | 14/18 | **14/18** | **77.8%** | 96.2% | +4 | +0 |
-| 40 | `html/semantics/scripting-1` | 216/610 | 461/611 | **468/611** | **76.6%** | 75.5% | +252 | +7 |
-| 41 | `websockets` | 243/751 | 565/751 | **567/751** | **75.5%** | 86.8% | +324 | +2 |
-| 42 | `html/semantics/forms` | 260/518 | 371/520 | **372/520** | **71.5%** | 87.3% | +112 | +1 |
-| 43 | `hr-time` | 10/21 | 17/21 | **15/21** | **71.4%** | 91.4% | +5 | -2 |
-| 44 | `html/webappapis/microtask-queuing` | 4/6 | 4/6 | **4/6** | **66.7%** | 93.3% | +0 | +0 |
-| 45 | `html/dom` | 78/259 | 148/258 | **152/258** | **58.9%** | 98.0% | +74 | +4 |
-| 46 | `domparsing` | 16/97 | 59/97 | **57/97** | **58.8%** | 63.7% | +41 | -2 |
-| 47 | `html/semantics/interactive-elements` | 20/102 | 60/104 | **59/104** | **56.7%** | 62.1% | +39 | -1 |
+| 2 | `workers` | 196/236 | 235/236 | **236/236** | **100.0%** | 100.0% | +40 | +1 |
+| 3 | `url` | 48/79 | 79/79 | **79/79** | **100.0%** | 100.0% | +31 | +0 |
+| 4 | `user-timing` | 39/59 | 59/59 | **59/59** | **100.0%** | 100.0% | +20 | +0 |
+| 5 | `compression` | 0/38 | 38/38 | **38/38** | **100.0%** | 100.0% | +38 | +0 |
+| 6 | `html/webappapis/timers` | 27/27 | 27/27 | **27/27** | **100.0%** | 100.0% | +0 | +0 |
+| 7 | `cors` | 14/25 | 22/25 | **25/25** | **100.0%** | 100.0% | +11 | +3 |
+| 8 | `urlpattern` | 6/10 | 10/10 | **10/10** | **100.0%** | 100.0% | +4 | +0 |
+| 9 | `fetch/data-urls` | 0/5 | 5/5 | **5/5** | **100.0%** | 100.0% | +5 | +0 |
+| 10 | `html/webappapis/structured-clone` | 1/3 | 3/3 | **3/3** | **100.0%** | 100.0% | +2 | +0 |
+| 11 | `html/webappapis/atob` | 0/2 | 2/2 | **2/2** | **100.0%** | 100.0% | +2 | +0 |
+| 12 | `webmessaging` | 125/168 | 167/168 | **167/168** | **99.4%** | 99.4% | +42 | +0 |
+| 13 | `encoding` | 665/1312 | 1303/1312 | **1304/1312** | **99.4%** | 100.0% | +639 | +1 |
+| 14 | `streams` | 21/150 | 142/157 | **156/157** | **99.4%** | 99.9% | +135 | +14 |
+| 15 | `css/cssom` | 106/269 | 247/269 | **267/269** | **99.3%** | 97.7% | +161 | +20 |
+| 16 | `trusted-types` | 34/240 | 238/240 | **238/240** | **99.2%** | 99.7% | +204 | +0 |
+| 17 | `xhr` | 271/445 | 437/445 | **440/445** | **98.9%** | 99.8% | +169 | +3 |
+| 18 | `webmcp` | 45/83 | 67/83 | **82/83** | **98.8%** | 99.3% | +37 | +15 |
+| 19 | `IndexedDB` | 287/460 | 433/462 | **456/462** | **98.7%** | 98.8% | +169 | +23 |
+| 20 | `webstorage` | 36/57 | 56/57 | **56/57** | **98.2%** | 99.9% | +20 | +0 |
+| 21 | `eventsource` | 91/105 | 103/105 | **103/105** | **98.1%** | 98.7% | +12 | +0 |
+| 22 | `css/selectors` | 143/298 | 263/298 | **291/298** | **97.7%** | 99.7% | +148 | +28 |
+| 23 | `resize-observer` | 13/37 | 36/37 | **36/37** | **97.3%** | 97.8% | +23 | +0 |
+| 24 | `FileAPI` | 78/109 | 106/109 | **106/109** | **97.2%** | 99.6% | +28 | +0 |
+| 25 | `domxpath` | 21/29 | 28/29 | **28/29** | **96.5%** | 13.2% | +7 | +0 |
+| 26 | `content-security-policy` | 269/953 | 855/951 | **915/951** | **96.2%** | 97.5% | +646 | +60 |
+| 27 | `css/cssom-view` | 78/234 | 198/234 | **225/234** | **96.2%** | 80.0% | +147 | +27 |
+| 28 | `fetch/api` | 176/331 | 309/333 | **320/333** | **96.1%** | 99.1% | +144 | +11 |
+| 29 | `intersection-observer` | 40/164 | 148/164 | **156/164** | **95.1%** | 96.8% | +116 | +8 |
+| 30 | `css/css-properties-values-api` | 19/107 | 100/107 | **100/107** | **93.5%** | 97.9% | +81 | +0 |
+| 31 | `subresource-integrity` | 8/39 | 36/39 | **36/39** | **92.3%** | 98.4% | +28 | +0 |
+| 32 | `selection` | 49/146 | 121/146 | **133/146** | **91.1%** | 99.9% | +84 | +12 |
+| 33 | `resource-timing` | 28/167 | 151/167 | **152/167** | **91.0%** | 96.9% | +124 | +1 |
+| 34 | `cookies` | 9/65 | 59/65 | **59/65** | **90.8%** | 99.5% | +50 | +0 |
+| 35 | `css/css-variables` | 20/65 | 59/65 | **59/65** | **90.8%** | 94.4% | +39 | +0 |
+| 36 | `hr-time` | 10/21 | 15/21 | **19/21** | **90.5%** | 98.1% | +9 | +4 |
+| 37 | `dom` | 373/816 | 682/821 | **727/821** | **88.5%** | 96.9% | +354 | +45 |
+| 38 | `html/semantics/tabular-data` | 13/32 | 28/32 | **28/32** | **87.5%** | 95.7% | +15 | +0 |
+| 39 | `html/semantics/scripting-1` | 216/610 | 468/611 | **531/611** | **86.9%** | 85.9% | +315 | +63 |
+| 40 | `html/semantics/forms` | 260/518 | 372/520 | **430/520** | **82.7%** | 91.5% | +170 | +58 |
+| 41 | `html/semantics/interactive-elements` | 20/102 | 59/104 | **84/104** | **80.8%** | 81.4% | +64 | +25 |
+| 42 | `performance-timeline` | 33/64 | 51/64 | **51/64** | **79.7%** | 94.2% | +18 | +0 |
+| 43 | `console` | 10/18 | 14/18 | **14/18** | **77.8%** | 96.2% | +4 | +0 |
+| 44 | `websockets` | 243/751 | 567/751 | **578/751** | **77.0%** | 87.3% | +335 | +11 |
+| 45 | `html/webappapis/microtask-queuing` | 4/6 | 4/6 | **4/6** | **66.7%** | 93.3% | +0 | +0 |
+| 46 | `domparsing` | 16/97 | 57/97 | **61/97** | **62.9%** | 64.2% | +45 | +4 |
+| 47 | `html/dom` | 78/259 | 152/258 | **160/258** | **62.0%** | 98.0% | +82 | +8 |
 
 ## Reproduce Locally
 
@@ -90,5 +90,5 @@ DITING_NO_PLUGINS=1 tools/diting-wpt-runner/target/release/diting-wpt-runner \
 
 Every run writes both `<out>/summary.json` and a standard `wpt.fyi` / `wptrunner`-compatible `<out>/wptreport.json` (`run_info`, `time_start`, `time_end`, and per-test `status`/`duration`/`subtests[]`).
 
-- **Download full 47-suite `wpt.fyi` report (`v0.18.4`, 10,167 tests, 11 MB `.json.gz`)**: [`wptreport-v0.18.4-tier-a-47-suites.json.gz`](https://diting.aginx.net/wpt/wptreport-v0.18.4-tier-a-47-suites.json.gz) (SHA-256: `9066124024bce07a435c10d5e51ff2da2f4e33ed1dd89d2a0ffae3bb46841154`; verified on the released `v0.18.4` binary: `8,950 / 10,167` cases `88.03%`, `1,459,449 / 1,469,268` subtests `99.33%`).
+- **Download full 47-suite `wpt.fyi` report (`v0.19.0`, 10,167 tests, 11 MB `.json.gz`)**: [`wptreport-v0.19.0-tier-a-47-suites.json.gz`](https://diting.aginx.net/wpt/wptreport-v0.19.0-tier-a-47-suites.json.gz) (SHA-256: `f1182e9dcb4cb76b1135898e1dc06e0b5d4855da2d31880d3390afdcec7dadb5`; verified on `fbcd5f12` / V8 `15.8.62.23`: `9,394 / 10,167` cases `92.40%`, `1,462,750 / 1,471,188` subtests `99.43%`, `14m33s`).
 - Interactive HTML scorecard: [`web/wpt.html`](../../web/wpt.html) ([live](https://diting.aginx.net/wpt.html)).
