@@ -116,6 +116,7 @@ mod css_bg_load;
 mod interactive_state;
 mod media_probe;
 mod native_drag;
+mod native_drag_mouse;
 mod native_input_ops;
 mod native_interact;
 mod native_keyboard;

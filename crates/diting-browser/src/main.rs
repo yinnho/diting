@@ -884,6 +884,10 @@ pub(crate) fn build_core_router() -> Router {
         .route("/session/:id/scroll", post(session_scroll_handler))
         .route("/session/:id/viewport", post(session_viewport_handler))
         .route("/session/:id/screenshot", post(session_screenshot_handler))
+        .route(
+            "/session/:id/live/ws",
+            get(routers::live_ws::session_live_ws_handler),
+        )
         .route("/session/:id/qr", get(session_qr_handler))
         .route("/session/:id/qr/live", get(session_qr_live_handler))
         .route("/session/:id/wait", post(session_wait_handler))

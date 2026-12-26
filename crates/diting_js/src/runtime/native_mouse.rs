@@ -881,6 +881,7 @@ impl JsRuntime {
 
             match ev.kind {
                 NativeMouseKind::Down => {
+                    super::native_drag_mouse::clear_mouse_drag(tc, global);
                     if ev.button_code == 0 && resize_handle_mouse_down(tc, global, ev.x, ev.y) {
                         return;
                     }
@@ -1010,7 +1011,12 @@ impl JsRuntime {
                                                 ey,
                                                 ev.modifiers,
                                             );
-                                        if !is_range && !is_listbox {
+                                        if !is_range
+                                            && !is_listbox
+                                            && !super::native_drag_mouse::arm_mouse_drag(
+                                                s, global, win, target, ev.x, ev.y,
+                                            )
+                                        {
                                             text_selection_mouse_down(
                                                 s, global, win, target, ex, ey,
                                             );
@@ -1068,6 +1074,9 @@ impl JsRuntime {
                             }
                         }
                         let _ = track_movement_xy(tc, global, ev.x, ev.y, false);
+                        return;
+                    }
+                    if super::native_drag_mouse::mouse_drag_move(tc, global, ev) {
                         return;
                     }
                     let one = v8::Integer::new(tc, 1);
@@ -1202,6 +1211,9 @@ impl JsRuntime {
                             }
                             return;
                         }
+                    }
+                    if super::native_drag_mouse::mouse_drag_up(tc, global, ev) {
+                        return;
                     }
                     let one = v8::Integer::new(tc, 1);
                     let cap = diting_webidl::global_priv_call(

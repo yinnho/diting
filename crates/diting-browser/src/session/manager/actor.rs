@@ -16,6 +16,7 @@ mod eval_remote;
 mod failure;
 mod helpers;
 mod inspect;
+mod live;
 mod network;
 mod page_op;
 
@@ -369,6 +370,8 @@ pub(crate) async fn run_session_actor_task(
                     cache_disabled: false,
                     touch_emulated: false,
                     last_registered_realm: None,
+                    #[cfg(feature = "screenshot")]
+                    live_stream: live::LiveStreamState::default(),
                     close_requested,
                 };
                 actor.sync_isolate_handle();
@@ -660,7 +663,8 @@ pub(crate) async fn run_session_actor_task(
                                 }
                             }
                             #[cfg(feature = "screenshot")]
-                            if actor.page.band_frame_cache.is_some()
+                            if (actor.page.band_frame_cache.is_some()
+                                || actor.live_stream.has_buffers())
                                 && last_screenshot_at
                                     .map_or(last_command_at, |t| t.max(last_command_at))
                                     .elapsed()
@@ -668,6 +672,7 @@ pub(crate) async fn run_session_actor_task(
                                     >= BAND_FRAME_IDLE_EVICT_SECS
                             {
                                 actor.page.band_frame_cache = None;
+                                actor.live_stream.clear_buffers();
                                 crate::release_mem::release_to_os();
                             }
                             if background_after > 0 && actor.pending_awaits.is_empty() {
@@ -718,7 +723,9 @@ pub(crate) async fn run_session_actor_task(
                     #[cfg(feature = "screenshot")]
                     let is_screenshot = matches!(
                         cmd,
-                        SessionCommand::Screenshot { .. } | SessionCommand::CaptureRgba { .. }
+                        SessionCommand::Screenshot { .. }
+                            | SessionCommand::CaptureRgba { .. }
+                            | SessionCommand::LiveFrameDiff { .. }
                     );
                     if passive_read {
                         actor.page.clear_host_wait();
@@ -855,6 +862,8 @@ pub(crate) async fn run_session_actor_task(
                         SessionCommand::Page { op, reply } => actor.on_page_op(op, reply).await,
                         SessionCommand::Accessibility { req, reply } => actor.on_accessibility(*req, reply),
                         SessionCommand::DispatchInput { op, timeout_ms, reply } => actor.on_dispatch_input(*op, timeout_ms, reply).await,
+                        SessionCommand::LiveInput { op, reply } => actor.on_live_input(op, reply).await,
+                        SessionCommand::LiveFrameDiff { reset, reply } => actor.on_live_frame_diff(reset, reply).await,
                         SessionCommand::PageMetrics { reply } => actor.on_page_metrics(reply).await,
                         SessionCommand::CdpCookies { op, reply } => actor.on_cdp_cookies(op, reply),
                         #[cfg(feature = "screenshot")]
@@ -1042,6 +1051,8 @@ struct SessionActor {
     cache_disabled: bool,
     touch_emulated: bool,
     last_registered_realm: Option<i64>,
+    #[cfg(feature = "screenshot")]
+    live_stream: live::LiveStreamState,
     actor_gen: u64,
     close_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }

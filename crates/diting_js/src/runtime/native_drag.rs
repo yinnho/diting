@@ -271,6 +271,66 @@ fn build_data_transfer<'s>(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) fn make_drag_event_in_frame<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    win: Option<Local<'_, v8::Object>>,
+    ev_type: &str,
+    client_x: f64,
+    client_y: f64,
+    screen: Option<(f64, f64)>,
+    buttons: Option<u64>,
+    modifiers: i64,
+    dt: Local<'_, v8::Object>,
+    cancelable: bool,
+    related: Option<Local<'_, v8::Object>>,
+) -> Option<Local<'s, v8::Object>> {
+    let ctor = get_native_ctor(scope, global, "DragEvent")?;
+    let kv = s_val(scope, ev_type);
+    let init = v8::Object::new(scope);
+    let tv = v8::Boolean::new(scope, true);
+    let cv = v8::Boolean::new(scope, cancelable);
+    let xv = v8::Number::new(scope, client_x);
+    let yv = v8::Number::new(scope, client_y);
+    let alt_v = v8::Boolean::new(scope, modifiers & 1 != 0);
+    let ctrl_v = v8::Boolean::new(scope, modifiers & 2 != 0);
+    let meta_v = v8::Boolean::new(scope, modifiers & 4 != 0);
+    let shift_v = v8::Boolean::new(scope, modifiers & 8 != 0);
+    set_prop(scope, init, "bubbles", tv.into());
+    set_prop(scope, init, "cancelable", cv.into());
+    set_prop(scope, init, "composed", tv.into());
+    if let Some(w) = win {
+        set_prop(scope, init, "view", w.into());
+    }
+    set_prop(scope, init, "clientX", xv.into());
+    set_prop(scope, init, "clientY", yv.into());
+    if let Some((sx, sy)) = screen {
+        let sxv = v8::Number::new(scope, sx);
+        let syv = v8::Number::new(scope, sy);
+        set_prop(scope, init, "screenX", sxv.into());
+        set_prop(scope, init, "screenY", syv.into());
+    }
+    if let Some(btns) = buttons {
+        let btns_v = v8::Integer::new(scope, btns as i32);
+        set_prop(scope, init, "buttons", btns_v.into());
+    }
+    set_prop(scope, init, "altKey", alt_v.into());
+    set_prop(scope, init, "ctrlKey", ctrl_v.into());
+    set_prop(scope, init, "metaKey", meta_v.into());
+    set_prop(scope, init, "shiftKey", shift_v.into());
+    set_prop(scope, init, "dataTransfer", dt.into());
+    if let Some(rt) = related {
+        set_prop(scope, init, "relatedTarget", rt.into());
+    }
+    let ev = ctor.new_instance(scope, &[kv.into(), init.into()])?;
+    let ev = mark_trusted(scope, global, ev);
+    if let Some(w) = win {
+        super::native_mouse_ev::reproto_if_iframe(scope, global, w, ev);
+    }
+    Some(ev)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn make_drag_event<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
@@ -281,32 +341,12 @@ fn make_drag_event<'s>(
     dt: Local<'_, v8::Object>,
     cancelable: bool,
 ) -> Option<Local<'s, v8::Object>> {
-    let ctor = get_native_ctor(scope, global, "DragEvent")?;
-    let kv = s_val(scope, ev_type);
-    let init = v8::Object::new(scope);
-    let tv = v8::Boolean::new(scope, true);
-    let cv = v8::Boolean::new(scope, cancelable);
-    let xv = v8::Number::new(scope, x);
-    let yv = v8::Number::new(scope, y);
-    let alt_v = v8::Boolean::new(scope, modifiers & 1 != 0);
-    let ctrl_v = v8::Boolean::new(scope, modifiers & 2 != 0);
-    let meta_v = v8::Boolean::new(scope, modifiers & 4 != 0);
-    let shift_v = v8::Boolean::new(scope, modifiers & 8 != 0);
-    set_prop(scope, init, "bubbles", tv.into());
-    set_prop(scope, init, "cancelable", cv.into());
-    set_prop(scope, init, "composed", tv.into());
-    set_prop(scope, init, "clientX", xv.into());
-    set_prop(scope, init, "clientY", yv.into());
-    set_prop(scope, init, "altKey", alt_v.into());
-    set_prop(scope, init, "ctrlKey", ctrl_v.into());
-    set_prop(scope, init, "metaKey", meta_v.into());
-    set_prop(scope, init, "shiftKey", shift_v.into());
-    set_prop(scope, init, "dataTransfer", dt.into());
-    let ev = ctor.new_instance(scope, &[kv.into(), init.into()])?;
-    Some(mark_trusted(scope, global, ev))
+    make_drag_event_in_frame(
+        scope, global, None, ev_type, x, y, None, None, modifiers, dt, cancelable, None,
+    )
 }
 
-fn get_content_editable_host<'s>(
+pub(super) fn get_content_editable_host<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     el: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
@@ -335,7 +375,10 @@ fn get_content_editable_host<'s>(
     host
 }
 
-fn is_drop_text_control(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>) -> bool {
+pub(super) fn is_drop_text_control(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+) -> bool {
     let nt = get_prop(scope, el, "nodeType")
         .and_then(|v| v.int32_value(scope))
         .unwrap_or(0);
@@ -519,7 +562,7 @@ fn make_drop_input_ev<'s>(
     Some(Local::new(tc, ev))
 }
 
-fn run_content_editable_drop(
+pub(super) fn run_content_editable_drop(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     doc: Local<'_, v8::Object>,
@@ -688,6 +731,55 @@ fn run_content_editable_drop(
 
     if let Some(inp) = make_drop_input_ev(scope, global, "input", plain_text, has_html, false) {
         let _ = dispatch_native_event(scope, global, host, inp);
+    }
+}
+
+pub(super) fn apply_drop_text_control_default(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    target: Local<'_, v8::Object>,
+    drop_dt: Local<'_, v8::Object>,
+) {
+    let tp = s_val(scope, "text/plain");
+    let txt = call_method(scope, drop_dt, "getData", &[tp.into()])
+        .and_then(|v| v.to_string(scope))
+        .map(|s| s.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let cur_s = get_str_opt(scope, target, "value").unwrap_or_default();
+    let cur_u16: Vec<u16> = cur_s.encode_utf16().collect();
+    let ss = get_prop(scope, target, "selectionStart")
+        .and_then(|v| v.int32_value(scope))
+        .map(|n| (n.max(0) as usize).min(cur_u16.len()))
+        .unwrap_or(cur_u16.len());
+    let se = get_prop(scope, target, "selectionEnd")
+        .and_then(|v| v.int32_value(scope))
+        .map(|n| (n.max(0) as usize).min(cur_u16.len()))
+        .unwrap_or(ss)
+        .max(ss);
+    let ins_u16: Vec<u16> = txt.encode_utf16().collect();
+    let mut next_u16 = Vec::with_capacity(cur_u16.len() + ins_u16.len());
+    next_u16.extend_from_slice(&cur_u16[..ss]);
+    next_u16.extend_from_slice(&ins_u16);
+    next_u16.extend_from_slice(&cur_u16[se..]);
+    let next = String::from_utf16_lossy(&next_u16);
+    super::native_keyboard::set_control_val_native(scope, global, target, &next);
+    let pos = v8::Integer::new(scope, (ss + ins_u16.len()) as i32);
+    let _ = call_method(
+        scope,
+        target,
+        "setSelectionRange",
+        &[pos.into(), pos.into()],
+    );
+    if let Some(ev_ctor) = get_native_ctor(scope, global, "Event") {
+        let kv = s_val(scope, "input");
+        let init = v8::Object::new(scope);
+        let tv = v8::Boolean::new(scope, true);
+        set_prop(scope, init, "bubbles", tv.into());
+        set_prop(scope, init, "composed", tv.into());
+        if let Some(ie) = ev_ctor.new_instance(scope, &[kv.into(), init.into()]) {
+            let ie = mark_trusted(scope, global, ie);
+            let _ = dispatch_native_event(scope, global, target, ie);
+        }
     }
 }
 
@@ -880,53 +972,7 @@ impl JsRuntime {
                                         }
                                     }
                                 } else if is_drop_text_control(tc, target) {
-                                    let tp = s_val(tc, "text/plain");
-                                    let txt = call_method(tc, drop_dt, "getData", &[tp.into()])
-                                        .and_then(|v| v.to_string(tc))
-                                        .map(|s| s.to_rust_string_lossy(tc))
-                                        .unwrap_or_default();
-                                    let cur_s =
-                                        get_str_opt(tc, target, "value").unwrap_or_default();
-                                    let cur_u16: Vec<u16> = cur_s.encode_utf16().collect();
-                                    let ss = get_prop(tc, target, "selectionStart")
-                                        .and_then(|v| v.int32_value(tc))
-                                        .map(|n| (n.max(0) as usize).min(cur_u16.len()))
-                                        .unwrap_or(cur_u16.len());
-                                    let se = get_prop(tc, target, "selectionEnd")
-                                        .and_then(|v| v.int32_value(tc))
-                                        .map(|n| (n.max(0) as usize).min(cur_u16.len()))
-                                        .unwrap_or(ss)
-                                        .max(ss);
-                                    let ins_u16: Vec<u16> = txt.encode_utf16().collect();
-                                    let mut next_u16 =
-                                        Vec::with_capacity(cur_u16.len() + ins_u16.len());
-                                    next_u16.extend_from_slice(&cur_u16[..ss]);
-                                    next_u16.extend_from_slice(&ins_u16);
-                                    next_u16.extend_from_slice(&cur_u16[se..]);
-                                    let next = String::from_utf16_lossy(&next_u16);
-                                    super::native_keyboard::set_control_val_native(
-                                        tc, global, target, &next,
-                                    );
-                                    let pos = v8::Integer::new(tc, (ss + ins_u16.len()) as i32);
-                                    let _ = call_method(
-                                        tc,
-                                        target,
-                                        "setSelectionRange",
-                                        &[pos.into(), pos.into()],
-                                    );
-                                    if let Some(ev_ctor) = get_native_ctor(tc, global, "Event") {
-                                        let kv = s_val(tc, "input");
-                                        let init = v8::Object::new(tc);
-                                        let tv = v8::Boolean::new(tc, true);
-                                        set_prop(tc, init, "bubbles", tv.into());
-                                        set_prop(tc, init, "composed", tv.into());
-                                        if let Some(ie) =
-                                            ev_ctor.new_instance(tc, &[kv.into(), init.into()])
-                                        {
-                                            let ie = mark_trusted(tc, global, ie);
-                                            let _ = dispatch_native_event(tc, global, target, ie);
-                                        }
-                                    }
+                                    apply_drop_text_control_default(tc, global, target, drop_dt);
                                 } else if let Some(ce_host) = get_content_editable_host(tc, target)
                                 {
                                     let tp = s_val(tc, "text/plain");

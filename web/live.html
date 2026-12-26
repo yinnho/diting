@@ -37,6 +37,10 @@
   button:hover { background: #30363d; }
   button.primary { background: #1f4d2a; border-color: #2ea043; }
   button.primary:hover { background: #276e37; }
+  button.warn { border-color: var(--warn); color: #f0c965; background: rgba(210, 153, 34, 0.14); }
+  button.warn:hover { background: rgba(210, 153, 34, 0.24); }
+  button.warn.on { background: #7a5710; border-color: #f0c965; color: #fff8e1; font-weight: 600; }
+  #focusGate { display: none; }
   select, input[type=text], input[type=number] {
     padding: 6px 8px; background: var(--bg); color: var(--fg);
     border: 1px solid var(--border); border-radius: 6px; font-size: 13px;
@@ -70,12 +74,21 @@
   .badge.dorm { color: var(--dim); border-color: var(--dim); }
   /* --- live view --- */
   #stagewrap {
-    height: 100%; overflow: auto; display: none;
+    position: relative; height: 100%; overflow: auto; display: none;
     background: repeating-conic-gradient(#111 0% 25%, #0d1117 0% 50%) 50% / 24px 24px;
+  }
+  #stageinner {
+    position: relative; margin: 0 auto; width: fit-content;
+  }
+  #wsstage {
+    display: none; margin: 0 auto; cursor: crosshair; touch-action: none;
+    outline: none; user-select: none; -webkit-user-select: none;
+    transition: width .18s ease, height .18s ease;
   }
   #shot {
     display: block; margin: 0 auto; image-rendering: auto;
     cursor: crosshair; touch-action: none;
+    transition: width .18s ease, height .18s ease;
   }
   #inputbar {
     display: none; gap: 8px; padding: 8px 12px; align-items: center;
@@ -86,7 +99,7 @@
   .ripple {
     position: absolute; width: 22px; height: 22px; margin: -11px 0 0 -11px;
     border: 2px solid var(--accent); border-radius: 50%; pointer-events: none;
-    animation: rip .5s ease-out forwards;
+    animation: rip .5s ease-out forwards; z-index: 6;
   }
   @keyframes rip { from { transform: scale(.3); opacity: 1; } to { transform: scale(1.6); opacity: 0; } }
   .gate-box {
@@ -104,7 +117,8 @@
   <input id="urlbar" type="text" placeholder="https:// — navigate the session here" spellcheck="false">
   <button class="primary" id="go">Go</button>
   <button id="refresh" title="Refresh frame immediately">Refresh</button>
-  <select id="ms" title="Frame poll interval">
+  <button class="warn" id="focusGate" title="Zoom onto the verification widget">Focus Challenge</button>
+  <select id="ms" title="HTTP fallback frame poll interval">
     <option value="5000">0.2 fps</option>
     <option value="2000">0.5 fps</option>
     <option value="1000" selected>1 fps</option>
@@ -121,7 +135,7 @@
 <main>
   <div id="picker">
     <h1>Live sessions</h1>
-    <p class="sub">Watch an agent-driven browser session and take over with your mouse. Same engine, same session — every click lands on the real page.</p>
+    <p class="sub">Watch an agent-driven browser session and take over with your mouse. Same engine, same session — every click, drag, wheel, and key lands live on the real page.</p>
     <form id="newform">
       <input type="text" id="newurl" placeholder="https://example.com" spellcheck="false" style="flex:1 1 260px">
       <input type="number" id="neww" placeholder="width" min="200" max="3840" style="width:90px">
@@ -130,7 +144,12 @@
     </form>
     <div id="sesslist"></div>
   </div>
-  <div id="stagewrap"><img id="shot" alt="session frame"></div>
+  <div id="stagewrap">
+    <div id="stageinner">
+      <canvas id="wsstage" tabindex="0"></canvas>
+      <img id="shot" alt="session frame">
+    </div>
+  </div>
 </main>
 
 <div id="inputbar">
@@ -145,13 +164,14 @@
 // ---------------------------------------------------------------------------
 // Config: ?session=<id> opens a live view directly; ?api=<base> overrides the
 // API origin (default: same origin — the hosted deployment serves this page
-// next to the REST API); ?ms=<n> sets the initial poll interval.
+// next to the REST API); ?ms=<n> sets the HTTP fallback poll interval.
 // API surface used (all same-origin):
+//   WS   /session/:id/live/ws               → real-time dirty-rect PNG stream + live input
 //   GET  /session/list                      → {count, sessions:[{session_id, idle_secs, expires_in_secs, keepalive, persistent}]}
 //   POST /session/create {url,width,height} → {session_id, ...}
 //   POST /session/:id/navigate   {url}
 //   POST /session/:id/state      {}         → text: url=/title=/viewport=WxH + indexed elements
-//   POST /session/:id/screenshot {}         → {url,width,height,image_base64,format}
+//   POST /session/:id/screenshot {}         → {url,width,height,image_base64,format} (HTTP fallback)
 //   POST /session/:id/click_xy   {x,y,button?,click_count?}
 //   POST /session/:id/drag       {from:{x,y}, to:{x,y}, points?:[{x,y,delay_ms}]}
 //   GET  /session/:id/challenges            → {needs_human, dom_gates:[{kind,in_iframe,rect,hint}], ...}
@@ -161,33 +181,52 @@
 const qs = new URLSearchParams(location.search);
 const API = (qs.get("api") || "").replace(/\/+$/, "");
 // #162: when the instance sets DITING_TOKEN, the human opens
-// /live?token=<t> and every API call here carries it as a Bearer header.
+// /live?token=<t> and every API/WS call carries it.
 const TOKEN = qs.get("token") || "";
 const $ = (id) => document.getElementById(id);
 
+const wsCanvas = $("wsstage");
+const wsCtx = wsCanvas.getContext("2d");
+
 const state = {
   session: qs.get("session") || "",
-  // Active default 1 fps so sliders/challenges appear promptly for human
-  // takeover; hidden tabs pause completely, and 2 min without interaction
-  // drops to a 10 s heartbeat (any click/drag/key/wheel restores full rate).
   ms: Number(qs.get("ms")) || Number($("ms").value) || 1000,
   SLOW_MS: 10000, IDLE_SLOW_AFTER_MS: 120000,
   paused: false, hidden: document.hidden, slow: false, lastInteract: Date.now(),
-  challengeActive: false, challengeGates: [],
+  // Challenge / Focus Zoom state
+  challengeActive: false, wsChallengeActive: false, httpChallengeActive: false,
+  challengeBox: null,    // [x, y, w, h] from WS meta or /challenges
+  challengeGates: [],    // [{kind, in_iframe, rect, hint}]
+  focusZoom: false,
+  // Stage & frame telemetry
   img: $("shot"),
+  wsCanvas,
+  ws: null, wsGen: 0, wsConnected: false, wsHasFrame: false,
+  wsQueue: Promise.resolve(), wsFrameTs: [], wsRenderMs: null,
+  wsRetryTimer: 0, wsRetryDelay: 1500, wsDormant: false,
+  // Real-time pointer tracking on #wsstage
+  pendingMove: null, moveRaf: 0, activeTouchId: null,
+  clickAt: 0, clickX: 0, clickY: 0, clickCount: 1,
   lastFrameAt: 0, frameMs: null, frames: 0, errStreak: 0,
   natW: 0, natH: 0,
   elements: [],          // [{index,tag,rect:[x,y,w,h]}] viewport-relative
   targetIndex: null,
-  suppressClick: false,  // set by a finished drag; the click handler eats it
+  suppressClick: false,  // set by a finished HTTP fallback drag
   pollTimer: 0, stateTimer: 0,
 };
+
 for (const ev of ["pointerdown", "wheel", "keydown"]) {
   document.addEventListener(ev, () => { state.lastInteract = Date.now(); }, { passive: true });
 }
 document.addEventListener("visibilitychange", () => {
   state.hidden = document.hidden;
-  if (!state.hidden && state.session && !state.paused) grabFrame();
+  if (!state.hidden && state.session && !state.paused) {
+    if (state.wsConnected) wsSend({ op: "refresh" });
+    else grabFrame();
+  }
+});
+window.addEventListener("resize", () => {
+  if (state.session) applyStageSize(false);
 });
 
 function api(path, opts) {
@@ -210,25 +249,169 @@ const banner = (msg, isErr) => {
   b.style.color = isErr ? "#ffb3ad" : "#e3b341";
 };
 
+function liveWsUrl(id) {
+  let base;
+  if (API && /^https?:\/\//i.test(API)) {
+    base = API.replace(/^http/i, "ws");
+  } else {
+    base = (location.protocol === "https:" ? "wss:" : "ws:") + "//" + location.host + API;
+  }
+  const tokenQuery = TOKEN ? "?token=" + encodeURIComponent(TOKEN) : "";
+  return `${base}/session/${encodeURIComponent(id)}/live/ws${tokenQuery}`;
+}
+
+function wsSend(obj) {
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    state.ws.send(JSON.stringify(obj));
+    return true;
+  }
+  return false;
+}
+
+function activeStage() {
+  return state.wsHasFrame && state.wsCanvas.style.display !== "none" ? state.wsCanvas : state.img;
+}
+
+function effectiveChallengeBox() {
+  if (Array.isArray(state.challengeBox) && state.challengeBox.length === 4) {
+    return state.challengeBox;
+  }
+  for (const g of state.challengeGates) {
+    if (Array.isArray(g.rect) && g.rect.length === 4 && g.rect[2] >= 24 && g.rect[3] >= 20) {
+      return g.rect;
+    }
+  }
+  return null;
+}
+
+function syncFocusButton() {
+  const btn = $("focusGate");
+  const box = effectiveChallengeBox();
+  const show = Boolean(box || state.challengeActive);
+  btn.style.display = show ? "inline-block" : "none";
+  if (!show && state.focusZoom) {
+    state.focusZoom = false;
+    applyStageSize(false);
+  }
+  btn.classList.toggle("on", state.focusZoom);
+  btn.textContent = state.focusZoom ? "Reset Zoom" : "Focus Challenge";
+}
+
+function applyStageSize(scrollToTarget) {
+  if (!state.natW || !state.natH) return;
+  const wrap = $("stagewrap");
+  const el = activeStage();
+  let scale = 1;
+  let focusCenter = null;
+
+  if (state.focusZoom) {
+    const box = effectiveChallengeBox();
+    const wrapW = Math.max(200, wrap.clientWidth - 24);
+    const wrapH = Math.max(200, wrap.clientHeight - 24);
+    if (box) {
+      const [bx, by, bw, bh] = box;
+      const pad = 24;
+      const px = Math.max(0, bx - pad);
+      const py = Math.max(0, by - pad);
+      const pw = Math.max(60, Math.min(state.natW - px, bw + pad * 2));
+      const ph = Math.max(60, Math.min(state.natH - py, bh + pad * 2));
+      scale = Math.max(1.15, Math.min(3.0, wrapW / pw, wrapH / ph));
+      focusCenter = { x: px + pw / 2, y: py + ph / 2 };
+    } else {
+      scale = 1.6;
+      focusCenter = { x: state.natW / 2, y: state.natH / 2 };
+    }
+  }
+
+  const cssW = Math.max(1, Math.round(state.natW * scale));
+  const cssH = Math.max(1, Math.round(state.natH * scale));
+  state.wsCanvas.style.width = cssW + "px";
+  state.wsCanvas.style.height = cssH + "px";
+  state.img.style.width = cssW + "px";
+  state.img.style.height = cssH + "px";
+
+  if (scrollToTarget && focusCenter) {
+    requestAnimationFrame(() => {
+      const r = el.getBoundingClientRect();
+      const wr = wrap.getBoundingClientRect();
+      const elLeft = r.left - wr.left + wrap.scrollLeft;
+      const elTop = r.top - wr.top + wrap.scrollTop;
+      const sx = (focusCenter.x / state.natW) * r.width;
+      const sy = (focusCenter.y / state.natH) * r.height;
+      wrap.scrollTo({
+        left: Math.max(0, elLeft + sx - wrap.clientWidth / 2),
+        top: Math.max(0, elTop + sy - wrap.clientHeight / 2),
+        behavior: "smooth",
+      });
+      renderGateOverlays();
+    });
+  } else {
+    renderGateOverlays();
+  }
+}
+
+function syncChallengeUi() {
+  const active = Boolean(state.wsChallengeActive || state.httpChallengeActive);
+  const wasActive = state.challengeActive;
+  state.challengeActive = active;
+  if (active) {
+    const hasSlider = state.challengeGates.some((g) => g.kind === "slider");
+    const inIframe = state.challengeGates.some((g) => g.in_iframe);
+    const label = hasSlider
+      ? (inIframe ? "检测到页面内嵌滑块验证：请直接在下方画面上按住滑块拖动完成验证"
+                  : "检测到滑块验证：请直接在下方画面上按住滑块拖动完成验证")
+      : "检测到页面安全验证：请直接在下方画面上完成人工验证";
+    banner(label, false);
+    renderGateOverlays();
+  } else if (wasActive) {
+    banner("");
+    clearGateOverlays();
+  }
+  syncFocusButton();
+  updateStats();
+}
+
 // --- view switching --------------------------------------------------------
+function buildLocationQuery(sessionId) {
+  const parts = [];
+  if (sessionId) parts.push("session=" + encodeURIComponent(sessionId));
+  if (API) parts.push("api=" + encodeURIComponent(API));
+  if (TOKEN) parts.push("token=" + encodeURIComponent(TOKEN));
+  return parts.length ? "?" + parts.join("&") : location.pathname;
+}
 function showLive(id) {
   state.session = id;
-  history.replaceState(null, "", "?session=" + encodeURIComponent(id) +
-    (API ? "&api=" + encodeURIComponent(API) : ""));
+  state.focusZoom = false;
+  state.wsChallengeActive = false;
+  state.httpChallengeActive = false;
+  state.challengeActive = false;
+  state.challengeBox = null;
+  state.challengeGates = [];
+  state.wsDormant = false;
+  state.frames = 0;
+  state.errStreak = 0;
+  history.replaceState(null, "", buildLocationQuery(id));
   $("picker").style.display = "none";
   $("stagewrap").style.display = "block";
   $("inputbar").style.display = "flex";
   banner("");
+  syncFocusButton();
   startLoops();
+  connectWs(id);
 }
 function showPicker() {
+  closeWs();
   stopLoops();
   state.session = "";
-  history.replaceState(null, "", location.pathname + (API ? "?api=" + encodeURIComponent(API) : ""));
+  state.focusZoom = false;
+  state.challengeActive = false;
+  state.challengeBox = null;
+  history.replaceState(null, "", buildLocationQuery(""));
   $("picker").style.display = "block";
   $("stagewrap").style.display = "none";
   $("inputbar").style.display = "none";
   $("dot").className = "dot";
+  syncFocusButton();
   refreshList();
 }
 
@@ -271,7 +454,203 @@ $("newform").onsubmit = async (ev) => {
   } catch (e) { banner("create failed: " + e.message, true); }
 };
 
-// --- live loops ------------------------------------------------------------
+// --- WebSocket real-time dirty-rect stream ---------------------------------
+function clearPendingMove() {
+  state.pendingMove = null;
+  if (state.moveRaf) {
+    cancelAnimationFrame(state.moveRaf);
+    state.moveRaf = 0;
+  }
+}
+function flushPendingMove() {
+  if (state.moveRaf) {
+    cancelAnimationFrame(state.moveRaf);
+    state.moveRaf = 0;
+  }
+  if (state.pendingMove) {
+    const m = state.pendingMove;
+    state.pendingMove = null;
+    wsSend(m);
+  }
+}
+function queueMove(msg) {
+  state.pendingMove = msg;
+  if (!state.moveRaf) {
+    state.moveRaf = requestAnimationFrame(() => {
+      state.moveRaf = 0;
+      flushPendingMove();
+    });
+  }
+}
+
+function showWsCanvas() {
+  state.wsCanvas.style.display = "block";
+  state.img.style.display = "none";
+}
+function showFallbackImg() {
+  state.wsCanvas.style.display = "none";
+  state.img.style.display = "block";
+}
+
+function closeWs() {
+  state.wsGen++;
+  clearTimeout(state.wsRetryTimer);
+  state.wsRetryTimer = 0;
+  clearPendingMove();
+  state.wsConnected = false;
+  if (state.ws) {
+    try { state.ws.close(); } catch {}
+    state.ws = null;
+  }
+}
+
+function scheduleWsReconnect() {
+  clearTimeout(state.wsRetryTimer);
+  if (!state.session || state.paused || state.wsDormant) return;
+  const delay = state.wsRetryDelay;
+  state.wsRetryDelay = Math.min(10000, Math.round(state.wsRetryDelay * 1.5));
+  state.wsRetryTimer = setTimeout(() => {
+    if (state.session && !state.paused && !state.wsConnected && !state.wsDormant) {
+      connectWs(state.session);
+    }
+  }, delay);
+}
+
+function connectWs(id) {
+  closeWs();
+  if (!id || state.paused) return;
+  const gen = state.wsGen;
+  state.wsFrameTs = [];
+  let ws;
+  try {
+    ws = new WebSocket(liveWsUrl(id));
+  } catch {
+    showFallbackImg();
+    grabFrame();
+    return;
+  }
+  ws.binaryType = "arraybuffer";
+  state.ws = ws;
+
+  ws.onopen = () => {
+    if (gen !== state.wsGen) return;
+    state.wsConnected = true;
+    state.wsRetryDelay = 1500;
+    state.errStreak = 0;
+    $("dot").className = "dot live";
+    updateStats();
+  };
+
+  ws.onmessage = (ev) => {
+    if (gen !== state.wsGen) return;
+    if (ev.data instanceof ArrayBuffer) {
+      onWsBinaryFrame(ev.data, gen);
+    } else if (typeof ev.data === "string") {
+      onWsTextMessage(ev.data);
+    }
+  };
+
+  ws.onerror = () => {
+    if (gen !== state.wsGen) return;
+    state.wsConnected = false;
+  };
+
+  ws.onclose = () => {
+    if (gen !== state.wsGen) return;
+    state.wsConnected = false;
+    state.ws = null;
+    clearPendingMove();
+    if (!state.session || state.paused || state.wsDormant) return;
+    // Seamless HTTP fallback while scheduling gentle WS reconnect.
+    showFallbackImg();
+    updateStats();
+    grabFrame();
+    scheduleWsReconnect();
+  };
+}
+
+function onWsTextMessage(raw) {
+  let msg;
+  try { msg = JSON.parse(raw); } catch { return; }
+  if (msg.event === "meta") {
+    const w = Math.max(1, Number(msg.width) || state.natW || 1280);
+    const h = Math.max(1, Number(msg.height) || state.natH || 720);
+    const resized = (state.wsCanvas.width !== w || state.wsCanvas.height !== h || state.natW !== w || state.natH !== h);
+    state.natW = w;
+    state.natH = h;
+    if (state.wsCanvas.width !== w || state.wsCanvas.height !== h) {
+      state.wsCanvas.width = w;
+      state.wsCanvas.height = h;
+    }
+    if (resized) applyStageSize(state.focusZoom);
+    if (msg.url) {
+      const ub = $("urlbar");
+      if (document.activeElement !== ub) ub.value = msg.url;
+    }
+    state.wsChallengeActive = !!msg.challenge_active;
+    state.challengeBox = Array.isArray(msg.challenge_box) && msg.challenge_box.length === 4
+      ? msg.challenge_box
+      : null;
+    syncChallengeUi();
+  } else if (msg.event === "error") {
+    if (msg.code === "dormant") {
+      state.wsDormant = true;
+      banner("session is dormant (registered at boot, page JS not running) — press Go or send a navigate to wake it", false);
+      state.paused = true;
+      syncPauseBtn();
+    } else if (msg.message) {
+      banner("live stream: " + msg.message, true);
+    }
+  }
+}
+
+function onWsBinaryFrame(buf, gen) {
+  if (buf.byteLength < 24) return;
+  const dv = new DataView(buf);
+  const x = dv.getUint32(4, true);
+  const y = dv.getUint32(8, true);
+  const w = dv.getUint32(12, true);
+  const h = dv.getUint32(16, true);
+  const renderMs = dv.getUint32(20, true);
+  const pngBytes = new Uint8Array(buf, 24);
+  const bmpPromise = createImageBitmap(new Blob([pngBytes], { type: "image/png" })).catch(() => null);
+
+  state.wsQueue = state.wsQueue.then(async () => {
+    const bmp = await bmpPromise;
+    if (!bmp) return;
+    try {
+      if (gen !== state.wsGen) return;
+      if (!state.wsCanvas.width || !state.wsCanvas.height) {
+        state.natW = Math.max(1, x + w);
+        state.natH = Math.max(1, y + h);
+        state.wsCanvas.width = state.natW;
+        state.wsCanvas.height = state.natH;
+        applyStageSize(state.focusZoom);
+      }
+      wsCtx.drawImage(bmp, x, y, w, h);
+      if (!state.wsHasFrame || state.wsCanvas.style.display === "none") {
+        state.wsHasFrame = true;
+        showWsCanvas();
+        applyStageSize(state.focusZoom);
+      }
+      const now = performance.now();
+      state.wsFrameTs.push(now);
+      while (state.wsFrameTs.length && now - state.wsFrameTs[0] > 1000) {
+        state.wsFrameTs.shift();
+      }
+      state.wsRenderMs = renderMs;
+      state.frames++;
+      state.errStreak = 0;
+      state.lastFrameAt = Date.now();
+      $("dot").className = "dot live";
+      updateStats();
+    } finally {
+      bmp.close();
+    }
+  });
+}
+
+// --- live loops (HTTP fallback + /state & /challenges sideband) ------------
 function pollMs() {
   if (state.slow) return state.SLOW_MS;
   if (state.challengeActive) return Math.min(state.ms, 600);
@@ -281,7 +660,10 @@ function startLoops() {
   stopLoops();
   const tick = async () => {
     state.slow = Date.now() - state.lastInteract > state.IDLE_SLOW_AFTER_MS;
-    if (!state.paused && state.session && !document.hidden) await grabFrame();
+    // Skip HTTP screenshot polling whenever WebSocket live stream is active.
+    if (!state.paused && state.session && !document.hidden && !state.wsConnected) {
+      await grabFrame();
+    }
     state.pollTimer = setTimeout(tick, pollMs());
   };
   const stick = async () => {
@@ -290,7 +672,8 @@ function startLoops() {
     }
     state.stateTimer = setTimeout(stick, state.challengeActive ? 1500 : 2500);
   };
-  tick(); stick();
+  state.pollTimer = setTimeout(tick, 400);
+  stick();
 }
 function stopLoops() {
   clearTimeout(state.pollTimer); clearTimeout(state.stateTimer);
@@ -303,14 +686,20 @@ function clearGateOverlays() {
 
 function renderGateOverlays() {
   clearGateOverlays();
-  if (!state.challengeActive || !state.challengeGates.length || !state.natW) return;
+  if (!state.challengeActive || !state.natW || !state.natH) return;
+  const rects = [];
+  for (const g of state.challengeGates) {
+    if (Array.isArray(g.rect) && g.rect.length === 4) rects.push(g.rect);
+  }
+  if (!rects.length && Array.isArray(state.challengeBox) && state.challengeBox.length === 4) {
+    rects.push(state.challengeBox);
+  }
+  if (!rects.length) return;
   const wrap = $("stagewrap");
-  const r = state.img.getBoundingClientRect();
+  const r = activeStage().getBoundingClientRect();
   const wr = wrap.getBoundingClientRect();
   if (!r.width || !r.height) return;
-  for (const g of state.challengeGates) {
-    if (!Array.isArray(g.rect) || g.rect.length !== 4) continue;
-    const [gx, gy, gw, gh] = g.rect;
+  for (const [gx, gy, gw, gh] of rects) {
     if (gw < 12 || gh < 12) continue;
     const box = document.createElement("div");
     box.className = "gate-box";
@@ -327,42 +716,26 @@ async function grabChallenges() {
     const ch = await (await api(`/session/${encodeURIComponent(state.session)}/challenges`)).json();
     const active = !!ch.needs_human || (Array.isArray(ch.events) && ch.events.length > 0);
     const gates = Array.isArray(ch.dom_gates) ? ch.dom_gates : [];
-    const wasActive = state.challengeActive;
-    state.challengeActive = active;
+    const wasActive = state.httpChallengeActive;
+    state.httpChallengeActive = active;
     state.challengeGates = gates;
-    if (active) {
-      const hasSlider = gates.some((g) => g.kind === "slider");
-      const inIframe = gates.some((g) => g.in_iframe);
-      const label = hasSlider
-        ? (inIframe ? "检测到页面内嵌滑块验证：请直接在下方画面上按住滑块拖动完成验证"
-                    : "检测到滑块验证：请直接在下方画面上按住滑块拖动完成验证")
-        : "检测到页面安全验证：请直接在下方画面上完成人工验证";
-      banner(label, false);
-      renderGateOverlays();
-      if (!wasActive) {
-        updateStats();
-        grabFrame();
-      }
-    } else if (wasActive) {
-      banner("");
-      clearGateOverlays();
-      updateStats();
+    syncChallengeUi();
+    if (active && !wasActive && !state.wsConnected) {
+      grabFrame();
     }
   } catch { /* challenge probe is advisory */ }
 }
 
 async function grabFrame() {
+  if (state.wsConnected) return;
   const t0 = performance.now();
   try {
-    // Render at the display's device ratio (#185): the bitmap comes back
-    // width·dpr tall·dpr (sharp on Retina); the img is displayed at its CSS
-    // size and every coordinate below stays CSS px.
     const dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
     const r = await (await j(`/session/${encodeURIComponent(state.session)}/screenshot`, { dpr })).json();
     state.img.src = "data:image/" + (r.format || "png") + ";base64," + r.image_base64;
-    state.img.style.width = (r.width / dpr) + "px";
-    state.img.style.height = (r.height / dpr) + "px";
     state.natW = r.width / dpr; state.natH = r.height / dpr;
+    showFallbackImg();
+    applyStageSize(false);
     state.frameMs = Math.round(performance.now() - t0);
     state.frames++; state.errStreak = 0;
     state.lastFrameAt = Date.now();
@@ -377,8 +750,7 @@ async function grabFrame() {
     if (state.errStreak >= 3) {
       const msg = String(e.message || "");
       if (msg.includes("dormant")) {
-        // Boot-registered shell, page JS not running — stop hammering it;
-        // a working command (navigate / the urlbar Go) wakes the page.
+        state.wsDormant = true;
         banner("session is dormant (registered at boot, page JS not running) — press Go or send a navigate to wake it", false);
         state.paused = true; syncPauseBtn();
       } else {
@@ -392,8 +764,6 @@ async function grabState() {
   try {
     const text = await (await j(`/session/${encodeURIComponent(state.session)}/state`, {})).text();
     const els = [];
-    // Lines: `[12] <a href="…" rect=[x,y,WxH]>text</a>` — rect is mid-line;
-    // coordinates are viewport-relative, the same space click_xy dispatches into.
     const re = /^\[(\d+)\]\s+(\S+).*?rect=\[(-?\d+),(-?\d+),(\d+)x(\d+)\]/;
     for (const line of text.split("\n")) {
       const m = re.exec(line.trim());
@@ -407,21 +777,45 @@ async function grabState() {
 }
 
 function updateStats() {
+  if (state.wsConnected) {
+    const now = performance.now();
+    while (state.wsFrameTs.length && now - state.wsFrameTs[0] > 1000) {
+      state.wsFrameTs.shift();
+    }
+    const ms = state.wsRenderMs != null ? state.wsRenderMs : 0;
+    const fps = state.wsFrameTs.length;
+    $("stats").textContent =
+      `WS live · ${ms}ms · ${fps}fps` +
+      (state.challengeActive ? " · 需人工验证" : "") +
+      (state.focusZoom ? " · zoomed" : "");
+    return;
+  }
   const fps = state.frameMs ? (1000 / pollMs()).toFixed(1) : "—";
   $("stats").textContent =
     `${state.frameMs != null ? state.frameMs + "ms/frame" : "…"} · poll ${fps}/s · ${state.frames}f` +
     (state.challengeActive ? " · 需人工验证" : "") +
+    (state.focusZoom ? " · zoomed" : "") +
     (state.slow ? " · idle-slow" : "") +
     (state.errStreak ? ` · ${state.errStreak} err` : "");
 }
 
-// --- interactions: click / double / right / wheel → real session events ----
-// Map a point in the displayed <img> to the frame's natural CSS-pixel space.
+// --- coordinate mapping & shared helpers -----------------------------------
 function toNatural(ev) {
-  const r = state.img.getBoundingClientRect();
+  const el = activeStage();
+  const r = el.getBoundingClientRect();
+  if (!r.width || !r.height) return { x: 0, y: 0 };
   const x = (ev.clientX - r.left) * (state.natW || r.width) / r.width;
   const y = (ev.clientY - r.top) * (state.natH || r.height) / r.height;
-  return { x: Math.max(0, Math.min(x, state.natW)), y: Math.max(0, Math.min(y, state.natH)) };
+  return {
+    x: Math.round(Math.max(0, Math.min(x, state.natW || r.width)) * 10) / 10,
+    y: Math.round(Math.max(0, Math.min(y, state.natH || r.height)) * 10) / 10,
+  };
+}
+function modsOf(ev) {
+  return (ev.altKey ? 1 : 0) | (ev.ctrlKey ? 2 : 0) | (ev.metaKey ? 4 : 0) | (ev.shiftKey ? 8 : 0);
+}
+function btnName(button) {
+  return button === 2 ? "right" : button === 1 ? "middle" : "left";
 }
 function ripple(ev) {
   const wrap = $("stagewrap");
@@ -434,7 +828,6 @@ function ripple(ev) {
   setTimeout(() => d.remove(), 500);
 }
 function elementAt(x, y) {
-  // Smallest indexed rect containing the point — the most specific hit.
   let best = null, bestArea = Infinity;
   for (const el of state.elements) {
     const [rx, ry, rw, rh] = el.rect;
@@ -444,20 +837,141 @@ function elementAt(x, y) {
   }
   return best;
 }
+function updateTargetAt(x, y) {
+  const hit = elementAt(x, y);
+  if (hit) {
+    state.targetIndex = hit.index;
+    $("target").textContent = `[${hit.index}] ${hit.tag}`;
+  } else {
+    state.targetIndex = null;
+    $("target").textContent = "no indexed element at click";
+  }
+}
 async function act(path, body) {
   try { await j(`/session/${encodeURIComponent(state.session)}/${path}`, body); }
   catch (e) { banner(`${path} failed: ` + e.message, true); return false; }
   return true;
 }
 
+// --- real-time WS input forwarding on #wsstage -----------------------------
+state.wsCanvas.addEventListener("pointerdown", (ev) => {
+  state.wsCanvas.focus({ preventScroll: true });
+  try { state.wsCanvas.setPointerCapture(ev.pointerId); } catch {}
+  const p = toNatural(ev);
+  updateTargetAt(p.x, p.y);
+  ripple(ev);
+  if (ev.pointerType === "touch") {
+    state.activeTouchId = ev.pointerId;
+    wsSend({ op: "touch", phase: "down", x: p.x, y: p.y });
+    return;
+  }
+  const now = performance.now();
+  state.clickCount = (now - state.clickAt < 400 && Math.hypot(p.x - state.clickX, p.y - state.clickY) <= 6)
+    ? Math.min(3, state.clickCount + 1)
+    : 1;
+  state.clickAt = now; state.clickX = p.x; state.clickY = p.y;
+  wsSend({
+    op: "mouse",
+    phase: "down",
+    x: p.x,
+    y: p.y,
+    button: btnName(ev.button),
+    click_count: ev.detail || state.clickCount || 1,
+    modifiers: modsOf(ev),
+  });
+});
+
+state.wsCanvas.addEventListener("pointermove", (ev) => {
+  if (!state.wsConnected) return;
+  const p = toNatural(ev);
+  if (ev.pointerType === "touch") {
+    if (state.activeTouchId === ev.pointerId) {
+      queueMove({ op: "touch", phase: "move", x: p.x, y: p.y });
+    }
+    return;
+  }
+  queueMove({
+    op: "mouse",
+    phase: "move",
+    x: p.x,
+    y: p.y,
+    button: btnName(ev.button),
+    click_count: ev.detail || 0,
+    modifiers: modsOf(ev),
+  });
+});
+
+state.wsCanvas.addEventListener("pointerup", (ev) => {
+  flushPendingMove();
+  const p = toNatural(ev);
+  if (ev.pointerType === "touch") {
+    if (state.activeTouchId === ev.pointerId) {
+      state.activeTouchId = null;
+      wsSend({ op: "touch", phase: "up", x: p.x, y: p.y });
+    }
+    return;
+  }
+  wsSend({
+    op: "mouse",
+    phase: "up",
+    x: p.x,
+    y: p.y,
+    button: btnName(ev.button),
+    click_count: ev.detail || state.clickCount || 1,
+    modifiers: modsOf(ev),
+  });
+});
+
+state.wsCanvas.addEventListener("pointercancel", (ev) => {
+  clearPendingMove();
+  if (ev.pointerType === "touch" && state.activeTouchId === ev.pointerId) {
+    state.activeTouchId = null;
+    const p = toNatural(ev);
+    wsSend({ op: "touch", phase: "cancel", x: p.x, y: p.y });
+  }
+});
+
+state.wsCanvas.addEventListener("contextmenu", (ev) => ev.preventDefault());
+
+state.wsCanvas.addEventListener("wheel", (ev) => {
+  if (!state.wsConnected) return;
+  ev.preventDefault();
+  const p = toNatural(ev);
+  wsSend({
+    op: "wheel",
+    x: p.x,
+    y: p.y,
+    dx: ev.deltaX,
+    dy: ev.deltaY,
+    modifiers: modsOf(ev),
+  });
+}, { passive: false });
+
+function forwardWsKey(phase, ev) {
+  if (!state.wsConnected || !state.session) return;
+  const active = document.activeElement;
+  if (active !== state.wsCanvas) return;
+  if (active && (/^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName) || active.isContentEditable)) return;
+  if (/^Arrow(Up|Down|Left|Right)$/.test(ev.key) || ev.key === " " || ev.key === "Tab" || ev.key === "Backspace") {
+    ev.preventDefault();
+  }
+  wsSend({
+    op: "key",
+    phase,
+    key: ev.key,
+    code: ev.code,
+    text: phase === "down" && ev.key.length === 1 ? ev.key : "",
+    modifiers: modsOf(ev),
+  });
+}
+state.wsCanvas.addEventListener("keydown", (ev) => forwardWsKey("down", ev));
+state.wsCanvas.addEventListener("keyup", (ev) => forwardWsKey("up", ev));
+
+// --- HTTP fallback interactions on #shot -----------------------------------
 state.img.addEventListener("click", async (ev) => {
-  // A finished drag also fires a click at the release point — swallow it so
-  // the page sees drag, not drag+stray-click.
   if (state.suppressClick) { state.suppressClick = false; return; }
   const p = toNatural(ev); ripple(ev);
-  const hit = elementAt(p.x, p.y);
-  if (hit) { state.targetIndex = hit.index; $("target").textContent = `[${hit.index}] ${hit.tag}`; }
-  else { state.targetIndex = null; $("target").textContent = "no indexed element at click"; }
+  updateTargetAt(p.x, p.y);
   if (await act("click_xy", { x: Math.round(p.x), y: Math.round(p.y) })) grabFrame();
 });
 state.img.addEventListener("dblclick", async (ev) => {
@@ -476,14 +990,9 @@ $("stagewrap").addEventListener("wheel", async (ev) => {
   if (await act("scroll", { direction: dir, amount: 1 })) grabFrame();
 }, { passive: false });
 
-// Unified mouse & touch drag → /session/:id/drag (with real recorded waypoints).
-// Movement under DRAG_MIN_PX acts as a plain click (mouse falls through to the
-// click handler; touch dispatches click_xy on pointerup). For real drags, every
-// human pointer sample (x, y, dt_ms) is preserved so the engine replays genuine
-// human motion instead of discarding it for a synthetic line.
 const DRAG_MIN_PX = 4;
 const MAX_RECORDED_PTS = 200;
-let drag = null; // {pointerId, pointerType, sx, sy, ex, ey, lastTs, points, line}
+let drag = null;
 state.img.addEventListener("pointerdown", (ev) => {
   if (ev.pointerType === "mouse" && ev.button !== 0) return;
   if (ev.pointerType !== "mouse" && ev.pointerType !== "touch" && ev.pointerType !== "pen") return;
@@ -493,7 +1002,7 @@ state.img.addEventListener("pointerdown", (ev) => {
     sx: p.x, sy: p.y, ex: p.x, ey: p.y,
     lastTs: performance.now(), points: [], line: null,
   };
-  try { state.img.setPointerCapture(ev.pointerId); } catch { /* capture is a nicety */ }
+  try { state.img.setPointerCapture(ev.pointerId); } catch {}
 });
 state.img.addEventListener("pointermove", (ev) => {
   if (!drag || ev.pointerId !== drag.pointerId) return;
@@ -513,7 +1022,6 @@ state.img.addEventListener("pointermove", (ev) => {
       "pointer-events:none;z-index:5";
     $("stagewrap").appendChild(drag.line);
   }
-  // Natural→display mapping, then position inside the scrollable stage.
   const r = state.img.getBoundingClientRect();
   const wr = $("stagewrap").getBoundingClientRect();
   const sx = (drag.sx / (state.natW || r.width)) * r.width;
@@ -534,8 +1042,7 @@ state.img.addEventListener("pointerup", async (ev) => {
   if (Math.hypot(d.ex - d.sx, d.ey - d.sy) < DRAG_MIN_PX) {
     if (d.pointerType === "touch" || d.pointerType === "pen") {
       ripple(ev);
-      const hit = elementAt(d.ex, d.ey);
-      if (hit) { state.targetIndex = hit.index; $("target").textContent = `[${hit.index}] ${hit.tag}`; }
+      updateTargetAt(d.ex, d.ey);
       if (await act("click_xy", { x: Math.round(d.ex), y: Math.round(d.ey) })) {
         grabFrame(); grabChallenges();
       }
@@ -573,17 +1080,26 @@ $("go").onclick = async () => {
   if (!url) return;
   if (!/^[a-z][a-z0-9+.-]*:/i.test(url)) url = "https://" + url;
   if (await act("navigate", { url })) {
-    // navigate is a working command: it wakes a dormant shell — resume
-    // polling if the dormant handler had paused us.
     state.errStreak = 0;
+    state.wsDormant = false;
     if (state.paused) { state.paused = false; syncPauseBtn(); }
-    grabFrame(); grabState(); grabChallenges();
+    if (state.wsConnected) wsSend({ op: "refresh" });
+    else { connectWs(state.session); grabFrame(); }
+    grabState(); grabChallenges();
   }
 };
 $("refresh").onclick = () => {
   if (!state.session) return;
   state.lastInteract = Date.now();
-  grabFrame(); grabState(); grabChallenges();
+  if (state.wsConnected) wsSend({ op: "refresh" });
+  else grabFrame();
+  grabState(); grabChallenges();
+};
+$("focusGate").onclick = () => {
+  state.focusZoom = !state.focusZoom;
+  syncFocusButton();
+  applyStageSize(state.focusZoom);
+  updateStats();
 };
 $("urlbar").addEventListener("keydown", (ev) => { if (ev.key === "Enter") $("go").click(); });
 $("ms").onchange = () => { state.ms = Number($("ms").value); updateStats(); };
@@ -591,16 +1107,44 @@ function syncPauseBtn() {
   $("pause").textContent = state.paused ? "Resume" : "Pause";
   $("dot").className = state.paused ? "dot" : "dot live";
 }
-$("pause").onclick = () => { state.paused = !state.paused; syncPauseBtn(); };
-$("openPng").onclick = () => { if (state.img.src) window.open(state.img.src, "_blank"); };
+$("pause").onclick = () => {
+  state.paused = !state.paused;
+  syncPauseBtn();
+  if (state.paused) {
+    closeWs();
+  } else if (state.session) {
+    state.wsDormant = false;
+    connectWs(state.session);
+  }
+};
+$("openPng").onclick = () => {
+  if (state.wsHasFrame && state.wsCanvas.style.display !== "none" && state.wsCanvas.toBlob) {
+    state.wsCanvas.toBlob((blob) => {
+      if (!blob) return;
+      const url = URL.createObjectURL(blob);
+      window.open(url, "_blank");
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    }, "image/png");
+    return;
+  }
+  if (state.img.src) window.open(state.img.src, "_blank");
+};
 $("back").onclick = showPicker;
 
 // --- typing takeover -------------------------------------------------------
 async function sendType() {
   const text = $("typebox").value;
-  if (!text || state.targetIndex == null) return;
-  if (await act("input", { index: state.targetIndex, text, events: "full" })) {
-    $("typebox").value = ""; grabFrame();
+  if (!text) return;
+  if (state.targetIndex != null) {
+    if (await act("input", { index: state.targetIndex, text, events: "full" })) {
+      $("typebox").value = "";
+      if (state.wsConnected) wsSend({ op: "refresh" });
+      else grabFrame();
+    }
+    return;
+  }
+  if (state.wsConnected && wsSend({ op: "text_input", text })) {
+    $("typebox").value = "";
   }
 }
 $("typesend").onclick = sendType;

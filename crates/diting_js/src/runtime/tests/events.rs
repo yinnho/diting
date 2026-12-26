@@ -2448,3 +2448,584 @@ async fn active_css_anims_tracks_running_paused_finished_and_raf_cadence() {
         &rt.runtime
     ));
 }
+
+#[cfg(feature = "screenshot")]
+#[test]
+fn mouse_drag_on_draggable_tile_fires_full_html5_dnd_lifecycle_with_data_transfer() {
+    use super::super::{NativeMouseEvent, NativeMouseKind};
+    use std::time::Duration;
+
+    let mut rt = setup_runtime(
+        r#"<!DOCTYPE html><html><body style="margin:0">
+            <div id="grid" style="position:fixed;left:0;top:0;width:180px;height:180px">
+                <div class="tile" id="tile-0" draggable="true" style="position:fixed;left:0;top:0;width:60px;height:60px">0</div>
+                <div class="tile" id="tile-1" draggable="true" style="position:fixed;left:60px;top:0;width:60px;height:60px">1</div>
+                <div class="tile" id="tile-2" draggable="true" style="position:fixed;left:120px;top:0;width:60px;height:60px">2</div>
+                <div class="tile" id="tile-3" draggable="true" style="position:fixed;left:0;top:60px;width:60px;height:60px">3</div>
+                <div class="tile" id="tile-4" draggable="true" style="position:fixed;left:60px;top:60px;width:60px;height:60px">4</div>
+                <div class="tile" id="tile-5" draggable="true" style="position:fixed;left:120px;top:60px;width:60px;height:60px">5</div>
+                <div class="tile" id="tile-6" draggable="true" style="position:fixed;left:0;top:120px;width:60px;height:60px">6</div>
+                <div class="tile" id="tile-7" draggable="true" style="position:fixed;left:60px;top:120px;width:60px;height:60px">7</div>
+                <div class="tile" id="tile-8" draggable="true" style="position:fixed;left:120px;top:120px;width:60px;height:60px">8</div>
+            </div>
+            <div id="dropzone" style="position:fixed;left:220px;top:20px;width:120px;height:120px">Drop here</div>
+        </body></html>"#,
+    );
+
+    rt.evaluate(
+        r#"(() => {
+            window.__events = [];
+            window.__dropCount = 0;
+            window.__droppedId = null;
+            window.__dropZoneClicks = 0;
+            window.__overTypes = null;
+            window.__overRead = null;
+            window.__endDropEffect = null;
+            window.__endTypesLen = null;
+            window.__endRead = null;
+
+            const tile4 = document.getElementById('tile-4');
+            const zone = document.getElementById('dropzone');
+
+            for (const ty of ['pointerdown', 'mousedown', 'pointermove', 'mousemove', 'pointerup', 'mouseup', 'click']) {
+                tile4.addEventListener(ty, (e) => {
+                    window.__events.push(e.type);
+                });
+            }
+            tile4.addEventListener('dragstart', (e) => {
+                window.__events.push(e.type);
+                e.dataTransfer.effectAllowed = 'move';
+                e.dataTransfer.setData('text/plain', tile4.id);
+                window.__dragStartTrusted = e.isTrusted;
+                window.__dragStartIsDragEvent = e instanceof DragEvent;
+            });
+            tile4.addEventListener('drag', (e) => {
+                if (window.__events[window.__events.length - 1] !== 'drag') {
+                    window.__events.push(e.type);
+                }
+            });
+            tile4.addEventListener('dragleave', (e) => {
+                window.__tileLeft = true;
+            });
+            tile4.addEventListener('dragend', (e) => {
+                window.__events.push(e.type);
+                window.__endDropEffect = e.dataTransfer.dropEffect;
+                window.__endTypesLen = e.dataTransfer.types.length;
+                window.__endRead = e.dataTransfer.getData('text/plain');
+            });
+
+            zone.addEventListener('dragenter', (e) => {
+                window.__events.push(e.type);
+                e.preventDefault();
+            });
+            zone.addEventListener('dragover', (e) => {
+                if (window.__events[window.__events.length - 1] !== 'dragover') {
+                    window.__events.push(e.type);
+                }
+                window.__overTypes = Array.from(e.dataTransfer.types);
+                window.__overRead = e.dataTransfer.getData('text/plain');
+                e.dataTransfer.dropEffect = 'move';
+                e.preventDefault();
+            });
+            zone.addEventListener('drop', (e) => {
+                window.__events.push(e.type);
+                e.preventDefault();
+                const id = e.dataTransfer.getData('text/plain');
+                window.__droppedId = id;
+                window.__dropCount += 1;
+                const dragged = document.getElementById(id);
+                if (dragged) {
+                    const tmp = dragged.textContent;
+                    dragged.textContent = zone.textContent;
+                    zone.textContent = tmp;
+                }
+            });
+            zone.addEventListener('click', () => {
+                window.__dropZoneClicks += 1;
+            });
+        })()"#,
+    )
+    .unwrap();
+
+    let timeout = Duration::from_secs(5);
+    let mk = |kind, x, y, buttons| NativeMouseEvent {
+        kind,
+        x,
+        y,
+        button_code: 0,
+        buttons,
+        click_count: if kind == NativeMouseKind::Move { 0 } else { 1 },
+        modifiers: 0,
+    };
+
+    // Down on #tile-4 center (90, 90).
+    rt.dispatch_mouse_event_native(mk(NativeMouseKind::Down, 90.0, 90.0, 1), timeout)
+        .unwrap();
+    // Move past 4px threshold inside #tile-4 (98, 90) -> triggers dragstart + drag.
+    rt.dispatch_mouse_event_native(mk(NativeMouseKind::Move, 98.0, 90.0, 1), timeout)
+        .unwrap();
+    // Move onto #dropzone center (280, 80) -> drag + dragenter + dragleave(tile4) + dragover.
+    rt.dispatch_mouse_event_native(mk(NativeMouseKind::Move, 280.0, 80.0, 1), timeout)
+        .unwrap();
+    // Up on #dropzone center (280, 80) -> drop + dragend, no mouseup/click.
+    rt.dispatch_mouse_event_native(mk(NativeMouseKind::Up, 280.0, 80.0, 0), timeout)
+        .unwrap();
+
+    let raw = rt
+        .evaluate(
+            r#"JSON.stringify({
+                events: window.__events,
+                dropCount: window.__dropCount,
+                droppedId: window.__droppedId,
+                dropZoneClicks: window.__dropZoneClicks,
+                dragStartTrusted: window.__dragStartTrusted,
+                dragStartIsDragEvent: window.__dragStartIsDragEvent,
+                tileLeft: !!window.__tileLeft,
+                overTypes: window.__overTypes,
+                overRead: window.__overRead,
+                endDropEffect: window.__endDropEffect,
+                endTypesLen: window.__endTypesLen,
+                endRead: window.__endRead,
+                tileText: document.getElementById('tile-4').textContent,
+                zoneText: document.getElementById('dropzone').textContent,
+                tileStillActive: document.getElementById('tile-4').matches(':active'),
+            })"#,
+        )
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(raw.as_str().unwrap()).unwrap();
+    assert_eq!(
+        v["events"],
+        serde_json::json!([
+            "pointerdown",
+            "mousedown",
+            "dragstart",
+            "drag",
+            "dragenter",
+            "dragover",
+            "drop",
+            "dragend"
+        ]),
+        "unexpected DnD lifecycle event sequence: {v}"
+    );
+    assert_eq!(v["dropCount"], 1, "{v}");
+    assert_eq!(v["droppedId"], "tile-4", "{v}");
+    assert_eq!(v["dropZoneClicks"], 0, "no stray click on drop zone: {v}");
+    assert_eq!(v["dragStartTrusted"], true, "{v}");
+    assert_eq!(v["dragStartIsDragEvent"], true, "{v}");
+    assert_eq!(v["tileLeft"], true, "{v}");
+    assert_eq!(v["overTypes"], serde_json::json!(["text/plain"]), "{v}");
+    assert_eq!(
+        v["overRead"], "",
+        "protected mode during dragover hides getData: {v}"
+    );
+    assert_eq!(v["endDropEffect"], "move", "{v}");
+    assert_eq!(v["endTypesLen"], 0, "disabled mode on dragend: {v}");
+    assert_eq!(v["endRead"], "", "disabled mode on dragend: {v}");
+    assert_eq!(v["tileText"], "Drop here", "tile swapped: {v}");
+    assert_eq!(v["zoneText"], "4", "zone swapped: {v}");
+    assert_eq!(v["tileStillActive"], false, ":active cleared on Up: {v}");
+}
+
+#[cfg(feature = "screenshot")]
+#[test]
+fn mouse_drag_on_img_element_starts_html5_drag_with_src_uri() {
+    use super::super::{NativeMouseEvent, NativeMouseKind};
+    use std::time::Duration;
+
+    let mut rt = setup_runtime(
+        r#"<!DOCTYPE html><html><body style="margin:0">
+            <img id="crab" src="https://example.com/crab.png" style="position:fixed;left:10px;top:10px;width:80px;height:80px">
+            <a id="link" href="https://example.com/guide" style="position:fixed;left:10px;top:110px;width:80px;height:40px;display:block">Guide</a>
+            <div id="zone" style="position:fixed;left:150px;top:10px;width:120px;height:140px">Drop</div>
+        </body></html>"#,
+    );
+
+    rt.evaluate(
+        r#"(() => {
+            window.__drops = [];
+            const zone = document.getElementById('zone');
+            zone.addEventListener('dragover', (e) => e.preventDefault());
+            zone.addEventListener('drop', (e) => {
+                e.preventDefault();
+                window.__drops.push({
+                    uri: e.dataTransfer.getData('text/uri-list'),
+                    plain: e.dataTransfer.getData('text/plain'),
+                    types: Array.from(e.dataTransfer.types),
+                });
+            });
+        })()"#,
+    )
+    .unwrap();
+
+    let timeout = Duration::from_secs(5);
+    let drag = |rt: &mut crate::runtime::JsRuntime, sx: f64, sy: f64, ex: f64, ey: f64| {
+        for (kind, x, y, btns) in [
+            (NativeMouseKind::Down, sx, sy, 1),
+            (NativeMouseKind::Move, (sx + ex) * 0.5, (sy + ey) * 0.5, 1),
+            (NativeMouseKind::Move, ex, ey, 1),
+            (NativeMouseKind::Up, ex, ey, 0),
+        ] {
+            rt.dispatch_mouse_event_native(
+                NativeMouseEvent {
+                    kind,
+                    x,
+                    y,
+                    button_code: 0,
+                    buttons: btns,
+                    click_count: if kind == NativeMouseKind::Move { 0 } else { 1 },
+                    modifiers: 0,
+                },
+                timeout,
+            )
+            .unwrap();
+        }
+    };
+
+    // Drag <img> onto #zone.
+    drag(&mut rt, 50.0, 50.0, 200.0, 60.0);
+    // Drag <a href> onto #zone.
+    drag(&mut rt, 50.0, 130.0, 200.0, 120.0);
+
+    let raw = rt.evaluate("JSON.stringify(window.__drops)").unwrap();
+    let v: serde_json::Value = serde_json::from_str(raw.as_str().unwrap()).unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!([
+            {
+                "uri": "https://example.com/crab.png",
+                "plain": "https://example.com/crab.png",
+                "types": ["text/uri-list", "text/plain"]
+            },
+            {
+                "uri": "https://example.com/guide",
+                "plain": "https://example.com/guide",
+                "types": ["text/uri-list", "text/plain"]
+            }
+        ]),
+        "unexpected img/a drag drop payloads: {v}"
+    );
+}
+
+#[cfg(feature = "screenshot")]
+#[test]
+fn mouse_drag_honors_mousedown_prevent_default_and_dragstart_prevent_default() {
+    use super::super::{NativeMouseEvent, NativeMouseKind};
+    use std::time::Duration;
+
+    let mut rt = setup_runtime(
+        r#"<!DOCTYPE html><html><body style="margin:0">
+            <div id="md-prevent" draggable="true" style="position:fixed;left:0;top:0;width:80px;height:40px">MD</div>
+            <div id="ds-prevent" draggable="true" style="position:fixed;left:0;top:50px;width:80px;height:40px">DS</div>
+            <div id="outer-drag" draggable="true" style="position:fixed;left:0;top:100px;width:80px;height:40px">
+                <div id="no-drag" draggable="false" style="width:80px;height:40px">NoDrag</div>
+            </div>
+            <div id="slider" draggable="true" style="position:fixed;left:0;top:150px;width:80px;height:40px">Slider</div>
+            <div id="click-tile" draggable="true" style="position:fixed;left:0;top:200px;width:80px;height:40px">Click</div>
+            <div id="zone" style="position:fixed;left:150px;top:0;width:120px;height:260px">Zone</div>
+        </body></html>"#,
+    );
+
+    rt.evaluate(
+        r#"(() => {
+            window.__r = {
+                md: { dragstart: 0, mousemove: 0, mouseup: 0 },
+                ds: { dragstart: 0, drag: 0, mousemove: 0, mouseup: 0 },
+                nd: { dragstart: 0, mousemove: 0, mouseup: 0 },
+                sl: { dragstart: 0, pointermove: 0, pointerup: 0 },
+                cl: { dragstart: 0, click: 0 },
+                drops: 0,
+            };
+            const md = document.getElementById('md-prevent');
+            md.addEventListener('mousedown', (e) => e.preventDefault());
+            md.addEventListener('dragstart', () => { window.__r.md.dragstart++; });
+
+            const ds = document.getElementById('ds-prevent');
+            ds.addEventListener('dragstart', (e) => { window.__r.ds.dragstart++; e.preventDefault(); });
+            ds.addEventListener('drag', () => { window.__r.ds.drag++; });
+
+            const outer = document.getElementById('outer-drag');
+            outer.addEventListener('dragstart', () => { window.__r.nd.dragstart++; });
+
+            const sl = document.getElementById('slider');
+            sl.addEventListener('pointerdown', (e) => sl.setPointerCapture(e.pointerId));
+            sl.addEventListener('pointermove', () => { window.__r.sl.pointermove++; });
+            sl.addEventListener('pointerup', () => { window.__r.sl.pointerup++; });
+            sl.addEventListener('dragstart', () => { window.__r.sl.dragstart++; });
+
+            const cl = document.getElementById('click-tile');
+            cl.addEventListener('dragstart', () => { window.__r.cl.dragstart++; });
+            cl.addEventListener('click', () => { window.__r.cl.click++; });
+
+            let activeBucket = null;
+            window.__setBucket = (b) => { activeBucket = b; };
+            document.addEventListener('mousemove', () => {
+                if (activeBucket && window.__r[activeBucket].mousemove !== undefined) {
+                    window.__r[activeBucket].mousemove++;
+                }
+            });
+            document.addEventListener('mouseup', () => {
+                if (activeBucket && window.__r[activeBucket].mouseup !== undefined) {
+                    window.__r[activeBucket].mouseup++;
+                }
+            });
+
+            const zone = document.getElementById('zone');
+            zone.addEventListener('dragover', (e) => e.preventDefault());
+            zone.addEventListener('drop', (e) => { e.preventDefault(); window.__r.drops++; });
+        })()"#,
+    )
+    .unwrap();
+
+    let timeout = Duration::from_secs(5);
+    let drag_seq = |rt: &mut crate::runtime::JsRuntime, bucket: &str, y: f64, end_x: f64| {
+        rt.evaluate(&format!("window.__setBucket('{bucket}')"))
+            .unwrap();
+        for (kind, x, btns) in [
+            (NativeMouseKind::Down, 40.0, 1),
+            (NativeMouseKind::Move, 60.0, 1),
+            (NativeMouseKind::Move, end_x, 1),
+            (NativeMouseKind::Up, end_x, 0),
+        ] {
+            rt.dispatch_mouse_event_native(
+                NativeMouseEvent {
+                    kind,
+                    x,
+                    y,
+                    button_code: 0,
+                    buttons: btns,
+                    click_count: if kind == NativeMouseKind::Move { 0 } else { 1 },
+                    modifiers: 0,
+                },
+                timeout,
+            )
+            .unwrap();
+        }
+    };
+
+    drag_seq(&mut rt, "md", 20.0, 200.0);
+    drag_seq(&mut rt, "ds", 70.0, 200.0);
+    drag_seq(&mut rt, "nd", 120.0, 200.0);
+    drag_seq(&mut rt, "sl", 170.0, 200.0);
+
+    // Sub-threshold click (< 4px jitter) on a draggable tile fires click and no dragstart.
+    rt.evaluate("window.__setBucket('cl')").unwrap();
+    for (kind, x, btns) in [
+        (NativeMouseKind::Down, 40.0, 1),
+        (NativeMouseKind::Move, 42.0, 1),
+        (NativeMouseKind::Up, 42.0, 0),
+    ] {
+        rt.dispatch_mouse_event_native(
+            NativeMouseEvent {
+                kind,
+                x,
+                y: 220.0,
+                button_code: 0,
+                buttons: btns,
+                click_count: if kind == NativeMouseKind::Move { 0 } else { 1 },
+                modifiers: 0,
+            },
+            timeout,
+        )
+        .unwrap();
+    }
+
+    let raw = rt.evaluate("JSON.stringify(window.__r)").unwrap();
+    let v: serde_json::Value = serde_json::from_str(raw.as_str().unwrap()).unwrap();
+    assert_eq!(v["drops"], 0, "no HTML5 drops should occur: {v}");
+    assert_eq!(
+        v["md"]["dragstart"], 0,
+        "mousedown.preventDefault blocks dragstart: {v}"
+    );
+    assert!(v["md"]["mousemove"].as_i64().unwrap() >= 2, "{v}");
+    assert_eq!(v["md"]["mouseup"], 1, "{v}");
+
+    assert_eq!(
+        v["ds"]["dragstart"], 1,
+        "dragstart fired once before cancel: {v}"
+    );
+    assert_eq!(
+        v["ds"]["drag"], 0,
+        "dragstart.preventDefault aborts drag: {v}"
+    );
+    assert!(v["ds"]["mousemove"].as_i64().unwrap() >= 2, "{v}");
+    assert_eq!(v["ds"]["mouseup"], 1, "{v}");
+
+    assert_eq!(
+        v["nd"]["dragstart"], 0,
+        "draggable=false blocks ancestor drag: {v}"
+    );
+    assert!(v["nd"]["mousemove"].as_i64().unwrap() >= 2, "{v}");
+    assert_eq!(v["nd"]["mouseup"], 1, "{v}");
+
+    assert_eq!(
+        v["sl"]["dragstart"], 0,
+        "setPointerCapture blocks HTML5 drag: {v}"
+    );
+    assert!(v["sl"]["pointermove"].as_i64().unwrap() >= 2, "{v}");
+    assert_eq!(v["sl"]["pointerup"], 1, "{v}");
+
+    assert_eq!(
+        v["cl"]["dragstart"], 0,
+        "sub-4px click does not start drag: {v}"
+    );
+    assert_eq!(v["cl"]["click"], 1, "sub-4px click fires normal click: {v}");
+}
+
+#[cfg(feature = "screenshot")]
+#[tokio::test(flavor = "current_thread")]
+async fn mouse_drag_on_draggable_tile_inside_iframe_fires_dnd_in_child_realm() {
+    use super::super::{NativeMouseEvent, NativeMouseKind};
+    use std::time::Duration;
+
+    let mut rt = setup_runtime(r#"<!DOCTYPE html><html><body style="margin:0"></body></html>"#);
+    rt.evaluate(
+        r#"(() => {
+            const ifr = document.createElement('iframe');
+            ifr.id = 'f';
+            ifr.style.cssText = 'position:fixed;left:100px;top:80px;width:360px;height:200px;border:0;padding:0;margin:0;';
+            ifr.setAttribute('srcdoc', `<!DOCTYPE html><body style="margin:0;padding:0">
+                <div id="tile" draggable="true" style="position:fixed;left:20px;top:20px;width:60px;height:60px">Tile</div>
+                <div id="zone" style="position:fixed;left:180px;top:20px;width:100px;height:100px">Zone</div>
+                <script>
+                    window.__log = [];
+                    window.__dropped = null;
+                    window.__zoneClicks = 0;
+                    const tile = document.getElementById('tile');
+                    const zone = document.getElementById('zone');
+                    tile.addEventListener('dragstart', (e) => {
+                        window.__log.push({
+                            type: 'dragstart',
+                            x: Math.round(e.clientX),
+                            y: Math.round(e.clientY),
+                            ownDE: e instanceof DragEvent,
+                            topDE: e instanceof top.DragEvent,
+                            ownDT: e.dataTransfer instanceof DataTransfer,
+                            trusted: e.isTrusted,
+                        });
+                        e.dataTransfer.setData('text/plain', 'iframe-tile-1');
+                    });
+                    tile.addEventListener('drag', () => {
+                        if (window.__log[window.__log.length - 1]?.type !== 'drag') {
+                            window.__log.push({ type: 'drag' });
+                        }
+                    });
+                    tile.addEventListener('dragend', (e) => {
+                        window.__log.push({
+                            type: 'dragend',
+                            dropEffect: e.dataTransfer.dropEffect,
+                            ownDE: e instanceof DragEvent,
+                        });
+                    });
+                    zone.addEventListener('dragenter', (e) => {
+                        window.__log.push({ type: 'dragenter', ownDE: e instanceof DragEvent });
+                        e.preventDefault();
+                    });
+                    zone.addEventListener('dragover', (e) => {
+                        if (window.__log[window.__log.length - 1]?.type !== 'dragover') {
+                            window.__log.push({ type: 'dragover' });
+                        }
+                        e.preventDefault();
+                    });
+                    zone.addEventListener('drop', (e) => {
+                        e.preventDefault();
+                        window.__dropped = e.dataTransfer.getData('text/plain');
+                        window.__log.push({
+                            type: 'drop',
+                            x: Math.round(e.clientX),
+                            y: Math.round(e.clientY),
+                            ownDE: e instanceof DragEvent,
+                            topDE: e instanceof top.DragEvent,
+                            ownDT: e.dataTransfer instanceof DataTransfer,
+                            data: window.__dropped,
+                        });
+                    });
+                    zone.addEventListener('click', () => { window.__zoneClicks++; });
+                </script></body>`);
+            document.body.appendChild(ifr);
+        })()"#,
+    )
+    .unwrap();
+    rt.resolve_promises_until(|_| false, 100).await;
+
+    let timeout = Duration::from_secs(5);
+    let mk = |kind, x, y, buttons| NativeMouseEvent {
+        kind,
+        x,
+        y,
+        button_code: 0,
+        buttons,
+        click_count: if kind == NativeMouseKind::Move { 0 } else { 1 },
+        modifiers: 0,
+    };
+
+    // Iframe sits at (100, 80). Tile center is iframe-local (50, 50) -> top (150, 130).
+    rt.dispatch_mouse_event_native(mk(NativeMouseKind::Down, 150.0, 130.0, 1), timeout)
+        .unwrap();
+    // Move to iframe-local (100, 50) -> top (200, 130) (crosses 4px threshold).
+    rt.dispatch_mouse_event_native(mk(NativeMouseKind::Move, 200.0, 130.0, 1), timeout)
+        .unwrap();
+    // Move onto zone center iframe-local (230, 70) -> top (330, 150).
+    rt.dispatch_mouse_event_native(mk(NativeMouseKind::Move, 330.0, 150.0, 1), timeout)
+        .unwrap();
+    // Release on zone center -> drop + dragend.
+    rt.dispatch_mouse_event_native(mk(NativeMouseKind::Up, 330.0, 150.0, 0), timeout)
+        .unwrap();
+
+    let raw = rt
+        .evaluate(
+            r#"(() => {
+                const iw = document.getElementById('f').contentWindow;
+                return JSON.stringify({
+                    log: iw.__log,
+                    dropped: iw.__dropped,
+                    zoneClicks: iw.__zoneClicks,
+                });
+            })()"#,
+        )
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(raw.as_str().unwrap()).unwrap();
+    assert_eq!(v["dropped"], "iframe-tile-1", "{v}");
+    assert_eq!(v["zoneClicks"], 0, "no stray click inside iframe: {v}");
+    let log = v["log"].as_array().expect("log array");
+    let types: Vec<&str> = log.iter().map(|e| e["type"].as_str().unwrap()).collect();
+    assert_eq!(
+        types,
+        vec![
+            "dragstart",
+            "drag",
+            "dragenter",
+            "dragover",
+            "drop",
+            "dragend"
+        ],
+        "unexpected iframe DnD order: {v}"
+    );
+    assert_eq!(
+        log[0],
+        serde_json::json!({
+            "type": "dragstart",
+            "x": 50,
+            "y": 50,
+            "ownDE": true,
+            "topDE": false,
+            "ownDT": true,
+            "trusted": true,
+        }),
+        "{v}"
+    );
+    assert_eq!(
+        log[4],
+        serde_json::json!({
+            "type": "drop",
+            "x": 230,
+            "y": 70,
+            "ownDE": true,
+            "topDE": false,
+            "ownDT": true,
+            "data": "iframe-tile-1",
+        }),
+        "{v}"
+    );
+    assert_eq!(log[5]["dropEffect"], "copy", "{v}");
+    assert_eq!(log[5]["ownDE"], true, "{v}");
+}

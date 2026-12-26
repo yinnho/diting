@@ -334,6 +334,26 @@ pub struct DragWaypoint {
     pub delay_ms: u64,
 }
 
+/// Differential viewport frame payload returned by
+/// [`SessionCommand::LiveFrameDiff`] for the `/session/:id/live/ws` human
+/// takeover WebSocket stream.
+#[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
+#[derive(Clone, Debug)]
+pub struct LiveDiffPayload {
+    pub unchanged: bool,
+    pub url: String,
+    pub width: u32,
+    pub height: u32,
+    pub dirty_x: u32,
+    pub dirty_y: u32,
+    pub dirty_w: u32,
+    pub dirty_h: u32,
+    pub render_ms: u32,
+    pub png: Vec<u8>,
+    pub challenge_active: bool,
+    pub challenge_box: Option<[f32; 4]>,
+}
+
 pub enum SessionCommand {
     Navigate {
         url: String,
@@ -805,6 +825,20 @@ pub enum SessionCommand {
         timeout_ms: Option<u64>,
         reply: NativeInputReply,
     },
+    /// Real-time native input op from the `/live` WebSocket takeover face
+    /// (mouse down/move/up, touch, wheel, key, insertText).
+    #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
+    LiveInput {
+        op: diting::diting_js::NativeInputOp,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    /// Differential viewport PNG capture for the `/live` WebSocket stream.
+    /// Read-only / passive: watching a paused or dormant session never wakes it.
+    #[cfg_attr(not(feature = "screenshot"), allow(dead_code))]
+    LiveFrameDiff {
+        reset: bool,
+        reply: oneshot::Sender<Result<LiveDiffPayload, String>>,
+    },
     /// `Page.getLayoutMetrics`: the raw metric numbers off the page;
     /// shaping them into Chrome's layout/visual/content triplet is the
     /// face's.
@@ -851,6 +885,9 @@ impl SessionCommand {
     /// reset the idle/shrink clock, arm a 1500ms post-command hot drain, or
     /// grant a `#66` full-speed probe window.
     pub(super) fn is_passive_read(&self) -> bool {
+        if matches!(self, SessionCommand::LiveInput { .. }) {
+            return false;
+        }
         !self.should_persist_after_success()
             || matches!(
                 self,
@@ -877,6 +914,7 @@ impl SessionCommand {
             | SessionCommand::Network { .. }
             | SessionCommand::Har { .. }
             | SessionCommand::Screenshot { .. }
+            | SessionCommand::LiveFrameDiff { .. }
             | SessionCommand::Challenges { .. }
             | SessionCommand::Verdict { .. }
             | SessionCommand::NavigationHistory { .. }
@@ -885,6 +923,20 @@ impl SessionCommand {
             | SessionCommand::RequestPostData { .. }
             | SessionCommand::NetWatchHits { .. }
             | SessionCommand::LoginSnapshot { .. } => false,
+            SessionCommand::LiveInput { op, .. }
+                if matches!(
+                    op,
+                    diting::diting_js::NativeInputOp::Mouse(diting::diting_js::NativeMouseEvent {
+                        kind: diting::diting_js::NativeMouseKind::Move,
+                        ..
+                    }) | diting::diting_js::NativeInputOp::Touch {
+                        kind: diting::diting_js::NativeTouchKind::Move,
+                        ..
+                    } | diting::diting_js::NativeInputOp::Wheel { .. }
+                ) =>
+            {
+                false
+            }
             #[cfg(feature = "screenshot")]
             SessionCommand::SubdocRaster { .. } | SessionCommand::CaptureRgba { .. } => false,
             #[cfg(all(feature = "screenshot", feature = "authoring"))]
