@@ -286,14 +286,19 @@ pub(crate) fn alpha_color(c: [u8; 4], a: f32) -> [u8; 4] {
 // the god-file ratchet cap — the layering audit exempts tests.rs).
 mod band;
 mod geom;
+mod parallel;
 mod pdf_text;
+mod scanline;
 mod text_deco;
+pub(crate) mod tile_cache;
 #[cfg(test)]
 use band::box_blur_alpha;
 pub use band::execute_band;
+pub use parallel::{execute_band_parallel, parallel_map_ordered};
 pub use pdf_text::{PdfLine, PdfOp, pdf_ops_translate, pdf_text_ops};
 #[cfg(test)]
 use text_deco::paint_text_decorations;
+pub use tile_cache::clear_tile_cache;
 mod canvas;
 #[cfg(test)]
 use band::MAX_SHADOW_BLUR;

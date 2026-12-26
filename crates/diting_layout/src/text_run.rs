@@ -89,7 +89,7 @@ pub(crate) enum TextLeaf {
         /// used to re-run on every probe. Tokens are a pure function of
         /// text+style, which the leaf owns for its whole lifetime — shape
         /// once via [`run_tokens`], clone the Rc on every later probe.
-        tokens: std::cell::RefCell<Option<std::rc::Rc<[text::Token]>>>,
+        tokens: std::cell::RefCell<Option<std::sync::Arc<[text::Token]>>>,
         /// `font-variant-caps: small-caps` synthesis: lowercase runs shape
         /// as uppercase glyphs at 70% size (case-run token segmentation).
         small_caps: bool,
@@ -1111,10 +1111,10 @@ pub(crate) fn run_tokens(
     mono: bool,
     word_spacing: f32,
     ws: WhiteSpace,
-    memo: &std::cell::RefCell<Option<std::rc::Rc<[text::Token]>>>,
+    memo: &std::cell::RefCell<Option<std::sync::Arc<[text::Token]>>>,
     small_caps: bool,
     han: Option<text::HanSlot>,
-) -> std::rc::Rc<[text::Token]> {
+) -> std::sync::Arc<[text::Token]> {
     memo.borrow_mut()
         .get_or_insert_with(|| {
             // #275: a <br> folded into a clamped run rides as U+2028

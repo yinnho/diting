@@ -212,7 +212,7 @@ impl FontBook {
         word_spacing: f32,
         truncate_at: Option<f32>,
         ws: diting_css::WhiteSpace,
-        tokens: Option<std::rc::Rc<[Token]>>,
+        tokens: Option<std::sync::Arc<[Token]>>,
         small_caps: bool,
         han: Option<han::HanSlot>,
         last_line_align: Option<diting_css::TextAlign>,

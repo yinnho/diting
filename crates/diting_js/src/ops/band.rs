@@ -381,7 +381,7 @@ fn paint_band_frame(plan: BandPaintPlan<'_>) -> BandFrame {
         text_ops = ops;
     } else if (plan.scale - 1.0).abs() > f32::EPSILON {
         let scaled = diting_layout::paint::scale_items(items, plan.scale);
-        diting_layout::paint::execute_band(
+        diting_layout::paint::execute_band_parallel(
             &scaled,
             &fonts,
             &mut canvas,
@@ -389,7 +389,7 @@ fn paint_band_frame(plan: BandPaintPlan<'_>) -> BandFrame {
             dy * plan.scale,
         );
     } else {
-        diting_layout::paint::execute_band(items, &fonts, &mut canvas, dx, dy);
+        diting_layout::paint::execute_band_parallel(items, &fonts, &mut canvas, dx, dy);
     }
     BandFrame {
         width: canvas.width as u32,

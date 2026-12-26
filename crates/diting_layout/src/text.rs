@@ -189,6 +189,12 @@ impl FontBook {
         })
     }
 
+    /// Content fingerprint over all installed faces (used to key caches).
+    #[inline]
+    pub(crate) fn fingerprint(&self) -> u64 {
+        self.fingerprint
+    }
+
     /// Append single-weight fallback faces (emoji batch): unparseable bytes
     /// drop silently, parseable ones join the tail in order. A char the
     /// primary pair doesn't map resolves through the first fallback that

@@ -5,9 +5,11 @@
 
 use super::band::box_blur_alpha;
 use super::geom::{
-    border_ring_contains, clamp_radii, clamp_radius, gradient_stop_color, mapped_bounds, mat_apply,
-    mat_inv, mat_mul, rounded_contains, sd_rounded_box, shadow_corner_radius,
+    border_ring_contains, clamp_radii, gradient_stop_color, mapped_bounds, mat_apply, mat_inv,
+    mat_mul, rounded_contains, sd_rounded_box, shadow_corner_radius,
 };
+use super::scanline::{BoxShadowParams, fill_row_span, rounded_ellipse_row_span};
+use super::tile_cache;
 use crate::Rect;
 use crate::text::TextRaster;
 
@@ -17,6 +19,13 @@ pub struct Canvas {
     pub width: usize,
     pub height: usize,
     pub data: Vec<u8>,
+    /// Logical vertical row window `[row_offset..row_end)` backed by `data`.
+    /// Normal canvases always have `row_offset == 0 && row_end == height`;
+    /// horizontal stripe workers in `parallel.rs` back only their own stripe
+    /// while preserving full logical `height` so clip stacks and rounding match
+    /// serial execution bit-for-bit.
+    pub(super) row_offset: usize,
+    pub(super) row_end: usize,
     /// Active clip stack — exclusive right/bottom, in canvas px. A plain
     /// rect clips by bounds; a rounded entry (batch 7d) additionally cuts
     /// its corner zones with per-corner elliptical radii, so overflow
@@ -79,7 +88,7 @@ impl ClipShape {
     }
 
     /// Whether pixel center `(cx, cy)` passes this clip shape.
-    fn accepts(&self, cx: f64, cy: f64) -> bool {
+    pub(super) fn accepts(&self, cx: f64, cy: f64) -> bool {
         match *self {
             ClipShape::Rect(x0, y0, x1, y1) => {
                 cx >= x0 as f64 && cx < x1 as f64 && cy >= y0 as f64 && cy < y1 as f64
@@ -147,6 +156,31 @@ impl ClipShape {
             }
         }
     }
+
+    /// Exact horizontal pixel span `[lx, rx)` accepted on row `ty`,
+    /// intersected with `[x0, x1)`. Returns `None` for `ClipShape::Affine`
+    /// (which falls back to per-pixel `accepts`).
+    pub(super) fn row_span(&self, ty: i64, x0: i64, x1: i64) -> Option<(i64, i64)> {
+        match *self {
+            ClipShape::Rect(cx0, cy0, cx1, cy1) => {
+                if ty < cy0 || ty >= cy1 {
+                    Some((0, 0))
+                } else {
+                    let lx = x0.max(cx0);
+                    let rx = x1.min(cx1);
+                    Some(if lx < rx { (lx, rx) } else { (0, 0) })
+                }
+            }
+            ClipShape::Rounded {
+                x0: cx0,
+                y0: cy0,
+                x1: cx1,
+                y1: cy1,
+                radii,
+            } => rounded_ellipse_row_span(cx0, cy0, cx1, cy1, radii, ty, x0, x1),
+            ClipShape::Affine { .. } => None,
+        }
+    }
 }
 
 /// Largest canvas surface allocated, in pixels (1 GiB of RGBA8). A request
@@ -174,15 +208,40 @@ impl Canvas {
     /// A canvas pre-filled with an opaque color (the page background stand-in
     /// — this slice models no html/body propagation yet).
     pub fn new_filled(width: usize, height: usize, color: [u8; 4]) -> Self {
+        Self::new_filled_reusing(Vec::new(), width, height, color)
+    }
+
+    /// Build a filled canvas reusing an existing `Vec<u8>` buffer when
+    /// possible, avoiding musl `mmap`/`munmap` churn across animation frames.
+    pub fn new_filled_reusing(
+        mut buf: Vec<u8>,
+        width: usize,
+        height: usize,
+        color: [u8; 4],
+    ) -> Self {
         let (width, height) = Self::budgeted(width, height);
-        let mut data = vec![0u8; width * height * 4];
-        for px in data.as_chunks_mut::<4>().0 {
-            px.copy_from_slice(&color);
+        let len = width * height * 4;
+        if color[0] == color[1] && color[1] == color[2] && color[2] == color[3] {
+            if buf.len() == len {
+                buf.fill(color[0]);
+            } else {
+                buf.clear();
+                buf.resize(len, color[0]);
+            }
+        } else {
+            if buf.len() != len {
+                buf.resize(len, 0);
+            }
+            for px in buf.as_chunks_mut::<4>().0 {
+                *px = color;
+            }
         }
         Self {
             width,
             height,
-            data,
+            data: buf,
+            row_offset: 0,
+            row_end: height,
             clip: Vec::new(),
             xf_stack: Vec::new(),
         }
@@ -198,16 +257,52 @@ impl Canvas {
             width,
             height,
             data: vec![0u8; width * height * 4],
+            row_offset: 0,
+            row_end: height,
             clip: Vec::new(),
             xf_stack: Vec::new(),
         }
+    }
+
+    /// Construct a horizontal stripe view backed by `data` for logical rows
+    /// `[row_offset..row_end)` of a `width × height` canvas.
+    pub(super) fn new_stripe(
+        width: usize,
+        height: usize,
+        row_offset: usize,
+        row_end: usize,
+        data: Vec<u8>,
+        clip: Vec<ClipShape>,
+        xf_stack: Vec<[f64; 6]>,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            data,
+            row_offset,
+            row_end,
+            clip,
+            xf_stack,
+        }
+    }
+
+    /// Logical vertical row range `[y0, y1)` backed by `self.data`.
+    #[inline]
+    pub(crate) fn visible_y_range(&self) -> (i64, i64) {
+        (self.row_offset as i64, self.row_end as i64)
+    }
+
+    /// Byte offset into `self.data` for logical row `gy` (`row_offset <= gy < row_end`).
+    #[inline]
+    pub(super) fn row_byte_offset(&self, gy: i64) -> usize {
+        (gy as usize - self.row_offset) * self.width * 4
     }
 
     /// Rows [y0, y1) × cols [x0, x1) the next primitive may touch: the
     /// canvas bounds intersected with the BOUNDS of every active clip
     /// (rounded clips additionally cut pixels per-shape at draw time via
     /// [`Canvas::clip_accepts`]).
-    fn allowed(&self) -> (i64, i64, i64, i64) {
+    pub(super) fn allowed(&self) -> (i64, i64, i64, i64) {
         let mut r = (0, 0, self.width as i64, self.height as i64);
         for c in &self.clip {
             let b = c.bounds();
@@ -220,9 +315,40 @@ impl Canvas {
         }
     }
 
+    /// Pixel-write bounds: [`Self::allowed`] intersected with this canvas's
+    /// backed row window `[row_offset..row_end)`.
+    #[inline]
+    pub(super) fn pixel_allowed(&self) -> (i64, i64, i64, i64) {
+        let (x0, y0, x1, y1) = self.allowed();
+        let py0 = y0.max(self.row_offset as i64);
+        let py1 = y1.min(self.row_end as i64);
+        if x1 <= x0 || py1 <= py0 {
+            (0, 0, 0, 0)
+        } else {
+            (x0, py0, x1, py1)
+        }
+    }
+
     /// Whether pixel center `(cx, cy)` passes every active clip.
-    fn clip_accepts(&self, cx: f64, cy: f64) -> bool {
+    pub(super) fn clip_accepts(&self, cx: f64, cy: f64) -> bool {
         self.clip.iter().all(|c| c.accepts(cx, cy))
+    }
+
+    /// Exact horizontal span `[lx, rx)` accepted by all active clips on row
+    /// `ty`, intersected with `[x0, x1)`. Returns `None` if an `Affine` clip
+    /// is active.
+    pub(super) fn row_clip_span(&self, ty: i64, x0: i64, x1: i64) -> Option<(i64, i64)> {
+        let mut lx = x0;
+        let mut rx = x1;
+        for c in &self.clip {
+            let (clx, crx) = c.row_span(ty, lx, rx)?;
+            lx = clx;
+            rx = crx;
+            if lx >= rx {
+                return Some((0, 0));
+            }
+        }
+        Some((lx, rx))
     }
 
     /// Pop the innermost clip.
@@ -270,7 +396,7 @@ impl Canvas {
 
     /// The current total local→canvas map, or None while no bracket is
     /// open (the identity — callers route to the axis-aligned primitives).
-    pub(super) fn xf(&self) -> Option<[f64; 6]> {
+    pub(crate) fn xf(&self) -> Option<[f64; 6]> {
         self.xf_stack.last().copied()
     }
 
@@ -348,8 +474,9 @@ impl Canvas {
         let Some(m) = self.xf() else { return };
         let Some(inv) = mat_inv(m) else { return };
         let (bx0, by0, bx1, by1) = mapped_bounds(m, x, y, w, h);
-        let (ax0, ay0, ax1, ay1) = self.allowed();
+        let (ax0, ay0, ax1, ay1) = self.pixel_allowed();
         for gy in by0.max(ay0).max(0)..by1.min(ay1).min(self.height as i64) {
+            let base = self.row_byte_offset(gy);
             for gx in bx0.max(ax0).max(0)..bx1.min(ax1).min(self.width as i64) {
                 let (cx, cy) = (gx as f64 + 0.5, gy as f64 + 0.5);
                 let (lx, ly) = mat_apply(inv, cx, cy);
@@ -359,7 +486,7 @@ impl Canvas {
                 if !self.clip_accepts(cx, cy) {
                     continue;
                 }
-                let i = (gy as usize * self.width + gx as usize) * 4;
+                let i = base + gx as usize * 4;
                 over(&mut self.data[i..i + 4], color);
             }
         }
@@ -451,8 +578,9 @@ impl Canvas {
         radii: [(f32, f32); 4],
         color: [u8; 4],
     ) {
-        let (ax0, ay0, ax1, ay1) = self.allowed();
+        let (ax0, ay0, ax1, ay1) = self.pixel_allowed();
         for gy in y.max(ay0).max(0)..y.saturating_add(h).min(ay1).min(self.height as i64) {
+            let base = self.row_byte_offset(gy);
             for gx in x.max(ax0).max(0)..x.saturating_add(w).min(ax1).min(self.width as i64) {
                 let (cx, cy) = (gx as f64 + 0.5, gy as f64 + 0.5);
                 if !border_ring_contains(
@@ -463,7 +591,7 @@ impl Canvas {
                 if !self.clip_accepts(cx, cy) {
                     continue;
                 }
-                let i = (gy as usize * self.width + gx as usize) * 4;
+                let i = base + gx as usize * 4;
                 over(&mut self.data[i..i + 4], color);
             }
         }
@@ -508,8 +636,9 @@ impl Canvas {
         let src = &image.rgba;
         let (sw, sh) = (image.width as f64, image.height as f64);
         let (bx0, by0, bx1, by1) = mapped_bounds(m, x, y, w, h);
-        let (ax0, ay0, ax1, ay1) = self.allowed();
+        let (ax0, ay0, ax1, ay1) = self.pixel_allowed();
         for gy in by0.max(ay0).max(0)..by1.min(ay1).min(self.height as i64) {
+            let base = self.row_byte_offset(gy);
             for gx in bx0.max(ax0).max(0)..bx1.min(ax1).min(self.width as i64) {
                 let (cx, cy) = (gx as f64 + 0.5, gy as f64 + 0.5);
                 let (lx, ly) = mat_apply(inv, cx, cy);
@@ -528,7 +657,7 @@ impl Canvas {
                     (src[i + 3] as f32 * alpha).round() as u8
                 };
                 let src_px = [src[i], src[i + 1], src[i + 2], a];
-                let d = (gy as usize * self.width + gx as usize) * 4;
+                let d = base + gx as usize * 4;
                 over(&mut self.data[d..d + 4], src_px);
             }
         }
@@ -548,8 +677,9 @@ impl Canvas {
         let Some(m) = self.xf() else { return };
         let Some(inv) = mat_inv(m) else { return };
         let (bx0, by0, bx1, by1) = mapped_bounds(m, ox, oy, sw as f64, sh as f64);
-        let (ax0, ay0, ax1, ay1) = self.allowed();
+        let (ax0, ay0, ax1, ay1) = self.pixel_allowed();
         for gy in by0.max(ay0).max(0)..by1.min(ay1).min(self.height as i64) {
+            let base = self.row_byte_offset(gy);
             for gx in bx0.max(ax0).max(0)..bx1.min(ax1).min(self.width as i64) {
                 let (cx, cy) = (gx as f64 + 0.5, gy as f64 + 0.5);
                 let (lx, ly) = mat_apply(inv, cx, cy);
@@ -566,15 +696,22 @@ impl Canvas {
                     continue;
                 }
                 let src_px = [src[i], src[i + 1], src[i + 2], a];
-                let d = (gy as usize * self.width + gx as usize) * 4;
+                let d = base + gx as usize * 4;
                 over(&mut self.data[d..d + 4], src_px);
             }
         }
     }
 
     #[inline]
-    fn has_non_rect_clip(&self) -> bool {
+    pub(super) fn has_non_rect_clip(&self) -> bool {
         self.clip.iter().any(|c| !matches!(c, ClipShape::Rect(..)))
+    }
+
+    #[inline]
+    pub(crate) fn has_affine_clip(&self) -> bool {
+        self.clip
+            .iter()
+            .any(|c| matches!(c, ClipShape::Affine { .. }))
     }
 
     /// Source-over fill of an axis-aligned integer rect, clipped to the
@@ -584,7 +721,7 @@ impl Canvas {
         if w <= 0 || h <= 0 || color[3] == 0 {
             return;
         }
-        let (ax0, ay0, ax1, ay1) = self.allowed();
+        let (ax0, ay0, ax1, ay1) = self.pixel_allowed();
         let y0 = y.max(0).max(ay0);
         let y1 = y.saturating_add(h).min(self.height as i64).min(ay1);
         let x0 = x.max(0).max(ax0);
@@ -595,30 +732,41 @@ impl Canvas {
         if !self.has_non_rect_clip() {
             let ux0 = x0 as usize;
             let ux1 = x1 as usize;
-            let stride = self.width * 4;
-            if color[3] == 255 {
-                for gy in y0 as usize..y1 as usize {
-                    let row = &mut self.data[gy * stride + ux0 * 4..gy * stride + ux1 * 4];
-                    for px in row.as_chunks_mut::<4>().0 {
-                        *px = color;
+            for gy in y0..y1 {
+                let base = self.row_byte_offset(gy);
+                fill_row_span(&mut self.data[base + ux0 * 4..base + ux1 * 4], color);
+            }
+            return;
+        }
+        if !self.has_affine_clip() {
+            for gy in y0..y1 {
+                if let Some((lx, rx)) = self.row_clip_span(gy, x0, x1) {
+                    if lx < rx {
+                        let base = self.row_byte_offset(gy);
+                        fill_row_span(
+                            &mut self.data[base + lx as usize * 4..base + rx as usize * 4],
+                            color,
+                        );
                     }
-                }
-            } else {
-                for gy in y0 as usize..y1 as usize {
-                    let row = &mut self.data[gy * stride + ux0 * 4..gy * stride + ux1 * 4];
-                    for px in row.as_chunks_mut::<4>().0 {
-                        over(px, color);
+                } else {
+                    let base = self.row_byte_offset(gy);
+                    for gx in x0..x1 {
+                        if self.clip_accepts(gx as f64 + 0.5, gy as f64 + 0.5) {
+                            let i = base + gx as usize * 4;
+                            over(&mut self.data[i..i + 4], color);
+                        }
                     }
                 }
             }
             return;
         }
         for gy in y0..y1 {
+            let base = self.row_byte_offset(gy);
             for gx in x0..x1 {
                 if !self.clip_accepts(gx as f64 + 0.5, gy as f64 + 0.5) {
                     continue;
                 }
-                let i = (gy as usize * self.width + gx as usize) * 4;
+                let i = base + gx as usize * 4;
                 over(&mut self.data[i..i + 4], color);
             }
         }
@@ -661,7 +809,7 @@ impl Canvas {
         if src.len() < need {
             return;
         }
-        let (ax0, ay0, ax1, ay1) = self.allowed();
+        let (ax0, ay0, ax1, ay1) = self.pixel_allowed();
         let y0 = y.max(0).max(ay0);
         let y1 = y.saturating_add(h).min(self.height as i64).min(ay1);
         let x0 = x.max(0).max(ax0);
@@ -669,70 +817,18 @@ impl Canvas {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
-        let (sw, sh) = (image.width as i64, image.height as i64);
-        let stride = self.width * 4;
-        let ux0 = x0 as usize;
-        let ux1 = x1 as usize;
-        let non_rect_clip = self.has_non_rect_clip();
         let alpha_lut: Option<[u8; 256]> =
             (alpha < 1.0).then(|| std::array::from_fn(|a| (a as f32 * alpha).round() as u8));
 
-        // 1:1 unscaled fast path when only axis-aligned rect clips are active.
-        if !non_rect_clip && w == sw && h == sh {
-            let gx0 = (x0 - x) as usize;
-            let gx1 = (x1 - x) as usize;
-            let src_stride = sw_usize * 4;
-            match &alpha_lut {
-                None => {
-                    for ty in y0..y1 {
-                        let gy = (ty - y) as usize;
-                        let src_row = &src[gy * src_stride + gx0 * 4..gy * src_stride + gx1 * 4];
-                        let dst_row = &mut self.data
-                            [ty as usize * stride + ux0 * 4..ty as usize * stride + ux1 * 4];
-                        if src_row.as_chunks::<4>().0.iter().all(|px| px[3] == 255) {
-                            dst_row.copy_from_slice(src_row);
-                        } else {
-                            for (dst, &s) in dst_row
-                                .as_chunks_mut::<4>()
-                                .0
-                                .iter_mut()
-                                .zip(src_row.as_chunks::<4>().0)
-                            {
-                                if s[3] == 255 {
-                                    *dst = s;
-                                } else if s[3] != 0 {
-                                    over(dst, s);
-                                }
-                            }
-                        }
-                    }
-                }
-                Some(lut) => {
-                    for ty in y0..y1 {
-                        let gy = (ty - y) as usize;
-                        let src_row = &src[gy * src_stride + gx0 * 4..gy * src_stride + gx1 * 4];
-                        let dst_row = &mut self.data
-                            [ty as usize * stride + ux0 * 4..ty as usize * stride + ux1 * 4];
-                        for (dst, &s) in dst_row
-                            .as_chunks_mut::<4>()
-                            .0
-                            .iter_mut()
-                            .zip(src_row.as_chunks::<4>().0)
-                        {
-                            let a = lut[s[3] as usize];
-                            if a == 255 {
-                                *dst = [s[0], s[1], s[2], 255];
-                            } else if a != 0 {
-                                over(dst, [s[0], s[1], s[2], a]);
-                            }
-                        }
-                    }
-                }
-            }
+        if !self.has_affine_clip() {
+            self.blit_image_span_path(image, x, y, w, h, x0, y0, x1, y1, &alpha_lut);
             return;
         }
 
-        // Precompute horizontal nearest-neighbor source pixel index once per blit.
+        // Affine clip active: check clip per pixel, still using horizontal LUT.
+        let (sw, sh) = (image.width as i64, image.height as i64);
+        let ux0 = x0 as usize;
+        let ux1 = x1 as usize;
         let mut sx_lut = Vec::with_capacity(ux1 - ux0);
         let sw_f = sw as f64;
         let w_f = w as f64;
@@ -744,71 +840,17 @@ impl Canvas {
         let sh_f = sh as f64;
         let h_f = h as f64;
         let src_stride = sw_usize * 4;
-
-        if !non_rect_clip {
-            let mut prev_sy: Option<i64> = None;
-            let mut prev_opaque_row: Option<(usize, usize)> = None;
-            for ty in y0..y1 {
-                let gy = ty - y;
-                // Sample the texel covering this destination row/column's center.
-                let sy = (((gy as f64 + 0.5) * sh_f / h_f) as i64).clamp(0, sh - 1);
-                let cur_start = ty as usize * stride + ux0 * 4;
-                let cur_end = ty as usize * stride + ux1 * 4;
-                if prev_sy == Some(sy)
-                    && let Some((ps, pe)) = prev_opaque_row
-                {
-                    self.data.copy_within(ps..pe, cur_start);
-                    continue;
-                }
-                let src_base = sy as usize * src_stride;
-                let src_pixels = src[src_base..src_base + src_stride].as_chunks::<4>().0;
-                let dst_pixels = self.data[cur_start..cur_end].as_chunks_mut::<4>().0;
-                let mut row_all_opaque = true;
-                match &alpha_lut {
-                    None => {
-                        for (dst, &sx) in dst_pixels.iter_mut().zip(&sx_lut) {
-                            let s = src_pixels[sx];
-                            if s[3] == 255 {
-                                *dst = s;
-                            } else {
-                                row_all_opaque = false;
-                                if s[3] != 0 {
-                                    over(dst, s);
-                                }
-                            }
-                        }
-                    }
-                    Some(lut) => {
-                        for (dst, &sx) in dst_pixels.iter_mut().zip(&sx_lut) {
-                            let s = src_pixels[sx];
-                            let a = lut[s[3] as usize];
-                            if a == 255 {
-                                *dst = [s[0], s[1], s[2], 255];
-                            } else {
-                                row_all_opaque = false;
-                                if a != 0 {
-                                    over(dst, [s[0], s[1], s[2], a]);
-                                }
-                            }
-                        }
-                    }
-                }
-                prev_sy = Some(sy);
-                prev_opaque_row = row_all_opaque.then_some((cur_start, cur_end));
-            }
-            return;
-        }
-
-        // Rounded / affine clip active: check clip per pixel, still using LUTs.
         let clip = &self.clip;
+        let row_offset = self.row_offset;
+        let stride = self.width * 4;
         for ty in y0..y1 {
             let gy = ty - y;
             let sy = (((gy as f64 + 0.5) * sh_f / h_f) as i64).clamp(0, sh - 1);
             let src_base = sy as usize * src_stride;
             let src_pixels = src[src_base..src_base + src_stride].as_chunks::<4>().0;
             let cy = ty as f64 + 0.5;
-            let dst_row =
-                &mut self.data[ty as usize * stride + ux0 * 4..ty as usize * stride + ux1 * 4];
+            let base = (ty as usize - row_offset) * stride;
+            let dst_row = &mut self.data[base + ux0 * 4..base + ux1 * 4];
             for (idx, (dst, &sx)) in dst_row
                 .as_chunks_mut::<4>()
                 .0
@@ -835,14 +877,7 @@ impl Canvas {
     }
 
     /// Source-over fill of a rectangle with per-corner elliptical radii
-    /// (batch 7c), clipped to the canvas and the clip stack. Radii are in
-    /// CSS corner order (top-left, top-right, bottom-right, bottom-left),
-    /// each `(rx, ry)` in px — rx already resolved against the box width
-    /// and ry against its height. Each corner radius clamps to half its
-    /// own box dimension (the CSS scale-down rule; upstream blitz skips it,
-    /// so cross-check cases stay within the legal range). Hard-edged
-    /// rasterization: vello antialiases the arc and we don't — cross-checks
-    /// sample well inside/outside, never on the curve.
+    /// (batch 7c), clipped to the canvas and the clip stack.
     pub fn fill_corner_rect(
         &mut self,
         x: i64,
@@ -852,83 +887,10 @@ impl Canvas {
         radii: [(f32, f32); 4],
         color: [u8; 4],
     ) {
-        if w <= 0 || h <= 0 {
-            return;
-        }
-        let uniform = |r: (f32, f32)| r.0 == radii[0].0 && r.1 == radii[0].1;
-        let degenerate = |r: (f32, f32)| r.0 <= 0.0 || r.1 <= 0.0;
-        if radii.iter().all(|&r| degenerate(r)) {
-            self.fill_rect(x, y, w, h, color);
-            return;
-        }
-        // A fully uniform circular radius takes the batch-6b fast path.
-        if radii.iter().all(|&r| uniform(r)) && !degenerate(radii[0]) {
-            self.fill_rounded_rect(x, y, w, h, radii[0].0, color);
-            return;
-        }
-        let (ax0, ay0, ax1, ay1) = self.allowed();
-        let (fx, fy) = (x as f64, y as f64);
-        let (fw, fh) = (w as f64, h as f64);
-        // Clamp per-corner: rx ≤ half width, ry ≤ half height.
-        let clamp_r = |r: (f32, f32)| {
-            let (rx, ry) = clamp_radii(r, w as f32, h as f32);
-            (rx as f64, ry as f64)
-        };
-        // Corner circle/ellipse centers.
-        let centers: [(f64, f64); 4] = [
-            (fx + clamp_r(radii[0]).0, fy + clamp_r(radii[0]).1),
-            (fx + fw - clamp_r(radii[1]).0, fy + clamp_r(radii[1]).1),
-            (fx + fw - clamp_r(radii[2]).0, fy + fh - clamp_r(radii[2]).1),
-            (fx + clamp_r(radii[3]).0, fy + fh - clamp_r(radii[3]).1),
-        ];
-        for gy in y.max(0).max(ay0)..y.saturating_add(h).min(self.height as i64).min(ay1) {
-            for gx in x.max(0).max(ax0)..x.saturating_add(w).min(self.width as i64).min(ax1) {
-                let (cx, cy) = (gx as f64 + 0.5, gy as f64 + 0.5);
-                // Which corner zone does the pixel sit in (edge band × edge
-                // band)? The cross-shaped middle is always inside; a corner
-                // zone tests the (dx/rx)² + (dy/ry)² ≤ 1 ellipse equation.
-                let zone = if cx < centers[0].0 && cy < centers[0].1 {
-                    Some(0usize)
-                } else if cx > centers[1].0 && cy < centers[1].1 {
-                    Some(1)
-                } else if cx > centers[2].0 && cy > centers[2].1 {
-                    Some(2)
-                } else if cx < centers[3].0 && cy > centers[3].1 {
-                    Some(3)
-                } else {
-                    None
-                };
-                let inside = match zone {
-                    None => true,
-                    Some(i) => {
-                        let (rx, ry) = clamp_r(radii[i]);
-                        if rx <= 0.0 || ry <= 0.0 {
-                            true
-                        } else {
-                            let (ccx, ccy) = centers[i];
-                            let dx = (cx - ccx) / rx;
-                            let dy = (cy - ccy) / ry;
-                            dx * dx + dy * dy <= 1.0
-                        }
-                    }
-                };
-                if !inside {
-                    continue;
-                }
-                let i = (gy as usize * self.width + gx as usize) * 4;
-                over(&mut self.data[i..i + 4], color);
-            }
-        }
+        self.fill_corner_rect_fast(x, y, w, h, radii, color);
     }
 
-    /// Source-over fill of a `linear-gradient(...)` box (gradient batch):
-    /// each pixel's stop position is its projection onto the CSS gradient
-    /// line — direction `(sin θ, −cos θ)` in screen space (y grows down,
-    /// css_deg 0 = to top, clockwise), line length `|w·sinθ| + |h·cosθ|`,
-    /// position `dot(p − center, dir)/len + 0.5` clamped to [0,1]. Stop
-    /// colors interpolate in premultiplied space; the shape clips through
-    /// the same per-corner elliptical test a solid `BgCorner` uses (the
-    /// fill follows the rounded box).
+    /// Source-over fill of a `linear-gradient(...)` box (gradient batch).
     #[allow(clippy::too_many_arguments)] // paint plumbing — see run_tokens
     pub fn fill_gradient(
         &mut self,
@@ -940,51 +902,11 @@ impl Canvas {
         css_deg: f32,
         radii: [(f32, f32); 4],
     ) {
-        if w <= 0 || h <= 0 || stops.len() < 2 {
-            return;
-        }
-        let (ax0, ay0, ax1, ay1) = self.allowed();
-        let rad = css_deg.to_radians() as f64;
-        let (dux, duy) = (rad.sin(), -rad.cos());
-        let len = (w as f64 * dux.abs() + h as f64 * duy.abs()).max(1.0);
-        let (ccx, ccy) = (x as f64 + w as f64 / 2.0, y as f64 + h as f64 / 2.0);
-        // Row-invariant part of the position: hoisted so the inner loop is
-        // one fused multiply-add per pixel.
-        let col_a = dux / len;
-        // Degenerate corners (either radius ≤ 0) don't round; only build the
-        // clip shape when at least one corner is live.
-        let rounded = radii.iter().any(|r| r.0 > 0.0 && r.1 > 0.0);
-        let shape = rounded.then_some(ClipShape::Rounded {
-            x0: x,
-            y0: y,
-            x1: x.saturating_add(w),
-            y1: y.saturating_add(h),
-            radii,
-        });
-        for gy in y.max(0).max(ay0)..y.saturating_add(h).min(self.height as i64).min(ay1) {
-            let row_base = (gy as f64 + 0.5 - ccy) * duy / len + 0.5;
-            for gx in x.max(0).max(ax0)..x.saturating_add(w).min(self.width as i64).min(ax1) {
-                let (cx, cy) = (gx as f64 + 0.5, gy as f64 + 0.5);
-                if let Some(s) = &shape
-                    && !s.accepts(cx, cy)
-                {
-                    continue;
-                }
-                let t = ((cx - ccx) * col_a + row_base).clamp(0.0, 1.0) as f32;
-                let color = gradient_stop_color(stops, t);
-                let i = (gy as usize * self.width + gx as usize) * 4;
-                over(&mut self.data[i..i + 4], color);
-            }
-        }
+        self.fill_gradient_fast(x, y, w, h, stops, css_deg, radii);
     }
 
     /// Source-over fill of a rounded rectangle (batch 6b), clipped to the
-    /// canvas and the clip stack. `radius` is the uniform circular corner
-    /// radius in px (clamped to half the shorter side — the CSS scale-down
-    /// rule; upstream blitz skips it and distorts past half, so cross-check
-    /// cases stay within the legal range). Hard-edged rasterization: the
-    /// corner boundary is a step function, while vello antialiases it —
-    /// cross-checks sample well inside/outside, never on the arc.
+    /// canvas and the clip stack.
     pub fn fill_rounded_rect(
         &mut self,
         x: i64,
@@ -994,52 +916,7 @@ impl Canvas {
         radius: f32,
         color: [u8; 4],
     ) {
-        if w <= 0 || h <= 0 {
-            return;
-        }
-        let r = clamp_radius(radius, (w.min(h) as f32) / 2.0);
-        if r <= 0.0 {
-            self.fill_rect(x, y, w, h, color);
-            return;
-        }
-        let (ax0, ay0, ax1, ay1) = self.allowed();
-        // Pixel centers (px+0.5) test against the quarter-circle arcs.
-        let (fx, fy) = (x as f64, y as f64);
-        let (fw, fh) = (w as f64, h as f64);
-        let fr = r as f64;
-        for gy in y.max(0).max(ay0)..y.saturating_add(h).min(self.height as i64).min(ay1) {
-            for gx in x.max(0).max(ax0)..x.saturating_add(w).min(self.width as i64).min(ax1) {
-                let (cx, cy) = (gx as f64 + 0.5, gy as f64 + 0.5);
-                // A pixel is outside only when it sits in a corner zone
-                // (edge band × edge band) beyond its quarter-circle arc;
-                // the cross-shaped middle zone is always inside.
-                let (x_left, x_right) = (cx < fx + fr, cx >= fx + fw - fr);
-                let (y_top, y_bottom) = (cy < fy + fr, cy >= fy + fh - fr);
-                let corner = if x_left && y_top {
-                    Some((fx + fr, fy + fr))
-                } else if x_right && y_top {
-                    Some((fx + fw - fr, fy + fr))
-                } else if x_right && y_bottom {
-                    Some((fx + fw - fr, fy + fh - fr))
-                } else if x_left && y_bottom {
-                    Some((fx + fr, fy + fh - fr))
-                } else {
-                    None
-                };
-                let inside = match corner {
-                    Some((ccx, ccy)) => {
-                        let (dx, dy) = (cx - ccx, cy - ccy);
-                        dx * dx + dy * dy <= fr * fr
-                    }
-                    None => true,
-                };
-                if !inside {
-                    continue;
-                }
-                let i = (gy as usize * self.width + gx as usize) * 4;
-                over(&mut self.data[i..i + 4], color);
-            }
-        }
+        self.fill_rounded_rect_fast(x, y, w, h, radius, color);
     }
 
     /// backdrop-filter: blur() (blitz#901 family). Snapshot the canvas
@@ -1206,97 +1083,46 @@ impl Canvas {
         spread: f32,
         inset: bool,
     ) {
-        if !rect.x.is_finite()
-            || !rect.y.is_finite()
-            || !rect.width.is_finite()
-            || !rect.height.is_finite()
-            || !dx.is_finite()
-            || !dy.is_finite()
-            || !blur.is_finite()
-            || !spread.is_finite()
-            || rect.width <= 0.0
-            || rect.height <= 0.0
-            || color[3] == 0
+        let Some(p) = BoxShadowParams::new(rect, color, radii, dx, dy, blur, spread, inset) else {
+            return;
+        };
+        let (ax0, ay0, ax1, ay1) = self.pixel_allowed();
+        let x0 = (p.bx0.floor() as i64).max(ax0).max(0);
+        let y0 = (p.by0.floor() as i64).max(ay0).max(0);
+        let x1 = (p.bx1.ceil() as i64).min(ax1).min(self.width as i64);
+        let y1 = (p.by1.ceil() as i64).min(ay1).min(self.height as i64);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let ix = rect.x.round();
+        let iy = rect.y.round();
+        if blur > 0.0
+            && !self.has_non_rect_clip()
+            && (rect.x - ix).abs() < 1e-4
+            && (rect.y - iy).abs() < 1e-4
+            && let Some(tile) = tile_cache::get_or_render_box_shadow(
+                rect.width,
+                rect.height,
+                color,
+                radii,
+                dx,
+                dy,
+                blur,
+                spread,
+                inset,
+            )
         {
+            self.blit_image(
+                &tile.image,
+                ix as i64 + tile.off_x,
+                iy as i64 + tile.off_y,
+                tile.image.width as i64,
+                tile.image.height as i64,
+                1.0,
+            );
             return;
         }
-        let ehw = rect.width as f64 / 2.0;
-        let ehh = rect.height as f64 / 2.0;
-        let (ecx, ecy) = (rect.x as f64 + ehw, rect.y as f64 + ehh);
-        let (scx, scy) = (ecx + dx as f64, ecy + dy as f64);
-        let feather = blur.max(0.0) as f64;
-        let (shw, shh) = if inset {
-            // A collapsed shadow box is legal: clamp to a point and the
-            // whole element ends up outside it (fully shadowed).
-            (
-                (ehw - spread as f64).max(0.0),
-                (ehh - spread as f64).max(0.0),
-            )
-        } else {
-            (ehw + spread as f64, ehh + spread as f64)
-        };
-        if !inset && (shw <= 0.0 || shh <= 0.0) {
-            return;
-        }
-        // Outer bounds hug the feather-inflated shadow box; inset ink is
-        // hard-clipped to the element box (its feather lives inside it),
-        // so the loop never leaves the element.
-        let (bx0, by0, bx1, by1) = if inset {
-            (ecx - ehw, ecy - ehh, ecx + ehw, ecy + ehh)
-        } else {
-            let pad = feather + 1.0;
-            (
-                scx - shw - pad,
-                scy - shh - pad,
-                scx + shw + pad,
-                scy + shh + pad,
-            )
-        };
-        let (ax0, ay0, ax1, ay1) = self.allowed();
-        let x0 = (bx0.floor() as i64).max(ax0).max(0);
-        let y0 = (by0.floor() as i64).max(ay0).max(0);
-        let x1 = (bx1.ceil() as i64).min(ax1).min(self.width as i64);
-        let y1 = (by1.ceil() as i64).min(ay1).min(self.height as i64);
-        for gy in y0..y1 {
-            for gx in x0..x1 {
-                let (cx, cy) = (gx as f64 + 0.5, gy as f64 + 0.5);
-                let (qx, qy) = (cx - ecx, cy - ecy);
-                let er = shadow_corner_radius(radii, qx, qy).min(ehw.min(ehh));
-                let outside = sd_rounded_box(qx, qy, ehw - er, ehh - er, er) >= 0.0;
-                // Outer shadows knock the element interior out; inset ink
-                // never crosses the element edge — the two skip opposite
-                // sides of the same test.
-                if outside == inset {
-                    continue;
-                }
-                let (px, py) = (cx - scx, cy - scy);
-                let sr = (shadow_corner_radius(radii, px, py)
-                    + if inset { -spread as f64 } else { spread as f64 })
-                .clamp(0.0, shw.min(shh).max(0.0));
-                let d = sd_rounded_box(px, py, shw - sr, shh - sr, sr);
-                let a = if feather > 0.0 {
-                    if inset {
-                        (1.0 + d / feather).clamp(0.0, 1.0)
-                    } else {
-                        (1.0 - d / feather).clamp(0.0, 1.0)
-                    }
-                } else if inset == (d >= 0.0) {
-                    1.0
-                } else {
-                    0.0
-                };
-                if a <= 0.0 {
-                    continue;
-                }
-                let mut src = color;
-                src[3] = ((color[3] as f64 * a).round() as i64).clamp(0, 255) as u8;
-                if src[3] == 0 {
-                    continue;
-                }
-                let i = (gy as usize * self.width + gx as usize) * 4;
-                over(&mut self.data[i..i + 4], src);
-            }
-        }
+        self.fill_box_shadow_direct(&p, x0, y0, x1, y1);
     }
 
     /// The affine twin: the shadow box lives in LOCAL space (the offset
@@ -1361,8 +1187,9 @@ impl Canvas {
             )
         };
         let (bx0, by0, bx1, by1) = mapped_bounds(m, lx0, ly0, lx1 - lx0, ly1 - ly0);
-        let (ax0, ay0, ax1, ay1) = self.allowed();
+        let (ax0, ay0, ax1, ay1) = self.pixel_allowed();
         for gy in by0.max(ay0).max(0)..by1.min(ay1).min(self.height as i64) {
+            let base = self.row_byte_offset(gy);
             for gx in bx0.max(ax0).max(0)..bx1.min(ax1).min(self.width as i64) {
                 let (cx, cy) = (gx as f64 + 0.5, gy as f64 + 0.5);
                 let (lx, ly) = mat_apply(inv, cx, cy);
@@ -1396,7 +1223,7 @@ impl Canvas {
                 if src[3] == 0 {
                     continue;
                 }
-                let i = (gy as usize * self.width + gx as usize) * 4;
+                let i = base + gx as usize * 4;
                 over(&mut self.data[i..i + 4], src);
             }
         }
@@ -1411,7 +1238,7 @@ impl Canvas {
         if r.width == 0 || r.height == 0 || r.data.len() < need {
             return;
         }
-        let (ax0, ay0, ax1, ay1) = self.allowed();
+        let (ax0, ay0, ax1, ay1) = self.pixel_allowed();
         let y0 = y.max(0).max(ay0);
         let y1 = y
             .saturating_add(r.height as i64)
@@ -1428,6 +1255,7 @@ impl Canvas {
         for ty in y0..y1 {
             let gy = (ty - y) as usize;
             let srow = gy * r.width;
+            let base = self.row_byte_offset(ty);
             for tx in x0..x1 {
                 if !self.clip_accepts(tx as f64 + 0.5, ty as f64 + 0.5) {
                     continue;
@@ -1439,7 +1267,7 @@ impl Canvas {
                     continue;
                 }
                 let src = [r.data[si], r.data[si + 1], r.data[si + 2], a];
-                let i = (ty as usize * self.width + tx as usize) * 4;
+                let i = base + tx as usize * 4;
                 over(&mut self.data[i..i + 4], src);
             }
         }
@@ -1447,7 +1275,7 @@ impl Canvas {
 }
 
 /// Straight-alpha source-over onto one destination pixel.
-fn over(dst: &mut [u8], src: [u8; 4]) {
+pub(super) fn over(dst: &mut [u8], src: [u8; 4]) {
     let a = src[3] as u32;
     if a == 255 {
         dst[..4].copy_from_slice(&src);
@@ -1670,5 +1498,41 @@ mod tests {
         got_d2.blit_image(&small_opaque, -3, 4, 20, 15, 1.0);
         blit_image_ref(&mut want_d2, &small_opaque, -3, 4, 20, 15, 1.0);
         assert_eq!(got_d2.data, want_d2.data, "(d) 1:1 pure-opaque blit");
+    }
+
+    #[test]
+    fn new_filled_reusing_avoids_reallocation_for_same_size_and_fills_correctly() {
+        let c1 = Canvas::new_filled_reusing(Vec::new(), 32, 24, [255, 255, 255, 255]);
+        assert_eq!(c1.data.len(), 32 * 24 * 4);
+        assert!(c1.data.iter().all(|&b| b == 255));
+        let ptr = c1.data.as_ptr();
+
+        // Reuse same allocation with non-uniform color.
+        let c2 = Canvas::new_filled_reusing(c1.data, 32, 24, [10, 20, 30, 255]);
+        assert_eq!(c2.data.as_ptr(), ptr, "same-size reuse must not reallocate");
+        assert!(
+            c2.data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|&px| px == [10, 20, 30, 255])
+        );
+
+        // Reuse same allocation with uniform zero color.
+        let c3 = Canvas::new_filled_reusing(c2.data, 32, 24, [0, 0, 0, 0]);
+        assert_eq!(c3.data.as_ptr(), ptr, "same-size reuse must not reallocate");
+        assert!(c3.data.iter().all(|&b| b == 0));
+
+        // Reuse smaller dimension without shrinking capacity/reallocating.
+        let c4 = Canvas::new_filled_reusing(c3.data, 16, 12, [7, 8, 9, 255]);
+        assert_eq!(c4.data.as_ptr(), ptr);
+        assert_eq!(c4.data.len(), 16 * 12 * 4);
+        assert!(
+            c4.data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|&px| px == [7, 8, 9, 255])
+        );
     }
 }

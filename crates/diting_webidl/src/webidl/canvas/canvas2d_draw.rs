@@ -10,11 +10,11 @@ use super::canvas_api::PRIV_C2D_ATTR;
 use super::canvas_font::PRIV_C2D_FONT;
 use super::canvas2d_elem::parse_css_color;
 use super::canvas2d_raster::{
-    MAX_C2D_BYTES, c2d_clear_rect_unclipped, c2d_fill_rect_unclipped, each_span, ensure_p2d,
-    extract_subs, inv_pt, mark_c2d_dirty, mk_mat_arr, mul_mat, read_mat, stamp_seg, tp_pt,
-    write_mat,
+    BlendStyle, MAX_C2D_BYTES, c2d_clear_rect_unclipped, c2d_draw_image_blit,
+    c2d_fill_rect_unclipped, c2d_put_image_data, each_span, ensure_p2d, extract_subs, inv_pt,
+    mark_c2d_dirty, mk_mat_arr, mul_mat, read_mat, stamp_seg, tp_pt, write_mat,
 };
-pub(crate) use super::canvas2d_raster::{c2d_set_pixel, c2d_state, init_c2d_state, js_round};
+pub(crate) use super::canvas2d_raster::{c2d_state, init_c2d_state, js_round};
 use crate::webidl::core::convert::{throw_dom_exception, throw_type_error};
 use crate::webidl::core::v8_util::{
     as_obj, priv_get, priv_get_obj, priv_set, prop_arr, prop_bool, prop_f64, prop_fn, prop_i32,
@@ -30,11 +30,41 @@ crate::webidl::core::v8_util::ext_refs!(=>
 
 const PRIV_IMG_RGBA_CACHE: &[u8] = b"diting#img_rgba_cache";
 
+enum DrawImageSrc {
+    BackingStore {
+        store: v8::SharedRef<v8::BackingStore>,
+        offset: usize,
+        len: usize,
+    },
+    Owned(Vec<u8>),
+}
+
+fn view_to_draw_src(
+    scope: &mut v8::PinScope<'_, '_>,
+    view: Local<'_, v8::ArrayBufferView>,
+    dst_ab: Local<'_, v8::ArrayBuffer>,
+) -> Option<DrawImageSrc> {
+    let offset = view.byte_offset();
+    let len = view.byte_length();
+    let ab = view.buffer(scope)?;
+    let store = ab.get_backing_store();
+    if offset.checked_add(len).is_none_or(|end| end > store.len()) {
+        return None;
+    }
+    if ab.strict_equals(dst_ab.into()) {
+        let copy: Vec<u8> = store[offset..offset + len].iter().map(Cell::get).collect();
+        Some(DrawImageSrc::Owned(copy))
+    } else {
+        Some(DrawImageSrc::BackingStore { store, offset, len })
+    }
+}
+
 fn decode_html_image_rgba(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     img: Local<'_, v8::Object>,
-) -> Option<(i32, i32, Vec<u8>)> {
+    dst_ab: Local<'_, v8::ArrayBuffer>,
+) -> Option<(i32, i32, DrawImageSrc)> {
     let img_st = priv_get(
         scope,
         img,
@@ -76,17 +106,21 @@ fn decode_html_image_rgba(
             .get_index(scope, 2)
             .and_then(|v| v.int32_value(scope))
             .unwrap_or(0);
-        if let Some(rgba_v) = cache.get_index(scope, 3).filter(|v| v.is_uint8_array())
+        if let Some(view) = cache
+            .get_index(scope, 3)
+            .filter(|v| v.is_uint8_array())
+            .and_then(|v| Local::<v8::ArrayBufferView>::try_from(v).ok())
             && cw > 0
             && ch > 0
         {
-            let bytes = crate::webidl::fetch::fetch_helpers::read_bytes_from_val(scope, rgba_v);
             let expected = (cw as usize)
                 .checked_mul(ch as usize)
                 .and_then(|px| px.checked_mul(4))
                 .unwrap_or(0);
-            if bytes.len() == expected {
-                return Some((cw, ch, bytes));
+            if view.byte_length() == expected
+                && let Some(src) = view_to_draw_src(scope, view, dst_ab)
+            {
+                return Some((cw, ch, src));
             }
         }
     }
@@ -131,10 +165,11 @@ fn decode_html_image_rgba(
     if w <= 0 || h <= 0 || expected == 0 {
         return None;
     }
-    let bytes = crate::webidl::fetch::fetch_helpers::read_bytes_from_val(scope, rgba_v);
-    if bytes.len() != expected {
+    let view = Local::<v8::ArrayBufferView>::try_from(rgba_v).ok()?;
+    if view.byte_length() != expected {
         return None;
     }
+    let src = view_to_draw_src(scope, view, dst_ab)?;
     let cache = v8::Array::new(scope, 4);
     let sv = v8_str(scope, &cur_src);
     cache.set_index(scope, 0, sv.into());
@@ -142,7 +177,7 @@ fn decode_html_image_rgba(
     cache.set_index(scope, 2, v8::Integer::new(scope, h).into());
     cache.set_index(scope, 3, rgba_v);
     priv_set(scope, img, PRIV_IMG_RGBA_CACHE, cache.into());
-    Some((w, h, bytes))
+    Some((w, h, src))
 }
 
 webidl_cb!(fn cb_c2d_buf_get(scope, global, args, mut rv) {
@@ -358,9 +393,10 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                             c2d_fill_rect_unclipped(&store, w, h, px0, py0, px1, py1, ga, rgba);
                     } else {
                         let cm = cstore.as_deref().map(|v| &**v);
+                        let style = BlendStyle::new(rgba, ga);
                         for py in py0..py1 {
                             for px in px0..px1 {
-                                c2d_set_pixel(&store, cm, w, h, ga, px, py, rgba);
+                                style.set_pixel(&store, cm, w, h, px, py);
                             }
                         }
                         touched = true;
@@ -373,15 +409,23 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                     tp_pt(m, x + rw, y + rh),
                     tp_pt(m, x, y + rh),
                 ];
-                let cm = cstore.as_deref().map(|v| &**v);
-                each_span(&[poly], false, w, h, |py, px0, px1| {
-                    if px0 < px1 {
-                        touched = true;
-                        for px in px0..px1 {
-                            c2d_set_pixel(&store, cm, w, h, ga, px, py, rgba);
+                let style = BlendStyle::new(rgba, ga);
+                if let Some(cm) = cstore.as_deref().map(|v| &**v) {
+                    each_span(&[poly], false, w, h, |py, px0, px1| {
+                        if px0 < px1 {
+                            touched = true;
+                            for px in px0..px1 {
+                                style.set_pixel(&store, Some(cm), w, h, px, py);
+                            }
                         }
-                    }
-                });
+                    });
+                } else {
+                    each_span(&[poly], false, w, h, |py, px0, px1| {
+                        if style.fill_span_unclipped(&store, w, h, py, px0, px1) {
+                            touched = true;
+                        }
+                    });
+                }
             }
             if touched {
                 mark_c2d_dirty(scope, st);
@@ -459,25 +503,30 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                     tp_pt(m, x + rw, y + rh),
                     tp_pt(m, x, y + rh),
                 ];
-                let cm = cstore.as_deref().map(|v| &**v);
-                each_span(&[poly], false, w, h, |py, px0, px1| {
-                    for px in px0..px1 {
-                        let pix = (py as usize) * (w as usize) + (px as usize);
-                        if let Some(cm) = cm
-                            && (pix >= cm.len() || cm[pix].get() == 0)
-                        {
-                            continue;
+                if let Some(cm) = cstore.as_deref().map(|v| &**v) {
+                    each_span(&[poly], false, w, h, |py, px0, px1| {
+                        for px in px0..px1 {
+                            let pix = (py as usize) * (w as usize) + (px as usize);
+                            if pix >= cm.len() || cm[pix].get() == 0 {
+                                continue;
+                            }
+                            let idx = pix * 4;
+                            if idx + 3 < store.len() {
+                                store[idx].set(0);
+                                store[idx + 1].set(0);
+                                store[idx + 2].set(0);
+                                store[idx + 3].set(0);
+                                touched = true;
+                            }
                         }
-                        let idx = pix * 4;
-                        if idx + 3 < store.len() {
-                            store[idx].set(0);
-                            store[idx + 1].set(0);
-                            store[idx + 2].set(0);
-                            store[idx + 3].set(0);
+                    });
+                } else {
+                    each_span(&[poly], false, w, h, |py, px0, px1| {
+                        if c2d_clear_rect_unclipped(&store, w, h, px0, py, px1, py + 1) {
                             touched = true;
                         }
-                    }
-                });
+                    });
+                }
             }
             if touched {
                 mark_c2d_dirty(scope, st);
@@ -507,6 +556,10 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             let rgba = parse_css_color(&ss);
             let lw = prop_f64(scope, this, "lineWidth").unwrap_or(1.0);
             let ga = prop_f64(scope, this, "globalAlpha").unwrap_or(1.0);
+            let style = BlendStyle::new(rgba, ga);
+            if style.is_transparent() {
+                return None;
+            }
             let rad = (js_round(lw.max(1.0) / 2.0) as i32).max(1);
             let ab = get_prop(scope, st, "ab").and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
             let clip_ab = get_prop(scope, st, "clip")
@@ -514,6 +567,7 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                 .and_then(|vw| vw.buffer(scope));
             let store = ab.get_backing_store();
             let cstore = clip_ab.as_ref().map(|c| c.get_backing_store());
+            let cm = cstore.as_deref().map(|v| &**v);
             let pts = [
                 tp_pt(m, x, y),
                 tp_pt(m, x + rw, y),
@@ -521,17 +575,7 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                 tp_pt(m, x, y + rh),
             ];
             for i in 0..4 {
-                stamp_seg(
-                    &store,
-                    cstore.as_deref().map(|v| &**v),
-                    w,
-                    h,
-                    ga,
-                    pts[i],
-                    pts[(i + 1) % 4],
-                    rad,
-                    rgba,
-                );
+                stamp_seg(&store, cm, w, h, pts[i], pts[(i + 1) % 4], rad, &style);
             }
             mark_c2d_dirty(scope, st);
         }
@@ -643,35 +687,25 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             let iw = prop_i32(scope, im, "width").unwrap_or(0);
             let ih = prop_i32(scope, im, "height").unwrap_or(0);
             let d_val = get_prop(scope, im, "data")?;
-            let src_bytes = crate::webidl::fetch::fetch_helpers::read_bytes_from_val(scope, d_val);
-            let dst_ab = get_prop(scope, st, "ab").and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
+            let dst_ab = get_prop(scope, st, "ab")
+                .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
+            let mut src = if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(d_val)
+                && let Some(s) = view_to_draw_src(scope, view, dst_ab)
+            {
+                s
+            } else {
+                DrawImageSrc::Owned(
+                    crate::webidl::fetch::fetch_helpers::read_bytes_from_val(scope, d_val),
+                )
+            };
             let dst = dst_ab.get_backing_store();
-            let iw = iw.max(0) as i64;
-            let ih = ih.max(0) as i64;
-            let py_lo = dy.saturating_neg().clamp(0, ih);
-            let py_hi = (h as i64).saturating_sub(dy).clamp(0, ih);
-            let px_lo = dx.saturating_neg().clamp(0, iw);
-            let px_hi = (w as i64).saturating_sub(dx).clamp(0, iw);
-            let mut touched = false;
-            for py in py_lo..py_hi {
-                for px in px_lo..px_hi {
-                    let x = dx + px;
-                    let y = dy + py;
-                    if x < 0 || x >= w as i64 || y < 0 || y >= h as i64 {
-                        continue;
-                    }
-                    let si = ((py as usize) * (iw as usize) + (px as usize)) * 4;
-                    let di = ((y as usize) * (w as usize) + (x as usize)) * 4;
-                    if si + 3 < src_bytes.len() && di + 3 < dst.len() {
-                        dst[di].set(src_bytes[si]);
-                        dst[di + 1].set(src_bytes[si + 1]);
-                        dst[di + 2].set(src_bytes[si + 2]);
-                        dst[di + 3].set(src_bytes[si + 3]);
-                        touched = true;
-                    }
+            let src_cells: &[Cell<u8>] = match &mut src {
+                DrawImageSrc::BackingStore { store, offset, len } => {
+                    &store[*offset..*offset + *len]
                 }
-            }
-            if touched {
+                DrawImageSrc::Owned(v) => Cell::from_mut(v.as_mut_slice()).as_slice_of_cells(),
+            };
+            if c2d_put_image_data(&dst, w, h, src_cells, iw, ih, dx, dy) {
                 mark_c2d_dirty(scope, st);
             }
         }
@@ -692,29 +726,53 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             if src_img_tainted || src_canvas_tainted || src_ib_tainted {
                 set_prop_bool(scope, st, "tainted", true);
             }
+            let dst_ab = get_prop(scope, st, "ab")
+                .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
             let ib_rgba_opt = crate::webidl::core::v8_util::priv_get(scope, img, b"diting#ib_rgba")
                 .filter(|v| v.is_uint8_array());
-            let (src_w, src_h, src_copy): (i32, i32, Vec<u8>) = if let Some(rgba_v) = ib_rgba_opt {
-                let sw = prop_i32(scope, img, "width").unwrap_or(0);
-                let sh = prop_i32(scope, img, "height").unwrap_or(0);
-                let bytes = crate::webidl::fetch::fetch_helpers::read_bytes_from_val(scope, rgba_v);
-                (sw, sh, bytes)
-            } else if let Some(src_ctx) = prop_obj(scope, img, "_ctx") {
-                let src_st = c2d_state(scope, global, src_ctx)?;
-                let sw = prop_i32(scope, src_st, "w").unwrap_or(0);
-                let sh = prop_i32(scope, src_st, "h").unwrap_or(0);
-                let src_ab = get_prop(scope, src_st, "ab")
-                    .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
-                let copy: Vec<u8> = src_ab.get_backing_store().iter().map(Cell::get).collect();
-                (sw, sh, copy)
-            } else if let Some(gl_ctx) = prop_obj(scope, img, "_glCtx") {
-                let (sw, sh, src_ab) =
-                    super::webgl_fb::webgl_framebuffer_bytes(scope, global, gl_ctx)?;
-                let copy: Vec<u8> = src_ab.get_backing_store().iter().map(Cell::get).collect();
-                (sw, sh, copy)
-            } else {
-                decode_html_image_rgba(scope, global, img)?
-            };
+            let (src_w, src_h, mut src_pixels): (i32, i32, DrawImageSrc) =
+                if let Some(rgba_v) = ib_rgba_opt {
+                    let sw = prop_i32(scope, img, "width").unwrap_or(0);
+                    let sh = prop_i32(scope, img, "height").unwrap_or(0);
+                    let view = Local::<v8::ArrayBufferView>::try_from(rgba_v).ok()?;
+                    let src = view_to_draw_src(scope, view, dst_ab)?;
+                    (sw, sh, src)
+                } else if let Some(src_ctx) = prop_obj(scope, img, "_ctx") {
+                    let src_st = c2d_state(scope, global, src_ctx)?;
+                    let sw = prop_i32(scope, src_st, "w").unwrap_or(0);
+                    let sh = prop_i32(scope, src_st, "h").unwrap_or(0);
+                    let src_ab = get_prop(scope, src_st, "ab")
+                        .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
+                    let store = src_ab.get_backing_store();
+                    let src = if src_ab.strict_equals(dst_ab.into()) {
+                        DrawImageSrc::Owned(store.iter().map(Cell::get).collect())
+                    } else {
+                        let len = store.len();
+                        DrawImageSrc::BackingStore {
+                            store,
+                            offset: 0,
+                            len,
+                        }
+                    };
+                    (sw, sh, src)
+                } else if let Some(gl_ctx) = prop_obj(scope, img, "_glCtx") {
+                    let (sw, sh, src_ab) =
+                        super::webgl_fb::webgl_framebuffer_bytes(scope, global, gl_ctx)?;
+                    let store = src_ab.get_backing_store();
+                    let src = if src_ab.strict_equals(dst_ab.into()) {
+                        DrawImageSrc::Owned(store.iter().map(Cell::get).collect())
+                    } else {
+                        let len = store.len();
+                        DrawImageSrc::BackingStore {
+                            store,
+                            offset: 0,
+                            len,
+                        }
+                    };
+                    (sw, sh, src)
+                } else {
+                    decode_html_image_rgba(scope, global, img, dst_ab)?
+                };
             let (sx, sy, sw, sh, dx, dy, dw, dh) = if args.length() < 9 {
                 let dx = args.get(1).number_value(scope)?;
                 let dy = args.get(2).number_value(scope)?;
@@ -759,67 +817,36 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             let cap_dy = m[3] * dy + m[5];
             let cap_dw = (m[0] * dw).abs();
             let cap_dh = (m[3] * dh).abs();
-            if ![sx, sy, sw, sh, cap_dx, cap_dy, cap_dw, cap_dh]
-                .iter()
-                .all(|v| v.is_finite())
-                || cap_dw <= 0.0
-                || cap_dh <= 0.0
-            {
-                return None;
-            }
-            let fx = sw / cap_dw;
-            let fy = sh / cap_dh;
             let ga = prop_f64(scope, this, "globalAlpha").unwrap_or(1.0);
-            let dst_ab = get_prop(scope, st, "ab")
-                .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
             let clip_ab = get_prop(scope, st, "clip")
                 .and_then(|v| Local::<v8::ArrayBufferView>::try_from(v).ok())
                 .and_then(|vw| vw.buffer(scope));
             let dst = dst_ab.get_backing_store();
             let cstore = clip_ab.as_ref().map(|c| c.get_backing_store());
-            let dw_lim = (cap_dw.ceil() as i64).clamp(0, i64::MAX);
-            let dh_lim = (cap_dh.ceil() as i64).clamp(0, i64::MAX);
-            let x0_i64 = js_round(cap_dx) as i64;
-            let y0_i64 = js_round(cap_dy) as i64;
-            let py_lo = y0_i64.saturating_neg().clamp(0, dh_lim);
-            let py_hi = (h as i64).saturating_sub(y0_i64).clamp(0, dh_lim);
-            let px_lo = x0_i64.saturating_neg().clamp(0, dw_lim);
-            let px_hi = (w as i64).saturating_sub(x0_i64).clamp(0, dw_lim);
-            let mut touched = false;
-            for py in py_lo..py_hi {
-                if (py as f64) >= cap_dh {
-                    break;
+            let src_cells: &[Cell<u8>] = match &mut src_pixels {
+                DrawImageSrc::BackingStore { store, offset, len } => {
+                    &store[*offset..*offset + *len]
                 }
-                for px in px_lo..px_hi {
-                    if (px as f64) >= cap_dw {
-                        break;
-                    }
-                    let src_x = (sx + (px as f64) * fx).floor() as i64;
-                    let src_y = (sy + (py as f64) * fy).floor() as i64;
-                    if src_x >= 0 && src_x < src_w as i64 && src_y >= 0 && src_y < src_h as i64 {
-                        let si = ((src_y as usize) * (src_w as usize) + (src_x as usize)) * 4;
-                        if si + 3 < src_copy.len() {
-                            touched = true;
-                            c2d_set_pixel(
-                                &dst,
-                                cstore.as_deref().map(|v| &**v),
-                                w,
-                                h,
-                                ga,
-                                (x0_i64 + px) as i32,
-                                (y0_i64 + py) as i32,
-                                [
-                                    src_copy[si],
-                                    src_copy[si + 1],
-                                    src_copy[si + 2],
-                                    src_copy[si + 3],
-                                ],
-                            );
-                        }
-                    }
-                }
-            }
-            if touched {
+                DrawImageSrc::Owned(v) => Cell::from_mut(v.as_mut_slice()).as_slice_of_cells(),
+            };
+            if c2d_draw_image_blit(
+                &dst,
+                cstore.as_deref().map(|v| &**v),
+                w,
+                h,
+                src_cells,
+                src_w,
+                src_h,
+                sx,
+                sy,
+                sw,
+                sh,
+                cap_dx,
+                cap_dy,
+                cap_dw,
+                cap_dh,
+                ga,
+            ) {
                 mark_c2d_dirty(scope, st);
             }
         }
@@ -984,15 +1011,19 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             };
             let evenodd = rule_val.is_string() && rule_val.to_rust_string_lossy(scope) == "evenodd";
             let owner = path_opt.or_else(|| ensure_p2d(scope, global, st))?;
+            let fs = prop_str_lossy(scope, this, "fillStyle").unwrap_or_default();
+            let rgba = parse_css_color(&fs);
+            let ga = prop_f64(scope, this, "globalAlpha").unwrap_or(1.0);
+            let style = BlendStyle::new(rgba, ga);
+            if style.is_transparent() {
+                return None;
+            }
             let subs = extract_subs(scope, owner);
             let polys: Vec<Vec<[f64; 2]>> = subs
                 .into_iter()
                 .filter(|s| s.pts.len() >= 2)
                 .map(|s| s.pts.into_iter().map(|p| tp_pt(m, p[0], p[1])).collect())
                 .collect();
-            let fs = prop_str_lossy(scope, this, "fillStyle").unwrap_or_default();
-            let rgba = parse_css_color(&fs);
-            let ga = prop_f64(scope, this, "globalAlpha").unwrap_or(1.0);
             let ab = get_prop(scope, st, "ab").and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
             let clip_ab = get_prop(scope, st, "clip")
                 .and_then(|v| Local::<v8::ArrayBufferView>::try_from(v).ok())
@@ -1000,23 +1031,22 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             let store = ab.get_backing_store();
             let cstore = clip_ab.as_ref().map(|c| c.get_backing_store());
             let mut touched = false;
-            each_span(&polys, evenodd, w, h, |py, px0, px1| {
-                if px0 < px1 {
-                    touched = true;
-                    for px in px0..px1 {
-                        c2d_set_pixel(
-                            &store,
-                            cstore.as_deref().map(|v| &**v),
-                            w,
-                            h,
-                            ga,
-                            px,
-                            py,
-                            rgba,
-                        );
+            if let Some(cm) = cstore.as_deref().map(|v| &**v) {
+                each_span(&polys, evenodd, w, h, |py, px0, px1| {
+                    if px0 < px1 {
+                        touched = true;
+                        for px in px0..px1 {
+                            style.set_pixel(&store, Some(cm), w, h, px, py);
+                        }
                     }
-                }
-            });
+                });
+            } else {
+                each_span(&polys, evenodd, w, h, |py, px0, px1| {
+                    if style.fill_span_unclipped(&store, w, h, py, px0, px1) {
+                        touched = true;
+                    }
+                });
+            }
             if touched {
                 mark_c2d_dirty(scope, st);
             }
@@ -1025,11 +1055,15 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             // stroke(path?)
             let path_opt = as_obj(args.get(0)).filter(|o| get_prop(scope, *o, "_subs").is_some());
             let owner = path_opt.or_else(|| ensure_p2d(scope, global, st))?;
-            let subs = extract_subs(scope, owner);
             let ss = prop_str_lossy(scope, this, "strokeStyle").unwrap_or_default();
             let rgba = parse_css_color(&ss);
-            let lw = prop_f64(scope, this, "lineWidth").unwrap_or(1.0);
             let ga = prop_f64(scope, this, "globalAlpha").unwrap_or(1.0);
+            let style = BlendStyle::new(rgba, ga);
+            if style.is_transparent() {
+                return None;
+            }
+            let subs = extract_subs(scope, owner);
+            let lw = prop_f64(scope, this, "lineWidth").unwrap_or(1.0);
             let rad = (js_round(lw.max(1.0) / 2.0) as i32).max(1);
             let ab = get_prop(scope, st, "ab").and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
             let clip_ab = get_prop(scope, st, "clip")
@@ -1037,6 +1071,7 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                 .and_then(|vw| vw.buffer(scope));
             let store = ab.get_backing_store();
             let cstore = clip_ab.as_ref().map(|c| c.get_backing_store());
+            let cm = cstore.as_deref().map(|v| &**v);
             let mut touched = false;
             for s in subs {
                 if s.pts.len() < 2 {
@@ -1045,30 +1080,10 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                 touched = true;
                 let tpts: Vec<[f64; 2]> = s.pts.iter().map(|p| tp_pt(m, p[0], p[1])).collect();
                 for i in 0..tpts.len() - 1 {
-                    stamp_seg(
-                        &store,
-                        cstore.as_deref().map(|v| &**v),
-                        w,
-                        h,
-                        ga,
-                        tpts[i],
-                        tpts[i + 1],
-                        rad,
-                        rgba,
-                    );
+                    stamp_seg(&store, cm, w, h, tpts[i], tpts[i + 1], rad, &style);
                 }
                 if s.closed {
-                    stamp_seg(
-                        &store,
-                        cstore.as_deref().map(|v| &**v),
-                        w,
-                        h,
-                        ga,
-                        *tpts.last().unwrap(),
-                        tpts[0],
-                        rad,
-                        rgba,
-                    );
+                    stamp_seg(&store, cm, w, h, *tpts.last().unwrap(), tpts[0], rad, &style);
                 }
             }
             if touched {

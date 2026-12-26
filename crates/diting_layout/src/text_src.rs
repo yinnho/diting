@@ -12,12 +12,13 @@ use diting_dom::tree::NodeId;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// (DOM text node, start char in the leaf's text, char length).
 /// (text node, char index in the item's text where the node's chars begin, char
 /// count). The start is signed: a line item cut from the middle of a run
 /// begins after some node's first chars.
-pub(crate) type Segs = Rc<[(NodeId, i32, u32)]>;
+pub(crate) type Segs = Arc<[(NodeId, i32, u32)]>;
 pub(crate) type SrcMap = Rc<HashMap<diting_taffy::tree::NodeId, Segs>>;
 
 thread_local! {
@@ -277,7 +278,7 @@ mod tests {
         BUILDING.with(|b| {
             b.borrow_mut().insert(
                 diting_taffy::tree::NodeId::from(1u64),
-                Rc::from([(NodeId(1), 0, 4)]),
+                Arc::from([(NodeId(1), 0, 4)]),
             );
         });
         assert!(PENDING.with(|p| !p.borrow().is_empty()));

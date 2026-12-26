@@ -296,7 +296,7 @@ pub enum PaintItem {
         /// leaf's UNSCALED ones (identity d — a diagonal scale folds d into
         /// font_size/word_spacing and the memo no longer matches); word
         /// leaves carry None.
-        tokens: Option<std::rc::Rc<[text::Token]>>,
+        tokens: Option<std::sync::Arc<[text::Token]>>,
         /// The run's white-space mode (pre family): selects the tokenizer
         /// and wrap regime at raster time — wrap_at=+inf alone can't tell
         /// `nowrap` (collapse, one line) from `pre` (preserve, hard breaks).

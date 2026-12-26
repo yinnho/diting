@@ -590,17 +590,17 @@ impl SurfaceSession {
             }
         }
 
-        let write_res = match diff.kind {
+        let write_res = match &diff.kind {
             diting::diting_js::ops::BandDirtyKind::Unchanged => Ok(None),
             diting::diting_js::ops::BandDirtyKind::Full { rgba } => {
                 if force_emit {
-                    self.sink.write_full_rgba_force(&rgba).map(Some)
+                    self.sink.write_full_rgba_force(rgba).map(Some)
                 } else {
-                    self.sink.write_full_rgba(&rgba)
+                    self.sink.write_full_rgba(rgba)
                 }
             }
             diting::diting_js::ops::BandDirtyKind::SubRect { x, y, w, h, rgba } => {
-                self.sink.write_subrect_rgba(x, y, w, h, &rgba)
+                self.sink.write_subrect_rgba(*x, *y, *w, *h, rgba)
             }
             diting::diting_js::ops::BandDirtyKind::SubRects { rects } => {
                 let refs: Vec<(u32, u32, u32, u32, &[u8])> = rects
@@ -619,9 +619,10 @@ impl SurfaceSession {
                     .map(|s| (s.x, s.y, s.w, s.h, s.rgba.as_slice()))
                     .collect();
                 self.sink
-                    .apply_scroll_shift_and_strips(shift_x, shift_y, &refs)
+                    .apply_scroll_shift_and_strips(*shift_x, *shift_y, &refs)
             }
         };
+        self.band_diff.recycle_kind(diff.kind);
         let fw = write_res.map_err(|e| format!("SHM frame write failed: {e}"))?;
         let render_ms = t0.elapsed().as_millis() as u64;
         self.last_painted_sig = Some(sig);

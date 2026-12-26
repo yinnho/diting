@@ -260,7 +260,7 @@ pub(super) fn measure(
 pub(super) struct Line {
     /// The run's raw text for this line (the painter re-tokenizes it).
     pub text: String,
-    pub tokens: std::rc::Rc<[Token]>,
+    pub tokens: std::sync::Arc<[Token]>,
     pub slot: Slot,
     /// Char range of the line in the run's text, for the range geometry.
     pub from: u32,

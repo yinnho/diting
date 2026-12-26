@@ -45,14 +45,15 @@ pub fn execute_band(items: &[PaintItem], fonts: &FontBook, out: &mut Canvas, dx:
         dx: f32,
         dy: f32,
         band_w: i64,
-        band_h: i64,
+        vis_y0: i64,
+        vis_y1: i64,
         pad: f32,
     ) -> bool {
         let wrap = wrap_at.max(1.0);
         let lines = (est_width(text, font_size) / wrap).ceil().max(1.0);
         let top = y - line_height;
         let bottom = y + lines * line_height;
-        if bottom + pad <= dy || top - pad >= dy + band_h as f32 {
+        if bottom + pad <= dy + vis_y0 as f32 || top - pad >= dy + vis_y1 as f32 {
             return false;
         }
         // Conservative horizontal bound (err high, never drop visible ink):
@@ -409,8 +410,9 @@ pub fn execute_band(items: &[PaintItem], fonts: &FontBook, out: &mut Canvas, dx:
                     out.blit_rgba_affine(&scratch.data, w, h, rect.x as f64, rect.y as f64);
                 } else {
                     let pad = if widget.is_some() { 10.0 } else { 1.0 };
-                    if rect.y + rect.height + pad <= dy
-                        || rect.y - pad >= dy + out.height as f32
+                    let (vis_y0, vis_y1) = out.visible_y_range();
+                    if rect.y + rect.height + pad <= dy + vis_y0 as f32
+                        || rect.y - pad >= dy + vis_y1 as f32
                         || rect.x + rect.width + pad <= dx
                         || rect.x - pad >= dx + out.width as f32
                     {
@@ -458,8 +460,9 @@ pub fn execute_band(items: &[PaintItem], fonts: &FontBook, out: &mut Canvas, dx:
                     // Same band prefilter as Replaced: the svg painter clips to
                     // the element box anyway, this just skips rasterizing an
                     // off-band subtree.
-                    if rect.y + rect.height <= dy
-                        || rect.y >= dy + out.height as f32
+                    let (vis_y0, vis_y1) = out.visible_y_range();
+                    if rect.y + rect.height <= dy + vis_y0 as f32
+                        || rect.y >= dy + vis_y1 as f32
                         || rect.x + rect.width <= dx
                         || rect.x >= dx + out.width as f32
                     {
@@ -532,10 +535,11 @@ pub fn execute_band(items: &[PaintItem], fonts: &FontBook, out: &mut Canvas, dx:
                         est_w as f64,
                         ((lines + 1.0) * *line_height) as f64,
                     );
+                    let (vis_y0, vis_y1) = out.visible_y_range();
                     if bx1.saturating_add(pad) <= 0
-                        || by1.saturating_add(pad) <= 0
+                        || by1.saturating_add(pad) <= vis_y0
                         || bx0.saturating_sub(pad) >= out.width as i64
-                        || by0.saturating_sub(pad) >= out.height as i64
+                        || by0.saturating_sub(pad) >= vis_y1
                     {
                         continue;
                     }
@@ -655,6 +659,7 @@ pub fn execute_band(items: &[PaintItem], fonts: &FontBook, out: &mut Canvas, dx:
                     );
                 } else {
                     let pad = shadow_pad.unwrap_or(0.0);
+                    let (vis_y0, vis_y1) = out.visible_y_range();
                     if !text_reaches_band(
                         *x,
                         *y,
@@ -667,7 +672,8 @@ pub fn execute_band(items: &[PaintItem], fonts: &FontBook, out: &mut Canvas, dx:
                         dx,
                         dy,
                         out.width as i64,
-                        out.height as i64,
+                        vis_y0,
+                        vis_y1,
                         pad,
                     ) {
                         continue;
@@ -836,7 +842,7 @@ fn stamp_text_shadow(
         word_spacing,
         truncate_at,
         ws,
-        tokens.map(std::rc::Rc::from),
+        tokens.map(std::sync::Arc::from),
         small_caps,
         han,
         last_line_align,

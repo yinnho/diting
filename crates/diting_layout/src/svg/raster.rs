@@ -28,8 +28,9 @@ pub(super) fn fill_even_odd(polys: &[Vec<(f32, f32)>], color: [u8; 4], out: &mut
     if edges.is_empty() || !min_y.is_finite() || !max_y.is_finite() {
         return;
     }
-    let y0 = (min_y.max(0.0).floor() as i64).max(0);
-    let y1 = (max_y.ceil() as i64).min(out.height as i64);
+    let (vis_y0, vis_y1) = out.visible_y_range();
+    let y0 = (min_y.max(0.0).floor() as i64).max(vis_y0);
+    let y1 = (max_y.ceil() as i64).min(vis_y1);
     let mut xs: Vec<f64> = Vec::new();
     for gy in y0..y1 {
         let yc = gy as f64 + 0.5;
@@ -179,7 +180,9 @@ pub(super) fn stroke_polyline(
 
     let mut d = 0.0f32;
     let cw = out.width as f32;
-    let ch = out.height as f32;
+    let (vis_y0, vis_y1) = out.visible_y_range();
+    let cy_min = vis_y0 as f32;
+    let cy_max = vis_y1 as f32;
     for (a, b) in segments_of(poly, closed) {
         if !a.0.is_finite() || !a.1.is_finite() || !b.0.is_finite() || !b.1.is_finite() {
             continue;
@@ -188,11 +191,11 @@ pub(super) fn stroke_polyline(
         if !len.is_finite() || len <= 0.0 {
             continue;
         }
-        // Skip segments whose expanded bounding box misses the canvas entirely.
+        // Skip segments whose expanded bounding box misses the backed band entirely.
         if (a.0.max(b.0) + half) < 0.0
             || (a.0.min(b.0) - half) > cw
-            || (a.1.max(b.1) + half) < 0.0
-            || (a.1.min(b.1) - half) > ch
+            || (a.1.max(b.1) + half) < cy_min
+            || (a.1.min(b.1) - half) > cy_max
         {
             d += len;
             continue;

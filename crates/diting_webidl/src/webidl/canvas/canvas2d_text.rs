@@ -6,9 +6,9 @@ use std::sync::OnceLock;
 use v8::{FunctionCallbackArguments, Local, PropertyAttribute};
 
 use super::canvas_font::PRIV_C2D_FONT;
-use super::canvas2d_draw::{c2d_set_pixel, c2d_state, js_round};
+use super::canvas2d_draw::{c2d_state, js_round};
 use super::canvas2d_elem::{get_ops_obj, parse_css_color};
-use super::canvas2d_raster::mark_c2d_dirty;
+use super::canvas2d_raster::{BlendStyle, c2d_blit_rgba_tile, mark_c2d_dirty};
 use crate::webidl::core::value_families::{build_iface, seal_iface};
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, v8_str};
 use crate::webidl::finalize::finalize_window::make_native_fn;
@@ -476,6 +476,9 @@ fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArgum
     let w = prop_i32(scope, st, "w").unwrap_or(300);
     let h = prop_i32(scope, st, "h").unwrap_or(150);
     let g_alpha = prop_f64(scope, this, "globalAlpha").unwrap_or(1.0);
+    if a == 0 || g_alpha <= 0.0 || w <= 0 || h <= 0 {
+        return;
+    }
     let Some(ab) =
         get_prop(scope, st, "ab").and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
     else {
@@ -537,9 +540,13 @@ fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArgum
                 && th > 0
                 && let Some(td_view) = get_prop(scope, tile, "data")
                     .and_then(|v| Local::<v8::ArrayBufferView>::try_from(v).ok())
+                && let Some(td_ab) = td_view.buffer(scope)
             {
-                let mut td = vec![0u8; td_view.byte_length()];
-                td_view.copy_contents(&mut td);
+                let td_off = td_view.byte_offset();
+                let td_len = td_view.byte_length();
+                let td_store = td_ab.get_backing_store();
+                let td_end = td_off.saturating_add(td_len).min(td_store.len());
+                let td = &td_store[td_off.min(td_end)..td_end];
                 let bl = prop_str_lossy(scope, this, "textBaseline").unwrap_or_default();
                 let top = match bl.as_str() {
                     "top" | "hanging" => y,
@@ -557,34 +564,18 @@ fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArgum
                 let y0 = js_round(top) as i64;
                 let store = ab.get_backing_store();
                 let cstore = clip_ab.as_ref().map(|c| c.get_backing_store());
-                let mut wrote = false;
-                for ty in 0..th {
-                    let py = y0.saturating_add(ty as i64);
-                    if py < 0 || py >= h as i64 {
-                        continue;
-                    }
-                    for tx in 0..tw {
-                        let px_i = x0.saturating_add(tx as i64);
-                        if px_i < 0 || px_i >= w as i64 {
-                            continue;
-                        }
-                        let si = ((ty * tw + tx) * 4) as usize;
-                        if si + 3 < td.len() && td[si + 3] != 0 {
-                            wrote = true;
-                            c2d_set_pixel(
-                                &store,
-                                cstore.as_deref().map(|v| &**v),
-                                w,
-                                h,
-                                g_alpha,
-                                px_i as i32,
-                                py as i32,
-                                [td[si], td[si + 1], td[si + 2], td[si + 3]],
-                            );
-                        }
-                    }
-                }
-                if wrote {
+                if c2d_blit_rgba_tile(
+                    &store,
+                    cstore.as_deref().map(|v| &**v),
+                    w,
+                    h,
+                    td,
+                    tw,
+                    th,
+                    x0,
+                    y0,
+                    g_alpha,
+                ) {
                     mark_c2d_dirty(scope, st);
                 }
             }
@@ -603,6 +594,10 @@ fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArgum
         return;
     }
     let units: Vec<u16> = str_s.encode_utf16().collect();
+    let style = BlendStyle::new([r, g, b, a], g_alpha);
+    let store = ab.get_backing_store();
+    let cstore = clip_ab.as_ref().map(|c| c.get_backing_store());
+    let cm = cstore.as_deref().map(|v| &**v);
     let mut wrote = false;
     for code_u16 in units {
         if cx >= w as i64 {
@@ -625,8 +620,6 @@ fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArgum
                     .unwrap_or(0.0);
                 let on = (r1 > 0.45 && (1..6).contains(&row) && (1..4).contains(&col)) || r2 > 0.7;
                 if on {
-                    let store = ab.get_backing_store();
-                    let cstore = clip_ab.as_ref().map(|c| c.get_backing_store());
                     let bx = cx.saturating_add((col * scale) as i64);
                     let by = y_base
                         .saturating_sub((7 * scale) as i64)
@@ -635,19 +628,36 @@ fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArgum
                     let sy_hi = (h as i64).saturating_sub(by).clamp(0, scale as i64);
                     let sx_lo = bx.saturating_neg().clamp(0, scale as i64);
                     let sx_hi = (w as i64).saturating_sub(bx).clamp(0, scale as i64);
-                    for sy in sy_lo..sy_hi {
-                        for sx in sx_lo..sx_hi {
-                            wrote = true;
-                            c2d_set_pixel(
-                                &store,
-                                cstore.as_deref().map(|v| &**v),
-                                w,
-                                h,
-                                g_alpha,
-                                bx.saturating_add(sx) as i32,
-                                by.saturating_add(sy) as i32,
-                                [r, g, b, a],
-                            );
+                    if sy_lo < sy_hi && sx_lo < sx_hi {
+                        if let Some(cm) = cm {
+                            for sy in sy_lo..sy_hi {
+                                for sx in sx_lo..sx_hi {
+                                    wrote = true;
+                                    style.set_pixel(
+                                        &store,
+                                        Some(cm),
+                                        w,
+                                        h,
+                                        bx.saturating_add(sx) as i32,
+                                        by.saturating_add(sy) as i32,
+                                    );
+                                }
+                            }
+                        } else {
+                            let x0_span = bx.saturating_add(sx_lo) as i32;
+                            let x1_span = bx.saturating_add(sx_hi) as i32;
+                            for sy in sy_lo..sy_hi {
+                                if style.fill_span_unclipped(
+                                    &store,
+                                    w,
+                                    h,
+                                    by.saturating_add(sy) as i32,
+                                    x0_span,
+                                    x1_span,
+                                ) {
+                                    wrote = true;
+                                }
+                            }
                         }
                     }
                 }

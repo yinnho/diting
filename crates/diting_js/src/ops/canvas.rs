@@ -161,10 +161,23 @@ pub(crate) fn op_canvas_store(
     {
         return false;
     }
-    map.insert(id, DecodedImage::new(width, height, rgba.to_vec()));
+    let can_update_existing = map
+        .get(&id)
+        .is_some_and(|prev| prev.width == width && prev.height == height);
     drop(map);
+    // Drop cached PaintItem::Image references BEFORE attempting in-place update
+    // so `prev.rgba` drops to strong_count == 1 and reuses its backing Vec<u8>
+    // with zero musl mmap/munmap page-fault churn on animation frames.
     let is_main = g.dom.as_ref().is_none_or(|d| d.is_connected(id));
     g.drop_canvas_paint(is_main);
+    let mut map = g.canvas_images.borrow_mut();
+    if !(can_update_existing
+        && map
+            .get_mut(&id)
+            .is_some_and(|prev| prev.try_update_in_place(width, height, rgba)))
+    {
+        map.insert(id, DecodedImage::new(width, height, rgba.to_vec()));
+    }
     true
 }
 

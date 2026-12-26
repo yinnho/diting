@@ -3,7 +3,34 @@
 
 use diting_layout::svg::{SvgOp, TextAnchor};
 
-use super::{Hasher64, entry_eq, rects_intersect_u32, shift_rect};
+use super::{BandDirtyKind, Hasher64, entry_eq, rects_intersect_u32, shift_rect};
+
+/// Maximum single recycled RGBA8 buffer retained in [`super::BandDiffState`]
+/// (16 MiB covers up to 1080×3800 RGBA without holding unbounded RSS).
+const MAX_RECYCLED_RGBA_BYTES: usize = 16 * 1024 * 1024;
+
+/// Retain the largest eligible RGBA buffer from a consumed [`BandDirtyKind`]
+/// so subsequent frames reuse its allocation without musl `mmap`/`munmap` churn.
+pub(super) fn recycle_kind_into(slot: &mut Option<Vec<u8>>, kind: BandDirtyKind) {
+    let mut keep = |buf: Vec<u8>| {
+        let cap = buf.capacity();
+        if cap == 0 || cap > MAX_RECYCLED_RGBA_BYTES {
+            return;
+        }
+        if slot.as_ref().is_none_or(|cur| cap > cur.capacity()) {
+            *slot = Some(buf);
+        }
+    };
+    match kind {
+        BandDirtyKind::Unchanged => {}
+        BandDirtyKind::Full { rgba } | BandDirtyKind::SubRect { rgba, .. } => keep(rgba),
+        BandDirtyKind::SubRects { rects } | BandDirtyKind::ScrollShift { strips: rects, .. } => {
+            for r in rects {
+                keep(r.rgba);
+            }
+        }
+    }
+}
 
 /// Maximum disjoint dirty rectangles emitted per incremental frame before
 /// coalescing the minimum-waste pair.

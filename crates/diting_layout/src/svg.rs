@@ -57,6 +57,9 @@ pub struct SvgRender {
     pub node_boxes: Vec<(NodeId, [f32; 4])>,
     pub node_local: HashMap<NodeId, ([f32; 4], [f32; 6])>,
     pub stroke_paths: SvgStrokePaths,
+    /// Precomputed structural content hash over `ops`, `view_box`, and
+    /// `user_scale` (`0` = uncomputed, populated once in `compile_svg_with_fonts`).
+    pub content_hash: u64,
 }
 
 impl Default for SvgRender {
@@ -68,6 +71,7 @@ impl Default for SvgRender {
             node_boxes: Vec::new(),
             node_local: HashMap::new(),
             stroke_paths: HashMap::new(),
+            content_hash: 0,
         }
     }
 }
@@ -190,6 +194,7 @@ pub fn compile_svg_with_fonts(
         node_boxes: Vec::new(),
         node_local: HashMap::new(),
         stroke_paths: HashMap::new(),
+        content_hash: 0,
     };
     let root_cs = styles.get(&root);
     let root_z = root_cs
@@ -231,6 +236,7 @@ pub fn compile_svg_with_fonts(
         &mut budget,
         0,
     );
+    out.content_hash = crate::paint::tile_cache::compute_svg_content_hash(&out);
     out
 }
 
@@ -1241,6 +1247,65 @@ fn flatten_bezier(
 /// (animation batch A) scales every op color's alpha — the compiled op list
 /// is shared/immutable, so a group opacity folds in at draw time.
 pub fn paint_svg(
+    render: &SvgRender,
+    rect: &Rect,
+    fonts: &FontBook,
+    out: &mut Canvas,
+    dx: f32,
+    dy: f32,
+    alpha: f32,
+) {
+    let alpha = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        return;
+    };
+    if alpha <= 0.0
+        || !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+        || !dx.is_finite()
+        || !dy.is_finite()
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+        || render.ops.is_empty()
+    {
+        return;
+    }
+    let (bx, by) = (rect.x - dx, rect.y - dy);
+    let ix = bx.round();
+    let iy = by.round();
+    let w_px = (bx + rect.width).round() as i64 - ix as i64;
+    let h_px = (by + rect.height).round() as i64 - iy as i64;
+    if out.xf().is_none()
+        && !out.has_affine_clip()
+        && (bx - ix).abs() < 1e-4
+        && (by - iy).abs() < 1e-4
+        && rect.width <= crate::paint::tile_cache::MAX_SVG_TILE_SIDE
+        && rect.height <= crate::paint::tile_cache::MAX_SVG_TILE_SIDE
+        && w_px > 0
+        && h_px > 0
+        && w_px == rect.width.round() as i64
+        && h_px == rect.height.round() as i64
+        && crate::paint::tile_cache::is_svg_tile_cacheable(render, alpha)
+    {
+        let tile = crate::paint::tile_cache::get_or_render_svg(
+            render,
+            rect.width,
+            rect.height,
+            w_px as u32,
+            h_px as u32,
+            fonts,
+        );
+        out.blit_image(&tile, ix as i64, iy as i64, w_px, h_px, alpha);
+        return;
+    }
+    paint_svg_direct(render, rect, fonts, out, dx, dy, alpha);
+}
+
+/// Direct uncached SVG rasterization onto `out`.
+pub(crate) fn paint_svg_direct(
     render: &SvgRender,
     rect: &Rect,
     fonts: &FontBook,

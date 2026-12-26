@@ -1089,7 +1089,7 @@ pub(crate) fn repair_wrap_host_intrinsics(
                     mono: bool,
                     word_spacing: f32,
                     ws: WhiteSpace,
-                    tokens: &std::cell::RefCell<Option<std::rc::Rc<[text::Token]>>>,
+                    tokens: &std::cell::RefCell<Option<std::sync::Arc<[text::Token]>>>,
                     small_caps: bool,
                     han: Option<text::HanSlot>,
                 ) -> (f32, f32) {

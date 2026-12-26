@@ -144,7 +144,7 @@ pub(crate) fn inv_pt(m: [f64; 6], x: f64, y: f64) -> [f64; 2] {
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)] // Retained as single-pixel reference helper for direct callers & tests.
 pub(crate) fn c2d_set_pixel(
     buf: &[Cell<u8>],
     clip: Option<&[Cell<u8>]>,
@@ -155,7 +155,7 @@ pub(crate) fn c2d_set_pixel(
     y: i32,
     rgba: [u8; 4],
 ) {
-    if x < 0 || x >= w || y < 0 || y >= h {
+    if rgba[3] == 0 || global_alpha <= 0.0 || x < 0 || x >= w || y < 0 || y >= h {
         return;
     }
     let pix = (y as usize) * (w as usize) + (x as usize);
@@ -168,7 +168,18 @@ pub(crate) fn c2d_set_pixel(
     if idx + 3 >= buf.len() {
         return;
     }
-    let alpha = (f64::from(rgba[3]) / 255.0) * global_alpha;
+    if rgba[3] == 255 && global_alpha >= 1.0 {
+        buf[idx].set(rgba[0]);
+        buf[idx + 1].set(rgba[1]);
+        buf[idx + 2].set(rgba[2]);
+        buf[idx + 3].set(255);
+        return;
+    }
+    let alpha = if rgba[3] == 255 {
+        global_alpha
+    } else {
+        (f64::from(rgba[3]) / 255.0) * global_alpha
+    };
     let inv = 1.0 - alpha;
     buf[idx].set(js_round(f64::from(rgba[0]) * alpha + f64::from(buf[idx].get()) * inv) as u8);
     buf[idx + 1]
@@ -178,6 +189,178 @@ pub(crate) fn c2d_set_pixel(
     let a_out =
         js_round(f64::from(rgba[3]) * alpha + f64::from(buf[idx + 3].get()) * inv).min(255.0) as u8;
     buf[idx + 3].set(a_out);
+}
+
+#[allow(clippy::large_enum_variant)] // Stack-allocated once per draw call to avoid per-draw heap allocation.
+enum BlendMode {
+    Transparent,
+    Opaque([u8; 4]),
+    Lut {
+        r: [u8; 256],
+        g: [u8; 256],
+        b: [u8; 256],
+        a: [u8; 256],
+    },
+}
+
+/// Precomputed per-draw-call source-over blend style.
+///
+/// Built once per Canvas 2D draw call so spans and pixels skip per-pixel `f64`
+/// divisions and `js_round` calls while staying byte-for-byte identical to
+/// `c2d_set_pixel`.
+pub(crate) struct BlendStyle(BlendMode);
+
+fn build_blend_lut(rgba: [u8; 4], global_alpha: f64) -> BlendMode {
+    let alpha = if rgba[3] == 255 {
+        global_alpha
+    } else {
+        (f64::from(rgba[3]) / 255.0) * global_alpha
+    };
+    let inv = 1.0 - alpha;
+    let sr = f64::from(rgba[0]) * alpha;
+    let sg = f64::from(rgba[1]) * alpha;
+    let sb = f64::from(rgba[2]) * alpha;
+    let sa = f64::from(rgba[3]) * alpha;
+    let mut r = [0u8; 256];
+    let mut g = [0u8; 256];
+    let mut b = [0u8; 256];
+    let mut a = [0u8; 256];
+    for d in 0..256usize {
+        let df = (d as f64) * inv;
+        r[d] = js_round(sr + df) as u8;
+        g[d] = js_round(sg + df) as u8;
+        b[d] = js_round(sb + df) as u8;
+        a[d] = js_round(sa + df).min(255.0) as u8;
+    }
+    BlendMode::Lut { r, g, b, a }
+}
+
+impl BlendStyle {
+    #[inline]
+    pub(crate) fn new(rgba: [u8; 4], global_alpha: f64) -> Self {
+        if rgba[3] == 0 || global_alpha <= 0.0 {
+            return Self(BlendMode::Transparent);
+        }
+        if rgba[3] == 255 && global_alpha >= 1.0 {
+            return Self(BlendMode::Opaque(rgba));
+        }
+        Self(build_blend_lut(rgba, global_alpha))
+    }
+
+    #[inline]
+    pub(crate) fn is_transparent(&self) -> bool {
+        matches!(self.0, BlendMode::Transparent)
+    }
+
+    #[inline]
+    pub(crate) fn is_opaque(&self) -> bool {
+        matches!(self.0, BlendMode::Opaque(_))
+    }
+
+    #[inline]
+    pub(crate) fn fill_span_unclipped(
+        &self,
+        buf: &[Cell<u8>],
+        w: i32,
+        h: i32,
+        py: i32,
+        px0: i32,
+        px1: i32,
+    ) -> bool {
+        if w <= 0 || h <= 0 || py < 0 || py >= h {
+            return false;
+        }
+        let x0 = px0.max(0);
+        let x1 = px1.min(w);
+        if x0 >= x1 {
+            return false;
+        }
+        let row_off = (py as usize).saturating_mul((w as usize).saturating_mul(4));
+        let start = row_off.saturating_add((x0 as usize).saturating_mul(4));
+        let end = row_off
+            .saturating_add((x1 as usize).saturating_mul(4))
+            .min(buf.len());
+        let n_bytes = end.saturating_sub(start) & !3;
+        if n_bytes == 0 {
+            return false;
+        }
+        let slice = &buf[start..start + n_bytes];
+        match &self.0 {
+            BlendMode::Transparent => false,
+            BlendMode::Opaque(rgba) => {
+                fill_opaque_slice(slice, *rgba);
+                true
+            }
+            BlendMode::Lut { r, g, b, a } => {
+                for px in slice.as_chunks::<4>().0 {
+                    px[0].set(r[px[0].get() as usize]);
+                    px[1].set(g[px[1].get() as usize]);
+                    px[2].set(b[px[2].get() as usize]);
+                    px[3].set(a[px[3].get() as usize]);
+                }
+                true
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_pixel(
+        &self,
+        buf: &[Cell<u8>],
+        clip: Option<&[Cell<u8>]>,
+        w: i32,
+        h: i32,
+        x: i32,
+        y: i32,
+    ) {
+        if x < 0 || x >= w || y < 0 || y >= h {
+            return;
+        }
+        let pix = (y as usize) * (w as usize) + (x as usize);
+        if let Some(cm) = clip
+            && (pix >= cm.len() || cm[pix].get() == 0)
+        {
+            return;
+        }
+        let idx = pix * 4;
+        if idx + 3 >= buf.len() {
+            return;
+        }
+        self.write_at(buf, idx);
+    }
+
+    #[inline]
+    fn write_at(&self, buf: &[Cell<u8>], idx: usize) {
+        match &self.0 {
+            BlendMode::Transparent => {}
+            BlendMode::Opaque([r, g, b, a]) => {
+                buf[idx].set(*r);
+                buf[idx + 1].set(*g);
+                buf[idx + 2].set(*b);
+                buf[idx + 3].set(*a);
+            }
+            BlendMode::Lut { r, g, b, a } => {
+                buf[idx].set(r[buf[idx].get() as usize]);
+                buf[idx + 1].set(g[buf[idx + 1].get() as usize]);
+                buf[idx + 2].set(b[buf[idx + 2].get() as usize]);
+                buf[idx + 3].set(a[buf[idx + 3].get() as usize]);
+            }
+        }
+    }
+}
+
+#[inline]
+fn blend_rgba_onto_cell(dp: &[Cell<u8>; 4], sr: u8, sg: u8, sb: u8, sa: u8, ga: f64) {
+    let alpha = if sa == 255 {
+        ga
+    } else {
+        (f64::from(sa) / 255.0) * ga
+    };
+    let inv = 1.0 - alpha;
+    dp[0].set(js_round(f64::from(sr) * alpha + f64::from(dp[0].get()) * inv) as u8);
+    dp[1].set(js_round(f64::from(sg) * alpha + f64::from(dp[1].get()) * inv) as u8);
+    dp[2].set(js_round(f64::from(sb) * alpha + f64::from(dp[2].get()) * inv) as u8);
+    dp[3].set(js_round(f64::from(sa) * alpha + f64::from(dp[3].get()) * inv).min(255.0) as u8);
 }
 
 #[inline]
@@ -365,6 +548,16 @@ pub(crate) fn c2d_clear_rect_unclipped(
     wrote
 }
 
+#[derive(Clone, Copy)]
+struct ScanEdge {
+    y_min: f64,
+    y_max: f64,
+    x1: f64,
+    y1: f64,
+    dx_per_y: f64,
+    dir: i32,
+}
+
 pub(crate) fn each_span(
     polys: &[Vec<[f64; 2]>],
     evenodd: bool,
@@ -372,16 +565,36 @@ pub(crate) fn each_span(
     h: i32,
     mut f: impl FnMut(i32, i32, i32),
 ) {
-    let mut edges: Vec<[f64; 4]> = Vec::new();
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let est: usize = polys.iter().map(Vec::len).sum();
+    let mut edges: Vec<ScanEdge> = Vec::with_capacity(est);
     let mut ylo = f64::INFINITY;
     let mut yhi = f64::NEG_INFINITY;
+    let h_max_yc = (h - 1) as f64 + 0.5;
     let mut push = |x1: f64, y1: f64, x2: f64, y2: f64| {
-        if y1 == y2 {
+        if y1 == y2 || !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() {
             return;
         }
-        edges.push([x1, y1, x2, y2]);
-        ylo = ylo.min(y1).min(y2);
-        yhi = yhi.max(y1).max(y2);
+        let (y_min, y_max, dir) = if y2 > y1 { (y1, y2, 1) } else { (y2, y1, -1) };
+        if y_max <= 0.5 || y_min > h_max_yc {
+            return;
+        }
+        let dx_per_y = (x2 - x1) / (y2 - y1);
+        if !dx_per_y.is_finite() {
+            return;
+        }
+        edges.push(ScanEdge {
+            y_min,
+            y_max,
+            x1,
+            y1,
+            dx_per_y,
+            dir,
+        });
+        ylo = ylo.min(y_min);
+        yhi = yhi.max(y_max);
     };
     for pts in polys {
         if pts.len() < 2 {
@@ -399,20 +612,52 @@ pub(crate) fn each_span(
     }
     let py0 = (ylo.floor() as i32).max(0);
     let py1 = (yhi.ceil() as i32).min(h - 1);
-    let mut evs: Vec<(f64, i32)> = Vec::new();
+    if py0 > py1 {
+        return;
+    }
+    let use_active = edges.len() > 16;
+    if use_active {
+        edges.sort_by(|a, b| a.y_min.total_cmp(&b.y_min));
+    }
+    let mut active: Vec<ScanEdge> = if use_active {
+        Vec::with_capacity(edges.len().min(32))
+    } else {
+        Vec::new()
+    };
+    let mut next_edge = 0usize;
+    let mut evs: Vec<(f64, i32)> = Vec::with_capacity(edges.len().min(32));
     for py in py0..=py1 {
         let yc = py as f64 + 0.5;
         evs.clear();
-        for e in &edges {
-            if (e[1] <= yc && yc < e[3]) || (e[3] <= yc && yc < e[1]) {
-                let t = (yc - e[1]) / (e[3] - e[1]);
-                evs.push((e[0] + t * (e[2] - e[0]), if e[3] > e[1] { 1 } else { -1 }));
+        if use_active {
+            while next_edge < edges.len() && edges[next_edge].y_min <= yc {
+                let e = edges[next_edge];
+                next_edge += 1;
+                if yc < e.y_max {
+                    active.push(e);
+                }
+            }
+            active.retain(|e| yc < e.y_max);
+            for e in &active {
+                evs.push((e.x1 + (yc - e.y1) * e.dx_per_y, e.dir));
+            }
+        } else {
+            for e in &edges {
+                if e.y_min <= yc && yc < e.y_max {
+                    evs.push((e.x1 + (yc - e.y1) * e.dx_per_y, e.dir));
+                }
             }
         }
         if evs.is_empty() {
             continue;
         }
-        evs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if evs.len() == 2 {
+            if evs[0].0.total_cmp(&evs[1].0) == std::cmp::Ordering::Greater {
+                evs.swap(0, 1);
+            }
+        } else if evs.len() > 2 {
+            evs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
         let mut wind = 0i32;
         let mut span = 0.0;
         let mut open = false;
@@ -425,7 +670,9 @@ pub(crate) fn each_span(
             } else if !inside && open {
                 let px0 = ((span - 0.5).ceil() as i32).max(0);
                 let px1 = ((ex - 0.5).ceil() as i32).min(w);
-                f(py, px0, px1);
+                if px0 < px1 {
+                    f(py, px0, px1);
+                }
                 open = false;
             }
         }
@@ -438,13 +685,16 @@ pub(crate) fn stamp_seg(
     clip: Option<&[Cell<u8>]>,
     w: i32,
     h: i32,
-    g_alpha: f64,
     p: [f64; 2],
     q: [f64; 2],
     rad: i32,
-    rgba: [u8; 4],
+    style: &BlendStyle,
 ) {
-    if ![p[0], p[1], q[0], q[1]].iter().all(|v| v.is_finite()) || w <= 0 || h <= 0 {
+    if style.is_transparent()
+        || ![p[0], p[1], q[0], q[1]].iter().all(|v| v.is_finite())
+        || w <= 0
+        || h <= 0
+    {
         return;
     }
     let rad = rad.clamp(1, w.max(h).max(1));
@@ -465,45 +715,542 @@ pub(crate) fn stamp_seg(
         let bx1 = (max_x.ceil() as i32).min(w - 1);
         let by0 = (min_y.floor() as i32).max(0);
         let by1 = (max_y.ceil() as i32).min(h - 1);
+        if bx0 > bx1 || by0 > by1 {
+            return;
+        }
         let len2 = dx * dx + dy * dy;
         let reach = rad as f64 + 0.5;
+        let unclipped = clip.is_none();
         for py in by0..=by1 {
             let fy = py as f64;
-            for px in bx0..=bx1 {
-                let fx = px as f64;
-                let t = if len2 > 0.0 {
-                    (((fx - p[0]) * dx + (fy - p[1]) * dy) / len2).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let cx = p[0] + dx * t;
-                let cy = p[1] + dy * t;
-                if (fx - cx).abs() <= reach && (fy - cy).abs() <= reach {
-                    c2d_set_pixel(buf, clip, w, h, g_alpha, px, py, rgba);
+            let (row_x0, row_x1) = if dy == 0.0 {
+                if (fy - p[1]).abs() > reach {
+                    continue;
+                }
+                (bx0, bx1)
+            } else if dy.abs() > 1e-9 && dx.abs() < 1e12 {
+                let ta = (fy - reach - p[1]) / dy;
+                let tb = (fy + reach - p[1]) / dy;
+                let t_min_raw = ta.min(tb);
+                let t_max_raw = ta.max(tb);
+                if t_max_raw < -1e-6 || t_min_raw > 1.0 + 1e-6 {
+                    continue;
+                }
+                let t_lo = t_min_raw.clamp(0.0, 1.0);
+                let t_hi = t_max_raw.clamp(0.0, 1.0);
+                let cx_a = p[0] + dx * t_lo;
+                let cx_b = p[0] + dx * t_hi;
+                let rx0 = ((cx_a.min(cx_b) - reach - 1.0).floor() as i32).max(bx0);
+                let rx1 = ((cx_a.max(cx_b) + reach + 1.0).ceil() as i32).min(bx1);
+                if rx0 > rx1 {
+                    continue;
+                }
+                (rx0, rx1)
+            } else {
+                (bx0, bx1)
+            };
+            let dy_term = (fy - p[1]) * dy;
+            if unclipped {
+                let mut run_start: Option<i32> = None;
+                for px in row_x0..=row_x1 {
+                    let fx = px as f64;
+                    let t = if len2 > 0.0 {
+                        (((fx - p[0]) * dx + dy_term) / len2).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let cx = p[0] + dx * t;
+                    let cy = p[1] + dy * t;
+                    if (fx - cx).abs() <= reach && (fy - cy).abs() <= reach {
+                        if run_start.is_none() {
+                            run_start = Some(px);
+                        }
+                    } else if let Some(s) = run_start.take() {
+                        style.fill_span_unclipped(buf, w, h, py, s, px);
+                    }
+                }
+                if let Some(s) = run_start {
+                    style.fill_span_unclipped(buf, w, h, py, s, row_x1 + 1);
+                }
+            } else {
+                for px in row_x0..=row_x1 {
+                    let fx = px as f64;
+                    let t = if len2 > 0.0 {
+                        (((fx - p[0]) * dx + dy_term) / len2).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let cx = p[0] + dx * t;
+                    let cy = p[1] + dy * t;
+                    if (fx - cx).abs() <= reach && (fy - cy).abs() <= reach {
+                        style.set_pixel(buf, clip, w, h, px, py);
+                    }
                 }
             }
         }
         return;
     }
     let steps = (((dx.abs() + dy.abs()) * 2.0).ceil() as i64).clamp(1, 32768) as i32;
+    let n = (2 * rad + 1) as usize;
+    let mut pxs = [0i32; 5];
+    let mut pys = [0i32; 5];
+    let mut prev_pxs = [i32::MIN; 5];
+    let mut prev_pys = [i32::MIN; 5];
+    let dedup_opaque = style.is_opaque();
+    let wu = w as usize;
     for i in 0..=steps {
         let x = p[0] + dx * (i as f64) / (steps as f64);
         let y = p[1] + dy * (i as f64) / (steps as f64);
-        for oy in -rad..=rad {
-            for ox in -rad..=rad {
-                c2d_set_pixel(
-                    buf,
-                    clip,
-                    w,
-                    h,
-                    g_alpha,
-                    js_round(x + ox as f64) as i32,
-                    js_round(y + oy as f64) as i32,
-                    rgba,
-                );
+        for (k, o) in (-rad..=rad).enumerate() {
+            pxs[k] = js_round(x + o as f64) as i32;
+            pys[k] = js_round(y + o as f64) as i32;
+        }
+        if dedup_opaque && pxs[..n] == prev_pxs[..n] && pys[..n] == prev_pys[..n] {
+            continue;
+        }
+        prev_pxs[..n].copy_from_slice(&pxs[..n]);
+        prev_pys[..n].copy_from_slice(&pys[..n]);
+        if let Some(cm) = clip {
+            for &py in &pys[..n] {
+                if py < 0 || py >= h {
+                    continue;
+                }
+                let row_pix = (py as usize) * wu;
+                for &px in &pxs[..n] {
+                    if px < 0 || px >= w {
+                        continue;
+                    }
+                    let pix = row_pix + (px as usize);
+                    if pix < cm.len() && cm[pix].get() != 0 {
+                        let idx = pix * 4;
+                        if idx + 3 < buf.len() {
+                            style.write_at(buf, idx);
+                        }
+                    }
+                }
+            }
+        } else {
+            for &py in &pys[..n] {
+                if py < 0 || py >= h {
+                    continue;
+                }
+                let row_pix = (py as usize) * wu;
+                for &px in &pxs[..n] {
+                    if px < 0 || px >= w {
+                        continue;
+                    }
+                    let idx = (row_pix + (px as usize)) * 4;
+                    if idx + 3 < buf.len() {
+                        style.write_at(buf, idx);
+                    }
+                }
             }
         }
     }
+}
+
+/// Fast row-oriented `putImageData` copy into the canvas backing store.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn c2d_put_image_data(
+    dst: &[Cell<u8>],
+    w: i32,
+    h: i32,
+    src: &[Cell<u8>],
+    iw: i32,
+    ih: i32,
+    dx: i64,
+    dy: i64,
+) -> bool {
+    if w <= 0 || h <= 0 || iw <= 0 || ih <= 0 {
+        return false;
+    }
+    let iw64 = iw as i64;
+    let ih64 = ih as i64;
+    let py_lo = dy.saturating_neg().clamp(0, ih64);
+    let py_hi = (h as i64).saturating_sub(dy).clamp(0, ih64);
+    let px_lo = dx.saturating_neg().clamp(0, iw64);
+    let px_hi = (w as i64).saturating_sub(dx).clamp(0, iw64);
+    if py_lo >= py_hi || px_lo >= px_hi {
+        return false;
+    }
+    let cols = (px_hi - px_lo) as usize;
+    let src_stride = (iw as usize).saturating_mul(4);
+    let dst_stride = (w as usize).saturating_mul(4);
+    let src_x_off = (px_lo as usize).saturating_mul(4);
+    let dst_x_off = ((dx + px_lo) as usize).saturating_mul(4);
+    let row_bytes = cols.saturating_mul(4);
+    let mut touched = false;
+    for py in py_lo..py_hi {
+        let s0 = (py as usize)
+            .saturating_mul(src_stride)
+            .saturating_add(src_x_off);
+        let d0 = ((dy + py) as usize)
+            .saturating_mul(dst_stride)
+            .saturating_add(dst_x_off);
+        let s_avail = src.len().saturating_sub(s0);
+        let d_avail = dst.len().saturating_sub(d0);
+        let n = row_bytes.min(s_avail).min(d_avail) & !3;
+        if n == 0 {
+            continue;
+        }
+        for (d, s) in dst[d0..d0 + n].iter().zip(src[s0..s0 + n].iter()) {
+            d.set(s.get());
+        }
+        touched = true;
+    }
+    touched
+}
+
+/// Fast axis-aligned `drawImage` blit with hoisted row bounds, precomputed `sx_lut`,
+/// 1:1 unscaled fast path, transparent skip, opaque 4-byte copy, and repeated `sy`
+/// row reuse when unclipped & opaque.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn c2d_draw_image_blit(
+    dst: &[Cell<u8>],
+    clip: Option<&[Cell<u8>]>,
+    w: i32,
+    h: i32,
+    src: &[Cell<u8>],
+    src_w: i32,
+    src_h: i32,
+    sx: f64,
+    sy: f64,
+    sw: f64,
+    sh: f64,
+    cap_dx: f64,
+    cap_dy: f64,
+    cap_dw: f64,
+    cap_dh: f64,
+    ga: f64,
+) -> bool {
+    if w <= 0
+        || h <= 0
+        || src_w <= 0
+        || src_h <= 0
+        || ga <= 0.0
+        || ![sx, sy, sw, sh, cap_dx, cap_dy, cap_dw, cap_dh]
+            .iter()
+            .all(|v| v.is_finite())
+        || cap_dw <= 0.0
+        || cap_dh <= 0.0
+    {
+        return false;
+    }
+    let fx = sw / cap_dw;
+    let fy = sh / cap_dh;
+    let dw_lim = (cap_dw.ceil() as i64).clamp(0, i64::MAX);
+    let dh_lim = (cap_dh.ceil() as i64).clamp(0, i64::MAX);
+    let x0_i64 = js_round(cap_dx) as i64;
+    let y0_i64 = js_round(cap_dy) as i64;
+    let py_lo = y0_i64.saturating_neg().clamp(0, dh_lim);
+    let mut py_hi = (h as i64).saturating_sub(y0_i64).clamp(0, dh_lim);
+    while py_hi > py_lo && ((py_hi - 1) as f64) >= cap_dh {
+        py_hi -= 1;
+    }
+    let px_lo = x0_i64.saturating_neg().clamp(0, dw_lim);
+    let mut px_hi = (w as i64).saturating_sub(x0_i64).clamp(0, dw_lim);
+    while px_hi > px_lo && ((px_hi - 1) as f64) >= cap_dw {
+        px_hi -= 1;
+    }
+    if py_lo >= py_hi || px_lo >= px_hi {
+        return false;
+    }
+
+    let span_w = (px_hi - px_lo) as usize;
+    let mut sx_lut: Vec<i32> = Vec::with_capacity(span_w);
+    let mut first_valid: Option<usize> = None;
+    let mut last_valid: usize = 0;
+    for i in 0..span_w {
+        let px = px_lo + i as i64;
+        let src_x = (sx + (px as f64) * fx).floor() as i64;
+        if src_x >= 0 && src_x < src_w as i64 {
+            if first_valid.is_none() {
+                first_valid = Some(i);
+            }
+            last_valid = i;
+            sx_lut.push(src_x as i32);
+        } else {
+            sx_lut.push(-1);
+        }
+    }
+    let Some(first_col) = first_valid else {
+        return false;
+    };
+    let sx_slice = &sx_lut[first_col..=last_valid];
+    let col_count = sx_slice.len();
+    let dst_x_base = (x0_i64 + px_lo + first_col as i64) as usize;
+    let identity_sx0: Option<usize> = if sx_slice[0] >= 0 {
+        let s0 = sx_slice[0];
+        if sx_slice
+            .iter()
+            .enumerate()
+            .all(|(i, &v)| v == s0 + i as i32)
+        {
+            Some(s0 as usize)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let wu = w as usize;
+    let src_stride = (src_w as usize).saturating_mul(4);
+    let opaque_ga = ga >= 1.0;
+    let mut touched = false;
+    let mut prev_src_y: i64 = -1;
+    let mut prev_dst_row_start: usize = 0;
+    let mut prev_cols: usize = 0;
+    let mut prev_row_all_opaque = false;
+
+    for py in py_lo..py_hi {
+        let src_y = (sy + (py as f64) * fy).floor() as i64;
+        if src_y < 0 || src_y >= src_h as i64 {
+            continue;
+        }
+        let src_row_base = (src_y as usize).saturating_mul(src_stride);
+        let src_row_end = src_row_base.saturating_add(src_stride).min(src.len());
+        if src_row_base >= src_row_end {
+            continue;
+        }
+        let src_row = &src[src_row_base..src_row_end];
+        let dst_y = (y0_i64 + py) as usize;
+        let dst_pix_base = dst_y.saturating_mul(wu).saturating_add(dst_x_base);
+        let dst_row_start = dst_pix_base.saturating_mul(4);
+        let cols = col_count.min(dst.len().saturating_sub(dst_row_start) / 4);
+        if cols == 0 {
+            continue;
+        }
+
+        if let Some(cm) = clip {
+            let dst_pxs = dst[dst_row_start..dst_row_start + cols * 4]
+                .as_chunks::<4>()
+                .0;
+            for (col, (&sx_i, dp)) in sx_slice[..cols].iter().zip(dst_pxs.iter()).enumerate() {
+                if sx_i < 0 {
+                    continue;
+                }
+                let cm_idx = dst_pix_base + col;
+                if cm_idx >= cm.len() || cm[cm_idx].get() == 0 {
+                    continue;
+                }
+                let si = (sx_i as usize) * 4;
+                if si + 3 >= src_row.len() {
+                    continue;
+                }
+                let sa = src_row[si + 3].get();
+                if sa == 0 {
+                    continue;
+                }
+                touched = true;
+                if opaque_ga && sa == 255 {
+                    dp[0].set(src_row[si].get());
+                    dp[1].set(src_row[si + 1].get());
+                    dp[2].set(src_row[si + 2].get());
+                    dp[3].set(255);
+                } else {
+                    blend_rgba_onto_cell(
+                        dp,
+                        src_row[si].get(),
+                        src_row[si + 1].get(),
+                        src_row[si + 2].get(),
+                        sa,
+                        ga,
+                    );
+                }
+            }
+            continue;
+        }
+
+        if prev_row_all_opaque && src_y == prev_src_y && cols == prev_cols {
+            let n_bytes = cols * 4;
+            let prev_row = &dst[prev_dst_row_start..prev_dst_row_start + n_bytes];
+            let cur_row = &dst[dst_row_start..dst_row_start + n_bytes];
+            for (d, s) in cur_row.iter().zip(prev_row.iter()) {
+                d.set(s.get());
+            }
+            touched = true;
+            continue;
+        }
+
+        let dst_pxs = dst[dst_row_start..dst_row_start + cols * 4]
+            .as_chunks::<4>()
+            .0;
+        let mut row_all_opaque = opaque_ga;
+
+        if let Some(s0) = identity_sx0
+            && (s0 + cols) * 4 <= src_row.len()
+        {
+            let src_pxs = src_row[s0 * 4..(s0 + cols) * 4].as_chunks::<4>().0;
+            for (sp, dp) in src_pxs.iter().zip(dst_pxs.iter()) {
+                let sa = sp[3].get();
+                if sa == 0 {
+                    row_all_opaque = false;
+                    continue;
+                }
+                touched = true;
+                if opaque_ga && sa == 255 {
+                    dp[0].set(sp[0].get());
+                    dp[1].set(sp[1].get());
+                    dp[2].set(sp[2].get());
+                    dp[3].set(255);
+                } else {
+                    row_all_opaque = false;
+                    blend_rgba_onto_cell(dp, sp[0].get(), sp[1].get(), sp[2].get(), sa, ga);
+                }
+            }
+        } else {
+            for (&sx_i, dp) in sx_slice[..cols].iter().zip(dst_pxs.iter()) {
+                if sx_i < 0 {
+                    row_all_opaque = false;
+                    continue;
+                }
+                let si = (sx_i as usize) * 4;
+                if si + 3 >= src_row.len() {
+                    row_all_opaque = false;
+                    continue;
+                }
+                let sa = src_row[si + 3].get();
+                if sa == 0 {
+                    row_all_opaque = false;
+                    continue;
+                }
+                touched = true;
+                if opaque_ga && sa == 255 {
+                    dp[0].set(src_row[si].get());
+                    dp[1].set(src_row[si + 1].get());
+                    dp[2].set(src_row[si + 2].get());
+                    dp[3].set(255);
+                } else {
+                    row_all_opaque = false;
+                    blend_rgba_onto_cell(
+                        dp,
+                        src_row[si].get(),
+                        src_row[si + 1].get(),
+                        src_row[si + 2].get(),
+                        sa,
+                        ga,
+                    );
+                }
+            }
+        }
+        prev_src_y = src_y;
+        prev_dst_row_start = dst_row_start;
+        prev_cols = cols;
+        prev_row_all_opaque = row_all_opaque;
+    }
+    touched
+}
+
+/// Fast 1:1 RGBA tile blit for `fillText`/`strokeText` glyph tiles.
+///
+/// Hoists row/column bounds outside the pixel loops, skips zero-alpha background
+/// pixels, directly copies opaque pixels without `f64` math, and uses exact
+/// `js_round` blending for anti-aliased glyph edges.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn c2d_blit_rgba_tile(
+    dst: &[Cell<u8>],
+    clip: Option<&[Cell<u8>]>,
+    w: i32,
+    h: i32,
+    tile: &[Cell<u8>],
+    tw: i32,
+    th: i32,
+    x0: i64,
+    y0: i64,
+    g_alpha: f64,
+) -> bool {
+    if w <= 0 || h <= 0 || tw <= 0 || th <= 0 || g_alpha <= 0.0 {
+        return false;
+    }
+    let ty_lo = y0.saturating_neg().clamp(0, th as i64) as usize;
+    let ty_hi = (h as i64).saturating_sub(y0).clamp(0, th as i64) as usize;
+    let tx_lo = x0.saturating_neg().clamp(0, tw as i64) as usize;
+    let tx_hi = (w as i64).saturating_sub(x0).clamp(0, tw as i64) as usize;
+    if ty_lo >= ty_hi || tx_lo >= tx_hi {
+        return false;
+    }
+
+    let wu = w as usize;
+    let src_stride = (tw as usize).saturating_mul(4);
+    let src_x_off = tx_lo.saturating_mul(4);
+    let dst_x_base = (x0 + tx_lo as i64) as usize;
+    let row_cols = tx_hi - tx_lo;
+    let row_bytes = row_cols.saturating_mul(4);
+    let opaque_ga = g_alpha >= 1.0;
+    let mut wrote = false;
+
+    if let Some(cm) = clip {
+        for ty in ty_lo..ty_hi {
+            let s_row = ty.saturating_mul(src_stride).saturating_add(src_x_off);
+            let dst_pix_base = ((y0 + ty as i64) as usize)
+                .saturating_mul(wu)
+                .saturating_add(dst_x_base);
+            let d_row = dst_pix_base.saturating_mul(4);
+            let valid_bytes = row_bytes
+                .min(tile.len().saturating_sub(s_row))
+                .min(dst.len().saturating_sub(d_row))
+                & !3;
+            if valid_bytes == 0 {
+                continue;
+            }
+            let src_pxs = tile[s_row..s_row + valid_bytes].as_chunks::<4>().0;
+            let dst_pxs = dst[d_row..d_row + valid_bytes].as_chunks::<4>().0;
+            for (col, (sp, dp)) in src_pxs.iter().zip(dst_pxs.iter()).enumerate() {
+                let sa = sp[3].get();
+                if sa == 0 {
+                    continue;
+                }
+                let cm_idx = dst_pix_base + col;
+                if cm_idx >= cm.len() || cm[cm_idx].get() == 0 {
+                    continue;
+                }
+                wrote = true;
+                if opaque_ga && sa == 255 {
+                    dp[0].set(sp[0].get());
+                    dp[1].set(sp[1].get());
+                    dp[2].set(sp[2].get());
+                    dp[3].set(255);
+                } else {
+                    blend_rgba_onto_cell(dp, sp[0].get(), sp[1].get(), sp[2].get(), sa, g_alpha);
+                }
+            }
+        }
+        return wrote;
+    }
+
+    for ty in ty_lo..ty_hi {
+        let s_row = ty.saturating_mul(src_stride).saturating_add(src_x_off);
+        let d_row = ((y0 + ty as i64) as usize)
+            .saturating_mul(wu)
+            .saturating_add(dst_x_base)
+            .saturating_mul(4);
+        let valid_bytes = row_bytes
+            .min(tile.len().saturating_sub(s_row))
+            .min(dst.len().saturating_sub(d_row))
+            & !3;
+        if valid_bytes == 0 {
+            continue;
+        }
+        let src_pxs = tile[s_row..s_row + valid_bytes].as_chunks::<4>().0;
+        let dst_pxs = dst[d_row..d_row + valid_bytes].as_chunks::<4>().0;
+        for (sp, dp) in src_pxs.iter().zip(dst_pxs.iter()) {
+            let sa = sp[3].get();
+            if sa == 0 {
+                continue;
+            }
+            wrote = true;
+            if opaque_ga && sa == 255 {
+                dp[0].set(sp[0].get());
+                dp[1].set(sp[1].get());
+                dp[2].set(sp[2].get());
+                dp[3].set(255);
+            } else {
+                blend_rgba_onto_cell(dp, sp[0].get(), sp[1].get(), sp[2].get(), sa, g_alpha);
+            }
+        }
+    }
+    wrote
 }
 
 pub(crate) fn ensure_p2d<'s>(
@@ -694,5 +1441,434 @@ mod tests {
         }
         assert!(c2d_clear_rect_unclipped(&buf, w, h, 0, 0, w, h));
         assert!(buf.iter().all(|c| c.get() == 0));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ref_set_pixel(
+        buf: &[Cell<u8>],
+        clip: Option<&[Cell<u8>]>,
+        w: i32,
+        h: i32,
+        global_alpha: f64,
+        x: i32,
+        y: i32,
+        rgba: [u8; 4],
+    ) {
+        if x < 0 || x >= w || y < 0 || y >= h {
+            return;
+        }
+        let pix = (y as usize) * (w as usize) + (x as usize);
+        if let Some(cm) = clip
+            && (pix >= cm.len() || cm[pix].get() == 0)
+        {
+            return;
+        }
+        let idx = pix * 4;
+        if idx + 3 >= buf.len() {
+            return;
+        }
+        let alpha = (f64::from(rgba[3]) / 255.0) * global_alpha;
+        let inv = 1.0 - alpha;
+        buf[idx].set(js_round(f64::from(rgba[0]) * alpha + f64::from(buf[idx].get()) * inv) as u8);
+        buf[idx + 1]
+            .set(js_round(f64::from(rgba[1]) * alpha + f64::from(buf[idx + 1].get()) * inv) as u8);
+        buf[idx + 2]
+            .set(js_round(f64::from(rgba[2]) * alpha + f64::from(buf[idx + 2].get()) * inv) as u8);
+        let a_out = js_round(f64::from(rgba[3]) * alpha + f64::from(buf[idx + 3].get()) * inv)
+            .min(255.0) as u8;
+        buf[idx + 3].set(a_out);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ref_stamp_seg(
+        buf: &[Cell<u8>],
+        clip: Option<&[Cell<u8>]>,
+        w: i32,
+        h: i32,
+        g_alpha: f64,
+        p: [f64; 2],
+        q: [f64; 2],
+        rad: i32,
+        rgba: [u8; 4],
+    ) {
+        let rad = rad.clamp(1, w.max(h).max(1));
+        let min_x = p[0].min(q[0]) - rad as f64;
+        let max_x = p[0].max(q[0]) + rad as f64;
+        let min_y = p[1].min(q[1]) - rad as f64;
+        let max_y = p[1].max(q[1]) + rad as f64;
+        let dx = q[0] - p[0];
+        let dy = q[1] - p[1];
+        if rad > 2 {
+            let bx0 = (min_x.floor() as i32).max(0);
+            let bx1 = (max_x.ceil() as i32).min(w - 1);
+            let by0 = (min_y.floor() as i32).max(0);
+            let by1 = (max_y.ceil() as i32).min(h - 1);
+            let len2 = dx * dx + dy * dy;
+            let reach = rad as f64 + 0.5;
+            for py in by0..=by1 {
+                let fy = py as f64;
+                for px in bx0..=bx1 {
+                    let fx = px as f64;
+                    let t = if len2 > 0.0 {
+                        (((fx - p[0]) * dx + (fy - p[1]) * dy) / len2).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let cx = p[0] + dx * t;
+                    let cy = p[1] + dy * t;
+                    if (fx - cx).abs() <= reach && (fy - cy).abs() <= reach {
+                        ref_set_pixel(buf, clip, w, h, g_alpha, px, py, rgba);
+                    }
+                }
+            }
+            return;
+        }
+        let steps = (((dx.abs() + dy.abs()) * 2.0).ceil() as i64).clamp(1, 32768) as i32;
+        for i in 0..=steps {
+            let x = p[0] + dx * (i as f64) / (steps as f64);
+            let y = p[1] + dy * (i as f64) / (steps as f64);
+            for oy in -rad..=rad {
+                for ox in -rad..=rad {
+                    ref_set_pixel(
+                        buf,
+                        clip,
+                        w,
+                        h,
+                        g_alpha,
+                        js_round(x + ox as f64) as i32,
+                        js_round(y + oy as f64) as i32,
+                        rgba,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blend_style_matches_c2d_set_pixel_across_all_256_values() {
+        let (w, h) = (256, 2);
+        let mk_gradient = || {
+            let mut v = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let b = x as u8;
+                    v.push(Cell::new(b));
+                    v.push(Cell::new(b.wrapping_add(64)));
+                    v.push(Cell::new(b.wrapping_add(128)));
+                    v.push(Cell::new(if y == 0 { b } else { 255 - b }));
+                }
+            }
+            v
+        };
+        let clip: Vec<Cell<u8>> = (0..(w * h))
+            .map(|i| Cell::new(if (i % 3) != 0 { 1 } else { 0 }))
+            .collect();
+
+        for (rgba, ga) in [
+            ([12, 34, 56, 255], 1.0),
+            ([255, 255, 255, 255], 1.0),
+            ([0, 0, 0, 255], 1.0),
+            ([200, 100, 50, 0], 1.0),
+            ([200, 100, 50, 255], 0.0),
+            ([240, 80, 30, 255], 0.5),
+            ([15, 220, 130, 180], 0.75),
+            ([250, 10, 200, 128], 0.35),
+            ([1, 254, 127, 1], 0.99),
+            ([73, 149, 211, 254], 0.13),
+        ] {
+            let style = BlendStyle::new(rgba, ga);
+
+            // 1. Unclipped fill_span_unclipped vs ref_set_pixel & c2d_set_pixel
+            let fast_span = mk_gradient();
+            let fast_px = mk_gradient();
+            let ref_buf = mk_gradient();
+            for py in 0..h {
+                let wrote = style.fill_span_unclipped(&fast_span, w, h, py, 0, w);
+                assert_eq!(wrote, !style.is_transparent());
+                for px in 0..w {
+                    c2d_set_pixel(&fast_px, None, w, h, ga, px, py, rgba);
+                    ref_set_pixel(&ref_buf, None, w, h, ga, px, py, rgba);
+                }
+            }
+            assert_eq!(
+                snap(&fast_span),
+                snap(&ref_buf),
+                "span rgba={rgba:?} ga={ga}"
+            );
+            assert_eq!(
+                snap(&fast_px),
+                snap(&ref_buf),
+                "set_pixel rgba={rgba:?} ga={ga}"
+            );
+
+            // 2. Clipped style.set_pixel vs ref_set_pixel
+            let fast_clip = mk_gradient();
+            let ref_clip = mk_gradient();
+            for py in 0..h {
+                for px in 0..w {
+                    style.set_pixel(&fast_clip, Some(&clip), w, h, px, py);
+                    ref_set_pixel(&ref_clip, Some(&clip), w, h, ga, px, py, rgba);
+                }
+            }
+            assert_eq!(
+                snap(&fast_clip),
+                snap(&ref_clip),
+                "clipped rgba={rgba:?} ga={ga}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_span_and_fill_span_match_reference() {
+        let (w, h) = (48, 48);
+        let init = [20u8, 40, 60, 220];
+
+        // Circle with 64 segments (exercises active-edge list > 16 edges) + triangle + offscreen poly
+        let mut circle = Vec::with_capacity(64);
+        for i in 0..64 {
+            let ang = (i as f64) * std::f64::consts::TAU / 64.0;
+            circle.push([24.0 + 18.0 * ang.cos(), 24.0 + 18.0 * ang.sin()]);
+        }
+        let inner_hole: Vec<[f64; 2]> = (0..32)
+            .map(|i| {
+                let ang = (i as f64) * std::f64::consts::TAU / 32.0;
+                [24.0 + 7.0 * ang.cos(), 24.0 + 7.0 * ang.sin()]
+            })
+            .collect();
+        let offscreen = vec![[0.0, -20.0], [30.0, -20.0], [30.0, -5.0], [0.0, -5.0]];
+        let triangle = vec![[4.0, 5.0], [42.0, 12.0], [15.0, 41.0]];
+
+        for (polys, evenodd, rgba, ga) in [
+            (vec![triangle.clone()], false, [255, 60, 10, 255], 1.0),
+            (
+                vec![circle.clone(), inner_hole.clone(), offscreen.clone()],
+                true,
+                [40, 200, 120, 180],
+                0.6,
+            ),
+            (vec![circle, offscreen], false, [10, 90, 240, 255], 0.8),
+        ] {
+            let style = BlendStyle::new(rgba, ga);
+            let fast = mk_buf(w, h, init);
+            let ref_buf = mk_buf(w, h, init);
+
+            each_span(&polys, evenodd, w, h, |py, px0, px1| {
+                style.fill_span_unclipped(&fast, w, h, py, px0, px1);
+            });
+
+            // Naive reference scanline rasterizer
+            let mut edges = Vec::new();
+            for pts in &polys {
+                for i in 0..pts.len() {
+                    let a = pts[i];
+                    let b = pts[(i + 1) % pts.len()];
+                    if a[1] != b[1] {
+                        edges.push([a[0], a[1], b[0], b[1]]);
+                    }
+                }
+            }
+            for py in 0..h {
+                let yc = py as f64 + 0.5;
+                let mut evs = Vec::new();
+                for e in &edges {
+                    if (e[1] <= yc && yc < e[3]) || (e[3] <= yc && yc < e[1]) {
+                        let t = (yc - e[1]) / (e[3] - e[1]);
+                        evs.push((e[0] + t * (e[2] - e[0]), if e[3] > e[1] { 1 } else { -1 }));
+                    }
+                }
+                evs.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let mut wind = 0i32;
+                let mut span = 0.0;
+                let mut open = false;
+                for (ex, dw) in evs {
+                    wind += dw;
+                    let inside = if evenodd { wind % 2 != 0 } else { wind != 0 };
+                    if inside && !open {
+                        span = ex;
+                        open = true;
+                    } else if !inside && open {
+                        let px0 = ((span - 0.5).ceil() as i32).max(0);
+                        let px1 = ((ex - 0.5).ceil() as i32).min(w);
+                        for px in px0..px1 {
+                            ref_set_pixel(&ref_buf, None, w, h, ga, px, py, rgba);
+                        }
+                        open = false;
+                    }
+                }
+            }
+            assert_eq!(snap(&fast), snap(&ref_buf));
+        }
+    }
+
+    #[test]
+    fn stamp_seg_matches_reference() {
+        let (w, h) = (40, 32);
+        let init = [15u8, 30, 45, 255];
+        let clip: Vec<Cell<u8>> = (0..(w * h))
+            .map(|i| Cell::new(if ((i / w) + (i % w)) % 2 == 0 { 1 } else { 0 }))
+            .collect();
+
+        let segs = [
+            ([2.5, 4.0], [35.5, 4.0]),   // horizontal
+            ([10.0, 2.0], [10.0, 28.0]), // vertical
+            ([3.2, 5.7], [34.8, 26.3]),  // diagonal
+            ([36.0, 27.0], [4.0, 3.0]),  // reverse diagonal
+            ([-5.0, 12.0], [45.0, 18.0]),
+        ];
+
+        for rad in [1, 2, 5] {
+            for (rgba, ga) in [([220, 40, 90, 255], 1.0), ([30, 180, 250, 160], 0.55)] {
+                let style = BlendStyle::new(rgba, ga);
+                for use_clip in [false, true] {
+                    let cm = use_clip.then_some(clip.as_slice());
+                    for &(p, q) in &segs {
+                        let fast = mk_buf(w, h, init);
+                        let ref_buf = mk_buf(w, h, init);
+                        stamp_seg(&fast, cm, w, h, p, q, rad, &style);
+                        ref_stamp_seg(&ref_buf, cm, w, h, ga, p, q, rad, rgba);
+                        assert_eq!(
+                            snap(&fast),
+                            snap(&ref_buf),
+                            "rad={rad} rgba={rgba:?} ga={ga} clip={use_clip} p={p:?} q={q:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn draw_image_and_glyph_tile_match_reference() {
+        let (w, h) = (36, 28);
+        let (sw, sh) = (12, 10);
+        let mut src_mixed = Vec::with_capacity((sw * sh * 4) as usize);
+        let mut src_opaque = Vec::with_capacity((sw * sh * 4) as usize);
+        for y in 0..sh {
+            for x in 0..sw {
+                let a = match (x + y) % 4 {
+                    0 => 0u8,
+                    1 => 255,
+                    2 => 128,
+                    _ => 210,
+                };
+                for b in [
+                    ((x * 21) % 256) as u8,
+                    ((y * 25) % 256) as u8,
+                    (((x + y) * 17) % 256) as u8,
+                    a,
+                ] {
+                    src_mixed.push(Cell::new(b));
+                }
+                for b in [
+                    ((x * 19 + 10) % 256) as u8,
+                    ((y * 23 + 5) % 256) as u8,
+                    ((x * 7 + y * 13) % 256) as u8,
+                    255u8,
+                ] {
+                    src_opaque.push(Cell::new(b));
+                }
+            }
+        }
+        let clip: Vec<Cell<u8>> = (0..(w * h))
+            .map(|i| Cell::new(if i % 5 != 0 { 1 } else { 0 }))
+            .collect();
+
+        // Test drawImage: 1:1 unscaled, 2.5x upscale (row reuse!), downscale, cropped, clipped & partial alpha
+        for (src, name) in [(&src_mixed, "mixed"), (&src_opaque, "opaque")] {
+            for (sx, sy, rw, rh, dx, dy, dw, dh, ga, use_clip) in [
+                (0.0, 0.0, 12.0, 10.0, 4.0, 3.0, 12.0, 10.0, 1.0, false),
+                (0.0, 0.0, 12.0, 10.0, 2.0, 1.0, 30.0, 25.0, 1.0, false),
+                (2.0, 1.0, 8.0, 7.0, -3.0, -2.0, 20.0, 18.0, 0.65, false),
+                (0.0, 0.0, 12.0, 10.0, 5.0, 4.0, 24.0, 20.0, 1.0, true),
+                (0.0, 0.0, 12.0, 10.0, 1.0, 2.0, 6.0, 5.0, 0.8, true),
+            ] {
+                let fast = mk_buf(w, h, [33, 66, 99, 200]);
+                let ref_buf = mk_buf(w, h, [33, 66, 99, 200]);
+                let cm = use_clip.then_some(clip.as_slice());
+                c2d_draw_image_blit(
+                    &fast, cm, w, h, src, sw, sh, sx, sy, rw, rh, dx, dy, dw, dh, ga,
+                );
+                // Naive reference drawImage loop
+                let fx = rw / dw;
+                let fy = rh / dh;
+                let x0 = js_round(dx) as i64;
+                let y0 = js_round(dy) as i64;
+                for py in 0..(dh.ceil() as i64) {
+                    if (py as f64) >= dh {
+                        break;
+                    }
+                    for px in 0..(dw.ceil() as i64) {
+                        if (px as f64) >= dw {
+                            break;
+                        }
+                        let src_x = (sx + (px as f64) * fx).floor() as i64;
+                        let src_y = (sy + (py as f64) * fy).floor() as i64;
+                        if src_x >= 0 && src_x < sw as i64 && src_y >= 0 && src_y < sh as i64 {
+                            let si = ((src_y as usize) * (sw as usize) + (src_x as usize)) * 4;
+                            ref_set_pixel(
+                                &ref_buf,
+                                cm,
+                                w,
+                                h,
+                                ga,
+                                (x0 + px) as i32,
+                                (y0 + py) as i32,
+                                [
+                                    src[si].get(),
+                                    src[si + 1].get(),
+                                    src[si + 2].get(),
+                                    src[si + 3].get(),
+                                ],
+                            );
+                        }
+                    }
+                }
+                assert_eq!(
+                    snap(&fast),
+                    snap(&ref_buf),
+                    "drawImage {name} clip={use_clip} ga={ga}"
+                );
+            }
+        }
+
+        // Test glyph tile blit (unclipped & clipped, partially off-canvas, partial alpha)
+        for (x0, y0, ga, use_clip) in [
+            (4i64, 5i64, 1.0, false),
+            (-3, -2, 0.7, false),
+            (30, 22, 1.0, true),
+            (6, 4, 0.45, true),
+        ] {
+            let fast = mk_buf(w, h, [50, 80, 110, 255]);
+            let ref_buf = mk_buf(w, h, [50, 80, 110, 255]);
+            let cm = use_clip.then_some(clip.as_slice());
+            c2d_blit_rgba_tile(&fast, cm, w, h, &src_mixed, sw, sh, x0, y0, ga);
+            for ty in 0..sh {
+                for tx in 0..sw {
+                    let si = ((ty * sw + tx) * 4) as usize;
+                    if src_mixed[si + 3].get() != 0 {
+                        ref_set_pixel(
+                            &ref_buf,
+                            cm,
+                            w,
+                            h,
+                            ga,
+                            (x0 + tx as i64) as i32,
+                            (y0 + ty as i64) as i32,
+                            [
+                                src_mixed[si].get(),
+                                src_mixed[si + 1].get(),
+                                src_mixed[si + 2].get(),
+                                src_mixed[si + 3].get(),
+                            ],
+                        );
+                    }
+                }
+            }
+            assert_eq!(
+                snap(&fast),
+                snap(&ref_buf),
+                "tile x0={x0} y0={y0} ga={ga} clip={use_clip}"
+            );
+        }
     }
 }

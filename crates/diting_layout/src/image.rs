@@ -90,6 +90,22 @@ impl DecodedImage {
     pub fn has_pixels(&self) -> bool {
         !self.rgba.is_empty()
     }
+
+    /// Overwrite pixel bytes in place when `self.rgba` is uniquely owned and the
+    /// dimensions match, allocating a fresh monotonic `content_id`. Returns `true`
+    /// when updated in place (zero heap allocation / zero musl `mmap`), `false` if
+    /// shared or differently sized.
+    pub fn try_update_in_place(&mut self, width: u32, height: u32, rgba: &[u8]) -> bool {
+        if self.width != width || self.height != height || rgba.len() != self.rgba.len() {
+            return false;
+        }
+        let Some(dst) = Arc::get_mut(&mut self.rgba) else {
+            return false;
+        };
+        dst.copy_from_slice(rgba);
+        self.content_id = NEXT_IMAGE_CONTENT_ID.fetch_add(1, Ordering::Relaxed);
+        true
+    }
 }
 
 /// Cap on header-only `(width, height)` entries retained across layouts.
@@ -1848,5 +1864,44 @@ mod tests {
         assert!(img1.content_id() >= 1);
         assert_eq!(img1.content_id(), img1_clone.content_id());
         assert!(img2.content_id() > img1.content_id());
+    }
+
+    #[test]
+    fn decoded_image_try_update_in_place_reuses_unique_buffer_and_rejects_shared_or_resized() {
+        let mut img = DecodedImage::new(2, 2, vec![10u8; 16]);
+        let ptr_before = img.rgba.as_ptr();
+        let id_before = img.content_id();
+
+        let next_pixels = vec![42u8; 16];
+        assert!(img.try_update_in_place(2, 2, &next_pixels));
+        assert_eq!(
+            img.rgba.as_ptr(),
+            ptr_before,
+            "unique owner must overwrite backing Vec in place without reallocating"
+        );
+        assert_eq!(&*img.rgba, &next_pixels);
+        let id_after = img.content_id();
+        assert!(id_after > id_before, "content_id must bump monotonically");
+
+        // Mismatched dimensions or byte length return false and leave pixels/id untouched.
+        assert!(!img.try_update_in_place(4, 1, &[99u8; 16]));
+        assert!(!img.try_update_in_place(2, 2, &[99u8; 12]));
+        assert_eq!(img.content_id(), id_after);
+        assert_eq!(&*img.rgba, &next_pixels);
+
+        // Shared Arc clone must fail in-place update without mutating bytes or content_id.
+        let shared = img.clone();
+        assert!(!img.try_update_in_place(2, 2, &[77u8; 16]));
+        assert_eq!(img.content_id(), id_after);
+        assert_eq!(&*img.rgba, &next_pixels);
+        assert_eq!(&*shared.rgba, &next_pixels);
+
+        // Once the clone drops, uniqueness is restored and in-place update works again.
+        drop(shared);
+        let final_pixels = vec![88u8; 16];
+        assert!(img.try_update_in_place(2, 2, &final_pixels));
+        assert_eq!(img.rgba.as_ptr(), ptr_before);
+        assert_eq!(&*img.rgba, &final_pixels);
+        assert!(img.content_id() > id_after);
     }
 }

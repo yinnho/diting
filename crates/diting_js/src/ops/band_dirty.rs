@@ -11,6 +11,7 @@ use diting_layout::text::Token;
 use diting_layout::{FormWidget, PaintItem, Rect, TextGradient};
 
 mod multi_rect;
+mod scroll_shift;
 
 use super::JsState;
 use super::band::{
@@ -38,12 +39,24 @@ pub struct BandDiffState {
     underest_texts: Vec<(f32, f32, f32, f32)>,
     /// Non-affine items with `.5`-fractional coordinates: `(page_bounds, hx, hy)`.
     half_px_items: Vec<([f32; 4], Option<f32>, Option<f32>)>,
+    /// Single recycled RGBA8 scratch buffer (capped at 16 MiB) eliminating
+    /// per-frame multi-megabyte `mmap`/`munmap` page-fault churn on Linux musl.
+    rgba_pool: Option<Vec<u8>>,
 }
 
 impl BandDiffState {
-    /// Reset cached diff state to force a full repaint on the next call.
+    /// Reset cached diff state to force a full repaint on the next call,
+    /// preserving the recycled RGBA scratch allocation across reloads.
     pub fn reset(&mut self) {
+        let pool = self.rgba_pool.take();
         *self = Self::default();
+        self.rgba_pool = pool;
+    }
+
+    /// Return a consumed frame's RGBA buffer(s) so the next frame reuses the
+    /// backing allocation without kernel `mmap`/`munmap` churn.
+    pub fn recycle_kind(&mut self, kind: BandDirtyKind) {
+        multi_rect::recycle_kind_into(&mut self.rgba_pool, kind);
     }
 
     fn save(&mut self, stamp: FrameStamp, analysis: ItemAnalysis) {
@@ -650,7 +663,11 @@ impl AnalyzeCtx {
                 if let Some((vx, vy, vw, vh)) = render.view_box {
                     h.f32s(&[vx, vy, vw, vh]);
                 }
-                multi_rect::hash_svg_ops(&mut h, &render.ops);
+                if render.content_hash != 0 {
+                    h.u64(render.content_hash);
+                } else {
+                    multi_rect::hash_svg_ops(&mut h, &render.ops);
+                }
                 self.box_bounds(rect, true, cur_xf, cur_clip)
             }
             PaintItem::Clip { rect } => {
@@ -873,11 +890,21 @@ fn rects_intersect_u32(a: [u32; 4], b: [u32; 4]) -> bool {
     a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
 }
 
-fn rasterize_region(items: &[PaintItem], rect: [u32; 4], stamp: &FrameStamp) -> Vec<u8> {
+fn rasterize_region(
+    items: &[PaintItem],
+    rect: [u32; 4],
+    stamp: &FrameStamp,
+    reuse: Option<Vec<u8>>,
+) -> Vec<u8> {
     let (w, h) = ((rect[2] - rect[0]) as usize, (rect[3] - rect[1]) as usize);
-    let mut canvas = diting_layout::paint::Canvas::new_filled(w, h, stamp.canvas_bg);
+    let mut canvas = diting_layout::paint::Canvas::new_filled_reusing(
+        reuse.unwrap_or_default(),
+        w,
+        h,
+        stamp.canvas_bg,
+    );
     let fonts = diting_layout::diting_fonts::font_book();
-    diting_layout::paint::execute_band(
+    diting_layout::paint::execute_band_parallel(
         items,
         &fonts,
         &mut canvas,
@@ -903,194 +930,6 @@ fn crop_rgba(
         out[d..d + dst_stride].copy_from_slice(&src[s..s + dst_stride]);
     }
     out
-}
-
-fn backdrop_blocks_scroll_shift(
-    bf_page: [f32; 4],
-    blur: f32,
-    prev: (f32, f32),
-    next: (f32, f32),
-    vp: (u32, u32),
-    keep: [u32; 4],
-) -> bool {
-    let pad = (blur.min(MAX_SHADOW_BLUR) * 3.0).ceil();
-    let (fw, fh) = (vp.0 as f32, vp.1 as f32);
-    let check = |sx: f32, sy: f32| {
-        let vr = shift_rect(bf_page, sx, sy);
-        let vis = vr[2] > 0.0 && vr[0] < fw && vr[3] > 0.0 && vr[1] < fh;
-        let edge =
-            vis && (vr[0] - pad < 0.0 || vr[1] - pad < 0.0 || vr[2] + pad > fw || vr[3] + pad > fh);
-        (vis, edge, vr)
-    };
-    if check(prev.0, prev.1).1 {
-        return true;
-    }
-    let (vis, edge, vr) = check(next.0, next.1);
-    edge || (vis
-        && (vr[0] < keep[0] as f32
-            || vr[1] < keep[1] as f32
-            || vr[2] > keep[2] as f32
-            || vr[3] > keep[3] as f32))
-}
-
-fn viewport_bars_outside_keep(
-    bar_items: &[PaintItem],
-    dx: f32,
-    dy: f32,
-    vp: (u32, u32),
-    keep: [u32; 4],
-    shift: (i64, i64),
-) -> bool {
-    let (fw, fh) = (i64::from(vp.0), i64::from(vp.1));
-    let old_keep = [
-        (i64::from(keep[0]) - shift.0).clamp(0, fw) as u32,
-        (i64::from(keep[1]) - shift.1).clamp(0, fh) as u32,
-        (i64::from(keep[2]) - shift.0).clamp(0, fw) as u32,
-        (i64::from(keep[3]) - shift.1).clamp(0, fh) as u32,
-    ];
-    bar_items.iter().all(|item| {
-        let rect = match item {
-            PaintItem::Bg { rect, .. }
-            | PaintItem::BgCorner { rect, .. }
-            | PaintItem::Border { rect, .. } => rect,
-            _ => return false,
-        };
-        let vr = page_to_vp_u32(rect_arr(rect), dx, dy, vp);
-        !rects_intersect_u32(vr, keep) && !rects_intersect_u32(vr, old_keep)
-    })
-}
-
-fn try_scroll_shift(
-    items: &[PaintItem],
-    viewport_span: Option<(usize, usize)>,
-    stamp: &FrameStamp,
-    prev: &FrameStamp,
-    state: &mut BandDiffState,
-) -> Option<BandDirtyKind> {
-    let (full_w, full_h) = stamp.viewport;
-    let (dx, dy) = (stamp.dx, stamp.dy);
-    if state.has_blend
-        || state.has_affine
-        || (dx == prev.dx && dy == prev.dy)
-        || [dx, dy, prev.dx, prev.dy]
-            .into_iter()
-            .any(|v| v.fract() != 0.0)
-    {
-        return None;
-    }
-    let (shift_x, shift_y) = (prev.dx as i64 - dx as i64, prev.dy as i64 - dy as i64);
-    if shift_x.unsigned_abs() >= u64::from(full_w)
-        || shift_y.unsigned_abs() >= u64::from(full_h)
-        || stamp.viewport_bar_r >= full_w
-        || stamp.viewport_bar_b >= full_h
-    {
-        return None;
-    }
-
-    let (cw, ch) = (
-        i64::from(full_w - stamp.viewport_bar_r),
-        i64::from(full_h - stamp.viewport_bar_b),
-    );
-    let keep = [
-        0i64.max(shift_x).min(cw) as u32,
-        0i64.max(shift_y).min(ch) as u32,
-        cw.min((cw + shift_x).max(0)) as u32,
-        ch.min((ch + shift_y).max(0)) as u32,
-    ];
-    let (kw, kh) = (
-        keep[2].saturating_sub(keep[0]),
-        keep[3].saturating_sub(keep[1]),
-    );
-    let full_area = u64::from(full_w) * u64::from(full_h);
-    if kw == 0 || kh == 0 || (full_area - u64::from(kw) * u64::from(kh)) * 10 >= full_area * 7 {
-        return None;
-    }
-
-    if let Some((vs, ve)) = viewport_span
-        && (ve > items.len()
-            || !viewport_bars_outside_keep(
-                &items[vs..ve],
-                dx,
-                dy,
-                stamp.viewport,
-                keep,
-                (shift_x, shift_y),
-            ))
-    {
-        return None;
-    }
-    let (prev_off, next_off) = ((prev.dx, prev.dy), (dx, dy));
-    if state.backdrop_filters.iter().any(|&(bf, blur)| {
-        backdrop_blocks_scroll_shift(bf, blur, prev_off, next_off, stamp.viewport, keep)
-    }) {
-        return None;
-    }
-
-    let (fw_f, fh_f) = (full_w as f32, full_h as f32);
-    let half_crosses = state.half_px_items.iter().any(|&(pb, hx, hy)| {
-        pb[2] - dx > 0.0
-            && pb[0] - dx < fw_f
-            && pb[3] - dy > 0.0
-            && pb[1] - dy < fh_f
-            && ((shift_x != 0 && hx.is_some_and(|x| (x - prev.dx >= 0.0) != (x - dx >= 0.0)))
-                || (shift_y != 0 && hy.is_some_and(|y| (y - prev.dy >= 0.0) != (y - dy >= 0.0))))
-    });
-    if half_crosses {
-        return None;
-    }
-
-    let strip_rects: Vec<[u32; 4]> = [
-        (keep[1] > 0).then_some([0, 0, full_w, keep[1]]),
-        (keep[3] < full_h).then_some([0, keep[3], full_w, full_h]),
-        (keep[0] > 0).then_some([0, keep[1], keep[0], keep[3]]),
-        (keep[2] < full_w).then_some([keep[2], keep[1], full_w, keep[3]]),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    if strip_rects.is_empty() {
-        return None;
-    }
-
-    let text_cut = strip_rects.iter().any(|&sr| {
-        sr[1] > 0 && {
-            let (x0, x1, y0) = (dx + sr[0] as f32, dx + sr[2] as f32, dy + sr[1] as f32);
-            state
-                .underest_texts
-                .iter()
-                .any(|&(tx0, tx1, eb, rb)| tx1 > x0 && tx0 < x1 && y0 >= eb && y0 < rb)
-        }
-    });
-    if text_cut {
-        return None;
-    }
-
-    let strips = strip_rects
-        .into_iter()
-        .map(|sr| DirtyStrip {
-            x: sr[0],
-            y: sr[1],
-            w: sr[2] - sr[0],
-            h: sr[3] - sr[1],
-            rgba: rasterize_region(items, sr, stamp),
-        })
-        .collect();
-
-    state.stamp = Some(*stamp);
-    if let Some((vs, ve)) = viewport_span
-        && vs <= state.item_entries.len()
-        && ve == items.len()
-    {
-        let bar_analysis = analyze_items(&items[vs..ve]);
-        state.item_entries.truncate(vs);
-        state.item_entries.extend(bar_analysis.entries);
-    }
-
-    Some(BandDirtyKind::ScrollShift {
-        shift_x: shift_x as i32,
-        shift_y: shift_y as i32,
-        strips,
-    })
 }
 
 fn propagate_backdrop_rect(
@@ -1224,11 +1063,12 @@ fn rasterize_dirty_rect(
     bf_rects: &[([u32; 4], [u32; 4])],
     analysis: &ItemAnalysis,
     stamp: &FrameStamp,
+    reuse: Option<Vec<u8>>,
 ) -> Vec<u8> {
     let dirty_w = (dirty[2] - dirty[0]) as usize;
     let dirty_h = (dirty[3] - dirty[1]) as usize;
     let raster = compute_raster_rect(dirty, bf_rects, analysis, stamp);
-    let raw = rasterize_region(items, raster, stamp);
+    let raw = rasterize_region(items, raster, stamp, reuse);
     if raster == dirty {
         raw
     } else {
@@ -1245,13 +1085,14 @@ fn diff_and_rasterize(
     items: &[PaintItem],
     analysis: &ItemAnalysis,
     stamp: &FrameStamp,
-    state: &BandDiffState,
+    state: &mut BandDiffState,
 ) -> BandDirtyKind {
     let (full_w, full_h) = stamp.viewport;
     let full_rect = [0, 0, full_w, full_h];
     let Some(prev_stamp) = state.stamp else {
+        let reuse = state.rgba_pool.take();
         return BandDirtyKind::Full {
-            rgba: rasterize_region(items, full_rect, stamp),
+            rgba: rasterize_region(items, full_rect, stamp, reuse),
         };
     };
     if prev_stamp.viewport != stamp.viewport
@@ -1262,8 +1103,9 @@ fn diff_and_rasterize(
         || stamp.dx != prev_stamp.dx
         || stamp.dy != prev_stamp.dy
     {
+        let reuse = state.rgba_pool.take();
         return BandDirtyKind::Full {
-            rgba: rasterize_region(items, full_rect, stamp),
+            rgba: rasterize_region(items, full_rect, stamp, reuse),
         };
     }
 
@@ -1329,14 +1171,16 @@ fn diff_and_rasterize(
 
     let total_dirty_area: u64 = dirty_rects.iter().copied().map(multi_rect::rect_area).sum();
     if total_dirty_area * 10 >= u64::from(full_w) * u64::from(full_h) * 7 {
+        let reuse = state.rgba_pool.take();
         return BandDirtyKind::Full {
-            rgba: rasterize_region(items, full_rect, stamp),
+            rgba: rasterize_region(items, full_rect, stamp, reuse),
         };
     }
 
     if dirty_rects.len() == 1 {
         let dirty = dirty_rects[0];
-        let rgba = rasterize_dirty_rect(items, dirty, &bf_rects, analysis, stamp);
+        let reuse = state.rgba_pool.take();
+        let rgba = rasterize_dirty_rect(items, dirty, &bf_rects, analysis, stamp, reuse);
         return BandDirtyKind::SubRect {
             x: dirty[0],
             y: dirty[1],
@@ -1346,16 +1190,18 @@ fn diff_and_rasterize(
         };
     }
 
-    let rects = dirty_rects
-        .into_iter()
-        .map(|dirty| DirtyStrip {
-            x: dirty[0],
-            y: dirty[1],
-            w: dirty[2] - dirty[0],
-            h: dirty[3] - dirty[1],
-            rgba: rasterize_dirty_rect(items, dirty, &bf_rects, analysis, stamp),
-        })
-        .collect();
+    let raster_one = |dirty: [u32; 4]| DirtyStrip {
+        x: dirty[0],
+        y: dirty[1],
+        w: dirty[2] - dirty[0],
+        h: dirty[3] - dirty[1],
+        rgba: rasterize_dirty_rect(items, dirty, &bf_rects, analysis, stamp, None),
+    };
+    let rects = if total_dirty_area >= 48_000 {
+        diting_layout::paint::parallel_map_ordered(dirty_rects, raster_one)
+    } else {
+        dirty_rects.into_iter().map(raster_one).collect()
+    };
     BandDirtyKind::SubRects { rects }
 }
 
@@ -1470,7 +1316,9 @@ pub fn band_frame_diff(
             drop(guard);
             return Some((stamp.frame(BandDirtyKind::Unchanged), missing));
         }
-        if let Some(kind) = try_scroll_shift(items, viewport_span, &stamp, &prev, state) {
+        if let Some(kind) =
+            scroll_shift::try_scroll_shift(items, viewport_span, &stamp, &prev, state)
+        {
             gs.band_paints.set(gs.band_paints.get() + 1);
             drop(guard);
             return Some((stamp.frame(kind), missing));

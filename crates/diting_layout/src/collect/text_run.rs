@@ -121,8 +121,8 @@ pub(super) fn paint_text_run(
             )
         });
         let full_text = text.clone();
-        let toks: std::rc::Rc<[text::Token]> = match &clamped {
-            Some((t, _)) => std::rc::Rc::from(t.as_slice()),
+        let toks: std::sync::Arc<[text::Token]> = match &clamped {
+            Some((t, _)) => std::sync::Arc::from(t.as_slice()),
             None => toks,
         };
         let text: std::borrow::Cow<'_, str> = match &clamped {

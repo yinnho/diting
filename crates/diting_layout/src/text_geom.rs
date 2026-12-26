@@ -150,7 +150,7 @@ pub fn node_frags(items: &[PaintItem], fonts: &FontBook, target: NodeId) -> Vec<
         let Some(&(_, seg_start, seg_len)) = segs.iter().find(|(n, _, _)| *n == target) else {
             continue;
         };
-        let toks: std::rc::Rc<[Token]> = match tokens {
+        let toks: std::sync::Arc<[Token]> = match tokens {
             Some(t) => t.clone(),
             None => text::tokens_of(
                 run_text,
