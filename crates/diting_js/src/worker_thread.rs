@@ -18,7 +18,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod reap;
 use self::reap::finish_worker_exit;
@@ -526,19 +526,27 @@ impl WorkerHost for JsWorkerSupervisorHandle {
 
         let is_shared = spec.is_shared;
         let join_budget = Duration::from_secs(5);
+        let cap_grace = Duration::from_millis(1500);
         let global_slot = if is_shared {
-            GlobalWorkerSlotGuard::try_acquire()
-                .or_else(|| {
-                    self.join_closing_workers(join_budget);
-                    GlobalWorkerSlotGuard::try_acquire()
-                })
-                .ok_or_else(|| {
-                    format!(
-                        "Maximum global live dedicated workers ({MAX_GLOBAL_LIVE_WORKERS}) exceeded"
-                    )
-                })?
+            let mut cap_deadline: Option<Instant> = None;
+            loop {
+                if let Some(slot) = GlobalWorkerSlotGuard::try_acquire() {
+                    break slot;
+                }
+                if self.join_closing_workers(join_budget) {
+                    continue;
+                }
+                let deadline = *cap_deadline.get_or_insert_with(|| Instant::now() + cap_grace);
+                if Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                }
+                return Err(format!(
+                    "Maximum global live dedicated workers ({MAX_GLOBAL_LIVE_WORKERS}) exceeded"
+                ));
+            }
         } else {
-            let mut joined_closing = false;
+            let mut cap_deadline: Option<Instant> = None;
             loop {
                 let mut g = self
                     .workers
@@ -550,8 +558,12 @@ impl WorkerHost for JsWorkerSupervisorHandle {
                 JsWorkerSupervisor::reap_finished_locked(&mut g, false);
                 if g.len() >= MAX_LIVE_WORKERS_PER_PAGE {
                     drop(g);
-                    if !joined_closing && self.join_closing_workers(join_budget) {
-                        joined_closing = true;
+                    if self.join_closing_workers(join_budget) {
+                        continue;
+                    }
+                    let deadline = *cap_deadline.get_or_insert_with(|| Instant::now() + cap_grace);
+                    if Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(2));
                         continue;
                     }
                     return Err(format!(
@@ -560,8 +572,12 @@ impl WorkerHost for JsWorkerSupervisorHandle {
                 }
                 let Some(slot) = GlobalWorkerSlotGuard::try_acquire() else {
                     drop(g);
-                    if !joined_closing && self.join_closing_workers(join_budget) {
-                        joined_closing = true;
+                    if self.join_closing_workers(join_budget) {
+                        continue;
+                    }
+                    let deadline = *cap_deadline.get_or_insert_with(|| Instant::now() + cap_grace);
+                    if Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(2));
                         continue;
                     }
                     return Err(format!(
@@ -683,7 +699,7 @@ fn run_dedicated_worker_thread(
     let local_net_seq = Arc::new(AtomicU64::new(1));
 
     let local_set = tokio::task::LocalSet::new();
-    local_set.block_on(
+    let deferred_exit = local_set.block_on(
         &rt,
         Box::pin(async move {
             let env = sup.snapshot_env();
@@ -708,7 +724,7 @@ fn run_dedicated_worker_thread(
             };
             let Some(top_script_res) = top_script_opt else {
                 finish_worker_exit(&ctrl, evt_tx, &sup, spec.parent_waker.as_ref());
-                return;
+                return None;
             };
             let top_script = match top_script_res {
                 Ok(s) => s,
@@ -731,14 +747,14 @@ fn run_dedicated_worker_thread(
                         }
                     }
                     finish_worker_exit(&ctrl, evt_tx, &sup, spec.parent_waker.as_ref());
-                    return;
+                    return None;
                 }
             };
 
             if ctrl.terminated.load(Ordering::SeqCst) {
                 on_shared_worker_boot_result(&sup, &spec, false);
                 finish_worker_exit(&ctrl, evt_tx, &sup, spec.parent_waker.as_ref());
-                return;
+                return None;
             }
             if !spec.is_shared
                 && let Some(timing) = top_script.timing.clone().or(top_timing)
@@ -763,7 +779,7 @@ fn run_dedicated_worker_thread(
                         on_shared_worker_boot_result(&sup, &spec, false);
                         send_bootstrap_error(&ctrl, &evt_tx);
                         finish_worker_exit(&ctrl, evt_tx, &sup, spec.parent_waker.as_ref());
-                        return;
+                        return None;
                     }
                 }
             };
@@ -773,9 +789,13 @@ fn run_dedicated_worker_thread(
                 *g = Some(isolate_handle.clone());
             }
             if ctrl.terminated.load(Ordering::SeqCst) {
-                drop(SerializedDropRuntime::new(vm));
-                finish_worker_exit(&ctrl, evt_tx, &sup, spec.parent_waker.as_ref());
-                return;
+                return Some((
+                    SerializedDropRuntime::new(vm),
+                    ctrl,
+                    evt_tx,
+                    sup,
+                    spec.parent_waker,
+                ));
             }
 
             let mut js_state = JsState::new();
@@ -1129,9 +1149,7 @@ fn run_dedicated_worker_thread(
                     parent_waker();
                 }
                 sup.notify_isolate_hook(&spec.wid, None);
-                drop(runtime);
-                finish_worker_exit(&ctrl, evt_tx, &sup, spec.parent_waker.as_ref());
-                return;
+                return Some((runtime, ctrl, evt_tx, sup, spec.parent_waker));
             }
             on_shared_worker_boot_result(&sup, &spec, true);
             if let Some(init_port) = spec.initial_connect_port.take()
@@ -1416,13 +1434,18 @@ fn run_dedicated_worker_thread(
                 &sup.telemetry,
                 &mut state_rc.borrow_mut(),
             );
-            drop(runtime);
             on_shared_worker_exit(&sup, &spec);
-            finish_worker_exit(&ctrl, evt_tx, &sup, spec.parent_waker.as_ref());
+            Some((runtime, ctrl, evt_tx, sup, spec.parent_waker))
         }),
     );
-    // Avoid blocking the worker thread's exit budget on stray blocking tasks.
+    // Drop the per-worker Tokio reactor (releasing kqueue/pipe FDs immediately)
+    // BEFORE waiting on `ISOLATE_CONSTRUCT_LOCK` in `SerializedDropRuntime::drop`.
+    drop(_rt_pool_guard);
     rt.shutdown_background();
+    if let Some((runtime, ctrl, evt_tx, sup, parent_waker)) = deferred_exit {
+        drop(runtime);
+        finish_worker_exit(&ctrl, evt_tx, &sup, parent_waker.as_ref());
+    }
 }
 
 #[cfg(test)]

@@ -1181,14 +1181,22 @@ impl ThreadedWorkerControl {
         let Ok(rx) = self.evt_rx.lock() else {
             return false;
         };
-        let Ok(staging) = self.parent_staging.lock() else {
+        let Ok(mut staging) = self.parent_staging.lock() else {
             return false;
         };
         if !staging.is_empty() {
             return false;
         }
-        matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected))
-            && self.pending_out_events.load(Ordering::SeqCst) == 0
+        match rx.try_recv() {
+            Ok(ev) => {
+                staging.push_back(ev);
+                false
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pending_out_events.load(Ordering::SeqCst) == 0
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+        }
     }
 
     pub fn dec_pending_out_event(&self) {

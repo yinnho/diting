@@ -7834,7 +7834,7 @@ async fn navigation_two_stage_http_ttfb_and_body_timing() {
             );
             let _ = stream.write_all(hdrs.as_bytes());
             let _ = stream.flush();
-            std::thread::sleep(std::time::Duration::from_millis(120));
+            std::thread::sleep(std::time::Duration::from_millis(250));
             let _ = stream.write_all(body.as_bytes());
             let _ = stream.flush();
         }
@@ -7842,7 +7842,7 @@ async fn navigation_two_stage_http_ttfb_and_body_timing() {
 
     let mut mgr = SessionManager::new();
     let sid = mgr.create(
-        Some(&format!("http://127.0.0.1:{port}/two-stage")),
+        Some("about:blank"),
         false,
         vec![],
         None,
@@ -7852,6 +7852,13 @@ async fn navigation_two_stage_http_ttfb_and_body_timing() {
         false,
         None,
     );
+    mgr.send(&sid, |reply| SessionCommand::Navigate {
+        url: format!("http://127.0.0.1:{port}/two-stage"),
+        wait_until: None,
+        reply,
+    })
+    .await
+    .unwrap();
 
     let raw = mgr
         .send(&sid, |reply| SessionCommand::Eval {
