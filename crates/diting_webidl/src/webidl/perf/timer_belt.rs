@@ -11,8 +11,8 @@ use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
     as_arr, as_fn, as_obj, idx_arr, idx_bool, idx_f64, idx_fn, idx_i32, idx_obj, idx_set,
-    idx_str_lossy, priv_call, priv_get_arr, priv_set, prop_bool, prop_f64, prop_fn, prop_obj,
-    set_prop_bool, set_prop_f64, webidl_cb,
+    idx_str_lossy, priv_call, priv_get_arr, priv_get_obj, priv_set, prop_bool, prop_f64, prop_fn,
+    prop_obj, set_prop_bool, set_prop_f64, webidl_cb,
 };
 use crate::webidl::core::value_families::call_method;
 use crate::webidl::dom::dom_shims_core::install_hidden_val;
@@ -736,6 +736,28 @@ pub(crate) fn fire_tb_timer(
         if !active {
             return;
         }
+        let timer_iframe_win = as_obj(handler).and_then(|ho| {
+            priv_get_obj(
+                scope,
+                ho,
+                crate::webidl::iframe::iframe_win::PRIV_TIMER_OWNER_WIN,
+            )
+            .or_else(|| {
+                priv_get_obj(
+                    scope,
+                    ho,
+                    crate::webidl::iframe::iframe_win::PRIV_TIMER_REALM_WIN,
+                )
+            })
+        });
+        if let Some(rw) = timer_iframe_win
+            && !crate::webidl::iframe::iframe_proxy::is_iframe_win_live(scope, rw)
+        {
+            if let Some(s) = idx_set(scope, st, ST_INTERVALS) {
+                let _ = s.delete(scope, id_v);
+            }
+            return;
+        }
         let Some(fbox) = idx_arr(scope, cfg, 6) else {
             return;
         };
@@ -752,6 +774,14 @@ pub(crate) fn fire_tb_timer(
         pcfg.set_index(scope, 4, handler);
         pcfg.set_index(scope, 5, extra);
         run_as_macrotask(scope, global, slot_v, st, pcfg.into());
+        if let Some(rw) = timer_iframe_win
+            && !crate::webidl::iframe::iframe_proxy::is_iframe_win_live(scope, rw)
+        {
+            if let Some(s) = idx_set(scope, st, ST_INTERVALS) {
+                let _ = s.delete(scope, id_v);
+            }
+            return;
+        }
         let still = idx_set(scope, st, ST_INTERVALS)
             .and_then(|s| s.has(scope, id_v))
             .unwrap_or(false);

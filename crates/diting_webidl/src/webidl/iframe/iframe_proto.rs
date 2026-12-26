@@ -528,7 +528,17 @@ pub(crate) fn cleanup_unloaded_iframe_doc(
     crate::webidl::dom::events_handlers::release_pointer_capture_for_doc(
         scope, top_global, old_doc,
     );
-    let Some(old_root) = prop_obj(scope, old_doc, "_root") else {
+    let old_root_opt = prop_obj(scope, old_doc, "_root");
+    let win_opt = prop_obj(scope, old_doc, "_win")
+        .or_else(|| old_root_opt.and_then(|r| priv_get_obj(scope, r, PRIV_IFRAME_ROOT_WIN)));
+    super::iframe_cleanup::cleanup_iframe_runtime(
+        scope,
+        top_global,
+        win_opt,
+        Some(old_doc),
+        old_root_opt,
+    );
+    let Some(old_root) = old_root_opt else {
         return;
     };
     crate::dom_wrapper::set_iframe_doc_root_flag(scope, old_root, false);

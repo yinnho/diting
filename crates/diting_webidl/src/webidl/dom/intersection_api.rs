@@ -480,7 +480,7 @@ fn wire_io_mo_on_doc(
     let _ = opts.set(tc, sub.into(), t);
     let _ = call_method(tc, mo, "observe", &[root_node.into(), opts.into()]);
     let pk_w = io_priv(tc, b"diting:io_wired");
-    let _ = root_raw.set_private(tc, pk_w, t);
+    let _ = root_raw.set_private(tc, pk_w, mo.into());
 }
 
 fn ensure_mo_wired(

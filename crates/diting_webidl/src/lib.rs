@@ -100,6 +100,19 @@ pub fn patch_slots_len(scope: &mut v8::PinScope<'_, '_>, global: v8::Local<'_, v
     webidl::finalize::finalize_window::patch_slots_len(scope, global)
 }
 
+/// Number of cached patch-slot entries in `DomWrapperTable::patch_slots`.
+#[inline]
+pub fn cached_patch_slots_len(scope: &v8::PinScope<'_, '_>) -> usize {
+    dom_wrapper::cached_patch_slots_len(scope)
+}
+
+/// Immediately drain any pending V8 weak DOM-wrapper GC notifications and run
+/// `DomTree::free_subtree` on unreferenced detached subtrees.
+#[inline]
+pub fn drain_pending_gc(scope: &v8::PinScope<'_, '_>) {
+    dom_wrapper::drain_pending_gc(scope);
+}
+
 /// Drain pending async ResourceTiming records (ES module dependencies,
 /// `<link rel="modulepreload">`) into the realm's `performance` buffer.
 #[inline]

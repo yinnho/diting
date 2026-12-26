@@ -88,6 +88,7 @@ webidl_cb!(fn cb_child_named_has(scope, args, mut rv) -> Option<()> {
 });
 
 const PRIV_IFRAME_CTX_ID: &[u8] = b"diting#iframeCtxId";
+pub(crate) const PRIV_IFRAME_DISPOSED: &[u8] = b"diting#iframeDisposed";
 const PRIV_IFRAME_CHILD_WIN: &[u8] = b"diting#iframeChildWin";
 pub(super) const PRIV_IFRAME_CHILD_TOP_GLOBAL: &[u8] = b"diting#iframeChildTopGlobal";
 const PRIV_IFRAME_IS_XO_OR_SB: &[u8] = b"diting#iframeIsXoOrSb";
@@ -173,11 +174,15 @@ pub(crate) struct IframeContextRegistry {
     /// Maps CDP isolated `world_id` -> owning child iframe `ctx_id` so detaching
     /// or navigating a child iframe evicts its isolated-world contexts too.
     pub(super) iso_owners: HashMap<i64, u32>,
+    disposed_since_gc: u32,
+    last_pressure_at: Option<std::time::Instant>,
 }
 
 impl IframeContextRegistry {
     pub(crate) fn clear_with_scope(&mut self, scope: &mut v8::PinScope<'_, '_, ()>) {
         self.modules.clear();
+        self.disposed_since_gc = 0;
+        self.last_pressure_at = None;
         let drained: Vec<v8::Global<v8::Context>> = self.contexts.drain().map(|(_, c)| c).collect();
         for ctx_g in drained {
             let local_ctx = Local::new(scope, &ctx_g);
@@ -197,15 +202,34 @@ impl IframeContextRegistry {
         self.contexts.clear();
         self.iso_contexts.clear();
         self.iso_owners.clear();
+        self.disposed_since_gc = 0;
+        self.last_pressure_at = None;
     }
 
-    fn dispose_id(&mut self, scope: &mut v8::PinScope<'_, '_>, id: u32) {
+    fn dispose_id(&mut self, scope: &mut v8::PinScope<'_, '_>, id: u32) -> bool {
+        const HIGH_HEAP_BYTES: usize = 256 * 1024 * 1024;
+        const MID_HEAP_BYTES: usize = 96 * 1024 * 1024;
+        const PRESSURE_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(200);
         self.modules.remove(&id);
+        let mut should_pressure = false;
         if let Some(ctx_g) = self.contexts.remove(&id) {
             let local_ctx = Local::new(scope, &ctx_g);
             local_ctx.clear_all_slots();
             drop(ctx_g);
             scope.context_disposed_notification(v8::ContextDependants::SomeDependants);
+            self.disposed_since_gc = self.disposed_since_gc.saturating_add(1);
+            let used = scope.get_heap_statistics().used_heap_size();
+            let cooldown_ok = self
+                .last_pressure_at
+                .is_none_or(|t| t.elapsed() >= PRESSURE_COOLDOWN);
+            if cooldown_ok
+                && (used > HIGH_HEAP_BYTES
+                    || (self.disposed_since_gc >= 4 && used > MID_HEAP_BYTES))
+            {
+                self.disposed_since_gc = 0;
+                self.last_pressure_at = Some(std::time::Instant::now());
+                should_pressure = true;
+            }
         }
         let dead_worlds: Vec<i64> = self
             .iso_owners
@@ -221,6 +245,7 @@ impl IframeContextRegistry {
                 }
             }
         }
+        should_pressure
     }
 }
 
@@ -1091,17 +1116,34 @@ fn dispose_for_win_depth(scope: &mut v8::PinScope<'_, '_>, win: Local<'_, v8::Ob
             }
         }
     }
-    if let Some(doc) = prop_obj(scope, win, "document") {
+    let cur_g = scope.get_current_context().global(scope);
+    let top_global = top_global_for_child_global(scope, cur_g).unwrap_or(cur_g);
+    let doc_opt = prop_obj(scope, win, "document");
+    if let Some(doc) = doc_opt {
         super::iframe_proto::cleanup_unloaded_iframe_doc(scope, doc);
+    } else {
+        super::iframe_cleanup::cleanup_iframe_runtime(scope, top_global, Some(win), None, None);
     }
+    let tv = v8::Boolean::new(scope, true);
+    priv_set(scope, win, PRIV_IFRAME_DISPOSED, tv.into());
     super::iframe_proto::clear_child_proto_map(scope, win);
+    for slot in [b"diting#g:inputNatives" as &[u8], b"diting#xoFnCache"] {
+        let pk = priv_key(scope, slot);
+        let _ = win.delete_private(scope, pk);
+    }
     let Some(id) = ctx_id_of_win(scope, win) else {
         return;
     };
     let pk = priv_key(scope, PRIV_IFRAME_CTX_ID);
     let _ = win.delete_private(scope, pk);
-    if let Some(reg) = iframe_ctx_reg(scope) {
-        reg.borrow_mut().dispose_id(scope, id);
+    let should_pressure = if let Some(reg) = iframe_ctx_reg(scope) {
+        reg.borrow_mut().dispose_id(scope, id)
+    } else {
+        false
+    };
+    if should_pressure {
+        scope.memory_pressure_notification(v8::MemoryPressureLevel::Moderate);
+        crate::dom_wrapper::drain_pending_gc(scope);
     }
 }
 

@@ -998,12 +998,25 @@ pub(crate) fn is_iframe_win_live(
     scope: &mut v8::PinScope<'_, '_>,
     win: Local<'_, v8::Object>,
 ) -> bool {
-    if prop_bool(scope, win, "closed") {
+    let win = super::iframe_context::unwrap_iframe_win(scope, Local::new(scope, win));
+    if prop_bool(scope, win, "closed")
+        || crate::webidl::core::v8_util::priv_get(
+            scope,
+            win,
+            super::iframe_context::PRIV_IFRAME_DISPOSED,
+        )
+        .is_some_and(|v| v.boolean_value(scope))
+    {
         return false;
     }
     let Some(fe) = super::iframe_nav::frame_el_of_win(scope, win) else {
         return true;
     };
+    if let Some(cur_win) = prop_obj(scope, fe, "_iframeWin")
+        && !cur_win.strict_equals(win.into())
+    {
+        return false;
+    }
     if prop_bool(scope, fe, "isConnected")
         || prop_bool(scope, fe, "_isAuxPopup")
         || prop_bool(scope, fe, "_iframeUnloading")

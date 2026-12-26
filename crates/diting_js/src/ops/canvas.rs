@@ -142,6 +142,11 @@ pub(crate) fn op_canvas_store(
     {
         return false;
     }
+    if let Some(dom) = g.dom.as_ref()
+        && !map.is_empty()
+    {
+        map.retain(|&cnid, _| cnid == id || dom.with_node(cnid, |_| ()).is_some());
+    }
     if !map.contains_key(&id) && map.len() >= MAX_CANVAS_STORE_COUNT {
         return false;
     }

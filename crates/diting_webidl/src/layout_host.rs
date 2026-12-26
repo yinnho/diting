@@ -426,6 +426,9 @@ pub trait LayoutStyleHost {
     fn css_demand_resources(&self, _doc_nid: u32) -> Vec<(String, bool, bool)> {
         Vec::new()
     }
+    /// Purge dead canvas pixel buffers for unloaded iframe subtrees (`Some(nids)`)
+    /// or after GC `DomTree::free_subtree` sweeps (`None`, checks `DomTree::with_node`).
+    fn purge_dead_canvas_nodes(&self, _nids: Option<&std::collections::HashSet<u32>>) {}
 }
 
 /// Shared trait-object handle stored on each realm's `RealmSlots` and mirrored

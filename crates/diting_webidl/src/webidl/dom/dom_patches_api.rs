@@ -404,6 +404,7 @@ pub fn install_dom_patches_api(scope: &mut v8::PinScope<'_, '_>, global: Local<v
 
     // 1. ce_attr
     let defs_map = v8::Map::new(scope);
+    priv_set(scope, global, b"diting#g:ceDefsMap", defs_map.into());
     let defs_slot = alloc_patch_slot(scope, global, defs_map.into());
     if let Some(f) = make_native_fn(scope, cb_ce_capture, "ceCapture", 1, Some(defs_slot)) {
         priv_set(scope, global, b"diting#g:ceCapture", f.into());

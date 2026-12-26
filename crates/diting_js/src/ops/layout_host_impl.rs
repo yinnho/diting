@@ -701,6 +701,30 @@ impl LayoutStyleHost for JsLayoutStyleHost {
             None
         }
     }
+
+    fn purge_dead_canvas_nodes(&self, nids: Option<&std::collections::HashSet<u32>>) {
+        #[cfg(feature = "screenshot")]
+        {
+            let Ok(gs) = self.shared.try_borrow() else {
+                return;
+            };
+            let Ok(mut map) = gs.canvas_images.try_borrow_mut() else {
+                return;
+            };
+            if map.is_empty() {
+                return;
+            }
+            if let Some(dead) = nids {
+                if !dead.is_empty() {
+                    map.retain(|cnid, _| !dead.contains(&cnid.raw()));
+                }
+            } else if let Some(dom) = gs.dom.as_ref() {
+                map.retain(|&cnid, _| dom.with_node(cnid, |_| ()).is_some());
+            }
+        }
+        #[cfg(not(feature = "screenshot"))]
+        let _ = nids;
+    }
 }
 
 #[cfg(test)]

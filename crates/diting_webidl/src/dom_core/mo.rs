@@ -69,6 +69,14 @@ impl MoRegistry {
             seq: Cell::new(1),
         }
     }
+
+    pub fn len(&self) -> usize {
+        self.observers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.observers.is_empty()
+    }
 }
 
 fn into_dom_record(r: MoRecord) -> DomMoRecord {
@@ -165,6 +173,41 @@ pub(crate) fn mo_disconnect(core: &DomCore, moid: u32) -> i32 {
     reg.observers.retain(|(id, _)| *id != moid);
     core.has_mo.set(!reg.observers.is_empty());
     reg.observers.len() as i32
+}
+
+/// Disconnect every observer in `dead_moids`, prune any targets/queued records
+/// pointing into `dead_nids`, and drop any observer whose targets all lived in
+/// `dead_nids`. Returns `(removed_moids, remaining_observer_count)`.
+pub(crate) fn mo_prune_subtree_and_ids(
+    core: &DomCore,
+    dead_nids: &std::collections::HashSet<u32>,
+    dead_moids: &std::collections::HashSet<u32>,
+) -> (Vec<u32>, i32) {
+    let mut reg = core.mo_registry.borrow_mut();
+    if reg.observers.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let mut removed: Vec<u32> = Vec::new();
+    reg.observers.retain_mut(|(id, obs)| {
+        if dead_moids.contains(id) {
+            removed.push(*id);
+            return false;
+        }
+        if !dead_nids.is_empty() {
+            let had_targets = !obs.targets.is_empty();
+            obs.targets.retain(|t| !dead_nids.contains(&t.nid.raw()));
+            if !obs.queue.is_empty() {
+                obs.queue.retain(|r| !dead_nids.contains(&r.target.raw()));
+            }
+            if had_targets && obs.targets.is_empty() {
+                removed.push(*id);
+                return false;
+            }
+        }
+        true
+    });
+    core.has_mo.set(!reg.observers.is_empty());
+    (removed, reg.observers.len() as i32)
 }
 
 #[allow(clippy::too_many_arguments)]

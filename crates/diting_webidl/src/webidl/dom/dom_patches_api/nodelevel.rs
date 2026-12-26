@@ -43,7 +43,16 @@ pub(crate) fn nl_resolve_entry_slow<'s>(
     proto: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
     const NL_FAST_CACHE_CAP: usize = 256;
-    let is_child_proto = crate::webidl::iframe::iframe_proto::host_proto_of(scope, proto).is_some();
+    let np = data.get_index(scope, 3)?;
+    let top_ctx = as_obj(np).and_then(|o| o.get_creation_context(scope));
+    let is_foreign_proto = |sc: &mut v8::PinScope<'_, '_>, v: Local<'_, v8::Value>| -> bool {
+        as_obj(v)
+            .and_then(|o| o.get_creation_context(sc))
+            .zip(top_ctx)
+            .is_some_and(|(vc, tc)| vc != tc)
+    };
+    let is_child_proto = is_foreign_proto(scope, proto)
+        || crate::webidl::iframe::iframe_proto::host_proto_of(scope, proto).is_some();
     let use_overflow = is_child_proto || fast_cache.size() >= NL_FAST_CACHE_CAP;
     if use_overflow
         && let (Some(po), Some(ks)) = (
@@ -61,12 +70,15 @@ pub(crate) fn nl_resolve_entry_slow<'s>(
     }
     let base_entry = data.get_index(scope, 0)?;
     let table = as_map(data.get_index(scope, 1)?)?;
-    let np = data.get_index(scope, 3)?;
     let mut found: Option<Local<v8::Value>> = None;
+    let mut saw_child_proto = is_child_proto;
     let mut cur = Some(proto);
     while let Some(p) = cur {
         if p.is_null() || crate::webidl::iframe::iframe_proto::proto_matches(scope, p, np) {
             break;
+        }
+        if !saw_child_proto && is_foreign_proto(scope, p) {
+            saw_child_proto = true;
         }
         if let Some(entry) = table.get(scope, p)
             && !entry.is_undefined()
@@ -74,12 +86,14 @@ pub(crate) fn nl_resolve_entry_slow<'s>(
             found = Some(entry);
             break;
         }
-        if let Some(hp) = crate::webidl::iframe::iframe_proto::host_proto_of(scope, p)
-            && let Some(entry) = table.get(scope, hp.into())
-            && !entry.is_undefined()
-        {
-            found = Some(entry);
-            break;
+        if let Some(hp) = crate::webidl::iframe::iframe_proto::host_proto_of(scope, p) {
+            saw_child_proto = true;
+            if let Some(entry) = table.get(scope, hp.into())
+                && !entry.is_undefined()
+            {
+                found = Some(entry);
+                break;
+            }
         }
         let Some(po) = as_obj(p) else {
             break;
@@ -87,7 +101,7 @@ pub(crate) fn nl_resolve_entry_slow<'s>(
         cur = po.get_prototype(scope);
     }
     let resolved = found.unwrap_or(base_entry);
-    if use_overflow {
+    if use_overflow || saw_child_proto {
         if let (Some(po), Some(ks)) = (
             as_obj(proto),
             data.get_index(scope, 4)

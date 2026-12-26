@@ -238,7 +238,7 @@ fn wire_ro_mo_on_doc(
         let _ = opts.set(tc, ks.into(), tr);
     }
     let _ = call_method(tc, mo, "observe", &[root_node.into(), opts.into()]);
-    priv_set(tc, root_raw, PRIV_RO_WIRED, tr);
+    priv_set(tc, root_raw, PRIV_RO_WIRED, mo.into());
 }
 
 fn ensure_ro_mo_wired(

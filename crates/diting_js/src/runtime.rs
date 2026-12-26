@@ -808,6 +808,8 @@ impl JsRuntime {
         let mut notified = std::pin::pin!(notify.notified());
         let mut native_timer: NativeTimerSlot = None;
         let mut stall_checked = false;
+        let mut poll_ticks: u32 = 0;
+        let mut last_ext_sync = std::time::Instant::now();
 
         let result: Result<bool, String> = std::future::poll_fn(|cx| {
             while matches!(notified.as_mut().poll(cx), std::task::Poll::Ready(())) {
@@ -845,6 +847,14 @@ impl JsRuntime {
             let poll_result = self.runtime.poll_event_loop(cx);
             self.v8_active_ns
                 .set(self.v8_active_ns.get() + poll_t0.elapsed().as_nanos() as u64);
+            poll_ticks = poll_ticks.wrapping_add(1);
+            if (poll_ticks & 15) == 0
+                || poll_t0.saturating_duration_since(last_ext_sync)
+                    >= std::time::Duration::from_millis(200)
+            {
+                last_ext_sync = poll_t0;
+                self.sync_external_memory();
+            }
             // Shared-isolate turn safety: if this poll was interrupted by a
             // watchdog (either via `LoopError::Terminated` or a late stale
             // fire), cancel V8's isolate-wide termination BEFORE yielding to

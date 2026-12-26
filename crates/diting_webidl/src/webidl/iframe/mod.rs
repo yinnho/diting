@@ -1,5 +1,6 @@
 //! WebIDL `iframe` domain bindings.
 
+pub(crate) mod iframe_cleanup;
 pub(crate) mod iframe_context;
 pub(crate) mod iframe_doc;
 mod iframe_html;

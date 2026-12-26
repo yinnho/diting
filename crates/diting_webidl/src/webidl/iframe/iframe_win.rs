@@ -22,6 +22,7 @@ const PRIV_FRAME_ON: &[u8] = b"diting#frameOn";
 const PRIV_IFRAME_NAME: &[u8] = b"diting#iframeName";
 const PRIV_IFRAME_LOC: &[u8] = b"diting#iframeLoc";
 pub(crate) const PRIV_TIMER_REALM_WIN: &[u8] = b"diting#timerRealmWin";
+pub(crate) const PRIV_TIMER_OWNER_WIN: &[u8] = b"diting#timerOwnerWin";
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_iframe_win_ctor, cb_iframe_win_vp, cb_iframe_win_eval, cb_iframe_win_function,
@@ -968,6 +969,7 @@ pub(crate) fn wrap_iframe_timer_cb<'s>(
         }
         return make_native_fn(scope, cb_post_msg_microtask, "", 0, Some(cfg.into())).map(|f| {
             priv_set(scope, f.into(), PRIV_TIMER_REALM_WIN, win.into());
+            priv_set(scope, f.into(), PRIV_TIMER_OWNER_WIN, win.into());
             f.into()
         });
     }
@@ -982,9 +984,9 @@ pub(crate) fn wrap_iframe_timer_cb<'s>(
     Some(
         make_native_fn(scope, cb_post_msg_microtask, "", 0, Some(cfg.into()))
             .map(|f| {
-                if let Some(rw) = cb_realm_win {
-                    priv_set(scope, f.into(), PRIV_TIMER_REALM_WIN, rw.into());
-                }
+                priv_set(scope, f.into(), PRIV_TIMER_OWNER_WIN, win.into());
+                let realm_w = cb_realm_win.unwrap_or_else(|| Local::new(scope, win));
+                priv_set(scope, f.into(), PRIV_TIMER_REALM_WIN, realm_w.into());
                 f.into()
             })
             .unwrap_or(cb),

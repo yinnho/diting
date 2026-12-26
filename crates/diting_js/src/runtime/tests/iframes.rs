@@ -2550,3 +2550,439 @@ async fn iframe_navigation_and_detach_demote_old_root_and_clean_ext_sheets() {
         );
     });
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn iframe_match_media_does_not_leak_patch_slots_or_mql_registry() {
+    let mut rt = setup_runtime(r#"<html><body><div id="host"></div></body></html>"#);
+    let read_counts = |rt: &mut JsRuntime| -> (u32, usize, u32) {
+        rt.runtime.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            let slots_js = diting_webidl::patch_slots_len(scope, g);
+            let slots_tbl = diting_webidl::cached_patch_slots_len(scope);
+            let mql_len = diting_webidl::global_priv_get(scope, g, b"diting#g:mq_state")
+                .and_then(|v| v8::Local::<v8::Array>::try_from(v).ok())
+                .and_then(|st| st.get_index(scope, 1))
+                .and_then(|v| v8::Local::<v8::Array>::try_from(v).ok())
+                .map(|reg| reg.length())
+                .unwrap_or(0);
+            (slots_js, slots_tbl, mql_len)
+        })
+    };
+
+    let mut after_first = None;
+    for i in 0..30u32 {
+        let script = format!(
+            r##"async () => {{
+                const host = document.getElementById('host');
+                host.innerHTML = '';
+                const f = document.createElement('iframe');
+                host.appendChild(f);
+                await new Promise(resolve => {{
+                    f.onload = resolve;
+                    f.srcdoc = '<!doctype html><body><div id="p{i}"></div><script>'
+                        + 'const m = window.matchMedia("(min-width: 1px)");'
+                        + 'window.__ok = m.matches;'
+                        + 'm.addEventListener("change", () => {{}});'
+                        + '</script></body>';
+                }});
+                const m2 = f.contentWindow.matchMedia('(min-width: 1px)');
+                return Boolean(f.contentWindow.__ok && m2.matches);
+            }}"##
+        );
+        let res = rt
+            .call_function_on_remote(&script, None, &[], true, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            res.value,
+            Some(serde_json::json!(true)),
+            "iter {i}: {res:?}"
+        );
+        let counts = read_counts(&mut rt);
+        if i == 0 {
+            after_first = Some(counts);
+        }
+        assert!(
+            counts.2 <= 2,
+            "iter {i}: MQL registry leaked (len={})",
+            counts.2
+        );
+    }
+
+    let (first_js, first_tbl, _) = after_first.unwrap();
+    let (final_js, final_tbl, final_mql) = read_counts(&mut rt);
+    assert_eq!(
+        final_js, first_js,
+        "patchSlots must not grow across 30 iframe matchMedia reloads (first={first_js}, final={final_js})"
+    );
+    assert_eq!(
+        final_tbl, first_tbl,
+        "DomWrapperTable::patch_slots must not grow across 30 reloads (first={first_tbl}, final={final_tbl})"
+    );
+    assert!(
+        final_mql <= 2,
+        "MQL registry must stay bounded, got {final_mql}"
+    );
+
+    rt.evaluate("document.getElementById('host').innerHTML = '';")
+        .unwrap();
+    let (_, _, after_remove_mql) = read_counts(&mut rt);
+    assert_eq!(
+        after_remove_mql, 0,
+        "MQL registry must be empty after removing final iframe"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn iframe_unload_cleans_observers_timers_cssom_and_frees_dom_subtree() {
+    use diting_webidl::VmWebidlExt;
+    let mut rt = setup_runtime(r#"<html><body><div id="slot"></div></body></html>"#);
+    let baseline_nodes = rt.with_dom(|d| d.len()).unwrap();
+
+    let setup_script = r##"async () => {
+        const slot = document.getElementById('slot');
+        const f = document.createElement('iframe');
+        slot.appendChild(f);
+        await new Promise(resolve => {
+            f.onload = resolve;
+            f.srcdoc = '<!doctype html><head><style>'
+                + '@keyframes spin { from { opacity: 0; } to { opacity: 1; } }'
+                + '.anim { animation: spin 5s infinite; }'
+                + '</style></head><body><div id="root"></div><div id="sh"></div><script>'
+                + 'const root = document.getElementById("root");'
+                + 'for (let i = 0; i < 200; i++) {'
+                + '  const d = document.createElement("div");'
+                + '  d.textContent = "n" + i;'
+                + '  if (i === 0) d.className = "anim";'
+                + '  root.appendChild(d);'
+                + '}'
+                + 'class ChildEl extends HTMLElement { static get observedAttributes() { return ["x"]; } attributeChangedCallback() {} }'
+                + 'customElements.define("x-child-el", ChildEl);'
+                + 'const ce = document.createElement("x-child-el");'
+                + 'root.appendChild(ce);'
+                + 'const mo = new MutationObserver(() => {});'
+                + 'mo.observe(document.body, { childList: true, subtree: true });'
+                + 'const ro = new ResizeObserver(() => {});'
+                + 'ro.observe(root.firstChild);'
+                + 'const io = new IntersectionObserver(() => {});'
+                + 'io.observe(root.firstChild);'
+                + 'const po = new PerformanceObserver(() => {});'
+                + 'po.observe({ entryTypes: ["mark"] });'
+                + 'const mql = window.matchMedia("(min-width: 1px)");'
+                + 'mql.addEventListener("change", () => {});'
+                + 'const ds = new CSSStyleSheet(); ds.replaceSync("body { color: red; }");'
+                + 'document.adoptedStyleSheets = [ds];'
+                + 'const sr = document.getElementById("sh").attachShadow({ mode: "open" });'
+                + 'const ss = new CSSStyleSheet(); ss.replaceSync(":host { display: block; } span { color: blue; }");'
+                + 'sr.adoptedStyleSheets = [ss];'
+                + 'window.__ticks = 0;'
+                + 'setInterval(() => { window.__ticks++; }, 10);'
+                + '</script></body>';
+        });
+        // Let rAF/animation/interval tick once while live.
+        await new Promise(r => setTimeout(r, 30));
+        const ticksWhileLive = f.contentWindow.__ticks;
+        // Also verify self-removing interval cancels itself cleanly.
+        const f2 = document.createElement('iframe');
+        slot.appendChild(f2);
+        await new Promise(resolve => {
+            f2.onload = resolve;
+            f2.srcdoc = '<!doctype html><body><script>setInterval(() => { frameElement.remove(); }, 10);</script></body>';
+        });
+        await new Promise(r => setTimeout(r, 35));
+        f.remove();
+        return { ticksWhileLive, f2Connected: f2.isConnected };
+    }"##;
+    let res = rt
+        .call_function_on_remote(setup_script, None, &[], true, true)
+        .await
+        .unwrap();
+    let v = res.value.unwrap();
+    assert!(
+        v["ticksWhileLive"].as_i64().unwrap_or(0) >= 1,
+        "interval should have ticked while iframe was live: {v}"
+    );
+    assert_eq!(v["f2Connected"], serde_json::json!(false), "{v}");
+
+    // Trigger full GC + drain_pending_gc + 1 timer tick.
+    for _ in 0..2 {
+        rt.runtime.with_scope(|scope| {
+            scope.low_memory_notification();
+            diting_webidl::drain_pending_gc(scope);
+        });
+    }
+    rt.resolve_promises_until(|_| false, 30).await;
+    rt.runtime.with_scope(|scope| {
+        scope.low_memory_notification();
+        diting_webidl::drain_pending_gc(scope);
+    });
+
+    let after_nodes = rt.with_dom(|d| d.len()).unwrap();
+    let live_ctx = rt.runtime.live_iframe_context_count();
+    let settle = rt.runtime.probe_settle_state(0);
+    let (
+        mo_by_id,
+        ro_live,
+        io_live,
+        po_live,
+        mql_live,
+        adopted_owners,
+        anim_tracked,
+        trans_tracked,
+    ) = rt.runtime.with_scope(|scope| {
+        let g = scope.get_current_context().global(scope);
+        let k_mo = v8::String::new(scope, "__moById").unwrap();
+        let mo_by_id = g
+            .get(scope, k_mo.into())
+            .and_then(|v| v8::Local::<v8::Map>::try_from(v).ok())
+            .map(|m| m.size())
+            .unwrap_or(0);
+        let ro_live = diting_webidl::global_priv_get(scope, g, b"diting#g:ro_ctx")
+            .and_then(|v| v8::Local::<v8::Array>::try_from(v).ok())
+            .and_then(|c| c.get_index(scope, 4))
+            .and_then(|v| v8::Local::<v8::Array>::try_from(v).ok())
+            .map(|a| a.length())
+            .unwrap_or(0);
+        let io_live = diting_webidl::global_priv_get(scope, g, b"diting#g:io_ctx")
+            .and_then(|v| v8::Local::<v8::Array>::try_from(v).ok())
+            .and_then(|c| c.get_index(scope, 0))
+            .and_then(|v| v8::Local::<v8::Array>::try_from(v).ok())
+            .map(|a| a.length())
+            .unwrap_or(0);
+        let po_live = diting_webidl::global_priv_get(scope, g, b"diting:perf_slot")
+            .and_then(|sv| sv.uint32_value(scope))
+            .and_then(|idx| {
+                diting_webidl::global_priv_get(scope, g, b"diting#g:patchSlots")
+                    .and_then(|v| v8::Local::<v8::Array>::try_from(v).ok())
+                    .and_then(|ps| ps.get_index(scope, idx))
+                    .and_then(|v| v8::Local::<v8::Array>::try_from(v).ok())
+            })
+            .and_then(|st| st.get_index(scope, 3))
+            .and_then(|v| v8::Local::<v8::Array>::try_from(v).ok())
+            .map(|a| a.length())
+            .unwrap_or(0);
+        let mql_live = diting_webidl::global_priv_get(scope, g, b"diting#g:mq_state")
+            .and_then(|v| v8::Local::<v8::Array>::try_from(v).ok())
+            .and_then(|st| st.get_index(scope, 1))
+            .and_then(|v| v8::Local::<v8::Array>::try_from(v).ok())
+            .map(|a| a.length())
+            .unwrap_or(0);
+        let adopted_owners = diting_webidl::global_priv_get(scope, g, b"diting#g:adoptedState")
+            .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+            .and_then(|st| {
+                let k = v8::String::new(scope, "owners").unwrap();
+                st.get(scope, k.into())
+            })
+            .and_then(|v| v8::Local::<v8::Set>::try_from(v).ok())
+            .map(|s| s.size())
+            .unwrap_or(0);
+        let (anim_tracked, trans_tracked) =
+            diting_webidl::global_priv_get(scope, g, b"diting#g:anim_state")
+                .and_then(|v| v8::Local::<v8::Array>::try_from(v).ok())
+                .map(|st| {
+                    let a = st
+                        .get_index(scope, 0)
+                        .and_then(|v| v8::Local::<v8::Map>::try_from(v).ok())
+                        .map(|m| m.size())
+                        .unwrap_or(0);
+                    let t = st
+                        .get_index(scope, 29)
+                        .and_then(|v| v8::Local::<v8::Map>::try_from(v).ok())
+                        .map(|m| m.size())
+                        .unwrap_or(0);
+                    (a, t)
+                })
+                .unwrap_or((0, 0));
+        (
+            mo_by_id,
+            ro_live,
+            io_live,
+            po_live,
+            mql_live,
+            adopted_owners,
+            anim_tracked,
+            trans_tracked,
+        )
+    });
+
+    assert_eq!(mo_by_id, 0, "__moById must be empty");
+    assert_eq!(ro_live, 0, "ro_ctx[4] must be empty");
+    assert_eq!(io_live, 0, "io_ctx[0] must be empty");
+    assert_eq!(po_live, 0, "ST_PO_LIVE must be empty");
+    assert_eq!(mql_live, 0, "mql registry must be empty");
+    assert_eq!(adopted_owners, 0, "adoptedState.owners must be empty");
+    assert_eq!(anim_tracked, 0, "ST_ANIM_TRACKED must be empty");
+    assert_eq!(trans_tracked, 0, "ST_TRANS_TRACKED must be empty");
+    assert_eq!(live_ctx, 0, "all child iframe contexts must be disposed");
+    assert_eq!(
+        settle.intervals, 0,
+        "ST_INTERVALS must be empty after iframe unload + 1 tick"
+    );
+    assert!(
+        after_nodes <= baseline_nodes + 4,
+        "DomTree nodes leaked after iframe unload + GC: baseline={baseline_nodes}, after={after_nodes}, settle={settle:?}"
+    );
+
+    rt.with_state(|st| {
+        assert!(
+            st.dom_core.mo_registry.borrow().is_empty(),
+            "DomCore::mo_registry must be empty"
+        );
+        assert!(
+            st.dom_core.ce_state.borrow().is_empty(),
+            "DomCore::ce_state must be purged"
+        );
+        assert!(
+            st.dom_core.ce_node_reg.borrow().is_empty(),
+            "DomCore::ce_node_reg must be purged"
+        );
+        assert!(
+            st.dom_core.ce_observed.borrow().is_empty(),
+            "DomCore::ce_observed must be purged"
+        );
+        assert!(
+            st.dom_core.already_started_scripts.borrow().is_empty(),
+            "DomCore::already_started_scripts must be purged"
+        );
+        assert!(
+            st.dom_core.sheet_link_claims.borrow().is_empty(),
+            "DomCore::sheet_link_claims must be purged"
+        );
+        let ext = st.ext_sheets.borrow();
+        for k in ext.keys() {
+            assert!(
+                !k.starts_with("\0style:")
+                    && !k.starts_with("\0style_imp:")
+                    && !k.starts_with("\0link:")
+                    && !k.starts_with("\0link_en:")
+                    && !k.starts_with("\0adopted_shadow:")
+                    && !k.starts_with("\0iframe_base:")
+                    && !k.starts_with("\0adopted_iframe:"),
+                "stale per-node ext_sheets key remained: {k:?}"
+            );
+        }
+    });
+}
+
+#[cfg(feature = "screenshot")]
+#[tokio::test(flavor = "current_thread")]
+async fn iframe_canvas_images_pruned_across_150_reloads() {
+    let mut rt = setup_runtime(r#"<html><body><div id="slot"></div></body></html>"#);
+    rt.expose_ops_for_test();
+
+    let script = r##"async () => {
+        const slot = document.getElementById('slot');
+        const f = document.createElement('iframe');
+        slot.appendChild(f);
+        let lastNid = -1;
+        let lastStored = false;
+        let lastPixel = null;
+        for (let i = 0; i < 150; i++) {
+            const r = (i + 10) & 255;
+            const g = (i * 3 + 20) & 255;
+            const b = (i * 7 + 30) & 255;
+            await new Promise(resolve => {
+                f.onload = resolve;
+                f.srcdoc = '<!doctype html><body><canvas id="c" width="16" height="16"></canvas><script>'
+                    + 'const c = document.getElementById("c");'
+                    + 'const ctx = c.getContext("2d");'
+                    + 'ctx.fillStyle = "rgb(' + r + ',' + g + ',' + b + ')";'
+                    + 'ctx.fillRect(0, 0, 16, 16);'
+                    + '</script></body>';
+            });
+            const c = f.contentDocument.getElementById('c');
+            const ctx = c.getContext('2d');
+            const img = ctx.getImageData(0, 0, 16, 16);
+            const nid = globalThis._nodeId(c);
+            const stored = _OPS.op_canvas_store(nid, 16, 16, new Uint8Array(img.data.buffer));
+            if (i === 149) {
+                lastNid = nid;
+                lastStored = stored;
+                lastPixel = [img.data[0], img.data[1], img.data[2], img.data[3]];
+            }
+        }
+        return { lastNid, lastStored, lastPixel };
+    }"##;
+    let res = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap();
+    let v = res.value.unwrap();
+    assert_eq!(v["lastStored"], serde_json::json!(true), "{v}");
+    let last_nid = v["lastNid"].as_u64().unwrap() as u32;
+    assert_eq!(
+        v["lastPixel"],
+        serde_json::json!([159, 211, 49, 255]),
+        "{v}"
+    );
+    rt.with_state(|st| {
+        let canvases = st.canvas_images.borrow();
+        assert!(
+            canvases.len() <= 2,
+            "canvas_images leaked across 150 reloads: len={}",
+            canvases.len()
+        );
+        let img = canvases
+            .get(&diting_dom::NodeId::new(last_nid))
+            .expect("150th canvas image must be present");
+        assert_eq!(&img.rgba[..4], &[159, 211, 49, 255]);
+    });
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn iframe_multi_iteration_memory_stays_bounded() {
+    let mut rt = setup_runtime(r#"<html><body><div id="slot"></div></body></html>"#);
+    let baseline_nodes = rt.with_dom(|d| d.len()).unwrap();
+
+    let script = r##"async () => {
+        const slot = document.getElementById('slot');
+        const f = document.createElement('iframe');
+        slot.appendChild(f);
+        for (let iter = 0; iter < 40; iter++) {
+            await new Promise(resolve => {
+                f.onload = resolve;
+                f.srcdoc = '<!doctype html><body><div id="wrap"></div><canvas id="cv" width="32" height="32"></canvas><script>'
+                    + 'window.__big = new Uint8Array(2 * 1024 * 1024);'
+                    + 'window.__big[0] = ' + (iter & 255) + ';'
+                    + 'const w = document.getElementById("wrap");'
+                    + 'for (let i = 0; i < 400; i++) {'
+                    + '  const el = document.createElement("div");'
+                    + '  el.textContent = "row-" + i;'
+                    + '  w.appendChild(el);'
+                    + '}'
+                    + 'const ctx = document.getElementById("cv").getContext("2d");'
+                    + 'ctx.fillStyle = "#336699"; ctx.fillRect(0, 0, 32, 32);'
+                    + 'const mo = new MutationObserver(() => { window.__big[1]++; });'
+                    + 'mo.observe(w, { childList: true, subtree: true });'
+                    + 'window.matchMedia("(min-width: 1px)").addEventListener("change", () => {});'
+                    + '</script></body>';
+            });
+        }
+        f.remove();
+        return true;
+    }"##;
+    let res = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap();
+    assert_eq!(res.value, Some(serde_json::json!(true)));
+
+    for _ in 0..2 {
+        rt.runtime.with_scope(|scope| {
+            scope.low_memory_notification();
+            diting_webidl::drain_pending_gc(scope);
+        });
+    }
+
+    let final_nodes = rt.with_dom(|d| d.len()).unwrap();
+    let used_heap = rt.runtime.heap_statistics().used_heap_size();
+    assert!(
+        final_nodes <= baseline_nodes + 32,
+        "DomTree nodes grew across 40 iframe iterations: baseline={baseline_nodes}, final={final_nodes}"
+    );
+    assert!(
+        used_heap < 128 * 1024 * 1024,
+        "V8 used_heap_size grew unbounded across 40 iframe iterations: {} MiB",
+        used_heap / (1024 * 1024)
+    );
+}

@@ -759,7 +759,7 @@ fn arm_mq_observer<'s>(
     }
     set_prop(tc, opts, "attributeFilter", filt.into());
     if call_method(tc, mo, "observe", &[de.into(), opts.into()]).is_some() {
-        st.set_index(tc, 2, tv.into());
+        st.set_index(tc, 2, mo.into());
     }
 }
 
@@ -787,26 +787,38 @@ fn run_mq_flush(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>,
     };
     let has_lsn_fn = priv_get_fn(scope, global, b"diting#g:etHasListeners");
     let change_s = v8_str(scope, "change");
-    let keep = (reg.length() > MAX_MQL_REGISTRY).then(|| v8::Array::new(scope, 0));
-    let mut keep_i = 0u32;
+    let drop_unsub = reg.length() > MAX_MQL_REGISTRY;
+    let mut kept_mqls: Vec<Local<v8::Object>> = Vec::with_capacity(reg.length() as usize);
+    let mut pruned_any = false;
     let mut snapshot = Vec::with_capacity(reg.length() as usize);
     for i in 0..reg.length() {
         let Some(mq) = st_obj(scope, reg, i) else {
+            pruned_any = true;
             continue;
         };
-        if let Some(k) = keep {
+        if let Some(ow) = priv_get_obj(scope, mq, b"diting#mql:ownerWin")
+            && !crate::webidl::iframe::iframe_proxy::is_iframe_win_live(scope, ow)
+        {
+            pruned_any = true;
+            continue;
+        }
+        if drop_unsub {
             let sub = priv_get(scope, mq, PRIV_MQL_REC)
                 .and_then(as_arr)
                 .is_some_and(|r| mql_has_subscribers(scope, mq, r, has_lsn_fn, change_s));
             if !sub {
+                pruned_any = true;
                 continue;
             }
-            k.set_index(scope, keep_i, mq.into());
-            keep_i += 1;
         }
+        kept_mqls.push(mq);
         snapshot.push(mq);
     }
-    if let Some(k) = keep {
+    if pruned_any {
+        let k = v8::Array::new(scope, kept_mqls.len() as i32);
+        for (idx, mq) in kept_mqls.into_iter().enumerate() {
+            k.set_index(scope, idx as u32, mq.into());
+        }
         st.set_index(scope, 1, k.into());
     }
 
@@ -1176,6 +1188,7 @@ pub fn install_media_queries(scope: &mut v8::PinScope<'_, '_>, global: Local<'_,
         state.set_index(scope, i as u32, v);
     }
     let slot = alloc_patch_slot(scope, global, state.into());
+    priv_set(scope, global, b"diting#g:mq_state", state.into());
     let slot_v: Local<v8::Value> = v8::Integer::new(scope, slot).into();
     let f_recomp = make_native_fn(scope, cb_mq_recompute, "", 0, None).unwrap();
     priv_set(scope, global, b"diting#g:mqRecompute", f_recomp.into());

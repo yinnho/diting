@@ -12,9 +12,7 @@ use super::iframe_runner::cb_run_srcdoc_cb;
 use crate::webidl::dom::dom_shims_core::install_hidden_val;
 use crate::webidl::dom::dom_wrap_sel::mk_fn;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
-use crate::webidl::finalize::finalize_window::{
-    alloc_patch_slot as alloc_patch_val, make_native_fn, read_patch_slot as read_patch_val,
-};
+use crate::webidl::finalize::finalize_window::make_native_fn;
 use crate::webidl::window::tail_dom_canvas::alloc_patch_slot;
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -986,7 +984,7 @@ fn eval_iframe_mq(
 }
 
 webidl_cb!(fn cb_iframe_mql_matches_get(scope, global, args, mut rv) {
-    let Some(cfg) = read_patch_val(scope, args.data()).and_then(as_arr) else {
+    let Some(cfg) = as_arr(args.data()) else {
         rv.set_bool(false);
         return;
     };
@@ -1016,13 +1014,12 @@ pub(crate) fn iframe_match_media<'s>(
     let cfg = v8::Array::new(scope, 2);
     cfg.set_index(scope, 0, win.into());
     cfg.set_index(scope, 1, query_arg);
-    let slot = alloc_patch_val(scope, global, cfg.into());
     if let Some(getter) = make_native_fn(
         scope,
         cb_iframe_mql_matches_get,
         "get matches",
         0,
-        Some(slot),
+        Some(cfg.into()),
     ) {
         let mk = v8_str(scope, "matches");
         let mut desc =

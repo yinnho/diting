@@ -234,6 +234,14 @@ impl DomCore {
         mo::mo_disconnect(self, moid)
     }
 
+    pub fn mo_prune_subtree_and_ids(
+        &self,
+        dead_nids: &HashSet<u32>,
+        dead_moids: &HashSet<u32>,
+    ) -> (Vec<u32>, i32) {
+        mo::mo_prune_subtree_and_ids(self, dead_nids, dead_moids)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn mo_notify(
         &self,

@@ -900,6 +900,7 @@ pub fn install_custom_elements(scope: &mut v8::PinScope<'_, '_>, global: Local<v
         st.set_index(scope, ST_REG_OBJECTS, m.into());
     }
     st.set_index(scope, ST_BINDS_EVER, false_v.into());
+    priv_set(scope, global, b"diting#g:ceState", st.into());
     let slot = alloc_slot(scope, global, st.into());
 
     // 1. CustomElementRegistry class + singleton

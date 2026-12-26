@@ -860,6 +860,11 @@ pub(crate) fn store_patch_slot(
 }
 
 #[inline]
+pub(crate) fn cached_patch_slots_len(scope: &v8::PinScope<'_, '_>) -> usize {
+    with_wrappers_ref(scope, |tbl| tbl.borrow().patch_slots.len()).unwrap_or(0)
+}
+
+#[inline]
 pub(crate) fn cached_main_doc_fast<'s>(
     scope: &mut v8::PinScope<'s, '_>,
 ) -> Option<Local<'s, v8::Object>> {
@@ -1396,6 +1401,7 @@ pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealm
     }
     let mut deferred_mo: Vec<i32> = Vec::new();
     let mut checked_roots: HashSet<i32> = HashSet::new();
+    let mut freed_any = false;
     for nid in pending {
         if nid < 0 {
             continue;
@@ -1429,7 +1435,9 @@ pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealm
                 .borrow_mut()
                 .has_live_in_subtree(dom, root, mo_pinned.as_ref());
         if !any_live {
-            let _ = dom.free_subtree(root);
+            if dom.free_subtree(root) {
+                freed_any = true;
+            }
         } else if mo_pinned.is_some()
             && !state
                 .dom_wrappers
@@ -1437,6 +1445,12 @@ pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealm
                 .has_live_in_subtree(dom, root, None)
         {
             deferred_mo.push(root);
+        }
+    }
+    if freed_any {
+        let host = state.layout_host.borrow().clone();
+        if let Some(host) = host {
+            host.purge_dead_canvas_nodes(None);
         }
     }
     if !deferred_mo.is_empty() {

@@ -400,6 +400,7 @@ pub fn ext_sheet_put_raw(
             || key.starts_with("\u{0}adopted_iframe:")
             || key.starts_with("\u{0}iframe_base:")
             || key.starts_with("\u{0}style:")
+            || key.starts_with("\u{0}style_imp:")
             || key.starts_with("\u{0}link:")
             || key.starts_with("\u{0}link_en:"))
     {
