@@ -67,7 +67,9 @@ __pycache__/
 /*
 !.gitattributes
 !/ARCHITECTURE.md
+!/BENCHMARKS.md
 !/CODE_OF_CONDUCT.md
+!/CONFORMANCE.md
 !/CONTRIBUTING.md
 !/Dockerfile
 !/.dockerignore
@@ -85,6 +87,7 @@ __pycache__/
 !/crates/
 !/dsh-diting/
 !/examples/
+!/npm/
 !/scripts/
 !/templates/
 !/tests/

@@ -1,0 +1,38 @@
+{
+  "name": "@yinnho/diting",
+  "version": "0.19.0",
+  "description": "One-binary Rust + V8 browser & information engine for AI agents (zero Chromium). Run HTML/Markdown/screenshots/PDF/search/MCP via npx.",
+  "license": "Apache-2.0",
+  "homepage": "https://diting.aginx.net",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yinnho/diting.git",
+    "directory": "npm/diting"
+  },
+  "bugs": {
+    "url": "https://github.com/yinnho/diting/issues"
+  },
+  "bin": {
+    "diting": "bin/diting.js"
+  },
+  "files": [
+    "bin/diting.js",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "browser",
+    "headless-browser",
+    "mcp",
+    "ai-agent",
+    "playwright",
+    "cdp",
+    "firecrawl",
+    "markdown",
+    "scraping",
+    "v8",
+    "rust"
+  ]
+}

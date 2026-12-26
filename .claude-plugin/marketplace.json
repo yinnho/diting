@@ -1,0 +1,21 @@
+{
+  "name": "diting",
+  "owner": {
+    "name": "yinnho",
+    "url": "https://github.com/yinnho"
+  },
+  "metadata": {
+    "description": "Official Diting plugin marketplace for Claude Code — single-binary Rust + V8 browser & 16-tool MCP server (zero Chromium)."
+  },
+  "plugins": [
+    {
+      "name": "diting",
+      "source": "./",
+      "description": "Apache-2.0 single-binary Rust + V8 web and information engine with 16 built-in MCP tools, Firecrawl v1/v2 API, Playwright CDP, WebDriver Classic, and native WebMCP.",
+      "version": "0.19.0",
+      "license": "Apache-2.0",
+      "homepage": "https://diting.aginx.net",
+      "repository": "https://github.com/yinnho/diting"
+    }
+  ]
+}

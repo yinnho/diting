@@ -21,14 +21,26 @@ English | [中文](README.zh-CN.md)
 
 ```bash
 brew install yinnho/tap/diting
-# or universal 5-platform installer:
+# or universal 5-platform installer (or zero-install via `npx -y @yinnho/diting ...`):
 curl -fsSL https://diting.aginx.net/install.sh -o install.sh && sh install.sh
+
+# Zero-server one-shot CLI (full V8 15.8 + Stealth + optional Metal/Vulkan GPU)
+diting markdown example.com                                         # → clean Agent Markdown
+diting html example.com                                             # → JS-rendered HTML
+diting extract example.com --spec '{"title":"h1","about":"p"}'      # → structured JSON via CSS spec
+diting screenshot example.com -o page.png --full-page               # → PNG screenshot
+diting pdf example.com -o page.pdf                                  # → paginated vector PDF
+diting search "rust browser engine" --limit 5                       # → 21-engine meta-search
+
+# Daemon, MCP & Generative UI
 diting setup claude-code                     # → 1-command MCP setup (also: cursor, opencode, codex, windsurf, vscode)
-DITING_BIND=127.0.0.1:8089 diting            # → HTTP, CDP, Firecrawl v1/v2, native WebMCP & /ui on :8089
+DITING_BIND=127.0.0.1:8089 diting serve      # → HTTP, CDP, WebDriver Classic, Firecrawl v1/v2 & native WebMCP on :8089
 diting mcp                                   # → built-in MCP JSON-RPC 2.0 stdio server (16 tools, zero Node.js)
 diting ui-check examples/agent-ui/2048.html  # → sandboxed Generative UI self-check gate (JSON verdict, 50ms watchdog)
 diting preview examples/agent-ui/snake.html  # → instant clickable/playable Agent-HTML preview in any browser
 ```
+
+**One-click MCP install:** [Install in Cursor](https://cursor.com/en/install-mcp?name=diting&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIkB5aW5uaG8vZGl0aW5nIiwibWNwIl19) · [Install in VS Code](https://insiders.vscode.dev/redirect/mcp/install?name=diting&config=%7B%22name%22%3A%22diting%22%2C%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22%40yinnho%2Fditing%22%2C%22mcp%22%5D%7D) · Claude Code: `/plugin install diting --marketplace yinnho/diting` · [Conformance scorecard](CONFORMANCE.md) · [Benchmarks](BENCHMARKS.md)
 
 [![Diting v0.19.0 — 103 Milliseconds: Rust 1.101.0 (Edition 2024) + V8 15.8 (Chrome 158) in one binary, zero Chromium, 7.1 MB cold RAM / 56.2 MB for 10 concurrent V8 tabs, 5.25x Tailwind 4K, 92.40% upstream WPT Tier-A (47 suites), and #1 on independent WebStone WebMainBench (67.53, 103 ms p50 = 14.2x faster than Chromium 156)](https://diting.aginx.net/videos/v0190-film-b-103ms.gif)](https://diting.aginx.net/videos/diting-v0190-film-b-103-milliseconds-en.mp4)
 

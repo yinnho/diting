@@ -25,14 +25,26 @@
 
 ```bash
 brew install yinnho/tap/diting
-# 或五平台通用安装脚本：
+# 或五平台通用安装脚本（也支持 `npx -y @yinnho/diting ...` 零安装直跑）：
 curl -fsSL https://diting.aginx.net/install.sh -o install.sh && sh install.sh
+
+# 免起服务命令行直出（内置 V8 15.8 + Stealth + 可选 Metal/Vulkan GPU）
+diting markdown example.com                                         # → 直出干净 Agent Markdown
+diting html example.com                                             # → JS 渲染后的完整 HTML
+diting extract example.com --spec '{"title":"h1","about":"p"}'      # → CSS 选择器结构化 JSON 抽取
+diting screenshot example.com -o page.png --full-page               # → PNG 网页截图
+diting pdf example.com -o page.pdf                                  # → 分页矢量 PDF 导出
+diting search "rust browser engine" --limit 5                       # → 21 引擎元搜索终端直出
+
+# 服务模式、MCP 与 Generative UI
 diting setup claude-code                     # → 一键接入 MCP（另支持 cursor / opencode / codex / windsurf / vscode）
-DITING_BIND=127.0.0.1:8089 diting            # → HTTP、CDP、Firecrawl v1/v2、原生 WebMCP 与 /ui 共用 :8089
+DITING_BIND=127.0.0.1:8089 diting serve      # → HTTP、CDP、WebDriver Classic、Firecrawl v1/v2 与原生 WebMCP 共用 :8089
 diting mcp                                   # → 内置 MCP JSON-RPC 2.0 stdio 服务（16 工具，零 Node.js）
 diting ui-check examples/agent-ui/2048.html  # → 沙箱化 Generative UI 自检门禁（JSON 回执，50ms Watchdog）
 diting preview examples/agent-ui/snake.html  # → 任意浏览器秒开 Agent 生成 HTML 交互预览（零 Chromium）
 ```
+
+**一键安装 MCP：** [Cursor 一键接入](https://cursor.com/en/install-mcp?name=diting&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsIkB5aW5uaG8vZGl0aW5nIiwibWNwIl19) · [VS Code 一键接入](https://insiders.vscode.dev/redirect/mcp/install?name=diting&config=%7B%22name%22%3A%22diting%22%2C%22type%22%3A%22stdio%22%2C%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22%40yinnho%2Fditing%22%2C%22mcp%22%5D%7D) · Claude Code：`/plugin install diting --marketplace yinnho/diting` · [标准兼容性总表 (CONFORMANCE)](CONFORMANCE.md) · [性能与 GPU 基准 (BENCHMARKS)](BENCHMARKS.md)
 
 [![Diting v0.19.0 — 103 毫秒发布片：Rust 1.101.0 (Edition 2024) + Chrome 158 同源 V8 15.8 单文件零 Chromium，冷启动 7.1 MB / 10 并发 V8 仅 56.2 MB、Tailwind 4K 5.25x、47 套件官方 WPT 92.40%、独立第三方 WebStone WebMainBench #1（67.53 分，103 ms 中位耗时较 Chromium 156 快 14.2 倍）](https://diting.aginx.net/videos/v0190-film-b-103ms.gif)](https://diting.aginx.net/videos/diting-v0190-film-b-103-milliseconds-en.mp4)
 

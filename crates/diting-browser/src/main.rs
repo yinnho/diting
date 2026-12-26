@@ -37,6 +37,7 @@ mod har;
 mod host_guard;
 mod html_md;
 mod mcp;
+mod oneshot_cli;
 mod page;
 mod panel;
 mod panic_guard;
@@ -77,8 +78,8 @@ mod tmpl;
 
 pub use routers::acquisition::{
     ClickRequest, ClickResponse, EvalRequest, EvalResponse, FetchRequest, FetchResponse,
-    JsExtractConfig, LayoutFacts, OutputFormat, RenderTier, ResourceFact, SearchRequest,
-    SearchResponse, SearchResultItem,
+    FetchViewport, JsExtractConfig, LayoutFacts, OutputFormat, RenderTier, ResourceFact,
+    SearchRequest, SearchResponse, SearchResultItem,
 };
 #[cfg(feature = "screenshot")]
 pub use routers::outputs::{
@@ -352,20 +353,35 @@ fn first_unknown_flag(args: &[String]) -> Option<String> {
 }
 
 const CLI_HELP: &str = "\
-diting — agent-owned browser & information engine (HTTP / CDP / MCP)
+diting — agent-owned browser & information engine (CLI / HTTP / CDP / WebDriver / MCP)
 
 USAGE:
-    diting [FLAGS]
+    diting [serve] [FLAGS]
+    diting <html|markdown|text|links|extract|eval|screenshot|pdf|search> <TARGET> [OPTIONS]
     diting mcp [FLAGS]
     diting setup <CLIENT> [FLAGS]
+    diting ui-check <FILE> [FLAGS]
     diting preview <FILE> [FLAGS]
     diting doctor
 
-SUBCOMMANDS:
+ONE-SHOT CLI COMMANDS (no server required):
+    html <URL>                render page (V8 JS) and print HTML
+    markdown, md <URL>        render page and print clean Agent Markdown
+    text <URL>                render page and print plain text
+    links <URL>               list deduplicated resolved page links (--json)
+    extract <URL> --spec JSON extract structured JSON via CSS selector spec
+    eval <URL> --script JS    evaluate JS on rendered page and print JSON
+    screenshot <URL>          capture PNG screenshot (-o file.png, --full-page)
+    pdf <URL>                 export paginated PDF (-o page.pdf, --landscape)
+    search <QUERY>            21-engine meta-search directly from terminal
+
+DAEMON & TOOL SUBCOMMANDS:
+    serve                     start HTTP / CDP / WebDriver / Firecrawl server (same as bare `diting`)
     mcp                       run built-in Model Context Protocol (MCP) JSON-RPC 2.0 stdio server
     setup                     configure Claude Code, Cursor, OpenCode, Windsurf, VS Code, or Codex
+    ui-check                  validate local Generative UI HTML/CSS/JS bundle (JSON verdict)
     preview                   launch interactive browser-streamed UI preview for a local HTML file
-    doctor                    diagnose this box (env knobs, net, fonts), then exit
+    doctor                    diagnose this box (GPU, env knobs, net, fonts), then exit
 
 FLAGS:
     --allow-private-network   permit fetches to private/loopback ranges
@@ -380,7 +396,7 @@ FLAGS:
 
 Bind address comes from DITING_BIND (default 127.0.0.1:8089; bind
 0.0.0.0:8089 explicitly for LAN/container access and set DITING_TOKEN).
-Run `diting doctor` for the full environment-knob report.";
+Run `diting <subcommand> --help` for per-command flags, or `diting doctor` for diagnostics.";
 
 fn main() -> anyhow::Result<()> {
     // Configure mimalloc, cap glibc C-malloc arenas (Linux/gnu `M_ARENA_MAX=2`),
@@ -399,15 +415,24 @@ async fn async_main(nofile_raised: Option<(u64, u64)>) -> anyhow::Result<()> {
     let is_mcp = args.get(1).map(String::as_str) == Some("mcp");
     let is_ui_check = args.get(1).map(String::as_str) == Some("ui-check");
     let is_preview = args.get(1).map(String::as_str) == Some("preview");
+    let is_oneshot = args
+        .get(1)
+        .is_some_and(|cmd| oneshot_cli::is_subcommand(cmd));
 
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        tracing_subscriber::EnvFilter::new(
-            "diting=info,diting_page::page=warn,diting_net::wreq_client=warn,diting::console=error",
-        )
+        if is_oneshot {
+            tracing_subscriber::EnvFilter::new(
+                "diting=warn,diting_page::page=error,diting_net::wreq_client=error,diting::console=error",
+            )
+        } else {
+            tracing_subscriber::EnvFilter::new(
+                "diting=info,diting_page::page=warn,diting_net::wreq_client=warn,diting::console=error",
+            )
+        }
     });
-    if is_mcp || is_ui_check || is_preview {
-        // MCP stdio transport and `diting ui-check` own stdout exclusively for
-        // structured JSON output.
+    if is_mcp || is_ui_check || is_preview || is_oneshot {
+        // MCP stdio transport, `diting ui-check`, and one-shot CLI commands
+        // own stdout exclusively for clean structured/document output.
         tracing_subscriber::fmt()
             .with_writer(std::io::stderr)
             .with_ansi(false)
@@ -457,6 +482,17 @@ async fn async_main(nofile_raised: Option<(u64, u64)>) -> anyhow::Result<()> {
     )]
     if is_preview {
         std::process::exit(ui_compositor::run_preview_cli(&args[2..]).await);
+    }
+
+    // CLI face: zero-server one-shot commands (`html`, `markdown`, `text`,
+    // `links`, `extract`, `eval`, `screenshot`, `pdf`, `search`) handle their
+    // own `--help` and exit with their POSIX status code.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "one-shot CLI subcommand exits with its POSIX status code"
+    )]
+    if is_oneshot {
+        std::process::exit(oneshot_cli::run(&args[1], &args[2..]).await);
     }
 
     // Metadata flags exit before anything boots — before #98 these were
@@ -1407,6 +1443,14 @@ mod tests {
         assert_eq!(
             first_unknown_flag(&a(&["diting", "mcp", "--allow-private-network"])),
             None
+        );
+        assert_eq!(
+            first_unknown_flag(&a(&["diting", "serve", "--allow-private-network"])),
+            None
+        );
+        assert_eq!(
+            first_unknown_flag(&a(&["diting", "serve", "--port", "8089"])),
+            Some("--port".to_string())
         );
         assert_eq!(first_unknown_flag(&a(&["diting", "--ui-compositor"])), None);
         assert_eq!(
