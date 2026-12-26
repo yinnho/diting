@@ -2986,3 +2986,159 @@ async fn iframe_multi_iteration_memory_stays_bounded() {
         used_heap / (1024 * 1024)
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn iframes_unload_terminates_dedicated_workers() {
+    let mut rt = setup_runtime(r#"<html><body><div id="slot"></div></body></html>"#);
+    rt.set_url("https://iframe-worker.test/");
+
+    let inspect_workers = |rt: &mut crate::runtime::JsRuntime| -> (usize, usize) {
+        rt.runtime.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            let bridge_n =
+                diting_webidl::worker_bridge::with_realm_bridge(scope, |b| b.child_worker_count())
+                    .unwrap_or(usize::MAX);
+            let map_n = diting_webidl::global_priv_get(scope, g, b"diting#g:threadedWorkers")
+                .and_then(|v| v8::Local::<v8::Map>::try_from(v).ok())
+                .map_or(0, |m| m.size());
+            (bridge_n, map_n)
+        })
+    };
+
+    // 1. Spawn a top-level worker plus an iframe that spawns an interval worker.
+    let setup = rt
+        .call_function_on_remote(
+            r#"async () => {
+                window.__topW = new Worker(URL.createObjectURL(new Blob([
+                    "onmessage = (e) => postMessage('pong:' + e.data);"
+                ], { type: 'application/javascript' })));
+                const topPing1 = await new Promise((resolve) => {
+                    window.__topW.onmessage = (e) => resolve(e.data);
+                    window.__topW.postMessage('1');
+                });
+                window.__iframeTicks = 0;
+                const f1 = document.createElement('iframe');
+                f1.id = 'f1';
+                f1.srcdoc = '<!doctype html><body><script>'
+                    + 'const w = new Worker(URL.createObjectURL(new Blob(['
+                    + '  "postMessage(1); setInterval(() => postMessage(1), 15);"'
+                    + '], { type: "application/javascript" })));'
+                    + 'w.onmessage = () => { window.parent.__iframeTicks++; };'
+                    + 'window.parent.__f1Worker = w;'
+                    + '</script></body>';
+                document.getElementById('slot').appendChild(f1);
+                await new Promise((resolve) => {
+                    const check = () => {
+                        if (window.__iframeTicks > 0) resolve();
+                        else setTimeout(check, 10);
+                    };
+                    check();
+                });
+                return { topPing1, ticksBeforeRemove: window.__iframeTicks };
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let sv = setup.value.unwrap();
+    assert_eq!(sv["topPing1"], serde_json::json!("pong:1"));
+    assert!(sv["ticksBeforeRemove"].as_u64().unwrap_or(0) >= 1);
+    assert_eq!(
+        inspect_workers(&mut rt),
+        (2, 2),
+        "top worker + iframe worker must both be registered before remove"
+    );
+
+    // 2. Remove iframe 1: its dedicated worker must be terminated & removed from maps,
+    //    while the top-level worker keeps responding.
+    let after_remove = rt
+        .call_function_on_remote(
+            r#"async () => {
+                document.getElementById('f1').remove();
+                const ticksRightAfter = window.__iframeTicks;
+                await new Promise((r) => setTimeout(r, 80));
+                const ticksLater = window.__iframeTicks;
+                const topPing2 = await new Promise((resolve) => {
+                    window.__topW.onmessage = (e) => resolve(e.data);
+                    window.__topW.postMessage('2');
+                });
+                return {
+                    f1Terminated: Boolean(window.__f1Worker._terminated),
+                    noMoreTicks: ticksLater === ticksRightAfter,
+                    topPing2,
+                };
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        after_remove.value.unwrap(),
+        serde_json::json!({
+            "f1Terminated": true,
+            "noMoreTicks": true,
+            "topPing2": "pong:2",
+        })
+    );
+    assert_eq!(
+        inspect_workers(&mut rt),
+        (1, 1),
+        "iframe removal must reap iframe worker while preserving top-level worker"
+    );
+
+    // 3. Navigate iframe 2 after it spawns 2 dedicated workers: both must be terminated.
+    let after_nav = rt
+        .call_function_on_remote(
+            r#"async () => {
+                window.__f2Ready = 0;
+                const f2 = document.createElement('iframe');
+                f2.srcdoc = '<!doctype html><body><script>'
+                    + 'for (let i = 0; i < 2; i++) {'
+                    + '  const w = new Worker(URL.createObjectURL(new Blob(['
+                    + '    "postMessage(1); setInterval(() => postMessage(1), 20);"'
+                    + '  ], { type: "application/javascript" })));'
+                    + '  w.onmessage = () => { window.parent.__f2Ready++; };'
+                    + '}'
+                    + '</script></body>';
+                document.getElementById('slot').appendChild(f2);
+                await new Promise((resolve) => {
+                    const check = () => {
+                        if (window.__f2Ready >= 2) resolve();
+                        else setTimeout(check, 10);
+                    };
+                    check();
+                });
+                await new Promise((resolve) => {
+                    f2.onload = resolve;
+                    f2.srcdoc = '<!doctype html><body>navigated</body>';
+                });
+                const readyAfterNav = window.__f2Ready;
+                await new Promise((r) => setTimeout(r, 80));
+                const noLateF2Ticks = window.__f2Ready === readyAfterNav;
+                f2.remove();
+                window.__topW.terminate();
+                return { noLateF2Ticks };
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        after_nav.value.unwrap(),
+        serde_json::json!({ "noLateF2Ticks": true })
+    );
+    assert_eq!(
+        inspect_workers(&mut rt),
+        (0, 0),
+        "navigating iframe and terminating top worker must drain all workers to 0"
+    );
+}

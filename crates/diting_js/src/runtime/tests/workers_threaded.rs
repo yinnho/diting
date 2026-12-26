@@ -880,3 +880,81 @@ async fn track_a4_iframe_after_head_script_imagebitmap_and_postmessage_macrotask
         })
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn worker_self_closed_waves_reap_past_caps() {
+    // 12 waves x 26 self-closing workers = 312 workers without ever calling
+    // `worker.terminate()`, exceeding BOTH `MAX_LIVE_WORKERS_PER_PAGE` (128)
+    // and `MAX_CHILD_WORKERS_PER_REALM` (256).
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.set_url("https://bomb-workers.test/");
+    let out = rt
+        .evaluate_remote(
+            r#"(async () => {
+                const WAVES = 12;
+                const PER_WAVE = 26;
+                let received = 0;
+                let errors = 0;
+                const src = "onmessage = (e) => { postMessage('done:' + e.data); close(); };";
+                const url = URL.createObjectURL(new Blob([src], { type: 'application/javascript' }));
+                for (let wave = 0; wave < WAVES; wave++) {
+                    const promises = [];
+                    for (let i = 0; i < PER_WAVE; i++) {
+                        const idx = wave * PER_WAVE + i;
+                        promises.push(new Promise((resolve) => {
+                            const w = new Worker(url);
+                            w.onerror = () => {
+                                errors += 1;
+                                resolve(false);
+                            };
+                            w.onmessage = (ev) => {
+                                if (ev.data === 'done:' + idx) {
+                                    received += 1;
+                                    resolve(true);
+                                } else {
+                                    errors += 1;
+                                    resolve(false);
+                                }
+                            };
+                            w.postMessage(idx);
+                        }));
+                    }
+                    await Promise.all(promises);
+                }
+                URL.revokeObjectURL(url);
+                // Allow final wave worker threads to finish drop + disconnect.
+                await new Promise((r) => setTimeout(r, 150));
+                return { total: WAVES * PER_WAVE, received, errors };
+            })()"#,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.value.unwrap(),
+        serde_json::json!({
+            "total": 312,
+            "received": 312,
+            "errors": 0,
+        })
+    );
+    let (bridge_children, map_size) = rt.runtime.with_scope(|scope| {
+        let g = scope.get_current_context().global(scope);
+        let bridge_n =
+            diting_webidl::worker_bridge::with_realm_bridge(scope, |b| b.child_worker_count())
+                .unwrap_or(usize::MAX);
+        let map_n = diting_webidl::global_priv_get(scope, g, b"diting#g:threadedWorkers")
+            .and_then(|v| v8::Local::<v8::Map>::try_from(v).ok())
+            .map_or(0, |m| m.size());
+        (bridge_n, map_n)
+    });
+    assert_eq!(
+        bridge_children, 0,
+        "RealmBridgeState.child_workers must drain back to 0 after self-closed waves"
+    );
+    assert_eq!(
+        map_size, 0,
+        "diting#g:threadedWorkers map must drain back to 0 after self-closed waves"
+    );
+}

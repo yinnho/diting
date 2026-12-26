@@ -880,12 +880,37 @@ impl RealmBridgeState {
         g.iter().map(|(&id, ep)| (id, ep.clone())).collect()
     }
 
-    pub fn register_child_worker(&self, ctrl: Arc<ThreadedWorkerControl>) {
-        if let Ok(mut g) = self.child_workers.lock()
-            && (g.contains_key(&ctrl.wid) || g.len() < MAX_CHILD_WORKERS_PER_REALM)
-        {
+    pub fn register_child_worker(&self, ctrl: Arc<ThreadedWorkerControl>) -> bool {
+        self.register_child_worker_reaping(ctrl).0
+    }
+
+    pub fn register_child_worker_reaping(
+        &self,
+        ctrl: Arc<ThreadedWorkerControl>,
+    ) -> (bool, Vec<String>) {
+        let Ok(mut g) = self.child_workers.lock() else {
+            return (false, Vec::new());
+        };
+        let mut reaped = Vec::new();
+        g.retain(|wid, c| {
+            if c.is_closed_and_drained() {
+                reaped.push(wid.clone());
+                false
+            } else {
+                true
+            }
+        });
+        let ok = if g.contains_key(&ctrl.wid) || g.len() < MAX_CHILD_WORKERS_PER_REALM {
             g.insert(ctrl.wid.clone(), ctrl);
-        }
+            true
+        } else {
+            false
+        };
+        (ok, reaped)
+    }
+
+    pub fn child_worker_count(&self) -> usize {
+        self.child_workers.lock().map_or(0, |g| g.len())
     }
 
     pub fn get_child_worker(&self, wid: &str) -> Option<Arc<ThreadedWorkerControl>> {
@@ -1141,6 +1166,29 @@ impl ThreadedWorkerControl {
             && (self.worker_busy.load(Ordering::SeqCst)
                 || self.pending_cmds.load(Ordering::SeqCst) > 0
                 || self.pending_out_events.load(Ordering::SeqCst) > 0)
+    }
+
+    pub fn is_closed_and_drained(&self) -> bool {
+        if self.terminated.load(Ordering::SeqCst) {
+            return true;
+        }
+        if !self.closing.load(Ordering::SeqCst)
+            || self.worker_busy.load(Ordering::SeqCst)
+            || self.pending_out_events.load(Ordering::SeqCst) != 0
+        {
+            return false;
+        }
+        let Ok(rx) = self.evt_rx.lock() else {
+            return false;
+        };
+        let Ok(staging) = self.parent_staging.lock() else {
+            return false;
+        };
+        if !staging.is_empty() {
+            return false;
+        }
+        matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected))
+            && self.pending_out_events.load(Ordering::SeqCst) == 0
     }
 
     pub fn dec_pending_out_event(&self) {
@@ -1619,5 +1667,64 @@ mod tests {
         let huge_key = "k".repeat(MAX_BC_BUCKET_KEY_BYTES + 1);
         bus.subscribe_bucket(recv.realm_id, &huge_key);
         assert!(!bus.has_remote_subscribers(sender.realm_id, &huge_key));
+    }
+
+    #[test]
+    fn closed_and_drained_reaping_preserves_buffered_events_and_enforces_cap() {
+        let mut live_txs = Vec::new();
+        let mut make_ctrl =
+            |wid: &str, closing: bool, busy: bool, pending: usize, drop_tx: bool| {
+                let (cmd_tx, _cmd_rx) = mpsc::sync_channel(4);
+                let (evt_tx, evt_rx) = mpsc::sync_channel(4);
+                if drop_tx {
+                    drop(evt_tx);
+                } else {
+                    live_txs.push(evt_tx);
+                }
+                Arc::new(ThreadedWorkerControl {
+                    wid: wid.to_string(),
+                    terminated: Arc::new(AtomicBool::new(false)),
+                    closing: Arc::new(AtomicBool::new(closing)),
+                    worker_busy: Arc::new(AtomicBool::new(busy)),
+                    pending_cmds: Arc::new(AtomicUsize::new(0)),
+                    pending_out_events: Arc::new(AtomicUsize::new(pending)),
+                    inbound_bytes: Arc::new(AtomicUsize::new(0)),
+                    outbound_bytes: Arc::new(AtomicUsize::new(0)),
+                    cmd_tx,
+                    evt_rx: Mutex::new(evt_rx),
+                    parent_staging: Mutex::new(VecDeque::new()),
+                    worker_waker: Arc::new(|| {}),
+                    terminate_fn: Arc::new(|| {}),
+                })
+            };
+
+        // Still running / connected / busy / pending -> NOT closed_and_drained.
+        assert!(!make_ctrl("open", false, false, 0, true).is_closed_and_drained());
+        assert!(!make_ctrl("busy", true, true, 0, true).is_closed_and_drained());
+        assert!(!make_ctrl("pending", true, false, 1, true).is_closed_and_drained());
+        assert!(!make_ctrl("connected", true, false, 0, false).is_closed_and_drained());
+        // Closed + idle + pending == 0 + staging empty + disconnected -> closed_and_drained.
+        assert!(make_ctrl("dead", true, false, 0, true).is_closed_and_drained());
+
+        // RealmBridgeState reaps dead workers before enforcing MAX_CHILD_WORKERS_PER_REALM
+        // and returns false once genuinely full of live workers.
+        let bridge = RealmBridgeState::new(SharedOriginContext::new());
+        for i in 0..MAX_CHILD_WORKERS_PER_REALM {
+            let c = make_ctrl(&format!("dead-{i}"), true, false, 0, true);
+            assert!(bridge.register_child_worker(c));
+        }
+        // Adding a live worker reaps all 256 dead entries and succeeds.
+        assert!(bridge.register_child_worker(make_ctrl("live-0", false, false, 0, false)));
+        assert_eq!(bridge.child_worker_count(), 1);
+        for i in 1..MAX_CHILD_WORKERS_PER_REALM {
+            assert!(bridge.register_child_worker(make_ctrl(
+                &format!("live-{i}"),
+                false,
+                false,
+                0,
+                false
+            )));
+        }
+        assert!(!bridge.register_child_worker(make_ctrl("overflow", false, false, 0, false)));
     }
 }

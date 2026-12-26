@@ -23,8 +23,8 @@ use crate::webidl::anim::anim_lifecycle::{
 use crate::webidl::anim::anim_state::eff_slot_of;
 use crate::webidl::core::v8_util::{
     as_arr, as_map, as_obj, as_set, idx_arr, idx_bool, idx_f64, idx_map, idx_obj, idx_set,
-    priv_delete, priv_get, priv_get_arr, priv_get_obj, priv_get_val_obj, priv_has, priv_set,
-    prop_arr, prop_fn, prop_map, prop_obj, prop_set, set_prop_bool, set_prop_i32,
+    priv_delete, priv_get, priv_get_arr, priv_get_map, priv_get_obj, priv_get_val_obj, priv_has,
+    priv_set, prop_arr, prop_fn, prop_map, prop_obj, prop_set, set_prop_bool, set_prop_i32,
 };
 use crate::webidl::core::value_families::call_method;
 use crate::webidl::dom::custom_elements_core::ST_REG_OBJECTS;
@@ -1074,6 +1074,51 @@ fn cleanup_iframe_timers_and_raf(
     }
 }
 
+fn cleanup_iframe_threaded_workers(
+    scope: &mut v8::PinScope<'_, '_>,
+    top_global: Local<'_, v8::Object>,
+    win_opt: Option<Local<'_, v8::Object>>,
+    child_ctx_opt: Option<Local<'_, v8::Context>>,
+) {
+    if win_opt.is_none() && child_ctx_opt.is_none() {
+        return;
+    }
+    let Some(map) = priv_get_map(scope, top_global, b"diting#g:threadedWorkers") else {
+        return;
+    };
+    if map.size() == 0 {
+        return;
+    }
+    let flat = map.as_array(scope);
+    let mut to_terminate: Vec<Local<v8::Object>> = Vec::new();
+    let mut i = 0u32;
+    while i + 1 < flat.length() {
+        let worker_v = flat.get_index(scope, i + 1);
+        i += 2;
+        let Some(worker) = worker_v.and_then(as_obj) else {
+            continue;
+        };
+        let owner_matches = win_opt.is_some_and(|w| {
+            priv_get_obj(
+                scope,
+                worker,
+                crate::webidl::worker::worker_threaded::PRIV_WORKER_OWNER_WIN,
+            )
+            .is_some_and(|ow| ow.strict_equals(w.into()))
+        });
+        let realm_matches =
+            is_val_from_iframe(scope, top_global, worker.into(), win_opt, child_ctx_opt);
+        if owner_matches || realm_matches {
+            to_terminate.push(worker);
+        }
+    }
+    for worker in to_terminate {
+        let _ = crate::webidl::worker::worker_threaded::try_threaded_worker_terminate(
+            scope, top_global, worker,
+        );
+    }
+}
+
 fn ext_sheet_key_node_id(key: &str) -> Option<u32> {
     if !key.starts_with('\0') {
         return None;
@@ -1216,6 +1261,7 @@ fn cleanup_iframe_runtime_in_top_ctx(
     cleanup_nested_frame_regs(scope, top_global, win_opt);
     let dead_rids = cleanup_iframe_custom_elements(scope, top_global, win_opt, child_ctx_opt);
     cleanup_iframe_timers_and_raf(scope, top_global, win_opt, child_ctx_opt);
+    cleanup_iframe_threaded_workers(scope, top_global, win_opt, child_ctx_opt);
 
     if !already_purged_dom || !dead_rids.is_empty() {
         purge_iframe_dom_side_tables(scope, &subtree.all_nids, &dead_rids);

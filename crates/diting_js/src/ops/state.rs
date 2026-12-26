@@ -622,6 +622,7 @@ pub struct JsState {
     #[cfg(feature = "screenshot")]
     pub(crate) sticky_shift_cache: std::cell::RefCell<StickyShiftCache>,
     pub(crate) fetch_streams: RefCell<HashMap<u64, Arc<LiveFetchStream>>>,
+    pub(crate) evicted_fetch_streams: RefCell<std::collections::VecDeque<u64>>,
     pub(crate) next_fetch_stream_id: std::cell::Cell<u64>,
     pub scrollbars_hidden: std::cell::Cell<bool>,
 }
@@ -1099,6 +1100,7 @@ impl JsState {
             ws_registry: Default::default(),
             sse_registry: Default::default(),
             fetch_streams: RefCell::new(HashMap::new()),
+            evicted_fetch_streams: RefCell::new(std::collections::VecDeque::new()),
             next_fetch_stream_id: std::cell::Cell::new(1),
             scrollbars_hidden: std::cell::Cell::new(false),
             layout_policy: crate::LayoutPolicy::OnDemand,

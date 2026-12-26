@@ -373,7 +373,8 @@ pub(crate) fn spawn_live_fetch_stream(
     }
 }
 
-const MAX_LIVE_FETCH_STREAMS: usize = 64;
+const MAX_LIVE_FETCH_STREAMS: usize = 1024;
+const MAX_EVICTED_FETCH_STREAMS: usize = 512;
 
 pub(crate) fn register_live_stream(
     state: &Rc<RefCell<OpState>>,
@@ -386,17 +387,29 @@ pub(crate) fn register_live_stream(
         let gs = shared.borrow();
         let mut streams = gs.fetch_streams.borrow_mut();
         let mut evicted = Vec::new();
+        let mut evicted_ids = Vec::new();
         while streams.len() >= MAX_LIVE_FETCH_STREAMS {
             let Some(&oldest_id) = streams.keys().min() else {
                 break;
             };
             if let Some(old) = streams.remove(&oldest_id) {
                 evicted.push(old);
+                evicted_ids.push(oldest_id);
             }
         }
         let id = gs.next_fetch_stream_id.get();
         gs.next_fetch_stream_id.set(id.wrapping_add(1).max(1));
         streams.insert(id, Arc::new(stream));
+        drop(streams);
+        if !evicted_ids.is_empty() {
+            let mut ev_q = gs.evicted_fetch_streams.borrow_mut();
+            for oid in evicted_ids {
+                while ev_q.len() >= MAX_EVICTED_FETCH_STREAMS {
+                    ev_q.pop_front();
+                }
+                ev_q.push_back(oid);
+            }
+        }
         (id, evicted)
     };
     for old in evicted {
@@ -428,7 +441,14 @@ pub(crate) async fn handle_stream_op(
             let shared = op_state.borrow::<SharedState>();
             let gs = shared.borrow();
 
-            gs.fetch_streams.borrow_mut().remove(&sid)
+            let removed = gs.fetch_streams.borrow_mut().remove(&sid);
+            if removed.is_none() {
+                let mut ev_q = gs.evicted_fetch_streams.borrow_mut();
+                if let Some(pos) = ev_q.iter().position(|&id| id == sid) {
+                    ev_q.remove(pos);
+                }
+            }
+            removed
         };
         if let Some(stream) = stream_opt {
             let _ = stream.aborted.send(true);
@@ -497,14 +517,32 @@ pub(crate) async fn handle_stream_op(
     }
 
     // __DITING_STREAM_READ
-    let stream_opt = {
+    let (stream_opt, was_evicted) = {
         let op_state = state.borrow();
         let shared = op_state.borrow::<SharedState>();
         let gs = shared.borrow();
 
-        gs.fetch_streams.borrow().get(&sid).cloned()
+        let found = gs.fetch_streams.borrow().get(&sid).cloned();
+        let evicted = if found.is_none() {
+            let mut ev_q = gs.evicted_fetch_streams.borrow_mut();
+            if let Some(pos) = ev_q.iter().position(|&id| id == sid) {
+                ev_q.remove(pos);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        (found, evicted)
     };
     let Some(stream) = stream_opt else {
+        if was_evicted {
+            return Ok(FetchStreamReply {
+                error: Some("fetch stream evicted: too many concurrent live fetch streams".into()),
+                ..FetchStreamReply::default()
+            });
+        }
         return Ok(done_reply());
     };
 
@@ -701,4 +739,48 @@ fn remove_stream(state: &Rc<RefCell<OpState>>, sid: u64) {
     let shared = op_state.borrow::<SharedState>();
     let gs = shared.borrow();
     gs.fetch_streams.borrow_mut().remove(&sid);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_stream_evicted_sid_returns_error_not_done() {
+        let op_state = Rc::new(RefCell::new(OpState::new()));
+        let shared: SharedState = Rc::new(RefCell::new(super::super::state::JsState::new()));
+        shared
+            .borrow()
+            .evicted_fetch_streams
+            .borrow_mut()
+            .push_back(42);
+        op_state.borrow_mut().put(shared);
+
+        // Evicted stream ID must surface an explicit error rather than silent 0-byte done.
+        let evicted_reply = handle_stream_op(&op_state, "42", "__DITING_STREAM_READ")
+            .await
+            .unwrap();
+        assert!(
+            evicted_reply
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("evicted")),
+            "expected evicted error reply, got {evicted_reply:?}"
+        );
+        assert_eq!(evicted_reply.done, None);
+
+        // Normally completed / unknown stream ID still returns clean done without error.
+        let normal_reply = handle_stream_op(&op_state, "999", "__DITING_STREAM_READ")
+            .await
+            .unwrap();
+        assert_eq!(normal_reply.done, Some(true));
+        assert_eq!(normal_reply.error, None);
+
+        // Reading the evicted ID a second time after consumption does not re-error.
+        let second_reply = handle_stream_op(&op_state, "42", "__DITING_STREAM_READ")
+            .await
+            .unwrap();
+        assert_eq!(second_reply.done, Some(true));
+        assert_eq!(second_reply.error, None);
+    }
 }

@@ -6,8 +6,8 @@
 //! and `poll_realm_worker_bridges(scope)`.
 
 use crate::webidl::core::v8_util::{
-    as_arr, as_obj, idx_obj, priv_get_map, priv_set, prop_arr, prop_bool, prop_f64, prop_fn,
-    prop_obj, prop_str, prop_u32, set_prop_bool, set_prop_str, webidl_cb,
+    as_arr, as_obj, idx_obj, priv_delete, priv_get_map, priv_set, prop_arr, prop_bool, prop_f64,
+    prop_fn, prop_obj, prop_str, prop_u32, set_prop_bool, set_prop_str, webidl_cb,
 };
 use std::sync::atomic::Ordering;
 use v8::Local;
@@ -32,6 +32,8 @@ pub use super::worker_isolate::{
 };
 
 pub(crate) use crate::webidl::core::v8_util::priv_key;
+
+pub(crate) const PRIV_WORKER_OWNER_WIN: &[u8] = b"diting#workerOwnerWin";
 
 fn threaded_wid_of(
     scope: &mut v8::PinScope<'_, '_>,
@@ -409,12 +411,32 @@ pub(crate) fn try_construct_threaded_worker(
     let pk = priv_key(scope, "diting:threaded_wid");
     let wv = v8_str(scope, wid);
     let _ = worker.set_private(scope, pk, wv.into());
+    if let Some(owner_win) =
+        crate::webidl::iframe::iframe_win_native::current_realm_win(scope, global)
+            .or_else(|| crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global))
+            .or_else(|| crate::webidl::iframe::iframe_context::win_for_child_global(scope, global))
+            .map(|w| crate::webidl::iframe::iframe_context::unwrap_iframe_win(scope, w))
+            .filter(|w| !w.strict_equals(global.into()))
+    {
+        priv_set(scope, worker, PRIV_WORKER_OWNER_WIN, owner_win.into());
+    }
 
     match host.spawn_worker(spec) {
         Ok(ctrl) => {
-            let _ = with_realm_bridge(scope, |b| b.register_child_worker(ctrl));
+            let (registered, reaped) =
+                with_realm_bridge(scope, |b| b.register_child_worker_reaping(ctrl.clone()))
+                    .unwrap_or((false, Vec::new()));
             let map = ensure_threaded_workers_map(scope, global);
-            let _ = map.set(scope, wv.into(), worker.into());
+            for old_wid in reaped {
+                let old_v = v8_str(scope, &old_wid);
+                let _ = map.delete(scope, old_v.into());
+            }
+            if registered {
+                let _ = map.set(scope, wv.into(), worker.into());
+            } else {
+                ctrl.terminate_now();
+                schedule_async_bootstrap_error(scope, global, worker);
+            }
         }
         Err(_) => {
             schedule_async_bootstrap_error(scope, global, worker);
@@ -458,6 +480,7 @@ pub(crate) fn try_threaded_worker_terminate(
     let tv = v8::Boolean::new(scope, true);
     set_prop(scope, worker, "_terminated", tv.into());
     set_prop(scope, worker, "_closing", tv.into());
+    priv_delete(scope, worker, PRIV_WORKER_OWNER_WIN);
     if let Some(ctrl) = with_realm_bridge(scope, |b| b.take_child_worker(&wid)).flatten() {
         ctrl.terminate_now();
     }
@@ -507,24 +530,25 @@ webidl_cb!(fn cb_deliver_threaded_worker_event(scope, args) -> Option<()> {
     let global = scope.get_current_context().global(scope);
     match ev {
         WorkerOutboundEvent::Message(payload) => {
-            let (data, ports_arr) = deserialize_wire_value(scope, global, payload)?;
-            if prop_bool(scope, worker, "_terminated") || ctrl.terminated.load(Ordering::SeqCst) {
-                return None;
-            }
-            let me_ctor = prop_fn(scope, global, "MessageEvent")?;
-            let init = v8::Object::new(scope);
-            if data.is_undefined() {
-                set_prop_bool(scope, init, "__rawUndefinedData", true);
-            }
-            set_prop(scope, init, "data", data);
-            set_prop(scope, init, "ports", ports_arr.into());
-            let ty = v8_str(scope, "message");
-            if let Some(msg_ev) = me_ctor.new_instance(scope, &[ty.into(), init.into()]) {
-                if let Some(st) = crate::native::event::state_of(scope, msg_ev) {
-                    let tv = v8::Boolean::new(scope, true);
-                    st.set_index(scope, crate::native::event::S_TRUSTED, tv.into());
+            if let Some((data, ports_arr)) = deserialize_wire_value(scope, global, payload)
+                && !prop_bool(scope, worker, "_terminated")
+                && !ctrl.terminated.load(Ordering::SeqCst)
+                && let Some(me_ctor) = prop_fn(scope, global, "MessageEvent")
+            {
+                let init = v8::Object::new(scope);
+                if data.is_undefined() {
+                    set_prop_bool(scope, init, "__rawUndefinedData", true);
                 }
-                let _ = call_method(scope, worker, "dispatchEvent", &[msg_ev.into()]);
+                set_prop(scope, init, "data", data);
+                set_prop(scope, init, "ports", ports_arr.into());
+                let ty = v8_str(scope, "message");
+                if let Some(msg_ev) = me_ctor.new_instance(scope, &[ty.into(), init.into()]) {
+                    if let Some(st) = crate::native::event::state_of(scope, msg_ev) {
+                        let tv = v8::Boolean::new(scope, true);
+                        st.set_index(scope, crate::native::event::S_TRUSTED, tv.into());
+                    }
+                    let _ = call_method(scope, worker, "dispatchEvent", &[msg_ev.into()]);
+                }
             }
         }
         WorkerOutboundEvent::RuntimeError {
@@ -548,6 +572,15 @@ webidl_cb!(fn cb_deliver_threaded_worker_event(scope, args) -> Option<()> {
         }
         WorkerOutboundEvent::TopScriptTiming(t) => {
             record_worker_top_script_timing(scope, global, &t);
+        }
+    }
+    if ctrl.is_closed_and_drained() {
+        let _ = with_realm_bridge(scope, |b| b.take_child_worker(&wid));
+        if !scope.is_execution_terminating() {
+            priv_delete(scope, worker, PRIV_WORKER_OWNER_WIN);
+            if let Some(map) = priv_get_map(scope, global, b"diting#g:threadedWorkers") {
+                let _ = map.delete(scope, wid_v);
+            }
         }
     }
 });
@@ -625,23 +658,47 @@ pub fn poll_realm_worker_bridges(scope: &mut v8::PinScope<'_, '_>) -> usize {
     };
     for (wid, ctrl) in children {
         if ctrl.terminated.load(Ordering::SeqCst) {
+            let _ = with_realm_bridge(scope, |b| b.take_child_worker(&wid));
+            let wid_v = v8_str(scope, &wid);
+            let _ = map.delete(scope, wid_v.into());
             continue;
         }
         let mut moved = 0usize;
+        let mut disconnected = false;
+        let mut staging_empty = false;
         if let Ok(rx) = ctrl.evt_rx.lock()
             && let Ok(mut staging) = ctrl.parent_staging.lock()
         {
-            while let Ok(ev) = rx.try_recv() {
-                if staging.len() < crate::worker_bridge::MAX_PARENT_STAGING {
-                    staging.push_back(ev);
-                    moved += 1;
-                } else {
-                    crate::worker_bridge::release_bytes(&ctrl.outbound_bytes, ev.approx_bytes());
-                    ctrl.dec_pending_out_event();
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => {
+                        if staging.len() < crate::worker_bridge::MAX_PARENT_STAGING {
+                            staging.push_back(ev);
+                            moved += 1;
+                        } else {
+                            crate::worker_bridge::release_bytes(
+                                &ctrl.outbound_bytes,
+                                ev.approx_bytes(),
+                            );
+                            ctrl.dec_pending_out_event();
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
                 }
             }
+            staging_empty = staging.is_empty();
         }
         if moved == 0 {
+            if disconnected && staging_empty && ctrl.pending_out_events.load(Ordering::SeqCst) == 0
+            {
+                let _ = with_realm_bridge(scope, |b| b.take_child_worker(&wid));
+                let wid_v = v8_str(scope, &wid);
+                let _ = map.delete(scope, wid_v.into());
+            }
             continue;
         }
         let wid_v = v8_str(scope, &wid);
@@ -659,6 +716,10 @@ pub fn poll_realm_worker_bridges(scope: &mut v8::PinScope<'_, '_>) -> usize {
                     );
                     ctrl.dec_pending_out_event();
                 }
+            }
+            if disconnected && ctrl.pending_out_events.load(Ordering::SeqCst) == 0 {
+                let _ = with_realm_bridge(scope, |b| b.take_child_worker(&wid));
+                let _ = map.delete(scope, wid_v.into());
             }
             continue;
         };

@@ -2686,3 +2686,112 @@ async fn fetch_settlement_does_not_starve_behind_deep_macrotask_queue() {
         "XHR response must settle before all 25 queued macrotasks drain (got {done_at_load}/25)"
     );
 }
+
+#[allow(clippy::await_holding_lock)]
+#[tokio::test(flavor = "current_thread")]
+async fn fetch_stream_high_concurrency_no_truncation() {
+    let _env_guard = crate::PRIVATE_NET_ENV_LOCK.lock().unwrap();
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::set_var("DITING_ALLOW_PRIVATE_NETWORK", "1") };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for _ in 0..100 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/item/0");
+                let idx = path.rsplit('/').next().unwrap_or("0");
+                let c1 = format!("chunkA-{idx}-");
+                let c2 = format!("chunkB-{idx}-{}", "x".repeat(128));
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                    c1.len(),
+                    c1,
+                    c2.len(),
+                    c2
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.set_url(&format!("http://127.0.0.1:{port}/index.html"));
+    // Step 1: open 100 streaming fetches (in 4 waves of 25 so loopback FDs stay
+    // well below macOS's default `ulimit -n = 256`) WITHOUT reading any bodies yet,
+    // so all 100 LiveFetchStreams are concurrently resident in `gs.fetch_streams`.
+    let open_out = rt
+        .call_function_on_remote(
+            r#"async () => {
+                window.__resps = [];
+                for (let wave = 0; wave < 4; wave++) {
+                    const batch = await Promise.all(
+                        Array.from({ length: 25 }, (_, j) => fetch('/item/' + (wave * 25 + j)))
+                    );
+                    window.__resps.push(...batch);
+                }
+                return window.__resps.length;
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(open_out.value, Some(serde_json::json!(100)));
+    assert_eq!(
+        rt.state.borrow().fetch_streams.borrow().len(),
+        100,
+        "all 100 unread streaming fetch responses must stay live without eviction"
+    );
+
+    // Step 2: drain all 100 bodies concurrently via `Promise.all(...map(r => r.text()))`.
+    let out = rt
+        .call_function_on_remote(
+            r#"async () => {
+                const texts = await Promise.all(window.__resps.map((r) => r.text()));
+                let bad = [];
+                for (let i = 0; i < 100; i++) {
+                    const expected = 'chunkA-' + i + '-chunkB-' + i + '-' + 'x'.repeat(128);
+                    if (texts[i] !== expected) {
+                        bad.push({ i, gotLen: texts[i].length, got: texts[i].slice(0, 32) });
+                    }
+                }
+                return { count: texts.length, badCount: bad.length, firstBad: bad[0] || null };
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    server.abort();
+    // SAFETY: serialized test-only process env mutation.
+    unsafe { std::env::remove_var("DITING_ALLOW_PRIVATE_NETWORK") };
+
+    let v = out.value.unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({ "count": 100, "badCount": 0, "firstBad": null }),
+        "all 100 concurrent streaming fetches must deliver full non-empty payloads: {v}"
+    );
+    assert_eq!(
+        rt.state.borrow().fetch_streams.borrow().len(),
+        0,
+        "all 100 live fetch streams must clean up after draining"
+    );
+}

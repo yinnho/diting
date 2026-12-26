@@ -18,7 +18,10 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::task::Poll;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+mod reap;
+use self::reap::finish_worker_exit;
 
 use diting_net::{CallbackRegistry, CookieJar, HttpClient};
 use diting_runtime::vm::{LoopError, Vm};
@@ -308,21 +311,7 @@ impl JsWorkerSupervisor {
         let Ok(mut g) = self.workers.lock() else {
             return false;
         };
-        let finished: Vec<String> = g
-            .iter()
-            .filter(|(_, e)| {
-                e.ctrl.terminated.load(Ordering::SeqCst)
-                    && e.join.as_ref().is_some_and(|j| j.is_finished())
-            })
-            .map(|(k, _)| k.clone())
-            .collect();
-        for wid in finished {
-            if let Some(mut entry) = g.remove(&wid)
-                && let Some(j) = entry.join.take()
-            {
-                let _ = j.join();
-            }
-        }
+        Self::reap_finished_locked(&mut g, true);
         let has_csp_vs = self
             .creator_csp_violations
             .lock()
@@ -455,50 +444,6 @@ impl JsWorkerSupervisor {
         }
         Ok(rx)
     }
-
-    /// Bounded `#332` teardown: preemptively interrupt all live Dedicated Worker
-    /// Isolates, join finished OS threads up to a shared `budget` (`150 ms`),
-    /// and detach any straggler without blocking page teardown.
-    pub fn shutdown_all_bounded(&self, budget: Duration) {
-        self.shutting_down.store(true, Ordering::SeqCst);
-        let entries: Vec<(String, ManagedWorkerEntry)> = match self.workers.lock() {
-            Ok(mut g) => g.drain().collect(),
-            Err(_) => return,
-        };
-        if entries.is_empty() {
-            return;
-        }
-        for (_, entry) in &entries {
-            entry.ctrl.terminate_now();
-        }
-        let deadline = Instant::now() + budget;
-        let mut pending_joins: Vec<(String, std::thread::JoinHandle<()>)> = entries
-            .into_iter()
-            .filter_map(|(wid, mut e)| e.join.take().map(|j| (wid, j)))
-            .collect();
-
-        while !pending_joins.is_empty() {
-            let mut still_running = Vec::new();
-            for (wid, handle) in pending_joins {
-                if handle.is_finished() {
-                    let _ = handle.join();
-                } else {
-                    still_running.push((wid, handle));
-                }
-            }
-            if still_running.is_empty() || Instant::now() >= deadline {
-                for (wid, _detached) in still_running {
-                    tracing::warn!(
-                        "#332: detaching dedicated worker thread {wid} after {:?} teardown budget",
-                        budget
-                    );
-                }
-                break;
-            }
-            pending_joins = still_running;
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    }
 }
 
 /// Thin `Arc`-backed handle implementing [`WorkerHost`] so nested Workers can
@@ -580,50 +525,58 @@ impl WorkerHost for JsWorkerSupervisorHandle {
         });
 
         let is_shared = spec.is_shared;
+        let join_budget = Duration::from_secs(5);
         let global_slot = if is_shared {
-            GlobalWorkerSlotGuard::try_acquire().ok_or_else(|| {
-                format!(
-                    "Maximum global live dedicated workers ({MAX_GLOBAL_LIVE_WORKERS}) exceeded"
-                )
-            })?
+            GlobalWorkerSlotGuard::try_acquire()
+                .or_else(|| {
+                    self.join_closing_workers(join_budget);
+                    GlobalWorkerSlotGuard::try_acquire()
+                })
+                .ok_or_else(|| {
+                    format!(
+                        "Maximum global live dedicated workers ({MAX_GLOBAL_LIVE_WORKERS}) exceeded"
+                    )
+                })?
         } else {
-            let mut g = self
-                .workers
-                .lock()
-                .map_err(|_| "Worker supervisor poisoned".to_string())?;
-            if self.shutting_down.load(Ordering::SeqCst) {
-                return Err("Runtime is shutting down".to_string());
-            }
-            let dead: Vec<String> = g
-                .iter()
-                .filter(|(_, e)| e.join.as_ref().is_some_and(|j| j.is_finished()))
-                .map(|(k, _)| k.clone())
-                .collect();
-            for k in dead {
-                if let Some(mut e) = g.remove(&k)
-                    && let Some(j) = e.join.take()
-                {
-                    let _ = j.join();
+            let mut joined_closing = false;
+            loop {
+                let mut g = self
+                    .workers
+                    .lock()
+                    .map_err(|_| "Worker supervisor poisoned".to_string())?;
+                if self.shutting_down.load(Ordering::SeqCst) {
+                    return Err("Runtime is shutting down".to_string());
                 }
+                JsWorkerSupervisor::reap_finished_locked(&mut g, false);
+                if g.len() >= MAX_LIVE_WORKERS_PER_PAGE {
+                    drop(g);
+                    if !joined_closing && self.join_closing_workers(join_budget) {
+                        joined_closing = true;
+                        continue;
+                    }
+                    return Err(format!(
+                        "Maximum live dedicated workers per page ({MAX_LIVE_WORKERS_PER_PAGE}) exceeded"
+                    ));
+                }
+                let Some(slot) = GlobalWorkerSlotGuard::try_acquire() else {
+                    drop(g);
+                    if !joined_closing && self.join_closing_workers(join_budget) {
+                        joined_closing = true;
+                        continue;
+                    }
+                    return Err(format!(
+                        "Maximum global live dedicated workers ({MAX_GLOBAL_LIVE_WORKERS}) exceeded"
+                    ));
+                };
+                g.insert(
+                    wid.clone(),
+                    ManagedWorkerEntry {
+                        ctrl: ctrl.clone(),
+                        join: None,
+                    },
+                );
+                break slot;
             }
-            if g.len() >= MAX_LIVE_WORKERS_PER_PAGE {
-                return Err(format!(
-                    "Maximum live dedicated workers per page ({MAX_LIVE_WORKERS_PER_PAGE}) exceeded"
-                ));
-            }
-            let slot = GlobalWorkerSlotGuard::try_acquire().ok_or_else(|| {
-                format!(
-                    "Maximum global live dedicated workers ({MAX_GLOBAL_LIVE_WORKERS}) exceeded"
-                )
-            })?;
-            g.insert(
-                wid.clone(),
-                ManagedWorkerEntry {
-                    ctrl: ctrl.clone(),
-                    join: None,
-                },
-            );
-            slot
         };
 
         let creator_csp_sup = Arc::new(self.clone());
@@ -714,8 +667,7 @@ fn run_dedicated_worker_thread(
         .build()
     else {
         send_bootstrap_error(&ctrl, &evt_tx);
-        ctrl.worker_busy.store(false, Ordering::SeqCst);
-        sup.parent_notify.notify_one();
+        finish_worker_exit(&ctrl, evt_tx, &sup, spec.parent_waker.as_ref());
         return;
     };
     struct WorkerRuntimePoolGuard(tokio::runtime::Id);
@@ -755,8 +707,7 @@ fn run_dedicated_worker_thread(
                 } => None,
             };
             let Some(top_script_res) = top_script_opt else {
-                ctrl.worker_busy.store(false, Ordering::SeqCst);
-                sup.parent_notify.notify_one();
+                finish_worker_exit(&ctrl, evt_tx, &sup, spec.parent_waker.as_ref());
                 return;
             };
             let top_script = match top_script_res {
@@ -779,16 +730,14 @@ fn run_dedicated_worker_thread(
                             w();
                         }
                     }
-                    ctrl.worker_busy.store(false, Ordering::SeqCst);
-                    sup.parent_notify.notify_one();
+                    finish_worker_exit(&ctrl, evt_tx, &sup, spec.parent_waker.as_ref());
                     return;
                 }
             };
 
             if ctrl.terminated.load(Ordering::SeqCst) {
                 on_shared_worker_boot_result(&sup, &spec, false);
-                ctrl.worker_busy.store(false, Ordering::SeqCst);
-                sup.parent_notify.notify_one();
+                finish_worker_exit(&ctrl, evt_tx, &sup, spec.parent_waker.as_ref());
                 return;
             }
             if !spec.is_shared
@@ -813,8 +762,7 @@ fn run_dedicated_worker_thread(
                     Err(_) => {
                         on_shared_worker_boot_result(&sup, &spec, false);
                         send_bootstrap_error(&ctrl, &evt_tx);
-                        ctrl.worker_busy.store(false, Ordering::SeqCst);
-                        sup.parent_notify.notify_one();
+                        finish_worker_exit(&ctrl, evt_tx, &sup, spec.parent_waker.as_ref());
                         return;
                     }
                 }
@@ -825,9 +773,8 @@ fn run_dedicated_worker_thread(
                 *g = Some(isolate_handle.clone());
             }
             if ctrl.terminated.load(Ordering::SeqCst) {
-                let _drop_guard = SerializedDropRuntime::new(vm);
-                ctrl.worker_busy.store(false, Ordering::SeqCst);
-                sup.parent_notify.notify_one();
+                drop(SerializedDropRuntime::new(vm));
+                finish_worker_exit(&ctrl, evt_tx, &sup, spec.parent_waker.as_ref());
                 return;
             }
 
@@ -971,6 +918,7 @@ fn run_dedicated_worker_thread(
             }
 
             let heap_guard = install_worker_heap_guard(&mut vm, &op_state, isolate_handle.clone());
+            drop(op_state);
             let mut runtime = SerializedDropRuntime::new(vm);
             let mut profiler_running = false;
             if WORKER_CPU_PROFILER_ACTIVE.load(Ordering::SeqCst)
@@ -1181,8 +1129,8 @@ fn run_dedicated_worker_thread(
                     parent_waker();
                 }
                 sup.notify_isolate_hook(&spec.wid, None);
-                ctrl.worker_busy.store(false, Ordering::SeqCst);
-                sup.parent_notify.notify_one();
+                drop(runtime);
+                finish_worker_exit(&ctrl, evt_tx, &sup, spec.parent_waker.as_ref());
                 return;
             }
             on_shared_worker_boot_result(&sup, &spec, true);
@@ -1365,6 +1313,7 @@ fn run_dedicated_worker_thread(
                         return Poll::Ready(());
                     }
 
+                    ctrl.worker_busy.store(true, Ordering::SeqCst);
                     active_js.store(true, Ordering::SeqCst);
                     let bridged = runtime.with_scope(poll_realm_worker_bridges);
                     let poll_res = runtime.poll_event_loop(cx);
@@ -1421,7 +1370,7 @@ fn run_dedicated_worker_thread(
                             let quiescent = pending_cdp_evals.is_empty()
                                 && ((activity.idle() && next_timer_ms.is_none())
                                     || is_worker_turn_quiescent(&mut runtime));
-                            if quiescent {
+                            if quiescent && !ctrl.closing.load(Ordering::SeqCst) {
                                 let was_busy = ctrl.worker_busy.swap(false, Ordering::SeqCst);
                                 if was_busy {
                                     sup.parent_notify.notify_one();
@@ -1469,9 +1418,7 @@ fn run_dedicated_worker_thread(
             );
             drop(runtime);
             on_shared_worker_exit(&sup, &spec);
-            ctrl.worker_busy.store(false, Ordering::SeqCst);
-            ctrl.pending_cmds.store(0, Ordering::SeqCst);
-            sup.parent_notify.notify_one();
+            finish_worker_exit(&ctrl, evt_tx, &sup, spec.parent_waker.as_ref());
         }),
     );
     // Avoid blocking the worker thread's exit budget on stray blocking tasks.
