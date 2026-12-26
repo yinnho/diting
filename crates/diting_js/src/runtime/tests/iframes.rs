@@ -2870,7 +2870,7 @@ async fn iframe_canvas_images_pruned_across_150_reloads() {
     let mut rt = setup_runtime(r#"<html><body><div id="slot"></div></body></html>"#);
     rt.expose_ops_for_test();
 
-    let script = r##"async () => {
+    let script = r##"(async () => {
         const slot = document.getElementById('slot');
         const f = document.createElement('iframe');
         slot.appendChild(f);
@@ -2902,11 +2902,17 @@ async fn iframe_canvas_images_pruned_across_150_reloads() {
             }
         }
         return { lastNid, lastStored, lastPixel };
-    }"##;
-    let res = rt
-        .call_function_on_remote(script, None, &[], true, true)
+    })()"##;
+    let outcome = rt
+        .evaluate_remote_outcome(script, true, true, 45_000, None, EvalInput::Forgiving)
         .await
         .unwrap();
+    assert!(
+        outcome.exception.is_none(),
+        "unexpected JS exception: {:?}",
+        outcome.exception
+    );
+    let res = outcome.info;
     let v = res.value.unwrap();
     assert_eq!(v["lastStored"], serde_json::json!(true), "{v}");
     let last_nid = v["lastNid"].as_u64().unwrap() as u32;
@@ -2934,7 +2940,7 @@ async fn iframe_multi_iteration_memory_stays_bounded() {
     let mut rt = setup_runtime(r#"<html><body><div id="slot"></div></body></html>"#);
     let baseline_nodes = rt.with_dom(|d| d.len()).unwrap();
 
-    let script = r##"async () => {
+    let script = r##"(async () => {
         const slot = document.getElementById('slot');
         const f = document.createElement('iframe');
         slot.appendChild(f);
@@ -2960,11 +2966,17 @@ async fn iframe_multi_iteration_memory_stays_bounded() {
         }
         f.remove();
         return true;
-    }"##;
-    let res = rt
-        .call_function_on_remote(script, None, &[], true, true)
+    })()"##;
+    let outcome = rt
+        .evaluate_remote_outcome(script, true, true, 45_000, None, EvalInput::Forgiving)
         .await
         .unwrap();
+    assert!(
+        outcome.exception.is_none(),
+        "unexpected JS exception: {:?}",
+        outcome.exception
+    );
+    let res = outcome.info;
     assert_eq!(res.value, Some(serde_json::json!(true)));
 
     for _ in 0..2 {
@@ -3171,7 +3183,7 @@ async fn iframe_detach_paths_demote_strong_wrappers_and_reclaim_shadow_template_
         .runtime
         .with_scope(|s| diting_webidl::strong_wrapper_count(s));
 
-    let script = r##"async () => {
+    let script = r##"(async () => {
         const slot = document.getElementById('slot');
         let lastBoxNid = -1;
         for (let iter = 0; iter < 10; iter++) {
@@ -3238,11 +3250,17 @@ async fn iframe_detach_paths_demote_strong_wrappers_and_reclaim_shadow_template_
             }
         }
         return { lastBoxNid };
-    }"##;
-    let res = rt
-        .call_function_on_remote(script, None, &[], true, true)
+    })()"##;
+    let outcome = rt
+        .evaluate_remote_outcome(script, true, true, 45_000, None, EvalInput::Forgiving)
         .await
         .unwrap();
+    assert!(
+        outcome.exception.is_none(),
+        "unexpected JS exception: {:?}",
+        outcome.exception
+    );
+    let res = outcome.info;
     let v = res.value.unwrap();
     assert!(v.get("err").is_none(), "unexpected JS error: {v}");
     let last_box_nid = v["lastBoxNid"].as_i64().unwrap_or(-1);

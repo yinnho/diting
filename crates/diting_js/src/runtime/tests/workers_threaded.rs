@@ -888,8 +888,8 @@ async fn worker_self_closed_waves_reap_past_caps() {
     // and `MAX_CHILD_WORKERS_PER_REALM` (256).
     let mut rt = setup_runtime("<html><body></body></html>");
     rt.set_url("https://bomb-workers.test/");
-    let out = rt
-        .evaluate_remote(
+    let outcome = rt
+        .evaluate_remote_outcome(
             r#"(async () => {
                 const WAVES = 12;
                 const PER_WAVE = 26;
@@ -928,9 +928,18 @@ async fn worker_self_closed_waves_reap_past_caps() {
             })()"#,
             true,
             true,
+            45_000,
+            None,
+            super::super::EvalInput::Forgiving,
         )
         .await
         .unwrap();
+    assert!(
+        outcome.exception.is_none(),
+        "unexpected JS exception: {:?}",
+        outcome.exception
+    );
+    let out = outcome.info;
     assert_eq!(
         out.value.unwrap(),
         serde_json::json!({
