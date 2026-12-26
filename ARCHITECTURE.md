@@ -17,16 +17,24 @@ faces.
 
 The product thesis remains:
 
-> **The agent's eyes, hands, and mouth — on an engine we own, behind explicit
-> network/protocol doors.**
+> **The agent's eyes, hands, mouth, and stage — on an engine we own, behind
+> explicit network/protocol doors.**
 
 - **Eyes** — acquire: fetch, metasearch, download, cache, extraction.
 - **Hands** — interact: sessions, flows, accounts/personas, input, observation.
 - **Mouth** — author: screenshots, PDF, video, OOXML, markdown/docgen output.
+- **Stage (Generative UI Runtime)** — render and run Agent-generated interactive
+  HTML/CSS/JS (mini-apps, dashboards, forms, playable Canvas/Grid games) on
+  Diting's own V8 + CSS + Layout + Paint engine without Chromium:
+  offline-sandboxed, canonical `app_root` path-jailed, 50ms JS spin-killed,
+  48MB heap-capped, dirty-rect/scroll-shift rasterized, and 0%-idle-CPU.
 - **Foundation** — the engine: network, DOM, CSS, layout, paint, fonts, JS
   runtime, page orchestration.
-- **Doors** — the protocol faces: HTTP REST, the CDP websocket bridge, and the
-  CLI/diagnostic entrypoints.
+- **Doors** — the protocol faces: HTTP REST (including Firecrawl v1/v2 and
+  interactive preview `/ui`), the CDP websocket bridge, WebDriver Classic, MCP
+  stdio, the UI compositor (`--ui-compositor`), interactive preview
+  (`diting preview`), headless UI quality gate (`diting ui-check`), and the
+  CLI/diagnostic entrypoints (`diting setup`, `diting doctor`).
 
 ## 1.1 Product strategy guardrail
 
@@ -79,6 +87,15 @@ must not become a public catalog of high-value site-specific know-how. Flow
 assets belong to the user or organization that generated them; optional
 sharing must stay inside an explicit trust boundary.
 
+**Local Generative UI / Agent-HTML rendering** fits squarely inside the
+engine-first, local/self-hosted, single-binary strategy. Diting provides
+strictly generic runtime primitives — an offline network sandbox, canonical
+`app_root` path jail, tiered load/interaction watchdogs, per-surface V8 heap
+caps, a dirty-rect/scroll-shift UI compositor, the headless `ui-check` gate,
+interactive `preview` / HTTP `/ui`, and the generic tamper-proof
+`window.__ditingHost` bridge plus caller-supplied `preload_js` — and ships zero
+host-product-specific UI business logic.
+
 “Best engine” is measured by outcomes, not by counting browser API names:
 
 1. real-site success, especially authenticated heavy SPAs and Chinese web
@@ -93,7 +110,11 @@ sharing must stay inside an explicit trust boundary.
 6. local control of the engine: no Chromium dependency, no cloud control plane
    inside the binary, and user custody of credentials, sessions, and workflow
    assets on a self-hosted process. The paid door is optional and external; a
-   self-hosted binary runs without it.
+   self-hosted binary runs without it;
+7. interactive Generative UI fidelity: safe, low-latency, clickable/playable
+   rendering of Agent-generated HTML/CSS/JS (apps, dashboards, Canvas/Grid
+   games) with strict sandbox, watchdog, heap cap, dirty-rect paint, and
+   zero-idle-CPU event loops.
 
 ## 2. Dependency direction, crate map, and binding rules
 
@@ -157,8 +178,8 @@ The protocol faces are:
 - `crates/diting-browser/src/mcp.rs`
 - `crates/diting-browser/src/doctor_cli.rs`
 - `crates/diting-browser/src/setup_cli.rs`
-- `crates/diting-browser/src/ui_check_cli.rs`
-- `crates/diting-browser/src/ui_compositor/`
+- `crates/diting-browser/src/ui_check_cli.rs` — headless UI quality gate (`diting ui-check`)
+- `crates/diting-browser/src/ui_compositor/` — generic UI compositor & interactive preview face (`--ui-compositor`, `diting preview`, and HTTP `/ui`)
 - `crates/diting-browser/src/cdp/`
 - thin assembly in `crates/diting-browser/src/main.rs`
 
@@ -266,10 +287,12 @@ scatter one algorithm across files just to satisfy a metric.
 
 ### D5 — Native single-binary core vs. out-of-process plugins
 
-Diting's three product pillars — **Eyes** (`search/*` metasearch, `/fetch`,
+Diting's four product pillars — **Eyes** (`search/*` metasearch, `/fetch`,
 `/v1/scrape`), **Hands** (`/session/*`, `/flow/run`, `account`, and generic
-`diting_page::page::net_watch` rules), and **Mouth** (`diting_authoring`:
-`/render`, `/render_markdown`, `/pdf`, `/video`) — are native first-party
+`diting_page::page::net_watch` rules), **Mouth** (`diting_authoring`:
+`/render`, `/render_markdown`, `/pdf`, `/video`), and **Stage**
+(`ui_compositor` covering `--ui-compositor`, `diting preview`, and HTTP `/ui`,
+plus `ui_check_cli` / `diting ui-check`) — are native first-party
 capabilities of the single `diting` binary. Do not split built-in search
 engines, acquisition endpoints, panel/DRM integration, or `diting_authoring`
 out into external plugin binaries.

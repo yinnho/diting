@@ -13,17 +13,22 @@ pub const DEFAULT_UI_SOCKET: &str = "/run/diting-ui.sock";
 /// Environment variable overriding [`DEFAULT_UI_SOCKET`].
 pub const UI_SOCKET_ENV: &str = "DITING_UI_SOCKET";
 
-#[cfg(all(feature = "screenshot", unix))]
+#[cfg(feature = "screenshot")]
 mod host_bridge;
-#[cfg(all(feature = "screenshot", unix))]
+#[cfg(feature = "screenshot")]
 mod ime;
-#[cfg(all(feature = "screenshot", unix))]
-mod session;
-#[cfg(all(feature = "screenshot", unix))]
-mod shm;
+#[cfg(feature = "screenshot")]
+pub(crate) mod input_map;
+mod preview;
+#[cfg(feature = "screenshot")]
+pub(crate) mod session;
+#[cfg(feature = "screenshot")]
+pub(crate) mod shm;
 
-#[cfg(all(test, feature = "screenshot", unix))]
+#[cfg(all(test, feature = "screenshot"))]
 mod tests;
+
+pub use preview::{preview_routes, run_preview_cli};
 
 /// Resolve the default UI compositor socket path (`DITING_UI_SOCKET` if
 /// non-empty, else `/run/diting-ui.sock`).
@@ -328,6 +333,60 @@ mod unix_server {
                     ..
                 } => {
                     dispatch_to_active(&mut active, &session, SessionCmd::Touch { phase, x, y });
+                }
+                ClientCommand::Key {
+                    session,
+                    phase,
+                    key,
+                    code,
+                    text,
+                    modifiers,
+                } => {
+                    dispatch_to_active(
+                        &mut active,
+                        &session,
+                        SessionCmd::Key {
+                            phase,
+                            key,
+                            code,
+                            text,
+                            modifiers,
+                        },
+                    );
+                }
+                ClientCommand::Mouse {
+                    session,
+                    phase,
+                    x,
+                    y,
+                    button,
+                    buttons,
+                    click_count,
+                    modifiers,
+                } => {
+                    dispatch_to_active(
+                        &mut active,
+                        &session,
+                        SessionCmd::Mouse {
+                            phase,
+                            x,
+                            y,
+                            button,
+                            buttons,
+                            click_count,
+                            modifiers,
+                        },
+                    );
+                }
+                ClientCommand::Wheel {
+                    session,
+                    x,
+                    y,
+                    dx,
+                    dy,
+                    ..
+                } => {
+                    dispatch_to_active(&mut active, &session, SessionCmd::Wheel { x, y, dx, dy });
                 }
                 ClientCommand::ThemeUpdate { session, theme } => {
                     dispatch_to_active(&mut active, &session, SessionCmd::ThemeUpdate { theme });

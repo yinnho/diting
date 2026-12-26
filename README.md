@@ -23,9 +23,11 @@ English | [中文](README.zh-CN.md)
 brew install yinnho/tap/diting
 # or universal 5-platform installer:
 curl -fsSL https://diting.aginx.net/install.sh -o install.sh && sh install.sh
-diting setup claude-code           # → 1-command MCP setup (also: cursor, opencode, codex, windsurf, vscode)
-DITING_BIND=127.0.0.1:8089 diting  # → HTTP, CDP, Firecrawl v1/v2 & native WebMCP on :8089
-diting mcp                         # → built-in MCP JSON-RPC 2.0 stdio server (16 tools, zero Node.js)
+diting setup claude-code                     # → 1-command MCP setup (also: cursor, opencode, codex, windsurf, vscode)
+DITING_BIND=127.0.0.1:8089 diting            # → HTTP, CDP, Firecrawl v1/v2, native WebMCP & /ui on :8089
+diting mcp                                   # → built-in MCP JSON-RPC 2.0 stdio server (16 tools, zero Node.js)
+diting ui-check examples/agent-ui/2048.html  # → sandboxed Generative UI self-check gate (JSON verdict, 50ms watchdog)
+diting preview examples/agent-ui/snake.html  # → instant clickable/playable Agent-HTML preview in any browser
 ```
 
 [![Diting v0.19.0 — 103 Milliseconds: Rust 1.101.0 (Edition 2024) + V8 15.8 (Chrome 158) in one binary, zero Chromium, 7.1 MB cold RAM / 56.2 MB for 10 concurrent V8 tabs, 5.25x Tailwind 4K, 92.40% upstream WPT Tier-A (47 suites), and #1 on independent WebStone WebMainBench (67.53, 103 ms p50 = 14.2x faster than Chromium 156)](https://diting.aginx.net/videos/v0190-film-b-103ms.gif)](https://diting.aginx.net/videos/diting-v0190-film-b-103-milliseconds-en.mp4)
@@ -168,9 +170,51 @@ Measured on the full 1,928-task [Lexbench-Headless-Browser](https://github.com/l
 - **Meta-search** — 21 native engines across 7 categories (including the Chinese web), merged and deduplicated; reads land with section-level snippets
 - **Flows** — a multi-step interaction an agent figured out becomes a replayable JSON document: reruns cost zero model tokens
 - **Documents & video** — deterministic markdown → HTML + diagrams, byte-identical by construction; page sets export to PDF / PPTX / DOCX and timeline MP4 video
+- **Generative UI runtime** — render and run untrusted Agent-generated HTML/CSS/JS (apps, dashboards, forms, Canvas/Grid games) natively without Chromium: offline-sandboxed, path-jailed, 50 ms JS spin-killed, 48 MB heap-capped, dirty-rect rasterized, and 0% idle CPU
 - **Out-of-process plugins** — optional local extensions (`~/.diting/plugins/<id>/plugin.json`, see [`PLUGIN_PROTOCOL.md`](PLUGIN_PROTOCOL.md) and [`examples/plugins/corp-kb/`](examples/plugins/corp-kb/)) add custom routes or additive private `search_providers` over loopback HTTP (`GET /plugins` reports `status`, `restart_count`, `last_exit_code`, and `last_error`; disable all via `DITING_NO_PLUGINS=1`) while keeping the core binary 100% self-contained
 - **Receipts** — every fetch reports its tier, redirect trail, and content hash. Agents act on what actually happened
 - **Local memory** — fetch/search cache (SQLite FTS5) with CJK matching, so re-reads don't re-pay
+
+## Generative UI: Interactive Runtime for Agent-Generated HTML
+
+AI agents increasingly emit interactive HTML/CSS/JS — dashboards, mini-apps, forms, and playable Canvas/Grid games — rather than static Markdown. Diting renders and runs untrusted Agent-generated HTML natively inside the same single Rust binary (`~11 MB` cold RSS, zero Chromium): clickable, scrollable, keyboard-playable, and strictly sandboxed.
+
+| Measured Capability (`main`, release binary) | Result | Architecture |
+| --- | ---: | --- |
+| **Cold open** (`1080×2252` XRGB8888 SHM interactive app) | **65 ms** | Isolated `BrowserContext` + V8 + CSS/Layout/Paint |
+| **Partial tap redraw** (`0.53%` of screen area) | **2 ms** | Dirty-rect & scroll-shift CPU rasterizer |
+| **V8 infinite-loop kill** (`50 ms` interaction watchdog) | **52 ms** | Tiered watchdogs (vs. `10s+` fallback; `:8089` stays healthy) |
+| **Idle CPU on static pages** | **0%** | Reactive `tokio::select!` event loop (zero idle spin) |
+| **Memory & sandbox isolation** | **48 MB cap** | Per-surface strict V8 heap cap + offline sandbox + canonical `app_root` path jail |
+| **Runtime footprint** | **~11 MB RSS** | Single Rust binary, zero Chromium |
+
+Three generic protocol doors run on the same runtime:
+
+1. **Self-Check Gate (`diting ui-check`)** — verify zero JS errors, non-blank rendered frames, and clickable DOM mutations as structured JSON before showing generated output to users:
+
+```bash
+diting ui-check examples/agent-ui/2048.html --width 420 --height 720 --tap 210,360 --out preview.png
+```
+
+2. **Instant Interactive Preview (`diting preview` & `POST /ui/session` → `/ui`)** — play and interact with Agent-generated HTML and games (mouse, touch, wheel, keyboard, live dirty-rect PNG stream over WebSocket) in any browser — try [`examples/agent-ui/snake.html`](examples/agent-ui/snake.html) and [`examples/agent-ui/2048.html`](examples/agent-ui/2048.html):
+
+```bash
+# One-command local interactive preview
+diting preview examples/agent-ui/snake.html
+
+# Or create a session on the running :8089 daemon → open http://127.0.0.1:8089/ui
+curl -sS -X POST http://127.0.0.1:8089/ui/session \
+  -H 'Content-Type: application/json' \
+  -d '{"entry":"examples/agent-ui/2048.html","width":420,"height":720}'
+```
+
+3. **Native/Embedded UI Compositor (`diting --ui-compositor`)** — zero-copy UDS NDJSON + XRGB8888 POSIX shared-memory framebuffer, IME focus lifecycle (`ime_focus` / `ime_blur` / `text_input`), and generic tamper-proof `window.__ditingHost` + `preload_js` + `:root` theme variable sync for phones, desktops, terminals, or embedded hosts:
+
+```bash
+diting --ui-compositor /tmp/diting-ui.sock
+# Send NDJSON `open` / `touch` / `text_input` / `theme_update` / `host_reply` over UDS;
+# read XRGB8888 dirty-rect frames from POSIX SHM + `frame_ready`/`ime_focus`/`ime_blur`/`host_call` events
+```
 
 ## Quick start
 

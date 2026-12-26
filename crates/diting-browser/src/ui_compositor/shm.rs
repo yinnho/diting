@@ -1,22 +1,35 @@
-//! Shared-memory XRGB8888 frame sink for the generic UI compositor face.
+//! Frame sinks for the generic UI compositor face.
 //!
-//! Writes dirty pixel rows directly to a POSIX shared-memory file via safe
-//! `FileExt::write_all_at` (zero `mmap`, zero `unsafe` — R3). A clean
-//! [`FrameSink`] trait decouples the session render loop from the backing
-//! pixel transport so future GPU / DMA-BUF sinks can plug in without changing
-//! compositor protocol logic.
+//! Provides a clean [`FrameSink`] trait decoupling the session render loop from
+//! pixel transport:
+//! - [`ShmSurface`] (`#[cfg(unix)]`): writes dirty XRGB8888 pixel rows directly
+//!   to a POSIX shared-memory file via safe `FileExt::write_all_at` (zero
+//!   `mmap`, zero `unsafe` — R3).
+//! - [`ChannelFrameSink`] (all platforms): maintains an in-memory RGBA8888
+//!   shadow buffer and streams tightly-packed dirty [`FramePatch`] updates over
+//!   a Tokio channel for HTTP/WebSocket interactive preview.
 
+#[cfg(unix)]
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io;
+#[cfg(unix)]
+use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
+use tokio::sync::mpsc;
 
 /// Environment variable overriding the directory where compositor SHM files live.
+#[cfg(unix)]
 pub const SHM_DIR_ENV: &str = "DITING_UI_SHM_DIR";
 
+#[cfg(unix)]
 static NEXT_SHM_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Tight bounding rectangle (in surface pixels) modified by a frame update.
@@ -99,10 +112,346 @@ pub trait FrameSink {
     ) -> io::Result<Option<FrameWrite>>;
 }
 
+/// Tightly-packed RGBA8888 pixel patch paired with its surface dirty rectangle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FramePatch {
+    pub dirty: DirtyRect,
+    pub rgba: Vec<u8>,
+}
+
+/// Cross-platform in-memory RGBA8888 [`FrameSink`] that streams tightly-packed
+/// dirty [`FramePatch`] updates over a Tokio channel (used by HTTP/WS `/ui`).
+pub struct ChannelFrameSink {
+    width: u32,
+    height: u32,
+    stride: u32,
+    shadow_rgba: Vec<u8>,
+    patch_tx: mpsc::UnboundedSender<FramePatch>,
+}
+
+impl ChannelFrameSink {
+    pub fn new(
+        width: u32,
+        height: u32,
+        patch_tx: mpsc::UnboundedSender<FramePatch>,
+    ) -> io::Result<Self> {
+        let width = width.clamp(1, 8192);
+        let height = height.clamp(1, 8192);
+        let stride = width.checked_mul(4).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "surface stride overflow")
+        })?;
+        let total_bytes = (stride as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "surface size overflow"))?;
+        Ok(Self {
+            width,
+            height,
+            stride,
+            shadow_rgba: vec![0u8; total_bytes],
+            patch_tx,
+        })
+    }
+
+    fn extract_rect_rgba(&self, rect: DirtyRect) -> Vec<u8> {
+        if rect.x == 0 && rect.y == 0 && rect.w == self.width && rect.h == self.height {
+            return self.shadow_rgba.clone();
+        }
+        let x0 = rect.x.min(self.width) as usize;
+        let y0 = rect.y.min(self.height) as usize;
+        let x1 = rect.x.saturating_add(rect.w).min(self.width) as usize;
+        let y1 = rect.y.saturating_add(rect.h).min(self.height) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return Vec::new();
+        }
+        let row_bytes = (x1 - x0) * 4;
+        let stride = self.stride as usize;
+        let mut out = Vec::with_capacity(row_bytes * (y1 - y0));
+        for y in y0..y1 {
+            let start = y * stride + x0 * 4;
+            out.extend_from_slice(&self.shadow_rgba[start..start + row_bytes]);
+        }
+        out
+    }
+
+    fn send_patch(&self, dirty: DirtyRect) -> io::Result<FrameWrite> {
+        let rgba = self.extract_rect_rgba(dirty);
+        self.patch_tx
+            .send(FramePatch { dirty, rgba })
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "frame patch channel closed"))?;
+        Ok(FrameWrite { dirty, slot: None })
+    }
+
+    fn diff_and_update_full(&mut self, rgba: &[u8]) -> io::Result<Option<DirtyRect>> {
+        let expected = (self.stride as usize) * (self.height as usize);
+        if rgba.len() < expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "RGBA buffer too small: got {} bytes, expected at least {}",
+                    rgba.len(),
+                    expected
+                ),
+            ));
+        }
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let stride = self.stride as usize;
+        let mut min_x = w;
+        let mut min_y = h;
+        let mut max_x = 0usize;
+        let mut max_y = 0usize;
+        let mut any_dirty = false;
+
+        for y in 0..h {
+            let row_off = y * stride;
+            let src_row = &rgba[row_off..row_off + stride];
+            let dst_row = &mut self.shadow_rgba[row_off..row_off + stride];
+            if src_row == dst_row {
+                continue;
+            }
+            for (x, (src_px, dst_px)) in src_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+                .enumerate()
+            {
+                if dst_px != src_px {
+                    *dst_px = *src_px;
+                    any_dirty = true;
+                    if x < min_x {
+                        min_x = x;
+                    }
+                    if x + 1 > max_x {
+                        max_x = x + 1;
+                    }
+                    if y < min_y {
+                        min_y = y;
+                    }
+                    if y + 1 > max_y {
+                        max_y = y + 1;
+                    }
+                }
+            }
+        }
+
+        if !any_dirty {
+            return Ok(None);
+        }
+        Ok(Some(DirtyRect {
+            x: min_x as u32,
+            y: min_y as u32,
+            w: (max_x - min_x) as u32,
+            h: (max_y - min_y) as u32,
+        }))
+    }
+
+    fn patch_subrect_into_shadow(
+        &mut self,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+    ) -> io::Result<Option<DirtyRect>> {
+        let expected = (w as usize) * (h as usize) * 4;
+        if rgba.len() < expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "subrect RGBA buffer too small: got {} bytes, expected at least {}",
+                    rgba.len(),
+                    expected
+                ),
+            ));
+        }
+        let x0 = x.min(self.width);
+        let y0 = y.min(self.height);
+        let x1 = x.saturating_add(w).min(self.width);
+        let y1 = y.saturating_add(h).min(self.height);
+        if x0 >= x1 || y0 >= y1 {
+            return Ok(None);
+        }
+
+        let stride = self.stride as usize;
+        let sub_stride = (w as usize) * 4;
+        let mut min_x = self.width as usize;
+        let mut min_y = self.height as usize;
+        let mut max_x = 0usize;
+        let mut max_y = 0usize;
+        let mut any_dirty = false;
+
+        for sy in y0..y1 {
+            let src_y = (sy - y) as usize;
+            let src_row_off = src_y * sub_stride;
+            let dst_row_off = (sy as usize) * stride;
+            for sx in x0..x1 {
+                let src_off = src_row_off + ((sx - x) as usize) * 4;
+                let dst_off = dst_row_off + (sx as usize) * 4;
+                let src_px = &rgba[src_off..src_off + 4];
+                let dst_px = &mut self.shadow_rgba[dst_off..dst_off + 4];
+                if dst_px != src_px {
+                    dst_px.copy_from_slice(src_px);
+                    any_dirty = true;
+                    let sx_u = sx as usize;
+                    let sy_u = sy as usize;
+                    if sx_u < min_x {
+                        min_x = sx_u;
+                    }
+                    if sx_u + 1 > max_x {
+                        max_x = sx_u + 1;
+                    }
+                    if sy_u < min_y {
+                        min_y = sy_u;
+                    }
+                    if sy_u + 1 > max_y {
+                        max_y = sy_u + 1;
+                    }
+                }
+            }
+        }
+
+        if !any_dirty {
+            return Ok(None);
+        }
+        Ok(Some(DirtyRect {
+            x: min_x as u32,
+            y: min_y as u32,
+            w: (max_x - min_x) as u32,
+            h: (max_y - min_y) as u32,
+        }))
+    }
+}
+
+impl FrameSink for ChannelFrameSink {
+    fn path(&self) -> &Path {
+        Path::new("")
+    }
+
+    fn width(&self) -> u32 {
+        self.width
+    }
+
+    fn height(&self) -> u32 {
+        self.height
+    }
+
+    fn stride(&self) -> u32 {
+        self.stride
+    }
+
+    fn double_buffered(&self) -> bool {
+        false
+    }
+
+    fn write_full_rgba(&mut self, rgba: &[u8]) -> io::Result<Option<FrameWrite>> {
+        let Some(dirty) = self.diff_and_update_full(rgba)? else {
+            return Ok(None);
+        };
+        self.send_patch(dirty).map(Some)
+    }
+
+    fn write_full_rgba_force(&mut self, rgba: &[u8]) -> io::Result<FrameWrite> {
+        let _ = self.diff_and_update_full(rgba)?;
+        let full = DirtyRect {
+            x: 0,
+            y: 0,
+            w: self.width,
+            h: self.height,
+        };
+        self.send_patch(full)
+    }
+
+    fn write_subrect_rgba(
+        &mut self,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+    ) -> io::Result<Option<FrameWrite>> {
+        let Some(dirty) = self.patch_subrect_into_shadow(x, y, w, h, rgba)? else {
+            return Ok(None);
+        };
+        self.send_patch(dirty).map(Some)
+    }
+
+    fn apply_scroll_shift_and_strips(
+        &mut self,
+        shift_x: i32,
+        shift_y: i32,
+        strips: &[(u32, u32, u32, u32, &[u8])],
+    ) -> io::Result<Option<FrameWrite>> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let stride = self.stride as usize;
+        let shifted = shift_x != 0 || shift_y != 0;
+
+        if shifted {
+            let abs_x = shift_x.unsigned_abs() as usize;
+            let abs_y = shift_y.unsigned_abs() as usize;
+            if abs_x < w && abs_y < h {
+                if shift_y > 0 {
+                    for dst_y in (abs_y..h).rev() {
+                        let src_y = dst_y - abs_y;
+                        shift_rgba_row_into(&mut self.shadow_rgba, stride, src_y, dst_y, shift_x);
+                    }
+                } else {
+                    for dst_y in 0..(h - abs_y) {
+                        let src_y = dst_y + abs_y;
+                        shift_rgba_row_into(&mut self.shadow_rgba, stride, src_y, dst_y, shift_x);
+                    }
+                }
+            }
+        }
+
+        let mut dirty: Option<DirtyRect> = if shifted {
+            Some(DirtyRect {
+                x: 0,
+                y: 0,
+                w: self.width,
+                h: self.height,
+            })
+        } else {
+            None
+        };
+
+        for &(sx, sy, sw, sh, rgba) in strips {
+            if let Some(sub) = self.patch_subrect_into_shadow(sx, sy, sw, sh, rgba)? {
+                dirty = Some(match dirty {
+                    Some(prev) => prev.union(sub),
+                    None => sub,
+                });
+            }
+        }
+
+        let Some(rect) = dirty else {
+            return Ok(None);
+        };
+        self.send_patch(rect).map(Some)
+    }
+}
+
+fn shift_rgba_row_into(buf: &mut [u8], stride: usize, src_y: usize, dst_y: usize, shift_x: i32) {
+    let abs_bytes = (shift_x.unsigned_abs() as usize).saturating_mul(4);
+    if abs_bytes >= stride {
+        return;
+    }
+    let copy_len = stride - abs_bytes;
+    let src_row = src_y * stride;
+    let dst_row = dst_y * stride;
+    if shift_x >= 0 {
+        buf.copy_within(src_row..src_row + copy_len, dst_row + abs_bytes);
+    } else {
+        buf.copy_within(src_row + abs_bytes..src_row + stride, dst_row);
+    }
+}
+
 /// Safe POSIX shared-memory XRGB8888 surface backed by `FileExt::write_all_at`.
 ///
 /// Pixel layout is little-endian XRGB8888: `[B, G, R, 0x00]`, so reading four
 /// bytes with `u32::from_le_bytes` yields `0x00RRGGBB`.
+#[cfg(unix)]
 pub struct ShmSurface {
     path: PathBuf,
     file: File,
@@ -124,6 +473,7 @@ pub struct ShmSurface {
     prev_dirty: Option<DirtyRect>,
 }
 
+#[cfg(unix)]
 impl ShmSurface {
     /// Allocate a new `0o600` XRGB8888 SHM surface file sized for `width × height`
     /// (or `2 × width × height` when `double_buffer == true`).
@@ -398,6 +748,7 @@ impl ShmSurface {
     }
 }
 
+#[cfg(unix)]
 impl FrameSink for ShmSurface {
     fn path(&self) -> &Path {
         &self.path
@@ -509,6 +860,7 @@ impl FrameSink for ShmSurface {
     }
 }
 
+#[cfg(unix)]
 fn shift_row_into(buf: &mut [u32], width: usize, src_y: usize, dst_y: usize, shift_x: i32) {
     let abs_x = shift_x.unsigned_abs() as usize;
     if abs_x >= width {
@@ -526,6 +878,7 @@ fn shift_row_into(buf: &mut [u32], width: usize, src_y: usize, dst_y: usize, shi
     }
 }
 
+#[cfg(unix)]
 impl Drop for ShmSurface {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
@@ -534,6 +887,7 @@ impl Drop for ShmSurface {
 
 /// Resolve the backing directory for SHM surface files:
 /// `DITING_UI_SHM_DIR` > `/dev/shm` (if a directory) > `std::env::temp_dir()`.
+#[cfg(unix)]
 pub fn resolve_shm_dir() -> PathBuf {
     if let Ok(val) = std::env::var(SHM_DIR_ENV) {
         let trimmed = val.trim();

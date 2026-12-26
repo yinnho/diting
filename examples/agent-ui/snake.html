@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Snake — Diting Agent UI</title>
+<style>
+  :root{--bg:#0d1117;--card:#161b22;--ink:#e6edf3;--dim:#8b949e;--accent:#38bdf8;--danger:#f85149}
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0;background:var(--bg);color:var(--ink);overflow-x:hidden}
+  body{font:14px/1.4 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;padding:16px;user-select:none}
+  .shell{width:520px;max-width:100%;margin:0 auto;display:flex;flex-direction:column;align-items:center;gap:12px}
+  .hud{width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;background:var(--card);border:1px solid rgba(148,163,184,.22);border-radius:12px;padding:10px 14px}
+  .brand{font-size:19px;font-weight:800;letter-spacing:.4px}
+  .brand small{display:block;font-size:11px;font-weight:500;color:var(--dim)}
+  .stats{display:flex;align-items:center;gap:8px}
+  .metric{background:rgba(148,163,184,.08);border-radius:8px;padding:4px 10px;text-align:center;min-width:62px}
+  .metric span{display:block;font-size:10px;text-transform:uppercase;letter-spacing:.5px;color:var(--dim)}
+  .metric b{font-size:17px;font-variant-numeric:tabular-nums}
+  .badge{padding:4px 10px;border-radius:999px;font-size:12px;font-weight:700;background:rgba(56,189,248,.16);color:var(--accent);white-space:nowrap}
+  .badge.paused{background:rgba(210,153,34,.18);color:#e3b341}
+  .badge.over{background:rgba(248,81,73,.18);color:var(--danger)}
+  .board-wrap{width:496px;max-width:100%;background:var(--card);border:1px solid rgba(148,163,184,.22);border-radius:14px;padding:8px}
+  #board{display:block;width:480px;height:480px;max-width:100%;border-radius:8px;background:#080c11}
+  .controls{width:496px;max-width:100%;display:flex;align-items:center;justify-content:space-between;gap:14px;background:var(--card);border:1px solid rgba(148,163,184,.22);border-radius:14px;padding:12px 16px}
+  .dpad{display:grid;grid-template-columns:repeat(3,54px);grid-template-rows:repeat(3,44px);gap:6px}
+  .btn{border:1px solid rgba(148,163,184,.28);border-radius:10px;background:rgba(148,163,184,.10);color:var(--ink);font:700 16px ui-sans-serif,system-ui,sans-serif;cursor:pointer;display:flex;align-items:center;justify-content:center}
+  .btn:hover{border-color:var(--accent)}
+  .btn.dir-active{background:rgba(56,189,248,.22);border-color:var(--accent);color:var(--accent)}
+  .actions{flex:1;display:flex;flex-direction:column;gap:8px}
+  .actions .btn{height:42px;font-size:13.5px}
+  .btn.primary{background:var(--accent);border-color:var(--accent);color:#061018}
+  .hint{font-size:11.5px;color:var(--dim);text-align:center}
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="hud">
+    <div class="brand">SNAKE<small id="dirReadout">Heading: RIGHT</small></div>
+    <div class="stats">
+      <div class="metric"><span>Score</span><b id="score">0</b></div>
+      <div class="metric"><span>Best</span><b id="best">0</b></div>
+      <span class="badge" id="statusBadge">Running</span>
+    </div>
+  </div>
+  <div class="board-wrap"><canvas id="board" width="480" height="480"></canvas></div>
+  <div class="controls">
+    <div class="dpad" aria-label="Directional controls">
+      <span></span><button type="button" class="btn" id="btn-up" aria-label="Up">▲</button><span></span>
+      <button type="button" class="btn" id="btn-left" aria-label="Left">◀</button>
+      <span></span>
+      <button type="button" class="btn dir-active" id="btn-right" aria-label="Right">▶</button>
+      <span></span><button type="button" class="btn" id="btn-down" aria-label="Down">▼</button><span></span>
+    </div>
+    <div class="actions">
+      <button type="button" class="btn primary" id="btn-pause">Pause</button>
+      <button type="button" class="btn" id="btn-restart">Restart</button>
+      <div class="hint">Arrows / WASD · Space Pause · R Restart</div>
+    </div>
+  </div>
+</div>
+
+<script>
+"use strict";
+const GRID = 20, CELL = 24, TICK_MS = 130, BEST_KEY = "diting_snake_best_v1";
+const canvas = document.getElementById("board"), ctx = canvas.getContext("2d");
+const scoreEl = document.getElementById("score"), bestEl = document.getElementById("best");
+const badgeEl = document.getElementById("statusBadge"), dirEl = document.getElementById("dirReadout");
+const pauseBtn = document.getElementById("btn-pause");
+const dirBtns = {
+  UP: document.getElementById("btn-up"), DOWN: document.getElementById("btn-down"),
+  LEFT: document.getElementById("btn-left"), RIGHT: document.getElementById("btn-right")
+};
+
+let snake = [], dir = { x: 1, y: 0, name: "RIGHT" }, nextDir = dir;
+let food = { x: 14, y: 10 }, score = 0, mode = "running", lastTick = 0, rafId = 0;
+let best = (() => { try { return Number(localStorage.getItem(BEST_KEY)) || 0; } catch (_) { return 0; } })();
+const saveBest = (v) => { try { localStorage.setItem(BEST_KEY, String(v)); } catch (_) {} };
+const cssVar = (k, fb) => (getComputedStyle(document.documentElement).getPropertyValue(k) || "").trim() || fb;
+
+function spawnFood() {
+  const free = [];
+  for (let y = 0; y < GRID; y++)
+    for (let x = 0; x < GRID; x++)
+      if (!snake.some((s) => s.x === x && s.y === y)) free.push({ x, y });
+  return free.length ? free[Math.floor(Math.random() * free.length)] : { x: 0, y: 0 };
+}
+
+function syncHud() {
+  scoreEl.textContent = String(score);
+  bestEl.textContent = String(best);
+  dirEl.textContent = "Heading: " + nextDir.name;
+  for (const k of Object.keys(dirBtns)) dirBtns[k].classList.toggle("dir-active", nextDir.name === k);
+  if (mode === "running") { badgeEl.textContent = "Running"; badgeEl.className = "badge"; pauseBtn.textContent = "Pause"; }
+  else if (mode === "paused") { badgeEl.textContent = "Paused"; badgeEl.className = "badge paused"; pauseBtn.textContent = "Resume"; }
+  else { badgeEl.textContent = "Game Over"; badgeEl.className = "badge over"; pauseBtn.textContent = "Play Again"; }
+}
+
+const stopLoop = () => { if (rafId) { cancelAnimationFrame(rafId); rafId = 0; } };
+const armLoop = () => { if (mode === "running" && !rafId) { lastTick = performance.now(); rafId = requestAnimationFrame(loop); } };
+function loop(now) {
+  rafId = 0;
+  if (mode !== "running") return;
+  if (now - lastTick >= TICK_MS) { lastTick = now; step(); }
+  if (mode === "running") rafId = requestAnimationFrame(loop);
+}
+
+function step() {
+  dir = nextDir;
+  const head = { x: snake[0].x + dir.x, y: snake[0].y + dir.y };
+  const eat = head.x === food.x && head.y === food.y;
+  const body = eat ? snake : snake.slice(0, -1);
+  if (head.x < 0 || head.y < 0 || head.x >= GRID || head.y >= GRID || body.some((s) => s.x === head.x && s.y === head.y)) {
+    mode = "over"; stopLoop(); syncHud(); draw(); return;
+  }
+  snake.unshift(head);
+  if (eat) {
+    score += 10; if (score > best) { best = score; saveBest(best); }
+    food = spawnFood(); syncHud();
+  } else snake.pop();
+  draw();
+}
+
+function draw() {
+  const bg = cssVar("--bg", "#0d1117"), accent = cssVar("--accent", "#38bdf8");
+  const danger = cssVar("--danger", "#f85149"), ink = cssVar("--ink", "#e6edf3");
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  ctx.strokeStyle = "rgba(148,163,184,0.10)"; ctx.lineWidth = 1; ctx.beginPath();
+  for (let i = 1; i < GRID; i++) {
+    const p = i * CELL + 0.5;
+    ctx.moveTo(p, 0); ctx.lineTo(p, canvas.height);
+    ctx.moveTo(0, p); ctx.lineTo(canvas.width, p);
+  }
+  ctx.stroke();
+
+  const fx = food.x * CELL + CELL / 2, fy = food.y * CELL + CELL / 2;
+  ctx.fillStyle = "rgba(248,81,73,0.16)"; ctx.beginPath(); ctx.arc(fx, fy, CELL * 0.62, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "rgba(248,81,73,0.34)"; ctx.beginPath(); ctx.arc(fx, fy, CELL * 0.45, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = danger; ctx.beginPath(); ctx.arc(fx, fy, CELL * 0.30, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = "rgba(255,255,255,0.7)"; ctx.beginPath(); ctx.arc(fx - 2.2, fy - 2.2, 2, 0, Math.PI * 2); ctx.fill();
+
+  for (let i = snake.length - 1; i >= 0; i--) {
+    const seg = snake[i], pad = i === 0 ? 1.5 : 2.5, sz = CELL - pad * 2;
+    const x = seg.x * CELL + pad, y = seg.y * CELL + pad;
+    ctx.save();
+    ctx.globalAlpha = i === 0 ? 1 : Math.max(0.36, 0.96 - (i / Math.max(1, snake.length)) * 0.56);
+    ctx.fillStyle = i === 0 ? "#3fb950" : accent;
+    ctx.fillRect(x, y, sz, sz);
+    ctx.fillStyle = "rgba(255,255,255,0.18)";
+    ctx.fillRect(x + 2, y + 2, sz - 4, 3);
+    ctx.restore();
+    if (i === 0) {
+      const cx = seg.x * CELL + CELL / 2, cy = seg.y * CELL + CELL / 2;
+      const ex = dir.x * 4, ey = dir.y * 4, px = -dir.y * 4, py = dir.x * 4;
+      ctx.fillStyle = "#061018"; ctx.beginPath();
+      ctx.arc(cx + ex + px, cy + ey + py, 2.4, 0, Math.PI * 2);
+      ctx.arc(cx + ex - px, cy + ey - py, 2.4, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  if (mode !== "running") {
+    ctx.fillStyle = "rgba(8,12,17,0.64)"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = ink; ctx.font = "700 28px ui-sans-serif, system-ui, sans-serif";
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.fillText(mode === "paused" ? "PAUSED" : "GAME OVER", canvas.width / 2, canvas.height / 2 - 14);
+    ctx.fillStyle = accent; ctx.font = "600 14px ui-sans-serif, system-ui, sans-serif";
+    ctx.fillText(mode === "paused" ? "Tap Resume or press Space" : "Score " + score + " · Tap Restart or Space", canvas.width / 2, canvas.height / 2 + 18);
+  }
+}
+
+function setDirection(x, y, name) {
+  if (mode === "over" || (x === -dir.x && y === -dir.y)) return;
+  nextDir = { x, y, name };
+  if (mode === "paused") { mode = "running"; armLoop(); }
+  syncHud(); draw();
+}
+function togglePause() {
+  if (mode === "over") { reset(); return; }
+  mode = mode === "running" ? "paused" : "running";
+  if (mode === "running") armLoop(); else stopLoop();
+  syncHud(); draw();
+}
+function reset() {
+  stopLoop();
+  snake = [{ x: 10, y: 10 }, { x: 9, y: 10 }, { x: 8, y: 10 }, { x: 7, y: 10 }];
+  dir = nextDir = { x: 1, y: 0, name: "RIGHT" };
+  score = 0; mode = "running"; food = spawnFood();
+  syncHud(); draw(); armLoop();
+}
+
+dirBtns.UP.onclick = () => setDirection(0, -1, "UP");
+dirBtns.DOWN.onclick = () => setDirection(0, 1, "DOWN");
+dirBtns.LEFT.onclick = () => setDirection(-1, 0, "LEFT");
+dirBtns.RIGHT.onclick = () => setDirection(1, 0, "RIGHT");
+pauseBtn.onclick = togglePause;
+document.getElementById("btn-restart").onclick = reset;
+
+window.addEventListener("keydown", (ev) => {
+  const m = { ArrowUp:[0,-1,"UP"], w:[0,-1,"UP"], W:[0,-1,"UP"], ArrowDown:[0,1,"DOWN"], s:[0,1,"DOWN"], S:[0,1,"DOWN"],
+              ArrowLeft:[-1,0,"LEFT"], a:[-1,0,"LEFT"], A:[-1,0,"LEFT"], ArrowRight:[1,0,"RIGHT"], d:[1,0,"RIGHT"], D:[1,0,"RIGHT"] }[ev.key];
+  if (m) { ev.preventDefault(); setDirection(m[0], m[1], m[2]); }
+  else if (ev.key === " " || ev.code === "Space") { ev.preventDefault(); togglePause(); }
+  else if (ev.key === "r" || ev.key === "R") { ev.preventDefault(); reset(); }
+});
+window.__ditingHost?.onEvent?.((t) => { if (t === "theme_update") draw(); });
+reset();
+</script>
+</body>
+</html>

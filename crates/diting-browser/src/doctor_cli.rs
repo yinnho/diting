@@ -470,6 +470,8 @@ pub fn doctor_endpoints() -> Vec<&'static str> {
         "/account/login",
         "/account/import_browser",
         "/live",
+        "/ui",
+        "/ui/session",
         "/plugins",
         "/json/version",
         "/json/list",

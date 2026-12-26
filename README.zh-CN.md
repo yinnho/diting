@@ -27,9 +27,11 @@
 brew install yinnho/tap/diting
 # 或五平台通用安装脚本：
 curl -fsSL https://diting.aginx.net/install.sh -o install.sh && sh install.sh
-diting setup claude-code           # → 一键接入 MCP（另支持 cursor / opencode / codex / windsurf / vscode）
-DITING_BIND=127.0.0.1:8089 diting  # → HTTP、CDP、Firecrawl v1/v2 与原生 WebMCP 共用 :8089
-diting mcp                         # → 内置 MCP JSON-RPC 2.0 stdio 服务（16 工具，零 Node.js）
+diting setup claude-code                     # → 一键接入 MCP（另支持 cursor / opencode / codex / windsurf / vscode）
+DITING_BIND=127.0.0.1:8089 diting            # → HTTP、CDP、Firecrawl v1/v2、原生 WebMCP 与 /ui 共用 :8089
+diting mcp                                   # → 内置 MCP JSON-RPC 2.0 stdio 服务（16 工具，零 Node.js）
+diting ui-check examples/agent-ui/2048.html  # → 沙箱化 Generative UI 自检门禁（JSON 回执，50ms Watchdog）
+diting preview examples/agent-ui/snake.html  # → 任意浏览器秒开 Agent 生成 HTML 交互预览（零 Chromium）
 ```
 
 [![Diting v0.19.0 — 103 毫秒发布片：Rust 1.101.0 (Edition 2024) + Chrome 158 同源 V8 15.8 单文件零 Chromium，冷启动 7.1 MB / 10 并发 V8 仅 56.2 MB、Tailwind 4K 5.25x、47 套件官方 WPT 92.40%、独立第三方 WebStone WebMainBench #1（67.53 分，103 ms 中位耗时较 Chromium 156 快 14.2 倍）](https://diting.aginx.net/videos/v0190-film-b-103ms.gif)](https://diting.aginx.net/videos/diting-v0190-film-b-103-milliseconds-en.mp4)
@@ -172,9 +174,51 @@ Agent 的总成本 = 信息引擎效率 × 模型效率。这里是引擎那一�
 - **聚合搜索**——7 类 21 个原生引擎（含中文互联网），并发查询、合并去重；命中带章节级摘要
 - **Flow**——agent 摸出来的多步操作沉淀为可重放的 JSON 文档：重跑零模型 token
 - **文档与视频产出**——markdown → 确定性 HTML + 图表（同输入同字节）；页面集导出 PDF / PPTX / DOCX 与确定性时间轴 MP4 视频
+- **Generative UI 运行时**——零 Chromium 原生渲染并运行不可信的 Agent 生成 HTML/CSS/JS（微应用、看板、表单、Canvas/Grid 小游戏）：离线沙箱、规范化 `app_root` 路径隔离、50 ms JS 死循环强杀、48 MB 堆上限、脏矩形光栅化与 0% 空载 CPU
 - **进程外插件扩展**——可选本地插件（`~/.diting/plugins/<id>/plugin.json`，详见 [`PLUGIN_PROTOCOL.md`](PLUGIN_PROTOCOL.md) 与极简示例 [`examples/plugins/corp-kb/`](examples/plugins/corp-kb/)）通过本地回环 HTTP 挂载自定义路由或增量私域搜索源 `search_providers`（`GET /plugins` 输出 `status`、`restart_count`、`last_exit_code`、`last_error`；`DITING_NO_PLUGINS=1` 一键关闭），核心单二进制保持 100% 自包含
 - **回执文化**——每次 fetch 报告服务层级、重定向链、内容哈希。agent 依据"实际发生了什么"行动
 - **本地记忆**——fetch/搜索缓存（SQLite FTS5），中文子串匹配，读过的不重付网络费
+
+## Generative UI：面向 Agent 生成 HTML 的交互运行时
+
+AI Agent 正越来越多地直接输出可交互的 HTML/CSS/JS（仪表盘、微应用、表单以及可玩的 Canvas/Grid 小游戏），而非静态 Markdown。Diting 在同一个单文件 Rust 二进制（冷启动仅 `~11 MB` RSS，零 Chromium）内原生渲染并运行不可信的 Agent 生成 HTML——可点击、可滚动、可键盘操控，并处于严格沙箱隔离之下。
+
+| 实测指标（`main` 分支 release 二进制） | 实测结果 | 底层机制 |
+| --- | ---: | --- |
+| **冷启动首帧**（`1080×2252` XRGB8888 SHM 交互应用） | **65 ms** | 独立 `BrowserContext` + 自有 V8 + CSS/布局/绘制引擎 |
+| **局部点击重绘**（占屏面积 `0.53%`） | **2 ms** | 脏矩形（dirty-rect）与滚动平移（scroll-shift）CPU 光栅化 |
+| **V8 死循环强杀**（`50 ms` 交互 Watchdog） | **52 ms** | 分级加载/交互 Watchdog（对比 `10s+` 兜底，`:8089` 服务持续健康） |
+| **静态页面空载 CPU** | **0%** | 响应式 `tokio::select!` 事件循环（无定时器/动画时零空转） |
+| **内存与沙箱隔离** | **48 MB 上限** | 单表面严格 V8 堆上限 + 离线网络沙箱 + 规范化 `app_root` 路径隔离 |
+| **运行时体量** | **~11 MB RSS** | 单文件 Rust 二进制，零 Chromium |
+
+同一运行时提供三个通用协议入口：
+
+1. **无头自检门禁（`diting ui-check`）**——在将生成结果呈现给用户前，以结构化 JSON 自动校验零 JS 报错、非白屏渲染帧与点击后的 DOM 变更：
+
+```bash
+diting ui-check examples/agent-ui/2048.html --width 420 --height 720 --tap 210,360 --out preview.png
+```
+
+2. **即时交互预览（`diting preview` 与 `POST /ui/session` → `/ui`）**——在任意浏览器中直接交互或试玩 Agent 生成的 HTML 与小游戏（支持鼠标、触控、滚轮、键盘及 WebSocket 实时脏矩形 PNG 流），可立即试玩 [`examples/agent-ui/snake.html`](examples/agent-ui/snake.html) 与 [`examples/agent-ui/2048.html`](examples/agent-ui/2048.html)：
+
+```bash
+# 一行命令启动本地实时交互预览
+diting preview examples/agent-ui/snake.html
+
+# 或通过运行中的 :8089 守护进程创建会话 → 浏览器打开 http://127.0.0.1:8089/ui
+curl -sS -X POST http://127.0.0.1:8089/ui/session \
+  -H 'Content-Type: application/json' \
+  -d '{"entry":"examples/agent-ui/2048.html","width":420,"height":720}'
+```
+
+3. **原生/嵌入式 UI 合成器（`diting --ui-compositor`）**——面向手机、桌面、终端或嵌入式宿主的零拷贝 UDS NDJSON + XRGB8888 POSIX 共享内存帧缓冲，内置输入法焦点生命周期（`ime_focus` / `ime_blur` / `text_input`）以及防篡改通用双向桥 `window.__ditingHost` + `preload_js` + `:root` CSS 主题变量同步：
+
+```bash
+diting --ui-compositor /tmp/diting-ui.sock
+# 通过 UDS 发送 open / touch / text_input / theme_update / host_reply 等 NDJSON 指令；
+# 从 POSIX SHM 读取 XRGB8888 脏矩形帧，并接收 frame_ready / ime_focus / ime_blur / host_call 事件
+```
 
 ## 快速开始
 

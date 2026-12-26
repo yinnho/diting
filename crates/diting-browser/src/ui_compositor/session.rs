@@ -17,16 +17,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use diting::diting_browser::{BrowserContext, Page as InnerPage};
-use diting::diting_js::{
-    NativeInputOp, NativeKeyEvent, NativeKeyKind, NativeTouchKind, NativeTouchPoint,
-};
+use diting::diting_js::{NativeInputOp, NativeMouseKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
 use super::host_bridge::{HostBridge, HostBridgeMessage};
 use super::ime::{ImeRect, ImeTracker, ImeTransition};
-use super::shm::{DirtyRect, FrameSink, ShmSurface};
+use super::input_map::{build_key_events, build_mouse_event, build_touch_op};
+#[cfg(unix)]
+use super::shm::ShmSurface;
+use super::shm::{ChannelFrameSink, DirtyRect, FramePatch, FrameSink};
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const DEFAULT_LOAD_TIMEOUT_MS: u64 = 500;
@@ -47,6 +48,10 @@ fn default_interact_timeout_ms() -> u64 {
 
 fn default_heap_cap_mb() -> usize {
     DEFAULT_HEAP_CAP_MB
+}
+
+fn default_key_phase() -> String {
+    "press".to_string()
 }
 
 /// Parameters carried by the `open` NDJSON command.
@@ -91,6 +96,47 @@ pub enum ClientCommand {
         #[serde(default)]
         #[allow(dead_code)]
         ts_ms: Option<u64>,
+    },
+    Key {
+        #[serde(default)]
+        session: String,
+        #[serde(default = "default_key_phase")]
+        phase: String,
+        key: String,
+        #[serde(default)]
+        code: Option<String>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        modifiers: i64,
+    },
+    Mouse {
+        #[serde(default)]
+        session: String,
+        phase: String,
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        button: Option<String>,
+        #[serde(default)]
+        buttons: Option<u64>,
+        #[serde(default)]
+        click_count: Option<u64>,
+        #[serde(default)]
+        modifiers: u64,
+    },
+    Wheel {
+        #[serde(default)]
+        session: String,
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        dx: f64,
+        #[serde(default)]
+        dy: f64,
+        #[serde(default)]
+        #[allow(dead_code)]
+        modifiers: u64,
     },
     ThemeUpdate {
         #[serde(default)]
@@ -142,6 +188,28 @@ pub enum SessionCmd {
         x: f64,
         y: f64,
     },
+    Key {
+        phase: String,
+        key: String,
+        code: Option<String>,
+        text: Option<String>,
+        modifiers: i64,
+    },
+    Mouse {
+        phase: String,
+        x: f64,
+        y: f64,
+        button: Option<String>,
+        buttons: Option<u64>,
+        click_count: Option<u64>,
+        modifiers: u64,
+    },
+    Wheel {
+        x: f64,
+        y: f64,
+        dx: f64,
+        dy: f64,
+    },
     ThemeUpdate {
         theme: Value,
     },
@@ -169,6 +237,7 @@ pub enum SessionCmd {
 pub enum CompositorEvent {
     Opened {
         session: String,
+        #[serde(skip_serializing_if = "String::is_empty")]
         shm_path: String,
         width: u32,
         height: u32,
@@ -221,12 +290,38 @@ pub struct SurfaceHandle {
     join: Option<std::thread::JoinHandle<()>>,
 }
 
+enum SinkKind {
+    #[cfg(unix)]
+    Shm,
+    Channel(mpsc::UnboundedSender<FramePatch>),
+}
+
 impl SurfaceHandle {
-    /// Spawn a dedicated worker thread with the V8 stack budget and start
-    /// loading `params`. Events stream out via `event_tx`.
+    /// Spawn a dedicated worker thread with the V8 stack budget backed by a
+    /// POSIX SHM surface (Unix UDS compositor face).
+    #[cfg(unix)]
     pub fn spawn(
         params: OpenParams,
         event_tx: mpsc::UnboundedSender<CompositorEvent>,
+    ) -> Result<Self, String> {
+        Self::spawn_inner(params, event_tx, SinkKind::Shm)
+    }
+
+    /// Spawn a dedicated worker thread backed by a cross-platform in-memory
+    /// [`ChannelFrameSink`] that emits one [`FramePatch`] strictly before each
+    /// matching [`CompositorEvent::FrameReady`].
+    pub fn spawn_channel(
+        params: OpenParams,
+        event_tx: mpsc::UnboundedSender<CompositorEvent>,
+        patch_tx: mpsc::UnboundedSender<FramePatch>,
+    ) -> Result<Self, String> {
+        Self::spawn_inner(params, event_tx, SinkKind::Channel(patch_tx))
+    }
+
+    fn spawn_inner(
+        params: OpenParams,
+        event_tx: mpsc::UnboundedSender<CompositorEvent>,
+        sink_kind: SinkKind,
     ) -> Result<Self, String> {
         let session = params.session.clone();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
@@ -250,7 +345,9 @@ impl SurfaceHandle {
                     }
                 };
                 let local = tokio::task::LocalSet::new();
-                rt.block_on(local.run_until(run_surface_worker(params, cmd_rx, event_tx)));
+                rt.block_on(
+                    local.run_until(run_surface_worker(params, cmd_rx, event_tx, sink_kind)),
+                );
                 diting::diting_js::clear_thread_caches();
                 crate::release_mem::release_to_os();
             })
@@ -263,6 +360,7 @@ impl SurfaceHandle {
         })
     }
 
+    #[cfg(unix)]
     pub fn session_id(&self) -> &str {
         &self.session
     }
@@ -328,6 +426,7 @@ struct SurfaceSession {
     last_painted_sig: Option<FrameSig>,
     last_frame_at: Instant,
     pending_frame_flush: bool,
+    mouse_buttons_mask: u64,
 }
 
 impl SurfaceSession {
@@ -537,10 +636,36 @@ impl SurfaceSession {
         if self.last_frame_at.elapsed() >= FRAME_INTERVAL {
             self.pending_frame_flush = false;
             self.render_and_publish(force_raster, false).await?;
-        } else if force_raster || self.last_painted_sig != Some(self.current_frame_sig()) {
-            self.pending_frame_flush = true;
+        } else {
+            self.page.inner.sync_canvas_bitmaps();
+            if force_raster || self.last_painted_sig != Some(self.current_frame_sig()) {
+                self.pending_frame_flush = true;
+            }
         }
         Ok(())
+    }
+
+    fn dispatch_checked(&mut self, op: &NativeInputOp, budget: Duration) -> bool {
+        let res = self.page.inner.dispatch_native_input(op, budget);
+        self.check_health(res.as_ref().err().map(String::as_str))
+    }
+
+    async fn finish_turn(&mut self, throttled: bool, force_raster: bool) -> bool {
+        self.drain_host_bridge();
+        self.sync_ime();
+        let res = if throttled {
+            self.render_throttled(force_raster).await
+        } else {
+            self.pending_frame_flush = false;
+            self.render_and_publish(force_raster, false)
+                .await
+                .map(|_| ())
+        };
+        if let Err(err) = res {
+            self.emit_error("load_error", err);
+            return false;
+        }
+        true
     }
 
     async fn handle_command(&mut self, cmd: SessionCmd) -> bool {
@@ -548,59 +673,75 @@ impl SurfaceSession {
         match cmd {
             SessionCmd::Close => return false,
             SessionCmd::Touch { phase, x, y } => {
-                let Some(kind) = parse_touch_phase(&phase) else {
+                let Some((op, is_move)) = build_touch_op(&phase, x, y) else {
                     tracing::debug!("ui_compositor: ignoring unknown touch phase {phase:?}");
                     return true;
                 };
-                let is_move = matches!(kind, NativeTouchKind::Move);
-                let force = if matches!(kind, NativeTouchKind::End | NativeTouchKind::Cancel) {
-                    0.0
-                } else {
-                    1.0
-                };
-                let op = NativeInputOp::Touch {
-                    kind,
-                    points: vec![NativeTouchPoint {
-                        id: 0,
-                        x,
-                        y,
-                        radius_x: 1.0,
-                        radius_y: 1.0,
-                        rotation_angle: 0.0,
-                        force,
-                    }],
-                };
-                let res = self.page.inner.dispatch_native_input(&op, budget);
-                if !self.check_health(res.as_ref().err().map(String::as_str)) {
+                if !self.dispatch_checked(&op, budget) {
                     return false;
                 }
-                self.drain_host_bridge();
-                self.sync_ime();
-                if is_move {
-                    if let Err(err) = self.render_throttled(false).await {
-                        self.emit_error("load_error", err);
-                        return false;
-                    }
-                } else {
-                    self.pending_frame_flush = false;
-                    if let Err(err) = self.render_and_publish(false, false).await {
-                        self.emit_error("load_error", err);
+                return self.finish_turn(is_move, false).await;
+            }
+            SessionCmd::Key {
+                phase,
+                key,
+                code,
+                text,
+                modifiers,
+            } => {
+                let Some(events) =
+                    build_key_events(&phase, &key, code.as_deref(), text.as_deref(), modifiers)
+                else {
+                    tracing::debug!("ui_compositor: ignoring unknown key phase {phase:?}");
+                    return true;
+                };
+                for ev in events {
+                    if !self.dispatch_checked(&NativeInputOp::Key(ev), budget) {
                         return false;
                     }
                 }
+                return self.finish_turn(false, false).await;
+            }
+            SessionCmd::Mouse {
+                phase,
+                x,
+                y,
+                button,
+                buttons,
+                click_count,
+                modifiers,
+            } => {
+                let Some(ev) = build_mouse_event(
+                    &phase,
+                    x,
+                    y,
+                    button.as_deref(),
+                    buttons,
+                    click_count,
+                    modifiers,
+                    &mut self.mouse_buttons_mask,
+                ) else {
+                    tracing::debug!("ui_compositor: ignoring unknown mouse phase {phase:?}");
+                    return true;
+                };
+                let is_move = matches!(ev.kind, NativeMouseKind::Move);
+                if !self.dispatch_checked(&NativeInputOp::Mouse(ev), budget) {
+                    return false;
+                }
+                return self.finish_turn(is_move, false).await;
+            }
+            SessionCmd::Wheel { x, y, dx, dy } => {
+                if !self.dispatch_checked(&NativeInputOp::Wheel { x, y, dx, dy }, budget) {
+                    return false;
+                }
+                return self.finish_turn(false, false).await;
             }
             SessionCmd::ThemeUpdate { theme } => {
                 let expr = self.bridge.build_theme_update_eval(&theme);
                 if !self.run_privileged_bridge_eval(&expr).await {
                     return false;
                 }
-                self.drain_host_bridge();
-                self.sync_ime();
-                self.pending_frame_flush = false;
-                if let Err(err) = self.render_and_publish(true, false).await {
-                    self.emit_error("load_error", err);
-                    return false;
-                }
+                return self.finish_turn(false, true).await;
             }
             SessionCmd::Reload => {
                 if let Some(ImeTransition::Blur) = self.ime.reset() {
@@ -628,6 +769,7 @@ impl SurfaceSession {
                 self.last_painted_sig = None;
                 self.band_diff.reset();
                 self.pending_frame_flush = false;
+                self.mouse_buttons_mask = 0;
                 if let Err(err) = self.render_and_publish(true, true).await {
                     self.emit_error("load_error", err);
                     return false;
@@ -636,50 +778,19 @@ impl SurfaceSession {
                 self.sync_ime();
             }
             SessionCmd::TextInput { text, submit } => {
-                if !text.is_empty() {
-                    let res = self
-                        .page
-                        .inner
-                        .dispatch_native_input(&NativeInputOp::InsertText { text }, budget);
-                    if !self.check_health(res.as_ref().err().map(String::as_str)) {
-                        return false;
-                    }
-                }
-                if submit {
-                    let key_down = NativeInputOp::Key(NativeKeyEvent {
-                        kind: NativeKeyKind::KeyDown,
-                        key: "Enter".to_string(),
-                        code: "Enter".to_string(),
-                        text: "\r".to_string(),
-                        modifiers: 0,
-                        vk: 13,
-                        commands: Vec::new(),
-                    });
-                    let res = self.page.inner.dispatch_native_input(&key_down, budget);
-                    if !self.check_health(res.as_ref().err().map(String::as_str)) {
-                        return false;
-                    }
-                    let key_up = NativeInputOp::Key(NativeKeyEvent {
-                        kind: NativeKeyKind::KeyUp,
-                        key: "Enter".to_string(),
-                        code: "Enter".to_string(),
-                        text: String::new(),
-                        modifiers: 0,
-                        vk: 13,
-                        commands: Vec::new(),
-                    });
-                    let res = self.page.inner.dispatch_native_input(&key_up, budget);
-                    if !self.check_health(res.as_ref().err().map(String::as_str)) {
-                        return false;
-                    }
-                }
-                self.drain_host_bridge();
-                self.sync_ime();
-                self.pending_frame_flush = false;
-                if let Err(err) = self.render_and_publish(false, false).await {
-                    self.emit_error("load_error", err);
+                if !text.is_empty()
+                    && !self.dispatch_checked(&NativeInputOp::InsertText { text }, budget)
+                {
                     return false;
                 }
+                if submit && let Some(events) = build_key_events("press", "Enter", None, None, 0) {
+                    for ev in events {
+                        if !self.dispatch_checked(&NativeInputOp::Key(ev), budget) {
+                            return false;
+                        }
+                    }
+                }
+                return self.finish_turn(false, false).await;
             }
             SessionCmd::HostReply {
                 id,
@@ -693,13 +804,7 @@ impl SurfaceSession {
                 if !self.run_privileged_bridge_eval(&expr).await {
                     return false;
                 }
-                self.drain_host_bridge();
-                self.sync_ime();
-                self.pending_frame_flush = false;
-                if let Err(err) = self.render_and_publish(false, false).await {
-                    self.emit_error("load_error", err);
-                    return false;
-                }
+                return self.finish_turn(false, false).await;
             }
             SessionCmd::HostEvent {
                 event_type,
@@ -709,13 +814,7 @@ impl SurfaceSession {
                 if !self.run_privileged_bridge_eval(&expr).await {
                     return false;
                 }
-                self.drain_host_bridge();
-                self.sync_ime();
-                self.pending_frame_flush = false;
-                if let Err(err) = self.render_and_publish(false, false).await {
-                    self.emit_error("load_error", err);
-                    return false;
-                }
+                return self.finish_turn(false, false).await;
             }
         }
         true
@@ -782,11 +881,20 @@ impl SurfaceSession {
                     let Some(mut cmd) = maybe_cmd else {
                         break;
                     };
-                    // Coalesce back-to-back queued `touch move` bursts without
-                    // dropping any subsequent non-move command.
+                    // Coalesce back-to-back queued `touch move` or `mouse move`
+                    // bursts without dropping any subsequent non-move command.
                     if is_touch_move(&cmd) {
                         while let Ok(next) = cmd_rx.try_recv() {
                             if is_touch_move(&next) {
+                                cmd = next;
+                            } else {
+                                buffered_cmd = Some(next);
+                                break;
+                            }
+                        }
+                    } else if is_mouse_move(&cmd) {
+                        while let Ok(next) = cmd_rx.try_recv() {
+                            if is_mouse_move(&next) {
                                 cmd = next;
                             } else {
                                 buffered_cmd = Some(next);
@@ -813,7 +921,7 @@ impl SurfaceSession {
                     {
                         force_raster = true;
                     }
-                    if self.page.inner.next_timer_delay_ms().is_some_and(|d| d <= 1) {
+                    if self.page.inner.next_timer_delay_ms().is_some_and(|d| d <= 2) {
                         let budget = Duration::from_millis(self.cfg.interact_timeout_ms);
                         let pump_res = self.page.inner.pump_due_event_loop_once(budget).await;
                         if !self.check_health(pump_res.as_ref().err().map(String::as_str)) {
@@ -833,8 +941,11 @@ impl SurfaceSession {
                             self.emit_error("load_error", err);
                             break;
                         }
-                    } else if self.last_painted_sig != Some(self.current_frame_sig()) {
-                        self.pending_frame_flush = true;
+                    } else {
+                        self.page.inner.sync_canvas_bitmaps();
+                        if self.last_painted_sig != Some(self.current_frame_sig()) {
+                            self.pending_frame_flush = true;
+                        }
                     }
                 }
 
@@ -866,6 +977,7 @@ async fn run_surface_worker(
     params: OpenParams,
     cmd_rx: mpsc::UnboundedReceiver<SessionCmd>,
     event_tx: mpsc::UnboundedSender<CompositorEvent>,
+    sink_kind: SinkKind,
 ) {
     let session_id = params.session.clone();
     let emit_err = |code: &'static str, message: String| {
@@ -1003,26 +1115,41 @@ async fn run_surface_worker(
         return;
     }
 
-    let surface =
-        match ShmSurface::create(&cfg.session, cfg.width, cfg.height, params.double_buffer) {
-            Ok(s) => s,
+    let (sink, format): (Box<dyn FrameSink>, &'static str) = match sink_kind {
+        #[cfg(unix)]
+        SinkKind::Shm => {
+            match ShmSurface::create(&cfg.session, cfg.width, cfg.height, params.double_buffer) {
+                Ok(s) => (Box::new(s), "xrgb8888"),
+                Err(err) => {
+                    emit_err(
+                        "load_error",
+                        format!("failed to allocate SHM surface: {err}"),
+                    );
+                    return;
+                }
+            }
+        }
+        SinkKind::Channel(patch_tx) => match ChannelFrameSink::new(cfg.width, cfg.height, patch_tx)
+        {
+            Ok(s) => (Box::new(s), "png"),
             Err(err) => {
                 emit_err(
                     "load_error",
-                    format!("failed to allocate SHM surface: {err}"),
+                    format!("failed to allocate channel frame sink: {err}"),
                 );
                 return;
             }
-        };
+        },
+    };
 
     let opened = CompositorEvent::Opened {
         session: cfg.session.clone(),
-        shm_path: surface.path().to_string_lossy().into_owned(),
-        width: surface.width(),
-        height: surface.height(),
-        stride: surface.stride(),
-        format: "xrgb8888",
-        slots: if surface.double_buffered() {
+        shm_path: sink.path().to_string_lossy().into_owned(),
+        width: sink.width(),
+        height: sink.height(),
+        stride: sink.stride(),
+        format,
+        slots: if sink.double_buffered() {
             Some(2)
         } else {
             None
@@ -1033,7 +1160,7 @@ async fn run_surface_worker(
     let mut session = SurfaceSession {
         cfg,
         page,
-        sink: Box::new(surface),
+        sink,
         band_diff: diting::diting_js::ops::BandDiffState::default(),
         bridge,
         ime: ImeTracker::new(),
@@ -1042,6 +1169,7 @@ async fn run_surface_worker(
         last_painted_sig: None,
         last_frame_at: Instant::now() - FRAME_INTERVAL,
         pending_frame_flush: false,
+        mouse_buttons_mask: 0,
     };
 
     if let Err(err) = session.render_and_publish(true, true).await {
@@ -1226,18 +1354,12 @@ fn lexical_escapes_root(entry: &Path, canon_root: &Path) -> bool {
     !normalized.starts_with(canon_root)
 }
 
-fn parse_touch_phase(phase: &str) -> Option<NativeTouchKind> {
-    match phase {
-        "down" => Some(NativeTouchKind::Start),
-        "move" => Some(NativeTouchKind::Move),
-        "up" => Some(NativeTouchKind::End),
-        "cancel" => Some(NativeTouchKind::Cancel),
-        _ => None,
-    }
-}
-
 fn is_touch_move(cmd: &SessionCmd) -> bool {
     matches!(cmd, SessionCmd::Touch { phase, .. } if phase == "move")
+}
+
+fn is_mouse_move(cmd: &SessionCmd) -> bool {
+    matches!(cmd, SessionCmd::Mouse { phase, .. } if phase.eq_ignore_ascii_case("move"))
 }
 
 fn is_timeout_error(msg: &str) -> bool {

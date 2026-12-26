@@ -1,21 +1,36 @@
+#[cfg(unix)]
 use std::fs::File;
+#[cfg(unix)]
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 
-use super::shm::{DirtyRect, FrameSink, ShmSurface};
-use super::{DEFAULT_UI_SOCKET, parse_cli_flag, start};
+use super::input_map::{KeyPhase, build_key_event, build_mouse_event, parse_key_phase};
+use super::preview::{PreviewParseOutcome, parse_preview_cli_args};
+#[cfg(unix)]
+use super::shm::ShmSurface;
+use super::shm::{ChannelFrameSink, DirtyRect, FrameSink};
+#[cfg(unix)]
+use super::start;
+use super::{DEFAULT_UI_SOCKET, parse_cli_flag, preview_routes};
 
+#[cfg(unix)]
 struct TestClient {
     reader: BufReader<tokio::net::unix::OwnedReadHalf>,
     writer: tokio::net::unix::OwnedWriteHalf,
 }
 
+#[cfg(unix)]
 impl TestClient {
     async fn connect(sock: &Path) -> Self {
         let stream = UnixStream::connect(sock)
@@ -75,6 +90,7 @@ impl TestClient {
 
 /// Read pixel `(x, y)` from an XRGB8888 SHM file at `slot` using the exact
 /// little-endian formula used by compositor hosts: `u32::from_le_bytes(...) & 0x00FF_FFFF`.
+#[cfg(unix)]
 fn read_xrgb_pixel(
     shm_path: &Path,
     width: usize,
@@ -94,6 +110,7 @@ fn read_xrgb_pixel(
     u32::from_le_bytes(raw) & 0x00FF_FFFF
 }
 
+#[cfg(unix)]
 async fn wait_for_unlink(path: &Path, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
@@ -129,6 +146,7 @@ fn cli_flag_parsing_supports_bare_equals_and_space_forms() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn shm_surface_subrect_and_scroll_shift_produce_exact_xrgb_pixels() {
     let mut surf = ShmSurface::create("unit-shift", 4, 4, false).expect("create SHM");
@@ -202,6 +220,7 @@ fn shm_surface_subrect_and_scroll_shift_produce_exact_xrgb_pixels() {
     assert!(!shm_path.exists(), "Drop must unlink SHM file");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn ui_compositor_open_render_xrgb_shm_touch_tap_theme_update_and_close_unlinks_shm() {
     let tmp = tempfile::tempdir().unwrap();
@@ -401,6 +420,7 @@ async fn ui_compositor_open_render_xrgb_shm_touch_tap_theme_update_and_close_unl
     assert!(!sock.exists(), "shutdown must unlink UDS socket");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn ui_compositor_sandbox_blocks_network_and_path_escape_and_cuts_infinite_loop_in_50ms() {
     let tmp = tempfile::tempdir().unwrap();
@@ -552,6 +572,7 @@ async fn ui_compositor_sandbox_blocks_network_and_path_escape_and_cuts_infinite_
     handle.shutdown().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn ui_compositor_oom_emits_error_and_recovers() {
     let tmp = tempfile::tempdir().unwrap();
@@ -650,6 +671,7 @@ async fn ui_compositor_oom_emits_error_and_recovers() {
     handle.shutdown().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn ui_compositor_host_bridge_preload_js_call_reply_event_toast_and_close_request() {
     let tmp = tempfile::tempdir().unwrap();
@@ -799,6 +821,7 @@ async fn ui_compositor_host_bridge_preload_js_call_reply_event_toast_and_close_r
     handle.shutdown().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn ui_compositor_ime_focus_text_input_and_ime_blur() {
     let tmp = tempfile::tempdir().unwrap();
@@ -905,6 +928,7 @@ async fn ui_compositor_ime_focus_text_input_and_ime_blur() {
     handle.shutdown().await;
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn ui_compositor_double_buffer_toggles_slot_and_static_page_stays_idle() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1022,4 +1046,815 @@ async fn ui_compositor_double_buffer_toggles_slot_and_static_page_stays_idle() {
     drop(client);
     wait_for_unlink(&shm_path, Duration::from_secs(5)).await;
     handle.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ui_compositor_canvas_2d_raf_and_keyboard_game_loop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app_dir = tmp.path().join("game");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    let entry = app_dir.join("game.html");
+    std::fs::write(
+        &entry,
+        r##"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 0; width: 240px; height: 240px; background: #080810; overflow: hidden; }
+  #game { position: fixed; left: 20px; top: 20px; width: 200px; height: 200px; display: block; }
+</style>
+</head>
+<body>
+  <canvas id="game" width="200" height="200"></canvas>
+  <script>
+    const ctx = document.getElementById('game').getContext('2d');
+    let px = 20;
+    let py = 20;
+    let running = true;
+    let dirty = true;
+
+    function draw() {
+      ctx.fillStyle = '#101018';
+      ctx.fillRect(0, 0, 200, 200);
+      ctx.fillStyle = '#ff3366';
+      ctx.fillRect(px, py, 24, 24);
+      dirty = false;
+    }
+
+    draw();
+
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowRight') {
+        px += 40;
+        dirty = true;
+      } else if (e.key === 'ArrowDown') {
+        py += 40;
+        dirty = true;
+      } else if (e.key === 'Escape') {
+        running = false;
+      }
+    });
+
+    function loop() {
+      if (dirty) draw();
+      if (running) requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>"##,
+    )
+    .unwrap();
+
+    let sock = tmp.path().join("game.sock");
+    let handle = start(sock.clone()).await.unwrap();
+    let mut client = TestClient::connect(&sock).await;
+
+    client
+        .send(&json!({
+            "op": "open",
+            "session": "canvas-game",
+            "entry": entry.to_string_lossy(),
+            "app_root": app_dir.to_string_lossy(),
+            "width": 240,
+            "height": 240,
+            "sandbox": true
+        }))
+        .await;
+
+    let opened = client.next_event(Duration::from_secs(10)).await;
+    assert_eq!(opened["event"], "opened");
+    let shm_path = PathBuf::from(opened["shm_path"].as_str().unwrap());
+    let frame1 = client.next_event(Duration::from_secs(10)).await;
+    assert_eq!(frame1["event"], "frame_ready");
+    assert_eq!(frame1["seq"], 1);
+
+    // Canvas is placed at (20, 20), player square starts at canvas (20..44, 20..44) => surface (40..64, 40..64).
+    assert_eq!(
+        read_xrgb_pixel(&shm_path, 240, 240, 960, 0, 52, 52),
+        0x00FF_3366
+    );
+    assert_eq!(
+        read_xrgb_pixel(&shm_path, 240, 240, 960, 0, 92, 52),
+        0x0010_1018
+    );
+
+    // Press ArrowRight -> player moves to canvas (60..84, 20..44) => surface (80..104, 40..64).
+    client
+        .send(&json!({
+            "op": "key",
+            "session": "canvas-game",
+            "phase": "press",
+            "key": "ArrowRight"
+        }))
+        .await;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut right_dirty = None;
+    while Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        let ev = client.next_event(rem).await;
+        if ev["event"] == "frame_ready"
+            && read_xrgb_pixel(&shm_path, 240, 240, 960, 0, 92, 52) == 0x00FF_3366
+        {
+            right_dirty = Some(ev["dirty"].clone());
+            break;
+        }
+    }
+    let dirty = right_dirty.expect("ArrowRight must update canvas player square via rAF");
+    assert_eq!(
+        read_xrgb_pixel(&shm_path, 240, 240, 960, 0, 52, 52),
+        0x0010_1018
+    );
+    let dw = dirty["w"].as_u64().unwrap();
+    let dh = dirty["h"].as_u64().unwrap();
+    assert!(
+        dw > 0 && dh > 0 && dw < 240 && dh < 240,
+        "canvas move must emit tight dirty rect, got {dirty}"
+    );
+
+    // Send ArrowDown as separate down + up phases -> surface (80..104, 80..104).
+    client
+        .send(&json!({
+            "op": "key",
+            "session": "canvas-game",
+            "phase": "down",
+            "key": "ArrowDown"
+        }))
+        .await;
+    client
+        .send(&json!({
+            "op": "key",
+            "session": "canvas-game",
+            "phase": "up",
+            "key": "ArrowDown"
+        }))
+        .await;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut moved_down = false;
+    while Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        let ev = client.next_event(rem).await;
+        if ev["event"] == "frame_ready"
+            && read_xrgb_pixel(&shm_path, 240, 240, 960, 0, 92, 92) == 0x00FF_3366
+        {
+            moved_down = true;
+            break;
+        }
+    }
+    assert!(moved_down, "ArrowDown must move player square downward");
+    assert_eq!(
+        read_xrgb_pixel(&shm_path, 240, 240, 960, 0, 92, 52),
+        0x0010_1018
+    );
+
+    // Pause the rAF loop via Escape and prove idle silence (0 spurious frames).
+    client
+        .send(&json!({
+            "op": "key",
+            "session": "canvas-game",
+            "phase": "press",
+            "key": "Escape"
+        }))
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    client.expect_no_event(Duration::from_millis(200)).await;
+
+    drop(client);
+    wait_for_unlink(&shm_path, Duration::from_secs(5)).await;
+    handle.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ui_compositor_mouse_click_and_wheel_scroll_container() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app_dir = tmp.path().join("desktop");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    let entry = app_dir.join("desktop.html");
+    std::fs::write(
+        &entry,
+        r##"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 0; width: 320px; height: 240px; background: #141414; overflow: hidden; }
+  #btn { position: fixed; left: 20px; top: 10px; width: 120px; height: 40px; background: #cc2222; border: 0; }
+  #scroller { position: fixed; left: 20px; top: 60px; width: 280px; height: 160px; overflow-y: auto; background: #000000; }
+  .a { width: 280px; height: 160px; background: #ddaa11; }
+  .b { width: 280px; height: 240px; background: #3366ff; }
+  .c { width: 280px; height: 240px; background: #9933cc; }
+</style>
+</head>
+<body>
+  <button id="btn"></button>
+  <div id="scroller">
+    <div class="a"></div>
+    <div class="b"></div>
+    <div class="c"></div>
+  </div>
+  <script>
+    const btn = document.getElementById('btn');
+    btn.addEventListener('click', () => {
+      btn.style.background = '#22cc44';
+    });
+    btn.addEventListener('mousedown', (e) => {
+      if (e.button === 2) {
+        btn.style.background = '#2244ee';
+      }
+    });
+  </script>
+</body>
+</html>"##,
+    )
+    .unwrap();
+
+    let sock = tmp.path().join("desktop.sock");
+    let handle = start(sock.clone()).await.unwrap();
+    let mut client = TestClient::connect(&sock).await;
+
+    client
+        .send(&json!({
+            "op": "open",
+            "session": "desktop-sess",
+            "entry": entry.to_string_lossy(),
+            "app_root": app_dir.to_string_lossy(),
+            "width": 320,
+            "height": 240,
+            "sandbox": true
+        }))
+        .await;
+
+    let opened = client.next_event(Duration::from_secs(10)).await;
+    assert_eq!(opened["event"], "opened");
+    let shm_path = PathBuf::from(opened["shm_path"].as_str().unwrap());
+    let _frame1 = client.next_event(Duration::from_secs(10)).await;
+
+    assert_eq!(
+        read_xrgb_pixel(&shm_path, 320, 240, 1280, 0, 60, 30),
+        0x00CC_2222
+    );
+    assert_eq!(
+        read_xrgb_pixel(&shm_path, 320, 240, 1280, 0, 100, 120),
+        0x00DD_AA11
+    );
+
+    // Mouse left-click on #btn -> turns #22cc44.
+    client
+        .send(&json!({"op": "mouse", "session": "desktop-sess", "phase": "move", "x": 60, "y": 30}))
+        .await;
+    client
+        .send(&json!({
+            "op": "mouse",
+            "session": "desktop-sess",
+            "phase": "down",
+            "x": 60,
+            "y": 30,
+            "button": "left",
+            "click_count": 1
+        }))
+        .await;
+    client
+        .send(&json!({
+            "op": "mouse",
+            "session": "desktop-sess",
+            "phase": "up",
+            "x": 60,
+            "y": 30,
+            "button": "left",
+            "click_count": 1
+        }))
+        .await;
+    let (_f2, _) = client
+        .recv_until("frame_ready", Duration::from_secs(5))
+        .await;
+    assert_eq!(
+        read_xrgb_pixel(&shm_path, 320, 240, 1280, 0, 60, 30),
+        0x0022_CC44
+    );
+
+    // Mouse right-click on #btn -> mousedown button==2 turns #2244ee.
+    client
+        .send(&json!({
+            "op": "mouse",
+            "session": "desktop-sess",
+            "phase": "down",
+            "x": 60,
+            "y": 30,
+            "button": "right"
+        }))
+        .await;
+    client
+        .send(&json!({
+            "op": "mouse",
+            "session": "desktop-sess",
+            "phase": "up",
+            "x": 60,
+            "y": 30,
+            "button": "right"
+        }))
+        .await;
+    let (_f3, _) = client
+        .recv_until("frame_ready", Duration::from_secs(5))
+        .await;
+    assert_eq!(
+        read_xrgb_pixel(&shm_path, 320, 240, 1280, 0, 60, 30),
+        0x0022_44EE
+    );
+
+    // Wheel scroll inside #scroller -> scrolls down to second block (#3366ff).
+    client
+        .send(&json!({
+            "op": "wheel",
+            "session": "desktop-sess",
+            "x": 100,
+            "y": 120,
+            "dx": 0,
+            "dy": 200,
+            "modifiers": 0
+        }))
+        .await;
+    let (_f4, _) = client
+        .recv_until("frame_ready", Duration::from_secs(5))
+        .await;
+    assert_eq!(
+        read_xrgb_pixel(&shm_path, 320, 240, 1280, 0, 100, 120),
+        0x0033_66FF
+    );
+
+    drop(client);
+    wait_for_unlink(&shm_path, Duration::from_secs(5)).await;
+    handle.shutdown().await;
+}
+
+#[test]
+fn input_map_derives_codes_vks_and_mouse_button_masks() {
+    use diting::diting_js::{NativeKeyKind, NativeMouseKind};
+
+    assert_eq!(parse_key_phase(""), Some(KeyPhase::Press));
+    assert_eq!(parse_key_phase("press"), Some(KeyPhase::Press));
+    assert_eq!(parse_key_phase("down"), Some(KeyPhase::Down));
+    assert_eq!(parse_key_phase("up"), Some(KeyPhase::Up));
+    assert_eq!(parse_key_phase("bogus"), None);
+
+    let up = build_key_event(NativeKeyKind::KeyDown, "ArrowUp", None, None, 0);
+    assert_eq!(up.code, "ArrowUp");
+    assert_eq!(up.vk, 38);
+    assert_eq!(up.text, "");
+
+    let enter = build_key_event(NativeKeyKind::KeyDown, "Enter", None, None, 0);
+    assert_eq!(enter.code, "Enter");
+    assert_eq!(enter.vk, 13);
+    assert_eq!(enter.text, "\r");
+
+    let space = build_key_event(NativeKeyKind::KeyDown, "Space", None, None, 0);
+    assert_eq!(space.key, " ");
+    assert_eq!(space.code, "Space");
+    assert_eq!(space.vk, 32);
+    assert_eq!(space.text, " ");
+
+    let letter = build_key_event(NativeKeyKind::KeyDown, "a", None, None, 0);
+    assert_eq!(letter.code, "KeyA");
+    assert_eq!(letter.vk, 65);
+    assert_eq!(letter.text, "a");
+
+    let ctrl_a = build_key_event(NativeKeyKind::KeyDown, "a", None, None, 2);
+    assert_eq!(ctrl_a.code, "KeyA");
+    assert_eq!(ctrl_a.vk, 65);
+    assert_eq!(ctrl_a.text, "");
+
+    let digit = build_key_event(NativeKeyKind::KeyDown, "7", None, None, 0);
+    assert_eq!(digit.code, "Digit7");
+    assert_eq!(digit.vk, 55);
+    assert_eq!(digit.text, "7");
+
+    let mut held = 0u64;
+    // Hover move before mouse down must keep buttons=0 even if wire sends button:"left".
+    let hover =
+        build_mouse_event("move", 5.0, 6.0, Some("left"), None, None, 0, &mut held).expect("hover");
+    assert_eq!(hover.kind, NativeMouseKind::Move);
+    assert_eq!(hover.buttons, 0);
+    assert_eq!(held, 0);
+
+    let down = build_mouse_event("down", 10.0, 20.0, Some("left"), None, None, 0, &mut held)
+        .expect("down");
+    assert_eq!(down.kind, NativeMouseKind::Down);
+    assert_eq!(down.button_code, 0);
+    assert_eq!(down.buttons, 1);
+    assert_eq!(held, 1);
+
+    let mv = build_mouse_event("move", 30.0, 40.0, None, None, None, 0, &mut held).expect("move");
+    assert_eq!(mv.kind, NativeMouseKind::Move);
+    assert_eq!(mv.buttons, 1);
+
+    let up_ev =
+        build_mouse_event("up", 30.0, 40.0, Some("left"), None, None, 0, &mut held).expect("up");
+    assert_eq!(up_ev.kind, NativeMouseKind::Up);
+    assert_eq!(up_ev.buttons, 0);
+    assert_eq!(held, 0);
+}
+
+#[test]
+fn channel_frame_sink_emits_tight_rgba_patches_and_scroll_shifts() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut sink = ChannelFrameSink::new(4, 4, tx).unwrap();
+
+    let mut rgba = vec![0u8; 4 * 4 * 4];
+    for y in 0..4 {
+        for x in 0..4 {
+            let off = (y * 4 + x) * 4;
+            rgba[off] = (y as u8) * 40;
+            rgba[off + 1] = 0x10;
+            rgba[off + 2] = 0x20;
+            rgba[off + 3] = 0xff;
+        }
+    }
+    let fw = sink.write_full_rgba_force(&rgba).unwrap();
+    assert_eq!(
+        fw.dirty,
+        DirtyRect {
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 4
+        }
+    );
+    let p1 = rx.try_recv().unwrap();
+    assert_eq!(p1.dirty, fw.dirty);
+    assert_eq!(p1.rgba.len(), 4 * 4 * 4);
+
+    // Unchanged full write produces None and no patch.
+    assert!(sink.write_full_rgba(&rgba).unwrap().is_none());
+    assert!(rx.try_recv().is_err());
+
+    // Single pixel patch emits tight 1x1 patch.
+    let sub = sink
+        .write_subrect_rgba(2, 1, 1, 1, &[0xaa, 0xbb, 0xcc, 0xff])
+        .unwrap()
+        .expect("dirty subrect");
+    assert_eq!(
+        sub.dirty,
+        DirtyRect {
+            x: 2,
+            y: 1,
+            w: 1,
+            h: 1
+        }
+    );
+    let p2 = rx.try_recv().unwrap();
+    assert_eq!(p2.dirty, sub.dirty);
+    assert_eq!(p2.rgba, vec![0xaa, 0xbb, 0xcc, 0xff]);
+
+    // Scroll up 1 row + paint bottom strip -> sends full pixel-exact RGBA patch.
+    let strip = [0xde, 0xad, 0xbe, 0xff].repeat(4);
+    let scrolled = sink
+        .apply_scroll_shift_and_strips(0, -1, &[(0, 3, 4, 1, &strip)])
+        .unwrap()
+        .expect("scroll patch");
+    assert_eq!(
+        scrolled.dirty,
+        DirtyRect {
+            x: 0,
+            y: 0,
+            w: 4,
+            h: 4
+        }
+    );
+    let p3 = rx.try_recv().unwrap();
+    // Old (2, 1) moved to (2, 0), and (0, 3) is strip color.
+    assert_eq!(&p3.rgba[8..12], &[0xaa, 0xbb, 0xcc, 0xff]);
+    let row3 = 3 * 16;
+    assert_eq!(&p3.rgba[row3..row3 + 4], &[0xde, 0xad, 0xbe, 0xff]);
+}
+
+#[tokio::test]
+async fn ui_preview_post_session_and_ws_binary_dirty_rect_frames_and_key_input() {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use http_body_util::BodyExt as _;
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+    use tower::ServiceExt as _;
+
+    // 1. Validate HTTP routes (`GET /ui`, `GET /ui/meta`, `POST /ui/session` error checks).
+    let router = preview_routes();
+
+    let resp = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/ui")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
+
+    let meta_resp = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/ui/meta")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(meta_resp.status(), axum::http::StatusCode::OK);
+    let meta_bytes = meta_resp.into_body().collect().await.unwrap().to_bytes();
+    let meta_json: Value = serde_json::from_slice(&meta_bytes).unwrap();
+    assert_eq!(meta_json["mode"], "server");
+    assert_eq!(meta_json["screenshot"], true);
+
+    let empty_resp = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/ui/session")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(r#"{"html":"   "}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_resp.status(), axum::http::StatusCode::BAD_REQUEST);
+
+    let missing_ws = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/ui/ws/does-not-exist")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing_ws.status(), axum::http::StatusCode::NOT_FOUND);
+
+    // 2. Boot an ephemeral loopback server serving `preview_routes()` for full HTTP + WS test.
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, preview_routes()).await;
+    });
+
+    let html = r##"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 0; width: 240px; height: 180px; background: #122334; overflow: hidden; }
+  #box { position: fixed; left: 40px; top: 40px; width: 80px; height: 60px; background: #cc2211; border: 0; }
+</style>
+</head>
+<body>
+  <button id="box"></button>
+  <script>
+    const box = document.getElementById('box');
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowRight') {
+        box.style.background = '#22cc66';
+      }
+    });
+    box.addEventListener('click', () => {
+      box.style.background = '#3366ff';
+    });
+  </script>
+</body>
+</html>"##;
+
+    let create_req = json!({
+        "html": html,
+        "width": 240,
+        "height": 180,
+        "title": "preview-smoke"
+    });
+    let create_resp = preview_routes()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/ui/session")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(create_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), axum::http::StatusCode::OK);
+    let create_bytes = create_resp.into_body().collect().await.unwrap().to_bytes();
+    let created: Value = serde_json::from_slice(&create_bytes).unwrap();
+    let session_id = created["session_id"].as_str().unwrap();
+    let ws_path = created["ws"].as_str().unwrap();
+    assert_eq!(created["url"], format!("/ui?session={session_id}"));
+    assert_eq!(ws_path, format!("/ui/ws/{session_id}"));
+    assert_eq!(created["width"], 240);
+    assert_eq!(created["height"], 180);
+
+    let ws_url = format!("ws://{addr}{ws_path}");
+    let (mut ws, _resp) = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .expect("connect to /ui/ws/:id");
+
+    // Helper to decode PNG bytes via `diting_png` into (w, h, rgba).
+    let decode_png = |png: &[u8]| -> (u32, u32, Vec<u8>) {
+        let decoder = diting_png::Decoder::new(std::io::Cursor::new(png));
+        let mut reader = decoder.read_info().expect("valid PNG header");
+        let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).expect("decode PNG frame");
+        buf.truncate(info.buffer_size());
+        (info.width, info.height, buf)
+    };
+
+    // First message: `opened` JSON event.
+    let first_msg = tokio::time::timeout(Duration::from_secs(10), ws.next())
+        .await
+        .expect("timed out waiting for opened")
+        .expect("stream open")
+        .expect("ws ok");
+    let WsMsg::Text(opened_txt) = first_msg else {
+        panic!("expected text opened event, got {first_msg:?}");
+    };
+    let opened: Value = serde_json::from_str(&opened_txt).unwrap();
+    assert_eq!(opened["event"], "opened");
+    assert_eq!(opened["session"], session_id);
+    assert_eq!(opened["width"], 240);
+    assert_eq!(opened["height"], 180);
+    assert_eq!(opened["format"], "png");
+
+    // Second message: initial full binary PNG frame with 24-byte LE header.
+    let frame1_msg = tokio::time::timeout(Duration::from_secs(10), ws.next())
+        .await
+        .expect("timed out waiting for initial binary PNG frame")
+        .expect("stream open")
+        .expect("ws ok");
+    let WsMsg::Binary(bin1) = frame1_msg else {
+        panic!("expected binary frame 1, got {frame1_msg:?}");
+    };
+    assert!(bin1.len() > 24);
+    let seq1 = u32::from_le_bytes(bin1[0..4].try_into().unwrap());
+    let x1 = u32::from_le_bytes(bin1[4..8].try_into().unwrap());
+    let y1 = u32::from_le_bytes(bin1[8..12].try_into().unwrap());
+    let w1 = u32::from_le_bytes(bin1[12..16].try_into().unwrap());
+    let h1 = u32::from_le_bytes(bin1[16..20].try_into().unwrap());
+    assert_eq!((seq1, x1, y1, w1, h1), (1, 0, 0, 240, 180));
+    let (pw1, ph1, rgba1) = decode_png(&bin1[24..]);
+    assert_eq!((pw1, ph1), (240, 180));
+    let bg_off = (10 * 240 + 10) * 4;
+    assert_eq!(&rgba1[bg_off..bg_off + 3], &[0x12, 0x23, 0x34]);
+    let box_off = (60 * 240 + 60) * 4;
+    assert_eq!(&rgba1[box_off..box_off + 3], &[0xcc, 0x22, 0x11]);
+
+    // Send `op: "key"` omitting `"session"` -> turns #box #22cc66 with a tight dirty-rect PNG!
+    ws.send(WsMsg::Text(
+        json!({"op": "key", "phase": "press", "key": "ArrowRight"})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+
+    let frame2_msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("timed out waiting for key-triggered binary PNG frame")
+        .expect("stream open")
+        .expect("ws ok");
+    let WsMsg::Binary(bin2) = frame2_msg else {
+        panic!("expected binary frame 2, got {frame2_msg:?}");
+    };
+    let seq2 = u32::from_le_bytes(bin2[0..4].try_into().unwrap());
+    let w2 = u32::from_le_bytes(bin2[12..16].try_into().unwrap());
+    let h2 = u32::from_le_bytes(bin2[16..20].try_into().unwrap());
+    assert_eq!(seq2, 2);
+    assert!(
+        w2 > 0 && h2 > 0 && w2 < 240 && h2 < 180,
+        "key update must emit tight dirty-rect binary frame, got {w2}x{h2}"
+    );
+    let (pw2, ph2, rgba2) = decode_png(&bin2[24..]);
+    assert_eq!((pw2, ph2), (w2, h2));
+    let center2 = (((ph2 / 2) * pw2 + (pw2 / 2)) as usize) * 4;
+    assert_eq!(&rgba2[center2..center2 + 3], &[0x22, 0xcc, 0x66]);
+
+    // Send `op: "mouse"` click on #box -> turns #3366ff.
+    ws.send(WsMsg::Text(
+        json!({"op": "mouse", "phase": "down", "x": 60, "y": 60, "button": "left"})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    ws.send(WsMsg::Text(
+        json!({"op": "mouse", "phase": "up", "x": 60, "y": 60, "button": "left"})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+
+    let frame3_msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("timed out waiting for mouse-triggered binary PNG frame")
+        .expect("stream open")
+        .expect("ws ok");
+    let WsMsg::Binary(bin3) = frame3_msg else {
+        panic!("expected binary frame 3, got {frame3_msg:?}");
+    };
+    let seq3 = u32::from_le_bytes(bin3[0..4].try_into().unwrap());
+    assert_eq!(seq3, 3);
+    let (pw3, ph3, rgba3) = decode_png(&bin3[24..]);
+    let center3 = (((ph3 / 2) * pw3 + (pw3 / 2)) as usize) * 4;
+    assert_eq!(&rgba3[center3..center3 + 3], &[0x33, 0x66, 0xff]);
+
+    let _ = ws.close(None).await;
+    server_task.abort();
+}
+
+#[test]
+fn preview_cli_parse_args_handles_flags_and_rejects_bad_input() {
+    let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+    assert_eq!(
+        parse_preview_cli_args(&a(&["--help"])).unwrap(),
+        PreviewParseOutcome::Help
+    );
+    assert_eq!(
+        parse_preview_cli_args(&a(&["index.html", "-h"])).unwrap(),
+        PreviewParseOutcome::Help
+    );
+
+    let PreviewParseOutcome::Run(defaults) =
+        parse_preview_cli_args(&a(&["app/index.html"])).unwrap()
+    else {
+        panic!("expected Run");
+    };
+    assert_eq!(defaults.entry, PathBuf::from("app/index.html"));
+    assert_eq!(defaults.width, 900);
+    assert_eq!(defaults.height, 700);
+    assert_eq!(defaults.port, 0);
+    assert!(!defaults.open);
+    assert!(defaults.sandbox);
+    assert_eq!(defaults.app_root, None);
+    assert_eq!(defaults.theme, None);
+    assert_eq!(defaults.font_dir, None);
+    assert_eq!(defaults.load_timeout_ms, 500);
+    assert_eq!(defaults.interact_timeout_ms, 50);
+    assert_eq!(defaults.heap_cap_mb, 48);
+
+    let PreviewParseOutcome::Run(full) = parse_preview_cli_args(&a(&[
+        "game.html",
+        "--width",
+        "1280",
+        "--height=720",
+        "--port",
+        "8091",
+        "--open",
+        "--no-sandbox",
+        "--app-root=/tmp/app",
+        "--theme",
+        r##"{"mode":"dark","bg":"#111"}"##,
+        "--font-dir",
+        "/usr/share/fonts",
+        "--load-timeout-ms=1200",
+        "--interact-timeout-ms",
+        "80",
+        "--heap-cap-mb=96",
+    ]))
+    .unwrap() else {
+        panic!("expected Run");
+    };
+    assert_eq!(full.entry, PathBuf::from("game.html"));
+    assert_eq!(full.width, 1280);
+    assert_eq!(full.height, 720);
+    assert_eq!(full.port, 8091);
+    assert!(full.open);
+    assert!(!full.sandbox);
+    assert_eq!(full.app_root, Some(PathBuf::from("/tmp/app")));
+    assert_eq!(full.font_dir.as_deref(), Some("/usr/share/fonts"));
+    assert_eq!(full.load_timeout_ms, 1200);
+    assert_eq!(full.interact_timeout_ms, 80);
+    assert_eq!(full.heap_cap_mb, 96);
+    assert_eq!(
+        full.theme
+            .as_ref()
+            .unwrap()
+            .get("mode")
+            .and_then(Value::as_str),
+        Some("dark")
+    );
+
+    // Rejections.
+    assert!(parse_preview_cli_args(&a(&[])).is_err());
+    assert!(parse_preview_cli_args(&a(&["a.html", "b.html"])).is_err());
+    assert!(parse_preview_cli_args(&a(&["a.html", "--unknown"])).is_err());
+    assert!(parse_preview_cli_args(&a(&["a.html", "--width", "0"])).is_err());
+    assert!(parse_preview_cli_args(&a(&["a.html", "--width", "99999"])).is_err());
+    assert!(parse_preview_cli_args(&a(&["a.html", "--port", "99999"])).is_err());
+    assert!(parse_preview_cli_args(&a(&["a.html", "--theme", "[1,2]"])).is_err());
+    assert!(parse_preview_cli_args(&a(&["a.html", "--open=true"])).is_err());
+    assert!(parse_preview_cli_args(&a(&["a.html", "--heap-cap-mb", "1"])).is_err());
 }

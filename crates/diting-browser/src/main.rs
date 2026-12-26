@@ -358,11 +358,13 @@ USAGE:
     diting [FLAGS]
     diting mcp [FLAGS]
     diting setup <CLIENT> [FLAGS]
+    diting preview <FILE> [FLAGS]
     diting doctor
 
 SUBCOMMANDS:
     mcp                       run built-in Model Context Protocol (MCP) JSON-RPC 2.0 stdio server
     setup                     configure Claude Code, Cursor, OpenCode, Windsurf, VS Code, or Codex
+    preview                   launch interactive browser-streamed UI preview for a local HTML file
     doctor                    diagnose this box (env knobs, net, fonts), then exit
 
 FLAGS:
@@ -396,13 +398,14 @@ async fn async_main(nofile_raised: Option<(u64, u64)>) -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let is_mcp = args.get(1).map(String::as_str) == Some("mcp");
     let is_ui_check = args.get(1).map(String::as_str) == Some("ui-check");
+    let is_preview = args.get(1).map(String::as_str) == Some("preview");
 
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         tracing_subscriber::EnvFilter::new(
             "diting=info,diting_page::page=warn,diting_net::wreq_client=warn,diting::console=error",
         )
     });
-    if is_mcp || is_ui_check {
+    if is_mcp || is_ui_check || is_preview {
         // MCP stdio transport and `diting ui-check` own stdout exclusively for
         // structured JSON output.
         tracing_subscriber::fmt()
@@ -444,6 +447,16 @@ async fn async_main(nofile_raised: Option<(u64, u64)>) -> anyhow::Result<()> {
     )]
     if is_ui_check {
         std::process::exit(ui_check_cli::run(&args[2..]).await);
+    }
+
+    // CLI face: `diting preview` serves an interactive loopback UI preview
+    // session for a local HTML file before global `--help` handling.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "preview subcommand exits with its CLI status code"
+    )]
+    if is_preview {
+        std::process::exit(ui_compositor::run_preview_cli(&args[2..]).await);
     }
 
     // Metadata flags exit before anything boots — before #98 these were
@@ -912,8 +925,9 @@ pub(crate) fn build_core_router() -> Router {
             post(pdf_handler).layer(axum::extract::DefaultBodyLimit::max(max_body_bytes())),
         );
 
-    // CDP (Playwright `connectOverCDP`) and native W3C WebDriver Classic (Selenium): same port.
-    app.merge(cdp::routes_with_initial_page())
+    // Interactive `/ui` sandbox preview, CDP (Playwright `connectOverCDP`), and native W3C WebDriver Classic (Selenium): same port.
+    app.merge(ui_compositor::preview_routes())
+        .merge(cdp::routes_with_initial_page())
         .merge(webdriver::routes())
 }
 
