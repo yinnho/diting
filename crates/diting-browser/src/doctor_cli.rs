@@ -48,6 +48,8 @@ fn features_check() -> Check {
     let feats: Vec<&str> = vec![
         #[cfg(feature = "screenshot")]
         "screenshot",
+        #[cfg(feature = "gpu")]
+        "gpu",
         "stealth",
     ];
     let detail = if feats.is_empty() {
@@ -590,10 +592,43 @@ pub fn render(checks: &[Check]) -> String {
     out
 }
 
+fn gpu_check() -> Check {
+    #[cfg(feature = "gpu")]
+    {
+        let info = diting::diting_gpu::gpu_info();
+        if info.available {
+            check(
+                Status::Ok,
+                "gpu",
+                format!(
+                    "{} ({}, {}, mode={})",
+                    info.adapter_name, info.backend, info.device_type, info.mode
+                ),
+            )
+        } else {
+            let reason = info.reason.unwrap_or_else(|| "unavailable".to_string());
+            check(
+                Status::Info,
+                "gpu",
+                format!("CPU fallback (mode={}, {reason})", info.mode),
+            )
+        }
+    }
+    #[cfg(not(feature = "gpu"))]
+    {
+        check(
+            Status::Info,
+            "gpu",
+            "CPU only — rebuild with --features stealth,screenshot,gpu for Metal/Vulkan/GLES/DX12",
+        )
+    }
+}
+
 /// Entry point from main's arg dispatch. Returns the process exit code.
 pub async fn run() -> i32 {
     let mut checks = vec![
         features_check(),
+        gpu_check(),
         workflow_check(),
         fonts_check(),
         ffmpeg_check(),

@@ -17,6 +17,8 @@ pub use diting_dom::data_url::{percent_decode_bytes, percent_decode_utf8};
 pub use diting_env::{
     atomic_fs, chrome_target, env_knobs, http_date, locale, mime, proxy_rules, route_table, routing,
 };
+#[cfg(feature = "gpu")]
+pub use diting_gpu;
 pub use diting_js;
 pub use diting_js::{
     SharedIsolateScope, SharedOriginContext, whatwg_url_origin, whatwg_url_origin_str,

@@ -35,6 +35,8 @@ stealth = []
 # render deps live in diting; the product face only needs encode/decode
 # (PNG/JPEG re-encode of the engine's rendered bytes).
 screenshot = ["diting/screenshot", "diting_authoring?/screenshot"]
+# Opt-in hardware GPU 2D rasterizer (Metal / Vulkan / GLES / DX12 via wgpu).
+gpu = ["screenshot", "diting/gpu"]
 # Authoring cluster (crates/diting_authoring): /render and /render_markdown,
 # plus /video and /pdf with screenshot. On by default so every existing build
 # command ships it; `--no-default-features` builds the acquisition-only face.

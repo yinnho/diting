@@ -381,15 +381,33 @@ fn paint_band_frame(plan: BandPaintPlan<'_>) -> BandFrame {
         text_ops = ops;
     } else if (plan.scale - 1.0).abs() > f32::EPSILON {
         let scaled = diting_layout::paint::scale_items(items, plan.scale);
-        diting_layout::paint::execute_band_parallel(
+        #[cfg(feature = "gpu")]
+        let painted = diting_gpu::execute_band_gpu(
             &scaled,
             &fonts,
             &mut canvas,
             dx * plan.scale,
             dy * plan.scale,
         );
+        #[cfg(not(feature = "gpu"))]
+        let painted = false;
+        if !painted {
+            diting_layout::paint::execute_band_parallel(
+                &scaled,
+                &fonts,
+                &mut canvas,
+                dx * plan.scale,
+                dy * plan.scale,
+            );
+        }
     } else {
-        diting_layout::paint::execute_band_parallel(items, &fonts, &mut canvas, dx, dy);
+        #[cfg(feature = "gpu")]
+        let painted = diting_gpu::execute_band_gpu(items, &fonts, &mut canvas, dx, dy);
+        #[cfg(not(feature = "gpu"))]
+        let painted = false;
+        if !painted {
+            diting_layout::paint::execute_band_parallel(items, &fonts, &mut canvas, dx, dy);
+        }
     }
     BandFrame {
         width: canvas.width as u32,

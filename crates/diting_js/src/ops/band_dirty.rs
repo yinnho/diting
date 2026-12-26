@@ -904,13 +904,15 @@ fn rasterize_region(
         stamp.canvas_bg,
     );
     let fonts = diting_layout::diting_fonts::font_book();
-    diting_layout::paint::execute_band_parallel(
-        items,
-        &fonts,
-        &mut canvas,
-        stamp.dx + rect[0] as f32,
-        stamp.dy + rect[1] as f32,
-    );
+    let ox = stamp.dx + rect[0] as f32;
+    let oy = stamp.dy + rect[1] as f32;
+    #[cfg(feature = "gpu")]
+    let painted = diting_gpu::execute_band_gpu(items, &fonts, &mut canvas, ox, oy);
+    #[cfg(not(feature = "gpu"))]
+    let painted = false;
+    if !painted {
+        diting_layout::paint::execute_band_parallel(items, &fonts, &mut canvas, ox, oy);
+    }
     canvas.data
 }
 

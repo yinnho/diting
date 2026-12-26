@@ -11,6 +11,7 @@ publish = false
 [features]
 default = []
 screenshot = ["diting_js/screenshot"]
+gpu = ["screenshot", "diting_js/gpu"]
 # No-op: the wire/BoringSSL stack is always built. Kept so `--features stealth` in
 # CI, deploy and release commands keeps resolving.
 stealth = []

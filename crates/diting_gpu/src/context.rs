@@ -1,0 +1,707 @@
+//! Lazy `wgpu` device/queue/pipeline initialization, `DITING_GPU` runtime knob
+//! parsing, and dynamic GPU buffer management.
+
+use std::sync::{Mutex, OnceLock};
+
+use crate::shaders::{BLUR_WGSL, QUAD_WGSL, TEXTURED_WGSL};
+use crate::target::{RenderTargetPool, TARGET_FORMAT};
+use crate::tex_cache::GpuTextureCache;
+use crate::types::{BlurUniform, GpuGradientStop, QuadInstance, TexturedUniform, ViewportUniform};
+
+/// Minimum dynamic uniform buffer offset alignment guaranteed by WebGPU / GLES 3.1.
+pub(crate) const UNIFORM_ALIGN: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GpuMode {
+    Auto,
+    Force,
+    Disabled,
+    Metal,
+    Vulkan,
+    Gles,
+    Dx12,
+    Software,
+}
+
+impl GpuMode {
+    pub(crate) fn from_env() -> Self {
+        let Ok(raw) = std::env::var("DITING_GPU") else {
+            return Self::Auto;
+        };
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "1" | "true" | "auto" | "on" => Self::Auto,
+            "force" | "always" => Self::Force,
+            "0" | "false" | "off" | "cpu" | "none" | "disable" | "disabled" => Self::Disabled,
+            "metal" => Self::Metal,
+            "vulkan" | "vk" | "turnip" => Self::Vulkan,
+            "gles" | "gl" | "opengl" | "panfrost" => Self::Gles,
+            "dx12" | "d3d12" => Self::Dx12,
+            "software" | "fallback" | "sw" => Self::Software,
+            _ => Self::Auto,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Force => "force",
+            Self::Disabled => "disabled",
+            Self::Metal => "metal",
+            Self::Vulkan => "vulkan",
+            Self::Gles => "gles",
+            Self::Dx12 => "dx12",
+            Self::Software => "software",
+        }
+    }
+
+    fn backends(self) -> wgpu::Backends {
+        match self {
+            Self::Auto | Self::Force | Self::Software => {
+                wgpu::Backends::METAL
+                    | wgpu::Backends::VULKAN
+                    | wgpu::Backends::DX12
+                    | wgpu::Backends::GL
+            }
+            Self::Disabled => wgpu::Backends::empty(),
+            Self::Metal => wgpu::Backends::METAL,
+            Self::Vulkan => wgpu::Backends::VULKAN,
+            Self::Gles => wgpu::Backends::GL,
+            Self::Dx12 => wgpu::Backends::DX12,
+        }
+    }
+}
+
+/// Snapshot of the runtime GPU backend status (surfaced by `diting doctor`).
+#[derive(Clone, Debug)]
+pub struct GpuInfo {
+    pub available: bool,
+    pub mode: String,
+    pub backend: String,
+    pub adapter_name: String,
+    pub device_type: String,
+    pub reason: Option<String>,
+}
+
+pub(crate) struct GpuRenderer {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub info: GpuInfo,
+
+    pub quad_pipeline: wgpu::RenderPipeline,
+    pub quad_bgl: wgpu::BindGroupLayout,
+    pub textured_pipeline: wgpu::RenderPipeline,
+    pub tex_u_bgl: wgpu::BindGroupLayout,
+    pub tex_sample_bgl: wgpu::BindGroupLayout,
+    pub blur_h_pipeline: wgpu::RenderPipeline,
+    pub blur_v_pipeline: wgpu::RenderPipeline,
+    pub blur_u_bgl: wgpu::BindGroupLayout,
+
+    pub nearest_sampler: wgpu::Sampler,
+    pub linear_sampler: wgpu::Sampler,
+
+    pub vp_buf: wgpu::Buffer,
+    pub quad_buf: wgpu::Buffer,
+    pub quad_cap: usize,
+    pub stop_buf: wgpu::Buffer,
+    pub stop_cap: usize,
+    pub quad_bg: wgpu::BindGroup,
+
+    pub tex_u_buf: wgpu::Buffer,
+    pub tex_u_cap: usize,
+    pub tex_u_bg: wgpu::BindGroup,
+
+    pub blur_u_buf: wgpu::Buffer,
+    pub blur_u_cap: usize,
+    pub blur_u_bg: wgpu::BindGroup,
+
+    pub targets: RenderTargetPool,
+    pub tex_cache: GpuTextureCache,
+    pub scratch_u8: Vec<u8>,
+}
+
+impl GpuRenderer {
+    fn try_init(mode: GpuMode) -> Result<Self, String> {
+        if mode == GpuMode::Disabled {
+            return Err("disabled by DITING_GPU".to_string());
+        }
+        let backends = mode.backends();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: mode == GpuMode::Software,
+            apply_limit_buckets: false,
+        }))
+        .map_err(|e| format!("no GPU adapter: {e}"))?;
+
+        let ainfo = adapter.get_info();
+        if mode != GpuMode::Software && ainfo.device_type == wgpu::DeviceType::Cpu {
+            return Err(format!(
+                "rejecting software adapter '{}' ({:?}); using multi-core CPU rasterizer",
+                ainfo.name, ainfo.backend
+            ));
+        }
+
+        let adapter_limits = adapter.limits();
+        if adapter_limits.max_storage_buffers_per_shader_stage < 2 {
+            return Err(format!(
+                "adapter '{}' lacks fragment/vertex storage buffers ({})",
+                ainfo.name, adapter_limits.max_storage_buffers_per_shader_stage
+            ));
+        }
+
+        let mut required_limits =
+            wgpu::Limits::downlevel_defaults().using_resolution(adapter_limits.clone());
+        required_limits.max_storage_buffers_per_shader_stage = adapter_limits
+            .max_storage_buffers_per_shader_stage
+            .clamp(2, 4);
+
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("diting_gpu.device"),
+            required_features: wgpu::Features::empty(),
+            required_limits,
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            ..Default::default()
+        }))
+        .map_err(|e| format!("request_device failed: {e}"))?;
+
+        let info = GpuInfo {
+            available: true,
+            mode: mode.as_str().to_string(),
+            backend: format!("{:?}", ainfo.backend),
+            adapter_name: ainfo.name.clone(),
+            device_type: format!("{:?}", ainfo.device_type),
+            reason: None,
+        };
+        tracing::info!(
+            backend = %info.backend,
+            adapter = %info.adapter_name,
+            device_type = %info.device_type,
+            "diting_gpu: hardware 2D renderer ready"
+        );
+
+        let quad_shader = compile_wgsl(&device, "diting_gpu.quad_wgsl", QUAD_WGSL)?;
+        let tex_shader = compile_wgsl(&device, "diting_gpu.textured_wgsl", TEXTURED_WGSL)?;
+        let blur_shader = compile_wgsl(&device, "diting_gpu.blur_wgsl", BLUR_WGSL)?;
+
+        let quad_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("diting_gpu.quad_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let tex_u_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("diting_gpu.tex_u_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(size_of::<TexturedUniform>() as u64),
+                },
+                count: None,
+            }],
+        });
+
+        let blur_u_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("diting_gpu.blur_u_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(size_of::<BlurUniform>() as u64),
+                },
+                count: None,
+            }],
+        });
+
+        let tex_sample_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("diting_gpu.tex_sample_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let alpha_blend = Some(wgpu::BlendState::ALPHA_BLENDING);
+        let replace_blend = Some(wgpu::BlendState::REPLACE);
+
+        let quad_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("diting_gpu.quad_pl"),
+            bind_group_layouts: &[Some(&quad_bgl)],
+            immediate_size: 0,
+        });
+        let quad_pipeline = create_pipeline(
+            &device,
+            "diting_gpu.quad_pipe",
+            &quad_pl,
+            &quad_shader,
+            alpha_blend,
+        );
+
+        let tex_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("diting_gpu.tex_pl"),
+            bind_group_layouts: &[Some(&tex_u_bgl), Some(&tex_sample_bgl)],
+            immediate_size: 0,
+        });
+        let textured_pipeline = create_pipeline(
+            &device,
+            "diting_gpu.tex_pipe",
+            &tex_pl,
+            &tex_shader,
+            alpha_blend,
+        );
+
+        let blur_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("diting_gpu.blur_pl"),
+            bind_group_layouts: &[Some(&blur_u_bgl), Some(&tex_sample_bgl)],
+            immediate_size: 0,
+        });
+        let blur_h_pipeline = create_pipeline(
+            &device,
+            "diting_gpu.blur_h_pipe",
+            &blur_pl,
+            &blur_shader,
+            replace_blend,
+        );
+        let blur_v_pipeline = create_pipeline(
+            &device,
+            "diting_gpu.blur_v_pipe",
+            &blur_pl,
+            &blur_shader,
+            replace_blend,
+        );
+
+        let nearest_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("diting_gpu.nearest"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("diting_gpu.linear"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let vp_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("diting_gpu.vp"),
+            size: size_of::<ViewportUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let quad_cap = 256usize;
+        let quad_buf = create_storage_buf(
+            &device,
+            "diting_gpu.quads",
+            quad_cap * size_of::<QuadInstance>(),
+        );
+        let stop_cap = 256usize;
+        let stop_buf = create_storage_buf(
+            &device,
+            "diting_gpu.stops",
+            stop_cap * size_of::<GpuGradientStop>(),
+        );
+        let quad_bg = create_quad_bg(&device, &quad_bgl, &vp_buf, &quad_buf, &stop_buf);
+
+        let tex_u_cap = 64usize;
+        let tex_u_buf =
+            create_dyn_uniform_buf(&device, "diting_gpu.tex_u", tex_u_cap * UNIFORM_ALIGN);
+        let tex_u_bg = create_dyn_uniform_bg(
+            &device,
+            &tex_u_bgl,
+            &tex_u_buf,
+            size_of::<TexturedUniform>() as u64,
+        );
+
+        let blur_u_cap = 16usize;
+        let blur_u_buf =
+            create_dyn_uniform_buf(&device, "diting_gpu.blur_u", blur_u_cap * UNIFORM_ALIGN);
+        let blur_u_bg = create_dyn_uniform_bg(
+            &device,
+            &blur_u_bgl,
+            &blur_u_buf,
+            size_of::<BlurUniform>() as u64,
+        );
+
+        Ok(Self {
+            device,
+            queue,
+            info,
+            quad_pipeline,
+            quad_bgl,
+            textured_pipeline,
+            tex_u_bgl,
+            tex_sample_bgl,
+            blur_h_pipeline,
+            blur_v_pipeline,
+            blur_u_bgl,
+            nearest_sampler,
+            linear_sampler,
+            vp_buf,
+            quad_buf,
+            quad_cap,
+            stop_buf,
+            stop_cap,
+            quad_bg,
+            tex_u_buf,
+            tex_u_cap,
+            tex_u_bg,
+            blur_u_buf,
+            blur_u_cap,
+            blur_u_bg,
+            targets: RenderTargetPool::new(),
+            tex_cache: GpuTextureCache::new(),
+            scratch_u8: Vec::new(),
+        })
+    }
+
+    pub(crate) fn ensure_quad_capacity(&mut self, quads: usize, stops: usize) {
+        let need_q = quads.max(1);
+        let need_s = stops.max(1);
+        let mut rebuilt = false;
+        if need_q > self.quad_cap {
+            self.quad_cap = need_q.next_power_of_two();
+            self.quad_buf = create_storage_buf(
+                &self.device,
+                "diting_gpu.quads",
+                self.quad_cap * size_of::<QuadInstance>(),
+            );
+            rebuilt = true;
+        }
+        if need_s > self.stop_cap {
+            self.stop_cap = need_s.next_power_of_two();
+            self.stop_buf = create_storage_buf(
+                &self.device,
+                "diting_gpu.stops",
+                self.stop_cap * size_of::<GpuGradientStop>(),
+            );
+            rebuilt = true;
+        }
+        if rebuilt {
+            self.quad_bg = create_quad_bg(
+                &self.device,
+                &self.quad_bgl,
+                &self.vp_buf,
+                &self.quad_buf,
+                &self.stop_buf,
+            );
+        }
+    }
+
+    pub(crate) fn ensure_tex_u_capacity(&mut self, draws: usize) {
+        let need = draws.max(1);
+        if need > self.tex_u_cap {
+            self.tex_u_cap = need.next_power_of_two();
+            self.tex_u_buf = create_dyn_uniform_buf(
+                &self.device,
+                "diting_gpu.tex_u",
+                self.tex_u_cap * UNIFORM_ALIGN,
+            );
+            self.tex_u_bg = create_dyn_uniform_bg(
+                &self.device,
+                &self.tex_u_bgl,
+                &self.tex_u_buf,
+                size_of::<TexturedUniform>() as u64,
+            );
+        }
+    }
+
+    pub(crate) fn ensure_blur_u_capacity(&mut self, draws: usize) {
+        let need = draws.max(1);
+        if need > self.blur_u_cap {
+            self.blur_u_cap = need.next_power_of_two();
+            self.blur_u_buf = create_dyn_uniform_buf(
+                &self.device,
+                "diting_gpu.blur_u",
+                self.blur_u_cap * UNIFORM_ALIGN,
+            );
+            self.blur_u_bg = create_dyn_uniform_bg(
+                &self.device,
+                &self.blur_u_bgl,
+                &self.blur_u_buf,
+                size_of::<BlurUniform>() as u64,
+            );
+        }
+    }
+}
+
+fn compile_wgsl(
+    device: &wgpu::Device,
+    label: &str,
+    src: &str,
+) -> Result<wgpu::ShaderModule, String> {
+    let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(src.into()),
+    });
+    if let Some(err) = pollster::block_on(scope.pop()) {
+        let info = pollster::block_on(module.get_compilation_info());
+        let msgs: Vec<String> = info
+            .messages
+            .iter()
+            .map(|m| {
+                let loc = m
+                    .location
+                    .map(|l| format!("L{}:C{}", l.line_number, l.line_position))
+                    .unwrap_or_default();
+                format!("{loc} {}", m.message)
+            })
+            .collect();
+        return Err(format!("{label}: {err}; {}", msgs.join(" | ")));
+    }
+    Ok(module)
+}
+
+fn create_pipeline(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    blend: Option<wgpu::BlendState>,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: TARGET_FORMAT,
+                blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn create_storage_buf(device: &wgpu::Device, label: &str, bytes: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: (bytes.max(64)) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn create_dyn_uniform_buf(device: &wgpu::Device, label: &str, bytes: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: (bytes.max(UNIFORM_ALIGN)) as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn create_quad_bg(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    vp_buf: &wgpu::Buffer,
+    quad_buf: &wgpu::Buffer,
+    stop_buf: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("diting_gpu.quad_bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: vp_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: quad_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: stop_buf.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+fn create_dyn_uniform_bg(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    buf: &wgpu::Buffer,
+    binding_size: u64,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("diting_gpu.dyn_u_bg"),
+        layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: buf,
+                offset: 0,
+                size: wgpu::BufferSize::new(binding_size),
+            }),
+        }],
+    })
+}
+
+struct GlobalGpu {
+    renderer: Option<GpuRenderer>,
+    fallback_info: GpuInfo,
+}
+
+static GLOBAL_GPU: OnceLock<Mutex<GlobalGpu>> = OnceLock::new();
+
+fn global_slot() -> &'static Mutex<GlobalGpu> {
+    GLOBAL_GPU.get_or_init(|| {
+        let mode = GpuMode::from_env();
+        match GpuRenderer::try_init(mode) {
+            Ok(renderer) => {
+                let info = renderer.info.clone();
+                Mutex::new(GlobalGpu {
+                    renderer: Some(renderer),
+                    fallback_info: info,
+                })
+            }
+            Err(reason) => {
+                tracing::debug!(mode = mode.as_str(), reason = %reason, "diting_gpu: using CPU fallback");
+                Mutex::new(GlobalGpu {
+                    renderer: None,
+                    fallback_info: GpuInfo {
+                        available: false,
+                        mode: mode.as_str().to_string(),
+                        backend: "none".to_string(),
+                        adapter_name: String::new(),
+                        device_type: "Cpu".to_string(),
+                        reason: Some(reason),
+                    },
+                })
+            }
+        }
+    })
+}
+
+pub(crate) fn with_renderer<R>(f: impl FnOnce(&mut GpuRenderer) -> R) -> Option<R> {
+    // Allow tests or runtime checks to observe DITING_GPU=0 cleanly before init.
+    if GpuMode::from_env() == GpuMode::Disabled {
+        return None;
+    }
+    let mut guard = global_slot().lock().ok()?;
+    let renderer = guard.renderer.as_mut()?;
+    Some(f(renderer))
+}
+
+pub(crate) fn current_gpu_info() -> GpuInfo {
+    if GpuMode::from_env() == GpuMode::Disabled {
+        return GpuInfo {
+            available: false,
+            mode: "disabled".to_string(),
+            backend: "none".to_string(),
+            adapter_name: String::new(),
+            device_type: "Cpu".to_string(),
+            reason: Some("disabled by DITING_GPU".to_string()),
+        };
+    }
+    match global_slot().lock() {
+        Ok(guard) => guard
+            .renderer
+            .as_ref()
+            .map_or_else(|| guard.fallback_info.clone(), |r| r.info.clone()),
+        Err(_) => GpuInfo {
+            available: false,
+            mode: GpuMode::from_env().as_str().to_string(),
+            backend: "none".to_string(),
+            adapter_name: String::new(),
+            device_type: "Cpu".to_string(),
+            reason: Some("GPU mutex poisoned".to_string()),
+        },
+    }
+}
+
+pub(crate) fn clear_caches() {
+    if let Some(slot) = GLOBAL_GPU.get()
+        && let Ok(mut guard) = slot.lock()
+        && let Some(r) = guard.renderer.as_mut()
+    {
+        r.tex_cache.clear();
+        r.targets.clear();
+    }
+}

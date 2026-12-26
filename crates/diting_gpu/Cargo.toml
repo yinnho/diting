@@ -1,0 +1,31 @@
+[package]
+name = "diting_gpu"
+version.workspace = true
+rust-version.workspace = true
+edition.workspace = true
+description = "Diting engine GPU 2D rasterization backend (wgpu: Metal / Vulkan / GLES / DX12) behind the optional `gpu` feature."
+license = "Apache-2.0"
+repository = "https://github.com/yinnho/diting"
+publish = false
+
+[dependencies]
+diting_css = { path = "../diting_css" }
+diting_layout = { path = "../diting_layout" }
+# Safe cross-platform GPU API: Metal (macOS), Vulkan (Linux / Pixel 5 Turnip /
+# Windows), GLES 3.1 (RK3566 Mali-G52 Panfrost / headless EGL), DX12 (Windows).
+# Disable default wasm/webgpu features so native builds stay lean.
+wgpu = { version = "31", default-features = false, features = [
+    "std",
+    "wgsl",
+    "metal",
+    "vulkan",
+    "gles",
+    "dx12",
+] }
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "1"
+rustc-hash = "2"
+tracing = "0.1"
+
+[lints]
+workspace = true

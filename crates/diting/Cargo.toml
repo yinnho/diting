@@ -22,12 +22,14 @@ stealth = []
 # JS-rendered DOM (captured by the diting V8 path) to a PNG — no Chromium
 # required.
 screenshot = ["dep:diting_layout", "diting_js/screenshot", "diting_page/screenshot"]
+gpu = ["screenshot", "dep:diting_gpu", "diting_js/gpu", "diting_page/gpu"]
 
 [dependencies]
 diting_env = { path = "../diting_env" }
 diting_dom = { path = "../diting_dom" }
 diting_css = { path = "../diting_css" }
 diting_layout = { path = "../diting_layout", optional = true }
+diting_gpu = { path = "../diting_gpu", optional = true }
 diting_net = { path = "../diting_net" }
 diting_js = { path = "../diting_js" }
 diting_page = { path = "../diting_page" }
