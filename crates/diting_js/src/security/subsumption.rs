@@ -985,6 +985,8 @@ pub fn check_iframe_csp_json(payload_json: &str) -> String {
             }
         } else if kind == "wasm-eval" {
             pl.check_eval_and_record(ctx, true, false, "")
+        } else if kind == "webrtc" {
+            pl.check_webrtc_and_record(ctx)
         } else if kind == "eval" {
             let is_ts = v
                 .get("isTrustedScript")
@@ -994,7 +996,14 @@ pub fn check_iframe_csp_json(payload_json: &str) -> String {
         } else if is_inline {
             pl.check_inline_and_record(ctx, kind, inline_code, nonce)
         } else if let Ok(target) = Url::parse(target_url_s) {
-            if matches!(kind, "script" | "script-dynamic" | "script-elem" | "worker") {
+            let (base_kind, is_redirect) = match kind.strip_suffix(":redirect") {
+                Some(k) => (k, true),
+                None => (kind, false),
+            };
+            if matches!(
+                base_kind,
+                "script" | "script-dynamic" | "script-elem" | "worker" | "worklet"
+            ) {
                 if !raw_src.is_empty() || !integrity_s.is_empty() {
                     pl.record_script_meta(
                         target.as_str().to_string(),
@@ -1018,7 +1027,7 @@ pub fn check_iframe_csp_json(payload_json: &str) -> String {
                     );
                 }
             }
-            pl.check_url_and_record(ctx, kind, &target, nonce, false)
+            pl.check_url_and_record(ctx, base_kind, &target, nonce, is_redirect)
         } else {
             true
         }

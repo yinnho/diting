@@ -429,4 +429,109 @@ impl JsRuntime {
             })
         })
     }
+
+    /// True when a CDP `Runtime.addBinding` call is queued in
+    /// `pending_console_calls` and waiting for the session actor to flush
+    /// `Runtime.bindingCalled` (e.g. WPT `test_driver` commands invoked from
+    /// top-level `await` inside `<script type="module">`).
+    pub fn has_pending_cdp_binding(&self) -> bool {
+        self.state
+            .borrow()
+            .pending_console_calls
+            .iter()
+            .any(|(_, msg, _)| msg.starts_with("\0__diting_binding__:"))
+    }
+
+    /// HTML §13.2.6 parser-insertion `MutationObserver` delivery: because
+    /// Diting parses the initial HTML document up front before executing
+    /// parser-inserted classic `<script>` elements, any `childList`
+    /// `MutationObserver` registered by a parser script (e.g.
+    /// `nodeInserted(document.head, ...)`) would otherwise never see
+    /// subsequent parser-inserted nodes (`<link>`, `<style>`, `<script>`,
+    /// `<body>`, etc.). Deliver `childList` records for parser-originated
+    /// nodes in tree order between `after_nid` (exclusive, skipping its
+    /// subtree) and `up_to_nid` (inclusive, or end of document if `None`),
+    /// then arm MO delivery and run a microtask checkpoint.
+    pub fn notify_parser_nodes_inserted(
+        &mut self,
+        after_nid: u32,
+        up_to_nid: Option<u32>,
+        parser_slot_cap: usize,
+    ) {
+        if parser_slot_cap == 0 {
+            return;
+        }
+        let queued = {
+            let state = self.state.borrow();
+            if !state.dom_core.mo_has_full_child_list_observer() {
+                return;
+            }
+            let Some(dom) = state.dom.as_ref() else {
+                return;
+            };
+            let mut stack = vec![dom.document()];
+            let mut started = false;
+            let mut any = false;
+            while let Some(nid) = stack.pop() {
+                if nid.raw() == after_nid {
+                    started = true;
+                    continue;
+                }
+                let Some((parent_opt, prev_opt, last_child_opt)) =
+                    dom.with_node(nid, |n| (n.parent, n.prev_sibling, n.last_child))
+                else {
+                    continue;
+                };
+                if started {
+                    if nid.generation() == 0
+                        && nid.index() < parser_slot_cap
+                        && let Some(parent) = parent_opt
+                    {
+                        let prev = prev_opt.map(|p| p.raw() as i32).unwrap_or(0);
+                        if state.dom_core.mo_notify(
+                            dom,
+                            "childList",
+                            parent.raw(),
+                            &[nid.raw() as i32],
+                            &[],
+                            None,
+                            None,
+                            prev,
+                            0,
+                        ) {
+                            any = true;
+                        }
+                    }
+                    if up_to_nid == Some(nid.raw()) {
+                        break;
+                    }
+                }
+                let mut child = last_child_opt;
+                while let Some(cid) = child {
+                    stack.push(cid);
+                    child = dom.with_node(cid, |c| c.prev_sibling).flatten();
+                }
+            }
+            any
+        };
+        if !queued {
+            return;
+        }
+        self.runtime.with_scope(|scope| {
+            {
+                v8::tc_scope!(let tc, scope);
+                let g = tc.get_current_context().global(tc);
+                if let Some(arm_fn) = v8::String::new(tc, "__moArm")
+                    .and_then(|k| g.get(tc, k.into()))
+                    .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+                {
+                    let _ = arm_fn.call(tc, g.into(), &[]);
+                }
+                if tc.has_caught() {
+                    tc.reset();
+                }
+            }
+            scope.perform_microtask_checkpoint();
+        });
+    }
 }

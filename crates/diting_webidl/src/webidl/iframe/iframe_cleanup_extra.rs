@@ -188,7 +188,22 @@ pub(crate) fn pre_replace_iframe_win(
     } else {
         None
     };
-    if !preserve_init_handlers && let Some(proxy) = prop_obj(inner, el, "_iframeWinProxy") {
+    let keep_init_listeners = preserve_init_handlers || {
+        let old_is_init_blank = prop_obj(inner, el, "_iframeDoc")
+            .and_then(|d| crate::webidl::core::v8_util::prop_str(inner, d, "_url"))
+            .is_some_and(|u| u == "about:blank");
+        let load_url =
+            crate::webidl::core::v8_util::prop_str(inner, el, "_iframeLoadUrl").unwrap_or_default();
+        let page_orig = super::iframe_nav::page_origin(inner, global, "");
+        let target_same_origin = !page_orig.is_empty()
+            && url::Url::parse(&load_url)
+                .ok()
+                .is_some_and(|u| u.origin().ascii_serialization() == page_orig);
+        old_is_init_blank
+            && target_same_origin
+            && !super::iframe_nav::is_sandboxed_opaque(inner, el)
+    };
+    if !keep_init_listeners && let Some(proxy) = prop_obj(inner, el, "_iframeWinProxy") {
         super::iframe_proxy::clear_window_proxy_listeners(inner, proxy);
     }
     (old_win_g, saved_handlers)

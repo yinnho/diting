@@ -1137,6 +1137,9 @@ impl Page {
             } else {
                 false
             };
+            if !self.has_pending_navigation() {
+                self.document_completely_loaded = true;
+            }
             if load_timed_out && policy.strict_script_timeout {
                 self.record_script_timeout_error(format!(
                     "JS_TIMEOUT: load handler exceeded {}ms limit",

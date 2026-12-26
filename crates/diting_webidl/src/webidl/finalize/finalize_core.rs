@@ -616,12 +616,13 @@ pub fn apply_window_order(
         }
     }
 
+    const KEEP_ENUMERABLE_SPEC_GLOBALS: &[&str] = &["toolManager"];
     let want: HashSet<&str> = order.iter().copied().collect();
     let have = own_prop_names(scope, &h, global);
     let have_set: HashSet<&str> = have.iter().map(String::as_str).collect();
 
     for n in &have {
-        if want.contains(n.as_str()) {
+        if want.contains(n.as_str()) || KEEP_ENUMERABLE_SPEC_GLOBALS.contains(&n.as_str()) {
             continue;
         }
         let k: Local<Name> = v8::String::new(scope, n).unwrap().into();

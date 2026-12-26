@@ -782,6 +782,42 @@ webidl_cb!(pub(super) fn cb_fetch_post_resp(scope, global, args, mut rv) {
         }
         set_prop_str(scope, rec, "allowCspFrom", &allow_csp_from);
         set_prop(scope, rec, "rawMetaPolicies", meta_arr.into());
+        let nav_ct = get_header_ci(scope, global, hdrs, "content-type");
+        let nav_ct_ess = nav_ct
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if (nav_ct_ess == "application/xml"
+            || nav_ct_ess == "text/xml"
+            || nav_ct_ess.ends_with("+xml"))
+            && let Some(body_s) = get_prop(scope, parsed, "body")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    get_prop(scope, parsed, "bodyBase64")
+                        .filter(|v| v.is_string())
+                        .map(|v| {
+                            let b64 = v.to_rust_string_lossy(scope);
+                            let bytes =
+                                crate::webidl::fetch::fetch_helpers::decode_base64_clean(&b64);
+                            String::from_utf8_lossy(&bytes).into_owned()
+                        })
+                })
+        {
+            let xslt_hrefs =
+                crate::webidl::window::tail_xslt_pseudo::extract_xml_xslt_hrefs(&body_s);
+            if !xslt_hrefs.is_empty() {
+                let xa = v8::Array::new(scope, xslt_hrefs.len() as i32);
+                for (xi, href) in xslt_hrefs.iter().enumerate() {
+                    let sv = v8_str(scope, href);
+                    xa.set_index(scope, xi as u32, sv.into());
+                }
+                set_prop(scope, rec, "xmlXsltHrefs", xa.into());
+            }
+        }
 
         if iframe_resp_headers.size() >= 256 {
             iframe_resp_headers.clear();

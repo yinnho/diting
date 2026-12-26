@@ -13,6 +13,7 @@ use v8::{Local, PropertyAttribute, PropertyDescriptor};
 
 const PRIV_POPUP_SESSION_SEEDED: &[u8] = b"diting#popupSessionSeeded";
 const PRIV_POPUP_EXPANDOS_SEEDED: &[u8] = b"diting#popupExpandosSeeded";
+const PRIV_POPUP_ADOPT_SENT: &[u8] = b"diting#popupAdoptSent";
 
 fn doc_csp_has_opaque_sandbox(
     scope: &mut v8::PinScope<'_, '_>,
@@ -184,6 +185,90 @@ webidl_cb!(pub(super) fn cb_popup_opener_postmsg(scope, global, args) {
 
 webidl_cb!(pub(super) fn cb_popup_opener_noop(_scope, _args) {});
 
+fn is_passthrough_opener_prop(prop: &str) -> bool {
+    prop.starts_with("__diting")
+        || matches!(
+            prop,
+            "then"
+                | "toString"
+                | "valueOf"
+                | "hasOwnProperty"
+                | "isPrototypeOf"
+                | "propertyIsEnumerable"
+                | "toLocaleString"
+                | "constructor"
+                | "__proto__"
+        )
+}
+
+fn emit_popup_adopt_once(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) {
+    if priv_get_bool(scope, global, PRIV_POPUP_ADOPT_SENT) {
+        return;
+    }
+    priv_set_bool(scope, global, PRIV_POPUP_ADOPT_SENT, true);
+    let cur_href = prop_obj(scope, global, "location")
+        .and_then(|l| prop_str(scope, l, "href"))
+        .unwrap_or_default();
+    let frame = format!(
+        "\0__diting_cdp_ev__:{{\"method\":\"__diting_popup_adopt\",\"params\":{{\"url\":{}}}}}",
+        super::bootstrap::json_escape_str(&cur_href),
+    );
+    super::bootstrap::emit_cdp_raw_str(scope, global, &frame);
+}
+
+webidl_cb!(pub(super) fn cb_popup_opener_proxy_get(scope, global, args, mut rv) -> Option<()> {
+    let target = as_obj(args.get(0))?;
+    let prop = args.get(1);
+    if !prop.is_string() {
+        if let Some(v) = target.get_with_receiver(scope, prop, target) {
+            rv.set(v);
+        }
+        return None;
+    }
+    let prop_name: Local<v8::Name> = prop.try_into().ok()?;
+    let prop_s = prop.to_rust_string_lossy(scope);
+    if target.has_own_property(scope, prop_name) == Some(true)
+        || is_passthrough_opener_prop(&prop_s)
+    {
+        if let Some(v) = target.get_with_receiver(scope, prop, target) {
+            rv.set(v);
+        }
+        return None;
+    }
+    let opener_origin = args.data().to_rust_string_lossy(scope);
+    if !check_same_origin_opener(scope, global, &opener_origin) {
+        return None;
+    }
+    emit_popup_adopt_once(scope, global);
+    rv.set_undefined();
+});
+
+webidl_cb!(pub(super) fn cb_popup_opener_proxy_set(scope, global, args, mut rv) -> Option<()> {
+    let target = as_obj(args.get(0))?;
+    let prop = args.get(1);
+    let val = args.get(2);
+    if !prop.is_string() {
+        let ok = target.set(scope, prop, val).unwrap_or(false);
+        rv.set_bool(ok);
+        return None;
+    }
+    let prop_name: Local<v8::Name> = prop.try_into().ok()?;
+    let prop_s = prop.to_rust_string_lossy(scope);
+    if target.has_own_property(scope, prop_name) == Some(true)
+        || is_passthrough_opener_prop(&prop_s)
+    {
+        let ok = target.set(scope, prop, val).unwrap_or(false);
+        rv.set_bool(ok);
+        return None;
+    }
+    let opener_origin = args.data().to_rust_string_lossy(scope);
+    if !check_same_origin_opener(scope, global, &opener_origin) {
+        return None;
+    }
+    emit_popup_adopt_once(scope, global);
+    rv.set_bool(true);
+});
+
 // `__diting_cdp.installPopupOpener(openerOrigin, sessionSnapshotEntries)`:
 // installs a native `window.opener` facade in a CDP popup target.
 webidl_cb!(pub(super) fn cb_install_popup_opener(scope, global, args) {
@@ -290,18 +375,40 @@ webidl_cb!(pub(super) fn cb_install_popup_opener(scope, global, args) {
     if let Some(f_blur) = make_native_fn(scope, cb_popup_opener_noop, "blur", 0, None) {
         set_prop(scope, op, "blur", f_blur.into());
     }
+    let handler = v8::Object::new(scope);
+    if let Some(get_trap) = make_native_fn(
+        scope,
+        cb_popup_opener_proxy_get,
+        "get",
+        3,
+        Some(orig_v.into()),
+    ) {
+        set_prop(scope, handler, "get", get_trap.into());
+    }
+    if let Some(set_trap) = make_native_fn(
+        scope,
+        cb_popup_opener_proxy_set,
+        "set",
+        4,
+        Some(orig_v.into()),
+    ) {
+        set_prop(scope, handler, "set", set_trap.into());
+    }
+    let op_val: Local<v8::Value> = super::dispatch::new_platform_proxy(scope, op, handler)
+        .map(Local::<v8::Value>::from)
+        .unwrap_or_else(|| op.into());
     for k in ["top", "self", "window", "parent"] {
-        set_prop(scope, op, k, op.into());
+        set_prop(scope, op, k, op_val);
     }
 
     let ok = v8_str(scope, "opener");
     v8::tc_scope!(let tc, scope);
     let def_ok = global
-        .define_own_property(tc, ok.into(), op.into(), PropertyAttribute::NONE)
+        .define_own_property(tc, ok.into(), op_val, PropertyAttribute::NONE)
         .unwrap_or(false);
     if !def_ok || tc.has_caught() {
         tc_reset_safe!(tc);
-        set_prop(tc, global, "opener", op.into());
+        set_prop(tc, global, "opener", op_val);
     }
 });
 

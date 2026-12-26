@@ -107,10 +107,76 @@ fn split_implicit_head_body(html: &str) -> Option<(String, String)> {
     Some((head_part, body_part))
 }
 
+/// Find a structural HTML tag token (case-insensitive) at or after `from`,
+/// skipping HTML comments (`<!-- ... -->`) and raw-text / escapable-raw-text
+/// element bodies (`<script>`, `<style>`, `<textarea>`, `<title>`, `<xmp>`)
+/// so string literals like `'data:text/html,<body ...>'` inside `<script>` are
+/// never mistaken for structural `<body>`/`<head>` tags.
+fn find_structural_tag_ci(haystack: &str, needle_lower: &str, from: usize) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || from + n.len() > h.len() {
+        return None;
+    }
+    let mut i = 0usize;
+    while i + n.len() <= h.len() {
+        if h[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if haystack[i..].starts_with("<!--") {
+            let end = haystack[i + 4..].find("-->")?;
+            i = i + 4 + end + 3;
+            continue;
+        }
+        if i >= from
+            && h[i..i + n.len()]
+                .iter()
+                .zip(n.iter())
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
+            return Some(i);
+        }
+        // Skip bodies of raw-text / escapable-raw-text elements when opening them.
+        let rem = &haystack[i + 1..];
+        let name_len = rem.bytes().take_while(|b| b.is_ascii_alphabetic()).count();
+        if name_len > 0 {
+            let tag = &rem[..name_len];
+            let after_name = i + 1 + name_len;
+            if is_tag_delim(h.get(after_name).copied(), true)
+                && (tag.eq_ignore_ascii_case("script")
+                    || tag.eq_ignore_ascii_case("style")
+                    || tag.eq_ignore_ascii_case("textarea")
+                    || tag.eq_ignore_ascii_case("title")
+                    || tag.eq_ignore_ascii_case("xmp"))
+                && let Some(gt_rel) = haystack[after_name..].find('>')
+            {
+                let body_start = after_name + gt_rel + 1;
+                let close_pat = format!("</{}", tag.to_ascii_lowercase());
+                let mut cp = body_start;
+                let mut found_close = None;
+                while let Some(cidx) = find_tag_ci(haystack, &close_pat, cp) {
+                    if is_tag_delim(h.get(cidx + close_pat.len()).copied(), false)
+                        && let Some(cgt) = haystack[cidx + close_pat.len()..].find('>')
+                    {
+                        found_close = Some(cidx + close_pat.len() + cgt + 1);
+                        break;
+                    }
+                    cp = cidx + close_pat.len();
+                }
+                i = found_close?;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 fn find_next_body_or_frameset(html: &str, from: usize) -> Option<usize> {
     let find_opt_open = |tag: &str| {
         let mut p = from;
-        while let Some(idx) = find_tag_ci(html, tag, p) {
+        while let Some(idx) = find_structural_tag_ci(html, tag, p) {
             if is_tag_delim(html.as_bytes().get(idx + tag.len()).copied(), true) {
                 return Some(idx);
             }
@@ -127,7 +193,7 @@ fn find_next_body_or_frameset(html: &str, from: usize) -> Option<usize> {
 
 pub(super) fn extract_head_inner(html: &str) -> Option<String> {
     let mut pos = 0;
-    while let Some(s) = find_tag_ci(html, "<head", pos) {
+    while let Some(s) = find_structural_tag_ci(html, "<head", pos) {
         let after = s + 5;
         let next = html.as_bytes().get(after).copied();
         if next.is_none()
@@ -135,12 +201,13 @@ pub(super) fn extract_head_inner(html: &str) -> Option<String> {
             || next.map(|c| c.is_ascii_whitespace()).unwrap_or(false)
         {
             let gt = html[after..].find('>')? + after;
-            let (close, had_close_tag) = if let Some(c) = find_tag_ci(html, "</head>", gt + 1) {
-                (c, true)
-            } else {
-                let c = find_next_body_or_frameset(html, gt + 1)?;
-                (c, false)
-            };
+            let (close, had_close_tag) =
+                if let Some(c) = find_structural_tag_ci(html, "</head>", gt + 1) {
+                    (c, true)
+                } else {
+                    let c = find_next_body_or_frameset(html, gt + 1)?;
+                    (c, false)
+                };
             let mut out = html[gt + 1..close].to_string();
             // HTML5 §13.2.6.4.6 ("after head"): `<script>`, `<style>`, `<link>`,
             // `<meta>`, `<base>`, `<title>`, `<noscript>`, `<template>` between
@@ -168,7 +235,7 @@ pub(super) fn extract_head_inner(html: &str) -> Option<String> {
     // (such as `<style>...</style><body>...</body>` written via `doc.write`)
     // belongs in `<head>` rather than being discarded by `extract_body_content`.
     let mut bpos = 0;
-    while let Some(bstart) = find_tag_ci(html, "<body", bpos) {
+    while let Some(bstart) = find_structural_tag_ci(html, "<body", bpos) {
         if !is_tag_delim(html.as_bytes().get(bstart + 5).copied(), true) {
             bpos = bstart + 5;
             continue;
@@ -209,7 +276,7 @@ fn decode_basic_attr_entities(raw: &str) -> String {
 pub(super) fn parse_open_tag_attrs(html: &str, tag_lower: &str) -> Vec<(String, String)> {
     let needle = format!("<{tag_lower}");
     let mut pos = 0;
-    while let Some(s) = find_tag_ci(html, &needle, pos) {
+    while let Some(s) = find_structural_tag_ci(html, &needle, pos) {
         let after = s + needle.len();
         let next = html.as_bytes().get(after).copied();
         if next.is_some_and(|b| b != b'>' && b != b'/' && !b.is_ascii_whitespace()) {
@@ -361,7 +428,7 @@ pub(super) fn extract_outer_frameset_inner(body_content: &str) -> Option<String>
 }
 
 pub(super) fn extract_inter_head_body_ws(html: &str) -> Option<&str> {
-    let hend = find_tag_ci(html, "</head>", 0)?;
+    let hend = find_structural_tag_ci(html, "</head>", 0)?;
     let rest = &html[hend + 7..];
     let ws_len = rest.bytes().take_while(|b| b.is_ascii_whitespace()).count();
     if ws_len == 0 {
@@ -383,7 +450,7 @@ pub(super) fn extract_body_content(html: &str) -> String {
     // When an explicit `<body>` open tag is present, preserve leading
     // whitespace inside `<body>` (HTML5 "in body" mode) instead of trimming it.
     let mut bpos = 0;
-    while let Some(bstart) = find_tag_ci(html, "<body", bpos) {
+    while let Some(bstart) = find_structural_tag_ci(html, "<body", bpos) {
         if !is_tag_delim(html.as_bytes().get(bstart + 5).copied(), true) {
             bpos = bstart + 5;
             continue;
@@ -392,7 +459,9 @@ pub(super) fn extract_body_content(html: &str) -> String {
             let inner = &html[bstart + 5 + gt_rel + 1..];
             let s = strip_tag_ci(inner, "body");
             let mut body = strip_tag_ci(&s, "html");
-            if let Some(hend) = find_tag_ci(html, "</head>", 0).filter(|&i| i + 7 < bstart) {
+            if let Some(hend) =
+                find_structural_tag_ci(html, "</head>", 0).filter(|&i| i + 7 < bstart)
+            {
                 let between = &html[hend + 7..bstart];
                 if !between.trim().is_empty() {
                     let flow = match split_implicit_head_body(between) {
@@ -420,7 +489,7 @@ pub(super) fn extract_body_content(html: &str) -> String {
     s = strip_tag_ci(&s, "html");
     // strip <head(?=[>\s/])[^>]*>[\s\S]*?</head>
     let mut hpos = 0;
-    while let Some(hstart) = find_tag_ci(&s, "<head", hpos) {
+    while let Some(hstart) = find_structural_tag_ci(&s, "<head", hpos) {
         if !is_tag_delim(s.as_bytes().get(hstart + 5).copied(), true) {
             hpos = hstart + 5;
             continue;

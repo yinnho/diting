@@ -185,15 +185,31 @@ impl JsRuntime {
         // every poll; both arms map to String so the match below is unchanged.
         let outcome = match immediate {
             Some(r) => Ok(r),
+            None if self.has_pending_cdp_binding() => Ok(Ok(())),
             None => {
                 tokio::time::timeout(budget, async {
-                    let event_loop = self.run_event_loop();
+                    let mut stop_on_binding = |rt: &mut Self| rt.has_pending_cdp_binding();
+                    let event_loop = self.run_event_loop_checked(Some(&mut stop_on_binding));
                     tokio::pin!(event_loop);
                     tokio::select! {
                         biased;
                         e = &mut event_loop => {
-                            e?;
-                            (&mut result).await.map_err(|err| err.to_string())
+                            let stopped_on_binding = e?;
+                            if stopped_on_binding {
+                                return Ok(());
+                            }
+                            use std::future::Future;
+                            let mut cx =
+                                std::task::Context::from_waker(std::task::Waker::noop());
+                            match result.as_mut().poll(&mut cx) {
+                                std::task::Poll::Ready(r) => r.map_err(|err| err.to_string()),
+                                // HTML §8.1.6.5: a top-level `await` waiting on an
+                                // external browser/user event (e.g. `test_driver`
+                                // input or a never-settling promise) must not deadlock
+                                // navigation once the event loop goes idle; subsequent
+                                // CDP events/tasks will resume it.
+                                std::task::Poll::Pending => Ok(()),
+                            }
                         }
                         r = &mut result => r.map_err(|err| err.to_string()),
                     }

@@ -45,6 +45,7 @@ enum SourceExpr {
     UnsafeInline,
     UnsafeEval,
     UnsafeHashes,
+    UnsafeWebTransportHashes,
     WasmUnsafeEval,
     TrustedTypesEval,
     ReportSample,
@@ -97,6 +98,9 @@ fn parse_source_expr(raw: &str) -> Option<SourceExpr> {
         }
         if inner.eq_ignore_ascii_case("unsafe-hashes") {
             return Some(SourceExpr::UnsafeHashes);
+        }
+        if inner.eq_ignore_ascii_case("unsafe-webtransport-hashes") {
+            return Some(SourceExpr::UnsafeWebTransportHashes);
         }
         if inner.eq_ignore_ascii_case("wasm-unsafe-eval") {
             return Some(SourceExpr::WasmUnsafeEval);
@@ -273,6 +277,7 @@ fn source_matches_url(
         | SourceExpr::UnsafeInline
         | SourceExpr::UnsafeEval
         | SourceExpr::UnsafeHashes
+        | SourceExpr::UnsafeWebTransportHashes
         | SourceExpr::WasmUnsafeEval
         | SourceExpr::TrustedTypesEval
         | SourceExpr::ReportSample
@@ -468,7 +473,18 @@ enum ExternalKind {
     ParserScript,
     DynamicScript,
     Worker,
+    Worklet,
+    WebTransportHashes,
     Other,
+}
+
+impl ExternalKind {
+    pub(super) fn is_script_like(self) -> bool {
+        matches!(
+            self,
+            Self::ParserScript | Self::DynamicScript | Self::Worker | Self::Worklet
+        )
+    }
 }
 
 fn directive_allows_external_integrity(sources: &[SourceExpr], integrity: Option<&str>) -> bool {
@@ -509,10 +525,15 @@ fn directive_allows_external(
     if sources.is_empty() {
         return false;
     }
+    if kind == ExternalKind::WebTransportHashes {
+        return sources
+            .iter()
+            .any(|s| matches!(s, SourceExpr::UnsafeWebTransportHashes));
+    }
     if directive_allows_nonce(sources, nonce) {
         return true;
     }
-    if kind != ExternalKind::Other && directive_allows_external_integrity(sources, integrity) {
+    if kind.is_script_like() && directive_allows_external_integrity(sources, integrity) {
         return true;
     }
     if kind == ExternalKind::DynamicScript
@@ -532,7 +553,7 @@ fn directive_allows_external(
     }
     // CSP3 url-hash: when a parseable `'url-sha*'` source is present in a script directive,
     // host/scheme allowlists are ignored and only matching url-hashes (or nonce/integrity) allow.
-    let has_url_hash = kind != ExternalKind::Other
+    let has_url_hash = kind.is_script_like()
         && sources
             .iter()
             .any(|s| matches!(s, SourceExpr::UrlHash(_, _)));
@@ -561,7 +582,7 @@ fn directive_allows_external(
         return false;
     }
     // CSP3 §6.7.2.1 (`'strict-dynamic'`): applies only to script directives.
-    if kind != ExternalKind::Other
+    if kind.is_script_like()
         && sources
             .iter()
             .any(|s| matches!(s, SourceExpr::StrictDynamic))
@@ -583,6 +604,7 @@ pub struct CspPolicy {
     requires_tt_script: bool,
     upgrade_insecure_requests: bool,
     block_all_mixed_content: bool,
+    webrtc_blocked: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -627,6 +649,7 @@ impl CspPolicy {
         let mut requires_tt_script = false;
         let mut upgrade_insecure_requests = false;
         let mut block_all_mixed_content = false;
+        let mut webrtc_blocked = false;
         for raw_dir in serialized.split(';') {
             let trimmed = raw_dir.trim();
             if trimmed.is_empty() {
@@ -681,6 +704,16 @@ impl CspPolicy {
                 directives.insert(name, Vec::new());
                 continue;
             }
+            if name == "webrtc" {
+                let mut toks = raw_val.split_ascii_whitespace();
+                let is_allow = toks
+                    .next()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("'allow'"))
+                    && toks.next().is_none();
+                webrtc_blocked = !is_allow;
+                directives.insert(name, Vec::new());
+                continue;
+            }
             if name == "trusted-types" {
                 let mut tt = TrustedTypesDirective::default();
                 for tok in raw_val.split_ascii_whitespace() {
@@ -728,6 +761,7 @@ impl CspPolicy {
             requires_tt_script,
             upgrade_insecure_requests,
             block_all_mixed_content,
+            webrtc_blocked,
         })
     }
 
@@ -769,6 +803,7 @@ fn static_dir_name(name: &str) -> &'static str {
         "form-action" => "form-action",
         "base-uri" => "base-uri",
         "frame-ancestors" => "frame-ancestors",
+        "webrtc" => "webrtc",
         "default-src" => "default-src",
         _ => "default-src",
     }
@@ -815,7 +850,7 @@ fn url_directive_chain(
         "worklet" => (
             "script-src-elem",
             &["script-src-elem", "script-src", "default-src"],
-            ExternalKind::Other,
+            ExternalKind::Worklet,
         ),
         "style" => (
             "style-src-elem",
@@ -826,6 +861,11 @@ fn url_directive_chain(
             "connect-src",
             &["connect-src", "default-src"],
             ExternalKind::Other,
+        ),
+        "connect-webtransport-hashes" => (
+            "connect-src",
+            &["connect-src", "default-src"],
+            ExternalKind::WebTransportHashes,
         ),
         "worker" => (
             "worker-src",
@@ -1180,7 +1220,8 @@ impl CspPolicyList {
             }
             strip_url_for_report(&u_rep)
         };
-        let script_hint = (ext_kind != ExternalKind::Other)
+        let script_hint = ext_kind
+            .is_script_like()
             .then(|| self.lookup_script_hint(ctx.doc_url, target_url))
             .flatten();
         let integ_opt = script_hint
@@ -1220,7 +1261,7 @@ impl CspPolicyList {
                 allowed = false;
             }
         }
-        if ext_kind != ExternalKind::Other && matches!(target_url.scheme(), "http" | "https") {
+        if ext_kind.is_script_like() && matches!(target_url.scheme(), "http" | "https") {
             let hash_no_frag = target_url
                 .as_str()
                 .split('#')
@@ -1393,6 +1434,15 @@ impl CspPolicyList {
             self.created_tt_policies.push(policy_name.to_string());
         }
         allowed
+    }
+
+    pub fn check_webrtc_and_record(&mut self, ctx: ViolationCtx<'_>) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        self.eval_all_policies(ctx, "webrtc", |p| {
+            p.webrtc_blocked.then(|| (String::new(), String::new()))
+        })
     }
 
     pub fn allows_external_script(&self, doc: Option<&Url>, u: &Url, nonce: Option<&str>) -> bool {
@@ -1576,5 +1626,73 @@ mod tests {
             &Url::parse("ftp://example.com/a.js").unwrap(),
             None
         ));
+    }
+
+    #[test]
+    fn csp_webtransport_hashes_worklet_url_hash_and_webrtc() {
+        let doc = Url::parse("https://web-platform.test:8443/csp/test.html").unwrap();
+        let ctx = ViolationCtx::simple(Some(&doc), doc.as_str(), "");
+        let u1 = Url::parse("https://www1.web-platform.test:9000/echo.py").unwrap();
+        let u2 = Url::parse("https://www2.web-platform.test:9000/echo.py").unwrap();
+
+        // 1. WebTransport without 'unsafe-webtransport-hashes' blocks serverCertificateHashes even for allowlisted URLs.
+        let mut wt_no_hash = CspPolicyList::default();
+        wt_no_hash
+            .add_meta_content("connect-src 'self' https://www1.web-platform.test:9000/echo.py");
+        assert!(wt_no_hash.check_url_and_record(ctx, "connect", &u1, None, false));
+        assert!(!wt_no_hash.check_url_and_record(ctx, "connect", &u2, None, false));
+        assert!(!wt_no_hash.check_url_and_record(
+            ctx,
+            "connect-webtransport-hashes",
+            &u1,
+            None,
+            false
+        ));
+        let viols = wt_no_hash.take_violations();
+        assert_eq!(viols.len(), 2);
+        assert_eq!(viols[1].violated_directive, "connect-src");
+
+        // 2. WebTransport WITH 'unsafe-webtransport-hashes' allows serverCertificateHashes to any URL.
+        let mut wt_hash = CspPolicyList::default();
+        wt_hash.add_meta_content(
+            "connect-src 'self' 'unsafe-webtransport-hashes' https://www1.web-platform.test:9000/echo.py",
+        );
+        assert!(wt_hash.check_url_and_record(ctx, "connect", &u1, None, false));
+        assert!(!wt_hash.check_url_and_record(ctx, "connect", &u2, None, false));
+        assert!(wt_hash.check_url_and_record(ctx, "connect-webtransport-hashes", &u2, None, false));
+
+        // 3. Worklet url-hashes match the raw specifier string (e.g. "./worklet_module.js").
+        let raw_rel = "./worklet_module.js";
+        let resolved_w =
+            Url::parse("https://web-platform.test:8443/csp/worklet_module.js").unwrap();
+        let rel_hash = STANDARD.encode(Sha256::digest(raw_rel.as_bytes()));
+        let bare_hash = STANDARD.encode(Sha256::digest(b"worklet_module.js"));
+
+        let mut wk_allow = CspPolicyList::default();
+        wk_allow.add_header_value(&format!("script-src 'url-sha256-{rel_hash}'"));
+        wk_allow.record_script_meta(resolved_w.to_string(), String::new(), raw_rel.to_string());
+        assert!(wk_allow.check_url_and_record(ctx, "worklet", &resolved_w, None, false));
+
+        let mut wk_block = CspPolicyList::default();
+        wk_block.add_header_value(&format!("script-src 'url-sha256-{bare_hash}'"));
+        wk_block.record_script_meta(resolved_w.to_string(), String::new(), raw_rel.to_string());
+        assert!(!wk_block.check_url_and_record(ctx, "worklet", &resolved_w, None, false));
+
+        // 4. CSP `webrtc` directive: absent / default-src 'none' / 'allow' allow; 'block' and unknown tokens block.
+        let mut rtc_def_none = CspPolicyList::default();
+        rtc_def_none.add_meta_content("default-src 'none'");
+        assert!(rtc_def_none.check_webrtc_and_record(ctx));
+
+        let mut rtc_allow = CspPolicyList::default();
+        rtc_allow.add_meta_content("webrtc 'allow'");
+        assert!(rtc_allow.check_webrtc_and_record(ctx));
+
+        let mut rtc_block = CspPolicyList::default();
+        rtc_block.add_meta_content("webrtc 'block'");
+        assert!(!rtc_block.check_webrtc_and_record(ctx));
+
+        let mut rtc_unk = CspPolicyList::default();
+        rtc_unk.add_meta_content("webrtc 'unrecognized'");
+        assert!(!rtc_unk.check_webrtc_and_record(ctx));
     }
 }

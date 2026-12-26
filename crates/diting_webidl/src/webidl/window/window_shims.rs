@@ -21,10 +21,45 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_uadata_high_entropy, cb_uadata_to_json, cb_loc_nav_raw, cb_loc_nav, cb_loc_href_set,
     cb_loc_assign, cb_loc_replace, cb_loc_part_set, cb_loc_hash_set, cb_win_alert,
     cb_win_confirm, cb_win_prompt, cb_win_open, cb_win_post_message, cb_win_post_message_fire,
-    cb_win_stop,
+    cb_win_stop, cb_win_noop_branded,
 );
 
-webidl_cb!(fn cb_win_stop(scope, global, _) {
+fn require_win_this(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<v8::Object>,
+    this: Local<v8::Object>,
+) -> bool {
+    if this.strict_equals(global.into()) {
+        return true;
+    }
+    if crate::webidl::core::value_families::is_instance_of_global(
+        scope,
+        global,
+        this.into(),
+        "Window",
+    ) {
+        return true;
+    }
+    if crate::webidl::iframe::iframe_proxy::is_window_proxy(scope, this) {
+        return true;
+    }
+    if crate::webidl::core::v8_util::prop_bool(scope, this, "_isIframeWin")
+        || crate::webidl::core::v8_util::prop_obj(scope, this, "_iframeDoc").is_some()
+    {
+        return true;
+    }
+    crate::webidl::core::convert::illegal_invocation(scope);
+    false
+}
+
+webidl_cb!(fn cb_win_noop_branded(scope, global, args) {
+    let _ = require_win_this(scope, global, args.this());
+});
+
+webidl_cb!(fn cb_win_stop(scope, global, args) {
+    if !require_win_this(scope, global, args.this()) {
+        return;
+    }
     // Cancel active EventSource instances and dispatch a trusted `error` event (HTML §9.2.2).
     if let Some(live_es) = priv_get_set(scope, global, b"diting#g:liveES") {
         let arr = live_es.as_array(scope);
@@ -994,15 +1029,24 @@ fn call_dialog<'s>(
 }
 
 webidl_cb!(fn cb_win_alert(scope, global, args) {
+    if !require_win_this(scope, global, args.this()) {
+        return;
+    }
     let _ = call_dialog(scope, global, "alert", args.get(0), args.get(1));
 });
 
 webidl_cb!(fn cb_win_confirm(scope, global, args, mut rv) {
+    if !require_win_this(scope, global, args.this()) {
+        return;
+    }
     let (accept, _) = call_dialog(scope, global, "confirm", args.get(0), args.get(1));
     rv.set_bool(accept);
 });
 
 webidl_cb!(fn cb_win_prompt(scope, global, args, mut rv) {
+    if !require_win_this(scope, global, args.this()) {
+        return;
+    }
     let (accept, val) = call_dialog(scope, global, "prompt", args.get(0), args.get(1));
 if !accept {
         rv.set_null();
@@ -1021,6 +1065,9 @@ if !accept {
 });
 
 webidl_cb!(fn cb_win_open(scope, global, args, mut rv) {
+    if !require_win_this(scope, global, args.this()) {
+        return;
+    }
     let raw_url = if args.get(0).is_null_or_undefined() {
         String::new()
     } else {
@@ -1133,7 +1180,10 @@ fn origin_of(url_str: &str) -> String {
     }
 }
 
-webidl_cb!(fn cb_win_post_message(scope, args) {
+webidl_cb!(fn cb_win_post_message(scope, global, args) {
+    if !require_win_this(scope, global, args.this()) {
+        return;
+    }
     if !crate::webidl::finalize::finalize_ladders::check_min_args(scope, args.length(), 1, "Window", "postMessage") {
         return;
     }
@@ -1141,7 +1191,6 @@ webidl_cb!(fn cb_win_post_message(scope, args) {
     let Some(t) = crate::webidl::iframe::iframe_nav::parse_target_origin_arg(scope, opt_or_origin) else {
         return;
     };
-    let global = scope.get_current_context().global(scope);
     let transfer_arg = if args.length() >= 3 && !args.get(2).is_undefined() {
         args.get(2)
     } else if opt_or_origin.is_object() && !opt_or_origin.is_null() {
@@ -1265,14 +1314,14 @@ webidl_cb!(fn cb_win_post_message(scope, args) {
 
 pub fn install_window_misc(scope: &mut v8::PinScope<'_, '_>, global: Local<v8::Object>) {
     let entries: &[(&str, RawCb, i32)] = &[
-        ("focus", crate::webidl::core::v8_util::cb_noop, 0),
-        ("blur", crate::webidl::core::v8_util::cb_noop, 0),
-        ("print", crate::webidl::core::v8_util::cb_noop, 0),
+        ("focus", cb_win_noop_branded, 0),
+        ("blur", cb_win_noop_branded, 0),
+        ("print", cb_win_noop_branded, 0),
         ("alert", cb_win_alert, 1),
         ("confirm", cb_win_confirm, 1),
         ("prompt", cb_win_prompt, 2),
         ("open", cb_win_open, 3),
-        ("close", crate::webidl::core::v8_util::cb_noop, 0),
+        ("close", cb_win_noop_branded, 0),
         ("stop", cb_win_stop, 0),
         ("postMessage", cb_win_post_message, 2),
     ];

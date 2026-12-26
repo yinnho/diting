@@ -56,6 +56,8 @@ struct WorkletJob {
     credentials: String,
     page_origin: String,
     root_url: String,
+    iframe_doc: Option<v8::Global<v8::Object>>,
+    iframe_win: Option<v8::Global<v8::Object>>,
     /// Non-AudioWorklet jobs (CSS Paint/Animation/Layout) validate their static
     /// module graph in a single compilation pass here without storing raw code.
     scratch_graph: ChildModuleGraph,
@@ -320,6 +322,48 @@ fn check_doc_csp_sync(
     allowed
 }
 
+fn record_doc_worklet_meta(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    resolved_url: &str,
+    raw_spec: &str,
+) {
+    if raw_spec.is_empty() || resolved_url.is_empty() {
+        return;
+    }
+    let Some(ops) = ops_obj(scope, global) else {
+        return;
+    };
+    let kv = v8_str(scope, "__record_script_meta__");
+    let packed = format!("{resolved_url}\0\0{raw_spec}");
+    let pv = v8_str(scope, &packed);
+    let _ = call_method(
+        scope,
+        ops,
+        "op_csp_doc_report_only_check",
+        &[kv.into(), pv.into()],
+    );
+}
+
+fn check_worklet_csp(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    iframe_ctx: Option<(Local<'_, v8::Object>, Local<'_, v8::Object>)>,
+    csp_kind: &str,
+    url: &str,
+    raw_spec: &str,
+) -> bool {
+    if let Some((idoc, iwin)) = iframe_ctx {
+        return crate::webidl::security::csp_report::check_iframe_worklet_csp(
+            scope, global, idoc, iwin, csp_kind, url, raw_spec,
+        );
+    }
+    if csp_kind == "worklet" {
+        record_doc_worklet_meta(scope, global, url, raw_spec);
+    }
+    check_doc_csp_sync(scope, global, csp_kind, url)
+}
+
 fn load_worklet_children<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,
@@ -332,8 +376,8 @@ fn load_worklet_children<'s>(
         return promise_resolve(scope, global, u.into());
     }
     let arr = v8::Array::new(scope, requests.len() as i32);
-    for (i, (_, mt, dep_url)) in requests.iter().enumerate() {
-        let dp = ensure_worklet_module(scope, global, reg, job_id, dep_url, *mt)?;
+    for (i, (raw_spec, mt, dep_url)) in requests.iter().enumerate() {
+        let dp = ensure_worklet_module(scope, global, reg, job_id, dep_url, raw_spec, *mt)?;
         arr.set_index(scope, i as u32, dp);
     }
     let pc = prop_obj(scope, global, "Promise")?;
@@ -346,9 +390,10 @@ fn ensure_worklet_module<'s>(
     reg: &WorkletSlot,
     job_id: u64,
     req_url: &str,
+    raw_spec: &str,
     mod_type: RequestedModuleType,
 ) -> Option<Local<'s, v8::Value>> {
-    let (loaded, in_flight, creds, page_origin) = {
+    let (loaded, in_flight, creds, page_origin, iframe_doc_g, iframe_win_g) = {
         let borrow = reg.borrow();
         let job = borrow.jobs.get(&job_id)?;
         let key = (req_url.to_string(), mod_type);
@@ -364,8 +409,13 @@ fn ensure_worklet_module<'s>(
             job.in_flight.get(&key).cloned(),
             job.credentials.clone(),
             job.page_origin.clone(),
+            job.iframe_doc.clone(),
+            job.iframe_win.clone(),
         )
     };
+    let iframe_ctx = iframe_doc_g
+        .zip(iframe_win_g)
+        .map(|(dg, wg)| (Local::new(scope, dg), Local::new(scope, wg)));
     if loaded {
         let u = v8::undefined(scope);
         return promise_resolve(scope, global, u.into());
@@ -382,7 +432,7 @@ fn ensure_worklet_module<'s>(
     let lower = req_url.to_ascii_lowercase();
 
     if lower.starts_with("data:") {
-        if !check_doc_csp_sync(scope, global, csp_kind, req_url) {
+        if !check_worklet_csp(scope, global, iframe_ctx, csp_kind, req_url, raw_spec) {
             return reject_abort(scope, global, "Worklet module blocked by CSP.");
         }
         let dmime = extract_data_url_mime(req_url);
@@ -408,7 +458,7 @@ fn ensure_worklet_module<'s>(
     }
 
     if lower.starts_with("blob:") {
-        if !check_doc_csp_sync(scope, global, csp_kind, req_url) {
+        if !check_worklet_csp(scope, global, iframe_ctx, csp_kind, req_url, raw_spec) {
             return reject_abort(scope, global, "Worklet module blocked by CSP.");
         }
         let (caller_origin, caller_part) = context_partition_key(scope, global);
@@ -465,8 +515,16 @@ fn ensure_worklet_module<'s>(
     }
 
     if !lower.starts_with("http:") && !lower.starts_with("https:") {
-        let _ = check_doc_csp_sync(scope, global, csp_kind, req_url);
+        let _ = check_worklet_csp(scope, global, iframe_ctx, csp_kind, req_url, raw_spec);
         return reject_abort(scope, global, "Unsupported worklet URL scheme.");
+    }
+
+    if iframe_ctx.is_some() {
+        if !check_worklet_csp(scope, global, iframe_ctx, csp_kind, req_url, raw_spec) {
+            return reject_abort(scope, global, "Worklet module blocked by CSP.");
+        }
+    } else if csp_kind == "worklet" {
+        record_doc_worklet_meta(scope, global, req_url, raw_spec);
     }
 
     let Some(ops) = ops_obj(scope, global) else {
@@ -484,7 +542,7 @@ fn ensure_worklet_module<'s>(
         _ => {}
     }
     let uv = v8_str(scope, req_url);
-    let ck = v8_str(scope, csp_kind);
+    let ck = v8_str(scope, if iframe_ctx.is_some() { "" } else { csp_kind });
     let cr = v8_str(scope, &creds);
     let og = v8_str(scope, &page_origin);
     let rp = v8_str(scope, "\0about:client");
@@ -786,18 +844,35 @@ webidl_cb!(fn cb_worklet_add_module(scope, global, args, mut rv) {
         }
     }
 
-    let base_url = prop_obj(scope, global, "document")
-        .and_then(|d| get_prop(scope, d, "baseURI"))
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .filter(|s| !s.is_empty() && s != "about:blank")
-        .or_else(|| {
-            prop_obj(scope, global, "location")
-                .and_then(|l| get_prop(scope, l, "href"))
-                .filter(|v| v.is_string())
-                .map(|v| v.to_rust_string_lossy(scope))
-        })
-        .unwrap_or_default();
+    let entered_global = scope.get_entered_or_microtask_context().global(scope);
+    let entered_win =
+        crate::webidl::iframe::iframe_context::win_for_child_global(scope, entered_global);
+    let caller_win = crate::webidl::iframe::iframe_win_native::current_realm_win(scope, global)
+        .or(entered_win)
+        .or_else(|| crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global))
+        .filter(|w| !w.strict_equals(global.into()));
+    let caller_doc = caller_win.and_then(|cw| {
+        get_prop(scope, cw, "document")
+            .or_else(|| get_prop(scope, cw, "_iframeDoc"))
+            .and_then(as_obj)
+    });
+
+    let base_url = if let Some(cdoc) = caller_doc {
+        crate::webidl::iframe::iframe_scripts::iframe_doc_base_url(scope, global, cdoc)
+    } else {
+        prop_obj(scope, global, "document")
+            .and_then(|d| get_prop(scope, d, "baseURI"))
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .filter(|s| !s.is_empty() && s != "about:blank")
+            .or_else(|| {
+                prop_obj(scope, global, "location")
+                    .and_then(|l| get_prop(scope, l, "href"))
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope))
+            })
+            .unwrap_or_default()
+    };
 
     let resolved = url::Url::parse(&raw_url)
         .or_else(|_| {
@@ -846,6 +921,8 @@ webidl_cb!(fn cb_worklet_add_module(scope, global, args, mut rv) {
                 credentials,
                 page_origin,
                 root_url: root_url.clone(),
+                iframe_doc: caller_doc.map(|d| v8::Global::new(scope, d)),
+                iframe_win: caller_win.map(|w| v8::Global::new(scope, w)),
                 scratch_graph: ChildModuleGraph::default(),
                 in_flight: HashMap::new(),
                 resolver: Some(v8::Global::new(scope, resolver)),
@@ -860,6 +937,7 @@ webidl_cb!(fn cb_worklet_add_module(scope, global, args, mut rv) {
         &reg,
         job_id,
         &root_url,
+        &raw_url,
         RequestedModuleType::JavaScript,
     );
     let Some(po) = load_p.and_then(as_obj) else {
@@ -945,6 +1023,33 @@ webidl_cb!(fn cb_worklet_step(scope, global, args, mut rv) -> Option<()> {
             }
             let resp_url = prop_str_lossy(scope, res, "url").unwrap_or_default();
             let final_url = apply_redirect_fragment(&req_url, &resp_url);
+            if !resp_url.is_empty() && resp_url != req_url {
+                let iframe_gs = {
+                    let borrow = reg.borrow();
+                    borrow
+                        .jobs
+                        .get(&job_id)
+                        .and_then(|j| j.iframe_doc.clone().zip(j.iframe_win.clone()))
+                };
+                if let Some((dg, wg)) = iframe_gs {
+                    let idoc = Local::new(scope, dg);
+                    let iwin = Local::new(scope, wg);
+                    let rkind = if mod_type == RequestedModuleType::Json {
+                        "connect:redirect"
+                    } else {
+                        "worklet:redirect"
+                    };
+                    if !crate::webidl::security::csp_report::check_iframe_worklet_csp(
+                        scope, global, idoc, iwin, rkind, &resp_url, "",
+                    ) {
+                        rv_opt(
+                            &mut rv,
+                            reject_abort(scope, global, "Worklet redirect blocked by CSP."),
+                        );
+                        return None;
+                    }
+                }
+            }
             let b64 = prop_str_lossy(scope, res, "bodyBase64").unwrap_or_default();
             let Some(bytes) = b64_decode_std(&b64) else {
                 rv_opt(&mut rv, reject_abort(scope, global, "Failed to decode worklet body."));

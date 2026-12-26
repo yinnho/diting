@@ -22,9 +22,9 @@ use super::{
     Scope, Val, WHAT_EXECUTE, active, add_ev_once, coerce_bool, coerce_list, coerce_str,
     collect_objs, compile_pattern, control_val, controls_of, describe_of, dex, eligible, fail_dex,
     fire_event, flag_has, flag_set, get_attr, get_attr_v8, get_realm, has_attr,
-    is_dom_exception_for_realm, label_text, later, local_name_of, mk_cb, norm_ws, parse_num_attr,
-    qsa_objs, rm_ev_tc, schedule_microtask, set_tool_active, settle_promise_in_realm, state_of_doc,
-    submitter_of, top_of, type_of,
+    is_dom_exception_for_realm, label_text, later, local_name_of, manager_d2, mk_cb, nav_sentinel,
+    norm_ws, parse_num_attr, qsa_objs, rm_ev_tc, schedule_microtask, set_tool_active,
+    settle_promise_in_realm, state_of_doc, submitter_of, top_of, type_of,
 };
 use crate::webidl::core::dispatch::unwrap_platform_proxy;
 use crate::webidl::core::v8_util::{
@@ -549,7 +549,7 @@ pub(super) fn reconcile(s: &mut Scope<'_, '_>, g: Obj<'_>, st: Arr<'_>, announce
         if tools.size() >= MAX_TOOLS_PER_DOC {
             break;
         }
-        let rec_elems: [Val; 13] = [
+        let rec_elems: [Val; 14] = [
             st_v,
             w.name_v.into(),
             w.desc_v.into(),
@@ -563,6 +563,7 @@ pub(super) fn reconcile(s: &mut Scope<'_, '_>, g: Obj<'_>, st: Arr<'_>, announce
             v8_str(s, &w.sig).into(),
             v8::Boolean::new(s, true).into(),
             v8::Boolean::new(s, false).into(),
+            v8::Boolean::new(s, true).into(),
         ];
         let rec = v8::Array::new_with_elements(s, &rec_elems);
         let _ = declared.set(s, w.form.into(), rec.into());
@@ -604,6 +605,7 @@ pub(super) fn reconcile(s: &mut Scope<'_, '_>, g: Obj<'_>, st: Arr<'_>, announce
                 fire_event(s, g, o, "Event", "toolchange", None);
             }
         }
+        manager_d2::notify_tool_sources_for_state(s, g, st);
     }
 }
 
@@ -1288,14 +1290,14 @@ webidl_cb!(pub(super) fn cb_decl_outcome(scope, global, args) -> Option<()> {
     if flag_has(scope, ex, EX_FLAGS, EX_FLAG_SETTLED) {
         return None;
     }
-    let u: Val = v8::undefined(scope).into();
+    let nav: Val = nav_sentinel(scope, global);
     if !prop_bool(scope, ev, "defaultPrevented") {
-        ex_settle(scope, global, ex, true, u);
+        ex_settle(scope, global, ex, true, nav);
         return None;
     }
     let Some(resp) = ex.get_index(scope, EX_RESPOND).filter(|v| !v.is_null_or_undefined()) else {
         if flag_has(scope, ex, EX_FLAGS, EX_FLAG_NAVIGATED) {
-            ex_settle(scope, global, ex, true, u);
+            ex_settle(scope, global, ex, true, nav);
         } else {
             let err =
                 unknown_err(scope, global, "the submit event was canceled without respondWith().");

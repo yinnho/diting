@@ -12,6 +12,8 @@
 mod core_d2;
 #[path = "webmcp_forms.rs"]
 mod forms_d2;
+#[path = "webmcp_manager.rs"]
+mod manager_d2;
 #[path = "webmcp_origin.rs"]
 mod origin_d2;
 use origin_d2::{
@@ -53,6 +55,9 @@ const PRIV_CTORS: &str = "diting:webmcp_ctors";
 const PRIV_REALM: &str = "diting:webmcp_realm";
 const PRIV_MC_STATE: &str = "diting:webmcp_mc_state";
 const PRIV_DOC_MC: &str = "diting:webmcp_doc_mc";
+const PRIV_DOC_TM: &str = "diting:webmcp_doc_tm";
+const PRIV_TM_STATE: &str = "diting:webmcp_tm_state";
+const PRIV_TS_STATE: &str = "diting:webmcp_ts_state";
 const PRIV_TOOL_DATA: &str = "diting:webmcp_tool_data";
 const PRIV_SUBMIT_EX: &str = "diting:webmcp_submit_ex";
 const PRIV_SUBMIT_UNRELATED: &str = "diting:webmcp_submit_unrelated";
@@ -66,14 +71,17 @@ const CTOR_ABORT_SIG: u32 = 4;
 const CTOR_SUBMIT_EV: u32 = 5;
 const CTOR_ABORT_CTRL: u32 = 6;
 const CTOR_SET_TIMEOUT: u32 = 7;
+const CTOR_TM: u32 = 8;
+const CTOR_NAV_SENTINEL: u32 = 9;
 
-// Lazy realm state array (`global[PRIV_REALM]`, len 4)
+// Lazy realm state array (`global[PRIV_REALM]`, len 5)
 const REALM_LIVE: u32 = 0;
 const REALM_CDP_SEQ: u32 = 1;
 const REALM_CDP_LAST: u32 = 2;
 const REALM_CDP_INV: u32 = 3;
+const REALM_SOURCES: u32 = 4;
 
-// Per-document state array (`mc[PRIV_MC_STATE]`, len 12)
+// Per-document state array (`mc[PRIV_MC_STATE]` / `tm[PRIV_TM_STATE]`, len 15)
 const ST_MC: u32 = 0;
 const ST_DOC: u32 = 1;
 const ST_WIN: u32 = 2;
@@ -86,12 +94,15 @@ const ST_INCOMING: u32 = 8;
 const ST_FLAGS: u32 = 9;
 const ST_DECLARED: u32 = 10;
 const ST_PENDING: u32 = 11;
+const ST_TM: u32 = 12;
+const ST_TM_ON_TOOLACTIVATED: u32 = 13;
+const ST_TM_ON_TOOLCANCEL: u32 = 14;
 
 const FLAG_UNLOADED: i32 = 1 << 0;
 const FLAG_DETACHED: i32 = 1 << 1;
 const FLAG_ELIGIBLE: i32 = 1 << 2;
 
-// Tool record array (len 13)
+// Tool record array (len 14)
 const REC_STATE: u32 = 0;
 const REC_NAME: u32 = 1;
 const REC_DESCRIPTION: u32 = 2;
@@ -105,11 +116,13 @@ const REC_FORM: u32 = 9;
 const REC_SIG: u32 = 10;
 const REC_IS_DECL: u32 = 11;
 const REC_CDP_SENT: u32 = 12;
+const REC_HAS_NLP: u32 = 13;
 
-// Tool wrapper data array (`tool[PRIV_TOOL_DATA]`, len 3)
+// Tool wrapper data array (`tool[PRIV_TOOL_DATA]`, len 4)
 const TD_REC: u32 = 0;
 const TD_OWNER: u32 = 1;
 const TD_ORIGIN: u32 = 2;
+const TD_CALLER: u32 = 3;
 
 // Shared slots of declarative form execution state (`ExState`)
 const EX_FLAGS: u32 = 4;
@@ -129,6 +142,7 @@ const KNOWN_TYPES: &[&str] = &[
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_doc_mc_get,
+    cb_win_tm_get,
     cb_mc_handler_get,
     cb_mc_handler_set,
     cb_tool_getter,
@@ -144,7 +158,7 @@ crate::webidl::core::v8_util::ext_refs!(=>
     core_d2::cb_mc_register_tool,
     core_d2::cb_mc_get_tools,
     core_d2::cb_mc_execute_tool,
-    core_d2::cb_mc_resume_tool,
+    manager_d2::cb_mc_resume_tool,
     core_d2::cb_reg_early_abort,
     core_d2::cb_reg_microtask,
     core_d2::cb_reg_abort_unregister,
@@ -164,6 +178,19 @@ crate::webidl::core::v8_util::ext_refs!(=>
     forms_d2::cb_decl_reset,
     forms_d2::cb_decl_abort,
     forms_d2::cb_decl_autosubmit,
+    manager_d2::cb_tm_register_tool,
+    manager_d2::cb_tm_wait_for_tools_until,
+    manager_d2::cb_tm_handler_get,
+    manager_d2::cb_tm_handler_set,
+    manager_d2::cb_tool_execute,
+    manager_d2::cb_ts_ctor,
+    manager_d2::cb_ts_source_get,
+    manager_d2::cb_ts_tools_get,
+    manager_d2::cb_ts_onchange_get,
+    manager_d2::cb_ts_onchange_set,
+    manager_d2::cb_ts_refresh,
+    manager_d2::cb_ts_abort,
+    manager_d2::cb_ts_fire_change,
 );
 
 // ============================================================================
@@ -225,15 +252,22 @@ fn get_or_init_realm<'s>(s: &mut Scope<'s, '_>, g: Obj<'_>) -> Arr<'s> {
     if let Some(r) = get_realm(s, g) {
         return r;
     }
-    let elems: [Val<'s>; 4] = [
+    let elems: [Val<'s>; 5] = [
         v8::Set::new(s).into(),
         v8::Number::new(s, 0.0).into(),
         v8::null(s).into(),
         v8::Map::new(s).into(),
+        v8::Set::new(s).into(),
     ];
     let realm = v8::Array::new_with_elements(s, &elems);
     set_priv_val(s, g, PRIV_REALM, realm.into());
     realm
+}
+
+fn nav_sentinel<'s>(s: &mut Scope<'s, '_>, g: Obj<'_>) -> Val<'s> {
+    ctors_arr(s, g)
+        .and_then(|c| c.get_index(s, CTOR_NAV_SENTINEL))
+        .unwrap_or_else(|| v8::undefined(s).into())
 }
 
 fn state_of_mc<'s>(s: &mut Scope<'s, '_>, val: Val<'_>) -> Option<Arr<'s>> {
@@ -243,6 +277,24 @@ fn state_of_mc<'s>(s: &mut Scope<'s, '_>, val: Val<'_>) -> Option<Arr<'s>> {
 
 fn need_mc_state<'s>(s: &mut Scope<'s, '_>, val: Val<'_>) -> Option<Arr<'s>> {
     state_of_mc(s, val).or_else(|| fail_type(s, "Illegal invocation"))
+}
+
+fn state_of_tm<'s>(s: &mut Scope<'s, '_>, val: Val<'_>) -> Option<Arr<'s>> {
+    let obj = unwrap_platform_proxy(s, as_obj(val)?)?;
+    get_priv_val(s, obj, PRIV_TM_STATE).and_then(as_arr)
+}
+
+fn need_tm_state<'s>(s: &mut Scope<'s, '_>, val: Val<'_>) -> Option<Arr<'s>> {
+    state_of_tm(s, val).or_else(|| fail_type(s, "Illegal invocation"))
+}
+
+fn state_of_ts<'s>(s: &mut Scope<'s, '_>, val: Val<'_>) -> Option<Arr<'s>> {
+    let obj = unwrap_platform_proxy(s, as_obj(val)?)?;
+    get_priv_val(s, obj, PRIV_TS_STATE).and_then(as_arr)
+}
+
+fn need_ts_state<'s>(s: &mut Scope<'s, '_>, val: Val<'_>) -> Option<Arr<'s>> {
+    state_of_ts(s, val).or_else(|| fail_type(s, "Illegal invocation"))
 }
 
 fn state_of_doc<'s>(s: &mut Scope<'s, '_>, doc: Obj<'_>) -> Option<Arr<'s>> {
@@ -488,15 +540,16 @@ fn settle_promise_in_realm(
     crate::webidl::iframe::iframe_nav::restore_incumbent_window(s, g, saved);
 }
 
-fn fire_event(
+fn fire_event_on_target(
     s: &mut Scope<'_, '_>,
     g: Obj<'_>,
-    st: Arr<'_>,
+    target: Obj<'_>,
+    st_opt: Option<Arr<'_>>,
     ctor_name: &str,
     ev_type: &str,
     tool_name: Option<Val<'_>>,
 ) {
-    let (Some(mc), Some(ev_ctor)) = (idx_obj(s, st, ST_MC), prop_fn(s, g, ctor_name)) else {
+    let Some(ev_ctor) = prop_fn(s, g, ctor_name) else {
         return;
     };
     let ty_s = v8_str(s, ev_type);
@@ -517,10 +570,30 @@ fn fire_event(
             get_proto(s, g, "EventTarget").and_then(|(_, p)| prop_fn(s, p, "dispatchEvent"))
         });
     if let Some(df) = dispatch {
-        let inc = target_incumbent_for_state(s, g, st);
+        let inc = st_opt
+            .map(|st| target_incumbent_for_state(s, g, st))
+            .unwrap_or_else(|| v8::undefined(s).into());
         let saved = crate::webidl::iframe::iframe_nav::swap_incumbent_window(s, g, inc);
-        let _ = df.call(s, mc.into(), &[ev.into()]);
+        let _ = df.call(s, target.into(), &[ev.into()]);
         crate::webidl::iframe::iframe_nav::restore_incumbent_window(s, g, saved);
+    }
+}
+
+fn fire_event(
+    s: &mut Scope<'_, '_>,
+    g: Obj<'_>,
+    st: Arr<'_>,
+    ctor_name: &str,
+    ev_type: &str,
+    tool_name: Option<Val<'_>>,
+) {
+    if let Some(mc) = idx_obj(s, st, ST_MC) {
+        fire_event_on_target(s, g, mc, Some(st), ctor_name, ev_type, tool_name);
+    }
+    if matches!(ev_type, "toolactivated" | "toolcancel")
+        && let Some(tm) = idx_obj(s, st, ST_TM)
+    {
+        fire_event_on_target(s, g, tm, Some(st), ctor_name, ev_type, tool_name);
     }
 }
 
@@ -848,6 +921,36 @@ webidl_cb!(fn cb_doc_mc_get(scope, global, args, mut rv) {
     rv_opt(&mut rv, core_d2::for_doc(scope, global, this));
 });
 
+webidl_cb!(fn cb_win_tm_get(scope, global, args, mut rv) {
+    let this = args.this();
+    let win = crate::webidl::iframe::iframe_context::unwrap_iframe_win(scope, this);
+    let fe_opt = crate::webidl::iframe::iframe_nav::frame_el_of_win(scope, win);
+    let is_win = win.strict_equals(global.into()) || fe_opt.is_some();
+    if !is_win {
+        throw_type_error(scope, "Illegal invocation");
+        return;
+    }
+    let secure_target = if win.strict_equals(global.into()) {
+        global
+    } else {
+        win
+    };
+    if get_prop(scope, secure_target, "isSecureContext")
+        .or_else(|| get_prop(scope, global, "isSecureContext"))
+        .is_some_and(|v| v.is_false())
+    {
+        rv.set_undefined();
+        return;
+    }
+    let Some(doc) = prop_obj(scope, win, "document")
+        .or_else(|| fe_opt.and_then(|fe| prop_obj(scope, fe, "_iframeDoc")))
+    else {
+        rv.set_undefined();
+        return;
+    };
+    rv_opt(&mut rv, manager_d2::for_doc_tm(scope, global, doc));
+});
+
 fn handler_slot_for(tag: i32) -> Option<u32> {
     match tag {
         0 => Some(ST_ON_TOOLCHANGE),
@@ -1014,7 +1117,7 @@ webidl_cb!(fn cb_cdp_tools(scope, global, _, mut rv) {
         crate::webidl::core::convert::throw_type_error(scope, "Illegal invocation");
         return;
     }
-    rv.set(core_d2::cdp_tools(scope, global, false).into());
+    rv.set(manager_d2::cdp_tools(scope, global, false).into());
 });
 
 webidl_cb!(fn cb_cdp_flush_unannounced(scope, global, _, mut rv) {
@@ -1022,7 +1125,7 @@ webidl_cb!(fn cb_cdp_flush_unannounced(scope, global, _, mut rv) {
         crate::webidl::core::convert::throw_type_error(scope, "Illegal invocation");
         return;
     }
-    rv.set(core_d2::cdp_tools(scope, global, true).into());
+    rv.set(manager_d2::cdp_tools(scope, global, true).into());
 });
 
 webidl_cb!(fn cb_cdp_invoke(scope, global, args, mut rv) {
@@ -1030,7 +1133,7 @@ webidl_cb!(fn cb_cdp_invoke(scope, global, args, mut rv) {
         crate::webidl::core::convert::throw_type_error(scope, "Illegal invocation");
         return;
     }
-    rv_opt(&mut rv, core_d2::cdp_invoke(scope, global, args.get(0), args.get(1), args.get(2)));
+    rv_opt(&mut rv, manager_d2::cdp_invoke(scope, global, args.get(0), args.get(1), args.get(2)));
 });
 
 webidl_cb!(fn cb_cdp_cancel(scope, global, args, mut rv) {
@@ -1038,7 +1141,7 @@ webidl_cb!(fn cb_cdp_cancel(scope, global, args, mut rv) {
         crate::webidl::core::convert::throw_type_error(scope, "Illegal invocation");
         return;
     }
-    rv.set_bool(core_d2::cdp_cancel(scope, global, args.get(0)));
+    rv.set_bool(manager_d2::cdp_cancel(scope, global, args.get(0)));
 });
 
 webidl_cb!(fn cb_cdp_on_unload(scope, global, args) {
@@ -1078,7 +1181,7 @@ pub fn install_webmcp(scope: &mut Scope<'_, '_>, global: Obj<'_>) {
         ("waitForToolsUntil", 1, core_d2::cb_mc_wait_for_tools_until),
         ("getTools", 0, core_d2::cb_mc_get_tools),
         ("executeTool", 1, core_d2::cb_mc_execute_tool),
-        ("resumeTool", 2, core_d2::cb_mc_resume_tool),
+        ("resumeTool", 2, manager_d2::cb_mc_resume_tool),
     ] {
         define_method_on(scope, proto, name, len, cb, None);
     }
@@ -1130,15 +1233,111 @@ pub fn install_webmcp(scope: &mut Scope<'_, '_>, global: Obj<'_>) {
             let key: Local<Name> = v8_str(scope, attr).into();
             define_accessor(scope, &h, tool_proto, key, gf, None, true, true);
         }
+        define_method_on(
+            scope,
+            tool_proto,
+            "execute",
+            0,
+            manager_d2::cb_tool_execute,
+            None,
+        );
         seal_iface(scope, tool_ctor, tool_proto);
         tool_ctor
+    });
+
+    let tm_ctor_opt = build_sub_iface(
+        scope,
+        global,
+        "ToolManager",
+        0,
+        "EventTarget",
+        crate::webidl::core::dispatch::cb_illegal_ctor,
+        None,
+    )
+    .map(|(tm_ctor, tm_proto)| {
+        define_method_on(
+            scope,
+            tm_proto,
+            "registerTool",
+            1,
+            manager_d2::cb_tm_register_tool,
+            None,
+        );
+        define_method_on(
+            scope,
+            tm_proto,
+            "waitForToolsUntil",
+            1,
+            manager_d2::cb_tm_wait_for_tools_until,
+            None,
+        );
+        for (tag, ty) in [(0, "toolactivated"), (1, "toolcancel")] {
+            let tv: Val = v8::Integer::new(scope, tag).into();
+            let gf = make_native_fn(
+                scope,
+                manager_d2::cb_tm_handler_get,
+                &format!("get on{ty}"),
+                0,
+                Some(tv),
+            );
+            let sf = make_native_fn(
+                scope,
+                manager_d2::cb_tm_handler_set,
+                &format!("set on{ty}"),
+                1,
+                Some(tv),
+            );
+            let key: Local<Name> = v8_str(scope, &format!("on{ty}")).into();
+            define_accessor(scope, &h, tm_proto, key, gf, sf, true, true);
+        }
+        seal_iface(scope, tm_ctor, tm_proto);
+        tm_ctor
+    });
+
+    let _ = build_sub_iface(
+        scope,
+        global,
+        "ToolSource",
+        1,
+        "EventTarget",
+        manager_d2::cb_ts_ctor,
+        None,
+    )
+    .map(|(ts_ctor, ts_proto)| {
+        let src_gf = make_native_fn(scope, manager_d2::cb_ts_source_get, "get source", 0, None);
+        let src_k: Local<Name> = istr(scope, b"source").into();
+        define_accessor(scope, &h, ts_proto, src_k, src_gf, None, true, true);
+
+        let tools_gf = make_native_fn(scope, manager_d2::cb_ts_tools_get, "get tools", 0, None);
+        let tools_k: Local<Name> = istr(scope, b"tools").into();
+        define_accessor(scope, &h, ts_proto, tools_k, tools_gf, None, true, true);
+
+        let oc_gf = make_native_fn(
+            scope,
+            manager_d2::cb_ts_onchange_get,
+            "get onchange",
+            0,
+            None,
+        );
+        let oc_sf = make_native_fn(
+            scope,
+            manager_d2::cb_ts_onchange_set,
+            "set onchange",
+            1,
+            None,
+        );
+        let oc_k: Local<Name> = istr(scope, b"onchange").into();
+        define_accessor(scope, &h, ts_proto, oc_k, oc_gf, oc_sf, true, true);
+
+        seal_iface(scope, ts_ctor, ts_proto);
     });
 
     let undef: Val = v8::undefined(scope).into();
     let et_dispatch = get_proto(scope, global, "EventTarget")
         .and_then(|(_, p)| get_prop(scope, p, "dispatchEvent"))
         .unwrap_or(undef);
-    let ctors_elems: [Val; 8] = [
+    let nav_sym: Val = v8::Symbol::new(scope, None).into();
+    let ctors_elems: [Val; 10] = [
         ctor_obj.into(),
         tool_ctor_opt.map_or(undef, Into::into),
         get_prop(scope, global, "EventTarget").unwrap_or(undef),
@@ -1147,6 +1346,8 @@ pub fn install_webmcp(scope: &mut Scope<'_, '_>, global: Obj<'_>) {
         undef,
         get_prop(scope, global, "AbortController").unwrap_or(undef),
         get_prop(scope, global, "setTimeout").unwrap_or(undef),
+        tm_ctor_opt.map_or(undef, Into::into),
+        nav_sym,
     ];
     let ctors = v8::Array::new_with_elements(scope, &ctors_elems);
     set_priv_val(scope, global, PRIV_CTORS, ctors.into());
@@ -1181,6 +1382,10 @@ pub fn install_webmcp(scope: &mut Scope<'_, '_>, global: Obj<'_>) {
         let key: Local<Name> = istr(scope, b"modelContext").into();
         define_accessor(scope, &h, doc_proto, key, gf, None, true, true);
     }
+
+    let tm_gf = make_native_fn(scope, cb_win_tm_get, "get toolManager", 0, None);
+    let tm_key: Local<Name> = istr(scope, b"toolManager").into();
+    define_accessor(scope, &h, global, tm_key, tm_gf, None, true, true);
 }
 
 /// Adds `SubmitEvent.prototype.agentInvoked` and `respondWith()`; runs after
@@ -1239,6 +1444,8 @@ pub(crate) fn on_iframe_doc_replaced(scope: &mut Scope<'_, '_>, global: Obj<'_>,
     if let Some(raw) = unwrap_platform_proxy(tc, doc) {
         let pk = crate::webidl::core::v8_util::priv_key(tc, PRIV_DOC_MC);
         let _ = raw.delete_private(tc, pk);
+        let pk_tm = crate::webidl::core::v8_util::priv_key(tc, PRIV_DOC_TM);
+        let _ = raw.delete_private(tc, pk_tm);
     }
     if tc.has_caught() {
         tc.reset();

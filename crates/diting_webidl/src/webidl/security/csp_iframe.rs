@@ -19,9 +19,9 @@ use v8::{Local, Name, PropertyAttribute};
 
 use super::dom_hook::{copy_str_fields, num_or_default, send_iframe_net_report};
 use super::fetch_hook::{
-    cb_eval_iframe_csp_action, def_hidden_rw, dispatch_simple_event, elem_attr_str,
-    eval_iframe_csp_action, extract_raw_meta_csp, is_http_url, mk_rt_fn, nonce_of, qsa_objs,
-    resolve_url_str, truthy_str,
+    SimpleFetchReq, call_orig_fetch_simple, cb_eval_iframe_csp_action, def_hidden_rw,
+    dispatch_simple_event, elem_attr_str, eval_iframe_csp_action, extract_raw_meta_csp,
+    is_http_url, mk_rt_fn, nonce_of, qsa_objs, resolve_url_str, truthy_str,
 };
 
 /// Snapshot of a `blob:` URL creator's Policy Container (CSP3 / HTML §7.5.1).
@@ -402,10 +402,26 @@ webidl_cb!(fn cb_flush_iframe_spvs(scope, global, args) -> Option<()> {
     if let Some(spvs) = idx_arr(scope, pack, 3) {
         for i in 0..spvs.length() {
             if let Some(pair) = idx_arr(scope, spvs, i)
-                && let Some(v) = idx_obj(scope, pair, 1) {
-                    let tgt = idx_obj(scope, pair, 0);
-                    dispatch_iframe_spv(scope, global, doc, win, tgt, v);
+                && let Some(v) = idx_obj(scope, pair, 1)
+            {
+                let tgt = idx_obj(scope, pair, 0);
+                if let (Some(d), Some(t)) = (doc, tgt)
+                    && truthy_str(scope, t, "localName").eq_ignore_ascii_case("script")
+                    && is_http_url(&truthy_str(scope, v, "blockedURI"))
+                    && let (_, Some(raw)) =
+                        crate::webidl::iframe::iframe_scripts::script_src_or_svg_href(scope, t)
+                    && !raw.trim().is_empty()
+                {
+                    let cur_base =
+                        crate::webidl::iframe::iframe_scripts::iframe_doc_base_url(scope, global, d);
+                    let resolved = resolve_url_str(raw.trim(), &cur_base);
+                    let clean = resolved.split('#').next().unwrap_or(&resolved);
+                    if is_http_url(clean) {
+                        set_prop_str(scope, v, "blockedURI", clean);
+                    }
                 }
+                dispatch_iframe_spv(scope, global, doc, win, tgt, v);
+            }
         }
     }
 });
@@ -917,20 +933,9 @@ fn setup_iframe_csp_on_srcdoc<'s>(
             {
                 continue;
             }
-            let raw_src_attr = [elem_attr_str(tc, s, "src"), elem_attr_str(tc, s, "href")]
-                .into_iter()
-                .find(|x| !x.is_empty())
-                .unwrap_or_else(|| {
-                    let (ns, hk) = (
-                        v8_str(tc, "http://www.w3.org/1999/xlink"),
-                        v8_str(tc, "href"),
-                    );
-                    call_method(tc, s, "getAttributeNS", &[ns.into(), hk.into()])
-                        .filter(|v| v.boolean_value(tc))
-                        .and_then(|v| v.to_string(tc))
-                        .map(|v| v.to_rust_string_lossy(tc))
-                        .unwrap_or_default()
-                });
+            let raw_src_attr = crate::webidl::iframe::iframe_scripts::script_src_or_svg_href(tc, s)
+                .1
+                .unwrap_or_default();
             let (raw_trimmed, nonce) = (raw_src_attr.trim(), nonce_of(tc, s));
             if !raw_trimmed.is_empty() {
                 let p = v8::Object::new(tc);
@@ -986,6 +991,64 @@ fn setup_iframe_csp_on_srcdoc<'s>(
                 set_prop_str(itc, st, "textContent", "");
                 if itc.has_caught() {
                     itc.reset();
+                }
+            }
+        }
+    }
+
+    if let Some(xslt_arr) = rec.and_then(|r| prop_arr(tc, r, "xmlXsltHrefs")) {
+        for xi in 0..xslt_arr.length() {
+            let Some(raw_href) = xslt_arr
+                .get_index(tc, xi)
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(tc))
+                .filter(|s| !s.trim().is_empty())
+            else {
+                continue;
+            };
+            let target_url = resolve_url_str(raw_href.trim(), &base_uri);
+            let p = v8::Object::new(tc);
+            set_prop_str(tc, p, "kind", "script");
+            set_prop_str(tc, p, "targetUrl", &target_url);
+            set_prop_bool(tc, p, "isInline", false);
+            let chk =
+                eval_iframe_csp_action(tc, global, ops, Some(iframe_csp), Some(doc), p.into());
+            push_deferred_spvs(tc, deferred_spvs, doc, chk.violations);
+            if !chk.blocked
+                && is_http_url(&target_url)
+                && let Some(orig_op) =
+                    crate::webidl::core::v8_util::priv_get_fn(tc, global, b"diting#g:origOpFetch")
+            {
+                let emp = v8_str(tc, "");
+                let req = SimpleFetchReq {
+                    url: &target_url,
+                    method: "GET",
+                    hdrs: "{}",
+                    mode: "same-origin",
+                };
+                if let Some(fp) = call_orig_fetch_simple(tc, global, orig_op, &req, emp.into())
+                    .and_then(|r| crate::webidl::core::v8_util::promise_resolve(tc, global, r))
+                    .and_then(as_obj)
+                {
+                    let cfg = v8::Array::new(tc, 5);
+                    let uv = v8_str(tc, &target_url);
+                    cfg.set_index(tc, 0, ops.into());
+                    cfg.set_index(tc, 1, iframe_csp.into());
+                    cfg.set_index(tc, 2, doc.into());
+                    cfg.set_index(tc, 3, win.into());
+                    cfg.set_index(tc, 4, uv.into());
+                    if let Some(then_cb) =
+                        mk_rt_fn(tc, super::cb_iframe_xslt_fetched, cfg.into(), 1)
+                        && let Some(p2) =
+                            call_method(tc, fp, "then", &[then_cb.into()]).and_then(as_obj)
+                    {
+                        let undef: Local<v8::Value> = v8::undefined(tc).into();
+                        if let Some(noop) =
+                            mk_rt_fn(tc, crate::webidl::core::v8_util::cb_noop, undef, 0)
+                        {
+                            let _ = call_method(tc, p2, "catch", &[noop.into()]);
+                        }
+                    }
                 }
             }
         }

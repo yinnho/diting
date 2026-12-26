@@ -629,6 +629,67 @@ webidl_cb!(fn cb_popup_op(scope, global, args, mut rv) -> Option<()> {
                 let _ = orig_pm.call(scope, args.this().into(), &fwd);
             }
         }
+        24 => {
+            // `h.__ditingAdoptLocal(url)`: adopt a same-origin CDP popup into the
+            // opener's in-isolate auxiliary browsing context once live `opener`
+            // JS access is observed.
+            if idx_bool(scope, pst, PST_LOAD_STARTED) {
+                return None;
+            }
+            let h = idx_obj(scope, pst, PST_HANDLE)?;
+            let aux_el = idx_obj(scope, pst, PST_AUX_EL)?;
+            let arg_url = args
+                .get(0)
+                .is_string()
+                .then(|| args.get(0).to_rust_string_lossy(scope))
+                .filter(|s| !s.is_empty());
+            let href = arg_url.or_else(|| popup_href(scope, h))?;
+            if href.is_empty() || href == "about:blank" || !is_same_origin_url(scope, global, &href)
+            {
+                return None;
+            }
+            pst.set_index(scope, PST_LOAD_STARTED, v8::Boolean::new(scope, true).into());
+            set_prop_bool(scope, h, "__ditingSkipCdpOpen", true);
+            if !prop_bool(scope, aux_el, "_ditingPopupLoadWired") {
+                set_prop_bool(scope, aux_el, "_ditingPopupLoadWired", true);
+                if let Some(on_aux_load) = mk_popup_cb(scope, pst, 20, "", 0) {
+                    let lv = v8_str(scope, "load");
+                    let _ = call_method(
+                        scope,
+                        aux_el,
+                        "addEventListener",
+                        &[lv.into(), on_aux_load.into()],
+                    );
+                }
+            }
+            crate::webidl::html::htmlelem_iframe::load_iframe_src_impl(
+                scope, global, aux_el, &href, true,
+            );
+        }
+        25 => {
+            // `h.__ditingLocalNav(url)`: navigate an in-isolate auxiliary popup
+            // when `w.location = ...` is assigned from the opener.
+            let aux_el = idx_obj(scope, pst, PST_AUX_EL)?;
+            let href = args.get(0).to_rust_string_lossy(scope);
+            if href.is_empty() {
+                return None;
+            }
+            if !prop_bool(scope, aux_el, "_ditingPopupLoadWired") {
+                set_prop_bool(scope, aux_el, "_ditingPopupLoadWired", true);
+                if let Some(on_aux_load) = mk_popup_cb(scope, pst, 20, "", 0) {
+                    let lv = v8_str(scope, "load");
+                    let _ = call_method(
+                        scope,
+                        aux_el,
+                        "addEventListener",
+                        &[lv.into(), on_aux_load.into()],
+                    );
+                }
+            }
+            crate::webidl::html::htmlelem_iframe::load_iframe_src_impl(
+                scope, global, aux_el, &href, true,
+            );
+        }
         _ => {}
     }
 });
@@ -1141,6 +1202,22 @@ webidl_cb!(fn cb_popup_open_wrap(scope, global, args, mut rv) -> Option<()> {
                     js_nav_fn.into(),
                 );
             }
+            if let Some(adopt_fn) = mk_popup_cb(tc, pst, 24, "__ditingAdoptLocal", 1) {
+                crate::webidl::html::htmlelem_core::def_own_hidden(
+                    tc,
+                    h,
+                    "__ditingAdoptLocal",
+                    adopt_fn.into(),
+                );
+            }
+            if let Some(local_nav_fn) = mk_popup_cb(tc, pst, 25, "__ditingLocalNav", 1) {
+                crate::webidl::html::htmlelem_core::def_own_hidden(
+                    tc,
+                    h,
+                    "__ditingLocalNav",
+                    local_nav_fn.into(),
+                );
+            }
             if let Some(pdoc) = prop_obj(tc, aux_el, "_iframeDoc") {
                 set_prop(tc, h, "document", pdoc.into());
             }
@@ -1236,7 +1313,7 @@ pub(crate) fn wrap_window_open_for_popups(scope: &mut v8::PinScope<'_, '_>) {
     if prop_bool(tc, orig_open.into(), "__ditingTimingWrapped") {
         return;
     }
-    if let Some(wrapped) = make_native_fn(tc, cb_popup_open_wrap, "open", 3, Some(orig_open.into()))
+    if let Some(wrapped) = make_native_fn(tc, cb_popup_open_wrap, "open", 0, Some(orig_open.into()))
     {
         set_prop_bool(tc, wrapped.into(), "__ditingTimingWrapped", true);
         set_prop(tc, global, "open", wrapped.into());

@@ -1189,11 +1189,9 @@ pub(super) fn run_srcdoc_step(
         return;
     }
     let slot = idx_i32(scope, rctx, 1).unwrap_or(-1);
-    let base = idx_str_lossy(scope, rctx, 6).unwrap_or_default();
+    let mut base = idx_str_lossy(scope, rctx, 6).unwrap_or_default();
     let mut slen = prop_u32(scope, scripts, "length").unwrap_or(0);
     let mut idx = idx_u32(scope, rctx, 8).unwrap_or(0);
-
-    let k_src = v8_str(scope, "src");
 
     while idx < slen {
         let cur_idx = idx;
@@ -1208,6 +1206,12 @@ pub(super) fn run_srcdoc_step(
         {
             continue;
         }
+        let live_base = isc::iframe_doc_base_url(scope, global, doc);
+        if !live_base.is_empty() && live_base != base {
+            base = live_base;
+            let bv = v8_str(scope, &base);
+            rctx.set_index(scope, 6, bv.into());
+        }
         let Some(is_mod) =
             super::iframe_scripts::classify_iframe_script(scope, global, doc, s, &base)
         else {
@@ -1215,9 +1219,10 @@ pub(super) fn run_srcdoc_step(
         };
         set_prop_bool(scope, s, "_ditingIframeScriptStarted", true);
         isc::stamp_script_prep_doc(scope, global, s, Some(doc));
-        let src_attr = call_method(scope, s, "getAttribute", &[k_src.into()])
-            .filter(|v| v.boolean_value(scope))
-            .map(|v| v8_str(scope, &v.to_rust_string_lossy(scope)));
+        let (_, raw_src_opt) = isc::script_src_or_svg_href(scope, s);
+        let src_attr = raw_src_opt
+            .filter(|v| !v.is_empty())
+            .map(|v| v8_str(scope, &v));
         let Some(src_v) = src_attr else {
             if let Some(wait_p) = super::iframe_runner_cb::wait_preceding_stylesheets_promise(
                 scope, global, doc, s, is_mod,

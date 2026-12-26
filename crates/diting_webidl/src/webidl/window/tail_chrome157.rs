@@ -9,10 +9,14 @@ use super::tail_dom_canvas::{
     seat_proto_str, to_number_or_fail,
 };
 use super::tail_transports::{def_brand_ro_const, def_priv_ro};
-use crate::webidl::core::convert::throw_type_error_in_caller_realm as fail;
+use crate::webidl::core::convert::{
+    illegal_invocation, new_dom_exception, throw_dom_exception,
+    throw_type_error_in_caller_realm as fail,
+};
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
-    priv_get, priv_get_obj, priv_key, priv_set, set_prop_bool, webidl_cb,
+    priv_get, priv_get_obj, priv_key, priv_set, rejected_promise, set_prop_bool, set_prop_str,
+    webidl_cb,
 };
 use crate::webidl::core::value_families::is_instance_of_global;
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
@@ -20,13 +24,17 @@ use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
 use v8::{Local, Name, PropertyAttribute};
 
 const PRIV_WT_DG: &[u8] = b"diting#wt_dg";
+const PRIV_WT_STATE: &[u8] = b"diting#wt_state";
+const PRIV_WT_ERR_CODE: &[u8] = b"diting#wt_err_code";
+const PRIV_WT_ERR_SOURCE: &[u8] = b"diting#wt_err_source";
 const PRIV_MSTP_STR: &str = "diting#mstp";
 const PRIV_TT_POLICY: &[u8] = b"diting#tt_policy";
 const PRIV_AT_ANIMS: &[u8] = b"diting#at_anims";
 const PRIV_TTRL_LIST: &[u8] = b"diting#ttrl_list";
 
 crate::webidl::core::v8_util::ext_refs!(=>
-    cb_wt_dg_get, cb_wt_dg_set, cb_mstp_ctor, cb_tt_create_policy, cb_tt_policy_op,
+    cb_wt_dg_get, cb_wt_dg_set, cb_wt_err_ctor, cb_wt_err_get, cb_wt_ctor, cb_wt_state_get,
+    cb_wt_close, cb_mstp_ctor, cb_tt_create_policy, cb_tt_policy_op,
     cb_at_method, cb_ttrl_method,
 );
 
@@ -150,6 +158,278 @@ webidl_cb!(fn cb_wt_dg_set(scope, args) -> Option<()> {
         let nv = v8::Integer::new_from_unsigned(scope, count);
         set_prop(scope, rec, key, nv.into());
     }
+});
+
+// ---------------------------------------------------------------------------
+// 1b. WebTransportError & WebTransport (CSP connect-src + fail-fast)
+// ---------------------------------------------------------------------------
+
+pub(crate) fn make_wt_error<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    message: &str,
+    source: &str,
+    stream_error_code: Option<u32>,
+) -> Local<'s, v8::Value> {
+    let base = new_dom_exception(scope, message, "WebTransportError");
+    let Some(obj) = as_obj(base) else {
+        return base;
+    };
+    if let Some(proto) = proto_of(scope, global, "WebTransportError") {
+        let _ = obj.set_prototype(scope, proto.into());
+    }
+    let code_v: Local<v8::Value> = match stream_error_code {
+        Some(c) => v8::Integer::new_from_unsigned(scope, c).into(),
+        None => v8::null(scope).into(),
+    };
+    let src_v: Local<v8::Value> = v8_str(scope, source).into();
+    priv_set(scope, obj, PRIV_WT_ERR_CODE, code_v);
+    priv_set(scope, obj, PRIV_WT_ERR_SOURCE, src_v);
+    obj.into()
+}
+
+webidl_cb!(fn cb_wt_err_ctor(scope, global, args, mut rv) -> Option<()> {
+    if !args.is_construct_call() {
+        fail(
+            scope,
+            "Failed to construct 'WebTransportError': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+        );
+        return None;
+    }
+    let msg = if args.length() >= 1 && !args.get(0).is_undefined() {
+        args.get(0).to_string(scope)?.to_rust_string_lossy(scope)
+    } else {
+        String::new()
+    };
+    let mut source = "stream".to_string();
+    let mut code: Option<u32> = None;
+    if args.length() >= 2 && !args.get(1).is_null_or_undefined() {
+        let Some(opts) = as_obj(args.get(1)) else {
+            fail(
+                scope,
+                "Failed to construct 'WebTransportError': The provided value is not of type 'WebTransportErrorOptions'.",
+            );
+            return None;
+        };
+        if let Some(sv) = get_prop(scope, opts, "source").filter(|v| !v.is_undefined()) {
+            let s = sv.to_string(scope)?.to_rust_string_lossy(scope);
+            if s != "stream" && s != "session" {
+                fail(
+                    scope,
+                    &format!(
+                        "Failed to construct 'WebTransportError': Failed to read the 'source' property from 'WebTransportErrorOptions': The provided value '{s}' is not a valid enum value of type WebTransportErrorSource."
+                    ),
+                );
+                return None;
+            }
+            source = s;
+        }
+        if let Some(cv) =
+            get_prop(scope, opts, "streamErrorCode").filter(|v| !v.is_null_or_undefined())
+        {
+            let n = to_number_or_fail(
+                scope,
+                cv,
+                "Failed to construct 'WebTransportError': Failed to read the 'streamErrorCode' property from 'WebTransportErrorOptions'",
+            )?;
+            if !n.is_finite() || n < 0.0 || n > f64::from(u32::MAX) {
+                fail(
+                    scope,
+                    "Failed to construct 'WebTransportError': Failed to read the 'streamErrorCode' property from 'WebTransportErrorOptions': Value is outside the 'unsigned long' value range.",
+                );
+                return None;
+            }
+            code = Some(n.trunc() as u32);
+        }
+    }
+    let inst = make_wt_error(scope, global, &msg, &source, code);
+    rv.set(inst);
+});
+
+webidl_cb!(fn cb_wt_err_get(scope, args, mut rv) {
+    let key = if args.data().int32_value(scope).unwrap_or(0) == 0 {
+        PRIV_WT_ERR_CODE
+    } else {
+        PRIV_WT_ERR_SOURCE
+    };
+    let Some(val) = priv_get(scope, args.this(), key) else {
+        illegal_invocation(scope);
+        return;
+    };
+    rv.set(val);
+});
+
+fn wt_options_has_cert_hashes(
+    scope: &mut v8::PinScope<'_, '_>,
+    opts_val: Local<'_, v8::Value>,
+) -> Option<bool> {
+    if opts_val.is_null_or_undefined() {
+        return Some(false);
+    }
+    let Some(opts_obj) = as_obj(opts_val) else {
+        fail(
+            scope,
+            "Failed to construct 'WebTransport': The provided value is not of type 'WebTransportOptions'.",
+        );
+        return None;
+    };
+    let Some(sch) = get_prop(scope, opts_obj, "serverCertificateHashes") else {
+        return Some(false);
+    };
+    if sch.is_undefined() {
+        return Some(false);
+    }
+    let Some(arr) = as_obj(sch) else {
+        fail(
+            scope,
+            "Failed to construct 'WebTransport': Failed to read the 'serverCertificateHashes' property from 'WebTransportOptions': The provided value cannot be converted to a sequence.",
+        );
+        return None;
+    };
+    if get_prop(scope, arr, "length")
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0)
+        > 0
+    {
+        return Some(true);
+    }
+    let sym = v8::Symbol::get_iterator(scope);
+    if let Some(it_fn) = arr
+        .get(scope, sym.into())
+        .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+        && let Some(iter) = it_fn.call(scope, arr.into(), &[]).and_then(as_obj)
+        && let Some(step) = call_method(scope, iter, "next", &[]).and_then(as_obj)
+        && !get_prop(scope, step, "done").is_some_and(|v| v.boolean_value(scope))
+    {
+        return Some(true);
+    }
+    Some(false)
+}
+
+webidl_cb!(fn cb_wt_ctor(scope, global, args, mut rv) -> Option<()> {
+    if !args.is_construct_call() {
+        fail(
+            scope,
+            "Failed to construct 'WebTransport': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+        );
+        return None;
+    }
+    if args.length() < 1 {
+        fail(
+            scope,
+            "Failed to construct 'WebTransport': 1 argument required, but only 0 present.",
+        );
+        return None;
+    }
+    let raw_url = args.get(0).to_string(scope)?.to_rust_string_lossy(scope);
+    let parsed_url = match url::Url::parse(&raw_url) {
+        Ok(u) if u.scheme() == "https" && u.fragment().is_none() => u,
+        _ => {
+            throw_dom_exception(
+                scope,
+                &format!("Failed to construct 'WebTransport': The URL '{raw_url}' is invalid."),
+                "SyntaxError",
+            );
+            return None;
+        }
+    };
+    let has_cert_hashes = if args.length() >= 2 {
+        wt_options_has_cert_hashes(scope, args.get(1))?
+    } else {
+        false
+    };
+    let href = parsed_url.to_string();
+
+    let wt_proto = as_obj(args.new_target())
+        .and_then(|nt| get_prop(scope, nt, "prototype"))
+        .and_then(as_obj)
+        .or_else(|| proto_of(scope, global, "WebTransport"))?;
+    let inst = obj_create_proto(scope, wt_proto)?;
+
+    let csp_kind = if has_cert_hashes {
+        "connect-webtransport-hashes"
+    } else {
+        "connect"
+    };
+    let entered_global = scope.get_entered_or_microtask_context().global(scope);
+    let entered_win =
+        crate::webidl::iframe::iframe_context::win_for_child_global(scope, entered_global);
+    let caller_win = crate::webidl::iframe::iframe_win_native::current_realm_win(scope, global)
+        .or(entered_win)
+        .or_else(|| crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global))
+        .filter(|w| !w.strict_equals(global.into()));
+    let csp_allowed = if let Some(cw) = caller_win
+        && let Some(cdoc) = get_prop(scope, cw, "document")
+            .or_else(|| get_prop(scope, cw, "_iframeDoc"))
+            .and_then(as_obj)
+    {
+        crate::webidl::security::csp_report::check_iframe_subresource_csp(
+            scope, global, cdoc, None, csp_kind, &href,
+        )
+    } else if let Some(ops) = crate::webidl::core::v8_util::ops_obj(scope, global) {
+        let kv = v8_str(scope, csp_kind);
+        let uv = v8_str(scope, &href);
+        let nv = v8_str(scope, "");
+        let ok = call_method(
+            scope,
+            ops,
+            "op_csp_allows_url",
+            &[kv.into(), uv.into(), nv.into()],
+        )
+        .is_none_or(|v| v.boolean_value(scope));
+        crate::webidl::security::csp_report::flush_csp_violations(scope, global);
+        ok
+    } else {
+        true
+    };
+
+    let fail_msg = if !csp_allowed {
+        format!(
+            "Refused to connect to '{href}' because it violates the document's Content Security Policy."
+        )
+    } else {
+        format!("WebTransport connection to '{href}' failed.")
+    };
+    let st = v8::Object::new(scope);
+    set_prop_str(scope, st, "url", &href);
+    set_prop_str(scope, st, "failMsg", &fail_msg);
+    set_prop_bool(scope, st, "closed", false);
+    priv_set(scope, inst, PRIV_WT_STATE, st.into());
+    rv.set(inst.into());
+});
+
+// Data = 0: ready, 1: closed
+webidl_cb!(fn cb_wt_state_get(scope, global, args, mut rv) -> Option<()> {
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_WT_STATE) else {
+        illegal_invocation(scope);
+        return None;
+    };
+    let key = if args.data().int32_value(scope).unwrap_or(0) == 0 {
+        "ready"
+    } else {
+        "closed"
+    };
+    if let Some(existing) = get_prop(scope, st, key).filter(|v| v.is_object() && !v.is_null()) {
+        rv.set(existing);
+        return None;
+    }
+    let msg = get_prop(scope, st, "failMsg")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_else(|| "WebTransport connection failed.".to_string());
+    let err = make_wt_error(scope, global, &msg, "session", None);
+    if let Some(p) = rejected_promise(scope, err) {
+        set_prop(scope, st, key, p);
+        rv.set(p);
+    }
+});
+
+webidl_cb!(fn cb_wt_close(scope, args) {
+    let Some(st) = priv_get_obj(scope, args.this(), PRIV_WT_STATE) else {
+        illegal_invocation(scope);
+        return;
+    };
+    set_prop_bool(scope, st, "closed", true);
 });
 
 // ---------------------------------------------------------------------------
@@ -568,6 +848,108 @@ pub(crate) fn install_tail_chrome157(scope: &mut v8::PinScope<'_, '_>, global: L
             let dk: Local<Name> = v8_str(scope, "datagrams").into();
             define_accessor(scope, wtp, dk, Some(g), None);
         }
+        for (i, name, gname) in [(0, "ready", "get ready"), (1, "closed", "get closed")] {
+            let d = v8::Integer::new(scope, i);
+            if let Some(g) = make_native_fn(scope, cb_wt_state_get, gname, 0, Some(d.into())) {
+                let k: Local<Name> = v8_str(scope, name).into();
+                define_accessor(scope, wtp, k, Some(g), None);
+            }
+        }
+        if let Some(cf) = make_native_fn(scope, cb_wt_close, "close", 0, None) {
+            let k = v8_str(scope, "close");
+            let _ = wtp.define_own_property(scope, k.into(), cf.into(), PropertyAttribute::NONE);
+        }
+        if let Some(wt_ctor) = make_ctor(scope, cb_wt_ctor, "WebTransport", 1, None) {
+            if let Some(old_ctor) = get_fn(scope, global, "WebTransport")
+                && let Some(oc) = get_prop(scope, global, "Object").and_then(as_obj)
+            {
+                let sk = v8_str(scope, "supportsReliableOnly");
+                if let Some(desc) = call_method(
+                    scope,
+                    oc,
+                    "getOwnPropertyDescriptor",
+                    &[old_ctor.into(), sk.into()],
+                )
+                .filter(|v| v.is_object() && !v.is_null())
+                {
+                    let _ = call_method(
+                        scope,
+                        oc,
+                        "defineProperty",
+                        &[wt_ctor.into(), sk.into(), desc],
+                    );
+                }
+            }
+            let pk = v8_str(scope, "prototype");
+            let _ = wt_ctor.define_own_property(
+                scope,
+                pk.into(),
+                wtp.into(),
+                PropertyAttribute::READ_ONLY
+                    | PropertyAttribute::DONT_ENUM
+                    | PropertyAttribute::DONT_DELETE,
+            );
+            let ck = v8_str(scope, "constructor");
+            let _ = wtp.define_own_property(
+                scope,
+                ck.into(),
+                wt_ctor.into(),
+                PropertyAttribute::DONT_ENUM,
+            );
+            let gk = v8_str(scope, "WebTransport");
+            let _ = global.define_own_property(
+                scope,
+                gk.into(),
+                wt_ctor.into(),
+                PropertyAttribute::DONT_ENUM,
+            );
+        }
+    }
+
+    if let Some(wte_p) = proto_of(scope, global, "WebTransportError")
+        && let Some(wte_ctor) = make_ctor(scope, cb_wt_err_ctor, "WebTransportError", 0, None)
+    {
+        if let Some(dom_exc) = get_prop(scope, global, "DOMException").and_then(as_obj) {
+            let _ = wte_ctor.set_prototype(scope, dom_exc.into());
+            if let Some(dp) = get_prop(scope, dom_exc, "prototype") {
+                let _ = wte_p.set_prototype(scope, dp);
+            }
+        }
+        let pk = v8_str(scope, "prototype");
+        let _ = wte_ctor.define_own_property(
+            scope,
+            pk.into(),
+            wte_p.into(),
+            PropertyAttribute::READ_ONLY
+                | PropertyAttribute::DONT_ENUM
+                | PropertyAttribute::DONT_DELETE,
+        );
+        let ck = v8_str(scope, "constructor");
+        let _ = wte_p.define_own_property(
+            scope,
+            ck.into(),
+            wte_ctor.into(),
+            PropertyAttribute::DONT_ENUM,
+        );
+        for (i, name, gname) in [
+            (0, "streamErrorCode", "get streamErrorCode"),
+            (1, "source", "get source"),
+        ] {
+            let d = v8::Integer::new(scope, i);
+            if let Some(g) = make_native_fn(scope, cb_wt_err_get, gname, 0, Some(d.into())) {
+                let k: Local<Name> = v8_str(scope, name).into();
+                define_accessor(scope, wte_p, k, Some(g), None);
+            }
+        }
+        seat_proto_str(scope, wte_p, "streamErrorCode source constructor");
+        ensure_to_string_tag(scope, wte_p, "WebTransportError");
+        let gk = v8_str(scope, "WebTransportError");
+        let _ = global.define_own_property(
+            scope,
+            gk.into(),
+            wte_ctor.into(),
+            PropertyAttribute::DONT_ENUM,
+        );
     }
 
     if let (Some(p), Some(_)) = (

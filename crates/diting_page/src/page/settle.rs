@@ -106,6 +106,9 @@ impl Page {
         let mut import_stall_since: Option<tokio::time::Instant> = None;
         let mut saw_pending_import = false;
         loop {
+            if js.has_pending_cdp_binding() {
+                break;
+            }
             let now = tokio::time::Instant::now();
             if ceiling.is_some_and(|c| now >= c) {
                 break;
@@ -135,9 +138,13 @@ impl Page {
             if now >= deadline && !subwork_keep_waiting && !import_keep_waiting {
                 break;
             }
-            let slice_ms = ceiling
-                .map(|c| c.saturating_duration_since(now).as_millis().min(10) as u64)
-                .unwrap_or(10);
+            let slice_ms = if !wait_dynamic_imports && !pending_subwork {
+                1
+            } else {
+                ceiling
+                    .map(|c| c.saturating_duration_since(now).as_millis().min(10) as u64)
+                    .unwrap_or(10)
+            };
             if slice_ms == 0 {
                 break;
             }
@@ -156,14 +163,38 @@ impl Page {
             } else {
                 import_stall_since = None;
             }
+            if !wait_dynamic_imports {
+                // HTML §13.2.7: `window.onload` waits only for parser subresources,
+                // dynamic scripts, workers, and iframes — never for arbitrary
+                // `fetch()` polling loops or future `setTimeout` timers (which
+                // post-load settle drains after `load` fires).
+                let subwork_done = !js.has_active_workers()
+                    && !js.has_pending_dynamic_scripts()
+                    && !js.has_pending_iframe_loads()
+                    && !js.has_pending_parser_subresources();
+                if subwork_done {
+                    break;
+                }
+                if idle {
+                    tokio::time::sleep(tokio::time::Duration::from_millis(idle_sleep_ms)).await;
+                    idle_sleep_ms = (idle_sleep_ms * 2).min(16);
+                } else {
+                    idle_sleep_ms = 1;
+                }
+                continue;
+            }
             if idle {
                 let subwork_done = !(wait_dynamic_imports && import_pending)
                     && !js.has_active_workers()
                     && !js.has_pending_dynamic_scripts()
                     && !js.has_pending_iframe_loads()
                     && !js.has_pending_parser_subresources();
-                let net_clear = self.http_client.active_requests() == 0
-                    || (!wait_dynamic_imports && import_pending);
+                // HTML §13.2.7: arbitrary `fetch()`/`XHR` requests must not delay
+                // `window.onload`; when `!wait_dynamic_imports` (pre-load settle),
+                // wait only for parser subresources / dynamic scripts / workers /
+                // iframes (`subwork_done`). Post-load settle (`wait_dynamic_imports
+                // == true`) still drains active `fetch()` requests.
+                let net_clear = !wait_dynamic_imports || self.http_client.active_requests() == 0;
                 if net_clear && subwork_done {
                     idle_count += 1;
                     if idle_count >= 2 {
@@ -183,8 +214,12 @@ impl Page {
                     && !js.has_pending_dynamic_scripts()
                     && !js.has_pending_iframe_loads()
                     && !js.has_pending_parser_subresources();
-                let net_clear = self.http_client.active_requests() == 0
-                    || (!wait_dynamic_imports && import_pending);
+                // HTML §13.2.7: arbitrary `fetch()`/`XHR` requests must not delay
+                // `window.onload`; when `!wait_dynamic_imports` (pre-load settle),
+                // wait only for parser subresources / dynamic scripts / workers /
+                // iframes (`subwork_done`). Post-load settle (`wait_dynamic_imports
+                // == true`) still drains active `fetch()` requests.
+                let net_clear = !wait_dynamic_imports || self.http_client.active_requests() == 0;
                 if net_clear && subwork_done {
                     let left = deadline
                         .saturating_duration_since(tokio::time::Instant::now())
@@ -335,6 +370,13 @@ impl Page {
         let mut quiet_since: Option<tokio::time::Instant> = None;
 
         loop {
+            if self
+                .js
+                .as_ref()
+                .is_some_and(|js| js.has_pending_cdp_binding())
+            {
+                return;
+            }
             let now = tokio::time::Instant::now();
             if now >= cap {
                 return;
@@ -544,6 +586,13 @@ impl Page {
         let mut delayed_shell_window_ms: Option<u64> = None;
 
         loop {
+            if self
+                .js
+                .as_ref()
+                .is_some_and(|js| js.has_pending_cdp_binding())
+            {
+                return;
+            }
             let now = tokio::time::Instant::now();
             if now >= cap {
                 return;

@@ -13,7 +13,9 @@ use super::tail_media_css::install_tail_media_css;
 use super::tail_transports::{def_priv_ro, install_tail_transports};
 use super::tail_xr_events::install_tail_xr_events;
 use crate::webidl::core::convert::{illegal_invocation as illegal, throw_type_error as fail};
-use crate::webidl::core::v8_util::{priv_get, priv_get_obj, priv_set, set_prop_i32, webidl_cb};
+use crate::webidl::core::v8_util::{
+    priv_get, priv_get_obj, priv_set, prop_bool, set_prop_bool, set_prop_i32, webidl_cb,
+};
 use crate::webidl::core::value_families::is_instance_of_global;
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
 use v8::Local;
@@ -45,8 +47,374 @@ fn xslt_use<'s>(
     let (nv, params) = (v8::null(scope), v8::Map::new(scope));
     set_prop(scope, rec, "sheet", nv.into());
     set_prop(scope, rec, "params", params.into());
+    set_prop_bool(scope, rec, "cspBlocked", false);
     priv_set(scope, this, PRIV_XSLT, rec.into());
     Some(rec)
+}
+
+/// Extract `href` values from `<?xml-stylesheet type="text/xsl" href="..."?>`
+/// processing instructions in XML documents for XSLT CSP enforcement.
+pub(crate) fn extract_xml_xslt_hrefs(body: &str) -> Vec<String> {
+    if !body.contains("<?xml-stylesheet") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut rest = body;
+    while let Some(idx) = rest.find("<?xml-stylesheet") {
+        let after = &rest[idx + "<?xml-stylesheet".len()..];
+        let Some(end) = after.find("?>") else {
+            break;
+        };
+        if after
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_whitespace)
+        {
+            let pi = &after[..end];
+            let pb = pi.as_bytes();
+            let mut k = 0usize;
+            let mut pi_type = String::new();
+            let mut pi_href = String::new();
+            while k < pb.len() {
+                while k < pb.len() && pb[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                let ns = k;
+                while k < pb.len() && !pb[k].is_ascii_whitespace() && pb[k] != b'=' {
+                    k += 1;
+                }
+                let name = &pi[ns..k];
+                while k < pb.len() && pb[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k >= pb.len() || pb[k] != b'=' {
+                    continue;
+                }
+                k += 1;
+                while k < pb.len() && pb[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k >= pb.len() || (pb[k] != b'"' && pb[k] != b'\'') {
+                    continue;
+                }
+                let q = pb[k];
+                k += 1;
+                let vs = k;
+                while k < pb.len() && pb[k] != q {
+                    k += 1;
+                }
+                let val = &pi[vs..k];
+                if k < pb.len() {
+                    k += 1;
+                }
+                if name == "type" {
+                    pi_type = val.trim().to_ascii_lowercase();
+                } else if name == "href" {
+                    pi_href = val.trim().to_string();
+                }
+            }
+            if !pi_href.is_empty()
+                && matches!(
+                    pi_type.as_str(),
+                    "text/xsl" | "application/xslt+xml" | "text/xslt" | "application/xml"
+                )
+            {
+                out.push(pi_href);
+            }
+        }
+        rest = &after[end + 2..];
+    }
+    out
+}
+
+/// Extract quoted URL literals from XPath `document('...')` / `document("...")` calls.
+pub(crate) fn extract_xpath_document_urls(expr: &str, out: &mut Vec<String>) {
+    let bytes = expr.as_bytes();
+    let needle = b"document";
+    let mut i = 0usize;
+    while i + needle.len() < bytes.len() {
+        if bytes[i..].starts_with(needle) {
+            let prev_ok = i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] == b'-');
+            if prev_ok {
+                let mut j = i + needle.len();
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'(' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j < bytes.len() && (bytes[j] == b'\'' || bytes[j] == b'"') {
+                        let q = bytes[j];
+                        j += 1;
+                        let start = j;
+                        while j < bytes.len() && bytes[j] != q {
+                            j += 1;
+                        }
+                        if j < bytes.len() && bytes[j] == q {
+                            let u = expr[start..j].trim();
+                            if !u.is_empty() {
+                                out.push(u.to_string());
+                            }
+                            i = j + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Scan raw XSL stylesheet markup for `<xsl:include href=...>` / `<xsl:import href=...>`
+/// URLs and XPath `document('...')` URLs for CSP enforcement.
+pub(crate) fn extract_xslt_external_refs(xml: &str) -> (Vec<String>, Vec<String>) {
+    let mut includes = Vec::new();
+    let mut doc_urls = Vec::new();
+    let bytes = xml.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<!--") {
+            if let Some(end) = xml[i + 4..].find("-->") {
+                i = i + 4 + end + 3;
+                continue;
+            }
+            break;
+        }
+        let mut j = i + 1;
+        if j >= bytes.len() || matches!(bytes[j], b'/' | b'!' | b'?') {
+            i += 1;
+            continue;
+        }
+        let name_start = j;
+        while j < bytes.len() && !bytes[j].is_ascii_whitespace() && !matches!(bytes[j], b'>' | b'/')
+        {
+            j += 1;
+        }
+        let tag_name = &xml[name_start..j];
+        let local = tag_name.rsplit_once(':').map_or(tag_name, |(_, t)| t);
+        let is_inc = local == "include" || local == "import";
+        let mut quote: u8 = 0;
+        let tag_attr_start = j;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if quote != 0 {
+                if b == quote {
+                    quote = 0;
+                }
+            } else if b == b'\'' || b == b'"' {
+                quote = b;
+            } else if b == b'>' {
+                break;
+            }
+            j += 1;
+        }
+        let attrs = &xml[tag_attr_start..j.min(bytes.len())];
+        let ab = attrs.as_bytes();
+        let mut k = 0usize;
+        while k < ab.len() {
+            while k < ab.len() && (ab[k].is_ascii_whitespace() || ab[k] == b'/') {
+                k += 1;
+            }
+            let a_start = k;
+            while k < ab.len()
+                && !ab[k].is_ascii_whitespace()
+                && !matches!(ab[k], b'=' | b'/' | b'>')
+            {
+                k += 1;
+            }
+            let aname = &attrs[a_start..k];
+            while k < ab.len() && ab[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k >= ab.len() || ab[k] != b'=' {
+                continue;
+            }
+            k += 1;
+            while k < ab.len() && ab[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k >= ab.len() || (ab[k] != b'"' && ab[k] != b'\'') {
+                continue;
+            }
+            let q = ab[k];
+            k += 1;
+            let v_start = k;
+            while k < ab.len() && ab[k] != q {
+                k += 1;
+            }
+            let aval = &attrs[v_start..k];
+            if k < ab.len() {
+                k += 1;
+            }
+            if is_inc && aname == "href" && !aval.trim().is_empty() {
+                includes.push(aval.trim().to_string());
+            } else if matches!(aname, "select" | "test") && aval.contains("document") {
+                extract_xpath_document_urls(aval, &mut doc_urls);
+            }
+        }
+        i = j.saturating_add(1);
+    }
+    (includes, doc_urls)
+}
+
+fn collect_dom_xslt_refs<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    node: Local<'s, v8::Object>,
+    ancestors: &mut Vec<Local<'s, v8::Object>>,
+    visited: &mut usize,
+    includes: &mut Vec<String>,
+    doc_urls: &mut Vec<String>,
+) {
+    if *visited >= 1024
+        || ancestors.len() >= 64
+        || ancestors.iter().any(|a| a.strict_equals(node.into()))
+    {
+        return;
+    }
+    *visited += 1;
+    ancestors.push(node);
+    let nt = node_type_num(scope, node);
+    if nt == 1 {
+        let ln = node_local_name(scope, node);
+        if ln == "include" || ln == "import" {
+            v8::tc_scope!(let tc, scope);
+            let hk = v8_str(tc, "href");
+            if let Some(href) = call_method(tc, node, "getAttribute", &[hk.into()])
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(tc))
+                .filter(|s| !s.trim().is_empty())
+            {
+                includes.push(href.trim().to_string());
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+        }
+        for attr in ["select", "test"] {
+            v8::tc_scope!(let tc, scope);
+            let ak = v8_str(tc, attr);
+            if let Some(val) = call_method(tc, node, "getAttribute", &[ak.into()])
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(tc))
+                .filter(|s| s.contains("document"))
+            {
+                extract_xpath_document_urls(&val, doc_urls);
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+        }
+    }
+    if let Some(kids) = nodes_of(scope, node) {
+        let len = get_prop(scope, kids, "length")
+            .and_then(|v| v.uint32_value(scope))
+            .unwrap_or(0)
+            .min(1024);
+        for i in 0..len {
+            if let Some(c) = kids.get_index(scope, i).and_then(as_obj) {
+                collect_dom_xslt_refs(scope, c, ancestors, visited, includes, doc_urls);
+            }
+        }
+    }
+    ancestors.pop();
+}
+
+fn check_xslt_sheet_csp<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'s, v8::Object>,
+    sheet: Local<'s, v8::Object>,
+) -> bool {
+    let entered_global = scope.get_entered_or_microtask_context().global(scope);
+    let entered_win =
+        crate::webidl::iframe::iframe_context::win_for_child_global(scope, entered_global);
+    let caller_win = crate::webidl::iframe::iframe_win_native::current_realm_win(scope, global)
+        .or(entered_win)
+        .or_else(|| crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global))
+        .filter(|w| !w.strict_equals(global.into()));
+    let iframe_doc = caller_win.and_then(|cw| {
+        get_prop(scope, cw, "document")
+            .or_else(|| get_prop(scope, cw, "_iframeDoc"))
+            .and_then(as_obj)
+    });
+    if iframe_doc.is_none()
+        && let Some(ops) = crate::webidl::core::v8_util::ops_obj(scope, global)
+        && !crate::webidl::security::csp_report::doc_has_csp_fast(scope, ops)
+    {
+        return true;
+    }
+
+    let mut ancestors = Vec::new();
+    let mut visited = 0usize;
+    let mut includes = Vec::new();
+    let mut doc_urls = Vec::new();
+    let root = if node_type_num(scope, sheet) == 9 {
+        get_obj(scope, sheet, "documentElement").unwrap_or(sheet)
+    } else {
+        sheet
+    };
+    collect_dom_xslt_refs(
+        scope,
+        root,
+        &mut ancestors,
+        &mut visited,
+        &mut includes,
+        &mut doc_urls,
+    );
+    if includes.is_empty() && doc_urls.is_empty() {
+        return true;
+    }
+    let base = if let Some(id) = iframe_doc {
+        crate::webidl::iframe::iframe_scripts::iframe_doc_base_url(scope, global, id)
+    } else {
+        get_obj(scope, global, "document")
+            .and_then(|d| get_prop(scope, d, "baseURI"))
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope))
+            .filter(|s| !s.is_empty() && s != "about:blank")
+            .or_else(|| {
+                get_obj(scope, global, "location")
+                    .and_then(|l| get_prop(scope, l, "href"))
+                    .filter(|v| v.is_string())
+                    .map(|v| v.to_rust_string_lossy(scope))
+            })
+            .unwrap_or_default()
+    };
+    let resolve = |raw: &str| {
+        url::Url::parse(raw)
+            .ok()
+            .or_else(|| url::Url::parse(&base).ok().and_then(|b| b.join(raw).ok()))
+            .map(|u| u.to_string())
+            .unwrap_or_else(|| raw.to_string())
+    };
+    let mut allowed = true;
+    for (kind, urls) in [("script", includes), ("connect", doc_urls)] {
+        for raw in urls {
+            let target = resolve(&raw);
+            let ok = if let Some(id) = iframe_doc {
+                crate::webidl::security::csp_report::check_iframe_subresource_csp(
+                    scope, global, id, None, kind, &target,
+                )
+            } else {
+                crate::webidl::security::csp_report::check_element_csp(
+                    scope, global, kind, &target, "",
+                )
+            };
+            if !ok {
+                allowed = false;
+            }
+        }
+    }
+    allowed
 }
 
 fn xslt_params<'s>(
@@ -306,13 +674,21 @@ webidl_cb!(fn cb_xslt_op(scope, global, args, mut rv) -> Option<()> {
             if require_args(scope, &args, 1, "importStylesheet", "XSLTProcessor")
                 && check_dom_node(scope, args.get(0), "importStylesheet")
             {
-                set_prop(scope, rec, "sheet", args.get(0));
+                let sheet_val = args.get(0);
+                set_prop(scope, rec, "sheet", sheet_val);
+                let allowed = as_obj(sheet_val)
+                    .is_none_or(|sh| check_xslt_sheet_csp(scope, global, sh));
+                set_prop_bool(scope, rec, "cspBlocked", !allowed);
             }
         }
         1 => {
             if !require_args(scope, &args, 1, "transformToDocument", "XSLTProcessor")
                 || !check_dom_node(scope, args.get(0), "transformToDocument")
             {
+                return None;
+            }
+            if prop_bool(scope, rec, "cspBlocked") {
+                rv.set_null();
                 return None;
             }
             let out = get_obj(scope, rec, "sheet")
@@ -333,6 +709,10 @@ webidl_cb!(fn cb_xslt_op(scope, global, args, mut rv) -> Option<()> {
                 );
                 return None;
             };
+            if prop_bool(scope, rec, "cspBlocked") {
+                rv.set_null();
+                return None;
+            }
             let de = get_obj(scope, rec, "sheet")
                 .zip(as_obj(args.get(0)))
                 .and_then(|(sheet, src)| xslt_produce(scope, global, sheet, src))
@@ -381,6 +761,7 @@ webidl_cb!(fn cb_xslt_op(scope, global, args, mut rv) -> Option<()> {
             if op == 7 {
                 let nv = v8::null(scope);
                 set_prop(scope, rec, "sheet", nv.into());
+                set_prop_bool(scope, rec, "cspBlocked", false);
             }
             if let Some(m) = xslt_params(scope, rec) {
                 m.clear();

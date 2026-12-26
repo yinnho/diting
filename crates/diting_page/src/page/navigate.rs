@@ -413,6 +413,7 @@ impl Page {
             .filter(|&n| n > 0)
             .unwrap_or(10);
         for chain in 0..chain_limit {
+            self.document_completely_loaded = false;
             self.navigate_single(
                 &current_url,
                 wait_until,
@@ -502,8 +503,10 @@ impl Page {
                 current_url = next_url;
                 // WHATWG HTML §7.4.2: a client navigation triggered before the
                 // outgoing document finished loading replaces its entry rather
-                // than trapping Back in a redirect loop.
-                current_method = if next_method == "GET" {
+                // than trapping Back in a redirect loop. Once `load` has
+                // completed, a subsequent `location` assignment pushes a normal
+                // session-history entry so `history.back()` returns here.
+                current_method = if next_method == "GET" && !self.document_completely_loaded {
                     "GET_REPLACE".to_string()
                 } else {
                     next_method

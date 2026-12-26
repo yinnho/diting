@@ -311,6 +311,11 @@ pub struct Page {
     /// Typed `NavigationActivation` payload staged by `navigate_single`
     /// for the next committed realm (`init_js` consumes it).
     pub(super) pending_nav_activation: Option<diting_js::NavActivation>,
+    /// True once the active document's `window` `load` event has finished
+    /// firing without a pre-load client navigation queued (WHATWG HTML §7.4.2.2
+    /// "completely loaded" boundary distinguishing load-time redirects that
+    /// replace history from post-load navigations that push).
+    pub(super) document_completely_loaded: bool,
     /// When `Page.resetNavigationHistory` ran, records the JS history stack
     /// length at the time of reset so `sync_virtual_url` doesn't immediately
     /// restore pre-reset entries while the URL has not changed.
@@ -541,6 +546,7 @@ impl Page {
             history: Vec::new(),
             history_index: 0,
             pending_nav_activation: None,
+            document_completely_loaded: false,
             history_reset_js_len: None,
             pending_downloads: Vec::new(),
             download_denied: false,

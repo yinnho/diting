@@ -48,7 +48,7 @@ const MAX_SENT_REPORT_KEYS: usize = 512;
 
 const IV_BODY_FIELDS: [&str; 4] = ["documentURL", "blockedURL", "destination", "reportOnly"];
 
-pub(super) const EXT_REFS: [RawCb; 43] = [
+pub(super) const EXT_REFS: [RawCb; 44] = [
     cb_csp_iframe_cdoc_get,
     cb_csp_iframe_cwin_get,
     cb_csp_iframe_src_set,
@@ -62,6 +62,7 @@ pub(super) const EXT_REFS: [RawCb; 43] = [
     cb_push_integrity_report,
     cb_nav_server_timing_get,
     cb_nav_st_to_json,
+    cb_iframe_xslt_fetched,
     fetch_hook::FETCH_HOOK_REFS[0],
     fetch_hook::FETCH_HOOK_REFS[1],
     fetch_hook::FETCH_HOOK_REFS[2],
@@ -1193,4 +1194,146 @@ pub fn install_wasm_compile_streaming(
             }
         }
     }
+}
+
+webidl_cb!(pub(super) fn cb_iframe_xslt_fetched(scope, global, args) -> Option<()> {
+    let parsed = crate::webidl::core::v8_util::as_obj_or_parse_json(scope, args.get(0))?;
+    let body = get_prop(scope, parsed, "body")
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            get_prop(scope, parsed, "bodyBase64")
+                .filter(|v| v.is_string())
+                .map(|v| {
+                    let b64 = v.to_rust_string_lossy(scope);
+                    let bytes = crate::webidl::fetch::fetch_helpers::decode_base64_clean(&b64);
+                    String::from_utf8_lossy(&bytes).into_owned()
+                })
+        })?;
+    let cfg = as_arr(args.data())?;
+    let (Some(ops), Some(iframe_csp), Some(doc), Some(win)) = (
+        idx_obj(scope, cfg, 0),
+        idx_obj(scope, cfg, 1),
+        idx_obj(scope, cfg, 2),
+        idx_obj(scope, cfg, 3),
+    ) else {
+        return None;
+    };
+    let xsl_url = cfg
+        .get_index(scope, 4)
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    let (includes, doc_urls) =
+        crate::webidl::window::tail_xslt_pseudo::extract_xslt_external_refs(&body);
+    for (kind, urls) in [("script", includes), ("connect", doc_urls)] {
+        for raw in urls {
+            let resolved = fetch_hook::resolve_url_str(&raw, &xsl_url);
+            let payload = v8::Object::new(scope);
+            set_prop_str(scope, payload, "kind", kind);
+            set_prop_str(scope, payload, "targetUrl", &resolved);
+            set_prop_bool(scope, payload, "isInline", false);
+            let chk = fetch_hook::eval_iframe_csp_action(
+                scope,
+                global,
+                ops,
+                Some(iframe_csp),
+                Some(doc),
+                payload.into(),
+            );
+            iframe_csp::queue_iframe_spvs(
+                scope,
+                global,
+                doc.into(),
+                win.into(),
+                doc.into(),
+                chk.violations,
+            );
+        }
+    }
+});
+
+/// Enforce CSP (including `'url-sha*'` raw specifier matching) for Worklet module
+/// loads initiated from inside an iframe document.
+pub(crate) fn check_iframe_worklet_csp(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    owner_doc: Local<'_, v8::Object>,
+    owner_win: Local<'_, v8::Object>,
+    csp_kind: &str,
+    target_url: &str,
+    raw_src: &str,
+) -> bool {
+    let ic = prop_obj(scope, owner_doc, "__diting_iframeCsp")
+        .or_else(|| prop_obj(scope, owner_win, "__diting_iframeCsp"))
+        .or_else(|| {
+            let el = prop_obj(scope, owner_doc, "_iframeEl")?;
+            init_iframe_csp_for_el(scope, global, el);
+            prop_obj(scope, owner_doc, "__diting_iframeCsp")
+        });
+    let Some(iframe_csp) = ic.filter(|c| iframe_csp::has_iframe_csp_policies(scope, *c)) else {
+        return true;
+    };
+    let Some(ops) = prop_obj(scope, global, "_OPS") else {
+        return true;
+    };
+    let payload = v8::Object::new(scope);
+    set_prop_str(scope, payload, "kind", csp_kind);
+    set_prop_str(scope, payload, "targetUrl", target_url);
+    set_prop_str(scope, payload, "rawSrc", raw_src);
+    set_prop_bool(scope, payload, "isInline", false);
+    let chk = fetch_hook::eval_iframe_csp_action(
+        scope,
+        global,
+        ops,
+        Some(iframe_csp),
+        Some(owner_doc),
+        payload.into(),
+    );
+    iframe_csp::queue_iframe_spvs(
+        scope,
+        global,
+        owner_doc.into(),
+        owner_win.into(),
+        owner_doc.into(),
+        chk.violations,
+    );
+    !chk.blocked
+}
+
+/// Enforce CSP `webrtc` directive against an iframe document's Policy Container.
+pub(crate) fn check_iframe_webrtc_csp(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    owner_doc: Local<'_, v8::Object>,
+    owner_win: Local<'_, v8::Object>,
+) -> bool {
+    let ic = prop_obj(scope, owner_doc, "__diting_iframeCsp")
+        .or_else(|| prop_obj(scope, owner_win, "__diting_iframeCsp"));
+    let Some(iframe_csp) = ic.filter(|c| iframe_csp::has_iframe_csp_policies(scope, *c)) else {
+        return true;
+    };
+    let Some(ops) = prop_obj(scope, global, "_OPS") else {
+        return true;
+    };
+    let payload = v8::Object::new(scope);
+    set_prop_str(scope, payload, "kind", "webrtc");
+    let chk = fetch_hook::eval_iframe_csp_action(
+        scope,
+        global,
+        ops,
+        Some(iframe_csp),
+        Some(owner_doc),
+        payload.into(),
+    );
+    iframe_csp::queue_iframe_spvs(
+        scope,
+        global,
+        owner_doc.into(),
+        owner_win.into(),
+        owner_doc.into(),
+        chk.violations,
+    );
+    !chk.blocked
 }

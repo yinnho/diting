@@ -1,4 +1,4 @@
-[globals] 1247
+[globals] 1250
 G AbortController
 G AbortSignal
 G AbsoluteOrientationSensor
@@ -829,6 +829,8 @@ G ToggleEvent
 G Tool
 G ToolActivatedEvent
 G ToolCancelEvent
+G ToolManager
+G ToolSource
 G Touch
 G TouchEvent
 G TouchList
@@ -1226,6 +1228,7 @@ G statusbar
 G stop
 G structuredClone
 G styleMedia
+G toolManager
 G toolbar
 G top
 G trustedTypes
@@ -2159,9 +2162,11 @@ P TimelineTrigger :: constructor,ranges
 P TimelineTriggerRange :: activationRangeEnd,activationRangeStart,activeRangeEnd,activeRangeStart,constructor,timeline
 P TimelineTriggerRangeList :: constructor,entries,forEach,item,keys,length,values
 P ToggleEvent :: constructor,newState,oldState,source
-P Tool :: annotations,constructor,description,inputSchema,name,origin,outputSchema,source,title
+P Tool :: annotations,constructor,description,execute,inputSchema,name,origin,outputSchema,source,title
 P ToolActivatedEvent :: constructor,toolName
 P ToolCancelEvent :: constructor,toolName
+P ToolManager :: constructor,ontoolactivated,ontoolcancel,registerTool,waitForToolsUntil
+P ToolSource :: constructor,onchange,source,tools
 P Touch :: clientX,clientY,constructor,force,identifier,pageX,pageY,radiusX,radiusY,rotationAngle,screenX,screenY,target
 P TouchEvent :: altKey,changedTouches,constructor,ctrlKey,metaKey,shiftKey,targetTouches,touches
 P TouchList :: constructor,item,length

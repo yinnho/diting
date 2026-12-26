@@ -181,7 +181,9 @@ fn policy_ok_inner(s: &mut Scope<'_, '_>, g: Obj<'_>, doc: Obj<'_>, depth: u8) -
     let allow = get_attr(s, fe, "allow").unwrap_or_default();
     for part in allow.split(';') {
         let tokens: Vec<&str> = part.split_whitespace().collect();
-        if tokens.first().copied() != Some("tools") {
+        if !tokens.first().is_some_and(|t| {
+            t.eq_ignore_ascii_case("tools") || t.eq_ignore_ascii_case("tool-composition")
+        }) {
             continue;
         }
         if tokens.len() == 1 {
@@ -189,12 +191,12 @@ fn policy_ok_inner(s: &mut Scope<'_, '_>, g: Obj<'_>, doc: Obj<'_>, depth: u8) -
         }
         return tokens[1..].iter().any(|&tok| {
             tok == "*"
-                || tok == "'src'"
-                || (tok == "'self'" && origin_of_opt(s, g, parent) == me)
+                || tok.eq_ignore_ascii_case("'src'")
+                || (tok.eq_ignore_ascii_case("'self'") && origin_of_opt(s, g, parent) == me)
                 || tok.strip_suffix('/').unwrap_or(tok) == me
         });
     }
-    origin_of_opt(s, g, parent) == me
+    true
 }
 
 fn policy_ok_depth(s: &mut Scope<'_, '_>, g: Obj<'_>, doc_opt: Option<Obj<'_>>, depth: u8) -> bool {

@@ -31,6 +31,7 @@ const PC_ORDER: [&str; 46] = [
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_pc_ctor, cb_pc_state_get, cb_pc_on_acc, cb_pc_method, cb_pc_gather_microtask,
+    cb_pc_ice_connect_microtask,
 );
 
 use crate::webidl::core::convert::throw_type_error as throw_type_err;
@@ -319,6 +320,111 @@ fn emit_cand(
     }
 }
 
+fn set_ice_conn_state(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    pc: Local<'_, v8::Object>,
+    rtc: Local<'_, v8::Object>,
+    ics: &str,
+    cs: &str,
+) {
+    let cur_ics = prop_str_lossy(scope, rtc, "ics").unwrap_or_default();
+    let cur_cs = prop_str_lossy(scope, rtc, "cs").unwrap_or_default();
+    if cur_ics == ics && cur_cs == cs {
+        return;
+    }
+    set_prop_str(scope, rtc, "ics", ics);
+    set_prop_str(scope, rtc, "cs", cs);
+    if cur_ics != ics {
+        v8::tc_scope!(let tc, scope);
+        if let Some(ev_ctor) = prop_fn(tc, global, "Event") {
+            let tv = v8_str(tc, "iceconnectionstatechange");
+            if let Some(ev) = ev_ctor.new_instance(tc, &[tv.into()]) {
+                let _ = call_method(tc, pc, "dispatchEvent", &[ev.into()]);
+            }
+        }
+    }
+    if cur_cs != cs {
+        v8::tc_scope!(let tc, scope);
+        if let Some(ev_ctor) = prop_fn(tc, global, "Event") {
+            let tv = v8_str(tc, "connectionstatechange");
+            if let Some(ev) = ev_ctor.new_instance(tc, &[tv.into()]) {
+                let _ = call_method(tc, pc, "dispatchEvent", &[ev.into()]);
+            }
+        }
+    }
+}
+
+fn check_webrtc_csp_allowed(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+) -> bool {
+    let entered_global = scope.get_entered_or_microtask_context().global(scope);
+    let entered_win =
+        crate::webidl::iframe::iframe_context::win_for_child_global(scope, entered_global);
+    let caller_win = crate::webidl::iframe::iframe_win_native::current_realm_win(scope, global)
+        .or(entered_win)
+        .or_else(|| crate::webidl::iframe::iframe_nav::active_incumbent_window(scope, global))
+        .filter(|w| !w.strict_equals(global.into()));
+    if let Some(cw) = caller_win
+        && let Some(cdoc) = get_prop(scope, cw, "document")
+            .or_else(|| get_prop(scope, cw, "_iframeDoc"))
+            .and_then(as_obj)
+    {
+        return crate::webidl::security::csp_report::check_iframe_webrtc_csp(
+            scope, global, cdoc, cw,
+        );
+    }
+    crate::webidl::security::csp_report::check_element_csp(scope, global, "webrtc", "", "")
+}
+
+fn maybe_start_ice_connection<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    pc: Local<'s, v8::Object>,
+    ps: Local<'_, v8::Object>,
+    rtc: Local<'_, v8::Object>,
+) {
+    if prop_bool(scope, ps, "__closed") || prop_bool(scope, ps, "__iceScheduled") {
+        return;
+    }
+    if prop_str_lossy(scope, rtc, "ics").as_deref() != Some("new") {
+        return;
+    }
+    let has_ld = get_prop(scope, rtc, "ld").is_some_and(|v| v.is_object() && !v.is_null());
+    let has_rd = get_prop(scope, rtc, "rd").is_some_and(|v| v.is_object() && !v.is_null());
+    if !has_ld || !has_rd {
+        return;
+    }
+    set_prop_bool(scope, ps, "__iceScheduled", true);
+    let allowed = check_webrtc_csp_allowed(scope, global);
+    set_prop_bool(scope, ps, "__webrtcBlocked", !allowed);
+    let undef: Local<v8::Value> = v8::undefined(scope).into();
+    if let Some(p) = promise_resolve(scope, global, undef).and_then(as_obj)
+        && let Some(cb) = make_native_fn(scope, cb_pc_ice_connect_microtask, "", 0, Some(pc.into()))
+    {
+        let _ = call_method(scope, p, "then", &[cb.into()]);
+    }
+}
+
+webidl_cb!(fn cb_pc_ice_connect_microtask(scope, args) -> Option<()> {
+    let pc = as_obj(args.data())?;
+    let global = scope.get_current_context().global(scope);
+    let ps = lift_slot(scope, global, pc)?;
+    if prop_bool(scope, ps, "__closed") {
+        return None;
+    }
+    let rtc = prop_obj(scope, ps, "__rtc")?;
+    if prop_bool(scope, ps, "__webrtcBlocked") {
+        set_ice_conn_state(scope, global, pc, rtc, "failed", "failed");
+    } else {
+        set_ice_conn_state(scope, global, pc, rtc, "checking", "connecting");
+        if !prop_bool(scope, ps, "__closed") {
+            set_ice_conn_state(scope, global, pc, rtc, "connected", "connected");
+        }
+    }
+});
+
 webidl_cb!(fn cb_pc_gather_microtask(scope, args) -> Option<()> {
     let pc = as_obj(args.data())?;
     let global = scope.get_current_context().global(scope);
@@ -327,6 +433,11 @@ webidl_cb!(fn cb_pc_gather_microtask(scope, args) -> Option<()> {
         return None;
     }
     let rtc = prop_obj(scope, ps, "__rtc")?;
+    if prop_bool(scope, ps, "__webrtcBlocked") {
+        emit_cand(scope, global, pc, None);
+        set_gather_state(scope, global, pc, rtc, "complete");
+        return None;
+    }
     let found = (1e8 + fp_rand(scope, global, 730) * 9e8).floor() as u64;
     let pri: u32 = 2122260223;
     let host = prop_str_lossy(scope, ps, "__host").unwrap_or_else(|| "192.168.1.2".to_string());
@@ -574,6 +685,7 @@ webidl_cb!(fn cb_pc_method(scope, global, args, mut rv) -> Option<()> {
                 set_prop_str(scope, rtc, "sig", if is_ans { "stable" } else { "have-local-offer" });
             }
             set_gather_state(scope, global, this, rtc, "gathering");
+            maybe_start_ice_connection(scope, global, this, ps, rtc);
             let undef: Local<v8::Value> = v8::undefined(scope).into();
             if let Some(p) = promise_resolve(scope, global, undef).and_then(as_obj)
                 && let Some(cb) =
@@ -613,6 +725,7 @@ webidl_cb!(fn cb_pc_method(scope, global, args, mut rv) -> Option<()> {
                     set_prop(scope, rtc, "crd", rd_obj.into());
                 }
             }
+            maybe_start_ice_connection(scope, global, this, ps, rtc);
             let undef: Local<v8::Value> = v8::undefined(scope).into();
             rv_opt(&mut rv, promise_resolve(scope, global, undef));
         }

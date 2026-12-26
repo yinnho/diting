@@ -743,11 +743,13 @@ fn cascade_element_with_candidates(
         style.padding.bottom = style.padding.bottom.or(Some(b));
         style.padding.left = style.padding.left.or(Some(l));
     }
-    // HTML UA rule: `dialog { position: absolute; }` and
-    // `dialog:modal { position: fixed; inset: 0; max-width:
-    // calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em); margin: auto;
-    // overflow: auto; visibility: visible; }`.
+    // HTML UA rule: `dialog { position: absolute; width: fit-content;
+    // height: fit-content; padding: 1em; }` and `dialog:modal { position: fixed;
+    // inset: 0; max-width: calc(100% - 6px - 2em); max-height:
+    // calc(100% - 6px - 2em); margin: auto; overflow: auto; visibility: visible; }`.
     if tag == "dialog" {
+        style.width = Some(Length::FitContent);
+        style.height = Some(Length::FitContent);
         if tree.is_modal_dialog(node_id) {
             style.position = Some(PositionMode::Fixed);
             style.top = Some(Length::Px(0.0));
@@ -763,6 +765,11 @@ fn cascade_element_with_candidates(
                 percent: 100.0,
                 px: inset_px,
             });
+            let pad = Length::Px(fonts.own);
+            style.padding.top = style.padding.top.or(Some(pad));
+            style.padding.right = style.padding.right.or(Some(pad));
+            style.padding.bottom = style.padding.bottom.or(Some(pad));
+            style.padding.left = style.padding.left.or(Some(pad));
             style.margin.top = Some(Length::Auto);
             style.margin.right = Some(Length::Auto);
             style.margin.bottom = Some(Length::Auto);

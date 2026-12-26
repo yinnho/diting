@@ -19,6 +19,7 @@ Measured on **`v0.19.0`** across **47 curated official upstream [web-platform-te
 | **Suites ≥ 90%** | **36 / 47** | — | `41 / 47` at ≥ 80% |
 | **Full 47-suite wall runtime** | **14m 33s** (`872.8s`) | — | `-21.9%` faster than `v0.18.4` (`18m 38s`) |
 
+- **Current `main` progress (`wpt @ 632168c802`, `10,229` executable cases)**: **`9,601 / 10,229` (`93.86%`)** in **`9m 29s` (`569.3s`, `-34.8%` vs. `v0.19.0`)**, with **`99.46%` subtests** (`1,463,940 / 1,471,933`) and **`43 / 47`** suites at ≥ 80% — including **`/webmcp/` at `82 / 83` (`98.80%`, `0` failures, `0` timeouts; only 1 optional BFCache `PRECONDITION_FAILED`)**, **`websockets` at `732 / 751` (`97.5%`)**, **`content-security-policy` at `929 / 955` (`97.3%`)**, and **`html/semantics/interactive-elements` at `88 / 104` (`84.6%`, verified post-fix)**.
 - **Downloadable `wpt.fyi`-compatible report**: [`wptreport-v0.19.0-tier-a-47-suites.json.gz`](https://diting.aginx.net/wpt/wptreport-v0.19.0-tier-a-47-suites.json.gz) (`10,167` tests).
 - **JavaScript engine**: Full embedded **V8 `15.8.62.23`** (`rusty_v8 158.1.0`, matching Chromium 158) with Sparkplug/Maglev/TurboFan JIT, ESM, WebAssembly, `SharedArrayBuffer`, `Intl`, and `Temporal` — rather than an interpreted subset VM.
 

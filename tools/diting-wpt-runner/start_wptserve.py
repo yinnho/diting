@@ -258,7 +258,8 @@ def main() -> int:
             "h2": [configured_h2_port],
             "ws": [p_ws],
             "wss": [p_wss],
-            "websocket-h3-https": [p_https1],
+            "websocket-h3-https": [p_wss],
+            "webtransport-h3": [configured_h2_port],
         },
         "check_subdomains": False,
         "ssl": {

@@ -460,6 +460,18 @@ pub(crate) fn mo_has_pending_records(core: &DomCore) -> bool {
     reg.observers.iter().any(|(_, obs)| !obs.queue.is_empty())
 }
 
+pub(crate) fn mo_has_full_child_list_observer(core: &DomCore) -> bool {
+    if !core.has_mo.get() {
+        return false;
+    }
+    let Ok(reg) = core.mo_registry.try_borrow() else {
+        return false;
+    };
+    reg.observers
+        .iter()
+        .any(|(_, obs)| !obs.signal_only && obs.targets.iter().any(|t| t.options.child_list))
+}
+
 pub(crate) fn mo_collect_pending_nids(
     core: &DomCore,
     out: &mut std::collections::HashSet<i32>,

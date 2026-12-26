@@ -1448,6 +1448,9 @@ async fn window_own_property_face_matches_chrome_truth() {
         "Tool",
         "ToolActivatedEvent",
         "ToolCancelEvent",
+        "ToolManager",
+        "ToolSource",
+        "toolManager",
         "FileSystemEntry",
         "FileSystemFileEntry",
         "FileSystemDirectoryEntry",
@@ -1520,7 +1523,12 @@ async fn window_enumerable_own_keys_match_chrome_truth() {
         .map(|v| v.as_str().unwrap().to_string())
         .collect();
     chrome.sort();
-    let extra: Vec<&String> = engine.iter().filter(|k| !chrome.contains(k)).collect();
+    // W3C WebMCP enumerable Window attributes the engine ships ahead of Chrome 157 headless capture.
+    const WEBMCP_ENUM_AHEAD: &[&str] = &["toolManager"];
+    let extra: Vec<&String> = engine
+        .iter()
+        .filter(|k| !chrome.contains(k) && !WEBMCP_ENUM_AHEAD.contains(&k.as_str()))
+        .collect();
     let missing: Vec<&String> = chrome.iter().filter(|k| !engine.contains(k)).collect();
     assert!(
         extra.is_empty() && missing.is_empty(),

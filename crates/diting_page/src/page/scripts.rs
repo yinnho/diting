@@ -630,6 +630,11 @@ impl Page {
         });
 
         let non_exec_set: HashSet<u32> = non_exec_script_nids.iter().copied().collect();
+        let parser_slot_cap = self
+            .js
+            .as_ref()
+            .and_then(|js| js.with_dom(|d| d.node_slot_count()))
+            .unwrap_or(0);
         let mut marked_ceiling: usize = 0;
         let mut next_deferred_meta = 0usize;
 
@@ -767,6 +772,19 @@ impl Page {
                         js.arm_watchdog(std::time::Duration::from_millis(rem_ms + wd_grace_ms))
                     });
                 }
+            }
+            // HTML §13.2.6: advance parser-insertion `MutationObserver`
+            // notifications past nodes between this classic script and the
+            // next parser classic script (or EOF).
+            if let Some(js) = &mut self.js {
+                let next_sync_nid = sync_classic_indices
+                    .get(step_pos + 1)
+                    .map(|&next_i| all_to_execute[next_i].nid);
+                let next_ceiling = next_sync_nid
+                    .and_then(|nid| parser_idx.get(&nid).map(|&idx| idx as i32))
+                    .unwrap_or(-1);
+                js.set_global_i32("__parserScriptCeiling", next_ceiling);
+                js.notify_parser_nodes_inserted(script.nid, next_sync_nid, parser_slot_cap);
             }
         }
         super::scripts_security::flush_deferred_meta_csp(

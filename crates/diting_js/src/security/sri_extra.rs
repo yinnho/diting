@@ -1039,7 +1039,8 @@ impl super::CspPolicyList {
         };
         let is_mixed_http = doc_url.is_some_and(|du| du.scheme().eq_ignore_ascii_case("https"))
             && matches!(target_url.scheme(), "http" | "ws");
-        let script_hint = (ext_kind != super::ExternalKind::Other)
+        let script_hint = ext_kind
+            .is_script_like()
             .then(|| self.lookup_script_hint(doc_url, target_url))
             .flatten();
         let integ_opt = script_hint

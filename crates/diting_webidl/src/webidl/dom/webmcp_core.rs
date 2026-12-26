@@ -7,25 +7,25 @@
 //! Loaded from `webmcp_api.rs` via `#[path = "webmcp_core.rs"]`.
 
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_obj, as_str, get_priv_val, idx_arr, idx_bool, idx_f64, idx_fn, idx_map,
-    idx_obj, idx_set, idx_str_lossy, istr, priv_get_fn, prop_bool, prop_fn, prop_obj,
+    as_arr, as_fn, as_obj, as_str, get_priv_val, idx_arr, idx_bool, idx_f64, idx_fn, idx_i32,
+    idx_map, idx_obj, idx_set, idx_str_lossy, istr, priv_get_fn, prop_bool, prop_fn, prop_obj,
     prop_str_lossy, rejected_promise, set_priv_val, set_prop_bool, set_prop_str, webidl_cb,
 };
 use std::collections::HashSet;
 
-use v8::{self, Local};
+use v8::{self, GetPropertyNamesArgs, IndexFilter, KeyCollectionMode, Local, PropertyFilter};
 
 use super::{
     Arr, CTOR_ABORT_CTRL, CTOR_ABORT_SIG, CTOR_ET, CTOR_MC, CTOR_TOOL, FLAG_DETACHED,
     FLAG_UNLOADED, MAX_TOOL_META_BYTES, MAX_TOOLS_PER_DOC, Obj, PRIV_DOC_MC, PRIV_MC_STATE,
     PRIV_TOOL_DATA, REALM_CDP_INV, REALM_CDP_LAST, REALM_CDP_SEQ, REALM_LIVE, REC_ANNOTATIONS,
-    REC_CDP_SENT, REC_DESCRIPTION, REC_EXECUTE, REC_EXPOSED, REC_IS_DECL, REC_NAME,
-    REC_OUTPUT_SCHEMA, REC_SCHEMA, REC_STATE, REC_TITLE, ST_DOC, ST_FLAGS, ST_INCOMING, ST_MC,
+    REC_CDP_SENT, REC_DESCRIPTION, REC_EXECUTE, REC_EXPOSED, REC_HAS_NLP, REC_IS_DECL, REC_NAME,
+    REC_OUTPUT_SCHEMA, REC_SCHEMA, REC_STATE, REC_TITLE, ST_DOC, ST_FLAGS, ST_INCOMING,
     ST_OUTGOING, ST_TOOLS, Scope, TD_ORIGIN, TD_OWNER, TD_REC, Val, WHAT_EXECUTE, active,
-    add_ev_once, attach_noop_catch, ctors_arr, dex, emit_cdp_event, fail_dex, fail_range,
-    fail_type, fire_event, flag_has, flag_set, forms_d2, frame_el_of, frame_id_of,
-    get_or_init_realm, get_realm, is_dom_exception_for_realm, later, mk_cb, need_mc_state,
-    origin_of, p_resolve_noop, policy_ok, promise_resolve_val, rm_ev_tc, same_origin_docs,
+    add_ev_once, ctors_arr, dex, emit_cdp_event, fail_dex, fail_range, fail_type, fire_event,
+    flag_has, flag_set, forms_d2, frame_el_of, frame_id_of, get_or_init_realm, get_realm,
+    is_dom_exception_for_realm, later, manager_d2, mk_cb, nav_sentinel, need_mc_state, origin_of,
+    p_resolve_noop, policy_ok, promise_resolve_val, realm_of, rm_ev_tc, same_origin_docs,
     same_tree, schedule_microtask, settle_promise_in_realm, state_of_doc, tool_data_of, win_of_doc,
 };
 use crate::webidl::core::convert::throw_type_error;
@@ -39,9 +39,9 @@ const MAX_EXPOSED_ORIGINS: usize = 64;
 const MAX_CONCURRENT_INVOCATIONS: usize = 64;
 const MAX_IO_BYTES: usize = 1024 * 1024;
 
-// Active invocation context array (len 11)
+// Active invocation context array (len 12)
 const INV_SETTLED: u32 = 0;
-const INV_ST: u32 = 1;
+pub(super) const INV_ST: u32 = 1;
 const INV_TST: u32 = 2;
 const INV_REC: u32 = 3;
 const INV_ID: u32 = 4;
@@ -51,18 +51,21 @@ const INV_ON_ABORT: u32 = 7;
 const INV_CTRL: u32 = 8;
 const INV_RESOLVER: u32 = 9;
 const INV_NAME: u32 = 10;
+const INV_MODE: u32 = 11; // 0=executeTool string, 1=Tool.execute JSON, 2=Tool.execute structured
 
-// Pending registerTool microtask context array (len 6)
+// Pending registerTool microtask context array (len 7)
 const REG_ST: u32 = 0;
 const REG_REC: u32 = 1;
 const REG_SIGNAL: u32 = 2;
 const REG_RESOLVER: u32 = 3;
 const REG_PENDING: u32 = 4;
 const REG_EARLY_FN: u32 = 5;
+const REG_WHAT: u32 = 6;
 
 const WHAT_REGISTER: &str = "Failed to execute 'registerTool' on 'ModelContext'";
 const WHAT_GET_TOOLS: &str = "Failed to execute 'getTools' on 'ModelContext'";
 const WHAT_WAIT: &str = "Failed to execute 'waitForToolsUntil' on 'ModelContext'";
+const WHAT_TOOL_EXECUTE: &str = "Failed to execute 'execute' on 'Tool'";
 const ANNOTATION_KEYS: [&str; 4] = [
     "readOnlyHint",
     "untrustedContentHint",
@@ -93,7 +96,7 @@ macro_rules! promise_cb {
     }};
 }
 
-fn map_values_arr<'s>(s: &mut Scope<'s, '_>, map: Local<'_, v8::Map>) -> Vec<Arr<'s>> {
+pub(super) fn map_values_arr<'s>(s: &mut Scope<'s, '_>, map: Local<'_, v8::Map>) -> Vec<Arr<'s>> {
     let flat = map.as_array(s);
     let mut out = Vec::with_capacity((flat.length() / 2) as usize);
     let mut i = 0;
@@ -132,7 +135,7 @@ pub(super) fn for_doc<'s>(s: &mut Scope<'s, '_>, g: Obj<'_>, doc: Obj<'_>) -> Op
         .or_else(|| fe.and_then(|f| prop_obj(s, f, "_iframeWin")))
         .unwrap_or(g_loc);
     let (null_v, undef): (Val, Val) = (v8::null(s).into(), v8::undefined(s).into());
-    let elems: [Val; 12] = [
+    let elems: [Val; 15] = [
         mc.into(),
         doc_l.into(),
         win.into(),
@@ -145,6 +148,9 @@ pub(super) fn for_doc<'s>(s: &mut Scope<'s, '_>, g: Obj<'_>, doc: Obj<'_>) -> Op
         v8::Integer::new(s, 0).into(),
         undef,
         undef,
+        null_v,
+        null_v,
+        null_v,
     ];
     let st = v8::Array::new_with_elements(s, &elems);
     set_priv_val(s, mc, PRIV_MC_STATE, st.into());
@@ -226,9 +232,22 @@ pub(super) fn peers<'s>(s: &mut Scope<'s, '_>, g: Obj<'_>, st: Arr<'_>) -> Vec<A
 
 pub(super) fn clone_annotations<'s>(s: &mut Scope<'s, '_>, ann: Obj<'_>) -> Obj<'s> {
     let out = v8::Object::new(s);
-    for k in ANNOTATION_KEYS {
-        let b = prop_bool(s, ann, k);
-        set_prop_bool(s, out, k, b);
+    if let Some(names) = ann.get_own_property_names(
+        s,
+        GetPropertyNamesArgs {
+            mode: KeyCollectionMode::OwnOnly,
+            property_filter: PropertyFilter::ONLY_ENUMERABLE | PropertyFilter::SKIP_SYMBOLS,
+            index_filter: IndexFilter::IncludeIndices,
+            ..Default::default()
+        },
+    ) {
+        for i in 0..names.length() {
+            if let Some(k) = names.get_index(s, i)
+                && let Some(v) = ann.get(s, k)
+            {
+                let _ = out.set(s, k, v);
+            }
+        }
     }
     out
 }
@@ -317,10 +336,18 @@ pub(super) fn make_tool_obj<'s>(
     g: Obj<'_>,
     rec: Arr<'_>,
     owner: Arr<'_>,
+    caller: Arr<'_>,
 ) -> Obj<'s> {
-    let proto = ctors_arr(s, g)
-        .and_then(|c| idx_obj(s, c, CTOR_TOOL))
-        .and_then(|tc| prop_obj(s, tc, "prototype"))
+    let caller_win = realm_of(s, g, Some(caller));
+    let child_proto = (!caller_win.strict_equals(g.into()))
+        .then(|| prop_obj(s, caller_win, "Tool").and_then(|tc| prop_obj(s, tc, "prototype")))
+        .flatten();
+    let proto = child_proto
+        .or_else(|| {
+            ctors_arr(s, g)
+                .and_then(|c| idx_obj(s, c, CTOR_TOOL))
+                .and_then(|tc| prop_obj(s, tc, "prototype"))
+        })
         .or_else(|| prop_obj(s, g, "Object").and_then(|oc| prop_obj(s, oc, "prototype")));
     let obj = proto.map_or_else(
         || v8::Object::new(s),
@@ -329,10 +356,11 @@ pub(super) fn make_tool_obj<'s>(
     let orig = idx_obj(s, owner, ST_DOC)
         .map(|d| origin_of(s, g, d))
         .unwrap_or_else(|| "null".to_string());
-    let elems: [Val; 3] = [
+    let elems: [Val; 4] = [
         Local::new(s, rec).into(),
         Local::new(s, owner).into(),
         v8_str(s, &orig).into(),
+        Local::new(s, caller).into(),
     ];
     let td = v8::Array::new_with_elements(s, &elems);
     set_priv_val(s, obj, PRIV_TOOL_DATA, td.into());
@@ -357,13 +385,14 @@ fn notify(s: &mut Scope<'_, '_>, g: Obj<'_>, owner: Arr<'_>, rec: Arr<'_>, remov
             fire_event(s, g, o, "Event", "toolchange", None);
         }
     }
+    manager_d2::notify_tool_sources_for_state(s, g, owner);
 }
 
 // ============================================================================
 // WebIDL validation & conversion helpers
 // ============================================================================
 
-fn check_policy(s: &mut Scope<'_, '_>, g: Obj<'_>, st: Arr<'_>, what: &str) -> bool {
+pub(super) fn check_policy(s: &mut Scope<'_, '_>, g: Obj<'_>, st: Arr<'_>, what: &str) -> bool {
     if idx_obj(s, st, ST_DOC).is_some_and(|d| policy_ok(s, g, d)) {
         return true;
     }
@@ -390,7 +419,7 @@ fn conv_annotations<'s>(s: &mut Scope<'s, '_>, val: Val<'_>) -> Option<Option<Ob
     Some(Some(out))
 }
 
-fn req_member<'s>(s: &mut Scope<'s, '_>, obj: Obj<'_>, key: &str) -> Option<Val<'s>> {
+pub(super) fn req_member<'s>(s: &mut Scope<'s, '_>, obj: Obj<'_>, key: &str) -> Option<Val<'s>> {
     let v = get_prop(s, obj, key)?;
     if v.is_undefined() {
         return fail_type(
@@ -401,7 +430,7 @@ fn req_member<'s>(s: &mut Scope<'s, '_>, obj: Obj<'_>, key: &str) -> Option<Val<
     Some(v)
 }
 
-fn str_seq(s: &mut Scope<'_, '_>, val: Val<'_>, what: &str) -> Option<Vec<String>> {
+pub(super) fn str_seq(s: &mut Scope<'_, '_>, val: Val<'_>, what: &str) -> Option<Vec<String>> {
     let not_iter = format!("{what} is not iterable.");
     let Some(obj) = as_obj(val) else {
         return fail_type(s, &not_iter);
@@ -434,7 +463,7 @@ fn str_seq(s: &mut Scope<'_, '_>, val: Val<'_>, what: &str) -> Option<Vec<String
     Some(out)
 }
 
-fn to_signal<'s>(
+pub(super) fn to_signal<'s>(
     s: &mut Scope<'s, '_>,
     g: Obj<'_>,
     opts: Val<'_>,
@@ -459,7 +488,7 @@ fn to_signal<'s>(
     Some(as_obj(sig))
 }
 
-fn stringify_checked<'s>(
+pub(super) fn stringify_checked<'s>(
     s: &mut Scope<'s, '_>,
     val: Val<'_>,
     unserializable_msg: &str,
@@ -477,7 +506,7 @@ fn stringify_checked<'s>(
     out.or_else(|| fail_type(s, unserializable_msg))
 }
 
-fn validate_schema<'s>(
+pub(super) fn validate_schema<'s>(
     s: &mut Scope<'s, '_>,
     val: Val<'_>,
     field: &str,
@@ -500,15 +529,9 @@ fn validate_schema<'s>(
     Some(Some(serialized))
 }
 
-fn to_json_result<'s>(s: &mut Scope<'s, '_>, v: Val<'_>) -> Option<Val<'s>> {
+fn serialize_result_json<'s>(s: &mut Scope<'s, '_>, v: Val<'_>) -> Option<Local<'s, v8::String>> {
     if v.is_undefined() {
-        return Some(v8::null(s).into());
-    }
-    if let Some(st) = as_str(v) {
-        if st.length() > MAX_IO_BYTES {
-            return fail_range(s, "Tool output exceeds maximum size.");
-        }
-        return Some(Local::new(s, v));
+        return Some(istr(s, b"null"));
     }
     if v.is_symbol() || v.is_function() {
         return fail_type(s, "Tool output is not serializable.");
@@ -517,17 +540,45 @@ fn to_json_result<'s>(s: &mut Scope<'s, '_>, v: Val<'_>) -> Option<Val<'s>> {
     if st.length() > MAX_IO_BYTES {
         return fail_range(s, "Tool output exceeds maximum size.");
     }
-    Some(st.into())
+    Some(st)
+}
+
+fn to_execute_tool_string<'s>(s: &mut Scope<'s, '_>, g: Obj<'_>, v: Val<'_>) -> Option<Val<'s>> {
+    if v.strict_equals(nav_sentinel(s, g)) {
+        return Some(v8::null(s).into());
+    }
+    if v.is_undefined() {
+        return Some(istr(s, b"null").into());
+    }
+    if let Some(st) = as_str(v) {
+        if st.length() > MAX_IO_BYTES {
+            return fail_range(s, "Tool output exceeds maximum size.");
+        }
+        return Some(Local::new(s, v));
+    }
+    let json_st = serialize_result_json(s, v)?;
+    if json_st.length() >= 2 {
+        let mut head = [0u16; 1];
+        json_st.write_v2(s, 0, &mut head, v8::WriteFlags::empty());
+        if head[0] == b'"' as u16
+            && let Some(parsed) = v8::json::parse(s, json_st)
+            && parsed.is_string()
+        {
+            return Some(parsed);
+        }
+    }
+    Some(json_st.into())
 }
 
 fn fail_exec<T>(
     s: &mut Scope<'_, '_>,
     g: Obj<'_>,
+    what: &str,
     name: &str,
     msg: &str,
     st: Arr<'_>,
 ) -> Option<T> {
-    fail_dex(s, g, &format!("{WHAT_EXECUTE}: {msg}"), name, Some(st))
+    fail_dex(s, g, &format!("{what}: {msg}"), name, Some(st))
 }
 
 // ============================================================================
@@ -603,10 +654,15 @@ fn register_tool_inner<'s>(
     let signal = to_signal(s, g, opts_val, WHAT_REGISTER)?;
     let exposed_raw = if let Some(oo) = as_obj(opts_val) {
         let ev = get_prop(s, oo, "exposedTo")?;
-        if ev.is_undefined() {
-            Vec::new()
-        } else {
+        if !ev.is_undefined() {
             str_seq(s, ev, "exposedTo")?
+        } else {
+            let evo = get_prop(s, oo, "exposedToOrigins")?;
+            if !evo.is_undefined() {
+                str_seq(s, evo, "exposedToOrigins")?
+            } else {
+                Vec::new()
+            }
         }
     } else {
         Vec::new()
@@ -625,9 +681,9 @@ fn register_tool_inner<'s>(
         exp_vals.push(v8_str(s, &norm).into());
     }
     let exposed_arr = v8::Array::new_with_elements(s, &exp_vals);
-    let (undef, null_v): (Val, Val) = (v8::undefined(s).into(), v8::null(s).into());
+    let undef: Val = v8::undefined(s).into();
     let f_bool: Val = v8::Boolean::new(s, false).into();
-    let rec_elems: [Val; 13] = [
+    let rec_elems: [Val; 14] = [
         st.into(),
         name_s.into(),
         desc_s.into(),
@@ -641,17 +697,31 @@ fn register_tool_inner<'s>(
         undef,
         f_bool,
         f_bool,
+        v8::Boolean::new(s, true).into(),
     ];
     let rec = v8::Array::new_with_elements(s, &rec_elems);
+    finish_register_tool(s, g, st, rec, signal, WHAT_REGISTER)
+}
+
+pub(super) fn finish_register_tool<'s>(
+    s: &mut Scope<'s, '_>,
+    _g: Obj<'_>,
+    st: Arr<'_>,
+    rec: Arr<'_>,
+    signal: Option<Obj<'_>>,
+    what: &str,
+) -> Option<Val<'s>> {
     let resolver = v8::PromiseResolver::new(s)?;
     let prom = resolver.get_promise(s);
-    let ctx_elems: [Val; 6] = [
+    let null_v: Val = v8::null(s).into();
+    let ctx_elems: [Val; 7] = [
         st.into(),
         rec.into(),
         signal.map_or(null_v, Into::into),
         resolver.into(),
         v8::Boolean::new(s, true).into(),
         null_v,
+        v8_str(s, what).into(),
     ];
     let ctx = v8::Array::new_with_elements(s, &ctx_elems);
     if let Some(sig) = signal
@@ -703,8 +773,13 @@ webidl_cb!(pub(super) fn cb_reg_microtask(scope, global, args) -> Option<()> {
     };
     let name_str = name_v.to_rust_string_lossy(scope);
     let desc_str = idx_str_lossy(scope, rec, REC_DESCRIPTION).unwrap_or_default();
+    let has_nlp = idx_bool(scope, rec, REC_HAS_NLP);
+    let what = idx_str_lossy(scope, ctx, REG_WHAT).unwrap_or_else(|| WHAT_REGISTER.to_string());
     let doc_active = idx_obj(scope, st, ST_DOC).is_some_and(|d| active(scope, d));
-    let ws_only = desc_str.bytes().all(|b| matches!(b, b'\t' | b'\n' | 0x0C | b'\r' | b' '));
+    let ws_only = has_nlp
+        && desc_str
+            .bytes()
+            .all(|b| matches!(b, b'\t' | b'\n' | 0x0C | b'\r' | b' '));
     let err_opt: Option<(&str, String)> = if !doc_active {
         Some(("InvalidStateError", "the document is not fully active.".to_string()))
     } else if validate_tool_name(&name_str).is_err() {
@@ -725,7 +800,7 @@ webidl_cb!(pub(super) fn cb_reg_microtask(scope, global, args) -> Option<()> {
         None
     };
     if let Some((ename, tail)) = err_opt {
-        let exc = dex(scope, global, &format!("{WHAT_REGISTER}: {tail}"), ename, Some(st));
+        let exc = dex(scope, global, &format!("{what}: {tail}"), ename, Some(st));
         settle_promise_in_realm(scope, global, st, resolver, false, exc);
         return None;
     }
@@ -825,7 +900,7 @@ webidl_cb!(pub(super) fn cb_get_tools_microtask(scope, global, args, mut rv) -> 
             if visible(scope, global, rec, st, OriginFilter::Set(from_rust.as_ref())) {
                 let _ = win_face_of(scope, global, o);
                 let name = idx_str_lossy(scope, rec, REC_NAME).unwrap_or_default();
-                items.push((name, make_tool_obj(scope, global, rec, o).into()));
+                items.push((name, make_tool_obj(scope, global, rec, o, st).into()));
             }
         }
     }
@@ -915,7 +990,7 @@ fn inv_fail_error(s: &mut Scope<'_, '_>, g: Obj<'_>, inv: Arr<'_>, err: Val<'_>,
     inv_done(s, g, inv, false, err, "Error", Some(("errorText", et)));
 }
 
-fn inv_cancel_now(s: &mut Scope<'_, '_>, g: Obj<'_>, inv: Arr<'_>, reason: Val<'_>) {
+pub(super) fn inv_cancel_now(s: &mut Scope<'_, '_>, g: Obj<'_>, inv: Arr<'_>, reason: Val<'_>) {
     if !inv_finish_common(s, g, inv, "Canceled", None) {
         return;
     }
@@ -961,44 +1036,62 @@ fn map_tool_error<'s>(
     )
 }
 
-fn execute_tool_inner<'s>(
+pub(super) fn execute_tool_core<'s>(
     s: &mut Scope<'s, '_>,
     g: Obj<'_>,
-    this: Val<'_>,
-    tool_val: Val<'_>,
+    st: Arr<'_>,
+    entry: Arr<'_>,
     input_val: Val<'_>,
     opts_val: Val<'_>,
+    is_tool_execute: bool,
 ) -> Option<Val<'s>> {
-    let st = need_mc_state(s, this)?;
-    if !check_policy(s, g, st, WHAT_EXECUTE) {
+    let what = if is_tool_execute {
+        WHAT_TOOL_EXECUTE
+    } else {
+        WHAT_EXECUTE
+    };
+    if !check_policy(s, g, st, what) {
         return None;
     }
-    let Some(entry) = tool_data_of(s, tool_val) else {
-        return fail_type(
-            s,
-            &format!("{WHAT_EXECUTE}: parameter 1 is not of type 'Tool'."),
-        );
-    };
     let (rec, tst) = (idx_arr(s, entry, TD_REC)?, idx_arr(s, entry, TD_OWNER)?);
     let name_v = rec.get_index(s, REC_NAME)?;
     let origin_str = idx_str_lossy(s, entry, TD_ORIGIN).unwrap_or_default();
-    let arg_text = if input_val.is_undefined() {
-        istr(s, b"{}")
+    let structured = is_tool_execute && !idx_bool(s, rec, REC_HAS_NLP);
+    let args_obj = if structured {
+        if input_val.is_undefined() {
+            manager_d2::make_empty_obj_in_realm(s, g, tst)
+        } else {
+            if as_obj(input_val).is_none() {
+                return fail_type(s, &format!("{what}: input is not an object."));
+            }
+            as_obj(manager_d2::structured_clone_in_realm(s, g, tst, input_val)?)?
+        }
     } else {
-        if as_obj(input_val).is_none() {
-            return fail_type(s, &format!("{WHAT_EXECUTE}: parameter 2 is not an object."));
-        }
-        let msg = format!("{WHAT_EXECUTE}: input is not JSON serializable.");
-        let st_json = stringify_checked(s, input_val, &msg)?;
-        if st_json.length() > MAX_IO_BYTES {
-            return fail_range(s, &format!("{WHAT_EXECUTE}: input exceeds maximum size."));
-        }
-        st_json
+        let arg_text = if input_val.is_undefined() {
+            istr(s, b"{}")
+        } else {
+            if as_obj(input_val).is_none() {
+                let msg = if is_tool_execute {
+                    format!("{what}: parameter 1 is not an object.")
+                } else {
+                    format!("{what}: parameter 2 is not an object.")
+                };
+                return fail_type(s, &msg);
+            }
+            let msg = format!("{what}: input is not JSON serializable.");
+            let st_json = stringify_checked(s, input_val, &msg)?;
+            if st_json.length() > MAX_IO_BYTES {
+                return fail_range(s, &format!("{what}: input exceeds maximum size."));
+            }
+            st_json
+        };
+        let Some(parsed) = manager_d2::parse_json_in_realm(s, g, tst, arg_text).and_then(as_obj)
+        else {
+            return fail_type(s, &format!("{what}: input is not a JSON object."));
+        };
+        parsed
     };
-    let Some(args_obj) = as_obj(v8::json::parse(s, arg_text)?) else {
-        return fail_type(s, &format!("{WHAT_EXECUTE}: input is not a JSON object."));
-    };
-    let signal = to_signal(s, g, opts_val, WHAT_EXECUTE)?;
+    let signal = to_signal(s, g, opts_val, what)?;
     if let Some(sig) = signal.filter(|sig| prop_bool(s, *sig, "aborted")) {
         let reason = get_prop(s, sig, "reason").unwrap_or_else(|| v8::undefined(s).into());
         return rejected_promise(s, reason);
@@ -1008,6 +1101,7 @@ fn execute_tool_inner<'s>(
         return fail_exec(
             s,
             g,
+            what,
             "InvalidStateError",
             "the document is not fully active.",
             st,
@@ -1018,7 +1112,7 @@ fn execute_tool_inner<'s>(
     if cdp_inv.size() >= MAX_CONCURRENT_INVOCATIONS {
         let msg =
             format!("maximum concurrent tool invocations ({MAX_CONCURRENT_INVOCATIONS}) exceeded.");
-        return fail_exec(s, g, "QuotaExceededError", &msg, st);
+        return fail_exec(s, g, what, "QuotaExceededError", &msg, st);
     }
     let tst_doc = idx_obj(s, tst, ST_DOC)?;
     let frame_detached = flag_has(s, tst, ST_FLAGS, FLAG_DETACHED)
@@ -1033,20 +1127,28 @@ fn execute_tool_inner<'s>(
         return fail_exec(
             s,
             g,
+            what,
             "InvalidStateError",
             "the tool's frame is detached.",
             st,
         );
     }
-    if !same_tree(s, g, st_doc, tst_doc) || !active(s, tst_doc) {
-        return fail_exec(s, g, "InvalidStateError", "the tool is not available.", st);
+    if (!is_tool_execute && !same_tree(s, g, st_doc, tst_doc)) || !active(s, tst_doc) {
+        return fail_exec(
+            s,
+            g,
+            what,
+            "InvalidStateError",
+            "the tool is not available.",
+            st,
+        );
     }
     let tst_tools = idx_map(s, tst, ST_TOOLS)?;
     if !tst_tools
         .get(s, name_v)
         .is_some_and(|cur| cur.strict_equals(rec.into()))
     {
-        return fail_exec(s, g, "NotFoundError", "no such tool.", st);
+        return fail_exec(s, g, what, "NotFoundError", "no such tool.", st);
     }
     if !tst.strict_equals(st.into()) {
         let tuple_origin = url::Url::parse(&origin_str)
@@ -1056,7 +1158,7 @@ fn execute_tool_inner<'s>(
         let ok = (same_orig || (tuple_origin && origin_of(s, g, tst_doc) == origin_str))
             && visible(s, g, rec, st, OriginFilter::All);
         if !ok {
-            return fail_exec(s, g, "OperationError", "no such tool.", st);
+            return fail_exec(s, g, what, "OperationError", "no such tool.", st);
         }
     }
     let ac_ctor = ctors_arr(s, g)
@@ -1074,7 +1176,14 @@ fn execute_tool_inner<'s>(
     let resolver = v8::PromiseResolver::new(s)?;
     let prom = resolver.get_promise(s);
     let null_v: Val = v8::null(s).into();
-    let inv_elems: [Val; 11] = [
+    let inv_mode = if !is_tool_execute {
+        0
+    } else if structured {
+        2
+    } else {
+        1
+    };
+    let inv_elems: [Val; 12] = [
         v8::Boolean::new(s, false).into(),
         st.into(),
         tst.into(),
@@ -1086,6 +1195,7 @@ fn execute_tool_inner<'s>(
         ctrl.into(),
         resolver.into(),
         name_v,
+        v8::Integer::new(s, inv_mode).into(),
     ];
     let inv = v8::Array::new_with_elements(s, &inv_elems);
     if let Some(sig) = signal
@@ -1162,7 +1272,28 @@ fn execute_tool_inner<'s>(
     Some(prom.into())
 }
 
-fn execute_tool_promise<'s>(
+fn execute_tool_inner<'s>(
+    s: &mut Scope<'s, '_>,
+    g: Obj<'_>,
+    this: Val<'_>,
+    tool_val: Val<'_>,
+    input_val: Val<'_>,
+    opts_val: Val<'_>,
+) -> Option<Val<'s>> {
+    let st = need_mc_state(s, this)?;
+    if !check_policy(s, g, st, WHAT_EXECUTE) {
+        return None;
+    }
+    let Some(entry) = tool_data_of(s, tool_val) else {
+        return fail_type(
+            s,
+            &format!("{WHAT_EXECUTE}: parameter 1 is not of type 'Tool'."),
+        );
+    };
+    execute_tool_core(s, g, st, entry, input_val, opts_val, false)
+}
+
+pub(super) fn execute_tool_promise<'s>(
     s: &mut Scope<'s, '_>,
     g: Obj<'_>,
     this: Val<'_>,
@@ -1209,9 +1340,36 @@ webidl_cb!(pub(super) fn cb_inv_cancel_later(scope, global, args) -> Option<()> 
 webidl_cb!(pub(super) fn cb_inv_fulfilled(scope, global, args) -> Option<()> {
     let inv = as_arr(args.data())?;
     let st = idx_arr(scope, inv, INV_ST)?;
-    let res = {
+    let tst_doc = idx_arr(scope, inv, INV_TST).and_then(|t| idx_obj(scope, t, ST_DOC));
+    if tst_doc.is_some_and(|d| !active(scope, d)) {
+        inv_fail_detached(scope, global, inv, st);
+        return None;
+    }
+    let raw = args.get(0);
+    let mode = idx_i32(scope, inv, INV_MODE).unwrap_or(0);
+    if raw.strict_equals(nav_sentinel(scope, global)) {
+        let n: Val = v8::null(scope).into();
+        inv_done(scope, global, inv, true, n, "Completed", Some(("output", n)));
+        return None;
+    }
+    let res: Option<(Val, Val)> = {
         v8::tc_scope!(let tc, scope);
-        let out = to_json_result(tc, args.get(0));
+        let out = match mode {
+            1 => {
+                if raw.is_undefined() {
+                    let n: Val = v8::null(tc).into();
+                    Some((n, istr(tc, b"null").into()))
+                } else {
+                    serialize_result_json(tc, raw).and_then(|jst| {
+                        manager_d2::parse_json_in_realm(tc, global, st, jst)
+                            .map(|v| (v, jst.into()))
+                    })
+                }
+            }
+            2 => manager_d2::structured_clone_in_realm(tc, global, st, raw)
+                .map(|v| (v, v8::null(tc).into())),
+            _ => to_execute_tool_string(tc, global, raw).map(|v| (v, v)),
+        };
         if tc.has_caught() {
             tc.reset();
             None
@@ -1219,10 +1377,19 @@ webidl_cb!(pub(super) fn cb_inv_fulfilled(scope, global, args) -> Option<()> {
             out
         }
     };
-    if let Some(text) = res {
-        inv_done(scope, global, inv, true, text, "Completed", Some(("output", text)));
+    if tst_doc.is_some_and(|d| !active(scope, d)) {
+        inv_fail_detached(scope, global, inv, st);
+        return None;
+    }
+    if let Some((val, cdp_out)) = res {
+        inv_done(scope, global, inv, true, val, "Completed", Some(("output", cdp_out)));
     } else {
-        let msg = format!("{WHAT_EXECUTE}: the tool result is not serializable.");
+        let what = if mode == 0 {
+            WHAT_EXECUTE
+        } else {
+            WHAT_TOOL_EXECUTE
+        };
+        let msg = format!("{what}: the tool result is not serializable.");
         let exc = dex(scope, global, &msg, "OperationError", Some(st));
         inv_fail_error(scope, global, inv, exc, "the tool result is not serializable");
     }
@@ -1246,170 +1413,8 @@ webidl_cb!(pub(super) fn cb_inv_rejected(scope, global, args) -> Option<()> {
 });
 
 // ============================================================================
-// CDP bridge operations & iframe unload cleanup
+// Iframe unload cleanup
 // ============================================================================
-
-fn seed_top_doc(s: &mut Scope<'_, '_>, g: Obj<'_>) {
-    if get_prop(s, g, "isSecureContext").is_none_or(|v| !v.is_false())
-        && let Some(doc) = prop_obj(s, g, "document")
-    {
-        v8::tc_scope!(let tc, s);
-        let _ = for_doc(tc, g, doc);
-        if tc.has_caught() {
-            tc.reset();
-        }
-    }
-    let Some(live) = get_realm(s, g).and_then(|r| idx_set(s, r, REALM_LIVE)) else {
-        return;
-    };
-    let snap = live.as_array(s);
-    for i in 0..snap.length() {
-        if let Some(o) = idx_arr(s, snap, i)
-            && idx_obj(s, o, ST_DOC).is_some_and(|d| active(s, d))
-        {
-            forms_d2::discover(s, g, o);
-        }
-    }
-}
-
-pub(super) fn cdp_tools<'s>(s: &mut Scope<'s, '_>, g: Obj<'_>, unannounced_only: bool) -> Arr<'s> {
-    seed_top_doc(s, g);
-    let mut items: Vec<Val> = Vec::new();
-    let Some(live) = get_realm(s, g).and_then(|r| idx_set(s, r, REALM_LIVE)) else {
-        return v8::Array::new(s, 0);
-    };
-    let snap = live.as_array(s);
-    for i in 0..snap.length() {
-        let Some(o) = idx_arr(s, snap, i) else {
-            continue;
-        };
-        if !idx_obj(s, o, ST_DOC).is_some_and(|d| active(s, d)) {
-            continue;
-        }
-        let Some(tools) = idx_map(s, o, ST_TOOLS) else {
-            continue;
-        };
-        for rec in map_values_arr(s, tools) {
-            if !unannounced_only || !idx_bool(s, rec, REC_CDP_SENT) {
-                rec.set_index(s, REC_CDP_SENT, v8::Boolean::new(s, true).into());
-                items.push(describe_tool(s, g, rec).into());
-            }
-        }
-    }
-    v8::Array::new_with_elements(s, &items)
-}
-
-pub(super) fn cdp_invoke<'s>(
-    s: &mut Scope<'s, '_>,
-    g: Obj<'_>,
-    frame_id_val: Val<'_>,
-    tool_name_val: Val<'_>,
-    input_val: Val<'_>,
-) -> Option<Val<'s>> {
-    seed_top_doc(s, g);
-    let realm = get_or_init_realm(s, g);
-    if let Some(live) = idx_set(s, realm, REALM_LIVE) {
-        let snap = live.as_array(s);
-        for i in 0..snap.length() {
-            let Some(o) = idx_arr(s, snap, i) else {
-                continue;
-            };
-            let Some(odoc) = idx_obj(s, o, ST_DOC).filter(|d| active(s, *d)) else {
-                continue;
-            };
-            let fid_v: Val = match frame_id_of(s, g, odoc) {
-                Some(f) => v8_str(s, &f).into(),
-                None => v8::null(s).into(),
-            };
-            if !fid_v.strict_equals(frame_id_val) {
-                continue;
-            }
-            let Some(rec) = idx_map(s, o, ST_TOOLS)
-                .and_then(|m| m.get(s, tool_name_val))
-                .and_then(as_arr)
-            else {
-                continue;
-            };
-            let Some(mc) = idx_obj(s, o, ST_MC) else {
-                continue;
-            };
-            realm.set_index(s, REALM_CDP_LAST, v8::null(s).into());
-            let tool_obj = make_tool_obj(s, g, rec, o);
-            let u: Val = v8::undefined(s).into();
-            if let Some(p) = execute_tool_promise(s, g, mc.into(), tool_obj.into(), input_val, u) {
-                attach_noop_catch(s, p);
-            }
-            let last = realm
-                .get_index(s, REALM_CDP_LAST)
-                .unwrap_or_else(|| v8::null(s).into());
-            if last.is_null() {
-                let msg = v8_str(s, "The tool could not be invoked");
-                let err = v8::Exception::error(s, msg);
-                s.throw_exception(err);
-                return None;
-            }
-            return Some(last);
-        }
-    }
-    let tn = tool_name_val.to_rust_string_lossy(s);
-    let msg = v8_str(s, &format!("No tool named {tn} in that frame"));
-    let err = v8::Exception::error(s, msg);
-    s.throw_exception(err);
-    None
-}
-
-pub(super) fn cdp_cancel(s: &mut Scope<'_, '_>, g: Obj<'_>, inv_id: Val<'_>) -> bool {
-    let Some(inv) = get_realm(s, g)
-        .and_then(|r| idx_map(s, r, REALM_CDP_INV))
-        .and_then(|m| m.get(s, inv_id))
-        .and_then(as_arr)
-    else {
-        return false;
-    };
-    let st = idx_arr(s, inv, INV_ST);
-    let reason = dex(s, g, "The tool invocation was canceled.", "AbortError", st);
-    inv_cancel_now(s, g, inv, reason);
-    true
-}
-
-fn resume_tool_inner<'s>(
-    s: &mut Scope<'s, '_>,
-    g: Obj<'_>,
-    this: Val<'_>,
-    argc: i32,
-    token_val: Val<'_>,
-    cb_val: Val<'_>,
-) -> Option<Val<'s>> {
-    const WHAT_RESUME: &str = "Failed to execute 'resumeTool' on 'ModelContext'";
-    let st = need_mc_state(s, this)?;
-    if !check_policy(s, g, st, WHAT_RESUME) {
-        return None;
-    }
-    if !idx_obj(s, st, ST_DOC).is_some_and(|d| active(s, d)) {
-        let msg = format!("{WHAT_RESUME}: the document is not fully active.");
-        return fail_dex(s, g, &msg, "InvalidStateError", Some(st));
-    }
-    if argc < 2 {
-        return fail_type(
-            s,
-            &format!("{WHAT_RESUME}: 2 arguments required, but only {argc} present."),
-        );
-    }
-    let _token = token_val.to_string(s)?;
-    if !cb_val.is_function() {
-        return fail_type(
-            s,
-            &format!("{WHAT_RESUME}: parameter 2 is not of type 'Function'."),
-        );
-    }
-    let msg = format!("{WHAT_RESUME}: no suspended tool invocation matches the given token.");
-    fail_dex(s, g, &msg, "NotFoundError", Some(st))
-}
-
-webidl_cb!(pub(super) fn cb_mc_resume_tool(scope, global, args, mut rv) {
-    let (this, argc, a0, a1) = (args.this().into(), args.length(), args.get(0), args.get(1));
-    promise_cb!(scope, rv, tc => resume_tool_inner(tc, global, this, argc, a0, a1));
-});
 
 pub(super) fn on_unload_doc(s: &mut Scope<'_, '_>, g: Obj<'_>, doc: Obj<'_>, is_detach: bool) {
     let Some(st) = state_of_doc(s, doc) else {
@@ -1450,4 +1455,5 @@ pub(super) fn on_unload_doc(s: &mut Scope<'_, '_>, g: Obj<'_>, doc: Obj<'_>, is_
             }
         }
     }
+    manager_d2::notify_tool_sources_for_state(s, g, st);
 }

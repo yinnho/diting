@@ -265,6 +265,10 @@ impl DomCore {
         mo::mo_has_pending_records(self)
     }
 
+    pub fn mo_has_full_child_list_observer(&self) -> bool {
+        mo::mo_has_full_child_list_observer(self)
+    }
+
     pub fn mo_collect_pending_nids(&self, out: &mut std::collections::HashSet<i32>) -> bool {
         mo::mo_collect_pending_nids(self, out)
     }

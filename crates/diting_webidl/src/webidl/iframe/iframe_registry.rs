@@ -234,7 +234,16 @@ fn define_frame_index<'s>(
     );
 }
 
-fn reindex_frames(
+fn aux_popup_face_of<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    host: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let fe = prop_obj(scope, host, "_iframeEl")?;
+    let face = prop_obj(scope, fe, "_auxPopupReturn")?;
+    (!face.strict_equals(host.into())).then_some(face)
+}
+
+fn reindex_frames_on(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     host: Local<'_, v8::Object>,
@@ -259,6 +268,18 @@ fn reindex_frames(
     }
     let len_v = v8::Integer::new_from_unsigned(scope, reg.length());
     set_prop(scope, host, "length", len_v.into());
+}
+
+fn reindex_frames(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    host: Local<'_, v8::Object>,
+    reg: Local<'_, v8::Array>,
+) {
+    reindex_frames_on(scope, global, host, reg);
+    if let Some(face) = aux_popup_face_of(scope, host) {
+        reindex_frames_on(scope, global, face, reg);
+    }
 }
 
 fn register_iframe_impl<'s>(
@@ -319,6 +340,10 @@ fn register_iframe_impl<'s>(
     let len_v = v8::Integer::new_from_unsigned(scope, reg.length());
     set_prop(scope, host, "length", len_v.into());
     define_frame_index(scope, global, host, idx, el);
+    if let Some(face) = aux_popup_face_of(scope, host) {
+        set_prop(scope, face, "length", len_v.into());
+        define_frame_index(scope, global, face, idx, el);
+    }
     if !host.strict_equals(global.into()) {
         let (_, nm) = iframe_url_and_name(scope, el);
         if !nm.is_empty() {

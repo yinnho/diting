@@ -662,37 +662,99 @@ pub(crate) fn resolve_sizing_keywords(
     style: &ComputedStyle,
     fonts: &FontBook,
 ) {
-    let Some(
-        diting_css::Length::MinContent
-        | diting_css::Length::MaxContent
-        | diting_css::Length::FitContent,
-    ) = style.width
-    else {
+    let w_kw = matches!(
+        style.width,
+        Some(
+            diting_css::Length::MinContent
+                | diting_css::Length::MaxContent
+                | diting_css::Length::FitContent
+        )
+    );
+    let h_kw = matches!(
+        style.height,
+        Some(
+            diting_css::Length::MinContent
+                | diting_css::Length::MaxContent
+                | diting_css::Length::FitContent
+        )
+    );
+    if !w_kw && !h_kw {
         return;
-    };
+    }
     // Same measured-leaf dispatch as the root pass: plain compute_layout
     // would zero the TextLeaf runs (no measure fn attached).
-    let measured = |taffy_tree: &mut TaffyTree<TextLeaf>, w: AvailableSpace| -> f32 {
+    let measured = |taffy_tree: &mut TaffyTree<TextLeaf>,
+                    w: AvailableSpace,
+                    h: AvailableSpace|
+     -> (f32, f32) {
         let space = diting_taffy::geometry::Size {
             width: w,
-            height: AvailableSpace::MaxContent,
+            height: h,
         };
         let _ = taffy_tree.compute_layout_with_measure(node, space, |inputs, _id, ctx, style| {
             measure_leaf_unfloated(fonts, inputs, ctx, style)
         });
-        taffy_tree.layout(node).map(|l| l.size.width).unwrap_or(0.0)
+        taffy_tree
+            .layout(node)
+            .map(|l| (l.size.width, l.size.height))
+            .unwrap_or((0.0, 0.0))
     };
-    let w_min = measured(taffy_tree, AvailableSpace::MinContent);
-    let w_max = if matches!(style.width, Some(diting_css::Length::MinContent)) {
-        w_min
+    let resolved_w = if w_kw {
+        let (w_min, _) = measured(
+            taffy_tree,
+            AvailableSpace::MinContent,
+            AvailableSpace::MaxContent,
+        );
+        let w_max = if matches!(style.width, Some(diting_css::Length::MinContent)) {
+            w_min
+        } else {
+            measured(
+                taffy_tree,
+                AvailableSpace::MaxContent,
+                AvailableSpace::MaxContent,
+            )
+            .0
+        };
+        Some((w_min, w_max))
     } else {
-        measured(taffy_tree, AvailableSpace::MaxContent)
+        None
+    };
+    let resolved_h = if h_kw {
+        let w_avail = if let Some((_, w_max)) = resolved_w {
+            AvailableSpace::Definite(w_max)
+        } else if let Some(diting_css::Length::Px(px)) = style.width {
+            AvailableSpace::Definite(px)
+        } else {
+            AvailableSpace::MaxContent
+        };
+        let h_avail = if matches!(style.height, Some(diting_css::Length::MinContent)) {
+            AvailableSpace::MinContent
+        } else {
+            AvailableSpace::MaxContent
+        };
+        Some(measured(taffy_tree, w_avail, h_avail).1)
+    } else {
+        None
     };
     if let Ok(mut st) = taffy_tree.style(node).cloned() {
-        st.size.width = Dimension::length(w_max);
-        if matches!(style.width, Some(diting_css::Length::FitContent)) {
-            st.min_size.width = LengthPercentageAuto::length(w_min);
-            st.max_size.width = LengthPercentageAuto::percent(1.0);
+        if let Some((w_min, w_max)) = resolved_w {
+            st.size.width = Dimension::length(w_max);
+            if matches!(style.width, Some(diting_css::Length::FitContent)) {
+                if style.min_width.is_none() {
+                    st.min_size.width = LengthPercentageAuto::length(w_min);
+                }
+                if style.max_width.is_none() {
+                    st.max_size.width = LengthPercentageAuto::percent(1.0);
+                }
+            }
+        }
+        if let Some(h_val) = resolved_h {
+            st.size.height = Dimension::length(h_val);
+            if matches!(style.height, Some(diting_css::Length::FitContent))
+                && style.max_height.is_none()
+            {
+                st.max_size.height = LengthPercentageAuto::percent(1.0);
+            }
         }
         let _ = taffy_tree.set_style(node, st);
     }

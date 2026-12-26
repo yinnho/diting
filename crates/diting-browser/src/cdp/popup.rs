@@ -295,6 +295,15 @@ globalThis.__diting_markPopupClosed = function(popupId) {
     if (popupId && _popups[popupId]) _popups[popupId].closed = true;
   } catch (e) {}
 };
+globalThis.__diting_adoptSameOriginPopup = function(popupId, url) {
+  try {
+    var h = popupId && _popups[popupId];
+    if (!h || h.closed) return;
+    if (typeof h.__ditingAdoptLocal === 'function') {
+      h.__ditingAdoptLocal(url);
+    }
+  } catch (e) {}
+};
 function _resolve(u) {
   if (u === undefined || u === null || u === '' || u === 'about:blank') return 'about:blank';
   try { return new URL(String(u), location.href).href; } catch (e) { return String(u); }
@@ -310,7 +319,11 @@ function _resolveStrictOpen(u) {
   }
 }
 var _prevOpen = typeof window.open === 'function' ? window.open : null;
-window.open = function open(url, target, features) {
+window.open = function open() {
+  if (this !== undefined && this !== null && this !== globalThis && !(typeof Window === 'function' && this instanceof Window)) {
+    throw new TypeError("Illegal invocation");
+  }
+  var url = arguments[0], target = arguments[1], features = arguments[2];
   var tgt = (target === undefined || target === null) ? '' : String(target);
   var resolved = _resolveStrictOpen(url);
   if (url !== undefined && url !== null && /^\s*javascript:/i.test(String(url).replace(/[\t\n\r]/g, '')) && _prevOpen) {
@@ -358,6 +371,10 @@ window.open = function open(url, target, features) {
         return;
       }
       curUrl = _resolve(v);
+      if (handle.__ditingSkipCdpOpen && typeof handle.__ditingLocalNav === 'function') {
+        handle.__ditingLocalNav(curUrl);
+        return;
+      }
       _send('__diting_popup_nav', { popupId: pid, url: curUrl });
     },
     assign: function(v) { _loc.href = v; },
@@ -553,6 +570,10 @@ globalThis.__diting_openFormPostPopup = function(url, target, postMethod, postBo
         return;
       }
       curUrl = _resolve(v);
+      if (handle.__ditingSkipCdpOpen && typeof handle.__ditingLocalNav === 'function') {
+        handle.__ditingLocalNav(curUrl);
+        return;
+      }
       _send('__diting_popup_nav', { popupId: pid, url: curUrl });
     },
     assign: function(v) { _loc.href = v; },
@@ -687,6 +708,9 @@ if (typeof window.addEventListener === 'function') {
   }));
 }
 window.close = function close() {
+  if (this !== undefined && this !== null && this !== globalThis && !(typeof Window === 'function' && this instanceof Window)) {
+    throw new TypeError("Illegal invocation");
+  }
   _send('__diting_window_close', {});
 };
 if (typeof XMLHttpRequest === 'function' && XMLHttpRequest.prototype) {
@@ -1137,6 +1161,45 @@ pub(super) fn maybe_handle(hub: &mut Hub, target_id: &str, method: &str, params:
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 let _ = super::target::close_http_target(shared, &tid).await;
             });
+            true
+        }
+        "__diting_popup_adopt" => {
+            let url = params
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let route = hub.pages.get(target_id).and_then(|p| {
+                if !p.can_access_opener {
+                    return None;
+                }
+                let opener_id = p.opener_id.as_ref()?.clone();
+                let pid = p.popup_id.clone().filter(|s| !s.is_empty())?;
+                let opener = hub.pages.get(&opener_id)?;
+                let eff_url = if url.is_empty() { p.url.clone() } else { url };
+                let opener_orig = super::security_origin(&opener.url);
+                let popup_orig = super::security_origin(&eff_url);
+                if opener_orig == "://" || opener_orig != popup_orig {
+                    return None;
+                }
+                Some((opener.engine_session.clone(), pid, eff_url))
+            });
+            if let Some((opener_eng, pid, eff_url)) = route {
+                tokio::spawn(async move {
+                    let pid_lit = serde_json::to_string(&pid).unwrap_or_else(|_| "\"\"".into());
+                    let url_lit = serde_json::to_string(&eff_url).unwrap_or_else(|_| "\"\"".into());
+                    let js = format!(
+                        "if (typeof globalThis.__diting_adoptSameOriginPopup === 'function') globalThis.__diting_adoptSameOriginPopup({pid_lit}, {url_lit});"
+                    );
+                    let _ = send_command(&opener_eng, |reply| SessionCommand::Eval {
+                        script: js,
+                        timeout_ms: Some(3000),
+                        reply,
+                    })
+                    .await;
+                    let _ = super::target::close_http_target(shared, &tid).await;
+                });
+            }
             true
         }
         "__diting_xhr_hint" => {

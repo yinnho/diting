@@ -70,6 +70,22 @@ fn holder_is_same_origin(
     )
 }
 
+pub(crate) fn is_window_proxy(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+) -> bool {
+    let Ok(p) = Local::<v8::Proxy>::try_from(obj) else {
+        return false;
+    };
+    if p.is_revoked() {
+        return false;
+    }
+    let Some(target) = as_obj(p.get_target(scope)) else {
+        return false;
+    };
+    crate::webidl::core::v8_util::priv_get_arr(scope, target, PRIV_WIN_PROXY_HOLDER).is_some()
+}
+
 pub(crate) fn is_same_origin_window_proxy(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,

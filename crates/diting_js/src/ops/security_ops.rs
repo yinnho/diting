@@ -229,6 +229,9 @@ pub(super) fn op_csp_check_element(
     if kind == "object-no-url" {
         return csp.check_object_no_url_and_record(ctx);
     }
+    if kind == "webrtc" {
+        return csp.check_webrtc_and_record(ctx);
+    }
     if matches!(
         kind.as_str(),
         "script-attr" | "style-attr" | "inline-script" | "inline-style" | "navigation"
