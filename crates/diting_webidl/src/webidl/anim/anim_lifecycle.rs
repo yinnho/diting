@@ -19,8 +19,8 @@ use super::anim_transition::{
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, idx_arr, idx_bool, idx_f64, idx_i32, idx_map, idx_obj, idx_set, idx_str_lossy,
     priv_get, priv_get_arr, priv_get_obj, priv_get_val, priv_install_fn, priv_set, priv_set_val,
-    prop_bool, prop_f64, prop_fn, prop_i32, prop_obj, prop_str_lossy, set_prop_bool, set_prop_f64,
-    set_prop_i32, set_prop_str, webidl_cb,
+    prop_bool, prop_f64, prop_fn, prop_i32, prop_map, prop_obj, prop_str_lossy, set_prop_bool,
+    set_prop_f64, set_prop_i32, set_prop_str, webidl_cb,
 };
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::{
@@ -1134,7 +1134,7 @@ fn has_frame_observers(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::O
 /// Using `anim_override_epoch` instead of `mutation_epoch` invalidates
 /// `getComputedStyle` snapshots without resetting the DOM-mutation animation
 /// flood cap (`ANIM_EPOCH_CAP`) or forcing 600× selector/cascade invalidations.
-fn set_live_css_time_and_bump(
+pub(crate) fn set_live_css_time_and_bump(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     t: Option<f64>,
@@ -1182,17 +1182,38 @@ pub(crate) fn sync_live_css_animations_on_frame(
             best_elapsed = Some(best_elapsed.map_or(el_t, |cur| cur.max(el_t)));
         }
     }
-    if best_elapsed.is_none() && trans_n > 0 {
-        // Keep the live CSS timeline running at the current page timeline
-        // timestamp while CSS transitions are active so layout queries
-        // (`getBoundingClientRect` / `getComputedStyle`) sample interpolated values.
-        let perf_now = prop_obj(scope, global, "performance")
-            .and_then(|p| call_method(scope, p, "now", &[]))
-            .and_then(|v| v.number_value(scope))
-            .filter(|n| n.is_finite())
-            .map(|ms| (ms / 1000.0).max(0.0))
-            .unwrap_or(0.0);
-        best_elapsed = Some(perf_now);
+    if best_elapsed.is_none()
+        && let Some(trans_tracked) = trans_tracked
+        && trans_n > 0
+    {
+        // CSS transitions are registered with `start: 0.0` (elapsed since the
+        // transition started), so sample using the active transition's
+        // `startWall` rather than `performance.now()` (which includes pre-load
+        // navigation time and would immediately clamp transitions to 100%).
+        let flat = trans_tracked.as_array(scope);
+        let pairs = flat.length() / 2;
+        for i in 0..pairs {
+            let Some(tr) = idx_obj(scope, flat, i * 2 + 1) else {
+                continue;
+            };
+            let Some(timers) = prop_map(scope, tr, "timers") else {
+                continue;
+            };
+            let tflat = timers.as_array(scope);
+            let tpairs = tflat.length() / 2;
+            for j in 0..tpairs {
+                let Some(t) = idx_obj(scope, tflat, j * 2 + 1) else {
+                    continue;
+                };
+                if let Some(sw) = prop_f64(scope, t, "startWall") {
+                    let el_t = ((now_wall - sw) / 1000.0).max(0.0);
+                    best_elapsed = Some(best_elapsed.map_or(el_t, |cur| cur.min(el_t)));
+                }
+            }
+        }
+        if best_elapsed.is_none() {
+            best_elapsed = Some(0.0);
+        }
     }
     if let Some(t) = best_elapsed {
         set_live_css_time_and_bump(scope, global, Some(t));

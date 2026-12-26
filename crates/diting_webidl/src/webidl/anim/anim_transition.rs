@@ -504,6 +504,13 @@ pub(crate) fn transition_check_one(
     if !has_last && !has_tracked && anim_cannot_animate(scope, global, state, el, true) {
         return;
     }
+    // When an element already has an active transition, temporarily suspend
+    // live transition sampling while reading the CSS Transitions §3
+    // after-change style so an in-flight transition cannot mask a new author
+    // property write on the same element.
+    if has_tracked {
+        super::anim_lifecycle::set_live_css_time_and_bump(scope, global, None);
+    }
     let snap = {
         IN_TRANS_STYLE_PROBE.with(|c| c.set(true));
         let _guard = TransProbeGuard;
@@ -511,6 +518,9 @@ pub(crate) fn transition_check_one(
         call_global(tc, global, "getComputedStyle", &[el.into()]).and_then(as_obj)
     };
     let Some(snap) = snap else {
+        if has_tracked {
+            super::anim_lifecycle::sync_live_css_animations_on_frame(scope, global);
+        }
         return;
     };
     let read_prop = |s: &mut v8::PinScope<'_, '_>, prop: &str| -> String {
@@ -523,6 +533,7 @@ pub(crate) fn transition_check_one(
     if read_prop(scope, "display").trim() == "none" {
         if has_tracked {
             cancel_transitions_in_subtree(scope, global, state, el, None, true);
+            super::anim_lifecycle::sync_live_css_animations_on_frame(scope, global);
         }
         let u: Local<v8::Value> = v8::undefined(scope).into();
         priv_set(scope, el, PRIV_TRANS_LAST, u);
@@ -535,6 +546,7 @@ pub(crate) fn transition_check_one(
         set_prop_str(scope, now_obj, p, &v);
         now_vals[idx] = v;
     }
+    let restore_live = has_tracked;
     if let Some(prev) = prev_opt {
         let dur_raw = read_prop(scope, "transition-duration");
         let durations: Vec<f64> = dur_raw.split(',').map(css_seconds).collect();
@@ -615,6 +627,9 @@ pub(crate) fn transition_check_one(
         }
     }
     priv_set(scope, el, PRIV_TRANS_LAST, now_obj.into());
+    if restore_live {
+        super::anim_lifecycle::sync_live_css_animations_on_frame(scope, global);
+    }
 }
 
 pub(crate) fn cancel_transitions_in_subtree(
