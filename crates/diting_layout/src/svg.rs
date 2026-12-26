@@ -1164,7 +1164,7 @@ struct Subpath {
 }
 
 /// Path data → flattened subpaths through the given transform (Q subdivides
-/// into 12 segments, C into 16; arcs degrade to lines). Relative commands
+/// into 12 segments, C and elliptical A/a cubics into 16). Relative commands
 /// resolve against the current point; H/V against the respective axis.
 fn parse_path(d: &str, m: &[f32; 6]) -> Vec<Subpath> {
     let mut subpaths: Vec<Subpath> = Vec::new();
@@ -1454,9 +1454,59 @@ mod tests {
         // Glued tokens (no separators before commands) lex correctly.
         let glued = parse_path("M0,0L100,0L100,50Z", &IDENTITY);
         assert_eq!(glued[0].pts, vec![(0.0, 0.0), (100.0, 0.0), (100.0, 50.0)]);
-        // Arc params are consumed without derailing the following command.
+        // Elliptical arc converts to cubic Beziers passing through (30, -30)
+        // before continuing cleanly into `L 60 30`.
         let arc = parse_path("M 0 0 A 30 30 0 0 1 60 0 L 60 30", &IDENTITY);
-        assert_eq!(arc[0].pts, vec![(0.0, 0.0), (60.0, 0.0), (60.0, 30.0)]);
+        assert_eq!(arc[0].pts.first(), Some(&(0.0, 0.0)));
+        assert_eq!(arc[0].pts.last(), Some(&(60.0, 30.0)));
+        assert!(
+            arc[0]
+                .pts
+                .iter()
+                .any(|&(x, y)| (x - 30.0).abs() < 0.5 && (y - (-30.0)).abs() < 0.5),
+            "semicircle arc must bow through (30, -30): {:?}",
+            arc[0].pts
+        );
+    }
+
+    #[test]
+    fn lucide_mic_arc_rasterizes_lower_semicircle() {
+        let fonts = crate::diting_fonts::font_book();
+        let rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 24.0,
+            height: 24.0,
+        };
+        let render = |d: &str| {
+            let svg = format!(
+                r#"<svg viewBox="0 0 24 24"><path d="{d}" fill="none" stroke="black" stroke-width="2"/></svg>"#
+            );
+            let r = compile_of(&svg);
+            let mut c = Canvas::new_filled(24, 24, [255, 255, 255, 255]);
+            paint_svg(&r, &rect, &fonts, &mut c, 0.0, 0.0, 1.0);
+            c
+        };
+
+        let spaced = render("M5 11a7 7 0 0 0 14 0M12 18v3");
+        let compact = render("M5 11a7 7 0 0014 0M12 18v3");
+        assert_eq!(
+            spaced.data, compact.data,
+            "compact and spaced arc flags must rasterize identically"
+        );
+
+        let is_ink = |c: &Canvas, x: usize, y: usize| c.data[(y * 24 + x) * 4] < 128;
+        // Lower semicircle bottom (12, 18) and stand stem (12, 20) are painted.
+        assert!(is_ink(&spaced, 12, 18), "bottom of mic arc (12,18) painted");
+        assert!(is_ink(&spaced, 12, 20), "mic stand stem (12,20) painted");
+        // Lower arc flanks ~(7, 16) and (17, 16) are painted.
+        assert!(is_ink(&spaced, 7, 16), "left arc flank (7,16) painted");
+        assert!(is_ink(&spaced, 17, 16), "right arc flank (17,16) painted");
+        // Interior center (12, 11) must stay unpainted (not a degraded horizontal chord!).
+        assert!(
+            !is_ink(&spaced, 12, 11),
+            "interior center (12,11) must remain unpainted"
+        );
     }
 
     #[test]

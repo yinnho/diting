@@ -388,7 +388,7 @@ impl LayoutStyleHost for JsLayoutStyleHost {
             if !dom.is_connected(id) {
                 return None;
             }
-            let epoch = dom.layout_epoch();
+            let mut epoch = dom.layout_epoch();
             let layout_fresh = gs
                 .layout_cache
                 .borrow()
@@ -396,7 +396,7 @@ impl LayoutStyleHost for JsLayoutStyleHost {
                 .is_some_and(|(e, _)| *e == epoch)
                 && !gs.layout_burst_borrowed.get();
             if !layout_fresh {
-                super::layout_run::ensure_styles_needed(&gs, dom, epoch, Some(id));
+                epoch = super::layout_run::ensure_styles_needed(&gs, dom, epoch, Some(id));
             }
             let extract = |s: &diting_css::ComputedStyle| -> DomIoStyleProps {
                 let get = |prop: &str| {

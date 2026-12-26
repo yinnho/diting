@@ -10,8 +10,9 @@ use super::canvas_api::PRIV_C2D_ATTR;
 use super::canvas_font::PRIV_C2D_FONT;
 use super::canvas2d_elem::parse_css_color;
 use super::canvas2d_raster::{
-    MAX_C2D_BYTES, each_span, ensure_p2d, extract_subs, inv_pt, mk_mat_arr, mul_mat, read_mat,
-    stamp_seg, tp_pt, write_mat,
+    MAX_C2D_BYTES, c2d_clear_rect_unclipped, c2d_fill_rect_unclipped, each_span, ensure_p2d,
+    extract_subs, inv_pt, mark_c2d_dirty, mk_mat_arr, mul_mat, read_mat, stamp_seg, tp_pt,
+    write_mat,
 };
 pub(crate) use super::canvas2d_raster::{c2d_set_pixel, c2d_state, init_c2d_state, js_round};
 use crate::webidl::core::convert::{throw_dom_exception, throw_type_error};
@@ -328,12 +329,16 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             let fs = prop_str_lossy(scope, this, "fillStyle").unwrap_or_default();
             let rgba = parse_css_color(&fs);
             let ga = prop_f64(scope, this, "globalAlpha").unwrap_or(1.0);
+            if rgba[3] == 0 || ga <= 0.0 {
+                return None;
+            }
             let ab = get_prop(scope, st, "ab").and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
             let clip_ab = get_prop(scope, st, "clip")
                 .and_then(|v| Local::<v8::ArrayBufferView>::try_from(v).ok())
                 .and_then(|vw| vw.buffer(scope));
             let store = ab.get_backing_store();
             let cstore = clip_ab.as_ref().map(|c| c.get_backing_store());
+            let mut touched = false;
             if m[1] == 0.0 && m[2] == 0.0 {
                 let x0 = m[0] * x + m[4];
                 let x1 = m[0] * (x + rw) + m[4];
@@ -343,18 +348,22 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                 let ry = js_round(y0.min(y1)) as i32;
                 let rwi = js_round((x1 - x0).abs()) as i32;
                 let rhi = js_round((y1 - y0).abs()) as i32;
-                for py in ry.max(0)..h.min(ry.saturating_add(rhi)) {
-                    for px in rx.max(0)..w.min(rx.saturating_add(rwi)) {
-                        c2d_set_pixel(
-                            &store,
-                            cstore.as_deref().map(|v| &**v),
-                            w,
-                            h,
-                            ga,
-                            px,
-                            py,
-                            rgba,
-                        );
+                let px0 = rx.max(0);
+                let px1 = w.min(rx.saturating_add(rwi));
+                let py0 = ry.max(0);
+                let py1 = h.min(ry.saturating_add(rhi));
+                if px0 < px1 && py0 < py1 {
+                    if cstore.is_none() {
+                        touched =
+                            c2d_fill_rect_unclipped(&store, w, h, px0, py0, px1, py1, ga, rgba);
+                    } else {
+                        let cm = cstore.as_deref().map(|v| &**v);
+                        for py in py0..py1 {
+                            for px in px0..px1 {
+                                c2d_set_pixel(&store, cm, w, h, ga, px, py, rgba);
+                            }
+                        }
+                        touched = true;
                     }
                 }
             } else {
@@ -364,20 +373,18 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                     tp_pt(m, x + rw, y + rh),
                     tp_pt(m, x, y + rh),
                 ];
+                let cm = cstore.as_deref().map(|v| &**v);
                 each_span(&[poly], false, w, h, |py, px0, px1| {
-                    for px in px0..px1 {
-                        c2d_set_pixel(
-                            &store,
-                            cstore.as_deref().map(|v| &**v),
-                            w,
-                            h,
-                            ga,
-                            px,
-                            py,
-                            rgba,
-                        );
+                    if px0 < px1 {
+                        touched = true;
+                        for px in px0..px1 {
+                            c2d_set_pixel(&store, cm, w, h, ga, px, py, rgba);
+                        }
                     }
                 });
+            }
+            if touched {
+                mark_c2d_dirty(scope, st);
             }
         }
         1 => {
@@ -406,6 +413,7 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                 .and_then(|vw| vw.buffer(scope));
             let store = ab.get_backing_store();
             let cstore = clip_ab.as_ref().map(|c| c.get_backing_store());
+            let mut touched = false;
             if m[1] == 0.0 && m[2] == 0.0 {
                 let x0 = m[0] * x + m[4];
                 let x1 = m[0] * (x + rw) + m[4];
@@ -415,19 +423,32 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                 let ry = js_round(y0.min(y1)) as i32;
                 let rwi = js_round((x1 - x0).abs()) as i32;
                 let rhi = js_round((y1 - y0).abs()) as i32;
-                for py in ry.max(0)..h.min(ry.saturating_add(rhi)) {
-                    for px in rx.max(0)..w.min(rx.saturating_add(rwi)) {
-                        let pix = (py as usize) * (w as usize) + (px as usize);
-                        if let Some(cm) = cstore.as_deref().map(|v| &**v)
-                            && (pix >= cm.len() || cm[pix].get() == 0) {
-                                continue;
+                let px0 = rx.max(0);
+                let px1 = w.min(rx.saturating_add(rwi));
+                let py0 = ry.max(0);
+                let py1 = h.min(ry.saturating_add(rhi));
+                if px0 < px1 && py0 < py1 {
+                    if cstore.is_none() {
+                        touched = c2d_clear_rect_unclipped(&store, w, h, px0, py0, px1, py1);
+                    } else {
+                        let cm = cstore.as_deref().map(|v| &**v);
+                        for py in py0..py1 {
+                            for px in px0..px1 {
+                                let pix = (py as usize) * (w as usize) + (px as usize);
+                                if let Some(cm) = cm
+                                    && (pix >= cm.len() || cm[pix].get() == 0)
+                                {
+                                    continue;
+                                }
+                                let idx = pix * 4;
+                                if idx + 3 < store.len() {
+                                    store[idx].set(0);
+                                    store[idx + 1].set(0);
+                                    store[idx + 2].set(0);
+                                    store[idx + 3].set(0);
+                                    touched = true;
+                                }
                             }
-                        let idx = pix * 4;
-                        if idx + 3 < store.len() {
-                            store[idx].set(0);
-                            store[idx + 1].set(0);
-                            store[idx + 2].set(0);
-                            store[idx + 3].set(0);
                         }
                     }
                 }
@@ -438,22 +459,28 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                     tp_pt(m, x + rw, y + rh),
                     tp_pt(m, x, y + rh),
                 ];
+                let cm = cstore.as_deref().map(|v| &**v);
                 each_span(&[poly], false, w, h, |py, px0, px1| {
                     for px in px0..px1 {
                         let pix = (py as usize) * (w as usize) + (px as usize);
-                        if let Some(cm) = cstore.as_deref().map(|v| &**v)
-                            && (pix >= cm.len() || cm[pix].get() == 0) {
-                                continue;
-                            }
+                        if let Some(cm) = cm
+                            && (pix >= cm.len() || cm[pix].get() == 0)
+                        {
+                            continue;
+                        }
                         let idx = pix * 4;
                         if idx + 3 < store.len() {
                             store[idx].set(0);
                             store[idx + 1].set(0);
                             store[idx + 2].set(0);
                             store[idx + 3].set(0);
+                            touched = true;
                         }
                     }
                 });
+            }
+            if touched {
+                mark_c2d_dirty(scope, st);
             }
         }
         2 => {
@@ -506,6 +533,7 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                     rgba,
                 );
             }
+            mark_c2d_dirty(scope, st);
         }
         3 => {
             // getImageData(x, y, rw, rh)
@@ -624,6 +652,7 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             let py_hi = (h as i64).saturating_sub(dy).clamp(0, ih);
             let px_lo = dx.saturating_neg().clamp(0, iw);
             let px_hi = (w as i64).saturating_sub(dx).clamp(0, iw);
+            let mut touched = false;
             for py in py_lo..py_hi {
                 for px in px_lo..px_hi {
                     let x = dx + px;
@@ -638,8 +667,12 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                         dst[di + 1].set(src_bytes[si + 1]);
                         dst[di + 2].set(src_bytes[si + 2]);
                         dst[di + 3].set(src_bytes[si + 3]);
+                        touched = true;
                     }
                 }
+            }
+            if touched {
+                mark_c2d_dirty(scope, st);
             }
         }
         6 => {
@@ -752,6 +785,7 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             let py_hi = (h as i64).saturating_sub(y0_i64).clamp(0, dh_lim);
             let px_lo = x0_i64.saturating_neg().clamp(0, dw_lim);
             let px_hi = (w as i64).saturating_sub(x0_i64).clamp(0, dw_lim);
+            let mut touched = false;
             for py in py_lo..py_hi {
                 if (py as f64) >= cap_dh {
                     break;
@@ -765,6 +799,7 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                     if src_x >= 0 && src_x < src_w as i64 && src_y >= 0 && src_y < src_h as i64 {
                         let si = ((src_y as usize) * (src_w as usize) + (src_x as usize)) * 4;
                         if si + 3 < src_copy.len() {
+                            touched = true;
                             c2d_set_pixel(
                                 &dst,
                                 cstore.as_deref().map(|v| &**v),
@@ -783,6 +818,9 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                         }
                     }
                 }
+            }
+            if touched {
+                mark_c2d_dirty(scope, st);
             }
         }
         7 => {
@@ -961,20 +999,27 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                 .and_then(|vw| vw.buffer(scope));
             let store = ab.get_backing_store();
             let cstore = clip_ab.as_ref().map(|c| c.get_backing_store());
+            let mut touched = false;
             each_span(&polys, evenodd, w, h, |py, px0, px1| {
-                for px in px0..px1 {
-                    c2d_set_pixel(
-                        &store,
-                        cstore.as_deref().map(|v| &**v),
-                        w,
-                        h,
-                        ga,
-                        px,
-                        py,
-                        rgba,
-                    );
+                if px0 < px1 {
+                    touched = true;
+                    for px in px0..px1 {
+                        c2d_set_pixel(
+                            &store,
+                            cstore.as_deref().map(|v| &**v),
+                            w,
+                            h,
+                            ga,
+                            px,
+                            py,
+                            rgba,
+                        );
+                    }
                 }
             });
+            if touched {
+                mark_c2d_dirty(scope, st);
+            }
         }
         15 => {
             // stroke(path?)
@@ -992,10 +1037,12 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                 .and_then(|vw| vw.buffer(scope));
             let store = ab.get_backing_store();
             let cstore = clip_ab.as_ref().map(|c| c.get_backing_store());
+            let mut touched = false;
             for s in subs {
                 if s.pts.len() < 2 {
                     continue;
                 }
+                touched = true;
                 let tpts: Vec<[f64; 2]> = s.pts.iter().map(|p| tp_pt(m, p[0], p[1])).collect();
                 for i in 0..tpts.len() - 1 {
                     stamp_seg(
@@ -1023,6 +1070,9 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                         rgba,
                     );
                 }
+            }
+            if touched {
+                mark_c2d_dirty(scope, st);
             }
         }
         16 => {

@@ -898,7 +898,7 @@ pub(crate) fn build_float_zone(
         }
         collapse_adjacent_sibling_margins(taffy_tree, styles, node_map, direct);
         let taffy_style = to_taffy_style(style, pct_height_resolves(tree, styles, id));
-        if is_alignment_promote(&taffy_style) {
+        if is_alignment_promote(&taffy_style, style) {
             let vert_rl = crate::style_map::is_non_scrolling_vert_rl(style);
             stretch_block_children_in_aligned_parent(taffy_tree, node_map, styles, direct, vert_rl);
         }

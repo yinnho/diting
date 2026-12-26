@@ -127,6 +127,15 @@ pub(crate) fn is_non_scrolling_vert_rtl(style: &ComputedStyle) -> bool {
         )
 }
 
+/// True when `s` is a flex-column stand-in promoted for a non-scrolling
+/// vertical `rtl` block container (excluding genuine CSS flex containers).
+pub(crate) fn is_vert_rtl_promote(s: &Style, style: &ComputedStyle) -> bool {
+    !matches!(style.display, Some(CssDisplay::Flex))
+        && !style.display_inline_flex
+        && s.display == Display::Flex
+        && is_non_scrolling_vert_rtl(style)
+}
+
 /// Map a computed style onto a taffy style. Mirrors upstream `to_taffy_style`
 /// for the modeled subset, including the block→flex-column promotion that
 /// stands in for text alignment in a block formatting context.

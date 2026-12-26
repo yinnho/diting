@@ -396,31 +396,69 @@ pub(crate) fn prune_cleared_timer_heap_top(
     }
 }
 
-pub(crate) fn timer_wake(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TimerWakeOutcome {
+    None,
+    QueuedMacrotask,
+    ExecutedCallback,
+}
+
+/// If heap entry `e` represents a `setInterval` timer, return `(id, base_delay)`.
+fn interval_entry_info(
+    scope: &mut v8::PinScope<'_, '_>,
+    e: Local<'_, v8::Object>,
+) -> Option<(i64, f64)> {
+    let fcfg = e.get_index(scope, 3).and_then(as_arr)?;
+    if !idx_bool(scope, fcfg, 1) {
+        return None;
+    }
+    let id = idx_f64(scope, fcfg, 2)? as i64;
+    let base = idx_f64(scope, fcfg, 3).unwrap_or(0.0);
+    Some((id, base))
+}
+
+fn repush_deferred(
+    scope: &mut v8::PinScope<'_, '_>,
+    heap: Local<'_, v8::Array>,
+    deferred: &[(f64, f64, Local<'_, v8::Object>)],
+) {
+    for &(rd, rs, robj) in deferred {
+        timer_push(scope, heap, robj, rd, rs);
+    }
+}
+
+fn timer_wake(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     slot_v: Local<'_, v8::Value>,
     st: Local<'_, v8::Array>,
     d: f64,
-) {
+    realm: &crate::realm_state::WebidlRealmState,
+) -> TimerWakeOutcome {
     let Some(sc) = st_obj(scope, st, ST_SCALARS) else {
-        return;
+        return TimerWakeOutcome::None;
     };
     if d != sc_f64(scope, sc, "timerArmed") {
         let s = sc_f64(scope, sc, "wheelStale") + 1.0;
         sc_set_f64(scope, sc, "wheelStale", s);
-        return;
+        return TimerWakeOutcome::None;
     }
     let w = sc_f64(scope, sc, "wheelWakes") + 1.0;
     sc_set_f64(scope, sc, "wheelWakes", w);
     sc_set_f64(scope, sc, "timerArmed", f64::INFINITY);
     let now = now_ms(scope, global);
     let Some(heap) = st_vec(scope, st, ST_HEAP) else {
-        return;
+        return TimerWakeOutcome::None;
     };
+    let single_timer = realm.single_timer_per_turn.get() || realm.in_reactive_turn.get();
+    let in_reactive = realm.in_reactive_turn.get();
     let k_d = intern_key(scope, b"d");
+    let mut local_fired_ivs: Vec<i64> = Vec::new();
+    let mut deferred_ivs: Vec<(f64, f64, Local<v8::Object>)> = Vec::new();
+    let mut outcome = TimerWakeOutcome::None;
+
     let hlen0 = heap.length();
-    if hlen0 > 64 {
+    if !single_timer && hlen0 > 64 {
         let mut due = Vec::new();
         let mut rem = Vec::new();
         for i in 0..hlen0 {
@@ -445,18 +483,29 @@ pub(crate) fn timer_wake(
             due.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
             for idx in 0..due.len() {
                 if scope.is_execution_terminating() {
+                    repush_deferred(scope, heap, &deferred_ivs);
                     for &(rd, rs, robj) in &due[idx..] {
                         timer_push(scope, heap, robj, rd, rs);
                     }
-                    return;
+                    return outcome;
                 }
                 let e = due[idx].2;
-                let (caught, can_cont) = {
+                if let Some((iv_id, _)) = interval_entry_info(scope, e) {
+                    if local_fired_ivs.contains(&iv_id) {
+                        deferred_ivs.push(due[idx]);
+                        continue;
+                    }
+                    local_fired_ivs.push(iv_id);
+                }
+                let (caught, can_cont, ran_kind) = {
                     v8::tc_scope!(let tc, scope);
+                    let mut rk = TimerWakeOutcome::None;
                     if let Some(fv) = e.get_index(tc, 3) {
                         if let Some(f) = as_fn(fv) {
+                            rk = TimerWakeOutcome::ExecutedCallback;
                             let _ = f.call(tc, global.into(), &[]);
                         } else if let Some(fcfg) = as_arr(fv) {
+                            rk = TimerWakeOutcome::QueuedMacrotask;
                             super::timer_belt::fire_tb_timer(tc, global, fcfg);
                         }
                     }
@@ -474,13 +523,20 @@ pub(crate) fn timer_wake(
                     } else {
                         None
                     };
-                    (ex, cc)
+                    (ex, cc, rk)
                 };
+                if ran_kind == TimerWakeOutcome::ExecutedCallback
+                    || (ran_kind == TimerWakeOutcome::QueuedMacrotask
+                        && outcome == TimerWakeOutcome::None)
+                {
+                    outcome = ran_kind;
+                }
                 if !can_cont || scope.is_execution_terminating() {
+                    repush_deferred(scope, heap, &deferred_ivs);
                     for &(rd, rs, robj) in &due[(idx + 1)..] {
                         timer_push(scope, heap, robj, rd, rs);
                     }
-                    return;
+                    return outcome;
                 }
                 if let Some(err) = caught {
                     let t = sc_f64(scope, sc, "wheelThrows") + 1.0;
@@ -495,10 +551,15 @@ pub(crate) fn timer_wake(
             }
         }
     }
-    while let Some(top) = idx_obj(scope, heap, 0) {
+    loop {
         if scope.is_execution_terminating() {
-            return;
+            repush_deferred(scope, heap, &deferred_ivs);
+            return outcome;
         }
+        prune_cleared_timer_heap_top(scope, st, heap);
+        let Some(top) = idx_obj(scope, heap, 0) else {
+            break;
+        };
         let ed = top
             .get(scope, k_d)
             .and_then(|v| v.number_value(scope))
@@ -509,12 +570,42 @@ pub(crate) fn timer_wake(
         let Some(e) = timer_pop(scope, heap) else {
             break;
         };
-        let (caught, can_cont) = {
+        if let Some((iv_id, base_delay)) = interval_entry_info(scope, e) {
+            if in_reactive && realm.has_interval_fired_this_turn(iv_id) {
+                // Coalesce overdue ticks of an interval that already fired during
+                // this reactive turn so the next tick waits a full interval after
+                // the current frame paints.
+                let orig = now + base_delay.max(TIMER_FLOOR_MS);
+                let level = idx_i32(scope, e, 1).unwrap_or(1);
+                let bg = sc_idx_i32(scope, sc, SC_TIMER_BG);
+                let aligned = timer_align(bg, orig, level);
+                let dv = v8::Number::new(scope, aligned);
+                let ov = v8::Number::new(scope, orig);
+                let _ = e.set(scope, k_d, dv.into());
+                e.set_index(scope, 0, ov.into());
+                let es = idx_f64(scope, e, 2).unwrap_or(0.0);
+                deferred_ivs.push((aligned, es, e));
+                continue;
+            }
+            if local_fired_ivs.contains(&iv_id) {
+                let es = idx_f64(scope, e, 2).unwrap_or(0.0);
+                deferred_ivs.push((ed, es, e));
+                continue;
+            }
+            local_fired_ivs.push(iv_id);
+            if in_reactive {
+                realm.mark_interval_fired_this_turn(iv_id);
+            }
+        }
+        let (caught, can_cont, ran_kind) = {
             v8::tc_scope!(let tc, scope);
+            let mut rk = TimerWakeOutcome::None;
             if let Some(fv) = e.get_index(tc, 3) {
                 if let Some(f) = as_fn(fv) {
+                    rk = TimerWakeOutcome::ExecutedCallback;
                     let _ = f.call(tc, global.into(), &[]);
                 } else if let Some(fcfg) = as_arr(fv) {
+                    rk = TimerWakeOutcome::QueuedMacrotask;
                     super::timer_belt::fire_tb_timer(tc, global, fcfg);
                 }
             }
@@ -532,10 +623,16 @@ pub(crate) fn timer_wake(
             } else {
                 None
             };
-            (ex, cc)
+            (ex, cc, rk)
         };
+        if ran_kind == TimerWakeOutcome::ExecutedCallback
+            || (ran_kind == TimerWakeOutcome::QueuedMacrotask && outcome == TimerWakeOutcome::None)
+        {
+            outcome = ran_kind;
+        }
         if !can_cont || scope.is_execution_terminating() {
-            return;
+            repush_deferred(scope, heap, &deferred_ivs);
+            return outcome;
         }
         if let Some(err) = caught {
             let t = sc_f64(scope, sc, "wheelThrows") + 1.0;
@@ -547,8 +644,13 @@ pub(crate) fn timer_wake(
                 &[err],
             );
         }
+        if single_timer && ran_kind != TimerWakeOutcome::None {
+            break;
+        }
     }
+    repush_deferred(scope, heap, &deferred_ivs);
     timer_arm_next(scope, global, slot_v, st);
+    outcome
 }
 
 pub(crate) fn timer_arm_next(
@@ -734,18 +836,24 @@ pub(crate) fn pump_native_turn_in(
         return false;
     };
 
+    let single_timer = realm.single_timer_per_turn.get() || realm.in_reactive_turn.get();
     let mut did_work = false;
     let dl = realm.native_timer_deadline_ms.get();
     if dl.is_finite() && dl <= now_epoch_ms() {
         let armed = sc_f64(scope, sc, "timerArmed");
-        if armed.is_finite() {
-            timer_wake(scope, global, slot_v, st, armed);
+        let outcome = if armed.is_finite() {
+            timer_wake(scope, global, slot_v, st, armed, realm)
         } else {
             timer_arm_next(scope, global, slot_v, st);
+            TimerWakeOutcome::None
+        };
+        if outcome != TimerWakeOutcome::None {
+            did_work = true;
         }
-        did_work = true;
-        if scope.is_execution_terminating() {
-            return true;
+        if scope.is_execution_terminating()
+            || (single_timer && outcome == TimerWakeOutcome::ExecutedCallback)
+        {
+            return did_work || scope.is_execution_terminating();
         }
     }
 

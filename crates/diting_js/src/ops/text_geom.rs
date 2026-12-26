@@ -22,8 +22,7 @@ pub(crate) fn run_typed(
     from: u32,
     to: u32,
 ) -> Option<Vec<[f64; 4]>> {
-    let epoch = dom.layout_epoch();
-    ensure_paint_layout_run(gs, dom, epoch);
+    let epoch = ensure_paint_layout_run(gs, dom, dom.layout_epoch());
     let cache = gs.layout_cache.borrow();
     let (e, run) = cache.as_ref()?;
     if *e != epoch {

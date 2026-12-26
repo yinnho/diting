@@ -3,48 +3,89 @@
 //! rides under the layering audit's god-file ratchet cap; text/wrap.rs
 //! precedent). Pure geometry on user-unit path data: no DOM, no styles.
 
-pub(super) enum Tok {
-    Cmd(char),
-    Num(f32),
+/// Streaming cursor over SVG path `d` data — parses commands, numbers, and
+/// 1-bit arc flags (`'0'` | `'1'`) directly so glued forms like `"M0,0L100,0"`
+/// and compact arc flags like `"a7 7 0 0014 0"` or `"a5 5 0 0110 0"` parse
+/// strictly per the W3C SVG path grammar.
+struct PathCursor<'a> {
+    s: &'a str,
+    pos: usize,
 }
 
-/// Char-based lexer — path data routinely glues commands to numbers
-/// ("M0,0L100,0"), which whitespace/comma splitting mangles.
-pub(super) fn lex_path(d: &str) -> Vec<Tok> {
-    let chars: Vec<char> = d.chars().collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == ',' || c.is_whitespace() {
-            i += 1;
-            continue;
+impl<'a> PathCursor<'a> {
+    fn new(s: &'a str) -> Self {
+        Self { s, pos: 0 }
+    }
+
+    fn skip_ws_comma(&mut self) {
+        while let Some(c) = self.s[self.pos..].chars().next() {
+            if c == ',' || c.is_whitespace() {
+                self.pos += c.len_utf8();
+            } else {
+                break;
+            }
         }
-        if c.is_ascii_alphabetic() {
-            out.push(Tok::Cmd(c));
-            i += 1;
-            continue;
+    }
+
+    fn is_eof(&self) -> bool {
+        self.pos >= self.s.len()
+    }
+
+    fn take_cmd(&mut self) -> Option<char> {
+        self.skip_ws_comma();
+        let b = *self.s.as_bytes().get(self.pos)?;
+        if b.is_ascii_alphabetic() {
+            self.pos += 1;
+            Some(b as char)
+        } else {
+            None
         }
-        let start = i;
-        if c == '-' || c == '+' {
+    }
+
+    fn take_flag(&mut self) -> Option<bool> {
+        self.skip_ws_comma();
+        let b = *self.s.as_bytes().get(self.pos)?;
+        match b {
+            b'0' => {
+                self.pos += 1;
+                Some(false)
+            }
+            b'1' => {
+                self.pos += 1;
+                Some(true)
+            }
+            _ => None,
+        }
+    }
+
+    fn take_num(&mut self) -> Option<f32> {
+        self.skip_ws_comma();
+        let bytes = self.s.as_bytes();
+        let start = self.pos;
+        let mut i = start;
+        if i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'+') {
             i += 1;
         }
         let mut seen_dot = false;
-        while i < chars.len() {
-            match chars[i] {
-                '0'..='9' => i += 1,
-                '.' if !seen_dot => {
+        let mut seen_digit = false;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'0'..=b'9' => {
+                    seen_digit = true;
+                    i += 1;
+                }
+                b'.' if !seen_dot => {
                     seen_dot = true;
                     i += 1;
                 }
-                'e' | 'E' => {
+                b'e' | b'E' if seen_digit => {
                     let mut j = i + 1;
-                    if j < chars.len() && (chars[j] == '-' || chars[j] == '+') {
+                    if j < bytes.len() && (bytes[j] == b'-' || bytes[j] == b'+') {
                         j += 1;
                     }
-                    if j < chars.len() && chars[j].is_ascii_digit() {
+                    if j < bytes.len() && bytes[j].is_ascii_digit() {
                         i = j;
-                        while i < chars.len() && chars[i].is_ascii_digit() {
+                        while i < bytes.len() && bytes[i].is_ascii_digit() {
                             i += 1;
                         }
                     }
@@ -53,17 +94,154 @@ pub(super) fn lex_path(d: &str) -> Vec<Tok> {
                 _ => break,
             }
         }
-        let s: String = chars[start..i].iter().collect();
-        if let Ok(v) = s.parse::<f32>()
-            && v.is_finite()
-        {
-            out.push(Tok::Num(v));
+        if !seen_digit {
+            return None;
         }
-        if i == start {
-            i += 1; // unparseable junk: skip one char
+        let v = self.s[start..i].parse::<f32>().ok()?;
+        if !v.is_finite() {
+            return None;
         }
+        self.pos = i;
+        Some(v)
     }
-    out
+}
+
+/// Convert an SVG elliptical arc from `p1` to `p2` into `<= 90°` cubic Bézier
+/// segments per W3C SVG 1.1 Appendix F.6.5 / F.6.6 (endpoint-to-center
+/// parameterization + out-of-range radii correction).
+#[allow(clippy::too_many_arguments)]
+fn emit_arc(
+    p1: (f32, f32),
+    rx_in: f32,
+    ry_in: f32,
+    phi_deg: f32,
+    large_arc: bool,
+    sweep: bool,
+    p2: (f32, f32),
+    emit: &mut impl FnMut(PathCmd),
+) {
+    // F.6.2: identical endpoints omit the arc segment entirely.
+    if p1 == p2 {
+        return;
+    }
+    // F.6.6 step 1: zero radius degrades to a straight line.
+    if rx_in == 0.0 || ry_in == 0.0 {
+        emit(PathCmd::Line(p1, p2));
+        return;
+    }
+    let (x1, y1) = (p1.0 as f64, p1.1 as f64);
+    let (x2, y2) = (p2.0 as f64, p2.1 as f64);
+    // F.6.6 step 2: ensure radii are positive.
+    let mut rx = (rx_in as f64).abs();
+    let mut ry = (ry_in as f64).abs();
+    let phi = ((phi_deg as f64) % 360.0).to_radians();
+    let (sin_phi, cos_phi) = phi.sin_cos();
+
+    // F.6.5.1: compute (x1', y1').
+    let dx2 = (x1 - x2) * 0.5;
+    let dy2 = (y1 - y2) * 0.5;
+    let x1p = cos_phi * dx2 + sin_phi * dy2;
+    let y1p = -sin_phi * dx2 + cos_phi * dy2;
+
+    // F.6.6 step 3: scale radii up when they are too small to span (p1, p2).
+    let mut u = x1p / rx;
+    let mut v = y1p / ry;
+    let mut d = u * u + v * v;
+    if d > 1.0 {
+        let scale = d.sqrt();
+        rx *= scale;
+        ry *= scale;
+        u /= scale;
+        v /= scale;
+        d = 1.0;
+    }
+    if d <= 1e-30 || !d.is_finite() || !rx.is_finite() || !ry.is_finite() {
+        emit(PathCmd::Line(p1, p2));
+        return;
+    }
+
+    // F.6.5.2: compute (cx', cy') using normalized (1 - d) / d to avoid r^4 overflow.
+    let sign = if large_arc == sweep { -1.0 } else { 1.0 };
+    let coef = sign * ((1.0 - d).max(0.0) / d).sqrt();
+    let cxp = coef * rx * v;
+    let cyp = -coef * ry * u;
+
+    // F.6.5.3: compute center (cx, cy).
+    let cx = cos_phi * cxp - sin_phi * cyp + (x1 + x2) * 0.5;
+    let cy = sin_phi * cxp + cos_phi * cyp + (y1 + y2) * 0.5;
+
+    // F.6.5.4-F.6.5.6: start angle theta1 and sweep delta dtheta.
+    let ux = u - coef * v;
+    let uy = v + coef * u;
+    let vx = -u - coef * v;
+    let vy = -v + coef * u;
+    let theta1 = uy.atan2(ux);
+    let mut dtheta = (ux * vy - uy * vx).atan2(ux * vx + uy * vy);
+    if !sweep && dtheta > 0.0 {
+        dtheta -= std::f64::consts::TAU;
+    } else if sweep && dtheta < 0.0 {
+        dtheta += std::f64::consts::TAU;
+    }
+
+    // Split into <= 90° cubic Bézier segments with exact tangent/midpoint fit.
+    let segs = (dtheta.abs() / std::f64::consts::FRAC_PI_2).ceil().max(1.0) as usize;
+    let delta = dtheta / segs as f64;
+    let alpha = (4.0 / 3.0) * (delta * 0.25).tan();
+
+    let map_pt = |px: f64, py: f64| -> (f64, f64) {
+        (
+            cx + cos_phi * rx * px - sin_phi * ry * py,
+            cy + sin_phi * rx * px + cos_phi * ry * py,
+        )
+    };
+    let map_vec = |tx: f64, ty: f64| -> (f64, f64) {
+        (
+            cos_phi * rx * tx - sin_phi * ry * ty,
+            sin_phi * rx * tx + cos_phi * ry * ty,
+        )
+    };
+
+    let mut cur_pt = (x1, y1);
+    for k in 0..segs {
+        let a1 = theta1 + k as f64 * delta;
+        let a2 = a1 + delta;
+        let (s1, c1_ang) = a1.sin_cos();
+        let (s2, c2_ang) = a2.sin_cos();
+        let next_pt = if k + 1 == segs {
+            (x2, y2)
+        } else {
+            map_pt(c2_ang, s2)
+        };
+        let d1 = map_vec(-s1, c1_ang);
+        let d2 = map_vec(-s2, c2_ang);
+        let ctrl1 = (cur_pt.0 + alpha * d1.0, cur_pt.1 + alpha * d1.1);
+        let ctrl2 = (next_pt.0 - alpha * d2.0, next_pt.1 - alpha * d2.1);
+        let p0_f = (cur_pt.0 as f32, cur_pt.1 as f32);
+        let c1_f = (ctrl1.0 as f32, ctrl1.1 as f32);
+        let c2_f = (ctrl2.0 as f32, ctrl2.1 as f32);
+        let p1_f = (next_pt.0 as f32, next_pt.1 as f32);
+        if p0_f.0.is_finite()
+            && p0_f.1.is_finite()
+            && c1_f.0.is_finite()
+            && c1_f.1.is_finite()
+            && c2_f.0.is_finite()
+            && c2_f.1.is_finite()
+            && p1_f.0.is_finite()
+            && p1_f.1.is_finite()
+        {
+            emit(PathCmd::Cubic {
+                p0: p0_f,
+                c1: c1_f,
+                c2: c2_f,
+                p1: p1_f,
+                from_quad: false,
+            });
+        } else {
+            emit(PathCmd::Line(p1, p2));
+            return;
+        }
+        cur_pt = next_pt;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -86,9 +264,8 @@ pub(super) fn lex_path(d: &str) -> Vec<Tok> {
 //   lands within 0.02 of Chrome on every probe, the tighter bound.
 // ---------------------------------------------------------------------------
 
-/// One measurable path segment. Arcs in `d` degrade to endpoint lines (the
-/// paint model's own v1 posture); ovals arrive as Skia's exact conic
-/// quarters with their precomputed chord spans.
+/// One measurable path segment. Arcs in `d` convert to `<= 90°` cubic Béziers;
+/// ovals arrive as Skia's exact conic quarters with their precomputed chord spans.
 enum MeasSeg {
     Line([f32; 4]),
     Cubic([f32; 8]),
@@ -340,26 +517,20 @@ pub(super) enum PathCmd {
 }
 
 /// Walk SVG path `d` commands (relative commands resolved against current
-/// point, implicit M-tail pairs promoted to L, Q lifted to exact cubic, arcs
-/// degraded to endpoint lines).
+/// point, implicit M-tail pairs promoted to L, Q lifted to exact cubic, A/a
+/// elliptical arcs converted to `<= 90°` cubics per SVG 1.1 Appendix F.6).
 pub(super) fn walk_path(d: &str, mut emit: impl FnMut(PathCmd)) {
-    let toks = lex_path(d);
-    let take = |i: &mut usize| -> Option<f32> {
-        if let Some(Tok::Num(v)) = toks.get(*i) {
-            *i += 1;
-            Some(*v)
-        } else {
-            None
-        }
-    };
+    let mut cursor = PathCursor::new(d);
     let mut cur = (0.0f32, 0.0f32);
     let mut start = cur;
     let mut cmd = ' ';
-    let mut i = 0usize;
-    while i < toks.len() {
-        if let Tok::Cmd(c) = toks[i] {
+    loop {
+        cursor.skip_ws_comma();
+        if cursor.is_eof() {
+            break;
+        }
+        if let Some(c) = cursor.take_cmd() {
             cmd = c;
-            i += 1;
             if cmd == 'Z' || cmd == 'z' {
                 emit(PathCmd::Close(cur, start));
                 cur = start;
@@ -375,7 +546,7 @@ pub(super) fn walk_path(d: &str, mut emit: impl FnMut(PathCmd)) {
         };
         match cmd.to_ascii_uppercase() {
             'M' => {
-                let (Some(x), Some(y)) = (take(&mut i), take(&mut i)) else {
+                let (Some(x), Some(y)) = (cursor.take_num(), cursor.take_num()) else {
                     break;
                 };
                 cur = resolve(cur, x, y);
@@ -385,7 +556,7 @@ pub(super) fn walk_path(d: &str, mut emit: impl FnMut(PathCmd)) {
                 cmd = if rel { 'l' } else { 'L' };
             }
             'L' => {
-                let (Some(x), Some(y)) = (take(&mut i), take(&mut i)) else {
+                let (Some(x), Some(y)) = (cursor.take_num(), cursor.take_num()) else {
                     break;
                 };
                 let prev = cur;
@@ -393,21 +564,24 @@ pub(super) fn walk_path(d: &str, mut emit: impl FnMut(PathCmd)) {
                 emit(PathCmd::Line(prev, cur));
             }
             'H' => {
-                let Some(x) = take(&mut i) else { break };
+                let Some(x) = cursor.take_num() else { break };
                 let prev = cur;
                 cur.0 = if rel { cur.0 + x } else { x };
                 emit(PathCmd::Line(prev, cur));
             }
             'V' => {
-                let Some(y) = take(&mut i) else { break };
+                let Some(y) = cursor.take_num() else { break };
                 let prev = cur;
                 cur.1 = if rel { cur.1 + y } else { y };
                 emit(PathCmd::Line(prev, cur));
             }
             'Q' => {
-                let (Some(qx), Some(qy), Some(x), Some(y)) =
-                    (take(&mut i), take(&mut i), take(&mut i), take(&mut i))
-                else {
+                let (Some(qx), Some(qy), Some(x), Some(y)) = (
+                    cursor.take_num(),
+                    cursor.take_num(),
+                    cursor.take_num(),
+                    cursor.take_num(),
+                ) else {
                     break;
                 };
                 let q = resolve(cur, qx, qy);
@@ -432,12 +606,12 @@ pub(super) fn walk_path(d: &str, mut emit: impl FnMut(PathCmd)) {
             }
             'C' => {
                 let (Some(x1), Some(y1), Some(x2), Some(y2), Some(x3), Some(y3)) = (
-                    take(&mut i),
-                    take(&mut i),
-                    take(&mut i),
-                    take(&mut i),
-                    take(&mut i),
-                    take(&mut i),
+                    cursor.take_num(),
+                    cursor.take_num(),
+                    cursor.take_num(),
+                    cursor.take_num(),
+                    cursor.take_num(),
+                    cursor.take_num(),
                 ) else {
                     break;
                 };
@@ -454,18 +628,29 @@ pub(super) fn walk_path(d: &str, mut emit: impl FnMut(PathCmd)) {
                 cur = end;
             }
             'A' => {
-                // Arc: seven params, all dropped except the endpoint.
-                for _ in 0..5 {
-                    if take(&mut i).is_none() {
-                        break;
-                    }
-                }
-                let (Some(x), Some(y)) = (take(&mut i), take(&mut i)) else {
+                let (
+                    Some(rx),
+                    Some(ry),
+                    Some(x_rot),
+                    Some(large_arc),
+                    Some(sweep),
+                    Some(x),
+                    Some(y),
+                ) = (
+                    cursor.take_num(),
+                    cursor.take_num(),
+                    cursor.take_num(),
+                    cursor.take_flag(),
+                    cursor.take_flag(),
+                    cursor.take_num(),
+                    cursor.take_num(),
+                )
+                else {
                     break;
                 };
                 let prev = cur;
                 cur = resolve(cur, x, y);
-                emit(PathCmd::Line(prev, cur));
+                emit_arc(prev, rx, ry, x_rot, large_arc, sweep, cur, &mut emit);
             }
             _ => break,
         }
@@ -841,10 +1026,99 @@ mod tests {
         let hv = measure("path", &[("d", "M10,10 H50 V30 h10")]).total();
         // 40 (H50) + 20 (V30) + 10 (h10).
         assert!((hv - 70.0).abs() < 1e-3, "hv {hv}");
-        // Arc params consume without derailing (degrades to endpoint line:
-        // 0,0 → 60,0 = 60, then 60,0 → 60,30 = 30).
+        // Semicircle of radius 30 (π*30 ≈ 94.248) + vertical 30 = 124.248.
         let arc = measure("path", &[("d", "M 0 0 A 30 30 0 0 1 60 0 L 60 30")]).total();
-        assert!((arc - 90.0).abs() < 1e-3, "arc {arc}");
+        let want_arc = std::f32::consts::PI * 30.0 + 30.0;
+        assert!(
+            (arc - want_arc).abs() < 0.05,
+            "arc got {arc}, want ~{want_arc}"
+        );
+    }
+
+    #[test]
+    fn arc_lucide_mic_compact_flags_rotated_and_degenerate() {
+        // 1. Lucide mic icon: lower semicircle (5,11) -> (19,11) through (12,18)
+        //    plus stem (12,18) -> (12,21). Total length ≈ π*7 + 3 ≈ 24.991.
+        let mic = measure("path", &[("d", "M5 11a7 7 0 0 0 14 0M12 18v3")]);
+        let want_len = std::f32::consts::PI * 7.0 + 3.0;
+        assert!(
+            (mic.total() - want_len).abs() < 0.05,
+            "mic total length got {}, want ~{want_len}",
+            mic.total()
+        );
+        let (mx, my) = mic.point_at(std::f32::consts::PI * 3.5);
+        assert!(
+            (mx - 12.0).abs() < 0.05 && (my - 18.0).abs() < 0.05,
+            "mic arc midpoint must pass through (12, 18), got ({mx}, {my})"
+        );
+
+        // Compact 1-bit flag syntax (no spaces between flags and dx) must parse identically.
+        let mic_compact = measure("path", &[("d", "M5 11a7 7 0 0014 0M12 18v3")]);
+        assert!(
+            (mic_compact.total() - mic.total()).abs() < 1e-4,
+            "compact mic total {} != spaced {}",
+            mic_compact.total(),
+            mic.total()
+        );
+
+        // 2. Compact flags: `M0 0a5 5 0 0110 0` (large=0, sweep=1, dx=10, dy=0).
+        //    In SVG y-down coords, sweep=1 bows upward through (5, -5).
+        let semi = measure("path", &[("d", "M0 0a5 5 0 0110 0")]);
+        let want_semi = std::f32::consts::PI * 5.0;
+        assert!(
+            (semi.total() - want_semi).abs() < 0.05,
+            "compact semi length got {}, want ~{want_semi}",
+            semi.total()
+        );
+        let (sx, sy) = semi.point_at(semi.total() * 0.5);
+        assert!(
+            (sx - 5.0).abs() < 0.05 && (sy - (-5.0)).abs() < 0.05,
+            "compact semi midpoint got ({sx}, {sy}), want (5, -5)"
+        );
+
+        // Repeated compact arc tuples with negative dx glued directly to flags.
+        let two_arcs = measure("path", &[("d", "M0 0a5 5 0 0110 0 5 5 0 01-10 0")]);
+        assert!(
+            (two_arcs.total() - std::f32::consts::TAU * 5.0).abs() < 0.05,
+            "full circle from 2 compact arcs got {}",
+            two_arcs.total()
+        );
+
+        // 3. Rotated elliptical arc: 45°-rotated ellipse (rx=20, ry=10) with large-arc=1.
+        let rot = measure("path", &[("d", "M10 10 A20 10 45 1 0 30 20")]);
+        let chord = 20.0f32.hypot(10.0);
+        assert!(
+            rot.total() > chord * 2.0,
+            "large rotated elliptical arc length {} must exceed 2x chord {}",
+            rot.total(),
+            chord * 2.0
+        );
+        let (rx0, ry0) = rot.point_at(0.0);
+        let (rx1, ry1) = rot.point_at(rot.total());
+        assert!(
+            (rx0 - 10.0).abs() < 1e-2
+                && (ry0 - 10.0).abs() < 1e-2
+                && (rx1 - 30.0).abs() < 1e-2
+                && (ry1 - 20.0).abs() < 1e-2,
+            "rotated arc endpoints ({rx0},{ry0}) -> ({rx1},{ry1})"
+        );
+
+        // 4. Degenerate cases per SVG 1.1 F.6.2 & F.6.6:
+        //    - identical endpoints -> skipped (0 length)
+        assert_eq!(
+            measure("path", &[("d", "M10 10 A5 5 0 0 1 10 10")]).total(),
+            0.0
+        );
+        //    - zero radius -> straight line
+        assert!((measure("path", &[("d", "M0 0 A0 5 0 0 1 10 0")]).total() - 10.0).abs() < 1e-3);
+        //    - negative radii -> abs()
+        assert!(
+            (measure("path", &[("d", "M0 0 A-5 -5 0 0 1 10 0")]).total() - want_semi).abs() < 0.05
+        );
+        //    - undersized radii -> scaled up by sqrt(lambda) to semicircle r=5
+        assert!(
+            (measure("path", &[("d", "M0 0 A1 1 0 0 1 10 0")]).total() - want_semi).abs() < 0.05
+        );
     }
 
     #[test]

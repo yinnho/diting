@@ -203,16 +203,17 @@ pub(crate) fn sticky_scrollport(
 pub(crate) fn sticky_shifts(gs: &JsState, dom: &DomTree) -> std::rc::Rc<HashMap<NodeId, [f32; 2]>> {
     use diting_css::{Length, PositionMode};
 
-    let epoch = dom.layout_epoch();
+    let mut epoch = dom.layout_epoch();
     let (sx, sy) = gs.scroll_offset;
     let (vw, vh) = gs.viewport;
-    let key = (epoch, gs.layout_rev.get(), sx, sy, vw, vh, dom.scroll_gen());
+    let mut key = (epoch, gs.layout_rev.get(), sx, sy, vw, vh, dom.scroll_gen());
     if let Some((k, v)) = gs.sticky_shift_cache.borrow().as_ref()
         && *k == key
     {
         return std::rc::Rc::clone(v);
     }
-    ensure_layout_run(gs, dom, epoch);
+    epoch = ensure_layout_run(gs, dom, epoch);
+    key.0 = epoch;
     let guard = gs.layout_cache.borrow();
     let empty = std::rc::Rc::new(HashMap::new());
     let Some((_, (rects, _, styles, _, _, _, _))) = guard.as_ref().filter(|(e, _)| *e == epoch)
@@ -758,8 +759,7 @@ pub(super) fn hit_test_point_mode_impl(
     if x < 0.0 || y < 0.0 || x >= vw || y >= vh {
         return Some(Vec::new());
     }
-    let epoch = dom.layout_epoch();
-    ensure_layout_run(gs, dom, epoch);
+    let mut epoch = ensure_layout_run(gs, dom, dom.layout_epoch());
     let (sx, sy) = gs.scroll_offset;
     let shifts = sticky_shifts(gs, dom);
     if !gs.layout_paint_ready.get() {
@@ -800,7 +800,7 @@ pub(super) fn hit_test_point_mode_impl(
                 })
             });
         if hits_any_svg {
-            super::layout_run::ensure_paint_layout_run(gs, dom, epoch);
+            epoch = super::layout_run::ensure_paint_layout_run(gs, dom, epoch);
         }
     }
     let doc_el = dom.children(dom.document()).into_iter().find(|id| {
@@ -1258,7 +1258,7 @@ pub(super) fn hit_test_point_mode_impl(
             if !text_owners.is_empty() {
                 drop(guard);
                 if !gs.layout_paint_ready.get() {
-                    super::layout_run::ensure_paint_layout_run(gs, dom, epoch);
+                    epoch = super::layout_run::ensure_paint_layout_run(gs, dom, epoch);
                 }
                 let guard2 = gs.layout_cache.borrow();
                 if let Some((_, (_, _, styles2, items2, _, _, _))) =

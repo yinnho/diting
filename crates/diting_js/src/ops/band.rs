@@ -428,8 +428,8 @@ fn band_frame_inner(
     }
     .min(MAX_BAND);
 
-    let epoch = dom.layout_epoch();
-    ensure_paint_layout_run(gs, dom, epoch);
+    let epoch = ensure_paint_layout_run(gs, dom, dom.layout_epoch());
+    let sticky_map = sticky_shifts(gs, dom);
     let guard = gs.layout_cache.borrow();
     let (_, (rects, _, styles, items, _, sticky_spans, scroller_spans)) =
         guard.as_ref().filter(|(e, _)| *e == epoch)?;
@@ -452,7 +452,6 @@ fn band_frame_inner(
         (scroll_x, scroll_y),
         !cut,
     );
-    let sticky_map = sticky_shifts(gs, dom);
 
     let missing = collect_missing_band_images(gs, dom, vw);
     let scale = if collect_text || !scale.is_finite() || scale <= 0.0 {
@@ -739,8 +738,14 @@ pub fn capture_live_rgba(
     }
     .min(MAX_DIM);
 
-    let epoch = dom.layout_epoch();
-    ensure_paint_layout_run(gs, dom, epoch);
+    let epoch = ensure_paint_layout_run(gs, dom, dom.layout_epoch());
+    let pre_sticky_map =
+        if opts.clip.is_none() && !opts.full_page && (opts.selector.is_none() || opts.selector_all)
+        {
+            Some(sticky_shifts(gs, dom))
+        } else {
+            None
+        };
     let guard = gs.layout_cache.borrow();
     let (_, (rects, _, styles, items, _, sticky_spans, scroller_spans)) = guard
         .as_ref()
@@ -881,7 +886,7 @@ pub fn capture_live_rgba(
     let canvas_bg = compute_canvas_bg(dom, root, styles);
 
     let sticky_map = if use_sticky {
-        sticky_shifts(gs, dom)
+        pre_sticky_map.unwrap_or_else(|| std::rc::Rc::new(std::collections::HashMap::new()))
     } else {
         std::rc::Rc::new(std::collections::HashMap::new())
     };

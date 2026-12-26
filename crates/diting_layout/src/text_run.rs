@@ -880,9 +880,15 @@ pub(crate) fn tokenize_ws(text: &str, ws: diting_css::WhiteSpace) -> Vec<String>
 /// max is unknowable at build time), collapse-through of empty
 /// self-collapsing blocks, and first/last-child collapse with the parent.
 /// Whether this taffy style is the flex-column alignment stand-in for a
-/// block's `text-align: center/right` (see `to_taffy_style`). Tables share
-/// Column but stretch; rows are Row — both stay outside this predicate.
-pub(crate) fn is_alignment_promote(s: &Style) -> bool {
+/// block's `text-align: center/right` or `vertical-rl` writing mode (see
+/// `to_taffy_style`). Genuine CSS flex containers (`display: flex | inline-flex`)
+/// are excluded so their own `flex-direction: column; align-items: center/flex-end`
+/// is never overridden by block text-align stretching or float-env demotion.
+/// Tables share Column but stretch; rows are Row — both stay outside this predicate.
+pub(crate) fn is_alignment_promote(s: &Style, css: &ComputedStyle) -> bool {
+    if matches!(css.display, Some(CssDisplay::Flex)) || css.display_inline_flex {
+        return false;
+    }
     s.display == Display::Flex
         && s.flex_direction == FlexDirection::Column
         && matches!(s.align_items, AlignItems::CENTER | AlignItems::FLEX_END)

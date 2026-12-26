@@ -1237,15 +1237,14 @@ fn build_element_inner(
     // taffy hands the BlockContext only down a block chain, so the promote
     // would cut its lines out of the band — its alignment rides the run
     // wrapper's justify instead.
-    let vert_rtl_promoted =
-        taffy_style.display == Display::Flex && crate::style_map::is_non_scrolling_vert_rtl(&style);
-    if (wrap_v2 || in_float_env) && (is_alignment_promote(&taffy_style) || vert_rtl_promoted) {
+    let promoted = is_alignment_promote(&taffy_style, &style);
+    let vert_rtl_promoted = crate::style_map::is_vert_rtl_promote(&taffy_style, &style);
+    if (wrap_v2 || in_float_env) && (promoted || vert_rtl_promoted) {
         taffy_style.display = Display::Block;
         taffy_style.flex_direction = FlexDirection::default();
         taffy_style.align_items = AlignItems::default();
         taffy_style.justify_content = JustifyContent::default();
-    }
-    if is_alignment_promote(&taffy_style) {
+    } else if promoted {
         let vert_rl = crate::style_map::is_non_scrolling_vert_rl(&style);
         stretch_block_children_in_aligned_parent(taffy_tree, node_map, styles, &direct, vert_rl);
     }

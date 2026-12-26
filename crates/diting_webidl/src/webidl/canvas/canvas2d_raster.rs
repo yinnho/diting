@@ -8,6 +8,7 @@ use super::canvas_api::PRIV_C2D_ATTR;
 use super::canvas_font::PRIV_C2D_FONT;
 use crate::webidl::core::v8_util::{
     as_obj, idx_arr, idx_f64, idx_obj, priv_get_obj, priv_set, prop_arr, prop_bool, prop_fn,
+    prop_i32, set_prop_i32,
 };
 use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
 
@@ -57,6 +58,8 @@ pub(crate) fn init_c2d_state(
     set_prop(scope, st, "clip", null_v);
     let stack = v8::Array::new(scope, 0);
     set_prop(scope, st, "stack", stack.into());
+    set_prop_i32(scope, st, "dirtyGen", 1);
+    set_prop_i32(scope, st, "flushedGen", 0);
 
     priv_set(scope, ctx, PRIV_C2D_ST, st.into());
     if let Some(attr_st) = priv_get_obj(scope, ctx, PRIV_C2D_ATTR) {
@@ -175,6 +178,191 @@ pub(crate) fn c2d_set_pixel(
     let a_out =
         js_round(f64::from(rgba[3]) * alpha + f64::from(buf[idx + 3].get()) * inv).min(255.0) as u8;
     buf[idx + 3].set(a_out);
+}
+
+#[inline]
+pub(crate) fn mark_c2d_dirty(scope: &mut v8::PinScope<'_, '_>, st: Local<'_, v8::Object>) {
+    let cur = prop_i32(scope, st, "dirtyGen").unwrap_or(0);
+    let next = cur.wrapping_add(1);
+    set_prop_i32(scope, st, "dirtyGen", if next <= 0 { 1 } else { next });
+}
+
+#[inline]
+fn fill_opaque_slice(slice: &[Cell<u8>], rgba: [u8; 4]) {
+    let [r, g, b, a] = rgba;
+    if r == g && g == b && b == a {
+        for cell in slice {
+            cell.set(r);
+        }
+    } else {
+        for px in slice.as_chunks::<4>().0 {
+            px[0].set(r);
+            px[1].set(g);
+            px[2].set(b);
+            px[3].set(a);
+        }
+    }
+}
+
+/// Fast bulk axis-aligned unclipped rectangle fill directly on the V8 backing
+/// store (`&[Cell<u8>]`). Caller guarantees `0 <= x0 < x1 <= w` and `0 <= y0 < y1 <= h`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn c2d_fill_rect_unclipped(
+    buf: &[Cell<u8>],
+    w: i32,
+    h: i32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    global_alpha: f64,
+    rgba: [u8; 4],
+) -> bool {
+    if w <= 0 || h <= 0 || x0 >= x1 || y0 >= y1 || rgba[3] == 0 || global_alpha <= 0.0 {
+        return false;
+    }
+    let stride = (w as usize).saturating_mul(4);
+    let row_start_off = (x0 as usize).saturating_mul(4);
+    let row_end_off = (x1 as usize).saturating_mul(4);
+    let full_width = x0 == 0 && x1 == w;
+
+    if global_alpha >= 1.0 && rgba[3] == 255 {
+        if full_width {
+            let start = (y0 as usize).saturating_mul(stride);
+            let end = ((y1 as usize).saturating_mul(stride)).min(buf.len());
+            if start >= end {
+                return false;
+            }
+            fill_opaque_slice(&buf[start..end], rgba);
+            return true;
+        }
+        let mut wrote = false;
+        for py in (y0 as usize)..(y1 as usize) {
+            let row_off = py.saturating_mul(stride);
+            let start = row_off.saturating_add(row_start_off);
+            let end = row_off.saturating_add(row_end_off).min(buf.len());
+            if start >= end {
+                break;
+            }
+            fill_opaque_slice(&buf[start..end], rgba);
+            wrote = true;
+        }
+        return wrote;
+    }
+
+    let alpha = (f64::from(rgba[3]) / 255.0) * global_alpha;
+    let inv = 1.0 - alpha;
+    let sr = f64::from(rgba[0]) * alpha;
+    let sg = f64::from(rgba[1]) * alpha;
+    let sb = f64::from(rgba[2]) * alpha;
+    let sa = f64::from(rgba[3]) * alpha;
+    let npix = ((x1 - x0) as usize).saturating_mul((y1 - y0) as usize);
+
+    if npix >= 64 {
+        let mut lut_r = [0u8; 256];
+        let mut lut_g = [0u8; 256];
+        let mut lut_b = [0u8; 256];
+        let mut lut_a = [0u8; 256];
+        for d in 0..256usize {
+            let df = (d as f64) * inv;
+            lut_r[d] = js_round(sr + df) as u8;
+            lut_g[d] = js_round(sg + df) as u8;
+            lut_b[d] = js_round(sb + df) as u8;
+            lut_a[d] = js_round(sa + df).min(255.0) as u8;
+        }
+        if full_width {
+            let start = (y0 as usize).saturating_mul(stride);
+            let end = ((y1 as usize).saturating_mul(stride)).min(buf.len());
+            if start >= end {
+                return false;
+            }
+            for px in buf[start..end].as_chunks::<4>().0 {
+                px[0].set(lut_r[px[0].get() as usize]);
+                px[1].set(lut_g[px[1].get() as usize]);
+                px[2].set(lut_b[px[2].get() as usize]);
+                px[3].set(lut_a[px[3].get() as usize]);
+            }
+            return true;
+        }
+        let mut wrote = false;
+        for py in (y0 as usize)..(y1 as usize) {
+            let row_off = py.saturating_mul(stride);
+            let start = row_off.saturating_add(row_start_off);
+            let end = row_off.saturating_add(row_end_off).min(buf.len());
+            if start >= end {
+                break;
+            }
+            for px in buf[start..end].as_chunks::<4>().0 {
+                px[0].set(lut_r[px[0].get() as usize]);
+                px[1].set(lut_g[px[1].get() as usize]);
+                px[2].set(lut_b[px[2].get() as usize]);
+                px[3].set(lut_a[px[3].get() as usize]);
+            }
+            wrote = true;
+        }
+        return wrote;
+    }
+
+    let mut wrote = false;
+    for py in (y0 as usize)..(y1 as usize) {
+        let row_off = py.saturating_mul(stride);
+        let start = row_off.saturating_add(row_start_off);
+        let end = row_off.saturating_add(row_end_off).min(buf.len());
+        if start >= end {
+            break;
+        }
+        for px in buf[start..end].as_chunks::<4>().0 {
+            px[0].set(js_round(sr + f64::from(px[0].get()) * inv) as u8);
+            px[1].set(js_round(sg + f64::from(px[1].get()) * inv) as u8);
+            px[2].set(js_round(sb + f64::from(px[2].get()) * inv) as u8);
+            px[3].set(js_round(sa + f64::from(px[3].get()) * inv).min(255.0) as u8);
+        }
+        wrote = true;
+    }
+    wrote
+}
+
+/// Fast bulk axis-aligned unclipped zero-fill for `clearRect`.
+pub(crate) fn c2d_clear_rect_unclipped(
+    buf: &[Cell<u8>],
+    w: i32,
+    h: i32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+) -> bool {
+    if w <= 0 || h <= 0 || x0 >= x1 || y0 >= y1 {
+        return false;
+    }
+    let stride = (w as usize).saturating_mul(4);
+    if x0 == 0 && x1 == w {
+        let start = (y0 as usize).saturating_mul(stride);
+        let end = ((y1 as usize).saturating_mul(stride)).min(buf.len());
+        if start >= end {
+            return false;
+        }
+        for cell in &buf[start..end] {
+            cell.set(0);
+        }
+        return true;
+    }
+    let row_start_off = (x0 as usize).saturating_mul(4);
+    let row_end_off = (x1 as usize).saturating_mul(4);
+    let mut wrote = false;
+    for py in (y0 as usize)..(y1 as usize) {
+        let row_off = py.saturating_mul(stride);
+        let start = row_off.saturating_add(row_start_off);
+        let end = row_off.saturating_add(row_end_off).min(buf.len());
+        if start >= end {
+            break;
+        }
+        for cell in &buf[start..end] {
+            cell.set(0);
+        }
+        wrote = true;
+    }
+    wrote
 }
 
 pub(crate) fn each_span(
@@ -381,4 +569,130 @@ pub(crate) fn extract_subs(
         out.push(SubPath { pts, closed });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_buf(w: i32, h: i32, fill: [u8; 4]) -> Vec<Cell<u8>> {
+        let mut out = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..(w * h) {
+            for b in fill {
+                out.push(Cell::new(b));
+            }
+        }
+        out
+    }
+
+    fn snap(buf: &[Cell<u8>]) -> Vec<u8> {
+        buf.iter().map(Cell::get).collect()
+    }
+
+    #[test]
+    fn bulk_fill_and_clear_rect_match_pixel_reference() {
+        let (w, h) = (24, 16);
+        let init = [10u8, 40, 90, 200];
+
+        // 1. Opaque full-width fill (non-uniform & uniform white)
+        for rgba in [[12, 34, 56, 255], [255, 255, 255, 255]] {
+            let fast = mk_buf(w, h, init);
+            let ref_buf = mk_buf(w, h, init);
+            assert!(c2d_fill_rect_unclipped(&fast, w, h, 0, 2, w, 12, 1.0, rgba));
+            for py in 2..12 {
+                for px in 0..w {
+                    c2d_set_pixel(&ref_buf, None, w, h, 1.0, px, py, rgba);
+                }
+            }
+            assert_eq!(snap(&fast), snap(&ref_buf));
+        }
+
+        // 2. Opaque sub-rect fill
+        let fast = mk_buf(w, h, init);
+        let ref_buf = mk_buf(w, h, init);
+        let rgba = [200, 100, 50, 255];
+        assert!(c2d_fill_rect_unclipped(
+            &fast, w, h, 3, 4, 19, 13, 1.0, rgba
+        ));
+        for py in 4..13 {
+            for px in 3..19 {
+                c2d_set_pixel(&ref_buf, None, w, h, 1.0, px, py, rgba);
+            }
+        }
+        assert_eq!(snap(&fast), snap(&ref_buf));
+
+        // 3. Partial alpha (< 64 px direct path and >= 64 px LUT path) bit-exact vs c2d_set_pixel
+        for (x0, y0, x1, y1, ga, rgba) in [
+            (1, 1, 6, 5, 0.5, [240, 80, 30, 255]),     // 20 px (direct)
+            (2, 2, 20, 14, 0.75, [15, 220, 130, 180]), // 216 px (LUT)
+            (0, 0, w, h, 0.35, [250, 10, 200, 128]),   // full-width LUT
+        ] {
+            let mut fast = mk_buf(w, h, init);
+            let ref_buf = mk_buf(w, h, init);
+            // Vary initial pixel bytes across the buffer to exercise all LUT buckets
+            for (i, c) in fast.iter_mut().enumerate() {
+                let v = ((i * 37) % 256) as u8;
+                c.set(v);
+                ref_buf[i].set(v);
+            }
+            assert!(c2d_fill_rect_unclipped(
+                &fast, w, h, x0, y0, x1, y1, ga, rgba
+            ));
+            for py in y0..y1 {
+                for px in x0..x1 {
+                    c2d_set_pixel(&ref_buf, None, w, h, ga, px, py, rgba);
+                }
+            }
+            assert_eq!(snap(&fast), snap(&ref_buf));
+        }
+
+        // 4. Zero-alpha / zero-globalAlpha early no-op
+        let fast = mk_buf(w, h, init);
+        assert!(!c2d_fill_rect_unclipped(
+            &fast,
+            w,
+            h,
+            0,
+            0,
+            w,
+            h,
+            1.0,
+            [100, 100, 100, 0]
+        ));
+        assert!(!c2d_fill_rect_unclipped(
+            &fast,
+            w,
+            h,
+            0,
+            0,
+            w,
+            h,
+            0.0,
+            [100, 100, 100, 255]
+        ));
+        assert_eq!(snap(&fast), snap(&mk_buf(w, h, init)));
+
+        // 5. clearRect (sub-rect & full-width) zeroes only target pixels
+        let buf = mk_buf(w, h, [77, 88, 99, 255]);
+        assert!(c2d_clear_rect_unclipped(&buf, w, h, 5, 3, 15, 10));
+        for py in 0..h {
+            for px in 0..w {
+                let idx = ((py * w + px) * 4) as usize;
+                let got = [
+                    buf[idx].get(),
+                    buf[idx + 1].get(),
+                    buf[idx + 2].get(),
+                    buf[idx + 3].get(),
+                ];
+                let expected = if (5..15).contains(&px) && (3..10).contains(&py) {
+                    [0, 0, 0, 0]
+                } else {
+                    [77, 88, 99, 255]
+                };
+                assert_eq!(got, expected, "pixel ({px},{py})");
+            }
+        }
+        assert!(c2d_clear_rect_unclipped(&buf, w, h, 0, 0, w, h));
+        assert!(buf.iter().all(|c| c.get() == 0));
+    }
 }

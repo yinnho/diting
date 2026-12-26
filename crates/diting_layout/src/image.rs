@@ -34,10 +34,13 @@ use diting_imgcodec::{MAX_JPEG_SIDE, dims_within_budget};
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 #[cfg(test)]
 use base64::Engine as _;
+
+static NEXT_IMAGE_CONTENT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// One decoded raster image: RGBA8, row-major, `width × height`.
 #[derive(Debug, Clone)]
@@ -46,14 +49,19 @@ pub struct DecodedImage {
     pub height: u32,
     /// Straight-alpha RGBA8, `width * height * 4` bytes.
     pub rgba: Arc<Vec<u8>>,
+    /// Monotonic ABA-safe content identity (`>= 1` for decoded pixel buffers,
+    /// `0` for `dimensions_only` placeholders). Preserved across `Clone`.
+    content_id: u64,
 }
 
 impl DecodedImage {
     pub fn new(width: u32, height: u32, rgba: Vec<u8>) -> Self {
+        let content_id = NEXT_IMAGE_CONTENT_ID.fetch_add(1, Ordering::Relaxed);
         Self {
             width,
             height,
             rgba: Arc::new(rgba),
+            content_id,
         }
     }
 
@@ -65,7 +73,15 @@ impl DecodedImage {
             width,
             height,
             rgba: Arc::clone(EMPTY_RGBA.get_or_init(|| Arc::new(Vec::new()))),
+            content_id: 0,
         }
+    }
+
+    /// ABA-safe monotonic content identity (`>= 1` for decoded images, `0` for
+    /// `dimensions_only` placeholders). Preserved when cloning the same image.
+    #[inline]
+    pub fn content_id(&self) -> u64 {
+        self.content_id
     }
 
     /// True when this image holds decoded RGBA8 pixel data (false for
@@ -1818,5 +1834,19 @@ mod tests {
                 "decode_svg_bytes must not wipe host @property thread-local registry"
             );
         });
+    }
+
+    #[test]
+    fn decoded_image_content_id_is_monotonic_and_preserved_on_clone() {
+        let dims = DecodedImage::dimensions_only(16, 16);
+        assert_eq!(dims.content_id(), 0);
+        assert!(!dims.has_pixels());
+
+        let img1 = DecodedImage::new(1, 1, vec![255, 0, 0, 255]);
+        let img1_clone = img1.clone();
+        let img2 = DecodedImage::new(1, 1, vec![255, 0, 0, 255]);
+        assert!(img1.content_id() >= 1);
+        assert_eq!(img1.content_id(), img1_clone.content_id());
+        assert!(img2.content_id() > img1.content_id());
     }
 }

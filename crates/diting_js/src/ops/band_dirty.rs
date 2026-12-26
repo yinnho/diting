@@ -6,11 +6,11 @@
 //! changed sub-rect (plus any 3σ `backdrop-filter` sample halo) on partial
 //! mutations, and painting only newly exposed edge strips on root scroll deltas.
 
-use std::fmt::Write as _;
-
 use diting_css::WhiteSpace;
 use diting_layout::text::Token;
 use diting_layout::{FormWidget, PaintItem, Rect, TextGradient};
+
+mod multi_rect;
 
 use super::JsState;
 use super::band::{
@@ -82,6 +82,9 @@ pub enum BandDirtyKind {
         h: u32,
         rgba: Vec<u8>,
     },
+    /// Multiple pairwise-disjoint tight dirty sub-rects rasterized independently
+    /// when distant regions change in the same frame (e.g. top HUD + bottom sprite).
+    SubRects { rects: Vec<DirtyStrip> },
     /// Root scroll delta: shift surviving pixels by `(shift_x, shift_y)`
     /// (`shift_x = prev_dx - new_dx`, `shift_y = prev_dy - new_dy`), then blit `strips`.
     ScrollShift {
@@ -238,14 +241,6 @@ impl Hasher64 {
     }
     fn finish(self) -> u64 {
         mix64(self.0)
-    }
-}
-
-struct HashFmt<'a>(&'a mut Hasher64);
-impl std::fmt::Write for HashFmt<'_> {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        self.0.bytes(s.as_bytes());
-        Ok(())
     }
 }
 
@@ -590,7 +585,7 @@ impl AnalyzeCtx {
                 h.rect(paint_rect);
                 h.f32(*alpha);
                 h.u64((u64::from(image.width) << 32) | u64::from(image.height));
-                h.bytes(&image.rgba);
+                h.u64(image.content_id());
                 let b = self.box_bounds(rect, true, cur_xf, cur_clip);
                 self.record_half(cur_xf, b, paint_rect.x, paint_rect.y);
                 b
@@ -655,8 +650,7 @@ impl AnalyzeCtx {
                 if let Some((vx, vy, vw, vh)) = render.view_box {
                     h.f32s(&[vx, vy, vw, vh]);
                 }
-                h.u64(render.ops.len() as u64);
-                let _ = write!(HashFmt(&mut h), "{:?}", render.ops);
+                multi_rect::hash_svg_ops(&mut h, &render.ops);
                 self.box_bounds(rect, true, cur_xf, cur_clip)
             }
             PaintItem::Clip { rect } => {
@@ -877,32 +871,6 @@ fn entry_eq(a: &(u64, Option<[f32; 4]>), b: &(u64, Option<[f32; 4]>)) -> bool {
 
 fn rects_intersect_u32(a: [u32; 4], b: [u32; 4]) -> bool {
     a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
-}
-
-fn union_viewport_bounds(
-    acc: &mut Option<[f32; 4]>,
-    page_b: Option<[f32; 4]>,
-    dx: f32,
-    dy: f32,
-    fw: f32,
-    fh: f32,
-) {
-    let Some(pb) = page_b else {
-        return;
-    };
-    let s = shift_rect(pb, dx, dy);
-    let (vx0, vy0, vx1, vy1) = (
-        s[0].clamp(0.0, fw),
-        s[1].clamp(0.0, fh),
-        s[2].clamp(0.0, fw),
-        s[3].clamp(0.0, fh),
-    );
-    if vx1 > vx0 && vy1 > vy0 {
-        *acc = Some(match *acc {
-            None => [vx0, vy0, vx1, vy1],
-            Some(a) => [a[0].min(vx0), a[1].min(vy0), a[2].max(vx1), a[3].max(vy1)],
-        });
-    }
 }
 
 fn rasterize_region(items: &[PaintItem], rect: [u32; 4], stamp: &FrameStamp) -> Vec<u8> {
@@ -1250,6 +1218,29 @@ fn compute_raster_rect(
     r
 }
 
+fn rasterize_dirty_rect(
+    items: &[PaintItem],
+    dirty: [u32; 4],
+    bf_rects: &[([u32; 4], [u32; 4])],
+    analysis: &ItemAnalysis,
+    stamp: &FrameStamp,
+) -> Vec<u8> {
+    let dirty_w = (dirty[2] - dirty[0]) as usize;
+    let dirty_h = (dirty[3] - dirty[1]) as usize;
+    let raster = compute_raster_rect(dirty, bf_rects, analysis, stamp);
+    let raw = rasterize_region(items, raster, stamp);
+    if raster == dirty {
+        raw
+    } else {
+        let (rw, ox, oy) = (
+            (raster[2] - raster[0]) as usize,
+            (dirty[0] - raster[0]) as usize,
+            (dirty[1] - raster[1]) as usize,
+        );
+        crop_rgba(&raw, rw, ox, oy, dirty_w, dirty_h)
+    }
+}
+
 fn diff_and_rasterize(
     items: &[PaintItem],
     analysis: &ItemAnalysis,
@@ -1292,69 +1283,80 @@ fn diff_and_rasterize(
         suffix += 1;
     }
 
-    let (fw_f, fh_f) = (full_w as f32, full_h as f32);
-    let mut dirty_f: Option<[f32; 4]> = None;
-    for entry in prev[prefix..prev.len() - suffix]
-        .iter()
-        .chain(&new[prefix..new.len() - suffix])
-    {
-        union_viewport_bounds(&mut dirty_f, entry.1, stamp.dx, stamp.dy, fw_f, fh_f);
-    }
-    let Some(db) = dirty_f else {
+    let mut raw_rects = multi_rect::collect_changed_viewport_rects(
+        prev,
+        new,
+        prefix,
+        suffix,
+        stamp.dx,
+        stamp.dy,
+        stamp.viewport,
+        AA_MARGIN,
+    );
+    if raw_rects.is_empty() {
         return BandDirtyKind::Unchanged;
-    };
+    }
 
-    let mut dirty = [
-        (db[0].floor().max(0.0) as u32)
-            .saturating_sub(AA_MARGIN)
-            .min(full_w),
-        (db[1].floor().max(0.0) as u32)
-            .saturating_sub(AA_MARGIN)
-            .min(full_h),
-        (db[2].ceil().max(0.0) as u32)
-            .saturating_add(AA_MARGIN)
-            .min(full_w),
-        (db[3].ceil().max(0.0) as u32)
-            .saturating_add(AA_MARGIN)
-            .min(full_h),
-    ];
     let bf_rects = collect_backdrop_rects(
         &analysis.backdrop_filters,
         stamp.dx,
         stamp.dy,
         stamp.viewport,
     );
-    propagate_backdrop_rect(&mut dirty, &bf_rects, false);
-    if dirty[2] <= dirty[0] || dirty[3] <= dirty[1] {
+    if !bf_rects.is_empty() {
+        for r in &mut raw_rects {
+            propagate_backdrop_rect(r, &bf_rects, false);
+        }
+    }
+    let mut dirty_rects = multi_rect::coalesce_dirty_rects(raw_rects, multi_rect::MAX_DIRTY_RECTS);
+    if !bf_rects.is_empty() && dirty_rects.len() > 1 {
+        let mut expanded = false;
+        for r in &mut dirty_rects {
+            let before = *r;
+            propagate_backdrop_rect(r, &bf_rects, false);
+            if *r != before {
+                expanded = true;
+            }
+        }
+        if expanded {
+            dirty_rects =
+                multi_rect::coalesce_dirty_rects(dirty_rects, multi_rect::MAX_DIRTY_RECTS);
+        }
+    }
+    if dirty_rects.is_empty() {
         return BandDirtyKind::Unchanged;
     }
 
-    let (dirty_w, dirty_h) = (dirty[2] - dirty[0], dirty[3] - dirty[1]);
-    if u64::from(dirty_w) * u64::from(dirty_h) * 10 >= u64::from(full_w) * u64::from(full_h) * 7 {
+    let total_dirty_area: u64 = dirty_rects.iter().copied().map(multi_rect::rect_area).sum();
+    if total_dirty_area * 10 >= u64::from(full_w) * u64::from(full_h) * 7 {
         return BandDirtyKind::Full {
             rgba: rasterize_region(items, full_rect, stamp),
         };
     }
 
-    let raster = compute_raster_rect(dirty, &bf_rects, analysis, stamp);
-    let raw = rasterize_region(items, raster, stamp);
-    let rgba = if raster == dirty {
-        raw
-    } else {
-        let (rw, ox, oy) = (
-            (raster[2] - raster[0]) as usize,
-            (dirty[0] - raster[0]) as usize,
-            (dirty[1] - raster[1]) as usize,
-        );
-        crop_rgba(&raw, rw, ox, oy, dirty_w as usize, dirty_h as usize)
-    };
-    BandDirtyKind::SubRect {
-        x: dirty[0],
-        y: dirty[1],
-        w: dirty_w,
-        h: dirty_h,
-        rgba,
+    if dirty_rects.len() == 1 {
+        let dirty = dirty_rects[0];
+        let rgba = rasterize_dirty_rect(items, dirty, &bf_rects, analysis, stamp);
+        return BandDirtyKind::SubRect {
+            x: dirty[0],
+            y: dirty[1],
+            w: dirty[2] - dirty[0],
+            h: dirty[3] - dirty[1],
+            rgba,
+        };
     }
+
+    let rects = dirty_rects
+        .into_iter()
+        .map(|dirty| DirtyStrip {
+            x: dirty[0],
+            y: dirty[1],
+            w: dirty[2] - dirty[0],
+            h: dirty[3] - dirty[1],
+            rgba: rasterize_dirty_rect(items, dirty, &bf_rects, analysis, stamp),
+        })
+        .collect();
+    BandDirtyKind::SubRects { rects }
 }
 
 /// Compute a differential viewport-band frame against `state`, guaranteeing
@@ -1371,12 +1373,10 @@ pub fn band_frame_diff(
     let (vw, vh) = (clamp_dim(viewport.0), clamp_dim(viewport.1));
     let (full_w, full_h) = (vw as u32, vh as u32);
 
-    let dom_epoch = dom.layout_epoch();
+    let dom_epoch = ensure_paint_layout_run(gs, dom, dom.layout_epoch());
     let layout_rev = gs.observe_layout_rev();
     let scroll_gen = dom.scroll_gen();
     let realm_gen = gs.realm_gen.get();
-
-    ensure_paint_layout_run(gs, dom, dom_epoch);
     let sticky_map = sticky_shifts(gs, dom);
 
     let guard = gs.layout_cache.borrow();
@@ -1534,6 +1534,20 @@ mod tests {
                     *h as usize,
                     rgba,
                 );
+            }
+            BandDirtyKind::SubRects { rects } => {
+                for r in rects {
+                    assert_eq!(r.rgba.len(), (r.w as usize) * (r.h as usize) * 4);
+                    blit_subrect(
+                        buf,
+                        fw,
+                        r.x as usize,
+                        r.y as usize,
+                        r.w as usize,
+                        r.h as usize,
+                        &r.rgba,
+                    );
+                }
             }
             BandDirtyKind::ScrollShift {
                 shift_x,
@@ -1891,5 +1905,54 @@ mod tests {
         apply_dirty_frame(&mut composite, &f_rot);
         let (full_rot, _) = band_frame(&gs, 0.0, 0.0, vp).expect("full_rot");
         assert_eq!(composite, full_rot.rgba);
+    }
+
+    #[test]
+    fn band_frame_diff_distant_hud_and_sprite_emit_disjoint_subrects_not_giant_union() {
+        let html = "<!doctype html><html><head><style>\
+            *{margin:0;padding:0;box-sizing:border-box}\
+            body{width:400px;height:1000px;background:#0b1020;position:relative}\
+            #score{position:absolute;left:220px;top:24px;width:90px;height:36px;color:#fff;font-size:24px}\
+            #road{position:absolute;left:40px;top:100px;width:320px;height:820px;background:#1e293b}\
+            #car{position:absolute;left:200px;top:760px;width:64px;height:110px;background:#38bdf8}\
+            </style></head><body>\
+            <div id='score'>0010</div>\
+            <div id='road'></div>\
+            <div id='car'></div>\
+            </body></html>";
+        let vp = (400.0, 1000.0);
+        let gs = make_state(html, vp);
+        let mut diff_state = BandDiffState::default();
+        let mut composite = Vec::new();
+
+        let (f1, _) = band_frame_diff(&gs, 0.0, 0.0, vp, &mut diff_state).expect("f1");
+        assert!(matches!(f1.kind, BandDirtyKind::Full { .. }));
+        apply_dirty_frame(&mut composite, &f1);
+
+        {
+            let dom = gs.dom.as_ref().unwrap();
+            let score = dom.get_element_by_id("score").unwrap();
+            let car = dom.get_element_by_id("car").unwrap();
+            let mut detached = Vec::new();
+            dom.set_element_text_single_borrow(score, "0020", &|_| false, true, &mut detached);
+            dom.set_attribute_noted(car, "style", "left:212px;top:740px");
+            gs.drop_layout();
+        }
+        let (f2, _) = band_frame_diff(&gs, 0.0, 0.0, vp, &mut diff_state).expect("f2");
+        let (count, total_area) = match &f2.kind {
+            BandDirtyKind::SubRects { rects } => {
+                let area: u64 = rects.iter().map(|r| u64::from(r.w) * u64::from(r.h)).sum();
+                (rects.len(), area)
+            }
+            other => panic!("expected SubRects for distant top HUD + bottom car, got {other:?}"),
+        };
+        assert_eq!(count, 2, "expected 2 tight disjoint dirty rects");
+        assert!(
+            total_area < 40_000,
+            "multi-dirty-rects area should stay tiny (<40k px), got {total_area}"
+        );
+        apply_dirty_frame(&mut composite, &f2);
+        let (full2, _) = band_frame(&gs, 0.0, 0.0, vp).expect("full2");
+        assert_eq!(composite, full2.rgba);
     }
 }

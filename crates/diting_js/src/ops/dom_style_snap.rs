@@ -210,8 +210,7 @@ fn with_style_for_custom<R>(
         let style = styles.get(&nid)?;
         return Some(f(style, (vw, vh), true));
     }
-    let epoch = dom.layout_epoch();
-    ensure_styles_needed(gs, dom, epoch, Some(nid));
+    let epoch = ensure_styles_needed(gs, dom, dom.layout_epoch(), Some(nid));
     let vp = gs.viewport;
     let layout_guard = gs.layout_cache.borrow();
     if let Some((e, run)) = layout_guard.as_ref()
@@ -402,9 +401,9 @@ fn ensure_computed_style_caches(
     gs: &JsState,
     dom: &DomTree,
     nid: NodeId,
-    epoch: u64,
+    mut epoch: u64,
     style_only: bool,
-) {
+) -> u64 {
     let mut use_layout = !style_only;
     if gs.layout_policy.uses_real_layout() {
         let layout_fresh = gs
@@ -414,7 +413,7 @@ fn ensure_computed_style_caches(
             .is_some_and(|(e, _)| *e == epoch)
             && !gs.layout_burst_borrowed.get();
         if style_only && !layout_fresh {
-            ensure_styles_needed(gs, dom, epoch, Some(nid));
+            epoch = ensure_styles_needed(gs, dom, epoch, Some(nid));
             // `@container` rules can alter non-layout properties (`color`,
             // `display`, ...) for descendants of a `container-type != normal`
             // ancestor. Upgrade to layout ONLY when the parsed stylesheet
@@ -449,11 +448,12 @@ fn ensure_computed_style_caches(
             }
         }
         if layout_fresh || use_layout {
-            ensure_layout_run_needed(gs, dom, epoch, Some(nid));
+            epoch = ensure_layout_run_needed(gs, dom, epoch, Some(nid));
         }
     } else {
-        ensure_styles_needed(gs, dom, epoch, Some(nid));
+        epoch = ensure_styles_needed(gs, dom, epoch, Some(nid));
     }
+    epoch
 }
 
 #[cfg(feature = "screenshot")]
@@ -768,7 +768,7 @@ pub(super) fn computed_style_snapshot_entries(
 
     let vp = gs.viewport;
     let effective_style_only = style_only && !matches!(pseudo_kind, 1 | 2);
-    ensure_computed_style_caches(gs, dom, nid, epoch, effective_style_only);
+    let epoch = ensure_computed_style_caches(gs, dom, nid, epoch, effective_style_only);
     if gs.layout_policy.uses_real_layout() {
         let guard = gs.layout_cache.borrow();
         if let Some((e, r)) = guard.as_ref()
@@ -1163,7 +1163,7 @@ pub(super) fn computed_style_prop_str(
     let vp = gs.viewport;
     let effective_style_only = style_only
         && !(matches!(pseudo_kind, 1 | 2) && matches!(prop.as_ref(), "width" | "height"));
-    ensure_computed_style_caches(gs, dom, nid, epoch, effective_style_only);
+    let epoch = ensure_computed_style_caches(gs, dom, nid, epoch, effective_style_only);
     if gs.layout_policy.uses_real_layout() {
         let guard = gs.layout_cache.borrow();
         if let Some((e, r)) = guard.as_ref()
@@ -1219,8 +1219,7 @@ pub(super) fn computed_style_prop_str(
 /// building the full `computed_style` JSON snapshot.
 #[cfg(feature = "screenshot")]
 pub(super) fn css_zoom_val(gs: &JsState, dom: &DomTree, nid: NodeId) -> f64 {
-    let epoch = dom.layout_epoch();
-    ensure_styles_needed(gs, dom, epoch, Some(nid));
+    let epoch = ensure_styles_needed(gs, dom, dom.layout_epoch(), Some(nid));
     let zoom = gs
         .layout_cache
         .borrow()
@@ -1251,8 +1250,7 @@ pub(super) fn inner_text_style_typed(
     nid: NodeId,
 ) -> Option<diting_webidl::layout_host::DomInnerTextStyle> {
     let cssom_tag = cssom_ua_tag(dom, nid);
-    let epoch = dom.layout_epoch();
-    ensure_styles_needed(gs, dom, epoch, Some(nid));
+    let epoch = ensure_styles_needed(gs, dom, dom.layout_epoch(), Some(nid));
     let live_inline = gs.layout_burst_borrowed.get();
     let build =
         |style: &diting_css::ComputedStyle| -> diting_webidl::layout_host::DomInnerTextStyle {

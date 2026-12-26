@@ -18,12 +18,14 @@ impl super::JsRuntime {
     /// inside the caller's fetch budget instead of pinning the thread.
     pub fn set_pump_task_watchdog_ms(&self, ms: u64) {
         self.pump_task_watchdog_ms.set(ms.max(500));
+        diting_webidl::realm_state::set_single_timer_per_turn_ref(&self.runtime, false);
     }
 
     /// Strict variant of [`Self::set_pump_task_watchdog_ms`] allowing sub-500ms
     /// per-task spin fences (down to 10ms) for interactive UI compositor turns.
     pub fn set_pump_task_watchdog_ms_strict(&self, ms: u64) {
         self.pump_task_watchdog_ms.set(ms.max(10));
+        diting_webidl::realm_state::set_single_timer_per_turn_ref(&self.runtime, true);
     }
 
     pub fn pump_task_watchdog_ms(&self) -> u64 {
@@ -75,90 +77,120 @@ impl super::JsRuntime {
 
     /// Execute one non-blocking reactive event-loop turn: drain currently ready
     /// async ops, worker bridges, due timers/macrotasks, and the microtask
-    /// checkpoint under a hard `task_budget` V8 watchdog. Returns
-    /// `Err("JS_TIMEOUT: ...")` if the watchdog fired during this turn, else
-    /// `Ok(did_work)`.
+    /// checkpoint. Each individual due timer/macrotask gets its own freshly armed
+    /// `task_budget` V8 watchdog window (capped at a bounded batch per paint), and
+    /// each `setInterval` ID fires at most once per call so overdue ticks coalesce
+    /// instead of bursting back-to-back. Returns `Err("JS_TIMEOUT: ...")` if any
+    /// single callback exceeds `task_budget`, else `Ok(did_work)`.
     pub async fn pump_due_event_loop_once(
         &mut self,
         task_budget: std::time::Duration,
     ) -> Result<bool, String> {
+        const MAX_REACTIVE_TURN_TASKS: usize = 8;
+
         self.recover_heap_limit();
         self.heal_termination_at_loop_entry();
-        let fires_before = self.watchdog_fired_total();
         let wd_budget = task_budget.max(std::time::Duration::from_millis(10));
         self.set_host_wait(true);
-        let token = self.arm_watchdog(wd_budget);
+        let turn_guard = diting_webidl::realm_state::enter_reactive_turn_ref(&self.runtime);
         let stale = self.stale_termination.clone();
         let unwound_flag = self.termination_unwound.clone();
 
-        let (poll_result, extra_work) = std::future::poll_fn(|cx| {
-            if stale.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                if !self.runtime.shared_isolate().borrow().is_wedged() {
-                    self.runtime.revive();
-                }
-                unwound_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-            let poll_t0 = std::time::Instant::now();
-            let bridged = self.runtime.with_scope(|scope| {
-                let b = diting_webidl::webidl::worker_runtime::poll_realm_worker_bridges(scope);
-                let rt = diting_webidl::flush_pending_async_rt(scope);
-                b + rt
-            });
-            let worker_csp_vs = self.worker_supervisor.drain_creator_csp_violations();
-            let csp_count = worker_csp_vs.len();
-            if csp_count > 0 {
-                {
-                    let state = self.state.borrow();
-                    let mut csp = state.csp.borrow_mut();
-                    for v in worker_csp_vs {
-                        csp.push_violation(v);
+        let mut any_work = false;
+        let mut outcome: Result<bool, String> = Ok(false);
+
+        for step in 0..MAX_REACTIVE_TURN_TASKS {
+            let fires_before = self.watchdog_fired_total();
+            let token = self.arm_watchdog(wd_budget);
+
+            let (poll_result, extra_work) = std::future::poll_fn(|cx| {
+                if stale.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    if !self.runtime.shared_isolate().borrow().is_wedged() {
+                        self.runtime.revive();
                     }
-                }
-                self.flush_csp_violations(None, 0, 0);
-            }
-            let poll_res = self.runtime.poll_event_loop(cx);
-            self.v8_active_ns
-                .set(self.v8_active_ns.get() + poll_t0.elapsed().as_nanos() as u64);
-            let has_local_csp = self.state.borrow().csp.borrow().has_pending_violations();
-            if has_local_csp {
-                self.flush_csp_violations(None, 0, 0);
-            }
-            if self.runtime.is_shared_isolate()
-                && !self
-                    .watchdog_wedge
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                && !self.runtime.shared_isolate().borrow().is_wedged()
-            {
-                let was_terminated =
-                    matches!(&poll_res, Err(diting_runtime::LoopError::Terminated));
-                let was_stale = stale.swap(false, std::sync::atomic::Ordering::SeqCst);
-                if was_terminated || was_stale {
-                    self.runtime.revive();
                     unwound_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
-            }
-            std::task::Poll::Ready((poll_res, bridged > 0 || csp_count > 0 || has_local_csp))
-        })
-        .await;
+                let poll_t0 = std::time::Instant::now();
+                let bridged = self.runtime.with_scope(|scope| {
+                    let b = diting_webidl::webidl::worker_runtime::poll_realm_worker_bridges(scope);
+                    let rt = diting_webidl::flush_pending_async_rt(scope);
+                    b + rt
+                });
+                let worker_csp_vs = self.worker_supervisor.drain_creator_csp_violations();
+                let csp_count = worker_csp_vs.len();
+                if csp_count > 0 {
+                    {
+                        let state = self.state.borrow();
+                        let mut csp = state.csp.borrow_mut();
+                        for v in worker_csp_vs {
+                            csp.push_violation(v);
+                        }
+                    }
+                    self.flush_csp_violations(None, 0, 0);
+                }
+                let poll_res = self.runtime.poll_event_loop(cx);
+                self.v8_active_ns
+                    .set(self.v8_active_ns.get() + poll_t0.elapsed().as_nanos() as u64);
+                let has_local_csp = self.state.borrow().csp.borrow().has_pending_violations();
+                if has_local_csp {
+                    self.flush_csp_violations(None, 0, 0);
+                }
+                if self.runtime.is_shared_isolate()
+                    && !self
+                        .watchdog_wedge
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    && !self.runtime.shared_isolate().borrow().is_wedged()
+                {
+                    let was_terminated =
+                        matches!(&poll_res, Err(diting_runtime::LoopError::Terminated));
+                    let was_stale = stale.swap(false, std::sync::atomic::Ordering::SeqCst);
+                    if was_terminated || was_stale {
+                        self.runtime.revive();
+                        unwound_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                std::task::Poll::Ready((poll_res, bridged > 0 || csp_count > 0 || has_local_csp))
+            })
+            .await;
 
-        let wd_fired = self.disarm_watchdog(token);
+            let wd_fired = self.disarm_watchdog(token);
+            if wd_fired || self.watchdog_fired_total() > fires_before {
+                outcome = Err(format!(
+                    "JS_TIMEOUT: event-loop turn exceeded {}ms limit",
+                    wd_budget.as_millis()
+                ));
+                break;
+            }
+            let step_work = match poll_result {
+                Ok(activity) => activity.delivered || extra_work,
+                Err(diting_runtime::LoopError::Terminated) => {
+                    outcome = Err(format!(
+                        "JS_TIMEOUT: event-loop turn exceeded {}ms limit",
+                        wd_budget.as_millis()
+                    ));
+                    break;
+                }
+                Err(e) => {
+                    outcome = Err(format!("Event loop error: {e}"));
+                    break;
+                }
+            };
+            if step_work {
+                any_work = true;
+            }
+            outcome = Ok(any_work);
+            if !step_work
+                || step + 1 >= MAX_REACTIVE_TURN_TASKS
+                || self.next_timer_delay_ms() != Some(0)
+            {
+                break;
+            }
+        }
+
+        drop(turn_guard);
         self.set_host_wait(false);
         self.sync_external_memory();
-
-        if wd_fired || self.watchdog_fired_total() > fires_before {
-            return Err(format!(
-                "JS_TIMEOUT: event-loop turn exceeded {}ms limit",
-                wd_budget.as_millis()
-            ));
-        }
-        match poll_result {
-            Ok(activity) => Ok(activity.delivered || extra_work),
-            Err(diting_runtime::LoopError::Terminated) => Err(format!(
-                "JS_TIMEOUT: event-loop turn exceeded {}ms limit",
-                wd_budget.as_millis()
-            )),
-            Err(e) => Err(format!("Event loop error: {e}")),
-        }
+        outcome
     }
 
     /// Advance the live CSS animation/transition clock on a compositor frame,
@@ -514,5 +546,228 @@ mod reactive_pump_tests {
             .expect_err("spinning timer must return JS_TIMEOUT");
         assert!(err.contains("JS_TIMEOUT"), "got: {err}");
         assert!(!rt.sync_live_css_animations());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pump_due_event_loop_once_gives_each_callback_its_own_watchdog() {
+        let mut rt = JsRuntime::new();
+        rt.set_pump_task_watchdog_ms_strict(50);
+
+        // Two independent timers each taking ~30ms (60ms total > 50ms budget)
+        // must BOTH succeed because each callback gets a fresh 50ms watchdog.
+        rt.execute_script(
+            "<two-timers>",
+            r#"
+            globalThis.__done = [];
+            function busy(ms) {
+                const end = Date.now() + ms;
+                while (Date.now() < end) {}
+            }
+            setTimeout(() => { busy(30); globalThis.__done.push(1); }, 0);
+            setTimeout(() => { busy(30); globalThis.__done.push(2); }, 0);
+            "#,
+        )
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let did_work = rt
+            .pump_due_event_loop_once(Duration::from_millis(50))
+            .await
+            .expect("two independent 30ms timers under 50ms per-callback watchdog must succeed");
+        assert!(did_work);
+        assert_eq!(
+            rt.evaluate("JSON.stringify(globalThis.__done)").unwrap(),
+            serde_json::json!("[1,2]")
+        );
+
+        // One single callback spinning > 50ms must still fail fast with JS_TIMEOUT.
+        rt.execute_script(
+            "<single-overrun>",
+            "setTimeout(() => { const end = Date.now() + 250; while (Date.now() < end) {} }, 0);",
+        )
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let err = rt
+            .pump_due_event_loop_once(Duration::from_millis(50))
+            .await
+            .expect_err("single >50ms callback must fail with JS_TIMEOUT");
+        assert!(err.contains("JS_TIMEOUT"), "got: {err}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pump_due_event_loop_once_coalesces_overdue_set_interval() {
+        let mut rt = JsRuntime::new();
+        rt.set_pump_task_watchdog_ms_strict(50);
+
+        // A 20ms interval whose callback takes 25ms (> 20ms period) delayed by 100ms
+        // must fire ONCE per reactive turn (no catch-up storm).
+        rt.execute_script(
+            "<overdue-interval>",
+            r#"
+            globalThis.__ivCount = 0;
+            globalThis.__ivId = setInterval(() => {
+                globalThis.__ivCount++;
+                const end = Date.now() + 25;
+                while (Date.now() < end) {}
+            }, 20);
+            "#,
+        )
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let did_work = rt
+            .pump_due_event_loop_once(Duration::from_millis(50))
+            .await
+            .expect("coalesced interval tick must succeed within 50ms");
+        assert!(did_work);
+        assert_eq!(
+            rt.evaluate("globalThis.__ivCount").unwrap().as_f64(),
+            Some(1.0),
+            "overdue setInterval must fire exactly once per pump_due_event_loop_once"
+        );
+        // Next interval tick must be pushed forward (~20ms), not immediately 0ms overdue.
+        assert!(
+            rt.next_timer_delay_ms().is_some_and(|d| d >= 5),
+            "coalesced interval next delay should be in the future, got {:?}",
+            rt.next_timer_delay_ms()
+        );
+
+        // After another interval period elapses, it still fires cleanly once more.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let did_work2 = rt
+            .pump_due_event_loop_once(Duration::from_millis(50))
+            .await
+            .expect("second interval tick must succeed");
+        assert!(did_work2);
+        assert_eq!(
+            rt.evaluate("globalThis.__ivCount").unwrap().as_f64(),
+            Some(2.0)
+        );
+        rt.execute_script("<clear>", "clearInterval(globalThis.__ivId);")
+            .unwrap();
+    }
+
+    #[test]
+    fn canvas2d_fill_clear_rect_and_dirty_gen_flush_skip() {
+        let mut rt = JsRuntime::new();
+        rt.set_dom(diting_dom::parse_html(
+            "<!doctype html><html><body><canvas id='c' width='16' height='12'></canvas></body></html>",
+        ));
+
+        // Wrap `_OPS.op_canvas_store` to count actual host store invocations.
+        rt.runtime.with_scope(|scope| {
+            let g = scope.get_current_context().global(scope);
+            let Some(ops) = diting_webidl::ops_obj(scope, g) else {
+                panic!("_OPS must exist");
+            };
+            let key = v8::String::new(scope, "__storeCalls").unwrap();
+            let zero = v8::Integer::new(scope, 0);
+            let _ = g.set(scope, key.into(), zero.into());
+            let spy = v8::Function::new(
+                scope,
+                |scope: &mut v8::PinScope<'_, '_>,
+                 _args: v8::FunctionCallbackArguments<'_>,
+                 mut rv: v8::ReturnValue<'_>| {
+                    let g = scope.get_current_context().global(scope);
+                    let k = v8::String::new(scope, "__storeCalls").unwrap();
+                    let prev = g
+                        .get(scope, k.into())
+                        .and_then(|v| v.int32_value(scope))
+                        .unwrap_or(0);
+                    let next = v8::Integer::new(scope, prev + 1);
+                    let _ = g.set(scope, k.into(), next.into());
+                    rv.set_bool(true);
+                },
+            )
+            .unwrap();
+            let op_k = v8::String::new(scope, "op_canvas_store").unwrap();
+            let _ = ops.set(scope, op_k.into(), spy.into());
+        });
+
+        rt.execute_script(
+            "<c2d>",
+            r#"
+            const c = document.getElementById('c');
+            const ctx = c.getContext('2d');
+            globalThis.__c = c;
+            globalThis.__ctx = ctx;
+
+            // Clipped opaque fillRect extending beyond negative & positive bounds.
+            ctx.fillStyle = 'rgb(20, 40, 60)';
+            ctx.fillRect(-4, -2, 12, 8); // clips to x:[0,8), y:[0,6)
+
+            // Partial alpha fillRect overlapping x:[4,10), y:[2,8)
+            ctx.globalAlpha = 0.5;
+            ctx.fillStyle = 'rgb(200, 100, 20)';
+            ctx.fillRect(4, 2, 6, 6);
+            ctx.globalAlpha = 1.0;
+
+            // clearRect punching a hole at x:[5,7), y:[3,5)
+            ctx.clearRect(5, 3, 2, 2);
+
+            const px = (x, y) => Array.from(ctx.getImageData(x, y, 1, 1).data);
+            globalThis.__pOpaque = px(1, 1);
+            globalThis.__pBlend = px(4, 2);
+            globalThis.__pCleared = px(5, 3);
+            globalThis.__pOutside = px(14, 10);
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            rt.evaluate("JSON.stringify(globalThis.__pOpaque)").unwrap(),
+            serde_json::json!("[20,40,60,255]")
+        );
+        // Blend of rgb(200,100,20,255) at alpha 0.5 over rgb(20,40,60,255) = [110, 70, 40, 255]
+        assert_eq!(
+            rt.evaluate("JSON.stringify(globalThis.__pBlend)").unwrap(),
+            serde_json::json!("[110,70,40,255]")
+        );
+        assert_eq!(
+            rt.evaluate("JSON.stringify(globalThis.__pCleared)")
+                .unwrap(),
+            serde_json::json!("[0,0,0,0]")
+        );
+        assert_eq!(
+            rt.evaluate("JSON.stringify(globalThis.__pOutside)")
+                .unwrap(),
+            serde_json::json!("[0,0,0,0]")
+        );
+
+        // First flush stores the drawn canvas.
+        rt.flush_canvas_bitmaps();
+        assert_eq!(rt.evaluate("__storeCalls").unwrap().as_f64(), Some(1.0));
+
+        // Repeated idle flushes skip op_canvas_store completely.
+        rt.flush_canvas_bitmaps();
+        rt.flush_canvas_bitmaps();
+        assert_eq!(rt.evaluate("__storeCalls").unwrap().as_f64(), Some(1.0));
+
+        // Zero-alpha fillRect is a no-op and must not mark the canvas dirty.
+        rt.execute_script(
+            "<noop-draw>",
+            "__ctx.fillStyle = 'rgba(255,0,0,0)'; __ctx.fillRect(0, 0, 16, 12);",
+        )
+        .unwrap();
+        rt.flush_canvas_bitmaps();
+        assert_eq!(rt.evaluate("__storeCalls").unwrap().as_f64(), Some(1.0));
+
+        // Real draw bumps dirtyGen -> flushes once, then skips again when idle.
+        rt.execute_script(
+            "<real-draw>",
+            "__ctx.fillStyle = '#ff0000'; __ctx.fillRect(0, 0, 4, 4);",
+        )
+        .unwrap();
+        rt.flush_canvas_bitmaps();
+        assert_eq!(rt.evaluate("__storeCalls").unwrap().as_f64(), Some(2.0));
+        rt.flush_canvas_bitmaps();
+        assert_eq!(rt.evaluate("__storeCalls").unwrap().as_f64(), Some(2.0));
+
+        // Resize resets state with dirtyGen=1, flushedGen=0 -> flushes once, then skips.
+        rt.execute_script("<resize>", "__c.width = 20;").unwrap();
+        rt.flush_canvas_bitmaps();
+        assert_eq!(rt.evaluate("__storeCalls").unwrap().as_f64(), Some(3.0));
+        rt.flush_canvas_bitmaps();
+        assert_eq!(rt.evaluate("__storeCalls").unwrap().as_f64(), Some(3.0));
     }
 }

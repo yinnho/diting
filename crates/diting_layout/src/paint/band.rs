@@ -34,12 +34,17 @@ pub fn execute_band(items: &[PaintItem], fonts: &FontBook, out: &mut Canvas, dx:
     // full line of slack.
     #[allow(clippy::too_many_arguments)]
     fn text_reaches_band(
+        x: f32,
         y: f32,
         text: &str,
         font_size: f32,
         wrap_at: f32,
         line_height: f32,
+        word_spacing: f32,
+        has_align: bool,
+        dx: f32,
         dy: f32,
+        band_w: i64,
         band_h: i64,
         pad: f32,
     ) -> bool {
@@ -47,7 +52,21 @@ pub fn execute_band(items: &[PaintItem], fonts: &FontBook, out: &mut Canvas, dx:
         let lines = (est_width(text, font_size) / wrap).ceil().max(1.0);
         let top = y - line_height;
         let bottom = y + lines * line_height;
-        bottom + pad > dy && top - pad < dy + band_h as f32
+        if bottom + pad <= dy || top - pad >= dy + band_h as f32 {
+            return false;
+        }
+        // Conservative horizontal bound (err high, never drop visible ink):
+        // wide CJK/emoji + kerning stay well within 1.5em per char + 2em slack.
+        let left = x - pad - font_size;
+        if left >= dx + band_w as f32 {
+            return false;
+        }
+        let max_char_w = font_size * 1.5 + word_spacing.max(0.0);
+        let mut max_w = (text.chars().count() as f32) * max_char_w + font_size * 2.0;
+        if has_align && wrap_at.is_finite() {
+            max_w = max_w.max(wrap_at + font_size);
+        }
+        x + max_w + pad > dx
     }
 
     for item in items {
@@ -389,7 +408,12 @@ pub fn execute_band(items: &[PaintItem], fonts: &FontBook, out: &mut Canvas, dx:
                     );
                     out.blit_rgba_affine(&scratch.data, w, h, rect.x as f64, rect.y as f64);
                 } else {
-                    if rect.y + rect.height <= dy || rect.y >= dy + out.height as f32 {
+                    let pad = if widget.is_some() { 10.0 } else { 1.0 };
+                    if rect.y + rect.height + pad <= dy
+                        || rect.y - pad >= dy + out.height as f32
+                        || rect.x + rect.width + pad <= dx
+                        || rect.x - pad >= dx + out.width as f32
+                    {
                         continue;
                     }
                     let (x, y) = ((rect.x - dx).round() as i64, (rect.y - dy).round() as i64);
@@ -434,7 +458,11 @@ pub fn execute_band(items: &[PaintItem], fonts: &FontBook, out: &mut Canvas, dx:
                     // Same band prefilter as Replaced: the svg painter clips to
                     // the element box anyway, this just skips rasterizing an
                     // off-band subtree.
-                    if rect.y + rect.height <= dy || rect.y >= dy + out.height as f32 {
+                    if rect.y + rect.height <= dy
+                        || rect.y >= dy + out.height as f32
+                        || rect.x + rect.width <= dx
+                        || rect.x >= dx + out.width as f32
+                    {
                         continue;
                     }
                     crate::svg::paint_svg(render, rect, fonts, out, dx, dy, *alpha);
@@ -628,12 +656,17 @@ pub fn execute_band(items: &[PaintItem], fonts: &FontBook, out: &mut Canvas, dx:
                 } else {
                     let pad = shadow_pad.unwrap_or(0.0);
                     if !text_reaches_band(
+                        *x,
                         *y,
                         text,
                         *font_size,
                         *wrap_at,
                         *line_height,
+                        *word_spacing,
+                        last_line_align.is_some(),
+                        dx,
                         dy,
+                        out.width as i64,
                         out.height as i64,
                         pad,
                     ) {

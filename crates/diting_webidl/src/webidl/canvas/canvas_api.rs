@@ -723,6 +723,7 @@ webidl_cb!(fn cb_ctx_reset(scope, args) -> Option<()> {
             for byte in store.iter() {
                 byte.set(0);
             }
+            super::canvas2d_raster::mark_c2d_dirty(scope, c2d_st);
         }
         super::canvas2d_raster::write_mat(scope, c2d_st, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
         let null_v: Local<v8::Value> = v8::null(scope).into();

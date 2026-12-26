@@ -375,8 +375,7 @@ pub(crate) fn scrollbar_hit(
     }
     let in_main = root == dom.document();
     if in_main {
-        let epoch = dom.layout_epoch();
-        super::layout_run::ensure_layout_run(gs, dom, epoch);
+        let epoch = super::layout_run::ensure_layout_run(gs, dom, dom.layout_epoch());
         let shifts = super::layout_run::sticky_shifts(gs, dom);
         let guard = gs.layout_cache.borrow();
         let (_, run) = guard.as_ref().filter(|(e, _)| *e == epoch)?;

@@ -461,7 +461,7 @@ impl JsRuntime {
         let cur_stamp = self.with_state(|gs| {
             gs.dom
                 .as_ref()
-                .map(|dom| (dom.layout_epoch(), gs.observe_layout_rev()))
+                .map(|dom| (dom.layout_epoch(), gs.css_style_rev.get()))
         });
         if cur_stamp.is_some() && cur_stamp == self.css_demand_scan_stamp {
             return;
@@ -712,13 +712,18 @@ impl JsRuntime {
             v8::tc_scope!(let tc, scope);
             let global = tc.get_current_context().global(tc);
             let doc = get_obj(tc, global, "document")?;
+            let fonts = get_obj(tc, doc, "fonts")?;
+            if get_prop(tc, fonts, "size")
+                .and_then(|v| v.int32_value(tc))
+                .is_some_and(|n| n <= 0)
+            {
+                return None;
+            }
             let mut pending_box: Option<v8::Global<v8::Array>> = None;
-            if let (Some(fonts), Some(arr_ctor), Some(promise_ctor)) = (
-                get_obj(tc, doc, "fonts"),
-                get_obj(tc, global, "Array"),
-                get_obj(tc, global, "Promise"),
-            ) && let Some(face_arr) = call_method(tc, arr_ctor, "from", &[fonts.into()])
-                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            if let (Some(arr_ctor), Some(promise_ctor)) =
+                (get_obj(tc, global, "Array"), get_obj(tc, global, "Promise"))
+                && let Some(face_arr) = call_method(tc, arr_ctor, "from", &[fonts.into()])
+                    .and_then(|v| Local::<v8::Array>::try_from(v).ok())
             {
                 let loads = v8::Array::new(tc, 0);
                 let mut load_count = 0u32;

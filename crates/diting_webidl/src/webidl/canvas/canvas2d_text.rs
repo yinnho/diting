@@ -8,6 +8,7 @@ use v8::{FunctionCallbackArguments, Local, PropertyAttribute};
 use super::canvas_font::PRIV_C2D_FONT;
 use super::canvas2d_draw::{c2d_set_pixel, c2d_state, js_round};
 use super::canvas2d_elem::{get_ops_obj, parse_css_color};
+use super::canvas2d_raster::mark_c2d_dirty;
 use crate::webidl::core::value_families::{build_iface, seal_iface};
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, v8_str};
 use crate::webidl::finalize::finalize_window::make_native_fn;
@@ -556,6 +557,7 @@ fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArgum
                 let y0 = js_round(top) as i64;
                 let store = ab.get_backing_store();
                 let cstore = clip_ab.as_ref().map(|c| c.get_backing_store());
+                let mut wrote = false;
                 for ty in 0..th {
                     let py = y0.saturating_add(ty as i64);
                     if py < 0 || py >= h as i64 {
@@ -568,6 +570,7 @@ fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArgum
                         }
                         let si = ((ty * tw + tx) * 4) as usize;
                         if si + 3 < td.len() && td[si + 3] != 0 {
+                            wrote = true;
                             c2d_set_pixel(
                                 &store,
                                 cstore.as_deref().map(|v| &**v),
@@ -580,6 +583,9 @@ fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArgum
                             );
                         }
                     }
+                }
+                if wrote {
+                    mark_c2d_dirty(scope, st);
                 }
             }
             return;
@@ -597,6 +603,7 @@ fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArgum
         return;
     }
     let units: Vec<u16> = str_s.encode_utf16().collect();
+    let mut wrote = false;
     for code_u16 in units {
         if cx >= w as i64 {
             break;
@@ -630,6 +637,7 @@ fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArgum
                     let sx_hi = (w as i64).saturating_sub(bx).clamp(0, scale as i64);
                     for sy in sy_lo..sy_hi {
                         for sx in sx_lo..sx_hi {
+                            wrote = true;
                             c2d_set_pixel(
                                 &store,
                                 cstore.as_deref().map(|v| &**v),
@@ -646,6 +654,9 @@ fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArgum
             }
         }
         cx = cx.saturating_add(6 * (scale as i64));
+    }
+    if wrote {
+        mark_c2d_dirty(scope, st);
     }
 }
 

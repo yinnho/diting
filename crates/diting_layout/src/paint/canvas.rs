@@ -640,7 +640,25 @@ impl Canvas {
         h: i64,
         alpha: f32,
     ) {
-        if w <= 0 || h <= 0 || image.width == 0 || image.height == 0 {
+        if w <= 0
+            || h <= 0
+            || image.width == 0
+            || image.height == 0
+            || alpha.is_nan()
+            || alpha <= 0.0
+        {
+            return;
+        }
+        let sw_usize = image.width as usize;
+        let sh_usize = image.height as usize;
+        let Some(need) = sw_usize
+            .checked_mul(sh_usize)
+            .and_then(|n| n.checked_mul(4))
+        else {
+            return;
+        };
+        let src = &image.rgba;
+        if src.len() < need {
             return;
         }
         let (ax0, ay0, ax1, ay1) = self.allowed();
@@ -651,27 +669,167 @@ impl Canvas {
         if x0 >= x1 || y0 >= y1 {
             return;
         }
-        let src = &image.rgba;
         let (sw, sh) = (image.width as i64, image.height as i64);
-        for ty in y0..y1 {
-            let gy = ty - y;
-            // Sample the texel covering this destination row/column's center.
-            let sy = (((gy as f64 + 0.5) * sh as f64 / h as f64) as i64).clamp(0, sh - 1);
-            for tx in x0..x1 {
-                if !self.clip_accepts(tx as f64 + 0.5, ty as f64 + 0.5) {
+        let stride = self.width * 4;
+        let ux0 = x0 as usize;
+        let ux1 = x1 as usize;
+        let non_rect_clip = self.has_non_rect_clip();
+        let alpha_lut: Option<[u8; 256]> =
+            (alpha < 1.0).then(|| std::array::from_fn(|a| (a as f32 * alpha).round() as u8));
+
+        // 1:1 unscaled fast path when only axis-aligned rect clips are active.
+        if !non_rect_clip && w == sw && h == sh {
+            let gx0 = (x0 - x) as usize;
+            let gx1 = (x1 - x) as usize;
+            let src_stride = sw_usize * 4;
+            match &alpha_lut {
+                None => {
+                    for ty in y0..y1 {
+                        let gy = (ty - y) as usize;
+                        let src_row = &src[gy * src_stride + gx0 * 4..gy * src_stride + gx1 * 4];
+                        let dst_row = &mut self.data
+                            [ty as usize * stride + ux0 * 4..ty as usize * stride + ux1 * 4];
+                        if src_row.as_chunks::<4>().0.iter().all(|px| px[3] == 255) {
+                            dst_row.copy_from_slice(src_row);
+                        } else {
+                            for (dst, &s) in dst_row
+                                .as_chunks_mut::<4>()
+                                .0
+                                .iter_mut()
+                                .zip(src_row.as_chunks::<4>().0)
+                            {
+                                if s[3] == 255 {
+                                    *dst = s;
+                                } else if s[3] != 0 {
+                                    over(dst, s);
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(lut) => {
+                    for ty in y0..y1 {
+                        let gy = (ty - y) as usize;
+                        let src_row = &src[gy * src_stride + gx0 * 4..gy * src_stride + gx1 * 4];
+                        let dst_row = &mut self.data
+                            [ty as usize * stride + ux0 * 4..ty as usize * stride + ux1 * 4];
+                        for (dst, &s) in dst_row
+                            .as_chunks_mut::<4>()
+                            .0
+                            .iter_mut()
+                            .zip(src_row.as_chunks::<4>().0)
+                        {
+                            let a = lut[s[3] as usize];
+                            if a == 255 {
+                                *dst = [s[0], s[1], s[2], 255];
+                            } else if a != 0 {
+                                over(dst, [s[0], s[1], s[2], a]);
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        // Precompute horizontal nearest-neighbor source pixel index once per blit.
+        let mut sx_lut = Vec::with_capacity(ux1 - ux0);
+        let sw_f = sw as f64;
+        let w_f = w as f64;
+        for tx in x0..x1 {
+            let gx = tx - x;
+            let sx = (((gx as f64 + 0.5) * sw_f / w_f) as i64).clamp(0, sw - 1) as usize;
+            sx_lut.push(sx);
+        }
+        let sh_f = sh as f64;
+        let h_f = h as f64;
+        let src_stride = sw_usize * 4;
+
+        if !non_rect_clip {
+            let mut prev_sy: Option<i64> = None;
+            let mut prev_opaque_row: Option<(usize, usize)> = None;
+            for ty in y0..y1 {
+                let gy = ty - y;
+                // Sample the texel covering this destination row/column's center.
+                let sy = (((gy as f64 + 0.5) * sh_f / h_f) as i64).clamp(0, sh - 1);
+                let cur_start = ty as usize * stride + ux0 * 4;
+                let cur_end = ty as usize * stride + ux1 * 4;
+                if prev_sy == Some(sy)
+                    && let Some((ps, pe)) = prev_opaque_row
+                {
+                    self.data.copy_within(ps..pe, cur_start);
                     continue;
                 }
-                let gx = tx - x;
-                let sx = (((gx as f64 + 0.5) * sw as f64 / w as f64) as i64).clamp(0, sw - 1);
-                let i = ((sy * sw + sx) * 4) as usize;
-                let a = if alpha >= 1.0 {
-                    src[i + 3]
-                } else {
-                    (src[i + 3] as f32 * alpha).round() as u8
+                let src_base = sy as usize * src_stride;
+                let src_pixels = src[src_base..src_base + src_stride].as_chunks::<4>().0;
+                let dst_pixels = self.data[cur_start..cur_end].as_chunks_mut::<4>().0;
+                let mut row_all_opaque = true;
+                match &alpha_lut {
+                    None => {
+                        for (dst, &sx) in dst_pixels.iter_mut().zip(&sx_lut) {
+                            let s = src_pixels[sx];
+                            if s[3] == 255 {
+                                *dst = s;
+                            } else {
+                                row_all_opaque = false;
+                                if s[3] != 0 {
+                                    over(dst, s);
+                                }
+                            }
+                        }
+                    }
+                    Some(lut) => {
+                        for (dst, &sx) in dst_pixels.iter_mut().zip(&sx_lut) {
+                            let s = src_pixels[sx];
+                            let a = lut[s[3] as usize];
+                            if a == 255 {
+                                *dst = [s[0], s[1], s[2], 255];
+                            } else {
+                                row_all_opaque = false;
+                                if a != 0 {
+                                    over(dst, [s[0], s[1], s[2], a]);
+                                }
+                            }
+                        }
+                    }
+                }
+                prev_sy = Some(sy);
+                prev_opaque_row = row_all_opaque.then_some((cur_start, cur_end));
+            }
+            return;
+        }
+
+        // Rounded / affine clip active: check clip per pixel, still using LUTs.
+        let clip = &self.clip;
+        for ty in y0..y1 {
+            let gy = ty - y;
+            let sy = (((gy as f64 + 0.5) * sh_f / h_f) as i64).clamp(0, sh - 1);
+            let src_base = sy as usize * src_stride;
+            let src_pixels = src[src_base..src_base + src_stride].as_chunks::<4>().0;
+            let cy = ty as f64 + 0.5;
+            let dst_row =
+                &mut self.data[ty as usize * stride + ux0 * 4..ty as usize * stride + ux1 * 4];
+            for (idx, (dst, &sx)) in dst_row
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(&sx_lut)
+                .enumerate()
+            {
+                let cx = (x0 + idx as i64) as f64 + 0.5;
+                if !clip.iter().all(|c| c.accepts(cx, cy)) {
+                    continue;
+                }
+                let s = src_pixels[sx];
+                let a = match &alpha_lut {
+                    None => s[3],
+                    Some(lut) => lut[s[3] as usize],
                 };
-                let src_px = [src[i], src[i + 1], src[i + 2], a];
-                let d = (ty as usize * self.width + tx as usize) * 4;
-                over(&mut self.data[d..d + 4], src_px);
+                if a == 255 {
+                    *dst = [s[0], s[1], s[2], 255];
+                } else if a != 0 {
+                    over(dst, [s[0], s[1], s[2], a]);
+                }
             }
         }
     }
@@ -1343,5 +1501,174 @@ mod tests {
             mixed >= 28,
             "blur(18px) transition band must span >=28px total (>=14px/side), got {mixed}px"
         );
+    }
+
+    /// Reference implementation of the original nearest-neighbor `blit_image`.
+    fn blit_image_ref(
+        canvas: &mut Canvas,
+        image: &crate::image::DecodedImage,
+        x: i64,
+        y: i64,
+        w: i64,
+        h: i64,
+        alpha: f32,
+    ) {
+        if w <= 0 || h <= 0 || image.width == 0 || image.height == 0 {
+            return;
+        }
+        let (ax0, ay0, ax1, ay1) = canvas.allowed();
+        let y0 = y.max(0).max(ay0);
+        let y1 = y.saturating_add(h).min(canvas.height as i64).min(ay1);
+        let x0 = x.max(0).max(ax0);
+        let x1 = x.saturating_add(w).min(canvas.width as i64).min(ax1);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let src = &image.rgba;
+        let (sw, sh) = (image.width as i64, image.height as i64);
+        for ty in y0..y1 {
+            let gy = ty - y;
+            let sy = (((gy as f64 + 0.5) * sh as f64 / h as f64) as i64).clamp(0, sh - 1);
+            for tx in x0..x1 {
+                if !canvas.clip_accepts(tx as f64 + 0.5, ty as f64 + 0.5) {
+                    continue;
+                }
+                let gx = tx - x;
+                let sx = (((gx as f64 + 0.5) * sw as f64 / w as f64) as i64).clamp(0, sw - 1);
+                let i = ((sy * sw + sx) * 4) as usize;
+                let a = if alpha >= 1.0 {
+                    src[i + 3]
+                } else {
+                    (src[i + 3] as f32 * alpha).round() as u8
+                };
+                let src_px = [src[i], src[i + 1], src[i + 2], a];
+                let d = (ty as usize * canvas.width + tx as usize) * 4;
+                over(&mut canvas.data[d..d + 4], src_px);
+            }
+        }
+    }
+
+    fn pattern_canvas(w: usize, h: usize) -> Canvas {
+        let mut c = Canvas::new_transparent(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                c.data[i] = (x * 7 + y * 3) as u8;
+                c.data[i + 1] = (x * 5 + y * 11) as u8;
+                c.data[i + 2] = (x * 13 + y * 2) as u8;
+                c.data[i + 3] = if (x + y) % 5 == 0 { 180 } else { 255 };
+            }
+        }
+        c
+    }
+
+    #[test]
+    fn blit_image_matches_reference_byte_for_byte() {
+        // (a) Opaque upscaled 300x500 -> 1032x1832 (exercises sx_lut + opaque row copy_within).
+        let mut opaque_rgba = vec![0u8; 300 * 500 * 4];
+        for sy in 0..500usize {
+            for sx in 0..300usize {
+                let i = (sy * 300 + sx) * 4;
+                opaque_rgba[i] = (sx.wrapping_mul(17) ^ sy) as u8;
+                opaque_rgba[i + 1] = (sy.wrapping_mul(29) ^ sx) as u8;
+                opaque_rgba[i + 2] = (sx + sy) as u8;
+                opaque_rgba[i + 3] = 255;
+            }
+        }
+        let opaque_img = crate::image::DecodedImage::new(300, 500, opaque_rgba);
+        let mut got_a = Canvas::new_filled(1032, 1832, [12, 34, 56, 255]);
+        let mut want_a = Canvas::new_filled(1032, 1832, [12, 34, 56, 255]);
+        got_a.blit_image(&opaque_img, 0, 0, 1032, 1832, 1.0);
+        blit_image_ref(&mut want_a, &opaque_img, 0, 0, 1032, 1832, 1.0);
+        assert_eq!(
+            got_a.data, want_a.data,
+            "(a) opaque upscaled 300x500 -> 1032x1832"
+        );
+
+        // (b) Semi-transparent alpha < 1.0 and mixed-alpha pixels (0, 1..254, 255)
+        //     over a varying background (ensures non-opaque rows never copy_within).
+        let mut mixed_rgba = vec![0u8; 37 * 29 * 4];
+        for sy in 0..29usize {
+            for sx in 0..37usize {
+                let i = (sy * 37 + sx) * 4;
+                mixed_rgba[i] = (sx * 19) as u8;
+                mixed_rgba[i + 1] = (sy * 23) as u8;
+                mixed_rgba[i + 2] = ((sx + sy) * 7) as u8;
+                mixed_rgba[i + 3] = match sy % 4 {
+                    0 => 255, // all-opaque row
+                    1 => match sx % 3 {
+                        0 => 0,
+                        1 => 128,
+                        _ => 255,
+                    },
+                    2 => 0,
+                    _ => ((sx * 11 + sy * 17) % 256) as u8,
+                };
+            }
+        }
+        let mixed_img = crate::image::DecodedImage::new(37, 29, mixed_rgba);
+        for alpha in [1.0f32, 0.55, 0.9999, 0.0] {
+            let mut got_b = pattern_canvas(120, 110);
+            let mut want_b = pattern_canvas(120, 110);
+            got_b.push_clip(5, 7, 115, 103);
+            want_b.push_clip(5, 7, 115, 103);
+            got_b.blit_image(&mixed_img, -4, -3, 128, 116, alpha);
+            blit_image_ref(&mut want_b, &mixed_img, -4, -3, 128, 116, alpha);
+            assert_eq!(
+                got_b.data, want_b.data,
+                "(b) mixed-alpha scaled blit alpha={alpha}"
+            );
+        }
+
+        // (c) Rounded-rect clip active (both alpha=1.0 and alpha<1.0).
+        for alpha in [1.0f32, 0.65] {
+            let mut got_c = pattern_canvas(100, 90);
+            let mut want_c = pattern_canvas(100, 90);
+            let radii = [(18.0, 18.0), (12.0, 20.0), (24.0, 14.0), (10.0, 10.0)];
+            got_c.push_rounded_clip(8, 6, 92, 84, radii);
+            want_c.push_rounded_clip(8, 6, 92, 84, radii);
+            got_c.blit_image(&mixed_img, 2, 2, 96, 86, alpha);
+            blit_image_ref(&mut want_c, &mixed_img, 2, 2, 96, 86, alpha);
+            assert_eq!(
+                got_c.data, want_c.data,
+                "(c) rounded-rect clipped blit alpha={alpha}"
+            );
+        }
+
+        // (d) 1:1 unscaled blit (opaque, mixed-alpha, semi-transparent, offscreen offset).
+        for (img, alpha, ox, oy) in [
+            (&mixed_img, 1.0f32, 10i64, 12i64),
+            (&mixed_img, 0.4f32, -5, -4),
+        ] {
+            let mut got_d = pattern_canvas(60, 50);
+            let mut want_d = pattern_canvas(60, 50);
+            got_d.blit_image(img, ox, oy, img.width as i64, img.height as i64, alpha);
+            blit_image_ref(
+                &mut want_d,
+                img,
+                ox,
+                oy,
+                img.width as i64,
+                img.height as i64,
+                alpha,
+            );
+            assert_eq!(
+                got_d.data, want_d.data,
+                "(d) 1:1 blit alpha={alpha} offset=({ox},{oy})"
+            );
+        }
+        // Pure opaque 1:1 blit (exercises whole-row copy_from_slice fast path).
+        let small_opaque = crate::image::DecodedImage::new(
+            20,
+            15,
+            (0..20 * 15)
+                .flat_map(|i| [(i * 3) as u8, (i * 5) as u8, (i * 7) as u8, 255])
+                .collect(),
+        );
+        let mut got_d2 = pattern_canvas(30, 25);
+        let mut want_d2 = pattern_canvas(30, 25);
+        got_d2.blit_image(&small_opaque, -3, 4, 20, 15, 1.0);
+        blit_image_ref(&mut want_d2, &small_opaque, -3, 4, 20, 15, 1.0);
+        assert_eq!(got_d2.data, want_d2.data, "(d) 1:1 pure-opaque blit");
     }
 }

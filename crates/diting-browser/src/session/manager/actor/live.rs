@@ -260,6 +260,108 @@ impl SessionActor {
                     }
                 }
             }
+            BandDirtyKind::SubRects { rects } => {
+                let expected_len = (full_w as usize)
+                    .saturating_mul(full_h as usize)
+                    .saturating_mul(4);
+                let has_valid_shadow =
+                    self.live_stream
+                        .shadow_rgba
+                        .as_ref()
+                        .is_some_and(|(sw, sh, buf)| {
+                            *sw == full_w && *sh == full_h && buf.len() == expected_len
+                        });
+                let mut min_x = full_w;
+                let mut min_y = full_h;
+                let mut max_x = 0u32;
+                let mut max_y = 0u32;
+                if has_valid_shadow {
+                    let (_, _, shadow) = self.live_stream.shadow_rgba.as_mut().expect("checked");
+                    for r in &rects {
+                        if r.w == 0 || r.h == 0 {
+                            continue;
+                        }
+                        patch_subrect_rgba(shadow, full_w, full_h, r.x, r.y, r.w, r.h, &r.rgba);
+                        min_x = min_x.min(r.x);
+                        min_y = min_y.min(r.y);
+                        max_x = max_x.max(r.x.saturating_add(r.w).min(full_w));
+                        max_y = max_y.max(r.y.saturating_add(r.h).min(full_h));
+                    }
+                    if max_x <= min_x || max_y <= min_y {
+                        LiveDiffPayload {
+                            unchanged: true,
+                            url,
+                            width: full_w,
+                            height: full_h,
+                            dirty_x: 0,
+                            dirty_y: 0,
+                            dirty_w: 0,
+                            dirty_h: 0,
+                            render_ms: t0.elapsed().as_millis() as u32,
+                            png: Vec::new(),
+                            challenge_active,
+                            challenge_box,
+                        }
+                    } else {
+                        let ux = min_x;
+                        let uy = min_y;
+                        let uw = max_x - min_x;
+                        let uh = max_y - min_y;
+                        let mut crop = Vec::with_capacity((uw as usize) * (uh as usize) * 4);
+                        let stride = (full_w as usize) * 4;
+                        let row_bytes = (uw as usize) * 4;
+                        for row in uy..max_y {
+                            let start = (row as usize) * stride + (ux as usize) * 4;
+                            crop.extend_from_slice(&shadow[start..start + row_bytes]);
+                        }
+                        let png = encode_png_rgba_fastest(uw, uh, &crop)
+                            .map_err(|e| format!("live multi-rect png encode failed: {e}"))?;
+                        LiveDiffPayload {
+                            unchanged: false,
+                            url,
+                            width: full_w,
+                            height: full_h,
+                            dirty_x: ux,
+                            dirty_y: uy,
+                            dirty_w: uw,
+                            dirty_h: uh,
+                            render_ms: t0.elapsed().as_millis() as u32,
+                            png,
+                            challenge_active,
+                            challenge_box,
+                        }
+                    }
+                } else {
+                    diff_state.reset();
+                    let Some((full_frame, _)) =
+                        self.page.inner.viewport_band_frame(sx, sy, (vw, vh))
+                    else {
+                        return Err("live multi-rect fallback viewport frame unavailable".into());
+                    };
+                    self.live_stream.shadow_rgba =
+                        Some((full_frame.width, full_frame.height, full_frame.rgba.clone()));
+                    let png = encode_png_rgba_fastest(
+                        full_frame.width,
+                        full_frame.height,
+                        &full_frame.rgba,
+                    )
+                    .map_err(|e| format!("live multi-rect full png encode failed: {e}"))?;
+                    LiveDiffPayload {
+                        unchanged: false,
+                        url,
+                        width: full_frame.width,
+                        height: full_frame.height,
+                        dirty_x: 0,
+                        dirty_y: 0,
+                        dirty_w: full_frame.width,
+                        dirty_h: full_frame.height,
+                        render_ms: t0.elapsed().as_millis() as u32,
+                        png,
+                        challenge_active,
+                        challenge_box,
+                    }
+                }
+            }
             BandDirtyKind::ScrollShift {
                 shift_x,
                 shift_y,

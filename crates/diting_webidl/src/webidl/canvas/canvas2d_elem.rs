@@ -27,7 +27,7 @@ use crate::webidl::core::convert::throw_type_error as throw_type_err;
 
 use crate::webidl::core::v8_util::{
     as_fn, as_obj, idx_obj, priv_get_obj, priv_set, prop_bool, prop_f64, prop_fn, prop_i32,
-    prop_obj, prop_u32, set_prop_bool, set_prop_str, webidl_cb,
+    prop_obj, prop_u32, set_prop_bool, set_prop_i32, set_prop_str, webidl_cb,
 };
 
 pub(crate) use crate::webidl::cssom::css_color::parse_canvas_color as parse_css_color;
@@ -524,12 +524,19 @@ webidl_cb!(fn cb_flush_canvas_bitmaps(scope, global, _, mut rv) {
         let Some(nid) = crate::dom_wrapper::dom_node_nid_opt(scope, el) else {
             continue;
         };
+        let mut c2d_dirty: Option<(Local<v8::Object>, i32)> = None;
         let fb = if let Some(ctx) = prop_obj(scope, el, "_ctx") {
             c2d_state(scope, global, ctx).and_then(|st| {
+                let dirty_gen = prop_i32(scope, st, "dirtyGen").unwrap_or(1);
+                let flushed_gen = prop_i32(scope, st, "flushedGen").unwrap_or(0);
+                if flushed_gen > 0 && dirty_gen == flushed_gen {
+                    return None;
+                }
                 let w = prop_i32(scope, st, "w").unwrap_or(0);
                 let h = prop_i32(scope, st, "h").unwrap_or(0);
                 let ab = get_prop(scope, st, "ab")
                     .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
+                c2d_dirty = Some((st, dirty_gen));
                 Some((w, h, ab))
             })
         } else if let Some(gl_ctx) = prop_obj(scope, el, "_glCtx") {
@@ -545,17 +552,30 @@ webidl_cb!(fn cb_flush_canvas_bitmaps(scope, global, _, mut rv) {
         };
         let wv = v8::Integer::new(scope, w);
         let hv = v8::Integer::new(scope, h);
-        v8::tc_scope!(let tc, scope);
-        if call_method(
-            tc,
-            ops,
-            "op_canvas_store",
-            &[nid, wv.into(), hv.into(), px.into()],
-        )
-        .filter(|_| !tc.has_caught())
-        .is_some_and(|v| v.boolean_value(tc))
-        {
-            count += 1;
+        let (ok, changed) = {
+            v8::tc_scope!(let tc, scope);
+            match call_method(
+                tc,
+                ops,
+                "op_canvas_store",
+                &[nid, wv.into(), hv.into(), px.into()],
+            ) {
+                Some(v) if !tc.has_caught() => (true, v.boolean_value(tc)),
+                _ => {
+                    if tc.has_caught() {
+                        tc.reset();
+                    }
+                    (false, false)
+                }
+            }
+        };
+        if ok {
+            if let Some((st, dirty_gen)) = c2d_dirty {
+                set_prop_i32(scope, st, "flushedGen", dirty_gen);
+            }
+            if changed {
+                count += 1;
+            }
         }
     }
     rv.set_int32(count);

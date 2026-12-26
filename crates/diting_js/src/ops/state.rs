@@ -564,6 +564,12 @@ pub struct JsState {
     /// report fresh geometry (the AginxOS five-mutation report).
     #[cfg(feature = "screenshot")]
     pub layout_rev: std::cell::Cell<u64>,
+    /// Style-only revision counter bumped on layout/style invalidations
+    /// (`drop_layout`, `drop_paint_only`) but NOT on pure `<canvas>` pixel
+    /// commits (`drop_canvas_paint`), so `scan_demanded_css_once` skips
+    /// redundant whole-DOM style scans during canvas animation frames.
+    #[cfg(feature = "screenshot")]
+    pub css_style_rev: std::cell::Cell<u64>,
     /// True once `observer_geom_stamp` has been sampled in this realm so
     /// subsequent attribute writes keep bumping `layout_rev` even before a solve.
     #[cfg(feature = "screenshot")]
@@ -879,6 +885,8 @@ impl JsState {
         *self.geometry_cache.borrow_mut() = None;
         *self.sticky_shift_cache.borrow_mut() = None;
         self.layout_rev.set(self.layout_rev.get().wrapping_add(1));
+        self.css_style_rev
+            .set(self.css_style_rev.get().wrapping_add(1));
     }
 
     /// Effective CSS animation clock: explicit `set_css_time` wins over the
@@ -898,6 +906,8 @@ impl JsState {
     pub(crate) fn drop_paint_only(&self) {
         self.invalidate_layout_caches_for_burst();
         self.layout_rev.set(self.layout_rev.get().wrapping_add(1));
+        self.css_style_rev
+            .set(self.css_style_rev.get().wrapping_add(1));
     }
 
     /// Detached-node invalidation: a mutation on a node not connected to
@@ -919,10 +929,14 @@ impl JsState {
         self.layout_rev.set(self.layout_rev.get().wrapping_add(1));
         if is_main_connected {
             if self.layout_paint_ready.get() {
-                *self.layout_cache.borrow_mut() = None;
                 self.layout_paint_ready.set(false);
-                self.layout_text_ink_extent.set((0.0, 0.0));
-                self.layout_burst_borrowed.set(false);
+                // Drop old paint items (releasing previous canvas pixel Arcs)
+                // while keeping `styles_map` + `rects` warm so the next
+                // `ensure_paint_layout_run` takes its lazy-collect fast path
+                // with zero CSS re-cascade or Taffy re-solve.
+                if let Some((_, run)) = self.layout_cache.borrow_mut().as_mut() {
+                    run.3.clear();
+                }
             }
         } else {
             let has_paint = self
@@ -1154,6 +1168,8 @@ impl JsState {
             css_transitions: std::cell::RefCell::new(Vec::new()),
             #[cfg(feature = "screenshot")]
             layout_rev: std::cell::Cell::new(0),
+            #[cfg(feature = "screenshot")]
+            css_style_rev: std::cell::Cell::new(0),
             #[cfg(feature = "screenshot")]
             geom_stamp_observed: std::cell::Cell::new(false),
             #[cfg(feature = "screenshot")]

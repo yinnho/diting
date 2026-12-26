@@ -867,8 +867,7 @@ fn classify_mock_box_width(
 }
 
 pub(super) fn mock_box_width_hint(gs: &JsState, dom: &DomTree, nid: NodeId) -> String {
-    let epoch = dom.layout_epoch();
-    ensure_layout_run(gs, dom, epoch);
+    let epoch = ensure_layout_run(gs, dom, dom.layout_epoch());
     let live_inline = gs.layout_burst_borrowed.get();
     if gs.layout_policy.uses_real_layout() {
         let guard = gs.layout_cache.borrow();
@@ -1157,8 +1156,7 @@ fn classify_mock_offset_top(
 }
 
 pub(super) fn mock_offset_top(gs: &JsState, dom: &DomTree, nid: NodeId) -> String {
-    let epoch = dom.layout_epoch();
-    ensure_layout_run(gs, dom, epoch);
+    let epoch = ensure_layout_run(gs, dom, dom.layout_epoch());
     let live_inline = gs.layout_burst_borrowed.get();
     let val = if gs.layout_policy.uses_real_layout() {
         let guard = gs.layout_cache.borrow();

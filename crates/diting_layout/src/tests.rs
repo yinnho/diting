@@ -575,6 +575,59 @@ mod reparent_anchoring_tests {
         assert_at(&rects, 50.0, 40.0, 0.0, 0.0);
     }
 
+    #[test]
+    fn flex_column_align_items_center_centers_definite_width_child() {
+        // Genuine CSS `display: flex; flex-direction: column; align-items: center`
+        // must NOT be hijacked by block `text-align` promotion (`align_self = STRETCH`).
+        let sheet = "body { margin: 0 }";
+        let rects = layout(
+            sheet,
+            r#"<div style="display:flex;flex-direction:column;align-items:center;width:300px"><div id="c" style="width:120px;height:120px"></div></div>"#,
+        );
+        assert_at(&rects, 120.0, 120.0, 90.0, 0.0);
+
+        // `inline-flex` column with `align-items: center` centers the same way.
+        let rects_inline = layout(
+            sheet,
+            r#"<div style="display:inline-flex;flex-direction:column;align-items:center;width:300px"><div id="c" style="width:120px;height:120px"></div></div>"#,
+        );
+        assert_at(&rects_inline, 120.0, 120.0, 90.0, 0.0);
+
+        // `align-items: flex-end` on a flex column right-aligns definite-width children.
+        let rects_end = layout(
+            sheet,
+            r#"<div style="display:flex;flex-direction:column;align-items:flex-end;width:300px"><div id="c" style="width:120px;height:120px"></div></div>"#,
+        );
+        assert_at(&rects_end, 120.0, 120.0, 180.0, 0.0);
+
+        // A genuine flex column inside a float environment must NOT be demoted to Display::Block.
+        // Because the flex BFC sits beside the 20px left float at x=20, its 120px child centers
+        // at 20 + (300 - 120) / 2 = 110 (not 20).
+        let rects_float = layout(
+            sheet,
+            r#"<div style="width:400px"><div style="float:left;width:20px;height:20px"></div><div style="display:flex;flex-direction:column;align-items:center;width:300px"><div id="c" style="width:120px;height:120px"></div></div></div>"#,
+        );
+        let flex_box = rects_float
+            .values()
+            .find(|r| r.width == 300.0 && r.height == 120.0)
+            .expect("300x120 flex column inside float env");
+        let child = rects_float
+            .values()
+            .find(|r| r.width == 120.0 && r.height == 120.0)
+            .expect("120x120 flex child inside float env");
+        assert!(
+            ((child.x - flex_box.x) - 90.0).abs() < 1.0,
+            "flex column inside float env must still center child (+90 from flex box), got flex={flex_box:?} child={child:?}"
+        );
+
+        // Control: block `text-align: center` still stretches auto-width block children.
+        let rects_block = layout(
+            sheet,
+            r#"<div style="text-align:center;width:300px;height:60px"><div id="b" style="height:24px"></div></div>"#,
+        );
+        assert_at(&rects_block, 300.0, 24.0, 0.0, 0.0);
+    }
+
     // (the probe that diagnosed #188-2 lived here print-only; its matrix is
     // now pinned in abspos_self_align_tests below)
 }

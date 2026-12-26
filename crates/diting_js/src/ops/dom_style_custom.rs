@@ -49,8 +49,7 @@ fn with_style_for_custom_direct<R>(
         let style = styles.get(&nid)?;
         return Some(f(style, (vw, vh), true));
     }
-    let epoch = dom.layout_epoch();
-    super::layout_run::ensure_styles_needed(gs, dom, epoch, Some(nid));
+    let epoch = super::layout_run::ensure_styles_needed(gs, dom, dom.layout_epoch(), Some(nid));
     let vp = gs.viewport;
     let layout_hit = {
         let lg = gs.layout_cache.borrow();

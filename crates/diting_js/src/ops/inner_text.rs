@@ -383,8 +383,7 @@ pub(crate) fn inner_text_native(gs: &JsState, dom: &DomTree, nid: NodeId) -> Opt
         return Some(dom.text_content(nid));
     }
 
-    let epoch = dom.layout_epoch();
-    ensure_styles_needed(gs, dom, epoch, Some(nid));
+    let epoch = ensure_styles_needed(gs, dom, dom.layout_epoch(), Some(nid));
     let layout_guard = gs.layout_cache.borrow();
     let mock_guard = gs.style_cache.borrow();
     let styles: Option<&HashMap<NodeId, diting_css::ComputedStyle>> = layout_guard

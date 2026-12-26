@@ -1858,3 +1858,165 @@ fn preview_cli_parse_args_handles_flags_and_rejects_bad_input() {
     assert!(parse_preview_cli_args(&a(&["a.html", "--open=true"])).is_err());
     assert!(parse_preview_cli_args(&a(&["a.html", "--heap-cap-mb", "1"])).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn shm_surface_write_subrects_publishes_exact_disjoint_dirty_rects() {
+    use super::shm::{DirtyRect, FrameSink, ShmSurface};
+
+    let mut surf = ShmSurface::create("multi-rect", 32, 64, true).unwrap();
+    let base = vec![0x10u8; 32 * 64 * 4];
+    let fw0 = surf.write_full_rgba_force(&base).unwrap();
+    assert_eq!(fw0.dirty_rects.len(), 1);
+
+    // Patch two distant 4x4 regions (top y=2..6 and bottom y=54..58).
+    let top_rgba = [0xff, 0x00, 0x00, 0xff].repeat(4 * 4);
+    let bot_rgba = [0x00, 0x00, 0xff, 0xff].repeat(4 * 4);
+    let fw1 = surf
+        .write_subrects_rgba(&[(2, 2, 4, 4, &top_rgba), (20, 54, 4, 4, &bot_rgba)])
+        .unwrap()
+        .expect("multi-rect write");
+    assert_eq!(
+        fw1.dirty_rects,
+        vec![
+            DirtyRect {
+                x: 2,
+                y: 2,
+                w: 4,
+                h: 4
+            },
+            DirtyRect {
+                x: 20,
+                y: 54,
+                w: 4,
+                h: 4
+            },
+        ]
+    );
+    // Backward-compatible union rect still spans both patches.
+    assert_eq!(
+        fw1.dirty,
+        DirtyRect {
+            x: 2,
+            y: 2,
+            w: 22,
+            h: 56
+        }
+    );
+
+    // Verify the active SHM slot contains exact XRGB8888 pixels at both patches
+    // and untouched background in between.
+    let bytes = std::fs::read(surf.path()).unwrap();
+    let slot = usize::from(fw1.slot.expect("double-buffered slot"));
+    let slot_bytes = (32 * 64 * 4) as usize;
+    let slot_slice = &bytes[slot * slot_bytes..(slot + 1) * slot_bytes];
+    let px_at = |x: usize, y: usize| -> u32 {
+        let off = (y * 32 + x) * 4;
+        u32::from_le_bytes([
+            slot_slice[off],
+            slot_slice[off + 1],
+            slot_slice[off + 2],
+            slot_slice[off + 3],
+        ])
+    };
+    assert_eq!(px_at(3, 3), 0x00ff_0000);
+    assert_eq!(px_at(21, 55), 0x0000_00ff);
+    assert_eq!(px_at(10, 30), 0x0010_1010);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn uds_frame_ready_emits_disjoint_dirty_rects_for_top_hud_and_bottom_sprite() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app_dir = tmp.path().join("racing-app");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    let entry = app_dir.join("index.html");
+    std::fs::write(
+        &entry,
+        r##"<!doctype html>
+<html>
+<head><style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { width: 320px; height: 600px; background: #0b1020; position: relative; }
+  #score { position: absolute; left: 180px; top: 16px; width: 100px; height: 32px; background: #1e293b; color: #fff; font-size: 20px; }
+  #car { position: absolute; left: 160px; top: 460px; width: 48px; height: 80px; background: #38bdf8; }
+  #btn { position: absolute; left: 20px; top: 550px; width: 100px; height: 40px; background: #22c55e; }
+</style></head>
+<body>
+  <div id="score">000</div>
+  <div id="car"></div>
+  <button id="btn">Go</button>
+  <script>
+    document.getElementById("btn").addEventListener("click", () => {
+      document.getElementById("score").textContent = "120";
+      document.getElementById("car").style.left = "190px";
+      document.getElementById("car").style.top = "440px";
+    });
+  </script>
+</body>
+</html>"##,
+    )
+    .unwrap();
+
+    let sock = tmp.path().join("ui-multi.sock");
+    let handle = start(sock.clone()).await.expect("start ui-compositor");
+    let mut client = TestClient::connect(&sock).await;
+    client
+        .send(&json!({
+            "op": "open",
+            "session": "multi",
+            "entry": entry.to_string_lossy(),
+            "width": 320,
+            "height": 600,
+            "sandbox": true,
+            "app_root": app_dir.to_string_lossy()
+        }))
+        .await;
+    let opened = client.next_event(Duration::from_secs(10)).await;
+    assert_eq!(opened["event"], "opened");
+    let shm_path = PathBuf::from(opened["shm_path"].as_str().unwrap());
+    let frame1 = client.next_event(Duration::from_secs(10)).await;
+    assert_eq!(frame1["event"], "frame_ready");
+    assert_eq!(frame1["seq"], 1);
+
+    // Tap #btn to update both top #score and bottom #car in the same frame.
+    client
+        .send(&json!({"op":"touch","session":"multi","phase":"down","x":60,"y":570,"ts_ms":100}))
+        .await;
+    client
+        .send(&json!({"op":"touch","session":"multi","phase":"up","x":60,"y":570,"ts_ms":120}))
+        .await;
+
+    let (frame2, _) = client
+        .recv_until("frame_ready", Duration::from_secs(5))
+        .await;
+    assert_eq!(frame2["seq"], 2);
+    let rects = frame2["dirty_rects"]
+        .as_array()
+        .expect("frame_ready must include dirty_rects");
+    assert!(
+        rects.len() >= 2,
+        "expected >=2 disjoint dirty_rects for top HUD + bottom car, got {frame2}"
+    );
+    let rects_area: u64 = rects
+        .iter()
+        .map(|r| r["w"].as_u64().unwrap() * r["h"].as_u64().unwrap())
+        .sum();
+    let union_area =
+        frame2["dirty"]["w"].as_u64().unwrap() * frame2["dirty"]["h"].as_u64().unwrap();
+    assert!(
+        rects_area * 2 < union_area,
+        "disjoint dirty_rects area ({rects_area}) should be less than half of union area ({union_area}): {frame2}"
+    );
+    assert_eq!(
+        read_xrgb_pixel(&shm_path, 320, 600, 320 * 4, 0, 210, 480),
+        0x0038_BDF8
+    );
+
+    client
+        .send(&json!({"op": "close", "session": "multi"}))
+        .await;
+    wait_for_unlink(&shm_path, Duration::from_secs(5)).await;
+    drop(client);
+    handle.shutdown().await;
+}

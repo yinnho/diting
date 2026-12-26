@@ -784,8 +784,8 @@ fn layout_identity(styles: &HashMap<NodeId, diting_css::ComputedStyle>) -> Layou
 /// tripped the 10s eval watchdog — surfacing as silent `null` eval results
 /// and dead clicks.
 #[cfg(feature = "screenshot")]
-pub(crate) fn ensure_layout_run(gs: &JsState, dom: &DomTree, epoch: u64) {
-    ensure_layout_run_needed(gs, dom, epoch, None);
+pub(crate) fn ensure_layout_run(gs: &JsState, dom: &DomTree, epoch: u64) -> u64 {
+    ensure_layout_run_needed(gs, dom, epoch, None)
 }
 
 /// Run (or reuse) the style cascade for the live DOM and pass the computed
@@ -799,9 +799,9 @@ pub(crate) fn with_computed_styles_map<R>(
 ) -> Option<R> {
     let dom = gs.dom.as_ref()?;
     let epoch = dom.layout_epoch();
-    let rev = gs.observe_layout_rev();
+    let rev = gs.css_style_rev.get();
     let base = sheet_base_url(dom, &gs.document.url());
-    ensure_styles_needed(gs, dom, epoch, None);
+    let epoch = ensure_styles_needed(gs, dom, epoch, None);
     let real_layout = gs.layout_policy.uses_real_layout();
     if real_layout {
         let lc = gs.layout_cache.borrow();
@@ -826,7 +826,7 @@ pub(crate) fn ensure_styles_needed(
     dom: &DomTree,
     epoch: u64,
     needed_style: Option<NodeId>,
-) {
+) -> u64 {
     let prev = gs.last_layout_solve_at.get();
     let in_cooldown = dom.len() > LAYOUT_BURST_FREEZE_NODES
         && prev.is_some_and(|(t, cooldown, _)| t.elapsed() < cooldown);
@@ -838,7 +838,7 @@ pub(crate) fn ensure_styles_needed(
                 && !(gs.layout_burst_borrowed.get() && !in_cooldown)
         });
         if layout_fresh {
-            return;
+            return epoch;
         }
     }
     let style_fresh = gs.style_cache.borrow().as_ref().is_some_and(|(e, styles)| {
@@ -847,7 +847,7 @@ pub(crate) fn ensure_styles_needed(
             && !(gs.layout_burst_borrowed.get() && !in_cooldown)
     });
     if style_fresh {
-        return;
+        return epoch;
     }
     if dom.len() > LAYOUT_BURST_FREEZE_NODES
         && (in_cooldown || (!real_layout && gs.mock_cascade_done.get()))
@@ -862,7 +862,7 @@ pub(crate) fn ensure_styles_needed(
                     gs.layout_burst_borrowed.set(true);
                 }
                 *gs.style_cache.borrow_mut() = Some((epoch, styles));
-                return;
+                return epoch;
             }
         }
     }
@@ -878,8 +878,14 @@ pub(crate) fn ensure_styles_needed(
     {
         clear_layout_cache_slot(gs);
     }
+    let pre_dom_epoch = dom.layout_epoch();
     let solve_start = std::time::Instant::now();
     let (run, _) = layout_run_all(gs, dom, LayoutMode::StyleOnly, None);
+    let stored_epoch = if epoch == pre_dom_epoch {
+        dom.layout_epoch()
+    } else {
+        epoch
+    };
     let (cooldown, burst_count) = compute_burst_cooldown(prev, solve_start, solve_start.elapsed());
     if !real_layout {
         gs.mock_cascade_done.set(true);
@@ -887,7 +893,8 @@ pub(crate) fn ensure_styles_needed(
             .set(Some((std::time::Instant::now(), cooldown, burst_count)));
     }
     gs.layout_burst_borrowed.set(false);
-    *gs.style_cache.borrow_mut() = Some((epoch, run.2));
+    *gs.style_cache.borrow_mut() = Some((stored_epoch, run.2));
+    stored_epoch
 }
 
 #[cfg(feature = "screenshot")]
@@ -896,10 +903,9 @@ pub(crate) fn ensure_layout_run_needed(
     dom: &DomTree,
     epoch: u64,
     needed_style: Option<NodeId>,
-) {
+) -> u64 {
     if !gs.layout_policy.uses_real_layout() {
-        ensure_styles_needed(gs, dom, epoch, needed_style);
-        return;
+        return ensure_styles_needed(gs, dom, epoch, needed_style);
     }
     let prev = gs.last_layout_solve_at.get();
     let in_cooldown = dom.len() > LAYOUT_BURST_FREEZE_NODES
@@ -913,7 +919,7 @@ pub(crate) fn ensure_layout_run_needed(
                 gs.layout_burst_borrowed.set(true);
                 *gs.layout_cache.borrow_mut() = Some((epoch, run));
                 *gs.style_cache.borrow_mut() = None;
-                return;
+                return epoch;
             }
         }
         clear_layout_cache_slot(gs);
@@ -931,18 +937,26 @@ pub(crate) fn ensure_layout_run_needed(
         {
             *gs.geometry_cache.borrow_mut() = None;
         }
+        let pre_dom_epoch = dom.layout_epoch();
         let solve_start = std::time::Instant::now();
         let (run, ink) = layout_run_all(gs, dom, LayoutMode::GeometryOnly, pre_styles);
+        let stored_epoch = if epoch == pre_dom_epoch {
+            dom.layout_epoch()
+        } else {
+            epoch
+        };
         let (cooldown, burst_count) =
             compute_burst_cooldown(prev, solve_start, solve_start.elapsed());
         gs.layout_burst_borrowed.set(false);
-        *gs.layout_cache.borrow_mut() = Some((epoch, run));
+        *gs.layout_cache.borrow_mut() = Some((stored_epoch, run));
         gs.layout_paint_ready.set(false);
         gs.layout_text_ink_extent.set(ink);
         *gs.style_cache.borrow_mut() = None;
         gs.last_layout_solve_at
             .set(Some((std::time::Instant::now(), cooldown, burst_count)));
+        return stored_epoch;
     }
+    epoch
 }
 
 /// Ensure `gs.layout_cache` carries full paint items (`Vec<PaintItem>`, sticky
@@ -953,15 +967,14 @@ pub(crate) fn ensure_layout_run_needed(
 /// re-solving Taffy. Used ONLY by paint/raster/text-geom consumers (`/screenshot`,
 /// `band.rs`, `text_geom.rs`, and SVG-descendant geometry fallback).
 #[cfg(feature = "screenshot")]
-pub(crate) fn ensure_paint_layout_run(gs: &JsState, dom: &DomTree, epoch: u64) {
+pub(crate) fn ensure_paint_layout_run(gs: &JsState, dom: &DomTree, epoch: u64) -> u64 {
     if !gs.layout_policy.uses_real_layout() {
-        ensure_styles_needed(gs, dom, epoch, None);
-        return;
+        return ensure_styles_needed(gs, dom, epoch, None);
     }
     let epoch_matches = gs.layout_cache.borrow().as_ref().map(|(e, _)| *e == epoch) == Some(true);
     let fresh = epoch_matches && !gs.layout_burst_borrowed.get();
     if fresh && gs.layout_paint_ready.get() {
-        return;
+        return epoch;
     }
     // Lazy upgrade: geometry-only layout already ran for `epoch` and
     // `geometry_cache` holds the live `SolvedGeometry` — collect paint items
@@ -1013,7 +1026,7 @@ pub(crate) fn ensure_paint_layout_run(gs: &JsState, dom: &DomTree, epoch: u64) {
             *gs.layout_cache.borrow_mut() = Some((e, upgraded));
             gs.layout_paint_ready.set(true);
             gs.layout_text_ink_extent.set(ink);
-            return;
+            return e;
         }
     }
     clear_layout_cache_slot(gs);
@@ -1025,9 +1038,15 @@ pub(crate) fn ensure_paint_layout_run(gs: &JsState, dom: &DomTree, epoch: u64) {
     if !geom_fresh {
         *gs.geometry_cache.borrow_mut() = None;
     }
+    let pre_dom_epoch = dom.layout_epoch();
     let (run, ink) = layout_run_all(gs, dom, LayoutMode::WithPaint, pre_styles);
+    let stored_epoch = if epoch == pre_dom_epoch {
+        dom.layout_epoch()
+    } else {
+        epoch
+    };
     gs.layout_burst_borrowed.set(false);
-    *gs.layout_cache.borrow_mut() = Some((epoch, run));
+    *gs.layout_cache.borrow_mut() = Some((stored_epoch, run));
     gs.layout_paint_ready.set(true);
     gs.layout_text_ink_extent.set(ink);
     *gs.style_cache.borrow_mut() = None;
@@ -1036,6 +1055,7 @@ pub(crate) fn ensure_paint_layout_run(gs: &JsState, dom: &DomTree, epoch: u64) {
         std::time::Duration::ZERO,
         1,
     )));
+    stored_epoch
 }
 
 #[cfg(feature = "screenshot")]
@@ -1052,8 +1072,7 @@ pub(crate) use super::hit_test::{
 #[cfg(feature = "screenshot")]
 pub fn text_ink_extent(gs: &JsState) -> Option<(f32, f32)> {
     let dom = gs.dom.as_ref()?;
-    let epoch = dom.layout_epoch();
-    ensure_layout_run(gs, dom, epoch);
+    let epoch = ensure_layout_run(gs, dom, dom.layout_epoch());
     let guard = gs.layout_cache.borrow();
     let _ = guard.as_ref().filter(|(e, _)| *e == epoch)?;
     Some(gs.layout_text_ink_extent.get())
@@ -1710,5 +1729,75 @@ mod tests {
             .and_then(|(_, run)| run.0.get(&btn).map(|r| r[2]))
             .unwrap();
         assert!((width - 200.0).abs() < 0.5, "got width={width}");
+    }
+
+    #[test]
+    fn band_frame_and_capture_do_not_panic_when_layout_clears_hidden_focus() {
+        let dom = diting_dom::parse_html(
+            "<html><head><style id='st'></style></head><body style='margin:0'>\
+             <div id='ov' style='width:400px;height:200px;background:#111'>\
+               <input id='inp' style='display:block;width:200px;height:40px' value='x'>\
+             </div>\
+             <div id='stage' style='width:100%;height:300px;background:#0f172a'>\
+               <canvas id='cv'></canvas>\
+             </div></body></html>",
+        );
+        let inp = dom.get_element_by_id("inp").unwrap();
+        let ov = dom.get_element_by_id("ov").unwrap();
+        let stage = dom.get_element_by_id("stage").unwrap();
+        let gs = JsState {
+            layout_policy: crate::LayoutPolicy::OnDemand,
+            viewport: (400.0, 600.0),
+            dom: Some(dom),
+            ..Default::default()
+        };
+        {
+            let dom_ref = gs.dom.as_ref().unwrap();
+            dom_ref.set_focus_visible(Some(inp), true, Some(true));
+            dom_ref.set_attribute_noted(ov, "style", "display:none");
+        }
+        // Previously panicked at layout_run.rs:747:22 (BorrowMutError) because
+        // band_frame_inner held `gs.layout_cache.borrow()` across `sticky_shifts`
+        // after `layout_run_all` bumped `dom.layout_epoch()` via `set_focus_visible`.
+        let (frame, _) = crate::ops::band::band_frame(&gs, 0.0, 0.0, (400.0, 600.0))
+            .expect("band_frame must succeed when hidden focus is cleared");
+        assert_eq!((frame.width, frame.height), (400, 600));
+        assert!(gs.dom.as_ref().unwrap().focused_node().is_none());
+
+        // Repeat the exact same focus-clear path through capture_rgba and clientWidth.
+        {
+            let dom_ref = gs.dom.as_ref().unwrap();
+            dom_ref.set_focus_visible(Some(inp), true, Some(true));
+        }
+        gs.drop_layout();
+        let (cap, _) = crate::ops::band::capture_live_rgba(
+            &gs,
+            &crate::ops::band::LiveCaptureOptions {
+                viewport: (400.0, 600.0),
+                scroll: (0.0, 0.0),
+                full_page: false,
+                scale: 1.0,
+                clip: None,
+                selector: None,
+                selector_all: false,
+                root_bg_url: None,
+                splice_scrollbars: true,
+            },
+        )
+        .expect("capture_live_rgba must succeed when hidden focus is cleared");
+        assert_eq!((cap.width, cap.height), (400, 600));
+
+        {
+            let dom_ref = gs.dom.as_ref().unwrap();
+            dom_ref.set_focus_visible(Some(inp), true, Some(true));
+        }
+        gs.drop_layout();
+        let dom_ref = gs.dom.as_ref().unwrap();
+        let geom = crate::ops::dom_style::client_offset_geom_vals(&gs, dom_ref, Some(stage), "")
+            .expect("client_offset_geom_vals must not return None after focus-clear");
+        assert!(
+            (geom[2] - 400.0).abs() < 1.0 && (geom[3] - 300.0).abs() < 1.0,
+            "stage clientWidth/clientHeight mismatch: {geom:?}"
+        );
     }
 }

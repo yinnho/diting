@@ -589,14 +589,13 @@ pub(super) fn layout_rect_vals(gs: &JsState, dom: &DomTree, nid: NodeId) -> Opti
     if !gs.layout_policy.uses_real_layout() {
         return None;
     }
-    let epoch = dom.layout_epoch();
-    ensure_layout_run(gs, dom, epoch);
-    let read_rect = || {
+    let mut epoch = ensure_layout_run(gs, dom, dom.layout_epoch());
+    let read_rect = |ep: u64| {
         gs.layout_cache
             .borrow()
             .as_ref()
             .map(|(e, (m, _, styles, ..))| {
-                if *e == epoch {
+                if *e == ep {
                     let r = m.get(&nid).copied();
                     let missing_borrowed = r.is_none()
                         && gs.layout_burst_borrowed.get()
@@ -609,13 +608,13 @@ pub(super) fn layout_rect_vals(gs: &JsState, dom: &DomTree, nid: NodeId) -> Opti
             })
             .unwrap_or((None, false, false))
     };
-    let (mut rect, mut has_epoch, mut missing_in_borrowed) = read_rect();
+    let (mut rect, mut has_epoch, mut missing_in_borrowed) = read_rect(epoch);
     // SVG descendant bounding boxes (`<rect>`, `<circle>`, `<path>`, …)
     // are populated by SVG compilation during paint collect — upgrade
     // lazily only when JS explicitly measures an SVG child.
     if rect.is_none() && !gs.layout_paint_ready.get() && is_svg_descendant(dom, nid) {
-        ensure_paint_layout_run(gs, dom, epoch);
-        (rect, has_epoch, missing_in_borrowed) = read_rect();
+        epoch = ensure_paint_layout_run(gs, dom, epoch);
+        (rect, has_epoch, missing_in_borrowed) = read_rect(epoch);
     }
     match rect {
         // Sticky v1: the border-box rect carries the scroll-dependent
@@ -642,8 +641,7 @@ pub(super) fn local_geom_vals(gs: &JsState, dom: &DomTree, nid: NodeId) -> Optio
     if !gs.layout_policy.uses_real_layout() {
         return None;
     }
-    let epoch = dom.layout_epoch();
-    ensure_layout_run(gs, dom, epoch);
+    let mut epoch = ensure_layout_run(gs, dom, dom.layout_epoch());
     let mut geom = gs.layout_cache.borrow().as_ref().and_then(|(e, run)| {
         if *e == epoch {
             run.4.get(&nid).copied()
@@ -652,7 +650,7 @@ pub(super) fn local_geom_vals(gs: &JsState, dom: &DomTree, nid: NodeId) -> Optio
         }
     });
     if geom.is_none() && !gs.layout_paint_ready.get() && is_svg_descendant(dom, nid) {
-        ensure_paint_layout_run(gs, dom, epoch);
+        epoch = ensure_paint_layout_run(gs, dom, epoch);
         geom = gs.layout_cache.borrow().as_ref().and_then(|(e, run)| {
             if *e == epoch {
                 run.4.get(&nid).copied()
@@ -683,8 +681,7 @@ pub(super) fn paint_order_vals(gs: &JsState, dom: &DomTree) -> Vec<i32> {
     if !gs.layout_policy.uses_real_layout() {
         return Vec::new();
     }
-    let epoch = dom.layout_epoch();
-    ensure_layout_run(gs, dom, epoch);
+    let epoch = ensure_layout_run(gs, dom, dom.layout_epoch());
     gs.layout_cache
         .borrow()
         .as_ref()
@@ -857,8 +854,7 @@ pub(super) fn iframe_host_geom_vals(
             ])
         };
     if root == dom.document() {
-        let epoch = dom.layout_epoch();
-        ensure_layout_run(gs, dom, epoch);
+        let epoch = ensure_layout_run(gs, dom, dom.layout_epoch());
         let sh = *sticky_shifts(gs, dom).get(&nid).unwrap_or(&[0.0, 0.0]);
         let guard = gs.layout_cache.borrow();
         let (_, run) = guard.as_ref().filter(|(e, _)| *e == epoch)?;
@@ -886,8 +882,7 @@ pub(super) fn event_offset_vals(
     if !gs.layout_policy.uses_real_layout() {
         return None;
     }
-    let epoch = dom.layout_epoch();
-    ensure_layout_run(gs, dom, epoch);
+    let epoch = ensure_layout_run(gs, dom, dom.layout_epoch());
     // CSSOM View §10.1: for SVG descendant targets (anything inside an <svg>
     // other than the outermost <svg> itself), offsetX/offsetY are relative to
     // the padding edge of the outermost enclosing <svg> element.
@@ -949,8 +944,7 @@ pub(super) fn is_viewport_fixed_val(gs: &JsState, dom: &DomTree, nid: NodeId) ->
     if !gs.layout_policy.uses_real_layout() {
         return false;
     }
-    let epoch = dom.layout_epoch();
-    ensure_layout_run(gs, dom, epoch);
+    let epoch = ensure_layout_run(gs, dom, dom.layout_epoch());
     gs.layout_cache
         .borrow()
         .as_ref()
@@ -977,8 +971,7 @@ pub(super) fn is_scroll_container_val(
         let run = iframe_layout_run_opts(gs, dom, root, vw, vh, no_scroll);
         return is_element_scroller(dom, &run.0, &run.2, nid);
     }
-    let epoch = dom.layout_epoch();
-    ensure_layout_run(gs, dom, epoch);
+    let epoch = ensure_layout_run(gs, dom, dom.layout_epoch());
     let guard = gs.layout_cache.borrow();
     let Some((_, (rects, _, styles, _, _, _, _))) = guard.as_ref().filter(|(e, _)| *e == epoch)
     else {
@@ -1021,8 +1014,7 @@ pub(super) fn client_offset_geom_vals(
         let raw = super::scrollbar_items::iframe_client_offset_geom(gs, dom, nid, op_s, ivp_s);
         return parse_json_f64_array::<6>(&raw);
     }
-    let epoch = dom.layout_epoch();
-    ensure_layout_run(gs, dom, epoch);
+    let epoch = ensure_layout_run(gs, dom, dom.layout_epoch());
     let shifts = sticky_shifts(gs, dom);
     let guard = gs.layout_cache.borrow();
     let (_, run) = guard.as_ref().filter(|(e, _)| *e == epoch)?;
@@ -1122,8 +1114,7 @@ pub(super) fn scroll_extent_vals(
         let raw = super::scrollbar_items::iframe_scroll_extent(gs, dom, nid, root, arg2);
         return parse_json_f64_array::<2>(&raw);
     }
-    let epoch = dom.layout_epoch();
-    ensure_layout_run(gs, dom, epoch);
+    let epoch = ensure_layout_run(gs, dom, dom.layout_epoch());
     let guard = gs.layout_cache.borrow();
     let (_, (rects, _, styles, _items, local_geom, _, _)) =
         guard.as_ref().filter(|(e, _)| *e == epoch)?;
@@ -1180,8 +1171,7 @@ pub(super) fn viewport_bars_vals(
         let run = iframe_layout_run_opts(gs, dom, root, vw, vh, no_scroll);
         return Some(pack(html_of(&run.2), &run.2));
     }
-    let epoch = dom.layout_epoch();
-    ensure_layout_run(gs, dom, epoch);
+    let epoch = ensure_layout_run(gs, dom, dom.layout_epoch());
     let guard = gs.layout_cache.borrow();
     let (_, run) = guard.as_ref().filter(|(e, _)| *e == epoch)?;
     Some(pack(html_of(&run.2), &run.2))

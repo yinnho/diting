@@ -250,6 +250,8 @@ pub enum CompositorEvent {
         session: String,
         seq: u64,
         dirty: DirtyRect,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        dirty_rects: Vec<DirtyRect>,
         #[serde(skip_serializing_if = "Option::is_none")]
         slot: Option<u8>,
         render_ms: u64,
@@ -600,6 +602,13 @@ impl SurfaceSession {
             diting::diting_js::ops::BandDirtyKind::SubRect { x, y, w, h, rgba } => {
                 self.sink.write_subrect_rgba(x, y, w, h, &rgba)
             }
+            diting::diting_js::ops::BandDirtyKind::SubRects { rects } => {
+                let refs: Vec<(u32, u32, u32, u32, &[u8])> = rects
+                    .iter()
+                    .map(|r| (r.x, r.y, r.w, r.h, r.rgba.as_slice()))
+                    .collect();
+                self.sink.write_subrects_rgba(&refs)
+            }
             diting::diting_js::ops::BandDirtyKind::ScrollShift {
                 shift_x,
                 shift_y,
@@ -624,6 +633,7 @@ impl SurfaceSession {
                 session: self.cfg.session.clone(),
                 seq: self.frame_seq,
                 dirty: write.dirty,
+                dirty_rects: write.dirty_rects,
                 slot: write.slot,
                 render_ms,
             });

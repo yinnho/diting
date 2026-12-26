@@ -64,9 +64,12 @@ impl DirtyRect {
 }
 
 /// Outcome of publishing one frame to a [`FrameSink`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrameWrite {
     pub dirty: DirtyRect,
+    /// Disjoint dirty rectangles written for this frame (1 entry for a single
+    /// rect / full frame; up to 8 entries for multi-rect incremental frames).
+    pub dirty_rects: Vec<DirtyRect>,
     /// Active buffer slot (`Some(0)` or `Some(1)`) when double-buffered;
     /// `None` for single-buffered surfaces so wire frames omit `"slot"`.
     pub slot: Option<u8>,
@@ -100,6 +103,13 @@ pub trait FrameSink {
         w: u32,
         h: u32,
         rgba: &[u8],
+    ) -> io::Result<Option<FrameWrite>>;
+
+    /// Patch multiple disjoint sub-rectangles `(x, y, w, h, rgba)` in one
+    /// frame publish without unioning distant regions into a single huge write.
+    fn write_subrects_rgba(
+        &mut self,
+        rects: &[(u32, u32, u32, u32, &[u8])],
     ) -> io::Result<Option<FrameWrite>>;
 
     /// Shift the shadow framebuffer by `(shift_x, shift_y)` pixels and paint
@@ -174,11 +184,23 @@ impl ChannelFrameSink {
     }
 
     fn send_patch(&self, dirty: DirtyRect) -> io::Result<FrameWrite> {
+        self.send_patch_with_rects(dirty, vec![dirty])
+    }
+
+    fn send_patch_with_rects(
+        &self,
+        dirty: DirtyRect,
+        dirty_rects: Vec<DirtyRect>,
+    ) -> io::Result<FrameWrite> {
         let rgba = self.extract_rect_rgba(dirty);
         self.patch_tx
             .send(FramePatch { dirty, rgba })
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "frame patch channel closed"))?;
-        Ok(FrameWrite { dirty, slot: None })
+        Ok(FrameWrite {
+            dirty,
+            dirty_rects,
+            slot: None,
+        })
     }
 
     fn diff_and_update_full(&mut self, rgba: &[u8]) -> io::Result<Option<DirtyRect>> {
@@ -376,6 +398,27 @@ impl FrameSink for ChannelFrameSink {
         self.send_patch(dirty).map(Some)
     }
 
+    fn write_subrects_rgba(
+        &mut self,
+        rects: &[(u32, u32, u32, u32, &[u8])],
+    ) -> io::Result<Option<FrameWrite>> {
+        let mut changed: Vec<DirtyRect> = Vec::with_capacity(rects.len());
+        let mut union: Option<DirtyRect> = None;
+        for &(x, y, w, h, rgba) in rects {
+            if let Some(sub) = self.patch_subrect_into_shadow(x, y, w, h, rgba)? {
+                union = Some(match union {
+                    Some(prev) => prev.union(sub),
+                    None => sub,
+                });
+                changed.push(sub);
+            }
+        }
+        let Some(dirty) = union else {
+            return Ok(None);
+        };
+        self.send_patch_with_rects(dirty, changed).map(Some)
+    }
+
     fn apply_scroll_shift_and_strips(
         &mut self,
         shift_x: i32,
@@ -461,16 +504,18 @@ pub struct ShmSurface {
     double_buffer: bool,
     /// Latest presented pixels in `0x00RRGGBB` format (`width * height`).
     shadow: Vec<u32>,
-    /// Reusable single-row byte scratch buffer (`stride` bytes) avoiding
-    /// per-frame heap allocations during `write_all_at`.
-    row_buf: Vec<u8>,
+    /// Reusable multi-row byte scratch buffer (up to `SHM_WRITE_CHUNK_ROWS`
+    /// rows × `stride` bytes) so tall dirty regions issue chunked `write_all_at`
+    /// syscalls instead of one syscall per scanline.
+    chunk_buf: Vec<u8>,
     /// Next slot index to publish (`0` or `1`) when `double_buffer == true`.
     next_slot: usize,
     /// Tracks whether each slot has received at least one full copy of `shadow`.
     slot_initialized: [bool; 2],
-    /// Dirty rectangle of the immediately preceding published frame so a
-    /// double-buffered write brings the alternate slot fully up to date.
-    prev_dirty: Option<DirtyRect>,
+    /// Dirty rectangles of the immediately preceding published frame so a
+    /// double-buffered write brings the alternate slot fully up to date
+    /// without unioning distant regions.
+    prev_dirty_rects: Vec<DirtyRect>,
 }
 
 #[cfg(unix)]
@@ -516,6 +561,8 @@ impl ShmSurface {
         }
 
         let px_count = (width as usize) * (height as usize);
+        let chunk_rows = (height as usize).clamp(1, SHM_WRITE_CHUNK_ROWS);
+        let chunk_bytes = chunk_rows.saturating_mul(stride as usize);
         Ok(Self {
             path,
             file,
@@ -524,10 +571,10 @@ impl ShmSurface {
             stride,
             double_buffer,
             shadow: vec![0u32; px_count],
-            row_buf: vec![0u8; stride as usize],
+            chunk_buf: vec![0u8; chunk_bytes],
             next_slot: 0,
             slot_initialized: [false, false],
-            prev_dirty: None,
+            prev_dirty_rects: Vec::new(),
         })
     }
 
@@ -540,8 +587,18 @@ impl ShmSurface {
         (slot as u64) * (self.stride as u64) * (self.height as u64)
     }
 
-    /// Write `rect` from `self.shadow` into `slot` via safe `FileExt::write_all_at`.
-    fn write_shadow_rect_to_slot(&mut self, slot: usize, rect: DirtyRect) -> io::Result<()> {
+    /// Write `rect` from `self.shadow` into `slot` via safe `FileExt::write_all_at`
+    /// without flushing so multi-rect publishes batch a single flush.
+    ///
+    /// Full-width or tall rectangles batch up to `SHM_WRITE_CHUNK_ROWS`
+    /// contiguous scanlines per `pwrite` syscall (replacing ~1,800 syscalls on
+    /// a tall canvas update with ~29), while small narrow rects write only
+    /// their exact column span.
+    fn write_shadow_rect_to_slot_unflushed(
+        &mut self,
+        slot: usize,
+        rect: DirtyRect,
+    ) -> io::Result<()> {
         let x0 = rect.x.min(self.width);
         let y0 = rect.y.min(self.height);
         let x1 = rect.x.saturating_add(rect.w).min(self.width);
@@ -551,64 +608,120 @@ impl ShmSurface {
         }
 
         let base_off = self.slot_byte_offset(slot);
-        let row_pixels = (x1 - x0) as usize;
-        let row_bytes = row_pixels * 4;
+        let rect_w = x1 - x0;
+        let rect_h = y1 - y0;
         let w = self.width as usize;
-        let stride = self.stride as u64;
+        let stride = self.stride as usize;
+        let stride_u64 = self.stride as u64;
 
+        let use_full_row_chunks = (x0 == 0 && x1 == self.width)
+            || rect_h >= 48
+            || (rect_h >= 16 && rect_w.saturating_mul(4) >= self.width);
+
+        if use_full_row_chunks {
+            let max_chunk_rows = (self.chunk_buf.len() / stride).max(1);
+            let mut y = y0 as usize;
+            let y_end = y1 as usize;
+            while y < y_end {
+                let rows = (y_end - y).min(max_chunk_rows);
+                let src = &self.shadow[y * w..(y + rows) * w];
+                let out_bytes = rows * stride;
+                let dst = &mut self.chunk_buf[..out_bytes];
+                for (dst_px, &px) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src.iter()) {
+                    *dst_px = (px & 0x00FF_FFFF).to_le_bytes();
+                }
+                let file_off = base_off + (y as u64) * stride_u64;
+                self.file.write_all_at(dst, file_off)?;
+                y += rows;
+            }
+            return Ok(());
+        }
+
+        let row_pixels = rect_w as usize;
+        let row_bytes = row_pixels * 4;
         for y in y0..y1 {
             let src_start = (y as usize) * w + (x0 as usize);
             let src_slice = &self.shadow[src_start..src_start + row_pixels];
-            let dst = &mut self.row_buf[..row_bytes];
-            for (i, &px) in src_slice.iter().enumerate() {
-                let le = px.to_le_bytes();
-                let off = i * 4;
-                dst[off] = le[0];
-                dst[off + 1] = le[1];
-                dst[off + 2] = le[2];
-                dst[off + 3] = 0x00;
+            let dst = &mut self.chunk_buf[..row_bytes];
+            for (dst_px, &px) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src_slice.iter()) {
+                *dst_px = (px & 0x00FF_FFFF).to_le_bytes();
             }
-            let file_off = base_off + (y as u64) * stride + (x0 as u64) * 4;
+            let file_off = base_off + (y as u64) * stride_u64 + (x0 as u64) * 4;
             self.file.write_all_at(dst, file_off)?;
         }
-        self.file.flush()?;
         Ok(())
     }
 
-    /// Publish `cur_dirty` from `self.shadow` into the active slot, bringing the
-    /// alternate slot fully up to date when double-buffered.
+    /// Publish one dirty rect from `self.shadow` into the active slot.
     fn publish_dirty(&mut self, cur_dirty: DirtyRect) -> io::Result<FrameWrite> {
+        self.publish_dirty_rects(&[cur_dirty])
+    }
+
+    /// Publish one or more dirty rects from `self.shadow` into the active slot,
+    /// bringing the alternate slot up to date when double-buffered without
+    /// unioning distant rects into one full-span copy.
+    fn publish_dirty_rects(&mut self, cur_rects: &[DirtyRect]) -> io::Result<FrameWrite> {
+        let union_dirty = cur_rects
+            .iter()
+            .copied()
+            .reduce(DirtyRect::union)
+            .unwrap_or(DirtyRect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0,
+            });
+        let dirty_rects = cur_rects.to_vec();
         if !self.double_buffer {
-            self.write_shadow_rect_to_slot(0, cur_dirty)?;
+            for &r in cur_rects {
+                self.write_shadow_rect_to_slot_unflushed(0, r)?;
+            }
+            self.file.flush()?;
             self.slot_initialized[0] = true;
-            self.prev_dirty = Some(cur_dirty);
+            self.prev_dirty_rects = dirty_rects.clone();
             return Ok(FrameWrite {
-                dirty: cur_dirty,
+                dirty: union_dirty,
+                dirty_rects,
                 slot: None,
             });
         }
 
         let slot = self.next_slot;
-        let write_rect = if !self.slot_initialized[slot] {
-            DirtyRect {
-                x: 0,
-                y: 0,
-                w: self.width,
-                h: self.height,
-            }
-        } else if let Some(prev) = self.prev_dirty {
-            prev.union(cur_dirty)
+        if !self.slot_initialized[slot] {
+            self.write_shadow_rect_to_slot_unflushed(
+                slot,
+                DirtyRect {
+                    x: 0,
+                    y: 0,
+                    w: self.width,
+                    h: self.height,
+                },
+            )?;
         } else {
-            cur_dirty
-        };
-
-        self.write_shadow_rect_to_slot(slot, write_rect)?;
+            let mut to_write: Vec<DirtyRect> =
+                Vec::with_capacity(self.prev_dirty_rects.len() + cur_rects.len());
+            for &r in self.prev_dirty_rects.iter().chain(cur_rects.iter()) {
+                if r.w == 0 || r.h == 0 {
+                    continue;
+                }
+                if let Some(existing) = to_write.iter_mut().find(|e| dirty_rects_overlap(**e, r)) {
+                    *existing = existing.union(r);
+                } else {
+                    to_write.push(r);
+                }
+            }
+            for r in to_write {
+                self.write_shadow_rect_to_slot_unflushed(slot, r)?;
+            }
+        }
+        self.file.flush()?;
         self.slot_initialized[slot] = true;
-        self.prev_dirty = Some(cur_dirty);
+        self.prev_dirty_rects = dirty_rects.clone();
         self.next_slot ^= 1;
 
         Ok(FrameWrite {
-            dirty: cur_dirty,
+            dirty: union_dirty,
+            dirty_rects,
             slot: Some(slot as u8),
         })
     }
@@ -639,23 +752,35 @@ impl ShmSurface {
             let row_byte_off = row_px_off * 4;
             let src_row = &rgba[row_byte_off..row_byte_off + w * 4];
             let dst_row = &mut self.shadow[row_px_off..row_px_off + w];
-            for (x, chunk) in src_row.as_chunks::<4>().0.iter().enumerate() {
+            let mut row_first: Option<usize> = None;
+            let mut row_last = 0usize;
+            for (x, (chunk, dst_px)) in src_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_row.iter_mut())
+                .enumerate()
+            {
                 let px = Self::rgba_to_xrgb(chunk[0], chunk[1], chunk[2]);
-                if dst_row[x] != px {
-                    dst_row[x] = px;
+                if *dst_px != px {
+                    *dst_px = px;
+                    if row_first.is_none() {
+                        row_first = Some(x);
+                    }
+                    row_last = x + 1;
+                }
+            }
+            if let Some(fx) = row_first {
+                if !any_dirty {
                     any_dirty = true;
-                    if x < min_x {
-                        min_x = x;
-                    }
-                    if x + 1 > max_x {
-                        max_x = x + 1;
-                    }
-                    if y < min_y {
-                        min_y = y;
-                    }
-                    if y + 1 > max_y {
-                        max_y = y + 1;
-                    }
+                    min_y = y;
+                }
+                max_y = y + 1;
+                if fx < min_x {
+                    min_x = fx;
+                }
+                if row_last > max_x {
+                    max_x = row_last;
                 }
             }
         }
@@ -706,32 +831,47 @@ impl ShmSurface {
         let mut max_y = 0usize;
         let mut any_dirty = false;
 
+        let x0_u = x0 as usize;
+        let row_px = (x1 - x0) as usize;
+        let src_x0 = (x0 - x) as usize;
         for sy in y0..y1 {
             let src_y = (sy - y) as usize;
-            let src_off = src_y * sub_w * 4;
-            let dst_row_off = (sy as usize) * surf_w;
-            for sx in x0..x1 {
-                let src_x = (sx - x) as usize;
-                let off = src_off + src_x * 4;
-                let px = Self::rgba_to_xrgb(rgba[off], rgba[off + 1], rgba[off + 2]);
-                let dst_idx = dst_row_off + (sx as usize);
-                if self.shadow[dst_idx] != px {
-                    self.shadow[dst_idx] = px;
+            let src_byte_start = (src_y * sub_w + src_x0) * 4;
+            let src_row = &rgba[src_byte_start..src_byte_start + row_px * 4];
+            let dst_start = (sy as usize) * surf_w + x0_u;
+            let dst_row = &mut self.shadow[dst_start..dst_start + row_px];
+            let mut row_first: Option<usize> = None;
+            let mut row_last = 0usize;
+            for (dx, (chunk, dst_px)) in src_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_row.iter_mut())
+                .enumerate()
+            {
+                let px = Self::rgba_to_xrgb(chunk[0], chunk[1], chunk[2]);
+                if *dst_px != px {
+                    *dst_px = px;
+                    if row_first.is_none() {
+                        row_first = Some(dx);
+                    }
+                    row_last = dx + 1;
+                }
+            }
+            if let Some(fx) = row_first {
+                let sy_u = sy as usize;
+                if !any_dirty {
                     any_dirty = true;
-                    let sx_u = sx as usize;
-                    let sy_u = sy as usize;
-                    if sx_u < min_x {
-                        min_x = sx_u;
-                    }
-                    if sx_u + 1 > max_x {
-                        max_x = sx_u + 1;
-                    }
-                    if sy_u < min_y {
-                        min_y = sy_u;
-                    }
-                    if sy_u + 1 > max_y {
-                        max_y = sy_u + 1;
-                    }
+                    min_y = sy_u;
+                }
+                max_y = sy_u + 1;
+                let gx0 = x0_u + fx;
+                let gx1 = x0_u + row_last;
+                if gx0 < min_x {
+                    min_x = gx0;
+                }
+                if gx1 > max_x {
+                    max_x = gx1;
                 }
             }
         }
@@ -802,6 +942,22 @@ impl FrameSink for ShmSurface {
         self.publish_dirty(dirty).map(Some)
     }
 
+    fn write_subrects_rgba(
+        &mut self,
+        rects: &[(u32, u32, u32, u32, &[u8])],
+    ) -> io::Result<Option<FrameWrite>> {
+        let mut changed: Vec<DirtyRect> = Vec::with_capacity(rects.len());
+        for &(x, y, w, h, rgba) in rects {
+            if let Some(sub) = self.patch_subrect_into_shadow(x, y, w, h, rgba)? {
+                changed.push(sub);
+            }
+        }
+        if changed.is_empty() {
+            return Ok(None);
+        }
+        self.publish_dirty_rects(&changed).map(Some)
+    }
+
     fn apply_scroll_shift_and_strips(
         &mut self,
         shift_x: i32,
@@ -858,6 +1014,20 @@ impl FrameSink for ShmSurface {
         };
         self.publish_dirty(rect).map(Some)
     }
+}
+
+/// Maximum scanlines packed into one contiguous `FileExt::write_all_at`
+/// syscall in `ShmSurface`. 64 rows at 1080p = 276 KiB.
+#[cfg(unix)]
+const SHM_WRITE_CHUNK_ROWS: usize = 64;
+
+#[cfg(unix)]
+fn dirty_rects_overlap(a: DirtyRect, b: DirtyRect) -> bool {
+    let ax1 = a.x.saturating_add(a.w);
+    let ay1 = a.y.saturating_add(a.h);
+    let bx1 = b.x.saturating_add(b.w);
+    let by1 = b.y.saturating_add(b.h);
+    a.x < bx1 && b.x < ax1 && a.y < by1 && b.y < ay1
 }
 
 #[cfg(unix)]

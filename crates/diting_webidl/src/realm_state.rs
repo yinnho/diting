@@ -67,6 +67,15 @@ pub struct WebidlRealmState {
     /// when `_timerHeap` is empty), driving a single reusable Tokio `Sleep` in
     /// the host reactor with zero `op_sleep` / JS `Promise` / patrol churn.
     pub(crate) native_timer_deadline_ms: Cell<f64>,
+    /// When `true` (strict sub-500ms UI compositor / `ui-check` mode), `timer_wake`
+    /// fires at most one due timer per `pump_native_turn_in` pass so each callback
+    /// gets its own fresh watchdog window.
+    pub(crate) single_timer_per_turn: Cell<bool>,
+    /// True while inside `JsRuntime::pump_due_event_loop_once`, enabling single-timer
+    /// slicing and per-turn `setInterval` coalescing.
+    pub(crate) in_reactive_turn: Cell<bool>,
+    /// Interval IDs that have already fired once during the active reactive turn.
+    pub(crate) turn_fired_intervals: RefCell<std::collections::HashSet<i64>>,
     pub(crate) worker_modules: RefCell<Option<Rc<RefCell<WorkerModuleRegistry>>>>,
     pub(crate) worklets: RefCell<Option<Rc<RefCell<WorkletRegistry>>>>,
     pub(crate) iframe_contexts: RefCell<Option<Rc<RefCell<IframeContextRegistry>>>>,
@@ -180,6 +189,9 @@ impl WebidlRealmState {
             font_face_seq: Cell::new(1),
             native_mt_pending: Cell::new(false),
             native_timer_deadline_ms: Cell::new(f64::INFINITY),
+            single_timer_per_turn: Cell::new(false),
+            in_reactive_turn: Cell::new(false),
+            turn_fired_intervals: RefCell::new(std::collections::HashSet::new()),
             worker_modules: RefCell::new(None),
             worklets: RefCell::new(None),
             iframe_contexts: RefCell::new(None),
@@ -253,6 +265,9 @@ impl WebidlRealmState {
         self.xo_child_script_ids.borrow_mut().clear();
         self.native_mt_pending.set(false);
         self.native_timer_deadline_ms.set(f64::INFINITY);
+        self.single_timer_per_turn.set(false);
+        self.in_reactive_turn.set(false);
+        self.turn_fired_intervals.borrow_mut().clear();
         self.has_before_event_listener.set(false);
         self.has_waapi_or_reg_props.set(false);
         self.has_adopted_sheets.set(false);
@@ -276,6 +291,18 @@ impl WebidlRealmState {
         self.active_css_anims.set(0);
         self.raf_frame_ms.set(8);
         self.set_shared(RealmSharedHandles::default());
+    }
+
+    pub(crate) fn mark_interval_fired_this_turn(&self, id: i64) -> bool {
+        self.turn_fired_intervals.borrow_mut().insert(id)
+    }
+
+    pub(crate) fn has_interval_fired_this_turn(&self, id: i64) -> bool {
+        self.turn_fired_intervals.borrow().contains(&id)
+    }
+
+    pub(crate) fn clear_turn_fired_intervals(&self) {
+        self.turn_fired_intervals.borrow_mut().clear();
     }
 }
 
@@ -571,6 +598,46 @@ pub fn set_raf_frame_ms_ref(vm: &Vm, ms: i32) {
     {
         st.set_raf_frame_ms(ms);
     }
+}
+
+/// Configure whether timer-wheel wakes pop at most one due timer per native
+/// event-loop turn (enabled by strict sub-500ms UI compositor watchdogs).
+pub fn set_single_timer_per_turn_ref(vm: &Vm, enabled: bool) {
+    if let Some(att) = vm.realm_attachment()
+        && let Some(st) = downcast_rc(att)
+    {
+        st.single_timer_per_turn.set(enabled);
+    }
+}
+
+/// RAII scope guard for one `pump_due_event_loop_once` reactive turn: slices
+/// due timers one per pass and coalesces overdue `setInterval` ticks so no
+/// interval ID fires more than once before the compositor paints.
+pub struct ReactiveTurnGuard {
+    state: Rc<WebidlRealmState>,
+    prev_in_turn: bool,
+}
+
+impl Drop for ReactiveTurnGuard {
+    fn drop(&mut self) {
+        self.state.in_reactive_turn.set(self.prev_in_turn);
+        if !self.prev_in_turn {
+            self.state.clear_turn_fired_intervals();
+        }
+    }
+}
+
+pub fn enter_reactive_turn_ref(vm: &Vm) -> Option<ReactiveTurnGuard> {
+    let att = vm.realm_attachment()?;
+    let state = downcast_rc(att)?;
+    let prev_in_turn = state.in_reactive_turn.replace(true);
+    if !prev_in_turn {
+        state.clear_turn_fired_intervals();
+    }
+    Some(ReactiveTurnGuard {
+        state,
+        prev_in_turn,
+    })
 }
 
 /// True when the active realm has opted into skipping external CSS subresources.
