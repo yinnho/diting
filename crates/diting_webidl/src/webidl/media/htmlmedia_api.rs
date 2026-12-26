@@ -909,15 +909,11 @@ webidl_cb!(fn cb_img_state_dim_set(scope, args) -> Option<()> {
 
 webidl_cb!(fn cb_img_state_src_set(scope, args) {
     let el = args.this();
-    if let Some(orig_set) = read_patch_slot(scope, args.data()).and_then(as_fn)
-        && orig_set.call(scope, el.into(), &[args.get(0)]).is_none() {
-            return;
-        }
-    if let Some(q) = img_state_get_rec(scope, el) {
-        let lk = istr(scope, b"load");
-        if let Some(lf) = q.get(scope, lk.into()).and_then(as_fn) {
-            let _ = lf.call(scope, q.into(), &[]);
-        }
+    // `orig_set` (`cb_img_src_set`) delegates to `set_element_attr_native`,
+    // which triggers `trigger_img_load` uniformly for both `img.src = ...` and
+    // `img.setAttribute('src', ...)`. Avoid invoking `st.load()` a second time.
+    if let Some(orig_set) = read_patch_slot(scope, args.data()).and_then(as_fn) {
+        let _ = orig_set.call(scope, el.into(), &[args.get(0)]);
     }
 });
 

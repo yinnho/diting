@@ -1328,3 +1328,87 @@ async fn video_loads_metadata_from_worker_shared_blob_registry() {
     assert_eq!(v["rs"], serde_json::json!(4));
     assert_eq!(v["sEnd"].as_f64(), Some(7.5));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn img_set_attribute_src_loads_once_and_draw_image_blits_pixels() {
+    use base64::Engine as _;
+    let png = diting_imgcodec::encode_png_rgba(
+        2,
+        2,
+        &[
+            255, 0, 0, 255, // (0,0) red
+            0, 0, 255, 255, // (1,0) blue
+            0, 255, 0, 255, // (0,1) green
+            255, 255, 0, 255, // (1,1) yellow
+        ],
+    )
+    .expect("encode 2x2 png");
+    let data_url = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(&png)
+    );
+
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let script = format!(
+        r#"async () => {{
+            const dataUrl = {data_url:?};
+            const img1 = document.createElement('img');
+            let loads1 = 0;
+            const p1 = new Promise(r => {{
+                img1.addEventListener('load', () => {{ loads1++; r(); }});
+            }});
+            img1.setAttribute('src', dataUrl);
+            await p1;
+
+            const img2 = new Image();
+            let loads2 = 0;
+            const p2 = new Promise(r => {{
+                img2.addEventListener('load', () => {{ loads2++; r(); }});
+            }});
+            img2.src = dataUrl;
+            await p2;
+
+            // Let any stray duplicate timers settle so double-fires would show up.
+            await new Promise(r => setTimeout(r, 20));
+
+            const c = document.createElement('canvas');
+            c.width = 4;
+            c.height = 4;
+            const ctx = c.getContext('2d');
+            ctx.drawImage(img1, 0, 0, 4, 4);
+            const px = Array.from(ctx.getImageData(0, 0, 4, 4).data);
+            return {{
+                loads1,
+                loads2,
+                nw1: img1.naturalWidth,
+                nh1: img1.naturalHeight,
+                complete1: img1.complete,
+                nw2: img2.naturalWidth,
+                nh2: img2.naturalHeight,
+                tl: px.slice(0, 4),
+                tr: px.slice(12, 16),
+                bl: px.slice(48, 52),
+                br: px.slice(60, 64),
+            }};
+        }}"#
+    );
+    let res = rt
+        .call_function_on_remote(&script, None, &[], true, true)
+        .await
+        .unwrap();
+    let v = res.value.unwrap();
+    assert_eq!(v["loads1"], serde_json::json!(1));
+    assert_eq!(v["loads2"], serde_json::json!(1));
+    assert_eq!(v["nw1"], serde_json::json!(2));
+    assert_eq!(v["nh1"], serde_json::json!(2));
+    assert_eq!(v["complete1"], serde_json::json!(true));
+    assert_eq!(v["nw2"], serde_json::json!(2));
+    assert_eq!(v["nh2"], serde_json::json!(2));
+    #[cfg(feature = "screenshot")]
+    {
+        assert_eq!(v["tl"], serde_json::json!([255, 0, 0, 255]));
+        assert_eq!(v["tr"], serde_json::json!([0, 0, 255, 255]));
+        assert_eq!(v["bl"], serde_json::json!([0, 255, 0, 255]));
+        assert_eq!(v["br"], serde_json::json!([255, 255, 0, 255]));
+    }
+}

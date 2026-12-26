@@ -706,6 +706,23 @@ fn set_element_attr_impl(
                             Some(val_s.into()),
                         );
                     }
+                } else if tag.eq_ignore_ascii_case("IMG") {
+                    let is_html = get_prop(scope, this, "namespaceURI")
+                        .filter(|v| v.is_string())
+                        .is_none_or(|v| {
+                            v.to_rust_string_lossy(scope) == "http://www.w3.org/1999/xhtml"
+                        });
+                    let is_lazy =
+                        crate::webidl::svg::svg_values::el_get_attr(scope, this, "loading")
+                            .is_some_and(|v| v.trim().eq_ignore_ascii_case("lazy"));
+                    let has_src_or_srcset = !val_s.to_rust_string_lossy(scope).trim().is_empty()
+                        || crate::webidl::svg::svg_values::el_get_attr(scope, this, "srcset")
+                            .is_some_and(|v| !v.trim().is_empty());
+                    if is_html && !is_lazy && has_src_or_srcset {
+                        crate::webidl::html::htmlelem_img_win::trigger_img_load(
+                            scope, global, this,
+                        );
+                    }
                 } else if tag.eq_ignore_ascii_case("INPUT")
                     && !val_s.to_rust_string_lossy(scope).trim().is_empty()
                     && normalized_input_type(scope, this).as_deref() == Some("image")

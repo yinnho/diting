@@ -117,6 +117,8 @@ pub(crate) use crypto_secret::{
     op_subtle_digest, op_subtle_hkdf, op_subtle_hmac, pbkdf2_derive,
 };
 pub use fetch_gate::{validate_fetch_url, validate_fetch_url_with_private};
+#[cfg(feature = "screenshot")]
+pub(crate) use image_info::op_decode_image_rgba;
 pub(crate) use image_info::op_image_info;
 mod crypto_rsa;
 pub(crate) use crypto_rsa::{
@@ -160,6 +162,8 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         fetch_ops::op_fetch_take(),
         fetch_ops::op_fetch_url_sync(),
         op_image_info(),
+        #[cfg(feature = "screenshot")]
+        op_decode_image_rgba(),
         op_canvas_png(),
         op_canvas_jpeg(),
         #[cfg(feature = "screenshot")]

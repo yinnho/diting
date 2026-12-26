@@ -434,9 +434,10 @@ impl super::JsRuntime {
         });
     }
 
-    /// Execute a classic `<script>` under the 5s watchdog and report any uncaught
-    /// JS compile/runtime exception directly with its live V8 exception object,
-    /// exact line/column numbers, and HTML §8.1.6.5 `muted errors` suppression.
+    /// Execute a classic `<script>` under the runtime's default watchdog and
+    /// report any uncaught JS compile/runtime exception directly with its live
+    /// V8 exception object, exact line/column numbers, and HTML §8.1.6.5
+    /// `muted errors` suppression.
     pub fn execute_classic_script_and_report(
         &mut self,
         name: &str,
@@ -445,13 +446,36 @@ impl super::JsRuntime {
         muted_errors: bool,
         host_opts: &diting_runtime::modules::ScriptHostOptions,
     ) -> Result<(), String> {
+        let timeout_ms = self.script_timeout_ms.get();
+        self.execute_classic_script_and_report_with_timeout(
+            name,
+            report_url,
+            source,
+            muted_errors,
+            host_opts,
+            timeout_ms,
+        )
+    }
+
+    /// Execute a classic `<script>` with an explicit per-script watchdog limit
+    /// (`timeout_ms`, clamped to `10..=300_000`) aligned to the caller's phase
+    /// budget without mutating `self.script_timeout_ms`.
+    pub fn execute_classic_script_and_report_with_timeout(
+        &mut self,
+        name: &str,
+        report_url: &str,
+        source: &str,
+        muted_errors: bool,
+        host_opts: &diting_runtime::modules::ScriptHostOptions,
+        timeout_ms: u64,
+    ) -> Result<(), String> {
         self.recover_heap_limit();
         let script_name = if name.is_empty() || name == "<inline>" {
             "<script>"
         } else {
             name
         };
-        let timeout_ms = self.script_timeout_ms.get();
+        let timeout_ms = timeout_ms.clamp(10, 300_000);
         let timeout = std::time::Duration::from_millis(timeout_ms);
         let token = self.arm_watchdog(timeout);
         let mut terminated = false;

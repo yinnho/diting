@@ -978,6 +978,7 @@ impl Page {
         nid: u32,
         ceiling: i64,
         script_deadline_ms: u64,
+        per_script_timeout_ms: u64,
         sec: ClassicScriptSecurity<'_>,
         fetched: &mut HashMap<usize, (String, String, diting_net::Response)>,
         intercept_ids: &HashMap<usize, String>,
@@ -1224,12 +1225,13 @@ impl Page {
                         js.bump_ignore_destructive_writes(1);
                     }
                     let script_t0 = std::time::Instant::now();
-                    if let Err(e) = js.execute_classic_script_and_report(
+                    if let Err(e) = js.execute_classic_script_and_report_with_timeout(
                         sec.base_url,
                         &url,
                         &code,
                         muted,
                         &host_opts,
+                        per_script_timeout_ms,
                     ) {
                         tracing::warn!("Script error ({}): {}", url, e);
                     }
@@ -1239,7 +1241,7 @@ impl Page {
                     let exec_ms = script_t0.elapsed().as_millis();
                     if exec_ms >= 100 {
                         tracing::warn!(
-                            "slow script: {url} took {exec_ms}ms (classic budget {script_deadline_ms}ms)"
+                            "slow script: {url} took {exec_ms}ms (script limit {per_script_timeout_ms}ms, classic budget {script_deadline_ms}ms)"
                         );
                     }
                     js.set_current_script(0);
@@ -1346,12 +1348,13 @@ impl Page {
                 js.push_script_ctx(ctx_base, eff_nonce_s);
                 js.register_script_ctx(&script_name_buf, ctx_base, eff_nonce_s);
                 js.register_script_referrer_opts(&script_name_buf, host_opts.clone());
-                if let Err(e) = js.execute_classic_script_and_report(
+                if let Err(e) = js.execute_classic_script_and_report_with_timeout(
                     script_name_buf.as_str(),
                     doc_url.as_str(),
                     &exec_source,
                     false,
                     &host_opts,
+                    per_script_timeout_ms,
                 ) {
                     tracing::warn!("Inline script error: {}", e);
                 }
@@ -1359,7 +1362,7 @@ impl Page {
                 let inline_ms = inline_t0.elapsed().as_millis();
                 if inline_ms >= 100 {
                     tracing::warn!(
-                        "slow inline script [nid {}] took {inline_ms}ms (classic budget {script_deadline_ms}ms)",
+                        "slow inline script [nid {}] took {inline_ms}ms (script limit {per_script_timeout_ms}ms, classic budget {script_deadline_ms}ms)",
                         nid
                     );
                 }

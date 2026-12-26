@@ -6,6 +6,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use diting_ops::diting_op;
 use diting_runtime::op_glue::{EncodeError, ToV8Object, v8_set_u32};
+#[cfg(feature = "screenshot")]
+use diting_runtime::state::OpState;
 
 const MAX_IMAGE_INFO_B64_BYTES: usize = 64 * 1024 * 1024;
 
@@ -49,6 +51,93 @@ pub(crate) fn op_image_info(#[string] body_base64: String) -> ImageDims {
 #[inline]
 pub(super) fn image_header_dimensions(b: &[u8]) -> Option<(u32, u32)> {
     diting_imgcodec::decode_image_dimensions(b)
+}
+
+#[cfg(feature = "screenshot")]
+pub(crate) struct DecodedImageRgba {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+#[cfg(feature = "screenshot")]
+impl ToV8Object for DecodedImageRgba {
+    fn to_v8_object<'a, 'i>(
+        self,
+        scope: &mut v8::PinScope<'a, 'i>,
+    ) -> Result<v8::Local<'a, v8::Value>, EncodeError> {
+        let obj = v8::Object::new(scope);
+        v8_set_u32(scope, obj, "width", self.width);
+        v8_set_u32(scope, obj, "height", self.height);
+        let len = self.rgba.len();
+        if len > 0 {
+            let store = v8::ArrayBuffer::new_backing_store_from_vec(self.rgba).make_shared();
+            let ab = v8::ArrayBuffer::with_backing_store(scope, &store);
+            if let Some(u8a) = v8::Uint8Array::new(scope, ab, 0, len)
+                && let Some(k) = v8::String::new(scope, "rgba")
+            {
+                let _ = obj.set(scope, k.into(), u8a.into());
+            }
+        }
+        Ok(obj.into())
+    }
+}
+
+/// `op_decode_image_rgba(url, body_base64)` — lazily decode an `HTMLImageElement`
+/// source (`data:` URL, cached fetched bytes in `JsState::image_bytes`, or
+/// base64 fallback for `blob:` images) to straight-alpha RGBA8 for Canvas 2D
+/// `drawImage(HTMLImageElement, ...)`. Zero decoding cost for images never
+/// drawn to a canvas.
+#[cfg(feature = "screenshot")]
+#[diting_op]
+#[object]
+pub(crate) fn op_decode_image_rgba(
+    state: &OpState,
+    #[string] url: String,
+    #[string] body_base64: String,
+) -> DecodedImageRgba {
+    let empty = || DecodedImageRgba {
+        width: 0,
+        height: 0,
+        rgba: Vec::new(),
+    };
+    let decoded = if url.starts_with("data:") {
+        diting_layout::image::decode_data_url(&url)
+    } else {
+        let cached_bytes = if !url.is_empty() {
+            let shared = state.borrow::<super::SharedState>().clone();
+            let guard = shared.borrow();
+            let map = guard.image_bytes.borrow();
+            map.get(&url).cloned()
+        } else {
+            None
+        };
+        if let Some(bytes) = cached_bytes {
+            diting_layout::image::decode_bytes(&bytes)
+        } else if !body_base64.is_empty() && body_base64.len() <= MAX_IMAGE_INFO_B64_BYTES {
+            BASE64
+                .decode(body_base64.as_bytes())
+                .ok()
+                .and_then(|raw| diting_layout::image::decode_bytes(&raw))
+        } else {
+            None
+        }
+    };
+    let Some(img) = decoded else {
+        return empty();
+    };
+    let expected = (img.width as usize)
+        .checked_mul(img.height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .unwrap_or(0);
+    if img.width == 0 || img.height == 0 || img.rgba.len() != expected {
+        return empty();
+    }
+    DecodedImageRgba {
+        width: img.width,
+        height: img.height,
+        rgba: std::sync::Arc::unwrap_or_clone(img.rgba),
+    }
 }
 
 #[cfg(test)]

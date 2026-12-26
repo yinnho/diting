@@ -36,6 +36,39 @@ pub(super) fn default_script_deadline_ms(initial_nav_rem_ms: u64) -> u64 {
         .clamp(6_000, 14_000)
 }
 
+/// Derive the per-script V8 watchdog limit for one classic `<script>` inside a
+/// phase bounded by `phase_budget_ms` with `rem_phase_ms` remaining.
+///
+/// - Explicit execution-policy caps (`ui-compositor` / `ui-check` / WebDriver)
+///   are honored verbatim.
+/// - The final script in the queue may use the full remaining phase budget
+///   (including any `DITING_SCRIPT_DEADLINE_MS` override) so heavy entry
+///   bundles are not killed at 5s while `classic budget` still has headroom.
+/// - Earlier scripts when more classic scripts follow keep a bounded share
+///   (`max(5s, 2/3 of phase budget)`, capped at `8s`, and bounded by `rem`) so
+///   a wedged middle script (e.g. an infinite loop or hanging sync XHR) cannot
+///   starve footer scripts or lifecycle events.
+pub(super) fn classic_per_script_timeout_ms(
+    policy_timeout_ms: Option<u64>,
+    rem_phase_ms: u64,
+    phase_budget_ms: u64,
+    remaining_scripts: usize,
+) -> u64 {
+    if let Some(ms) = policy_timeout_ms {
+        return ms;
+    }
+    let rem = rem_phase_ms.max(100);
+    if remaining_scripts <= 1 {
+        rem.min(phase_budget_ms.max(5_000))
+    } else {
+        let share = phase_budget_ms
+            .saturating_mul(2)
+            .saturating_div(3)
+            .clamp(5_000, 8_000);
+        rem.min(share)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScriptKind {
     Classic,
@@ -178,6 +211,7 @@ impl Page {
         script: &ScriptInfo,
         ceiling: i64,
         deadline_ms: u64,
+        per_script_timeout_ms: u64,
         fetched: &mut HashMap<usize, (String, String, diting_net::Response)>,
         intercept_ids: &HashMap<usize, String>,
         sweep_ctx: &mut helpers::ParserClassicSweepCtx,
@@ -244,6 +278,7 @@ impl Page {
             script.nid,
             ceiling,
             deadline_ms,
+            per_script_timeout_ms,
             sec,
             fetched,
             intercept_ids,
@@ -656,11 +691,22 @@ impl Page {
                     }
                 }
             }
+            let rem_classic_ms = exec_deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_millis() as u64;
+            let remaining_scripts = sync_classic_indices.len().saturating_sub(step_pos);
+            let per_script_timeout_ms = classic_per_script_timeout_ms(
+                policy.script_timeout_ms,
+                rem_classic_ms,
+                classic_exec_ms,
+                remaining_scripts,
+            );
             self.run_classic_with_ctx(
                 i,
                 script,
                 ceiling,
                 script_deadline_ms,
+                per_script_timeout_ms,
                 fetched,
                 intercept_ids,
                 sweep_ctx,
@@ -672,7 +718,7 @@ impl Page {
             {
                 let msg = format!(
                     "JS_TIMEOUT: script exceeded {}ms limit",
-                    self.effective_script_timeout_ms()
+                    per_script_timeout_ms
                 );
                 self.record_script_timeout_error(msg);
                 break;
@@ -1104,5 +1150,57 @@ impl Page {
             wait_until,
         })
         .await;
+    }
+}
+
+#[cfg(test)]
+mod classic_budget_tests {
+    use super::classic_per_script_timeout_ms;
+
+    #[test]
+    fn explicit_policy_timeout_always_wins() {
+        assert_eq!(
+            classic_per_script_timeout_ms(Some(500), 12_000, 12_000, 1),
+            500
+        );
+        assert_eq!(classic_per_script_timeout_ms(Some(500), 100, 6_000, 5), 500);
+    }
+
+    #[test]
+    fn final_script_uses_remaining_classic_budget() {
+        // Final bundle on a 6s classic budget gets the remaining 5.9s instead
+        // of dying at a hardcoded 5s while classic budget still has headroom.
+        assert_eq!(classic_per_script_timeout_ms(None, 5_900, 6_000, 1), 5_900);
+        // Final bundle on a 30s nav (12s classic budget) gets full remaining budget.
+        assert_eq!(
+            classic_per_script_timeout_ms(None, 11_800, 12_000, 1),
+            11_800
+        );
+        // Explicit DITING_SCRIPT_DEADLINE_MS=20000 lets the final bundle use it.
+        assert_eq!(
+            classic_per_script_timeout_ms(None, 19_500, 20_000, 1),
+            19_500
+        );
+        // Small phase deadline (2s) is honored rather than raised to 5s.
+        assert_eq!(classic_per_script_timeout_ms(None, 1_900, 2_000, 1), 1_900);
+    }
+
+    #[test]
+    fn middle_script_keeps_footer_headroom_when_more_scripts_follow() {
+        // Standard 6s classic budget with scripts behind -> stays at 5s guard.
+        assert_eq!(classic_per_script_timeout_ms(None, 5_900, 6_000, 3), 5_000);
+        // 12s classic budget with scripts behind -> 2/3 share (8s), leaving >=4s for footer.
+        assert_eq!(
+            classic_per_script_timeout_ms(None, 11_900, 12_000, 3),
+            8_000
+        );
+        // Large 20s budget still caps middle scripts at 8s so a wedged spinner
+        // leaves headroom for later scripts and lifecycle events.
+        assert_eq!(
+            classic_per_script_timeout_ms(None, 19_500, 20_000, 3),
+            8_000
+        );
+        // Never exceeds remaining phase time.
+        assert_eq!(classic_per_script_timeout_ms(None, 2_400, 12_000, 3), 2_400);
     }
 }

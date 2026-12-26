@@ -334,6 +334,7 @@ const QR_EXTRACT_JS: &str = r#"(function(){
       return x.children.length<=1&&(t==='刷新'||t==='点击刷新'||t==='重新获取'||t==='刷新二维码');});
     if(cand.length){cand[0].click();return JSON.stringify({u:location.href,mime:null,qr:null,refreshed:true});}
   }
+  var taintedRect=null;
   function pick(){
     var e=document.querySelector('.account-center-image-content');
     if(e){var m=getComputedStyle(e).backgroundImage.match(/data:(image\/[a-z+]+);base64,([A-Za-z0-9+\/=]+)/);if(m)return [m[1],m[2]];}
@@ -344,16 +345,22 @@ const QR_EXTRACT_JS: &str = r#"(function(){
     // on the page, breaking every live_qr handoff. 1024 keeps the guard with
     // login-QR headroom.
     for(var i=0;i<cs.length;i++){var c=cs[i],w=c.width,h=c.height;
-      if(w>=80&&w<=1024&&Math.abs(w-h)<=4){try{var d=c.toDataURL('image/png').match(/data:(image\/png);base64,(.*)/);if(d)return [d[1],d[2]];}catch(x){}}}
+      if(w>=80&&w<=1024&&Math.abs(w-h)<=4){try{var d=c.toDataURL('image/png').match(/data:(image\/png);base64,(.*)/);if(d)return [d[1],d[2]];}catch(x){
+        if(!taintedRect){var st=getComputedStyle(c),rc=c.getBoundingClientRect();
+          if(st.display!=='none'&&st.visibility!=='hidden'&&parseFloat(st.opacity)>0.05&&rc.width>=60&&rc.width<=1024&&Math.abs(rc.width-rc.height)<=8&&rc.right>0&&rc.bottom>0){
+            taintedRect=[rc.left,rc.top,rc.width,rc.height];}}}}}
     var im=document.querySelectorAll('img');
     for(var j=0;j<im.length;j++){
       if(im[j].id==='__xhs_live_qr'||im[j].id==='__qf_live_qr'||im[j].id==='__xhs_qr_img') continue;
       var s=im[j].src||'';var m3=s.match(/^data:(image\/[a-z+]+);base64,(.*)/);
-      if(m3&&im[j].width>=80&&Math.abs(im[j].width-im[j].height)<=6)return [m3[1],m3[2]];}
+      if(m3){var ir=im[j].getBoundingClientRect();
+        var iw=im[j].width||im[j].naturalWidth||Math.round(ir.width);
+        var ih=im[j].height||im[j].naturalHeight||Math.round(ir.height);
+        if(iw>=80&&Math.abs(iw-ih)<=6)return [m3[1],m3[2]];}}
     return null;
   }
   var r=pick();
-  return JSON.stringify({u:location.href,mime:r?r[0]:null,qr:r?r[1]:null});
+  return JSON.stringify({u:location.href,mime:r?r[0]:null,qr:r?r[1]:null,tainted_rect:r?null:taintedRect});
 })()"#;
 
 #[derive(Debug, Deserialize)]
@@ -396,6 +403,100 @@ fn sniff_qr_mime(bytes: &[u8]) -> Option<&'static str> {
 /// Cap encoded QR data-URI payload before base64 decoding (8 MiB b64 ≈ 6 MiB raw).
 const MAX_QR_BASE64_BYTES: usize = 8 * 1024 * 1024;
 
+/// Validate and clamp a `[x, y, w, h]` viewport bounding rect reported for a
+/// cross-origin tainted square QR `<canvas>` (e.g., PDD drawing a CDN logo onto
+/// its QR canvas). Trusted host-side `CaptureRgba` crops this rect directly so
+/// page JS keeps strict WHATWG origin-clean `SecurityError` semantics while
+/// `/session/:id/qr` and `/qr/live` still serve the visible QR code.
+fn parse_tainted_qr_rect(v: &serde_json::Value) -> Option<(f32, f32, f32, f32)> {
+    let arr = v.get("tainted_rect")?.as_array()?;
+    if arr.len() != 4 {
+        return None;
+    }
+    let x = arr[0].as_f64()?;
+    let y = arr[1].as_f64()?;
+    let w = arr[2].as_f64()?;
+    let h = arr[3].as_f64()?;
+    if ![x, y, w, h].iter().all(|n| n.is_finite()) {
+        return None;
+    }
+    if !(60.0..=1024.0).contains(&w) || !(60.0..=1024.0).contains(&h) || (w - h).abs() > 8.0 {
+        return None;
+    }
+    let rx = x.max(0.0);
+    let ry = y.max(0.0);
+    let rw = (x + w) - rx;
+    let rh = (y + h) - ry;
+    if rw < 60.0 || rh < 60.0 {
+        return None;
+    }
+    Some((rx as f32, ry as f32, rw as f32, rh as f32))
+}
+
+/// Confirm a cropped RGBA canvas capture actually holds dark-and-light QR
+/// modules rather than an uninitialized blank/white/transparent box.
+#[cfg(any(feature = "screenshot", test))]
+fn has_qr_visual_contrast(rgba: &[u8]) -> bool {
+    let total = rgba.len() / 4;
+    if total < 64 {
+        return false;
+    }
+    let mut dark = 0usize;
+    let mut light = 0usize;
+    for px in rgba.as_chunks::<4>().0 {
+        if px[3] < 128 {
+            continue;
+        }
+        // Rec.601 integer luma approximation in 0..=255.
+        let luma = (u32::from(px[0]) * 77 + u32::from(px[1]) * 150 + u32::from(px[2]) * 29) >> 8;
+        if luma < 110 {
+            dark += 1;
+        } else if luma > 165 {
+            light += 1;
+        }
+    }
+    dark.saturating_mul(50) >= total && light.saturating_mul(50) >= total
+}
+
+#[cfg(feature = "screenshot")]
+async fn capture_tainted_qr_png(
+    session_id: &str,
+    clip: (f32, f32, f32, f32),
+) -> Result<Option<Vec<u8>>, AppError> {
+    let (w, h, rgba) =
+        session::send_command(session_id, |reply| session::SessionCommand::CaptureRgba {
+            full_page: false,
+            scale: 2.0,
+            clip: Some(clip),
+            reply,
+        })
+        .await
+        .map_err(session_err)?;
+    if w == 0 || h == 0 || !has_qr_visual_contrast(&rgba) {
+        return Ok(None);
+    }
+    let png = diting::diting_layout::image::encode_png_rgba(w, h, &rgba)
+        .map_err(|e| AppError::Internal(format!("QR capture encode: {e}")))?;
+    Ok(Some(png))
+}
+
+fn qr_image_response(content_type: &'static str, bytes: Vec<u8>) -> axum::response::Response {
+    (
+        StatusCode::OK,
+        [
+            (axum::http::header::CONTENT_TYPE, content_type),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (
+                axum::http::header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; sandbox",
+            ),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
 /// `GET /session/:id/qr` → the current QR image (404 when the page shows none);
 /// `?json=1` → `{url, qr, landed}` without the bytes.
 pub(crate) async fn session_qr_handler(
@@ -418,12 +519,32 @@ pub(crate) async fn session_qr_handler(
     let b64 = v["qr"].as_str();
     let safe_mime = v["mime"].as_str().and_then(allowed_qr_mime);
     let has_safe_qr = b64.is_some() && safe_mime.is_some();
+
+    #[cfg(feature = "screenshot")]
+    let tainted_png: Option<Vec<u8>> = if !has_safe_qr {
+        if let Some(clip) = parse_tainted_qr_rect(&v) {
+            capture_tainted_qr_png(&id, clip).await?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    #[cfg(not(feature = "screenshot"))]
+    let tainted_png: Option<Vec<u8>> = {
+        let _ = parse_tainted_qr_rect(&v);
+        None
+    };
+
+    let has_qr = has_safe_qr || tainted_png.is_some();
     if q.json.is_some() {
-        let landed = qr_landed(&url, has_safe_qr);
+        let landed = qr_landed(&url, has_qr);
         return Ok(
-            Json(serde_json::json!({ "url": url, "qr": has_safe_qr, "landed": landed }))
-                .into_response(),
+            Json(serde_json::json!({ "url": url, "qr": has_qr, "landed": landed })).into_response(),
         );
+    }
+    if let Some(png) = tainted_png {
+        return Ok(qr_image_response("image/png", png));
     }
     let (Some(b64), Some(mime)) = (b64, safe_mime) else {
         return Err(AppError::NotFound(
@@ -444,20 +565,7 @@ pub(crate) async fn session_qr_handler(
         .map_err(|e| AppError::Internal(format!("QR decode: {e}")))?
     };
     let content_type = sniff_qr_mime(&bytes).unwrap_or(mime);
-    Ok((
-        StatusCode::OK,
-        [
-            (axum::http::header::CONTENT_TYPE, content_type),
-            (axum::http::header::CACHE_CONTROL, "no-store"),
-            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            (
-                axum::http::header::CONTENT_SECURITY_POLICY,
-                "default-src 'none'; sandbox",
-            ),
-        ],
-        bytes,
-    )
-        .into_response())
+    Ok(qr_image_response(content_type, bytes))
 }
 
 /// `GET /session/:id/qr/live` — the self-refreshing scan page (`web/qr-live.html`).
@@ -555,5 +663,49 @@ mod tests {
             Some("image/webp")
         );
         assert_eq!(sniff_qr_mime(b"<svg></svg>"), None);
+    }
+
+    #[test]
+    fn tainted_qr_rect_and_contrast_guards() {
+        assert_eq!(
+            parse_tainted_qr_rect(&serde_json::json!({ "tainted_rect": [1079, 340, 120, 120] })),
+            Some((1079.0, 340.0, 120.0, 120.0))
+        );
+        // Non-square, tiny, or huge canvases are rejected.
+        assert_eq!(
+            parse_tainted_qr_rect(&serde_json::json!({ "tainted_rect": [0, 0, 200, 100] })),
+            None
+        );
+        assert_eq!(
+            parse_tainted_qr_rect(&serde_json::json!({ "tainted_rect": [0, 0, 40, 40] })),
+            None
+        );
+        assert_eq!(
+            parse_tainted_qr_rect(&serde_json::json!({ "tainted_rect": [0, 0, 1200, 1200] })),
+            None
+        );
+
+        // Blank white, blank transparent, and solid black all fail contrast check.
+        let white = vec![255u8; 16 * 16 * 4];
+        assert!(!has_qr_visual_contrast(&white));
+        let empty = vec![0u8; 16 * 16 * 4];
+        assert!(!has_qr_visual_contrast(&empty));
+        let mut black = vec![0u8; 16 * 16 * 4];
+        for px in black.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+        assert!(!has_qr_visual_contrast(&black));
+
+        // Checkerboard black/white passes.
+        let mut qr = vec![255u8; 16 * 16 * 4];
+        for (i, px) in qr.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            if i % 2 == 0 {
+                px[0] = 0;
+                px[1] = 0;
+                px[2] = 0;
+                px[3] = 255;
+            }
+        }
+        assert!(has_qr_visual_contrast(&qr));
     }
 }

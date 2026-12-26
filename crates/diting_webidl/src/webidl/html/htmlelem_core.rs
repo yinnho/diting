@@ -5,7 +5,7 @@
 //! Replaces lines 1–241, 593–790 of `htmlelem.js`.
 
 use crate::webidl::core::v8_helpers::rv_opt;
-use crate::webidl::core::v8_util::{priv_call, priv_get, priv_get_arr, priv_set, webidl_cb};
+use crate::webidl::core::v8_util::{priv_get, priv_get_arr, priv_set, webidl_cb};
 use v8::{Local, Name, PropertyDescriptor};
 
 use super::htmlelem_sub::{
@@ -675,13 +675,10 @@ webidl_cb!(pub(crate) fn cb_img_src_set(scope, args) {
     let v = args.get(0);
     let sk = v8_str(scope, "src");
     let global = scope.get_current_context().global(scope);
+    // `set_element_attr_native` triggers `trigger_img_load` (attaching
+    // `PRIV_IMG_STATE` and starting the load for non-lazy `<img>` elements),
+    // matching `el.setAttribute('src', ...)` without firing a duplicate load.
     crate::webidl::dom::domcore_elem::set_element_attr_native(scope, global, this, sk.into(), v);
-    if v.boolean_value(scope)
-        && priv_get(scope, this, super::htmlelem_img_win::PRIV_IMG_STATE)
-            .is_none()
-    {
-        let _ = priv_call(scope, global, b"diting#g:attachImgState", &[this.into()]);
-    }
 });
 
 webidl_cb!(pub(crate) fn cb_media_src_set(scope, args) {

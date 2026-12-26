@@ -27,6 +27,123 @@ crate::webidl::core::v8_util::ext_refs!(=>
     cb_c2d_buf_get, cb_c2d_resize, cb_c2d_draw_op, cb_c2d_path_fwd,
 );
 
+const PRIV_IMG_RGBA_CACHE: &[u8] = b"diting#img_rgba_cache";
+
+fn decode_html_image_rgba(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    img: Local<'_, v8::Object>,
+) -> Option<(i32, i32, Vec<u8>)> {
+    let img_st = priv_get(
+        scope,
+        img,
+        crate::webidl::html::htmlelem_img_win::PRIV_IMG_STATE,
+    )
+    .and_then(as_obj);
+    let is_img_tag = img_st.is_some()
+        || prop_str_lossy(scope, img, "tagName").is_some_and(|t| t.eq_ignore_ascii_case("IMG"));
+    if !is_img_tag {
+        return None;
+    }
+    let cur_src = img_st
+        .and_then(|st| get_prop(scope, st, "currentSrc"))
+        .filter(|v| v.is_string())
+        .map(|v| v.to_rust_string_lossy(scope))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            get_prop(scope, img, "src")
+                .filter(|v| v.is_string())
+                .map(|v| v.to_rust_string_lossy(scope))
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            crate::webidl::svg::svg_values::el_get_attr(scope, img, "src").filter(|s| !s.is_empty())
+        })?;
+
+    if let Some(cache) =
+        priv_get(scope, img, PRIV_IMG_RGBA_CACHE).and_then(|v| Local::<v8::Array>::try_from(v).ok())
+        && cache
+            .get_index(scope, 0)
+            .and_then(|v| v.to_string(scope))
+            .is_some_and(|s| s.to_rust_string_lossy(scope) == cur_src)
+    {
+        let cw = cache
+            .get_index(scope, 1)
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0);
+        let ch = cache
+            .get_index(scope, 2)
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0);
+        if let Some(rgba_v) = cache.get_index(scope, 3).filter(|v| v.is_uint8_array())
+            && cw > 0
+            && ch > 0
+        {
+            let bytes = crate::webidl::fetch::fetch_helpers::read_bytes_from_val(scope, rgba_v);
+            let expected = (cw as usize)
+                .checked_mul(ch as usize)
+                .and_then(|px| px.checked_mul(4))
+                .unwrap_or(0);
+            if bytes.len() == expected {
+                return Some((cw, ch, bytes));
+            }
+        }
+    }
+
+    let ops = crate::webidl::core::v8_util::ops_obj(scope, global)?;
+    if !get_prop(scope, ops, "op_decode_image_rgba").is_some_and(|v| v.is_function()) {
+        return None;
+    }
+    let (url_arg, b64_arg) = if cur_src.starts_with("blob:") {
+        let blob_u8 = prop_obj(scope, global, "__blobObjs")
+            .and_then(|bo| get_prop(scope, bo, &cur_src))
+            .and_then(as_obj)
+            .and_then(|b| get_prop(scope, b, "_bytes"))
+            .and_then(|v| Local::<v8::Uint8Array>::try_from(v).ok())?;
+        let mut raw = vec![0u8; blob_u8.byte_length()];
+        blob_u8.copy_contents(&mut raw);
+        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &raw);
+        (String::new(), b64)
+    } else {
+        (cur_src.clone(), String::new())
+    };
+    let (w, h, rgba_v) = {
+        v8::tc_scope!(let tc, scope);
+        let uv = v8_str(tc, &url_arg);
+        let bv = v8_str(tc, &b64_arg);
+        let res =
+            call_method(tc, ops, "op_decode_image_rgba", &[uv.into(), bv.into()]).and_then(as_obj);
+        if tc.has_caught() {
+            tc.reset();
+            return None;
+        }
+        let obj = res?;
+        let w = prop_i32(tc, obj, "width").unwrap_or(0);
+        let h = prop_i32(tc, obj, "height").unwrap_or(0);
+        let rv = get_prop(tc, obj, "rgba").filter(|v| v.is_uint8_array())?;
+        (w, h, rv)
+    };
+    let expected = (w.max(0) as usize)
+        .checked_mul(h.max(0) as usize)
+        .and_then(|px| px.checked_mul(4))
+        .unwrap_or(0);
+    if w <= 0 || h <= 0 || expected == 0 {
+        return None;
+    }
+    let bytes = crate::webidl::fetch::fetch_helpers::read_bytes_from_val(scope, rgba_v);
+    if bytes.len() != expected {
+        return None;
+    }
+    let cache = v8::Array::new(scope, 4);
+    let sv = v8_str(scope, &cur_src);
+    cache.set_index(scope, 0, sv.into());
+    cache.set_index(scope, 1, v8::Integer::new(scope, w).into());
+    cache.set_index(scope, 2, v8::Integer::new(scope, h).into());
+    cache.set_index(scope, 3, rgba_v);
+    priv_set(scope, img, PRIV_IMG_RGBA_CACHE, cache.into());
+    Some((w, h, bytes))
+}
+
 webidl_cb!(fn cb_c2d_buf_get(scope, global, args, mut rv) {
     if let Some(st) = c2d_state(scope, global, args.this()) {
         rv_opt(&mut rv, get_prop(scope, st, "buf"));
@@ -557,12 +674,13 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                     .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
                 let copy: Vec<u8> = src_ab.get_backing_store().iter().map(Cell::get).collect();
                 (sw, sh, copy)
-            } else {
-                let gl_ctx = prop_obj(scope, img, "_glCtx")?;
+            } else if let Some(gl_ctx) = prop_obj(scope, img, "_glCtx") {
                 let (sw, sh, src_ab) =
                     super::webgl_fb::webgl_framebuffer_bytes(scope, global, gl_ctx)?;
                 let copy: Vec<u8> = src_ab.get_backing_store().iter().map(Cell::get).collect();
                 (sw, sh, copy)
+            } else {
+                decode_html_image_rgba(scope, global, img)?
             };
             let (sx, sy, sw, sh, dx, dy, dw, dh) = if args.length() < 9 {
                 let dx = args.get(1).number_value(scope)?;

@@ -773,16 +773,27 @@ impl Page {
             script_deadline_ms.min(rem_before_deadline(nav_deadline, 350).max(50));
         let post_parse_deadline =
             tokio::time::Instant::now() + tokio::time::Duration::from_millis(post_parse_phase_ms);
-        for c_idx in early_async_classic {
-            if tokio::time::Instant::now() >= post_parse_deadline {
+        let early_len = early_async_classic.len();
+        for (pos, c_idx) in early_async_classic.into_iter().enumerate() {
+            let now = tokio::time::Instant::now();
+            if now >= post_parse_deadline {
                 break;
             }
             let script = &all_to_execute[c_idx];
+            let per_script_timeout_ms = super::classic_per_script_timeout_ms(
+                policy.script_timeout_ms,
+                post_parse_deadline
+                    .saturating_duration_since(now)
+                    .as_millis() as u64,
+                post_parse_phase_ms,
+                early_len.saturating_sub(pos),
+            );
             self.run_classic_with_ctx(
                 c_idx,
                 script,
                 -1,
                 script_deadline_ms,
+                per_script_timeout_ms,
                 &mut fetched,
                 &intercept_ids,
                 &mut sweep_ctx,
@@ -794,7 +805,7 @@ impl Page {
             {
                 self.record_script_timeout_error(format!(
                     "JS_TIMEOUT: script exceeded {}ms limit",
-                    lifecycle_timeout_ms
+                    per_script_timeout_ms
                 ));
                 return;
             }
@@ -806,6 +817,7 @@ impl Page {
             &mut planned_by_mod,
             &loaded_graphs,
             script_deadline_ms,
+            post_parse_phase_ms,
             post_parse_deadline,
             nav_deadline,
             &mut fetched,
@@ -896,16 +908,27 @@ impl Page {
         if !late_async_classic.is_empty() {
             self.settle_until_idle(250).await;
         }
-        for c_idx in late_async_classic {
-            if tokio::time::Instant::now() >= post_parse_deadline {
+        let late_len = late_async_classic.len();
+        for (pos, c_idx) in late_async_classic.into_iter().enumerate() {
+            let now = tokio::time::Instant::now();
+            if now >= post_parse_deadline {
                 break;
             }
             let script = &all_to_execute[c_idx];
+            let per_script_timeout_ms = super::classic_per_script_timeout_ms(
+                policy.script_timeout_ms,
+                post_parse_deadline
+                    .saturating_duration_since(now)
+                    .as_millis() as u64,
+                post_parse_phase_ms,
+                late_len.saturating_sub(pos),
+            );
             self.run_classic_with_ctx(
                 c_idx,
                 script,
                 -1,
                 script_deadline_ms,
+                per_script_timeout_ms,
                 &mut fetched,
                 &intercept_ids,
                 &mut sweep_ctx,
@@ -917,7 +940,7 @@ impl Page {
             {
                 self.record_script_timeout_error(format!(
                     "JS_TIMEOUT: script exceeded {}ms limit",
-                    lifecycle_timeout_ms
+                    per_script_timeout_ms
                 ));
                 return;
             }
@@ -943,6 +966,7 @@ impl Page {
         planned_by_mod: &mut [Option<(Option<usize>, PlannedMod)>],
         loaded_graphs: &[Result<diting_js::ModuleId, String>],
         script_deadline_ms: u64,
+        post_parse_phase_ms: u64,
         post_parse_deadline: tokio::time::Instant,
         nav_deadline: tokio::time::Instant,
         fetched: &mut HashMap<usize, (String, String, diting_net::Response)>,
@@ -954,8 +978,10 @@ impl Page {
         let mod_budget_base = policy
             .script_timeout_ms
             .unwrap_or_else(module_eval_budget_ms);
-        for item in deferred_queue {
-            if tokio::time::Instant::now() >= post_parse_deadline {
+        let queue_len = deferred_queue.len();
+        for (pos, item) in deferred_queue.into_iter().enumerate() {
+            let now = tokio::time::Instant::now();
+            if now >= post_parse_deadline {
                 tracing::warn!(
                     "execute_scripts: post-parse script deadline reached, skipping remaining deferred scripts"
                 );
@@ -964,11 +990,20 @@ impl Page {
             match item {
                 PostParseItem::Classic(c_idx) => {
                     let script = &all_to_execute[c_idx];
+                    let per_script_timeout_ms = super::classic_per_script_timeout_ms(
+                        policy.script_timeout_ms,
+                        post_parse_deadline
+                            .saturating_duration_since(now)
+                            .as_millis() as u64,
+                        post_parse_phase_ms,
+                        queue_len.saturating_sub(pos),
+                    );
                     self.run_classic_with_ctx(
                         c_idx,
                         script,
                         -1,
                         script_deadline_ms,
+                        per_script_timeout_ms,
                         fetched,
                         intercept_ids,
                         sweep_ctx,
@@ -980,7 +1015,7 @@ impl Page {
                     {
                         self.record_script_timeout_error(format!(
                             "JS_TIMEOUT: script exceeded {}ms limit",
-                            self.effective_script_timeout_ms()
+                            per_script_timeout_ms
                         ));
                         break;
                     }

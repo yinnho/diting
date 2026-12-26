@@ -489,6 +489,7 @@ webidl_cb!(pub(crate) fn cb_img_timer_data_blob(scope, args) -> Option<()> {
         img_fail(scope, global, img, st);
         return None;
     }
+    set_prop_str(scope, st, "currentSrc", &full_url);
     if !is_blob {
         let dims = if let Ok(decoded) =
             diting_dom::data_url::decode_data_url_bounded(&full_url, None)
