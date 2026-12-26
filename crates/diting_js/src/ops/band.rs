@@ -151,7 +151,7 @@ pub fn band_frame_cut_with_text(
 
 #[cfg(feature = "screenshot")]
 #[allow(clippy::too_many_arguments)]
-fn compute_scrollable_extent(
+pub(super) fn compute_scrollable_extent(
     dom: &diting_dom::DomTree,
     rects: &std::collections::HashMap<diting_dom::NodeId, [f32; 4]>,
     styles: &std::collections::HashMap<diting_dom::NodeId, diting_css::ComputedStyle>,
@@ -199,7 +199,7 @@ fn compute_scrollable_extent(
 }
 
 #[cfg(feature = "screenshot")]
-fn clamp_scroll_offset(
+pub(super) fn clamp_scroll_offset(
     styles: &std::collections::HashMap<diting_dom::NodeId, diting_css::ComputedStyle>,
     root: Option<diting_dom::NodeId>,
     viewport: (f32, f32),
@@ -249,6 +249,85 @@ struct BandPaintPlan<'a> {
     collect_text: bool,
 }
 
+#[cfg(feature = "screenshot")]
+pub(super) struct PreparedBandItems<'a> {
+    base: &'a [diting_layout::PaintItem],
+    spliced: Option<super::scrollbar_items::Spliced>,
+    shifted: Option<Vec<diting_layout::PaintItem>>,
+}
+
+#[cfg(feature = "screenshot")]
+impl<'a> PreparedBandItems<'a> {
+    pub(super) fn items(&self) -> &[diting_layout::PaintItem] {
+        self.shifted
+            .as_deref()
+            .or_else(|| self.spliced.as_ref().map(|s| s.items.as_slice()))
+            .unwrap_or(self.base)
+    }
+
+    pub(super) fn viewport_span(&self) -> Option<(usize, usize)> {
+        self.spliced.as_ref().and_then(|s| s.viewport)
+    }
+}
+
+#[cfg(feature = "screenshot")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_band_items<'a>(
+    dom: &diting_dom::DomTree,
+    rects: &std::collections::HashMap<diting_dom::NodeId, [f32; 4]>,
+    styles: &std::collections::HashMap<diting_dom::NodeId, diting_css::ComputedStyle>,
+    items: &'a Vec<diting_layout::PaintItem>,
+    sticky_spans: &Vec<diting_layout::StickySpan>,
+    scroller_spans: &Vec<diting_layout::StickySpan>,
+    sticky_map: &std::collections::HashMap<diting_dom::NodeId, [f32; 2]>,
+    root: Option<diting_dom::NodeId>,
+    viewport: (f32, f32),
+    content_size: (f32, f32),
+    offset: (f32, f32),
+    splice_scrollbars: bool,
+) -> PreparedBandItems<'a> {
+    let (dx, dy) = offset;
+    let spliced = if splice_scrollbars {
+        super::scrollbar_items::splice(
+            dom,
+            rects,
+            styles,
+            items,
+            sticky_spans,
+            scroller_spans,
+            root.filter(|r| rects.contains_key(r)),
+            viewport,
+            content_size,
+            offset,
+        )
+    } else {
+        None
+    };
+    let (src_items, sticky_sp, scroller_sp) = match &spliced {
+        Some(s) => (&s.items, &s.sticky, &s.scrollers),
+        None => (items, sticky_spans, scroller_spans),
+    };
+    let mut live: Vec<(usize, usize, [f32; 2])> = sticky_sp
+        .iter()
+        .filter_map(|&(n, s, e)| sticky_map.get(&n).map(|&v| (s, e, v)))
+        .collect();
+    live.extend(scroller_sp.iter().map(|&(n, s, e)| {
+        let [ox, oy] = dom.node_scroll(n);
+        let base = sticky_map.get(&n).copied().unwrap_or([0.0, 0.0]);
+        (s, e, [base[0] - ox, base[1] - oy])
+    }));
+    if let Some((s, e)) = spliced.as_ref().and_then(|sp| sp.viewport) {
+        live.push((s, e, [dx, dy]));
+    }
+    let shifted =
+        (!live.is_empty()).then(|| diting_layout::apply_sticky_to_items(src_items, &live));
+    PreparedBandItems {
+        base: items.as_slice(),
+        spliced,
+        shifted,
+    }
+}
+
 /// Shared tail for both main-document and iframe-subdocument viewport painting:
 /// splices classic scrollbars, applies live sticky/scroller translations, and
 /// rasterizes (plus optional PDF text-op extraction) into a [`BandFrame`].
@@ -256,48 +335,21 @@ struct BandPaintPlan<'a> {
 fn paint_band_frame(plan: BandPaintPlan<'_>) -> BandFrame {
     let (dx, dy) = plan.offset;
     let (_, vh) = plan.viewport;
-    let spliced = if plan.splice_scrollbars {
-        super::scrollbar_items::splice(
-            plan.dom,
-            plan.rects,
-            plan.styles,
-            plan.items,
-            plan.sticky_spans,
-            plan.scroller_spans,
-            plan.root.filter(|r| plan.rects.contains_key(r)),
-            plan.viewport,
-            plan.content_size,
-            plan.offset,
-        )
-    } else {
-        None
-    };
-    let (items, sticky_spans, scroller_spans): (
-        &Vec<diting_layout::PaintItem>,
-        &Vec<diting_layout::StickySpan>,
-        &Vec<diting_layout::StickySpan>,
-    ) = match &spliced {
-        Some(s) => (&s.items, &s.sticky, &s.scrollers),
-        None => (plan.items, plan.sticky_spans, plan.scroller_spans),
-    };
-    let mut live: Vec<(usize, usize, [f32; 2])> = sticky_spans
-        .iter()
-        .filter_map(|&(n, s, e)| plan.sticky_map.get(&n).map(|&v| (s, e, v)))
-        .collect();
-    live.extend(scroller_spans.iter().map(|&(n, s, e)| {
-        let [ox, oy] = plan.dom.node_scroll(n);
-        let base = plan.sticky_map.get(&n).copied().unwrap_or([0.0, 0.0]);
-        (s, e, [base[0] - ox, base[1] - oy])
-    }));
-    if let Some((s, e)) = spliced.as_ref().and_then(|sp| sp.viewport) {
-        live.push((s, e, [dx, dy]));
-    }
-    let shifted_items: Option<Vec<diting_layout::PaintItem>> = if live.is_empty() {
-        None
-    } else {
-        Some(diting_layout::apply_sticky_to_items(items, &live))
-    };
-    let items: &[diting_layout::PaintItem] = shifted_items.as_deref().unwrap_or(items.as_slice());
+    let prepared = prepare_band_items(
+        plan.dom,
+        plan.rects,
+        plan.styles,
+        plan.items,
+        plan.sticky_spans,
+        plan.scroller_spans,
+        plan.sticky_map,
+        plan.root,
+        plan.viewport,
+        plan.content_size,
+        plan.offset,
+        plan.splice_scrollbars,
+    );
+    let items: &[diting_layout::PaintItem] = prepared.items();
 
     let mut canvas = diting_layout::paint::Canvas::new_filled(
         plan.canvas_dims.0,
@@ -533,7 +585,11 @@ pub fn band_frame_subdoc(
 }
 
 #[cfg(feature = "screenshot")]
-fn collect_missing_band_images(gs: &JsState, dom: &diting_dom::DomTree, vw: f32) -> Vec<String> {
+pub(super) fn collect_missing_band_images(
+    gs: &JsState,
+    dom: &diting_dom::DomTree,
+    vw: f32,
+) -> Vec<String> {
     const MAX_BAND_MISSING_IMAGES: usize = 32;
     let mut missing: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -557,7 +613,7 @@ fn collect_missing_band_images(gs: &JsState, dom: &diting_dom::DomTree, vw: f32)
 }
 
 #[cfg(feature = "screenshot")]
-fn compute_canvas_bg(
+pub(super) fn compute_canvas_bg(
     dom: &diting_dom::DomTree,
     root: Option<diting_dom::NodeId>,
     styles: &std::collections::HashMap<diting_dom::NodeId, diting_css::ComputedStyle>,

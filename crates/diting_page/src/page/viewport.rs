@@ -304,6 +304,22 @@ impl Page {
         js.with_state(|st| diting_js::ops::band_frame(st, scroll_x, scroll_y, viewport))
     }
 
+    /// Differential viewport-band frame from the live realm's cached layout:
+    /// emits `Unchanged`, a tight dirty `SubRect`, a root `ScrollShift` with
+    /// exposed strips, or a `Full` frame while staying pixel-identical to
+    /// [`Self::viewport_band_frame`].
+    #[cfg(feature = "screenshot")]
+    pub fn viewport_band_frame_diff(
+        &self,
+        scroll_x: f32,
+        scroll_y: f32,
+        viewport: (f32, f32),
+        state: &mut diting_js::ops::BandDiffState,
+    ) -> Option<(diting_js::ops::BandDirtyFrame, Vec<String>)> {
+        let js = self.js.as_ref()?;
+        js.with_state(|st| diting_js::ops::band_frame_diff(st, scroll_x, scroll_y, viewport, state))
+    }
+
     /// Rasterize a live `<iframe>` subdocument rooted at `root_nid` with its
     /// current scroll offsets and classic scrollbars.
     #[cfg(feature = "screenshot")]

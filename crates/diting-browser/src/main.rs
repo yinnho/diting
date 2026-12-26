@@ -63,6 +63,8 @@ mod server;
 mod session;
 mod setup_cli;
 mod store;
+mod ui_check_cli;
+mod ui_compositor;
 // Session verdict (决策层 v1): the code-only fact sheet that answers
 // "where did this session land" — challenge/captcha/login/empty/landed/
 // unknown from signals the engine already holds. No evals, no model.
@@ -315,22 +317,36 @@ fn first_unknown_flag(args: &[String]) -> Option<String> {
         "--help",
         "-h",
     ];
-    let mut skip_next = false;
-    for a in args.iter().skip(1) {
-        if skip_next {
-            skip_next = false;
+    let mut i = 1usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if VALUE_FLAGS.contains(&a) {
+            i += 2;
             continue;
         }
-        if VALUE_FLAGS.contains(&a.as_str()) {
-            skip_next = true;
+        if a == "--ui-compositor" {
+            if args
+                .get(i + 1)
+                .is_some_and(|next| !next.is_empty() && !next.starts_with('-'))
+            {
+                i += 2;
+            } else {
+                i += 1;
+            }
             continue;
         }
-        if KNOWN.contains(&a.as_str()) {
+        if a.starts_with("--ui-compositor=") {
+            i += 1;
+            continue;
+        }
+        if KNOWN.contains(&a) {
+            i += 1;
             continue;
         }
         if a.starts_with('-') && a.len() > 1 {
-            return Some(a.clone());
+            return Some(args[i].clone());
         }
+        i += 1;
     }
     None
 }
@@ -356,6 +372,7 @@ FLAGS:
     --hide-scrollbars         suppress classic scrollbars by default
     --font-dir <DIR>          extra font fallback directory (screenshot builds)
     --panel                   paint straight to the phone's DRM glass (screenshot builds)
+    --ui-compositor[=<PATH>]  serve NDJSON+SHM UI compositor over a Unix socket (default /run/diting-ui.sock or DITING_UI_SOCKET)
     --version, -V             print version and exit
     --help, -h                print this help and exit
 
@@ -378,14 +395,16 @@ fn main() -> anyhow::Result<()> {
 async fn async_main(nofile_raised: Option<(u64, u64)>) -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let is_mcp = args.get(1).map(String::as_str) == Some("mcp");
+    let is_ui_check = args.get(1).map(String::as_str) == Some("ui-check");
 
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         tracing_subscriber::EnvFilter::new(
             "diting=info,diting_page::page=warn,diting_net::wreq_client=warn,diting::console=error",
         )
     });
-    if is_mcp {
-        // MCP stdio transport owns stdout exclusively for JSON-RPC 2.0 frames.
+    if is_mcp || is_ui_check {
+        // MCP stdio transport and `diting ui-check` own stdout exclusively for
+        // structured JSON output.
         tracing_subscriber::fmt()
             .with_writer(std::io::stderr)
             .with_ansi(false)
@@ -415,6 +434,16 @@ async fn async_main(nofile_raised: Option<(u64, u64)>) -> anyhow::Result<()> {
     )]
     if args.get(1).map(String::as_str) == Some("setup") {
         std::process::exit(setup_cli::run(&args[2..]));
+    }
+
+    // CLI face: `diting ui-check` validates local UI HTML/CSS/JS bundles and
+    // emits pure JSON on stdout before global `--help` handling.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "ui-check subcommand exits with its validation status code"
+    )]
+    if is_ui_check {
+        std::process::exit(ui_check_cli::run(&args[2..]).await);
     }
 
     // Metadata flags exit before anything boots — before #98 these were
@@ -692,6 +721,21 @@ async fn async_main(nofile_raised: Option<(u64, u64)>) -> anyhow::Result<()> {
     });
 
     plugin_mgr.start_eager().await;
+
+    // Optional generic NDJSON+SHM UI compositor face running alongside `:8089`
+    // on an isolated background accept loop so surface faults never disturb HTTP.
+    let ui_compositor_handle = if let Some(sock_path) = ui_compositor::parse_cli_flag(&args) {
+        match ui_compositor::start(sock_path).await {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                tracing::warn!("ui-compositor disabled: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     // Reclaim one-shot startup/router/plugin-init allocations before idling.
     release_mem::release_to_os();
 
@@ -715,6 +759,11 @@ async fn async_main(nofile_raised: Option<(u64, u64)>) -> anyhow::Result<()> {
             None
         }
     };
+
+    // Stop UI compositor accept loop, close active UI surfaces, and unlink socket.
+    if let Some(handle) = ui_compositor_handle {
+        handle.shutdown().await;
+    }
 
     // Stop background cookie/session reaper before final persistence flush.
     let _ = reaper_stop_tx.send(true);
@@ -1340,6 +1389,33 @@ mod tests {
         assert_eq!(
             first_unknown_flag(&a(&["diting", "mcp", "--allow-private-network"])),
             None
+        );
+        assert_eq!(first_unknown_flag(&a(&["diting", "--ui-compositor"])), None);
+        assert_eq!(
+            first_unknown_flag(&a(&["diting", "--ui-compositor=/tmp/custom-ui.sock"])),
+            None
+        );
+        assert_eq!(
+            first_unknown_flag(&a(&["diting", "--ui-compositor", "/tmp/custom-ui.sock"])),
+            None
+        );
+        assert_eq!(
+            first_unknown_flag(&a(&["diting", "--ui-compositor", "--hide-scrollbars"])),
+            None
+        );
+        assert_eq!(
+            first_unknown_flag(&a(&["diting", "--ui-compositor", "--bogus"])),
+            Some("--bogus".to_string())
+        );
+        assert_eq!(
+            first_unknown_flag(&a(&[
+                "diting",
+                "--ui-compositor",
+                "/tmp/custom-ui.sock",
+                "--port",
+                "8089"
+            ])),
+            Some("--port".to_string())
         );
     }
 

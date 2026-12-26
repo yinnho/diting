@@ -36,6 +36,8 @@ pub(crate) use timers::{MAX_SLEEP_MS, op_sleep_body};
 
 mod anim_selectors;
 mod band;
+#[cfg(feature = "screenshot")]
+mod band_dirty;
 mod canvas;
 mod compression;
 mod css;
@@ -66,6 +68,8 @@ pub use band::{
     band_frame_cut_with_text, band_frame_scaled, band_frame_subdoc, blit_rgba_clipped,
     capture_live_rgba,
 };
+#[cfg(feature = "screenshot")]
+pub use band_dirty::{BandDiffState, BandDirtyFrame, BandDirtyKind, DirtyStrip, band_frame_diff};
 pub(crate) use canvas::{op_canvas_jpeg, op_canvas_png};
 #[cfg(feature = "screenshot")]
 pub(crate) use canvas::{op_canvas_store, op_canvas_text};
