@@ -591,3 +591,285 @@ async fn post_click_call_function_on_does_not_block_behind_slow_navigation() {
     assert_eq!(client.eval("document.title", &session).await, "LandedSlow2");
     server.abort();
 }
+
+fn parked_head_script_site(delay_ms: std::sync::Arc<std::sync::atomic::AtomicU64>) -> axum::Router {
+    axum::Router::new()
+        .route(
+            "/index.html",
+            axum::routing::get(|| async {
+                (
+                    [(axum::http::header::CACHE_CONTROL, "no-store")],
+                    axum::response::Html(
+                        "<!doctype html><html><head>\
+                         <title>ParkedHeadScript</title>\
+                         <link rel='stylesheet' href='/app.css'>\
+                         <script src='/driver.js'></script>\
+                         </head>\
+                         <body onload=\"window.__onloadFired = (window.__onloadFired || 0) + 1\">\
+                         <main id='content'>hello</main>\
+                         </body></html>",
+                    ),
+                )
+            }),
+        )
+        .route(
+            "/app.css",
+            axum::routing::get(|| async {
+                (
+                    [
+                        (axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8"),
+                        (axum::http::header::CACHE_CONTROL, "no-store"),
+                    ],
+                    "body { color: #111; }",
+                )
+            }),
+        )
+        .route(
+            "/driver.js",
+            axum::routing::get(move || {
+                let delay_ms = delay_ms.clone();
+                async move {
+                    let ms = delay_ms.load(std::sync::atomic::Ordering::Relaxed);
+                    if ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                    }
+                    (
+                        [
+                            (
+                                axum::http::header::CONTENT_TYPE,
+                                "application/javascript; charset=utf-8",
+                            ),
+                            (axum::http::header::CACHE_CONTROL, "no-store"),
+                        ],
+                        "window.__driverRan = true;",
+                    )
+                }
+            }),
+        )
+}
+
+fn assert_nav_lifecycle_order(events: &[Value], label: &str) {
+    let nav_idx = events
+        .iter()
+        .position(|ev| ev["method"] == "Page.frameNavigated")
+        .unwrap_or_else(|| panic!("{label}: missing Page.frameNavigated in {events:?}"));
+    let dcl_fired_idx = events
+        .iter()
+        .position(|ev| ev["method"] == "Page.domContentEventFired")
+        .unwrap_or_else(|| panic!("{label}: missing Page.domContentEventFired in {events:?}"));
+    let dcl_lc_idx = events
+        .iter()
+        .position(|ev| {
+            ev["method"] == "Page.lifecycleEvent" && ev["params"]["name"] == "DOMContentLoaded"
+        })
+        .unwrap_or_else(|| {
+            panic!("{label}: missing Page.lifecycleEvent(DOMContentLoaded) in {events:?}")
+        });
+    let load_fired_idx = events
+        .iter()
+        .position(|ev| ev["method"] == "Page.loadEventFired")
+        .unwrap_or_else(|| panic!("{label}: missing Page.loadEventFired in {events:?}"));
+    let load_lc_idx = events
+        .iter()
+        .position(|ev| ev["method"] == "Page.lifecycleEvent" && ev["params"]["name"] == "load")
+        .unwrap_or_else(|| panic!("{label}: missing Page.lifecycleEvent(load) in {events:?}"));
+    let stopped_idx = events
+        .iter()
+        .position(|ev| ev["method"] == "Page.frameStoppedLoading")
+        .unwrap_or_else(|| panic!("{label}: missing Page.frameStoppedLoading in {events:?}"));
+
+    assert!(
+        nav_idx < dcl_fired_idx,
+        "{label}: Page.frameNavigated ({nav_idx}) must precede Page.domContentEventFired ({dcl_fired_idx}): {events:?}"
+    );
+    assert!(
+        nav_idx < dcl_lc_idx,
+        "{label}: Page.frameNavigated ({nav_idx}) must precede DOMContentLoaded lifecycle ({dcl_lc_idx}): {events:?}"
+    );
+    assert!(
+        nav_idx < load_fired_idx,
+        "{label}: Page.frameNavigated ({nav_idx}) must precede Page.loadEventFired ({load_fired_idx}): {events:?}"
+    );
+    assert!(
+        nav_idx < load_lc_idx,
+        "{label}: Page.frameNavigated ({nav_idx}) must precede load lifecycle ({load_lc_idx}): {events:?}"
+    );
+    assert!(
+        nav_idx < stopped_idx,
+        "{label}: Page.frameNavigated ({nav_idx}) must precede Page.frameStoppedLoading ({stopped_idx}): {events:?}"
+    );
+    assert!(
+        dcl_fired_idx < load_fired_idx && dcl_lc_idx < load_lc_idx && load_lc_idx < stopped_idx,
+        "{label}: expected DCL -> load -> frameStoppedLoading order: {events:?}"
+    );
+
+    let nav_loader = events[nav_idx]["params"]["frame"]["loaderId"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        !nav_loader.is_empty(),
+        "{label}: Page.frameNavigated missing loaderId"
+    );
+    assert_eq!(
+        events[dcl_lc_idx]["params"]["loaderId"].as_str(),
+        Some(nav_loader),
+        "{label}: DOMContentLoaded loaderId mismatch"
+    );
+    assert_eq!(
+        events[load_lc_idx]["params"]["loaderId"].as_str(),
+        Some(nav_loader),
+        "{label}: load loaderId mismatch"
+    );
+}
+
+/// A fast loopback document with `<link rel="stylesheet">`, a classic blocking
+/// `<script src="/driver.js">` in `<head>` (triggering `park_if_parser_blocked`),
+/// and `<body onload="...">` must always deliver `Page.frameNavigated` strictly
+/// before `DOMContentLoaded`, `load`, and `Page.frameStoppedLoading` — including
+/// when `referrer` triggers temporary extra-header restoration.
+#[tokio::test]
+async fn parked_head_script_emits_frame_navigated_strictly_before_lifecycle_events() {
+    let _net = crate::server::test_util::net_env_guard();
+    let delay_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(15));
+    let (mut client, addr) = connect(parked_head_script_site(delay_ms.clone())).await;
+    let (_, session) = open_owned_page(&mut client, 1).await;
+    let on = Some(session.as_str());
+    client.run("Page.enable", json!({}), on).await;
+    client
+        .run(
+            "Page.setLifecycleEventsEnabled",
+            json!({ "enabled": true }),
+            on,
+        )
+        .await;
+
+    let url = format!("http://{addr}/index.html");
+    for (step, (ms, referrer)) in [
+        (15u64, None),
+        (2, None),
+        (0, None),
+        (15, Some(format!("http://{addr}/from-ref"))),
+        (0, Some(format!("http://{addr}/from-ref-fast"))),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        delay_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
+        client.events.clear();
+        let mut params = json!({ "url": format!("{url}?step={step}") });
+        if let Some(ref r) = referrer {
+            params["referrer"] = json!(r);
+        }
+        let t0 = std::time::Instant::now();
+        let reply = client.run("Page.navigate", params, on).await;
+        let events = client
+            .events_until("Page.frameStoppedLoading", Duration::from_secs(5))
+            .await;
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "step={step} ms={ms}: navigation stalled"
+        );
+        let label = format!(
+            "navigate step={step} delay_ms={ms} referrer={}",
+            referrer.is_some()
+        );
+        assert_nav_lifecycle_order(&events, &label);
+        let nav_loader = events
+            .iter()
+            .find(|ev| ev["method"] == "Page.frameNavigated")
+            .and_then(|ev| ev["params"]["frame"]["loaderId"].as_str());
+        assert_eq!(
+            reply["loaderId"].as_str(),
+            nav_loader,
+            "{label}: reply loaderId mismatch"
+        );
+        assert_eq!(
+            client
+                .eval(
+                    "window.__driverRan === true && window.__onloadFired === 1",
+                    &session
+                )
+                .await,
+            json!(true),
+            "{label}: driver script and body onload must both execute"
+        );
+    }
+}
+
+/// `Page.reload` on a parked `<head><script src="/driver.js">` page restores
+/// temporary cache-control headers after `NavigateCdp` returns; `DOMContentLoaded`
+/// and `load` must never be silently dropped by `parser_tail_settled` and must
+/// arrive strictly after `Page.frameNavigated`.
+#[tokio::test]
+async fn reload_parked_head_script_delivers_dcl_and_load_after_frame_navigated() {
+    let _net = crate::server::test_util::net_env_guard();
+    let delay_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(15));
+    let (mut client, addr) = connect(parked_head_script_site(delay_ms.clone())).await;
+    let (_, session) = open_owned_page(&mut client, 1).await;
+    let on = Some(session.as_str());
+    client.run("Page.enable", json!({}), on).await;
+    client
+        .run(
+            "Page.setLifecycleEventsEnabled",
+            json!({ "enabled": true }),
+            on,
+        )
+        .await;
+
+    let url = format!("http://{addr}/index.html");
+    client.events.clear();
+    client.run("Page.navigate", json!({ "url": url }), on).await;
+    let initial_events = client
+        .events_until("Page.frameStoppedLoading", Duration::from_secs(5))
+        .await;
+    assert_nav_lifecycle_order(&initial_events, "initial load before reload");
+
+    for (step, (ms, params)) in [
+        (15u64, json!({})),
+        (2, json!({})),
+        (0, json!({})),
+        (15, json!({ "ignoreCache": true })),
+        (2, json!({ "ignoreCache": true })),
+        (0, json!({ "ignoreCache": true })),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        delay_ms.store(ms, std::sync::atomic::Ordering::Relaxed);
+        client
+            .run(
+                "Runtime.evaluate",
+                json!({ "expression": "window.__staleMarker = 1" }),
+                on,
+            )
+            .await;
+        client.events.clear();
+        let t0 = std::time::Instant::now();
+        let reply = client.run("Page.reload", params.clone(), on).await;
+        assert_eq!(reply, json!({}));
+        let events = client
+            .events_until("Page.frameStoppedLoading", Duration::from_secs(5))
+            .await;
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "reload step={step} ms={ms}: stalled waiting for load"
+        );
+        let label = format!("reload step={step} delay_ms={ms} params={params}");
+        assert_nav_lifecycle_order(&events, &label);
+        assert_eq!(
+            client.eval("window.__staleMarker", &session).await,
+            Value::Null,
+            "{label}: reload must create a fresh document"
+        );
+        assert_eq!(
+            client
+                .eval(
+                    "window.__driverRan === true && window.__onloadFired === 1",
+                    &session
+                )
+                .await,
+            json!(true),
+            "{label}: driver script and body onload must both execute on reload"
+        );
+    }
+}

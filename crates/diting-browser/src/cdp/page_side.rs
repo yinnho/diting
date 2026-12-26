@@ -703,6 +703,8 @@ impl super::PageSlot {
             mime_type: "text/html".to_string(),
             deferred_load_loader: None,
             parser_tail_loader: None,
+            nav_commit_in_flight: tokio::sync::watch::channel(0).0,
+            dom_debugger_synced: false,
             pause_kind: std::sync::Arc::new(std::sync::Mutex::new(None)),
             paused_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
             resumed_notify: std::sync::Arc::new(tokio::sync::Notify::new()),

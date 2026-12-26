@@ -326,6 +326,12 @@ impl Hub {
             let mut pending_fetch = None;
             let (engine, v8_inspector) = {
                 let page = self.pages.get_mut(&target).expect("checked above");
+                if let Some((_, has_any, has_pers)) = dom_dbg_sync {
+                    let still_needs_cleanup = !has_any
+                        && !has_pers
+                        && crate::session::pause_eval::is_normal_paused(&page.engine_session);
+                    page.dom_debugger_synced = has_any || has_pers || still_needs_cleanup;
+                }
                 page.ignore_input_events = still_ignore_input;
                 if let Some(ref hdrs) = extra_headers {
                     page.extra_headers = hdrs.clone();

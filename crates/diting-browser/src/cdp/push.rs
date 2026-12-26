@@ -32,6 +32,31 @@ pub(super) async fn follow(
     }
     tokio::spawn(async move {
         while let Some(event) = events.recv().await {
+            // Answer `flush_push_barrier` immediately before waiting on any
+            // in-flight navigation commit so barriers never stall behind a
+            // slow navigation.
+            if let SessionEvent::Barrier(slot) = event {
+                if let Ok(mut g) = slot.lock()
+                    && let Some(tx) = g.take()
+                {
+                    let _ = tx.send(());
+                }
+                continue;
+            }
+            // Wait until any in-flight navigation has updated `PageSlot`
+            // (`loader`, `parser_tail_loader`, `deferred_load_loader`) and
+            // flushed its commit events (`Page.frameNavigated`, etc.) to
+            // client outboxes before processing push events.
+            let nav_rx = {
+                let guard = hub.lock().await;
+                guard
+                    .pages
+                    .get(&target)
+                    .map(|p| p.nav_commit_in_flight.subscribe())
+            };
+            if let Some(mut rx) = nav_rx {
+                let _ = rx.wait_for(|&n| n == 0).await;
+            }
             let event = match event {
                 SessionEvent::ParserTailSettled {
                     title,
@@ -52,6 +77,7 @@ pub(super) async fn follow(
             };
             let mut out = Out::default();
             let mut write_nav_engine: Option<String> = None;
+            let mut deferred_spill = Vec::new();
             {
                 let mut hub_guard = hub.lock().await;
                 // The page may not be filed yet, or be gone: no sockets
@@ -76,6 +102,7 @@ pub(super) async fn follow(
                             }
                             if committed_new_doc {
                                 page.deferred_load_loader = None;
+                                page.parser_tail_loader = None;
                             }
                             if let Some((url, title)) = &nav.landed {
                                 page.url = url.clone();
@@ -193,7 +220,7 @@ pub(super) async fn follow(
                                     )
                                     .await;
                                 }
-                                let hub_guard = hub.lock().await;
+                                hub_guard = hub.lock().await;
                                 if let Some(page) = hub_guard.pages.get(&target) {
                                     network_frames(&hub_guard, 0, page, &[*row], &mut out);
                                 }
@@ -258,19 +285,18 @@ pub(super) async fn follow(
                     SessionEvent::ParserMediaSettled => {
                         super::navigation::emit_deferred_load(&mut hub_guard, &target, 0, &mut out);
                     }
-                    SessionEvent::Barrier(slot) => {
-                        if let Ok(mut g) = slot.lock()
-                            && let Some(tx) = g.take()
-                        {
-                            let _ = tx.send(());
-                        }
-                    }
+                    SessionEvent::Barrier(_) => {}
+                }
+                if write_nav_engine.is_some() {
+                    deferred_spill = out.spill;
+                } else {
+                    super::hub::drain_spill(out.spill);
                 }
             }
             if let Some(eng) = write_nav_engine {
                 super::reset_dom_registry_on_write_nav(&eng).await;
+                super::hub::drain_spill(deferred_spill);
             }
-            super::hub::drain_spill(out.spill);
         }
     });
     Some(sink)
@@ -309,7 +335,7 @@ async fn parser_tail_settled(
     has_inflight_iframes: bool,
     has_pending_parser_media: bool,
 ) {
-    let (engine, any_dom_on) = {
+    let (engine, any_dom_on, expected_loader) = {
         let guard = hub.lock().await;
         match guard.pages.get(target) {
             Some(page) if page.parser_tail_loader == Some(page.loader) => {
@@ -317,7 +343,7 @@ async fn parser_tail_settled(
                     .sessions
                     .values()
                     .any(|slot| slot.on(target) && slot.dom_on);
-                (page.engine_session.clone(), dom_on)
+                (page.engine_session.clone(), dom_on, page.loader)
             }
             _ => return,
         }
@@ -350,7 +376,7 @@ async fn parser_tail_settled(
         let Some(page) = guard.pages.get_mut(target) else {
             return;
         };
-        if page.parser_tail_loader != Some(page.loader) {
+        if page.loader != expected_loader || page.parser_tail_loader != Some(expected_loader) {
             return;
         }
         page.parser_tail_loader = None;
@@ -381,6 +407,6 @@ async fn parser_tail_settled(
         if load_now {
             super::navigation::emit_deferred_load(&mut guard, target, 0, &mut out);
         }
+        super::hub::drain_spill(out.spill);
     }
-    super::hub::drain_spill(out.spill);
 }

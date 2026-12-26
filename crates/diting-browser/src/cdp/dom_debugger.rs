@@ -103,11 +103,18 @@ pub(super) fn build_target_config(hub: &super::Hub, target_id: &str) -> (Value, 
 /// cross-navigation init script for persistent EventListener / XHR breakpoints).
 pub(super) async fn sync_target(hub: &SharedHub, target_id: &str) {
     let (engine, cfg, has_active, has_persistent_active) = {
-        let guard = hub.lock().await;
-        let Some(page) = guard.pages.get(target_id) else {
+        let mut guard = hub.lock().await;
+        let (cfg, has_any, has_persistent) = build_target_config(&guard, target_id);
+        let Some(page) = guard.pages.get_mut(target_id) else {
             return;
         };
-        let (cfg, has_any, has_persistent) = build_target_config(&guard, target_id);
+        if !has_any && !has_persistent && !page.dom_debugger_synced {
+            return;
+        }
+        let still_needs_cleanup_when_resumed = !has_any
+            && !has_persistent
+            && crate::session::pause_eval::is_normal_paused(&page.engine_session);
+        page.dom_debugger_synced = has_any || has_persistent || still_needs_cleanup_when_resumed;
         (page.engine_session.clone(), cfg, has_any, has_persistent)
     };
 

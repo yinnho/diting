@@ -12,6 +12,33 @@ use super::{
 };
 use crate::session::{SessionCommand, send_command};
 
+/// Cancellation-safe RAII guard tracking an in-flight navigation whose commit
+/// state (`loader`, `parser_tail_loader`, `deferred_load_loader`) and commit
+/// events (`Page.frameNavigated`, etc.) have not yet been flushed to client
+/// outboxes.
+struct NavCommitGuard {
+    tx: Option<tokio::sync::watch::Sender<usize>>,
+}
+
+impl NavCommitGuard {
+    fn arm(tx: tokio::sync::watch::Sender<usize>) -> Self {
+        tx.send_modify(|n| *n = n.saturating_add(1));
+        Self { tx: Some(tx) }
+    }
+
+    fn release(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            tx.send_modify(|n| *n = n.saturating_sub(1));
+        }
+    }
+}
+
+impl Drop for NavCommitGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 pub(super) async fn navigate(
     hub: SharedHub,
     id: &Value,
@@ -78,13 +105,14 @@ async fn load(
     referrer: Option<&str>,
     reload_ignore_cache: Option<bool>,
 ) -> Result<(Out, Value), Failure> {
-    let (engine, pre_target_id, base_extra_headers) = {
+    let (engine, pre_target_id, base_extra_headers, nav_commit_tx) = {
         let hub = hub.lock().await;
         let page = page_of(&hub, session)?;
         (
             page.engine_session.clone(),
             page.target_id.clone(),
             page.extra_headers.clone(),
+            page.nav_commit_in_flight.clone(),
         )
     };
     super::trace::maybe_harvest_page_profiler(&hub, &pre_target_id).await;
@@ -159,6 +187,7 @@ async fn load(
         })
         .await;
     }
+    let mut commit_guard = NavCommitGuard::arm(nav_commit_tx);
     let (nav, rows, failure, calls) =
         match send_command(&engine, |reply| SessionCommand::NavigateCdp {
             url: url.to_string(),
@@ -309,16 +338,16 @@ async fn load(
         .sessions
         .values()
         .any(|slot| slot.on(&target_id) && slot.webmcp_on);
-    let mut out = Out::default();
+    let mut commit_out = Out::default();
     if committed_new_doc {
-        super::workers::destroy_page_workers(&mut hub, &target_id, local, &mut out);
+        super::workers::destroy_page_workers(&mut hub, &target_id, 0, &mut commit_out);
     }
     // Pre-absorb `__diting_xhr_hint` console signals before emitting network
     // frames so parser-time `XMLHttpRequest` rows report `type: "XHR"`.
     absorb_xhr_hints(&hub, &target_id, &calls);
     // The requests come before the navigation: Playwright looks for the
     // document's request when `frameNavigated` arrives.
-    super::network_events::network_frames(&hub, local, page_of(&hub, session)?, &rows, &mut out);
+    super::network_events::network_frames(&hub, 0, page_of(&hub, session)?, &rows, &mut commit_out);
     let reply = match &nav {
         Ok(_) if is_download => {
             json!({
@@ -330,18 +359,29 @@ async fn load(
         }
         Ok(resp) => {
             if resp.parser_parked {
-                nav_commit_events(&hub, page_of(&hub, session)?, local, &mut out);
+                nav_commit_events(&hub, page_of(&hub, session)?, 0, &mut commit_out);
             } else {
-                nav_events(&hub, page_of(&hub, session)?, local, &mut out);
+                nav_events(&hub, page_of(&hub, session)?, 0, &mut commit_out);
             }
             super::page_side::navigation_console_frames(
-                &mut hub, local, &target_id, &calls, &mut out,
+                &mut hub,
+                0,
+                &target_id,
+                &calls,
+                &mut commit_out,
             );
             if let Some((ref sd_url, kind)) = resp.post_load_same_doc {
                 if let Ok(page) = page_of_mut(&mut hub, session) {
                     page.url = sd_url.clone();
                 }
-                same_document_events(&hub, page_of(&hub, session)?, local, sd_url, kind, &mut out);
+                same_document_events(
+                    &hub,
+                    page_of(&hub, session)?,
+                    0,
+                    sd_url,
+                    kind,
+                    &mut commit_out,
+                );
             }
             json!({
                 "frameId": target_id,
@@ -353,7 +393,7 @@ async fn load(
             let error_text =
                 super::network_events::navigation_error_with_message(&failure, err_msg, url);
             if err_doc_info.is_some() {
-                error_doc_events(&hub, page_of(&hub, session)?, local, &mut out);
+                error_doc_events(&hub, page_of(&hub, session)?, 0, &mut commit_out);
             }
             json!({
                 "frameId": target_id,
@@ -363,7 +403,10 @@ async fn load(
             })
         }
     };
+    super::hub::drain_spill(commit_out.spill);
+    commit_guard.release();
     drop(hub);
+    let mut out = Out::default();
     if committed_new_doc {
         super::inspector_v8::restore_after_navigation(&hub_shared, &target_id).await;
         super::dom_debugger::sync_target(&hub_shared, &target_id).await;
@@ -460,15 +503,20 @@ pub(super) async fn navigate_to_entry(
     params: &Value,
 ) -> Result<Out, Failure> {
     let entry = integer(params, "entryId")?;
-    let (engine, base) = {
+    let (engine, base, nav_commit_tx) = {
         let hub = hub.lock().await;
         let page = page_of(&hub, session)?;
-        (page.engine_session.clone(), page.history_id_base)
+        (
+            page.engine_session.clone(),
+            page.history_id_base,
+            page.nav_commit_in_flight.clone(),
+        )
     };
     if entry < base {
         return Err(invalid("No entry with passed id"));
     }
     let index = (entry - base) as usize;
+    let mut commit_guard = NavCommitGuard::arm(nav_commit_tx);
     let (nav, rows, failure, calls) = match send_command(&engine, |reply| {
         SessionCommand::NavigateHistoryCdp { index, reply }
     })
@@ -484,13 +532,16 @@ pub(super) async fn navigate_to_entry(
     };
     let hub_shared = hub.clone();
     let mut hub = hub.lock().await;
-    let local = local_of(&hub, session);
     let same_document = matches!(&nav, Ok(resp) if resp.same_document);
     let committed_cross_doc = !same_document && nav.is_ok();
     {
         let page = page_of_mut(&mut hub, session)?;
         if !same_document {
             page.loader += 1;
+        }
+        if committed_cross_doc {
+            page.deferred_load_loader = None;
+            page.parser_tail_loader = None;
         }
         if let Ok(resp) = &nav {
             page.url = resp.url.clone();
@@ -523,29 +574,44 @@ pub(super) async fn navigate_to_entry(
         }
     }
     let url = page_of(&hub, session)?.url.clone();
-    let mut out = Out::default();
+    let mut commit_out = Out::default();
     absorb_xhr_hints(&hub, &target_id, &calls);
-    super::network_events::network_frames(&hub, local, page_of(&hub, session)?, &rows, &mut out);
+    super::network_events::network_frames(&hub, 0, page_of(&hub, session)?, &rows, &mut commit_out);
     if same_document {
         same_document_events(
             &hub,
             page_of(&hub, session)?,
-            local,
+            0,
             &url,
             crate::session::SameDocumentKind::History,
-            &mut out,
+            &mut commit_out,
         );
-        super::page_side::navigation_console_frames(&mut hub, local, &target_id, &calls, &mut out);
+        super::page_side::navigation_console_frames(
+            &mut hub,
+            0,
+            &target_id,
+            &calls,
+            &mut commit_out,
+        );
     } else if nav.is_ok() {
-        nav_events(&hub, page_of(&hub, session)?, local, &mut out);
-        super::page_side::navigation_console_frames(&mut hub, local, &target_id, &calls, &mut out);
+        nav_events(&hub, page_of(&hub, session)?, 0, &mut commit_out);
+        super::page_side::navigation_console_frames(
+            &mut hub,
+            0,
+            &target_id,
+            &calls,
+            &mut commit_out,
+        );
     }
     let _ = failure;
+    super::hub::drain_spill(commit_out.spill);
+    commit_guard.release();
     drop(hub);
     if committed_cross_doc {
         super::inspector_v8::restore_after_navigation(&hub_shared, &target_id).await;
         super::dom_debugger::sync_target(&hub_shared, &target_id).await;
     }
+    let mut out = Out::default();
     out.frames.push(ok(id, Some(session), json!({})));
     Ok(out)
 }
@@ -996,14 +1062,18 @@ pub(super) async fn navigate_target_bg_opts(
     body: Option<String>,
     initiator_url: Option<String>,
 ) {
-    let engine = {
+    let (engine, nav_commit_tx) = {
         let guard = hub.lock().await;
         let Some(page) = guard.pages.get(&target_id) else {
             return;
         };
-        page.engine_session.clone()
+        (
+            page.engine_session.clone(),
+            page.nav_commit_in_flight.clone(),
+        )
     };
     super::trace::maybe_harvest_page_profiler(&hub, &target_id).await;
+    let mut commit_guard = NavCommitGuard::arm(nav_commit_tx);
     let (nav, rows, _failure, calls) =
         match send_command(&engine, |reply| SessionCommand::NavigateCdpOpts {
             url: url.clone(),
@@ -1018,12 +1088,16 @@ pub(super) async fn navigate_target_bg_opts(
             Ok(answer) => answer,
             Err(_) => return,
         };
-    let mut out = Out::default();
+    let mut commit_out = Out::default();
     let committed = nav.is_ok();
     {
         let mut guard = hub.lock().await;
         if let Some(page) = guard.pages.get_mut(&target_id) {
             page.loader += 1;
+            if committed {
+                page.deferred_load_loader = None;
+                page.parser_tail_loader = None;
+            }
             if let Ok(resp) = &nav {
                 page.url = resp.url.clone();
                 page.unreachable_url = None;
@@ -1035,6 +1109,9 @@ pub(super) async fn navigate_target_bg_opts(
                     *pk = None;
                 }
                 page.resumed_notify.notify_waiters();
+                if resp.has_inflight_iframes || resp.has_pending_parser_media {
+                    page.deferred_load_loader = Some(page.loader);
+                }
             }
             super::remember_doc_rows(page, &rows);
         } else {
@@ -1050,18 +1127,23 @@ pub(super) async fn navigate_target_bg_opts(
             }
         }
         if let Some(page) = guard.pages.get(&target_id) {
-            super::network_events::network_frames(&guard, 0, page, &rows, &mut out);
+            super::network_events::network_frames(&guard, 0, page, &rows, &mut commit_out);
             if committed {
-                nav_events(&guard, page, 0, &mut out);
+                nav_events(&guard, page, 0, &mut commit_out);
             }
         }
         if committed {
             super::page_side::navigation_console_frames(
-                &mut guard, 0, &target_id, &calls, &mut out,
+                &mut guard,
+                0,
+                &target_id,
+                &calls,
+                &mut commit_out,
             );
         }
+        super::hub::drain_spill(commit_out.spill);
+        commit_guard.release();
     }
-    super::hub::drain_spill(out.spill);
     if committed {
         super::inspector_v8::restore_after_navigation(&hub, &target_id).await;
         super::dom_debugger::sync_target(&hub, &target_id).await;

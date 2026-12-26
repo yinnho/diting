@@ -485,6 +485,14 @@ pub(super) struct PageSlot {
     /// held back: its DOMContentLoaded / load come with
     /// `SessionEvent::ParserTailSettled`, never from a subframe finishing.
     pub(super) parser_tail_loader: Option<u64>,
+    /// Count of in-flight `navigation::load` calls whose commit state
+    /// (`loader`, `parser_tail_loader`, `deferred_load_loader`) and commit
+    /// events (`Page.frameNavigated`) have not yet been flushed to client
+    /// outboxes. `push::follow` waits for `0` before processing push events.
+    pub(super) nav_commit_in_flight: tokio::sync::watch::Sender<usize>,
+    /// True if `DOMDebugger` has ever synced active/persistent hooks onto this
+    /// page and therefore needs a cleanup round-trip when cleared.
+    pub(super) dom_debugger_synced: bool,
     pub(super) pause_kind: std::sync::Arc<std::sync::Mutex<Option<PauseKind>>>,
     pub(super) paused_notify: std::sync::Arc<tokio::sync::Notify>,
     pub(super) resumed_notify: std::sync::Arc<tokio::sync::Notify>,
