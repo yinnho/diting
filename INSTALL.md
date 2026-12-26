@@ -37,7 +37,7 @@ diting doctor
 ## 2. 启动并验证
 
 ```bash
-diting            # 监听 0.0.0.0:8089，前台进程，别后台丢着不管
+diting            # 监听 127.0.0.1:8089，前台进程，别后台丢着不管（对外绑定 0.0.0.0 需设 DITING_BIND 与 DITING_TOKEN）
 curl -s http://127.0.0.1:8089/health        # 期待 status:"ok"
 curl -s -X POST http://127.0.0.1:8089/fetch -H 'content-type: application/json' \
      -d '{"url":"https://example.com"}'     # 期待 markdown 正文——真验一发

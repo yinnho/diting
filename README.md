@@ -180,14 +180,14 @@ curl -fsSL https://raw.githubusercontent.com/yinnho/diting/main/install.sh -o in
 less install.sh && sh install.sh
 
 # Or build from source (full features)
-cargo build --release --features stealth,screenshot
+cargo build --release -p diting-browser --features stealth,screenshot
 
-diting &  # listening on :8089
-curl :8089/health          # → {"status":"ok","engine":"diting","rss_bytes":...}
-curl -X POST :8089/fetch -d '{"url":"https://example.com"}' | jq -r .content
-curl -X POST :8089/search -d '{"q":"rust browser engine"}' | jq '.results[:3]'
-curl -X POST :8089/session/create -d '{"url":"https://example.com"}'  # → session_id
-curl -X POST :8089/flow/run -d '{"steps":[{"op":"goto","url":"https://example.com"},{"op":"extract"}]}'  # 0 LLM tokens
+diting &  # listening on 127.0.0.1:8089
+curl http://127.0.0.1:8089/health          # → {"status":"ok","engine":"diting","rss_bytes":...}
+curl -X POST http://127.0.0.1:8089/fetch -H 'Content-Type: application/json' -d '{"url":"https://example.com"}' | jq -r .content
+curl -X POST http://127.0.0.1:8089/search -H 'Content-Type: application/json' -d '{"q":"rust browser engine"}' | jq '.results[:3]'
+curl -X POST http://127.0.0.1:8089/session/create -H 'Content-Type: application/json' -d '{"url":"https://example.com"}'  # → session_id
+curl -X POST http://127.0.0.1:8089/flow/run -H 'Content-Type: application/json' -d '{"flow":{"steps":[{"op":"navigate","args":{"url":"https://example.com"}},{"op":"eval","args":{"script":"document.title"},"save":"title"}]}}'  # 0 LLM tokens
 diting mcp  # built-in MCP JSON-RPC 2.0 stdio server (16 tools: fetch, download, search, map, sessions, native WebMCP, flows)
 node examples/webmcp-demo/mcp_server.mjs  # optional CDP-to-MCP dynamic page-tool bridge
 ```
@@ -249,8 +249,8 @@ export FIRECRAWL_API_URL=http://127.0.0.1:8089
 export FIRECRAWL_API_KEY=local
 
 # Direct HTTP or Firecrawl Python SDK (`FirecrawlApp(api_key="local", api_url="http://127.0.0.1:8089")`):
-curl -sS -X POST http://127.0.0.1:8089/v1/scrape -d '{"url":"https://example.com","formats":["markdown"]}'
-curl -sS -X POST http://127.0.0.1:8089/v1/search -d '{"query":"rust browser engine","limit":5}'
+curl -sS -X POST http://127.0.0.1:8089/v1/scrape -H 'Content-Type: application/json' -d '{"url":"https://example.com","formats":["markdown"]}'
+curl -sS -X POST http://127.0.0.1:8089/v1/search -H 'Content-Type: application/json' -d '{"query":"rust browser engine","limit":5}'
 ```
 
 [![yinnho/diting MCP server](https://glama.ai/mcp/servers/yinnho/diting/badges/score.svg)](https://glama.ai/mcp/servers/yinnho/diting)
