@@ -24,8 +24,9 @@ pub(super) use super::hit_test::hit_test_point_impl;
 use super::hit_test::is_in_viewport_fixed_subtree_root;
 #[cfg(feature = "screenshot")]
 use super::layout_run::{
-    ensure_layout_run, ensure_paint_layout_run, iframe_layout_run_opts, is_element_scroller,
-    is_in_viewport_fixed_subtree, is_viewport_fixed, parse_iframe_viewport_opts, sticky_shifts,
+    ensure_layout_run, ensure_paint_layout_run, iframe_layout_run_for_node, iframe_layout_run_opts,
+    is_element_scroller, is_in_viewport_fixed_subtree, is_viewport_fixed,
+    parse_iframe_viewport_opts, sticky_shifts,
 };
 
 #[cfg(feature = "screenshot")]
@@ -560,7 +561,7 @@ pub(crate) fn ext_sheet_put_impl(gs: &JsState, key: &str, value: &str) {
 }
 
 #[cfg(feature = "screenshot")]
-fn is_svg_descendant(dom: &DomTree, nid: NodeId) -> bool {
+pub(super) fn is_svg_descendant(dom: &DomTree, nid: NodeId) -> bool {
     let mut cur = dom.get_node(nid).and_then(|n| n.parent);
     while let Some(p) = cur {
         if dom
@@ -705,7 +706,7 @@ pub(super) fn iframe_layout_rect_vals(
     if root == dom.document() {
         return None;
     }
-    let run = iframe_layout_run_opts(gs, dom, root, vw, vh, no_scroll);
+    let run = iframe_layout_run_for_node(gs, dom, root, nid, vw, vh, no_scroll);
     let Some(&[mut x, mut y, w, h]) = run.0.get(&nid) else {
         return Some([0.0; 4]);
     };
@@ -787,7 +788,7 @@ pub(super) fn iframe_local_geom_vals(
     if root == dom.document() {
         return None;
     }
-    let run = iframe_layout_run_opts(gs, dom, root, vw, vh, no_scroll);
+    let run = iframe_layout_run_for_node(gs, dom, root, nid, vw, vh, no_scroll);
     run.4.get(&nid).map(|&([x, y, w, h], [a, b, c, d, e, f])| {
         [
             f64::from(x),
@@ -863,7 +864,7 @@ pub(super) fn iframe_host_geom_vals(
         extract(run, sh, fixed)
     } else {
         let (pw, ph, no_scroll) = parse_iframe_viewport_opts(parent_vp);
-        let run = iframe_layout_run_opts(gs, dom, root, pw, ph, no_scroll);
+        let run = iframe_layout_run_for_node(gs, dom, root, nid, pw, ph, no_scroll);
         extract(&run, [0.0, 0.0], 0.0)
     }
 }

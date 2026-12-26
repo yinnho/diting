@@ -16,20 +16,31 @@ use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_pr
 
 pub(crate) const PRIV_IFRAME_BACKING_PERF: &[u8] = b"diting#iframeBackingPerf";
 
-/// Return the iframe's own backing `Performance` instance: own `win.performance`
-/// on same-origin frames, or the private `PRIV_IFRAME_BACKING_PERF` slot on
-/// cross-origin/sandboxed frames (never falling back to parent `performance`).
+/// Return the iframe's own backing `Performance` instance: the private
+/// `PRIV_IFRAME_BACKING_PERF` slot (on cross-origin/sandboxed frames) or own
+/// `win.performance` (on same-origin frames), never returning `top_global.performance`.
 pub(crate) fn iframe_backing_perf<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     win: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
-    let pk = v8_str(scope, "performance");
-    if win.has_own_property(scope, pk.into()) == Some(true)
-        && let Some(p) = prop_obj(scope, win, "performance")
+    let cur_g = scope.get_current_context().global(scope);
+    let top_g = super::iframe_context::top_global_for_child_global(scope, cur_g).unwrap_or(cur_g);
+    let top_perf = prop_obj(scope, top_g, "performance");
+    let is_top_perf =
+        |p: Local<'_, v8::Object>| top_perf.is_some_and(|tp| p.strict_equals(tp.into()));
+    if let Some(p) = priv_get_obj(scope, win, PRIV_IFRAME_BACKING_PERF)
+        && !is_top_perf(p)
     {
         return Some(p);
     }
-    priv_get_obj(scope, win, PRIV_IFRAME_BACKING_PERF)
+    let pk = v8_str(scope, "performance");
+    if win.has_own_property(scope, pk.into()) == Some(true)
+        && let Some(p) = prop_obj(scope, win, "performance")
+        && !is_top_perf(p)
+    {
+        return Some(p);
+    }
+    None
 }
 
 /// Ensure an iframe window owns a dedicated `Performance` backing object and
@@ -1098,6 +1109,60 @@ pub(crate) fn eval_in_frame<'s>(
     post_wa
 }
 
+pub(super) fn exec_inline_srcdoc_script(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    rctx: Local<'_, v8::Array>,
+    s: Local<'_, v8::Object>,
+    is_mod: bool,
+) -> bool {
+    let (Some(el), Some(seq), Some(doc), Some(win), Some(scripts)) = (
+        idx_obj(scope, rctx, 2),
+        rctx.get_index(scope, 3),
+        idx_obj(scope, rctx, 4),
+        idx_obj(scope, rctx, 5),
+        idx_obj(scope, rctx, 7),
+    ) else {
+        return false;
+    };
+    let slot = idx_i32(scope, rctx, 1).unwrap_or(-1);
+    let base = idx_str_lossy(scope, rctx, 6).unwrap_or_default();
+    let idx = idx_u32(scope, rctx, 8).unwrap_or(0);
+    let tc_str = get_prop(scope, s, "textContent")
+        .filter(|v| v.boolean_value(scope))
+        .map(|v| v.to_rust_string_lossy(scope))
+        .unwrap_or_default();
+    if is_mod {
+        let co_k = v8_str(scope, "crossorigin");
+        let cred_inc = call_method(scope, s, "getAttribute", &[co_k.into()])
+            .filter(|v| v.is_string())
+            .is_some_and(|v| {
+                v.to_rust_string_lossy(scope)
+                    .trim()
+                    .eq_ignore_ascii_case("use-credentials")
+            });
+        if let Some(mod_p) = eval_module_in_frame(
+            scope, global, slot, el, doc, win, seq, &base, &tc_str, None, cred_inc,
+        ) && let Some(settled) =
+            attach_iframe_module_error_handler(scope, mod_p, win, doc, Some(s), false)
+                .and_then(as_obj)
+        {
+            let sctx = v8::Array::new(scope, 2);
+            let k1 = v8::Integer::new(scope, 1);
+            sctx.set_index(scope, 0, k1.into());
+            sctx.set_index(scope, 1, rctx.into());
+            let step_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 0, sctx.into());
+            if call_method(scope, settled, "then", &[step_fn.into()]).is_some() {
+                return true;
+            }
+        }
+        return false;
+    }
+    eval_in_frame(scope, global, el, doc, win, seq, s.into(), &tc_str, None);
+    let _ = super::iframe_scripts::splice_pending_written_scripts(scope, doc, scripts, idx);
+    false
+}
+
 pub(super) fn run_srcdoc_step(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -1154,40 +1219,23 @@ pub(super) fn run_srcdoc_step(
             .filter(|v| v.boolean_value(scope))
             .map(|v| v8_str(scope, &v.to_rust_string_lossy(scope)));
         let Some(src_v) = src_attr else {
-            let tc_str = get_prop(scope, s, "textContent")
-                .filter(|v| v.boolean_value(scope))
-                .map(|v| v.to_rust_string_lossy(scope))
-                .unwrap_or_default();
-            if is_mod {
-                let co_k = v8_str(scope, "crossorigin");
-                let cred_inc = call_method(scope, s, "getAttribute", &[co_k.into()])
-                    .filter(|v| v.is_string())
-                    .is_some_and(|v| {
-                        v.to_rust_string_lossy(scope)
-                            .trim()
-                            .eq_ignore_ascii_case("use-credentials")
-                    });
-                if let Some(mod_p) = eval_module_in_frame(
-                    scope, global, slot, el, doc, win, seq, &base, &tc_str, None, cred_inc,
-                ) && let Some(settled) =
-                    attach_iframe_module_error_handler(scope, mod_p, win, doc, Some(s), false)
-                        .and_then(as_obj)
-                {
-                    let sctx = v8::Array::new(scope, 2);
-                    let k1 = v8::Integer::new(scope, 1);
-                    sctx.set_index(scope, 0, k1.into());
-                    sctx.set_index(scope, 1, rctx.into());
-                    let step_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 0, sctx.into());
-                    if call_method(scope, settled, "then", &[step_fn.into()]).is_some() {
-                        return;
-                    }
+            if let Some(wait_p) = super::iframe_runner_cb::wait_preceding_stylesheets_promise(
+                scope, global, doc, s, is_mod,
+            ) {
+                let ictx = v8::Array::new(scope, 4);
+                ictx.set_index(scope, 0, v8::Integer::new(scope, 15).into());
+                ictx.set_index(scope, 1, rctx.into());
+                ictx.set_index(scope, 2, s.into());
+                ictx.set_index(scope, 3, v8::Boolean::new(scope, is_mod).into());
+                let cont_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 0, ictx.into());
+                if call_method(scope, wait_p, "then", &[cont_fn.into()]).is_some() {
+                    return;
                 }
-                continue;
             }
-            eval_in_frame(scope, global, el, doc, win, seq, s.into(), &tc_str, None);
-            if super::iframe_scripts::splice_pending_written_scripts(scope, doc, scripts, idx) {
-                slen = prop_u32(scope, scripts, "length").unwrap_or(slen);
+            if exec_inline_srcdoc_script(scope, global, rctx, s, is_mod) {
+                return;
             }
+            slen = prop_u32(scope, scripts, "length").unwrap_or(slen);
             continue;
         };
         let abs = {

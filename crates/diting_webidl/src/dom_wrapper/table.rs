@@ -78,6 +78,9 @@ pub(crate) struct DomWrapperTable {
     /// so wrappers inside live iframes stay `Strong` across GC cycles just like
     /// main-document connected nodes.
     pub(super) iframe_roots: HashSet<i32>,
+    /// Refcounted per-iframe/frameless creation-realm prototype maps and node/attr
+    /// creation-realm stamps (cleared automatically when subtrees are freed).
+    pub(super) creation_realms: super::creation_realm::CreationRealmRegistry,
 }
 
 impl Default for DomWrapperTable {
@@ -115,6 +118,7 @@ impl DomWrapperTable {
             has_win_self_override: false,
             has_capture_listeners: false,
             iframe_roots: HashSet::new(),
+            creation_realms: super::creation_realm::CreationRealmRegistry::new(),
         }
     }
 
@@ -484,6 +488,7 @@ impl DomWrapperTable {
         self.has_win_self_override = false;
         self.has_capture_listeners = false;
         self.iframe_roots.clear();
+        self.creation_realms.clear();
         self.pending_gc_flag.set(false);
         self.gc_defer_depth.set(0);
         if let Ok(mut q) = self.pending_gc.try_borrow_mut() {
@@ -1194,10 +1199,13 @@ pub(crate) fn wrapper_birth(
     if should_drain {
         drain_pending_gc(scope);
     }
-    let has_iframes = table.borrow().has_iframe_roots();
+    let (has_iframes, creation_rid) = {
+        let t = table.borrow();
+        (t.has_iframe_roots(), t.creation_realms.node_realm(nid))
+    };
     let (weak_cand, root_nid) = with_dom_tree_ref(scope, |dom| {
         let cand = dom.is_detached_weak_candidate(nid);
-        let root = if cand && has_iframes {
+        let root = if has_iframes && (cand || !dom.is_connected(nid)) {
             dom_subtree_root(dom, nid)
         } else {
             -1
@@ -1212,7 +1220,13 @@ pub(crate) fn wrapper_birth(
     } else {
         table.borrow_mut().insert_strong(scope, nid, obj);
     }
-    if in_iframe_root && let Some(root_el) = wrapper_get_fast(scope, root_nid) {
+    if creation_rid != 0 {
+        crate::webidl::iframe::iframe_proto::reproto_host_obj_to_realm_cur(
+            scope,
+            creation_rid,
+            obj,
+        );
+    } else if in_iframe_root && let Some(root_el) = wrapper_get_fast(scope, root_nid) {
         crate::webidl::iframe::iframe_proto::reproto_from_iframe_root(scope, root_el, obj);
     }
 }
@@ -1436,6 +1450,7 @@ pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealm
                 .borrow_mut()
                 .has_live_in_subtree(dom, root, mo_pinned.as_ref());
         if !any_live {
+            super::creation_realm::purge_subtree_creation_realms_for_state(state, dom, root);
             if dom.free_subtree(root) {
                 freed_any = true;
             }

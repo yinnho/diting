@@ -602,11 +602,11 @@ webidl_cb!(fn cb_prune_removed_frames(scope, args) -> Option<()> {
                     super::iframe_context::snapshot_user_props_before_dispose(fscope, old_win);
                     crate::webidl::core::v8_util::set_prop_bool(fscope, old_win, "closed", true);
                 }
-                // Clear frame element & WindowProxy references BEFORE disposing so
-                // neither `f` nor any stray `contentWindow` reference pins `old_win`
-                // or `old_doc` during disposal / GC.
+                // Clear WindowProxy listeners and detach frame element references BEFORE
+                // disposing, while preserving `holder[2]` so existing detached
+                // `WindowProxy` references remain readable (`closed === true`, etc.).
                 if let Some(proxy) = old_proxy {
-                    super::iframe_proxy::clear_window_proxy_target(fscope, proxy);
+                    super::iframe_proxy::clear_window_proxy_listeners(fscope, proxy);
                 }
                 crate::webidl::html::htmlelem_core::def_own_hidden(
                     fscope,
@@ -1071,6 +1071,7 @@ pub(crate) fn iframe_match_media<'s>(
         return Some(mql_v);
     };
     crate::webidl::core::v8_util::priv_set(scope, mql, b"diting#mql:ownerWin", win.into());
+    super::iframe_proto::reproto_host_obj_to_iframe(scope, global, win, mql);
     let cfg = v8::Array::new(scope, 2);
     cfg.set_index(scope, 0, win.into());
     cfg.set_index(scope, 1, query_arg);

@@ -193,6 +193,27 @@ pub(crate) fn iframe_layout_run_opts(
     iframe_layout_run_opts_with_ink(gs, dom, root, vw, vh, no_scroll, false).0
 }
 
+/// Geometry-only style+layout run over an orphan iframe subtree, lazily
+/// upgrading to paint collect when `nid` is an `<svg>` descendant whose
+/// bounding box is populated by SVG compilation (mirroring main-document
+/// [`super::ensure_paint_layout_run`] in `dom_style.rs`).
+#[cfg(feature = "screenshot")]
+pub(crate) fn iframe_layout_run_for_node(
+    gs: &JsState,
+    dom: &DomTree,
+    root: NodeId,
+    nid: NodeId,
+    vw: f32,
+    vh: f32,
+    no_scroll: bool,
+) -> std::rc::Rc<LayoutRun> {
+    let run = iframe_layout_run_opts(gs, dom, root, vw, vh, no_scroll);
+    if !run.0.contains_key(&nid) && super::super::dom_style::is_svg_descendant(dom, nid) {
+        return iframe_layout_run_opts_with_ink(gs, dom, root, vw, vh, no_scroll, true).0;
+    }
+    run
+}
+
 /// One style+layout run over an ORPHAN SUBTREE — a fabricated iframe
 /// document (obscura #976 family), memoized per (epoch, root, viewport,
 /// paint_ready) in [`JsState::iframe_layout_cache`]. When `need_paint` is

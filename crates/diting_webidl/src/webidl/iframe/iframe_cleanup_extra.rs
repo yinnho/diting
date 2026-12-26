@@ -181,7 +181,10 @@ pub(crate) fn pre_replace_iframe_win(
         crate::webidl::perf::dom_ua::revoke_blobs_for_window(inner, global, old_win);
         crate::webidl::perf::navigator_subs::release_locks_for_window(inner, global, old_win);
         crate::webidl::streams::websocket::close_iframe_owned_websockets(inner, old_win);
-        Some(v8::Global::new(inner, old_win))
+        let g = v8::Global::new(inner, old_win);
+        let nl = v8::null(inner);
+        crate::webidl::html::htmlelem_core::def_own_hidden(inner, el, "_iframeWin", nl.into());
+        Some(g)
     } else {
         None
     };

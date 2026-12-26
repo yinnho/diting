@@ -200,7 +200,7 @@ pub(crate) fn iframe_client_offset_geom(
         return "null".into();
     }
     let (vw, vh, no_scroll) = super::layout_run::parse_iframe_viewport_opts(ivp_arg);
-    let run = super::layout_run::iframe_layout_run_opts(gs, dom, root, vw, vh, no_scroll);
+    let run = super::layout_run::iframe_layout_run_for_node(gs, dom, root, nid, vw, vh, no_scroll);
     let box_rect = run
         .4
         .get(&nid)

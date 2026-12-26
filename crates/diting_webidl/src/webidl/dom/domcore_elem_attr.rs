@@ -484,9 +484,19 @@ fn set_element_attr_impl(
             } else {
                 val_s.to_rust_cow_lossy(scope, &mut val_buf)
             };
+        let check_realm = crate::dom_wrapper::has_creation_realms(scope);
+        let existed = check_realm
+            && crate::dom_direct::with_dom_tree_ref(scope, |h| h.has_attribute(nid, n_s))
+                .unwrap_or(false);
         if let Some(w) = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
             c.set_attribute(dom, h, nid, n_s, &val_cow, "")
         }) {
+            if check_realm && !existed {
+                let rid = crate::webidl::iframe::iframe_proto::node_doc_realm_id(scope, this);
+                if rid != 0 {
+                    crate::dom_wrapper::record_attr_creation_realm(scope, nid, "", n_s, rid);
+                }
+            }
             if !w.has_reactions() && !w.sh {
                 return;
             }
@@ -570,6 +580,13 @@ fn set_element_attr_impl(
                 crate::dom_direct::with_dom_tree_ref(scope, |h| h.has_attribute_ns(nid, "", "open"))
             })
             .unwrap_or(false);
+    let check_realm = crate::dom_wrapper::has_creation_realms(scope);
+    let attr_existed = check_realm
+        && nid_opt
+            .and_then(|nid| {
+                crate::dom_direct::with_dom_tree_ref(scope, |h| h.has_attribute(nid, n_s))
+            })
+            .unwrap_or(false);
     let Some(w) = nid_opt.and_then(|nid| {
         let mut val_buf = [MaybeUninit::<u8>::uninit(); 256];
         let dom_val_str = dom_val_s.to_rust_cow_lossy(scope, &mut val_buf);
@@ -579,6 +596,15 @@ fn set_element_attr_impl(
     }) else {
         return;
     };
+    if check_realm
+        && !attr_existed
+        && let Some(nid) = nid_opt
+    {
+        let rid = crate::webidl::iframe::iframe_proto::node_doc_realm_id(scope, this);
+        if rid != 0 {
+            crate::dom_wrapper::record_attr_creation_realm(scope, nid, "", n_s, rid);
+        }
+    }
     if w.has_reactions() {
         handle_dom_attr_write(scope, global, this, &w, true);
     }
@@ -870,6 +896,7 @@ unsafe extern "C" fn fast_el_set_attr(
             if let Some(val_str) = crate::dom_wrapper::v8_str_ascii_fast(isolate, val_s, &mut buf) {
                 let addr = diting_runtime::isolate_identity(isolate);
                 if !crate::dom_wrapper::has_surrogate_attrs_by_addr(addr)
+                    && !crate::dom_wrapper::needs_attr_realm_slow_path_by_addr(addr, nid)
                     && let Some(w) =
                         crate::dom_core::with_dom_core_tree_host_by_addr(addr, |c, dom, h| {
                             c.set_attribute(dom, h, nid, n_s, val_str, "")
@@ -976,6 +1003,15 @@ webidl_cb!(pub(crate) fn cb_el_set_attr_ns(scope, args) -> Option<()> {
             clear_raw_attr_surrogate(scope, this, &local_lower);
         }
     }
+    let check_realm = crate::dom_wrapper::has_creation_realms(scope);
+    let existed = check_realm
+        && nid_opt
+            .and_then(|nid| {
+                crate::dom_direct::with_dom_tree_ref(scope, |h| {
+                    h.has_attribute_ns(nid, ns_str, &local_name)
+                })
+            })
+            .unwrap_or(false);
     let w = nid_opt.and_then(|nid| {
         let mut v_buf = [MaybeUninit::<u8>::uninit(); 256];
         let v_rust = v_s.to_rust_cow_lossy(scope, &mut v_buf);
@@ -983,6 +1019,15 @@ webidl_cb!(pub(crate) fn cb_el_set_attr_ns(scope, args) -> Option<()> {
             c.set_attribute_ns_strict(dom, h, nid, &qn_rust, &v_rust, ns_str, false)
         })
     })?;
+    if check_realm
+        && !existed
+        && let Some(nid) = nid_opt
+    {
+        let rid = crate::webidl::iframe::iframe_proto::node_doc_realm_id(scope, this);
+        if rid != 0 {
+            crate::dom_wrapper::record_attr_creation_realm(scope, nid, ns_str, &local_name, rid);
+        }
+    }
     if w.has_reactions() {
         handle_dom_attr_write(scope, global, this, &w, false);
     }
@@ -1110,6 +1155,14 @@ pub(crate) fn remove_element_attr_native(
             })
             .unwrap_or(false);
     clear_raw_attr_surrogate(scope, this, n_s);
+    let removed_row = if crate::dom_wrapper::has_creation_realms(scope) {
+        nid_opt.and_then(|nid| {
+            crate::dom_direct::with_dom_tree_ref(scope, |h| h.attribute_by_qname(nid, n_s))
+                .flatten()
+        })
+    } else {
+        None
+    };
     let Some(w) = nid_opt.and_then(|nid| {
         crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
             c.remove_attribute(dom, h, nid, n_s, false, "")
@@ -1117,6 +1170,14 @@ pub(crate) fn remove_element_attr_native(
     }) else {
         return;
     };
+    if let (Some(nid), Some(row)) = (nid_opt, removed_row) {
+        crate::dom_wrapper::remove_attr_creation_realm(
+            scope,
+            nid,
+            row.ns.as_deref().unwrap_or(""),
+            &row.local,
+        );
+    }
     if w.has_reactions() {
         handle_dom_attr_write(scope, global, this, &w, true);
     }
@@ -1205,16 +1266,21 @@ webidl_cb!(pub(crate) fn cb_el_rm_attr_ns(scope, args) -> Option<()> {
             clear_raw_attr_surrogate(scope, this, &ln);
         }
     }
+    let ns_rust = if ns_arg.is_null_or_undefined() {
+        String::new()
+    } else {
+        ns_s.to_rust_string_lossy(scope)
+    };
     let w = nid_opt.and_then(|nid| {
-        let ns_rust = if ns_arg.is_null_or_undefined() {
-            String::new()
-        } else {
-            ns_s.to_rust_string_lossy(scope)
-        };
         crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
             c.remove_attribute(dom, h, nid, &n_rust, true, &ns_rust)
         })
     })?;
+    if crate::dom_wrapper::has_creation_realms(scope)
+        && let Some(nid) = nid_opt
+    {
+        crate::dom_wrapper::remove_attr_creation_realm(scope, nid, &ns_rust, &n_rust);
+    }
     if w.has_reactions() {
         handle_dom_attr_write(scope, global, this, &w, false);
     }

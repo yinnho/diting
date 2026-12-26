@@ -789,12 +789,30 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
                 );
                 return;
             }
+            let reproto_nl = |scope: &mut v8::PinScope<'_, '_>, nl: Local<'_, v8::Value>| {
+                if let Some(nlo) = as_obj(nl) {
+                    let top_g =
+                        super::iframe_context::top_global_for_child_global(scope, global)
+                            .unwrap_or(global);
+                    if let Some(win) = prop_obj(scope, this, "_win") {
+                        super::iframe_proto::reproto_host_obj_to_iframe(scope, top_g, win, nlo);
+                    } else {
+                        let rid = super::iframe_proto::doc_realm_id(scope, this);
+                        if rid != 0 {
+                            super::iframe_proto::reproto_host_obj_to_realm(scope, top_g, rid, nlo);
+                        }
+                    }
+                }
+            };
             let sel = args.get(0);
             if sel.is_string() && sel.to_rust_string_lossy(scope).trim() == ":root" {
                 if let Some(root) = get_prop(scope, this, "_root") {
                     let arr = v8::Array::new(scope, 1);
                     arr.set_index(scope, 0, root);
-                    rv_opt(&mut rv, call_global(scope, global, "_nodeList", &[arr.into()]));
+                    if let Some(nl) = call_global(scope, global, "_nodeList", &[arr.into()]) {
+                        reproto_nl(scope, nl);
+                        rv.set(nl);
+                    }
                 }
                 return;
             }
@@ -821,6 +839,7 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
                             }
                         }
                         if let Some(nl) = call_global(scope, global, "_nodeList", &[arr.into()]) {
+                            reproto_nl(scope, nl);
                             rv.set(nl);
                             return;
                         }
@@ -857,6 +876,24 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
                             }
                         }
                         if let Some(nl) = call_global(scope, global, "_nodeList", &[arr.into()]) {
+                            if let Some(nlo) = as_obj(nl) {
+                                let top_g = super::iframe_context::top_global_for_child_global(
+                                    scope, global,
+                                )
+                                .unwrap_or(global);
+                                if let Some(win) = prop_obj(scope, this, "_win") {
+                                    super::iframe_proto::reproto_host_obj_to_iframe(
+                                        scope, top_g, win, nlo,
+                                    );
+                                } else {
+                                    let rid = super::iframe_proto::doc_realm_id(scope, this);
+                                    if rid != 0 {
+                                        super::iframe_proto::reproto_host_obj_to_realm(
+                                            scope, top_g, rid, nlo,
+                                        );
+                                    }
+                                }
+                            }
                             rv.set(nl);
                             return;
                         }
@@ -913,9 +950,23 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
                             ro.into(),
                             this.into(),
                         );
+                        let rid = super::iframe_proto::doc_realm_id(scope, this);
+                        if rid != 0
+                            && let Some(nid) =
+                                crate::dom_wrapper::dom_node_nid(scope, ro).filter(|&n| n >= 0)
+                        {
+                            crate::dom_wrapper::record_node_creation_realm(scope, nid, rid);
+                        }
                     }
+                    let top_g = super::iframe_context::top_global_for_child_global(scope, global)
+                        .unwrap_or(global);
                     if let Some(win) = prop_obj(scope, this, "_win") {
-                        super::iframe_proto::reproto_host_obj_to_iframe(scope, global, win, ro);
+                        super::iframe_proto::reproto_host_obj_to_iframe(scope, top_g, win, ro);
+                    } else {
+                        let rid = super::iframe_proto::doc_realm_id(scope, this);
+                        if rid != 0 {
+                            super::iframe_proto::reproto_host_obj_to_realm(scope, top_g, rid, ro);
+                        }
                     }
                 }
                 rv.set(r);
@@ -973,6 +1024,15 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
                         crate::webidl::dom::domcore_elem::set_element_inner_html_native(
                             scope, global, tmp, cs,
                         );
+                        let rid = super::iframe_proto::doc_realm_id(scope, this);
+                        if rid != 0
+                            && let Some(tmp_nid) =
+                                crate::dom_wrapper::dom_node_nid(scope, tmp).filter(|&n| n >= 0)
+                        {
+                            crate::dom_wrapper::stamp_subtree_creation_realm(
+                                scope, tmp_nid, rid, false,
+                            );
+                        }
                         let mut inserted_scripts: Vec<Local<v8::Object>> = Vec::new();
                         let sel_s = v8_str(scope, "script");
                         let prev_in_dw = get_prop(scope, this, "_inDocumentWrite")
@@ -1164,12 +1224,34 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
                                 );
                                 return false;
                             }
+                        if let Some(old_doc) =
+                            super::iframe_scripts::node_owning_doc(scope, global, item)
+                            && !old_doc.strict_equals(this.into())
+                        {
+                            super::iframe_scripts::mark_subtree_moved_between_docs(
+                                scope, global, item, old_doc, this,
+                            );
+                        }
                         set_prop(scope, this, "_root", item.into());
                         let nl = v8::null(scope);
                         set_prop(scope, this, "_head", nl.into());
                         set_prop(scope, this, "_body", nl.into());
                         crate::dom_wrapper::set_iframe_doc_root_flag(scope, item, true);
                         set_prop(scope, item, "_ownerDoc", this.into());
+                        if let Some(win) = prop_obj(scope, this, "_win") {
+                            crate::webidl::core::v8_util::priv_set(
+                                scope,
+                                item,
+                                super::iframe_proto::PRIV_IFRAME_ROOT_WIN,
+                                win.into(),
+                            );
+                        } else {
+                            crate::webidl::core::v8_util::priv_delete(
+                                scope,
+                                item,
+                                super::iframe_proto::PRIV_IFRAME_ROOT_WIN,
+                            );
+                        }
                         crate::webidl::dom::domcore_node::raise_foreign_doc_state(
                             scope,
                             global,

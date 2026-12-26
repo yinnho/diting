@@ -463,7 +463,7 @@ pub(crate) fn is_uncloneable_platform_obj(
         "PerformanceObserverEntryList",
     ] {
         if let Some(c) = super::clone_helpers::sc_intrinsic_obj(scope, global, ctor_name)
-            && value.instance_of(scope, c).unwrap_or(false)
+            && is_instance_of_ctor(scope, value, c)
         {
             return true;
         }

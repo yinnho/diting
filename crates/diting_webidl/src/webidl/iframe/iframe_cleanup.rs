@@ -460,25 +460,36 @@ fn cleanup_perf_observers(
     if len == 0 {
         return;
     }
+    let top_perf = prop_obj(scope, top_global, "performance");
     let mut target_perfs: Vec<Local<v8::Object>> = Vec::with_capacity(4);
     if let Some(win) = win_opt {
-        if let Some(bp) = super::iframe_runner::iframe_backing_perf(scope, win) {
+        if let Some(bp) = super::iframe_runner::iframe_backing_perf(scope, win)
+            && !top_perf.is_some_and(|tp| bp.strict_equals(tp.into()))
+        {
             target_perfs.push(bp);
         }
         if let Some(wp) = prop_obj(scope, win, "performance") {
-            if let Some(raw) = priv_get_obj(scope, wp, b"diting#rawPerf") {
+            if let Some(raw) = priv_get_obj(scope, wp, b"diting#rawPerf")
+                && !top_perf.is_some_and(|tp| raw.strict_equals(tp.into()))
+            {
                 target_perfs.push(raw);
             }
-            target_perfs.push(wp);
+            if !top_perf.is_some_and(|tp| wp.strict_equals(tp.into())) {
+                target_perfs.push(wp);
+            }
         }
     }
     if let Some(child_ctx) = child_ctx_opt
         && let Some(cp) = prop_obj(scope, child_ctx.global(scope), "performance")
     {
-        if let Some(raw) = priv_get_obj(scope, cp, b"diting#rawPerf") {
+        if let Some(raw) = priv_get_obj(scope, cp, b"diting#rawPerf")
+            && !top_perf.is_some_and(|tp| raw.strict_equals(tp.into()))
+        {
             target_perfs.push(raw);
         }
-        target_perfs.push(cp);
+        if !top_perf.is_some_and(|tp| cp.strict_equals(tp.into())) {
+            target_perfs.push(cp);
+        }
     }
 
     let mut write_i = 0u32;

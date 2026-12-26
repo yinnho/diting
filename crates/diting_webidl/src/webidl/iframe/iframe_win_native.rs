@@ -435,6 +435,7 @@ fn install_child_subproto_ctor(
             | PropertyAttribute::DONT_DELETE,
     );
     super::iframe_proto::set_child_proto_ctor_if_not_busy(tc, child_proto, child_ctor.into());
+    super::iframe_proto::mark_win_free_ctor(tc, child_ctor.into(), child_proto);
     let pk = v8_str(tc, "prototype");
     let _ = child_ctor.define_own_property(
         tc,
@@ -551,6 +552,7 @@ pub(crate) fn install_iframe_globals_native(
                     child_de_proto,
                     child_de_ctor.into(),
                 );
+                super::iframe_proto::mark_win_free_ctor(tc, child_de_ctor.into(), child_de_proto);
                 let pk = v8_str(tc, "prototype");
                 let _ = child_de_ctor.define_own_property(
                     tc,
@@ -657,6 +659,7 @@ pub(crate) fn install_iframe_globals_native(
                     | "CSSStyleDeclaration"
                     | "CSSRule"
                     | "CSSStyleRule"
+                    | "performance"
             ) {
                 continue;
             }

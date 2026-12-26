@@ -38,12 +38,31 @@ webidl_cb!(pub(crate) fn cb_doc_create_leaf(scope, args, mut rv) -> Option<()> {
         }
     let global = scope.get_current_context().global(scope);
     let this_doc = args.this();
-    let set_owner = |scope: &mut v8::PinScope<'_, '_>, node: Local<'_, v8::Value>| {
-        if get_prop(scope, global, "document").is_none_or(|md| !md.strict_equals(this_doc.into())) {
-            super::domcore_node_tree::mark_foreign_doc_active(scope, global);
-            crate::webidl::core::v8_util::owner_doc_set(scope, global, node, this_doc.into());
-        }
-    };
+    let set_owner =
+        |scope: &mut v8::PinScope<'_, '_>, nid_i: i32, node: Local<'_, v8::Object>| {
+            if get_prop(scope, global, "document")
+                .is_none_or(|md| !md.strict_equals(this_doc.into()))
+            {
+                super::domcore_node_tree::mark_foreign_doc_active(scope, global);
+                crate::webidl::core::v8_util::owner_doc_set(
+                    scope,
+                    global,
+                    node.into(),
+                    this_doc.into(),
+                );
+                let rid = crate::webidl::iframe::iframe_proto::doc_realm_id(scope, this_doc);
+                if rid != 0 {
+                    crate::dom_wrapper::record_node_creation_realm(scope, nid_i, rid);
+                    let top_g = crate::webidl::iframe::iframe_context::top_global_for_child_global(
+                        scope, global,
+                    )
+                    .unwrap_or(global);
+                    crate::webidl::iframe::iframe_proto::reproto_host_obj_to_realm(
+                        scope, top_g, rid, node,
+                    );
+                }
+            }
+        };
     match mode {
         0 => {
             let ts = args.get(0).to_string(scope)?;
@@ -51,7 +70,7 @@ webidl_cb!(pub(crate) fn cb_doc_create_leaf(scope, args, mut rv) -> Option<()> {
             if let Some(nid_i) = crate::dom_direct::with_dom_tree(scope, |h| h.create_text_node(&s))
                 && let Some(inst) = super::dom_wrap_sel::mint_text(scope, global, nid_i) {
                     crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, inst);
-                    set_owner(scope, inst.into());
+                    set_owner(scope, nid_i, inst);
                     rv.set(inst.into());
                 }
         }
@@ -62,7 +81,7 @@ webidl_cb!(pub(crate) fn cb_doc_create_leaf(scope, args, mut rv) -> Option<()> {
                 crate::dom_direct::with_dom_tree(scope, |h| h.create_comment_node(&s))
                 && let Some(inst) = super::dom_wrap_sel::mint_comment(scope, global, nid_i) {
                     crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, inst);
-                    set_owner(scope, inst.into());
+                    set_owner(scope, nid_i, inst);
                     rv.set(inst.into());
                 }
         }
@@ -103,7 +122,7 @@ webidl_cb!(pub(crate) fn cb_doc_create_leaf(scope, args, mut rv) -> Option<()> {
                         });
                     let nid_v: Local<v8::Value> = v8::Integer::new(scope, nid_i).into();
                     let _ = cset.add(scope, nid_v);
-                    set_owner(scope, inst.into());
+                    set_owner(scope, nid_i, inst);
                     rv.set(inst.into());
                 }
         }
@@ -135,7 +154,7 @@ webidl_cb!(pub(crate) fn cb_doc_create_leaf(scope, args, mut rv) -> Option<()> {
                     super::dom_wrap_sel::mint_pi(scope, global, nid_i, tgt_js.into())
                 {
                     crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, inst);
-                    set_owner(scope, inst.into());
+                    set_owner(scope, nid_i, inst);
                     rv.set(inst.into());
                 }
         }
@@ -145,7 +164,7 @@ webidl_cb!(pub(crate) fn cb_doc_create_leaf(scope, args, mut rv) -> Option<()> {
                 && let Some(frag) = super::dom_wrap_sel::mint_doc_fragment(scope, global, nid_i)
                 {
                     crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, frag);
-                    set_owner(scope, frag.into());
+                    set_owner(scope, nid_i, frag);
                     rv.set(frag.into());
                 }
         }
@@ -240,6 +259,16 @@ webidl_cb!(pub(crate) fn cb_doc_create_range(scope, global, args, mut rv) {
             set_prop(scope, r, "_ec", this.into());
             super::range::latch_range_realm_from_doc(scope, global, r, this.into());
             super::range::register_live_range_node(scope, global, r, this.into());
+            let rid = crate::webidl::iframe::iframe_proto::doc_realm_id(scope, this);
+            if rid != 0 {
+                let top_g = crate::webidl::iframe::iframe_context::top_global_for_child_global(
+                    scope, global,
+                )
+                .unwrap_or(global);
+                crate::webidl::iframe::iframe_proto::reproto_host_obj_to_realm(
+                    scope, top_g, rid, r,
+                );
+            }
             rv.set(r.into());
         }
 });
@@ -283,6 +312,25 @@ webidl_cb!(pub(crate) fn cb_doc_impl_mth(scope, args, mut rv) -> Option<()> {
             def_own_hidden(scope, doc, "_contentType", html_ct.into());
             if let Some(od) = owner_doc {
                 def_own_hidden(scope, doc, "_creatorDoc", od);
+                if let Ok(od_obj) = Local::<v8::Object>::try_from(od) {
+                    let rid = crate::webidl::iframe::iframe_proto::doc_realm_id(scope, od_obj);
+                    if rid != 0 {
+                        crate::webidl::iframe::iframe_proto::set_doc_realm_id(scope, doc, rid);
+                        if let Some(dnid) =
+                            crate::dom_wrapper::dom_node_nid(scope, doc).filter(|&n| n >= 0)
+                        {
+                            crate::dom_wrapper::record_node_creation_realm(scope, dnid, rid);
+                        }
+                        let top_g =
+                            crate::webidl::iframe::iframe_context::top_global_for_child_global(
+                                scope, global,
+                            )
+                            .unwrap_or(global);
+                        crate::webidl::iframe::iframe_proto::reproto_host_obj_to_realm(
+                            scope, top_g, rid, doc,
+                        );
+                    }
+                }
             }
             if let Some(imp) = get_prop(scope, doc, "implementation")
                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())
@@ -359,10 +407,12 @@ webidl_cb!(pub(crate) fn cb_doc_impl_mth(scope, args, mut rv) -> Option<()> {
                 None
             } else {
                 let valid_dt = Local::<v8::Object>::try_from(dt_arg).ok().filter(|o| {
-                    let is_inst = get_prop(scope, global, "DocumentType")
-                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-                        .and_then(|c| o.instance_of(scope, c))
-                        .unwrap_or(false);
+                    let is_inst = crate::webidl::core::value_families::is_instance_of_global(
+                        scope,
+                        global,
+                        (*o).into(),
+                        "DocumentType",
+                    );
                     is_inst && crate::dom_wrapper::dom_node_nid(scope, *o).is_some()
                 });
                 if valid_dt.is_none() {
@@ -399,6 +449,25 @@ webidl_cb!(pub(crate) fn cb_doc_impl_mth(scope, args, mut rv) -> Option<()> {
             def_own_hidden(scope, doc, "_contentType", ctv.into());
             if let Some(od) = owner_doc {
                 def_own_hidden(scope, doc, "_creatorDoc", od);
+                if let Ok(od_obj) = Local::<v8::Object>::try_from(od) {
+                    let rid = crate::webidl::iframe::iframe_proto::doc_realm_id(scope, od_obj);
+                    if rid != 0 {
+                        crate::webidl::iframe::iframe_proto::set_doc_realm_id(scope, doc, rid);
+                        if let Some(dnid) =
+                            crate::dom_wrapper::dom_node_nid(scope, doc).filter(|&n| n >= 0)
+                        {
+                            crate::dom_wrapper::record_node_creation_realm(scope, dnid, rid);
+                        }
+                        let top_g =
+                            crate::webidl::iframe::iframe_context::top_global_for_child_global(
+                                scope, global,
+                            )
+                            .unwrap_or(global);
+                        crate::webidl::iframe::iframe_proto::reproto_host_obj_to_realm(
+                            scope, top_g, rid, doc,
+                        );
+                    }
+                }
             }
             if let Some(dt) = dt_obj {
                 let _ = crate::webidl::window::face::adopt_node_impl(scope, global, doc, dt.into());
@@ -462,6 +531,21 @@ webidl_cb!(pub(crate) fn cb_doc_impl_mth(scope, args, mut rv) -> Option<()> {
                     if let Some(od) = owner_doc {
                         def_own_hidden(scope, dt, "_ownerDocument", od);
                         crate::webidl::core::v8_util::owner_doc_set(scope, global, dt.into(), od);
+                        if let Ok(od_obj) = Local::<v8::Object>::try_from(od) {
+                            let rid =
+                                crate::webidl::iframe::iframe_proto::doc_realm_id(scope, od_obj);
+                            if rid != 0 {
+                                crate::dom_wrapper::record_node_creation_realm(scope, nid_i, rid);
+                                let top_g =
+                                    crate::webidl::iframe::iframe_context::top_global_for_child_global(
+                                        scope, global,
+                                    )
+                                    .unwrap_or(global);
+                                crate::webidl::iframe::iframe_proto::reproto_host_obj_to_realm(
+                                    scope, top_g, rid, dt,
+                                );
+                            }
+                        }
                     }
                     rv.set(dt.into());
                 }

@@ -11,6 +11,7 @@ use crate::webidl::core::v8_util::{
     as_obj, idx_bool, priv_get, priv_set, prop_bool, prop_str_lossy,
 };
 use crate::webidl::crypto::crypto_keys::{key_material, key_usages_vec, make_key};
+use crate::webidl::dom::event_hooks::is_instance_of_ctor;
 use crate::webidl::fetch::blob_form::{call_method, get_prop, v8_str};
 use crate::webidl::streams::message_port;
 use crate::webidl::streams::streams_core::{rs_rec_priv, ts_pair_of, ws_stream_rec};
@@ -141,7 +142,7 @@ pub(super) fn parse_transfer_list<'s>(
             continue;
         }
         if let Some(mpc) = mp_ctor
-            && item.instance_of(scope, mpc.into()).unwrap_or(false)
+            && is_instance_of_ctor(scope, item, mpc.into())
             && let Ok(po) = Local::<v8::Object>::try_from(item)
         {
             if forbid_ports.iter().any(|fp| fp.strict_equals(item)) {
@@ -166,7 +167,7 @@ pub(super) fn parse_transfer_list<'s>(
             continue;
         }
         if let Some(ibc) = ib_ctor
-            && item.instance_of(scope, ibc.into()).unwrap_or(false)
+            && is_instance_of_ctor(scope, item, ibc.into())
             && let Some(ibo) = as_obj(item)
         {
             if crate::webidl::core::v8_util::get_priv_bool(scope, ibo, PRIV_IB_DETACHED) {
@@ -183,7 +184,7 @@ pub(super) fn parse_transfer_list<'s>(
             continue;
         }
         if let Some(occ) = oc_ctor
-            && item.instance_of(scope, occ.into()).unwrap_or(false)
+            && is_instance_of_ctor(scope, item, occ.into())
             && let Some(oco) = as_obj(item)
         {
             let has_ctx = get_prop(scope, oco, "_ctx").is_some_and(|v| !v.is_null_or_undefined());

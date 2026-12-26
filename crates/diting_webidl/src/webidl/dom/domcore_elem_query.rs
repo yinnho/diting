@@ -58,11 +58,26 @@ pub(crate) fn parser_map_idx(
 fn make_static_nodelist<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
+    receiver: Local<'_, v8::Object>,
     out: Local<'s, v8::Array>,
 ) -> Option<Local<'s, v8::Value>> {
     let k = istr(scope, b"_nodeList");
     let f = Local::<v8::Function>::try_from(global.get(scope, k.into())?).ok()?;
-    f.call(scope, global.into(), &[out.into()])
+    let nl = f.call(scope, global.into(), &[out.into()])?;
+    if crate::dom_wrapper::has_creation_realms(scope) {
+        let rid = crate::webidl::iframe::iframe_proto::receiver_realm_id(scope, receiver);
+        if rid != 0
+            && let Ok(nl_obj) = Local::<v8::Object>::try_from(nl)
+        {
+            let top_g =
+                crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+                    .unwrap_or_else(|| Local::new(scope, global));
+            crate::webidl::iframe::iframe_proto::reproto_host_obj_to_realm(
+                scope, top_g, rid, nl_obj,
+            );
+        }
+    }
+    Some(nl)
 }
 
 #[inline]
@@ -212,7 +227,21 @@ pub(crate) fn frag_query_selector_all<'s>(
             }
         }
     }
-    Some(priv_call(scope, global, b"diting#g:mkNodeList", &[out.into()]).unwrap_or(out.into()))
+    let nl = priv_call(scope, global, b"diting#g:mkNodeList", &[out.into()]).unwrap_or(out.into());
+    if crate::dom_wrapper::has_creation_realms(scope) {
+        let rid = crate::webidl::iframe::iframe_proto::receiver_realm_id(scope, r);
+        if rid != 0
+            && let Ok(nl_obj) = Local::<v8::Object>::try_from(nl)
+        {
+            let top_g =
+                crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+                    .unwrap_or_else(|| Local::new(scope, global));
+            crate::webidl::iframe::iframe_proto::reproto_host_obj_to_realm(
+                scope, top_g, rid, nl_obj,
+            );
+        }
+    }
+    Some(nl)
 }
 
 pub(crate) fn query_selector_on<'s>(
@@ -282,17 +311,17 @@ pub(crate) fn query_selector_all_on<'s>(
         if let Some(hit) = find_iframe_target_elem(scope, idoc, this) {
             out.set_index(scope, 0, hit.into());
         }
-        return make_static_nodelist(scope, global, out);
+        return make_static_nodelist(scope, global, this, out);
     }
     let Some(root_i32) = root_nid.int32_value(scope) else {
         let empty = v8::Array::new(scope, 0);
-        return make_static_nodelist(scope, global, empty);
+        return make_static_nodelist(scope, global, this, empty);
     };
     let Some(res) =
         crate::dom_direct::with_dom_tree(scope, |h| h.query_selector_all(root_i32, &sel_trim))
     else {
         let empty = v8::Array::new(scope, 0);
-        return make_static_nodelist(scope, global, empty);
+        return make_static_nodelist(scope, global, this, empty);
     };
     let ids = match res {
         Ok(ids) => ids,
@@ -303,7 +332,7 @@ pub(crate) fn query_selector_all_on<'s>(
     };
     if ids.is_empty() {
         let empty = v8::Array::new(scope, 0);
-        return make_static_nodelist(scope, global, empty);
+        return make_static_nodelist(scope, global, this, empty);
     }
     let pfilter = parser_script_filter(scope, global);
     let mut elems: Vec<Local<v8::Value>> = Vec::with_capacity(ids.len());
@@ -327,7 +356,7 @@ pub(crate) fn query_selector_all_on<'s>(
         }
     }
     let out = v8::Array::new_with_elements(scope, &elems);
-    make_static_nodelist(scope, global, out)
+    make_static_nodelist(scope, global, this, out)
 }
 
 #[inline]
@@ -803,6 +832,12 @@ webidl_cb!(fn cb_el_insert_adj_html(scope, args) -> Option<()> {
         }
         holder
     };
+    if crate::dom_wrapper::has_creation_realms(scope) {
+        let rid = crate::webidl::iframe::iframe_proto::node_doc_realm_id(scope, this);
+        if rid != 0 {
+            crate::dom_wrapper::stamp_subtree_creation_realm(scope, holder_nid_i, rid, false);
+        }
+    }
     let child_i32s = crate::dom_direct::with_dom_tree(scope, |h| {
         let mut out = Vec::new();
         let mut c = h.first_child(holder_nid_i);
@@ -971,6 +1006,20 @@ webidl_cb!(fn cb_el_insert_adj_text(scope, args) -> Option<()> {
     let global = scope.get_current_context().global(scope);
     let doc = get_prop(scope, global, "document").and_then(|v| Local::<v8::Object>::try_from(v).ok())?;
     let node = call_method(scope, doc, "createTextNode", &[txt_s.into()])?;
+    if crate::dom_wrapper::has_creation_realms(scope) {
+        let rid = crate::webidl::iframe::iframe_proto::node_doc_realm_id(scope, this);
+        if rid != 0
+            && let Ok(no) = Local::<v8::Object>::try_from(node)
+        {
+            if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, no).filter(|&n| n >= 0) {
+                crate::dom_wrapper::record_node_creation_realm(scope, nid, rid);
+            }
+            let top_g =
+                crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+                    .unwrap_or(global);
+            crate::webidl::iframe::iframe_proto::reproto_host_obj_to_realm(scope, top_g, rid, no);
+        }
+    }
     let parent =
         get_prop(scope, this, "parentNode").and_then(|v| Local::<v8::Object>::try_from(v).ok());
     match pos.as_str() {

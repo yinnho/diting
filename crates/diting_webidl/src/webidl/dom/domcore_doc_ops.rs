@@ -866,6 +866,19 @@ webidl_cb!(fn cb_doc_import_node(scope, args, mut rv) {
                 set_prop(scope, slot_o, "localName", ln_v);
             }
             crate::webidl::core::v8_util::owner_doc_set(scope, global, attr, args.this().into());
+            let rid = crate::webidl::iframe::iframe_proto::doc_realm_id(scope, args.this());
+            if rid != 0
+                && let Some(a_obj) = as_obj(attr)
+            {
+                let top_g =
+                    crate::webidl::iframe::iframe_context::top_global_for_child_global(
+                        scope, global,
+                    )
+                    .unwrap_or(global);
+                crate::webidl::iframe::iframe_proto::reproto_host_obj_to_realm(
+                    scope, top_g, rid, a_obj,
+                );
+            }
             rv.set(attr);
             return;
         }
@@ -877,14 +890,30 @@ webidl_cb!(fn cb_doc_import_node(scope, args, mut rv) {
     if c.boolean_value(scope) {
         let this_doc = args.this();
         let _ = crate::webidl::window::face::adopt_node_impl(scope, global, this_doc, c);
-        if let Some(win) = prop_obj(scope, this_doc, "_win")
+        let target_rid = crate::webidl::iframe::iframe_proto::doc_realm_id(scope, this_doc);
+        let win_opt = prop_obj(scope, this_doc, "_win");
+        if (target_rid != 0 || win_opt.is_some())
             && let Some(co) = as_obj(c)
         {
+            let top_g =
+                crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+                    .unwrap_or(global);
+            if target_rid != 0
+                && let Some(c_nid) = crate::dom_wrapper::dom_node_nid(scope, co).filter(|&n| n >= 0)
+            {
+                crate::dom_wrapper::stamp_subtree_creation_realm(scope, c_nid, target_rid, true);
+            }
             let mut stk = vec![co];
             while let Some(cur) = stk.pop() {
-                crate::webidl::iframe::iframe_proto::reproto_host_obj_to_iframe(
-                    scope, global, win, cur,
-                );
+                if let Some(win) = win_opt {
+                    crate::webidl::iframe::iframe_proto::reproto_host_obj_to_iframe(
+                        scope, top_g, win, cur,
+                    );
+                } else if target_rid != 0 {
+                    crate::webidl::iframe::iframe_proto::reproto_host_obj_to_realm(
+                        scope, top_g, target_rid, cur,
+                    );
+                }
                 if let Some(cn) = prop_obj(scope, cur, "childNodes") {
                     let len = get_prop(scope, cn, "length")
                         .and_then(|v| v.uint32_value(scope))
@@ -1085,6 +1114,17 @@ webidl_cb!(fn cb_doc_create_attr(scope, args, mut rv) -> Option<()> {
         &[nv.into(), emp.into(), nl.into(), nl.into()],
     ) {
         crate::webidl::core::v8_util::owner_doc_set(scope, global, attr, args.this().into());
+        let rid = crate::webidl::iframe::iframe_proto::doc_realm_id(scope, args.this());
+        if rid != 0
+            && let Some(a_obj) = as_obj(attr)
+        {
+            let top_g =
+                crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+                    .unwrap_or(global);
+            crate::webidl::iframe::iframe_proto::reproto_host_obj_to_realm(
+                scope, top_g, rid, a_obj,
+            );
+        }
         rv.set(attr);
     }
 });
@@ -1137,6 +1177,17 @@ webidl_cb!(fn cb_doc_create_attr_ns(scope, args, mut rv) -> Option<()> {
             set_prop_str(scope, slot_o, "localName", &local_name);
         }
         crate::webidl::core::v8_util::owner_doc_set(scope, global, attr, args.this().into());
+        let rid = crate::webidl::iframe::iframe_proto::doc_realm_id(scope, args.this());
+        if rid != 0
+            && let Some(a_obj) = as_obj(attr)
+        {
+            let top_g =
+                crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+                    .unwrap_or(global);
+            crate::webidl::iframe::iframe_proto::reproto_host_obj_to_realm(
+                scope, top_g, rid, a_obj,
+            );
+        }
         rv.set(attr);
     }
 });

@@ -216,6 +216,21 @@ fn attr_of_row<'s>(
         slot_o.set(scope, lk.into(), lv.into());
         let ok = v8::String::new(scope, "ownerElement").unwrap();
         slot_o.set(scope, ok.into(), el.into());
+        if crate::dom_wrapper::has_creation_realms(scope)
+            && let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el).filter(|&n| n >= 0)
+        {
+            let rid = crate::dom_wrapper::attr_creation_realm(
+                scope,
+                nid,
+                row.ns.as_deref().unwrap_or(""),
+                &row.local,
+            );
+            if rid != 0 {
+                crate::webidl::iframe::iframe_proto::reproto_host_obj_to_realm_cur(
+                    scope, rid, a_obj,
+                );
+            }
+        }
     }
     let _ = m.set(scope, key_js, a);
     Some(a)
@@ -227,6 +242,16 @@ fn detach_row(
     el: Local<v8::Object>,
     row: &AttrRow,
 ) {
+    if crate::dom_wrapper::has_creation_realms(scope)
+        && let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el).filter(|&n| n >= 0)
+    {
+        crate::dom_wrapper::remove_attr_creation_realm(
+            scope,
+            nid,
+            row.ns.as_deref().unwrap_or(""),
+            &row.local,
+        );
+    }
     let pk = priv_attr_cache(scope);
     let Some(m) = el
         .get_private(scope, pk)

@@ -3,8 +3,8 @@
 
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
-    as_arr, as_obj, idx_arr, idx_bool, idx_i32, idx_obj, idx_str, idx_str_lossy, prop_i32,
-    prop_obj, prop_str, prop_u32, set_prop_str, webidl_cb,
+    as_arr, as_obj, idx_arr, idx_bool, idx_i32, idx_obj, idx_str, idx_str_lossy, prop_bool,
+    prop_fn, prop_i32, prop_obj, prop_str, prop_u32, set_prop_str, webidl_cb,
 };
 use v8::Local;
 
@@ -12,8 +12,8 @@ use super::iframe_module::eval_module_in_frame;
 use super::iframe_registry::{attach_frame_to, ir_state};
 use super::iframe_runner::{
     attach_iframe_module_error_handler, begin_srcdoc_inflight, dispatch_script_event,
-    end_srcdoc_inflight, eval_in_frame, finish_srcdoc_dcl, finish_srcdoc_load, is_seq_live,
-    run_srcdoc_step,
+    end_srcdoc_inflight, eval_in_frame, exec_inline_srcdoc_script, finish_srcdoc_dcl,
+    finish_srcdoc_load, is_seq_live, run_srcdoc_step,
 };
 use super::iframe_scripts as isc;
 use crate::webidl::dom::dom_wrap_sel::mk_fn;
@@ -43,6 +43,108 @@ fn detach_trailing_ws_after_script<'s>(
     }
     let _ = call_method(scope, parent, "removeChild", &[next.into()]);
     Some((parent, next))
+}
+
+/// If any preceding render-blocking `<link rel="stylesheet">` in tree order within
+/// `doc` still has `_ditingLinkPending == true`, return a Promise that resolves
+/// once all such stylesheets fire `load`/`error` (or after a 5s safety timeout).
+pub(super) fn wait_preceding_stylesheets_promise<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+    script: Local<'_, v8::Object>,
+    is_mod: bool,
+) -> Option<Local<'s, v8::Object>> {
+    let ak = v8_str(scope, "async");
+    let sk = v8_str(scope, "src");
+    let is_async = call_method(scope, script, "hasAttribute", &[ak.into()])
+        .is_some_and(|v| v.boolean_value(scope))
+        && (is_mod
+            || call_method(scope, script, "hasAttribute", &[sk.into()])
+                .is_some_and(|v| v.boolean_value(scope)));
+    if is_async {
+        return None;
+    }
+    let root = prop_obj(scope, doc, "_root")?;
+    let sel = v8_str(scope, "link[href]");
+    let list = call_method(scope, root, "querySelectorAll", &[sel.into()]).and_then(as_obj)?;
+    let len = prop_u32(scope, list, "length").unwrap_or(0);
+    if len == 0 {
+        return None;
+    }
+    let rk = v8_str(scope, "rel");
+    let dk = v8_str(scope, "disabled");
+    let mk = v8_str(scope, "media");
+    let mut pending_links: Vec<Local<v8::Object>> = Vec::new();
+    for i in 0..len {
+        let Some(link) = idx_obj(scope, list, i) else {
+            continue;
+        };
+        if !prop_bool(scope, link, "_ditingLinkPending") {
+            continue;
+        }
+        if call_method(scope, link, "hasAttribute", &[dk.into()])
+            .is_some_and(|v| v.boolean_value(scope))
+        {
+            continue;
+        }
+        let rel = call_method(scope, link, "getAttribute", &[rk.into()])
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_sheet = rel.split_ascii_whitespace().any(|t| t == "stylesheet")
+            && !rel.split_ascii_whitespace().any(|t| t == "alternate");
+        if !is_sheet {
+            continue;
+        }
+        let media_ok = call_method(scope, link, "getAttribute", &[mk.into()])
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope).trim().to_ascii_lowercase())
+            .is_none_or(|m| m.is_empty() || m == "all" || m == "screen");
+        if !media_ok {
+            continue;
+        }
+        let precedes = call_method(scope, link, "compareDocumentPosition", &[script.into()])
+            .and_then(|v| v.int32_value(scope))
+            .is_some_and(|mask| (mask & 1) == 0 && (mask & 4) != 0);
+        if precedes {
+            pending_links.push(link);
+        }
+    }
+    if pending_links.is_empty() {
+        return None;
+    }
+    let resolver = v8::PromiseResolver::new(scope)?;
+    let promise: Local<v8::Object> = resolver.get_promise(scope).into();
+    // wctx: [0: remaining_i32, 1: resolved_bool, 2: resolver]
+    let wctx = v8::Array::new(scope, 3);
+    wctx.set_index(
+        scope,
+        0,
+        v8::Integer::new(scope, pending_links.len() as i32).into(),
+    );
+    wctx.set_index(scope, 1, v8::Boolean::new(scope, false).into());
+    wctx.set_index(scope, 2, resolver.into());
+    let lk = v8_str(scope, "load");
+    let ek = v8_str(scope, "error");
+    for link in pending_links {
+        let tctx = v8::Array::new(scope, 3);
+        tctx.set_index(scope, 0, v8::Integer::new(scope, 16).into());
+        tctx.set_index(scope, 1, wctx.into());
+        tctx.set_index(scope, 2, v8::Boolean::new(scope, false).into());
+        let tick = mk_fn(scope, cb_run_srcdoc_cb, "", 0, tctx.into());
+        let _ = call_method(scope, link, "addEventListener", &[lk.into(), tick.into()]);
+        let _ = call_method(scope, link, "addEventListener", &[ek.into(), tick.into()]);
+    }
+    if let Some(st_fn) = prop_fn(scope, global, "setTimeout") {
+        let to_ctx = v8::Array::new(scope, 2);
+        to_ctx.set_index(scope, 0, v8::Integer::new(scope, 17).into());
+        to_ctx.set_index(scope, 1, wctx.into());
+        let to_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 0, to_ctx.into());
+        let ms = v8::Integer::new(scope, 5000);
+        let _ = st_fn.call(scope, global.into(), &[to_fn.into(), ms.into()]);
+    }
+    Some(promise)
 }
 
 webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option<()> {
@@ -310,9 +412,16 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
             let rt_t0 = ctx
                 .get_index(scope, 5)
                 .unwrap_or_else(|| v8::Number::new(scope, 0.0).into());
+            let after_sheet_wait = idx_bool(scope, ctx, 6);
+            let raw_resp = if after_sheet_wait {
+                ctx.get_index(scope, 7)
+                    .unwrap_or_else(|| v8::undefined(scope).into())
+            } else {
+                args.get(0)
+            };
             let slot = idx_i32(scope, rctx, 1).unwrap_or(-1);
-            let parsed_opt = crate::webidl::core::v8_util::as_obj_or_parse_json(scope, args.get(0));
-            if !abs_url.is_empty() && !abs_url.starts_with("data:") {
+            let parsed_opt = crate::webidl::core::v8_util::as_obj_or_parse_json(scope, raw_resp);
+            if !after_sheet_wait && !abs_url.is_empty() && !abs_url.starts_with("data:") {
                 let (tp, po, ph) =
                     crate::webidl::perf::perf_rt::owner_rt_context(scope, global, win);
                 let opts = v8::Object::new(scope);
@@ -329,6 +438,26 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
                     "__recordFetchTiming",
                     &[rt_t0, uv.into(), iv.into(), pv, opts.into()],
                 );
+            }
+            if !after_sheet_wait
+                && let Some(s) = s_el
+                && let Some(wait_p) =
+                    wait_preceding_stylesheets_promise(scope, global, doc, s, is_mod)
+            {
+                let rctx2 = v8::Array::new(scope, 8);
+                for ci in 0..6 {
+                    if let Some(v) = ctx.get_index(scope, ci) {
+                        rctx2.set_index(scope, ci, v);
+                    }
+                }
+                rctx2.set_index(scope, 6, v8::Boolean::new(scope, true).into());
+                rctx2.set_index(scope, 7, raw_resp);
+                let resume_fn = mk_fn(scope, cb_run_srcdoc_cb, "", 0, rctx2.into());
+                rv_opt(
+                    &mut rv,
+                    call_method(scope, wait_p, "then", &[resume_fn.into()]),
+                );
+                return None;
             }
             let fetched_pair = parsed_opt.and_then(|p| {
                 let st = prop_i32(scope, p, "status").unwrap_or(0);
@@ -551,6 +680,68 @@ webidl_cb!(pub(crate) fn cb_run_srcdoc_cb(scope, global, args, mut rv) -> Option
                         end_srcdoc_inflight(scope, global, guard);
                     }
                 }
+        }
+        // 15: resume deferred inline script after preceding stylesheets settle
+        15 => {
+            let rctx = idx_arr(scope, ctx, 1)?;
+            let s = idx_obj(scope, ctx, 2)?;
+            let is_mod = idx_bool(scope, ctx, 3);
+            let guard = idx_arr(scope, rctx, 9);
+            let (Some(el), Some(seq), Some(doc)) = (
+                idx_obj(scope, rctx, 2),
+                rctx.get_index(scope, 3),
+                idx_obj(scope, rctx, 4),
+            ) else {
+                end_srcdoc_inflight(scope, global, guard);
+                return None;
+            };
+            if !is_seq_live(scope, el, seq) {
+                end_srcdoc_inflight(scope, global, guard);
+                return None;
+            }
+            if !isc::is_script_moved_from_prep_doc(scope, global, s, Some(doc))
+                && exec_inline_srcdoc_script(scope, global, rctx, s, is_mod)
+            {
+                return None;
+            }
+            run_srcdoc_step(scope, global, rctx);
+        }
+        // 16: preceding stylesheet barrier tick
+        16 => {
+            if idx_bool(scope, ctx, 2) {
+                return None;
+            }
+            ctx.set_index(scope, 2, v8::Boolean::new(scope, true).into());
+            let wctx = idx_arr(scope, ctx, 1)?;
+            if idx_bool(scope, wctx, 1) {
+                return None;
+            }
+            let rem = idx_i32(scope, wctx, 0).unwrap_or(1) - 1;
+            wctx.set_index(scope, 0, v8::Integer::new(scope, rem).into());
+            if rem <= 0 {
+                wctx.set_index(scope, 1, v8::Boolean::new(scope, true).into());
+                if let Some(res) = wctx
+                    .get_index(scope, 2)
+                    .and_then(crate::webidl::crypto::crypto_keys::as_resolver)
+                {
+                    let undef = v8::undefined(scope);
+                    let _ = res.resolve(scope, undef.into());
+                }
+            }
+        }
+        // 17: preceding stylesheet barrier safety timeout
+        17 => {
+            let wctx = idx_arr(scope, ctx, 1)?;
+            if !idx_bool(scope, wctx, 1) {
+                wctx.set_index(scope, 1, v8::Boolean::new(scope, true).into());
+                if let Some(res) = wctx
+                    .get_index(scope, 2)
+                    .and_then(crate::webidl::crypto::crypto_keys::as_resolver)
+                {
+                    let undef = v8::undefined(scope);
+                    let _ = res.resolve(scope, undef.into());
+                }
+            }
         }
         _ => {}
     }

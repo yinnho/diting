@@ -919,31 +919,6 @@ pub(crate) fn frame_window_face_for<'s>(
     ensure_xo_window_proxy(scope, global, Some(el), target)
 }
 
-/// Clear `proxy`'s fallback window slot (`holder[2]`) and listeners when an
-/// `<iframe>` is detached so any stray JS reference to `contentWindow` does not
-/// keep the disposed `_IframeWindow` / `_IframeDocument` alive.
-pub(crate) fn clear_window_proxy_target(
-    scope: &mut v8::PinScope<'_, '_>,
-    proxy: Local<'_, v8::Object>,
-) {
-    clear_window_proxy_listeners(scope, proxy);
-    let Ok(p) = Local::<v8::Proxy>::try_from(proxy) else {
-        return;
-    };
-    if p.is_revoked() {
-        return;
-    }
-    let Some(target) = as_obj(p.get_target(scope)) else {
-        return;
-    };
-    if let Some(holder) =
-        crate::webidl::core::v8_util::priv_get_arr(scope, target, PRIV_WIN_PROXY_HOLDER)
-    {
-        let nl = v8::null(scope);
-        holder.set_index(scope, 2, nl.into());
-    }
-}
-
 /// Update `proxy`'s fallback window slot (`holder[2]`) to `new_win` when an
 /// `<iframe>` navigates to a fresh `_IframeWindow`, releasing the previous
 /// navigated-away window from the long-lived `WindowProxy`.

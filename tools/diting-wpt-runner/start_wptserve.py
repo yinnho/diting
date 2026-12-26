@@ -161,6 +161,22 @@ def check_h2_support(wpt_server) -> tuple[bool, str]:
 
 
 def main() -> int:
+    try:
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        for cap in (16384, 8192, 4096):
+            target = cap if hard == resource.RLIM_INFINITY else min(hard, cap)
+            if target <= soft:
+                break
+            try:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+                break
+            except (OSError, ValueError):
+                continue
+    except (ImportError, OSError, ValueError):
+        pass
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--wpt-root", required=True)
     args = parser.parse_args()

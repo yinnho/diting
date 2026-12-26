@@ -10,8 +10,10 @@
 //! `DENSE_SLOT_CAP`) and verifies `stored_nid == nid` on every read/update so a
 //! recycled arena slot can never alias a stale wrapper.
 
+mod creation_realm;
 mod table;
 mod table_gc;
+pub(crate) use creation_realm::*;
 pub use table::mark_win_self_override;
 pub(crate) use table::*;
 pub(crate) use table_gc::*;

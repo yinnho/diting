@@ -3358,6 +3358,7 @@ async fn iframe_child_proto_reparented_on_dispose_severs_child_ctx_retention() {
         });
 
         const childObjProto = f.contentWindow.Object.prototype;
+        const childEventTargetProto = f.contentWindow.EventTarget.prototype;
         // Keep one element whose child_proto had lazy constructor untouched,
         // and one whose child_proto had constructor already materialized.
         const leakedDiv = f.contentDocument.getElementById('keep');
@@ -3386,8 +3387,14 @@ async fn iframe_child_proto_reparented_on_dispose_severs_child_ctx_retention() {
 
         const divOwnCtorAfter = Object.prototype.hasOwnProperty.call(divChildProtoAfter, 'constructor');
         const spanOwnCtorAfter = Object.prototype.hasOwnProperty.call(spanChildProtoAfter, 'constructor');
-        const divParentProtoAfter = Object.getPrototypeOf(divChildProtoAfter) === HTMLDivElement.prototype;
-        const spanParentProtoAfter = Object.getPrototypeOf(spanChildProtoAfter) === HTMLSpanElement.prototype;
+        const divParentProtoAfter =
+            Object.getPrototypeOf(childEventTargetProto) === Object.prototype
+            && childEventTargetProto.isPrototypeOf(divChildProtoAfter)
+            && !(window._leakedEl instanceof HTMLDivElement);
+        const spanParentProtoAfter =
+            Object.getPrototypeOf(childEventTargetProto) === Object.prototype
+            && childEventTargetProto.isPrototypeOf(spanChildProtoAfter)
+            && !(window._leakedSpan instanceof HTMLSpanElement);
 
         // Walk the entire prototype chain of both leaked elements and confirm
         // child_ctx.Object.prototype is no longer reachable.
@@ -3481,5 +3488,341 @@ async fn iframe_child_proto_reparented_on_dispose_severs_child_ctx_retention() {
     assert!(
         nodes_after_drop <= baseline_nodes + 4,
         "dropping last leaked elements must return DomTree to baseline: baseline={baseline_nodes}, now={nodes_after_drop}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn iframe_script_element_uses_iframe_realm_prototype() {
+    let mut rt = setup_runtime(r#"<html><body><div id="slot"></div></body></html>"#);
+    rt.set_url("https://iframe-script-realm.test/");
+
+    let script = r##"async () => {
+        const f = document.createElement('iframe');
+        document.getElementById('slot').appendChild(f);
+        await new Promise((resolve) => {
+            f.onload = resolve;
+            f.srcdoc = '<!doctype html><body><script id="s1">window._s1 = document.getElementById("s1"); window._s1Ok = window._s1 instanceof HTMLScriptElement;</script></body>';
+        });
+        const win = f.contentWindow;
+        const s1 = f.contentDocument.getElementById('s1');
+        const s2 = f.contentDocument.createElement('script');
+        return {
+            inFrameOk: win._s1Ok === true,
+            s1Child: s1 instanceof win.HTMLScriptElement,
+            s1NotTop: !(s1 instanceof HTMLScriptElement),
+            s2Child: s2 instanceof win.HTMLScriptElement,
+            s2NotTop: !(s2 instanceof HTMLScriptElement),
+            sameRef: win._s1 === s1,
+        };
+    }"##;
+    let v = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap()
+        .value
+        .unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "inFrameOk": true,
+            "s1Child": true,
+            "s1NotTop": true,
+            "s2Child": true,
+            "s2NotTop": true,
+            "sameRef": true,
+        }),
+        "iframe <script> realm checks failed: {v}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn iframe_node_realm_preserved_across_removal_and_adoption() {
+    let mut rt = setup_runtime(r#"<html><body><div id="slot"></div></body></html>"#);
+    rt.set_url("https://iframe-node-realm.test/");
+
+    let script = r##"async () => {
+        const slot = document.getElementById('slot');
+        const f = document.createElement('iframe');
+        slot.appendChild(f);
+        await new Promise((resolve) => {
+            f.onload = resolve;
+            f.srcdoc = '<!doctype html><body></body>';
+        });
+        const inner = f.contentWindow;
+        const InnerDiv = inner.HTMLDivElement;
+        const InnerP = inner.HTMLParagraphElement;
+        const InnerHTMLElement = inner.HTMLElement;
+        const InnerNode = inner.Node;
+        const InnerText = inner.Text;
+        const InnerComment = inner.Comment;
+        const InnerNodeList = inner.NodeList;
+        const InnerRange = inner.Range;
+
+        // Static NodeList and Range created in iframe realm must use iframe prototypes.
+        const nl = inner.document.querySelectorAll('body');
+        const nlChild = nl instanceof InnerNodeList && !(nl instanceof NodeList);
+        const rng = inner.document.createRange();
+        const rngChild = rng instanceof InnerRange && !(rng instanceof Range);
+
+        // innerHTML creates descendants that are never wrapped before iframe.remove().
+        const container = inner.document.createElement('div');
+        container.innerHTML = '<p id="p1"><b id="b1">hello</b><!--c1--></p>';
+
+        // Frameless document created from iframe's DOMImplementation.
+        const flDoc = inner.document.implementation.createHTMLDocument('');
+        const flRange = flDoc.createRange();
+        const flRangeChild = flRange instanceof InnerRange && !(flRange instanceof Range);
+        const flDiv = flDoc.createElement('div');
+        flDiv.innerHTML = '<p id="fp">world<!--fc--></p>';
+
+        // Remove iframe BEFORE wrapping or adopting descendants.
+        f.remove();
+
+        document.body.appendChild(container);
+        document.body.appendChild(flDiv);
+
+        const p = container.querySelector('#p1');
+        const b = document.getElementById('b1');
+        const txt = b.firstChild;
+        const cmt = p.lastChild;
+
+        const fp = flDiv.querySelector('#fp');
+        const ftxt = fp.firstChild;
+        const fcmt = fp.lastChild;
+
+        return {
+            nlChild,
+            rngChild,
+            flRangeChild,
+            containerChild: container instanceof InnerDiv && !(container instanceof HTMLDivElement),
+            pChild: p instanceof InnerP && !(p instanceof HTMLParagraphElement),
+            bChild: b instanceof InnerHTMLElement && b instanceof InnerNode && !(b instanceof HTMLElement),
+            txtChild: txt instanceof InnerText && !(txt instanceof Text),
+            cmtChild: cmt instanceof InnerComment && !(cmt instanceof Comment),
+            fpChild: fp instanceof InnerP && !(fp instanceof HTMLParagraphElement),
+            ftxtChild: ftxt instanceof InnerText && !(ftxt instanceof Text),
+            fcmtChild: fcmt instanceof InnerComment && !(fcmt instanceof Comment),
+        };
+    }"##;
+    let v = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap()
+        .value
+        .unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "nlChild": true,
+            "rngChild": true,
+            "flRangeChild": true,
+            "containerChild": true,
+            "pChild": true,
+            "bChild": true,
+            "txtChild": true,
+            "cmtChild": true,
+            "fpChild": true,
+            "ftxtChild": true,
+            "fcmtChild": true,
+        }),
+        "node realm preservation across removal & adoption failed: {v}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn iframe_attr_realm_preserved_across_adoption() {
+    let mut rt = setup_runtime(r#"<html><body><div id="slot"></div></body></html>"#);
+    rt.set_url("https://iframe-attr-realm.test/");
+
+    let script = r##"async () => {
+        const f = document.createElement('iframe');
+        document.getElementById('slot').appendChild(f);
+        await new Promise((resolve) => {
+            f.onload = resolve;
+            f.srcdoc = '<!doctype html><body><div id="parsed" data-init="a"></div></body>';
+        });
+        const inner = f.contentWindow;
+        const InnerAttr = inner.Attr;
+
+        const el = inner.document.createElement('div');
+        el.setAttribute('before', '1');
+        el.className = 'cls';
+        const parsed = inner.document.getElementById('parsed');
+
+        document.body.appendChild(el);
+        document.body.appendChild(parsed);
+
+        // Updating an existing attribute preserves its creation realm; adding a new
+        // attribute after adoption creates it in the host document's realm.
+        el.setAttribute('before', '2');
+        el.setAttribute('after', '3');
+
+        const aBefore = el.getAttributeNode('before');
+        const aClass = el.getAttributeNode('class');
+        const aAfter = el.getAttributeNode('after');
+        const aParsed = parsed.getAttributeNode('data-init');
+
+        // Also verify un-wrapped attribute survives iframe removal before access.
+        const el2 = inner.document.createElement('span');
+        el2.setAttribute('pre', 'x');
+        f.remove();
+        document.body.appendChild(el2);
+        const aPre = el2.getAttributeNode('pre');
+
+        return {
+            beforeChild: aBefore instanceof InnerAttr && !(aBefore instanceof Attr),
+            classChild: aClass instanceof InnerAttr && !(aClass instanceof Attr),
+            afterTop: aAfter instanceof Attr && !(aAfter instanceof InnerAttr),
+            parsedChild: aParsed instanceof InnerAttr && !(aParsed instanceof Attr),
+            preAfterRemoveChild: aPre instanceof InnerAttr && !(aPre instanceof Attr),
+        };
+    }"##;
+    let v = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap()
+        .value
+        .unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "beforeChild": true,
+            "classChild": true,
+            "afterTop": true,
+            "parsedChild": true,
+            "preAfterRemoveChild": true,
+        }),
+        "Attr realm preservation across adoption failed: {v}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn iframe_detached_win_free_ctors_preserve_constructor_identity() {
+    let mut rt = setup_runtime(r#"<html><body><div id="slot"></div></body></html>"#);
+    rt.set_url("https://iframe-detached-domexc.test/");
+
+    let script = r##"async () => {
+        const f = document.createElement('iframe');
+        document.getElementById('slot').appendChild(f);
+        await new Promise((resolve) => {
+            f.onload = resolve;
+            f.srcdoc = '<!doctype html><body></body>';
+        });
+        const savedWin = f.contentWindow;
+        const SavedDOMException = savedWin.DOMException;
+        const SavedMessageEvent = savedWin.MessageEvent;
+        const SavedBlob = savedWin.Blob;
+
+        f.remove();
+
+        const ex = new SavedDOMException('boom', 'InvalidStateError');
+        const ev = new SavedMessageEvent('msg', { data: 42 });
+        const bl = new SavedBlob(['abc']);
+
+        return {
+            exCtor: ex.constructor === SavedDOMException,
+            exInstance: ex instanceof SavedDOMException && !(ex instanceof DOMException),
+            exProtoRoot: Object.getPrototypeOf(SavedDOMException.prototype) === Error.prototype,
+            evCtor: ev.constructor === SavedMessageEvent,
+            evInstance: ev instanceof SavedMessageEvent && !(ev instanceof MessageEvent),
+            blCtor: bl.constructor === SavedBlob,
+            blInstance: bl instanceof SavedBlob && !(bl instanceof Blob),
+        };
+    }"##;
+    let v = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap()
+        .value
+        .unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "exCtor": true,
+            "exInstance": true,
+            "exProtoRoot": true,
+            "evCtor": true,
+            "evInstance": true,
+            "blCtor": true,
+            "blInstance": true,
+        }),
+        "detached iframe win-free constructor checks failed: {v}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn iframe_removed_document_root_parent_node_is_document() {
+    let mut rt = setup_runtime(r#"<html><body><div id="slot"></div></body></html>"#);
+    rt.set_url("https://iframe-parentnode.test/");
+
+    let script = r##"async () => {
+        const f = document.createElement('iframe');
+        document.getElementById('slot').appendChild(f);
+        await new Promise((resolve) => {
+            f.onload = resolve;
+            f.srcdoc = '<html><body>hi</body></html>';
+        });
+        const doc = f.contentDocument;
+        const root = doc.firstChild;
+        const before = root.parentNode === doc;
+        f.remove();
+        const afterRemove = doc.firstChild === root && doc.firstChild.parentNode === doc;
+        root.remove();
+        const afterDetach = root.parentNode === null && doc.firstChild === null;
+        return { before, afterRemove, afterDetach };
+    }"##;
+    let v = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap()
+        .value
+        .unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "before": true,
+            "afterRemove": true,
+            "afterDetach": true,
+        }),
+        "removed iframe doc.firstChild.parentNode check failed: {v}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn iframe_cross_origin_does_not_share_top_performance() {
+    let mut rt = setup_runtime(r#"<html><body><div id="slot"></div></body></html>"#);
+    rt.set_url("https://iframe-xo-perf.test/");
+
+    rt.evaluate_privileged(
+        r#"(() => {
+            window.__sb = document.createElement('iframe');
+            window.__sb.setAttribute('sandbox', 'allow-scripts');
+            window.__sb.setAttribute('srcdoc', '<script>performance.mark("xo-only");</script>');
+            document.getElementById('slot').appendChild(window.__sb);
+        })()"#,
+    )
+    .unwrap();
+    rt.resolve_promises_until(|_| false, 100).await;
+
+    let out = rt
+        .evaluate_privileged(
+            r#"JSON.stringify((() => {
+                const rawWin = globalThis.__diting_cdp.iframeHandles(window.__sb).win;
+                const hasOwnPerf = Object.prototype.hasOwnProperty.call(rawWin, 'performance');
+                const sharesTopPerf = rawWin.performance === window.performance;
+                const topSawMark = performance.getEntriesByName('xo-only').length > 0;
+                return { hasOwnPerf, sharesTopPerf, topSawMark };
+            })())"#,
+        )
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(out.as_str().unwrap()).unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "hasOwnPerf": false,
+            "sharesTopPerf": false,
+            "topSawMark": false,
+        }),
+        "cross-origin iframe must not own or share top.performance: {v}"
     );
 }

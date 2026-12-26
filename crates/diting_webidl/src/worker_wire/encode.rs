@@ -13,6 +13,7 @@ use super::{
 };
 use crate::webidl::core::convert::throw_dom_exception;
 use crate::webidl::core::v8_util::{as_fn, as_obj, priv_get_obj, prop_bool, prop_f64, prop_u32};
+use crate::webidl::dom::event_hooks::is_instance_of_ctor;
 use crate::webidl::fetch::blob_form::{call_method, get_prop, v8_str};
 use crate::webidl::storage::opfs;
 use crate::webidl::streams::message_port;
@@ -499,7 +500,7 @@ impl<'s> WireEncoder<'s> {
 
         // FileList
         if get_ctor_obj(scope, global, "FileList")
-            .is_some_and(|flc| val.instance_of(scope, flc).unwrap_or(false))
+            .is_some_and(|flc| is_instance_of_ctor(scope, val, flc))
         {
             let id = self.alloc_empty_node(scope, seen, val).ok_or(())?;
             let len = prop_u32(scope, obj, "length").unwrap_or(0);
@@ -518,7 +519,7 @@ impl<'s> WireEncoder<'s> {
 
         // File (must run before Blob)
         if get_ctor(scope, global, "File")
-            .is_some_and(|fc| val.instance_of(scope, fc.into()).unwrap_or(false))
+            .is_some_and(|fc| is_instance_of_ctor(scope, val, fc.into()))
         {
             let bytes = self.copy_u8_prop_bounded(scope, obj, "_bytes").ok_or(())?;
             let mime = match get_prop(scope, obj, "type")
@@ -554,7 +555,7 @@ impl<'s> WireEncoder<'s> {
 
         // Blob
         if get_ctor(scope, global, "Blob")
-            .is_some_and(|bc| val.instance_of(scope, bc.into()).unwrap_or(false))
+            .is_some_and(|bc| is_instance_of_ctor(scope, val, bc.into()))
         {
             let bytes = self.copy_u8_prop_bounded(scope, obj, "_bytes").ok_or(())?;
             let mime = match get_prop(scope, obj, "type")
@@ -571,7 +572,7 @@ impl<'s> WireEncoder<'s> {
 
         // ImageBitmap (serializable & transferable)
         if get_ctor_obj(scope, global, "ImageBitmap")
-            .is_some_and(|ibc| val.instance_of(scope, ibc).unwrap_or(false))
+            .is_some_and(|ibc| is_instance_of_ctor(scope, val, ibc))
         {
             if crate::webidl::core::v8_util::get_priv_bool(scope, obj, PRIV_IB_DETACHED) {
                 if self.mode == EncodeMode::Storage {
@@ -632,7 +633,7 @@ impl<'s> WireEncoder<'s> {
 
         // ImageData
         if get_ctor(scope, global, "ImageData")
-            .is_some_and(|ic| val.instance_of(scope, ic.into()).unwrap_or(false))
+            .is_some_and(|ic| is_instance_of_ctor(scope, val, ic.into()))
         {
             let width = get_prop(scope, obj, "width")
                 .and_then(|v| v.uint32_value(scope))
@@ -658,10 +659,10 @@ impl<'s> WireEncoder<'s> {
 
         // DOMRect / DOMRectReadOnly (check mutable subclass before ReadOnly parent)
         let is_rect = get_ctor_obj(scope, global, "DOMRect")
-            .is_some_and(|rc| val.instance_of(scope, rc).unwrap_or(false));
+            .is_some_and(|rc| is_instance_of_ctor(scope, val, rc));
         let is_rect_ro = !is_rect
             && get_ctor_obj(scope, global, "DOMRectReadOnly")
-                .is_some_and(|rc| val.instance_of(scope, rc).unwrap_or(false));
+                .is_some_and(|rc| is_instance_of_ctor(scope, val, rc));
         if is_rect || is_rect_ro {
             let x = prop_f64(scope, obj, "x").unwrap_or(0.0);
             let y = prop_f64(scope, obj, "y").unwrap_or(0.0);
@@ -686,10 +687,10 @@ impl<'s> WireEncoder<'s> {
 
         // DOMPoint / DOMPointReadOnly (check mutable subclass before ReadOnly parent)
         let is_point = get_ctor_obj(scope, global, "DOMPoint")
-            .is_some_and(|pc| val.instance_of(scope, pc).unwrap_or(false));
+            .is_some_and(|pc| is_instance_of_ctor(scope, val, pc));
         let is_point_ro = !is_point
             && get_ctor_obj(scope, global, "DOMPointReadOnly")
-                .is_some_and(|pc| val.instance_of(scope, pc).unwrap_or(false));
+                .is_some_and(|pc| is_instance_of_ctor(scope, val, pc));
         if is_point || is_point_ro {
             let x = prop_f64(scope, obj, "x").unwrap_or(0.0);
             let y = prop_f64(scope, obj, "y").unwrap_or(0.0);
@@ -714,10 +715,10 @@ impl<'s> WireEncoder<'s> {
 
         // DOMMatrix / DOMMatrixReadOnly (check mutable subclass before ReadOnly parent)
         let is_mat = get_ctor_obj(scope, global, "DOMMatrix")
-            .is_some_and(|mc| val.instance_of(scope, mc).unwrap_or(false));
+            .is_some_and(|mc| is_instance_of_ctor(scope, val, mc));
         let is_mat_ro = !is_mat
             && get_ctor_obj(scope, global, "DOMMatrixReadOnly")
-                .is_some_and(|mc| val.instance_of(scope, mc).unwrap_or(false));
+                .is_some_and(|mc| is_instance_of_ctor(scope, val, mc));
         if is_mat || is_mat_ro {
             let is_2d = get_prop(scope, obj, "is2D").is_some_and(|v| v.boolean_value(scope));
             let mut values = [0.0f64; 16];
@@ -747,7 +748,7 @@ impl<'s> WireEncoder<'s> {
 
         // DOMException (must run before generic Error / EventTarget checks)
         if get_ctor_obj(scope, global, "DOMException")
-            .is_some_and(|dc| val.instance_of(scope, dc).unwrap_or(false))
+            .is_some_and(|dc| is_instance_of_ctor(scope, val, dc))
         {
             let name = match get_prop(scope, obj, "name")
                 .and_then(|v| Local::<v8::String>::try_from(v).ok())
@@ -771,11 +772,11 @@ impl<'s> WireEncoder<'s> {
             && (obj.strict_equals(global.into())
                 || prop_bool(scope, obj, "_isIframeWin")
                 || get_ctor_obj(scope, global, "Node")
-                    .is_some_and(|nc| val.instance_of(scope, nc).unwrap_or(false))
+                    .is_some_and(|nc| is_instance_of_ctor(scope, val, nc))
                 || get_ctor_obj(scope, global, "MessagePort")
-                    .is_some_and(|mc| val.instance_of(scope, mc).unwrap_or(false))
+                    .is_some_and(|mc| is_instance_of_ctor(scope, val, mc))
                 || get_ctor_obj(scope, global, "OffscreenCanvas")
-                    .is_some_and(|oc| val.instance_of(scope, oc).unwrap_or(false))
+                    .is_some_and(|oc| is_instance_of_ctor(scope, val, oc))
                 || rs_rec_priv(scope, obj).is_some()
                 || ws_stream_rec(scope, obj).is_some()
                 || ts_pair_of(scope, obj).is_some()
@@ -1046,7 +1047,7 @@ impl<'s> WireEncoder<'s> {
         // Error
         let is_err = val.is_native_error()
             || get_ctor_obj(scope, global, "Error")
-                .is_some_and(|ec| val.instance_of(scope, ec).unwrap_or(false));
+                .is_some_and(|ec| is_instance_of_ctor(scope, val, ec));
         if is_err {
             return self.encode_error(scope, global, val, obj, seen, depth);
         }

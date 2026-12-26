@@ -207,11 +207,16 @@ fn iframe_doc_host_win<'s>(
     for _ in 0..512 {
         let n = cur?;
         if prop_bool(scope, n, "_isIframeDocRoot") {
-            return prop_obj(scope, n, "_ownerDoc")
-                .and_then(|d| get_prop(scope, d, "_iframeEl"))
-                .and_then(as_obj)
-                .and_then(|ie| get_prop(scope, ie, "_iframeWin"))
-                .and_then(as_obj);
+            let d = prop_obj(scope, n, "_ownerDoc")?;
+            if let Some(w) = prop_obj(scope, d, "_win") {
+                return Some(w);
+            }
+            let ie = prop_obj(scope, d, "_iframeEl")?;
+            if prop_obj(scope, ie, "_iframeDoc").is_some_and(|cur_d| cur_d.strict_equals(d.into()))
+            {
+                return prop_obj(scope, ie, "_iframeWin");
+            }
+            return None;
         }
         cur = get_prop(scope, n, "parentNode")
             .filter(|v| !v.is_null_or_undefined())

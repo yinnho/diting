@@ -708,8 +708,8 @@ pub(super) fn computed_style_snapshot_entries(
         let run_opt = if effective_style_only {
             super::layout_run::cached_iframe_layout_run(gs, dom, tree_root, vw, vh, no_scroll)
         } else {
-            Some(super::layout_run::iframe_layout_run_opts(
-                gs, dom, tree_root, vw, vh, no_scroll,
+            Some(super::layout_run::iframe_layout_run_for_node(
+                gs, dom, tree_root, nid, vw, vh, no_scroll,
             ))
         };
         if let Some(run) = run_opt {
@@ -1114,8 +1114,8 @@ pub(super) fn computed_style_prop_str(
         let run_opt = if effective_style_only {
             super::layout_run::cached_iframe_layout_run(gs, dom, tree_root, vw, vh, no_scroll)
         } else {
-            Some(super::layout_run::iframe_layout_run_opts(
-                gs, dom, tree_root, vw, vh, no_scroll,
+            Some(super::layout_run::iframe_layout_run_for_node(
+                gs, dom, tree_root, nid, vw, vh, no_scroll,
             ))
         };
         if let Some(run) = run_opt {

@@ -282,8 +282,10 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
     };
 
     set_prop(scope, this, "document", doc);
+    let rid = super::iframe_proto::ensure_win_realm_id(scope, this);
     if let Some(dobj) = as_obj(doc) {
         set_prop(scope, dobj, "_win", this.into());
+        super::iframe_proto::set_doc_realm_id(scope, dobj, rid);
     }
     crate::webidl::core::v8_util::priv_set(
         scope,
@@ -677,6 +679,7 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
                     || ks.starts_with('_')
                     || ks.contains("diting")
                     || ks.contains("Diting")
+                    || (!same_origin_with_top && ks == "performance")
                     || crate::webidl::finalize::finalize_sweeps::is_ecmascript_intrinsic_global(&ks)
                 {
                     continue;
@@ -799,6 +802,7 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
                     sub_proto,
                     sub_ctor.into(),
                 );
+                super::iframe_proto::mark_win_free_ctor(scope, sub_ctor.into(), sub_proto);
                 let pk = v8_str(scope, "prototype");
                 let _ = sub_ctor.define_own_property(
                     scope,

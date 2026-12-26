@@ -854,6 +854,11 @@ fn run_mq_flush(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>,
         set_prop(scope, init, "media", qv);
         set_prop(scope, init, "matches", nb.into());
         if let Some(ev) = ctor.new_instance(scope, &[change_s.into(), init.into()]) {
+            if let Some(ow) = priv_get_obj(scope, mq, b"diting#mql:ownerWin") {
+                crate::webidl::iframe::iframe_proto::reproto_host_obj_to_iframe(
+                    scope, global, ow, ev,
+                );
+            }
             v8::tc_scope!(let tc, scope);
             let _ = call_method(tc, mq, "dispatchEvent", &[ev.into()]);
         }

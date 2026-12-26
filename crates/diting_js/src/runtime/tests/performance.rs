@@ -920,3 +920,97 @@ async fn iframe_same_origin_and_sandboxed_xo_performance_timing() {
         "XO timing not future-dated: {v}"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn cross_origin_iframe_load_unload_isolates_top_performance() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.set_url("https://top.example.test/page.html");
+    let res = rt
+        .call_function_on_remote(
+            r#"async () => {
+                const tick = (ms = 25) => new Promise((r) => setTimeout(r, ms));
+                const navNameBefore = performance.getEntriesByType('navigation')[0].name;
+                const timeOriginBefore = performance.timeOrigin;
+
+                const observed = [];
+                const po = new PerformanceObserver((list) => {
+                    for (const entry of list.getEntries()) {
+                        observed.push(entry.name);
+                    }
+                });
+                po.observe({ type: 'mark', buffered: false });
+
+                let xoReady = false;
+                window.addEventListener('message', (e) => {
+                    if (e.data === 'xo-ready') xoReady = true;
+                });
+
+                const sb = document.createElement('iframe');
+                sb.setAttribute('sandbox', 'allow-scripts');
+                sb.srcdoc = '<!doctype html><html><body><script>' +
+                    'performance.mark("child-mark");' +
+                    'parent.postMessage("xo-ready", "*");' +
+                    '</script></body></html>';
+                document.body.appendChild(sb);
+                for (let i = 0; i < 15 && !xoReady; i++) await tick(20);
+
+                const navNameAfterLoad = performance.getEntriesByType('navigation')[0].name;
+                const timeOriginAfterLoad = performance.timeOrigin;
+
+                sb.remove();
+                await tick(50);
+
+                performance.mark('top-after-unload');
+                await tick(50);
+
+                const navNameAfterUnload = performance.getEntriesByType('navigation')[0].name;
+                const timeOriginAfterUnload = performance.timeOrigin;
+                return JSON.stringify({
+                    xoReady,
+                    navNameBefore,
+                    navNameAfterLoad,
+                    navNameAfterUnload,
+                    timeOriginSameAfterLoad: timeOriginAfterLoad === timeOriginBefore,
+                    timeOriginSameAfterUnload: timeOriginAfterUnload === timeOriginBefore,
+                    topObserverAlive: observed.includes('top-after-unload'),
+                    leakedChildMark: observed.includes('child-mark'),
+                });
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(res.value.unwrap().as_str().unwrap()).unwrap();
+    assert_eq!(v["xoReady"], true, "cross-origin iframe ran script: {v}");
+    assert_eq!(
+        v["navNameBefore"], "https://top.example.test/page.html",
+        "initial nav name: {v}"
+    );
+    assert_eq!(
+        v["navNameAfterLoad"], v["navNameBefore"],
+        "cross-origin iframe load must not overwrite top navigation entry name: {v}"
+    );
+    assert_eq!(
+        v["navNameAfterUnload"], v["navNameBefore"],
+        "cross-origin iframe unload must not overwrite top navigation entry name: {v}"
+    );
+    assert_eq!(
+        v["timeOriginSameAfterLoad"], true,
+        "cross-origin iframe load must not shift top timeOrigin: {v}"
+    );
+    assert_eq!(
+        v["timeOriginSameAfterUnload"], true,
+        "cross-origin iframe unload must not shift top timeOrigin: {v}"
+    );
+    assert_eq!(
+        v["topObserverAlive"], true,
+        "cross-origin iframe unload must not kill top-level PerformanceObserver: {v}"
+    );
+    assert_eq!(
+        v["leakedChildMark"], false,
+        "cross-origin iframe mark must not leak into top-level PerformanceObserver: {v}"
+    );
+}

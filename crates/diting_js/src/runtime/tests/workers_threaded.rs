@@ -967,3 +967,63 @@ async fn worker_self_closed_waves_reap_past_caps() {
         "diting#g:threadedWorkers map must drain back to 0 after self-closed waves"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn worker_postmessage_iframe_realm_blob() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.set_url("https://blob-worker.test/index.html");
+    let out = rt
+        .evaluate_remote(
+            r#"(async () => {
+                const ifr = document.createElement('iframe');
+                document.body.appendChild(ifr);
+                const blob = new ifr.contentWindow.Blob(['hi'], { type: 'text/plain' });
+                const workerSrc = `
+                    onmessage = (e) => {
+                        const fr = new FileReader();
+                        fr.onload = () => {
+                            postMessage({
+                                isBlob: e.data.blob instanceof Blob,
+                                size: e.data.blob.size,
+                                type: e.data.blob.type,
+                                text: fr.result,
+                            });
+                            close();
+                        };
+                        fr.onerror = () => {
+                            postMessage({ err: 'read-error' });
+                            close();
+                        };
+                        fr.readAsText(e.data.blob);
+                    };
+                `;
+                const url = URL.createObjectURL(
+                    new Blob([workerSrc], { type: 'application/javascript' }),
+                );
+                const res = await new Promise((resolve, reject) => {
+                    const w = new Worker(url);
+                    w.onerror = (ev) => reject(new Error('worker error: ' + ev.message));
+                    w.onmessage = (ev) => {
+                        w.terminate();
+                        resolve(ev.data);
+                    };
+                    w.postMessage({ blob });
+                });
+                URL.revokeObjectURL(url);
+                return res;
+            })()"#,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.value.unwrap(),
+        serde_json::json!({
+            "isBlob": true,
+            "size": 2,
+            "type": "text/plain",
+            "text": "hi",
+        })
+    );
+}

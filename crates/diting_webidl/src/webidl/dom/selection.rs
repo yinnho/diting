@@ -1102,6 +1102,11 @@ fn selection_for<'s>(
         return existing;
     }
     if let Some(inst) = mint_selection(scope, global, doc.into()) {
+        if let Some(win) = prop_obj(scope, doc, "_win") {
+            crate::webidl::iframe::iframe_proto::reproto_host_obj_to_iframe(
+                scope, global, win, inst,
+            );
+        }
         set_prop(scope, doc, "_selection", inst.into());
         return inst.into();
     }

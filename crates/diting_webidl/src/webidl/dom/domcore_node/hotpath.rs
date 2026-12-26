@@ -813,14 +813,26 @@ pub(super) fn node_parent_node_get_impl_lazy(
             && has_own_prop_bytes(scope, this, b"_isIframeDocRoot")
         {
             let k_ifr = istr(scope, b"_isIframeDocRoot");
-            if this
+            let is_live_root = this
                 .get(scope, k_ifr.into())
-                .is_some_and(|v| v.boolean_value(scope))
+                .is_some_and(|v| v.boolean_value(scope));
+            let k_od = istr(scope, b"_ownerDoc");
+            if let Some(od) = this
+                .get(scope, k_od.into())
+                .filter(|v| v.is_object() && !v.is_null())
             {
-                let k_od = istr(scope, b"_ownerDoc");
-                if let Some(od) = this
-                    .get(scope, k_od.into())
-                    .filter(|v| v.is_object() && !v.is_null())
+                if is_live_root {
+                    rv.set(od);
+                    return;
+                }
+                if let Ok(od_obj) = Local::<v8::Object>::try_from(od)
+                    && crate::webidl::core::v8_util::prop_obj(scope, od_obj, "_root")
+                        .is_some_and(|r| r.strict_equals(this.into()))
+                    && nid_i32(scope, this)
+                        .and_then(|nid_i| {
+                            crate::dom_direct::with_dom_tree_ref(scope, |h| h.parent_node(nid_i))
+                        })
+                        .is_none_or(|p| p < 0)
                 {
                     rv.set(od);
                     return;

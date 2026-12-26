@@ -267,6 +267,17 @@ pub(crate) fn iframe_doc_open_init(
         let _ = call_method(scope, root, "appendChild", &[body.into()]);
         crate::dom_wrapper::set_iframe_doc_root_flag(scope, root, true);
         set_prop(scope, root, "_ownerDoc", doc.into());
+        let rid = super::iframe_proto::doc_realm_id(scope, doc);
+        if rid != 0 {
+            let top_g =
+                super::iframe_context::top_global_for_child_global(scope, global).unwrap_or(global);
+            for el in [root, head, body] {
+                if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el).filter(|&n| n >= 0) {
+                    crate::dom_wrapper::record_node_creation_realm(scope, nid, rid);
+                }
+                super::iframe_proto::reproto_host_obj_to_realm(scope, top_g, rid, el);
+            }
+        }
         crate::webidl::dom::domcore_node::raise_foreign_doc_state(
             scope,
             global,
@@ -330,6 +341,13 @@ fn strip_structural_tags(
             {
                 crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, dt);
                 crate::webidl::core::v8_util::owner_doc_set(scope, global, dt.into(), doc.into());
+                let rid = super::iframe_proto::doc_realm_id(scope, doc);
+                if rid != 0 {
+                    crate::dom_wrapper::record_node_creation_realm(scope, nid_i, rid);
+                    let top_g = super::iframe_context::top_global_for_child_global(scope, global)
+                        .unwrap_or(global);
+                    super::iframe_proto::reproto_host_obj_to_realm(scope, top_g, rid, dt);
+                }
                 set_prop(scope, doc, "_doctype", dt.into());
                 set_prop_str(scope, doc, "_compatMode", "CSS1Compat");
             }
@@ -410,6 +428,12 @@ fn insert_iframe_write_markup(
     set_prop_bool(scope, doc, "_inDocumentWrite", true);
     let fs = v8_str(scope, &frag);
     crate::webidl::dom::domcore_elem::set_element_inner_html_native(scope, global, tmp, fs);
+    let rid = super::iframe_proto::doc_realm_id(scope, doc);
+    if rid != 0
+        && let Some(tmp_nid) = crate::dom_wrapper::dom_node_nid(scope, tmp).filter(|&n| n >= 0)
+    {
+        crate::dom_wrapper::stamp_subtree_creation_realm(scope, tmp_nid, rid, false);
+    }
     let mut in_body = prop_bool(scope, doc, "_writeInBody");
     let mut guard = 0;
     while guard < 2048 {
@@ -451,6 +475,12 @@ fn insert_iframe_written_script<'s>(
     set_prop_bool(scope, doc, "_inDocumentWrite", true);
     let ss = v8_str(scope, script_html);
     crate::webidl::dom::domcore_elem::set_element_inner_html_native(scope, global, tmp, ss);
+    let rid = super::iframe_proto::doc_realm_id(scope, doc);
+    if rid != 0
+        && let Some(tmp_nid) = crate::dom_wrapper::dom_node_nid(scope, tmp).filter(|&n| n >= 0)
+    {
+        crate::dom_wrapper::stamp_subtree_creation_realm(scope, tmp_nid, rid, false);
+    }
     let target = if prop_bool(scope, doc, "_writeInBody") {
         body
     } else {

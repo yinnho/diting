@@ -891,10 +891,12 @@ webidl_cb!(pub(crate) fn cb_doc_clone_node(scope, args, mut rv) {
     let this = args.this();
     let global = scope.get_current_context().global(scope);
     let ct = doc_content_type_str(scope, global, this);
-    let is_xml_doc = get_prop(scope, global, "XMLDocument")
-        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-        .and_then(|c| this.instance_of(scope, c))
-        .unwrap_or(false);
+    let is_xml_doc = crate::webidl::core::value_families::is_instance_of_global(
+        scope,
+        global,
+        this.into(),
+        "XMLDocument",
+    );
     let Some(doc_ctor) =
         get_prop(scope, global, "Document").and_then(|v| Local::<v8::Function>::try_from(v).ok())
     else {
@@ -913,6 +915,17 @@ webidl_cb!(pub(crate) fn cb_doc_clone_node(scope, args, mut rv) {
         {
             let _ = cloned.set_prototype(scope, xp);
         }
+    let rid = crate::webidl::iframe::iframe_proto::doc_realm_id(scope, this);
+    if rid != 0 {
+        crate::webidl::iframe::iframe_proto::set_doc_realm_id(scope, cloned, rid);
+        if let Some(dnid) = crate::dom_wrapper::dom_node_nid(scope, cloned).filter(|&n| n >= 0) {
+            crate::dom_wrapper::record_node_creation_realm(scope, dnid, rid);
+        }
+        let top_g =
+            crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+                .unwrap_or(global);
+        crate::webidl::iframe::iframe_proto::reproto_host_obj_to_realm(scope, top_g, rid, cloned);
+    }
     let ctv = v8_str(scope, &ct);
     def_own_hidden(scope, cloned, "_contentType", ctv.into());
     if let Some(u) = get_prop(scope, this, "URL").filter(|v| v.is_string()) {
@@ -1128,6 +1141,16 @@ fn finish_created_elem(
     if !is_main {
         super::domcore_node_tree::mark_foreign_doc_active(scope, global);
         crate::webidl::core::v8_util::owner_doc_set(scope, global, el.into(), doc.into());
+        let rid = crate::webidl::iframe::iframe_proto::doc_realm_id(scope, doc);
+        if rid != 0 {
+            if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, el).filter(|&n| n >= 0) {
+                crate::dom_wrapper::record_node_creation_realm(scope, nid, rid);
+            }
+            let top_g =
+                crate::webidl::iframe::iframe_context::top_global_for_child_global(scope, global)
+                    .unwrap_or(global);
+            crate::webidl::iframe::iframe_proto::reproto_host_obj_to_realm(scope, top_g, rid, el);
+        }
     }
     if is_template && let Some(frag) = call_method(scope, doc, "createDocumentFragment", &[]) {
         def_own_hidden(scope, el, "_templateContent", frag);

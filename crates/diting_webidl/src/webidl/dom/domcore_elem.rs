@@ -180,10 +180,11 @@ unsafe extern "C" fn fast_el_class_name_set(
             let mut buf = [0u8; 256];
             if let Some(val_str) = crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf) {
                 let addr = diting_runtime::isolate_identity(isolate);
-                if let Some(w) =
-                    crate::dom_core::with_dom_core_tree_host_by_addr(addr, |c, dom, h| {
-                        c.set_attribute(dom, h, nid, "class", val_str, "")
-                    })
+                if !crate::dom_wrapper::needs_attr_realm_slow_path_by_addr(addr, nid)
+                    && let Some(w) =
+                        crate::dom_core::with_dom_core_tree_host_by_addr(addr, |c, dom, h| {
+                            c.set_attribute(dom, h, nid, "class", val_str, "")
+                        })
                 {
                     if !w.has_reactions() && !w.conn && !w.sh {
                         return;
@@ -243,9 +244,19 @@ fn el_class_name_set_impl(
             } else {
                 val_s.to_rust_cow_lossy(scope, &mut buf)
             };
+        let check_realm = crate::dom_wrapper::has_creation_realms(scope);
+        let existed = check_realm
+            && crate::dom_direct::with_dom_tree_ref(scope, |h| h.has_attribute(nid, "class"))
+                .unwrap_or(false);
         if let Some(w) = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
             c.set_attribute(dom, h, nid, "class", &val_cow, "")
         }) {
+            if check_realm && !existed {
+                let rid = crate::webidl::iframe::iframe_proto::node_doc_realm_id(scope, this);
+                if rid != 0 {
+                    crate::dom_wrapper::record_attr_creation_realm(scope, nid, "", "class", rid);
+                }
+            }
             if w.has_reactions() || w.conn || w.sh {
                 super::domcore_elem_attr::finish_class_name_write(scope, this, &w);
             }
@@ -436,10 +447,20 @@ pub(crate) fn set_element_html_native_with_cmd(
             && let Some(hw) = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
                 c.set_inner_html(dom, h, cnid_i, &html_rust, allow_dsd)
             })
-            && !hw.detached.is_empty()
         {
-            crate::dom_wrapper::wrapper_demote_nids(scope, &hw.detached);
-            crate::dom_wrapper::queue_detached_roots_for_gc(scope, &hw.detached_roots);
+            if crate::dom_wrapper::has_creation_realms(scope) {
+                let mut rid = crate::webidl::iframe::iframe_proto::node_doc_realm_id(scope, cnt);
+                if rid == 0 {
+                    rid = crate::webidl::iframe::iframe_proto::node_doc_realm_id(scope, this);
+                }
+                if rid != 0 {
+                    crate::dom_wrapper::stamp_subtree_creation_realm(scope, cnid_i, rid, false);
+                }
+            }
+            if !hw.detached.is_empty() {
+                crate::dom_wrapper::wrapper_demote_nids(scope, &hw.detached);
+                crate::dom_wrapper::queue_detached_roots_for_gc(scope, &hw.detached_roots);
+            }
         }
         return;
     }
@@ -471,6 +492,12 @@ pub(crate) fn set_element_html_native_with_cmd(
     }) else {
         return;
     };
+    if crate::dom_wrapper::has_creation_realms(scope) {
+        let rid = crate::webidl::iframe::iframe_proto::node_doc_realm_id(scope, this);
+        if rid != 0 {
+            crate::dom_wrapper::stamp_subtree_creation_realm(scope, nid_i, rid, false);
+        }
+    }
     if !hw.detached.is_empty() {
         crate::dom_wrapper::wrapper_demote_nids(scope, &hw.detached);
     }

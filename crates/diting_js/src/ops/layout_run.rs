@@ -16,8 +16,9 @@ pub(super) mod sheet_cache;
 
 #[cfg(feature = "screenshot")]
 pub(crate) use iframe_run::{
-    cached_iframe_layout_run, iframe_layout_run_opts, iframe_layout_run_opts_with_ink,
-    iframe_layout_run_paint, iframe_styles_only, parse_iframe_viewport_opts,
+    cached_iframe_layout_run, iframe_layout_run_for_node, iframe_layout_run_opts,
+    iframe_layout_run_opts_with_ink, iframe_layout_run_paint, iframe_styles_only,
+    parse_iframe_viewport_opts,
 };
 #[cfg(feature = "screenshot")]
 pub(crate) use sheet_cache::clear_thread_piece_cache as clear_thread_sheet_piece_cache;

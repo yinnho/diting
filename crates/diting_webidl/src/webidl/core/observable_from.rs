@@ -734,9 +734,7 @@ webidl_cb!(pub(crate) fn cb_et_when(scope, global, args, mut rv) -> Option<()> {
     let this = args.this();
     let is_et = this.strict_equals(global.into())
         || unwrap_window_proxy_el(scope, global, this).is_some()
-        || prop_obj(scope, global, "EventTarget")
-            .and_then(|c| this.instance_of(scope, c))
-            .unwrap_or(false);
+        || super::value_families::is_instance_of_global(scope, global, this.into(), "EventTarget");
     if !is_et {
         throw_type_error(scope, "Illegal invocation");
         return None;

@@ -10,7 +10,7 @@ use super::perf_entries::{
     ST_PERF_INIT, ST_PERF_LAST, bump_dropped_count, install_perf_entries, mint_mark, mint_measure,
     mint_nav, mint_paint, mint_resource, mk_op, parse_mark_options, read_op_st, read_st,
 };
-use super::perf_observer::{parse_measure_args, po_emit, sort_entries_by_start};
+use super::perf_observer::{parse_measure_args, po_emit, po_emit_for, sort_entries_by_start};
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::prop_str;
 use crate::webidl::core::value_families::{build_sub_iface, is_instance_of_global, seal_iface};
@@ -794,7 +794,7 @@ webidl_cb!(fn cb_perf_method(scope, global, args, mut rv) -> Option<()> {
                         let _ = call_method(scope, marks.into(), "shift", &[]);
                     }
                 }
-                po_emit(scope, global, st, e);
+                po_emit_for(scope, global, st, e, Some(this));
                 rv.set(e.into());
             }
         }
@@ -828,7 +828,7 @@ webidl_cb!(fn cb_perf_method(scope, global, args, mut rv) -> Option<()> {
                         let _ = call_method(scope, measures.into(), "shift", &[]);
                     }
                 }
-                po_emit(scope, global, st, e);
+                po_emit_for(scope, global, st, e, Some(this));
                 rv.set(e.into());
             }
         }

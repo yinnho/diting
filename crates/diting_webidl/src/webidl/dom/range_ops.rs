@@ -378,6 +378,12 @@ webidl_cb!(pub(crate) fn cb_range_method(scope, global, args, mut rv) -> Option<
                     }
                 }
             }
+            if crate::dom_wrapper::has_child_iframes(scope)
+                && let Some(cur_p) = this.get_prototype(scope)
+                && crate::webidl::iframe::iframe_proto::host_proto_of(scope, cur_p).is_some()
+            {
+                let _ = r.set_prototype(scope, cur_p);
+            }
             rv.set(r.into());
         }
         14 => {
@@ -411,12 +417,23 @@ webidl_cb!(pub(crate) fn cb_range_method(scope, global, args, mut rv) -> Option<
                         c.set_contextual_fragment(dom, h, target_i, ctx_nid, &html)
                     });
                     match res {
-                        Some(Ok(hw)) if !hw.detached.is_empty() => {
-                            crate::dom_wrapper::wrapper_demote_nids(scope, &hw.detached);
-                            crate::dom_wrapper::queue_detached_roots_for_gc(
-                                scope,
-                                &hw.detached_roots,
-                            );
+                        Some(Ok(hw)) => {
+                            if crate::dom_wrapper::has_creation_realms(scope) {
+                                let rid =
+                                    crate::webidl::iframe::iframe_proto::doc_realm_id(scope, doc);
+                                if rid != 0 {
+                                    crate::dom_wrapper::stamp_subtree_creation_realm(
+                                        scope, target_i, rid, false,
+                                    );
+                                }
+                            }
+                            if !hw.detached.is_empty() {
+                                crate::dom_wrapper::wrapper_demote_nids(scope, &hw.detached);
+                                crate::dom_wrapper::queue_detached_roots_for_gc(
+                                    scope,
+                                    &hw.detached_roots,
+                                );
+                            }
                         }
                         Some(Err(msg)) => {
                             super::domcore_node::throw_dom_in_node_realm(

@@ -40,6 +40,192 @@ pub(crate) const PRIV_IFRAME_ROOT_WIN: &[u8] = b"diting#iframeRootWin";
 /// Re-entrancy guard while a child prototype's lazy `"constructor"` getter is
 /// materializing `win[CtorName]`.
 pub(crate) const PRIV_CTOR_LAZY_BUSY: &[u8] = b"diting#ctorLazyBusy";
+/// Private `u32` creation-realm ID stamped on each `_IframeWindow`.
+pub(crate) const PRIV_IFRAME_REALM_ID: &[u8] = b"diting#iframeRealmId";
+/// Private `u32` creation-realm ID stamped on each `_IframeDocument` and
+/// frameless `Document` created from an iframe's `DOMImplementation`.
+pub(crate) const PRIV_DOC_REALM_ID: &[u8] = b"diting#docRealmId";
+/// Private marker stamped on `win`-free child constructors (`DOMException`,
+/// `MessageEvent`, `Blob`, `CSSStyleDeclaration`, `CSSRule`, `CSSStyleRule`)
+/// that retain no reference to `win`, `doc`, or `child_ctx`.
+pub(crate) const PRIV_WIN_FREE_CTOR: &[u8] = b"diting#winFreeCtor";
+/// Private marker stamped on a child prototype whose `.constructor` was
+/// populated with a `PRIV_WIN_FREE_CTOR` so `clear_child_proto_map` never
+/// invokes lazy `"constructor"` getters on other prototypes.
+const PRIV_PROTO_HAS_WIN_FREE_CTOR: &[u8] = b"diting#protoWinFreeCtor";
+
+/// Tag a `win`-free child constructor and its paired child prototype so
+/// `clear_child_proto_map` preserves `child_proto.constructor` after disposal.
+pub(crate) fn mark_win_free_ctor(
+    scope: &mut v8::PinScope<'_, '_>,
+    ctor: Local<'_, v8::Object>,
+    child_proto: Local<'_, v8::Object>,
+) {
+    let tr = v8::Boolean::new(scope, true);
+    priv_set(scope, ctor, PRIV_WIN_FREE_CTOR, tr.into());
+    priv_set(scope, child_proto, PRIV_PROTO_HAS_WIN_FREE_CTOR, tr.into());
+}
+
+/// Return the nonzero creation-realm ID assigned to `_IframeWindow` `win`, or `0`.
+pub(crate) fn win_realm_id(scope: &mut v8::PinScope<'_, '_>, win: Local<'_, v8::Object>) -> u32 {
+    if !crate::dom_wrapper::has_creation_realms(scope) {
+        return 0;
+    }
+    let win = super::iframe_context::unwrap_iframe_win(scope, Local::new(scope, win));
+    priv_get(scope, win, PRIV_IFRAME_REALM_ID)
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0)
+}
+
+/// Ensure `_IframeWindow` `win` has a registered creation-realm ID and
+/// `PRIV_CHILD_PROTO_MAP`, returning its nonzero `realm_id`.
+pub(crate) fn ensure_win_realm_id(
+    scope: &mut v8::PinScope<'_, '_>,
+    win: Local<'_, v8::Object>,
+) -> u32 {
+    let win = super::iframe_context::unwrap_iframe_win(scope, Local::new(scope, win));
+    let existing = priv_get(scope, win, PRIV_IFRAME_REALM_ID)
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
+    if existing != 0 {
+        return existing;
+    }
+    let _ = ensure_child_proto_map(scope, win);
+    priv_get(scope, win, PRIV_IFRAME_REALM_ID)
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0)
+}
+
+/// Stamp creation-realm ID `rid` onto a `Document` (`_IframeDocument` or
+/// frameless `Document`).
+pub(crate) fn set_doc_realm_id(
+    scope: &mut v8::PinScope<'_, '_>,
+    doc: Local<'_, v8::Object>,
+    rid: u32,
+) {
+    if rid == 0 {
+        return;
+    }
+    let rv = v8::Integer::new_from_unsigned(scope, rid);
+    priv_set(scope, doc, PRIV_DOC_REALM_ID, rv.into());
+}
+
+/// Resolve the creation-realm ID of a `Document` (`0` = main/top realm).
+pub(crate) fn doc_realm_id(scope: &mut v8::PinScope<'_, '_>, doc: Local<'_, v8::Object>) -> u32 {
+    if !crate::dom_wrapper::has_creation_realms(scope) {
+        return 0;
+    }
+    let mut cur = Local::new(scope, doc);
+    for _ in 0..8 {
+        if let Some(rid) = priv_get(scope, cur, PRIV_DOC_REALM_ID)
+            .and_then(|v| v.uint32_value(scope))
+            .filter(|&r| r != 0)
+        {
+            return rid;
+        }
+        if let Some(win) = prop_obj(scope, cur, "_win") {
+            let rid = win_realm_id(scope, win);
+            if rid != 0 {
+                set_doc_realm_id(scope, cur, rid);
+                return rid;
+            }
+        }
+        if let Some(next) = prop_obj(scope, cur, "_creatorDoc")
+            .or_else(|| prop_obj(scope, cur, "_templateParentDoc"))
+            .filter(|n| !n.strict_equals(cur.into()))
+        {
+            cur = next;
+            continue;
+        }
+        break;
+    }
+    0
+}
+
+/// Resolve the creation-realm ID of `node`'s CURRENT node document
+/// (`0` = main/top realm). Used when creating new child nodes (`innerHTML`,
+/// `insertAdjacentHTML`) or new attributes (`setAttribute*`) on `node`.
+pub(crate) fn node_doc_realm_id(
+    scope: &mut v8::PinScope<'_, '_>,
+    node: Local<'_, v8::Object>,
+) -> u32 {
+    if !crate::dom_wrapper::has_creation_realms(scope) {
+        return 0;
+    }
+    let node = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, node)
+        .unwrap_or_else(|| Local::new(scope, node));
+    let direct = doc_realm_id(scope, node);
+    if direct != 0 {
+        return direct;
+    }
+    let nid_opt = crate::dom_wrapper::dom_node_nid(scope, node).filter(|&n| n >= 0);
+    if let Some(nid) = nid_opt
+        && crate::dom_direct::with_dom_tree_ref(scope, |dom| dom.is_connected(nid)) == Some(true)
+    {
+        return 0;
+    }
+    if let Some(od) = crate::webidl::core::v8_util::owner_doc_get(scope, node.into())
+        .and_then(as_obj)
+        .or_else(|| prop_obj(scope, node, "_ownerDoc"))
+    {
+        return doc_realm_id(scope, od);
+    }
+    if let Some(mut cur) = nid_opt {
+        for _ in 0..512 {
+            let next = crate::dom_direct::with_dom_tree_ref(scope, |dom| {
+                let p = dom.parent_node(cur);
+                if p >= 0 {
+                    return p;
+                }
+                let sh = dom.shadow_host_nid(cur);
+                if sh >= 0 {
+                    return sh;
+                }
+                dom.template_host_nid(cur)
+            })
+            .unwrap_or(-1);
+            if next < 0 {
+                break;
+            }
+            cur = next;
+            if let Some(anc) = crate::dom_wrapper::wrapper_get_fast(scope, cur) {
+                let d_rid = doc_realm_id(scope, anc);
+                if d_rid != 0 {
+                    return d_rid;
+                }
+                if let Some(od) = crate::webidl::core::v8_util::owner_doc_get(scope, anc.into())
+                    .and_then(as_obj)
+                    .or_else(|| prop_obj(scope, anc, "_ownerDoc"))
+                {
+                    return doc_realm_id(scope, od);
+                }
+            }
+        }
+    }
+    0
+}
+
+/// Resolve the relevant realm ID for a DOM receiver (`Document`, `Element`,
+/// `DocumentFragment`) when minting returned objects like static `NodeList`s.
+pub(crate) fn receiver_realm_id(
+    scope: &mut v8::PinScope<'_, '_>,
+    receiver: Local<'_, v8::Object>,
+) -> u32 {
+    if !crate::dom_wrapper::has_creation_realms(scope) {
+        return 0;
+    }
+    let direct = doc_realm_id(scope, receiver);
+    if direct != 0 {
+        return direct;
+    }
+    if let Some(nid) = crate::dom_wrapper::dom_node_nid(scope, receiver).filter(|&n| n >= 0) {
+        let rid = crate::dom_wrapper::node_creation_realm(scope, nid);
+        if rid != 0 {
+            return rid;
+        }
+    }
+    node_doc_realm_id(scope, receiver)
+}
 
 /// Return the canonical host WebIDL prototype behind `proto_val` if `proto_val`
 /// is an iframe child-realm mirror prototype; otherwise `None`.
@@ -149,6 +335,10 @@ fn ensure_host_proto_set<'s>(
         "DocumentType",
         "Attr",
         "Range",
+        "NodeList",
+        "Selection",
+        "MediaQueryList",
+        "MediaQueryListEvent",
         "Event",
         "CustomEvent",
         "MessageEvent",
@@ -195,6 +385,17 @@ fn ensure_child_proto_map<'s>(
     }
     let m = v8::Map::new(scope);
     priv_set(scope, win, PRIV_CHILD_PROTO_MAP, m.into());
+    if priv_get(scope, win, PRIV_IFRAME_REALM_ID)
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0)
+        == 0
+    {
+        let rid = crate::dom_wrapper::register_creation_realm(scope, win, m);
+        if rid != 0 {
+            let rv = v8::Integer::new_from_unsigned(scope, rid);
+            priv_set(scope, win, PRIV_IFRAME_REALM_ID, rv.into());
+        }
+    }
     m
 }
 
@@ -437,6 +638,132 @@ pub(crate) fn reparent_child_root_protos(
     }
 }
 
+/// Lazily materialize (or look up) the mirror of `host_proto` inside a disposed
+/// realm's refcounted `proto_map` without needing `win` or `child_ctx`.
+/// Intermediate `cp -> cp_super` links reuse existing entries in `map` while
+/// root prototypes inherit from `top_global.Object.prototype` / `Error.prototype`.
+fn proto_map_child_proto_inner<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    top_global: Local<'_, v8::Object>,
+    map: Local<'_, v8::Map>,
+    host_proto: Local<'_, v8::Object>,
+    depth: u8,
+) -> Local<'s, v8::Object> {
+    if let Some(hit) = map.get(scope, host_proto.into()).and_then(as_obj) {
+        return hit;
+    }
+    let top_obj_proto =
+        prop_obj(scope, top_global, "Object").and_then(|c| get_prop(scope, c, "prototype"));
+    let top_err_proto =
+        prop_obj(scope, top_global, "Error").and_then(|c| get_prop(scope, c, "prototype"));
+    let child_parent: Local<v8::Value> = if depth >= 20 {
+        v8::null(scope).into()
+    } else {
+        match host_proto.get_prototype(scope) {
+            None => v8::null(scope).into(),
+            Some(pv) if pv.is_null_or_undefined() => v8::null(scope).into(),
+            Some(pv) if top_obj_proto.is_some_and(|op| pv.strict_equals(op)) => pv,
+            Some(pv) if top_err_proto.is_some_and(|ep| pv.strict_equals(ep)) => pv,
+            Some(pv) => {
+                if let Some(po) = as_obj(pv) {
+                    let canon_po = priv_get_obj(scope, po, PRIV_HOST_PROTO).unwrap_or(po);
+                    proto_map_child_proto_inner(scope, top_global, map, canon_po, depth + 1).into()
+                } else {
+                    v8::null(scope).into()
+                }
+            }
+        }
+    };
+    let cp = v8::Object::with_prototype_and_properties(scope, child_parent, &[], &[]);
+    priv_set(scope, cp, PRIV_HOST_PROTO, host_proto.into());
+    let _ = map.set(scope, host_proto.into(), cp.into());
+    if let Some(obj_ctor) = prop_obj(scope, top_global, "Object")
+        && let Some(keys) = host_proto.get_own_property_names(
+            scope,
+            v8::GetPropertyNamesArgs {
+                property_filter: v8::PropertyFilter::ALL_PROPERTIES,
+                ..Default::default()
+            },
+        )
+    {
+        for i in 0..keys.length() {
+            let Some(k) = keys.get_index(scope, i) else {
+                continue;
+            };
+            if k.is_string() && k.to_rust_string_lossy(scope) == "constructor" {
+                continue;
+            }
+            let Some(desc) = call_method(
+                scope,
+                obj_ctor,
+                "getOwnPropertyDescriptor",
+                &[host_proto.into(), k],
+            )
+            .and_then(as_obj) else {
+                continue;
+            };
+            v8::tc_scope!(let tc, scope);
+            let _ = call_method(tc, obj_ctor, "defineProperty", &[cp.into(), k, desc.into()]);
+            if tc.has_caught() {
+                tc.reset();
+            }
+        }
+    }
+    cp
+}
+
+/// Re-prototype a freshly created/wrapped host WebIDL instance `obj` onto
+/// creation realm `rid`'s mirror prototype chain. Delegates to
+/// [`reproto_host_obj_to_iframe`] while the realm's `_IframeWindow` is live,
+/// and uses the refcounted `proto_map` directly after disposal so never-wrapped
+/// nodes adopted after frame removal retain their creation-realm prototype chain.
+pub(crate) fn reproto_host_obj_to_realm(
+    scope: &mut v8::PinScope<'_, '_>,
+    top_global: Local<'_, v8::Object>,
+    rid: u32,
+    obj: Local<'_, v8::Object>,
+) {
+    if rid == 0 {
+        return;
+    }
+    let Some((proto_map, live_win)) = crate::dom_wrapper::lookup_creation_realm(scope, rid) else {
+        return;
+    };
+    if let Some(win) = live_win
+        && !priv_get(scope, win, super::iframe_context::PRIV_IFRAME_DISPOSED)
+            .is_some_and(|v| v.boolean_value(scope))
+    {
+        reproto_host_obj_to_iframe(scope, top_global, win, obj);
+        return;
+    }
+    let target = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, obj)
+        .unwrap_or_else(|| Local::new(scope, obj));
+    let Some(cur_p) = target.get_prototype(scope).and_then(as_obj) else {
+        return;
+    };
+    if !is_host_webidl_proto(scope, top_global, cur_p) {
+        return;
+    }
+    let cp = proto_map_child_proto_inner(scope, top_global, proto_map, cur_p, 0);
+    let _ = target.set_prototype(scope, cp.into());
+}
+
+/// Convenience wrapper for [`reproto_host_obj_to_realm`] that resolves
+/// `top_global` from `scope`.
+pub(crate) fn reproto_host_obj_to_realm_cur(
+    scope: &mut v8::PinScope<'_, '_>,
+    rid: u32,
+    obj: Local<'_, v8::Object>,
+) {
+    if rid == 0 {
+        return;
+    }
+    let cur_g = scope.get_current_context().global(scope);
+    let top_global =
+        super::iframe_context::top_global_for_child_global(scope, cur_g).unwrap_or(cur_g);
+    reproto_host_obj_to_realm(scope, top_global, rid, obj);
+}
+
 /// Re-prototype a freshly created/wrapped host WebIDL instance `obj` onto
 /// `win`'s realm-local mirror of its current prototype. Leaves user subclass
 /// prototypes (such as upgraded custom elements) and already-mirrored objects
@@ -447,6 +774,16 @@ pub(crate) fn reproto_host_obj_to_iframe(
     win: Local<'_, v8::Object>,
     obj: Local<'_, v8::Object>,
 ) {
+    let win = super::iframe_context::unwrap_iframe_win(scope, Local::new(scope, win));
+    if priv_get(scope, win, super::iframe_context::PRIV_IFRAME_DISPOSED)
+        .is_some_and(|v| v.boolean_value(scope))
+    {
+        let rid = win_realm_id(scope, win);
+        if rid != 0 {
+            reproto_host_obj_to_realm(scope, top_global, rid, obj);
+        }
+        return;
+    }
     let target = crate::webidl::core::dispatch::unwrap_platform_proxy(scope, obj)
         .unwrap_or_else(|| Local::new(scope, obj));
     let Some(cur_p) = target.get_prototype(scope).and_then(as_obj) else {
@@ -480,22 +817,35 @@ pub(crate) fn reproto_from_iframe_root(
     reproto_host_obj_to_iframe(scope, top_global, win, obj);
 }
 
-/// Bind `win` onto `doc`'s `_root` and re-prototype any wrappers already minted
-/// in `doc` before `_IframeWindow` construction finished (`_doctype`, `_root`,
-/// `_head`, `_body`, and any wrapped descendants).
+/// Bind `win` onto `doc`'s `_root`, stamp creation-realm IDs onto all initial
+/// DOM nodes & attributes, and re-prototype any wrappers already minted in `doc`
+/// before `_IframeWindow` construction finished (`_doctype`, `_root`, `_head`,
+/// `_body`, and any wrapped descendants).
 pub(crate) fn reproto_iframe_doc_initial_nodes(
     scope: &mut v8::PinScope<'_, '_>,
     top_global: Local<'_, v8::Object>,
     win: Local<'_, v8::Object>,
     doc: Local<'_, v8::Object>,
 ) {
+    let rid = ensure_win_realm_id(scope, win);
+    if rid != 0 {
+        set_doc_realm_id(scope, doc, rid);
+    }
     if let Some(dt) = prop_obj(scope, doc, "_doctype") {
+        if rid != 0
+            && let Some(dt_nid) = crate::dom_wrapper::dom_node_nid(scope, dt).filter(|&n| n >= 0)
+        {
+            crate::dom_wrapper::record_node_creation_realm(scope, dt_nid, rid);
+        }
         reproto_host_obj_to_iframe(scope, top_global, win, dt);
     }
     if let Some(root) = prop_obj(scope, doc, "_root") {
         priv_set(scope, root, PRIV_IFRAME_ROOT_WIN, win.into());
         reproto_host_obj_to_iframe(scope, top_global, win, root);
         if let Some(root_nid) = crate::dom_wrapper::dom_node_nid(scope, root) {
+            if rid != 0 {
+                crate::dom_wrapper::stamp_subtree_creation_realm(scope, root_nid, rid, true);
+            }
             let live = crate::dom_wrapper::collect_live_subtree_wrappers(scope, root_nid);
             for w in live {
                 reproto_host_obj_to_iframe(scope, top_global, win, w);
@@ -510,12 +860,25 @@ pub(crate) fn reproto_iframe_doc_initial_nodes(
     }
 }
 
-/// Clear the per-window child prototype mirror table when an `_IframeWindow`
-/// is navigated away, detached, or closed so disposed mirrors do not keep
-/// object graphs or `child_ctx` pinned even if a DOM wrapper survives in JS.
+/// Sever `child_ctx` and `win` retention from an unloaded `_IframeWindow`'s
+/// child prototype mirror table while keeping intermediate `cp -> cp_super`
+/// links and tagged `win`-free constructors intact. The `proto_map` itself is
+/// detached from `win` and managed refcounted in `CreationRealmRegistry` so
+/// never-wrapped nodes adopted after frame removal keep their creation-realm
+/// prototype chain until freed by GC.
 pub(crate) fn clear_child_proto_map(scope: &mut v8::PinScope<'_, '_>, win: Local<'_, v8::Object>) {
+    let cur_g = scope.get_current_context().global(scope);
+    let top_global =
+        super::iframe_context::top_global_for_child_global(scope, cur_g).unwrap_or(cur_g);
+    let top_obj_proto =
+        prop_obj(scope, top_global, "Object").and_then(|c| get_prop(scope, c, "prototype"));
+    let top_err_proto =
+        prop_obj(scope, top_global, "Error").and_then(|c| get_prop(scope, c, "prototype"));
     let nl: Local<v8::Value> = v8::null(scope).into();
     let ck = v8_str(scope, "constructor");
+    let rid = priv_get(scope, win, PRIV_IFRAME_REALM_ID)
+        .and_then(|v| v.uint32_value(scope))
+        .unwrap_or(0);
     if let Some(map) = priv_get(scope, win, PRIV_CHILD_PROTO_MAP).and_then(as_map)
         && map.size() > 0
     {
@@ -528,18 +891,48 @@ pub(crate) fn clear_child_proto_map(scope: &mut v8::PinScope<'_, '_>, win: Local
             let Some(cp) = cp_opt else {
                 continue;
             };
-            let target_proto: Local<v8::Value> = host_v
-                .and_then(as_obj)
-                .map(Local::<v8::Value>::from)
-                .unwrap_or(nl);
+            if let Some(cur_p) = cp.get_prototype(scope)
+                && !cur_p.is_null_or_undefined()
             {
-                v8::tc_scope!(let tc, scope);
-                let _ = cp.set_prototype(tc, target_proto);
-                if tc.has_caught() {
-                    crate::webidl::core::v8_util::tc_reset_safe!(tc);
+                let parent_in_map = as_obj(cur_p)
+                    .and_then(|po| priv_get(scope, po, PRIV_HOST_PROTO))
+                    .and_then(|hp| map.get(scope, hp))
+                    .is_some_and(|mapped| mapped.strict_equals(cur_p));
+                if !parent_in_map {
+                    let is_err_root = host_v
+                        .and_then(as_obj)
+                        .and_then(|ho| ho.get_prototype(scope))
+                        .is_some_and(|hp| top_err_proto.is_some_and(|ep| hp.strict_equals(ep)));
+                    let target_proto = if is_err_root {
+                        top_err_proto.or(top_obj_proto).unwrap_or(nl)
+                    } else {
+                        top_obj_proto.unwrap_or(nl)
+                    };
+                    if !cur_p.strict_equals(target_proto) {
+                        v8::tc_scope!(let tc, scope);
+                        let _ = cp.set_prototype(tc, target_proto);
+                        if tc.has_caught() {
+                            crate::webidl::core::v8_util::tc_reset_safe!(tc);
+                        }
+                    }
                 }
             }
-            {
+            let keep_ctor = priv_get(scope, cp, PRIV_PROTO_HAS_WIN_FREE_CTOR)
+                .is_some_and(|v| v.boolean_value(scope))
+                && {
+                    v8::tc_scope!(let tc, scope);
+                    let ok = cp
+                        .get(tc, ck.into())
+                        .and_then(as_obj)
+                        .is_some_and(|co| priv_get(tc, co, PRIV_WIN_FREE_CTOR).is_some());
+                    if tc.has_caught() {
+                        crate::webidl::core::v8_util::tc_reset_safe!(tc);
+                        false
+                    } else {
+                        ok
+                    }
+                };
+            if !keep_ctor {
                 v8::tc_scope!(let tc, scope);
                 if cp.has_own_property(tc, ck.into()) == Some(true) {
                     let _ = cp.delete(tc, ck.into());
@@ -549,7 +942,6 @@ pub(crate) fn clear_child_proto_map(scope: &mut v8::PinScope<'_, '_>, win: Local
                 }
             }
         }
-        map.clear();
     }
     if let Some(packs) = priv_get_arr(scope, win, PRIV_CHILD_PROTO_PACKS) {
         for i in 0..packs.length() {
@@ -564,6 +956,9 @@ pub(crate) fn clear_child_proto_map(scope: &mut v8::PinScope<'_, '_>, win: Local
     let _ = win.delete_private(scope, pk);
     let ppk = priv_key(scope, "diting#childProtoPacks");
     let _ = win.delete_private(scope, ppk);
+    if rid != 0 {
+        crate::dom_wrapper::mark_creation_realm_disposed(scope, rid);
+    }
 }
 
 /// Demote an unloaded `_IframeDocument`'s orphan DOM subtree root so its

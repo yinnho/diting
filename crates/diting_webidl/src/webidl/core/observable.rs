@@ -930,9 +930,12 @@ pub(crate) fn parse_subscribe_options<'s>(
         return Ok(None);
     }
     let is_as = as_obj(sv).filter(|sig_obj| {
-        prop_obj(scope, global, "AbortSignal")
-            .and_then(|c| sig_obj.instance_of(scope, c))
-            .unwrap_or(false)
+        super::value_families::is_instance_of_global(
+            scope,
+            global,
+            (*sig_obj).into(),
+            "AbortSignal",
+        )
     });
     match is_as {
         Some(sig_obj) => Ok(Some(sig_obj)),
