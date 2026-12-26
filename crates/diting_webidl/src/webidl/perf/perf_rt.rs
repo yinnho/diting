@@ -25,8 +25,10 @@ pub(crate) fn owner_rt_context<'s>(
 ) -> (Option<Local<'s, v8::Object>>, String, String) {
     let win = if get_prop(scope, node_or_doc_or_win, "document")
         .is_some_and(|v| v.is_object() && !v.is_null())
-        && get_prop(scope, node_or_doc_or_win, "performance")
+        && (get_prop(scope, node_or_doc_or_win, "performance")
             .is_some_and(|v| v.is_object() && !v.is_null())
+            || crate::webidl::iframe::iframe_runner::iframe_backing_perf(scope, node_or_doc_or_win)
+                .is_some())
     {
         Local::new(scope, node_or_doc_or_win)
     } else {
@@ -44,7 +46,12 @@ pub(crate) fn owner_rt_context<'s>(
         })
         .unwrap_or_else(|| Local::new(scope, global))
     };
-    let target_perf = prop_obj(scope, win, "performance");
+    let target_perf = crate::webidl::iframe::iframe_runner::iframe_backing_perf(scope, win)
+        .or_else(|| {
+            prop_obj(scope, win, "performance").map(|p| {
+                crate::webidl::core::v8_util::priv_get_obj(scope, p, b"diting#rawPerf").unwrap_or(p)
+            })
+        });
     let loc = prop_obj(scope, win, "location");
     let mut page_href = loc
         .and_then(|l| get_prop(scope, l, "href"))
