@@ -58,6 +58,14 @@ pub fn register_thread_release_hook(hook: fn()) {
     let _ = THREAD_RELEASE_HOOK.set(hook);
 }
 
+/// Invoke the registered allocator reclamation hook (if any), e.g. mimalloc
+/// `mi_collect(true)` after GC frees detached DOM subtrees.
+pub(crate) fn invoke_thread_release_hook() {
+    if let Some(hook) = THREAD_RELEASE_HOOK.get() {
+        hook();
+    }
+}
+
 /// Clear thread-local engine caches owned by `diting_js` (e.g. per-sheet CSS
 /// parse cache) on the calling thread.
 pub fn clear_thread_caches() {

@@ -1338,6 +1338,19 @@ pub(crate) fn make_frame_history<'s>(
                         v8::Integer::new_from_unsigned(scope, stack.length().saturating_sub(1));
                     set_prop(scope, ex, "idx", next_idx.into());
                 }
+                let active_idx = prop_u32(scope, ex, "idx").unwrap_or(0);
+                super::iframe_cleanup_extra::clear_hist_stack_nav_wrappers(
+                    scope,
+                    stack,
+                    Some(active_idx),
+                );
+            } else if traversing && let Some(stack) = prop_arr(scope, ex, "stack") {
+                let active_idx = prop_u32(scope, ex, "idx").unwrap_or(0);
+                super::iframe_cleanup_extra::clear_hist_stack_nav_wrappers(
+                    scope,
+                    stack,
+                    Some(active_idx),
+                );
             }
             ex
         } else {

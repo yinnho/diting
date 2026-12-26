@@ -94,8 +94,9 @@ webidl_cb!(pub(crate) fn cb_template_content_get(scope, args, mut rv) -> Option<
             Some(c) => c,
             None => {
                 let c = crate::webidl::dom::dom_wrap_sel::mint_doc_fragment(scope, global, nid_i)?;
-                crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, c);
+                crate::dom_wrapper::wrapper_birth(scope, nid_i, c);
                 assign_template_content_owner(scope, global, this, c);
+                def_own_hidden(scope, this, "_templateContent", c.into());
                 c
             }
         };

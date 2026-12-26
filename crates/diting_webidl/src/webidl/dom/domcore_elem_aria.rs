@@ -218,7 +218,7 @@ webidl_cb!(pub(crate) fn cb_attach_shadow(scope, args, mut rv) -> Option<()> {
             d.set_shadow_flags(rn as u32, del_f, clon, ser, man);
         });
     }
-    crate::dom_wrapper::wrapper_insert_strong(scope, rn, shadow);
+    crate::dom_wrapper::wrapper_birth(scope, rn, shadow);
     let main_doc = get_prop(scope, global, "document");
     if let Some(host_doc) = get_prop(scope, this, "ownerDocument")
         .filter(|v| v.is_object() && !v.is_null())
@@ -258,7 +258,7 @@ webidl_cb!(pub(crate) fn cb_shadow_root_get(scope, args, mut rv) {
             meta.clonable,
             meta.serializable,
         ) {
-            crate::dom_wrapper::wrapper_insert_strong(scope, meta.root_nid, sr);
+            crate::dom_wrapper::wrapper_birth(scope, meta.root_nid, sr);
             def_own_hidden(scope, this, "_shadowRoot", sr.into());
             sr_opt = Some(sr);
         }

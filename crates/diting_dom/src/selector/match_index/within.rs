@@ -1516,8 +1516,15 @@ mod tests {
         assert_eq!(*s4, tree.rule_match_sets_within(&sels, &[iframe_root]));
         assert_eq!(s4.hits.get(&3).map(Vec::len), Some(2));
 
+        let mut detached_text = Vec::new();
         assert_eq!(
-            tree.set_element_text_single_borrow(text_host, "hi", &|_| false),
+            tree.set_element_text_single_borrow(
+                text_host,
+                "hi",
+                &|_| false,
+                true,
+                &mut detached_text
+            ),
             Some(false)
         );
         let s5 = tree.rule_match_sets_within_incremental(&sels, iframe_root, 1);

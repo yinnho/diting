@@ -377,7 +377,29 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
     let same_origin = holder_is_same_origin(scope, global, holder);
 
     if same_origin {
-        let cur_win = cur_win?;
+        let Some(cur_win) = cur_win else {
+            match op {
+                0 => match prop_str.as_deref() {
+                    Some("closed") => rv.set_bool(true),
+                    Some("window" | "self" | "frames" | "globalThis") => {
+                        rv_opt(&mut rv, holder.get_index(scope, 0));
+                    }
+                    Some("length") => rv.set_int32(0),
+                    Some("opener" | "frameElement") => rv.set_null(),
+                    _ => rv.set_undefined(),
+                },
+                1 => rv.set_bool(true),
+                2 => rv.set_bool(matches!(
+                    prop_str.as_deref(),
+                    Some("closed" | "window" | "self" | "frames" | "globalThis" | "length")
+                )),
+                3 => rv.set_undefined(),
+                4 | 5 => rv.set_bool(false),
+                6 => rv.set_null(),
+                _ => {}
+            }
+            return None;
+        };
         let child_g = super::iframe_context::child_global_for_win(scope, global, cur_win);
         let t = child_g.unwrap_or(cur_win);
         match op {
@@ -580,6 +602,16 @@ webidl_cb!(pub(crate) fn cb_xo_win_trap(scope, global, args, mut rv) -> Option<(
                 if ps == "window" || ps == "self" || ps == "frames" {
                     rv_opt(&mut rv, holder.get_index(scope, 0));
                     return None;
+                }
+                if cur_win.is_none() {
+                    if ps == "closed" {
+                        rv.set_bool(true);
+                        return None;
+                    }
+                    if ps == "length" {
+                        rv.set_int32(0);
+                        return None;
+                    }
                 }
                 if ps == "top" || ps == "parent" {
                     if cur_win.is_some_and(|t| t.strict_equals(global.into())) {
@@ -885,6 +917,31 @@ pub(crate) fn frame_window_face_for<'s>(
 ) -> Option<Local<'s, v8::Value>> {
     let target = prop_obj(scope, el, "_iframeWin")?;
     ensure_xo_window_proxy(scope, global, Some(el), target)
+}
+
+/// Clear `proxy`'s fallback window slot (`holder[2]`) and listeners when an
+/// `<iframe>` is detached so any stray JS reference to `contentWindow` does not
+/// keep the disposed `_IframeWindow` / `_IframeDocument` alive.
+pub(crate) fn clear_window_proxy_target(
+    scope: &mut v8::PinScope<'_, '_>,
+    proxy: Local<'_, v8::Object>,
+) {
+    clear_window_proxy_listeners(scope, proxy);
+    let Ok(p) = Local::<v8::Proxy>::try_from(proxy) else {
+        return;
+    };
+    if p.is_revoked() {
+        return;
+    }
+    let Some(target) = as_obj(p.get_target(scope)) else {
+        return;
+    };
+    if let Some(holder) =
+        crate::webidl::core::v8_util::priv_get_arr(scope, target, PRIV_WIN_PROXY_HOLDER)
+    {
+        let nl = v8::null(scope);
+        holder.set_index(scope, 2, nl.into());
+    }
 }
 
 /// Update `proxy`'s fallback window slot (`holder[2]`) to `new_win` when an

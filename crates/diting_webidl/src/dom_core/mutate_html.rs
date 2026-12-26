@@ -1,0 +1,343 @@
+//! HTML/XML fragment and detached document parsing mutations split out of
+//! `dom_core/mutate.rs` to stay well below the 1,500-line cap and return
+//! detached child subtree `NodeId`s for `DomWrapperTable` demotion.
+
+use std::collections::HashSet;
+
+use diting_dom::{DomTree, NodeData, NodeId};
+
+use crate::layout_host::{
+    DomDetachedHtmlResult, DomDetachedXmlResult, DomHtmlWrite, LayoutStyleHost,
+};
+
+use super::DomCore;
+use super::mutate::{
+    invalidate_style_elem_cssom, mark_script_subtree_started,
+    script_nodes_including_template_contents,
+};
+use super::named_reg::NamedDelta;
+use super::scan::{diff_shadow_slots, snapshot_affected_shadow_slots};
+
+fn collect_detached_subtree_nids(dom: &DomTree, roots: &[NodeId]) -> Vec<i32> {
+    if roots.is_empty() {
+        return Vec::new();
+    }
+    let view = dom.read_view();
+    let mut out = Vec::with_capacity(roots.len());
+    let mut stack: Vec<NodeId> = roots.to_vec();
+    let mut seen = HashSet::with_capacity(roots.len());
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) || seen.len() > 200_000 {
+            continue;
+        }
+        out.push(id.raw() as i32);
+        if let Some(node) = view.get(id) {
+            let mut c = node.first_child;
+            while let Some(cid) = c {
+                if cid == id {
+                    break;
+                }
+                stack.push(cid);
+                c = view.get(cid).and_then(|n| n.next_sibling);
+            }
+            if let NodeData::Element {
+                template_contents: Some(tc),
+                ..
+            } = &node.data
+            {
+                stack.push(*tc);
+            }
+        }
+        if let Some(sr) = view.shadow_root(id) {
+            stack.push(sr);
+        }
+    }
+    out
+}
+
+pub(crate) fn set_inner_html_impl(
+    core: &DomCore,
+    dom: &DomTree,
+    host: Option<&dyn LayoutStyleHost>,
+    target: NodeId,
+    html: &str,
+    allow_dsd: bool,
+    contextual_ctx: Option<Option<NodeId>>,
+) -> DomHtmlWrite {
+    let is_contextual = contextual_ctx.is_some();
+    if let Some(h) = host {
+        h.invalidate_layout(dom.is_connected(target));
+    }
+    let children = dom.children(target);
+    let mut nd = {
+        let mut reg = core.named_reg.borrow_mut();
+        reg.ensure_primed(dom);
+        let mut d = NamedDelta::default();
+        for child in &children {
+            d.merge(reg.unregister_subtree(dom, *child));
+        }
+        d
+    };
+    let slot_before = snapshot_affected_shadow_slots(dom, &[target]);
+    let had_children = !children.is_empty();
+    let detached = collect_detached_subtree_nids(dom, &children);
+    let detached_roots: Vec<i32> = children.iter().map(|c| c.raw() as i32).collect();
+    for child in children {
+        dom.detach(child);
+    }
+    if had_children || !html.is_empty() {
+        invalidate_style_elem_cssom(core, dom, host, target);
+    }
+    let is_html_elem = !is_contextual
+        && dom
+            .with_node(target, |node| match &node.data {
+                NodeData::Element { name, .. } => {
+                    name.local.as_str().eq_ignore_ascii_case("html")
+                        && &*name.ns == "http://www.w3.org/1999/xhtml"
+                }
+                _ => false,
+            })
+            .unwrap_or(false);
+    if !html.is_empty() || is_html_elem {
+        let fragment = if let Some(ctx_nid) = contextual_ctx {
+            let ctx_name = ctx_nid.and_then(|cid| {
+                dom.with_node(cid, |node| match &node.data {
+                    NodeData::Element { name, .. }
+                        if !name.local.as_str().eq_ignore_ascii_case("html") =>
+                    {
+                        Some(name.clone())
+                    }
+                    _ => None,
+                })
+                .flatten()
+            });
+            match ctx_name {
+                Some(name) => diting_dom::parse_fragment_without_dsd_with_context(html, name),
+                None => diting_dom::parse_fragment_without_dsd(html),
+            }
+        } else {
+            let target_context = dom.with_node(target, |node| match &node.data {
+                NodeData::Element { name, .. } => Some(Ok(name.clone())),
+                NodeData::DocumentFragment => Some(Err(())),
+                _ => None,
+            });
+            match (target_context.flatten(), allow_dsd) {
+                (Some(Ok(name)), true) => diting_dom::parse_fragment_with_context(html, name),
+                (Some(Ok(name)), false) => {
+                    diting_dom::parse_fragment_without_dsd_with_context(html, name)
+                }
+                (Some(Err(())), true) => diting_dom::parse_template_fragment(html),
+                (Some(Err(())), false) => diting_dom::parse_template_fragment_without_dsd(html),
+                (None, true) => diting_dom::parse_fragment(html),
+                (None, false) => diting_dom::parse_fragment_without_dsd(html),
+            }
+        };
+        let import_root = fragment.fragment_root();
+        dom.import_children_from(target, &fragment, import_root);
+        for child in dom.children(target) {
+            if !is_contextual {
+                mark_script_subtree_started(core, dom, child);
+            } else {
+                let eof_scripts: Vec<NodeId> = script_nodes_including_template_contents(dom, child)
+                    .into_iter()
+                    .filter(|&id| dom.is_eof_unclosed_script(id))
+                    .collect();
+                core.already_started_scripts
+                    .borrow_mut()
+                    .extend(eof_scripts);
+            }
+        }
+    }
+    {
+        let mut reg = core.named_reg.borrow_mut();
+        for child in dom.children(target) {
+            nd.merge(reg.register_subtree(dom, child));
+        }
+    }
+    let sc = diff_shadow_slots(dom, slot_before, &[target]);
+    core.bump_mutation_epoch();
+    DomHtmlWrite {
+        nd: nd.touched,
+        sc,
+        detached,
+        detached_roots,
+    }
+}
+
+fn unwrap_contextual_xhtml_shells(frag: &DomTree, parent: NodeId) {
+    for child in frag.children(parent) {
+        let is_xhtml_shell = frag
+            .with_node(child, |n| match &n.data {
+                NodeData::Element { name, .. } => {
+                    &*name.ns == "http://www.w3.org/1999/xhtml"
+                        && matches!(name.local.as_str(), "html" | "head" | "body")
+                }
+                _ => false,
+            })
+            .unwrap_or(false);
+        if is_xhtml_shell {
+            unwrap_contextual_xhtml_shells(frag, child);
+            for gk in frag.children(child) {
+                frag.detach(gk);
+                frag.insert_before(child, gk);
+            }
+            frag.detach(child);
+        }
+    }
+}
+
+pub(crate) fn set_xml_fragment_impl(
+    core: &DomCore,
+    dom: &DomTree,
+    host: Option<&dyn LayoutStyleHost>,
+    target: NodeId,
+    ctx: Option<NodeId>,
+    xml: &str,
+    is_contextual: bool,
+) -> Result<DomHtmlWrite, String> {
+    let in_scope_ns = ctx
+        .map(|cid| diting_dom::collect_in_scope_xml_ns(dom, cid))
+        .unwrap_or_default();
+    let fragment =
+        diting_dom::parse_xml_fragment_strict(xml, in_scope_ns).map_err(|e| e.message)?;
+    if is_contextual {
+        unwrap_contextual_xhtml_shells(&fragment, fragment.document());
+    }
+    if let Some(h) = host {
+        h.invalidate_layout(dom.is_connected(target));
+    }
+    let children = dom.children(target);
+    let mut nd = {
+        let mut reg = core.named_reg.borrow_mut();
+        reg.ensure_primed(dom);
+        let mut d = NamedDelta::default();
+        for child in &children {
+            d.merge(reg.unregister_subtree(dom, *child));
+        }
+        d
+    };
+    let slot_before = snapshot_affected_shadow_slots(dom, &[target]);
+    let had_children = !children.is_empty();
+    let detached = collect_detached_subtree_nids(dom, &children);
+    let detached_roots: Vec<i32> = children.iter().map(|c| c.raw() as i32).collect();
+    for child in children {
+        dom.detach(child);
+    }
+    if had_children
+        || fragment
+            .with_node(fragment.document(), |n| n.first_child)
+            .flatten()
+            .is_some()
+    {
+        invalidate_style_elem_cssom(core, dom, host, target);
+    }
+    dom.import_children_from(target, &fragment, fragment.document());
+    if !is_contextual {
+        for child in dom.children(target) {
+            mark_script_subtree_started(core, dom, child);
+        }
+    }
+    {
+        let mut reg = core.named_reg.borrow_mut();
+        for child in dom.children(target) {
+            nd.merge(reg.register_subtree(dom, child));
+        }
+    }
+    let sc = diff_shadow_slots(dom, slot_before, &[target]);
+    core.bump_mutation_epoch();
+    Ok(DomHtmlWrite {
+        nd: nd.touched,
+        sc,
+        detached,
+        detached_roots,
+    })
+}
+
+pub(crate) fn parse_detached_html(
+    core: &DomCore,
+    dom: &DomTree,
+    target: NodeId,
+    html: &str,
+    allow_dsd: bool,
+) -> DomDetachedHtmlResult {
+    let children = dom.children(target);
+    let detached = collect_detached_subtree_nids(dom, &children);
+    for child in children {
+        dom.detach(child);
+    }
+    let parsed = diting_dom::parse_html_with_options(html, false, allow_dsd);
+    let mut doctype_info: Option<[String; 3]> = None;
+    let mut parsed_html: Option<NodeId> = None;
+    for child in parsed.children(parsed.document()) {
+        parsed.with_node(child, |n| match &n.data {
+            NodeData::Doctype {
+                name,
+                public_id,
+                system_id,
+            } if doctype_info.is_none() => {
+                doctype_info = Some([name.clone(), public_id.clone(), system_id.clone()]);
+            }
+            NodeData::Element { name, .. }
+                if parsed_html.is_none() && name.local.as_str().eq_ignore_ascii_case("html") =>
+            {
+                parsed_html = Some(child);
+            }
+            _ => {}
+        });
+    }
+    if let Some(src_html) = parsed_html {
+        let src_attrs = parsed
+            .with_node(src_html, |n| match &n.data {
+                NodeData::Element { attrs, .. } => attrs.clone(),
+                _ => Vec::new(),
+            })
+            .unwrap_or_default();
+        dom.with_node_mut(target, |n| {
+            if let NodeData::Element { attrs, .. } = &mut n.data {
+                *attrs = src_attrs;
+            }
+        });
+        dom.import_children_from(target, &parsed, src_html);
+        mark_script_subtree_started(core, dom, target);
+    }
+    DomDetachedHtmlResult {
+        dt: doctype_info,
+        quirks: parsed.is_quirks(),
+        detached,
+    }
+}
+
+pub(crate) fn parse_detached_xml(
+    core: &DomCore,
+    dom: &DomTree,
+    xml: &str,
+) -> Result<DomDetachedXmlResult, String> {
+    let parsed = diting_dom::parse_xml_strict(xml).map_err(|e| e.message)?;
+    let mut doctype_info: Option<[String; 3]> = None;
+    let mut parsed_root: Option<NodeId> = None;
+    for child in parsed.children(parsed.document()) {
+        parsed.with_node(child, |n| match &n.data {
+            NodeData::Doctype {
+                name,
+                public_id,
+                system_id,
+            } if doctype_info.is_none() => {
+                doctype_info = Some([name.clone(), public_id.clone(), system_id.clone()]);
+            }
+            NodeData::Element { .. } if parsed_root.is_none() => {
+                parsed_root = Some(child);
+            }
+            _ => {}
+        });
+    }
+    let src_root = parsed_root
+        .ok_or_else(|| "error on line 1: document must have a root element".to_string())?;
+    let root_id = dom
+        .import_detached_subtree_from(&parsed, src_root)
+        .ok_or_else(|| "error while importing parsed XML tree".to_string())?;
+    mark_script_subtree_started(core, dom, root_id);
+    Ok(DomDetachedXmlResult {
+        root_id: root_id.raw() as i32,
+        dt: doctype_info,
+    })
+}

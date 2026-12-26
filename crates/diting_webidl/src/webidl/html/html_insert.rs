@@ -367,10 +367,13 @@ fn parse_html_nodes_in_ctx<'s>(
     if let Some(cnid) = crate::dom_wrapper::dom_node_nid_opt(scope, host_el)
         && crate::webidl::core::bootstrap::check_dom_numeric_arg_val(scope, cnid)
         && let Some(cnid_i) = cnid.int32_value(scope)
-    {
-        let _ = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+        && let Some(hw) = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
             c.set_inner_html(dom, h, cnid_i, html, !safe)
-        });
+        })
+        && !hw.detached.is_empty()
+    {
+        crate::dom_wrapper::wrapper_demote_nids(scope, &hw.detached);
+        crate::dom_wrapper::queue_detached_roots_for_gc(scope, &hw.detached_roots);
     }
     if safe {
         let c = cfg.or_else(|| default_cfg(scope, global, None));

@@ -117,6 +117,18 @@ impl CsRing {
         self.entries.clear();
         self.head = 0;
     }
+
+    fn evict_nids(&mut self, nids: &HashSet<u32>) {
+        if self.entries.is_empty() || nids.is_empty() {
+            return;
+        }
+        self.entries.retain(|(k, _, _)| !nids.contains(k));
+        if self.entries.is_empty() {
+            self.head = 0;
+        } else if self.head >= self.entries.len() {
+            self.head %= self.entries.len();
+        }
+    }
 }
 
 /// Per-realm bounded FIFO cache for `getComputedStyle` snapshots (owned by
@@ -150,6 +162,11 @@ impl ComputedStyleCache {
     pub(crate) fn mark_elem_populated(&mut self, nid: u32) {
         self.elem.mark_populated(nid);
     }
+
+    pub(crate) fn evict_nids(&mut self, nids: &HashSet<u32>) {
+        self.elem.evict_nids(nids);
+        self.pseudo.evict_nids(nids);
+    }
 }
 
 pub(crate) fn cs_elem_snapshot_definitely_empty(scope: &v8::PinScope<'_, '_>, nid: u32) -> bool {
@@ -163,6 +180,21 @@ pub(crate) fn mark_cs_elem_snapshot_populated(scope: &v8::PinScope<'_, '_>, nid:
     let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
         st.cs_cache.borrow_mut().mark_elem_populated(nid);
     });
+}
+
+/// Evict cached `getComputedStyle` snapshots for unloaded iframe `NodeId`s.
+pub(crate) fn cs_cache_evict_nids(scope: &v8::PinScope<'_, '_>, nids: &HashSet<u32>) {
+    if nids.is_empty() {
+        return;
+    }
+    if crate::realm_state::with_active_realm_ref(scope, |st| {
+        st.cs_cache.borrow_mut().evict_nids(nids);
+    })
+    .is_none()
+        && let Some(st) = crate::realm_state::realm_from_scope(scope)
+    {
+        st.cs_cache.borrow_mut().evict_nids(nids);
+    }
 }
 
 /// Inspect whether the active realm's `getComputedStyle` snapshot cache retains

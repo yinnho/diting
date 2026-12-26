@@ -192,6 +192,42 @@ pub(crate) fn diff_shadow_slots(
     signaled
 }
 
+fn append_template_content_nids(dom: &DomTree, all: &mut Vec<i32>) {
+    if !dom.read_view().has_template_hosts() {
+        return;
+    }
+    let mut stack: Vec<NodeId> = Vec::new();
+    for &raw in all.iter() {
+        if raw >= 0
+            && let Some(tc) = dom.template_contents_existing(NodeId::new(raw as u32))
+        {
+            stack.push(tc);
+        }
+    }
+    if stack.is_empty() {
+        return;
+    }
+    let mut seen: std::collections::HashSet<NodeId> = std::collections::HashSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) || seen.len() > 200_000 {
+            continue;
+        }
+        all.push(id.raw() as i32);
+        for desc in dom.descendants_iter(id) {
+            if !seen.insert(desc) || seen.len() > 200_000 {
+                continue;
+            }
+            all.push(desc.raw() as i32);
+            if let Some(sr) = dom.shadow_root(desc) {
+                stack.push(sr);
+            }
+            if let Some(tc) = dom.template_contents_existing(desc) {
+                stack.push(tc);
+            }
+        }
+    }
+}
+
 pub(crate) fn scan_families(
     dom: &DomTree,
     root: NodeId,
@@ -232,6 +268,7 @@ pub(crate) fn scan_families(
             }
         }
         while let Some(sr) = stack.pop() {
+            all.push(sr.raw() as i32);
             for nid in dom.descendants_iter(sr) {
                 all.push(nid.raw() as i32);
                 dom.with_node(nid, |node| {
@@ -247,6 +284,7 @@ pub(crate) fn scan_families(
             }
         }
     }
+    append_template_content_nids(dom, &mut all);
     let ce_candidates = shadow_including_elements(dom, root);
     let ce = insertion_ce_reactions(dom, &ce_candidates, conn, moved_conn, ce_states);
     let dce = if moved_conn {
@@ -317,6 +355,7 @@ pub(crate) fn scan_removal(
             }
         }
         while let Some(sr) = stack.pop() {
+            all.push(sr.raw() as i32);
             for nid in dom.descendants_iter(sr) {
                 all.push(nid.raw() as i32);
                 if let Some(node) = dom.get_node(nid)
@@ -336,6 +375,7 @@ pub(crate) fn scan_removal(
             }
         }
     }
+    append_template_content_nids(dom, &mut all);
     let ce_candidates = shadow_including_elements(dom, root);
     DomScanPayload {
         ce: removal_ce_reactions(dom, &ce_candidates, ce_states),

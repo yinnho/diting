@@ -27,6 +27,10 @@ use v8::{Local, PropertyAttribute};
 pub(crate) const PRIV_HOST_PROTO: &[u8] = b"diting#hostProto";
 /// Private `v8::Map` on each `_IframeWindow` mapping `host_proto -> child_proto`.
 const PRIV_CHILD_PROTO_MAP: &[u8] = b"diting#childProtoMap";
+/// Private `v8::Array` on each `_IframeWindow` tracking every lazy `"constructor"`
+/// callback `pack` array installed on child prototypes so `clear_child_proto_map`
+/// can null `pack[0]`/`pack[2]`/`pack[3]` on disposal.
+const PRIV_CHILD_PROTO_PACKS: &[u8] = b"diting#childProtoPacks";
 /// Private `v8::Set` on `top_global` containing canonical host WebIDL prototypes
 /// (used to distinguish built-in host prototypes from author subclass prototypes).
 const PRIV_HOST_PROTO_SET: &[u8] = b"diting#g:hostProtoSet";
@@ -349,6 +353,16 @@ fn win_child_proto_inner<'s>(
                         v8::SideEffectType::HasNoSideEffect,
                         v8::SideEffectType::HasSideEffect,
                     );
+                    let packs = match priv_get_arr(scope, win, PRIV_CHILD_PROTO_PACKS) {
+                        Some(a) => a,
+                        None => {
+                            let a = v8::Array::new(scope, 0);
+                            priv_set(scope, win, PRIV_CHILD_PROTO_PACKS, a.into());
+                            a
+                        }
+                    };
+                    let idx = packs.length();
+                    let _ = packs.set_index(scope, idx, pack.into());
                     continue;
                 }
             }
@@ -498,10 +512,58 @@ pub(crate) fn reproto_iframe_doc_initial_nodes(
 
 /// Clear the per-window child prototype mirror table when an `_IframeWindow`
 /// is navigated away, detached, or closed so disposed mirrors do not keep
-/// object graphs pinned.
+/// object graphs or `child_ctx` pinned even if a DOM wrapper survives in JS.
 pub(crate) fn clear_child_proto_map(scope: &mut v8::PinScope<'_, '_>, win: Local<'_, v8::Object>) {
+    let nl: Local<v8::Value> = v8::null(scope).into();
+    let ck = v8_str(scope, "constructor");
+    if let Some(map) = priv_get(scope, win, PRIV_CHILD_PROTO_MAP).and_then(as_map)
+        && map.size() > 0
+    {
+        let kv = map.as_array(scope);
+        let mut i = 0u32;
+        while i + 1 < kv.length() {
+            let host_v = kv.get_index(scope, i);
+            let cp_opt = idx_obj(scope, kv, i + 1);
+            i += 2;
+            let Some(cp) = cp_opt else {
+                continue;
+            };
+            let target_proto: Local<v8::Value> = host_v
+                .and_then(as_obj)
+                .map(Local::<v8::Value>::from)
+                .unwrap_or(nl);
+            {
+                v8::tc_scope!(let tc, scope);
+                let _ = cp.set_prototype(tc, target_proto);
+                if tc.has_caught() {
+                    crate::webidl::core::v8_util::tc_reset_safe!(tc);
+                }
+            }
+            {
+                v8::tc_scope!(let tc, scope);
+                if cp.has_own_property(tc, ck.into()) == Some(true) {
+                    let _ = cp.delete(tc, ck.into());
+                }
+                if tc.has_caught() {
+                    crate::webidl::core::v8_util::tc_reset_safe!(tc);
+                }
+            }
+        }
+        map.clear();
+    }
+    if let Some(packs) = priv_get_arr(scope, win, PRIV_CHILD_PROTO_PACKS) {
+        for i in 0..packs.length() {
+            if let Some(pack) = idx_arr(scope, packs, i) {
+                let _ = pack.set_index(scope, 0, nl);
+                let _ = pack.set_index(scope, 2, nl);
+                let _ = pack.set_index(scope, 3, nl);
+            }
+        }
+    }
     let pk = priv_key(scope, "diting#childProtoMap");
     let _ = win.delete_private(scope, pk);
+    let ppk = priv_key(scope, "diting#childProtoPacks");
+    let _ = win.delete_private(scope, ppk);
 }
 
 /// Demote an unloaded `_IframeDocument`'s orphan DOM subtree root so its
@@ -516,7 +578,11 @@ pub(crate) fn cleanup_unloaded_iframe_doc(
     let top_global =
         super::iframe_context::top_global_for_child_global(scope, cur_g).unwrap_or(cur_g);
     let nl: Local<v8::Value> = v8::null(scope).into();
-    for slot in [b"diting#g:focused" as &[u8], b"diting#g:clickTarget"] {
+    for slot in [
+        b"diting#g:focused" as &[u8],
+        b"diting#g:tiFocused",
+        b"diting#g:clickTarget",
+    ] {
         if let Some(el) = priv_get_obj(scope, top_global, slot)
             && prop_obj(scope, el, "_ownerDoc")
                 .or_else(|| prop_obj(scope, el, "ownerDocument"))
@@ -538,6 +604,12 @@ pub(crate) fn cleanup_unloaded_iframe_doc(
         Some(old_doc),
         old_root_opt,
     );
+    if let Some(inert_doc) = prop_obj(scope, old_doc, "_inertTemplateDoc")
+        && let Some(inid) = crate::dom_wrapper::dom_node_nid(scope, inert_doc)
+        && inid >= 0
+    {
+        crate::dom_wrapper::wrapper_demote_nids(scope, &[inid]);
+    }
     let Some(old_root) = old_root_opt else {
         return;
     };

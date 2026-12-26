@@ -725,6 +725,10 @@ impl LayoutStyleHost for JsLayoutStyleHost {
         #[cfg(not(feature = "screenshot"))]
         let _ = nids;
     }
+
+    fn release_allocator_memory(&self) {
+        crate::invoke_thread_release_hook();
+    }
 }
 
 #[cfg(test)]

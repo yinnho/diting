@@ -5,8 +5,7 @@
 use diting_dom::{DomTree, NodeData, NodeId};
 
 use crate::layout_host::{
-    DomAttrWrite, DomBulkInsertResult, DomCeAttrRecord, DomDetachedHtmlResult, DomHtmlWrite,
-    DomScanPayload, LayoutStyleHost,
+    DomAttrWrite, DomBulkInsertResult, DomCeAttrRecord, DomScanPayload, LayoutStyleHost,
 };
 
 use super::mo::{mo_emit, mo_emit_with_ns};
@@ -27,7 +26,7 @@ pub fn node_is_script(dom: &DomTree, node_id: NodeId) -> bool {
     .unwrap_or(false)
 }
 
-fn script_nodes_including_template_contents(dom: &DomTree, root: NodeId) -> Vec<NodeId> {
+pub(super) fn script_nodes_including_template_contents(dom: &DomTree, root: NodeId) -> Vec<NodeId> {
     let mut scripts = Vec::new();
     let mut stack = vec![root];
     while let Some(node_id) = stack.pop() {
@@ -100,7 +99,7 @@ pub fn propagate_script_start_state(
     core.already_started_scripts.borrow_mut().extend(additions);
 }
 
-fn invalidate_style_elem_cssom(
+pub(super) fn invalidate_style_elem_cssom(
     core: &DomCore,
     dom: &DomTree,
     host: Option<&dyn LayoutStyleHost>,
@@ -506,6 +505,7 @@ pub(crate) fn set_text_content(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn set_element_text_fast_checked(
     core: &DomCore,
     dom: &DomTree,
@@ -513,13 +513,17 @@ pub(crate) fn set_element_text_fast_checked(
     nid: i32,
     text: &str,
     is_live: &dyn Fn(i32) -> bool,
+    can_detach_live: bool,
+    detached_out: &mut Vec<i32>,
 ) -> bool {
     if nid < 0 || core.has_mo.get() {
         return false;
     }
     let id = NodeId::new(nid as u32);
     let had_children = dom.with_node(id, |n| n.first_child).flatten().is_some();
-    let Some(connected) = dom.set_element_text_single_borrow(id, text, is_live) else {
+    let Some(connected) =
+        dom.set_element_text_single_borrow(id, text, is_live, can_detach_live, detached_out)
+    else {
         return false;
     };
     if had_children || !text.is_empty() {
@@ -532,276 +536,6 @@ pub(crate) fn set_element_text_fast_checked(
     }
     core.bump_mutation_epoch();
     true
-}
-
-pub(crate) fn set_inner_html_impl(
-    core: &DomCore,
-    dom: &DomTree,
-    host: Option<&dyn LayoutStyleHost>,
-    target: NodeId,
-    html: &str,
-    allow_dsd: bool,
-    contextual_ctx: Option<Option<NodeId>>,
-) -> DomHtmlWrite {
-    let is_contextual = contextual_ctx.is_some();
-    if let Some(h) = host {
-        h.invalidate_layout(dom.is_connected(target));
-    }
-    let children = dom.children(target);
-    let mut nd = {
-        let mut reg = core.named_reg.borrow_mut();
-        reg.ensure_primed(dom);
-        let mut d = NamedDelta::default();
-        for child in &children {
-            d.merge(reg.unregister_subtree(dom, *child));
-        }
-        d
-    };
-    let slot_before = snapshot_affected_shadow_slots(dom, &[target]);
-    let had_children = !children.is_empty();
-    for child in children {
-        dom.detach(child);
-    }
-    if had_children || !html.is_empty() {
-        invalidate_style_elem_cssom(core, dom, host, target);
-    }
-    let is_html_elem = !is_contextual
-        && dom
-            .with_node(target, |node| match &node.data {
-                NodeData::Element { name, .. } => {
-                    name.local.as_str().eq_ignore_ascii_case("html")
-                        && &*name.ns == "http://www.w3.org/1999/xhtml"
-                }
-                _ => false,
-            })
-            .unwrap_or(false);
-    if !html.is_empty() || is_html_elem {
-        let fragment = if let Some(ctx_nid) = contextual_ctx {
-            let ctx_name = ctx_nid.and_then(|cid| {
-                dom.with_node(cid, |node| match &node.data {
-                    NodeData::Element { name, .. }
-                        if !name.local.as_str().eq_ignore_ascii_case("html") =>
-                    {
-                        Some(name.clone())
-                    }
-                    _ => None,
-                })
-                .flatten()
-            });
-            match ctx_name {
-                Some(name) => diting_dom::parse_fragment_without_dsd_with_context(html, name),
-                None => diting_dom::parse_fragment_without_dsd(html),
-            }
-        } else {
-            let target_context = dom.with_node(target, |node| match &node.data {
-                NodeData::Element { name, .. } => Some(Ok(name.clone())),
-                NodeData::DocumentFragment => Some(Err(())),
-                _ => None,
-            });
-            match (target_context.flatten(), allow_dsd) {
-                (Some(Ok(name)), true) => diting_dom::parse_fragment_with_context(html, name),
-                (Some(Ok(name)), false) => {
-                    diting_dom::parse_fragment_without_dsd_with_context(html, name)
-                }
-                (Some(Err(())), true) => diting_dom::parse_template_fragment(html),
-                (Some(Err(())), false) => diting_dom::parse_template_fragment_without_dsd(html),
-                (None, true) => diting_dom::parse_fragment(html),
-                (None, false) => diting_dom::parse_fragment_without_dsd(html),
-            }
-        };
-        let import_root = fragment.fragment_root();
-        dom.import_children_from(target, &fragment, import_root);
-        for child in dom.children(target) {
-            if !is_contextual {
-                mark_script_subtree_started(core, dom, child);
-            } else {
-                let eof_scripts: Vec<NodeId> = script_nodes_including_template_contents(dom, child)
-                    .into_iter()
-                    .filter(|&id| dom.is_eof_unclosed_script(id))
-                    .collect();
-                core.already_started_scripts
-                    .borrow_mut()
-                    .extend(eof_scripts);
-            }
-        }
-    }
-    {
-        let mut reg = core.named_reg.borrow_mut();
-        for child in dom.children(target) {
-            nd.merge(reg.register_subtree(dom, child));
-        }
-    }
-    let sc = diff_shadow_slots(dom, slot_before, &[target]);
-    core.bump_mutation_epoch();
-    DomHtmlWrite { nd: nd.touched, sc }
-}
-
-fn unwrap_contextual_xhtml_shells(frag: &DomTree, parent: NodeId) {
-    for child in frag.children(parent) {
-        let is_xhtml_shell = frag
-            .with_node(child, |n| match &n.data {
-                NodeData::Element { name, .. } => {
-                    &*name.ns == "http://www.w3.org/1999/xhtml"
-                        && matches!(name.local.as_str(), "html" | "head" | "body")
-                }
-                _ => false,
-            })
-            .unwrap_or(false);
-        if is_xhtml_shell {
-            unwrap_contextual_xhtml_shells(frag, child);
-            for gk in frag.children(child) {
-                frag.detach(gk);
-                frag.insert_before(child, gk);
-            }
-            frag.detach(child);
-        }
-    }
-}
-
-pub(crate) fn set_xml_fragment_impl(
-    core: &DomCore,
-    dom: &DomTree,
-    host: Option<&dyn LayoutStyleHost>,
-    target: NodeId,
-    ctx: Option<NodeId>,
-    xml: &str,
-    is_contextual: bool,
-) -> Result<DomHtmlWrite, String> {
-    let in_scope_ns = ctx
-        .map(|cid| diting_dom::collect_in_scope_xml_ns(dom, cid))
-        .unwrap_or_default();
-    let fragment =
-        diting_dom::parse_xml_fragment_strict(xml, in_scope_ns).map_err(|e| e.message)?;
-    if is_contextual {
-        unwrap_contextual_xhtml_shells(&fragment, fragment.document());
-    }
-    if let Some(h) = host {
-        h.invalidate_layout(dom.is_connected(target));
-    }
-    let children = dom.children(target);
-    let mut nd = {
-        let mut reg = core.named_reg.borrow_mut();
-        reg.ensure_primed(dom);
-        let mut d = NamedDelta::default();
-        for child in &children {
-            d.merge(reg.unregister_subtree(dom, *child));
-        }
-        d
-    };
-    let slot_before = snapshot_affected_shadow_slots(dom, &[target]);
-    let had_children = !children.is_empty();
-    for child in children {
-        dom.detach(child);
-    }
-    if had_children
-        || fragment
-            .with_node(fragment.document(), |n| n.first_child)
-            .flatten()
-            .is_some()
-    {
-        invalidate_style_elem_cssom(core, dom, host, target);
-    }
-    dom.import_children_from(target, &fragment, fragment.document());
-    if !is_contextual {
-        for child in dom.children(target) {
-            mark_script_subtree_started(core, dom, child);
-        }
-    }
-    {
-        let mut reg = core.named_reg.borrow_mut();
-        for child in dom.children(target) {
-            nd.merge(reg.register_subtree(dom, child));
-        }
-    }
-    let sc = diff_shadow_slots(dom, slot_before, &[target]);
-    core.bump_mutation_epoch();
-    Ok(DomHtmlWrite { nd: nd.touched, sc })
-}
-
-pub(crate) fn parse_detached_html(
-    core: &DomCore,
-    dom: &DomTree,
-    target: NodeId,
-    html: &str,
-    allow_dsd: bool,
-) -> DomDetachedHtmlResult {
-    for child in dom.children(target) {
-        dom.detach(child);
-    }
-    let parsed = diting_dom::parse_html_with_options(html, false, allow_dsd);
-    let mut doctype_info: Option<[String; 3]> = None;
-    let mut parsed_html: Option<NodeId> = None;
-    for child in parsed.children(parsed.document()) {
-        parsed.with_node(child, |n| match &n.data {
-            NodeData::Doctype {
-                name,
-                public_id,
-                system_id,
-            } if doctype_info.is_none() => {
-                doctype_info = Some([name.clone(), public_id.clone(), system_id.clone()]);
-            }
-            NodeData::Element { name, .. }
-                if parsed_html.is_none() && name.local.as_str().eq_ignore_ascii_case("html") =>
-            {
-                parsed_html = Some(child);
-            }
-            _ => {}
-        });
-    }
-    if let Some(src_html) = parsed_html {
-        let src_attrs = parsed
-            .with_node(src_html, |n| match &n.data {
-                NodeData::Element { attrs, .. } => attrs.clone(),
-                _ => Vec::new(),
-            })
-            .unwrap_or_default();
-        dom.with_node_mut(target, |n| {
-            if let NodeData::Element { attrs, .. } = &mut n.data {
-                *attrs = src_attrs;
-            }
-        });
-        dom.import_children_from(target, &parsed, src_html);
-        mark_script_subtree_started(core, dom, target);
-    }
-    DomDetachedHtmlResult {
-        dt: doctype_info,
-        quirks: parsed.is_quirks(),
-    }
-}
-
-pub(crate) fn parse_detached_xml(
-    core: &DomCore,
-    dom: &DomTree,
-    xml: &str,
-) -> Result<crate::layout_host::DomDetachedXmlResult, String> {
-    let parsed = diting_dom::parse_xml_strict(xml).map_err(|e| e.message)?;
-    let mut doctype_info: Option<[String; 3]> = None;
-    let mut parsed_root: Option<NodeId> = None;
-    for child in parsed.children(parsed.document()) {
-        parsed.with_node(child, |n| match &n.data {
-            NodeData::Doctype {
-                name,
-                public_id,
-                system_id,
-            } if doctype_info.is_none() => {
-                doctype_info = Some([name.clone(), public_id.clone(), system_id.clone()]);
-            }
-            NodeData::Element { .. } if parsed_root.is_none() => {
-                parsed_root = Some(child);
-            }
-            _ => {}
-        });
-    }
-    let src_root = parsed_root
-        .ok_or_else(|| "error on line 1: document must have a root element".to_string())?;
-    let root_id = dom
-        .import_detached_subtree_from(&parsed, src_root)
-        .ok_or_else(|| "error while importing parsed XML tree".to_string())?;
-    mark_script_subtree_started(core, dom, root_id);
-    Ok(crate::layout_host::DomDetachedXmlResult {
-        root_id: root_id.raw() as i32,
-        dt: doctype_info,
-    })
 }
 
 pub(crate) fn ce_mark(

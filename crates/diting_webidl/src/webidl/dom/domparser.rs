@@ -1095,6 +1095,9 @@ webidl_cb!(fn cb_dp_parse(scope, args, mut rv) {
         })
         .flatten()
         {
+            if !meta.detached.is_empty() {
+                crate::dom_wrapper::wrapper_demote_and_queue_gc(scope, &meta.detached);
+            }
             is_quirks = meta.quirks;
             if let Some([dt0, dt1, dt2]) = meta.dt
                 && let Some(impl_obj) = prop_obj(scope, global, "document")

@@ -754,9 +754,22 @@ webidl_cb!(fn cb_el_insert_adj_html(scope, args) -> Option<()> {
         let res = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
             c.set_xml_fragment(dom, h, holder, Some(ctx_nid_i), &html_s)
         })?;
-        if let Err(msg) = res {
-            super::domcore_node::throw_dom_in_node_realm(scope, args.this(), &msg, "SyntaxError");
-            return None;
+        match res {
+            Ok(hw) => {
+                if !hw.detached.is_empty() {
+                    crate::dom_wrapper::wrapper_demote_nids(scope, &hw.detached);
+                    crate::dom_wrapper::queue_detached_roots_for_gc(scope, &hw.detached_roots);
+                }
+            }
+            Err(msg) => {
+                super::domcore_node::throw_dom_in_node_realm(
+                    scope,
+                    args.this(),
+                    &msg,
+                    "SyntaxError",
+                );
+                return None;
+            }
         }
         holder
     } else {
@@ -781,9 +794,13 @@ webidl_cb!(fn cb_el_insert_adj_html(scope, args) -> Option<()> {
             }
         })
         .filter(|&id| id >= 0)?;
-        crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+        let hw = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
             c.set_inner_html(dom, h, holder, &html_s, false)
         })?;
+        if !hw.detached.is_empty() {
+            crate::dom_wrapper::wrapper_demote_nids(scope, &hw.detached);
+            crate::dom_wrapper::queue_detached_roots_for_gc(scope, &hw.detached_roots);
+        }
         holder
     };
     let child_i32s = crate::dom_direct::with_dom_tree(scope, |h| {

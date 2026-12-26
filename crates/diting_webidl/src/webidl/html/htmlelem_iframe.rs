@@ -61,29 +61,13 @@ pub(crate) fn build_iframe_doc_win_ct(
     let url_low = url.trim_start().to_ascii_lowercase();
     let preserve_init_handlers =
         old_is_init_blank && (url_low.starts_with("blob:") || url_low.starts_with("data:"));
-    let mut saved_handlers: Vec<(&'static str, Local<v8::Value>)> = Vec::new();
-    if let Some(old_doc) = prop_obj(scope, el, "_iframeDoc") {
-        crate::webidl::dom::webmcp_api::on_iframe_doc_unload(scope, global, old_doc, false);
-        crate::webidl::iframe::iframe_proto::cleanup_unloaded_iframe_doc(scope, old_doc);
-    }
-    if let Some(old_win) = prop_obj(scope, el, "_iframeWin") {
-        if preserve_init_handlers {
-            for k in ["onload", "onscroll"] {
-                if let Some(v) = get_prop(scope, old_win, k).filter(|v| v.is_function()) {
-                    saved_handlers.push((k, v));
-                }
-            }
-        }
-        crate::webidl::perf::dom_ua::revoke_blobs_for_window(scope, global, old_win);
-        crate::webidl::perf::navigator_subs::release_locks_for_window(scope, global, old_win);
-        crate::webidl::streams::websocket::close_iframe_owned_websockets(scope, old_win);
-        crate::webidl::iframe::iframe_context::dispose_for_win_safe(scope, old_win);
-        let nl = v8::null(scope);
-        def_own_hidden(scope, el, "_iframeWin", nl.into());
-    }
-    if !preserve_init_handlers && let Some(proxy) = prop_obj(scope, el, "_iframeWinProxy") {
-        crate::webidl::iframe::iframe_proxy::clear_window_proxy_listeners(scope, proxy);
-    }
+    let (old_win_g, saved_handlers) =
+        crate::webidl::iframe::iframe_cleanup_extra::pre_replace_iframe_win(
+            scope,
+            global,
+            el,
+            preserve_init_handlers,
+        );
     let idoc = if ct_essence.is_empty() {
         doc_ctor.new_instance(scope, &[hv.into(), uv.into(), el.into()])
     } else {
@@ -91,9 +75,17 @@ pub(crate) fn build_iframe_doc_win_ct(
         doc_ctor.new_instance(scope, &[hv.into(), uv.into(), el.into(), ctv.into()])
     };
     let Some(idoc) = idoc else {
+        let nl = v8::null(scope);
+        def_own_hidden(scope, el, "_iframeDoc", nl.into());
+        def_own_hidden(scope, el, "_iframeWin", nl.into());
+        crate::webidl::iframe::iframe_cleanup_extra::post_replace_dispose_old_win(scope, old_win_g);
         return;
     };
     let Some(iwin) = win_ctor.new_instance(scope, &[idoc.into(), uv.into(), el.into()]) else {
+        let nl = v8::null(scope);
+        def_own_hidden(scope, el, "_iframeDoc", nl.into());
+        def_own_hidden(scope, el, "_iframeWin", nl.into());
+        crate::webidl::iframe::iframe_cleanup_extra::post_replace_dispose_old_win(scope, old_win_g);
         return;
     };
     def_own_hidden(scope, el, "_iframeDoc", idoc.into());
@@ -102,7 +94,9 @@ pub(crate) fn build_iframe_doc_win_ct(
     if let Some(proxy) = prop_obj(scope, el, "_iframeWinProxy") {
         crate::webidl::iframe::iframe_proxy::update_window_proxy_target(scope, proxy, iwin);
     }
-    for (k, v) in saved_handlers {
+    crate::webidl::iframe::iframe_cleanup_extra::post_replace_dispose_old_win(scope, old_win_g);
+    for (k, vg) in saved_handlers {
+        let v = Local::new(scope, &vg);
         set_prop(scope, iwin, k, v);
     }
     if prop_bool(scope, el, "_isAuxPopup") {

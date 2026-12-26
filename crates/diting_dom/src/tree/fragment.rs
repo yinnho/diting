@@ -90,4 +90,48 @@ impl DomTree {
         self.set_template_contents(node_id, contents)
             .then_some(contents)
     }
+
+    /// Return the existing `template_contents` DocumentFragment of `node_id`
+    /// without allocating one on demand.
+    #[inline]
+    pub fn template_contents_existing(&self, node_id: NodeId) -> Option<NodeId> {
+        let inner = self.inner.borrow();
+        let node = inner.nodes.get(node_id.index())?.as_ref()?;
+        match &node.data {
+            NodeData::Element {
+                template_contents, ..
+            } => *template_contents,
+            _ => None,
+        }
+    }
+
+    /// Return the `<template>` host element owning `contents_id`, if any.
+    #[inline]
+    pub fn template_host(&self, contents_id: NodeId) -> Option<NodeId> {
+        let inner = self.inner.borrow();
+        inner.template_hosts_by_contents.get(&contents_id).copied()
+    }
+
+    /// Detach `template_contents` ownership from `host_id` (used when
+    /// Declarative Shadow DOM transfers ownership of `contents` to a shadow
+    /// host before removing the `<template>` element).
+    pub(crate) fn take_template_contents_ownership(&self, host_id: NodeId) -> Option<NodeId> {
+        let mut inner = self.inner.borrow_mut();
+        let taken = inner
+            .nodes
+            .get_mut(host_id.index())
+            .and_then(|n| n.as_mut())
+            .and_then(|node| match &mut node.data {
+                NodeData::Element {
+                    template_contents, ..
+                } => template_contents.take(),
+                _ => None,
+            });
+        if let Some(cid) = taken
+            && inner.template_hosts_by_contents.get(&cid) == Some(&host_id)
+        {
+            inner.template_hosts_by_contents.remove(&cid);
+        }
+        taken
+    }
 }

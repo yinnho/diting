@@ -452,6 +452,15 @@ impl DomTree {
             if let Some(root) = inner.shadow_roots_by_host.get(&current) {
                 stack.push(*root);
             }
+            if let super::NodeData::Element {
+                template_contents: Some(tc),
+                ..
+            } = &node.data
+                && !inner.shadow_roots.contains_key(tc)
+                && inner.template_hosts_by_contents.get(tc) == Some(&current)
+            {
+                stack.push(*tc);
+            }
 
             let mut children = Vec::new();
             let mut child = node.first_child;
@@ -890,6 +899,8 @@ impl DomTree {
         parent_id: NodeId,
         text: &str,
         is_live: &dyn Fn(i32) -> bool,
+        can_detach_live: bool,
+        detached_out: &mut Vec<i32>,
     ) -> Option<bool> {
         let mut inner = self.inner.borrow_mut();
         if !inner.shadow_roots.is_empty()
@@ -995,12 +1006,16 @@ impl DomTree {
                 inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
                 return Some(connected);
             }
+            if !can_detach_live && is_live(first_cid.raw() as i32) {
+                return None;
+            }
             // Live Text wrapper or clearing to empty: detach old Text node.
             if let Some(Some(n)) = inner.nodes.get_mut(first_cid.index()) {
                 n.parent = None;
                 n.prev_sibling = None;
                 n.next_sibling = None;
             }
+            detached_out.push(first_cid.raw() as i32);
             let new_tn = if !text.is_empty() {
                 Some(alloc_text(&mut inner, parent_id, text))
             } else {
@@ -1044,12 +1059,16 @@ impl DomTree {
             old_children.push(cid);
             cur = cn.next_sibling;
         }
+        if !can_detach_live && old_children.iter().any(|&cid| is_live(cid.raw() as i32)) {
+            return None;
+        }
         for &cid in &old_children {
             if let Some(Some(cn)) = inner.nodes.get_mut(cid.index()) {
                 cn.parent = None;
                 cn.prev_sibling = None;
                 cn.next_sibling = None;
             }
+            detached_out.push(cid.raw() as i32);
         }
         let new_tn = if !text.is_empty() {
             Some(alloc_text(&mut inner, parent_id, text))

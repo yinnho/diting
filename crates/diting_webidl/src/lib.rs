@@ -110,7 +110,14 @@ pub fn cached_patch_slots_len(scope: &v8::PinScope<'_, '_>) -> usize {
 /// `DomTree::free_subtree` on unreferenced detached subtrees.
 #[inline]
 pub fn drain_pending_gc(scope: &v8::PinScope<'_, '_>) {
-    dom_wrapper::drain_pending_gc(scope);
+    let _ = dom_wrapper::drain_pending_gc(scope);
+}
+
+/// Return the number of `Strong` DOM wrapper roots currently stored in the
+/// active realm's `DomWrapperTable` (used by lifecycle regression tests).
+#[inline]
+pub fn strong_wrapper_count(scope: &v8::PinScope<'_, '_>) -> usize {
+    dom_wrapper::strong_wrapper_count(scope)
 }
 
 /// Drain pending async ResourceTiming records (ES module dependencies,

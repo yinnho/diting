@@ -3142,3 +3142,326 @@ async fn iframes_unload_terminates_dedicated_workers() {
         "navigating iframe and terminating top worker must drain all workers to 0"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn iframe_detach_paths_demote_strong_wrappers_and_reclaim_shadow_template_innerhtml_textcontent()
+ {
+    let mut rt = setup_runtime(r#"<html><body><div id="slot"></div></body></html>"#);
+    rt.set_url("https://iframe-gc-22b.test/");
+
+    // Warm up slot wrapper once so baseline reflects steady-state top-realm wrappers.
+    let _ = rt
+        .call_function_on_remote(
+            r#"async () => { return !!document.getElementById('slot'); }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        rt.runtime.with_scope(|scope| {
+            scope.low_memory_notification();
+            diting_webidl::drain_pending_gc(scope);
+        });
+    }
+    let baseline_nodes = rt.with_dom(|d| d.len()).unwrap();
+    let baseline_strong = rt
+        .runtime
+        .with_scope(|s| diting_webidl::strong_wrapper_count(s));
+
+    let script = r##"async () => {
+        const slot = document.getElementById('slot');
+        let lastBoxNid = -1;
+        for (let iter = 0; iter < 10; iter++) {
+            const f = document.createElement('iframe');
+            slot.appendChild(f);
+            for (let nav = 0; nav < 2; nav++) {
+                await new Promise((resolve) => {
+                    f.onload = resolve;
+                    f.srcdoc = '<!doctype html><body>'
+                        + '<div id="sh"></div>'
+                        + '<div id="sh-detached"></div>'
+                        + '<template id="tpl"><p class="in-tpl"><span>tpl-item</span></p></template>'
+                        + '<div id="ih"><b>one</b><i>two</i></div>'
+                        + '<div id="tx">hello world</div>'
+                        + '<select id="sel"><option>a</option><option>b</option><option>c</option></select>'
+                        + '<input id="inp" value="abc">'
+                        + '<dialog id="dlg">hi</dialog>'
+                        + '<script>'
+                        + '  const sh = document.getElementById("sh");'
+                        + '  const sr = sh.attachShadow({ mode: "open" });'
+                        + '  sr.innerHTML = "<section><span>in-shadow</span></section>";'
+                        + '  const _sChild = sr.firstChild;'
+                        + '  const shDet = document.getElementById("sh-detached");'
+                        + '  const srDet = shDet.attachShadow({ mode: "open" });'
+                        + '  srDet.innerHTML = "<em>gone</em>";'
+                        + '  const _sDetChild = srDet.firstChild;'
+                        + '  shDet.remove();'
+                        + '  const tpl = document.getElementById("tpl");'
+                        + '  const _tc = tpl.content;'
+                        + '  const _tcFirst = _tc.firstChild;'
+                        + '  const _tcSpan = _tcFirst.firstChild;'
+                        + '  const ih = document.getElementById("ih");'
+                        + '  const _ihOld1 = ih.firstChild;'
+                        + '  const _ihOld2 = ih.lastChild;'
+                        + '  ih.innerHTML = "<u>replaced</u>";'
+                        + '  const _ihRep = ih.firstChild;'
+                        + '  ih.innerHTML = "";'
+                        + '  const tx = document.getElementById("tx");'
+                        + '  const _tn = tx.firstChild;'
+                        + '  tx.textContent = "next";'
+                        + '  const _tn2 = tx.firstChild;'
+                        + '  tx.textContent = "";'
+                        + '  const sel = document.getElementById("sel");'
+                        + '  const _opt0 = sel.options[0];'
+                        + '  const _opt1 = sel.options[1];'
+                        + '  sel.options.length = 0;'
+                        + '  document.getElementById("inp").focus();'
+                        + '  document.getElementById("dlg").showModal();'
+                        + '  void getComputedStyle(ih).display;'
+                        + '  if (window.navigation && window.navigation.entries) {'
+                        + '    void window.navigation.entries();'
+                        + '    void window.navigation.currentEntry;'
+                        + '  }'
+                        + '</script></body>';
+                });
+                const ihEl = f.contentDocument.getElementById('ih');
+                lastBoxNid = globalThis._nodeId(ihEl);
+                void f.contentWindow.getComputedStyle(ihEl).display;
+            }
+            const savedW = f.contentWindow;
+            f.remove();
+            if (f.contentWindow !== null || f.contentDocument !== null || savedW.closed !== true) {
+                return { err: 'detached iframe contentWindow/closed contract failed' };
+            }
+        }
+        return { lastBoxNid };
+    }"##;
+    let res = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap();
+    let v = res.value.unwrap();
+    assert!(v.get("err").is_none(), "unexpected JS error: {v}");
+    let last_box_nid = v["lastBoxNid"].as_i64().unwrap_or(-1);
+    assert!(last_box_nid >= 0, "expected valid lastBoxNid: {v}");
+
+    for _ in 0..3 {
+        rt.runtime.with_scope(|scope| {
+            scope.low_memory_notification();
+            diting_webidl::drain_pending_gc(scope);
+        });
+    }
+
+    let final_nodes = rt.with_dom(|d| d.len()).unwrap();
+    let final_shadow_roots = rt.with_dom(|d| d.shadow_root_count()).unwrap();
+    let final_strong = rt
+        .runtime
+        .with_scope(|s| diting_webidl::strong_wrapper_count(s));
+    let cs_retained = rt.cs_cache_has_elem_nid(last_box_nid as u32);
+    let ti_focused_is_null = rt.runtime.with_scope(|scope| {
+        let g = scope.get_current_context().global(scope);
+        diting_webidl::global_priv_get(scope, g, b"diting#g:tiFocused")
+            .is_none_or(|val| val.is_null_or_undefined())
+    });
+
+    assert_eq!(
+        final_shadow_roots, 0,
+        "DomTreeInner::shadow_roots must return to 0 after iframe unload + GC"
+    );
+    assert!(
+        final_nodes <= baseline_nodes + 8,
+        "DomTree live nodes leaked across 10 cycles: baseline={baseline_nodes}, final={final_nodes}"
+    );
+    assert!(
+        final_strong <= baseline_strong + 8,
+        "DomWrapperTable strong wrappers grew across 10 cycles: baseline={baseline_strong}, final={final_strong}"
+    );
+    assert!(
+        !cs_retained,
+        "WebidlRealmState::cs_cache must evict unloaded iframe element {last_box_nid}"
+    );
+    assert!(
+        ti_focused_is_null,
+        "diting#g:tiFocused must be cleared when its owning iframe unloads"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn iframe_child_proto_reparented_on_dispose_severs_child_ctx_retention() {
+    let mut rt = setup_runtime(r#"<html><body><div id="slot"></div></body></html>"#);
+    rt.set_url("https://iframe-proto-22b.test/");
+
+    let _ = rt
+        .call_function_on_remote(
+            r#"async () => { return !!document.getElementById('slot'); }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        rt.runtime.with_scope(|scope| {
+            scope.low_memory_notification();
+            diting_webidl::drain_pending_gc(scope);
+        });
+    }
+    let baseline_nodes = rt.with_dom(|d| d.len()).unwrap();
+    let baseline_strong = rt
+        .runtime
+        .with_scope(|s| diting_webidl::strong_wrapper_count(s));
+
+    let script = r##"async () => {
+        const slot = document.getElementById('slot');
+        const f = document.createElement('iframe');
+        slot.appendChild(f);
+        await new Promise((resolve) => {
+            f.onload = resolve;
+            f.srcdoc = '<!doctype html><body>'
+                + '<div id="keep">kept</div>'
+                + '<span id="keep2">kept2</span>'
+                + '<div id="bulk"></div>'
+                + '<script>'
+                + '  const bulk = document.getElementById("bulk");'
+                + '  for (let i = 0; i < 60; i++) {'
+                + '    const d = document.createElement("div");'
+                + '    d.textContent = "n" + i;'
+                + '    bulk.appendChild(d);'
+                + '  }'
+                + '  const sh = document.createElement("div");'
+                + '  const sr = sh.attachShadow({ mode: "open" });'
+                + '  sr.innerHTML = "<p>shadow</p>";'
+                + '  bulk.appendChild(sh);'
+                + '</script></body>';
+        });
+
+        const childObjProto = f.contentWindow.Object.prototype;
+        // Keep one element whose child_proto had lazy constructor untouched,
+        // and one whose child_proto had constructor already materialized.
+        const leakedDiv = f.contentDocument.getElementById('keep');
+        const leakedSpan = f.contentDocument.getElementById('keep2');
+        void leakedSpan.constructor;
+        // Detach kept elements from the iframe body so the rest of the unloaded
+        // iframe subtree has zero live JS references while `leakedDiv`/`leakedSpan`
+        // stay pinned in top-realm JS.
+        leakedDiv.remove();
+        leakedSpan.remove();
+        window._leakedEl = leakedDiv;
+        window._leakedSpan = leakedSpan;
+
+        const divChildProtoBefore = Object.getPrototypeOf(leakedDiv);
+        const divDistinctBefore = divChildProtoBefore !== HTMLDivElement.prototype;
+
+        // Navigate the iframe away, then remove it.
+        await new Promise((resolve) => {
+            f.onload = resolve;
+            f.srcdoc = '<!doctype html><body>next</body>';
+        });
+        f.remove();
+
+        const divChildProtoAfter = Object.getPrototypeOf(window._leakedEl);
+        const spanChildProtoAfter = Object.getPrototypeOf(window._leakedSpan);
+
+        const divOwnCtorAfter = Object.prototype.hasOwnProperty.call(divChildProtoAfter, 'constructor');
+        const spanOwnCtorAfter = Object.prototype.hasOwnProperty.call(spanChildProtoAfter, 'constructor');
+        const divParentProtoAfter = Object.getPrototypeOf(divChildProtoAfter) === HTMLDivElement.prototype;
+        const spanParentProtoAfter = Object.getPrototypeOf(spanChildProtoAfter) === HTMLSpanElement.prototype;
+
+        // Walk the entire prototype chain of both leaked elements and confirm
+        // child_ctx.Object.prototype is no longer reachable.
+        let reachesChildObjProto = false;
+        for (const el of [window._leakedEl, window._leakedSpan]) {
+            let p = Object.getPrototypeOf(el);
+            while (p !== null) {
+                if (p === childObjProto) {
+                    reachesChildObjProto = true;
+                }
+                p = Object.getPrototypeOf(p);
+            }
+        }
+        const tagStillReadable = window._leakedEl.tagName === 'DIV'
+            && window._leakedSpan.tagName === 'SPAN';
+        return {
+            divDistinctBefore,
+            divOwnCtorAfter,
+            spanOwnCtorAfter,
+            divParentProtoAfter,
+            spanParentProtoAfter,
+            reachesChildObjProto,
+            tagStillReadable,
+        };
+    }"##;
+    let res = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap();
+    let v = res.value.unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "divDistinctBefore": true,
+            "divOwnCtorAfter": false,
+            "spanOwnCtorAfter": false,
+            "divParentProtoAfter": true,
+            "spanParentProtoAfter": true,
+            "reachesChildObjProto": false,
+            "tagStillReadable": true,
+        }),
+        "child_proto reparenting & constructor severing checks failed: {v}"
+    );
+
+    // Even while `window._leakedEl` and `window._leakedSpan` remain referenced,
+    // the unloaded iframe's other 60+ elements and ShadowRoot must be reclaimed.
+    for _ in 0..3 {
+        rt.runtime.with_scope(|scope| {
+            scope.low_memory_notification();
+            diting_webidl::drain_pending_gc(scope);
+        });
+    }
+    let nodes_with_leaked_pair = rt.with_dom(|d| d.len()).unwrap();
+    let shadow_roots_after = rt.with_dom(|d| d.shadow_root_count()).unwrap();
+    let strong_after = rt
+        .runtime
+        .with_scope(|s| diting_webidl::strong_wrapper_count(s));
+
+    assert_eq!(
+        shadow_roots_after, 0,
+        "unloaded iframe shadow root must be freed even while two detached elements stay pinned"
+    );
+    // Only the two pinned elements + their 2 text nodes (4 nodes) should remain above baseline.
+    assert!(
+        nodes_with_leaked_pair <= baseline_nodes + 10,
+        "unloaded iframe bulk DOM nodes must be reclaimed: baseline={baseline_nodes}, now={nodes_with_leaked_pair}"
+    );
+    assert!(
+        strong_after <= baseline_strong + 4,
+        "DomWrapperTable strong wrappers must not retain unloaded iframe nodes: baseline={baseline_strong}, now={strong_after}"
+    );
+
+    // Dropping the last JS references reclaims even the two pinned elements.
+    let _ = rt
+        .call_function_on_remote(
+            r#"async () => { delete window._leakedEl; delete window._leakedSpan; return true; }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        rt.runtime.with_scope(|scope| {
+            scope.low_memory_notification();
+            diting_webidl::drain_pending_gc(scope);
+        });
+    }
+    let nodes_after_drop = rt.with_dom(|d| d.len()).unwrap();
+    assert!(
+        nodes_after_drop <= baseline_nodes + 4,
+        "dropping last leaked elements must return DomTree to baseline: baseline={baseline_nodes}, now={nodes_after_drop}"
+    );
+}

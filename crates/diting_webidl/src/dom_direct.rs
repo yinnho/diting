@@ -107,7 +107,12 @@ impl<'a> DirectDom<'a> {
             return false;
         }
         let id = NodeId::new(nid as u32);
-        if self.0.is_connected(id) || self.0.is_shadow_root(id) {
+        if self.0.is_connected(id)
+            || (self.0.read_view().has_template_hosts()
+                && self
+                    .0
+                    .is_host_including_inclusive_ancestor(id, self.0.document()))
+        {
             return false;
         }
         !self
@@ -115,8 +120,8 @@ impl<'a> DirectDom<'a> {
             .with_node(id, |n| {
                 matches!(n.data, NodeData::Document)
                     || n.as_element()
-                        .and_then(|name| name.local.as_str().rsplit(':').next())
-                        .is_some_and(|local| local.eq_ignore_ascii_case("script"))
+                        .and_then(|e| e.local.as_str().rsplit(':').next())
+                        .is_some_and(|l| l.eq_ignore_ascii_case("script"))
             })
             .unwrap_or(false)
     }
@@ -581,7 +586,11 @@ impl<'a> DirectDom<'a> {
         let Some(node) = self.0.get_node(nid) else {
             return false;
         };
-        if node.parent.is_some() || nid == self.0.document() || self.0.is_shadow_root(nid) {
+        if node.parent.is_some()
+            || nid == self.0.document()
+            || self.0.is_shadow_root(nid)
+            || self.0.template_host(nid).is_some()
+        {
             return false;
         }
         self.0.set_subdoc_root(nid, false);
@@ -784,12 +793,24 @@ impl<'a> DirectDom<'a> {
 
     #[inline]
     pub(crate) fn template_contents(self, nid: i32) -> i32 {
-        if nid < 0 {
-            return -1;
-        }
-        self.0
-            .template_contents(NodeId::new(nid as u32))
+        (nid >= 0)
+            .then(|| self.0.template_contents(NodeId::new(nid as u32)))
+            .flatten()
             .map_or(-1, |c| c.raw() as i32)
+    }
+    #[inline]
+    pub(crate) fn template_contents_existing(self, nid: i32) -> i32 {
+        (nid >= 0)
+            .then(|| self.0.template_contents_existing(NodeId::new(nid as u32)))
+            .flatten()
+            .map_or(-1, |c| c.raw() as i32)
+    }
+    #[inline]
+    pub(crate) fn template_host_nid(self, nid: i32) -> i32 {
+        (nid >= 0)
+            .then(|| self.0.template_host(NodeId::new(nid as u32)))
+            .flatten()
+            .map_or(-1, |h| h.raw() as i32)
     }
 
     pub(crate) fn doctype_info(self, nid: i32) -> Option<(String, String, String)> {

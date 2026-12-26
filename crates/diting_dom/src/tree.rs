@@ -1212,6 +1212,10 @@ impl DomTree {
         self.inner.borrow().live_nodes
     }
 
+    pub fn shadow_root_count(&self) -> usize {
+        self.inner.borrow().shadow_roots.len()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len() <= 1
     }

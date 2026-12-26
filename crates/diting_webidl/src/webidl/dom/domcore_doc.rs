@@ -56,7 +56,7 @@ webidl_cb!(pub(crate) fn cb_document_ctor(scope, args) -> Option<()> {
         nid_i,
         crate::dom_wrapper::DOM_BRAND_DOCUMENT,
     );
-    crate::dom_wrapper::wrapper_insert_strong(scope, nid_i, this);
+    crate::dom_wrapper::wrapper_insert_weak(scope, nid_i, this);
     let xml_ct = v8_str(scope, "application/xml");
     let bt = v8::Boolean::new(scope, true);
     def_own_hidden(scope, this, "_contentType", xml_ct.into());

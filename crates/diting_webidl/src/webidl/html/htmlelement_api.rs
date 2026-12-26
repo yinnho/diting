@@ -1128,12 +1128,14 @@ fn replace_html_child_outer_html(
         return;
     };
     let html_s = html_js.to_rust_string_lossy(scope);
-    if crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+    let Some(hw) = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
         c.set_inner_html(dom, h, eid, &html_s, false)
-    })
-    .is_none()
-    {
+    }) else {
         return;
+    };
+    if !hw.detached.is_empty() {
+        crate::dom_wrapper::wrapper_demote_nids(scope, &hw.detached);
+        crate::dom_wrapper::queue_detached_roots_for_gc(scope, &hw.detached_roots);
     }
     if let Some(child_ids) = crate::dom_direct::with_dom_tree_ref(scope, |h| h.child_nids(eid)) {
         let p_nid_v: Local<v8::Value> = v8::Integer::new(scope, parent_nid_i32).into();

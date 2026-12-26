@@ -433,10 +433,13 @@ pub(crate) fn set_element_html_native_with_cmd(
         if let Some(cnt) =
             get_prop(scope, this, "content").and_then(|v| Local::<v8::Object>::try_from(v).ok())
             && let Some(cnid_i) = nid_i32(scope, cnt)
-        {
-            let _ = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
+            && let Some(hw) = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
                 c.set_inner_html(dom, h, cnid_i, &html_rust, allow_dsd)
-            });
+            })
+            && !hw.detached.is_empty()
+        {
+            crate::dom_wrapper::wrapper_demote_nids(scope, &hw.detached);
+            crate::dom_wrapper::queue_detached_roots_for_gc(scope, &hw.detached_roots);
         }
         return;
     }
@@ -468,6 +471,9 @@ pub(crate) fn set_element_html_native_with_cmd(
     }) else {
         return;
     };
+    if !hw.detached.is_empty() {
+        crate::dom_wrapper::wrapper_demote_nids(scope, &hw.detached);
+    }
     if !hw.nd.is_empty() {
         let arr = v8::Array::new(scope, hw.nd.len() as i32);
         for (i, n) in hw.nd.iter().enumerate() {
@@ -609,6 +615,9 @@ pub(crate) fn set_element_html_native_with_cmd(
             "__notifyMutation",
             &[cl.into(), nid, new_children.into(), old_children.into()],
         );
+    }
+    if !hw.detached_roots.is_empty() {
+        crate::dom_wrapper::queue_detached_roots_for_gc(scope, &hw.detached_roots);
     }
     super::dom_shims_events::on_details_inserted_subtree(scope, global, this, true);
     crate::webidl::html::forms_act::enforce_radio_group_on_inner_html(scope, this);

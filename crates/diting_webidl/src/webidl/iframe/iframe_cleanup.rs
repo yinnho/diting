@@ -107,7 +107,7 @@ fn is_val_from_iframe<'s>(
     false
 }
 
-fn is_node_in_unloaded_iframe(
+pub(super) fn is_node_in_unloaded_iframe(
     scope: &mut v8::PinScope<'_, '_>,
     node_obj: Local<'_, v8::Object>,
     subtree_nids: &HashSet<u32>,
@@ -1195,6 +1195,7 @@ pub(crate) fn purge_iframe_dom_side_tables(
         });
     }
     if !subtree_nids.is_empty() {
+        crate::webidl::cssom::computed_style::cs_cache_evict_nids(scope, subtree_nids);
         let _ = crate::layout_host::with_layout_host_ref(scope, |h| {
             h.purge_dead_canvas_nodes(Some(subtree_nids));
         });
@@ -1262,6 +1263,19 @@ fn cleanup_iframe_runtime_in_top_ctx(
     let dead_rids = cleanup_iframe_custom_elements(scope, top_global, win_opt, child_ctx_opt);
     cleanup_iframe_timers_and_raf(scope, top_global, win_opt, child_ctx_opt);
     cleanup_iframe_threaded_workers(scope, top_global, win_opt, child_ctx_opt);
+    super::iframe_cleanup_extra::cleanup_scrolled_els(
+        scope,
+        top_global,
+        old_doc_opt,
+        &subtree.all_nids,
+    );
+    super::iframe_cleanup_extra::cleanup_modal_and_closeables(
+        scope,
+        top_global,
+        old_doc_opt,
+        &subtree.all_nids,
+    );
+    super::iframe_cleanup_extra::cleanup_iframe_nav_state(scope, win_opt);
 
     if !already_purged_dom || !dead_rids.is_empty() {
         purge_iframe_dom_side_tables(scope, &subtree.all_nids, &dead_rids);

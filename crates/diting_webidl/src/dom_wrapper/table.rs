@@ -16,16 +16,16 @@ use crate::dom_direct::{DirectDom, with_dom_tree_ref};
 pub(super) const DENSE_SLOT_CAP: usize = 1 << 20;
 const SLOT_INDEX_MASK: usize = 0x00FF_FFFF;
 
-enum WrapperSlot {
+pub(super) enum WrapperSlot {
     Strong(v8::Global<v8::Object>),
     Weak(v8::Weak<v8::Object>),
 }
 
 pub(crate) struct DomWrapperTable {
-    dense: Vec<Option<(i32, WrapperSlot)>>,
-    overflow: HashMap<i32, WrapperSlot>,
-    pending_gc: Rc<RefCell<Vec<i32>>>,
-    pending_gc_flag: Rc<Cell<bool>>,
+    pub(super) dense: Vec<Option<(i32, WrapperSlot)>>,
+    pub(super) overflow: HashMap<i32, WrapperSlot>,
+    pub(super) pending_gc: Rc<RefCell<Vec<i32>>>,
+    pub(super) pending_gc_flag: Rc<Cell<bool>>,
     /// Detached subtree roots kept alive solely because a queued `MutationRecord`
     /// still references them; parked out of `pending_gc` so normal allocations
     /// do not re-scan them quadratically, then re-queued once MO records drain.
@@ -77,7 +77,7 @@ pub(crate) struct DomWrapperTable {
     /// Root `NodeId`s of active `_IframeDocument` trees (`_isIframeDocRoot = true`)
     /// so wrappers inside live iframes stay `Strong` across GC cycles just like
     /// main-document connected nodes.
-    iframe_roots: HashSet<i32>,
+    pub(super) iframe_roots: HashSet<i32>,
 }
 
 impl Default for DomWrapperTable {
@@ -429,6 +429,10 @@ impl DomWrapperTable {
             if sr >= 0 {
                 stack.push(sr);
             }
+            let tc = dom.template_contents_existing(n);
+            if tc >= 0 {
+                stack.push(tc);
+            }
         }
         false
     }
@@ -493,7 +497,7 @@ impl DomWrapperTable {
 // ============================================================================
 
 #[inline]
-fn with_wrappers_ref<R>(
+pub(super) fn with_wrappers_ref<R>(
     scope: &v8::PinScope<'_, '_>,
     f: impl FnOnce(&RefCell<DomWrapperTable>) -> R,
 ) -> Option<R> {
@@ -508,7 +512,7 @@ fn with_wrappers_ref<R>(
 }
 
 #[inline]
-fn with_wrappers_ref_mut<'s, 'i, R>(
+pub(super) fn with_wrappers_ref_mut<'s, 'i, R>(
     scope: &mut v8::PinScope<'s, 'i>,
     f: impl FnOnce(&mut v8::PinScope<'s, 'i>, &RefCell<DomWrapperTable>) -> R,
 ) -> Option<R> {
@@ -1033,7 +1037,7 @@ pub(crate) fn set_cached_ce_binds_ever(scope: &v8::PinScope<'_, '_>) {
     });
 }
 
-fn dom_subtree_root(dom: DirectDom<'_>, nid: i32) -> i32 {
+pub(super) fn dom_subtree_root(dom: DirectDom<'_>, nid: i32) -> i32 {
     let mut root = nid;
     for _ in 0..100_000 {
         let p = dom.parent_node(root);
@@ -1046,12 +1050,17 @@ fn dom_subtree_root(dom: DirectDom<'_>, nid: i32) -> i32 {
             root = host;
             continue;
         }
+        let thost = dom.template_host_nid(root);
+        if thost >= 0 {
+            root = thost;
+            continue;
+        }
         break;
     }
     root
 }
 
-fn collect_subtree_nids(dom: DirectDom<'_>, root: i32) -> Vec<i32> {
+pub(super) fn collect_subtree_nids(dom: DirectDom<'_>, root: i32) -> Vec<i32> {
     let mut out = Vec::new();
     let mut stack = vec![root];
     let mut seen = HashSet::new();
@@ -1071,6 +1080,10 @@ fn collect_subtree_nids(dom: DirectDom<'_>, root: i32) -> Vec<i32> {
         let sr = dom.shadow_root_nid(n);
         if sr >= 0 {
             stack.push(sr);
+        }
+        let tc = dom.template_contents_existing(n);
+        if tc >= 0 {
+            stack.push(tc);
         }
     }
     out
@@ -1123,6 +1136,7 @@ pub(crate) fn set_iframe_doc_root_flag(
                 t.demote_nids(scope, &demote);
             }
         });
+        super::table_gc::demote_disconnected_strong_wrappers(scope);
     }
 }
 
@@ -1294,16 +1308,16 @@ pub(crate) fn wrapper_demote_nids(scope: &mut v8::PinScope<'_, '_>, nids: &[i32]
     });
 }
 
-pub(crate) fn drain_pending_gc(scope: &v8::PinScope<'_, '_>) {
+pub(crate) fn drain_pending_gc(scope: &v8::PinScope<'_, '_>) -> bool {
     if with_wrappers_ref(scope, |tbl| tbl.borrow().has_pending_gc()) == Some(false) {
-        return;
+        return false;
     }
     let Some(state) = crate::realm_state::realm_from_context(scope.get_current_context())
         .or_else(|| crate::realm_state::realm_from_scope(scope))
     else {
-        return;
+        return false;
     };
-    drain_pending_gc_for_state(&state);
+    drain_pending_gc_for_state(&state)
 }
 
 /// RAII guard for `gc_defer_depth` so early returns or unwinds never leave
@@ -1357,19 +1371,19 @@ pub(crate) fn has_surrogate_attrs_by_addr(addr: usize) -> bool {
     .unwrap_or(true)
 }
 
-pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealmState) {
+pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealmState) -> bool {
     {
         let tbl = state.dom_wrappers.borrow();
         if tbl.gc_defer_depth.get() > 0 || !tbl.has_pending_gc() {
-            return;
+            return false;
         }
     }
     let mut pending = state.dom_wrappers.borrow().take_pending_gc();
     if pending.is_empty() {
-        return;
+        return false;
     }
     let Some(dom_tree) = state.dom_tree.borrow().clone() else {
-        return;
+        return false;
     };
     let dom = DirectDom(&dom_tree);
     let mo_pinned = {
@@ -1384,7 +1398,7 @@ pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealm
                     q.extend(pending);
                     tbl.pending_gc_flag.set(true);
                 }
-                return;
+                return false;
             }
             (!set.is_empty()).then_some(set)
         } else {
@@ -1409,20 +1423,7 @@ pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealm
         if state.dom_wrappers.borrow_mut().is_live(nid) {
             continue;
         }
-        let mut root = nid;
-        for _ in 0..100_000 {
-            let p = dom.parent_node(root);
-            if p >= 0 {
-                root = p;
-                continue;
-            }
-            let host = dom.shadow_host_nid(root);
-            if host >= 0 {
-                root = host;
-                continue;
-            }
-            break;
-        }
+        let root = dom_subtree_root(dom, nid);
         if !checked_roots.insert(root) {
             continue;
         }
@@ -1459,4 +1460,5 @@ pub(crate) fn drain_pending_gc_for_state(state: &crate::realm_state::WebidlRealm
             mo_q.extend(deferred_mo);
         };
     }
+    freed_any
 }

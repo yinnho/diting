@@ -424,12 +424,22 @@ unsafe extern "C" fn fast_tt_node_text_content_set(
                 if let Some(text_str) = crate::dom_wrapper::v8_str_ascii_fast(isolate, s, &mut buf)
                 {
                     let addr = diting_runtime::isolate_identity(isolate);
+                    let mut detached_text = Vec::new();
                     if crate::dom_core::with_dom_core_tree_host_by_addr(addr, |c, dom, h| {
-                        c.set_element_text_fast_checked(dom, h, nid, text_str, &|cid| {
-                            crate::dom_wrapper::wrapper_is_live_by_addr(addr, cid)
-                        })
+                        c.set_element_text_fast_checked(
+                            dom,
+                            h,
+                            nid,
+                            text_str,
+                            &|cid| crate::dom_wrapper::wrapper_is_live_by_addr(addr, cid),
+                            false,
+                            &mut detached_text,
+                        )
                     }) == Some(true)
                     {
+                        if !detached_text.is_empty() {
+                            crate::dom_wrapper::queue_pending_gc_by_addr(addr, &detached_text);
+                        }
                         return;
                     }
                 }

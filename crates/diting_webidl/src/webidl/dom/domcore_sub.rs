@@ -491,6 +491,10 @@ fn set_sr_html_and_notify(
                 (hw, removed_frames, inserted_frames)
             })
         {
+            if !hw.detached.is_empty() {
+                crate::dom_wrapper::wrapper_demote_nids(scope, &hw.detached);
+                crate::dom_wrapper::queue_detached_roots_for_gc(scope, &hw.detached_roots);
+            }
             if !hw.sc.is_empty() {
                 enqueue_slotchange_i32s(scope, global, &hw.sc);
             }

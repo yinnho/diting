@@ -8,6 +8,7 @@
 
 pub(crate) mod mo;
 pub(crate) mod mutate;
+mod mutate_html;
 pub(crate) mod named_reg;
 pub(crate) mod scan;
 
@@ -340,6 +341,7 @@ impl DomCore {
         mutate::set_text_content(self, dom, host, nid, text)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn set_element_text_fast_checked(
         &self,
         dom: &DomTree,
@@ -347,8 +349,19 @@ impl DomCore {
         nid: i32,
         text: &str,
         is_live: &dyn Fn(i32) -> bool,
+        can_detach_live: bool,
+        detached_out: &mut Vec<i32>,
     ) -> bool {
-        mutate::set_element_text_fast_checked(self, dom, host, nid, text, is_live)
+        mutate::set_element_text_fast_checked(
+            self,
+            dom,
+            host,
+            nid,
+            text,
+            is_live,
+            can_detach_live,
+            detached_out,
+        )
     }
 
     pub fn set_inner_html(
@@ -362,7 +375,7 @@ impl DomCore {
         if nid < 0 {
             return DomHtmlWrite::default();
         }
-        mutate::set_inner_html_impl(
+        mutate_html::set_inner_html_impl(
             self,
             dom,
             host,
@@ -386,7 +399,7 @@ impl DomCore {
         }
         let ctx_nid = ctx.filter(|&c| c >= 0).map(|c| NodeId::new(c as u32));
         if dom.is_xml_document() {
-            return mutate::set_xml_fragment_impl(
+            return mutate_html::set_xml_fragment_impl(
                 self,
                 dom,
                 host,
@@ -396,7 +409,7 @@ impl DomCore {
                 true,
             );
         }
-        Ok(mutate::set_inner_html_impl(
+        Ok(mutate_html::set_inner_html_impl(
             self,
             dom,
             host,
@@ -419,7 +432,7 @@ impl DomCore {
             return Ok(DomHtmlWrite::default());
         }
         let ctx_nid = ctx.filter(|&c| c >= 0).map(|c| NodeId::new(c as u32));
-        mutate::set_xml_fragment_impl(
+        mutate_html::set_xml_fragment_impl(
             self,
             dom,
             host,
@@ -440,7 +453,7 @@ impl DomCore {
         if target < 0 {
             return None;
         }
-        Some(mutate::parse_detached_html(
+        Some(mutate_html::parse_detached_html(
             self,
             dom,
             NodeId::new(target as u32),
@@ -454,7 +467,7 @@ impl DomCore {
         dom: &DomTree,
         xml: &str,
     ) -> Result<crate::layout_host::DomDetachedXmlResult, String> {
-        mutate::parse_detached_xml(self, dom, xml)
+        mutate_html::parse_detached_xml(self, dom, xml)
     }
 
     pub fn scan_append(

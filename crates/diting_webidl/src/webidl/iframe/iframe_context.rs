@@ -207,24 +207,30 @@ impl IframeContextRegistry {
     }
 
     fn dispose_id(&mut self, scope: &mut v8::PinScope<'_, '_>, id: u32) -> bool {
-        const HIGH_HEAP_BYTES: usize = 256 * 1024 * 1024;
-        const MID_HEAP_BYTES: usize = 96 * 1024 * 1024;
-        const PRESSURE_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(200);
+        const HIGH_MEM_BYTES: usize = 384 * 1024 * 1024;
+        const MID_MEM_BYTES: usize = 192 * 1024 * 1024;
+        const MID_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(250);
+        const HIGH_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(400);
         self.modules.remove(&id);
         let mut should_pressure = false;
         if let Some(ctx_g) = self.contexts.remove(&id) {
-            let local_ctx = Local::new(scope, &ctx_g);
-            local_ctx.clear_all_slots();
+            {
+                v8::scope!(let inner, scope);
+                let local_ctx = Local::new(inner, &ctx_g);
+                local_ctx.clear_all_slots();
+            }
             drop(ctx_g);
             scope.context_disposed_notification(v8::ContextDependants::SomeDependants);
             self.disposed_since_gc = self.disposed_since_gc.saturating_add(1);
-            let used = scope.get_heap_statistics().used_heap_size();
-            let cooldown_ok = self
-                .last_pressure_at
-                .is_none_or(|t| t.elapsed() >= PRESSURE_COOLDOWN);
-            if cooldown_ok
-                && (used > HIGH_HEAP_BYTES
-                    || (self.disposed_since_gc >= 4 && used > MID_HEAP_BYTES))
+            let hs = scope.get_heap_statistics();
+            let live_bytes = hs.used_heap_size().saturating_add(hs.external_memory());
+            let pressure_bytes = live_bytes.max(hs.total_heap_size());
+            let elapsed_ok =
+                |cd: std::time::Duration| self.last_pressure_at.is_none_or(|t| t.elapsed() >= cd);
+            if (self.disposed_since_gc >= 5
+                && pressure_bytes > MID_MEM_BYTES
+                && elapsed_ok(MID_COOLDOWN))
+                || (live_bytes > HIGH_MEM_BYTES && elapsed_ok(HIGH_COOLDOWN))
             {
                 self.disposed_since_gc = 0;
                 self.last_pressure_at = Some(std::time::Instant::now());
@@ -239,8 +245,9 @@ impl IframeContextRegistry {
         for wid in dead_worlds {
             self.iso_owners.remove(&wid);
             if let Some(iso_g) = self.iso_contexts.remove(&wid) {
-                let local_ctx = Local::new(scope, &iso_g);
-                if local_ctx != scope.get_current_context() {
+                v8::scope!(let inner, scope);
+                let local_ctx = Local::new(inner, &iso_g);
+                if local_ctx != inner.get_current_context() {
                     local_ctx.clear_all_slots();
                 }
             }
@@ -1093,17 +1100,40 @@ pub(crate) fn snapshot_user_props_before_dispose(
     }
 }
 
+/// Run full V8 compaction + `DomTree::free_subtree` drain + OS allocator
+/// reclamation after an inner `HandleScope` holding disposed iframe objects has
+/// dropped.
+pub(crate) fn run_iframe_gc_pressure(scope: &mut v8::PinScope<'_, '_>) {
+    scope.low_memory_notification();
+    if crate::dom_wrapper::drain_pending_gc(scope) {
+        let _ = crate::layout_host::with_layout_host_ref(scope, |h| {
+            h.release_allocator_memory();
+        });
+    }
+}
+
 /// Deterministically clear all V8 slots and dispose the child `v8::Context`
 /// owned by `_IframeWindow` `win` and any nested child iframes (called on
 /// navigation replacement and iframe detachment).
 pub(crate) fn dispose_for_win(scope: &mut v8::PinScope<'_, '_>, win: Local<'_, v8::Object>) {
-    dispose_for_win_depth(scope, win, 0);
+    let should_pressure = {
+        v8::scope!(let inner, scope);
+        dispose_for_win_depth(inner, win, 0)
+    };
+    if should_pressure {
+        run_iframe_gc_pressure(scope);
+    }
 }
 
-fn dispose_for_win_depth(scope: &mut v8::PinScope<'_, '_>, win: Local<'_, v8::Object>, depth: u8) {
+fn dispose_for_win_depth(
+    scope: &mut v8::PinScope<'_, '_>,
+    win: Local<'_, v8::Object>,
+    depth: u8,
+) -> bool {
     if depth >= 16 {
-        return;
+        return false;
     }
+    let mut should_pressure = false;
     let win = unwrap_iframe_win(scope, Local::new(scope, win));
     // Recursively dispose any nested child frames hosted inside `win` (their
     // `<iframe>` elements live in `win`'s orphan `_IframeDocument` subtree).
@@ -1112,7 +1142,7 @@ fn dispose_for_win_depth(scope: &mut v8::PinScope<'_, '_>, win: Local<'_, v8::Ob
         if let Some(child_face) = win.get_index(scope, i).and_then(as_obj) {
             let child_win = unwrap_iframe_win(scope, child_face);
             if !child_win.strict_equals(win.into()) {
-                dispose_for_win_depth(scope, child_win, depth + 1);
+                should_pressure |= dispose_for_win_depth(scope, child_win, depth + 1);
             }
         }
     }
@@ -1132,19 +1162,14 @@ fn dispose_for_win_depth(scope: &mut v8::PinScope<'_, '_>, win: Local<'_, v8::Ob
         let _ = win.delete_private(scope, pk);
     }
     let Some(id) = ctx_id_of_win(scope, win) else {
-        return;
+        return should_pressure;
     };
     let pk = priv_key(scope, PRIV_IFRAME_CTX_ID);
     let _ = win.delete_private(scope, pk);
-    let should_pressure = if let Some(reg) = iframe_ctx_reg(scope) {
-        reg.borrow_mut().dispose_id(scope, id)
-    } else {
-        false
-    };
-    if should_pressure {
-        scope.memory_pressure_notification(v8::MemoryPressureLevel::Moderate);
-        crate::dom_wrapper::drain_pending_gc(scope);
+    if let Some(reg) = iframe_ctx_reg(scope) {
+        should_pressure |= reg.borrow_mut().dispose_id(scope, id);
     }
+    should_pressure
 }
 
 webidl_cb!(fn cb_deferred_dispose_win(scope, args) -> Option<()> {
@@ -1152,10 +1177,14 @@ webidl_cb!(fn cb_deferred_dispose_win(scope, args) -> Option<()> {
     dispose_for_win(scope, win);
 });
 
-/// Dispose the child `v8::Context` for `win`, deferring to a microtask if
-/// `win`'s own child context is currently entered on the V8 stack (e.g.
-/// `window.close()` called from inside the iframe itself).
-pub(crate) fn dispose_for_win_safe(scope: &mut v8::PinScope<'_, '_>, win: Local<'_, v8::Object>) {
+/// Dispose the child `v8::Context` for `win` without triggering GC directly
+/// (returning `true` if the caller should invoke [`run_iframe_gc_pressure`]
+/// once its inner `HandleScope` drops). Defers to a microtask if `win`'s own
+/// child context is currently entered on the V8 stack.
+pub(crate) fn dispose_for_win_safe_no_gc(
+    scope: &mut v8::PinScope<'_, '_>,
+    win: Local<'_, v8::Object>,
+) -> bool {
     let win = unwrap_iframe_win(scope, Local::new(scope, win));
     let cur_ctx = scope.get_current_context();
     let is_active = existing_child_context_for_win(scope, win)
@@ -1170,9 +1199,22 @@ pub(crate) fn dispose_for_win_safe(scope: &mut v8::PinScope<'_, '_>, win: Local<
         )
     {
         diting_runtime::vm::enqueue_current_microtask(scope, cb);
-        return;
+        return false;
     }
-    dispose_for_win(scope, win);
+    dispose_for_win_depth(scope, win, 0)
+}
+
+/// Dispose the child `v8::Context` for `win`, deferring to a microtask if
+/// `win`'s own child context is currently entered on the V8 stack (e.g.
+/// `window.close()` called from inside the iframe itself).
+pub(crate) fn dispose_for_win_safe(scope: &mut v8::PinScope<'_, '_>, win: Local<'_, v8::Object>) {
+    let should_pressure = {
+        v8::scope!(let inner, scope);
+        dispose_for_win_safe_no_gc(inner, win)
+    };
+    if should_pressure {
+        run_iframe_gc_pressure(scope);
+    }
 }
 
 /// Resolve an attached iframe element `nid` to its real child `v8::Context`,

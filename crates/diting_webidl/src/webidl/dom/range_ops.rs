@@ -410,14 +410,24 @@ webidl_cb!(pub(crate) fn cb_range_method(scope, global, args, mut rv) -> Option<
                     let res = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
                         c.set_contextual_fragment(dom, h, target_i, ctx_nid, &html)
                     });
-                    if let Some(Err(msg)) = res {
-                        super::domcore_node::throw_dom_in_node_realm(
-                            scope,
-                            this,
-                            &msg,
-                            "SyntaxError",
-                        );
-                        return None;
+                    match res {
+                        Some(Ok(hw)) if !hw.detached.is_empty() => {
+                            crate::dom_wrapper::wrapper_demote_nids(scope, &hw.detached);
+                            crate::dom_wrapper::queue_detached_roots_for_gc(
+                                scope,
+                                &hw.detached_roots,
+                            );
+                        }
+                        Some(Err(msg)) => {
+                            super::domcore_node::throw_dom_in_node_realm(
+                                scope,
+                                this,
+                                &msg,
+                                "SyntaxError",
+                            );
+                            return None;
+                        }
+                        _ => {}
                     }
                 }
             }

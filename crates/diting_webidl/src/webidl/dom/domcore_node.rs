@@ -905,6 +905,7 @@ pub(crate) fn node_text_content_set_elem_packed(
             s.to_rust_cow_lossy(scope, &mut text_buf)
         }
     };
+    let mut detached_text = Vec::new();
     let (fast_ok, had_children) = crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
         let had = dom
             .with_node(diting_dom::NodeId::new(nid_i.max(0) as u32), |n| {
@@ -912,13 +913,22 @@ pub(crate) fn node_text_content_set_elem_packed(
             })
             .flatten()
             .is_some();
-        let ok = c.set_element_text_fast_checked(dom, h, nid_i, &text_cow, &|cid| {
-            crate::dom_wrapper::wrapper_is_live(scope, cid)
-        });
+        let ok = c.set_element_text_fast_checked(
+            dom,
+            h,
+            nid_i,
+            &text_cow,
+            &|cid| crate::dom_wrapper::wrapper_is_live(scope, cid),
+            true,
+            &mut detached_text,
+        );
         (ok, had)
     })
     .unwrap_or((false, false));
     if fast_ok {
+        if !detached_text.is_empty() {
+            crate::dom_wrapper::wrapper_demote_and_queue_gc(scope, &detached_text);
+        }
         let is_style = tag_id == crate::dom_wrapper::HTML_TAG_STYLE
             || (tag_id == 0
                 && is_style_elem_fast(scope, scope.get_current_context().global(scope), this));
@@ -997,6 +1007,7 @@ pub(crate) fn node_text_content_set_impl(
                 Some(s) => s.to_rust_cow_lossy(scope, &mut text_buf),
                 None => std::borrow::Cow::Borrowed(""),
             };
+            let mut detached_text = Vec::new();
             let (fast_ok, had_children) =
                 crate::dom_core::with_dom_core_tree_host(scope, |c, dom, h| {
                     let had = dom
@@ -1005,13 +1016,22 @@ pub(crate) fn node_text_content_set_impl(
                         })
                         .flatten()
                         .is_some();
-                    let ok = c.set_element_text_fast_checked(dom, h, nid_i, &text_cow, &|cid| {
-                        crate::dom_wrapper::wrapper_is_live(scope, cid)
-                    });
+                    let ok = c.set_element_text_fast_checked(
+                        dom,
+                        h,
+                        nid_i,
+                        &text_cow,
+                        &|cid| crate::dom_wrapper::wrapper_is_live(scope, cid),
+                        true,
+                        &mut detached_text,
+                    );
                     (ok, had)
                 })
                 .unwrap_or((false, false));
             if fast_ok {
+                if !detached_text.is_empty() {
+                    crate::dom_wrapper::wrapper_demote_and_queue_gc(scope, &detached_text);
+                }
                 let is_style = tag_id == crate::dom_wrapper::HTML_TAG_STYLE
                     || (tag_id == 0
                         && is_style_elem_fast(

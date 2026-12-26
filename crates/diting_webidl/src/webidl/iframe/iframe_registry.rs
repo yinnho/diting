@@ -526,6 +526,7 @@ webidl_cb!(fn cb_prune_removed_frames(scope, args) -> Option<()> {
             let _ = gone.add(scope, v);
         }
     }
+    let mut need_gc = false;
     for ri in 0..regs_arr.length() {
         let Some(reg) = idx_arr(scope, regs_arr, ri) else {
             continue;
@@ -545,55 +546,114 @@ webidl_cb!(fn cb_prune_removed_frames(scope, args) -> Option<()> {
             if !gone.has(scope, nid).unwrap_or(false) {
                 continue;
             }
-            if let Some(old_win) = prop_obj(scope, f, "_iframeWin") {
-                super::iframe_win::dispatch_win_unload_events(scope, global, old_win);
-                super::iframe_nav_api::abort_frame_navigation(scope, global, old_win);
-            }
             host = Some(prop_obj(scope, f, "_parentWin").unwrap_or(global));
-            let iv = v8::Integer::new_from_unsigned(scope, i);
-            let one = v8::Integer::new(scope, 1);
-            let _ = call_method(scope, reg.into(), "splice", &[iv.into(), one.into()]);
-            let fid = frame_id_of(scope, f);
-            if !fid.is_empty() {
-                let fv = v8_str(scope, &fid);
-                let _ = by_id.delete(scope, fv.into());
-            }
-            let fl = v8::Boolean::new(scope, false);
-            crate::webidl::html::htmlelem_core::def_own_hidden(scope, f, "_iframeRegistered", fl.into());
-            let next_seq = prop_i32(scope, f, "_iframeLoadSeq").unwrap_or(0) + 1;
-            let sv = v8::Integer::new(scope, next_seq);
-            crate::webidl::html::htmlelem_core::def_own_hidden(scope, f, "_iframeLoadSeq", sv.into());
-            let nv = v8::null(scope);
-            if let Some(old_win) = prop_obj(scope, f, "_iframeWin") {
-                crate::webidl::fetch::xhr_helpers::terminate_window_xhrs(scope, global, old_win);
-            }
-            if let Some(old_doc) = prop_obj(scope, f, "_iframeDoc") {
-                crate::webidl::dom::webmcp_api::on_iframe_doc_unload(scope, global, old_doc, true);
-                super::iframe_proto::cleanup_unloaded_iframe_doc(scope, old_doc);
-            }
-            if let Some(old_win) = prop_obj(scope, f, "_iframeWin") {
-                crate::webidl::perf::dom_ua::revoke_blobs_for_window(scope, global, old_win);
-                crate::webidl::perf::navigator_subs::release_locks_for_window(scope, global, old_win);
-                crate::webidl::streams::websocket::close_iframe_owned_websockets(scope, old_win);
-                super::iframe_context::snapshot_user_props_before_dispose(scope, old_win);
-                crate::webidl::core::v8_util::set_prop_bool(scope, old_win, "closed", true);
-                super::iframe_context::dispose_for_win_safe(scope, old_win);
-            }
-            crate::webidl::html::htmlelem_core::def_own_hidden(scope, f, "_iframeLoadUrl", nv.into());
-            crate::webidl::html::htmlelem_core::def_own_hidden(scope, f, "_iframeWinProxy", nv.into());
-            crate::webidl::html::htmlelem_core::def_own_hidden(scope, f, "_iframeWin", nv.into());
-            crate::webidl::html::htmlelem_core::def_own_hidden(scope, f, "_iframeDoc", nv.into());
-            changed = true;
-            if priv_get(scope, global, b"diting#g:frameEvent").is_some_and(|v| v.is_function()) {
-                let dk = v8_str(scope, "detached");
-                v8::tc_scope!(let tc, scope);
-                let _ = priv_call(tc, global, b"diting#g:frameEvent", &[dk.into(), f.into()]);
+            {
+                v8::scope!(let fscope, scope);
+                if let Some(old_win) = prop_obj(fscope, f, "_iframeWin") {
+                    super::iframe_win::dispatch_win_unload_events(fscope, global, old_win);
+                    super::iframe_nav_api::abort_frame_navigation(fscope, global, old_win);
+                }
+                let iv = v8::Integer::new_from_unsigned(fscope, i);
+                let one = v8::Integer::new(fscope, 1);
+                let _ = call_method(fscope, reg.into(), "splice", &[iv.into(), one.into()]);
+                let fid = frame_id_of(fscope, f);
+                if !fid.is_empty() {
+                    let fv = v8_str(fscope, &fid);
+                    let _ = by_id.delete(fscope, fv.into());
+                }
+                let fl = v8::Boolean::new(fscope, false);
+                crate::webidl::html::htmlelem_core::def_own_hidden(
+                    fscope,
+                    f,
+                    "_iframeRegistered",
+                    fl.into(),
+                );
+                let next_seq = prop_i32(fscope, f, "_iframeLoadSeq").unwrap_or(0) + 1;
+                let sv = v8::Integer::new(fscope, next_seq);
+                crate::webidl::html::htmlelem_core::def_own_hidden(
+                    fscope,
+                    f,
+                    "_iframeLoadSeq",
+                    sv.into(),
+                );
+                let nv = v8::null(fscope);
+                let old_proxy = prop_obj(fscope, f, "_iframeWinProxy");
+                let old_win_opt = prop_obj(fscope, f, "_iframeWin");
+                let old_doc_opt = prop_obj(fscope, f, "_iframeDoc");
+                if let Some(old_win) = old_win_opt {
+                    crate::webidl::fetch::xhr_helpers::terminate_window_xhrs(
+                        fscope, global, old_win,
+                    );
+                }
+                if let Some(old_doc) = old_doc_opt {
+                    crate::webidl::dom::webmcp_api::on_iframe_doc_unload(
+                        fscope, global, old_doc, true,
+                    );
+                    super::iframe_proto::cleanup_unloaded_iframe_doc(fscope, old_doc);
+                }
+                if let Some(old_win) = old_win_opt {
+                    crate::webidl::perf::dom_ua::revoke_blobs_for_window(fscope, global, old_win);
+                    crate::webidl::perf::navigator_subs::release_locks_for_window(
+                        fscope, global, old_win,
+                    );
+                    crate::webidl::streams::websocket::close_iframe_owned_websockets(
+                        fscope, old_win,
+                    );
+                    super::iframe_context::snapshot_user_props_before_dispose(fscope, old_win);
+                    crate::webidl::core::v8_util::set_prop_bool(fscope, old_win, "closed", true);
+                }
+                // Clear frame element & WindowProxy references BEFORE disposing so
+                // neither `f` nor any stray `contentWindow` reference pins `old_win`
+                // or `old_doc` during disposal / GC.
+                if let Some(proxy) = old_proxy {
+                    super::iframe_proxy::clear_window_proxy_target(fscope, proxy);
+                }
+                crate::webidl::html::htmlelem_core::def_own_hidden(
+                    fscope,
+                    f,
+                    "_iframeLoadUrl",
+                    nv.into(),
+                );
+                crate::webidl::html::htmlelem_core::def_own_hidden(
+                    fscope,
+                    f,
+                    "_iframeWinProxy",
+                    nv.into(),
+                );
+                crate::webidl::html::htmlelem_core::def_own_hidden(
+                    fscope,
+                    f,
+                    "_iframeWin",
+                    nv.into(),
+                );
+                crate::webidl::html::htmlelem_core::def_own_hidden(
+                    fscope,
+                    f,
+                    "_iframeDoc",
+                    nv.into(),
+                );
+                if let Some(old_win) = old_win_opt
+                    && super::iframe_context::dispose_for_win_safe_no_gc(fscope, old_win)
+                {
+                    need_gc = true;
+                }
+                changed = true;
+                if priv_get(fscope, global, b"diting#g:frameEvent")
+                    .is_some_and(|v| v.is_function())
+                {
+                    let dk = v8_str(fscope, "detached");
+                    v8::tc_scope!(let tc, fscope);
+                    let _ = priv_call(tc, global, b"diting#g:frameEvent", &[dk.into(), f.into()]);
+                }
             }
         }
         if changed
             && let Some(h) = host {
                 reindex_frames(scope, global, h, reg);
             }
+    }
+    if need_gc {
+        super::iframe_context::run_iframe_gc_pressure(scope);
     }
 });
 

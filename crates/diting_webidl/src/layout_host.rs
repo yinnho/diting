@@ -205,6 +205,8 @@ pub struct DomSyncedFontFace {
 pub struct DomHtmlWrite {
     pub nd: Vec<String>,
     pub sc: Vec<i32>,
+    pub detached: Vec<i32>,
+    pub detached_roots: Vec<i32>,
 }
 
 /// One name's resolved Window + Document named-access lookup result.
@@ -275,6 +277,7 @@ pub struct DomFontCssRule {
 pub struct DomDetachedHtmlResult {
     pub dt: Option<[String; 3]>,
     pub quirks: bool,
+    pub detached: Vec<i32>,
 }
 
 /// Typed result of `DOMParser` / iframe detached strict XML parsing.
@@ -429,6 +432,9 @@ pub trait LayoutStyleHost {
     /// Purge dead canvas pixel buffers for unloaded iframe subtrees (`Some(nids)`)
     /// or after GC `DomTree::free_subtree` sweeps (`None`, checks `DomTree::with_node`).
     fn purge_dead_canvas_nodes(&self, _nids: Option<&std::collections::HashSet<u32>>) {}
+    /// Hint the host allocator (e.g. mimalloc `mi_collect(true)`) to return
+    /// freshly freed heap pages to the OS after GC reclaims dead subtrees.
+    fn release_allocator_memory(&self) {}
 }
 
 /// Shared trait-object handle stored on each realm's `RealmSlots` and mirrored

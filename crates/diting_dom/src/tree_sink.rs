@@ -464,6 +464,7 @@ fn upgrade_declarative_shadow_roots(tree: &DomTree, scope: NodeId) {
                 && tree.is_valid_shadow_host_element(host)
                 && tree.attach_shadow_root_node(host, contents, mode).is_ok()
             {
+                tree.take_template_contents_ownership(child);
                 tree.set_shadow_root_flags(contents, flags);
                 tree.remove(child);
                 stack.push(contents);

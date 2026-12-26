@@ -219,6 +219,7 @@ webidl_cb!(pub(crate) fn cb_opt_len_set(scope, args) -> Option<()> {
             crate::dom_direct::mutate_dom_and_invalidate(scope, |d| {
                 crate::webidl::html::html_select_bulk::bulk_remove_nodes_tree(d.tree(), tail)
             });
+            crate::dom_wrapper::wrapper_demote_subtrees(scope, tail);
             let global = scope.get_current_context().global(scope);
             crate::webidl::core::bootstrap::bump_mutation_epoch(scope, global);
             crate::webidl::html::html_controls_sel::select_ask_for_reset(scope, global, sel);
