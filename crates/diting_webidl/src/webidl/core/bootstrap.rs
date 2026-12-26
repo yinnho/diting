@@ -829,15 +829,56 @@ webidl_cb!(fn cb_dom_deferred_fn(scope, global, args) {
 
 webidl_cb!(fn cb_window_has_instance(scope, global, args, mut rv) {
     let obj = args.get(0);
-    if obj.strict_equals(global.into()) {
+    let this = args.this();
+    let ctor_win = Local::<v8::Proxy>::try_from(this)
+        .ok()
+        .and_then(|p| Local::<v8::Object>::try_from(p.get_target(scope)).ok())
+        .and_then(|t| {
+            crate::webidl::core::v8_util::priv_get_obj(
+                scope,
+                t,
+                crate::webidl::iframe::iframe_win_native::PRIV_FN_REALM_WIN,
+            )
+        });
+    let is_top_global = obj.strict_equals(global.into());
+    if let Some(cw) = ctor_win {
+        if is_top_global {
+            rv.set_bool(false);
+            return;
+        }
+        if let Ok(oo) = Local::<v8::Object>::try_from(obj) {
+            let backing = crate::webidl::iframe::iframe_context::unwrap_iframe_win(scope, oo);
+            rv.set_bool(backing.strict_equals(cw.into()));
+            return;
+        }
+        rv.set_bool(false);
+        return;
+    }
+    if is_top_global {
         rv.set_bool(true);
         return;
     }
-    if let Ok(oo) = Local::<v8::Object>::try_from(obj)
-        && get_prop(scope, oo, "window").is_some_and(|w| w.strict_equals(obj)) {
+    if let Ok(oo) = Local::<v8::Object>::try_from(obj) {
+        let backing = crate::webidl::iframe::iframe_context::unwrap_iframe_win(scope, oo);
+        if !backing.strict_equals(oo.into()) {
+            rv.set_bool(backing.strict_equals(global.into()));
+            return;
+        }
+        if crate::webidl::core::v8_util::priv_get(
+            scope,
+            oo,
+            crate::webidl::iframe::iframe_nav::PRIV_FRAME_EL,
+        )
+        .is_some()
+        {
+            rv.set_bool(false);
+            return;
+        }
+        if get_prop(scope, oo, "window").is_some_and(|w| w.strict_equals(obj)) {
             rv.set_bool(true);
             return;
         }
+    }
     rv.set_bool(false);
 });
 

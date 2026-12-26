@@ -5,7 +5,7 @@ use super::iframe_doc::install_iframe_doc_and_xo;
 use super::iframe_nav::{make_frame_history, make_frame_location};
 use super::iframe_win_methods::cb_iframe_win_method;
 use super::iframe_win_native::{
-    install_iframe_globals_native, make_iframe_doc_ctor_proxy, wrap_iframe_fn_native,
+    install_iframe_globals_native, install_lazy_iframe_fn, make_iframe_doc_ctor_proxy,
 };
 use crate::webidl::core::v8_helpers::{def_hidden_fn, rv_opt};
 use crate::webidl::core::v8_util::{
@@ -569,9 +569,17 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
             );
             if let Some(main_proto) = prop_obj(scope, global, "CSSStyleSheet")
                 .and_then(|c| get_prop(scope, c, "prototype"))
+                .and_then(as_obj)
             {
+                let sub_proto =
+                    super::iframe_proto::win_child_proto(scope, global, this, main_proto);
+                super::iframe_proto::set_child_proto_ctor_if_not_busy(
+                    scope,
+                    sub_proto,
+                    css_ctor.into(),
+                );
                 let pk = v8_str(scope, "prototype");
-                let _ = css_ctor.set(scope, pk.into(), main_proto);
+                let _ = css_ctor.set(scope, pk.into(), sub_proto.into());
             }
             set_prop(scope, this, "CSSStyleSheet", css_ctor.into());
         }
@@ -725,18 +733,18 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
                     } else if let Some(val_fn) =
                         get_prop(scope, md, "value").and_then(|v| Local::<v8::Function>::try_from(v).ok())
                     {
-                        if let Some(wrapped) = wrap_iframe_fn_native(scope, global, val_fn, this) {
-                            let nd = v8::Object::new(scope);
-                            set_prop(scope, nd, "value", wrapped);
-                            for attr in ["writable", "enumerable", "configurable"] {
-                                if let Some(av) = get_prop(scope, md, attr) {
-                                    set_prop(scope, nd, attr, av);
-                                }
-                            }
-                            desc_opt = Some(nd);
-                        } else {
-                            desc_opt = Some(md);
+                        let mut attrs = PropertyAttribute::NONE;
+                        if !prop_bool(scope, md, "writable") {
+                            attrs = attrs | PropertyAttribute::READ_ONLY;
                         }
+                        if !prop_bool(scope, md, "enumerable") {
+                            attrs = attrs | PropertyAttribute::DONT_ENUM;
+                        }
+                        if !prop_bool(scope, md, "configurable") {
+                            attrs = attrs | PropertyAttribute::DONT_DELETE;
+                        }
+                        install_lazy_iframe_fn(scope, global, this, val_fn, kname, attrs);
+                        continue;
                     } else {
                         desc_opt = Some(md);
                     }
@@ -754,7 +762,7 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
 
     for cname in ["Text", "Comment"] {
         if let Some(base_c) = prop_obj(scope, global, cname)
-            && let Some(proxied) = make_iframe_doc_ctor_proxy(scope, base_c, this) {
+            && let Some(proxied) = make_iframe_doc_ctor_proxy(scope, global, base_c, this) {
                 set_prop(scope, this, cname, proxied);
             }
     }
@@ -762,23 +770,33 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
     set_prop(scope, this, "DOMParser", iframe_dp.into());
 
     // Per-iframe CSSOM sub-realm constructors (`getComputedStyle-realm.html`,
-    // `insertRule-across-context.html`) so `Object.getPrototypeOf(style)` and
-    // `rule.constructor` reflect the owning iframe's realm.
+    // `insertRule-across-context.html`, Zone.js isolation) backed by full
+    // realm-local mirror prototypes so `Object.getPrototypeOf(style)` and
+    // `rule.constructor` reflect the owning iframe's realm without sharing
+    // parent-window WebIDL prototypes.
+    let tr = v8::Boolean::new(scope, true);
     for css_iface in ["CSSStyleDeclaration", "CSSRule", "CSSStyleRule"] {
         if let Some(main_proto) = prop_obj(scope, global, css_iface)
             .and_then(|c| get_prop(scope, c, "prototype"))
-            .filter(|v| v.is_object())
+            .and_then(as_obj)
             && let Some(sub_ctor) =
                 make_native_fn(scope, cb_iframe_css_illegal_ctor, css_iface, 0, None)
             {
-                let sub_proto = v8::Object::new(scope);
-                let _ = sub_proto.set_prototype(scope, main_proto);
-                let ck = v8_str(scope, "constructor");
-                let _ = sub_proto.define_own_property(
+                let sub_proto =
+                    super::iframe_proto::win_child_proto(scope, global, this, main_proto);
+                let ik = v8_str(scope, "_isChildRealmCtor");
+                let _ = sub_ctor.define_own_property(
                     scope,
-                    ck.into(),
+                    ik.into(),
+                    tr.into(),
+                    PropertyAttribute::READ_ONLY
+                        | PropertyAttribute::DONT_ENUM
+                        | PropertyAttribute::DONT_DELETE,
+                );
+                super::iframe_proto::set_child_proto_ctor_if_not_busy(
+                    scope,
+                    sub_proto,
                     sub_ctor.into(),
-                    PropertyAttribute::DONT_ENUM,
                 );
                 let pk = v8_str(scope, "prototype");
                 let _ = sub_ctor.define_own_property(
@@ -791,6 +809,24 @@ webidl_cb!(fn cb_iframe_win_ctor(scope, global, args, mut rv) {
                 );
                 set_prop(scope, this, css_iface, sub_ctor.into());
             }
+    }
+
+    // Isolate this iframe window, document, per-window singletons, and any
+    // initial DOM nodes created during `_IframeDocument` construction onto
+    // `this`'s realm-local WebIDL prototype mirrors.
+    super::iframe_proto::reproto_host_obj_to_iframe(scope, global, this, this);
+    if let Some(dobj) = as_obj(doc) {
+        super::iframe_proto::reproto_host_obj_to_iframe(scope, global, this, dobj);
+        super::iframe_proto::reproto_iframe_doc_initial_nodes(scope, global, this, dobj);
+    }
+    super::iframe_proto::reproto_host_obj_to_iframe(scope, global, this, loc);
+    super::iframe_proto::reproto_host_obj_to_iframe(scope, global, this, hist);
+    super::iframe_proto::reproto_host_obj_to_iframe(scope, global, this, fnav);
+    if let Some(cer) = prop_obj(scope, this, "customElements") {
+        super::iframe_proto::reproto_host_obj_to_iframe(scope, global, this, cer);
+    }
+    if let Some(idb) = prop_obj(scope, this, "indexedDB") {
+        super::iframe_proto::reproto_host_obj_to_iframe(scope, global, this, idb);
     }
 
     let _ = call_global(scope, global, "__hideOwn", &[this.into()]);

@@ -43,7 +43,8 @@ pub(crate) fn nl_resolve_entry_slow<'s>(
     proto: Local<'_, v8::Value>,
 ) -> Option<Local<'s, v8::Value>> {
     const NL_FAST_CACHE_CAP: usize = 256;
-    let use_overflow = fast_cache.size() >= NL_FAST_CACHE_CAP;
+    let is_child_proto = crate::webidl::iframe::iframe_proto::host_proto_of(scope, proto).is_some();
+    let use_overflow = is_child_proto || fast_cache.size() >= NL_FAST_CACHE_CAP;
     if use_overflow
         && let (Some(po), Some(ks)) = (
             as_obj(proto),
@@ -64,10 +65,17 @@ pub(crate) fn nl_resolve_entry_slow<'s>(
     let mut found: Option<Local<v8::Value>> = None;
     let mut cur = Some(proto);
     while let Some(p) = cur {
-        if p.is_null() || p.strict_equals(np) {
+        if p.is_null() || crate::webidl::iframe::iframe_proto::proto_matches(scope, p, np) {
             break;
         }
         if let Some(entry) = table.get(scope, p)
+            && !entry.is_undefined()
+        {
+            found = Some(entry);
+            break;
+        }
+        if let Some(hp) = crate::webidl::iframe::iframe_proto::host_proto_of(scope, p)
+            && let Some(entry) = table.get(scope, hp.into())
             && !entry.is_undefined()
         {
             found = Some(entry);

@@ -727,6 +727,17 @@ pub(crate) fn ensure_child_context_for_win<'s>(
                 );
             }
         }
+        let child_obj_proto =
+            prop_obj(cscope, child_proxy, "Object").and_then(|c| get_prop(cscope, c, "prototype"));
+        let child_err_proto =
+            prop_obj(cscope, child_proxy, "Error").and_then(|c| get_prop(cscope, c, "prototype"));
+        super::iframe_proto::reparent_child_root_protos(
+            cscope,
+            top_global,
+            win,
+            child_obj_proto,
+            child_err_proto,
+        );
     }
 
     {

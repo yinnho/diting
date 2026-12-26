@@ -1099,7 +1099,13 @@ pub(crate) fn construct_observable<'s>(
     };
     let this = args.this();
     if let Some(p) = proto {
-        let _ = this.set_prototype(scope, p.into());
+        let nt_proto = as_obj(args.new_target())
+            .and_then(|o| get_prop(scope, o, "prototype"))
+            .filter(|v| v.is_object() && !v.is_null());
+        let is_subclass = nt_proto.is_some_and(|np| !np.strict_equals(p.into()));
+        if !is_subclass {
+            let _ = this.set_prototype(scope, p.into());
+        }
     }
     let state = v8::Array::new(scope, 4);
     let null_v: Local<v8::Value> = v8::null(scope).into();

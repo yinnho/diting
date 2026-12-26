@@ -118,7 +118,7 @@ pub(crate) fn is_instance_of(
         if p.is_null() {
             break;
         }
-        if p.same_value(proto.into()) {
+        if crate::webidl::iframe::iframe_proto::proto_matches(scope, p, proto.into()) {
             return true;
         }
         cur = as_obj(p).and_then(|o| o.get_prototype(scope));
@@ -197,22 +197,41 @@ pub(crate) fn ce_set_upgraded(
     ce_set(scope, global, nid, true, conn, rid);
 }
 
-pub(crate) fn custom_registry_map<'s>(
+pub(crate) fn ce_ever(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>) -> bool {
+    crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:ceEver")
+        .is_some_and(|v| v.boolean_value(scope))
+}
+
+pub(crate) fn ce_registry_for_el<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    let ce = prop_obj(scope, global, "customElements")?;
-    let reg = prop_obj(scope, ce, "_registry")?;
+    slot: i32,
+    el: Local<'_, v8::Object>,
+) -> Option<(Local<'s, v8::Object>, Local<'s, v8::Object>)> {
+    let mut ce_val = ce_get_binding(scope, global, slot, el.into());
+    if ce_val.is_null()
+        && prop_bool(scope, el, "isConnected")
+        && let Some(root) = call_method(scope, el, "getRootNode", &[]).filter(|v| v.is_object())
+    {
+        let root_ce = ce_get_binding(scope, global, slot, root);
+        if root_ce.is_object() && !root_ce.is_null() {
+            ce_bind(scope, global, slot, el.into(), root_ce);
+            ce_val = root_ce;
+        }
+    }
+    let ce_obj = as_obj(ce_val)?;
+    let reg = prop_obj(scope, ce_obj, "_registry")?;
     let size = prop_i32(scope, reg, "size").unwrap_or(0);
-    if size > 0 { Some(reg) } else { None }
+    if size > 0 { Some((ce_obj, reg)) } else { None }
 }
 
 pub(crate) fn ce_name_registered(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<v8::Object>,
+    slot: i32,
     el: Local<v8::Object>,
 ) -> bool {
-    let Some(reg) = custom_registry_map(scope, global) else {
+    let Some((_, reg)) = ce_registry_for_el(scope, global, slot, el) else {
         return false;
     };
     let Some(ln) = get_prop(scope, el, "localName") else {
@@ -221,6 +240,52 @@ pub(crate) fn ce_name_registered(
     call_method(scope, reg, "has", &[ln])
         .map(|v| v.boolean_value(scope))
         .unwrap_or(false)
+}
+
+/// Upgrade an un-upgraded custom element or fire `connectedCallback` on an
+/// already-upgraded connected custom element using the element's own
+/// `CustomElementRegistry` (main window, iframe window, or scoped registry).
+/// Returns `false` only if execution is terminating.
+pub(crate) fn ce_process_el(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    slot: i32,
+    el: Local<'_, v8::Object>,
+    nid: i64,
+    kind: Option<&str>,
+) -> bool {
+    let Some((ce_obj, reg)) = ce_registry_for_el(scope, global, slot, el) else {
+        return true;
+    };
+    let Some(ln) = get_prop(scope, el, "localName") else {
+        return true;
+    };
+    let Some(cls) = call_method(scope, reg, "get", &[ln]) else {
+        return true;
+    };
+    if !cls.boolean_value(scope) {
+        return true;
+    }
+    let (up, conn) = ce_get(scope, global, nid);
+    if !up && kind != Some("c") {
+        let _ = call_method(scope, ce_obj, "_upgradeElement", &[el.into(), cls]);
+    } else if up && !conn && prop_bool(scope, el, "isConnected") {
+        ce_set(scope, global, nid, true, true, None);
+        if get_prop(scope, el, "connectedCallback")
+            .map(|v| v.is_function())
+            .unwrap_or(false)
+        {
+            v8::tc_scope!(let tc, scope);
+            let _ = call_method(tc, el, "connectedCallback", &[]);
+            if tc.has_caught() {
+                if tc.has_terminated() {
+                    return false;
+                }
+                tc.reset();
+            }
+        }
+    }
+    true
 }
 
 pub(crate) fn ce_get_binding<'s>(

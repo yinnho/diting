@@ -474,7 +474,7 @@ pub fn is_iface_instance(
         };
         let mut cur = obj.get_prototype(scope);
         while let Some(p) = cur {
-            if p.strict_equals(proto.into()) {
+            if crate::webidl::iframe::iframe_proto::proto_matches(scope, p, proto.into()) {
                 return true;
             }
             let Some(po) = as_obj(p) else {

@@ -900,12 +900,11 @@ fn tt_head_insert_slow(
         && nargs > 0
         && let Some(proto) = this.get_prototype(scope)
     {
-        let is_script = cfg
-            .get_index(scope, 1)
-            .is_some_and(|p| p.is_object() && proto.strict_equals(p))
-            || cfg
-                .get_index(scope, 2)
-                .is_some_and(|p| p.is_object() && proto.strict_equals(p));
+        let is_script = cfg.get_index(scope, 1).is_some_and(|p| {
+            p.is_object() && crate::webidl::iframe::iframe_proto::proto_matches(scope, proto, p)
+        }) || cfg.get_index(scope, 2).is_some_and(|p| {
+            p.is_object() && crate::webidl::iframe::iframe_proto::proto_matches(scope, proto, p)
+        });
         if is_script {
             let tpk = priv_key(scope, PRIV_SCRIPT_TAINTED);
             let tv = v8::Boolean::new(scope, true);
@@ -920,18 +919,15 @@ fn tt_head_insert_slow(
         let Some(ip) = item_obj.get_prototype(scope) else {
             return;
         };
-        let is_sub = cfg
-            .get_index(scope, 1)
-            .is_some_and(|p| p.is_object() && ip.strict_equals(p))
-            || cfg
-                .get_index(scope, 2)
-                .is_some_and(|p| p.is_object() && ip.strict_equals(p))
-            || cfg
-                .get_index(scope, 4)
-                .is_some_and(|p| p.is_object() && ip.strict_equals(p))
-            || cfg
-                .get_index(scope, 5)
-                .is_some_and(|p| p.is_object() && ip.strict_equals(p));
+        let is_sub = cfg.get_index(scope, 1).is_some_and(|p| {
+            p.is_object() && crate::webidl::iframe::iframe_proto::proto_matches(scope, ip, p)
+        }) || cfg.get_index(scope, 2).is_some_and(|p| {
+            p.is_object() && crate::webidl::iframe::iframe_proto::proto_matches(scope, ip, p)
+        }) || cfg.get_index(scope, 4).is_some_and(|p| {
+            p.is_object() && crate::webidl::iframe::iframe_proto::proto_matches(scope, ip, p)
+        }) || cfg.get_index(scope, 5).is_some_and(|p| {
+            p.is_object() && crate::webidl::iframe::iframe_proto::proto_matches(scope, ip, p)
+        });
         if is_sub {
             crate::webidl::security::csp_report::record_inserted_subresource_meta(
                 scope, global, item,

@@ -320,7 +320,7 @@ fn proto_chain_matches(
         let Some(pv) = cur else {
             return false;
         };
-        if pv.strict_equals(target_proto) {
+        if crate::webidl::iframe::iframe_proto::proto_matches(scope, pv, target_proto) {
             return true;
         }
         let Some(po) = as_obj(pv) else {

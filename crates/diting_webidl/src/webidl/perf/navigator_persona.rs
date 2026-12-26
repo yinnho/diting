@@ -95,7 +95,7 @@ fn is_instance_of(
         if p.is_null() {
             break;
         }
-        if p.same_value(proto.into()) {
+        if crate::webidl::iframe::iframe_proto::proto_matches(scope, p, proto.into()) {
             return true;
         }
         cur = as_obj(p).and_then(|o| o.get_prototype(scope));

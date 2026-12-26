@@ -150,6 +150,10 @@ webidl_cb!(pub(crate) fn cb_node_clone_node(scope, args, mut rv) -> Option<()> {
                     .filter(|v| v.is_object() && !v.is_null())
                     .filter(|v| !main_doc.is_some_and(|md| v.strict_equals(md)))
                 {
+                    let iframe_win = Local::<v8::Object>::try_from(src_doc)
+                        .ok()
+                        .and_then(|d| get_prop(scope, d, "_win"))
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok());
                     let mut stk = vec![dst_o];
                     while let Some(cur) = stk.pop() {
                         crate::webidl::core::v8_util::owner_doc_set(
@@ -158,6 +162,11 @@ webidl_cb!(pub(crate) fn cb_node_clone_node(scope, args, mut rv) -> Option<()> {
                             cur.into(),
                             src_doc,
                         );
+                        if let Some(win) = iframe_win {
+                            crate::webidl::iframe::iframe_proto::reproto_host_obj_to_iframe(
+                                scope, global, win, cur,
+                            );
+                        }
                         if deep
                             && let Some(cn) = get_prop(scope, cur, "childNodes")
                                 .and_then(|v| Local::<v8::Object>::try_from(v).ok())

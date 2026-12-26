@@ -322,6 +322,28 @@ fn prepare_iframe_inserted_scripts(
     }
 }
 
+fn handle_foreign_doc_ce_insert(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    no: Local<'_, v8::Object>,
+) {
+    let Some(doc) = crate::webidl::window::face::foreign_connected_doc(scope, global, no) else {
+        return;
+    };
+    if get_prop(scope, doc, "_customElementRegistry").is_some_and(|v| v.is_object() && !v.is_null())
+    {
+        let bt = v8::Boolean::new(scope, true);
+        let _ = call_global(
+            scope,
+            global,
+            "__upgradeCustomElementsIn",
+            &[no.into(), bt.into()],
+        );
+    } else {
+        crate::webidl::window::face::connect_upgraded_ces_in_foreign_doc(scope, global, no);
+    }
+}
+
 pub(crate) fn post_insert_scan_reactions_ex(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -381,9 +403,8 @@ pub(crate) fn post_insert_scan_reactions_ex_opts(
         }
         if ce_ever_fast(scope, global)
             && let Some(no) = as_obj(node_w)
-            && crate::webidl::window::face::is_foreign_doc_connected(scope, global, no)
         {
-            crate::webidl::window::face::connect_upgraded_ces_in_foreign_doc(scope, global, no);
+            handle_foreign_doc_ce_insert(scope, global, no);
         }
         crate::webidl::window::face::sync_face_after_dom_mutation(scope, global, node_w);
         return;
@@ -469,12 +490,10 @@ pub(crate) fn post_insert_scan_reactions_ex_opts(
         is_elem_known,
     );
     if (bits & 0x001) == 0
-        && (bits & 0x020) == 0
         && ce_ever_fast(scope, global)
         && let Some(no) = as_obj(node_w)
-        && crate::webidl::window::face::is_foreign_doc_connected(scope, global, no)
     {
-        crate::webidl::window::face::connect_upgraded_ces_in_foreign_doc(scope, global, no);
+        handle_foreign_doc_ce_insert(scope, global, no);
     }
     crate::webidl::window::face::sync_face_after_dom_mutation(scope, global, node_w);
     if run_details

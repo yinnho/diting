@@ -300,7 +300,7 @@ pub(crate) fn is_instance_of_global(
     };
     let mut cur = obj.get_prototype(scope);
     while let Some(p) = cur {
-        if p.strict_equals(target_proto.into()) {
+        if crate::webidl::iframe::iframe_proto::proto_matches(scope, p, target_proto.into()) {
             return true;
         }
         let Some(po) = as_obj(p) else {

@@ -1441,3 +1441,176 @@ fn round19_shadow_dom_style_scoping_cascade_and_property_isolation() {
         .unwrap();
     assert_eq!(out2, serde_json::json!("rgb(7, 8, 9)"));
 }
+
+#[test]
+fn iframe_event_target_and_observable_subclassing() {
+    let mut rt = setup_runtime("<!DOCTYPE html><html><body></body></html>");
+    let out = rt
+        .evaluate(
+            r#"(() => {
+                const f = document.createElement('iframe');
+                document.body.appendChild(f);
+                return f.contentWindow.eval(`(() => {
+                    class Store extends EventTarget {
+                        #items = ['a', 'b'];
+                        get all() { return this.#items; }
+                        bump() { this.dispatchEvent(new Event('change')); }
+                    }
+                    const s = new Store();
+                    let fired = 0;
+                    s.addEventListener('change', () => { fired++; });
+                    s.bump();
+                    class SubObs extends Observable {
+                        tag() { return 42; }
+                    }
+                    const o = new SubObs(() => {});
+                    return {
+                        isStore: s instanceof Store,
+                        isET: s instanceof EventTarget,
+                        protoOk: Object.getPrototypeOf(s) === Store.prototype,
+                        len: s.all.length,
+                        fired,
+                        obsIsSub: o instanceof SubObs,
+                        obsIsObs: o instanceof Observable,
+                        obsTag: o.tag(),
+                    };
+                })()`);
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        serde_json::json!({
+            "isStore": true,
+            "isET": true,
+            "protoOk": true,
+            "len": 2,
+            "fired": 1,
+            "obsIsSub": true,
+            "obsIsObs": true,
+            "obsTag": 42,
+        })
+    );
+}
+
+#[test]
+fn iframe_custom_elements_import_node_shadow_and_lifecycle() {
+    let mut rt = setup_runtime("<!DOCTYPE html><html><body></body></html>");
+    let out = rt
+        .evaluate(
+            r#"(() => {
+                const f = document.createElement('iframe');
+                document.body.appendChild(f);
+                return f.contentWindow.eval(`(() => {
+                    const log = [];
+                    const tpl = document.createElement('template');
+                    tpl.innerHTML = '<section><x-leaf></x-leaf></section>';
+
+                    class XLeaf extends HTMLElement {
+                        constructor() {
+                            super();
+                            this.attachShadow({ mode: 'open' }).innerHTML = '<span class="in">ok</span>';
+                            log.push('leaf:ctor');
+                        }
+                        connectedCallback() { log.push('leaf:conn'); }
+                        disconnectedCallback() { log.push('leaf:disc'); }
+                    }
+                    class XHost extends HTMLElement {
+                        constructor() {
+                            super();
+                            const frag = document.importNode(tpl.content, true);
+                            this.leaf = frag.querySelector('x-leaf');
+                            this.attachShadow({ mode: 'open' }).append(frag);
+                            log.push('host:ctor');
+                        }
+                        connectedCallback() { log.push('host:conn'); }
+                        disconnectedCallback() { log.push('host:disc'); }
+                    }
+                    customElements.define('x-leaf', XLeaf);
+                    customElements.define('x-host', XHost);
+
+                    const host = document.createElement('x-host');
+                    document.body.appendChild(host);
+                    const leaf = host.shadowRoot.querySelector('x-leaf');
+                    const leafOk = leaf instanceof XLeaf && !!leaf.shadowRoot && !!leaf.shadowRoot.querySelector('.in');
+                    const leafConn = leaf.isConnected;
+                    host.shadowRoot.querySelector('section').removeChild(leaf);
+
+                    // Direct new CustomElement() inside an iframe must construct with the iframe's registry & ownerDocument.
+                    const minted = new XLeaf();
+                    const directNewOk = minted instanceof XLeaf
+                        && minted.tagName === 'X-LEAF'
+                        && minted.ownerDocument === document
+                        && minted.customElementRegistry === customElements;
+
+                    // Inert createHTMLDocument must NOT upgrade un-upgraded elements.
+                    const inert = document.implementation.createHTMLDocument('inert');
+                    const inertFrag = inert.importNode(tpl.content, true);
+                    inert.body.appendChild(inertFrag);
+                    const inertLeaf = inert.body.querySelector('x-leaf');
+                    const inertNotUpgraded = !(inertLeaf instanceof XLeaf);
+
+                    return { leafOk, leafConn, directNewOk, inertNotUpgraded, log };
+                })()`);
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        serde_json::json!({
+            "leafOk": true,
+            "leafConn": true,
+            "directNewOk": true,
+            "inertNotUpgraded": true,
+            "log": ["leaf:ctor", "host:ctor", "host:conn", "leaf:conn", "leaf:disc", "leaf:ctor"],
+        })
+    );
+}
+
+#[test]
+fn svg_get_screen_ctm_and_get_ctm_transforms_and_viewbox() {
+    let mut rt = setup_runtime(
+        r#"<!DOCTYPE html><html><body style="margin:0;padding:0">
+            <svg id="s" width="200" height="100" viewBox="0 0 100 50">
+                <g transform="translate(10, 5) scale(2)">
+                    <rect id="r" width="10" height="10" style="opacity:0"></rect>
+                </g>
+                <rect id="hid" width="10" height="10" style="display:none"></rect>
+            </svg>
+        </body></html>"#,
+    );
+    let out = rt
+        .evaluate(
+            r#"(() => {
+                const svg = document.getElementById('s');
+                const r = document.getElementById('r');
+                const hid = document.getElementById('hid');
+                const det = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+                const ctm = r.getCTM();
+                const sctm = r.getScreenCTM();
+                const inv = sctm.inverse();
+                const pt = svg.createSVGPoint();
+                pt.x = sctm.e + 40;
+                pt.y = sctm.f + 20;
+                const local = pt.matrixTransform(inv);
+                return {
+                    ctm: [ctm.a, ctm.b, ctm.c, ctm.d, ctm.e, ctm.f],
+                    sctmScale: [sctm.a, sctm.d],
+                    local: [Math.round(local.x * 100) / 100, Math.round(local.y * 100) / 100],
+                    hidNull: hid.getScreenCTM() === null && hid.getCTM() === null,
+                    detNull: det.getScreenCTM() === null && det.getCTM() === null,
+                };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        out,
+        serde_json::json!({
+            "ctm": [4, 0, 0, 4, 20, 10],
+            "sctmScale": [4, 4],
+            "local": [10, 5],
+            "hidNull": true,
+            "detNull": true,
+        })
+    );
+}

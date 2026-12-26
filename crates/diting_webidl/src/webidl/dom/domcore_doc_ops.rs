@@ -875,7 +875,38 @@ webidl_cb!(fn cb_doc_import_node(scope, args, mut rv) {
         return;
     };
     if c.boolean_value(scope) {
-        let _ = crate::webidl::window::face::adopt_node_impl(scope, global, args.this(), c);
+        let this_doc = args.this();
+        let _ = crate::webidl::window::face::adopt_node_impl(scope, global, this_doc, c);
+        if let Some(win) = prop_obj(scope, this_doc, "_win")
+            && let Some(co) = as_obj(c)
+        {
+            let mut stk = vec![co];
+            while let Some(cur) = stk.pop() {
+                crate::webidl::iframe::iframe_proto::reproto_host_obj_to_iframe(
+                    scope, global, win, cur,
+                );
+                if let Some(cn) = prop_obj(scope, cur, "childNodes") {
+                    let len = get_prop(scope, cn, "length")
+                        .and_then(|v| v.uint32_value(scope))
+                        .unwrap_or(0);
+                    for i in 0..len {
+                        if let Some(ch) = cn.get_index(scope, i).and_then(as_obj) {
+                            stk.push(ch);
+                        }
+                    }
+                }
+            }
+        }
+        if crate::webidl::core::v8_util::priv_get(scope, global, b"diting#g:ceEver")
+            .is_some_and(|v| v.boolean_value(scope))
+            && (get_prop(scope, global, "document")
+                .is_some_and(|d| d.strict_equals(this_doc.into()))
+                || get_prop(scope, this_doc, "_customElementRegistry")
+                    .is_some_and(|v| v.is_object() && !v.is_null()))
+        {
+            let bt = v8::Boolean::new(scope, true);
+            let _ = call_global(scope, global, "__upgradeCustomElementsIn", &[c, bt.into()]);
+        }
         rv.set(c);
     } else {
         rv.set_null();

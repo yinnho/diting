@@ -574,8 +574,9 @@ webidl_cb!(fn cb_coll_proxy_set(scope, args, mut rv) -> Option<()> {
         if let Some(ctx) = get_coll_ctx(scope) {
             if let Some(idx) = parse_array_index(&ks) {
                 let is_opts = t.get_prototype(scope).is_some_and(|proto| {
-                    ctx.get_index(scope, 2)
-                        .is_some_and(|p| p.strict_equals(proto))
+                    ctx.get_index(scope, 2).is_some_and(|p| {
+                        crate::webidl::iframe::iframe_proto::proto_matches(scope, proto, p)
+                    })
                 });
                 if is_opts
                     && let Some(st) = store_slot(scope, ctx, t.into()) {
@@ -682,12 +683,16 @@ webidl_cb!(fn cb_coll_proxy_defprop(scope, args, mut rv) -> Option<()> {
                     let proto = t.get_prototype(scope)?;
                     if ctx
                         .get_index(scope, 1)
-                        .is_some_and(|p| p.strict_equals(proto))
+                        .is_some_and(|p| {
+                            crate::webidl::iframe::iframe_proto::proto_matches(scope, proto, p)
+                        })
                     {
                         Some("HTMLCollection")
                     } else if ctx
                         .get_index(scope, 2)
-                        .is_some_and(|p| p.strict_equals(proto))
+                        .is_some_and(|p| {
+                            crate::webidl::iframe::iframe_proto::proto_matches(scope, proto, p)
+                        })
                     {
                         Some("HTMLOptionsCollection")
                     } else {

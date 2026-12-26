@@ -164,7 +164,7 @@ fn is_error_event_obj(
         let Some(p) = cur else {
             break;
         };
-        if p.strict_equals(ee_proto) {
+        if crate::webidl::iframe::iframe_proto::proto_matches(scope, p, ee_proto) {
             return true;
         }
         cur = Local::<v8::Object>::try_from(p)

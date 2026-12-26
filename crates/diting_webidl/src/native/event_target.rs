@@ -178,7 +178,7 @@ pub(super) fn receiver<'a>(
     let et_proto = global.get_private(scope, key)?;
     let mut cur = raw.get_prototype(scope);
     while let Some(p) = cur {
-        if p.strict_equals(et_proto) {
+        if crate::webidl::iframe::iframe_proto::proto_matches(scope, p, et_proto) {
             return Some(ret);
         }
         cur = Local::<v8::Object>::try_from(p)

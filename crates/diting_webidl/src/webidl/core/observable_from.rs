@@ -826,7 +826,8 @@ webidl_cb!(fn cb_iframe_ctor_set(scope, args) {
 webidl_cb!(fn cb_iframe_obs_get(scope, global, args, mut rv) -> Option<()> {
     let win = args.this();
     let host_proto = obs_proto_for_win(scope, global, None)?;
-    let child_proto = v8::Object::with_prototype_and_properties(scope, host_proto.into(), &[], &[]);
+    let child_proto =
+        crate::webidl::iframe::iframe_proto::win_child_proto(scope, global, win, host_proto);
     let data = v8::Array::new(scope, 2);
     data.set_index(scope, 0, win.into());
     data.set_index(scope, 1, child_proto.into());
@@ -846,12 +847,10 @@ webidl_cb!(fn cb_iframe_obs_get(scope, global, args, mut rv) -> Option<()> {
             | PropertyAttribute::DONT_ENUM
             | PropertyAttribute::DONT_DELETE,
     );
-    let ck = v8_str(scope, "constructor");
-    let _ = child_proto.define_own_property(
+    crate::webidl::iframe::iframe_proto::set_child_proto_ctor_if_not_busy(
         scope,
-        ck.into(),
+        child_proto,
         ctor.into(),
-        PropertyAttribute::DONT_ENUM,
     );
     if let Some(from_fn) = make_native_fn(scope, cb_iframe_obs_from, "from", 1, Some(win.into())) {
         let fk = v8_str(scope, "from");
@@ -869,7 +868,8 @@ webidl_cb!(fn cb_iframe_sub_get(scope, global, args, mut rv) -> Option<()> {
     let host_proto = prop_obj(scope, global, "Subscriber")
         .and_then(|c| get_prop(scope, c, "prototype"))
         .and_then(as_obj)?;
-    let child_proto = v8::Object::with_prototype_and_properties(scope, host_proto.into(), &[], &[]);
+    let child_proto =
+        crate::webidl::iframe::iframe_proto::win_child_proto(scope, global, win, host_proto);
     let _cb_d_0: v8::Local<v8::Value> = super::v8_util::istr(scope, b"Subscriber").into();
     let ctor = make_ctor(
         scope,
@@ -887,12 +887,10 @@ webidl_cb!(fn cb_iframe_sub_get(scope, global, args, mut rv) -> Option<()> {
             | PropertyAttribute::DONT_ENUM
             | PropertyAttribute::DONT_DELETE,
     );
-    let ck = v8_str(scope, "constructor");
-    let _ = child_proto.define_own_property(
+    crate::webidl::iframe::iframe_proto::set_child_proto_ctor_if_not_busy(
         scope,
-        ck.into(),
+        child_proto,
         ctor.into(),
-        PropertyAttribute::DONT_ENUM,
     );
     mark_native_val(scope, global, ctor.into());
     let sk = v8_str(scope, "Subscriber");
@@ -910,10 +908,37 @@ webidl_cb!(fn cb_iframe_et_ctor(scope, args, mut rv) -> Option<()> {
     }
     let global = scope.get_current_context().global(scope);
     let host_et = prop_fn(scope, global, "EventTarget")?;
-    if let Some(inst) = host_et.new_instance(scope, &[]) {
+    let data_arr = as_arr(args.data());
+    let realm_win: Local<v8::Value> = data_arr
+        .and_then(|a| a.get_index(scope, 0))
+        .unwrap_or_else(|| args.data());
+    let child_proto = data_arr.and_then(|a| a.get_index(scope, 1));
+    let self_ctor = data_arr.and_then(|a| a.get_index(scope, 2));
+    let nt = args.new_target();
+    let is_direct = self_ctor.is_some_and(|sc| nt.strict_equals(sc));
+    let inst = if !is_direct
+        && !nt.is_undefined()
+        && let Some(reflect) = prop_obj(scope, global, "Reflect")
+    {
+        let empty = v8::Array::new(scope, 0);
+        call_method(
+            scope,
+            reflect,
+            "construct",
+            &[host_et.into(), empty.into(), nt],
+        )
+        .and_then(as_obj)
+    } else {
+        host_et.new_instance(scope, &[])
+    };
+    if let Some(inst) = inst {
+        if is_direct
+            && let Some(cp) = child_proto.filter(|v| v.is_object())
+        {
+            let _ = inst.set_prototype(scope, cp);
+        }
         let k = v8_str(scope, "_realmWin");
-        let _ =
-            inst.define_own_property(scope, k.into(), args.data(), PropertyAttribute::DONT_ENUM);
+        let _ = inst.define_own_property(scope, k.into(), realm_win, PropertyAttribute::DONT_ENUM);
         rv.set(inst.into());
     }
 });
@@ -923,15 +948,36 @@ webidl_cb!(fn cb_iframe_et_get(scope, global, args, mut rv) -> Option<()> {
     let host_proto = prop_obj(scope, global, "EventTarget")
         .and_then(|c| get_prop(scope, c, "prototype"))
         .and_then(as_obj)?;
-    let ctor = make_ctor(scope, cb_iframe_et_ctor, "EventTarget", 0, Some(win.into()))?;
+    let child_proto =
+        crate::webidl::iframe::iframe_proto::win_child_proto(scope, global, win, host_proto);
+    let data = v8::Array::new(scope, 3);
+    data.set_index(scope, 0, win.into());
+    data.set_index(scope, 1, child_proto.into());
+    let ctor = make_ctor(scope, cb_iframe_et_ctor, "EventTarget", 0, Some(data.into()))?;
+    data.set_index(scope, 2, ctor.into());
+    let tr = v8::Boolean::new(scope, true);
+    let ik = v8_str(scope, "_isChildRealmCtor");
+    let _ = ctor.define_own_property(
+        scope,
+        ik.into(),
+        tr.into(),
+        PropertyAttribute::READ_ONLY
+            | PropertyAttribute::DONT_ENUM
+            | PropertyAttribute::DONT_DELETE,
+    );
     let pk = v8_str(scope, "prototype");
     let _ = ctor.define_own_property(
         scope,
         pk.into(),
-        host_proto.into(),
+        child_proto.into(),
         PropertyAttribute::READ_ONLY
             | PropertyAttribute::DONT_ENUM
             | PropertyAttribute::DONT_DELETE,
+    );
+    crate::webidl::iframe::iframe_proto::set_child_proto_ctor_if_not_busy(
+        scope,
+        child_proto,
+        ctor.into(),
     );
     mark_native_val(scope, global, ctor.into());
     let ek = v8_str(scope, "EventTarget");

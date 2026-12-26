@@ -229,7 +229,7 @@ fn fp_ok(
     let mut cur = this.get_prototype(scope);
     for _ in 0..16 {
         let Some(p) = cur else { break };
-        if p.strict_equals(fpp.into()) {
+        if crate::webidl::iframe::iframe_proto::proto_matches(scope, p, fpp.into()) {
             return true;
         }
         let Some(po) = as_obj(p) else {

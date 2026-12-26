@@ -698,7 +698,7 @@ webidl_cb!(fn cb_gpu_fn(scope, args) {
         .is_some_and(|proto| {
             let mut cur = this.get_prototype(scope);
             while let Some(p) = cur {
-                if p.strict_equals(proto.into()) {
+                if crate::webidl::iframe::iframe_proto::proto_matches(scope, p, proto.into()) {
                     return true;
                 }
                 let Some(po) = as_obj(p) else {

@@ -27,10 +27,10 @@ use v8::Local;
 
 use super::custom_elements_core::{
     ST_BINDS_EVER, ST_ORIG_CREATE, ST_ORIG_NS, ST_ORIG_SHADOW, ST_REG_OBJECTS, ST_UPGRADE_TARGET,
-    alloc_slot, call_method, ce_bind, ce_get, ce_get_binding, ce_name_registered, ce_option,
-    ce_registry_id, ce_set, ce_set_upgraded, ce_upgrade_from, custom_registry_map,
-    fire_disconnected, get_state, is_constructor_ce, is_instance_of, is_valid_ce_name, mk_fn,
-    pack_data, unpack_op, unpack_slot, upgrade_element,
+    alloc_slot, call_method, ce_bind, ce_ever, ce_get, ce_get_binding, ce_name_registered,
+    ce_option, ce_process_el, ce_registry_id, ce_set_upgraded, ce_upgrade_from, fire_disconnected,
+    get_state, is_constructor_ce, is_instance_of, is_valid_ce_name, mk_fn, pack_data, unpack_op,
+    unpack_slot, upgrade_element,
 };
 
 crate::webidl::core::v8_util::ext_refs!(=>
@@ -458,11 +458,12 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) -> Option<()> {
 
     match op {
         0 => {
-            let reg = custom_registry_map(scope, global)?;
+            if !ce_ever(scope, global) {
+                return None;
+            }
             let root = as_obj(args.get(0))?;
             let include_root = args.get(1).boolean_value(scope);
             let scan_v = args.get(2);
-            let ce_obj = prop_obj(scope, global, "customElements");
 
             let scan_reactions = as_obj(scan_v)
                 .and_then(|s| get_prop(scope, s, "ce"))
@@ -489,35 +490,8 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) -> Option<()> {
                     else {
                         continue;
                     };
-                    let Some(ln) = get_prop(scope, el, "localName") else {
-                        continue;
-                    };
-                    let Some(cls) = call_method(scope, reg, "get", &[ln]) else {
-                        continue;
-                    };
-                    if !cls.boolean_value(scope) {
-                        continue;
-                    }
-                    let (up, conn) = ce_get(scope, global, nid);
-                    if !up && kind.as_deref() != Some("c") {
-                        if let Some(ce) = ce_obj {
-                            let _ = call_method(scope, ce, "_upgradeElement", &[el.into(), cls]);
-                        }
-                    } else if up && !conn && prop_bool(scope, el, "isConnected") {
-                        ce_set(scope, global, nid, true, true, None);
-                        if get_prop(scope, el, "connectedCallback")
-                            .map(|v| v.is_function())
-                            .unwrap_or(false)
-                        {
-                            v8::tc_scope!(let tc, scope);
-                            let _ = call_method(tc, el, "connectedCallback", &[]);
-                            if tc.has_caught() {
-                                if tc.has_terminated() {
-                                    return None;
-                                }
-                                tc.reset();
-                            }
-                        }
+                    if !ce_process_el(scope, global, slot, el, nid, kind.as_deref()) {
+                        return None;
                     }
                 }
                 return None;
@@ -542,36 +516,8 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) -> Option<()> {
                         else {
                             continue;
                         };
-                        let Some(ln) = get_prop(scope, el, "localName") else {
-                            continue;
-                        };
-                        let Some(cls) = call_method(scope, reg, "get", &[ln]) else {
-                            continue;
-                        };
-                        if !cls.boolean_value(scope) {
-                            continue;
-                        }
-                        let (up, conn) = ce_get(scope, global, nid);
-                        if !up {
-                            if let Some(ce) = ce_obj {
-                                let _ =
-                                    call_method(scope, ce, "_upgradeElement", &[el.into(), cls]);
-                            }
-                        } else if !conn && prop_bool(scope, el, "isConnected") {
-                            ce_set(scope, global, nid, true, true, None);
-                            if get_prop(scope, el, "connectedCallback")
-                                .map(|v| v.is_function())
-                                .unwrap_or(false)
-                            {
-                                v8::tc_scope!(let tc, scope);
-                                let _ = call_method(tc, el, "connectedCallback", &[]);
-                                if tc.has_caught() {
-                                    if tc.has_terminated() {
-                                        return None;
-                                    }
-                                    tc.reset();
-                                }
-                            }
+                        if !ce_process_el(scope, global, slot, el, nid, None) {
+                            return None;
                         }
                     }
                     return None;
@@ -630,36 +576,9 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) -> Option<()> {
                 if nt != 1 {
                     continue;
                 }
-                let Some(ln) = get_prop(scope, el, "localName") else {
-                    continue;
-                };
-                let Some(cls) = call_method(scope, reg, "get", &[ln]) else {
-                    continue;
-                };
-                if !cls.boolean_value(scope) {
-                    continue;
-                }
                 let nid = crate::dom_wrapper::dom_node_nid(scope, el).map(f64::from).unwrap_or(0.0) as i64;
-                let (up, conn) = ce_get(scope, global, nid);
-                if !up {
-                    if let Some(ce) = ce_obj {
-                        let _ = call_method(scope, ce, "_upgradeElement", &[el.into(), cls]);
-                    }
-                } else if !conn && prop_bool(scope, el, "isConnected") {
-                    ce_set(scope, global, nid, true, true, None);
-                    if get_prop(scope, el, "connectedCallback")
-                        .map(|v| v.is_function())
-                        .unwrap_or(false)
-                    {
-                        v8::tc_scope!(let tc, scope);
-                        let _ = call_method(tc, el, "connectedCallback", &[]);
-                        if tc.has_caught() {
-                            if tc.has_terminated() {
-                                return None;
-                            }
-                            tc.reset();
-                        }
-                    }
+                if !ce_process_el(scope, global, slot, el, nid, None) {
+                    return None;
                 }
             }
         }
@@ -670,7 +589,9 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) -> Option<()> {
             }
             let reactions = prop_arr(scope, scan, "dce").or_else(|| prop_arr(scope, scan, "e"));
             let reactions = reactions?;
-            custom_registry_map(scope, global)?;
+            if !ce_ever(scope, global) {
+                return None;
+            }
             for i in 0..reactions.length() {
                 let Some(r) = reactions.get_index(scope, i) else {
                     continue;
@@ -683,13 +604,15 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) -> Option<()> {
                 let nv = v8::Number::new(scope, nid);
                 if let Some(el) =
                     crate::webidl::dom::dom_wrap_sel::wrap_el_val_fast(scope, global, nv.into())
-                    && ce_name_registered(scope, global, el) {
+                    && ce_name_registered(scope, global, slot, el) {
                         fire_disconnected(scope, global, el);
                     }
             }
         }
         2 => {
-            custom_registry_map(scope, global)?;
+            if !ce_ever(scope, global) {
+                return None;
+            }
             let root = as_obj(args.get(0))?;
             let scan_reactions = as_obj(args.get(1))
                 .and_then(|s| get_prop(scope, s, "ce"))
@@ -709,7 +632,7 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) -> Option<()> {
                         crate::webidl::dom::dom_wrap_sel::wrap_el_val_fast(scope, global, nv.into())
                     {
                         let nt = prop_i32(scope, el, "nodeType").unwrap_or(0);
-                        if nt == 1 && ce_name_registered(scope, global, el) {
+                        if nt == 1 && ce_name_registered(scope, global, slot, el) {
                             fire_disconnected(scope, global, el);
                         }
                     }
@@ -730,7 +653,7 @@ webidl_cb!(fn cb_ce_helper(scope, args, mut rv) -> Option<()> {
                     }
                 }
                 let nt = prop_i32(scope, el, "nodeType").unwrap_or(0);
-                if nt == 1 && ce_name_registered(scope, global, el) {
+                if nt == 1 && ce_name_registered(scope, global, slot, el) {
                     fire_disconnected(scope, global, el);
                 }
             }

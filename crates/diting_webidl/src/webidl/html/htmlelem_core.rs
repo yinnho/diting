@@ -158,44 +158,66 @@ webidl_cb!(pub(crate) fn cb_htmlelement_ctor(scope, args, mut rv) {
         return;
     }
     let nt = args.new_target();
-    if let Some(ce) = get_prop(scope, global, "customElements")
+    let realm_win = crate::webidl::iframe::iframe_win_native::current_realm_win(scope, global)
+        .or_else(|| {
+            Local::<v8::Object>::try_from(nt).ok().and_then(|nto| {
+                crate::webidl::iframe::iframe_context::object_iframe_win(scope, global, nto)
+            })
+        });
+    let ce_opt = realm_win
+        .and_then(|w| get_prop(scope, w, "customElements"))
         .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        .or_else(|| {
+            get_prop(scope, global, "customElements")
+                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+        });
+    if let Some(ce) = ce_opt
         && let Some(by_ctor) =
             get_prop(scope, ce, "_byCtor").and_then(|v| Local::<v8::Map>::try_from(v).ok())
-            && let Some(tag_v) = by_ctor
-                .get(scope, nt)
-                .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
-            {
-                let tag_lc = tag_v
-                    .to_string(scope)
-                    .map(|s| s.to_rust_string_lossy(scope).to_ascii_lowercase())
-                    .unwrap_or_default();
-                let tv = v8_str(scope, &tag_lc);
-                if let Some(nid_i) =
-                    crate::dom_direct::with_dom_tree(scope, |h| h.create_element(&tag_lc, XHTML_NS))
+        && let Some(tag_v) = by_ctor
+            .get(scope, nt)
+            .filter(|v| !v.is_null_or_undefined() && v.boolean_value(scope))
+    {
+        let tag_lc = tag_v
+            .to_string(scope)
+            .map(|s| s.to_rust_string_lossy(scope).to_ascii_lowercase())
+            .unwrap_or_default();
+        let tv = v8_str(scope, &tag_lc);
+        if let Some(nid_i) =
+            crate::dom_direct::with_dom_tree(scope, |h| h.create_element(&tag_lc, XHTML_NS))
+        {
+            let fresh_v = crate::webidl::dom::dom_wrap_sel::wrap_new_html_elem_direct(
+                scope, global, nid_i, &tag_lc, tv,
+            );
+            if let Ok(fresh_o) = Local::<v8::Object>::try_from(fresh_v) {
+                if let Some(owner_doc) =
+                    get_prop(scope, ce, "_ownerDoc").filter(|v| v.is_object() && !v.is_null())
                 {
-                    let fresh_v = crate::webidl::dom::dom_wrap_sel::wrap_new_html_elem_direct(
-                        scope, global, nid_i, &tag_lc, tv,
+                    crate::webidl::core::v8_util::owner_doc_set(
+                        scope,
+                        global,
+                        fresh_o.into(),
+                        owner_doc,
                     );
-                    if let Ok(fresh_o) = Local::<v8::Object>::try_from(fresh_v) {
-                        if let Some(nt_p) = Local::<v8::Object>::try_from(nt)
-                            .ok()
-                            .and_then(|nto| get_prop(scope, nto, "prototype"))
-                            .filter(|v| v.is_object())
-                        {
-                            let _ = fresh_o.set_prototype(scope, nt_p);
-                        }
-                        let _ = call_global(
-                            scope,
-                            global,
-                            "_ceSetUpgraded",
-                            &[fresh_o.into(), ce.into()],
-                        );
-                        rv.set(fresh_o.into());
-                        return;
-                    }
                 }
+                if let Ok(nto) = Local::<v8::Object>::try_from(nt) {
+                    if let Some(nt_p) = get_prop(scope, nto, "prototype").filter(|v| v.is_object())
+                    {
+                        let _ = fresh_o.set_prototype(scope, nt_p);
+                    }
+                    crate::webidl::window::face::face_mark_if_needed(scope, global, fresh_o, nto);
+                }
+                let _ = call_global(
+                    scope,
+                    global,
+                    "_ceSetUpgraded",
+                    &[fresh_o.into(), ce.into()],
+                );
+                rv.set(fresh_o.into());
+                return;
             }
+        }
+    }
     let nm = new_target_name(scope, nt, "HTMLElement");
     svg_throw_type(
         scope,
@@ -248,19 +270,42 @@ webidl_cb!(fn cb_html_has_instance(scope, args, mut rv) {
         rv.set_bool(false);
         return;
     }
-    if let Some(this_proto) = get_prop(scope, args.this(), "prototype").filter(|v| v.is_object())
-        && let Some(obj_proto) = obj
-            .get_prototype(scope)
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            && !obj_proto.strict_equals(this_proto)
-                && get_prop(scope, obj_proto, "constructor")
+    if let Some(this_proto) = get_prop(scope, args.this(), "prototype").filter(|v| v.is_object()) {
+        let this_is_child =
+            crate::webidl::iframe::iframe_proto::host_proto_of(scope, this_proto).is_some()
+                || get_prop(scope, args.this(), "_isChildRealmCtor")
+                    .is_some_and(|v| v.boolean_value(scope));
+        let mut found_this_proto = false;
+        let mut obj_is_child = false;
+        let mut cur = obj.get_prototype(scope);
+        for _ in 0..24 {
+            let Some(pv) = cur else { break };
+            if pv.is_null_or_undefined() {
+                break;
+            }
+            if pv.strict_equals(this_proto) {
+                found_this_proto = true;
+                break;
+            }
+            if crate::webidl::iframe::iframe_proto::host_proto_of(scope, pv).is_some() {
+                obj_is_child = true;
+            } else if let Ok(po) = Local::<v8::Object>::try_from(pv)
+                && get_prop(scope, po, "constructor")
                     .and_then(|v| Local::<v8::Object>::try_from(v).ok())
                     .and_then(|c| get_prop(scope, c, "_isChildRealmCtor"))
                     .is_some_and(|v| v.boolean_value(scope))
             {
-                rv.set_bool(false);
-                return;
+                obj_is_child = true;
             }
+            cur = Local::<v8::Object>::try_from(pv)
+                .ok()
+                .and_then(|o| o.get_prototype(scope));
+        }
+        if !found_this_proto && (this_is_child || obj_is_child) {
+            rv.set_bool(false);
+            return;
+        }
+    }
     let ns_ok = match get_prop(scope, obj, "namespaceURI") {
         None => true,
         Some(v) if v.is_undefined() => true,

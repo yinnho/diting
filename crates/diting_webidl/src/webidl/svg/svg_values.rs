@@ -115,7 +115,7 @@ pub(crate) fn is_proto_in_chain(
         if p.is_null_or_undefined() {
             return false;
         }
-        if p.strict_equals(tp) {
+        if crate::webidl::iframe::iframe_proto::proto_matches(scope, p, tp) {
             return true;
         }
         let Some(po) = as_obj(p) else {

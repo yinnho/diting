@@ -258,7 +258,7 @@ pub(crate) fn is_instance_of_ctor(
         let Some(pv) = p else {
             return false;
         };
-        if pv.strict_equals(proto) {
+        if crate::webidl::iframe::iframe_proto::proto_matches(scope, pv, proto) {
             return true;
         }
         let Some(next) = as_obj(pv) else {

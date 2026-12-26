@@ -225,7 +225,7 @@ pub(crate) fn has_proto_fast(
         let Some(p) = cur else {
             break;
         };
-        if p.strict_equals(ep) {
+        if crate::webidl::iframe::iframe_proto::proto_matches(scope, p, ep) {
             return true;
         }
         let Ok(po) = Local::<v8::Object>::try_from(p) else {
@@ -319,25 +319,25 @@ pub(crate) fn elem_special_kind(
     if arr
         .get_index(scope, 9)
         .filter(|v| v.is_object())
-        .is_some_and(|p| proto.strict_equals(p))
+        .is_some_and(|p| crate::webidl::iframe::iframe_proto::proto_matches(scope, proto, p))
         || arr
             .get_index(scope, 10)
             .filter(|v| v.is_object())
-            .is_some_and(|p| proto.strict_equals(p))
+            .is_some_and(|p| crate::webidl::iframe::iframe_proto::proto_matches(scope, proto, p))
     {
         return ELEM_KIND_SCRIPT;
     }
     if arr
         .get_index(scope, 11)
         .filter(|v| v.is_object())
-        .is_some_and(|p| proto.strict_equals(p))
+        .is_some_and(|p| crate::webidl::iframe::iframe_proto::proto_matches(scope, proto, p))
     {
         return ELEM_KIND_STYLE;
     }
     if arr
         .get_index(scope, 12)
         .filter(|v| v.is_object())
-        .is_some_and(|p| proto.strict_equals(p))
+        .is_some_and(|p| crate::webidl::iframe::iframe_proto::proto_matches(scope, proto, p))
     {
         return ELEM_KIND_INPUT;
     }
@@ -367,7 +367,7 @@ pub(crate) fn is_style_elem_fast(
     };
     arr.get_index(scope, 11)
         .filter(|v| v.is_object())
-        .is_some_and(|sp| proto.strict_equals(sp))
+        .is_some_and(|sp| crate::webidl::iframe::iframe_proto::proto_matches(scope, proto, sp))
 }
 
 pub(crate) fn is_input_elem_fast(
@@ -393,7 +393,7 @@ pub(crate) fn is_input_elem_fast(
     };
     arr.get_index(scope, 12)
         .filter(|v| v.is_object())
-        .is_some_and(|ip| proto.strict_equals(ip))
+        .is_some_and(|ip| crate::webidl::iframe::iframe_proto::proto_matches(scope, proto, ip))
 }
 
 pub(crate) fn is_script_elem_fast(
@@ -419,11 +419,11 @@ pub(crate) fn is_script_elem_fast(
     };
     arr.get_index(scope, 9)
         .filter(|v| v.is_object())
-        .is_some_and(|p| proto.strict_equals(p))
+        .is_some_and(|p| crate::webidl::iframe::iframe_proto::proto_matches(scope, proto, p))
         || arr
             .get_index(scope, 10)
             .filter(|v| v.is_object())
-            .is_some_and(|p| proto.strict_equals(p))
+            .is_some_and(|p| crate::webidl::iframe::iframe_proto::proto_matches(scope, proto, p))
 }
 
 /// HTML §4.12.1.1: parser-inserted `<script>` elements that were initially
@@ -492,11 +492,11 @@ pub(crate) fn notify_element_children_changed(
     let is_script = arr
         .get_index(scope, 9)
         .filter(|v| v.is_object())
-        .is_some_and(|p| proto.strict_equals(p))
+        .is_some_and(|p| crate::webidl::iframe::iframe_proto::proto_matches(scope, proto, p))
         || arr
             .get_index(scope, 10)
             .filter(|v| v.is_object())
-            .is_some_and(|p| proto.strict_equals(p));
+            .is_some_and(|p| crate::webidl::iframe::iframe_proto::proto_matches(scope, proto, p));
     if is_script {
         if !crate::webidl::security::trusted_types_sinks::ext::is_in_script_tt_rewrite()
             && get_prop(scope, parent, "isConnected").is_some_and(|v| v.boolean_value(scope))
@@ -509,7 +509,7 @@ pub(crate) fn notify_element_children_changed(
     if arr
         .get_index(scope, 11)
         .filter(|v| v.is_object())
-        .is_some_and(|p| proto.strict_equals(p))
+        .is_some_and(|p| crate::webidl::iframe::iframe_proto::proto_matches(scope, proto, p))
     {
         crate::webidl::cssom::cssom_sheets::detach_style_sheet_obj(scope, global, parent);
     }

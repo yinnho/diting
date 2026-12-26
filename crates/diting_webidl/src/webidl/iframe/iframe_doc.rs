@@ -167,54 +167,8 @@ fn populate_iframe_doc_html(
         {
             set_prop(scope, this, "_title", tc);
         }
-        reproto_iframe_templates_in(scope, this, root);
-    }
-}
-
-fn iframe_template_proto<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    doc: Local<'_, v8::Object>,
-) -> Option<Local<'s, v8::Object>> {
-    let cw = prop_obj(scope, doc, "_win")?;
-    let ctor = prop_obj(scope, cw, "HTMLTemplateElement")?;
-    prop_obj(scope, ctor, "prototype")
-}
-
-fn reproto_iframe_template(
-    scope: &mut v8::PinScope<'_, '_>,
-    doc: Local<'_, v8::Object>,
-    el: Local<'_, v8::Object>,
-) {
-    let is_tpl = get_prop(scope, el, "tagName")
-        .filter(|v| v.is_string())
-        .is_some_and(|v| {
-            v.to_rust_string_lossy(scope)
-                .eq_ignore_ascii_case("template")
-        });
-    if !is_tpl {
-        return;
-    }
-    if let Some(proto) = iframe_template_proto(scope, doc) {
-        let _ = el.set_prototype(scope, proto.into());
-    }
-}
-
-fn reproto_iframe_templates_in(
-    scope: &mut v8::PinScope<'_, '_>,
-    doc: Local<'_, v8::Object>,
-    root: Local<'_, v8::Object>,
-) {
-    let Some(proto) = iframe_template_proto(scope, doc) else {
-        return;
-    };
-    let sel = v8_str(scope, "template");
-    if let Some(list) = call_method(scope, root, "querySelectorAll", &[sel.into()]).and_then(as_obj)
-    {
-        let len = prop_u32(scope, list, "length").unwrap_or(0);
-        for i in 0..len {
-            if let Some(el) = idx_obj(scope, list, i) {
-                let _ = el.set_prototype(scope, proto.into());
-            }
+        if let Some(win) = prop_obj(scope, this, "_win") {
+            super::iframe_proto::reproto_iframe_doc_initial_nodes(scope, global, win, this);
         }
     }
 }
@@ -784,7 +738,6 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
                                 .as_deref()
                                 == Some(id.as_str())
                             {
-                                reproto_iframe_template(scope, this, el);
                                 rv.set(el.into());
                                 return;
                             }
@@ -823,9 +776,6 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
                     return;
                 }
                 if let Some(r) = call_method(scope, root, "querySelector", &[sel]) {
-                    if let Some(ro) = as_obj(r) {
-                        reproto_iframe_template(scope, this, ro);
-                    }
                     rv.set(r);
                 }
             }
@@ -861,31 +811,18 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
                     }
                 };
                 if let Some(r) = call_method(scope, root, "querySelectorAll", &[sel]) {
-                    if root_matches {
-                        if let Some(ro) = as_obj(r) {
-                            let len = prop_u32(scope, ro, "length").unwrap_or(0);
-                            let arr = v8::Array::new(scope, (len + 1) as i32);
-                            arr.set_index(scope, 0, root.into());
-                            for i in 0..len {
-                                if let Some(item) = ro.get_index(scope, i) {
-                                    if let Some(io) = as_obj(item) {
-                                        reproto_iframe_template(scope, this, io);
-                                    }
-                                    arr.set_index(scope, i + 1, item);
-                                }
-                            }
-                            if let Some(nl) = call_global(scope, global, "_nodeList", &[arr.into()])
-                            {
-                                rv.set(nl);
-                                return;
+                    if root_matches && let Some(ro) = as_obj(r) {
+                        let len = prop_u32(scope, ro, "length").unwrap_or(0);
+                        let arr = v8::Array::new(scope, (len + 1) as i32);
+                        arr.set_index(scope, 0, root.into());
+                        for i in 0..len {
+                            if let Some(item) = ro.get_index(scope, i) {
+                                arr.set_index(scope, i + 1, item);
                             }
                         }
-                    } else if let Some(ro) = as_obj(r) {
-                        let len = prop_u32(scope, ro, "length").unwrap_or(0);
-                        for i in 0..len {
-                            if let Some(item) = idx_obj(scope, ro, i) {
-                                reproto_iframe_template(scope, this, item);
-                            }
+                        if let Some(nl) = call_global(scope, global, "_nodeList", &[arr.into()]) {
+                            rv.set(nl);
+                            return;
                         }
                     }
                     rv.set(r);
@@ -910,31 +847,18 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
                 let tag_s = args.get(0).to_rust_string_lossy(scope);
                 let include_root = tag_s == "*" || tag_s.eq_ignore_ascii_case("html");
                 if let Some(r) = call_method(scope, root, "querySelectorAll", &[args.get(0)]) {
-                    if include_root {
-                        if let Some(ro) = as_obj(r) {
-                            let len = prop_u32(scope, ro, "length").unwrap_or(0);
-                            let arr = v8::Array::new(scope, (len + 1) as i32);
-                            arr.set_index(scope, 0, root.into());
-                            for i in 0..len {
-                                if let Some(item) = ro.get_index(scope, i) {
-                                    if let Some(io) = as_obj(item) {
-                                        reproto_iframe_template(scope, this, io);
-                                    }
-                                    arr.set_index(scope, i + 1, item);
-                                }
-                            }
-                            if let Some(nl) = call_global(scope, global, "_nodeList", &[arr.into()])
-                            {
-                                rv.set(nl);
-                                return;
+                    if include_root && let Some(ro) = as_obj(r) {
+                        let len = prop_u32(scope, ro, "length").unwrap_or(0);
+                        let arr = v8::Array::new(scope, (len + 1) as i32);
+                        arr.set_index(scope, 0, root.into());
+                        for i in 0..len {
+                            if let Some(item) = ro.get_index(scope, i) {
+                                arr.set_index(scope, i + 1, item);
                             }
                         }
-                    } else if let Some(ro) = as_obj(r) {
-                        let len = prop_u32(scope, ro, "length").unwrap_or(0);
-                        for i in 0..len {
-                            if let Some(item) = idx_obj(scope, ro, i) {
-                                reproto_iframe_template(scope, this, item);
-                            }
+                        if let Some(nl) = call_global(scope, global, "_nodeList", &[arr.into()]) {
+                            rv.set(nl);
+                            return;
                         }
                     }
                     rv.set(r);
@@ -981,13 +905,19 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
                 })
             };
             if let Some(r) = res {
-                if (7..=11).contains(&op)
-                    && let Some(ro) = as_obj(r) {
-                        crate::webidl::core::v8_util::owner_doc_set(scope, global, ro.into(), this.into());
-                        if op == 7 || op == 8 {
-                            reproto_iframe_template(scope, this, ro);
-                        }
+                if let Some(ro) = as_obj(r) {
+                    if (7..=11).contains(&op) {
+                        crate::webidl::core::v8_util::owner_doc_set(
+                            scope,
+                            global,
+                            ro.into(),
+                            this.into(),
+                        );
                     }
+                    if let Some(win) = prop_obj(scope, this, "_win") {
+                        super::iframe_proto::reproto_host_obj_to_iframe(scope, global, win, ro);
+                    }
+                }
                 rv.set(r);
             }
         }
@@ -1002,6 +932,9 @@ webidl_cb!(fn cb_iframe_doc_method(scope, global, args, mut rv) {
                         r,
                         this.into(),
                     );
+                    if let Some(win) = prop_obj(scope, this, "_win") {
+                        super::iframe_proto::reproto_host_obj_to_iframe(scope, global, win, r);
+                    }
                     rv.set(r.into());
                 }
         }

@@ -7,7 +7,8 @@
 
 use crate::webidl::core::v8_helpers::rv_opt;
 use crate::webidl::core::v8_util::{
-    priv_call, priv_get_fn, priv_get_map, priv_set, prop_fn, prop_i32, prop_obj, webidl_cb,
+    as_obj, priv_call, priv_get_fn, priv_get_map, priv_set, prop_bool, prop_fn, prop_i32, prop_obj,
+    prop_str_lossy, webidl_cb,
 };
 use v8::Local;
 
@@ -16,18 +17,18 @@ use super::htmlelem_core::{
 };
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
 use crate::webidl::svg::svg_values::{
-    el_get_attr, el_has_attr, el_rm_attr, el_set_attr, set_num, svg_dacc, svg_dmth, svg_proto,
-    svg_throw_type,
+    el_get_attr, el_has_attr, el_rm_attr, el_set_attr, get_num, is_proto_in_chain, mk_svg_matrix,
+    set_num, svg_dacc, svg_dmth, svg_proto, svg_throw_type,
 };
 
 pub(crate) use super::html_dialog::install_html_dialog;
 
 crate::webidl::core::v8_util::ext_refs!(=>
     cb_svg_element_ctor, cb_svg_pass_ctor, cb_svg_point_init_ctor, cb_svg_gfx_bbox,
-    cb_svg_geom_total_len, cb_svg_geom_pt_at_len, cb_svg_str_refl_get,
-    cb_svg_str_refl_set, cb_svg_a_rellist_get, cb_svg_style_dis_get, cb_svg_style_dis_set,
-    cb_svg_viewbox_get, cb_canvas_get_ctx, cb_canvas_to_data_url, cb_canvas_to_blob,
-    cb_canvas_dim_get, cb_canvas_dim_set,
+    cb_svg_gfx_ctm, cb_svg_gfx_screen_ctm, cb_svg_geom_total_len, cb_svg_geom_pt_at_len,
+    cb_svg_str_refl_get, cb_svg_str_refl_set, cb_svg_a_rellist_get, cb_svg_style_dis_get,
+    cb_svg_style_dis_set, cb_svg_viewbox_get, cb_canvas_get_ctx, cb_canvas_to_data_url,
+    cb_canvas_to_blob, cb_canvas_dim_get, cb_canvas_dim_set,
 );
 
 webidl_cb!(fn cb_svg_element_ctor(scope, args) {
@@ -100,6 +101,283 @@ webidl_cb!(fn cb_svg_gfx_bbox(scope, mut rv) {
         set_num(scope, o, k, 0.0);
     }
     rv.set(o.into());
+});
+
+const SVG_NS: &str = "http://www.w3.org/2000/svg";
+
+#[inline]
+fn svg_mat_mul(x: [f64; 6], y: [f64; 6]) -> [f64; 6] {
+    [
+        x[0] * y[0] + x[2] * y[1],
+        x[1] * y[0] + x[3] * y[1],
+        x[0] * y[2] + x[2] * y[3],
+        x[1] * y[2] + x[3] * y[3],
+        x[0] * y[4] + x[2] * y[5] + x[4],
+        x[1] * y[4] + x[3] * y[5] + x[5],
+    ]
+}
+
+fn parse_svg_len_attr(raw: &str) -> Option<f64> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let num_part = t.strip_suffix("px").unwrap_or(t).trim();
+    num_part.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn parse_svg_transform_matrix(src: &str) -> [f64; 6] {
+    let mut acc = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut rest = src;
+    while let Some(open) = rest.find('(') {
+        let head = rest[..open].trim_end();
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find(')') else {
+            break;
+        };
+        let body = &after_open[..close];
+        rest = &after_open[close + 1..];
+        let fn_name = head
+            .rsplit_once(|c: char| !c.is_ascii_alphabetic())
+            .map(|(_, w)| w)
+            .unwrap_or(head);
+        let nums: Vec<f64> = body
+            .trim()
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|t| !t.is_empty())
+            .filter_map(|t| t.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .collect();
+        let nz = |i: usize| -> f64 { nums.get(i).copied().unwrap_or(0.0) };
+        let item = match fn_name {
+            "matrix" if nums.len() >= 6 => [nz(0), nz(1), nz(2), nz(3), nz(4), nz(5)],
+            "translate" if !nums.is_empty() => [1.0, 0.0, 0.0, 1.0, nz(0), nz(1)],
+            "scale" if !nums.is_empty() => {
+                let sx = nz(0);
+                let sy = if nums.len() > 1 { nz(1) } else { sx };
+                [sx, 0.0, 0.0, sy, 0.0, 0.0]
+            }
+            "rotate" if !nums.is_empty() => {
+                let a = nz(0);
+                let cx = nz(1);
+                let cy = nz(2);
+                let (s, c) = (a * std::f64::consts::PI / 180.0).sin_cos();
+                [c, s, -s, c, cx - c * cx + s * cy, cy - s * cx - c * cy]
+            }
+            "skewX" if !nums.is_empty() => {
+                let tn = (nz(0) * std::f64::consts::PI / 180.0).tan();
+                [1.0, 0.0, tn, 1.0, 0.0, 0.0]
+            }
+            "skewY" if !nums.is_empty() => {
+                let tn = (nz(0) * std::f64::consts::PI / 180.0).tan();
+                [1.0, tn, 0.0, 1.0, 0.0, 0.0]
+            }
+            _ => continue,
+        };
+        acc = svg_mat_mul(acc, item);
+    }
+    acc
+}
+
+fn svg_viewbox_matrix(
+    scope: &mut v8::PinScope<'_, '_>,
+    el: Local<'_, v8::Object>,
+    vp_w: f64,
+    vp_h: f64,
+) -> [f64; 6] {
+    let ident = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    if vp_w <= 0.0 || vp_h <= 0.0 {
+        return ident;
+    }
+    let Some(raw) = el_get_attr(scope, el, "viewBox") else {
+        return ident;
+    };
+    let nums: Vec<f64> = raw
+        .trim()
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .collect();
+    if nums.len() != 4 || nums[2] <= 0.0 || nums[3] <= 0.0 {
+        return ident;
+    }
+    let (min_x, min_y, vb_w, vb_h) = (nums[0], nums[1], nums[2], nums[3]);
+    let par_raw = el_get_attr(scope, el, "preserveAspectRatio").unwrap_or_default();
+    let mut tokens = par_raw.split_whitespace().peekable();
+    if tokens.peek().copied() == Some("defer") {
+        tokens.next();
+    }
+    let align = tokens.next().unwrap_or("xMidYMid");
+    let meet_or_slice = tokens.next().unwrap_or("meet");
+    let sx = vp_w / vb_w;
+    let sy = vp_h / vb_h;
+    if align == "none" {
+        return [sx, 0.0, 0.0, sy, -min_x * sx, -min_y * sy];
+    }
+    let s = if meet_or_slice == "slice" {
+        sx.max(sy)
+    } else {
+        sx.min(sy)
+    };
+    let ax = if align.starts_with("xMin") {
+        0.0
+    } else if align.starts_with("xMax") {
+        1.0
+    } else {
+        0.5
+    };
+    let ay = if align.ends_with("YMin") {
+        0.0
+    } else if align.ends_with("YMax") {
+        1.0
+    } else {
+        0.5
+    };
+    let e = ax * (vp_w - vb_w * s) - min_x * s;
+    let f = ay * (vp_h - vb_h * s) - min_y * s;
+    [s, 0.0, 0.0, s, e, f]
+}
+
+fn compute_svg_ctm(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    this: Local<'_, v8::Object>,
+    screen: bool,
+) -> Option<[f64; 6]> {
+    if !prop_bool(scope, this, "isConnected")
+        || crate::webidl::dom::intersection_geom::has_display_none_in_chain(scope, global, this)
+    {
+        return None;
+    }
+    let mut chain: Vec<Local<v8::Object>> = Vec::with_capacity(8);
+    let mut cur = this;
+    for _ in 0..256 {
+        chain.push(cur);
+        let Some(parent) = prop_obj(scope, cur, "parentElement") else {
+            break;
+        };
+        if prop_str_lossy(scope, parent, "namespaceURI").as_deref() != Some(SVG_NS) {
+            break;
+        }
+        cur = parent;
+    }
+    chain.reverse();
+
+    let is_viewport_el = |sc: &mut v8::PinScope<'_, '_>, el: Local<'_, v8::Object>| -> bool {
+        matches!(
+            prop_str_lossy(sc, el, "localName").as_deref(),
+            Some("svg" | "symbol")
+        )
+    };
+
+    let start_idx = if screen {
+        0
+    } else {
+        // Nearest strictly-enclosing viewport element, or the outermost element itself.
+        chain[..chain.len().saturating_sub(1)]
+            .iter()
+            .rposition(|&el| is_viewport_el(scope, el))
+            .unwrap_or(0)
+    };
+
+    let root = chain[start_idx];
+    let mut m = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut root_w = el_get_attr(scope, root, "width")
+        .as_deref()
+        .and_then(parse_svg_len_attr)
+        .unwrap_or(0.0);
+    let mut root_h = el_get_attr(scope, root, "height")
+        .as_deref()
+        .and_then(parse_svg_len_attr)
+        .unwrap_or(0.0);
+
+    if screen
+        && let Some(rect) = call_method(scope, root, "getBoundingClientRect", &[]).and_then(as_obj)
+    {
+        let left = get_num(scope, rect, "left").unwrap_or(0.0);
+        let top = get_num(scope, rect, "top").unwrap_or(0.0);
+        let rw = get_num(scope, rect, "width").unwrap_or(0.0);
+        let rh = get_num(scope, rect, "height").unwrap_or(0.0);
+        if left.is_finite() && top.is_finite() {
+            m = svg_mat_mul(m, [1.0, 0.0, 0.0, 1.0, left, top]);
+        }
+        if rw > 0.0 {
+            root_w = rw;
+        }
+        if rh > 0.0 {
+            root_h = rh;
+        }
+    }
+
+    for (offset, &el) in chain[start_idx..].iter().enumerate() {
+        let is_vp = is_viewport_el(scope, el);
+        if offset > 0 && is_vp {
+            let x = el_get_attr(scope, el, "x")
+                .as_deref()
+                .and_then(parse_svg_len_attr)
+                .unwrap_or(0.0);
+            let y = el_get_attr(scope, el, "y")
+                .as_deref()
+                .and_then(parse_svg_len_attr)
+                .unwrap_or(0.0);
+            if x != 0.0 || y != 0.0 {
+                m = svg_mat_mul(m, [1.0, 0.0, 0.0, 1.0, x, y]);
+            }
+        }
+        if (offset > 0 || screen || chain.len() == 1)
+            && let Some(tf) = el_get_attr(scope, el, "transform")
+            && !tf.trim().is_empty()
+        {
+            m = svg_mat_mul(m, parse_svg_transform_matrix(&tf));
+        }
+        if is_vp {
+            let (vw, vh) = if offset == 0 {
+                (root_w, root_h)
+            } else {
+                (
+                    el_get_attr(scope, el, "width")
+                        .as_deref()
+                        .and_then(parse_svg_len_attr)
+                        .unwrap_or(0.0),
+                    el_get_attr(scope, el, "height")
+                        .as_deref()
+                        .and_then(parse_svg_len_attr)
+                        .unwrap_or(0.0),
+                )
+            };
+            m = svg_mat_mul(m, svg_viewbox_matrix(scope, el, vw, vh));
+        }
+    }
+    Some(m)
+}
+
+fn ctm_common<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    this: Local<'_, v8::Object>,
+    screen: bool,
+) -> Local<'s, v8::Value> {
+    let global = scope.get_current_context().global(scope);
+    if let Some((_, gfx_p)) = svg_proto(scope, global, "SVGGraphicsElement")
+        && !is_proto_in_chain(scope, this.into(), gfx_p)
+    {
+        svg_throw_type(scope, "Illegal invocation");
+        return v8::undefined(scope).into();
+    }
+    match compute_svg_ctm(scope, global, this, screen) {
+        Some(m) => mk_svg_matrix(scope, global, m).into(),
+        None => v8::null(scope).into(),
+    }
+}
+
+webidl_cb!(fn cb_svg_gfx_ctm(scope, args, mut rv) {
+    let out = ctm_common(scope, args.this(), false);
+    rv.set(out);
+});
+
+webidl_cb!(fn cb_svg_gfx_screen_ctm(scope, args, mut rv) {
+    let out = ctm_common(scope, args.this(), true);
+    rv.set(out);
 });
 
 webidl_cb!(fn cb_svg_geom_total_len(scope, args, mut rv) {
@@ -357,22 +635,8 @@ pub(crate) fn install_svg_and_canvas(
         return;
     };
     svg_dmth(scope, gfx_p, "getBBox", 0, cb_svg_gfx_bbox, None);
-    svg_dmth(
-        scope,
-        gfx_p,
-        "getScreenCTM",
-        0,
-        crate::webidl::core::v8_util::cb_ret_null,
-        None,
-    );
-    svg_dmth(
-        scope,
-        gfx_p,
-        "getCTM",
-        0,
-        crate::webidl::core::v8_util::cb_ret_null,
-        None,
-    );
+    svg_dmth(scope, gfx_p, "getScreenCTM", 0, cb_svg_gfx_screen_ctm, None);
+    svg_dmth(scope, gfx_p, "getCTM", 0, cb_svg_gfx_ctm, None);
 
     // SVGPoint initial class shell (later finalized by install_svg_root)
     if let Some((pt_c, _)) = crate::webidl::core::value_families::build_iface(

@@ -359,20 +359,28 @@ pub(crate) fn face_labels<'s>(
     call_global(scope, global, "_nodeList", &[out.into()])
 }
 
-pub(crate) fn is_foreign_doc_connected(
-    scope: &mut v8::PinScope<'_, '_>,
+pub(crate) fn foreign_connected_doc<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
     _global: Local<'_, v8::Object>,
     start: Local<'_, v8::Object>,
-) -> bool {
-    let mut top = start;
+) -> Option<Local<'s, v8::Object>> {
+    let mut top = Local::new(scope, start);
     for _ in 0..256 {
         let next = get_prop(scope, top, "parentNode")
             .filter(|v| v.is_object() && !v.is_null())
-            .and_then(as_obj);
+            .and_then(as_obj)
+            .or_else(|| {
+                get_prop(scope, top, "host")
+                    .filter(|v| v.is_object() && !v.is_null())
+                    .and_then(as_obj)
+            });
         match next {
             Some(p) => top = p,
             None => break,
         }
+    }
+    if prop_i32(scope, top, "nodeType") == Some(9) {
+        return Some(top);
     }
     let od = get_prop(scope, top, "_ownerDoc")
         .filter(|v| v.is_object() && !v.is_null())
@@ -381,14 +389,21 @@ pub(crate) fn is_foreign_doc_connected(
             crate::webidl::core::v8_util::owner_doc_get(scope, top.into())
                 .filter(|v| v.is_object() && !v.is_null())
                 .and_then(as_obj)
-        });
-    let Some(doc) = od else {
-        return false;
-    };
-    if get_prop(scope, doc, "_root").is_some_and(|r| r.strict_equals(top.into())) {
-        return true;
+        })?;
+    if get_prop(scope, od, "_root").is_some_and(|r| r.strict_equals(top.into()))
+        || get_prop(scope, od, "documentElement").is_some_and(|de| de.strict_equals(top.into()))
+    {
+        return Some(od);
     }
-    get_prop(scope, doc, "documentElement").is_some_and(|de| de.strict_equals(top.into()))
+    None
+}
+
+pub(crate) fn is_foreign_doc_connected(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    start: Local<'_, v8::Object>,
+) -> bool {
+    foreign_connected_doc(scope, global, start).is_some()
 }
 
 pub(crate) fn adopt_node_impl<'s>(

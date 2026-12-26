@@ -917,10 +917,10 @@ async fn test_iframe_realm_dispatch_rides_native_core() {
         await new Promise(r => setTimeout(r, 30));
         const doc = f.contentDocument, win = f.contentWindow;
         const shape = {
-            docIsDoc: doc instanceof Document,
-            docIsNode: doc instanceof Node,
-            winIsWin: win instanceof Window,
-            winIsET: win instanceof EventTarget,
+            docIsDoc: doc instanceof win.Document && !(doc instanceof Document),
+            docIsNode: doc instanceof win.Node && !(doc instanceof Node),
+            winIsWin: win instanceof win.Window && !(win instanceof Window),
+            winIsET: win instanceof win.EventTarget && !(win instanceof EventTarget),
             addIsNative: win.addEventListener === EventTarget.prototype.addEventListener
                 && doc.addEventListener === EventTarget.prototype.addEventListener,
             docOldStoreGone: !Object.prototype.hasOwnProperty.call(doc, '_listeners'),
@@ -2343,4 +2343,139 @@ async fn test_iframe_and_domparser_replace_child_and_webidl_non_constructible_me
     assert_eq!(v["newAelThrew"], serde_json::json!(true), "{v}");
     assert_eq!(v["newRelThrew"], serde_json::json!(true), "{v}");
     assert_eq!(v["fired"], serde_json::json!(1), "{v}");
+}
+
+/// Regression test for per-iframe WebIDL prototype isolation (Angular/Zone.js
+/// cross-realm pollution bug discovered in Speedometer 3.1 sequential 20/20):
+/// mutating `EventTarget.prototype.addEventListener`, `HTMLElement.prototype.onload`,
+/// `Element.prototype.setAttribute`, `Node.prototype.cloneNode`, and
+/// `CSSStyleDeclaration.prototype.cssText` inside an iframe must NEVER leak onto
+/// top-window prototypes, and navigating the same iframe to a second document
+/// must still fire `frame.onload` in the parent window.
+#[tokio::test(flavor = "current_thread")]
+async fn iframe_prototype_isolation_blocks_zonejs_cross_realm_pollution() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    rt.set_url("https://example.com/runner.html");
+    let script = r##"async () => {
+        const f = document.createElement('iframe');
+        document.body.appendChild(f);
+        // Trigger initial blank iframe setup (which installs one-time CSP DOM hooks)
+        // BEFORE snapshotting top-window prototypes so we measure only iframe script mutation.
+        void f.contentDocument;
+        const origTopAel = EventTarget.prototype.addEventListener;
+        const origTopOnload = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'onload');
+        const origTopSetAttr = Element.prototype.setAttribute;
+        const origTopClone = Node.prototype.cloneNode;
+        const origTopCssText = Object.getOwnPropertyDescriptor(CSSStyleDeclaration.prototype, 'cssText');
+
+        await new Promise((resolve) => {
+            f.onload = resolve;
+            f.srcdoc = '<!doctype html><body><div id="a" style="color:red">hi</div><script>' +
+                'window.__protoChecks = {' +
+                '  etDistinct: EventTarget.prototype !== top.EventTarget.prototype,' +
+                '  htmlDistinct: HTMLElement.prototype !== top.HTMLElement.prototype,' +
+                '  elemDistinct: Element.prototype !== top.Element.prototype,' +
+                '  nodeDistinct: Node.prototype !== top.Node.prototype,' +
+                '  docDistinct: Document.prototype !== top.Document.prototype,' +
+                '  cssDistinct: CSSStyleDeclaration.prototype !== top.CSSStyleDeclaration.prototype,' +
+                '  divOwnRealm: document.getElementById("a") instanceof HTMLDivElement && !(document.getElementById("a") instanceof top.HTMLDivElement),' +
+                '  divCtor: document.getElementById("a").constructor === HTMLDivElement,' +
+                '  createdOwnRealm: document.createElement("span") instanceof HTMLSpanElement && !(document.createElement("span") instanceof top.HTMLSpanElement),' +
+                '  styleOwnRealm: document.getElementById("a").style instanceof CSSStyleDeclaration && !(document.getElementById("a").style instanceof top.CSSStyleDeclaration),' +
+                '  etProtoRoot: Object.getPrototypeOf(EventTarget.prototype) === Object.prototype,' +
+                '};' +
+                // Simulate zone.js patching EventTarget, HTMLElement, Element, Node, CSSStyleDeclaration
+                'const childOrigAel = EventTarget.prototype.addEventListener;' +
+                'EventTarget.prototype.addEventListener = function(type, fn, opts) {' +
+                '  window.__zoneCalls = (window.__zoneCalls || 0) + 1;' +
+                '  return childOrigAel.call(this, type, function zoneWrap(e) { return fn.call(this, e); }, opts);' +
+                '};' +
+                'const patchProp = (proto, prop) => {' +
+                '  let cur = proto, d = null;' +
+                '  while (!d && cur) { d = Object.getOwnPropertyDescriptor(cur, prop); if (!d) cur = Object.getPrototypeOf(cur); }' +
+                '  if (d && cur) Object.defineProperty(cur, prop, { configurable: true, enumerable: true, get() { return d.get.call(this); }, set(v) { this.addEventListener(prop.slice(2), v); } });' +
+                '};' +
+                'patchProp(HTMLElement.prototype, "onload");' +
+                'patchProp(CSSStyleDeclaration.prototype, "cssText");' +
+                'Element.prototype.setAttribute = function(k, v) { window.__setAttrPatched = true; return top.Element.prototype.setAttribute.call(this, k, v); };' +
+                'Node.prototype.cloneNode = function(d) { window.__clonePatched = true; return top.Node.prototype.cloneNode.call(this, d); };' +
+                'const a = document.getElementById("a");' +
+                'let childClicked = false;' +
+                'a.addEventListener("click", () => { childClicked = true; });' +
+                'a.dispatchEvent(new Event("click"));' +
+                'window.__childClicked = childClicked;' +
+                '</script></body>';
+        });
+
+        const protoChecks = f.contentWindow.__protoChecks;
+        const childClicked = f.contentWindow.__childClicked;
+        const zoneCalls = f.contentWindow.__zoneCalls;
+
+        const topUnpolluted = {
+            aelSame: EventTarget.prototype.addEventListener === origTopAel,
+            onloadSame: Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'onload').set === origTopOnload.set,
+            setAttrSame: Element.prototype.setAttribute === origTopSetAttr,
+            cloneSame: Node.prototype.cloneNode === origTopClone,
+            cssTextSame: Object.getOwnPropertyDescriptor(CSSStyleDeclaration.prototype, 'cssText').set === origTopCssText.set,
+        };
+
+        // Critical Speedometer runner step: set frame.onload WHILE the Zone.js iframe
+        // is still alive, then navigate frame.srcdoc to a second suite!
+        let secondLoaded = false;
+        await new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error('second iframe onload hung!')), 1500);
+            f.onload = () => {
+                clearTimeout(timer);
+                secondLoaded = !!f.contentDocument.getElementById('second-app');
+                resolve();
+            };
+            f.srcdoc = '<!doctype html><body><main id="second-app">ok</main></body>';
+        });
+
+        // Also confirm top-window listeners still fire normally after disposal.
+        const hostDiv = document.createElement('div');
+        let hostFired = false;
+        hostDiv.addEventListener('ping', () => { hostFired = true; });
+        hostDiv.dispatchEvent(new Event('ping'));
+        f.remove();
+
+        return { protoChecks, childClicked, zoneCalls, topUnpolluted, secondLoaded, hostFired };
+    }"##;
+    let res = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap();
+    let v = res.value.unwrap();
+    assert_eq!(
+        v["protoChecks"],
+        serde_json::json!({
+            "etDistinct": true,
+            "htmlDistinct": true,
+            "elemDistinct": true,
+            "nodeDistinct": true,
+            "docDistinct": true,
+            "cssDistinct": true,
+            "divOwnRealm": true,
+            "divCtor": true,
+            "createdOwnRealm": true,
+            "styleOwnRealm": true,
+            "etProtoRoot": true,
+        }),
+        "{v}"
+    );
+    assert_eq!(v["childClicked"], serde_json::json!(true), "{v}");
+    assert!(v["zoneCalls"].as_i64().unwrap_or(0) >= 1, "{v}");
+    assert_eq!(
+        v["topUnpolluted"],
+        serde_json::json!({
+            "aelSame": true,
+            "onloadSame": true,
+            "setAttrSame": true,
+            "cloneSame": true,
+            "cssTextSame": true,
+        }),
+        "{v}"
+    );
+    assert_eq!(v["secondLoaded"], serde_json::json!(true), "{v}");
+    assert_eq!(v["hostFired"], serde_json::json!(true), "{v}");
 }

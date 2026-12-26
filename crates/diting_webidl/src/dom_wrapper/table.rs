@@ -1182,12 +1182,37 @@ pub(crate) fn wrapper_birth(
         (cand, root)
     })
     .unwrap_or((false, -1));
-    let should_be_weak = weak_cand && !(has_iframes && table.borrow().is_iframe_root(root_nid));
+    let in_iframe_root = has_iframes && root_nid >= 0 && table.borrow().is_iframe_root(root_nid);
+    let should_be_weak = weak_cand && !in_iframe_root;
     if should_be_weak {
         table.borrow_mut().insert_weak(scope, nid, obj);
     } else {
         table.borrow_mut().insert_strong(scope, nid, obj);
     }
+    if in_iframe_root && let Some(root_el) = wrapper_get_fast(scope, root_nid) {
+        crate::webidl::iframe::iframe_proto::reproto_from_iframe_root(scope, root_el, obj);
+    }
+}
+
+/// Return all currently materialized live JS wrappers in the DOM subtree rooted
+/// at `root_nid` (used during iframe construction to re-prototype the initial
+/// `<html>`/`<head>`/`<body>` nodes minted before `_IframeWindow` existed).
+pub(crate) fn collect_live_subtree_wrappers<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    root_nid: i32,
+) -> Vec<Local<'s, v8::Object>> {
+    if root_nid < 0 {
+        return Vec::new();
+    }
+    let nids = with_dom_tree_ref(scope, |dom| collect_subtree_nids(dom, root_nid))
+        .unwrap_or_else(|| vec![root_nid]);
+    let mut out = Vec::new();
+    for n in nids {
+        if let Some(w) = wrapper_get_fast(scope, n) {
+            out.push(w);
+        }
+    }
+    out
 }
 
 #[inline]
