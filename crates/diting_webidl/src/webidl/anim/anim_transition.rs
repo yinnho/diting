@@ -135,27 +135,46 @@ pub(crate) fn on_computed_style_flush(
     }
     IN_TRANS_STYLE_PROBE.with(|c| c.set(true));
     let _guard = TransProbeGuard;
-    let connected_nid = crate::dom_wrapper::dom_node_nid(scope, el)
+    let fast_nid_and_vp = crate::dom_wrapper::dom_node_nid(scope, el)
         .filter(|&n| n >= 0)
-        .filter(|&n| {
-            crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(n)).unwrap_or(false)
+        .and_then(|n| {
+            if crate::dom_direct::with_dom_tree(scope, |h| h.is_connected(n)).unwrap_or(false) {
+                Some((n, String::new()))
+            } else {
+                get_prop(scope, el, "ownerDocument")
+                    .and_then(as_obj)
+                    .filter(|d| get_prop(scope, *d, "_iframeEl").is_some_and(|v| v.is_object()))
+                    .and_then(|_| call_global(scope, global, "_ditingIframeViewport", &[el.into()]))
+                    .and_then(as_obj)
+                    .and_then(|ivp| get_prop(scope, ivp, "arg"))
+                    .filter(|v| v.is_string())
+                    .map(|v| (n, format!("|vp={}", v.to_rust_string_lossy(scope))))
+            }
         });
-    if let Some(nid) = connected_nid {
+    if let Some((nid, vp_suffix)) = fast_nid_and_vp {
         if priv_get_obj(scope, el, PRIV_TRANS_LAST).is_none() {
-            if let Some(vals) = with_layout_host(scope, |h| {
-                [
-                    h.computed_style_prop(nid, "opacity|style_only"),
-                    h.computed_style_prop(nid, "color|style_only"),
-                    h.computed_style_prop(nid, "background-color|style_only"),
-                    h.computed_style_prop(nid, "transform|style_only"),
-                    h.computed_style_prop(nid, "left|style_only"),
-                    h.computed_style_prop(nid, "top|style_only"),
-                    h.computed_style_prop(nid, "right|style_only"),
-                    h.computed_style_prop(nid, "bottom|style_only"),
-                    h.computed_style_prop(nid, "width|style_only"),
-                    h.computed_style_prop(nid, "height|style_only"),
-                ]
-            }) {
+            let vals_opt = with_layout_host(scope, |h| {
+                if vp_suffix.is_empty() {
+                    [
+                        h.computed_style_prop(nid, "opacity|style_only"),
+                        h.computed_style_prop(nid, "color|style_only"),
+                        h.computed_style_prop(nid, "background-color|style_only"),
+                        h.computed_style_prop(nid, "transform|style_only"),
+                        h.computed_style_prop(nid, "left|style_only"),
+                        h.computed_style_prop(nid, "top|style_only"),
+                        h.computed_style_prop(nid, "right|style_only"),
+                        h.computed_style_prop(nid, "bottom|style_only"),
+                        h.computed_style_prop(nid, "width|style_only"),
+                        h.computed_style_prop(nid, "height|style_only"),
+                    ]
+                } else {
+                    std::array::from_fn(|i| {
+                        let p = TRANS_WATCHED[i];
+                        h.computed_style_prop(nid, &format!("{p}{vp_suffix}|style_only"))
+                    })
+                }
+            });
+            if let Some(vals) = vals_opt {
                 let snap_obj = v8::Object::new(scope);
                 let defaults = [
                     "1",
@@ -181,7 +200,11 @@ pub(crate) fn on_computed_style_flush(
                 return;
             }
         } else if let Some(dur) = with_layout_host(scope, |h| {
-            h.computed_style_prop(nid, "transition-duration|style_only")
+            if vp_suffix.is_empty() {
+                h.computed_style_prop(nid, "transition-duration|style_only")
+            } else {
+                h.computed_style_prop(nid, &format!("transition-duration{vp_suffix}|style_only"))
+            }
         }) {
             if !dur.is_empty() && dur != "0s" && dur.split(',').any(|d| css_seconds(d) > 0.0) {
                 let _ = call_global(scope, global, "_scheduleTransitionCheck", &[el.into()]);

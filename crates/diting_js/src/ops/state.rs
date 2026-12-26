@@ -25,11 +25,34 @@ pub struct DialogPause {
     pub resolver: std::sync::mpsc::SyncSender<(bool, Option<String>)>,
 }
 
-/// (epoch, subtree root, viewport w bits, viewport h bits, run) — the
-/// iframe sub-run memo key, see `JsState::iframe_layout_cache`.
+/// (epoch, subtree root, viewport w bits, viewport h bits, has_paint,
+/// text_ink_extent, run) — the iframe sub-run memo key, see
+/// `JsState::iframe_layout_cache`.
 #[cfg(feature = "screenshot")]
-type IframeLayoutCache =
-    std::cell::RefCell<Option<(u64, NodeId, u32, u32, std::rc::Rc<LayoutRun>)>>;
+type IframeLayoutCache = std::cell::RefCell<
+    Option<(
+        u64,
+        NodeId,
+        u32,
+        u32,
+        bool,
+        (f32, f32),
+        std::rc::Rc<LayoutRun>,
+    )>,
+>;
+/// (epoch, subtree root, viewport w bits, viewport h bits, styles) — style-only
+/// iframe cascade cache for `getComputedStyle` / custom-property reads without
+/// forcing a full Taffy layout solve.
+#[cfg(feature = "screenshot")]
+type IframeStyleCache = std::cell::RefCell<
+    Option<(
+        u64,
+        NodeId,
+        u32,
+        u32,
+        std::rc::Rc<HashMap<NodeId, diting_css::ComputedStyle>>,
+    )>,
+>;
 /// (epoch, solved geometry, paint-stripped cascade digest) — see
 /// `JsState::geometry_cache`.
 #[cfg(feature = "screenshot")]
@@ -414,6 +437,10 @@ pub struct JsState {
     /// fabricated windows publish), never the main page's.
     #[cfg(feature = "screenshot")]
     pub(super) iframe_layout_cache: IframeLayoutCache,
+    /// Style-only cascade memo for the active fabricated iframe subtree root,
+    /// keyed `(epoch, subtree root, vw bits, vh bits)`.
+    #[cfg(feature = "screenshot")]
+    pub(super) iframe_style_cache: IframeStyleCache,
     /// Full taffy solves this state has run — a test probe, so the
     /// paint-only path can assert it stays flat across seeks.
     #[cfg(feature = "screenshot")]
@@ -454,6 +481,11 @@ pub struct JsState {
     #[cfg(feature = "screenshot")]
     pub(super) shadow_sheet_parse_cache:
         std::cell::RefCell<std::collections::HashMap<u64, ParsedShadowSheet>>,
+    /// Parsed stylesheet cache for fabricated iframe subtrees, keyed by
+    /// `(css_bytes, viewport, media_type, media_overrides)` digest so repeated
+    /// DOM mutations inside an iframe do not re-parse unchanged stylesheets.
+    #[cfg(feature = "screenshot")]
+    pub(super) iframe_sheet_parse_cache: std::cell::RefCell<Option<(u64, ParsedShadowSheet)>>,
     /// Merged light + shadow `@property` registry snapshot for the most recent
     /// cascade when shadow stylesheets declare `@property` rules.
     #[cfg(feature = "screenshot")]
@@ -805,6 +837,7 @@ impl JsState {
             || self.style_cache.borrow().is_some()
             || self.geometry_cache.borrow().is_some()
             || self.iframe_layout_cache.borrow().is_some()
+            || self.iframe_style_cache.borrow().is_some()
             || self.attr_selector_names.borrow().is_some()
     }
 
@@ -832,6 +865,7 @@ impl JsState {
             self.layout_burst_borrowed.set(false);
         }
         *self.iframe_layout_cache.borrow_mut() = None;
+        *self.iframe_style_cache.borrow_mut() = None;
     }
 
     /// Drop the memoized layout run and stamp the invalidation revision.
@@ -872,6 +906,33 @@ impl JsState {
     #[cfg(feature = "screenshot")]
     pub(crate) fn drop_iframe_layout(&self) {
         *self.iframe_layout_cache.borrow_mut() = None;
+        *self.iframe_style_cache.borrow_mut() = None;
+    }
+
+    /// Canvas pixel-buffer commit invalidation: new RGBA pixels in a `<canvas>`
+    /// never change CSS computed styles or Taffy box geometry, only rendered
+    /// paint items. Keep geometry-only caches and style caches intact, and
+    /// never invalidate main-document caches when an iframe `<canvas>` draws.
+    #[cfg(feature = "screenshot")]
+    pub(crate) fn drop_canvas_paint(&self, is_main_connected: bool) {
+        self.layout_rev.set(self.layout_rev.get().wrapping_add(1));
+        if is_main_connected {
+            if self.layout_paint_ready.get() {
+                *self.layout_cache.borrow_mut() = None;
+                self.layout_paint_ready.set(false);
+                self.layout_text_ink_extent.set((0.0, 0.0));
+                self.layout_burst_borrowed.set(false);
+            }
+        } else {
+            let has_paint = self
+                .iframe_layout_cache
+                .borrow()
+                .as_ref()
+                .is_some_and(|e| e.4);
+            if has_paint {
+                *self.iframe_layout_cache.borrow_mut() = None;
+            }
+        }
     }
 
     /// #278 Tier 1 on-demand layout release: drop heavy per-run geometry,
@@ -896,6 +957,7 @@ impl JsState {
         *self.geometry_cache.borrow_mut() = None;
         *self.style_cache.borrow_mut() = None;
         *self.iframe_layout_cache.borrow_mut() = None;
+        *self.iframe_style_cache.borrow_mut() = None;
         *self.sticky_shift_cache.borrow_mut() = None;
         *self.xpath_snapshot_cache.borrow_mut() = None;
         self.image_decode_cache.clear_rgba();
@@ -923,6 +985,7 @@ impl JsState {
             shadow_cache.clear();
             shadow_cache.shrink_to_fit();
         }
+        *self.iframe_sheet_parse_cache.borrow_mut() = None;
         if let Some(dom) = self.dom.as_ref() {
             dom.clear_idle_caches();
         }
@@ -938,6 +1001,7 @@ impl JsState {
             || self.geometry_cache.borrow().is_some()
             || self.style_cache.borrow().is_some()
             || self.iframe_layout_cache.borrow().is_some()
+            || self.iframe_style_cache.borrow().is_some()
             || self.sticky_shift_cache.borrow().is_some()
             || self.xpath_snapshot_cache.borrow().is_some()
             || self.image_decode_cache.has_rgba()
@@ -950,6 +1014,7 @@ impl JsState {
         self.sheet_parse_cache.borrow().is_some()
             || self.var_rules_cache.borrow().is_some()
             || !self.shadow_sheet_parse_cache.borrow().is_empty()
+            || self.iframe_sheet_parse_cache.borrow().is_some()
             || self.web_fonts.borrow().has_parse_caches()
             || !self.image_decode_cache.is_empty()
     }
@@ -1060,6 +1125,8 @@ impl JsState {
             #[cfg(feature = "screenshot")]
             iframe_layout_cache: std::cell::RefCell::new(None),
             #[cfg(feature = "screenshot")]
+            iframe_style_cache: std::cell::RefCell::new(None),
+            #[cfg(feature = "screenshot")]
             solves: std::cell::Cell::new(0),
             #[cfg(feature = "screenshot")]
             band_paints: std::cell::Cell::new(0),
@@ -1117,6 +1184,8 @@ impl JsState {
             var_rules_cache: std::cell::RefCell::new(None),
             #[cfg(feature = "screenshot")]
             shadow_sheet_parse_cache: std::cell::RefCell::new(std::collections::HashMap::new()),
+            #[cfg(feature = "screenshot")]
+            iframe_sheet_parse_cache: std::cell::RefCell::new(None),
             #[cfg(feature = "screenshot")]
             effective_props_snap: std::cell::RefCell::new(None),
             #[cfg(feature = "screenshot")]

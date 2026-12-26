@@ -24,9 +24,8 @@ pub(super) use super::hit_test::hit_test_point_impl;
 use super::hit_test::is_in_viewport_fixed_subtree_root;
 #[cfg(feature = "screenshot")]
 use super::layout_run::{
-    ensure_layout_run, ensure_paint_layout_run, iframe_layout_run, iframe_layout_run_opts,
-    is_element_scroller, is_in_viewport_fixed_subtree, is_viewport_fixed, parse_iframe_viewport,
-    parse_iframe_viewport_opts, sticky_shifts,
+    ensure_layout_run, ensure_paint_layout_run, iframe_layout_run_opts, is_element_scroller,
+    is_in_viewport_fixed_subtree, is_viewport_fixed, parse_iframe_viewport_opts, sticky_shifts,
 };
 
 #[cfg(feature = "screenshot")]
@@ -551,7 +550,11 @@ pub(crate) fn ext_sheet_put_impl(gs: &JsState, key: &str, value: &str) {
     {
         #[cfg(feature = "screenshot")]
         {
-            gs.drop_layout();
+            if diting_webidl::document::is_iframe_only_ext_sheet_key(gs.dom.as_ref(), key) {
+                gs.drop_iframe_layout();
+            } else {
+                gs.drop_layout();
+            }
         }
     }
 }
@@ -690,6 +693,7 @@ pub(super) fn iframe_layout_rect_vals(
     nid: NodeId,
     vw: f32,
     vh: f32,
+    no_scroll: bool,
 ) -> Option<[f64; 4]> {
     if !gs.layout_policy.uses_real_layout() {
         return None;
@@ -701,7 +705,7 @@ pub(super) fn iframe_layout_rect_vals(
     if root == dom.document() {
         return None;
     }
-    let run = iframe_layout_run(gs, dom, root, vw, vh);
+    let run = iframe_layout_run_opts(gs, dom, root, vw, vh, no_scroll);
     let Some(&[mut x, mut y, w, h]) = run.0.get(&nid) else {
         return Some([0.0; 4]);
     };
@@ -771,6 +775,7 @@ pub(super) fn iframe_local_geom_vals(
     nid: NodeId,
     vw: f32,
     vh: f32,
+    no_scroll: bool,
 ) -> Option<[f64; 10]> {
     if !gs.layout_policy.uses_real_layout() {
         return None;
@@ -782,7 +787,7 @@ pub(super) fn iframe_local_geom_vals(
     if root == dom.document() {
         return None;
     }
-    let run = iframe_layout_run(gs, dom, root, vw, vh);
+    let run = iframe_layout_run_opts(gs, dom, root, vw, vh, no_scroll);
     run.4.get(&nid).map(|&([x, y, w, h], [a, b, c, d, e, f])| {
         [
             f64::from(x),
@@ -961,8 +966,8 @@ pub(super) fn is_scroll_container_val(
         root = p;
     }
     if root != dom.document() && !iframe_vp.is_empty() {
-        let (vw, vh) = parse_iframe_viewport(iframe_vp);
-        let run = iframe_layout_run(gs, dom, root, vw, vh);
+        let (vw, vh, no_scroll) = parse_iframe_viewport_opts(iframe_vp);
+        let run = iframe_layout_run_opts(gs, dom, root, vw, vh, no_scroll);
         return is_element_scroller(dom, &run.0, &run.2, nid);
     }
     let epoch = dom.layout_epoch();
@@ -1164,8 +1169,8 @@ pub(super) fn viewport_bars_vals(
     let html_of =
         |styles: &HashMap<NodeId, diting_css::ComputedStyle>| root_html_node(dom, root, styles);
     if root != dom.document() && !arg2.is_empty() {
-        let (vw, vh) = parse_iframe_viewport(arg2);
-        let run = iframe_layout_run(gs, dom, root, vw, vh);
+        let (vw, vh, no_scroll) = parse_iframe_viewport_opts(arg2);
+        let run = iframe_layout_run_opts(gs, dom, root, vw, vh, no_scroll);
         return Some(pack(html_of(&run.2), &run.2));
     }
     let epoch = dom.layout_epoch();

@@ -1,0 +1,325 @@
+//! Style-only and full-layout runs over orphan fabricated `<iframe>` subtrees.
+//!
+//! Split out of [`super`] so main-document layout orchestration and iframe
+//! subdocument caching stay in cohesive modules.
+
+#[cfg(feature = "screenshot")]
+use std::collections::HashMap;
+
+#[cfg(feature = "screenshot")]
+use diting_dom::{DomTree, NodeId};
+
+#[cfg(feature = "screenshot")]
+use super::super::JsState;
+#[cfg(feature = "screenshot")]
+use super::LayoutRun;
+#[cfg(feature = "screenshot")]
+use super::sheet_cache;
+
+/// Parse the `"w,h[,noscroll]"` viewport the JS side measured for the iframe
+/// element on the host page (arg2 of the iframe layout ops). Anything
+/// unparseable or non-positive falls back to the CSS default replaced box
+/// `300x150` — the same box the fabricated `_IframeWindow` publishes before
+/// layout exists.
+#[cfg(feature = "screenshot")]
+pub(crate) fn parse_iframe_viewport_opts(arg2: &str) -> (f32, f32, bool) {
+    let mut it = arg2.split(',');
+    let w = it.next().and_then(|s| s.parse::<f32>().ok());
+    let h = it.next().and_then(|s| s.parse::<f32>().ok());
+    let no_scroll = it.next().is_some_and(|s| s.trim() == "noscroll");
+    match (w, h) {
+        (Some(w), Some(h)) if w > 0.0 && h > 0.0 => (w, h, no_scroll),
+        _ => (300.0, 150.0, no_scroll),
+    }
+}
+
+#[cfg(feature = "screenshot")]
+fn iframe_parse_css(
+    gs: &JsState,
+    css: &str,
+    vw: f32,
+    vh: f32,
+) -> (u64, super::super::state::ParsedShadowSheet) {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    css.hash(&mut h);
+    css.len().hash(&mut h);
+    vw.to_bits().hash(&mut h);
+    vh.to_bits().hash(&mut h);
+    matches!(gs.media_type, diting_css::CssMediaType::Print).hash(&mut h);
+    gs.media_overrides.features.hash(&mut h);
+    let key = h.finish();
+    if let Some(hit) = gs
+        .iframe_sheet_parse_cache
+        .borrow()
+        .as_ref()
+        .and_then(|(k, arc)| (*k == key).then(|| std::sync::Arc::clone(arc)))
+    {
+        return (key, hit);
+    }
+    *gs.iframe_sheet_parse_cache.borrow_mut() = None;
+    let parsed = diting_css::props::with_session_props(None, &[], || {
+        let (rules, keyframes) = diting_css::parse_stylesheet_timed_with(
+            css,
+            (vw, vh),
+            gs.media_type,
+            &gs.media_overrides,
+        );
+        std::sync::Arc::new((rules, keyframes, diting_css::props::registry_snapshot()))
+    });
+    *gs.iframe_sheet_parse_cache.borrow_mut() = Some((key, std::sync::Arc::clone(&parsed)));
+    (key, parsed)
+}
+
+#[cfg(feature = "screenshot")]
+fn compute_iframe_styles_fresh(
+    gs: &JsState,
+    dom: &DomTree,
+    root: NodeId,
+    vw: f32,
+    vh: f32,
+) -> HashMap<NodeId, diting_css::ComputedStyle> {
+    let css = {
+        let ext = gs.ext_sheets.borrow();
+        sheet_cache::collect_iframe_css(dom, root, &ext)
+    };
+    let (css_key, parsed) = iframe_parse_css(gs, &css, vw, vh);
+    diting_css::props::with_session_props(Some(&parsed.2), &[], || {
+        let mut styles_map = diting_layout::compute_styles_timed_within_cached(
+            dom,
+            &parsed.0,
+            &parsed.1,
+            None,
+            root,
+            // Transitions are registered against main-document node ids; the
+            // subtree id space here is separate, so the empty slice stands.
+            &[],
+            (vw, vh),
+            Some(css_key),
+        );
+        // Resolve iframe `@property` initial values against the iframe viewport
+        // before restoring the main document's property registry.
+        for cs in styles_map.values_mut() {
+            let fctx = diting_css::FontCtx {
+                own: cs.font_size.unwrap_or(16.0),
+                root: 16.0,
+                viewport_w: vw,
+                viewport_h: vh,
+            };
+            let miss = diting_css::props::missing_initials_with_fonts(&cs.custom, &fctx);
+            if !miss.is_empty() {
+                cs.custom.extend(miss);
+            }
+        }
+        styles_map
+    })
+}
+
+/// Return a warm iframe layout run if one is already cached for `(epoch, root,
+/// vw, vh, no_scroll)` without triggering a fresh solve.
+#[cfg(feature = "screenshot")]
+pub(crate) fn cached_iframe_layout_run(
+    gs: &JsState,
+    dom: &DomTree,
+    root: NodeId,
+    vw: f32,
+    vh: f32,
+    no_scroll: bool,
+) -> Option<std::rc::Rc<LayoutRun>> {
+    let epoch = dom.epoch();
+    let (vwb, vhb) = (if no_scroll { -vw } else { vw }.to_bits(), vh.to_bits());
+    gs.iframe_layout_cache
+        .borrow()
+        .as_ref()
+        .and_then(|(e, r, cw, ch, _, _, run)| {
+            (*e == epoch && *r == root && *cw == vwb && *ch == vhb).then(|| std::rc::Rc::clone(run))
+        })
+}
+
+/// Style-only cascade over an orphan iframe subtree, memoized per `(epoch,
+/// root, vw, vh)` in [`JsState::iframe_style_cache`]. Avoids running Taffy
+/// layout when callers only read non-layout CSS properties or custom properties.
+#[cfg(feature = "screenshot")]
+pub(crate) fn iframe_styles_only(
+    gs: &JsState,
+    dom: &DomTree,
+    root: NodeId,
+    vw: f32,
+    vh: f32,
+) -> std::rc::Rc<HashMap<NodeId, diting_css::ComputedStyle>> {
+    let epoch = dom.epoch();
+    let (vwb, vhb) = (vw.to_bits(), vh.to_bits());
+    if let Some(hit) = gs
+        .iframe_style_cache
+        .borrow()
+        .as_ref()
+        .and_then(|(e, r, cw, ch, styles)| {
+            (*e == epoch && *r == root && *cw == vwb && *ch == vhb)
+                .then(|| std::rc::Rc::clone(styles))
+        })
+    {
+        return hit;
+    }
+    *gs.iframe_style_cache.borrow_mut() = None;
+    let styles = std::rc::Rc::new(compute_iframe_styles_fresh(gs, dom, root, vw, vh));
+    *gs.iframe_style_cache.borrow_mut() =
+        Some((epoch, root, vwb, vhb, std::rc::Rc::clone(&styles)));
+    styles
+}
+
+/// Full paint-bearing layout run over an orphan iframe subtree (used for
+/// screenshot painting in [`super::super::band`]).
+#[cfg(feature = "screenshot")]
+pub(crate) fn iframe_layout_run_paint(
+    gs: &JsState,
+    dom: &DomTree,
+    root: NodeId,
+    vw: f32,
+    vh: f32,
+) -> std::rc::Rc<LayoutRun> {
+    iframe_layout_run_opts_with_ink(gs, dom, root, vw, vh, false, true).0
+}
+
+/// Geometry-only style+layout run over an orphan iframe subtree.
+#[cfg(feature = "screenshot")]
+pub(crate) fn iframe_layout_run_opts(
+    gs: &JsState,
+    dom: &DomTree,
+    root: NodeId,
+    vw: f32,
+    vh: f32,
+    no_scroll: bool,
+) -> std::rc::Rc<LayoutRun> {
+    iframe_layout_run_opts_with_ink(gs, dom, root, vw, vh, no_scroll, false).0
+}
+
+/// One style+layout run over an ORPHAN SUBTREE — a fabricated iframe
+/// document (obscura #976 family), memoized per (epoch, root, viewport,
+/// paint_ready) in [`JsState::iframe_layout_cache`]. When `need_paint` is
+/// `false`, decodes image dimensions only and skips paint-item collection
+/// (`layout_collect_geometry`) while still returning `text_ink_extent`.
+#[cfg(feature = "screenshot")]
+pub(crate) fn iframe_layout_run_opts_with_ink(
+    gs: &JsState,
+    dom: &DomTree,
+    root: NodeId,
+    vw: f32,
+    vh: f32,
+    no_scroll: bool,
+    need_paint: bool,
+) -> (std::rc::Rc<LayoutRun>, (f32, f32)) {
+    let epoch = dom.epoch();
+    let (vwb, vhb) = (if no_scroll { -vw } else { vw }.to_bits(), vh.to_bits());
+    if let Some(hit) =
+        gs.iframe_layout_cache
+            .borrow()
+            .as_ref()
+            .and_then(|(e, r, cw, ch, has_paint, ink, run)| {
+                (*e == epoch
+                    && *r == root
+                    && *cw == vwb
+                    && *ch == vhb
+                    && (!need_paint || *has_paint))
+                    .then(|| (std::rc::Rc::clone(run), *ink))
+            })
+    {
+        return hit;
+    }
+    // Clear stale iframe layout run before rebuilding to avoid 2x peak.
+    *gs.iframe_layout_cache.borrow_mut() = None;
+    let raw_vwb = vw.to_bits();
+    let reused_styles = {
+        let mut sc = gs.iframe_style_cache.borrow_mut();
+        if sc.as_ref().is_some_and(|(e, r, cw, ch, _)| {
+            *e == epoch && *r == root && *cw == raw_vwb && *ch == vhb
+        }) {
+            sc.take().map(|(_, _, _, _, rc)| {
+                std::rc::Rc::try_unwrap(rc).unwrap_or_else(|r| (*r).clone())
+            })
+        } else {
+            None
+        }
+    };
+    let mut styles_map =
+        reused_styles.unwrap_or_else(|| compute_iframe_styles_fresh(gs, dom, root, vw, vh));
+    let fonts = diting_layout::diting_fonts::font_book();
+    let ((rects, items, paint_order, local_geom, sticky_spans, scroller_spans), ink) =
+        super::super::fonts::with_doc_web_fonts(gs, dom, root.raw(), || {
+            let decode_mode = if need_paint {
+                diting_layout::ImageDecodeMode::FullRgba
+            } else {
+                diting_layout::ImageDecodeMode::DimensionsOnly
+            };
+            let solved = diting_layout::with_scrollbars_hidden(
+                gs.scrollbars_hidden.get() || no_scroll,
+                || {
+                    diting_layout::layout_solve_rooted_with_cache(
+                        dom,
+                        &styles_map,
+                        &fonts,
+                        vw,
+                        vh,
+                        None,
+                        None,
+                        Some(root),
+                        Some(&gs.image_decode_cache),
+                        decode_mode,
+                    )
+                },
+            );
+            solved.annotate_styles(&mut styles_map);
+            if need_paint {
+                let canvases = gs.canvas_images.borrow();
+                let res = diting_layout::layout_collect_with_images(
+                    dom,
+                    &styles_map,
+                    &fonts,
+                    &solved,
+                    vw,
+                    Some(&canvases),
+                );
+                drop(canvases);
+                let ink = diting_layout::paint::text_ink_extent(&res.1);
+                (res, ink)
+            } else {
+                let (rects, paint_order, local_geom, ink) =
+                    diting_layout::layout_collect_geometry(dom, &styles_map, &fonts, &solved, vw);
+                (
+                    (
+                        rects,
+                        Vec::new(),
+                        paint_order,
+                        local_geom,
+                        Vec::new(),
+                        Vec::new(),
+                    ),
+                    ink,
+                )
+            }
+        });
+    let run = std::rc::Rc::new((
+        rects
+            .into_iter()
+            .map(|(id, r)| (id, [r.x, r.y, r.width, r.height]))
+            .collect(),
+        paint_order,
+        styles_map,
+        items,
+        local_geom
+            .into_iter()
+            .map(|(id, (r, m))| (id, ([r.x, r.y, r.width, r.height], m)))
+            .collect(),
+        sticky_spans,
+        scroller_spans,
+    ));
+    *gs.iframe_layout_cache.borrow_mut() = Some((
+        epoch,
+        root,
+        vwb,
+        vhb,
+        need_paint,
+        ink,
+        std::rc::Rc::clone(&run),
+    ));
+    (run, ink)
+}

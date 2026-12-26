@@ -64,6 +64,7 @@ pub(crate) fn build_iframe_doc_win_ct(
     let mut saved_handlers: Vec<(&'static str, Local<v8::Value>)> = Vec::new();
     if let Some(old_doc) = prop_obj(scope, el, "_iframeDoc") {
         crate::webidl::dom::webmcp_api::on_iframe_doc_unload(scope, global, old_doc, false);
+        crate::webidl::iframe::iframe_proto::cleanup_unloaded_iframe_doc(scope, old_doc);
     }
     if let Some(old_win) = prop_obj(scope, el, "_iframeWin") {
         if preserve_init_handlers {
@@ -97,6 +98,9 @@ pub(crate) fn build_iframe_doc_win_ct(
     };
     def_own_hidden(scope, el, "_iframeDoc", idoc.into());
     def_own_hidden(scope, el, "_iframeWin", iwin.into());
+    if let Some(proxy) = prop_obj(scope, el, "_iframeWinProxy") {
+        crate::webidl::iframe::iframe_proxy::update_window_proxy_target(scope, proxy, iwin);
+    }
     for (k, v) in saved_handlers {
         set_prop(scope, iwin, k, v);
     }

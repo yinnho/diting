@@ -1430,14 +1430,12 @@ impl<'a> Element for DomElement<'a> {
 
     fn is_root(&self) -> bool {
         self.tree
-            .with_node(self.node_id, |n| {
-                n.parent
-                    .map(|parent_id| {
-                        self.tree
-                            .with_node(parent_id, |p| p.is_document())
-                            .unwrap_or(false)
-                    })
-                    .unwrap_or(false)
+            .with_node(self.node_id, |n| match n.parent {
+                Some(parent_id) => self
+                    .tree
+                    .with_node(parent_id, |p| p.is_document())
+                    .unwrap_or(false),
+                None => self.tree.is_subdoc_root(self.node_id),
             })
             .unwrap_or(false)
     }

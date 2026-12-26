@@ -397,11 +397,13 @@ pub fn ext_sheet_put_raw(
     }
     if value.is_empty()
         && (key.starts_with("\u{0}adopted_shadow:")
+            || key.starts_with("\u{0}adopted_iframe:")
+            || key.starts_with("\u{0}iframe_base:")
             || key.starts_with("\u{0}style:")
             || key.starts_with("\u{0}link:")
             || key.starts_with("\u{0}link_en:"))
     {
-        ext_sheets.borrow_mut().remove(key);
+        return ext_sheets.borrow_mut().remove(key).is_some();
     } else if value.len() <= MAX_EXT_SHEET_BYTES {
         let mut map = ext_sheets.borrow_mut();
         let existing_len = map.get(key).map_or(0, String::len);
@@ -496,15 +498,39 @@ pub(crate) fn has_ext_sheet(scope: &v8::PinScope<'_, '_>, key: &str) -> bool {
     .unwrap_or(false)
 }
 
+/// True when `key` in `ext_sheets` can only affect an orphan fabricated
+/// `<iframe>` document (never the main document's cascade or layout).
+pub fn is_iframe_only_ext_sheet_key(dom: Option<&diting_dom::DomTree>, key: &str) -> bool {
+    if key.starts_with("\u{0}iframe_base:") || key.starts_with("\u{0}adopted_iframe:") {
+        return true;
+    }
+    let rest = key
+        .strip_prefix("\u{0}style:")
+        .or_else(|| key.strip_prefix("\u{0}link:"))
+        .or_else(|| key.strip_prefix("\u{0}link_en:"));
+    if let Some(raw) = rest
+        && let Ok(nid) = raw.parse::<u32>()
+        && let Some(dom) = dom
+    {
+        return !dom.is_connected(NodeId::new(nid));
+    }
+    false
+}
+
 pub(crate) fn ext_sheet_put(scope: &v8::PinScope<'_, '_>, key: &str, value: &str) {
-    let should_invalidate = with_realm(scope, |st| {
+    let (should_invalidate, iframe_only) = with_realm(scope, |st| {
         let core = st.dom_core.borrow();
         core.bump_mutation_epoch();
-        ext_sheet_put_raw(&core.ext_sheets, &core.sheet_link_claims, key, value)
+        let changed = ext_sheet_put_raw(&core.ext_sheets, &core.sheet_link_claims, key, value);
+        let dom_guard = st.dom_tree.borrow();
+        let iframe_only = is_iframe_only_ext_sheet_key(dom_guard.as_ref(), key);
+        (changed, iframe_only)
     })
-    .unwrap_or(false);
+    .unwrap_or((false, false));
     if should_invalidate {
-        let _ = crate::layout_host::with_layout_host_ref(scope, |h| h.invalidate_layout(true));
+        let _ = crate::layout_host::with_layout_host_ref(scope, |h| {
+            h.invalidate_layout(!iframe_only);
+        });
     }
 }
 

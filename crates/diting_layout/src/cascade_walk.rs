@@ -40,9 +40,17 @@ pub(crate) fn read_styles_trace_counters() -> (u64, u64, u64, usize, usize) {
     )
 }
 
-/// Flat CSR-shaped rule buckets for one cascade pass.
+enum BucketIndex {
+    Empty,
+    Dense { base: usize, offsets: Vec<u32> },
+    Sparse(rustc_hash::FxHashMap<u32, (u32, u32)>),
+}
+
+/// Flat CSR-shaped rule buckets for one cascade pass, sized O(rows.len()) so
+/// orphan/iframe subtrees or sparse pseudo-element hits never allocate dense
+/// tables proportional to `DomTree::node_slot_count()`.
 pub(crate) struct RuleBuckets {
-    offsets: Vec<usize>,
+    index: BucketIndex,
     pub(crate) entries: Vec<(usize, u32)>,
 }
 
@@ -50,27 +58,99 @@ impl RuleBuckets {
     /// `rows` are `(node slot, rule index, specificity)`, emitted rule-major
     /// (ascending rule index). That input order is what makes each node's
     /// bucket come out in cascade order without a per-node sort.
-    pub(crate) fn build(node_slots: usize, rows: &[(usize, usize, u32)]) -> Self {
-        let mut counts = vec![0usize; node_slots];
+    pub(crate) fn build(rows: &[(usize, usize, u32)]) -> Self {
+        if rows.is_empty() {
+            return Self {
+                index: BucketIndex::Empty,
+                entries: Vec::new(),
+            };
+        }
+        let mut min_slot = usize::MAX;
+        let mut max_slot = 0usize;
         for &(slot, _, _) in rows {
-            counts[slot] += 1;
+            if slot < min_slot {
+                min_slot = slot;
+            }
+            if slot > max_slot {
+                max_slot = slot;
+            }
         }
-        let mut offsets = vec![0usize; node_slots + 1];
-        for slot in 0..node_slots {
-            offsets[slot + 1] = offsets[slot] + counts[slot];
+        let span = max_slot - min_slot + 1;
+        if span <= rows.len().saturating_mul(8).max(1024) {
+            let mut offsets = vec![0u32; span + 1];
+            for &(slot, _, _) in rows {
+                offsets[slot - min_slot + 1] += 1;
+            }
+            for i in 0..span {
+                offsets[i + 1] += offsets[i];
+            }
+            let mut entries = vec![(0usize, 0u32); rows.len()];
+            let mut cursor = offsets[..span].to_vec();
+            for &(slot, ri, spec) in rows {
+                let rel = slot - min_slot;
+                let at = cursor[rel] as usize;
+                entries[at] = (ri, spec);
+                cursor[rel] = (at + 1) as u32;
+            }
+            Self {
+                index: BucketIndex::Dense {
+                    base: min_slot,
+                    offsets,
+                },
+                entries,
+            }
+        } else {
+            let mut counts: rustc_hash::FxHashMap<u32, u32> =
+                rustc_hash::FxHashMap::with_capacity_and_hasher(
+                    rows.len().min(4096),
+                    Default::default(),
+                );
+            for &(slot, _, _) in rows {
+                *counts.entry(slot as u32).or_insert(0) += 1;
+            }
+            let mut map: rustc_hash::FxHashMap<u32, (u32, u32)> =
+                rustc_hash::FxHashMap::with_capacity_and_hasher(counts.len(), Default::default());
+            let mut cursor: rustc_hash::FxHashMap<u32, u32> =
+                rustc_hash::FxHashMap::with_capacity_and_hasher(counts.len(), Default::default());
+            let mut running = 0u32;
+            for (slot, count) in counts {
+                map.insert(slot, (running, running + count));
+                cursor.insert(slot, running);
+                running += count;
+            }
+            let mut entries = vec![(0usize, 0u32); rows.len()];
+            for &(slot, ri, spec) in rows {
+                let cur = cursor.get_mut(&(slot as u32)).expect("slot counted");
+                let at = *cur as usize;
+                entries[at] = (ri, spec);
+                *cur = (at + 1) as u32;
+            }
+            Self {
+                index: BucketIndex::Sparse(map),
+                entries,
+            }
         }
-        let mut entries = vec![(0usize, 0u32); rows.len()];
-        let mut cursor = offsets[..node_slots].to_vec();
-        for &(slot, ri, spec) in rows {
-            let at = cursor[slot];
-            entries[at] = (ri, spec);
-            cursor[slot] = at + 1;
-        }
-        Self { offsets, entries }
     }
 
+    #[inline]
     pub(crate) fn get(&self, slot: usize) -> &[(usize, u32)] {
-        &self.entries[self.offsets[slot]..self.offsets[slot + 1]]
+        match &self.index {
+            BucketIndex::Empty => &[],
+            BucketIndex::Dense { base, offsets } => {
+                if slot < *base {
+                    return &[];
+                }
+                let rel = slot - *base;
+                if rel + 1 >= offsets.len() {
+                    return &[];
+                }
+                &self.entries[offsets[rel] as usize..offsets[rel + 1] as usize]
+            }
+            BucketIndex::Sparse(map) => match map.get(&(slot as u32)) {
+                Some(&(s, e)) => &self.entries[s as usize..e as usize],
+                None => &[],
+            },
+        }
     }
 }
 
@@ -107,12 +187,11 @@ pub(crate) fn build_cascade_buckets(
     t_styles: Option<std::time::Instant>,
 ) -> BuiltCascadeBuckets {
     let rule_selectors: Vec<&str> = rules.iter().map(|r| r.selector.as_str()).collect();
-    let node_slots = tree.node_slot_count();
     let mut normal_rows = Vec::new();
     let mut pseudo_rows = [Vec::new(), Vec::new()];
     let matched_rule_sets_len: usize;
     let t_match;
-    if shadow_ranges.is_empty() && (within_root.is_some() || tree.shadow_roots().is_empty()) {
+    if shadow_ranges.is_empty() && (within_root.is_some() || !tree.has_connected_shadow_roots()) {
         let sets = match (within_root, css_key) {
             (Some(root), _) => {
                 std::sync::Arc::new(tree.rule_match_sets_within(&rule_selectors, &[root]))
@@ -229,7 +308,10 @@ pub(crate) fn build_cascade_buckets(
     let mut pseudo_content_rule = Vec::new();
     if !pseudo_rows[0].is_empty() || !pseudo_rows[1].is_empty() {
         let mut checked = vec![0u8; rules.len()];
-        let mut elem_has_content = [vec![false; node_slots], vec![false; node_slots]];
+        let mut elem_has_content = [
+            rustc_hash::FxHashSet::default(),
+            rustc_hash::FxHashSet::default(),
+        ];
         for slot in 0..2 {
             for &(hi, ri, _) in &pseudo_rows[slot] {
                 let has = match checked[ri] {
@@ -241,20 +323,20 @@ pub(crate) fn build_cascade_buckets(
                     s => s == 2,
                 };
                 if has {
-                    elem_has_content[slot][hi] = true;
+                    elem_has_content[slot].insert(hi);
                 }
             }
-            pseudo_rows[slot].retain(|&(hi, _, _)| elem_has_content[slot][hi]);
+            pseudo_rows[slot].retain(|&(hi, _, _)| elem_has_content[slot].contains(&hi));
         }
         if !pseudo_rows[0].is_empty() || !pseudo_rows[1].is_empty() {
             pseudo_content_rule = checked.into_iter().map(|s| s == 2).collect();
         }
     }
     let has_pseudo = !pseudo_rows[0].is_empty() || !pseudo_rows[1].is_empty();
-    let node_rules = RuleBuckets::build(node_slots, &normal_rows);
+    let node_rules = RuleBuckets::build(&normal_rows);
     let node_pseudo = [
-        RuleBuckets::build(node_slots, &pseudo_rows[0]),
-        RuleBuckets::build(node_slots, &pseudo_rows[1]),
+        RuleBuckets::build(&pseudo_rows[0]),
+        RuleBuckets::build(&pseudo_rows[1]),
     ];
     BuiltCascadeBuckets {
         node_rules,

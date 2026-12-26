@@ -36,11 +36,15 @@ const UNTRACKED_PARENT: u64 = u64::MAX;
 
 #[derive(Default)]
 struct StyleMemo {
-    /// Single active memo face. Rule-table shifts (`insertRule`, shadow sheet
-    /// attachment, `@container` extra-rule passes) remap surviving entries in
-    /// place via [`FaceMemo::remap`] instead of holding two full copies alive
-    /// simultaneously.
+    /// Single active memo face for the main document. Rule-table shifts
+    /// (`insertRule`, shadow sheet attachment, `@container` extra-rule passes)
+    /// remap surviving entries in place via [`FaceMemo::remap`] instead of
+    /// holding two full copies alive simultaneously.
     face: Option<FaceMemo>,
+    /// Separate memo face for the active fabricated iframe subtree root so
+    /// iframe cascades never evict or collide with main-document entries.
+    /// Boxed so documents without iframes pay only 1 pointer in `StyleMemo`.
+    iframe_face: Option<Box<(NodeId, FaceMemo)>>,
     next_version: u64,
     /// Monotonic generation stamped onto visited entries so removed/detached
     /// DOM nodes are pruned at [`MemoRun::finish`].
@@ -246,6 +250,7 @@ impl Entry {
 
 /// One cascade run's view of the memo; [`MemoRun::finish`] stores it back.
 pub(crate) struct MemoRun {
+    within_root: Option<NodeId>,
     face: FaceMemo,
     next_version: u64,
     run_gen: u32,
@@ -272,6 +277,7 @@ impl MemoRun {
         rules: &[ParsedRule],
         viewport: (f32, f32),
         css_key: Option<u64>,
+        within_root: Option<NodeId>,
     ) -> MemoRun {
         let mut memo = tree
             .take_style_memo()
@@ -284,7 +290,14 @@ impl MemoRun {
         if run_gen == 0 {
             run_gen = 1;
         }
-        let face = match memo.face.take() {
+        let prev_face = match within_root {
+            None => memo.face.take(),
+            Some(root) => memo.iframe_face.take().and_then(|b| {
+                let (r, f) = *b;
+                (r == root).then_some(f)
+            }),
+        };
+        let face = match prev_face {
             Some(mut f) if f.viewport == viewport && f.registry == registry => {
                 let ranks_match = layer_ranks_match(&f.layer_ranks, rules);
                 let fast_same = css_key.is_some()
@@ -316,12 +329,17 @@ impl MemoRun {
                 registry,
                 viewport,
                 entries: FxHashMap::with_capacity_and_hasher(
-                    tree.node_slot_count() / 2 + 16,
+                    if within_root.is_some() {
+                        64
+                    } else {
+                        tree.node_slot_count() / 2 + 16
+                    },
                     Default::default(),
                 ),
             },
         };
         let run = MemoRun {
+            within_root,
             face,
             next_version: memo.next_version.max(1),
             run_gen,
@@ -355,7 +373,10 @@ impl MemoRun {
             .and_then(|b| b.downcast::<StyleMemo>().ok())
             .map(|b| *b)
             .unwrap_or_default();
-        memo.face = Some(self.face);
+        match self.within_root {
+            None => memo.face = Some(self.face),
+            Some(root) => memo.iframe_face = Some(Box::new((root, self.face))),
+        }
         memo.next_version = self.next_version;
         memo.run_gen = run_gen;
         memo.last_stats = (self.hits, self.misses);
@@ -772,7 +793,7 @@ mod tests {
         tree.set_style_memo(boxed);
 
         // Clearing both pseudo slots as uncacheable frees the outer Box back to None.
-        let mut run = MemoRun::begin(&tree, &rules, vp, Some(1));
+        let mut run = MemoRun::begin(&tree, &rules, vp, Some(1), None);
         run.record_pseudo(deco, 0, &[], 0, None, false);
         run.record_pseudo(deco, 1, &[], 0, None, false);
         assert!(

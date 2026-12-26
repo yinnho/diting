@@ -11,8 +11,14 @@ use url::Url;
 #[cfg(feature = "screenshot")]
 use super::JsState;
 
+pub(super) mod iframe_run;
 pub(super) mod sheet_cache;
 
+#[cfg(feature = "screenshot")]
+pub(crate) use iframe_run::{
+    cached_iframe_layout_run, iframe_layout_run_opts, iframe_layout_run_opts_with_ink,
+    iframe_layout_run_paint, iframe_styles_only, parse_iframe_viewport_opts,
+};
 #[cfg(feature = "screenshot")]
 pub(crate) use sheet_cache::clear_thread_piece_cache as clear_thread_sheet_piece_cache;
 
@@ -1031,157 +1037,6 @@ pub(crate) fn ensure_paint_layout_run(gs: &JsState, dom: &DomTree, epoch: u64) {
     )));
 }
 
-/// Parse the "w,h" viewport the JS side measured for the iframe element on
-/// the host page (arg2 of the iframe layout ops). Anything unparseable or
-/// non-positive falls back to the CSS default replaced box 300x150 — the
-/// same box the fabricated `_IframeWindow` publishes before layout exists.
-#[cfg(feature = "screenshot")]
-pub(crate) fn parse_iframe_viewport_opts(arg2: &str) -> (f32, f32, bool) {
-    let mut it = arg2.split(',');
-    let w = it.next().and_then(|s| s.parse::<f32>().ok());
-    let h = it.next().and_then(|s| s.parse::<f32>().ok());
-    let no_scroll = it.next().is_some_and(|s| s.trim() == "noscroll");
-    match (w, h) {
-        (Some(w), Some(h)) if w > 0.0 && h > 0.0 => (w, h, no_scroll),
-        _ => (300.0, 150.0, no_scroll),
-    }
-}
-
-#[cfg(feature = "screenshot")]
-pub(crate) fn parse_iframe_viewport(arg2: &str) -> (f32, f32) {
-    let (w, h, _) = parse_iframe_viewport_opts(arg2);
-    (w, h)
-}
-
-/// One style+layout run over an ORPHAN SUBTREE — a fabricated iframe
-/// document (obscura #976 family), memoized per (epoch, root, viewport) in
-/// [`JsState::iframe_layout_cache`]. The sub-run anchors to the iframe
-/// element's laid-out size on the host page (the iframe's own viewport, per
-/// Chrome's gBCR semantics — the JS side passes it through arg2; the 300x150
-/// default box stands when the host layout has no box for the element) and
-/// never touches the main page's layout caches. Inline <style> sheets only
-/// (v1 boundary): external <link> sheets inside a fabricated iframe doc
-/// would need the navigation-time fetch cascade the main document owns.
-#[cfg(feature = "screenshot")]
-pub(crate) fn iframe_layout_run(
-    gs: &JsState,
-    dom: &DomTree,
-    root: NodeId,
-    vw: f32,
-    vh: f32,
-) -> std::rc::Rc<LayoutRun> {
-    iframe_layout_run_opts(gs, dom, root, vw, vh, false)
-}
-
-#[cfg(feature = "screenshot")]
-pub(crate) fn iframe_layout_run_opts(
-    gs: &JsState,
-    dom: &DomTree,
-    root: NodeId,
-    vw: f32,
-    vh: f32,
-    no_scroll: bool,
-) -> std::rc::Rc<LayoutRun> {
-    let epoch = dom.epoch();
-    let (vwb, vhb) = (if no_scroll { -vw } else { vw }.to_bits(), vh.to_bits());
-    if let Some(hit) = gs
-        .iframe_layout_cache
-        .borrow()
-        .as_ref()
-        .and_then(|(e, r, cw, ch, run)| {
-            (*e == epoch && *r == root && *cw == vwb && *ch == vhb).then(|| std::rc::Rc::clone(run))
-        })
-    {
-        return hit;
-    }
-    // Clear stale iframe layout run before rebuilding to avoid 2x peak.
-    *gs.iframe_layout_cache.borrow_mut() = None;
-    let css = {
-        let ext = gs.ext_sheets.borrow();
-        sheet_cache::collect_iframe_css(dom, root, &ext)
-    };
-    let saved_props = diting_css::props::registry_snapshot();
-    diting_css::props::restore_snapshot(&diting_css::props::RegistrySnapshot::default());
-    let (rules, keyframes) =
-        diting_css::parse_stylesheet_timed_with(&css, (vw, vh), gs.media_type, &gs.media_overrides);
-    let mut styles_map = diting_layout::compute_styles_timed_within(
-        dom,
-        &rules,
-        &keyframes,
-        None,
-        root,
-        // Transitions are registered against main-document node ids; the
-        // subtree id space here is separate, so the empty slice stands.
-        &[],
-        (vw, vh),
-    );
-    // Resolve iframe `@property` initial values against the iframe viewport
-    // before restoring the main document's property registry.
-    for cs in styles_map.values_mut() {
-        let fctx = diting_css::FontCtx {
-            own: cs.font_size.unwrap_or(16.0),
-            root: 16.0,
-            viewport_w: vw,
-            viewport_h: vh,
-        };
-        let miss = diting_css::props::missing_initials_with_fonts(&cs.custom, &fctx);
-        if !miss.is_empty() {
-            cs.custom.extend(miss);
-        }
-    }
-    diting_css::props::restore_snapshot(&saved_props);
-    let fonts = diting_layout::diting_fonts::font_book();
-    let (rects, items, paint_order, local_geom, sticky_spans, scroller_spans) =
-        super::fonts::with_doc_web_fonts(gs, dom, root.raw(), || {
-            let solved = diting_layout::with_scrollbars_hidden(
-                gs.scrollbars_hidden.get() || no_scroll,
-                || {
-                    diting_layout::layout_solve_rooted_with_cache(
-                        dom,
-                        &styles_map,
-                        &fonts,
-                        vw,
-                        vh,
-                        None,
-                        None,
-                        Some(root),
-                        Some(&gs.image_decode_cache),
-                        diting_layout::ImageDecodeMode::FullRgba,
-                    )
-                },
-            );
-            solved.annotate_styles(&mut styles_map);
-            let canvases = gs.canvas_images.borrow();
-            let res = diting_layout::layout_collect_with_images(
-                dom,
-                &styles_map,
-                &fonts,
-                &solved,
-                vw,
-                Some(&canvases),
-            );
-            drop(canvases);
-            res
-        });
-    let run = std::rc::Rc::new((
-        rects
-            .into_iter()
-            .map(|(id, r)| (id, [r.x, r.y, r.width, r.height]))
-            .collect(),
-        paint_order,
-        styles_map,
-        items,
-        local_geom
-            .into_iter()
-            .map(|(id, (r, m))| (id, ([r.x, r.y, r.width, r.height], m)))
-            .collect(),
-        sticky_spans,
-        scroller_spans,
-    ));
-    *gs.iframe_layout_cache.borrow_mut() = Some((epoch, root, vwb, vhb, std::rc::Rc::clone(&run)));
-    run
-}
-
 #[cfg(feature = "screenshot")]
 pub(crate) use super::hit_test::{
     flat_parent, is_element_scroller, is_in_viewport_fixed_subtree, is_viewport_fixed,
@@ -1207,6 +1062,7 @@ pub fn text_ink_extent(gs: &JsState) -> Option<(f32, f32)> {
 fn collect_subdoc_css(gs: &JsState, dom: &DomTree, root: NodeId, base_url: &str) -> String {
     // Clear stale iframe layout run before rebuilding to avoid 2x peak.
     *gs.iframe_layout_cache.borrow_mut() = None;
+    *gs.iframe_style_cache.borrow_mut() = None;
     let mut css = String::new();
     let mut nodes = Vec::new();
     if dom.with_node(root, |n| n.is_element()).unwrap_or(false) {

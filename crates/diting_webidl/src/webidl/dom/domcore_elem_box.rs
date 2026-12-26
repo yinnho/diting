@@ -819,9 +819,10 @@ webidl_cb!(fn cb_el_gbcr(scope, args, mut rv) {
                 let ih = get_prop(scope, ivp, "h")
                     .and_then(|v| v.number_value(scope))
                     .unwrap_or(150.0) as f32;
+                let no_scroll = crate::webidl::core::v8_util::prop_bool(scope, ivp, "noScroll");
                 let rect_opt =
                     crate::layout_host::with_layout_host_ref(scope, |h| {
-                        h.layout_rect(nid, Some((iw, ih)))
+                        h.layout_rect(nid, Some((iw, ih, no_scroll)))
                     })
                     .flatten()
                     .map(clean_rect4);

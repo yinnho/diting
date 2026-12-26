@@ -158,7 +158,8 @@ pub(crate) fn op_canvas_store(
     }
     map.insert(id, DecodedImage::new(width, height, rgba.to_vec()));
     drop(map);
-    g.drop_paint_only();
+    let is_main = g.dom.as_ref().is_none_or(|d| d.is_connected(id));
+    g.drop_canvas_paint(is_main);
     true
 }
 

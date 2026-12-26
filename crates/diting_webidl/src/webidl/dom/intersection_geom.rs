@@ -809,8 +809,9 @@ pub(crate) fn query_local_geom_full(
         let ih = get_prop(scope, ivp, "h")
             .and_then(|v| v.number_value(scope))
             .unwrap_or(150.0) as f32;
+        let no_scroll = crate::webidl::core::v8_util::prop_bool(scope, ivp, "noScroll");
         return crate::layout_host::with_layout_host_ref(scope, |h| {
-            h.local_geom(nid, Some((iw, ih)))
+            h.local_geom(nid, Some((iw, ih, no_scroll)))
         })
         .flatten();
     }

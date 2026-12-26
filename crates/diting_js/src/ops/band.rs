@@ -456,7 +456,7 @@ pub fn band_frame_subdoc(
     } else {
         1.0
     };
-    let run = super::layout_run::iframe_layout_run(gs, dom, root, vw, vh);
+    let run = super::layout_run::iframe_layout_run_paint(gs, dom, root, vw, vh);
     let (rects, _, styles, items, _, sticky_spans, scroller_spans) = &*run;
     let html = if rects.contains_key(&root) {
         Some(root)

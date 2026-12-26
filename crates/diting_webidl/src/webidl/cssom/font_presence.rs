@@ -463,8 +463,9 @@ fn layout_box_impl<'s>(
     let nid = nid_v.int32_value(tc).unwrap_or(0);
     let idoc = iframe_doc_impl(tc, global, el);
     let vp = idoc.is_some().then(|| {
-        let (w, h) = iframe_viewport_wh(tc, global, el);
-        (w as f32, h as f32)
+        let (w, h, no_scroll) =
+            crate::webidl::iframe::iframe_registry::iframe_vp_wh_opts(tc, global, el, 0);
+        (w as f32, h as f32, no_scroll)
     });
     let r = crate::layout_host::with_layout_host(tc, |h| h.layout_rect(nid, vp)).flatten()?;
     if !r[0].is_finite() {
@@ -507,8 +508,9 @@ webidl_cb!(fn cb_local_box(scope, global, args, mut rv) {
             let nid = nid_v.int32_value(tc).unwrap_or(0);
             let idoc = iframe_doc_impl(tc, global, el);
             let vp = idoc.is_some().then(|| {
-                let (w, h) = iframe_viewport_wh(tc, global, el);
-                (w as f32, h as f32)
+                let (w, h, no_scroll) =
+                    crate::webidl::iframe::iframe_registry::iframe_vp_wh_opts(tc, global, el, 0);
+                (w as f32, h as f32, no_scroll)
             });
             let a = crate::layout_host::with_layout_host_ref(tc, |host| host.local_geom(nid, vp))
                 .flatten()?;

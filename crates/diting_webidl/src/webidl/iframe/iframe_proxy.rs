@@ -887,6 +887,30 @@ pub(crate) fn frame_window_face_for<'s>(
     ensure_xo_window_proxy(scope, global, Some(el), target)
 }
 
+/// Update `proxy`'s fallback window slot (`holder[2]`) to `new_win` when an
+/// `<iframe>` navigates to a fresh `_IframeWindow`, releasing the previous
+/// navigated-away window from the long-lived `WindowProxy`.
+pub(crate) fn update_window_proxy_target(
+    scope: &mut v8::PinScope<'_, '_>,
+    proxy: Local<'_, v8::Object>,
+    new_win: Local<'_, v8::Object>,
+) {
+    let Ok(p) = Local::<v8::Proxy>::try_from(proxy) else {
+        return;
+    };
+    if p.is_revoked() {
+        return;
+    }
+    let Some(target) = as_obj(p.get_target(scope)) else {
+        return;
+    };
+    if let Some(holder) =
+        crate::webidl::core::v8_util::priv_get_arr(scope, target, PRIV_WIN_PROXY_HOLDER)
+    {
+        holder.set_index(scope, 2, new_win.into());
+    }
+}
+
 pub(crate) fn window_proxy_for_receiver<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'s, v8::Object>,

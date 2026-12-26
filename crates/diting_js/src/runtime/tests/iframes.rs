@@ -2479,3 +2479,74 @@ async fn iframe_prototype_isolation_blocks_zonejs_cross_realm_pollution() {
     assert_eq!(v["secondLoaded"], serde_json::json!(true), "{v}");
     assert_eq!(v["hostFired"], serde_json::json!(true), "{v}");
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn iframe_navigation_and_detach_demote_old_root_and_clean_ext_sheets() {
+    let mut rt = setup_runtime(r#"<html><body><div id="slot"></div></body></html>"#);
+    let script = r##"async () => {
+        const f = document.createElement('iframe');
+        document.getElementById('slot').appendChild(f);
+        await new Promise(resolve => {
+            f.onload = resolve;
+            f.srcdoc = '<!doctype html><body><div id="first">one</div></body>';
+        });
+        const firstRoot = f.contentDocument.documentElement;
+        const firstRootNid = globalThis._nodeId(firstRoot);
+        const firstActiveBefore = !!firstRoot._isIframeDocRoot;
+        const winProxy = f.contentWindow;
+
+        await new Promise(resolve => {
+            f.onload = resolve;
+            f.srcdoc = '<!doctype html><body><div id="second">two</div></body>';
+        });
+        const secondRoot = f.contentDocument.documentElement;
+        const secondRootNid = globalThis._nodeId(secondRoot);
+        const firstActiveAfterNav = !!firstRoot._isIframeDocRoot;
+        const secondActiveAfterNav = !!secondRoot._isIframeDocRoot;
+        const proxySameIdentity = f.contentWindow === winProxy;
+        const proxySeesSecond = !!winProxy.document.getElementById('second');
+
+        f.remove();
+        await new Promise(r => setTimeout(r, 20));
+        const secondActiveAfterDetach = !!secondRoot._isIframeDocRoot;
+        return {
+            firstRootNid,
+            secondRootNid,
+            firstActiveBefore,
+            firstActiveAfterNav,
+            secondActiveAfterNav,
+            secondActiveAfterDetach,
+            proxySameIdentity,
+            proxySeesSecond,
+        };
+    }"##;
+    let res = rt
+        .call_function_on_remote(script, None, &[], true, true)
+        .await
+        .unwrap();
+    let v = res.value.unwrap();
+    assert_eq!(v["firstActiveBefore"], serde_json::json!(true), "{v}");
+    assert_eq!(v["firstActiveAfterNav"], serde_json::json!(false), "{v}");
+    assert_eq!(v["secondActiveAfterNav"], serde_json::json!(true), "{v}");
+    assert_eq!(
+        v["secondActiveAfterDetach"],
+        serde_json::json!(false),
+        "{v}"
+    );
+    assert_eq!(v["proxySameIdentity"], serde_json::json!(true), "{v}");
+    assert_eq!(v["proxySeesSecond"], serde_json::json!(true), "{v}");
+
+    let first_nid = v["firstRootNid"].as_i64().unwrap();
+    let second_nid = v["secondRootNid"].as_i64().unwrap();
+    rt.with_state(|st| {
+        let ext = st.ext_sheets.borrow();
+        assert!(
+            !ext.contains_key(&format!("\u{0}iframe_base:{first_nid}")),
+            "navigated iframe base key must be removed"
+        );
+        assert!(
+            !ext.contains_key(&format!("\u{0}iframe_base:{second_nid}")),
+            "detached iframe base key must be removed"
+        );
+    });
+}

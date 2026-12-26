@@ -907,8 +907,9 @@ pub(crate) fn untransformed_frame_vp_box(
         {
             let iw = prop_f64(scope, ivp, "w").unwrap_or(300.0) as f32;
             let ih = prop_f64(scope, ivp, "h").unwrap_or(150.0) as f32;
+            let no_scroll = crate::webidl::core::v8_util::prop_bool(scope, ivp, "noScroll");
             if let Some(r) = crate::layout_host::with_layout_host_ref(scope, |h| {
-                h.layout_rect(nid, Some((iw, ih)))
+                h.layout_rect(nid, Some((iw, ih, no_scroll)))
             })
             .flatten()
             {

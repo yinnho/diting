@@ -306,6 +306,7 @@ webidl_cb!(pub(super) fn cb_iframe_win_method(scope, global, args, mut rv) {
                 })
             {
                 crate::webidl::dom::webmcp_api::on_iframe_doc_unload(scope, global, doc, true);
+                super::iframe_proto::cleanup_unloaded_iframe_doc(scope, doc);
             }
             set_prop_bool(scope, this, "closed", true);
             if let Some(cdp_h) = super::iframe_nav::frame_el_of_win(scope, this)

@@ -6,7 +6,7 @@ use diting_dom::{DomTree, NodeId};
 
 use super::JsState;
 #[cfg(feature = "screenshot")]
-use super::layout_run::{iframe_layout_run, parse_iframe_viewport};
+use super::layout_run::{cached_iframe_layout_run, iframe_styles_only, parse_iframe_viewport_opts};
 
 #[cfg(feature = "screenshot")]
 fn parse_custom_arg2(arg2: &str) -> (u8, Option<&str>) {
@@ -38,11 +38,15 @@ fn with_style_for_custom_direct<R>(
     }
     let is_iframe = vp_override.is_some() && !dom.is_connected(nid) && tree_root != dom.document();
     if is_iframe {
-        let (vw, vh) = vp_override
-            .map(parse_iframe_viewport)
-            .unwrap_or((300.0, 150.0));
-        let run = iframe_layout_run(gs, dom, tree_root, vw, vh);
-        let style = run.2.get(&nid)?;
+        let (vw, vh, no_scroll) = vp_override
+            .map(parse_iframe_viewport_opts)
+            .unwrap_or((300.0, 150.0, false));
+        if let Some(run) = cached_iframe_layout_run(gs, dom, tree_root, vw, vh, no_scroll) {
+            let style = run.2.get(&nid)?;
+            return Some(f(style, (vw, vh), true));
+        }
+        let styles = iframe_styles_only(gs, dom, tree_root, vw, vh);
+        let style = styles.get(&nid)?;
         return Some(f(style, (vw, vh), true));
     }
     let epoch = dom.layout_epoch();

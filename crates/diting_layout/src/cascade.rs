@@ -362,6 +362,7 @@ fn compute_styles_impl(
             !shadow_ranges.is_empty() || gated.is_some(),
             css_key,
         ) {
+            (Some(_), false, Some(_)) => true,
             (Some(_), _, _) => false,
             (None, true, _) => true,
             (None, false, Some(_)) => true,
@@ -376,7 +377,11 @@ fn compute_styles_impl(
         node_pseudo: &node_pseudo,
         pseudo_content_rule: &pseudo_content_rule,
         has_pseudo,
-        has_shadows: !tree.shadow_roots().is_empty(),
+        has_shadows: if within_root.is_some() {
+            !tree.shadow_roots().is_empty()
+        } else {
+            tree.has_connected_shadow_roots()
+        },
         keyframes,
         css_time,
         gated,
@@ -384,8 +389,8 @@ fn compute_styles_impl(
         styles_trace,
         anim_custom,
     };
-    let mut memo =
-        use_memo.then(|| style_memo::MemoRun::begin(tree, rules, viewport, memo_css_key));
+    let mut memo = use_memo
+        .then(|| style_memo::MemoRun::begin(tree, rules, viewport, memo_css_key, within_root));
     let mut out = HashMap::with_capacity(if within_root.is_some() {
         64
     } else {
@@ -567,6 +572,31 @@ pub fn compute_styles_timed_within(
     transitions: &[diting_css::CssTransition],
     viewport: (f32, f32),
 ) -> HashMap<NodeId, diting_css::ComputedStyle> {
+    compute_styles_timed_within_cached(
+        tree,
+        rules,
+        keyframes,
+        css_time,
+        root,
+        transitions,
+        viewport,
+        None,
+    )
+}
+
+/// Subtree cascade variant with an optional `css_key` enabling per-element
+/// `StyleMemo` reuse in the separate iframe memo slot.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_styles_timed_within_cached(
+    tree: &DomTree,
+    rules: &[diting_css::ParsedRule],
+    keyframes: &diting_css::KeyframesMap,
+    css_time: Option<f64>,
+    root: NodeId,
+    transitions: &[diting_css::CssTransition],
+    viewport: (f32, f32),
+    css_key: Option<u64>,
+) -> HashMap<NodeId, diting_css::ComputedStyle> {
     compute_styles_impl(
         tree,
         rules,
@@ -577,6 +607,6 @@ pub fn compute_styles_timed_within(
         None,
         &[],
         viewport,
-        None,
+        css_key,
     )
 }

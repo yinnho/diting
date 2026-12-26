@@ -1088,8 +1088,11 @@ pub(crate) fn set_iframe_doc_root_flag(
         return;
     }
     if active {
-        let nids = with_dom_tree_ref(scope, |dom| collect_subtree_nids(dom, nid))
-            .unwrap_or_else(|| vec![nid]);
+        let nids = with_dom_tree_ref(scope, |dom| {
+            dom.set_subdoc_root(nid, true);
+            collect_subtree_nids(dom, nid)
+        })
+        .unwrap_or_else(|| vec![nid]);
         let _ = with_wrappers_ref_mut(scope, |scope, tbl| {
             let mut t = tbl.borrow_mut();
             t.iframe_roots.insert(nid);
@@ -1100,6 +1103,7 @@ pub(crate) fn set_iframe_doc_root_flag(
         });
     } else {
         let demote = with_dom_tree_ref(scope, |dom| {
+            dom.set_subdoc_root(nid, false);
             if dom.is_connected(nid) {
                 Vec::new()
             } else {

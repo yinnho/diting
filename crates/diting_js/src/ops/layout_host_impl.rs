@@ -433,11 +433,13 @@ impl LayoutStyleHost for JsLayoutStyleHost {
         }
     }
 
-    fn layout_rect(&self, nid: i32, iframe_vp: Option<(f32, f32)>) -> Option<[f64; 4]> {
+    fn layout_rect(&self, nid: i32, iframe_vp: Option<(f32, f32, bool)>) -> Option<[f64; 4]> {
         #[cfg(feature = "screenshot")]
         {
             self.with_nid_or(nid, None, |gs, dom, id| match iframe_vp {
-                Some((w, h)) => super::dom_style::iframe_layout_rect_vals(gs, dom, id, w, h),
+                Some((w, h, no_scroll)) => {
+                    super::dom_style::iframe_layout_rect_vals(gs, dom, id, w, h, no_scroll)
+                }
                 None => super::dom_style::layout_rect_vals(gs, dom, id)
                     .map(|[x, y, w, h]| [f64::from(x), f64::from(y), f64::from(w), f64::from(h)]),
             })
@@ -671,11 +673,13 @@ impl LayoutStyleHost for JsLayoutStyleHost {
         }
     }
 
-    fn local_geom(&self, nid: i32, iframe_vp: Option<(f32, f32)>) -> Option<[f64; 10]> {
+    fn local_geom(&self, nid: i32, iframe_vp: Option<(f32, f32, bool)>) -> Option<[f64; 10]> {
         #[cfg(feature = "screenshot")]
         {
             self.with_nid_or(nid, None, |gs, dom, id| match iframe_vp {
-                Some((w, h)) => super::dom_style::iframe_local_geom_vals(gs, dom, id, w, h),
+                Some((w, h, no_scroll)) => {
+                    super::dom_style::iframe_local_geom_vals(gs, dom, id, w, h, no_scroll)
+                }
                 None => super::dom_style::local_geom_vals(gs, dom, id),
             })
         }

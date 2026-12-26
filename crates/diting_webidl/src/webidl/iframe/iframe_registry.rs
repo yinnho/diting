@@ -571,6 +571,7 @@ webidl_cb!(fn cb_prune_removed_frames(scope, args) -> Option<()> {
             }
             if let Some(old_doc) = prop_obj(scope, f, "_iframeDoc") {
                 crate::webidl::dom::webmcp_api::on_iframe_doc_unload(scope, global, old_doc, true);
+                super::iframe_proto::cleanup_unloaded_iframe_doc(scope, old_doc);
             }
             if let Some(old_win) = prop_obj(scope, f, "_iframeWin") {
                 crate::webidl::perf::dom_ua::revoke_blobs_for_window(scope, global, old_win);
@@ -735,7 +736,7 @@ fn iframe_has_scrolling_no(scope: &mut v8::PinScope<'_, '_>, ifr: Local<'_, v8::
         })
 }
 
-fn iframe_vp_wh_opts(
+pub(crate) fn iframe_vp_wh_opts(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
@@ -829,6 +830,7 @@ webidl_cb!(fn cb_iframe_vp_v2(scope, global, args, mut rv) {
     set_prop(scope, out, "w", wv.into());
     set_prop(scope, out, "h", hv.into());
     set_prop(scope, out, "arg", av.into());
+    crate::webidl::core::v8_util::set_prop_bool(scope, out, "noScroll", no_scroll);
     rv.set(out.into());
 });
 
@@ -842,8 +844,8 @@ fn query_box_arr<'s>(
     let nid = crate::dom_wrapper::dom_node_nid_opt(tc, el)?.int32_value(tc)?;
     let in_iframe = iframe_doc_of_el(tc, global, el).is_some();
     let vp = in_iframe.then(|| {
-        let (w, h) = iframe_vp_wh(tc, global, el, 0);
-        (w as f32, h as f32)
+        let (w, h, no_scroll) = iframe_vp_wh_opts(tc, global, el, 0);
+        (w as f32, h as f32, no_scroll)
     });
     if local {
         let g =

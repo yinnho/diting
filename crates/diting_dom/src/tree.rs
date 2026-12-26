@@ -378,6 +378,10 @@ pub(crate) struct DomTreeInner {
     /// back to its host `<template>` element (WHATWG DOM §4.2.4 host-including
     /// ancestor check: prevents `t.content.appendChild(t)` cycles).
     pub(crate) template_hosts_by_contents: FxHashMap<NodeId, NodeId>,
+    /// Live orphan document roots for fabricated `<iframe>` subdocuments so
+    /// CSS `:root` matches each iframe's documentElement without matching
+    /// arbitrary detached elements.
+    pub(crate) subdoc_roots: FxHashSet<NodeId>,
     // Whether the document was parsed in (full) quirks mode; quirks makes CSS
     // class/id selectors ASCII-case-insensitive.
     pub(crate) quirks: bool,
@@ -568,6 +572,7 @@ impl DomTree {
                 manual_slot_assignments: FxHashMap::default(),
                 shadow_roots_by_host: FxHashMap::default(),
                 template_hosts_by_contents: FxHashMap::default(),
+                subdoc_roots: FxHashSet::default(),
                 quirks: false,
                 scripting_enabled: true,
                 focused_node: None,
@@ -887,6 +892,33 @@ impl DomTree {
 
     pub fn has_shadow_roots(&self) -> bool {
         !self.inner.borrow().shadow_roots.is_empty()
+    }
+
+    /// True when at least one shadow root is hosted on an element connected
+    /// to the main document (ignoring shadow roots inside orphan/iframe
+    /// subtrees).
+    pub fn has_connected_shadow_roots(&self) -> bool {
+        let inner = self.inner.borrow();
+        !inner.shadow_roots.is_empty()
+            && inner
+                .shadow_roots
+                .values()
+                .any(|sr| Self::is_connected_inner(&inner, sr.host))
+    }
+
+    pub fn set_subdoc_root(&self, node: NodeId, active: bool) {
+        let mut inner = self.inner.borrow_mut();
+        if active {
+            inner.subdoc_roots.insert(node);
+        } else {
+            inner.subdoc_roots.remove(&node);
+        }
+    }
+
+    #[inline]
+    pub fn is_subdoc_root(&self, node: NodeId) -> bool {
+        let inner = self.inner.borrow();
+        !inner.subdoc_roots.is_empty() && inner.subdoc_roots.contains(&node)
     }
 
     pub(crate) fn is_connected_inner(inner: &DomTreeInner, node: NodeId) -> bool {

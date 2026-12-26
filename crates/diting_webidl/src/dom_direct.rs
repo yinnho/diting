@@ -95,6 +95,13 @@ impl<'a> DirectDom<'a> {
     }
 
     #[inline]
+    pub(crate) fn set_subdoc_root(self, nid: i32, active: bool) {
+        if nid >= 0 {
+            self.0.set_subdoc_root(NodeId::new(nid as u32), active);
+        }
+    }
+
+    #[inline]
     pub(crate) fn is_detached_weak_candidate(self, nid: i32) -> bool {
         if nid < 0 {
             return false;
@@ -577,6 +584,7 @@ impl<'a> DirectDom<'a> {
         if node.parent.is_some() || nid == self.0.document() || self.0.is_shadow_root(nid) {
             return false;
         }
+        self.0.set_subdoc_root(nid, false);
         self.0.remove(nid);
         true
     }

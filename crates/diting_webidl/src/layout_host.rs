@@ -395,8 +395,8 @@ pub trait LayoutStyleHost {
     );
 
     // --- Box geometry, hit-testing, paint order & innerText ---
-    fn layout_rect(&self, nid: i32, iframe_vp: Option<(f32, f32)>) -> Option<[f64; 4]>;
-    fn local_geom(&self, nid: i32, iframe_vp: Option<(f32, f32)>) -> Option<[f64; 10]>;
+    fn layout_rect(&self, nid: i32, iframe_vp: Option<(f32, f32, bool)>) -> Option<[f64; 4]>;
+    fn local_geom(&self, nid: i32, iframe_vp: Option<(f32, f32, bool)>) -> Option<[f64; 10]>;
     fn iframe_host_geom(&self, nid: i32, parent_vp: &str) -> Option<[f64; 15]>;
     fn client_offset_geom(&self, nid: i32, arg2: &str) -> Option<[f64; 6]>;
     fn viewport_bars(&self, nid: i32, arg2: &str) -> Option<[f64; 6]>;

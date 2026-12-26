@@ -199,8 +199,8 @@ pub(crate) fn iframe_client_offset_geom(
     if root == dom.document() {
         return "null".into();
     }
-    let (vw, vh) = super::layout_run::parse_iframe_viewport(ivp_arg);
-    let run = super::layout_run::iframe_layout_run(gs, dom, root, vw, vh);
+    let (vw, vh, no_scroll) = super::layout_run::parse_iframe_viewport_opts(ivp_arg);
+    let run = super::layout_run::iframe_layout_run_opts(gs, dom, root, vw, vh, no_scroll);
     let box_rect = run
         .4
         .get(&nid)
@@ -224,12 +224,11 @@ pub(crate) fn iframe_scroll_extent(
     root: NodeId,
     ivp_arg: &str,
 ) -> String {
-    let (vw, vh) = super::layout_run::parse_iframe_viewport(ivp_arg);
-    let run = super::layout_run::iframe_layout_run(gs, dom, root, vw, vh);
+    let (vw, vh, no_scroll) = super::layout_run::parse_iframe_viewport_opts(ivp_arg);
+    let (run, ink) =
+        super::layout_run::iframe_layout_run_opts_with_ink(gs, dom, root, vw, vh, no_scroll, false);
     let Some((max_w, max_h)) =
-        compute_scroll_extent(gs, dom, nid, root, &run.0, &run.2, &run.4, (vw, vh), || {
-            diting_layout::paint::text_ink_extent(&run.3)
-        })
+        compute_scroll_extent(gs, dom, nid, root, &run.0, &run.2, &run.4, (vw, vh), || ink)
     else {
         return "null".into();
     };
@@ -419,8 +418,8 @@ pub(crate) fn scrollbar_hit(
         )
         .map(|(ax, v)| (ax, f64::from(v)))
     } else {
-        let (vw, vh) = super::layout_run::parse_iframe_viewport(ivp_s);
-        let run = super::layout_run::iframe_layout_run(gs, dom, root, vw, vh);
+        let (vw, vh, no_scroll) = super::layout_run::parse_iframe_viewport_opts(ivp_s);
+        let run = super::layout_run::iframe_layout_run_opts(gs, dom, root, vw, vh, no_scroll);
         let html = root_html_node(dom, root, &run.2);
         let st = run.2.get(&nid)?;
         let u = st.used_scrollbar?;

@@ -204,6 +204,8 @@ impl IframeContextRegistry {
         if let Some(ctx_g) = self.contexts.remove(&id) {
             let local_ctx = Local::new(scope, &ctx_g);
             local_ctx.clear_all_slots();
+            drop(ctx_g);
+            scope.context_disposed_notification(v8::ContextDependants::SomeDependants);
         }
         let dead_worlds: Vec<i64> = self
             .iso_owners
@@ -1089,6 +1091,10 @@ fn dispose_for_win_depth(scope: &mut v8::PinScope<'_, '_>, win: Local<'_, v8::Ob
             }
         }
     }
+    if let Some(doc) = prop_obj(scope, win, "document") {
+        super::iframe_proto::cleanup_unloaded_iframe_doc(scope, doc);
+    }
+    super::iframe_proto::clear_child_proto_map(scope, win);
     let Some(id) = ctx_id_of_win(scope, win) else {
         return;
     };

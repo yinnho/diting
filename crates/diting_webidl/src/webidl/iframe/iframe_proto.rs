@@ -16,7 +16,7 @@
 
 use crate::webidl::core::v8_util::{
     as_arr, as_fn, as_map, as_obj, idx_arr, idx_obj, priv_get, priv_get_arr, priv_get_obj,
-    priv_set, prop_obj,
+    priv_key, priv_set, prop_obj,
 };
 use crate::webidl::core::value_families::call_method;
 use crate::webidl::fetch::blob_form::{get_prop, v8_str};
@@ -493,5 +493,48 @@ pub(crate) fn reproto_iframe_doc_initial_nodes(
     }
     if let Some(body) = prop_obj(scope, doc, "_body") {
         reproto_host_obj_to_iframe(scope, top_global, win, body);
+    }
+}
+
+/// Clear the per-window child prototype mirror table when an `_IframeWindow`
+/// is navigated away, detached, or closed so disposed mirrors do not keep
+/// object graphs pinned.
+pub(crate) fn clear_child_proto_map(scope: &mut v8::PinScope<'_, '_>, win: Local<'_, v8::Object>) {
+    let pk = priv_key(scope, "diting#childProtoMap");
+    let _ = win.delete_private(scope, pk);
+}
+
+/// Demote an unloaded `_IframeDocument`'s orphan DOM subtree root so its
+/// wrappers drop from strong `v8::Global` roots to weak handles and become
+/// eligible for V8 GC + `DomTree::free_subtree`, and remove any per-iframe
+/// `ext_sheets` metadata (`\0iframe_base:{nid}`, `\0adopted_iframe:{nid}`).
+pub(crate) fn cleanup_unloaded_iframe_doc(
+    scope: &mut v8::PinScope<'_, '_>,
+    old_doc: Local<'_, v8::Object>,
+) {
+    let cur_g = scope.get_current_context().global(scope);
+    let top_global =
+        super::iframe_context::top_global_for_child_global(scope, cur_g).unwrap_or(cur_g);
+    let nl: Local<v8::Value> = v8::null(scope).into();
+    for slot in [b"diting#g:focused" as &[u8], b"diting#g:clickTarget"] {
+        if let Some(el) = priv_get_obj(scope, top_global, slot)
+            && prop_obj(scope, el, "_ownerDoc")
+                .or_else(|| prop_obj(scope, el, "ownerDocument"))
+                .is_some_and(|d| d.strict_equals(old_doc.into()))
+        {
+            priv_set(scope, top_global, slot, nl);
+        }
+    }
+    let Some(old_root) = prop_obj(scope, old_doc, "_root") else {
+        return;
+    };
+    crate::dom_wrapper::set_iframe_doc_root_flag(scope, old_root, false);
+    let pk = priv_key(scope, "diting#iframeRootWin");
+    let _ = old_root.delete_private(scope, pk);
+    if let Some(rnid) = crate::dom_wrapper::dom_node_nid(scope, old_root)
+        && rnid >= 0
+    {
+        crate::document::ext_sheet_put(scope, &format!("\u{0}iframe_base:{rnid}"), "");
+        crate::document::ext_sheet_put(scope, &format!("\u{0}adopted_iframe:{rnid}"), "");
     }
 }
