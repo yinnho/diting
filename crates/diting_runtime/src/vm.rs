@@ -280,6 +280,16 @@ impl Vm {
         Ok(Self::new_in_shared_isolate(shared))
     }
 
+    /// Revive a snapshot container with explicit per-isolate V8 heap limits
+    /// (`Some((initial_bytes, max_bytes))`).
+    pub fn from_snapshot_with_heap_limits(
+        bytes: &'static [u8],
+        heap_limits: Option<(usize, usize)>,
+    ) -> Result<Self, SnapshotError> {
+        let shared = SharedIsolate::from_snapshot_with_heap_limits(bytes, heap_limits)?;
+        Ok(Self::new_in_shared_isolate(shared))
+    }
+
     /// Create a brand-new isolated Window realm (`v8::Context` + explicit
     /// `v8::MicrotaskQueueHandle` + [`RealmSlots`]) inside an existing
     /// [`SharedIsolate`].
@@ -548,6 +558,23 @@ impl Vm {
     /// Async ops in flight (started, no completion yet).
     pub fn pending_ops(&self) -> usize {
         self.realm_slots.driver.borrow().pending_ops()
+    }
+
+    /// Register `cx.waker()` with the async op driver, foreground task
+    /// registry, and module map without entering V8, returning `true` when
+    /// any async completion or foreground task is already ready.
+    pub fn poll_async_readiness(&mut self, cx: &mut Context<'_>) -> bool {
+        let driver_ready = {
+            let mut driver = self.realm_slots.driver.borrow_mut();
+            driver.register_loop_waker(cx.waker());
+            driver.take_wake()
+        };
+        let fg_entry = self.shared.borrow().fg_entry.clone();
+        crate::foreground::set_waker(&fg_entry, self.context_group_id, cx.waker());
+        if let Some(map) = self.realm_slots.modules.borrow().clone() {
+            map.register_waker(cx.waker());
+        }
+        driver_ready || self.queue.pending() > 0 || crate::foreground::has_pending(&fg_entry)
     }
 
     /// Install sync ops onto the context's globalThis and return the shared
@@ -1003,9 +1030,10 @@ impl Vm {
     /// The reactor face (10d): one pass driven by the CALLER's waker.
     pub fn poll_event_loop(&mut self, cx: &mut Context<'_>) -> Result<LoopActivity, LoopError> {
         {
-            let driver = &self.realm_slots.driver;
-            driver.borrow_mut().register_loop_waker(cx.waker());
-            driver.borrow_mut().drive_with(&mut self.queue, cx.waker());
+            let mut driver = self.realm_slots.driver.borrow_mut();
+            driver.register_loop_waker(cx.waker());
+            let _ = driver.take_wake();
+            driver.drive_with(&mut self.queue, cx.waker());
         }
         let fg_entry = self.shared.borrow().fg_entry.clone();
         crate::foreground::set_waker(&fg_entry, self.context_group_id, cx.waker());

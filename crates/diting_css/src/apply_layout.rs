@@ -143,7 +143,7 @@ pub(crate) fn apply_effects(
                 _ => false,
             }
         }
-        "backdrop-filter" => {
+        "backdrop-filter" | "-webkit-backdrop-filter" => {
             if v.eq_ignore_ascii_case("none") {
                 style.backdrop_blur = None;
                 return Some(true);
@@ -938,6 +938,7 @@ pub(crate) fn apply_position(
                             | "perspective"
                             | "filter"
                             | "backdrop-filter"
+                            | "-webkit-backdrop-filter"
                             | "contain"
                             | "transform-style"
                             | "translate"

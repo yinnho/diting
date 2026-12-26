@@ -390,7 +390,7 @@ pub(super) fn is_focusable_el(scope: &mut v8::PinScope<'_, '_>, el: Local<'_, v8
     get_bool(scope, el, "isContentEditable")
 }
 
-fn focus_text_entry_or_iframe(
+pub(super) fn focus_text_entry_or_iframe(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     target: Local<'_, v8::Object>,
@@ -823,7 +823,7 @@ fn hover_move(
     }
 }
 
-fn is_disabled_form_ctrl(
+pub(super) fn is_disabled_form_ctrl(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
@@ -833,7 +833,7 @@ fn is_disabled_form_ctrl(
         .is_some_and(|v| v.boolean_value(scope))
 }
 
-fn retarget_if_inert<'s>(
+pub(super) fn retarget_if_inert<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'s, v8::Object>,
@@ -847,7 +847,7 @@ fn retarget_if_inert<'s>(
     el
 }
 
-fn press_active(
+pub(super) fn press_active(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Option<Local<'_, v8::Object>>,

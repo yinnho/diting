@@ -425,6 +425,19 @@ pub enum SessionCommand {
         amount: u32,
         reply: oneshot::Sender<Result<bool, String>>,
     },
+    /// Targeted scroll with pixel deltas (`dx`/`dy`), optional coordinates
+    /// `(x, y)`, or optional CSS `selector` (backwards-compatible superset of
+    /// [`Self::Scroll`]).
+    ScrollTarget {
+        dx: f64,
+        dy: f64,
+        x: Option<f64>,
+        y: Option<f64>,
+        selector: Option<String>,
+        direction: ScrollDirection,
+        amount: u32,
+        reply: oneshot::Sender<Result<bool, String>>,
+    },
     Eval {
         script: String,
         /// Await budget for the script's promise, ms (default 5000, clamped
@@ -536,6 +549,17 @@ pub enum SessionCommand {
         y: f64,
         button: String,
         click_count: u32,
+        reply: oneshot::Sender<Result<String, String>>,
+    },
+    /// Coordinate click/tap with optional explicit `touch` mode override
+    /// (`Some(true)` forces touch tap, `Some(false)` forces mouse chain,
+    /// `None` auto-selects touch when mobile viewport or touch emulation is active).
+    ClickXYTouch {
+        x: f64,
+        y: f64,
+        button: String,
+        click_count: u32,
+        touch: Option<bool>,
         reply: oneshot::Sender<Result<String, String>>,
     },
     /// Press at `from`, glide through `points` (when non-empty) or `steps`

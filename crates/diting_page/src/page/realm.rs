@@ -3,13 +3,196 @@
 //! `init_js` is the navigation commit. `suspend_js` / `resume_js` park a
 //! target switch. Session storage is snapshotted across both teardowns.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
 use diting_js::runtime::JsRuntime;
+use diting_net::CallbackRegistry;
 
 use super::Page;
 
 const MAX_SUSPENDED_CONSOLE: usize = 1000;
 
+/// Per-page strict execution policy (script/pump timeouts + strict heap cap)
+/// stored out-of-band keyed by `Page::callbacks` (unique per `Page::new`) so
+/// policies survive realm rebuilds across navigations and auto-reap on `Page` drop.
+#[derive(Clone, Debug, Default)]
+pub(super) struct PageExecutionPolicy {
+    pub(super) script_timeout_ms: Option<u64>,
+    pub(super) strict_script_timeout: bool,
+    pub(super) strict_pump_watchdog_ms: Option<u64>,
+    pub(super) strict_heap_cap_bytes: Option<usize>,
+    pub(super) raf_frame_ms: Option<i32>,
+    pub(super) last_script_timeout_error: Option<String>,
+}
+
+type PolicyMap = HashMap<usize, (Weak<CallbackRegistry>, PageExecutionPolicy)>;
+
+static HAS_PAGE_EXECUTION_POLICIES: AtomicBool = AtomicBool::new(false);
+static PAGE_EXECUTION_POLICIES: OnceLock<Mutex<PolicyMap>> = OnceLock::new();
+
+fn policy_store() -> &'static Mutex<PolicyMap> {
+    PAGE_EXECUTION_POLICIES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 impl Page {
+    #[inline]
+    pub(super) fn execution_policy(&self) -> PageExecutionPolicy {
+        if !HAS_PAGE_EXECUTION_POLICIES.load(Ordering::Acquire) {
+            return PageExecutionPolicy::default();
+        }
+        let key = Arc::as_ptr(&self.callbacks) as usize;
+        let weak_self = Arc::downgrade(&self.callbacks);
+        let guard = policy_store()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .get(&key)
+            .filter(|(owner, _)| Weak::ptr_eq(owner, &weak_self) && owner.strong_count() > 0)
+            .map(|(_, policy)| policy.clone())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn update_execution_policy(&self, f: impl FnOnce(&mut PageExecutionPolicy)) {
+        let key = Arc::as_ptr(&self.callbacks) as usize;
+        let weak_self = Arc::downgrade(&self.callbacks);
+        let mut guard = policy_store()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|_, (owner, _)| owner.strong_count() > 0);
+        let entry = guard
+            .entry(key)
+            .or_insert_with(|| (weak_self.clone(), PageExecutionPolicy::default()));
+        if !Weak::ptr_eq(&entry.0, &weak_self) {
+            *entry = (weak_self, PageExecutionPolicy::default());
+        }
+        f(&mut entry.1);
+        HAS_PAGE_EXECUTION_POLICIES.store(!guard.is_empty(), Ordering::Release);
+    }
+
+    /// Effective synchronous script watchdog timeout (ms) for this page.
+    pub(super) fn effective_script_timeout_ms(&self) -> u64 {
+        self.execution_policy().script_timeout_ms.unwrap_or(5_000)
+    }
+
+    pub(super) fn record_script_timeout_error(&mut self, msg: String) {
+        if let Some(js) = &self.js {
+            js.push_console_entry("error", &msg);
+        }
+        self.update_execution_policy(|p| {
+            if p.last_script_timeout_error.is_none() {
+                p.last_script_timeout_error = Some(msg);
+            }
+        });
+    }
+
+    pub(super) fn has_script_timeout_error(&self) -> bool {
+        self.execution_policy().last_script_timeout_error.is_some()
+    }
+
+    /// Drain the first strict script-timeout error observed during page load.
+    pub fn take_script_timeout_error(&mut self) -> Option<String> {
+        let js_flag = self
+            .js
+            .as_ref()
+            .is_some_and(|js| js.take_script_timed_out());
+        let mut recorded = None;
+        if HAS_PAGE_EXECUTION_POLICIES.load(Ordering::Acquire) {
+            self.update_execution_policy(|p| {
+                recorded = p.last_script_timeout_error.take();
+            });
+        }
+        recorded.or_else(|| {
+            js_flag.then(|| {
+                format!(
+                    "JS_TIMEOUT: script exceeded {}ms limit",
+                    self.effective_script_timeout_ms()
+                )
+            })
+        })
+    }
+
+    /// Configure the per-script watchdog timeout (replayed onto future realms).
+    pub fn set_script_timeout_ms(&mut self, ms: Option<u64>) {
+        self.update_execution_policy(|p| p.script_timeout_ms = ms);
+        if let Some(js) = &self.js {
+            js.set_script_timeout_ms(ms.unwrap_or(5_000));
+        }
+    }
+
+    /// Configure strict script-timeout mode (surface `JS_TIMEOUT` instead of
+    /// swallowing watchdog fires during script execution; replayed onto future realms).
+    pub fn set_strict_script_timeout(&mut self, strict: bool) {
+        self.update_execution_policy(|p| p.strict_script_timeout = strict);
+        if let Some(js) = &self.js {
+            js.set_strict_script_timeout(strict);
+        }
+    }
+
+    /// Configure a strict sub-500ms event-loop task watchdog (down to 10ms),
+    /// replayed onto every future realm.
+    pub fn set_strict_pump_task_watchdog_ms(&mut self, ms: Option<u64>) {
+        self.update_execution_policy(|p| p.strict_pump_watchdog_ms = ms);
+        if let (Some(js), Some(budget)) = (&self.js, ms) {
+            js.set_pump_task_watchdog_ms_strict(budget);
+        }
+    }
+
+    /// Configure a strict per-isolate V8 heap ceiling (bytes). When `Some`,
+    /// `init_js` creates a dedicated standalone isolate capped to this budget.
+    pub fn set_strict_heap_cap_bytes(&mut self, bytes: Option<usize>) {
+        self.update_execution_policy(|p| p.strict_heap_cap_bytes = bytes);
+    }
+
+    /// Configure the page's `requestAnimationFrame` cadence (ms), replayed onto
+    /// every future realm (default 8ms; pass `Some(16)` for 60 FPS UI surfaces).
+    pub fn set_raf_frame_ms(&mut self, ms: Option<i32>) {
+        self.update_execution_policy(|p| p.raf_frame_ms = ms);
+        if let Some(js) = &self.js {
+            js.set_raf_frame_ms(ms.unwrap_or(8));
+        }
+    }
+
+    /// Drain sandbox denials (offline network blocks and `file://` jail escapes)
+    /// recorded on this page's `HttpClient`.
+    pub fn take_sandbox_violations(&self) -> Vec<String> {
+        self.http_client.take_sandbox_violations()
+    }
+
+    /// Arm the offline UI sandbox on this page:
+    /// - Offline mode (`http_client.set_offline(true)`) blocking all network egress
+    /// - Per-client canonical `file://` jail pinned to `app_root` (without flipping global flags)
+    /// - Dedicated standalone V8 isolate capped at `heap_cap_bytes`
+    /// - Strict load script watchdog (`load_timeout_ms`) and interaction/timer watchdog (`interact_timeout_ms`).
+    pub fn enable_offline_sandbox(
+        &mut self,
+        app_root: PathBuf,
+        heap_cap_bytes: usize,
+        load_timeout_ms: u64,
+        interact_timeout_ms: u64,
+    ) -> Result<PathBuf, String> {
+        let canon = self
+            .http_client
+            .set_file_jail_root(app_root)
+            .map_err(|e| e.to_string())?;
+        self.http_client.set_offline(true);
+        self.update_execution_policy(|p| {
+            p.script_timeout_ms = Some(load_timeout_ms);
+            p.strict_script_timeout = true;
+            p.strict_pump_watchdog_ms = Some(interact_timeout_ms);
+            p.strict_heap_cap_bytes = Some(heap_cap_bytes);
+            p.last_script_timeout_error = None;
+        });
+        if let Some(js) = &self.js {
+            js.set_script_timeout_ms(load_timeout_ms);
+            js.set_strict_script_timeout(true);
+            js.set_pump_task_watchdog_ms_strict(interact_timeout_ms);
+        }
+        Ok(canon)
+    }
+
     pub(super) fn push_suspended_console(&mut self, calls: Vec<(String, String, String)>) {
         if calls.is_empty() {
             return;
@@ -93,16 +276,29 @@ impl Page {
         // and op_fetch_url so dynamic imports and JS fetch() honour the
         // configured upstream proxy (#139). When proxy_url is None this is
         // equivalent to with_base_url() (direct connection).
+        let policy = self.execution_policy();
+        if policy.last_script_timeout_error.is_some() {
+            self.update_execution_policy(|p| p.last_script_timeout_error = None);
+        }
         let t_construct = std::time::Instant::now();
         let effective_proxy = self
             .proxy_url
             .clone()
             .or_else(|| self.context.proxy_url.clone());
-        let mut rt = JsRuntime::with_base_url_proxy_and_origin_ctx(
-            &self.url_string(),
-            effective_proxy,
-            self.context.origin_ctx.clone(),
-        );
+        let mut rt = if let Some(cap) = policy.strict_heap_cap_bytes {
+            JsRuntime::with_base_url_proxy_origin_and_strict_heap_cap(
+                &self.url_string(),
+                effective_proxy,
+                self.context.origin_ctx.clone(),
+                cap,
+            )
+        } else {
+            JsRuntime::with_base_url_proxy_and_origin_ctx(
+                &self.url_string(),
+                effective_proxy,
+                self.context.origin_ctx.clone(),
+            )
+        };
         let construct_us = t_construct.elapsed().as_micros();
         let t_replay = std::time::Instant::now();
         // Commit the in-flight document onto this realm. Navigation staged
@@ -155,8 +351,19 @@ impl Page {
             rt.set_disable_css(true);
         }
         rt.set_scrollbars_hidden(self.committed_scrollbars_hidden);
-        if let Some(ms) = self.pump_task_watchdog_ms {
+        if let Some(ms) = policy.strict_pump_watchdog_ms {
+            rt.set_pump_task_watchdog_ms_strict(ms);
+        } else if let Some(ms) = self.pump_task_watchdog_ms {
             rt.set_pump_task_watchdog_ms(ms);
+        }
+        if let Some(ms) = policy.script_timeout_ms {
+            rt.set_script_timeout_ms(ms);
+        }
+        if policy.strict_script_timeout {
+            rt.set_strict_script_timeout(true);
+        }
+        if let Some(ms) = policy.raf_frame_ms {
+            rt.set_raf_frame_ms(ms);
         }
         // Re-pin this page's hardware persona before anything else reads it
         // (the fresh realm just drew a throwaway identity at construction).
@@ -609,5 +816,151 @@ pub(super) fn build_nav_network_timing(
         next_hop_protocol: wm.map(|m| m.next_hop_protocol.clone()).unwrap_or_default(),
         content_type: content_type.unwrap_or_default().to_string(),
         content_encoding,
+    }
+}
+
+#[cfg(test)]
+mod sandbox_policy_tests {
+    use super::*;
+    use crate::context::BrowserContext;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn enable_offline_sandbox_loads_in_root_app_and_aborts_spinning_script() {
+        let base =
+            std::env::temp_dir().join(format!("diting_page_sandbox_test_{}", uuid::Uuid::new_v4()));
+        let app_root = base.join("app");
+        let cards_dir = app_root.join("cards");
+        std::fs::create_dir_all(&cards_dir).unwrap();
+        let good_html = app_root.join("good.html");
+        let spin_html = app_root.join("spin.html");
+        std::fs::write(cards_dir.join("weather.html"), "<div>sunny 24C</div>").unwrap();
+        std::fs::write(base.join("secret.txt"), "top-secret").unwrap();
+        std::fs::write(
+            &good_html,
+            "<!doctype html><html><body><div id='x'>hi</div><script>window.__ok = 7;</script></body></html>",
+        )
+        .unwrap();
+        std::fs::write(
+            &spin_html,
+            "<!doctype html><html><body><script>while(true){}</script><script>window.__after = 1;</script></body></html>",
+        )
+        .unwrap();
+
+        let ctx = Arc::new(BrowserContext::with_storage_and_network(
+            "ctx-sandbox".to_string(),
+            None,
+            false,
+            None,
+            None,
+            false,
+            None,
+        ));
+        let mut page = Page::new("p-sandbox".to_string(), ctx);
+        let canon = page
+            .enable_offline_sandbox(app_root.clone(), 48 * 1024 * 1024, 200, 50)
+            .expect("sandbox should enable");
+        assert!(canon.is_dir());
+
+        // 1. Clean in-root file:// app loads with standalone 48 MiB capped isolate.
+        let good_url = url::Url::from_file_path(&good_html).unwrap().to_string();
+        page.navigate(&good_url)
+            .await
+            .expect("in-root file:// page should load in offline sandbox");
+        assert_eq!(page.evaluate("window.__ok").as_f64(), Some(7.0));
+        assert!(page.take_script_timeout_error().is_none());
+        let js = page.js.as_ref().expect("js runtime active");
+        assert!(!js.is_shared_isolate());
+        assert_eq!(js.strict_heap_cap_bytes(), Some(48 * 1024 * 1024));
+        assert_eq!(js.script_timeout_ms(), 200);
+        assert_eq!(js.pump_task_watchdog_ms(), 50);
+
+        // 1b. Componentized relative fetch inside app_root succeeds, while path-jail
+        // escape (`../secret.txt`) and network egress (`https://...`) are blocked and recorded.
+        let card_out = page
+            .evaluate_remote_outcome_strict(
+                "fetch('./cards/weather.html').then(r => r.text())",
+                true,
+                true,
+                1000,
+                None,
+            )
+            .await;
+        assert!(
+            card_out.exception.is_none(),
+            "in-root fetch threw: {:?}",
+            card_out.exception
+        );
+        assert_eq!(
+            card_out.info.value,
+            Some(serde_json::json!("<div>sunny 24C</div>"))
+        );
+
+        let escape_out = page
+            .evaluate_remote_outcome_strict(
+                "fetch('../secret.txt').then(() => 'escaped', e => 'blocked:' + e.message)",
+                true,
+                true,
+                1000,
+                None,
+            )
+            .await;
+        assert!(
+            escape_out
+                .info
+                .value
+                .as_ref()
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.starts_with("blocked:")),
+            "path escape must be blocked, got {:?}",
+            escape_out.info.value
+        );
+
+        let net_out = page
+            .evaluate_remote_outcome_strict(
+                "fetch('https://example.com/').then(() => 'egress', e => 'blocked:' + e.message)",
+                true,
+                true,
+                1000,
+                None,
+            )
+            .await;
+        assert!(
+            net_out
+                .info
+                .value
+                .as_ref()
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.starts_with("blocked:")),
+            "network egress must be blocked, got {:?}",
+            net_out.info.value
+        );
+        let violations = page.take_sandbox_violations();
+        assert!(
+            violations.len() >= 2,
+            "expected >= 2 sandbox violations (jail + offline), got {violations:?}"
+        );
+
+        // 2. Spinning inline script is cut at ~200ms, aborts remaining scripts, and surfaces JS_TIMEOUT.
+        let spin_url = url::Url::from_file_path(&spin_html).unwrap().to_string();
+        let t0 = std::time::Instant::now();
+        page.navigate(&spin_url)
+            .await
+            .expect("navigation completes after strict script abort");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(2000),
+            "spinning script must abort well below 5s default, took {:?}",
+            t0.elapsed()
+        );
+        let err = page
+            .take_script_timeout_error()
+            .expect("spinning script must record JS_TIMEOUT");
+        assert!(err.contains("JS_TIMEOUT"), "got: {err}");
+        assert_eq!(
+            page.evaluate("typeof window.__after"),
+            serde_json::json!("undefined"),
+            "subsequent scripts must be aborted after strict script timeout"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

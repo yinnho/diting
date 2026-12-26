@@ -367,6 +367,7 @@ pub(crate) async fn run_session_actor_task(
                     pending_awaits: Vec::new(),
                     next_await_id: 1,
                     cache_disabled: false,
+                    touch_emulated: false,
                     last_registered_realm: None,
                     close_requested,
                 };
@@ -802,9 +803,17 @@ pub(crate) async fn run_session_actor_task(
                         SessionCommand::Click { index, reply } => actor.on_click(index, reply).await,
                         SessionCommand::Input { index, text, full_events, reply } => actor.on_input(index, text, full_events, reply).await,
                         SessionCommand::SetFiles { selector, files, reply } => actor.on_set_files(selector, files, reply).await,
-                        SessionCommand::ClickXY { x, y, button, click_count, reply } => actor.on_click_xy(x, y, button, click_count, reply).await,
+                        SessionCommand::ClickXY { x, y, button, click_count, reply } => actor.on_click_xy(x, y, button, click_count, None, reply).await,
+                        SessionCommand::ClickXYTouch { x, y, button, click_count, touch, reply } => actor.on_click_xy(x, y, button, click_count, touch, reply).await,
                         SessionCommand::Drag { from_x, from_y, to_x, to_y, steps, delay_ms, humanize, points, reply } => actor.on_drag(from_x, from_y, to_x, to_y, steps, delay_ms, humanize, points, reply).await,
-                        SessionCommand::Scroll { direction, amount, reply } => actor.on_scroll(direction, amount, reply).await,
+                        SessionCommand::Scroll { direction, amount, reply } => {
+                            let mag = (f64::from(amount) * 100.0).min(1e9);
+                            let dy = match direction { ScrollDirection::Up => -mag, ScrollDirection::Down => mag };
+                            actor.on_scroll(0.0, dy, None, None, None, direction, amount, reply).await
+                        }
+                        SessionCommand::ScrollTarget { dx, dy, x, y, selector, direction, amount, reply } => {
+                            actor.on_scroll(dx, dy, x, y, selector, direction, amount, reply).await
+                        }
                         SessionCommand::Viewport { width, height, mobile, reply } => actor.on_viewport(width, height, mobile, reply).await,
                         SessionCommand::Eval { script, timeout_ms, reply } => actor.on_eval(script, timeout_ms, false, reply).await,
                         SessionCommand::EvalPrivileged { script, timeout_ms, reply } => actor.on_eval(script, timeout_ms, true, reply).await,
@@ -837,7 +846,12 @@ pub(crate) async fn run_session_actor_task(
                                 actor.on_v8_inspector(call_id, message, reply);
                             }
                         }
-                        SessionCommand::Emulate { op, reply } => actor.on_emulate(op, reply).await,
+                        SessionCommand::Emulate { op, reply } => {
+                            if let super::super::commands::EmulateOp::TouchEmulation { enabled, .. } = &op {
+                                actor.touch_emulated = *enabled;
+                            }
+                            actor.on_emulate(op, reply).await
+                        }
                         SessionCommand::Page { op, reply } => actor.on_page_op(op, reply).await,
                         SessionCommand::Accessibility { req, reply } => actor.on_accessibility(*req, reply),
                         SessionCommand::DispatchInput { op, timeout_ms, reply } => actor.on_dispatch_input(*op, timeout_ms, reply).await,
@@ -1026,6 +1040,7 @@ struct SessionActor {
     pending_awaits: Vec<eval_remote::PendingAwait>,
     next_await_id: u64,
     cache_disabled: bool,
+    touch_emulated: bool,
     last_registered_realm: Option<i64>,
     actor_gen: u64,
     close_requested: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1324,12 +1339,14 @@ impl SessionActor {
         y: f64,
         button: String,
         click_count: u32,
+        touch: Option<bool>,
         reply: oneshot::Sender<Result<String, String>>,
     ) {
         let Self {
             page,
             recorder,
             pages_loaded,
+            touch_emulated,
             ..
         } = self;
         // A coordinate click can navigate exactly like an
@@ -1341,7 +1358,7 @@ impl SessionActor {
             Err(reason) => Err(reason),
             Ok(()) => {
                 let before = page.url();
-                match click_xy(page, x, y, &button, click_count).await {
+                match click_xy(page, x, y, &button, click_count, touch, *touch_emulated).await {
                     Err(stage) => Err(format!("click dispatch incomplete: {stage}")),
                     Ok(()) => {
                         let _ = page.process_pending_navigation().await;
@@ -1428,20 +1445,20 @@ impl SessionActor {
         let _ = reply.send(result);
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn on_scroll(
         &mut self,
+        dx: f64,
+        dy: f64,
+        x: Option<f64>,
+        y: Option<f64>,
+        selector: Option<String>,
         direction: ScrollDirection,
         amount: u32,
         reply: oneshot::Sender<Result<bool, String>>,
     ) {
         let Self { page, recorder, .. } = self;
-        let delta = i64::from(amount).saturating_mul(100).min(1_000_000_000);
-        let dy = match direction {
-            ScrollDirection::Up => -delta,
-            ScrollDirection::Down => delta,
-        };
-        let js = format!("window.scrollBy(0, {})", dy);
-        page.evaluate_with_timeout(&js, crate::page::INTERACTION_EVAL_TIMEOUT);
+        let res = super::super::interact_actions::scroll_page(page, dx, dy, x, y, selector);
         recorder.push(RecordedAction::Scroll {
             direction: match direction {
                 ScrollDirection::Up => "up".to_string(),
@@ -1449,7 +1466,7 @@ impl SessionActor {
             },
             amount,
         });
-        let _ = reply.send(Ok(true));
+        let _ = reply.send(res);
     }
 }
 

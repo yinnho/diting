@@ -271,6 +271,7 @@ css_wide_longhands! {
     "box-decoration-break" => box_decoration_clone, false;
     "box-shadow" => box_shadow, false;
     "backdrop-filter" => backdrop_blur, false;
+    "-webkit-backdrop-filter" => backdrop_blur, false;
     "filter" => filter, false;
     "perspective" => perspective, false;
     "mix-blend-mode" => mix_blend_mode, false;

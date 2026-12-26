@@ -144,7 +144,10 @@ impl Page {
                 );
                 continue;
             }
-            if full_url.starts_with("http://") || full_url.starts_with("https://") {
+            let allow_file_mod =
+                full_url.starts_with("file://") && self.http_client.file_jail_root().is_some();
+            if full_url.starts_with("http://") || full_url.starts_with("https://") || allow_file_mod
+            {
                 let mod_rt =
                     diting_net::ResourceType::for_script(true, script.crossorigin.as_deref());
                 let is_blocking = if !script.is_async {
@@ -217,7 +220,11 @@ impl Page {
                         .ok()
                         .is_some_and(|u| js.csp_allows_external_script(&u, nonce.as_deref()))
                 });
-                if (full_url.starts_with("http://") || full_url.starts_with("https://"))
+                let allow_file_preload =
+                    full_url.starts_with("file://") && self.http_client.file_jail_root().is_some();
+                if (full_url.starts_with("http://")
+                    || full_url.starts_with("https://")
+                    || allow_file_preload)
                     && subresource_allowed(self.url.as_ref(), &full_url)
                     && !self.url_blocked(&full_url)
                     && csp_ok
@@ -622,9 +629,14 @@ impl Page {
             module_sources.clear();
         }
 
-        let graph_budget_ms = script_deadline_ms
-            .max(module_eval_budget_ms())
-            .min(rem_before_deadline(nav_deadline, lifecycle_close_reserve_ms / 2).max(100));
+        let policy = self.execution_policy();
+        let graph_budget_ms = if let Some(ms) = policy.script_timeout_ms {
+            ms.min(rem_before_deadline(nav_deadline, lifecycle_close_reserve_ms / 2).max(50))
+        } else {
+            script_deadline_ms
+                .max(module_eval_budget_ms())
+                .min(rem_before_deadline(nav_deadline, lifecycle_close_reserve_ms / 2).max(100))
+        };
         let loaded_graphs = match self.js.as_mut() {
             Some(js) if !batch_roots.is_empty() => {
                 js.preload_module_graphs(batch_roots, graph_budget_ms).await
@@ -734,8 +746,10 @@ impl Page {
                         .is_some_and(|dr| wave2_arrival_rank.get(idx).is_some_and(|&r| r < dr))
             });
 
-        if let Some(js) = &mut self.js {
-            let rs_wd = js.arm_watchdog(std::time::Duration::from_secs(5));
+        let policy = self.execution_policy();
+        let lifecycle_timeout_ms = policy.script_timeout_ms.unwrap_or(5_000);
+        let rs_timed_out = if let Some(js) = &mut self.js {
+            let rs_wd = js.arm_watchdog(std::time::Duration::from_millis(lifecycle_timeout_ms));
             js.set_ready_state("interactive");
             js.dispatch_lifecycle_event(
                 diting_js::LifecycleTarget::Document,
@@ -743,7 +757,16 @@ impl Page {
                 false,
                 false,
             );
-            js.disarm_watchdog(rs_wd);
+            js.disarm_watchdog(rs_wd)
+        } else {
+            false
+        };
+        if rs_timed_out && policy.strict_script_timeout {
+            self.record_script_timeout_error(format!(
+                "JS_TIMEOUT: readystatechange handler exceeded {}ms limit",
+                lifecycle_timeout_ms
+            ));
+            return;
         }
 
         let post_parse_phase_ms =
@@ -764,6 +787,17 @@ impl Page {
                 &intercept_ids,
                 &mut sweep_ctx,
             );
+            if self
+                .js
+                .as_ref()
+                .is_some_and(|js| js.take_script_timed_out())
+            {
+                self.record_script_timeout_error(format!(
+                    "JS_TIMEOUT: script exceeded {}ms limit",
+                    lifecycle_timeout_ms
+                ));
+                return;
+            }
         }
 
         self.run_deferred_script_queue(
@@ -779,6 +813,9 @@ impl Page {
             &mut sweep_ctx,
         )
         .await;
+        if self.has_script_timeout_error() {
+            return;
+        }
 
         // Drain any `document.write("<script defer src>")` scripts before DCL.
         while tokio::time::Instant::now() < post_parse_deadline {
@@ -809,12 +846,12 @@ impl Page {
             js.flush_written_defer_scripts();
         }
 
-        if let Some(js) = &mut self.js {
+        let dcl_timed_out = if let Some(js) = &mut self.js {
             if !sweep_ctx.done_link_nids.is_empty() {
                 js.finalize_parser_csp_sweep(&sweep_ctx.done_link_nids);
                 sweep_ctx.done_link_nids.clear();
             }
-            let dcl_wd = js.arm_watchdog(std::time::Duration::from_secs(5));
+            let dcl_wd = js.arm_watchdog(std::time::Duration::from_millis(lifecycle_timeout_ms));
             js.set_ready_state("interactive");
             js.dispatch_lifecycle_event(
                 diting_js::LifecycleTarget::Document,
@@ -822,7 +859,16 @@ impl Page {
                 true,
                 false,
             );
-            js.disarm_watchdog(dcl_wd);
+            js.disarm_watchdog(dcl_wd)
+        } else {
+            false
+        };
+        if dcl_timed_out && policy.strict_script_timeout {
+            self.record_script_timeout_error(format!(
+                "JS_TIMEOUT: DOMContentLoaded handler exceeded {}ms limit",
+                lifecycle_timeout_ms
+            ));
+            return;
         }
         if !self.fetch_parser_media {
             self.boot_parser_subresources_if_needed();
@@ -864,6 +910,17 @@ impl Page {
                 &intercept_ids,
                 &mut sweep_ctx,
             );
+            if self
+                .js
+                .as_ref()
+                .is_some_and(|js| js.take_script_timed_out())
+            {
+                self.record_script_timeout_error(format!(
+                    "JS_TIMEOUT: script exceeded {}ms limit",
+                    lifecycle_timeout_ms
+                ));
+                return;
+            }
         }
 
         self.execute_async_modules_in_completion_order(
@@ -892,6 +949,11 @@ impl Page {
         intercept_ids: &HashMap<usize, String>,
         sweep_ctx: &mut helpers::ParserClassicSweepCtx,
     ) {
+        let policy = self.execution_policy();
+        let strict_script_timeout = policy.strict_script_timeout;
+        let mod_budget_base = policy
+            .script_timeout_ms
+            .unwrap_or_else(module_eval_budget_ms);
         for item in deferred_queue {
             if tokio::time::Instant::now() >= post_parse_deadline {
                 tracing::warn!(
@@ -911,6 +973,17 @@ impl Page {
                         intercept_ids,
                         sweep_ctx,
                     );
+                    if self
+                        .js
+                        .as_ref()
+                        .is_some_and(|js| js.take_script_timed_out())
+                    {
+                        self.record_script_timeout_error(format!(
+                            "JS_TIMEOUT: script exceeded {}ms limit",
+                            self.effective_script_timeout_ms()
+                        ));
+                        break;
+                    }
                 }
                 PostParseItem::Module(m_idx) => {
                     let Some(Some((batch_idx_opt, plan))) =
@@ -928,7 +1001,7 @@ impl Page {
                         continue;
                     };
                     let budget =
-                        module_eval_budget_ms().min(rem_before_deadline(nav_deadline, 300).max(50));
+                        mod_budget_base.min(rem_before_deadline(nav_deadline, 300).max(50));
                     match (plan, graph_res) {
                         (PlannedMod::Ext(url, nid, nonce), Ok(mid)) => {
                             if self.script_moved_from_prep_doc(nid) {
@@ -953,6 +1026,10 @@ impl Page {
                                 self.record_network_event(&url, "GET", "Script", 200, &em, &em, 0);
                             } else if let Some(Err(e)) = res {
                                 tracing::warn!("ES module error ({}): {}", url, e);
+                                if strict_script_timeout && e.contains("timed out") {
+                                    self.record_script_timeout_error(format!("JS_TIMEOUT: {e}"));
+                                    break;
+                                }
                             }
                         }
                         (PlannedMod::Ext(url, nid, _), Err(e)) => {
@@ -964,14 +1041,22 @@ impl Page {
                                 continue;
                             }
                             self.set_script_ctx(1, &base, nonce.as_deref(), None);
+                            let mut mod_timeout = None;
                             if let Some(js) = self.js.as_mut()
                                 && let Err(e) = js
                                     .evaluate_loaded_module(*mid, budget, "Inline module")
                                     .await
                             {
                                 tracing::warn!("Inline ES module error: {}", e);
+                                if strict_script_timeout && e.contains("timed out") {
+                                    mod_timeout = Some(format!("JS_TIMEOUT: {e}"));
+                                }
                             }
                             self.set_script_ctx(0, "", None, None);
+                            if let Some(msg) = mod_timeout {
+                                self.record_script_timeout_error(msg);
+                                break;
+                            }
                         }
                         (PlannedMod::Inl(nid, base, _), Err(e)) => {
                             tracing::warn!("Inline ES module error: {}", e);
@@ -989,15 +1074,17 @@ impl Page {
     }
 
     async fn finish_document_lifecycle(&mut self, nav_deadline: tokio::time::Instant) {
+        let policy = self.execution_policy();
+        let load_timeout_ms = policy.script_timeout_ms.unwrap_or(5_000);
         let pre_load_ceil = nav_deadline.checked_sub(tokio::time::Duration::from_millis(300));
         if self.pending_parser_media.is_empty() {
             self.settle_pending_work_until(pre_load_ceil, None, false)
                 .await;
-            if let Some(js) = &mut self.js {
+            let load_timed_out = if let Some(js) = &mut self.js {
                 if !js.has_pending_dynamic_imports() && !js.has_pending_dynamic_scripts() {
                     js.clear_pending_module_preloads();
                 }
-                let load_wd = js.arm_watchdog(std::time::Duration::from_secs(5));
+                let load_wd = js.arm_watchdog(std::time::Duration::from_millis(load_timeout_ms));
                 js.set_ready_state("complete");
                 js.dispatch_lifecycle_event(
                     diting_js::LifecycleTarget::Document,
@@ -1011,17 +1098,31 @@ impl Page {
                     false,
                     false,
                 );
-                js.disarm_watchdog(load_wd);
+                js.disarm_watchdog(load_wd)
+            } else {
+                false
+            };
+            if load_timed_out && policy.strict_script_timeout {
+                self.record_script_timeout_error(format!(
+                    "JS_TIMEOUT: load handler exceeded {}ms limit",
+                    load_timeout_ms
+                ));
+            } else {
+                // Load handlers routinely kick off their own async work (e.g.
+                // byte-WAF PoW setInterval or analytics fetches). Bound this
+                // post-load window tight (400ms dynamic cap) so lazy telemetry
+                // chunks never double-bill navigation time after `load` already fired,
+                // while still allowing active dynamic `import()` graphs to settle.
+                let post_load_ceil =
+                    nav_deadline.checked_sub(tokio::time::Duration::from_millis(80));
+                let post_load_cap = if policy.strict_script_timeout {
+                    load_timeout_ms.min(400)
+                } else {
+                    400
+                };
+                self.settle_pending_work_until(post_load_ceil, Some(post_load_cap), true)
+                    .await;
             }
-
-            // Load handlers routinely kick off their own async work (e.g.
-            // byte-WAF PoW setInterval or analytics fetches). Bound this
-            // post-load window tight (400ms dynamic cap) so lazy telemetry
-            // chunks never double-bill navigation time after `load` already fired,
-            // while still allowing active dynamic `import()` graphs to settle.
-            let post_load_ceil = nav_deadline.checked_sub(tokio::time::Duration::from_millis(80));
-            self.settle_pending_work_until(post_load_ceil, Some(400), true)
-                .await;
         } else {
             // CDP deferred-load path (`fetch_parser_media`): DCL already fired
             // and `load` is deferred until parser media finishes asynchronously.

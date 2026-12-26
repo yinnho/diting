@@ -103,6 +103,76 @@ pub(crate) async fn fetch_url_walk(
     let callbacks = deps.callbacks.clone();
     let proxy_url = deps.proxy_url.clone();
 
+    if let Ok(parsed_file) = Url::parse(&url)
+        && parsed_file.scheme() == "file"
+    {
+        let allow = document_url.starts_with("file://")
+            && matches!(method.to_ascii_uppercase().as_str(), "GET" | "HEAD")
+            && http_client
+                .as_ref()
+                .is_some_and(|c| c.file_jail_root().is_some());
+        if !allow {
+            let error = "net::ERR_FAILED".to_string();
+            deps.push_failure(
+                &method,
+                error.clone(),
+                diting_net::NetFailure::Other,
+                &url,
+                &[],
+            );
+            return Ok(FetchWalkOutcome {
+                resp: FetchOpResponse::blocked(url, Some(error)),
+                network: None,
+            });
+        }
+        let hc = http_client.as_ref().expect("checked above");
+        return match hc.fetch_file_url_checked(&parsed_file).await {
+            Ok(resp) => {
+                use base64::Engine as _;
+                let raw = if method.eq_ignore_ascii_case("HEAD") {
+                    Vec::new()
+                } else {
+                    resp.body
+                };
+                let len = raw.len();
+                let body_b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
+                let (body_str, exact_utf8) = match String::from_utf8(raw) {
+                    Ok(s) => (s, true),
+                    Err(e) => (String::from_utf8_lossy(e.as_bytes()).into_owned(), false),
+                };
+                Ok(FetchWalkOutcome {
+                    resp: FetchOpResponse {
+                        status: resp.status,
+                        status_text: Some("OK".to_string()),
+                        url: url.clone(),
+                        final_url: Some(resp.url.to_string()),
+                        redirected: Some(false),
+                        redirect_chain: Some(Vec::new()),
+                        headers: resp.headers,
+                        response_type: Some("basic".to_string()),
+                        cors_tainted: Some(false),
+                        cors_exposed: Some(true),
+                        encoded_body_size: Some(len),
+                        decoded_body_size: Some(len),
+                        body_is_exact_utf8: exact_utf8,
+                        body: Some(body_str),
+                        body_base64: Some(body_b64),
+                        ..FetchOpResponse::default()
+                    },
+                    network: None,
+                })
+            }
+            Err(e) => {
+                let error = e.to_string();
+                deps.push_failure(&method, error.clone(), e.failure(), &url, &[]);
+                Ok(FetchWalkOutcome {
+                    resp: FetchOpResponse::blocked(url, Some(error)),
+                    network: None,
+                })
+            }
+        };
+    }
+
     let allow_private_network = http_client
         .as_ref()
         .is_some_and(|client| client.allow_private_network);

@@ -945,11 +945,21 @@ pub(crate) async fn op_ws_open_body(
 
     // Same scheme gate as fetch — the translated http(s) form is what the
     // validator (and the cookie jar) understand.
-    let allow_private_init = gs_cell
-        .borrow()
-        .http_client
-        .as_ref()
-        .is_some_and(|hc| hc.allow_private_network);
+    let (allow_private_init, offline_hc) =
+        gs_cell
+            .borrow()
+            .http_client
+            .as_ref()
+            .map_or((false, None), |hc| {
+                (
+                    hc.allow_private_network,
+                    hc.is_offline().then(|| hc.clone()),
+                )
+            });
+    if let Some(hc) = offline_hc {
+        hc.record_sandbox_violation(format!("sandbox: blocked offline WebSocket to {parsed}"));
+        return ws_error_json("net::ERR_INTERNET_DISCONNECTED");
+    }
     let translated_url = translate_ws_url(&parsed);
     if let Some(ref translated) = translated_url
         && let Err(e) = super::ops::validate_fetch_url_with_private(translated, allow_private_init)

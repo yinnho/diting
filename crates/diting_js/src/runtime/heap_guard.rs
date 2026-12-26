@@ -12,6 +12,11 @@ pub(crate) const WORKER_HEAP_GUARD_MAX_STRIKES: usize = 3;
 /// the terminated script instead of aborting the process.
 pub(super) const HEAP_LIMIT_RECOVERY_HEADROOM_BYTES: usize = 64 * 1024 * 1024;
 
+/// Unwind headroom granted on the first (and immediate) termination trip when
+/// a strict per-isolate heap cap is active (small enough to hold RSS tight
+/// while still giving V8 space to unwind without `FatalProcessOutOfMemory`).
+pub(super) const STRICT_HEAP_UNWIND_HEADROOM_BYTES: usize = 8 * 1024 * 1024;
+
 /// #224: the first near-limit trip gets a wide recovery window and a
 /// pressure GC instead of a kill — Chrome asks the GC for help before it
 /// beheads anything. Only a page that climbs the ceiling AGAIN inside this
@@ -31,6 +36,19 @@ pub(super) struct HeapLimitState {
     /// and unwind flag directly (preventing double-counting or blaming an
     /// innocent sibling realm on a `SharedIsolate`).
     tripped_credited_to_realm: std::sync::atomic::AtomicBool,
+    /// Optional strict per-isolate cap (bytes): terminates on the FIRST
+    /// near-heap-limit trip with only [`STRICT_HEAP_UNWIND_HEADROOM_BYTES`]
+    /// unwind headroom instead of lending 512 MiB pressure headroom.
+    pub(super) strict_cap_bytes: Option<usize>,
+}
+
+impl HeapLimitState {
+    pub(super) fn with_strict_cap(strict_cap_bytes: Option<usize>) -> Self {
+        Self {
+            strict_cap_bytes,
+            ..Self::default()
+        }
+    }
 }
 
 /// Isolate slot storing the single [`HeapLimitState`] shared by all contexts
@@ -105,6 +123,14 @@ pub(super) fn install_heap_limit_guard(
     isolate_handle: IsolateHandle,
     state: std::sync::Arc<HeapLimitState>,
 ) -> std::sync::Arc<HeapLimitState> {
+    install_heap_limit_guard_with_cap(runtime, isolate_handle, state)
+}
+
+pub(super) fn install_heap_limit_guard_with_cap(
+    runtime: &mut Vm,
+    isolate_handle: IsolateHandle,
+    state: std::sync::Arc<HeapLimitState>,
+) -> std::sync::Arc<HeapLimitState> {
     let shared = runtime.shared_isolate();
     let already_installed = shared.borrow().has_heap_guard();
     if already_installed {
@@ -151,9 +177,11 @@ fn rearm_heap_limit_guard(
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis();
-            if !state
-                .pressured
-                .swap(true, std::sync::atomic::Ordering::SeqCst)
+            let strict_mode = state.strict_cap_bytes.is_some();
+            if !strict_mode
+                && !state
+                    .pressured
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
             {
                 let _ = std::io::Write::write_fmt(
                     &mut std::io::stderr(),
@@ -201,15 +229,27 @@ fn rearm_heap_limit_guard(
             state
                 .tripped
                 .store(true, std::sync::atomic::Ordering::SeqCst);
-            let _ = std::io::Write::write_fmt(
-                &mut std::io::stderr(),
-                format_args!(
-                    "[heapguard] near-heap-limit tripped at {} bytes (initial {}) — pressure GC did not free enough; terminating t={t_ms}\n",
-                    current_limit, _initial_limit
-                ),
-            );
+            let unwind_headroom = if let Some(cap) = state.strict_cap_bytes {
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stderr(),
+                    format_args!(
+                        "[heapguard] strict heap cap ({cap} bytes) tripped at {current_limit} bytes (initial {_initial_limit}) — terminating with {}MB unwind headroom t={t_ms}\n",
+                        STRICT_HEAP_UNWIND_HEADROOM_BYTES / 1024 / 1024
+                    ),
+                );
+                STRICT_HEAP_UNWIND_HEADROOM_BYTES
+            } else {
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stderr(),
+                    format_args!(
+                        "[heapguard] near-heap-limit tripped at {} bytes (initial {}) — pressure GC did not free enough; terminating t={t_ms}\n",
+                        current_limit, _initial_limit
+                    ),
+                );
+                HEAP_LIMIT_RECOVERY_HEADROOM_BYTES
+            };
             isolate_handle.terminate_execution();
-            current_limit.saturating_add(HEAP_LIMIT_RECOVERY_HEADROOM_BYTES)
+            current_limit.saturating_add(unwind_headroom)
         };
         // Belt-and-suspenders: recover_heap_limit removes before re-arming,
         // but a future call path that forgets must not leave V8 holding a
@@ -279,6 +319,9 @@ fn recover_heap_limit_core(
                 .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         runtime.revive();
+        if heap_limit_state.strict_cap_bytes.is_some() {
+            runtime.with_isolate(|isolate| isolate.low_memory_notification());
+        }
         if restore_limit > 0 {
             uninstall_heap_limit_guard(runtime, restore_limit);
         }
@@ -355,6 +398,15 @@ impl JsRuntime {
         self.realm_heap_guard
             .strikes
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Snapshot of live V8 heap bytes plus V8-tracked external memory bytes.
+    pub fn heap_used_plus_external_bytes(&mut self) -> usize {
+        if self.runtime.shared_isolate().borrow().is_wedged() {
+            return 0;
+        }
+        let hs = self.runtime.heap_statistics();
+        hs.used_heap_size().saturating_add(hs.external_memory())
     }
 
     /// The page just settled: reconcile off-heap memory with V8 and hand V8 a
@@ -457,5 +509,41 @@ mod tests {
 
         // trim_heap runs cleanly on a fresh realm (below 16 MiB floor).
         rt.trim_heap();
+    }
+
+    #[test]
+    fn strict_48mib_heap_cap_terminates_allocation_loop_without_affecting_default_isolate() {
+        const CAP_48_MIB: usize = 48 * 1024 * 1024;
+        let mut default_rt = JsRuntime::new();
+        let default_limit = default_rt.runtime.heap_statistics().heap_size_limit();
+
+        let mut capped_rt = JsRuntime::with_strict_heap_cap("about:blank", CAP_48_MIB);
+        let capped_limit = capped_rt.runtime.heap_statistics().heap_size_limit();
+        assert!(
+            capped_limit < default_limit,
+            "strict-capped isolate limit ({capped_limit}) must be smaller than default ({default_limit})"
+        );
+        assert!(
+            capped_limit <= 96 * 1024 * 1024,
+            "48 MiB strict-capped isolate should stay tightly bounded, got {capped_limit}"
+        );
+
+        let res = capped_rt.execute_script(
+            "<oom-test>",
+            "let a = []; while (true) { a.push(new Array(100000).fill(1)); }",
+        );
+        assert!(
+            res.is_err(),
+            "runaway allocation loop under 48 MiB strict cap must terminate with Err"
+        );
+        assert!(
+            capped_rt.heap_guard_strikes() >= 1,
+            "strict heap cap must record at least one strike, got {}",
+            capped_rt.heap_guard_strikes()
+        );
+        // Isolate recovers cleanly after unwind and can still run tiny expressions.
+        capped_rt.recover_heap_limit();
+        assert_eq!(capped_rt.evaluate("1 + 2").unwrap().as_f64(), Some(3.0));
+        assert!(capped_rt.heap_used_plus_external_bytes() > 0);
     }
 }

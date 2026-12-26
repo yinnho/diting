@@ -10,7 +10,14 @@ use v8::Local;
 
 use super::JsRuntime;
 use super::native_interact::{dispatch_native_event, frame_scope_of, in_frame_scope, mark_trusted};
-use super::native_mouse::{get_native_ctor, hit_target, map_to_el_frame};
+use super::native_mouse::{
+    focus_text_entry_or_iframe, get_native_ctor, hit_target, is_disabled_form_ctrl,
+    map_to_el_frame, press_active, retarget_if_inert,
+};
+use super::native_mouse_ev::{
+    MouseEventCoords, build_pointer_or_mouse_ev, compute_screen_xy, dispatch_thumb_scroll_ev,
+    reproto_if_iframe,
+};
 use super::native_mouse_forms::listbox_select_touch_tap;
 use super::subresource_boot::{
     call_method, get_bool, get_fn, get_obj, get_prop, get_str_opt, s_val, set_prop,
@@ -109,7 +116,11 @@ fn is_scrollable_el(
     false
 }
 
-fn num_prop(scope: &mut v8::PinScope<'_, '_>, obj: Local<'_, v8::Object>, key: &str) -> f64 {
+pub(super) fn num_prop(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    key: &str,
+) -> f64 {
     get_prop(scope, obj, key)
         .and_then(|v| v.number_value(scope))
         .filter(|v| v.is_finite())
@@ -143,6 +154,17 @@ fn make_touch_state_obj<'s>(
     set_prop(scope, o, "rootY", ry_v.into());
     set_prop(scope, o, "startX", rx_v.into());
     set_prop(scope, o, "startY", ry_v.into());
+    set_prop(scope, o, "lastX", rx_v.into());
+    set_prop(scope, o, "lastY", ry_v.into());
+    let zero_v = v8::Number::new(scope, 0.0);
+    let false_v = v8::Boolean::new(scope, false);
+    let null_v = v8::null(scope);
+    set_prop(scope, o, "maxDist", zero_v.into());
+    set_prop(scope, o, "moved", false_v.into());
+    set_prop(scope, o, "scrolled", false_v.into());
+    set_prop(scope, o, "startPrevented", false_v.into());
+    set_prop(scope, o, "scrollEl", null_v.into());
+    set_prop(scope, o, "scrollIsRoot", false_v.into());
     set_prop(scope, o, "cx", cx_v.into());
     set_prop(scope, o, "cy", cy_v.into());
     set_prop(scope, o, "rx", rad_x.into());
@@ -236,7 +258,7 @@ fn build_touch_obj<'s>(
     init
 }
 
-fn wheel_computed_style_props(
+pub(super) fn wheel_computed_style_props(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
@@ -265,7 +287,7 @@ fn wheel_computed_style_props(
     )
 }
 
-fn user_wheel_allows_axis(
+pub(super) fn user_wheel_allows_axis(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     el: Local<'_, v8::Object>,
@@ -306,7 +328,7 @@ fn overscroll_blocks_chain(
     matches!(ob.as_str(), "contain" | "none")
 }
 
-fn remaining_room(cur: f64, max: f64, delta: f64) -> bool {
+pub(super) fn remaining_room(cur: f64, max: f64, delta: f64) -> bool {
     if delta > 0.0 {
         cur < max - 0.5
     } else if delta < 0.0 {
@@ -314,6 +336,322 @@ fn remaining_room(cur: f64, max: f64, delta: f64) -> bool {
     } else {
         false
     }
+}
+
+pub(super) struct ScrollApplied<'s> {
+    pub(super) el: Local<'s, v8::Object>,
+    pub(super) is_root: bool,
+    pub(super) scroll_left: f64,
+    pub(super) scroll_top: f64,
+}
+
+/// Direction-aware scroll chaining across elements, shadow DOM hosts,
+/// overscroll-behavior boundaries, and iframes into parent/main documents.
+///
+/// When `continuous_gesture` is `true` (touch drag `Move`), writes are wrapped
+/// in `_scrollSuppress` and a synchronous `scroll` event is dispatched so
+/// `scrollend` only fires on `End`/`Cancel`. When `false` (wheel /
+/// `NativeInputOp::Scroll`), writes update `scrollLeft`/`scrollTop` and
+/// `DomTree::scroll_gen` immediately while letting native `scroll` dispatch.
+pub(super) fn apply_scroll_chain<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    doc: Local<'_, v8::Object>,
+    start_el: Local<'s, v8::Object>,
+    dx: f64,
+    dy: f64,
+    continuous_gesture: bool,
+) -> Option<ScrollApplied<'s>> {
+    let mut rem_dx = if dx.is_finite() { dx } else { 0.0 };
+    let mut rem_dy = if dy.is_finite() { dy } else { 0.0 };
+    if rem_dx == 0.0 && rem_dy == 0.0 {
+        return None;
+    }
+    let mut cur = Some(start_el);
+    for _ in 0..512 {
+        let Some(c) = cur else { break };
+        if rem_dx == 0.0 && rem_dy == 0.0 {
+            break;
+        }
+        let nt = get_prop(scope, c, "nodeType")
+            .and_then(|v| v.int32_value(scope))
+            .unwrap_or(0);
+        if nt == 9 {
+            // Reached a Document (iframe or main). Try scrolling its viewport.
+            let root = get_obj(scope, c, "scrollingElement")
+                .or_else(|| get_obj(scope, c, "documentElement"));
+            if let Some(r) = root {
+                let is_main_doc = c.strict_equals(doc.into());
+                let (can_x, can_y) = {
+                    let root_ov = get_obj(scope, c, "documentElement").and_then(|el| {
+                        wheel_computed_style_props(scope, global, el, &["overflowX", "overflowY"])
+                    });
+                    let body_ov = get_obj(scope, c, "body").and_then(|el| {
+                        wheel_computed_style_props(
+                            scope,
+                            global,
+                            el,
+                            &["overflowX", "overflowY", "display"],
+                        )
+                    });
+                    let use_body = root_ov
+                        .as_ref()
+                        .is_some_and(|rc| rc[0] == "visible" && rc[1] == "visible")
+                        && body_ov
+                            .as_ref()
+                            .is_some_and(|bc| bc[2] != "none" && bc[2] != "contents");
+                    let (ox, oy) = if use_body {
+                        let b = body_ov.as_ref().unwrap();
+                        (b[0].as_str(), b[1].as_str())
+                    } else if let Some(r_ov) = root_ov.as_ref() {
+                        (r_ov[0].as_str(), r_ov[1].as_str())
+                    } else {
+                        ("visible", "visible")
+                    };
+                    (
+                        ox != "hidden" && ox != "clip",
+                        oy != "hidden" && oy != "clip",
+                    )
+                };
+                let cur_x = num_prop(scope, r, "scrollLeft");
+                let cur_y = num_prop(scope, r, "scrollTop");
+                let max_x = (num_prop(scope, r, "scrollWidth") - num_prop(scope, r, "clientWidth"))
+                    .max(0.0);
+                let max_y = (num_prop(scope, r, "scrollHeight")
+                    - num_prop(scope, r, "clientHeight"))
+                .max(0.0);
+                let do_x = can_x && remaining_room(cur_x, max_x, rem_dx);
+                let do_y = can_y && remaining_room(cur_y, max_y, rem_dy);
+                if do_x || do_y {
+                    if continuous_gesture {
+                        let tv = v8::Boolean::new(scope, true);
+                        let fv = v8::Boolean::new(scope, false);
+                        set_prop(scope, r, "_scrollSuppress", tv.into());
+                        if do_x {
+                            let nx_v = v8::Number::new(scope, (cur_x + rem_dx).clamp(0.0, max_x));
+                            set_prop(scope, r, "scrollLeft", nx_v.into());
+                        }
+                        if do_y {
+                            let ny_v = v8::Number::new(scope, (cur_y + rem_dy).clamp(0.0, max_y));
+                            set_prop(scope, r, "scrollTop", ny_v.into());
+                        }
+                        set_prop(scope, r, "_scrollSuppress", fv.into());
+                    } else if is_main_doc {
+                        let sx_v = v8::Number::new(scope, if do_x { rem_dx } else { 0.0 });
+                        let sy_v = v8::Number::new(scope, if do_y { rem_dy } else { 0.0 });
+                        let _ = call_method(scope, global, "scrollBy", &[sx_v.into(), sy_v.into()]);
+                    } else {
+                        if do_x {
+                            let nx_v = v8::Number::new(scope, (cur_x + rem_dx).clamp(0.0, max_x));
+                            set_prop(scope, r, "scrollLeft", nx_v.into());
+                        }
+                        if do_y {
+                            let ny_v = v8::Number::new(scope, (cur_y + rem_dy).clamp(0.0, max_y));
+                            set_prop(scope, r, "scrollTop", ny_v.into());
+                        }
+                    }
+                    let after_x = num_prop(scope, r, "scrollLeft");
+                    let after_y = num_prop(scope, r, "scrollTop");
+                    if (after_x - cur_x).abs() > 1e-6 || (after_y - cur_y).abs() > 1e-6 {
+                        if continuous_gesture {
+                            dispatch_thumb_scroll_ev(scope, global, r, true, "scroll");
+                        }
+                        return Some(ScrollApplied {
+                            el: r,
+                            is_root: true,
+                            scroll_left: after_x,
+                            scroll_top: after_y,
+                        });
+                    }
+                    break;
+                }
+                if overscroll_blocks_chain(scope, global, r, true) {
+                    rem_dx = 0.0;
+                }
+                if overscroll_blocks_chain(scope, global, r, false) {
+                    rem_dy = 0.0;
+                }
+            }
+            // Chain out of an iframe into its enclosing parent element.
+            if let Some(ife) =
+                diting_webidl::get_iframe_el(scope, c).or_else(|| get_obj(scope, c, "_iframeEl"))
+            {
+                cur = get_obj(scope, ife, "parentNode");
+                continue;
+            }
+            break;
+        }
+        if nt == 1 {
+            let ln = get_str_opt(scope, c, "localName").unwrap_or_default();
+            let is_doc_root =
+                ln == "html" || ln == "body" || get_bool(scope, c, "_isIframeDocRoot");
+            if !is_doc_root {
+                let allow_x = rem_dx != 0.0 && user_wheel_allows_axis(scope, global, c, true);
+                let allow_y = rem_dy != 0.0 && user_wheel_allows_axis(scope, global, c, false);
+                if allow_x || allow_y {
+                    let cur_x = num_prop(scope, c, "scrollLeft");
+                    let cur_y = num_prop(scope, c, "scrollTop");
+                    let max_x = (num_prop(scope, c, "scrollWidth")
+                        - num_prop(scope, c, "clientWidth"))
+                    .max(0.0);
+                    let max_y = (num_prop(scope, c, "scrollHeight")
+                        - num_prop(scope, c, "clientHeight"))
+                    .max(0.0);
+                    let do_x = allow_x && remaining_room(cur_x, max_x, rem_dx);
+                    let do_y = allow_y && remaining_room(cur_y, max_y, rem_dy);
+                    if do_x || do_y {
+                        if continuous_gesture {
+                            let tv = v8::Boolean::new(scope, true);
+                            set_prop(scope, c, "_scrollSuppress", tv.into());
+                        }
+                        if do_x {
+                            let nx_v = v8::Number::new(scope, (cur_x + rem_dx).clamp(0.0, max_x));
+                            set_prop(scope, c, "scrollLeft", nx_v.into());
+                        }
+                        if do_y {
+                            let ny_v = v8::Number::new(scope, (cur_y + rem_dy).clamp(0.0, max_y));
+                            set_prop(scope, c, "scrollTop", ny_v.into());
+                        }
+                        if continuous_gesture {
+                            let fv = v8::Boolean::new(scope, false);
+                            set_prop(scope, c, "_scrollSuppress", fv.into());
+                        }
+                        let after_x = num_prop(scope, c, "scrollLeft");
+                        let after_y = num_prop(scope, c, "scrollTop");
+                        if (after_x - cur_x).abs() > 1e-6 || (after_y - cur_y).abs() > 1e-6 {
+                            if continuous_gesture {
+                                dispatch_thumb_scroll_ev(scope, global, c, false, "scroll");
+                            }
+                            return Some(ScrollApplied {
+                                el: c,
+                                is_root: false,
+                                scroll_left: after_x,
+                                scroll_top: after_y,
+                            });
+                        }
+                        break;
+                    }
+                    if allow_x && overscroll_blocks_chain(scope, global, c, true) {
+                        rem_dx = 0.0;
+                    }
+                    if allow_y && overscroll_blocks_chain(scope, global, c, false) {
+                        rem_dy = 0.0;
+                    }
+                }
+            }
+            if ln == "html" || get_bool(scope, c, "_isIframeDocRoot") {
+                cur = get_obj(scope, c, "ownerDocument");
+                continue;
+            }
+        }
+        cur = get_obj(scope, c, "parentNode").or_else(|| get_obj(scope, c, "host"));
+    }
+    None
+}
+
+fn synthesize_touch_tap_click(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    down_target: Local<'_, v8::Object>,
+    st: Local<'_, v8::Object>,
+) {
+    let rx = num_prop(scope, st, "rootX");
+    let ry = num_prop(scope, st, "rootY");
+    let pid = num_prop(scope, st, "id");
+    let up_target = hit_target(scope, global, rx, ry)
+        .map(|(e, _, _)| retarget_if_inert(scope, global, e))
+        .unwrap_or(down_target);
+    let mut ct_opt = Some(down_target);
+    while let Some(ct) = ct_opt {
+        if ct.same_value(up_target.into())
+            || call_method(scope, ct, "contains", &[up_target.into()])
+                .is_some_and(|v| v.boolean_value(scope))
+        {
+            break;
+        }
+        ct_opt = get_obj(scope, ct, "parentElement");
+    }
+    let click_target = ct_opt.unwrap_or(down_target);
+    let (cx, cy) = map_to_el_frame(scope, global, click_target, rx, ry);
+    let screen = compute_screen_xy(scope, global, rx, ry);
+    let coords = MouseEventCoords::new(cx, cy, screen, (0, 0));
+    let fsc = frame_scope_of(scope, global, click_target);
+    in_frame_scope(scope, global, fsc, |s, win| {
+        if is_disabled_form_ctrl(s, global, click_target) {
+            return;
+        }
+        focus_text_entry_or_iframe(s, global, click_target);
+        if let Some(md) = build_pointer_or_mouse_ev(
+            s,
+            global,
+            false,
+            "mousedown",
+            true,
+            true,
+            false,
+            win,
+            coords,
+            0,
+            1,
+            1,
+            0,
+            None,
+        ) {
+            let _ = dispatch_native_event(s, global, click_target, md);
+        }
+        if let Some(mu) = build_pointer_or_mouse_ev(
+            s, global, false, "mouseup", true, true, false, win, coords, 0, 0, 1, 0, None,
+        ) {
+            let _ = dispatch_native_event(s, global, click_target, mu);
+        }
+        let click_ev = get_native_ctor(s, global, "PointerEvent")
+            .or_else(|| get_native_ctor(s, global, "MouseEvent"))
+            .and_then(|ctor| {
+                let kv = s_val(s, "click");
+                let init = v8::Object::new(s);
+                let tv = v8::Boolean::new(s, true);
+                let zv = v8::Integer::new(s, 0);
+                let one = v8::Integer::new(s, 1);
+                let cx_v = v8::Number::new(s, cx);
+                let cy_v = v8::Number::new(s, cy);
+                let sx_v = v8::Number::new(s, screen.0);
+                let sy_v = v8::Number::new(s, screen.1);
+                let pid_v = v8::Number::new(s, pid);
+                let pt_v = s_val(s, "touch");
+                set_prop(s, init, "bubbles", tv.into());
+                set_prop(s, init, "cancelable", tv.into());
+                set_prop(s, init, "composed", tv.into());
+                set_prop(s, init, "view", win.into());
+                set_prop(s, init, "clientX", cx_v.into());
+                set_prop(s, init, "clientY", cy_v.into());
+                set_prop(s, init, "screenX", sx_v.into());
+                set_prop(s, init, "screenY", sy_v.into());
+                set_prop(s, init, "button", zv.into());
+                set_prop(s, init, "buttons", zv.into());
+                set_prop(s, init, "detail", one.into());
+                set_prop(s, init, "pointerId", pid_v.into());
+                set_prop(s, init, "pointerType", pt_v.into());
+                set_prop(s, init, "isPrimary", tv.into());
+                ctor.new_instance(s, &[kv.into(), init.into()])
+            });
+        if let Some(click) = click_ev {
+            let click = mark_trusted(s, global, click);
+            reproto_if_iframe(s, global, win, click);
+            if let Some(dt) =
+                diting_webidl::global_priv_get(s, global, b"diting#g:dispatchTrustedClick")
+                    .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+            {
+                let fv = v8::Boolean::new(s, false);
+                let _ = dt.call(
+                    s,
+                    global.into(),
+                    &[click_target.into(), click.into(), fv.into()],
+                );
+            } else {
+                let _ = dispatch_native_event(s, global, click_target, click);
+            }
+        }
+    });
 }
 
 fn handle_pinch_zoom_visual_viewport(
@@ -524,157 +862,7 @@ impl JsRuntime {
                 return;
             }
 
-            // Direction-aware scroll chaining across elements, visibility:hidden
-            // ancestors, overscroll-behavior boundaries, and iframes -> parent doc.
-            let mut rem_dx = dx;
-            let mut rem_dy = dy;
-            let mut cur = Some(target);
-            for _ in 0..512 {
-                let Some(c) = cur else { break };
-                if rem_dx == 0.0 && rem_dy == 0.0 {
-                    break;
-                }
-                let nt = get_prop(tc, c, "nodeType")
-                    .and_then(|v| v.int32_value(tc))
-                    .unwrap_or(0);
-                if nt == 9 {
-                    // Reached a Document (iframe or main). Try scrolling its viewport.
-                    let root = get_obj(tc, c, "scrollingElement")
-                        .or_else(|| get_obj(tc, c, "documentElement"));
-                    if let Some(r) = root {
-                        let is_main_doc = c.strict_equals(doc.into());
-                        let (can_x, can_y) = {
-                            let root_ov = get_obj(tc, c, "documentElement").and_then(|el| {
-                                wheel_computed_style_props(
-                                    tc,
-                                    global,
-                                    el,
-                                    &["overflowX", "overflowY"],
-                                )
-                            });
-                            let body_ov = get_obj(tc, c, "body").and_then(|el| {
-                                wheel_computed_style_props(
-                                    tc,
-                                    global,
-                                    el,
-                                    &["overflowX", "overflowY", "display"],
-                                )
-                            });
-                            let use_body = root_ov
-                                .as_ref()
-                                .is_some_and(|rc| rc[0] == "visible" && rc[1] == "visible")
-                                && body_ov
-                                    .as_ref()
-                                    .is_some_and(|bc| bc[2] != "none" && bc[2] != "contents");
-                            let (ox, oy) = if use_body {
-                                let b = body_ov.as_ref().unwrap();
-                                (b[0].as_str(), b[1].as_str())
-                            } else if let Some(r_ov) = root_ov.as_ref() {
-                                (r_ov[0].as_str(), r_ov[1].as_str())
-                            } else {
-                                ("visible", "visible")
-                            };
-                            (
-                                ox != "hidden" && ox != "clip",
-                                oy != "hidden" && oy != "clip",
-                            )
-                        };
-                        let cur_x = num_prop(tc, r, "scrollLeft");
-                        let cur_y = num_prop(tc, r, "scrollTop");
-                        let max_x = (num_prop(tc, r, "scrollWidth")
-                            - num_prop(tc, r, "clientWidth"))
-                        .max(0.0);
-                        let max_y = (num_prop(tc, r, "scrollHeight")
-                            - num_prop(tc, r, "clientHeight"))
-                        .max(0.0);
-                        let do_x = can_x && remaining_room(cur_x, max_x, rem_dx);
-                        let do_y = can_y && remaining_room(cur_y, max_y, rem_dy);
-                        if do_x || do_y {
-                            if is_main_doc {
-                                let sx_v = v8::Number::new(tc, if do_x { rem_dx } else { 0.0 });
-                                let sy_v = v8::Number::new(tc, if do_y { rem_dy } else { 0.0 });
-                                let _ = call_method(
-                                    tc,
-                                    global,
-                                    "scrollBy",
-                                    &[sx_v.into(), sy_v.into()],
-                                );
-                            } else {
-                                if do_x {
-                                    let nx = (cur_x + rem_dx).clamp(0.0, max_x);
-                                    let nx_v = v8::Number::new(tc, nx);
-                                    set_prop(tc, r, "scrollLeft", nx_v.into());
-                                }
-                                if do_y {
-                                    let ny = (cur_y + rem_dy).clamp(0.0, max_y);
-                                    let ny_v = v8::Number::new(tc, ny);
-                                    set_prop(tc, r, "scrollTop", ny_v.into());
-                                }
-                            }
-                            break;
-                        }
-                        if overscroll_blocks_chain(tc, global, r, true) {
-                            rem_dx = 0.0;
-                        }
-                        if overscroll_blocks_chain(tc, global, r, false) {
-                            rem_dy = 0.0;
-                        }
-                    }
-                    // Chain out of an iframe into its enclosing parent element.
-                    if let Some(ife) =
-                        diting_webidl::get_iframe_el(tc, c).or_else(|| get_obj(tc, c, "_iframeEl"))
-                    {
-                        cur = get_obj(tc, ife, "parentNode");
-                        continue;
-                    }
-                    break;
-                }
-                if nt == 1 {
-                    let ln = get_str_opt(tc, c, "localName").unwrap_or_default();
-                    let is_doc_root =
-                        ln == "html" || ln == "body" || get_bool(tc, c, "_isIframeDocRoot");
-                    if !is_doc_root {
-                        let allow_x = rem_dx != 0.0 && user_wheel_allows_axis(tc, global, c, true);
-                        let allow_y = rem_dy != 0.0 && user_wheel_allows_axis(tc, global, c, false);
-                        if allow_x || allow_y {
-                            let cur_x = num_prop(tc, c, "scrollLeft");
-                            let cur_y = num_prop(tc, c, "scrollTop");
-                            let max_x = (num_prop(tc, c, "scrollWidth")
-                                - num_prop(tc, c, "clientWidth"))
-                            .max(0.0);
-                            let max_y = (num_prop(tc, c, "scrollHeight")
-                                - num_prop(tc, c, "clientHeight"))
-                            .max(0.0);
-                            let do_x = allow_x && remaining_room(cur_x, max_x, rem_dx);
-                            let do_y = allow_y && remaining_room(cur_y, max_y, rem_dy);
-                            if do_x || do_y {
-                                if do_x {
-                                    let nx = (cur_x + rem_dx).clamp(0.0, max_x);
-                                    let nx_v = v8::Number::new(tc, nx);
-                                    set_prop(tc, c, "scrollLeft", nx_v.into());
-                                }
-                                if do_y {
-                                    let ny = (cur_y + rem_dy).clamp(0.0, max_y);
-                                    let ny_v = v8::Number::new(tc, ny);
-                                    set_prop(tc, c, "scrollTop", ny_v.into());
-                                }
-                                break;
-                            }
-                            if allow_x && overscroll_blocks_chain(tc, global, c, true) {
-                                rem_dx = 0.0;
-                            }
-                            if allow_y && overscroll_blocks_chain(tc, global, c, false) {
-                                rem_dy = 0.0;
-                            }
-                        }
-                    }
-                    if ln == "html" || get_bool(tc, c, "_isIframeDocRoot") {
-                        cur = get_obj(tc, c, "ownerDocument");
-                        continue;
-                    }
-                }
-                cur = get_obj(tc, c, "parentNode").or_else(|| get_obj(tc, c, "host"));
-            }
+            let _ = apply_scroll_chain(tc, global, doc, target, dx, dy, false);
             if tc.has_caught() {
                 tc.reset();
             }
@@ -782,10 +970,27 @@ impl JsRuntime {
                                 s
                             }
                         };
+                        let prev_x = num_prop(tc, st, "rootX");
+                        let prev_y = num_prop(tc, st, "rootY");
+                        let lx_v = v8::Number::new(tc, prev_x);
+                        let ly_v = v8::Number::new(tc, prev_y);
+                        set_prop(tc, st, "lastX", lx_v.into());
+                        set_prop(tc, st, "lastY", ly_v.into());
                         let rx_v = v8::Number::new(tc, pt.x);
                         let ry_v = v8::Number::new(tc, pt.y);
                         set_prop(tc, st, "rootX", rx_v.into());
                         set_prop(tc, st, "rootY", ry_v.into());
+                        let start_x = num_prop(tc, st, "startX");
+                        let start_y = num_prop(tc, st, "startY");
+                        let dist = (pt.x - start_x).hypot(pt.y - start_y);
+                        let max_dist = num_prop(tc, st, "maxDist").max(dist);
+                        let md_v = v8::Number::new(tc, max_dist);
+                        set_prop(tc, st, "maxDist", md_v.into());
+                        if max_dist >= 16.0 {
+                            let tv = v8::Boolean::new(tc, true);
+                            set_prop(tc, st, "moved", tv.into());
+                            press_active(tc, global, None);
+                        }
                         let (cx, cy) = get_obj(tc, st, "target")
                             .map(|t| map_to_el_frame(tc, global, t, pt.x, pt.y))
                             .unwrap_or((pt.x, pt.y));
@@ -869,14 +1074,28 @@ impl JsRuntime {
             let Some(raw_target) = get_obj(tc, changed[0], "target").or(fallback_el) else {
                 return;
             };
-            let target = diting_webidl::global_priv_call(
-                tc,
-                global,
-                b"diting#g:hitInertTarget",
-                &[raw_target.into()],
-            )
-            .and_then(|v| Local::<v8::Object>::try_from(v).ok())
-            .unwrap_or(raw_target);
+            let target = retarget_if_inert(tc, global, raw_target);
+            let target_is_doc =
+                get_prop(tc, target, "nodeType").and_then(|v| v.int32_value(tc)) == Some(9);
+            match kind {
+                NativeTouchKind::Start if !target_is_doc => {
+                    press_active(tc, global, Some(target));
+                }
+                NativeTouchKind::End | NativeTouchKind::Cancel => {
+                    press_active(tc, global, None);
+                    if matches!(kind, NativeTouchKind::Cancel) {
+                        for st in &changed {
+                            if get_bool(tc, *st, "scrolled")
+                                && let Some(sel) = get_obj(tc, *st, "scrollEl")
+                            {
+                                let is_root = get_bool(tc, *st, "scrollIsRoot");
+                                dispatch_thumb_scroll_ev(tc, global, sel, is_root, "scrollend");
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
             let (t_name, ptr_name) = match kind {
                 NativeTouchKind::Start => ("touchstart", "pointerdown"),
                 NativeTouchKind::Move => ("touchmove", "pointermove"),
@@ -891,6 +1110,7 @@ impl JsRuntime {
                 v
             };
             let fsc = frame_scope_of(tc, global, target);
+            let mut touch_not_canceled = true;
             in_frame_scope(tc, global, fsc, |s, win| {
                 if let Some(pe_ctor) = get_native_ctor(s, global, "PointerEvent") {
                     for (idx, sc2) in changed.iter().enumerate() {
@@ -1064,6 +1284,11 @@ impl JsRuntime {
                 if let Some(ev) = ev {
                     let ev = mark_trusted(s, global, ev);
                     let not_canceled = dispatch_native_event(s, global, target, ev);
+                    touch_not_canceled = not_canceled;
+                    if matches!(kind, NativeTouchKind::Start) {
+                        let sp_v = v8::Boolean::new(s, !not_canceled);
+                        set_prop(s, changed[0], "startPrevented", sp_v.into());
+                    }
                     if not_canceled {
                         handle_pinch_zoom_visual_viewport(s, global, kind, &all_list);
                     } else if is_end && all_list.len() < 2 {
@@ -1076,15 +1301,82 @@ impl JsRuntime {
                         && all_list.is_empty()
                     {
                         let st = changed[0];
-                        let dx = (num_prop(s, st, "rootX") - num_prop(s, st, "startX")).abs();
-                        let dy = (num_prop(s, st, "rootY") - num_prop(s, st, "startY")).abs();
-                        if dx + dy < 16.0 {
+                        let start_prev = get_bool(s, st, "startPrevented");
+                        let moved = get_bool(s, st, "moved");
+                        let scrolled = get_bool(s, st, "scrolled");
+                        let rx = num_prop(s, st, "rootX");
+                        let ry = num_prop(s, st, "rootY");
+                        let sx = num_prop(s, st, "startX");
+                        let sy = num_prop(s, st, "startY");
+                        if !start_prev && !moved && !scrolled && (rx - sx).hypot(ry - sy) < 16.0 {
                             let cy = num_prop(s, st, "cy");
                             let _ = listbox_select_touch_tap(s, global, target, cy);
                         }
                     }
                 }
             });
+            match kind {
+                NativeTouchKind::Move if all_list.len() == 1 => {
+                    let st = changed[0];
+                    let start_prev = get_bool(tc, st, "startPrevented");
+                    let max_dist = num_prop(tc, st, "maxDist");
+                    let scrolled = get_bool(tc, st, "scrolled");
+                    if !start_prev && touch_not_canceled && (max_dist >= 8.0 || scrolled) {
+                        let scroll_dx = num_prop(tc, st, "lastX") - num_prop(tc, st, "rootX");
+                        let scroll_dy = num_prop(tc, st, "lastY") - num_prop(tc, st, "rootY");
+                        let start_el = get_obj(tc, st, "scrollEl")
+                            .or_else(|| get_obj(tc, st, "target"))
+                            .unwrap_or(target);
+                        if let Some(applied) = apply_scroll_chain(
+                            tc, global, doc, start_el, scroll_dx, scroll_dy, true,
+                        ) {
+                            if let Some(prev_el) = get_obj(tc, st, "scrollEl")
+                                && !prev_el.same_value(applied.el.into())
+                            {
+                                let prev_root = get_bool(tc, st, "scrollIsRoot");
+                                dispatch_thumb_scroll_ev(
+                                    tc,
+                                    global,
+                                    prev_el,
+                                    prev_root,
+                                    "scrollend",
+                                );
+                            }
+                            let tv = v8::Boolean::new(tc, true);
+                            let ir = v8::Boolean::new(tc, applied.is_root);
+                            set_prop(tc, st, "scrollEl", applied.el.into());
+                            set_prop(tc, st, "scrollIsRoot", ir.into());
+                            set_prop(tc, st, "scrolled", tv.into());
+                            set_prop(tc, st, "moved", tv.into());
+                            press_active(tc, global, None);
+                        }
+                    }
+                }
+                NativeTouchKind::End => {
+                    let st = changed[0];
+                    let scrolled = get_bool(tc, st, "scrolled");
+                    if scrolled {
+                        if let Some(sel) = get_obj(tc, st, "scrollEl") {
+                            let is_root = get_bool(tc, st, "scrollIsRoot");
+                            dispatch_thumb_scroll_ev(tc, global, sel, is_root, "scrollend");
+                        }
+                    } else if touch_not_canceled
+                        && !get_bool(tc, st, "startPrevented")
+                        && !get_bool(tc, st, "moved")
+                        && changed.len() == 1
+                        && all_list.is_empty()
+                    {
+                        let rx = num_prop(tc, st, "rootX");
+                        let ry = num_prop(tc, st, "rootY");
+                        let sx = num_prop(tc, st, "startX");
+                        let sy = num_prop(tc, st, "startY");
+                        if (rx - sx).hypot(ry - sy) < 16.0 {
+                            synthesize_touch_tap_click(tc, global, target, st);
+                        }
+                    }
+                }
+                _ => {}
+            }
             if tc.has_caught() {
                 tc.reset();
             }
@@ -1101,7 +1393,7 @@ impl JsRuntime {
         scroll_x: f64,
         scroll_y: f64,
         timeout: Duration,
-    ) {
+    ) -> Result<(), String> {
         self.heal_before_entry();
         let token = self.arm_watchdog(timeout);
         self.runtime.with_active_scope(|scope| {
@@ -1130,10 +1422,18 @@ impl JsRuntime {
                 tc.reset();
             }
         });
-        self.disarm_watchdog(token);
+        if self.disarm_watchdog(token) {
+            return Err("touch gesture timed out".to_string());
+        }
+        Ok(())
     }
 
-    pub fn synthesize_tap_gesture_native(&mut self, x: f64, y: f64, timeout: Duration) {
+    pub fn synthesize_tap_gesture_native(
+        &mut self,
+        x: f64,
+        y: f64,
+        timeout: Duration,
+    ) -> Result<(), String> {
         self.heal_before_entry();
         let token = self.arm_watchdog(timeout);
         self.runtime.with_active_scope(|scope| {
@@ -1170,6 +1470,9 @@ impl JsRuntime {
                 tc.reset();
             }
         });
-        self.disarm_watchdog(token);
+        if self.disarm_watchdog(token) {
+            return Err("touch gesture timed out".to_string());
+        }
+        Ok(())
     }
 }

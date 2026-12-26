@@ -405,6 +405,15 @@ pub(crate) async fn fetch_worker_http_script(
 
     let target_url = url::Url::parse(&effective_req_url)
         .map_err(|e| format!("Invalid redirected worker URL: {e}"))?;
+    if let Some(hc) = env.http_client.as_ref().filter(|hc| hc.is_offline())
+        && target_url.scheme() != "file"
+        && target_url.scheme() != "data"
+    {
+        hc.record_sandbox_violation(format!(
+            "sandbox: blocked offline worker script request to {target_url}"
+        ));
+        return Err("net::ERR_INTERNET_DISCONNECTED".to_string());
+    }
     validate_fetch_url(&target_url)?;
     ensure_same_origin(same_origin_caller, target_url.as_str())?;
     if is_url_blocked(target_url.as_str(), &env.blocked_urls)
@@ -870,6 +879,17 @@ pub(crate) fn build_sync_import_fetcher(
             return Err("Too many concurrent importScripts requests".to_string());
         };
         let env = sup.snapshot_env();
+        if let Some(hc) = env.http_client.as_ref().filter(|hc| hc.is_offline()) {
+            let is_local = url::Url::parse(url)
+                .ok()
+                .is_some_and(|u| matches!(u.scheme(), "file" | "data" | "blob"));
+            if !is_local {
+                hc.record_sandbox_violation(format!(
+                    "sandbox: blocked offline importScripts request to {url}"
+                ));
+                return Err("net::ERR_INTERNET_DISCONNECTED".to_string());
+            }
+        }
         let url_owned = url.to_string();
         let origin_owned = worker_origin.to_string();
         let wid_owned = wid.clone();
@@ -1071,5 +1091,73 @@ mod tests {
             1,
             "blocked worker redirect must record a creator CSP violation"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn offline_worker_fetch_blocks_omit_credentials_and_import_scripts() {
+        let sup = JsWorkerSupervisor::new_shared(
+            SharedOriginContext::new(),
+            Arc::new(tokio::sync::Notify::new()),
+            None,
+        );
+        let hc = Arc::new(diting_net::HttpClient::new());
+        hc.set_offline(true);
+        sup.update_env(|e| e.http_client = Some(hc.clone()));
+        let env = sup.snapshot_env();
+
+        // 1. credentials: "omit" previously skipped env.http_client and fell back to select_vetted_fallback_client.
+        let spec = WorkerSpawnSpec {
+            wid: "w-offline-omit".to_string(),
+            script_url: "https://example.com/worker.js".to_string(),
+            name: String::new(),
+            is_module: true,
+            credentials: "omit".to_string(),
+            caller_origin: "https://example.com".to_string(),
+            parent_href: "https://example.com/".to_string(),
+            partition_key: String::new(),
+            parent_time_origin: 0.0,
+            parent_is_secure_context: true,
+            parent_coi: false,
+            is_shared: false,
+            extended_lifetime: false,
+            initial_connect_port: None,
+            shared_key: None,
+            shared_lifecycle: None,
+            csp_blocked: false,
+            creator_csp: String::new(),
+            creator_csp_ro: String::new(),
+            creator_reporting_endpoints: String::new(),
+            creator_report_to: String::new(),
+            creator_referrer: String::new(),
+            creator_referrer_policy: String::new(),
+            navigator: WorkerNavigatorInit::default(),
+            snapshotted_blob: None,
+            nesting_depth: 0,
+            parent_wid: None,
+            parent_waker: None,
+        };
+        let seq = AtomicU64::new(1);
+        let err = resolve_top_level_worker_script(&sup, &env, &spec, 0, &seq)
+            .await
+            .err()
+            .expect("offline client must block credentials:omit worker script");
+        assert!(err.contains("ERR_INTERNET_DISCONNECTED"), "got: {err}");
+
+        // 2. sync importScripts must also be blocked immediately without network access.
+        let fetcher = super::build_sync_import_fetcher(
+            sup.clone(),
+            "w-offline-imp".to_string(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            0,
+            Arc::new(AtomicU64::new(1)),
+        );
+        let imp_err = fetcher("https://example.com/lib.js", "https://example.com")
+            .expect_err("offline client must block importScripts");
+        assert!(
+            imp_err.contains("ERR_INTERNET_DISCONNECTED"),
+            "got: {imp_err}"
+        );
+        assert_eq!(hc.take_sandbox_violations().len(), 2);
     }
 }

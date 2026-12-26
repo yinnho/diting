@@ -14,7 +14,7 @@ use super::observer::{
     CallbackRegistry, INTERCEPT_RESOLUTION_TIMEOUT_MS, InterceptResolution, InterceptedRequest,
 };
 use super::{
-    HttpClient, InFlightDecrement, NetError, Response, fetch_file_url, fire_response_callbacks,
+    HttpClient, InFlightDecrement, NetError, Response, fire_response_callbacks,
     map_body_read_error, record_redirect_hop_request, validate_url,
 };
 use crate::RedirectHop;
@@ -220,7 +220,7 @@ impl HttpClient {
             }
 
             if current_url.scheme() == "file" {
-                return fetch_file_url(&current_url).await;
+                return self.fetch_file_url_checked(&current_url).await;
             }
 
             let mut auth_header: Option<String> = None;

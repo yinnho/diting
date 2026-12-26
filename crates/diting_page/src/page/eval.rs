@@ -318,6 +318,87 @@ impl Page {
         }
     }
 
+    /// Milliseconds until the next native macrotask (`Some(0)`) or earliest
+    /// pending timer deadline (`Some(ms)`), or `None` when none are armed.
+    pub fn next_timer_delay_ms(&self) -> Option<u64> {
+        self.js.as_ref().and_then(|js| js.next_timer_delay_ms())
+    }
+
+    /// True when any async op, dedicated worker, or ES module load is in flight.
+    pub fn has_pending_async_ops(&self) -> bool {
+        self.js
+            .as_ref()
+            .is_some_and(|js| js.has_pending_async_ops())
+    }
+
+    /// Park without busy-spinning until an async op, module load, or worker
+    /// bridge notification wakes the live JS realm.
+    pub async fn wait_for_async_op_ready(&mut self) {
+        if let Some(js) = &mut self.js {
+            js.wait_for_async_op_ready().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// Execute one reactive event-loop turn bounded by `task_budget`.
+    pub async fn pump_due_event_loop_once(
+        &mut self,
+        task_budget: std::time::Duration,
+    ) -> Result<bool, String> {
+        if let Some(js) = &mut self.js {
+            js.pump_due_event_loop_once(task_budget).await
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Advance the live CSS animation/transition clock on a compositor frame.
+    pub fn sync_live_css_animations(&mut self) -> bool {
+        self.js
+            .as_mut()
+            .is_some_and(|js| js.sync_live_css_animations())
+    }
+
+    /// True when the active realm has running CSS animations or transitions
+    /// (O(1) read of the active-animation counter).
+    pub fn has_active_css_animations(&self) -> bool {
+        self.js
+            .as_ref()
+            .is_some_and(|js| js.has_active_css_animations())
+    }
+
+    /// Hit-test `(x, y)` in viewport CSS coordinates and return a concise CSS
+    /// selector (`#<id>`, or `.<first_class>` / `<tag>` + first `data-*` attr).
+    pub fn hit_test_selector(
+        &mut self,
+        x: f64,
+        y: f64,
+        timeout: std::time::Duration,
+    ) -> Result<Option<String>, String> {
+        self.materialize_deferred_realm();
+        match &mut self.js {
+            Some(js) => js.hit_test_selector_native(x, y, timeout),
+            None => Ok(None),
+        }
+    }
+
+    /// Border-box layout rectangle `[x, y, w, h]` for `nid` in CSS pixels,
+    /// triggering a layout pass if the current DOM epoch is uncached.
+    #[cfg(feature = "screenshot")]
+    pub fn node_layout_rect(&self, nid: diting_dom::NodeId) -> Option<[f32; 4]> {
+        self.js
+            .as_ref()
+            .and_then(|js| js.with_state(|st| diting_js::ops::node_layout_rect(st, nid)))
+    }
+
+    /// Live V8 heap bytes plus V8-tracked external memory bytes.
+    pub fn heap_used_plus_external_bytes(&mut self) -> usize {
+        self.js
+            .as_mut()
+            .map_or(0, |js| js.heap_used_plus_external_bytes())
+    }
+
     /// Exception-preserving variant of [`evaluate_remote`]: a thrown/rejected
     /// expression comes back as an `EvalOutcome` exception instead of collapsing
     /// the throw to `undefined`.
@@ -336,6 +417,29 @@ impl Page {
             await_budget_ms,
             frame_nid,
             false,
+            false,
+        )
+        .await
+    }
+
+    /// Like [`Self::evaluate_remote_outcome`], honoring an explicit sub-10s
+    /// synchronous watchdog budget (down to 50ms).
+    pub async fn evaluate_remote_outcome_strict(
+        &mut self,
+        expression: &str,
+        return_by_value: bool,
+        await_promise: bool,
+        await_budget_ms: u64,
+        frame_nid: Option<u32>,
+    ) -> diting_js::runtime::EvalOutcome {
+        self.evaluate_remote_outcome_with_priv(
+            expression,
+            return_by_value,
+            await_promise,
+            await_budget_ms,
+            frame_nid,
+            false,
+            true,
         )
         .await
     }
@@ -357,10 +461,33 @@ impl Page {
             await_budget_ms,
             frame_nid,
             true,
+            false,
         )
         .await
     }
 
+    /// Host-privileged twin of [`Self::evaluate_remote_outcome_strict`].
+    pub async fn evaluate_remote_outcome_privileged_strict(
+        &mut self,
+        expression: &str,
+        return_by_value: bool,
+        await_promise: bool,
+        await_budget_ms: u64,
+        frame_nid: Option<u32>,
+    ) -> diting_js::runtime::EvalOutcome {
+        self.evaluate_remote_outcome_with_priv(
+            expression,
+            return_by_value,
+            await_promise,
+            await_budget_ms,
+            frame_nid,
+            true,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn evaluate_remote_outcome_with_priv(
         &mut self,
         expression: &str,
@@ -369,29 +496,55 @@ impl Page {
         await_budget_ms: u64,
         frame_nid: Option<u32>,
         privileged: bool,
+        strict_watchdog: bool,
     ) -> diting_js::runtime::EvalOutcome {
         self.materialize_deferred_realm();
         if let Some(js) = &mut self.js {
-            let res = if privileged {
-                js.evaluate_remote_outcome_privileged(
-                    expression,
-                    return_by_value,
-                    await_promise,
-                    await_budget_ms,
-                    frame_nid,
-                    EvalInput::Forgiving,
-                )
-                .await
-            } else {
-                js.evaluate_remote_outcome(
-                    expression,
-                    return_by_value,
-                    await_promise,
-                    await_budget_ms,
-                    frame_nid,
-                    EvalInput::Forgiving,
-                )
-                .await
+            let res = match (privileged, strict_watchdog) {
+                (true, true) => {
+                    js.evaluate_remote_outcome_privileged_strict(
+                        expression,
+                        return_by_value,
+                        await_promise,
+                        await_budget_ms,
+                        frame_nid,
+                        EvalInput::Forgiving,
+                    )
+                    .await
+                }
+                (true, false) => {
+                    js.evaluate_remote_outcome_privileged(
+                        expression,
+                        return_by_value,
+                        await_promise,
+                        await_budget_ms,
+                        frame_nid,
+                        EvalInput::Forgiving,
+                    )
+                    .await
+                }
+                (false, true) => {
+                    js.evaluate_remote_outcome_strict(
+                        expression,
+                        return_by_value,
+                        await_promise,
+                        await_budget_ms,
+                        frame_nid,
+                        EvalInput::Forgiving,
+                    )
+                    .await
+                }
+                (false, false) => {
+                    js.evaluate_remote_outcome(
+                        expression,
+                        return_by_value,
+                        await_promise,
+                        await_budget_ms,
+                        frame_nid,
+                        EvalInput::Forgiving,
+                    )
+                    .await
+                }
             };
             match res {
                 Ok(outcome) => outcome,

@@ -38,22 +38,47 @@ static BOLD: &[u8] = include_bytes!("diting_fonts/diting-cjk-bold.ttf");
 /// auto-detection, and the emoji strike carries no text-script glyphs.
 /// Absent dir, unreadable files and unparseable faces all drop silently —
 /// the exact pre-knob posture.
-static FONT_DIR: std::sync::RwLock<Option<std::path::PathBuf>> = std::sync::RwLock::new(None);
+static FONT_DIR: std::sync::RwLock<Option<std::ffi::OsString>> = std::sync::RwLock::new(None);
 
 /// Wire the `--font-dir` CLI flag (main.rs, parsed before server boot; the
-/// book is built lazily on first render, after this).
+/// book is built lazily on first render, after this). Accepts a single
+/// directory or a platform path list (`:` on Unix, `;` on Windows).
 pub fn set_font_dir(dir: Option<&str>) {
     if let Ok(mut slot) = FONT_DIR.write() {
-        *slot = dir.map(std::path::PathBuf::from);
+        *slot = dir.map(std::ffi::OsString::from);
     }
 }
 
-fn font_dir() -> Option<std::path::PathBuf> {
+fn font_dir() -> Option<std::ffi::OsString> {
     FONT_DIR
         .read()
         .ok()
         .and_then(|slot| slot.clone())
-        .or_else(|| std::env::var("DITING_FONT_DIR").ok().map(Into::into))
+        .or_else(|| std::env::var_os("DITING_FONT_DIR"))
+}
+
+fn cjk_font_face() -> Option<FaceBytes> {
+    let raw = std::env::var_os("DITING_CJK_FONT")?;
+    if raw.is_empty() {
+        return None;
+    }
+    let path = std::path::PathBuf::from(raw);
+    FaceBytes::map_file(&path).or_else(|| std::fs::read(&path).ok().map(FaceBytes::Owned))
+}
+
+/// Every loadable font file across one or more directories specified by
+/// `DITING_FONT_DIR` / `--font-dir` (split via [`std::env::split_paths`]),
+/// preserving listed directory priority order and sorting paths within each
+/// directory.
+fn faces_in_dirs(spec: &std::ffi::OsStr) -> Vec<FaceBytes> {
+    let mut out = Vec::new();
+    for dir in std::env::split_paths(spec) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        out.extend(faces_in_dir(&dir));
+    }
+    out
 }
 
 /// Every loadable font file in `dir`, sorted by path so the same directory
@@ -112,7 +137,10 @@ pub(crate) fn bundled_mono_bytes() -> &'static [u8] {
 pub fn font_book() -> Arc<FontBook> {
     static BOOK: std::sync::OnceLock<Arc<FontBook>> = std::sync::OnceLock::new();
     BOOK.get_or_init(|| {
-        let dir_faces = font_dir().map(|d| faces_in_dir(&d)).unwrap_or_default();
+        let mut dir_faces = font_dir().map(|d| faces_in_dirs(&d)).unwrap_or_default();
+        if let Some(cjk) = cjk_font_face() {
+            dir_faces.push(cjk);
+        }
         build_book(dir_faces)
     })
     .clone()
@@ -160,6 +188,9 @@ pub(crate) fn platform_emoji_font() -> Option<FaceBytes> {
         "/usr/share/fonts/noto-color-emoji/NotoColorEmoji.ttf",
         "/usr/share/fonts/truetype/google-noto-color-emoji/NotoColorEmoji.ttf",
         "/usr/share/fonts/google-noto-color-emoji/NotoColorEmoji.ttf",
+        "/usr/local/share/fonts/NotoColorEmoji.ttf",
+        "/usr/share/fonts/TwemojiMozilla.ttf",
+        "/system/fonts/NotoColorEmoji.ttf",
     ];
     #[cfg(target_os = "windows")]
     const CANDIDATES: &[&str] = &[r"C:\Windows\Fonts\seguiemj.ttf"];
@@ -210,7 +241,11 @@ const SCRIPT_FONT_TABLE: &[(&str, &[&str])] = &[
 const SCRIPT_FONT_TABLE: &[(&str, &[&str])] = &[
     (
         "ja",
-        &["/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"],
+        &[
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/local/share/fonts/NotoSansCJK-Regular.ttc",
+            "/system/fonts/NotoSansCJK-Regular.ttc",
+        ],
     ),
     (
         "ko",
@@ -509,6 +544,39 @@ mod tests {
         assert!(
             (notdef - routed).abs() > 0.5,
             "base book must not cover U+E000 ({notdef} vs {routed})"
+        );
+    }
+
+    #[test]
+    fn font_dir_multi_directory_loads_in_priority_order() {
+        let dir_a = tempfile::tempdir().expect("tempdir a");
+        let dir_b = tempfile::tempdir().expect("tempdir b");
+        let fixture = TEST_FALLBACK_FACE.to_vec();
+        let mono = bundled_mono_for_tests();
+        // Deliberately name dir_a's file alphabetically AFTER dir_b's file so
+        // directory order (dir_a before dir_b) is proven independent of filename.
+        std::fs::write(dir_a.path().join("z.ttf"), &fixture).unwrap();
+        std::fs::write(dir_b.path().join("a.ttf"), &mono).unwrap();
+
+        let joined = std::env::join_paths([dir_a.path(), dir_b.path()]).expect("join_paths");
+        let faces = faces_in_dirs(&joined);
+        assert_eq!(faces.len(), 2, "both directories contribute their fonts");
+        assert_eq!(
+            &*faces[0],
+            fixture.as_slice(),
+            "first directory takes priority over second directory"
+        );
+        assert_eq!(
+            &*faces[1],
+            mono.as_slice(),
+            "second directory follows first directory"
+        );
+
+        let book = build_book(faces);
+        let routed = book.advance_width("\u{E000}", 20.0, false, false, None);
+        assert!(
+            (routed - 12.0).abs() < 0.05,
+            "U+E000 routes through first dir's fallback face, got {routed}"
         );
     }
 

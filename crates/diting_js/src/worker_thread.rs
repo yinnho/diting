@@ -773,7 +773,10 @@ fn run_dedicated_worker_thread(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 crate::runtime::ensure_embedder_initialized();
-                match Vm::from_snapshot(snapshot_bytes()) {
+                match Vm::from_snapshot_with_heap_limits(
+                    snapshot_bytes(),
+                    crate::runtime::default_js_heap_limits(),
+                ) {
                     Ok(v) => v,
                     Err(_) => {
                         on_shared_worker_boot_result(&sup, &spec, false);

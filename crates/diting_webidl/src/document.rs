@@ -559,8 +559,29 @@ pub(crate) fn has_css_anim_or_transition(scope: &v8::PinScope<'_, '_>) -> bool {
             || dom.has_shadow_roots()
             || !st.dom_core.borrow().ext_sheets.borrow().is_empty()
             || st.has_css_transitions.borrow().get()
+            || st.active_css_anims.get() > 0
     })
     .unwrap_or(true)
+}
+
+pub(crate) fn set_active_css_anims(scope: &v8::PinScope<'_, '_>, count: u32) {
+    let _ = with_realm(scope, |st| st.active_css_anims.set(count));
+}
+
+pub(crate) fn set_has_css_transitions(scope: &v8::PinScope<'_, '_>, active: bool) {
+    let _ = with_realm(scope, |st| st.has_css_transitions.borrow().set(active));
+}
+
+pub fn active_css_anim_count(scope: &v8::PinScope<'_, '_>) -> u32 {
+    with_realm(scope, |st| st.active_css_anim_count()).unwrap_or(0)
+}
+
+pub fn has_active_css_animations(scope: &v8::PinScope<'_, '_>) -> bool {
+    with_realm(scope, |st| st.has_active_css_animations()).unwrap_or(false)
+}
+
+pub(crate) fn raf_frame_ms(scope: &v8::PinScope<'_, '_>) -> Option<i32> {
+    with_realm(scope, |st| st.raf_frame_ms())
 }
 
 pub(crate) fn resource_timings(scope: &v8::PinScope<'_, '_>) -> Option<Vec<ResourceTimingRecord>> {

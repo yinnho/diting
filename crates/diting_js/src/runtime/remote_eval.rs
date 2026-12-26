@@ -167,6 +167,14 @@ pub(super) fn get_or_create_objects_table<'s>(
     Some(table)
 }
 
+fn format_watchdog_duration(d: std::time::Duration) -> String {
+    if d < std::time::Duration::from_secs(1) {
+        format!("{}ms", d.as_millis())
+    } else {
+        format!("{}s", d.as_secs())
+    }
+}
+
 impl JsRuntime {
     pub async fn evaluate_remote(
         &mut self,
@@ -222,6 +230,32 @@ impl JsRuntime {
             frame_nid,
             input,
             false,
+            false,
+        )
+        .await
+    }
+
+    /// Like [`evaluate_remote_outcome`], honoring an explicit caller-supplied
+    /// `await_budget_ms` for the synchronous V8 watchdog down to 50ms instead
+    /// of enforcing the default 10s floor.
+    pub async fn evaluate_remote_outcome_strict(
+        &mut self,
+        expression: &str,
+        return_by_value: bool,
+        await_promise: bool,
+        await_budget_ms: u64,
+        frame_nid: Option<u32>,
+        input: EvalInput,
+    ) -> Result<EvalOutcome, String> {
+        self.evaluate_remote_outcome_inner(
+            expression,
+            return_by_value,
+            await_promise,
+            await_budget_ms,
+            frame_nid,
+            input,
+            false,
+            true,
         )
         .await
     }
@@ -245,6 +279,30 @@ impl JsRuntime {
             frame_nid,
             input,
             true,
+            false,
+        )
+        .await
+    }
+
+    /// Host-privileged twin of [`evaluate_remote_outcome_strict`].
+    pub async fn evaluate_remote_outcome_privileged_strict(
+        &mut self,
+        expression: &str,
+        return_by_value: bool,
+        await_promise: bool,
+        await_budget_ms: u64,
+        frame_nid: Option<u32>,
+        input: EvalInput,
+    ) -> Result<EvalOutcome, String> {
+        self.evaluate_remote_outcome_inner(
+            expression,
+            return_by_value,
+            await_promise,
+            await_budget_ms,
+            frame_nid,
+            input,
+            true,
+            true,
         )
         .await
     }
@@ -259,12 +317,18 @@ impl JsRuntime {
         frame_nid: Option<u32>,
         input: EvalInput,
         privileged: bool,
+        strict_watchdog: bool,
     ) -> Result<EvalOutcome, String> {
         self.object_counter += 1;
         let oid = self.make_oid(self.object_counter);
 
         self.heal_before_entry();
-        let eval_wd = self.arm_watchdog(Self::eval_watchdog_duration(await_budget_ms));
+        let wd_budget = if strict_watchdog {
+            Self::eval_watchdog_duration_explicit(await_budget_ms)
+        } else {
+            Self::eval_watchdog_duration(await_budget_ms)
+        };
+        let eval_wd = self.arm_watchdog(wd_budget);
         let exec_res: Result<NativeExecOutcome, String> =
             self.runtime.with_active_scope(|scope| {
                 let run = || match frame_nid {
@@ -298,14 +362,16 @@ impl JsRuntime {
             return Err("Execution was terminated".to_string());
         }
         if eval_fired || matches!(exec, NativeExecOutcome::Terminated) {
-            let secs = Self::eval_watchdog_duration(await_budget_ms).as_secs();
+            let dur_label = format_watchdog_duration(wd_budget);
             let preview: String = expression.chars().take(80).collect();
             tracing::warn!(
-                "eval terminated by watchdog (ran >{}s): '{}'",
-                secs,
+                "eval terminated by watchdog (ran >{}): '{}'",
+                dur_label,
                 preview
             );
-            return Err(format!("eval timed out: script ran longer than {}s", secs));
+            return Err(format!(
+                "eval timed out: script ran longer than {dur_label}"
+            ));
         }
 
         let val_global = match exec {
@@ -547,6 +613,33 @@ impl JsRuntime {
             await_promise,
             frame_nid,
             false,
+            None,
+        )
+        .await
+    }
+
+    /// Like [`call_function_on_remote_outcome`] with an optional explicit
+    /// synchronous watchdog timeout (`Some(ms)` uses the 50ms-floor explicit budget).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_function_on_remote_outcome_with_timeout(
+        &mut self,
+        function_declaration: &str,
+        object_id: Option<&str>,
+        arguments: &[serde_json::Value],
+        return_by_value: bool,
+        await_promise: bool,
+        frame_nid: Option<u32>,
+        timeout_ms: Option<u64>,
+    ) -> Result<EvalOutcome, String> {
+        self.call_function_on_remote_outcome_inner(
+            function_declaration,
+            object_id,
+            arguments,
+            return_by_value,
+            await_promise,
+            frame_nid,
+            false,
+            timeout_ms,
         )
         .await
     }
@@ -570,6 +663,32 @@ impl JsRuntime {
             await_promise,
             frame_nid,
             true,
+            None,
+        )
+        .await
+    }
+
+    /// Host-privileged twin of [`call_function_on_remote_outcome_with_timeout`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_function_on_remote_outcome_privileged_with_timeout(
+        &mut self,
+        function_declaration: &str,
+        object_id: Option<&str>,
+        arguments: &[serde_json::Value],
+        return_by_value: bool,
+        await_promise: bool,
+        frame_nid: Option<u32>,
+        timeout_ms: Option<u64>,
+    ) -> Result<EvalOutcome, String> {
+        self.call_function_on_remote_outcome_inner(
+            function_declaration,
+            object_id,
+            arguments,
+            return_by_value,
+            await_promise,
+            frame_nid,
+            true,
+            timeout_ms,
         )
         .await
     }
@@ -584,6 +703,7 @@ impl JsRuntime {
         await_promise: bool,
         frame_nid: Option<u32>,
         privileged: bool,
+        explicit_timeout_ms: Option<u64>,
     ) -> Result<EvalOutcome, String> {
         let resolved_this = self.resolve_this(object_id);
         let arg_globals = self.build_args_native(arguments)?;
@@ -592,7 +712,11 @@ impl JsRuntime {
         let oid = self.make_oid(self.object_counter);
 
         self.heal_before_entry();
-        let call_wd = self.arm_watchdog(Self::eval_watchdog_duration(DEFAULT_AWAIT_BUDGET_MS));
+        let wd_budget = match explicit_timeout_ms {
+            Some(ms) => Self::eval_watchdog_duration_explicit(ms),
+            None => Self::eval_watchdog_duration(DEFAULT_AWAIT_BUDGET_MS),
+        };
+        let call_wd = self.arm_watchdog(wd_budget);
         let exec_res: Result<NativeExecOutcome, String> =
             self.runtime.with_active_scope(|scope| {
                 // Match Chromium V8RuntimeAgentImpl::callFunctionOn: CDP/WebDriver
@@ -674,14 +798,16 @@ impl JsRuntime {
             return Err("Execution was terminated".to_string());
         }
         if call_fired || matches!(exec, NativeExecOutcome::Terminated) {
-            let secs = Self::eval_watchdog_duration(DEFAULT_AWAIT_BUDGET_MS).as_secs();
+            let dur_label = format_watchdog_duration(wd_budget);
             let preview: String = function_declaration.chars().take(80).collect();
             tracing::warn!(
-                "callFunctionOn terminated by watchdog (ran >{}s): '{}'",
-                secs,
+                "callFunctionOn terminated by watchdog (ran >{}): '{}'",
+                dur_label,
                 preview
             );
-            return Err(format!("eval timed out: script ran longer than {}s", secs));
+            return Err(format!(
+                "eval timed out: script ran longer than {dur_label}"
+            ));
         }
 
         let val_global = match exec {
@@ -698,7 +824,7 @@ impl JsRuntime {
             val_global,
             return_by_value,
             await_promise,
-            DEFAULT_AWAIT_BUDGET_MS,
+            explicit_timeout_ms.unwrap_or(DEFAULT_AWAIT_BUDGET_MS),
             function_declaration,
             true,
         )

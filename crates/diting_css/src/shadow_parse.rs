@@ -173,10 +173,6 @@ pub fn parse_text_shadow(
     Some(layers)
 }
 
-/// `backdrop-filter` v1: exactly one `blur(<length>)` function or `none`
-/// (handled at the declaration arm). A filter-function list or any other
-/// filter function is an invalid declaration, not a parse-through — the
-/// prior computed value survives, matching the other shadow parsers.
 /// `mix-blend-mode` (#222): one of the 16 spec keywords, else a parse
 /// error (the prior computed value stands). Case-sensitive like the
 /// keywords' lowercase spellings in Chrome's parser.
@@ -202,21 +198,114 @@ pub fn parse_mix_blend_mode(value: &str) -> Option<MixBlendMode> {
     })
 }
 
+/// `backdrop-filter` / `-webkit-backdrop-filter` filter-function list parser:
+/// accepts whitespace-separated CSS filter functions (`blur(<length>)` plus
+/// standard companion functions `saturate`, `brightness`, `contrast`,
+/// `opacity`, `grayscale`, `sepia`, `hue-rotate`, `invert`, `drop-shadow`).
+/// Multiple `blur()` calls combine by Gaussian convolution (`sqrt(sum(r_i^2))`).
+/// Returns `None` on malformed syntax, unknown functions, negative or `%` blur
+/// lengths, or lists containing no `blur()` function (paint only models blur).
 pub fn parse_backdrop_blur(value: &str, fonts: &FontCtx) -> Option<f32> {
-    let v = value.trim();
-    let open = v.find('(')?;
-    if !v[..open].eq_ignore_ascii_case("blur") || !v.ends_with(')') {
+    let bytes = value.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut count = 0usize;
+    let mut has_blur = false;
+    let mut blur_sq_sum = 0.0f64;
+
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        count += 1;
+        if count > MAX_SHADOW_LAYERS {
+            return None;
+        }
+        let name_start = i;
+        while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+            i += 1;
+        }
+        if i == name_start || i >= len || bytes[i] != b'(' {
+            return None;
+        }
+        let name = &value[name_start..i];
+        i += 1; // consume '('
+        let arg_start = i;
+        let mut depth = 1usize;
+        while i < len && depth > 0 {
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            if depth > 0 {
+                i += 1;
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+        let inner = value[arg_start..i].trim();
+        i += 1; // consume matching ')'
+        // Adjacent non-whitespace after ')' is only valid if another function starts cleanly.
+        if name.eq_ignore_ascii_case("blur") {
+            if inner.is_empty() {
+                return None;
+            }
+            let px = resolve_shadow_len(inner, fonts)?;
+            if px < 0.0 {
+                return None;
+            }
+            has_blur = true;
+            blur_sq_sum += (px as f64) * (px as f64);
+        } else if !is_valid_non_blur_filter_fn(name, inner) {
+            return None;
+        }
+    }
+
+    if !has_blur {
         return None;
     }
-    let inner = &v[open + 1..v.len() - 1];
-    if inner.trim() != inner || inner.trim().is_empty() {
-        return None;
+    let total = blur_sq_sum.sqrt() as f32;
+    total.is_finite().then_some(total)
+}
+
+fn is_valid_non_blur_filter_fn(name: &str, inner: &str) -> bool {
+    if inner.is_empty() {
+        return false;
     }
-    let px = resolve_shadow_len(inner, fonts)?;
-    if px < 0.0 {
-        return None;
+    let low = name.to_ascii_lowercase();
+    match low.as_str() {
+        "saturate" | "brightness" | "contrast" | "opacity" | "grayscale" | "sepia" | "invert" => {
+            if inner.len() >= 6 && inner[..5].eq_ignore_ascii_case("calc(") && inner.ends_with(')')
+            {
+                return true;
+            }
+            let num = inner.strip_suffix('%').unwrap_or(inner);
+            num.parse::<f32>().is_ok_and(|v| v.is_finite() && v >= 0.0)
+        }
+        "hue-rotate" => {
+            if inner == "0"
+                || (inner.len() >= 6
+                    && inner[..5].eq_ignore_ascii_case("calc(")
+                    && inner.ends_with(')'))
+            {
+                return true;
+            }
+            let low_arg = inner.to_ascii_lowercase();
+            let num = low_arg
+                .strip_suffix("grad")
+                .or_else(|| low_arg.strip_suffix("turn"))
+                .or_else(|| low_arg.strip_suffix("deg"))
+                .or_else(|| low_arg.strip_suffix("rad"));
+            num.is_some_and(|n| n.parse::<f32>().is_ok_and(|v| v.is_finite()))
+        }
+        "drop-shadow" => true,
+        _ => false,
     }
-    Some(px)
 }
 
 /// Shadow lengths resolve em/rem against the cascade fonts and fold calc();

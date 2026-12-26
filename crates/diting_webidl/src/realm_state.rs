@@ -44,6 +44,8 @@ pub struct WebidlRealmState {
         RefCell<std::sync::Arc<std::sync::Mutex<Vec<ResourceTimingRecord>>>>,
     pub(crate) script_ctx: RefCell<Rc<RefCell<ScriptCtxRegistry>>>,
     pub(crate) has_css_transitions: RefCell<Rc<Cell<bool>>>,
+    pub active_css_anims: Rc<Cell<u32>>,
+    pub raf_frame_ms: Cell<i32>,
     pub(crate) dom_wrappers: Rc<RefCell<DomWrapperTable>>,
     pub(crate) headers: RefCell<NativeArena<HeadersState>>,
     pub(crate) headers_iters: RefCell<NativeArena<HeadersIterState>>,
@@ -125,6 +127,29 @@ impl WebidlRealmState {
         self.has_waapi_or_reg_props.get()
     }
 
+    /// O(1) count of currently running (non-paused, non-finished) CSS
+    /// animations and transitions in this realm.
+    pub fn active_css_anim_count(&self) -> u32 {
+        self.active_css_anims.get()
+    }
+
+    /// True while any CSS animation or CSS transition is actively running in
+    /// this realm (returns `false` once idle so static pages consume 0% CPU).
+    pub fn has_active_css_animations(&self) -> bool {
+        self.active_css_anims.get() > 0 || self.has_css_transitions.borrow().get()
+    }
+
+    /// Current `requestAnimationFrame` cadence in milliseconds (default `8`).
+    pub fn raf_frame_ms(&self) -> i32 {
+        self.raf_frame_ms.get()
+    }
+
+    /// Configure the `requestAnimationFrame` cadence in milliseconds (clamped
+    /// to `1..=1000`; default `8` preserves headless/WPT timing).
+    pub fn set_raf_frame_ms(&self, ms: i32) {
+        self.raf_frame_ms.set(ms.clamp(1, 1000));
+    }
+
     pub fn new() -> Self {
         let shared = RealmSharedHandles::default();
         Self {
@@ -137,6 +162,8 @@ impl WebidlRealmState {
             pending_async_rt: RefCell::new(shared.pending_async_rt),
             script_ctx: RefCell::new(shared.script_ctx),
             has_css_transitions: RefCell::new(shared.has_css_transitions),
+            active_css_anims: Rc::new(Cell::new(0)),
+            raf_frame_ms: Cell::new(8),
             dom_wrappers: Rc::new(RefCell::new(DomWrapperTable::new())),
             headers: RefCell::new(NativeArena::new()),
             headers_iters: RefCell::new(NativeArena::new()),
@@ -246,6 +273,8 @@ impl WebidlRealmState {
         self.dom_tree.borrow_mut().take();
         *self.dom_core.borrow_mut() = Rc::new(DomCore::new());
         self.layout_host.borrow_mut().take();
+        self.active_css_anims.set(0);
+        self.raf_frame_ms.set(8);
         self.set_shared(RealmSharedHandles::default());
     }
 }
@@ -510,6 +539,37 @@ pub fn set_disable_css_ref(vm: &Vm, disabled: bool) {
         && let Some(st) = downcast_rc(att)
     {
         st.disable_css.set(disabled);
+    }
+}
+
+/// Read the O(1) active CSS animation/transition counter on an attached `vm`.
+pub fn active_css_anim_count_ref(vm: &Vm) -> u32 {
+    vm.realm_attachment()
+        .and_then(downcast_rc)
+        .map_or(0, |st| st.active_css_anim_count())
+}
+
+/// True when the attached `vm` has any active CSS animations or transitions.
+pub fn has_active_css_animations_ref(vm: &Vm) -> bool {
+    vm.realm_attachment()
+        .and_then(downcast_rc)
+        .is_some_and(|st| st.has_active_css_animations())
+}
+
+/// Read the configured `requestAnimationFrame` cadence in milliseconds on an
+/// attached `vm` (defaults to `8`).
+pub fn raf_frame_ms_ref(vm: &Vm) -> i32 {
+    vm.realm_attachment()
+        .and_then(downcast_rc)
+        .map_or(8, |st| st.raf_frame_ms())
+}
+
+/// Configure `requestAnimationFrame` cadence in milliseconds on an attached `vm`.
+pub fn set_raf_frame_ms_ref(vm: &Vm, ms: i32) {
+    if let Some(att) = vm.realm_attachment()
+        && let Some(st) = downcast_rc(att)
+    {
+        st.set_raf_frame_ms(ms);
     }
 }
 

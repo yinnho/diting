@@ -68,13 +68,14 @@ pub fn ua_font_weight(tag: &str) -> Option<u16> {
 }
 
 /// UA text-align: th centers every browser UA sheet's header cells, caption
-/// carries CSS2.1's `caption { text-align: center }`. The element's own UA
+/// carries CSS2.1's `caption { text-align: center }`, and button carries the
+/// HTML rendering spec's `button { text-align: center }`. The element's own UA
 /// declaration beats an inherited value (cascadeElement merges with `.or`),
-/// so a th stays centered inside a text-align:right ancestor, matching
+/// so th/button stay centered inside a text-align:right ancestor, matching
 /// Chrome.
 pub fn ua_text_align(tag: &str) -> Option<TextAlign> {
     match tag {
-        "th" | "caption" => Some(TextAlign::Center),
+        "th" | "caption" | "button" => Some(TextAlign::Center),
         _ => None,
     }
 }

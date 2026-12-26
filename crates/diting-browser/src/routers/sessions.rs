@@ -172,6 +172,16 @@ pub struct SessionScrollRequest {
     pub direction: session::ScrollDirection,
     #[serde(default = "default_scroll_amount")]
     pub amount: u32,
+    #[serde(default)]
+    pub delta_x: Option<f64>,
+    #[serde(default)]
+    pub delta_y: Option<f64>,
+    #[serde(default)]
+    pub x: Option<f64>,
+    #[serde(default)]
+    pub y: Option<f64>,
+    #[serde(default)]
+    pub selector: Option<String>,
 }
 
 /// Request-body ceiling for the JSON-heavy routes (session eval, /screenshot,
@@ -854,10 +864,12 @@ pub(crate) struct SessionClickXyRequest {
     button: Option<String>,
     #[serde(default)]
     click_count: Option<u32>,
+    #[serde(default)]
+    touch: Option<bool>,
 }
 
-/// Click at viewport coordinates via the real mouse chain
-/// (pointerdown/mousedown → pointerup/mouseup → click on the hit element).
+/// Click at viewport coordinates via the real mouse chain (or touch tap when
+/// `touch: true` or mobile viewport / touch emulation is active).
 pub(crate) async fn session_click_xy_handler(
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(req): Json<SessionClickXyRequest>,
@@ -867,11 +879,12 @@ pub(crate) async fn session_click_xy_handler(
             "click_xy coordinates must be finite numbers".into(),
         ));
     }
-    let text = session::send_command(&id, |reply| session::SessionCommand::ClickXY {
+    let text = session::send_command(&id, |reply| session::SessionCommand::ClickXYTouch {
         x: req.x,
         y: req.y,
         button: req.button.unwrap_or_else(|| "left".to_string()),
         click_count: req.click_count.unwrap_or(1).clamp(1, 20),
+        touch: req.touch,
         reply,
     })
     .await
@@ -1053,8 +1066,44 @@ pub(crate) async fn session_scroll_handler(
     axum::extract::Path(id): axum::extract::Path<String>,
     Json(req): Json<SessionScrollRequest>,
 ) -> Result<impl IntoResponse, AppError> {
-    let scrolled = session::send_command(&id, |reply| session::SessionCommand::Scroll {
-        direction: req.direction,
+    if [req.delta_x, req.delta_y, req.x, req.y]
+        .into_iter()
+        .flatten()
+        .any(|v| !v.is_finite())
+    {
+        return Err(AppError::BadRequest(
+            "scroll coordinates and deltas must be finite numbers".into(),
+        ));
+    }
+    let has_delta = req.delta_x.is_some() || req.delta_y.is_some();
+    let (dx, dy) = if has_delta {
+        (
+            req.delta_x.unwrap_or(0.0).clamp(-1e9, 1e9),
+            req.delta_y.unwrap_or(0.0).clamp(-1e9, 1e9),
+        )
+    } else {
+        let mag = (f64::from(req.amount) * 100.0).min(1e9);
+        match req.direction {
+            session::ScrollDirection::Up => (0.0, -mag),
+            session::ScrollDirection::Down => (0.0, mag),
+        }
+    };
+    let direction = if has_delta {
+        if dy < 0.0 {
+            session::ScrollDirection::Up
+        } else {
+            session::ScrollDirection::Down
+        }
+    } else {
+        req.direction
+    };
+    let scrolled = session::send_command(&id, |reply| session::SessionCommand::ScrollTarget {
+        dx,
+        dy,
+        x: req.x,
+        y: req.y,
+        selector: req.selector.clone(),
+        direction,
         amount: req.amount,
         reply,
     })
@@ -1309,5 +1358,48 @@ mod tests {
             idle_req.wait_until,
             Some(crate::server::FetchWaitUntil::NetworkIdle)
         );
+    }
+
+    #[test]
+    fn session_scroll_request_deserializes_delta_and_legacy_forms() {
+        let delta_req: SessionScrollRequest = serde_json::from_str(r#"{"delta_y": 200}"#).unwrap();
+        assert_eq!(delta_req.delta_y, Some(200.0));
+        assert_eq!(delta_req.delta_x, None);
+        assert_eq!(delta_req.x, None);
+        assert_eq!(delta_req.y, None);
+        assert_eq!(delta_req.selector, None);
+
+        let legacy_req: SessionScrollRequest =
+            serde_json::from_str(r#"{"direction": "down", "amount": 3}"#).unwrap();
+        assert!(matches!(
+            legacy_req.direction,
+            session::ScrollDirection::Down
+        ));
+        assert_eq!(legacy_req.amount, 3);
+        assert_eq!(legacy_req.delta_y, None);
+
+        let targeted_req: SessionScrollRequest = serde_json::from_str(
+            r##"{"delta_x": 20, "delta_y": 150, "x": 100, "y": 200, "selector": "#scroller"}"##,
+        )
+        .unwrap();
+        assert_eq!(targeted_req.delta_x, Some(20.0));
+        assert_eq!(targeted_req.delta_y, Some(150.0));
+        assert_eq!(targeted_req.x, Some(100.0));
+        assert_eq!(targeted_req.y, Some(200.0));
+        assert_eq!(targeted_req.selector.as_deref(), Some("#scroller"));
+    }
+
+    #[test]
+    fn session_click_xy_request_deserializes_optional_touch() {
+        let def_req: SessionClickXyRequest = serde_json::from_str(r#"{"x": 40, "y": 80}"#).unwrap();
+        assert_eq!(def_req.touch, None);
+
+        let touch_req: SessionClickXyRequest =
+            serde_json::from_str(r#"{"x": 40, "y": 80, "touch": true}"#).unwrap();
+        assert_eq!(touch_req.touch, Some(true));
+
+        let mouse_req: SessionClickXyRequest =
+            serde_json::from_str(r#"{"x": 40, "y": 80, "touch": false}"#).unwrap();
+        assert_eq!(mouse_req.touch, Some(false));
     }
 }

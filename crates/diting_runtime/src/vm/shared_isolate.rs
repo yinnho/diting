@@ -16,7 +16,7 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::driver::OpDriver;
@@ -620,27 +620,86 @@ impl Drop for SharedIsolate {
     }
 }
 
+/// Process-wide default V8 heap limits (initial, max) in bytes configured by
+/// the embedder before constructing isolates. Zero means "use V8 default".
+static DEFAULT_HEAP_INITIAL_BYTES: AtomicUsize = AtomicUsize::new(0);
+static DEFAULT_HEAP_MAX_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+fn default_heap_limits() -> Option<(usize, usize)> {
+    let initial = DEFAULT_HEAP_INITIAL_BYTES.load(Ordering::Relaxed);
+    let max = DEFAULT_HEAP_MAX_BYTES.load(Ordering::Relaxed);
+    if initial > 0 || max > 0 {
+        let clamped_initial = if max > 0 && initial > max {
+            max
+        } else {
+            initial
+        };
+        Some((clamped_initial, max))
+    } else {
+        None
+    }
+}
+
 impl SharedIsolate {
+    /// Configure process-wide default per-isolate V8 heap limits applied by
+    /// [`Self::new`] and [`Self::from_snapshot`] when no explicit override is
+    /// passed to [`Self::from_snapshot_with_heap_limits`].
+    pub fn set_default_heap_limits(initial_bytes: usize, max_bytes: usize) {
+        DEFAULT_HEAP_INITIAL_BYTES.store(initial_bytes, Ordering::Relaxed);
+        DEFAULT_HEAP_MAX_BYTES.store(max_bytes, Ordering::Relaxed);
+    }
+
     /// Create a fresh non-snapshot `SharedIsolate`.
     pub fn new() -> Rc<RefCell<Self>> {
-        Self::build(None).expect("fresh isolate creation is infallible")
+        Self::build(None, default_heap_limits()).expect("fresh isolate creation is infallible")
     }
 
     /// Create a snapshot-backed `SharedIsolate` from a container baked by
     /// [`super::create_snapshot`] / [`super::create_snapshot_with_hooks`].
     pub fn from_snapshot(bytes: &'static [u8]) -> Result<Rc<RefCell<Self>>, SnapshotError> {
-        Self::build(Some(bytes))
+        Self::build(Some(bytes), default_heap_limits())
     }
 
-    fn build(snapshot: Option<&'static [u8]>) -> Result<Rc<RefCell<Self>>, SnapshotError> {
+    /// Create a snapshot-backed `SharedIsolate` with explicit per-isolate V8
+    /// heap limits (`Some((initial_bytes, max_bytes))`, or `None` for V8 defaults).
+    pub fn from_snapshot_with_heap_limits(
+        bytes: &'static [u8],
+        heap_limits: Option<(usize, usize)>,
+    ) -> Result<Rc<RefCell<Self>>, SnapshotError> {
+        Self::build(Some(bytes), heap_limits)
+    }
+
+    fn build(
+        snapshot: Option<&'static [u8]>,
+        heap_limits: Option<(usize, usize)>,
+    ) -> Result<Rc<RefCell<Self>>, SnapshotError> {
         ensure_v8();
         let mut isolate = match snapshot {
-            None => v8::Isolate::new(Default::default()),
+            None => {
+                let mut params = v8::Isolate::create_params();
+                if let Some((initial, max)) = heap_limits {
+                    let initial = if max > 0 && initial > max {
+                        max
+                    } else {
+                        initial
+                    };
+                    params = params.heap_limits(initial, max);
+                }
+                v8::Isolate::new(params)
+            }
             Some(bytes) => {
                 let parts = snapshot::deconstruct(bytes)?;
-                let params = v8::Isolate::create_params()
+                let mut params = v8::Isolate::create_params()
                     .snapshot_blob(v8::StartupData::from(parts.v8_blob))
                     .external_references(snapshot::external_references());
+                if let Some((initial, max)) = heap_limits {
+                    let initial = if max > 0 && initial > max {
+                        max
+                    } else {
+                        initial
+                    };
+                    params = params.heap_limits(initial, max);
+                }
                 v8::Isolate::new(params)
             }
         };

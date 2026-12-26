@@ -306,25 +306,58 @@ impl SessionActor {
             let _ = reply.send(Err(err));
             return;
         }
-        let timeout = timeout_ms.unwrap_or(30_000).clamp(100, 300_000);
+        let strict_watchdog = timeout_ms.is_some();
+        let timeout = timeout_ms.unwrap_or(30_000).clamp(50, 300_000);
         let raw = {
             let Some(js) = self.page.inner.js.as_mut() else {
                 let _ = reply.send(Err("page has no JS runtime".to_string()));
                 return;
             };
-            if privileged {
-                js.evaluate_remote_outcome_privileged(
-                    &script,
-                    false,
-                    false,
-                    timeout,
-                    None,
-                    EvalInput::Script,
-                )
-                .await
-            } else {
-                js.evaluate_remote_outcome(&script, false, false, timeout, None, EvalInput::Script)
+            match (privileged, strict_watchdog) {
+                (true, true) => {
+                    js.evaluate_remote_outcome_privileged_strict(
+                        &script,
+                        false,
+                        false,
+                        timeout,
+                        None,
+                        EvalInput::Script,
+                    )
                     .await
+                }
+                (true, false) => {
+                    js.evaluate_remote_outcome_privileged(
+                        &script,
+                        false,
+                        false,
+                        timeout,
+                        None,
+                        EvalInput::Script,
+                    )
+                    .await
+                }
+                (false, true) => {
+                    js.evaluate_remote_outcome_strict(
+                        &script,
+                        false,
+                        false,
+                        timeout,
+                        None,
+                        EvalInput::Script,
+                    )
+                    .await
+                }
+                (false, false) => {
+                    js.evaluate_remote_outcome(
+                        &script,
+                        false,
+                        false,
+                        timeout,
+                        None,
+                        EvalInput::Script,
+                    )
+                    .await
+                }
             }
         };
         let (outcome, reply) = match raw {
@@ -442,7 +475,8 @@ impl SessionActor {
             let _ = reply.send(Err("page has no JS runtime".to_string()));
             return;
         }
-        let timeout = timeout_ms.unwrap_or(30_000).clamp(100, 300_000);
+        let explicit_timeout = timeout_ms.map(|ms| ms.clamp(50, 300_000));
+        let timeout = explicit_timeout.unwrap_or(30_000);
         let raw = {
             let Some(js) = self.page.inner.js.as_mut() else {
                 let _ = reply.send(Err("page has no JS runtime".to_string()));
@@ -475,23 +509,25 @@ impl SessionActor {
                 if let Some(dead) = dead {
                     Err(dead)
                 } else if privileged {
-                    js.call_function_on_remote_outcome_privileged(
+                    js.call_function_on_remote_outcome_privileged_with_timeout(
                         &declaration,
                         object_id.as_deref(),
                         &arguments,
                         by_value,
                         false,
                         None,
+                        explicit_timeout,
                     )
                     .await
                 } else {
-                    js.call_function_on_remote_outcome(
+                    js.call_function_on_remote_outcome_with_timeout(
                         &declaration,
                         object_id.as_deref(),
                         &arguments,
                         by_value,
                         false,
                         None,
+                        explicit_timeout,
                     )
                     .await
                 }

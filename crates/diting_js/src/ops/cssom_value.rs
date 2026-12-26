@@ -176,6 +176,7 @@ pub(crate) const COMPUTED_STYLE_PROPS: &[&str] = &[
     "background-color",
     "box-shadow",
     "backdrop-filter",
+    "-webkit-backdrop-filter",
     "filter",
     "perspective",
     "text-shadow",
@@ -1029,7 +1030,7 @@ fn computed_radius_layout(
                 .join(", "),
         }),
         // Chrome's computed backdrop-filter: "blur(<length>)" or "none".
-        "backdrop-filter" => Some(match s.backdrop_blur {
+        "backdrop-filter" | "-webkit-backdrop-filter" => Some(match s.backdrop_blur {
             None => "none".to_string(),
             Some(px) => format!("blur({}px)", format_number(px)),
         }),

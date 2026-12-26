@@ -845,10 +845,13 @@ pub(crate) fn ensure_raf_scheduled(
         let in_frame = rctx
             .get_index(scope, 6)
             .is_some_and(|v| v.boolean_value(scope));
+        let frame_ms = crate::document::raf_frame_ms(scope)
+            .unwrap_or(RAF_FRAME_MS)
+            .clamp(1, 1000);
         let delay_ms = if last_ms >= 0.0 {
             let now_ms =
                 crate::webidl::dom::intersection_api::observer_cache::perf_now_ms(scope, global);
-            if now_ms >= last_ms + f64::from(RAF_FRAME_MS) {
+            if now_ms >= last_ms + f64::from(frame_ms) {
                 if !in_frame {
                     // Overdue vsync deadline outside an active frame: dispatch on
                     // the immediate macrotask turn ahead of later timers.
@@ -860,16 +863,16 @@ pub(crate) fn ensure_raf_scheduled(
                     }
                 }
                 // Never spin onto `_runAsMacrotask` from inside an executing frame
-                // when the frame itself ran longer than RAF_FRAME_MS; yield via
+                // when the frame itself ran longer than frame_ms; yield via
                 // setTimeout so pending timers and animation sweeps are not starved.
-                RAF_FRAME_MS
+                frame_ms
             } else {
-                (last_ms + f64::from(RAF_FRAME_MS) - now_ms)
-                    .clamp(1.0, f64::from(RAF_FRAME_MS))
+                (last_ms + f64::from(frame_ms) - now_ms)
+                    .clamp(1.0, f64::from(frame_ms))
                     .ceil() as i32
             }
         } else {
-            RAF_FRAME_MS
+            frame_ms
         };
         let stk = istr(scope, b"setTimeout");
         if let Some(st) = global.get(scope, stk.into()).and_then(as_fn) {

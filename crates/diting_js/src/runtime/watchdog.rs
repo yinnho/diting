@@ -1007,6 +1007,14 @@ impl super::JsRuntime {
             .clamp(std::time::Duration::from_secs(10), MAX_WATCHDOG_DURATION)
     }
 
+    /// Watchdog duration when the caller passed an explicit `timeout_ms`:
+    /// honors sub-10s ceilings down to 50ms instead of enforcing the 10s
+    /// default floor.
+    pub(crate) fn eval_watchdog_duration_explicit(ms: u64) -> std::time::Duration {
+        std::time::Duration::from_millis(ms)
+            .clamp(std::time::Duration::from_millis(50), MAX_WATCHDOG_DURATION)
+    }
+
     /// Arm a hard wall-clock backstop on synchronous V8 work. A page stuck in a
     /// synchronous loop or a microtask storm pins the OS thread inside V8, so
     /// `tokio::time::timeout` (which can only cancel at await points) never
@@ -1242,7 +1250,7 @@ impl super::JsRuntime {
         self.execute_script_named_with_timeout(
             script_name,
             source,
-            std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(self.script_timeout_ms.get()),
         )
     }
 
@@ -1287,6 +1295,7 @@ impl super::JsRuntime {
         // pinned the V8 thread on exactly that wedge. `stop()` rather than
         // `disarm_watchdog`: the heal below is this guard's own (and a
         // classic-script kill is not a watchdog_fired_total pump fire).
+        let timeout_ms = timeout.as_millis() as u64;
         let token = self.arm_watchdog(timeout);
         let result = self.runtime.execute_script(name, source);
         let token_fired = token.stop();
@@ -1301,17 +1310,17 @@ impl super::JsRuntime {
                     let msg = e.to_string();
                     if token_fired || msg.contains("execution terminated") {
                         tracing::warn!(
-                            "Script killed after {}s timeout (watchdog wedged)",
-                            timeout.as_secs()
+                            "Script killed after {}ms timeout (watchdog wedged)",
+                            timeout_ms
                         );
-                        Ok(())
+                        self.on_script_timeout(timeout_ms)
                     } else {
                         Err(format!("JS error: {}", msg))
                     }
                 }
             };
         }
-        // The 5s thread may have armed a termination the script's own
+        // The script watchdog may have armed a termination the script's own
         // catch already absorbed (sync XHR throws, then the script
         // returns Ok). Clear it before the next script, or that script's
         // sync XHR aborts immediately — and on a shared isolate, clear before
@@ -1326,12 +1335,18 @@ impl super::JsRuntime {
         }
 
         match result {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                if token_fired && self.strict_script_timeout.get() {
+                    self.on_script_timeout(timeout_ms)
+                } else {
+                    Ok(())
+                }
+            }
             Err(e) => {
                 let msg = e.to_string();
                 if msg.contains("execution terminated") {
                     // Clear the termination NOW. The isolate was terminated by
-                    // a watchdog (usually this guard's own 5s one, possibly a
+                    // a watchdog (usually this guard's own one, possibly a
                     // phase watchdog that fired mid-script) — and V8 keeps
                     // the termination flag pending once the script unwinds.
                     // Left set, every subsequent execution on the isolate
@@ -1350,9 +1365,9 @@ impl super::JsRuntime {
                     // script's sync XHR is not aborted by this fire.
                     self.termination_unwound
                         .store(true, std::sync::atomic::Ordering::SeqCst);
-                    tracing::warn!("Script killed after {}s timeout", timeout.as_secs());
+                    tracing::warn!("Script killed after {}ms timeout", timeout_ms);
                     self.runtime.execute_script("<reset>", "undefined").ok();
-                    Ok(())
+                    self.on_script_timeout(timeout_ms)
                 } else {
                     Err(format!("JS error: {}", msg))
                 }
@@ -1537,5 +1552,103 @@ mod cancel_grace_tests {
         // Clearing 202 lifts the thread verdict completely.
         assert!(unmark_zombie_realm(tid, 202));
         assert!(!is_zombie_thread(tid));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn explicit_eval_watchdog_terminates_sync_spin_fast_with_ms_message() {
+        assert_eq!(
+            super::super::JsRuntime::eval_watchdog_duration_explicit(10),
+            std::time::Duration::from_millis(50)
+        );
+        assert_eq!(
+            super::super::JsRuntime::eval_watchdog_duration_explicit(200),
+            std::time::Duration::from_millis(200)
+        );
+
+        let mut rt = super::super::JsRuntime::new();
+        for budget_ms in [50u64, 200u64] {
+            let t0 = std::time::Instant::now();
+            let err = rt
+                .evaluate_remote_outcome_strict(
+                    "while (true) {}",
+                    true,
+                    true,
+                    budget_ms,
+                    None,
+                    super::super::EvalInput::Forgiving,
+                )
+                .await
+                .expect_err("sync infinite loop must time out under strict eval watchdog");
+            let elapsed = t0.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_millis(1000),
+                "strict {budget_ms}ms eval took {elapsed:?} (must be < 1000ms)"
+            );
+            assert!(
+                err.contains(&format!("{budget_ms}ms")),
+                "sub-second timeout error must format ms, got: {err}"
+            );
+        }
+        // Runtime remains usable after recovery.
+        let ok = rt
+            .evaluate_remote_outcome_strict(
+                "40 + 2",
+                true,
+                true,
+                200,
+                None,
+                super::super::EvalInput::Forgiving,
+            )
+            .await
+            .expect("runtime must recover after strict watchdog fire");
+        assert_eq!(ok.info.value, Some(serde_json::json!(42)));
+    }
+
+    #[test]
+    fn strict_script_timeout_returns_js_timeout_and_latches_flag() {
+        let mut rt = super::super::JsRuntime::new();
+        rt.set_script_timeout_ms(80);
+        rt.set_strict_script_timeout(true);
+        let t0 = std::time::Instant::now();
+        let err = rt
+            .execute_script_guarded("<spin>", "while (true) {}")
+            .expect_err("strict script timeout must return Err, not Ok(())");
+        assert!(t0.elapsed() < std::time::Duration::from_millis(1000));
+        assert!(err.contains("JS_TIMEOUT"), "got: {err}");
+        assert!(err.contains("80ms"), "got: {err}");
+        assert!(rt.take_script_timed_out());
+        assert!(!rt.take_script_timed_out());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn offline_client_blocks_websocket_and_sse_and_records_violations() {
+        let rt = super::super::JsRuntime::with_base_url("https://app.test/");
+        let hc = std::sync::Arc::new(diting_net::HttpClient::new());
+        hc.set_offline(true);
+        rt.set_http_client(hc.clone());
+        let ws_res = crate::ws::op_ws_open_body(
+            rt.state.clone(),
+            "wss://example.com/ws".to_string(),
+            "[]".to_string(),
+            true,
+        )
+        .await;
+        assert!(
+            ws_res.contains("ERR_INTERNET_DISCONNECTED"),
+            "offline WS must be blocked: {ws_res}"
+        );
+        let sse_res = crate::sse::op_sse_open_body(
+            rt.state.clone(),
+            "https://example.com/events".to_string(),
+            String::new(),
+            false,
+        )
+        .await;
+        assert!(
+            sse_res.contains("ERR_INTERNET_DISCONNECTED"),
+            "offline SSE must be blocked: {sse_res}"
+        );
+        let violations = hc.take_sandbox_violations();
+        assert_eq!(violations.len(), 2, "expected 2 violations: {violations:?}");
     }
 }

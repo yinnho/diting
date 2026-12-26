@@ -20,8 +20,257 @@ impl super::JsRuntime {
         self.pump_task_watchdog_ms.set(ms.max(500));
     }
 
+    /// Strict variant of [`Self::set_pump_task_watchdog_ms`] allowing sub-500ms
+    /// per-task spin fences (down to 10ms) for interactive UI compositor turns.
+    pub fn set_pump_task_watchdog_ms_strict(&self, ms: u64) {
+        self.pump_task_watchdog_ms.set(ms.max(10));
+    }
+
     pub fn pump_task_watchdog_ms(&self) -> u64 {
         self.pump_task_watchdog_ms.get()
+    }
+
+    /// True when the active realm has running CSS animations or transitions
+    /// (O(1) read of `WebidlRealmState::active_css_anims`).
+    pub fn has_active_css_animations(&self) -> bool {
+        diting_webidl::realm_state::has_active_css_animations_ref(&self.runtime)
+    }
+
+    /// Configure the realm's `requestAnimationFrame` cadence in milliseconds
+    /// (default 8ms for web sessions; 16ms for 60 FPS UI compositor surfaces).
+    pub fn set_raf_frame_ms(&self, ms: i32) {
+        diting_webidl::realm_state::set_raf_frame_ms_ref(&self.runtime, ms);
+    }
+
+    /// Milliseconds until the next native macrotask (`Some(0)`) or earliest
+    /// pending timer deadline (`Some(ms)`), or `None` when none are armed.
+    pub fn next_timer_delay_ms(&self) -> Option<u64> {
+        self.runtime.next_native_timer_delay_ms()
+    }
+
+    /// True when any async op, dedicated worker, or ES module load is in flight.
+    pub fn has_pending_async_ops(&self) -> bool {
+        self.runtime.pending_ops() > 0
+            || self.worker_supervisor.has_active_work()
+            || self.has_pending_module_load()
+    }
+
+    /// Park without busy-spinning until any async op, module load, foreground
+    /// task, or worker bridge notification wakes this runtime.
+    pub async fn wait_for_async_op_ready(&mut self) {
+        use std::future::Future;
+        let notify = self.bridge_waker_notify.clone();
+        let mut notified = std::pin::pin!(notify.notified());
+        std::future::poll_fn(|cx| {
+            if notified.as_mut().poll(cx).is_ready() {
+                return std::task::Poll::Ready(());
+            }
+            if self.runtime.poll_async_readiness(cx) {
+                return std::task::Poll::Ready(());
+            }
+            std::task::Poll::Pending
+        })
+        .await;
+    }
+
+    /// Execute one non-blocking reactive event-loop turn: drain currently ready
+    /// async ops, worker bridges, due timers/macrotasks, and the microtask
+    /// checkpoint under a hard `task_budget` V8 watchdog. Returns
+    /// `Err("JS_TIMEOUT: ...")` if the watchdog fired during this turn, else
+    /// `Ok(did_work)`.
+    pub async fn pump_due_event_loop_once(
+        &mut self,
+        task_budget: std::time::Duration,
+    ) -> Result<bool, String> {
+        self.recover_heap_limit();
+        self.heal_termination_at_loop_entry();
+        let fires_before = self.watchdog_fired_total();
+        let wd_budget = task_budget.max(std::time::Duration::from_millis(10));
+        self.set_host_wait(true);
+        let token = self.arm_watchdog(wd_budget);
+        let stale = self.stale_termination.clone();
+        let unwound_flag = self.termination_unwound.clone();
+
+        let (poll_result, extra_work) = std::future::poll_fn(|cx| {
+            if stale.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                if !self.runtime.shared_isolate().borrow().is_wedged() {
+                    self.runtime.revive();
+                }
+                unwound_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let poll_t0 = std::time::Instant::now();
+            let bridged = self.runtime.with_scope(|scope| {
+                let b = diting_webidl::webidl::worker_runtime::poll_realm_worker_bridges(scope);
+                let rt = diting_webidl::flush_pending_async_rt(scope);
+                b + rt
+            });
+            let worker_csp_vs = self.worker_supervisor.drain_creator_csp_violations();
+            let csp_count = worker_csp_vs.len();
+            if csp_count > 0 {
+                {
+                    let state = self.state.borrow();
+                    let mut csp = state.csp.borrow_mut();
+                    for v in worker_csp_vs {
+                        csp.push_violation(v);
+                    }
+                }
+                self.flush_csp_violations(None, 0, 0);
+            }
+            let poll_res = self.runtime.poll_event_loop(cx);
+            self.v8_active_ns
+                .set(self.v8_active_ns.get() + poll_t0.elapsed().as_nanos() as u64);
+            let has_local_csp = self.state.borrow().csp.borrow().has_pending_violations();
+            if has_local_csp {
+                self.flush_csp_violations(None, 0, 0);
+            }
+            if self.runtime.is_shared_isolate()
+                && !self
+                    .watchdog_wedge
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                && !self.runtime.shared_isolate().borrow().is_wedged()
+            {
+                let was_terminated =
+                    matches!(&poll_res, Err(diting_runtime::LoopError::Terminated));
+                let was_stale = stale.swap(false, std::sync::atomic::Ordering::SeqCst);
+                if was_terminated || was_stale {
+                    self.runtime.revive();
+                    unwound_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            std::task::Poll::Ready((poll_res, bridged > 0 || csp_count > 0 || has_local_csp))
+        })
+        .await;
+
+        let wd_fired = self.disarm_watchdog(token);
+        self.set_host_wait(false);
+        self.sync_external_memory();
+
+        if wd_fired || self.watchdog_fired_total() > fires_before {
+            return Err(format!(
+                "JS_TIMEOUT: event-loop turn exceeded {}ms limit",
+                wd_budget.as_millis()
+            ));
+        }
+        match poll_result {
+            Ok(activity) => Ok(activity.delivered || extra_work),
+            Err(diting_runtime::LoopError::Terminated) => Err(format!(
+                "JS_TIMEOUT: event-loop turn exceeded {}ms limit",
+                wd_budget.as_millis()
+            )),
+            Err(e) => Err(format!("Event loop error: {e}")),
+        }
+    }
+
+    /// Advance the live CSS animation/transition clock on a compositor frame,
+    /// returning `true` while any tracked CSS `@keyframes` animation or CSS
+    /// transition is actively running.
+    pub fn sync_live_css_animations(&mut self) -> bool {
+        let now_wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        let (active, best_elapsed) = self.runtime.with_scope(|scope| {
+            let global = scope.get_current_context().global(scope);
+            let Some(state) = diting_webidl::global_priv_get(scope, global, b"diting#g:anim_state")
+                .and_then(|v| v8::Local::<v8::Array>::try_from(v).ok())
+            else {
+                return (false, None);
+            };
+            let tracked = state
+                .get_index(scope, 0)
+                .and_then(|v| v8::Local::<v8::Map>::try_from(v).ok());
+            let trans_tracked = state
+                .get_index(scope, 29)
+                .and_then(|v| v8::Local::<v8::Map>::try_from(v).ok());
+            let anim_n = tracked.as_ref().map_or(0, |m| m.size());
+            let trans_n = trans_tracked.as_ref().map_or(0, |m| m.size());
+            if anim_n == 0 && trans_n == 0 {
+                return (false, None);
+            }
+            let prop_f64 = |s: &mut v8::PinScope<'_, '_>, o: v8::Local<'_, v8::Object>, k: &str| {
+                let key = v8::String::new(s, k)?;
+                o.get(s, key.into()).and_then(|v| v.number_value(s))
+            };
+            let mut best: Option<f64> = None;
+            let mut any_running = false;
+            if let Some(tracked) = tracked {
+                let flat = tracked.as_array(scope);
+                let pairs = flat.length() / 2;
+                let pk = v8::String::new(scope, "paused");
+                for i in 0..pairs {
+                    let Some(entry) = flat
+                        .get_index(scope, i * 2 + 1)
+                        .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+                    else {
+                        continue;
+                    };
+                    if pk
+                        .and_then(|k| entry.get(scope, k.into()))
+                        .is_some_and(|v| v.boolean_value(scope))
+                    {
+                        continue;
+                    }
+                    any_running = true;
+                    let sw = prop_f64(scope, entry, "startWall").unwrap_or(now_wall);
+                    let se = prop_f64(scope, entry, "startElapsed").unwrap_or(0.0);
+                    let el_t = ((now_wall - sw) / 1000.0 + se).max(0.0);
+                    best = Some(best.map_or(el_t, |cur| cur.max(el_t)));
+                }
+            }
+            if best.is_none()
+                && let Some(trans_tracked) = trans_tracked
+                && trans_n > 0
+            {
+                any_running = true;
+                let flat = trans_tracked.as_array(scope);
+                let pairs = flat.length() / 2;
+                let tk = v8::String::new(scope, "timers");
+                for i in 0..pairs {
+                    let Some(tr) = flat
+                        .get_index(scope, i * 2 + 1)
+                        .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+                    else {
+                        continue;
+                    };
+                    let Some(timers) = tk
+                        .and_then(|k| tr.get(scope, k.into()))
+                        .and_then(|v| v8::Local::<v8::Map>::try_from(v).ok())
+                    else {
+                        continue;
+                    };
+                    let tflat = timers.as_array(scope);
+                    let tpairs = tflat.length() / 2;
+                    for j in 0..tpairs {
+                        let Some(t) = tflat
+                            .get_index(scope, j * 2 + 1)
+                            .and_then(|v| v8::Local::<v8::Object>::try_from(v).ok())
+                        else {
+                            continue;
+                        };
+                        if let Some(sw) = prop_f64(scope, t, "startWall") {
+                            let el_t = ((now_wall - sw) / 1000.0).max(0.0);
+                            best = Some(best.map_or(el_t, |cur| cur.min(el_t)));
+                        }
+                    }
+                }
+                if best.is_none() {
+                    best = Some(0.0);
+                }
+            }
+            (any_running || trans_n > 0, best)
+        });
+        #[cfg(feature = "screenshot")]
+        {
+            let valid = best_elapsed.filter(|v| v.is_finite() && *v >= 0.0);
+            let gs = self.state.borrow();
+            if gs.live_css_time.get() != valid {
+                gs.live_css_time.set(valid);
+                gs.drop_paint_only();
+            }
+        }
+        #[cfg(not(feature = "screenshot"))]
+        let _ = best_elapsed;
+        active || self.state.borrow().has_css_transitions.get()
     }
 
     pub async fn run_event_loop_bounded(&mut self, budget_ms: u64) -> Result<(), String> {
@@ -224,5 +473,46 @@ impl super::JsRuntime {
     fn set_host_wait(&mut self, on: bool) {
         self.host_wait_active.set(on);
         self.runtime.set_mt_host_wait(on);
+    }
+}
+
+#[cfg(test)]
+mod reactive_pump_tests {
+    use super::super::JsRuntime;
+    use std::time::Duration;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn pump_due_event_loop_once_runs_timers_and_bounds_spin_with_js_timeout() {
+        let mut rt = JsRuntime::new();
+        rt.set_pump_task_watchdog_ms_strict(50);
+        assert_eq!(rt.pump_task_watchdog_ms(), 50);
+
+        rt.execute_script(
+            "<timer>",
+            "globalThis.__fired = 0; setTimeout(() => { globalThis.__fired++; }, 25);",
+        )
+        .unwrap();
+        assert!(rt.next_timer_delay_ms().is_some());
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let did_work = rt
+            .pump_due_event_loop_once(Duration::from_millis(100))
+            .await
+            .expect("due timer turn should succeed");
+        assert!(did_work);
+        assert_eq!(
+            rt.evaluate("globalThis.__fired").unwrap().as_f64(),
+            Some(1.0)
+        );
+
+        // Now schedule a spinning timer callback and confirm pump_due_event_loop_once returns JS_TIMEOUT.
+        rt.execute_script("<spin>", "setTimeout(() => { while (true) {} }, 0);")
+            .unwrap();
+        let err = rt
+            .pump_due_event_loop_once(Duration::from_millis(60))
+            .await
+            .expect_err("spinning timer must return JS_TIMEOUT");
+        assert!(err.contains("JS_TIMEOUT"), "got: {err}");
+        assert!(!rt.sync_live_css_animations());
     }
 }

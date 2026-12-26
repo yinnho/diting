@@ -912,8 +912,29 @@ impl Canvas {
             return;
         }
         let blur = blur.min(super::band::MAX_SHADOW_BLUR);
-        let pad = blur.ceil() as i64;
-        let radius = ((blur * 0.5).round() as usize).max(1);
+        // 3-pass Kovesi / W3C feGaussianBlur iterated box-blur radii matching
+        // Gaussian standard deviation σ = blur.
+        let w_ideal = (4.0 * blur * blur + 1.0).sqrt();
+        let mut wl = w_ideal.floor() as usize;
+        if wl.is_multiple_of(2) {
+            wl = wl.saturating_sub(1);
+        }
+        wl = wl.max(1);
+        let wu = wl + 2;
+        let m_ideal = (12.0 * blur * blur - 3.0 * (wl * wl) as f32 - 12.0 * wl as f32 - 9.0)
+            / (-4.0 * wl as f32 - 4.0);
+        let m = (m_ideal.round() as i32).clamp(0, 3) as usize;
+        let rl = (wl - 1) / 2;
+        let ru = (wu - 1) / 2;
+        let mut pass_radii = [
+            if 0 < m { rl } else { ru },
+            if 1 < m { rl } else { ru },
+            if 2 < m { rl } else { ru },
+        ];
+        if pass_radii.iter().all(|&r| r == 0) && blur >= 0.5 {
+            pass_radii[0] = 1;
+        }
+        let pad = (blur * 3.0).ceil() as i64;
         let x0 = (x.floor() as i64).saturating_sub(pad).max(0);
         let y0 = (y.floor() as i64).saturating_sub(pad).max(0);
         let x1 = ((x + w).ceil() as i64)
@@ -951,16 +972,24 @@ impl Canvas {
             }
         }
         let alphas = planes[3].clone();
-        for plane in planes.iter_mut().take(3) {
-            for (v, a) in plane.iter_mut().zip(&alphas) {
-                *v = ((*v as u32 * *a as u32 + 127) / 255) as u8;
+        let all_opaque = alphas.iter().all(|&a| a == 255);
+        if !all_opaque {
+            for plane in planes.iter_mut().take(3) {
+                for (v, a) in plane.iter_mut().zip(&alphas) {
+                    *v = ((*v as u32 * *a as u32 + 127) / 255) as u8;
+                }
             }
         }
-        // One separable pass each way — the same two-round box kernel the
-        // text-shadow feather uses (support ≈ blur).
-        for plane in planes.iter_mut() {
-            *plane = box_blur_alpha(plane, rw, rh, radius, true);
-            *plane = box_blur_alpha(plane, rw, rh, radius, false);
+        // 3-pass separable H+V box blur per channel approximating Gaussian σ = blur.
+        let channel_count = if all_opaque { 3 } else { 4 };
+        for plane in planes.iter_mut().take(channel_count) {
+            for &r in &pass_radii {
+                if r == 0 {
+                    continue;
+                }
+                *plane = box_blur_alpha(plane, rw, rh, r, true);
+                *plane = box_blur_alpha(plane, rw, rh, r, false);
+            }
         }
         // Composite: backdrop pixels inside the rounded shape are REPLACED
         // with their blur (blending blurred-over-sharp would double-count);
@@ -1270,4 +1299,49 @@ fn over(dst: &mut [u8], src: [u8; 4]) {
         dst[c] = ((src[c] as u32 * a + dst[c] as u32 * (255 - a)) / 255) as u8;
     }
     dst[3] = 255.min(dst[3] as u32 + a * (255 - dst[3] as u32) / 255) as u8;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backdrop_blur_18px_spreads_sharp_edge_across_gaussian_support() {
+        let mut out = Canvas::new_filled(200, 80, [255, 0, 0, 255]);
+        out.fill_rect(100, 0, 100, 80, [0, 0, 255, 255]);
+        out.blur_backdrop(10.0, 10.0, 180.0, 60.0, [(0.0, 0.0); 4], 18.0);
+        let px = |x: usize, y: usize| {
+            let i = (y * 200 + x) * 4;
+            (
+                out.data[i],
+                out.data[i + 1],
+                out.data[i + 2],
+                out.data[i + 3],
+            )
+        };
+        // With 3-pass Kovesi Gaussian blur (σ = 18px), a sharp red/blue edge
+        // at x=100 must spread >= 14px into each side (old 1-pass r=9 stopped
+        // dead at ±9px).
+        let (r_right, _, b_right, _) = px(114, 40);
+        assert!(
+            r_right > 15 && b_right < 240,
+            "blur(18px) red must spread >=14px right of seam: got rgb=({r_right},0,{b_right})"
+        );
+        let (r_left, _, b_left, _) = px(85, 40);
+        assert!(
+            b_left > 15 && r_left < 240,
+            "blur(18px) blue must spread >=14px left of seam: got rgb=({r_left},0,{b_left})"
+        );
+        // Count pixels across the middle scanline where both channels mix (>10).
+        let mixed = (10..190)
+            .filter(|&x| {
+                let (r, _, b, _) = px(x, 40);
+                r > 10 && b > 10
+            })
+            .count();
+        assert!(
+            mixed >= 28,
+            "blur(18px) transition band must span >=28px total (>=14px/side), got {mixed}px"
+        );
+    }
 }

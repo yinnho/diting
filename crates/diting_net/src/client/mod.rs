@@ -41,7 +41,9 @@ pub use scripted_meta::NetError;
 pub use transport::{StreamFetchResponse, WireProfile};
 
 use policy::custom_cert_store_requested;
+#[cfg(test)]
 pub(crate) use policy::fetch_file_url;
+pub(crate) use policy::fetch_file_url_with_jail;
 pub use policy::{
     ScopedCidr, allow_file_access, env_allows_private_network, parse_scoped_cidrs,
     set_allow_file_access, set_allow_network, set_allow_private_network, validate_url,
@@ -319,6 +321,12 @@ pub struct HttpClient {
     pub(super) last_failed_redirects: Arc<std::sync::Mutex<Vec<RedirectHop>>>,
     ignore_cert_errors: std::sync::atomic::AtomicBool,
     offline: std::sync::atomic::AtomicBool,
+    /// Per-client `file://` jail root directory (canonicalized). When `Some`,
+    /// `file://` reads inside this directory succeed without flipping the
+    /// process-global `FILE_ACCESS_FLAG`, while escapes are rejected.
+    file_jail_root: Arc<std::sync::RwLock<Option<std::path::PathBuf>>>,
+    /// Sandbox block log (offline egress denials & `file://` jail escapes).
+    sandbox_violations: Arc<std::sync::Mutex<Vec<String>>>,
     insecure_client: tokio::sync::OnceCell<Arc<Client>>,
     insecure_direct_client: tokio::sync::OnceCell<Arc<Client>>,
     /// When true (set by CDP `setDownloadBehavior(behavior: "deny")`), document
@@ -387,6 +395,8 @@ impl HttpClient {
             last_failed_redirects: Arc::new(std::sync::Mutex::new(Vec::new())),
             ignore_cert_errors: std::sync::atomic::AtomicBool::new(false),
             offline: std::sync::atomic::AtomicBool::new(false),
+            file_jail_root: Arc::new(std::sync::RwLock::new(None)),
+            sandbox_violations: Arc::new(std::sync::Mutex::new(Vec::new())),
             insecure_client: tokio::sync::OnceCell::new(),
             insecure_direct_client: tokio::sync::OnceCell::new(),
             deny_attachment_body: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -491,6 +501,8 @@ impl HttpClient {
             offline: std::sync::atomic::AtomicBool::new(
                 self.offline.load(std::sync::atomic::Ordering::Relaxed),
             ),
+            file_jail_root: self.file_jail_root.clone(),
+            sandbox_violations: self.sandbox_violations.clone(),
             insecure_client: tokio::sync::OnceCell::new(),
             insecure_direct_client: tokio::sync::OnceCell::new(),
             deny_attachment_body: self.deny_attachment_body.clone(),
@@ -533,8 +545,81 @@ impl HttpClient {
         self.offline.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Pin a per-client canonical `file://` jail directory (never modifies
+    /// process-global `FILE_ACCESS_FLAG`).
+    pub fn set_file_jail_root(
+        &self,
+        root: std::path::PathBuf,
+    ) -> Result<std::path::PathBuf, NetError> {
+        let canon = std::fs::canonicalize(&root).map_err(|e| {
+            NetError::Network(format!(
+                "sandbox: invalid app_root '{}': {e}",
+                root.display()
+            ))
+        })?;
+        if !canon.is_dir() {
+            return Err(NetError::Network(format!(
+                "sandbox: app_root '{}' is not a directory",
+                canon.display()
+            )));
+        }
+        if let Ok(mut slot) = self.file_jail_root.write() {
+            *slot = Some(canon.clone());
+        }
+        Ok(canon)
+    }
+
+    /// Return the configured canonical `file://` jail root for this client, if any.
+    pub fn file_jail_root(&self) -> Option<std::path::PathBuf> {
+        self.file_jail_root.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Record a sandbox denial (offline egress block or `file://` path-jail escape).
+    pub fn record_sandbox_violation(&self, msg: impl Into<String>) {
+        const MAX_SANDBOX_VIOLATIONS: usize = 256;
+        if let Ok(mut list) = self.sandbox_violations.lock()
+            && list.len() < MAX_SANDBOX_VIOLATIONS
+        {
+            list.push(msg.into());
+        }
+    }
+
+    /// Drain all recorded sandbox violations for this client.
+    pub fn take_sandbox_violations(&self) -> Vec<String> {
+        self.sandbox_violations
+            .lock()
+            .map(|mut list| std::mem::take(&mut *list))
+            .unwrap_or_default()
+    }
+
+    pub async fn fetch_file_url_checked(&self, url: &Url) -> Result<Response, NetError> {
+        let jail = self.file_jail_root();
+        match fetch_file_url_with_jail(url, jail.as_deref()).await {
+            Ok(resp) => Ok(resp),
+            Err(err) => {
+                if jail.is_some()
+                    && matches!(
+                        &err,
+                        NetError::Transport {
+                            kind: crate::NetFailure::BlockedByClient,
+                            ..
+                        }
+                    )
+                {
+                    self.record_sandbox_violation(format!(
+                        "sandbox: blocked file:// escape for {url}: {err}"
+                    ));
+                }
+                Err(err)
+            }
+        }
+    }
+
     pub(super) fn check_offline(&self, url: &Url) -> Result<(), NetError> {
         if self.is_offline() && url.scheme() != "file" && url.scheme() != "data" {
+            self.record_sandbox_violation(format!(
+                "sandbox: blocked offline network request to {url}"
+            ));
             return Err(NetError::Transport {
                 kind: crate::NetFailure::InternetDisconnected,
                 message: "net::ERR_INTERNET_DISCONNECTED".to_string(),
@@ -614,8 +699,18 @@ impl HttpClient {
     /// (or error on `Blocked`) so redirect hops cannot escape SSRF protection.
     pub async fn request_client_vetted(&self, url: &str) -> Result<Client, NetError> {
         let Ok(u) = url::Url::parse(url) else {
+            if self.is_offline() {
+                self.record_sandbox_violation(format!(
+                    "sandbox: blocked offline network request to {url}"
+                ));
+                return Err(NetError::Transport {
+                    kind: crate::NetFailure::InternetDisconnected,
+                    message: "net::ERR_INTERNET_DISCONNECTED".to_string(),
+                });
+            }
             return Ok((*self.get_direct_client().await).clone());
         };
+        self.check_offline(&u)?;
         let allow_priv = self.effective_allow_private_network();
         if self.proxy_url_for(url).is_some() {
             match ssrf::pre_vet_auto_proxy_host(&u, allow_priv).await {
@@ -1250,5 +1345,132 @@ mod memory_cache_tests {
             seen[1], None,
             "302 Referrer-Policy: no-referrer must suppress Referer on redirected hop"
         );
+    }
+
+    #[tokio::test]
+    async fn file_jail_root_allows_in_root_rejects_escape_and_symlink_and_preserves_global_flag() {
+        let _guard = policy::file_access_test::file_access_guard(false);
+        assert!(
+            !allow_file_access(),
+            "global allow_file_access must start false"
+        );
+
+        let base = std::env::temp_dir().join(format!(
+            "diting_file_jail_test_{}_{}",
+            std::process::id(),
+            epoch_ms()
+        ));
+        let app_root = base.join("app");
+        let outside = base.join("outside.txt");
+        let inside = app_root.join("index.html");
+        std::fs::create_dir_all(&app_root).unwrap();
+        std::fs::write(&inside, b"<h1>ok</h1>").unwrap();
+        std::fs::write(&outside, b"TOP_SECRET").unwrap();
+
+        #[cfg(unix)]
+        let symlink_escape = {
+            let link = app_root.join("escape_link.txt");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            link
+        };
+
+        let client = HttpClient::new();
+        let canon_root = client.set_file_jail_root(app_root.clone()).unwrap();
+        assert!(canon_root.is_dir());
+        assert!(
+            !allow_file_access(),
+            "set_file_jail_root must never flip global FILE_ACCESS_FLAG"
+        );
+
+        // 1. In-root file succeeds.
+        let inside_url = Url::from_file_path(&inside).unwrap();
+        let resp = client
+            .fetch(&inside_url)
+            .await
+            .expect("in-root file allowed");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"<h1>ok</h1>");
+        assert!(client.take_sandbox_violations().is_empty());
+
+        // 2. `..` traversal outside app_root is rejected as BlockedByClient and recorded.
+        let traversal_url = Url::parse(&format!(
+            "{}../outside.txt",
+            Url::from_directory_path(&app_root).unwrap()
+        ))
+        .unwrap();
+        let err = client
+            .fetch(&traversal_url)
+            .await
+            .expect_err(".. traversal outside app_root must fail");
+        assert!(
+            matches!(
+                err,
+                NetError::Transport {
+                    kind: crate::NetFailure::BlockedByClient,
+                    ..
+                }
+            ),
+            "expected BlockedByClient, got: {err:?}"
+        );
+        let vs = client.take_sandbox_violations();
+        assert!(!vs.is_empty(), "escape must record a sandbox violation");
+
+        // 3. Symlink pointing outside app_root is rejected.
+        #[cfg(unix)]
+        {
+            let link_url = Url::from_file_path(&symlink_escape).unwrap();
+            let err = client
+                .fetch(&link_url)
+                .await
+                .expect_err("symlink pointing outside app_root must fail");
+            assert!(
+                matches!(
+                    err,
+                    NetError::Transport {
+                        kind: crate::NetFailure::BlockedByClient,
+                        ..
+                    }
+                ),
+                "expected BlockedByClient for symlink escape, got: {err:?}"
+            );
+            assert!(
+                !client.take_sandbox_violations().is_empty(),
+                "symlink escape must record a sandbox violation"
+            );
+        }
+
+        // 4. Unjailed sibling client still sees global file:// disabled.
+        let other = HttpClient::new();
+        assert!(
+            other.fetch(&inside_url).await.is_err(),
+            "unjailed client must still refuse file:// when global flag is false"
+        );
+        assert!(!allow_file_access());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn request_client_vetted_blocks_network_when_offline() {
+        let client = HttpClient::new();
+        client.set_offline(true);
+        let err = client
+            .request_client_vetted("https://example.com/api")
+            .await
+            .err()
+            .expect("offline client must reject request_client_vetted");
+        assert!(
+            matches!(
+                err,
+                NetError::Transport {
+                    kind: crate::NetFailure::InternetDisconnected,
+                    ..
+                }
+            ),
+            "expected InternetDisconnected, got: {err:?}"
+        );
+        let vs = client.take_sandbox_violations();
+        assert_eq!(vs.len(), 1);
+        assert!(vs[0].contains("https://example.com/api"));
     }
 }

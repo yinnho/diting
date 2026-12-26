@@ -451,7 +451,8 @@ impl super::JsRuntime {
         } else {
             name
         };
-        let timeout = std::time::Duration::from_secs(5);
+        let timeout_ms = self.script_timeout_ms.get();
+        let timeout = std::time::Duration::from_millis(timeout_ms);
         let token = self.arm_watchdog(timeout);
         let mut terminated = false;
         let mut err_summary: Option<String> = None;
@@ -567,10 +568,10 @@ impl super::JsRuntime {
             self.runtime.mark_isolate_wedged();
             if token_fired || terminated {
                 tracing::warn!(
-                    "Script killed after {}s timeout (watchdog wedged)",
-                    timeout.as_secs()
+                    "Script killed after {}ms timeout (watchdog wedged)",
+                    timeout_ms
                 );
-                return Ok(());
+                return self.on_script_timeout(timeout_ms);
             }
         }
         let stale_fired = self
@@ -580,10 +581,10 @@ impl super::JsRuntime {
             self.runtime.revive();
             self.termination_unwound
                 .store(true, std::sync::atomic::Ordering::SeqCst);
-            if terminated {
-                tracing::warn!("Script killed after {}s timeout", timeout.as_secs());
+            if terminated || (token_fired && self.strict_script_timeout.get()) {
+                tracing::warn!("Script killed after {}ms timeout", timeout_ms);
                 self.runtime.execute_script("<reset>", "undefined").ok();
-                return Ok(());
+                return self.on_script_timeout(timeout_ms);
             }
         }
         match err_summary {

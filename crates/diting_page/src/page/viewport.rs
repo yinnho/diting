@@ -477,15 +477,21 @@ impl Page {
             })
             .collect();
         let base = self.url_string();
+        let page_url = self.url.clone();
+        let has_file_jail = self.http_client.file_jail_root().is_some();
         let transport = self.subresource_transport();
         let futs = urls.into_iter().map(|u| {
             let transport = transport.clone();
             let base = base.clone();
+            let page_url = page_url.clone();
             async move {
                 let Ok(parsed) = url::Url::parse(&u) else {
                     return None;
                 };
-                if diting_js::ops::validate_fetch_url(&parsed).is_err() {
+                let allow_jailed_file = parsed.scheme() == "file"
+                    && has_file_jail
+                    && super::load::subresource_allowed(page_url.as_ref(), &u);
+                if !allow_jailed_file && diting_js::ops::validate_fetch_url(&parsed).is_err() {
                     return None;
                 }
                 let resp = tokio::time::timeout(

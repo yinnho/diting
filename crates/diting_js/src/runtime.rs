@@ -31,7 +31,7 @@ mod watchdog;
 
 pub use crate::worker_thread::WorkerIsolateHook;
 pub(crate) use drop_serialized::{ISOLATE_CONSTRUCT_LOCK, SerializedDropRuntime};
-use heap_guard::{HeapLimitState, RealmHeapGuard, install_heap_limit_guard};
+use heap_guard::{HeapLimitState, RealmHeapGuard, install_heap_limit_guard_with_cap};
 use shared_scope::current_shared_isolate;
 pub use shared_scope::{
     SharedIsolateScope, cancel_current_shared_isolate_termination, enter_shared_isolate_scope,
@@ -187,6 +187,17 @@ pub struct JsRuntime {
     /// (e.g. 8s) so a runaway recursive/allocation loop cannot ignore the
     /// fetch deadline and pin a V8 thread for 5 minutes.
     pump_task_watchdog_ms: std::cell::Cell<u64>,
+    /// Per-script synchronous watchdog budget for `execute_script_guarded` and
+    /// `execute_classic_script_and_report` (defaults to 5000ms).
+    script_timeout_ms: std::cell::Cell<u64>,
+    /// When true, watchdog terminations in `execute_script_guarded` /
+    /// `execute_classic_script_and_report` return `Err("JS_TIMEOUT: ...")` and
+    /// latch `last_script_timed_out` instead of swallowing as `Ok(())`.
+    strict_script_timeout: std::cell::Cell<bool>,
+    /// Latched when a strict-mode classic/guarded script hits its watchdog.
+    last_script_timed_out: std::cell::Cell<bool>,
+    /// Optional strict per-isolate V8 heap ceiling (bytes).
+    strict_heap_cap_bytes: Option<usize>,
     /// Tracks whether `set_host_wait(true)` is active so `clear_host_wait()`
     /// can reset leaked task-boundary mode after `tokio::select!` cancellation
     /// with zero JS overhead on the common false path.
@@ -308,6 +319,23 @@ fn enter_tokio_context() -> Option<tokio::runtime::EnterGuard<'static>> {
     Some(runtime.enter())
 }
 
+/// Default per-isolate V8 heap limits `(initial_bytes, max_bytes)` derived
+/// from `DITING_JS_INITIAL_HEAP_MB` / `DITING_JS_HEAP_MB`. Applied via
+/// `v8::CreateParams::heap_limits` instead of process-global flags so strict
+/// sandbox isolates (e.g. 48 MiB) coexist cleanly with standard 3 GiB isolates.
+pub(crate) fn default_js_heap_limits() -> Option<(usize, usize)> {
+    let max_bytes = env_knobs::js_heap_mb().saturating_mul(1024 * 1024);
+    let mut initial_bytes = env_knobs::js_initial_old_space_mb().saturating_mul(1024 * 1024);
+    if max_bytes > 0 && initial_bytes > max_bytes {
+        initial_bytes = max_bytes;
+    }
+    if initial_bytes > 0 || max_bytes > 0 {
+        Some((initial_bytes, max_bytes))
+    } else {
+        None
+    }
+}
+
 /// V8 flag one-shots that MUST run before the process's first isolate:
 /// after V8 initializes, flag writes on frozen flags are a V8_Fatal.
 pub(crate) fn v8_flags_before_first_isolate() {
@@ -321,14 +349,8 @@ pub(crate) fn v8_flags_before_first_isolate() {
     });
     static V8_HEAP_FLAG: std::sync::Once = std::sync::Once::new();
     V8_HEAP_FLAG.call_once(|| {
-        let mb = env_knobs::js_heap_mb();
-        if mb > 0 {
-            v8::V8::set_flags_from_string(&format!("--max-old-space-size={mb}"));
-        }
-        let initial_mb = env_knobs::js_initial_old_space_mb();
-        if initial_mb > 0 {
-            v8::V8::set_flags_from_string(&format!("--initial-old-space-size={initial_mb}"));
-        }
+        let (initial_bytes, max_bytes) = default_js_heap_limits().unwrap_or((0, 0));
+        diting_runtime::vm::SharedIsolate::set_default_heap_limits(initial_bytes, max_bytes);
         let maglev_count = env_knobs::js_maglev_invocation_count();
         if maglev_count > 0 {
             v8::V8::set_flags_from_string(&format!("--invocation-count-for-maglev={maglev_count}"));
@@ -367,6 +389,44 @@ pub(crate) fn ensure_embedder_initialized() {
 }
 
 impl JsRuntime {
+    /// Override the synchronous script watchdog budget (`execute_script_guarded`
+    /// and `execute_classic_script_and_report`).
+    pub fn set_script_timeout_ms(&self, ms: u64) {
+        self.script_timeout_ms.set(ms.clamp(10, 300_000));
+    }
+
+    pub fn script_timeout_ms(&self) -> u64 {
+        self.script_timeout_ms.get()
+    }
+
+    pub fn set_strict_script_timeout(&self, strict: bool) {
+        self.strict_script_timeout.set(strict);
+    }
+
+    pub fn strict_script_timeout(&self) -> bool {
+        self.strict_script_timeout.get()
+    }
+
+    pub fn take_script_timed_out(&self) -> bool {
+        self.last_script_timed_out.replace(false)
+    }
+
+    pub fn strict_heap_cap_bytes(&self) -> Option<usize> {
+        self.strict_heap_cap_bytes
+    }
+
+    pub(crate) fn on_script_timeout(&self, timeout_ms: u64) -> Result<(), String> {
+        if self.strict_script_timeout.get() {
+            self.last_script_timed_out.set(true);
+            Err(format!(
+                "JS_TIMEOUT: script exceeded {}ms limit",
+                timeout_ms
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     /// True when this runtime shares its backing V8 Isolate with a
     /// [`SharedIsolateScope`] or sibling contexts.
     pub fn is_shared_isolate(&self) -> bool {
@@ -541,6 +601,37 @@ impl JsRuntime {
         proxy_url: Option<String>,
         origin_ctx: diting_webidl::worker_bridge::SharedOriginContext,
     ) -> Self {
+        Self::build_runtime(base_url, proxy_url, origin_ctx, None)
+    }
+
+    /// Construct a dedicated standalone (non-pooled) runtime with a strict
+    /// per-isolate V8 heap ceiling (in bytes).
+    pub fn with_strict_heap_cap(base_url: &str, strict_heap_cap_bytes: usize) -> Self {
+        Self::build_runtime(
+            base_url,
+            None,
+            diting_webidl::worker_bridge::SharedOriginContext::new(),
+            Some(strict_heap_cap_bytes),
+        )
+    }
+
+    /// Construct a dedicated standalone (non-pooled) runtime bound to `origin_ctx`
+    /// with a strict per-isolate V8 heap ceiling (in bytes).
+    pub fn with_base_url_proxy_origin_and_strict_heap_cap(
+        base_url: &str,
+        proxy_url: Option<String>,
+        origin_ctx: diting_webidl::worker_bridge::SharedOriginContext,
+        strict_heap_cap_bytes: usize,
+    ) -> Self {
+        Self::build_runtime(base_url, proxy_url, origin_ctx, Some(strict_heap_cap_bytes))
+    }
+
+    fn build_runtime(
+        base_url: &str,
+        proxy_url: Option<String>,
+        origin_ctx: diting_webidl::worker_bridge::SharedOriginContext,
+        strict_heap_cap_bytes: Option<usize>,
+    ) -> Self {
         let state = Rc::new(RefCell::new(JsState::new()));
         let state_clone = state.clone();
         let import_map = state.borrow().import_map.clone();
@@ -564,7 +655,21 @@ impl JsRuntime {
         let _tokio_context = enter_tokio_context();
 
         let t_construct = std::time::Instant::now();
-        let (mut runtime, lock_ms, restore_ms) = if let Some(shared) = current_shared_isolate() {
+        let (mut runtime, lock_ms, restore_ms) = if let Some(cap) = strict_heap_cap_bytes {
+            // Strict heap-capped runtimes always run in a dedicated standalone
+            // isolate so their tight V8 heap ceiling never affects sibling tabs.
+            let t_lock = std::time::Instant::now();
+            let _construct_guard = ISOLATE_CONSTRUCT_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let lock_ms = t_lock.elapsed().as_micros();
+            let t_restore = std::time::Instant::now();
+            ensure_embedder_initialized();
+            let v8_max = cap.saturating_sub(8 * 1024 * 1024).max(16 * 1024 * 1024);
+            let vm = Vm::from_snapshot_with_heap_limits(SNAPSHOT, Some((0, v8_max)))
+                .expect("our snapshot container revives");
+            (vm, lock_ms, t_restore.elapsed().as_micros())
+        } else if let Some(shared) = current_shared_isolate() {
             // Attaching a new `v8::Context` inside an already-constructed
             // thread-local `SharedIsolate` does not touch V8's process-wide
             // isolate lifecycle, so it bypasses `ISOLATE_CONSTRUCT_LOCK`.
@@ -579,7 +684,8 @@ impl JsRuntime {
             let lock_ms = t_lock.elapsed().as_micros();
             let t_restore = std::time::Instant::now();
             ensure_embedder_initialized();
-            let vm = Vm::from_snapshot(SNAPSHOT).expect("our snapshot container revives");
+            let vm = Vm::from_snapshot_with_heap_limits(SNAPSHOT, default_js_heap_limits())
+                .expect("our snapshot container revives");
             (vm, lock_ms, t_restore.elapsed().as_micros())
         };
         if env_knobs::realm_heap_stats() {
@@ -734,10 +840,10 @@ impl JsRuntime {
             ost.put(isolate_handle.clone());
             ost.put(realm_heap_guard.clone());
         }
-        let heap_limit_state = install_heap_limit_guard(
+        let heap_limit_state = install_heap_limit_guard_with_cap(
             &mut runtime,
             isolate_handle.clone(),
-            std::sync::Arc::new(HeapLimitState::default()),
+            std::sync::Arc::new(HeapLimitState::with_strict_cap(strict_heap_cap_bytes)),
         );
 
         JsRuntime {
@@ -755,6 +861,10 @@ impl JsRuntime {
             realm_heap_guard,
             watchdog_fired_total: std::cell::Cell::new(0),
             pump_task_watchdog_ms: std::cell::Cell::new(Self::PUMP_TASK_WATCHDOG_MS),
+            script_timeout_ms: std::cell::Cell::new(5_000),
+            strict_script_timeout: std::cell::Cell::new(false),
+            last_script_timed_out: std::cell::Cell::new(false),
+            strict_heap_cap_bytes,
             host_wait_active: std::cell::Cell::new(false),
             stall_log_at: std::cell::Cell::new(None),
             stall_log_folded: std::cell::Cell::new(0),
@@ -775,7 +885,7 @@ impl JsRuntime {
     }
 
     pub fn execute_script(&mut self, name: &str, source: &str) -> Result<(), String> {
-        if self.runtime.is_shared_isolate() {
+        if self.runtime.is_shared_isolate() || self.strict_heap_cap_bytes.is_some() {
             self.recover_heap_limit();
         }
         let script_name = if name.is_empty() || name == "<inline>" {

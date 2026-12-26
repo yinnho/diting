@@ -256,17 +256,88 @@ fn check_url(url: &Url, allow_private_network: bool) -> Result<(), NetError> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) async fn fetch_file_url(url: &Url) -> Result<super::Response, NetError> {
-    if !allow_file_access() {
-        return Err(NetError::Network(
-            "file:// access is disabled. Restart with --allow-file-access or set \
-             DITING_ALLOW_FILE_ACCESS=1 to enable."
-                .to_string(),
-        ));
+    fetch_file_url_with_jail(url, None).await
+}
+
+async fn path_escapes_jail_when_missing(
+    raw_path: &std::path::Path,
+    root: &std::path::Path,
+) -> bool {
+    if tokio::fs::symlink_metadata(raw_path)
+        .await
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return true;
     }
-    let path = url
-        .to_file_path()
-        .map_err(|_| NetError::Network("Invalid file URL".to_string()))?;
+    let mut cur = raw_path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let base = loop {
+        if let Ok(canon) = tokio::fs::canonicalize(&cur).await {
+            break canon;
+        }
+        match cur.file_name() {
+            Some(name) => {
+                tail.push(name.to_os_string());
+                cur.pop();
+            }
+            None => break cur,
+        }
+    };
+    let mut resolved = base;
+    for part in tail.into_iter().rev() {
+        if part == ".." {
+            resolved.pop();
+        } else if part != "." {
+            resolved.push(part);
+        }
+    }
+    !resolved.starts_with(root)
+}
+
+pub(crate) async fn fetch_file_url_with_jail(
+    url: &Url,
+    jail_root: Option<&std::path::Path>,
+) -> Result<super::Response, NetError> {
+    let path = match jail_root {
+        Some(root) => {
+            let raw_path = url
+                .to_file_path()
+                .map_err(|_| NetError::Network("Invalid file URL".to_string()))?;
+            match tokio::fs::canonicalize(&raw_path).await {
+                Ok(canon) => {
+                    if !canon.starts_with(root) {
+                        return Err(NetError::Transport {
+                            kind: crate::NetFailure::BlockedByClient,
+                            message: "sandbox: file:// path escapes app_root".to_string(),
+                        });
+                    }
+                    canon
+                }
+                Err(e) => {
+                    if path_escapes_jail_when_missing(&raw_path, root).await {
+                        return Err(NetError::Transport {
+                            kind: crate::NetFailure::BlockedByClient,
+                            message: "sandbox: file:// path escapes app_root".to_string(),
+                        });
+                    }
+                    return Err(NetError::Network(format!("Failed to read file: {e}")));
+                }
+            }
+        }
+        None => {
+            if !allow_file_access() {
+                return Err(NetError::Network(
+                    "file:// access is disabled. Restart with --allow-file-access or set \
+                     DITING_ALLOW_FILE_ACCESS=1 to enable."
+                        .to_string(),
+                ));
+            }
+            url.to_file_path()
+                .map_err(|_| NetError::Network("Invalid file URL".to_string()))?
+        }
+    };
     let file = tokio::fs::File::open(&path)
         .await
         .map_err(|e| NetError::Network(format!("Failed to read file: {}", e)))?;

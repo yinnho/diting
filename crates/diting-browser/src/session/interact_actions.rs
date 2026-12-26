@@ -4,7 +4,9 @@
 
 use std::collections::HashMap;
 
-use diting::diting_js::{NativeMouseEvent, NativeMouseKind};
+use diting::diting_js::{
+    NativeInputOp, NativeMouseEvent, NativeMouseKind, NativeTouchKind, NativeTouchPoint,
+};
 use serde_json::Value;
 
 use super::commands::{DragWaypoint, SessionClickResponse};
@@ -32,15 +34,60 @@ pub(crate) fn mouse_button_mask(button: &str) -> u64 {
     }
 }
 
-/// Click at viewport coordinates through the native V8 mouse chain (pointerdown
-/// → mousedown → pointerup → mouseup → click/dblclick/auxclick).
+/// Decide whether `click_xy` should dispatch a mobile touch tap (`touchstart`
+/// → `touchend` → compatibility click) instead of the desktop mouse chain.
+pub(crate) fn should_click_xy_use_touch(
+    touch: Option<bool>,
+    mobile_or_touch_emulated: bool,
+    button: &str,
+    click_count: u32,
+) -> bool {
+    match touch {
+        Some(t) => t,
+        None => mobile_or_touch_emulated && button == "left" && click_count == 1,
+    }
+}
+
+/// Click or touch-tap at viewport coordinates through the native V8 input stack.
+/// Uses `NativeInputOp::Touch(Start)` → `NativeInputOp::Touch(End)` when
+/// `touch == Some(true)` or when mobile viewport / touch emulation is active
+/// (unless `touch == Some(false)`); otherwise runs the desktop mouse chain.
 pub(crate) async fn click_xy(
     page: &mut Page,
     x: f64,
     y: f64,
     button: &str,
     click_count: u32,
+    touch: Option<bool>,
+    touch_emulated: bool,
 ) -> Result<(), String> {
+    let is_mobile = touch_emulated || page.viewport_override().is_some_and(|(_, _, m)| m);
+    if should_click_xy_use_touch(touch, is_mobile, button, click_count) {
+        let pt = NativeTouchPoint {
+            id: 1,
+            x,
+            y,
+            radius_x: 12.0,
+            radius_y: 12.0,
+            rotation_angle: 0.0,
+            force: 1.0,
+        };
+        let start = NativeInputOp::Touch {
+            kind: NativeTouchKind::Start,
+            points: vec![pt],
+        };
+        page.inner
+            .dispatch_native_input(&start, crate::page::INTERACTION_EVAL_TIMEOUT)
+            .map_err(|e| format!("touch_start: {e}"))?;
+        let end = NativeInputOp::Touch {
+            kind: NativeTouchKind::End,
+            points: vec![NativeTouchPoint { force: 0.0, ..pt }],
+        };
+        page.inner
+            .dispatch_native_input(&end, crate::page::INTERACTION_EVAL_TIMEOUT)
+            .map_err(|e| format!("touch_end: {e}"))?;
+        return Ok(());
+    }
     let code = mouse_button_code(button);
     let mask = mouse_button_mask(button);
     page.inner
@@ -72,6 +119,32 @@ pub(crate) async fn click_xy(
         )
         .map_err(|e| format!("mouse_up: {e}"))?;
     Ok(())
+}
+
+/// Scroll a selector, coordinate hit container, or first scrollable overflow
+/// container via `NativeInputOp::Scroll`, returning whether scrolling occurred.
+pub(crate) fn scroll_page(
+    page: &mut Page,
+    dx: f64,
+    dy: f64,
+    x: Option<f64>,
+    y: Option<f64>,
+    selector: Option<String>,
+) -> Result<bool, String> {
+    let op = NativeInputOp::Scroll {
+        dx,
+        dy,
+        x,
+        y,
+        selector,
+    };
+    let val = page
+        .inner
+        .dispatch_native_input(&op, crate::page::INTERACTION_EVAL_TIMEOUT)?;
+    Ok(val
+        .get("scrolled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false))
 }
 
 const MAX_DRAG_STEPS: u32 = 1_000;
@@ -569,5 +642,132 @@ mod tests {
                 .all(|p| p.x.is_finite() && p.y.is_finite()),
             "overflowing delta must not produce NaN drag waypoints"
         );
+    }
+
+    #[test]
+    fn click_xy_touch_mode_respects_explicit_override_and_mobile_viewport() {
+        assert!(!should_click_xy_use_touch(None, false, "left", 1));
+        assert!(should_click_xy_use_touch(None, true, "left", 1));
+        assert!(!should_click_xy_use_touch(None, true, "right", 1));
+        assert!(!should_click_xy_use_touch(None, true, "left", 2));
+        assert!(should_click_xy_use_touch(Some(true), false, "left", 1));
+        assert!(!should_click_xy_use_touch(Some(false), true, "left", 1));
+    }
+
+    #[cfg(feature = "screenshot")]
+    #[tokio::test]
+    async fn session_scroll_and_mobile_click_xy_dispatch_natively() {
+        use super::super::SessionManager;
+        use super::super::commands::{ScrollDirection, SessionCommand};
+
+        let mut mgr = SessionManager::new();
+        let sid = mgr.create(
+            None,
+            false,
+            vec![],
+            None,
+            None,
+            Some((Some(390), Some(844), true)),
+            false,
+            false,
+            None,
+        );
+        let html = r#"<!DOCTYPE html><html><body style="margin:0">
+            <div id="scroller" style="position:fixed;left:0;top:0;width:300px;height:300px;overflow-y:auto">
+                <div style="width:280px;height:600px">tall content</div>
+            </div>
+            <button id="tapme" style="position:fixed;left:10px;top:350px;width:120px;height:60px">Tap</button>
+            <script>
+                window.__ev = [];
+                const btn = document.getElementById('tapme');
+                for (const t of ['touchstart','pointerdown','touchend','pointerup','click']) {
+                    btn.addEventListener(t, () => window.__ev.push(t));
+                }
+            </script>
+        </body></html>"#;
+        let _ = mgr
+            .send(&sid, |reply| SessionCommand::SetContent {
+                html: html.to_string(),
+                reply,
+            })
+            .await
+            .unwrap();
+
+        let s1 = mgr
+            .send(&sid, |reply| SessionCommand::ScrollTarget {
+                dx: 0.0,
+                dy: 200.0,
+                x: None,
+                y: None,
+                selector: None,
+                direction: ScrollDirection::Down,
+                amount: 2,
+                reply,
+            })
+            .await
+            .unwrap();
+        assert!(s1, "first local container scroll must report true");
+
+        let s2 = mgr
+            .send(&sid, |reply| SessionCommand::ScrollTarget {
+                dx: 0.0,
+                dy: 500.0,
+                x: None,
+                y: None,
+                selector: None,
+                direction: ScrollDirection::Down,
+                amount: 5,
+                reply,
+            })
+            .await
+            .unwrap();
+        assert!(s2, "second scroll reaches bottom");
+
+        let s3 = mgr
+            .send(&sid, |reply| SessionCommand::ScrollTarget {
+                dx: 0.0,
+                dy: 200.0,
+                x: None,
+                y: None,
+                selector: None,
+                direction: ScrollDirection::Down,
+                amount: 2,
+                reply,
+            })
+            .await
+            .unwrap();
+        assert!(!s3, "scroll at bottom must truthfully report false");
+
+        let _ = mgr
+            .send(&sid, |reply| SessionCommand::ClickXYTouch {
+                x: 60.0,
+                y: 380.0,
+                button: "left".to_string(),
+                click_count: 1,
+                touch: None,
+                reply,
+            })
+            .await
+            .unwrap();
+
+        let ev = mgr
+            .send(&sid, |reply| SessionCommand::Eval {
+                script: "window.__ev".to_string(),
+                timeout_ms: None,
+                reply,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            ev,
+            serde_json::json!([
+                "pointerdown",
+                "touchstart",
+                "pointerup",
+                "touchend",
+                "click"
+            ])
+        );
+        let _ = mgr.close_and_wait(&sid).await;
     }
 }

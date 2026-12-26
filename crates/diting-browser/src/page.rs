@@ -147,7 +147,7 @@ impl Page {
     /// (uploads via the page's own fetch) legitimately outlives the default
     /// 5s; on expiry the call errors with EVAL_TIMEOUT instead of a silent
     /// null — the script may still be running, so verify side effects
-    /// before retrying. Clamped to 100ms..120s.
+    /// before retrying. Clamped to 50ms..120s.
     pub async fn evaluate_async_checked(
         &mut self,
         expression: &str,
@@ -174,17 +174,31 @@ impl Page {
         timeout_ms: Option<u64>,
         privileged: bool,
     ) -> Result<Value, String> {
+        let strict_watchdog = timeout_ms.is_some();
         let budget = timeout_ms
             .unwrap_or(diting::diting_js::runtime::DEFAULT_AWAIT_BUDGET_MS)
-            .clamp(100, 120_000);
-        let outcome = if privileged {
-            self.inner
-                .evaluate_remote_outcome_privileged(expression, true, true, budget, None)
-                .await
-        } else {
-            self.inner
-                .evaluate_remote_outcome(expression, true, true, budget, None)
-                .await
+            .clamp(50, 120_000);
+        let outcome = match (privileged, strict_watchdog) {
+            (true, true) => {
+                self.inner
+                    .evaluate_remote_outcome_privileged_strict(expression, true, true, budget, None)
+                    .await
+            }
+            (true, false) => {
+                self.inner
+                    .evaluate_remote_outcome_privileged(expression, true, true, budget, None)
+                    .await
+            }
+            (false, true) => {
+                self.inner
+                    .evaluate_remote_outcome_strict(expression, true, true, budget, None)
+                    .await
+            }
+            (false, false) => {
+                self.inner
+                    .evaluate_remote_outcome(expression, true, true, budget, None)
+                    .await
+            }
         };
         if let Some(exc) = outcome.exception {
             let mut msg = exc.description.clone();

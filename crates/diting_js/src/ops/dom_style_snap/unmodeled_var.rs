@@ -308,6 +308,7 @@ pub(super) fn is_always_emitted_prop(prop: &str) -> bool {
             | "border-radius"
             | "box-shadow"
             | "backdrop-filter"
+            | "-webkit-backdrop-filter"
             | "filter"
             | "perspective"
             | "text-shadow"

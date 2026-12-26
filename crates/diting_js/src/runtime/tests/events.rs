@@ -2121,3 +2121,330 @@ fn mouse_and_pointer_event_fields_modifiers_buttons_button_and_movement() {
         assert_eq!(e["shift"], true, "right {ty}: {e}");
     }
 }
+
+#[cfg(feature = "screenshot")]
+#[test]
+fn touch_tap_synthesizes_bubbling_click_and_active_state() {
+    use super::super::{NativeTouchKind, NativeTouchPoint};
+    use std::time::Duration;
+
+    let mut rt = setup_runtime(
+        r#"<!DOCTYPE html><html><body style="margin:0">
+            <div id="board" style="position:fixed;left:0;top:0;width:200px;height:200px">
+                <div class="cell" data-idx="40" style="position:fixed;left:10px;top:10px;width:80px;height:80px">40</div>
+                <div class="cell" data-idx="41" style="position:fixed;left:100px;top:10px;width:80px;height:80px">41</div>
+            </div>
+        </body></html>"#,
+    );
+    rt.evaluate(
+        r#"(() => {
+            window.__log = [];
+            window.__delegated = [];
+            const board = document.getElementById('board');
+            const c40 = document.querySelector('.cell[data-idx="40"]');
+            const c41 = document.querySelector('.cell[data-idx="41"]');
+            for (const ty of ['pointerdown', 'touchstart', 'pointerup', 'touchend', 'mousedown', 'mouseup', 'click']) {
+                c40.addEventListener(ty, (e) => {
+                    window.__log.push({
+                        type: e.type,
+                        active: c40.matches(':active'),
+                        trusted: e.isTrusted,
+                        pt: e.pointerType || null,
+                    });
+                });
+            }
+            board.addEventListener('click', (e) => {
+                const cell = e.target && e.target.closest ? e.target.closest('.cell') : null;
+                window.__delegated.push({
+                    idx: cell ? cell.getAttribute('data-idx') : null,
+                    pt: e.pointerType || null,
+                    trusted: e.isTrusted,
+                });
+            });
+            c41.addEventListener('touchstart', (e) => e.preventDefault());
+        })()"#,
+    )
+    .unwrap();
+
+    let timeout = Duration::from_secs(5);
+    let pt40 = NativeTouchPoint {
+        id: 7,
+        x: 50.0,
+        y: 50.0,
+        radius_x: 10.0,
+        radius_y: 10.0,
+        rotation_angle: 0.0,
+        force: 1.0,
+    };
+    rt.dispatch_touch_native(NativeTouchKind::Start, &[pt40], timeout)
+        .unwrap();
+    let active_while_down = rt
+        .evaluate(r#"document.querySelector('.cell[data-idx="40"]').matches(':active')"#)
+        .unwrap();
+    assert_eq!(active_while_down, serde_json::json!(true));
+
+    rt.dispatch_touch_native(
+        NativeTouchKind::End,
+        &[NativeTouchPoint { force: 0.0, ..pt40 }],
+        timeout,
+    )
+    .unwrap();
+    let active_after_up = rt
+        .evaluate(r#"document.querySelector('.cell[data-idx="40"]').matches(':active')"#)
+        .unwrap();
+    assert_eq!(active_after_up, serde_json::json!(false));
+
+    // Touch on c41 where touchstart calls preventDefault() must suppress click.
+    let pt41 = NativeTouchPoint {
+        id: 8,
+        x: 140.0,
+        y: 50.0,
+        radius_x: 10.0,
+        radius_y: 10.0,
+        rotation_angle: 0.0,
+        force: 1.0,
+    };
+    rt.dispatch_touch_native(NativeTouchKind::Start, &[pt41], timeout)
+        .unwrap();
+    rt.dispatch_touch_native(
+        NativeTouchKind::End,
+        &[NativeTouchPoint { force: 0.0, ..pt41 }],
+        timeout,
+    )
+    .unwrap();
+
+    let raw = rt
+        .evaluate("JSON.stringify({ log: window.__log, delegated: window.__delegated })")
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(raw.as_str().unwrap()).unwrap();
+    let types: Vec<&str> = v["log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        types,
+        vec![
+            "pointerdown",
+            "touchstart",
+            "pointerup",
+            "touchend",
+            "mousedown",
+            "mouseup",
+            "click",
+        ],
+        "unexpected touch tap event order: {v}"
+    );
+    assert_eq!(v["log"][1]["active"], true, "active during touchstart: {v}");
+    assert_eq!(v["log"][3]["active"], false, "cleared on touchend: {v}");
+    assert_eq!(v["log"][6]["pt"], "touch", "click pointerType=touch: {v}");
+    assert_eq!(v["log"][6]["trusted"], true, "click isTrusted: {v}");
+    assert_eq!(
+        v["delegated"],
+        serde_json::json!([{ "idx": "40", "pt": "touch", "trusted": true }]),
+        "c40 delegated click must fire and c41 prevented touchstart must suppress click: {v}"
+    );
+}
+
+#[cfg(feature = "screenshot")]
+#[test]
+fn touch_drag_scrolls_local_overflow_container_and_suppresses_click() {
+    use super::super::{NativeTouchKind, NativeTouchPoint};
+    use std::time::Duration;
+
+    let mut rt = setup_runtime(
+        r#"<!DOCTYPE html><html><body style="margin:0">
+            <div id="scroller" style="position:fixed;left:0;top:0;width:300px;height:300px;overflow-y:auto">
+                <div id="inner" style="width:280px;height:1200px">tall content</div>
+            </div>
+        </body></html>"#,
+    );
+    rt.evaluate(
+        r#"(() => {
+            const sc = document.getElementById('scroller');
+            window.__scrollEvents = [];
+            window.__clicks = 0;
+            sc.addEventListener('scroll', () => window.__scrollEvents.push('scroll'));
+            sc.addEventListener('scrollend', () => window.__scrollEvents.push('scrollend'));
+            document.addEventListener('click', () => { window.__clicks += 1; });
+        })()"#,
+    )
+    .unwrap();
+
+    let timeout = Duration::from_secs(5);
+    let mk = |y: f64, force: f64| NativeTouchPoint {
+        id: 1,
+        x: 100.0,
+        y,
+        radius_x: 10.0,
+        radius_y: 10.0,
+        rotation_angle: 0.0,
+        force,
+    };
+    rt.dispatch_touch_native(NativeTouchKind::Start, &[mk(240.0, 1.0)], timeout)
+        .unwrap();
+    rt.dispatch_touch_native(NativeTouchKind::Move, &[mk(120.0, 1.0)], timeout)
+        .unwrap();
+    rt.dispatch_touch_native(NativeTouchKind::End, &[mk(120.0, 0.0)], timeout)
+        .unwrap();
+
+    let raw = rt
+        .evaluate(
+            r#"JSON.stringify({
+                scrollTop: document.getElementById('scroller').scrollTop,
+                events: window.__scrollEvents,
+                clicks: window.__clicks,
+            })"#,
+        )
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(raw.as_str().unwrap()).unwrap();
+    let st = v["scrollTop"].as_f64().unwrap();
+    assert!(st > 100.0, "expected scrollTop > 100, got {v}");
+    assert!(
+        v["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e == "scroll"),
+        "expected scroll event: {v}"
+    );
+    assert!(
+        v["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e == "scrollend"),
+        "expected scrollend event: {v}"
+    );
+    assert_eq!(v["clicks"], 0, "touch scroll must suppress click: {v}");
+}
+
+#[cfg(feature = "screenshot")]
+#[test]
+fn native_scroll_op_scrolls_local_overflow_container_and_reports_truth() {
+    use super::super::NativeInputOp;
+    use std::time::Duration;
+
+    let mut rt = setup_runtime(
+        r#"<!DOCTYPE html><html><body style="margin:0">
+            <div id="scroller" style="position:fixed;left:0;top:0;width:300px;height:300px;overflow-y:auto">
+                <div style="width:280px;height:600px">content</div>
+            </div>
+        </body></html>"#,
+    );
+    let timeout = Duration::from_secs(5);
+    let op = NativeInputOp::Scroll {
+        dx: 0.0,
+        dy: 200.0,
+        x: None,
+        y: None,
+        selector: None,
+    };
+    let r1 = rt.dispatch_native_input(&op, timeout).unwrap();
+    assert_eq!(r1["scrolled"], true, "first scroll must succeed: {r1}");
+    assert_eq!(r1["scroll_top"].as_f64(), Some(200.0), "{r1}");
+
+    let r2 = rt.dispatch_native_input(&op, timeout).unwrap();
+    assert_eq!(r2["scrolled"], true, "second scroll reaches bottom: {r2}");
+    assert_eq!(r2["scroll_top"].as_f64(), Some(300.0), "{r2}");
+
+    let r3 = rt.dispatch_native_input(&op, timeout).unwrap();
+    assert_eq!(
+        r3["scrolled"], false,
+        "at bottom must report scrolled=false: {r3}"
+    );
+    assert_eq!(r3["scroll_top"].as_f64(), Some(300.0), "{r3}");
+}
+
+#[cfg(feature = "screenshot")]
+#[test]
+fn hit_test_selector_returns_concise_selector_with_data_attr() {
+    use super::super::NativeInputOp;
+    use std::time::Duration;
+
+    let mut rt = setup_runtime(
+        r#"<!DOCTYPE html><html><body style="margin:0">
+            <div class="cell active" data-idx="40" style="position:fixed;left:10px;top:10px;width:60px;height:60px">40</div>
+            <button class="pad-btn" data-num="7" style="position:fixed;left:90px;top:10px;width:60px;height:60px">7</button>
+            <button id="btn-clear" class="pad-btn" data-num="0" style="position:fixed;left:170px;top:10px;width:60px;height:60px">Clear</button>
+        </body></html>"#,
+    );
+    let timeout = Duration::from_secs(5);
+    assert_eq!(
+        rt.hit_test_selector_native(40.0, 40.0, timeout).unwrap(),
+        Some(".cell[data-idx='40']".to_string())
+    );
+    assert_eq!(
+        rt.dispatch_native_input(
+            &NativeInputOp::HitTestSelector { x: 120.0, y: 40.0 },
+            timeout
+        )
+        .unwrap(),
+        serde_json::json!(".pad-btn[data-num='7']")
+    );
+    assert_eq!(
+        rt.hit_test_selector_native(200.0, 40.0, timeout).unwrap(),
+        Some("#btn-clear".to_string())
+    );
+}
+
+#[cfg(feature = "screenshot")]
+#[tokio::test(flavor = "current_thread")]
+async fn active_css_anims_tracks_running_paused_finished_and_raf_cadence() {
+    let mut rt = setup_runtime(
+        r#"<!DOCTYPE html><html><head><style>
+            @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+            .go { animation: fade 60ms linear forwards; }
+            .paused { animation-play-state: paused; }
+        </style></head><body><div id="box">hi</div></body></html>"#,
+    );
+
+    // Static page has 0 active animations and default 8ms rAF cadence.
+    assert_eq!(
+        diting_webidl::realm_state::active_css_anim_count_ref(&rt.runtime),
+        0
+    );
+    assert!(!diting_webidl::realm_state::has_active_css_animations_ref(
+        &rt.runtime
+    ));
+    assert_eq!(diting_webidl::realm_state::raf_frame_ms_ref(&rt.runtime), 8);
+    diting_webidl::realm_state::set_raf_frame_ms_ref(&rt.runtime, 16);
+    assert_eq!(
+        diting_webidl::realm_state::raf_frame_ms_ref(&rt.runtime),
+        16
+    );
+
+    // Start finite animation -> active count rises to 1.
+    rt.evaluate(r#"document.getElementById('box').className = 'go'"#)
+        .unwrap();
+    let _ = rt.run_event_loop_bounded(15).await;
+    assert_eq!(
+        diting_webidl::realm_state::active_css_anim_count_ref(&rt.runtime),
+        1
+    );
+    assert!(diting_webidl::realm_state::has_active_css_animations_ref(
+        &rt.runtime
+    ));
+
+    // Pause animation -> active count drops to 0.
+    rt.evaluate(r#"document.getElementById('box').className = 'go paused'"#)
+        .unwrap();
+    let _ = rt.run_event_loop_bounded(15).await;
+    assert_eq!(
+        diting_webidl::realm_state::active_css_anim_count_ref(&rt.runtime),
+        0
+    );
+
+    // Resume and let animation finish -> active count returns to 0 on animationend.
+    rt.evaluate(r#"document.getElementById('box').className = 'go'"#)
+        .unwrap();
+    let _ = rt.run_event_loop_bounded(200).await;
+    assert_eq!(
+        diting_webidl::realm_state::active_css_anim_count_ref(&rt.runtime),
+        0
+    );
+    assert!(!diting_webidl::realm_state::has_active_css_animations_ref(
+        &rt.runtime
+    ));
+}

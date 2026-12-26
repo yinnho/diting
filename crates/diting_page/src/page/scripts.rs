@@ -578,11 +578,16 @@ impl Page {
         // burning the budget across many synchronous scripts (the real-world
         // SPA / anti-bot busy-loop hang — the xiaohongshu jsvmp-scan shape
         // that filed this issue).
+        let policy = self.execution_policy();
         let classic_exec_ms = script_deadline_ms
             .min(rem_before_deadline(nav_deadline, lifecycle_close_reserve_ms).max(100));
         let exec_deadline =
             tokio::time::Instant::now() + tokio::time::Duration::from_millis(classic_exec_ms);
-        let wd_grace_ms = rem_before_deadline(nav_deadline, classic_exec_ms + 250).clamp(250, 1000);
+        let wd_grace_ms = if policy.strict_script_timeout {
+            50
+        } else {
+            rem_before_deadline(nav_deadline, classic_exec_ms + 250).clamp(250, 1000)
+        };
         let mut exec_wd = self.js.as_mut().map(|js| {
             js.arm_watchdog(std::time::Duration::from_millis(
                 classic_exec_ms + wd_grace_ms,
@@ -660,6 +665,18 @@ impl Page {
                 intercept_ids,
                 sweep_ctx,
             );
+            if self
+                .js
+                .as_ref()
+                .is_some_and(|js| js.take_script_timed_out())
+            {
+                let msg = format!(
+                    "JS_TIMEOUT: script exceeded {}ms limit",
+                    self.effective_script_timeout_ms()
+                );
+                self.record_script_timeout_error(msg);
+                break;
+            }
             // HTML §13.2.6.4.7: if this script's `document.write()` emitted a
             // parser-blocking external `<script src>`, pause parser progression
             // until it fetches, executes, and drains any buffered written tail
@@ -728,10 +745,18 @@ impl Page {
             && let Some(js) = self.js.as_mut()
             && js.disarm_watchdog(token)
         {
-            tracing::warn!(
-                "execute_scripts: classic script phase overran the watchdog; \
-                         module + load phases continue on a recovered isolate"
-            );
+            if policy.strict_script_timeout {
+                let msg = format!(
+                    "JS_TIMEOUT: classic script phase exceeded {}ms limit",
+                    classic_exec_ms
+                );
+                self.record_script_timeout_error(msg);
+            } else {
+                tracing::warn!(
+                    "execute_scripts: classic script phase overran the watchdog; \
+                             module + load phases continue on a recovered isolate"
+                );
+            }
         }
     }
 
@@ -756,11 +781,16 @@ impl Page {
         // fetch phase (#79), while sharing `nav_deadline` (Moli `FetchDeadline`
         // invariant) so a trickling script fetch never runs into outer future
         // cancellation before arrived scripts, `DOMContentLoaded`, and `load` fire.
+        let policy = self.execution_policy();
         let initial_nav_rem_ms = rem_before_deadline(nav_deadline, 0);
-        let script_deadline_ms: u64 = std::env::var("DITING_SCRIPT_DEADLINE_MS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or_else(|| default_script_deadline_ms(initial_nav_rem_ms));
+        let script_deadline_ms: u64 = if let Some(ms) = policy.script_timeout_ms {
+            ms
+        } else {
+            std::env::var("DITING_SCRIPT_DEADLINE_MS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or_else(|| default_script_deadline_ms(initial_nav_rem_ms))
+        };
         let exec_tail_reserve_ms = (initial_nav_rem_ms / 2).clamp(600, 4_500);
         let fetch_cap_ms = rem_before_deadline(nav_deadline, exec_tail_reserve_ms);
         let now_start = tokio::time::Instant::now();
@@ -997,6 +1027,18 @@ impl Page {
             // #120: hand bootstrap.js the document-order parser script list.
             js.init_parser_script_order(&parser_order, &non_exec_script_nids);
         }
+        if self
+            .js
+            .as_ref()
+            .is_some_and(|js| js.take_script_timed_out())
+        {
+            let msg = format!(
+                "JS_TIMEOUT: preload script exceeded {}ms limit",
+                self.effective_script_timeout_ms()
+            );
+            self.record_script_timeout_error(msg);
+            return;
+        }
 
         let lifecycle_close_reserve_ms = (rem_before_deadline(nav_deadline, 0) / 3).clamp(300, 800);
         let mut sweep_ctx = helpers::ParserClassicSweepCtx::default();
@@ -1018,6 +1060,9 @@ impl Page {
             has_shadow,
         )
         .await;
+        if self.has_script_timeout_error() {
+            return;
+        }
 
         let doc_ref_policy = self
             .js

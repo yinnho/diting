@@ -1169,6 +1169,7 @@ impl Page {
         let deadline = tokio::time::Instant::now() + total_budget;
         let base = self.url_string();
         let transport = self.subresource_transport();
+        let has_file_jail = self.http_client.file_jail_root().is_some();
         let mut eligible = Vec::with_capacity(urls.len().min(MAX_CSS_BG_IMAGES));
         for u in urls.into_iter().take(MAX_CSS_BG_IMAGES) {
             if !super::load::subresource_allowed(self.url.as_ref(), &u) {
@@ -1187,7 +1188,9 @@ impl Page {
             let Ok(parsed) = url::Url::parse(&u) else {
                 continue;
             };
-            if diting_js::ops::validate_fetch_url(&parsed).is_err() {
+            if !(parsed.scheme() == "file" && has_file_jail)
+                && diting_js::ops::validate_fetch_url(&parsed).is_err()
+            {
                 continue;
             }
             eligible.push((u, parsed));

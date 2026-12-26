@@ -317,6 +317,7 @@ fn cancel_animation(
     if let Some(tracked) = st_map(scope, state, ST_ANIM_TRACKED) {
         let _ = tracked.delete(scope, nid);
     }
+    sync_active_css_anim_count(scope, state);
     let Some(el) = prop_obj(scope, entry, "el") else {
         return;
     };
@@ -442,6 +443,7 @@ webidl_cb!(fn cb_anim_end_timer(scope, args) -> Option<()> {
         set_prop(scope, entry, "iterTimer", null_v);
     }
     let _ = tracked.delete(scope, nid);
+    sync_active_css_anim_count(scope, state);
     let name = idx_str_lossy(scope, cfg, 3).unwrap_or_default();
     let start_elapsed = idx_f64(scope, cfg, 4).unwrap_or(0.0);
     let end_elapsed = idx_f64(scope, cfg, 5).unwrap_or(0.0);
@@ -540,6 +542,7 @@ fn start_animation(
         let _ = tracked.set(scope, nid, entry.into());
         first_tracked = tracked.size() <= 1;
     }
+    sync_active_css_anim_count(scope, state);
     if first_tracked || start_elapsed > 0.0 {
         set_live_css_time_and_bump(scope, global, Some(start_elapsed.max(0.0)));
     }
@@ -625,6 +628,7 @@ fn animation_check_one(
             let prev_delay = prop_f64(scope, ex, "delay").unwrap_or(facts.delay);
             if prev_paused != facts.paused {
                 set_prop_bool(scope, ex, "paused", facts.paused);
+                sync_active_css_anim_count(scope, state);
                 let null_v: Local<v8::Value> = v8::null(scope).into();
                 if let Some(et) =
                     get_prop(scope, ex, "endTimer").filter(|v| !v.is_null_or_undefined())
@@ -1146,6 +1150,44 @@ pub(crate) fn set_live_css_time_and_bump(
     }
 }
 
+/// Recompute and publish the O(1) active CSS animation/transition counter on
+/// `WebidlRealmState`, returning `(running_anims, running_transitions)`.
+pub(crate) fn sync_active_css_anim_count(
+    scope: &mut v8::PinScope<'_, '_>,
+    state: Local<'_, v8::Array>,
+) -> (u32, u32) {
+    let mut anim_running = 0u32;
+    if let Some(tracked) = st_map(scope, state, ST_ANIM_TRACKED)
+        && tracked.size() > 0
+    {
+        let flat = tracked.as_array(scope);
+        let pairs = flat.length() / 2;
+        for i in 0..pairs {
+            if let Some(entry) = idx_obj(scope, flat, i * 2 + 1)
+                && !prop_bool(scope, entry, "paused")
+            {
+                anim_running = anim_running.saturating_add(1);
+            }
+        }
+    }
+    let mut trans_running = 0u32;
+    if let Some(ttracked) = st_map(scope, state, ST_TRANS_TRACKED)
+        && ttracked.size() > 0
+    {
+        let flat = ttracked.as_array(scope);
+        let pairs = flat.length() / 2;
+        for i in 0..pairs {
+            if let Some(tr) = idx_obj(scope, flat, i * 2 + 1)
+                && let Some(timers) = prop_map(scope, tr, "timers")
+            {
+                trans_running = trans_running.saturating_add(timers.size() as u32);
+            }
+        }
+    }
+    crate::document::set_active_css_anims(scope, anim_running.saturating_add(trans_running));
+    (anim_running, trans_running)
+}
+
 /// Advance the live CSS `@keyframes` clock on each rendering frame while any
 /// tracked CSS animation is running, returning `true` if another animation
 /// frame should be scheduled.
@@ -1156,6 +1198,10 @@ pub(crate) fn sync_live_css_animations_on_frame(
     let Some(state) = priv_get_arr(scope, global, b"diting#g:anim_state") else {
         return false;
     };
+    let (_, trans_running) = sync_active_css_anim_count(scope, state);
+    if trans_running == 0 {
+        crate::document::set_has_css_transitions(scope, false);
+    }
     let tracked = st_map(scope, state, ST_ANIM_TRACKED);
     let trans_tracked = st_map(scope, state, ST_TRANS_TRACKED);
     let anim_n = tracked.as_ref().map_or(0, |m| m.size());

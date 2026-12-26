@@ -440,10 +440,19 @@ pub fn max_stateless_pages() -> usize {
         })
 }
 
-/// Explicit per-instance data directory override from `DITING_STORAGE_DIR` or
-/// `DITING_COOKIE_STORE_DIR` (non-empty). Shared across the route table,
-/// localStorage/IDB buckets, SQLite cache, and cookie store so isolated
-/// instances never read or write the shared default directory.
+/// Unified persistent data root from `DITING_DATA_DIR` (trimmed, non-empty).
+pub fn diting_data_dir_env() -> Option<std::path::PathBuf> {
+    std::env::var("DITING_DATA_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+/// Explicit per-instance data directory override from `DITING_STORAGE_DIR`,
+/// `DITING_COOKIE_STORE_DIR`, or `DITING_DATA_DIR` (non-empty). Shared across
+/// the route table, localStorage/IDB buckets, SQLite cache, and cookie store
+/// so isolated instances never read or write the shared default directory.
 pub fn data_dir_override() -> Option<std::path::PathBuf> {
     std::env::var("DITING_STORAGE_DIR")
         .ok()
@@ -454,6 +463,7 @@ pub fn data_dir_override() -> Option<std::path::PathBuf> {
                 .filter(|d| !d.is_empty())
         })
         .map(std::path::PathBuf::from)
+        .or_else(diting_data_dir_env)
 }
 
 /// Resolved persistent data directory: [`data_dir_override`] when set,
@@ -542,9 +552,13 @@ pub fn network_body_total_byte_limit() -> usize {
 /// application-data location instead. `DITING_COOKIE_STORE_DIR` /
 /// `DITING_STORAGE_DIR` still override, and files are written 0600.
 pub fn app_data_dir() -> Option<std::path::PathBuf> {
+    if let Some(dir) = diting_data_dir_env() {
+        return Some(dir);
+    }
     #[cfg(target_os = "macos")]
     {
         std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
             .map(|h| std::path::PathBuf::from(h).join("Library/Application Support/diting"))
     }
     #[cfg(target_os = "windows")]
@@ -553,7 +567,9 @@ pub fn app_data_dir() -> Option<std::path::PathBuf> {
         // from PowerShell/cmd (only git-bash sets it), and falling back to
         // the working directory is the exact leak this function exists to
         // prevent.
-        std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("diting"))
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|d| !d.is_empty())
+            .map(|d| std::path::PathBuf::from(d).join("diting"))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -562,7 +578,9 @@ pub fn app_data_dir() -> Option<std::path::PathBuf> {
         {
             return Some(std::path::PathBuf::from(xdg).join("diting"));
         }
-        std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share/diting"))
+        std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(|h| std::path::PathBuf::from(h).join(".local/share/diting"))
     }
 }
 
@@ -737,8 +755,11 @@ mod tests {
         assert!(!ephemeral());
     }
 
+    static DATA_DIR_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn app_data_dir_lands_under_platform_location() {
+        let _guard = DATA_DIR_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if std::env::var_os("HOME").is_none() && std::env::var_os("XDG_DATA_HOME").is_none() {
             return; // no platform anchor; callers fall back to "."
         }
@@ -748,6 +769,71 @@ mod tests {
             dir.components().any(|c| c.as_os_str() == "diting"),
             "path: {}",
             dir.display()
+        );
+    }
+
+    #[test]
+    fn diting_data_dir_override_and_empty_home_guard() {
+        struct EnvRestore(&'static str, Option<std::ffi::OsString>);
+        impl EnvRestore {
+            fn take(name: &'static str) -> Self {
+                let prev = std::env::var_os(name);
+                remove_env(name);
+                Self(name, prev)
+            }
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match &self.1 {
+                    Some(v) => set_env(self.0, v),
+                    None => remove_env(self.0),
+                }
+            }
+        }
+
+        let _guard = DATA_DIR_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _r_data = EnvRestore::take("DITING_DATA_DIR");
+        let _r_storage = EnvRestore::take("DITING_STORAGE_DIR");
+        let _r_cookie = EnvRestore::take("DITING_COOKIE_STORE_DIR");
+        let _r_home = EnvRestore::take("HOME");
+        let _r_xdg = EnvRestore::take("XDG_DATA_HOME");
+        let _r_local = EnvRestore::take("LOCALAPPDATA");
+
+        // Empty or unset HOME/LOCALAPPDATA yields None instead of a relative path.
+        assert_eq!(app_data_dir(), None);
+        set_env("HOME", "");
+        set_env("LOCALAPPDATA", "");
+        assert_eq!(app_data_dir(), None);
+
+        // Whitespace-only DITING_DATA_DIR is ignored.
+        set_env("DITING_DATA_DIR", "   ");
+        assert_eq!(super::diting_data_dir_env(), None);
+        assert_eq!(app_data_dir(), None);
+
+        // Valid DITING_DATA_DIR takes effect even with empty/unset HOME.
+        set_env("DITING_DATA_DIR", " /var/lib/diting-root ");
+        let root = std::path::PathBuf::from("/var/lib/diting-root");
+        assert_eq!(super::diting_data_dir_env(), Some(root.clone()));
+        assert_eq!(app_data_dir(), Some(root.clone()));
+        assert_eq!(super::data_dir_override(), Some(root.clone()));
+        assert_eq!(super::storage_data_dir(), Some(root.clone()));
+
+        // DITING_COOKIE_STORE_DIR wins over DITING_DATA_DIR in data_dir_override.
+        set_env("DITING_COOKIE_STORE_DIR", "/tmp/diting-cookies");
+        assert_eq!(
+            super::data_dir_override(),
+            Some(std::path::PathBuf::from("/tmp/diting-cookies"))
+        );
+
+        // DITING_STORAGE_DIR wins over both DITING_COOKIE_STORE_DIR and DITING_DATA_DIR.
+        set_env("DITING_STORAGE_DIR", "/tmp/diting-storage");
+        assert_eq!(
+            super::data_dir_override(),
+            Some(std::path::PathBuf::from("/tmp/diting-storage"))
+        );
+        assert_eq!(
+            super::storage_data_dir(),
+            Some(std::path::PathBuf::from("/tmp/diting-storage"))
         );
     }
 

@@ -387,6 +387,10 @@ webidl_cb!(fn cb_trans_end_timer(scope, args) -> Option<()> {
     if timers.size() == 0 {
         let _ = tracked.delete(scope, nid);
     }
+    let (_, trans_n) = super::anim_lifecycle::sync_active_css_anim_count(scope, state);
+    if trans_n == 0 {
+        crate::document::set_has_css_transitions(scope, false);
+    }
     if let Some(ao) = get_prop(scope, t, "animObj").and_then(as_obj) {
         super::anim_trans_flush::remove_native_css_transition(scope, ao);
         let nv: Local<v8::Value> = v8::null(scope).into();
@@ -445,6 +449,7 @@ fn arm_transition_events(
         set_prop(scope, t, "animObj", ao.into());
     }
     let _ = timers.set(scope, pk.into(), t.into());
+    let _ = super::anim_lifecycle::sync_active_css_anim_count(scope, state);
     dispatch_transition_event(scope, global, el, "transitionrun", prop, 0.0);
     if delay > 0.0 {
         let cfg = v8::Array::new(scope, 6);
@@ -698,6 +703,10 @@ pub(crate) fn cancel_transitions_in_subtree(
             }
         }
         let _ = tracked.delete(scope, nid);
+    }
+    let (_, trans_n) = super::anim_lifecycle::sync_active_css_anim_count(scope, state);
+    if trans_n == 0 {
+        crate::document::set_has_css_transitions(scope, false);
     }
 }
 

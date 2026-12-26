@@ -393,11 +393,21 @@ pub(crate) async fn op_sse_open_body(
         Ok(u) => u,
         Err(_) => return sse_err_json(&format!("invalid URL '{url}'"), true),
     };
-    let allow_private_init = gs_cell
-        .borrow()
-        .http_client
-        .as_ref()
-        .is_some_and(|hc| hc.allow_private_network);
+    let (allow_private_init, offline_hc) =
+        gs_cell
+            .borrow()
+            .http_client
+            .as_ref()
+            .map_or((false, None), |hc| {
+                (
+                    hc.allow_private_network,
+                    hc.is_offline().then(|| hc.clone()),
+                )
+            });
+    if let Some(hc) = offline_hc {
+        hc.record_sandbox_violation(format!("sandbox: blocked offline EventSource to {parsed}"));
+        return sse_err_json("net::ERR_INTERNET_DISCONNECTED", true);
+    }
     if let Err(e) = super::ops::validate_fetch_url_with_private(&parsed, allow_private_init) {
         return sse_err_json(&e, true);
     }

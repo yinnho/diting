@@ -108,7 +108,7 @@ pub(super) fn gather_fetch_parts(
         .header_ci("__diting_resource_type")
         .and_then(super::fetch_stream::resource_type_sec_fetch_dest);
     let req_wid = headers.header_ci("__diting_worker_wid").map(str::to_string);
-    let (intercept_active, allow_private_network) = {
+    let (intercept_active, allow_private_network, allow_jailed_file) = {
         let gs = state.borrow::<SharedState>().clone();
         let gs = gs.borrow();
         (
@@ -116,9 +116,14 @@ pub(super) fn gather_fetch_parts(
             gs.http_client
                 .as_ref()
                 .is_some_and(|hc| hc.allow_private_network),
+            gs.http_client
+                .as_ref()
+                .is_some_and(|hc| hc.file_jail_root().is_some())
+                && gs.document.url().starts_with("file://"),
         )
     };
     let blocked_err = match url::Url::parse(url) {
+        Ok(parsed_url) if parsed_url.scheme() == "file" && allow_jailed_file => None,
         Ok(parsed_url) => match validate_fetch_url_with_private(&parsed_url, allow_private_network)
         {
             Err(e) if !(intercept_active && is_unsafe_port_only_error(&parsed_url, &e)) => {
@@ -212,11 +217,12 @@ pub(super) fn gather_fetch_parts(
         super::fetch_stream::tag_row_worker_wid(state, &rid, req_wid.as_deref());
         return Err(Box::new(FetchOpResponse::blocked(url, None)));
     }
-    if init.http_client.as_ref().is_some_and(|c| c.is_offline())
+    if let Some(c) = init.http_client.as_ref().filter(|c| c.is_offline())
         && !url.starts_with("data:")
         && !url.starts_with("blob:")
         && !url.starts_with("file:")
     {
+        c.record_sandbox_violation(format!("sandbox: blocked offline network request to {url}"));
         let rid = record_failed_fetch(
             state,
             &FetchFailure {

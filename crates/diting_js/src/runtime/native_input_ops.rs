@@ -10,8 +10,11 @@ use super::JsRuntime;
 use super::native_drag::NativeDragKind;
 use super::native_interact::{dispatch_native_event, mark_trusted, set_field_value};
 use super::native_keyboard::{NativeKeyEvent, set_control_val_native};
-use super::native_mouse::{NativeMouseEvent, get_native_ctor};
-use super::native_touch_wheel::{NativeTouchKind, NativeTouchPoint};
+use super::native_mouse::{NativeMouseEvent, get_native_ctor, hit_target};
+use super::native_touch_wheel::{
+    NativeTouchKind, NativeTouchPoint, apply_scroll_chain, num_prop, remaining_room,
+    user_wheel_allows_axis, wheel_computed_style_props,
+};
 use super::subresource_boot::{
     call_method, el_get_attr, get_bool, get_fn, get_obj, get_prop, get_str_opt, s_val, set_prop,
 };
@@ -70,6 +73,17 @@ pub enum NativeInputOp {
         code: String,
         key_code: u32,
         submit_get_form: bool,
+    },
+    Scroll {
+        dx: f64,
+        dy: f64,
+        x: Option<f64>,
+        y: Option<f64>,
+        selector: Option<String>,
+    },
+    HitTestSelector {
+        x: f64,
+        y: f64,
     },
 }
 
@@ -282,11 +296,11 @@ impl JsRuntime {
                 Ok(Value::Null)
             }
             NativeInputOp::SynthesizeScrollGesture { scroll_x, scroll_y } => {
-                self.synthesize_scroll_gesture_native(*scroll_x, *scroll_y, timeout);
+                self.synthesize_scroll_gesture_native(*scroll_x, *scroll_y, timeout)?;
                 Ok(Value::Null)
             }
             NativeInputOp::SynthesizeTapGesture { x, y } => {
-                self.synthesize_tap_gesture_native(*x, *y, timeout);
+                self.synthesize_tap_gesture_native(*x, *y, timeout)?;
                 Ok(Value::Null)
             }
             NativeInputOp::WdClick { eid } => self.wd_click_native(eid, timeout),
@@ -304,6 +318,19 @@ impl JsRuntime {
                 key_code,
                 submit_get_form,
             } => self.press_key_nav_native(key, code, *key_code, *submit_get_form, timeout),
+            NativeInputOp::Scroll {
+                dx,
+                dy,
+                x,
+                y,
+                selector,
+            } => self.scroll_container_native(*dx, *dy, *x, *y, selector.as_deref(), timeout),
+            NativeInputOp::HitTestSelector { x, y } => {
+                Ok(match self.hit_test_selector_native(*x, *y, timeout)? {
+                    Some(sel) => Value::String(sel),
+                    None => Value::Null,
+                })
+            }
         }
     }
 
@@ -828,5 +855,207 @@ impl JsRuntime {
             return Err("press key timed out".to_string());
         }
         Ok(Value::String(nav_url))
+    }
+
+    /// Scroll a targeted selector, hit-tested `(x, y)` container, viewport
+    /// center, or first visible scrollable overflow container and return
+    /// truthful `{"scrolled", "scroll_left", "scroll_top"}` JSON.
+    pub fn scroll_container_native(
+        &mut self,
+        dx: f64,
+        dy: f64,
+        x: Option<f64>,
+        y: Option<f64>,
+        selector: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        self.heal_before_entry();
+        let token = self.arm_watchdog(timeout);
+        let out = self.runtime.with_active_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let global = tc.get_current_context().global(tc);
+            let Some(doc) = get_obj(tc, global, "document") else {
+                return json!({ "scrolled": false, "scroll_left": 0.0, "scroll_top": 0.0 });
+            };
+            let dx = if dx.is_finite() { dx } else { 0.0 };
+            let dy = if dy.is_finite() { dy } else { 0.0 };
+            let mut fallback_pos: Option<(f64, f64)> = None;
+            let applied = if let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty()) {
+                let sv = s_val(tc, sel);
+                let el = call_method(tc, doc, "querySelector", &[sv.into()])
+                    .and_then(|v| Local::<v8::Object>::try_from(v).ok());
+                if tc.has_caught() {
+                    tc.reset();
+                    None
+                } else if let Some(el) = el {
+                    fallback_pos = Some((
+                        num_prop(tc, el, "scrollLeft"),
+                        num_prop(tc, el, "scrollTop"),
+                    ));
+                    apply_scroll_chain(tc, global, doc, el, dx, dy, false)
+                } else {
+                    None
+                }
+            } else if let (Some(px), Some(py)) = (x, y) {
+                let start = hit_target(tc, global, px, py)
+                    .map(|(e, _, _)| e)
+                    .or_else(|| get_obj(tc, doc, "body"))
+                    .or_else(|| get_obj(tc, doc, "documentElement"));
+                start.and_then(|el| apply_scroll_chain(tc, global, doc, el, dx, dy, false))
+            } else {
+                let vw = num_prop(tc, global, "innerWidth");
+                let vh = num_prop(tc, global, "innerHeight");
+                let cx = if vw > 0.0 { vw / 2.0 } else { 640.0 };
+                let cy = if vh > 0.0 { vh / 2.0 } else { 360.0 };
+                let hit = hit_target(tc, global, cx, cy);
+                let mut res = hit
+                    .as_ref()
+                    .and_then(|(el, _, _)| apply_scroll_chain(tc, global, doc, *el, dx, dy, false));
+                if res.is_none() {
+                    let star = s_val(tc, "*");
+                    if let Some(list) = call_method(tc, doc, "querySelectorAll", &[star.into()])
+                        .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                    {
+                        let len = get_prop(tc, list, "length")
+                            .and_then(|v| v.uint32_value(tc))
+                            .unwrap_or(0)
+                            .min(4096);
+                        for i in 0..len {
+                            let Some(el) = list
+                                .get_index(tc, i)
+                                .and_then(|v| Local::<v8::Object>::try_from(v).ok())
+                            else {
+                                continue;
+                            };
+                            let ln = get_str_opt(tc, el, "localName").unwrap_or_default();
+                            if ln == "html" || ln == "body" || !get_bool(tc, el, "isConnected") {
+                                continue;
+                            }
+                            if let Some(vis) = wheel_computed_style_props(
+                                tc,
+                                global,
+                                el,
+                                &["display", "visibility"],
+                            ) && (vis[0] == "none" || vis[1] == "hidden")
+                            {
+                                continue;
+                            }
+                            let allow_x = dx != 0.0 && user_wheel_allows_axis(tc, global, el, true);
+                            let allow_y =
+                                dy != 0.0 && user_wheel_allows_axis(tc, global, el, false);
+                            if !allow_x && !allow_y {
+                                continue;
+                            }
+                            let cur_x = num_prop(tc, el, "scrollLeft");
+                            let cur_y = num_prop(tc, el, "scrollTop");
+                            let max_x = (num_prop(tc, el, "scrollWidth")
+                                - num_prop(tc, el, "clientWidth"))
+                            .max(0.0);
+                            let max_y = (num_prop(tc, el, "scrollHeight")
+                                - num_prop(tc, el, "clientHeight"))
+                            .max(0.0);
+                            if fallback_pos.is_none() && (max_x > 0.5 || max_y > 0.5) {
+                                fallback_pos = Some((cur_x, cur_y));
+                            }
+                            if (allow_x && remaining_room(cur_x, max_x, dx))
+                                || (allow_y && remaining_room(cur_y, max_y, dy))
+                            {
+                                res = apply_scroll_chain(tc, global, doc, el, dx, dy, false);
+                                if res.is_some() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if res.is_none() && hit.is_none() {
+                    res = apply_scroll_chain(tc, global, doc, doc, dx, dy, false);
+                }
+                res
+            };
+            let result = if let Some(a) = applied {
+                json!({
+                    "scrolled": true,
+                    "scroll_left": a.scroll_left,
+                    "scroll_top": a.scroll_top,
+                })
+            } else {
+                let (sl, st) = fallback_pos.unwrap_or_else(|| {
+                    get_obj(tc, doc, "scrollingElement")
+                        .or_else(|| get_obj(tc, doc, "documentElement"))
+                        .map(|r| (num_prop(tc, r, "scrollLeft"), num_prop(tc, r, "scrollTop")))
+                        .unwrap_or((0.0, 0.0))
+                });
+                json!({
+                    "scrolled": false,
+                    "scroll_left": sl,
+                    "scroll_top": st,
+                })
+            };
+            if tc.has_caught() {
+                tc.reset();
+            }
+            result
+        });
+        if self.disarm_watchdog(token) {
+            return Err("scroll container timed out".to_string());
+        }
+        Ok(out)
+    }
+
+    /// Hit-test `(x, y)` and return a concise CSS selector (`#<id>`, or
+    /// `.<first_class>` / `<tag>` + first `data-*` attribute).
+    pub fn hit_test_selector_native(
+        &mut self,
+        x: f64,
+        y: f64,
+        timeout: Duration,
+    ) -> Result<Option<String>, String> {
+        self.heal_before_entry();
+        let token = self.arm_watchdog(timeout);
+        let out = self.runtime.with_active_scope(|scope| {
+            v8::tc_scope!(let tc, scope);
+            let global = tc.get_current_context().global(tc);
+            let (el, _, _) = hit_target(tc, global, x, y)?;
+            if let Some(id) = el_get_attr(tc, el, "id")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                return Some(format!("#{id}"));
+            }
+            let first_class = el_get_attr(tc, el, "class")
+                .and_then(|cls| cls.split_whitespace().next().map(str::to_string));
+            let mut sel = if let Some(cls) = first_class {
+                format!(".{cls}")
+            } else {
+                get_str_opt(tc, el, "localName")
+                    .or_else(|| get_str_opt(tc, el, "tagName").map(|t| t.to_ascii_lowercase()))
+                    .filter(|s| !s.is_empty())?
+            };
+            if let Some(names) = call_method(tc, el, "getAttributeNames", &[])
+                .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+            {
+                for i in 0..names.length() {
+                    let Some(nv) = names.get_index(tc, i) else {
+                        continue;
+                    };
+                    let name = nv.to_rust_string_lossy(tc);
+                    if name.starts_with("data-") {
+                        let raw_val = el_get_attr(tc, el, &name).unwrap_or_default();
+                        let esc = raw_val.replace('\\', "\\\\").replace('\'', "\\'");
+                        sel.push_str(&format!("[{name}='{esc}']"));
+                        break;
+                    }
+                }
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+            Some(sel)
+        });
+        if self.disarm_watchdog(token) {
+            return Err("hit test timed out".to_string());
+        }
+        Ok(out)
     }
 }

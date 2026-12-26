@@ -579,6 +579,12 @@ pub(super) fn is_svg_descendant(dom: &DomTree, nid: NodeId) -> bool {
 }
 
 #[cfg(feature = "screenshot")]
+pub fn node_layout_rect(gs: &JsState, nid: NodeId) -> Option<[f32; 4]> {
+    let dom = gs.dom.as_ref()?;
+    layout_rect_vals(gs, dom, nid)
+}
+
+#[cfg(feature = "screenshot")]
 pub(super) fn layout_rect_vals(gs: &JsState, dom: &DomTree, nid: NodeId) -> Option<[f32; 4]> {
     if !gs.layout_policy.uses_real_layout() {
         return None;

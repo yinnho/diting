@@ -8193,3 +8193,63 @@ async fn delayed_http_iframe_stamps_measured_timing() {
 
     assert!(mgr.close_and_wait(&sid).await);
 }
+
+#[tokio::test]
+async fn session_eval_honors_explicit_subsecond_timeout_on_sync_infinite_loop() {
+    let mut mgr = SessionManager::new();
+    let sid = mgr.create(
+        Some("about:blank"),
+        false,
+        vec![],
+        None,
+        None,
+        None,
+        false,
+        false,
+        None,
+    );
+
+    let t0 = Instant::now();
+    let err = mgr
+        .send(&sid, |reply| SessionCommand::Eval {
+            script: "while (true) {}".to_string(),
+            timeout_ms: Some(200),
+            reply,
+        })
+        .await
+        .expect_err("sync infinite loop must time out under explicit timeout_ms: 200");
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "explicit 200ms eval must terminate in < 1500ms (not 10s), took {elapsed:?}"
+    );
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("200ms") && err_msg.contains("timed out"),
+        "expected sub-second timeout error mentioning 200ms, got: {err_msg}"
+    );
+    assert!(mgr.close_and_wait(&sid).await);
+
+    // Subsequent eval on a fresh session must still work cleanly.
+    let sid2 = mgr.create(
+        Some("about:blank"),
+        false,
+        vec![],
+        None,
+        None,
+        None,
+        false,
+        false,
+        None,
+    );
+    let ok = mgr
+        .send(&sid2, |reply| SessionCommand::Eval {
+            script: "21 * 2".to_string(),
+            timeout_ms: Some(200),
+            reply,
+        })
+        .await
+        .expect("fresh session eval must succeed after prior session timed out");
+    assert_eq!(ok, Value::from(42));
+    assert!(mgr.close_and_wait(&sid2).await);
+}

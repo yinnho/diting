@@ -622,6 +622,9 @@ pub fn default_plugins_dir() -> PathBuf {
 }
 
 pub fn default_plugin_data_root() -> PathBuf {
+    if let Some(dir) = diting::env_knobs::diting_data_dir_env() {
+        return dir.join("plugin-data");
+    }
     crate::config::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join(".diting")

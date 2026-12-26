@@ -146,6 +146,7 @@ impl FontBook {
             text,
             font_size,
             bold,
+            color,
             mono,
             han,
             0.0,
@@ -390,6 +391,7 @@ impl FontBook {
                     &s,
                     font_size,
                     bold,
+                    color,
                     mono,
                     han,
                     off,
@@ -412,6 +414,7 @@ impl FontBook {
                                 "-",
                                 font_size * t.scale,
                                 bold,
+                                color,
                                 mono,
                                 han,
                                 pen,
@@ -430,6 +433,7 @@ impl FontBook {
                             &t.text,
                             font_size * t.scale,
                             bold,
+                            color,
                             mono,
                             han,
                             pen,
@@ -460,6 +464,7 @@ impl FontBook {
         text: &str,
         font_size: f32,
         bold: bool,
+        color: [u8; 4],
         mono: bool,
         han: Option<han::HanSlot>,
         x0: f32,
@@ -470,6 +475,7 @@ impl FontBook {
         }
         let mono_sources = [Source::Outline];
         let fallback_sources = [
+            Source::ColorOutline(0),
             Source::ColorBitmap(StrikeWith::BestFit),
             Source::Bitmap(StrikeWith::BestFit),
             Source::Outline,
@@ -499,7 +505,8 @@ impl FontBook {
                     FaceSel::Primary | FaceSel::Mono => &mono_sources[..],
                     FaceSel::Fallback(_) => &fallback_sources[..],
                 };
-                let render = Render::new(sources);
+                let mut render = Render::new(sources);
+                render.default_color([color[0], color[1], color[2], 255]);
                 let outline_render = Render::new(&mono_sources[..]);
                 for (pen_x, dy, gid) in glyphs {
                     let Some(img) = render_guarded(&render, &mut scaler, gid)

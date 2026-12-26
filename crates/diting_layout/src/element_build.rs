@@ -8,8 +8,8 @@
 use std::collections::HashMap;
 
 use diting_css::{
-    ComputedStyle, Display as CssDisplay, PositionMode, TextAlign, TextDecorations, TextOverflow,
-    TextTransform, WhiteSpace,
+    AlignContentMode, ComputedStyle, Display as CssDisplay, PositionMode, TextAlign,
+    TextDecorations, TextOverflow, TextTransform, WhiteSpace,
 };
 use diting_dom::tree::{DomTree, NodeId};
 use diting_taffy::prelude::{AlignItems, Display, FlexDirection, JustifyContent};
@@ -1037,12 +1037,13 @@ fn build_element_inner(
     } else {
         std::borrow::Cow::Borrowed(raw_style)
     };
-    let is_replaced = tree
-        .with_node(id, |n| {
-            n.as_element()
-                .is_some_and(|e| is_replaced_tag(e.local.as_str()))
+    let elem_kind = tree.with_node(id, |n| {
+        n.as_element().map(|e| {
+            let t = e.local.as_str();
+            (is_replaced_tag(t), t == "button")
         })
-        .unwrap_or(false);
+    });
+    let (is_replaced, is_button) = elem_kind.flatten().unwrap_or((false, false));
     // Reached directly (root, or a replaced element someone recursed into):
     // replaced boxes own no layout children.
     if is_replaced {
@@ -1211,6 +1212,22 @@ fn build_element_inner(
     ) && pct_height_resolves(tree, styles, id);
     let mut taffy_style = to_taffy_style(&style, pct_h);
     crate::scrollbars::apply(tree, styles, id, raw_style, &mut taffy_style);
+    let btn_box = matches!(
+        style.display,
+        Some(CssDisplay::Block | CssDisplay::InlineBlock)
+    );
+    if is_button && btn_box && !(wrap_v2 || in_float_env) {
+        if taffy_style.display != Display::Flex {
+            taffy_style.display = Display::Flex;
+            taffy_style.flex_direction = FlexDirection::Column;
+        }
+        use AlignContentMode as AC;
+        taffy_style.justify_content = match style.align_content {
+            Some(AC::FlexStart | AC::Start) => JustifyContent::FLEX_START,
+            Some(AC::FlexEnd | AC::End) => JustifyContent::FLEX_END,
+            _ => JustifyContent::CENTER,
+        };
+    }
     // #313: the wrap path keeps the host a plain block container — taffy
     // floats only exist in its block algorithm, and the flex-column promote
     // would demote them to misaligned flex items. Line alignment moves into
@@ -1475,5 +1492,86 @@ pub(crate) fn build_normal_sibling(
         meta,
     ) {
         direct.push(node);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use diting_css::{CssMediaType, parse_stylesheet_for};
+    use diting_dom::tree_sink::parse_html;
+
+    use crate::{PaintItem, compute_styles, layout_dom_with_paint_order_and_images};
+
+    #[test]
+    fn button_default_centers_horizontally_and_vertically_and_respects_overrides() {
+        let html = r#"<html><head><style>body { margin: 0; }</style></head><body>
+            <button id="c" style="width:200px;height:92px;padding:0;border:0">擦除</button>
+            <button id="cb" style="display:block;width:200px;height:92px;padding:0;border:0">块钮</button>
+            <button id="l" style="width:200px;height:92px;padding:0;border:0;text-align:left;align-content:flex-start">L</button>
+            <button id="e" style="width:200px;height:92px;padding:0;border:0;align-content:flex-end">B</button>
+        </body></html>"#;
+        let tree = parse_html(html);
+        let rules =
+            parse_stylesheet_for("body { margin: 0; }", (800.0, 400.0), CssMediaType::Screen);
+        let styles = compute_styles(&tree, &rules, (800.0, 400.0));
+        let (rects, items, _, _, _, _) = layout_dom_with_paint_order_and_images(
+            &tree,
+            &styles,
+            &crate::diting_fonts::font_book(),
+            800.0,
+            400.0,
+            None,
+            None,
+        );
+
+        let rect_of = |sel: &str| {
+            let id = tree.query_selector_all(sel).unwrap()[0];
+            *rects.get(&id).unwrap()
+        };
+        let text_xy = |needle: &str| {
+            items
+                .iter()
+                .find_map(|it| match it {
+                    PaintItem::Text { text, x, y, .. } if text.trim() == needle => Some((*x, *y)),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing text {needle:?}"))
+        };
+
+        for (sel, label) in [("#c", "擦除"), ("#cb", "块钮")] {
+            let r = rect_of(sel);
+            let (tx, ty) = text_xy(label);
+            let rel_x = tx - r.x;
+            let rel_y = ty - r.y;
+            assert!(
+                rel_x > 60.0 && rel_x < 120.0,
+                "{sel} button text horizontally centered in 200px box, got rel_x={rel_x}"
+            );
+            assert!(
+                (30.0..=60.0).contains(&rel_y),
+                "{sel} button text vertically centered in 92px box, got rel_y={rel_y}"
+            );
+        }
+
+        let rl = rect_of("#l");
+        let (lx, ly) = text_xy("L");
+        let rel_lx = lx - rl.x;
+        let rel_ly = ly - rl.y;
+        assert!(
+            rel_lx <= 2.0,
+            "text-align:left override aligns left, got rel_x={rel_lx}"
+        );
+        assert!(
+            rel_ly <= 2.0,
+            "align-content:flex-start override aligns top, got rel_y={rel_ly}"
+        );
+
+        let re = rect_of("#e");
+        let (_, ey) = text_xy("B");
+        let rel_ey = ey - re.y;
+        assert!(
+            rel_ey >= 65.0,
+            "align-content:flex-end override aligns bottom, got rel_y={rel_ey}"
+        );
     }
 }

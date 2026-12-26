@@ -22,7 +22,7 @@ use super::pool::{
 };
 use super::ssrf;
 use super::{
-    HttpClient, InFlightDecrement, NetError, Response, derive_client_hints, fetch_file_url,
+    HttpClient, InFlightDecrement, NetError, Response, derive_client_hints,
     fire_response_callbacks, insert_header_map_overrides, record_redirect_hop_request,
     validate_url,
 };
@@ -683,7 +683,7 @@ impl HttpClient {
         validate_url(spec.url, allow_priv)?;
 
         if spec.url.scheme() == "file" {
-            let r = fetch_file_url(spec.url).await?;
+            let r = self.fetch_file_url_checked(spec.url).await?;
             return Ok((r, WireResponseMeta::default(), false));
         }
 

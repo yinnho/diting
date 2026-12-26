@@ -4645,14 +4645,37 @@ fn backdrop_filter_blur_only_v1() {
 
 #[test]
 fn backdrop_filter_rejections_and_reset() {
-    assert!(backdrop("brightness(0.5)").is_none(), "v1 is blur-only");
+    assert!(backdrop("brightness(0.5)").is_none(), "no blur() in list");
     assert!(
-        backdrop("blur(4px) blur(4px)").is_none(),
-        "no filter lists in v1"
+        backdrop("blur(4px) blur(4px)").is_some_and(|v| (v - (32.0f32).sqrt()).abs() < 1e-4),
+        "compound blur() calls combine via Gaussian convolution sqrt(sum(r^2))"
+    );
+    assert_eq!(
+        backdrop("blur(3px) blur(4px)"),
+        Some(5.0),
+        "3-4-5 Gaussian convolution"
+    );
+    assert_eq!(
+        backdrop("blur( 18px ) saturate(180%) brightness(1.05)"),
+        Some(18.0),
+        "compound filter list extracts blur radius and trims inner whitespace"
+    );
+    assert!(
+        backdrop("blur(18px) bogus(1)").is_none(),
+        "unknown filter function invalidates list"
     );
     assert!(backdrop("blur(-3px)").is_none(), "negative blur invalid");
     assert!(backdrop("blur(50%)").is_none(), "% needs the receiver box");
     assert!(backdrop("blur").is_none(), "missing arguments");
+    // `-webkit-backdrop-filter` aliases `backdrop-filter`.
+    let mut ws = ComputedStyle::default();
+    apply_declarations(
+        &mut ws,
+        "-webkit-backdrop-filter: blur(18px) saturate(180%)",
+    );
+    assert_eq!(ws.backdrop_blur, Some(18.0));
+    apply_declarations(&mut ws, "-webkit-backdrop-filter: none");
+    assert_eq!(ws.backdrop_blur, None);
     // `none` clears a prior value; an invalid re-declaration must not.
     let mut s = ComputedStyle::default();
     apply_declarations(&mut s, "backdrop-filter: blur(8px); backdrop-filter: none");
@@ -4666,6 +4689,41 @@ fn backdrop_filter_rejections_and_reset() {
         Some(8.0),
         "invalid re-declaration keeps the prior value"
     );
+}
+
+#[test]
+fn ua_button_text_align_centers_and_author_overrides() {
+    let tree = diting_dom::tree_sink::parse_html(
+        r#"<div style="text-align: right"><button id="a">OK</button><button id="b" style="text-align: left">L</button></div>"#,
+    );
+    let a = tree.query_selector("#a").unwrap().unwrap();
+    let b = tree.query_selector("#b").unwrap().unwrap();
+    let parent = ComputedStyle {
+        text_align: Some(TextAlign::Right),
+        ..Default::default()
+    };
+    let sa = cascade_element(
+        "button",
+        &tree,
+        a,
+        &[],
+        Some(&parent),
+        None,
+        DEFAULT_ROOT_FONT_SIZE,
+        (1280.0, 720.0),
+    );
+    assert_eq!(sa.text_align, Some(TextAlign::Center));
+    let sb = cascade_element(
+        "button",
+        &tree,
+        b,
+        &[],
+        Some(&parent),
+        Some("text-align: left"),
+        DEFAULT_ROOT_FONT_SIZE,
+        (1280.0, 720.0),
+    );
+    assert_eq!(sb.text_align, Some(TextAlign::Left));
 }
 
 #[test]

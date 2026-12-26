@@ -3,6 +3,8 @@
 //! fetch_ops/storage/nav/timers/svg 或既有子 mod），hub 只挂
 //! 声明、桩和注册行——别再往这文件里写函数体（god-file 棘轮已退役 #75）。
 pub(crate) use cors::{combined_cors_header_value, cors_response_allows};
+#[cfg(feature = "screenshot")]
+pub use dom_style::node_layout_rect;
 pub(crate) use fetch_ops::{
     FETCH_REDIRECT_LIMIT, FetchCredentials, FetchSettlements,
     IDLE_NON_CDP_JS_BODY_TOTAL_BYTE_LIMIT, NON_CDP_JS_BODY_ENTRY_LIMIT, effective_js_body_limits,
