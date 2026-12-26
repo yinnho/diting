@@ -716,6 +716,7 @@ webidl_cb!(fn cb_ctx_reset(scope, args) -> Option<()> {
     let undef = v8::undefined(scope);
     priv_set(scope, this, PRIV_C2D_FONT, undef.into());
     if let Some(c2d_st) = super::canvas2d_raster::c2d_state(scope, global, this) {
+        super::canvas2d_gpu::reset_gpu_canvas(scope, c2d_st);
         if let Some(ab) = crate::webidl::fetch::blob_form::get_prop(scope, c2d_st, "ab")
             .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
         {

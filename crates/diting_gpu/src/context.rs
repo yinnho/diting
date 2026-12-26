@@ -1,12 +1,16 @@
 //! Lazy `wgpu` device/queue/pipeline initialization, `DITING_GPU` runtime knob
 //! parsing, and dynamic GPU buffer management.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, Once, OnceLock};
 
-use crate::shaders::{BLUR_WGSL, QUAD_WGSL, TEXTURED_WGSL};
+use crate::canvas2d::GpuCanvasPool;
+use crate::shaders::{BLUR_WGSL, DOWNSAMPLE_WGSL, QUAD_WGSL, TEXTURED_WGSL};
+use crate::surface::GpuSurfacePool;
 use crate::target::{RenderTargetPool, TARGET_FORMAT};
 use crate::tex_cache::GpuTextureCache;
-use crate::types::{BlurUniform, GpuGradientStop, QuadInstance, TexturedUniform, ViewportUniform};
+use crate::types::{
+    BlurUniform, DownsampleUniform, GpuGradientStop, QuadInstance, TexturedUniform, ViewportUniform,
+};
 
 /// Minimum dynamic uniform buffer offset alignment guaranteed by WebGPU / GLES 3.1.
 pub(crate) const UNIFORM_ALIGN: usize = 256;
@@ -88,6 +92,7 @@ pub(crate) struct GpuRenderer {
     pub info: GpuInfo,
 
     pub quad_pipeline: wgpu::RenderPipeline,
+    pub quad_replace_pipeline: wgpu::RenderPipeline,
     pub quad_bgl: wgpu::BindGroupLayout,
     pub textured_pipeline: wgpu::RenderPipeline,
     pub tex_u_bgl: wgpu::BindGroupLayout,
@@ -95,6 +100,8 @@ pub(crate) struct GpuRenderer {
     pub blur_h_pipeline: wgpu::RenderPipeline,
     pub blur_v_pipeline: wgpu::RenderPipeline,
     pub blur_u_bgl: wgpu::BindGroupLayout,
+    pub downsample_pipeline: wgpu::RenderPipeline,
+    pub downsample_u_bgl: wgpu::BindGroupLayout,
 
     pub nearest_sampler: wgpu::Sampler,
     pub linear_sampler: wgpu::Sampler,
@@ -114,7 +121,13 @@ pub(crate) struct GpuRenderer {
     pub blur_u_cap: usize,
     pub blur_u_bg: wgpu::BindGroup,
 
+    pub downsample_u_buf: wgpu::Buffer,
+    pub downsample_u_cap: usize,
+    pub downsample_u_bg: wgpu::BindGroup,
+
     pub targets: RenderTargetPool,
+    pub surfaces: GpuSurfacePool,
+    pub canvases: GpuCanvasPool,
     pub tex_cache: GpuTextureCache,
     pub scratch_u8: Vec<u8>,
 }
@@ -188,6 +201,8 @@ impl GpuRenderer {
         let quad_shader = compile_wgsl(&device, "diting_gpu.quad_wgsl", QUAD_WGSL)?;
         let tex_shader = compile_wgsl(&device, "diting_gpu.textured_wgsl", TEXTURED_WGSL)?;
         let blur_shader = compile_wgsl(&device, "diting_gpu.blur_wgsl", BLUR_WGSL)?;
+        let downsample_shader =
+            compile_wgsl(&device, "diting_gpu.downsample_wgsl", DOWNSAMPLE_WGSL)?;
 
         let quad_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("diting_gpu.quad_bgl"),
@@ -253,6 +268,20 @@ impl GpuRenderer {
             }],
         });
 
+        let downsample_u_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("diting_gpu.downsample_u_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(size_of::<DownsampleUniform>() as u64),
+                },
+                count: None,
+            }],
+        });
+
         let tex_sample_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("diting_gpu.tex_sample_bgl"),
             entries: &[
@@ -290,6 +319,13 @@ impl GpuRenderer {
             &quad_shader,
             alpha_blend,
         );
+        let quad_replace_pipeline = create_pipeline(
+            &device,
+            "diting_gpu.quad_replace_pipe",
+            &quad_pl,
+            &quad_shader,
+            replace_blend,
+        );
 
         let tex_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("diting_gpu.tex_pl"),
@@ -321,6 +357,19 @@ impl GpuRenderer {
             "diting_gpu.blur_v_pipe",
             &blur_pl,
             &blur_shader,
+            replace_blend,
+        );
+
+        let downsample_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("diting_gpu.downsample_pl"),
+            bind_group_layouts: &[Some(&downsample_u_bgl), Some(&tex_sample_bgl)],
+            immediate_size: 0,
+        });
+        let downsample_pipeline = create_pipeline(
+            &device,
+            "diting_gpu.downsample_pipe",
+            &downsample_pl,
+            &downsample_shader,
             replace_blend,
         );
 
@@ -386,11 +435,25 @@ impl GpuRenderer {
             size_of::<BlurUniform>() as u64,
         );
 
+        let downsample_u_cap = 16usize;
+        let downsample_u_buf = create_dyn_uniform_buf(
+            &device,
+            "diting_gpu.downsample_u",
+            downsample_u_cap * UNIFORM_ALIGN,
+        );
+        let downsample_u_bg = create_dyn_uniform_bg(
+            &device,
+            &downsample_u_bgl,
+            &downsample_u_buf,
+            size_of::<DownsampleUniform>() as u64,
+        );
+
         Ok(Self {
             device,
             queue,
             info,
             quad_pipeline,
+            quad_replace_pipeline,
             quad_bgl,
             textured_pipeline,
             tex_u_bgl,
@@ -398,6 +461,8 @@ impl GpuRenderer {
             blur_h_pipeline,
             blur_v_pipeline,
             blur_u_bgl,
+            downsample_pipeline,
+            downsample_u_bgl,
             nearest_sampler,
             linear_sampler,
             vp_buf,
@@ -412,7 +477,12 @@ impl GpuRenderer {
             blur_u_buf,
             blur_u_cap,
             blur_u_bg,
+            downsample_u_buf,
+            downsample_u_cap,
+            downsample_u_bg,
             targets: RenderTargetPool::new(),
+            surfaces: GpuSurfacePool::new(),
+            canvases: GpuCanvasPool::new(),
             tex_cache: GpuTextureCache::new(),
             scratch_u8: Vec::new(),
         })
@@ -483,6 +553,24 @@ impl GpuRenderer {
                 &self.blur_u_bgl,
                 &self.blur_u_buf,
                 size_of::<BlurUniform>() as u64,
+            );
+        }
+    }
+
+    pub(crate) fn ensure_downsample_u_capacity(&mut self, draws: usize) {
+        let need = draws.max(1);
+        if need > self.downsample_u_cap {
+            self.downsample_u_cap = need.next_power_of_two();
+            self.downsample_u_buf = create_dyn_uniform_buf(
+                &self.device,
+                "diting_gpu.downsample_u",
+                self.downsample_u_cap * UNIFORM_ALIGN,
+            );
+            self.downsample_u_bg = create_dyn_uniform_bg(
+                &self.device,
+                &self.downsample_u_bgl,
+                &self.downsample_u_buf,
+                size_of::<DownsampleUniform>() as u64,
             );
         }
     }
@@ -629,6 +717,39 @@ struct GlobalGpu {
 }
 
 static GLOBAL_GPU: OnceLock<Mutex<GlobalGpu>> = OnceLock::new();
+static WARMUP_ONCE: Once = Once::new();
+
+pub(crate) fn warmup_gpu_async() {
+    if GpuMode::from_env() == GpuMode::Disabled || GLOBAL_GPU.get().is_some() {
+        return;
+    }
+    WARMUP_ONCE.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("diting-gpu-init".to_string())
+            .spawn(|| {
+                let _ = global_slot();
+            });
+    });
+}
+
+pub(crate) fn gpu_is_initialized() -> bool {
+    GLOBAL_GPU.get().is_some()
+}
+
+pub(crate) fn gpu_enabled_nonblocking() -> bool {
+    if GpuMode::from_env() == GpuMode::Disabled {
+        return false;
+    }
+    if let Some(slot) = GLOBAL_GPU.get() {
+        return match slot.try_lock() {
+            Ok(guard) => guard.renderer.is_some(),
+            // Mutex is currently held by active GPU rendering (adapter exists).
+            Err(_) => true,
+        };
+    }
+    warmup_gpu_async();
+    true
+}
 
 fn global_slot() -> &'static Mutex<GlobalGpu> {
     GLOBAL_GPU.get_or_init(|| {
@@ -701,6 +822,9 @@ pub(crate) fn clear_caches() {
         && let Ok(mut guard) = slot.lock()
         && let Some(r) = guard.renderer.as_mut()
     {
+        // Only evict stateless caches (uploaded texture cache & scratch render
+        // targets). Live `surfaces` and `canvases` are session-owned VRAM
+        // backing stores released via `destroy_gpu_surface` / `canvas2d_destroy`.
         r.tex_cache.clear();
         r.targets.clear();
     }

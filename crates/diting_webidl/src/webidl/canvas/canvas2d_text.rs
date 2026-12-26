@@ -562,6 +562,12 @@ fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArgum
                 };
                 let x0 = js_round(left) as i64;
                 let y0 = js_round(top) as i64;
+                if super::canvas2d_gpu::try_gpu_blit_rgba(
+                    scope, this, st, x0, y0, tw, th, g_alpha, td,
+                ) {
+                    return;
+                }
+                super::canvas2d_gpu::ensure_cpu_synced(scope, st);
                 let store = ab.get_backing_store();
                 let cstore = clip_ab.as_ref().map(|c| c.get_backing_store());
                 if c2d_blit_rgba_tile(
@@ -595,6 +601,7 @@ fn fill_text_impl(scope: &mut v8::PinScope<'_, '_>, args: &FunctionCallbackArgum
     }
     let units: Vec<u16> = str_s.encode_utf16().collect();
     let style = BlendStyle::new([r, g, b, a], g_alpha);
+    super::canvas2d_gpu::ensure_cpu_synced(scope, st);
     let store = ab.get_backing_store();
     let cstore = clip_ab.as_ref().map(|c| c.get_backing_store());
     let cm = cstore.as_deref().map(|v| &**v);

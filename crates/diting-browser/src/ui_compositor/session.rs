@@ -74,6 +74,11 @@ pub struct OpenParams {
     pub preload_js: Option<String>,
     #[serde(default)]
     pub double_buffer: bool,
+    /// Opt-in zero-copy Linux DRM PRIME DMA-BUF export (`SCM_RIGHTS` fd pass
+    /// paired with `opened`). Falls back seamlessly to POSIX SHM when the host
+    /// lacks `/dev/dri` or is non-Linux.
+    #[serde(default)]
+    pub dmabuf: bool,
     #[serde(default = "default_load_timeout_ms")]
     pub load_timeout_ms: u64,
     #[serde(default = "default_interact_timeout_ms")]
@@ -231,6 +236,16 @@ pub enum SessionCmd {
     Close,
 }
 
+/// Wire-visible DMA-BUF metadata included in `opened` when zero-copy Linux DRM
+/// PRIME export succeeds (paired with `SCM_RIGHTS` file descriptors on the UDS).
+#[derive(Clone, Debug, Serialize)]
+pub struct DmaBufWireInfo {
+    pub fourcc: &'static str,
+    pub modifier: u64,
+    pub stride: u32,
+    pub slots: u8,
+}
+
 /// Outbound NDJSON event emitted by the UI compositor face to its host client.
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -245,6 +260,11 @@ pub enum CompositorEvent {
         format: &'static str,
         #[serde(skip_serializing_if = "Option::is_none")]
         slots: Option<u8>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dmabuf: Option<DmaBufWireInfo>,
+        #[cfg(unix)]
+        #[serde(skip)]
+        dmabuf_fds: Option<Arc<Vec<std::os::fd::OwnedFd>>>,
     },
     FrameReady {
         session: String,
@@ -1025,6 +1045,9 @@ async fn run_surface_worker(
         heap_cap_bytes,
     };
 
+    #[cfg(feature = "gpu")]
+    diting::diting_gpu::warmup_gpu_async();
+
     let ctx = Arc::new(BrowserContext::with_storage_and_network(
         format!("ui-surface-{}", cfg.session),
         None,
@@ -1126,17 +1149,65 @@ async fn run_surface_worker(
         return;
     }
 
+    #[allow(unused_mut)]
+    let mut dmabuf_wire: Option<DmaBufWireInfo> = None;
+    #[cfg(unix)]
+    #[allow(unused_mut)]
+    let mut dmabuf_fds: Option<Arc<Vec<std::os::fd::OwnedFd>>> = None;
+
     let (sink, format): (Box<dyn FrameSink>, &'static str) = match sink_kind {
         #[cfg(unix)]
         SinkKind::Shm => {
-            match ShmSurface::create(&cfg.session, cfg.width, cfg.height, params.double_buffer) {
-                Ok(s) => (Box::new(s), "xrgb8888"),
-                Err(err) => {
-                    emit_err(
-                        "load_error",
-                        format!("failed to allocate SHM surface: {err}"),
+            #[cfg(all(target_os = "linux", feature = "gpu"))]
+            let dmabuf_attempt = if params.dmabuf {
+                match super::dmabuf_sink::DmaBufFrameSink::create(
+                    cfg.width,
+                    cfg.height,
+                    params.double_buffer,
+                ) {
+                    Ok((dsink, info, fds)) => {
+                        dmabuf_wire = Some(DmaBufWireInfo {
+                            fourcc: info.fourcc,
+                            modifier: info.modifier,
+                            stride: info.stride,
+                            slots: info.slots,
+                        });
+                        dmabuf_fds = Some(Arc::new(fds));
+                        Some(Box::new(dsink) as Box<dyn FrameSink>)
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            "ui-compositor: DMA-BUF requested but unavailable ({err}); falling back to SHM"
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            #[cfg(not(all(target_os = "linux", feature = "gpu")))]
+            let dmabuf_attempt: Option<Box<dyn FrameSink>> = {
+                if params.dmabuf {
+                    tracing::debug!(
+                        "ui-compositor: DMA-BUF requires Linux + gpu feature; falling back to SHM"
                     );
-                    return;
+                }
+                None
+            };
+
+            if let Some(dsink) = dmabuf_attempt {
+                (dsink, "xrgb8888")
+            } else {
+                match ShmSurface::create(&cfg.session, cfg.width, cfg.height, params.double_buffer)
+                {
+                    Ok(s) => (Box::new(s), "xrgb8888"),
+                    Err(err) => {
+                        emit_err(
+                            "load_error",
+                            format!("failed to allocate SHM surface: {err}"),
+                        );
+                        return;
+                    }
                 }
             }
         }
@@ -1165,6 +1236,9 @@ async fn run_surface_worker(
         } else {
             None
         },
+        dmabuf: dmabuf_wire,
+        #[cfg(unix)]
+        dmabuf_fds,
     };
     let _ = event_tx.send(opened);
 

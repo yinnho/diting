@@ -33,6 +33,7 @@ pub(crate) fn init_c2d_state(
     h: i32,
     reset_comp: bool,
 ) {
+    let prev_st = priv_get_obj(scope, ctx, PRIV_C2D_ST);
     let w = w.clamp(0, 16384);
     let h = h.clamp(0, 16384);
     let byte_len = (w as usize).saturating_mul(h as usize).saturating_mul(4);
@@ -60,6 +61,7 @@ pub(crate) fn init_c2d_state(
     set_prop(scope, st, "stack", stack.into());
     set_prop_i32(scope, st, "dirtyGen", 1);
     set_prop_i32(scope, st, "flushedGen", 0);
+    super::canvas2d_gpu::init_gpu_canvas(scope, prev_st, st, w, h);
 
     priv_set(scope, ctx, PRIV_C2D_ST, st.into());
     if let Some(attr_st) = priv_get_obj(scope, ctx, PRIV_C2D_ATTR) {
@@ -1258,6 +1260,7 @@ pub(crate) fn ensure_p2d<'s>(
     global: Local<'_, v8::Object>,
     st: Local<'_, v8::Object>,
 ) -> Option<Local<'s, v8::Object>> {
+    super::canvas2d_gpu::materialize_deferred_p2d(scope, global, st);
     if let Some(p) = get_prop(scope, st, "p2d")
         .filter(|v| !v.is_null_or_undefined())
         .and_then(as_obj)

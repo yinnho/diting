@@ -244,7 +244,7 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
         if (!rounded_contains(rx, ry, rw, rh, inst.radii_top, inst.radii_bot, lx, ly)) {
             discard;
         }
-        if (inst.color.a <= 0.0) {
+        if (inst.color.a <= 0.0 && (flags & 8u) == 0u) {
             discard;
         }
         return inst.color;
@@ -591,7 +591,8 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let inv_tex = vec2<f32>(1.0 / max(u.viewport.z, 1.0), 1.0 / max(u.viewport.w, 1.0));
     let lo = vec2<f32>(0.5, 0.5);
     let hi = max(vec2<f32>(u.src_bounds.x - 0.5, u.src_bounds.y - 0.5), lo);
-    let base_px = pos.xy - src_origin;
+    let sample_scale = select(u.src_bounds.z, 1.0, u.src_bounds.z <= 0.0);
+    let base_px = (pos.xy - src_origin) * sample_scale;
     let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
 
     // Hardware bilinear-paired symmetric Gaussian blur: pairs adjacent taps
@@ -628,5 +629,60 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
     return vec4<f32>(clamp(premul.rgb / premul.a, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(premul.a, 0.0, 1.0));
+}
+"#;
+
+pub(crate) const DOWNSAMPLE_WGSL: &str = r#"
+struct DownsampleUniform {
+    viewport: vec4<f32>,
+    dst_and_src: vec4<f32>,
+    src_size: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> u: DownsampleUniform;
+@group(1) @binding(0) var src_tex: texture_2d<f32>;
+@group(1) @binding(1) var src_sampler: sampler;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    var corner = vec2<f32>(0.0, 0.0);
+    let dw = u.dst_and_src.x;
+    let dh = u.dst_and_src.y;
+    switch vid {
+        case 0u: { corner = vec2<f32>(0.0, 0.0); }
+        case 1u: { corner = vec2<f32>(dw, 0.0); }
+        case 2u: { corner = vec2<f32>(0.0, dh); }
+        case 3u: { corner = vec2<f32>(dw, 0.0); }
+        case 4u: { corner = vec2<f32>(dw, dh); }
+        default: { corner = vec2<f32>(0.0, dh); }
+    }
+    let ndc_x = (corner.x / u.viewport.x) * 2.0 - 1.0;
+    let ndc_y = 1.0 - (corner.y / u.viewport.y) * 2.0;
+    return vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
+}
+
+fn fetch_premul(px: vec2<f32>, lo: vec2<f32>, hi: vec2<f32>, inv_src: vec2<f32>) -> vec4<f32> {
+    let uv = clamp(px, lo, hi) * inv_src;
+    let s = textureSampleLevel(src_tex, src_sampler, uv, 0.0);
+    return vec4<f32>(s.rgb * s.a, s.a);
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let src_origin = vec2<f32>(u.dst_and_src.z, u.dst_and_src.w);
+    let inv_src = vec2<f32>(1.0 / max(u.viewport.z, 1.0), 1.0 / max(u.viewport.w, 1.0));
+    let lo = src_origin + vec2<f32>(0.5, 0.5);
+    let hi = max(src_origin + vec2<f32>(u.src_size.x - 0.5, u.src_size.y - 0.5), lo);
+    let c = src_origin + pos.xy * 2.0;
+    let acc = (
+        fetch_premul(c + vec2<f32>(-0.5, -0.5), lo, hi, inv_src)
+        + fetch_premul(c + vec2<f32>(0.5, -0.5), lo, hi, inv_src)
+        + fetch_premul(c + vec2<f32>(-0.5, 0.5), lo, hi, inv_src)
+        + fetch_premul(c + vec2<f32>(0.5, 0.5), lo, hi, inv_src)
+    ) * 0.25;
+    if (acc.a <= 1e-6) {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    return vec4<f32>(clamp(acc.rgb / acc.a, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(acc.a, 0.0, 1.0));
 }
 "#;

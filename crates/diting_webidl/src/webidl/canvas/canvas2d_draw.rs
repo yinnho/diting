@@ -9,6 +9,10 @@ use v8::{Local, PropertyAttribute};
 use super::canvas_api::PRIV_C2D_ATTR;
 use super::canvas_font::PRIV_C2D_FONT;
 use super::canvas2d_elem::parse_css_color;
+use super::canvas2d_gpu::{
+    ensure_cpu_synced, try_defer_path_op, try_gpu_clear_rect, try_gpu_fill_fast_path,
+    try_gpu_fill_rect, try_gpu_stroke_rect,
+};
 use super::canvas2d_raster::{
     BlendStyle, MAX_C2D_BYTES, c2d_clear_rect_unclipped, c2d_draw_image_blit,
     c2d_fill_rect_unclipped, c2d_put_image_data, each_span, ensure_p2d, extract_subs, inv_pt,
@@ -182,6 +186,7 @@ fn decode_html_image_rgba(
 
 webidl_cb!(fn cb_c2d_buf_get(scope, global, args, mut rv) {
     if let Some(st) = c2d_state(scope, global, args.this()) {
+        ensure_cpu_synced(scope, st);
         rv_opt(&mut rv, get_prop(scope, st, "buf"));
     }
 });
@@ -219,6 +224,9 @@ webidl_cb!(fn cb_c2d_path_fwd(scope, args) -> Option<()> {
     }
     let global = scope.get_current_context().global(scope);
     let st = c2d_state(scope, global, args.this())?;
+    if try_defer_path_op(scope, global, st, op, &args) {
+        return None;
+    }
     if op == 0 {
         // beginPath()
         if let Some(ctor) = prop_fn(scope, global, "Path2D")
@@ -367,6 +375,10 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             if rgba[3] == 0 || ga <= 0.0 {
                 return None;
             }
+            if try_gpu_fill_rect(scope, this, st, x, y, rw, rh, m, rgba, ga) {
+                return None;
+            }
+            ensure_cpu_synced(scope, st);
             let ab = get_prop(scope, st, "ab").and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
             let clip_ab = get_prop(scope, st, "clip")
                 .and_then(|v| Local::<v8::ArrayBufferView>::try_from(v).ok())
@@ -451,6 +463,10 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             if ![x, y, rw, rh].iter().all(|v| v.is_finite()) {
                 return None;
             }
+            if try_gpu_clear_rect(scope, st, x, y, rw, rh, m) {
+                return None;
+            }
+            ensure_cpu_synced(scope, st);
             let ab = get_prop(scope, st, "ab").and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
             let clip_ab = get_prop(scope, st, "clip")
                 .and_then(|v| Local::<v8::ArrayBufferView>::try_from(v).ok())
@@ -560,6 +576,10 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             if style.is_transparent() {
                 return None;
             }
+            if try_gpu_stroke_rect(scope, this, st, x, y, rw, rh, lw, m, rgba, ga) {
+                return None;
+            }
+            ensure_cpu_synced(scope, st);
             let rad = (js_round(lw.max(1.0) / 2.0) as i32).max(1);
             let ab = get_prop(scope, st, "ab").and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
             let clip_ab = get_prop(scope, st, "clip")
@@ -631,6 +651,7 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                 );
                 return None;
             };
+            ensure_cpu_synced(scope, st);
             let src_ab = get_prop(scope, st, "ab").and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
             let dst_ab = v8::ArrayBuffer::new(scope, dst_len);
             {
@@ -687,6 +708,7 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             let iw = prop_i32(scope, im, "width").unwrap_or(0);
             let ih = prop_i32(scope, im, "height").unwrap_or(0);
             let d_val = get_prop(scope, im, "data")?;
+            ensure_cpu_synced(scope, st);
             let dst_ab = get_prop(scope, st, "ab")
                 .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
             let mut src = if let Ok(view) = Local::<v8::ArrayBufferView>::try_from(d_val)
@@ -726,6 +748,7 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             if src_img_tainted || src_canvas_tainted || src_ib_tainted {
                 set_prop_bool(scope, st, "tainted", true);
             }
+            ensure_cpu_synced(scope, st);
             let dst_ab = get_prop(scope, st, "ab")
                 .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
             let ib_rgba_opt = crate::webidl::core::v8_util::priv_get(scope, img, b"diting#ib_rgba")
@@ -739,6 +762,7 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                     (sw, sh, src)
                 } else if let Some(src_ctx) = prop_obj(scope, img, "_ctx") {
                     let src_st = c2d_state(scope, global, src_ctx)?;
+                    ensure_cpu_synced(scope, src_st);
                     let sw = prop_i32(scope, src_st, "w").unwrap_or(0);
                     let sh = prop_i32(scope, src_st, "h").unwrap_or(0);
                     let src_ab = get_prop(scope, src_st, "ab")
@@ -1010,7 +1034,6 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                 (po, args.get(1))
             };
             let evenodd = rule_val.is_string() && rule_val.to_rust_string_lossy(scope) == "evenodd";
-            let owner = path_opt.or_else(|| ensure_p2d(scope, global, st))?;
             let fs = prop_str_lossy(scope, this, "fillStyle").unwrap_or_default();
             let rgba = parse_css_color(&fs);
             let ga = prop_f64(scope, this, "globalAlpha").unwrap_or(1.0);
@@ -1018,6 +1041,11 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             if style.is_transparent() {
                 return None;
             }
+            if path_opt.is_none() && try_gpu_fill_fast_path(scope, this, st, m, rgba, ga) {
+                return None;
+            }
+            let owner = path_opt.or_else(|| ensure_p2d(scope, global, st))?;
+            ensure_cpu_synced(scope, st);
             let subs = extract_subs(scope, owner);
             let polys: Vec<Vec<[f64; 2]>> = subs
                 .into_iter()
@@ -1065,6 +1093,7 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
             let subs = extract_subs(scope, owner);
             let lw = prop_f64(scope, this, "lineWidth").unwrap_or(1.0);
             let rad = (js_round(lw.max(1.0) / 2.0) as i32).max(1);
+            ensure_cpu_synced(scope, st);
             let ab = get_prop(scope, st, "ab").and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
             let clip_ab = get_prop(scope, st, "clip")
                 .and_then(|v| Local::<v8::ArrayBufferView>::try_from(v).ok())

@@ -392,8 +392,14 @@ fn paint_band_frame(plan: BandPaintPlan<'_>) -> BandFrame {
         #[cfg(not(feature = "gpu"))]
         let painted = false;
         if !painted {
+            #[cfg(feature = "gpu")]
+            let mat = crate::ops::canvas::materialize_gpu_canvas_items(&scaled);
+            #[cfg(feature = "gpu")]
+            let cpu_items = mat.as_deref().unwrap_or(&scaled);
+            #[cfg(not(feature = "gpu"))]
+            let cpu_items = &scaled;
             diting_layout::paint::execute_band_parallel(
-                &scaled,
+                cpu_items,
                 &fonts,
                 &mut canvas,
                 dx * plan.scale,
@@ -406,7 +412,13 @@ fn paint_band_frame(plan: BandPaintPlan<'_>) -> BandFrame {
         #[cfg(not(feature = "gpu"))]
         let painted = false;
         if !painted {
-            diting_layout::paint::execute_band_parallel(items, &fonts, &mut canvas, dx, dy);
+            #[cfg(feature = "gpu")]
+            let mat = crate::ops::canvas::materialize_gpu_canvas_items(items);
+            #[cfg(feature = "gpu")]
+            let cpu_items = mat.as_deref().unwrap_or(items);
+            #[cfg(not(feature = "gpu"))]
+            let cpu_items = items;
+            diting_layout::paint::execute_band_parallel(cpu_items, &fonts, &mut canvas, dx, dy);
         }
     }
     BandFrame {

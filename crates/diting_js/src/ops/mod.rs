@@ -70,6 +70,8 @@ pub use band::{
 };
 #[cfg(feature = "screenshot")]
 pub use band_dirty::{BandDiffState, BandDirtyFrame, BandDirtyKind, DirtyStrip, band_frame_diff};
+#[cfg(feature = "gpu")]
+pub(crate) use canvas::{canvas_gpu_host, op_canvas_gpu_store};
 pub(crate) use canvas::{op_canvas_jpeg, op_canvas_png};
 #[cfg(feature = "screenshot")]
 pub(crate) use canvas::{op_canvas_store, op_canvas_text};
@@ -168,6 +170,8 @@ pub fn our_decls() -> Vec<diting_runtime::op_reg::OpDecl> {
         op_canvas_jpeg(),
         #[cfg(feature = "screenshot")]
         op_canvas_store(),
+        #[cfg(feature = "gpu")]
+        op_canvas_gpu_store(),
         #[cfg(feature = "screenshot")]
         op_canvas_text(),
         storage::op_get_cookies(),

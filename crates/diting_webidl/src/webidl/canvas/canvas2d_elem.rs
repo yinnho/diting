@@ -351,6 +351,7 @@ pub(crate) fn encode_canvas_bytes(
     let canvas_buf: Option<(i32, i32, Local<v8::ArrayBuffer>)> =
         if let Some(ctx) = prop_obj(scope, canvas, "_ctx") {
             c2d_state(scope, global, ctx).and_then(|st| {
+                super::canvas2d_gpu::ensure_cpu_synced(scope, st);
                 let w = prop_i32(scope, st, "w").unwrap_or(300);
                 let h = prop_i32(scope, st, "h").unwrap_or(150);
                 let ab = get_prop(scope, st, "ab")
@@ -515,6 +516,8 @@ webidl_cb!(fn cb_flush_canvas_bitmaps(scope, global, _, mut rv) {
         rv.set_int32(0);
         return;
     };
+    let has_gpu_store =
+        get_prop(scope, ops, "op_canvas_gpu_store").is_some_and(|v| v.is_function());
     let len = prop_u32(scope, els, "length").unwrap_or(0);
     let mut count = 0i32;
     for i in 0..len {
@@ -525,6 +528,7 @@ webidl_cb!(fn cb_flush_canvas_bitmaps(scope, global, _, mut rv) {
             continue;
         };
         let mut c2d_dirty: Option<(Local<v8::Object>, i32)> = None;
+        let mut gpu_ready: Option<(i32, i32, u64)> = None;
         let fb = if let Some(ctx) = prop_obj(scope, el, "_ctx") {
             c2d_state(scope, global, ctx).and_then(|st| {
                 let dirty_gen = prop_i32(scope, st, "dirtyGen").unwrap_or(1);
@@ -532,6 +536,14 @@ webidl_cb!(fn cb_flush_canvas_bitmaps(scope, global, _, mut rv) {
                 if flushed_gen > 0 && dirty_gen == flushed_gen {
                     return None;
                 }
+                if has_gpu_store
+                    && let Some(gpu_info) = super::canvas2d_gpu::flush_gpu_canvas(scope, st)
+                {
+                    c2d_dirty = Some((st, dirty_gen));
+                    gpu_ready = Some(gpu_info);
+                    return None;
+                }
+                super::canvas2d_gpu::ensure_cpu_synced(scope, st);
                 let w = prop_i32(scope, st, "w").unwrap_or(0);
                 let h = prop_i32(scope, st, "h").unwrap_or(0);
                 let ab = get_prop(scope, st, "ab")
@@ -544,6 +556,37 @@ webidl_cb!(fn cb_flush_canvas_bitmaps(scope, global, _, mut rv) {
         } else {
             None
         };
+        if let Some((w, h, gpu_id)) = gpu_ready {
+            let wv = v8::Integer::new(scope, w);
+            let hv = v8::Integer::new(scope, h);
+            let gid = v8::Number::new(scope, gpu_id as f64);
+            let (ok, changed) = {
+                v8::tc_scope!(let tc, scope);
+                match call_method(
+                    tc,
+                    ops,
+                    "op_canvas_gpu_store",
+                    &[nid, wv.into(), hv.into(), gid.into()],
+                ) {
+                    Some(v) if !tc.has_caught() => (true, v.boolean_value(tc)),
+                    _ => {
+                        if tc.has_caught() {
+                            tc.reset();
+                        }
+                        (false, false)
+                    }
+                }
+            };
+            if ok {
+                if let Some((st, dirty_gen)) = c2d_dirty {
+                    set_prop_i32(scope, st, "flushedGen", dirty_gen);
+                }
+                if changed {
+                    count += 1;
+                }
+            }
+            continue;
+        }
         let Some((w, h, ab)) = fb else {
             continue;
         };

@@ -47,11 +47,16 @@ static NEXT_IMAGE_CONTENT_ID: AtomicU64 = AtomicU64::new(1);
 pub struct DecodedImage {
     pub width: u32,
     pub height: u32,
-    /// Straight-alpha RGBA8, `width * height * 4` bytes.
+    /// Straight-alpha RGBA8, `width * height * 4` bytes (empty for
+    /// `dimensions_only` placeholders and GPU-resident `<canvas>` images).
     pub rgba: Arc<Vec<u8>>,
-    /// Monotonic ABA-safe content identity (`>= 1` for decoded pixel buffers,
-    /// `0` for `dimensions_only` placeholders). Preserved across `Clone`.
+    /// Monotonic ABA-safe content identity (`>= 1` for live pixel or GPU-backed
+    /// images, `0` for `dimensions_only` placeholders). Preserved across `Clone`.
     content_id: u64,
+    /// Non-zero handle when the authoritative pixels live in a GPU-resident
+    /// `diting_gpu` Canvas 2D VRAM texture (zero CPU pixel copy on animation
+    /// frames). `0` for normal CPU-backed images.
+    gpu_canvas_id: u64,
 }
 
 impl DecodedImage {
@@ -62,6 +67,21 @@ impl DecodedImage {
             height,
             rgba: Arc::new(rgba),
             content_id,
+            gpu_canvas_id: 0,
+        }
+    }
+
+    /// Lightweight GPU-resident `<canvas>` image descriptor carrying zero CPU
+    /// pixel bytes; `diting_gpu` samples the VRAM texture directly by ID.
+    pub fn new_gpu_canvas(width: u32, height: u32, gpu_canvas_id: u64) -> Self {
+        static EMPTY_GPU_RGBA: OnceLock<Arc<Vec<u8>>> = OnceLock::new();
+        let content_id = NEXT_IMAGE_CONTENT_ID.fetch_add(1, Ordering::Relaxed);
+        Self {
+            width,
+            height,
+            rgba: Arc::clone(EMPTY_GPU_RGBA.get_or_init(|| Arc::new(Vec::new()))),
+            content_id,
+            gpu_canvas_id,
         }
     }
 
@@ -74,21 +94,43 @@ impl DecodedImage {
             height,
             rgba: Arc::clone(EMPTY_RGBA.get_or_init(|| Arc::new(Vec::new()))),
             content_id: 0,
+            gpu_canvas_id: 0,
         }
     }
 
-    /// ABA-safe monotonic content identity (`>= 1` for decoded images, `0` for
-    /// `dimensions_only` placeholders). Preserved when cloning the same image.
+    /// ABA-safe monotonic content identity (`>= 1` for decoded or GPU-backed
+    /// images, `0` for `dimensions_only` placeholders). Preserved on `Clone`.
     #[inline]
     pub fn content_id(&self) -> u64 {
         self.content_id
     }
 
-    /// True when this image holds decoded RGBA8 pixel data (false for
-    /// header-only `GeometryOnly` entries).
+    /// Returns `Some(id)` when the image's authoritative pixels live in a
+    /// GPU-resident Canvas 2D VRAM texture.
+    #[inline]
+    pub fn gpu_canvas_id(&self) -> Option<u64> {
+        (self.gpu_canvas_id != 0).then_some(self.gpu_canvas_id)
+    }
+
+    /// True when this image holds decoded RGBA8 pixel data or a live GPU-backed
+    /// canvas texture (false for header-only `GeometryOnly` entries).
     #[inline]
     pub fn has_pixels(&self) -> bool {
-        !self.rgba.is_empty()
+        !self.rgba.is_empty() || self.gpu_canvas_id != 0
+    }
+
+    /// Bump a GPU-resident `<canvas>` descriptor in place with zero heap
+    /// allocation when dimensions and `gpu_canvas_id` match.
+    pub fn try_bump_gpu_canvas(&mut self, width: u32, height: u32, gpu_canvas_id: u64) -> bool {
+        if self.width != width
+            || self.height != height
+            || self.gpu_canvas_id != gpu_canvas_id
+            || gpu_canvas_id == 0
+        {
+            return false;
+        }
+        self.content_id = NEXT_IMAGE_CONTENT_ID.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     /// Overwrite pixel bytes in place when `self.rgba` is uniquely owned and the
@@ -96,7 +138,11 @@ impl DecodedImage {
     /// when updated in place (zero heap allocation / zero musl `mmap`), `false` if
     /// shared or differently sized.
     pub fn try_update_in_place(&mut self, width: u32, height: u32, rgba: &[u8]) -> bool {
-        if self.width != width || self.height != height || rgba.len() != self.rgba.len() {
+        if self.gpu_canvas_id != 0
+            || self.width != width
+            || self.height != height
+            || rgba.len() != self.rgba.len()
+        {
             return false;
         }
         let Some(dst) = Arc::get_mut(&mut self.rgba) else {

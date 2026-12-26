@@ -911,7 +911,13 @@ fn rasterize_region(
     #[cfg(not(feature = "gpu"))]
     let painted = false;
     if !painted {
-        diting_layout::paint::execute_band_parallel(items, &fonts, &mut canvas, ox, oy);
+        #[cfg(feature = "gpu")]
+        let mat = crate::ops::canvas::materialize_gpu_canvas_items(items);
+        #[cfg(feature = "gpu")]
+        let cpu_items = mat.as_deref().unwrap_or(items);
+        #[cfg(not(feature = "gpu"))]
+        let cpu_items = items;
+        diting_layout::paint::execute_band_parallel(cpu_items, &fonts, &mut canvas, ox, oy);
     }
     canvas.data
 }
@@ -1070,6 +1076,21 @@ fn rasterize_dirty_rect(
     let dirty_w = (dirty[2] - dirty[0]) as usize;
     let dirty_h = (dirty[3] - dirty[1]) as usize;
     let raster = compute_raster_rect(dirty, bf_rects, analysis, stamp);
+    #[cfg(feature = "gpu")]
+    if raster != dirty {
+        let fonts = diting_layout::diting_fonts::font_book();
+        if let Some(mut batched) = diting_gpu::execute_band_gpu_batch(
+            items,
+            &fonts,
+            stamp.canvas_bg,
+            stamp.dx,
+            stamp.dy,
+            &[diting_gpu::DirtyRegionJob { dirty, raster }],
+        ) && let Some(rgba) = batched.pop()
+        {
+            return rgba;
+        }
+    }
     let raw = rasterize_region(items, raster, stamp, reuse);
     if raster == dirty {
         raw
@@ -1190,6 +1211,40 @@ fn diff_and_rasterize(
             h: dirty[3] - dirty[1],
             rgba,
         };
+    }
+
+    #[cfg(feature = "gpu")]
+    {
+        let jobs: Vec<diting_gpu::DirtyRegionJob> = dirty_rects
+            .iter()
+            .map(|&dirty| diting_gpu::DirtyRegionJob {
+                dirty,
+                raster: compute_raster_rect(dirty, &bf_rects, analysis, stamp),
+            })
+            .collect();
+        let fonts = diting_layout::diting_fonts::font_book();
+        if let Some(rgba_list) = diting_gpu::execute_band_gpu_batch(
+            items,
+            &fonts,
+            stamp.canvas_bg,
+            stamp.dx,
+            stamp.dy,
+            &jobs,
+        ) && rgba_list.len() == dirty_rects.len()
+        {
+            let rects = dirty_rects
+                .into_iter()
+                .zip(rgba_list)
+                .map(|(dirty, rgba)| DirtyStrip {
+                    x: dirty[0],
+                    y: dirty[1],
+                    w: dirty[2] - dirty[0],
+                    h: dirty[3] - dirty[1],
+                    rgba,
+                })
+                .collect();
+            return BandDirtyKind::SubRects { rects };
+        }
     }
 
     let raster_one = |dirty: [u32; 4]| DirtyStrip {

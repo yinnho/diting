@@ -4,7 +4,11 @@ use diting_layout::paint::{Canvas, execute_band};
 use diting_layout::svg::{SvgOp, SvgRender};
 use diting_layout::{DecodedImage, PaintItem, Rect};
 
-use crate::{clear_gpu_caches, execute_band_gpu_force, gpu_info};
+use crate::{
+    Canvas2dCmd, DirtyRegionJob, GpuSurfaceId, canvas2d_destroy, canvas2d_execute,
+    canvas2d_readback, clear_gpu_caches, destroy_gpu_surface, dmabuf, execute_band_gpu_force,
+    gpu_info, surface_readback_full, surface_render_full, surface_scroll_shift,
+};
 
 fn max_channel_diff(a: &[u8], b: &[u8]) -> (u8, usize) {
     assert_eq!(a.len(), b.len());
@@ -451,4 +455,304 @@ fn gpu_dispatch_heuristic_selects_heavy_and_skips_tiny() {
         PaintItem::BlendEnd,
     ];
     assert!(!is_gpu_worthwhile(&with_blend, 1080, 2252, 0.0, 0.0));
+}
+
+#[test]
+fn gpu_dirty_batch_single_submission_matches_cpu_with_crop() {
+    let items = vec![
+        PaintItem::Bg {
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 320.0,
+                height: 240.0,
+            },
+            color: [16, 24, 42, 255],
+            radius: 0.0,
+        },
+        PaintItem::Bg {
+            rect: Rect {
+                x: 16.0,
+                y: 16.0,
+                width: 96.0,
+                height: 64.0,
+            },
+            color: [239, 68, 68, 255],
+            radius: 12.0,
+        },
+        PaintItem::Bg {
+            rect: Rect {
+                x: 180.0,
+                y: 120.0,
+                width: 112.0,
+                height: 88.0,
+            },
+            color: [56, 189, 248, 255],
+            radius: 16.0,
+        },
+    ];
+    let fonts = diting_layout::diting_fonts::font_book();
+    let jobs = [
+        DirtyRegionJob {
+            dirty: [10, 10, 120, 90],
+            raster: [0, 0, 130, 100],
+        },
+        DirtyRegionJob {
+            dirty: [170, 110, 300, 220],
+            raster: [160, 100, 320, 240],
+        },
+    ];
+    let Some(batch) = crate::context::with_renderer(|r| {
+        crate::encoder::batch::render_dirty_batch_gpu(
+            r,
+            &items,
+            &fonts,
+            [16, 24, 42, 255],
+            0.0,
+            0.0,
+            &jobs,
+        )
+    })
+    .flatten() else {
+        return;
+    };
+    assert_eq!(batch.len(), 2);
+    for (job, gpu_px) in jobs.iter().zip(batch.iter()) {
+        let w = (job.dirty[2] - job.dirty[0]) as usize;
+        let h = (job.dirty[3] - job.dirty[1]) as usize;
+        let mut cpu = Canvas::new_filled(w, h, [16, 24, 42, 255]);
+        execute_band(
+            &items,
+            &fonts,
+            &mut cpu,
+            job.dirty[0] as f32,
+            job.dirty[1] as f32,
+        );
+        let (max_d, diff_px) = max_channel_diff(&cpu.data, gpu_px);
+        assert!(
+            max_d <= 2 && diff_px == 0,
+            "batch job {:?} mismatch: max_d={max_d}, diff_px={diff_px}",
+            job.dirty
+        );
+    }
+}
+
+#[test]
+fn gpu_persistent_surface_full_patch_and_scroll_shift_match_cpu() {
+    let items_v1 = vec![
+        PaintItem::Bg {
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                width: 200.0,
+                height: 300.0,
+            },
+            color: [12, 18, 30, 255],
+            radius: 0.0,
+        },
+        PaintItem::Bg {
+            rect: Rect {
+                x: 20.0,
+                y: 40.0,
+                width: 160.0,
+                height: 60.0,
+            },
+            color: [34, 197, 94, 255],
+            radius: 10.0,
+        },
+        PaintItem::Bg {
+            rect: Rect {
+                x: 20.0,
+                y: 160.0,
+                width: 160.0,
+                height: 80.0,
+            },
+            color: [59, 130, 246, 255],
+            radius: 10.0,
+        },
+    ];
+    let fonts = diting_layout::diting_fonts::font_book();
+    let sid = GpuSurfaceId::alloc();
+    if surface_render_full(
+        sid,
+        200,
+        200,
+        &items_v1,
+        &fonts,
+        [12, 18, 30, 255],
+        0.0,
+        0.0,
+        false,
+    )
+    .is_none()
+    {
+        return;
+    }
+    // Scroll down by 40px (content shifts up by -40px, exposing bottom strip [0..200, 160..200]).
+    assert!(
+        surface_scroll_shift(
+            sid,
+            200,
+            200,
+            0,
+            -40,
+            &items_v1,
+            &fonts,
+            [12, 18, 30, 255],
+            0.0,
+            40.0,
+            &[[0, 160, 200, 200]],
+            false,
+        )
+        .is_some()
+    );
+    let Some((rw, rh, gpu_full)) = surface_readback_full(sid) else {
+        panic!("surface_readback_full failed");
+    };
+    destroy_gpu_surface(sid);
+    assert_eq!((rw, rh), (200, 200));
+
+    let mut cpu = Canvas::new_filled(200, 200, [12, 18, 30, 255]);
+    execute_band(&items_v1, &fonts, &mut cpu, 0.0, 40.0);
+    let (max_d, diff_px) = max_channel_diff(&cpu.data, &gpu_full);
+    assert!(
+        max_d <= 2 && diff_px == 0,
+        "GPU persistent surface scroll shift mismatch: max_d={max_d}, diff_px={diff_px}"
+    );
+}
+
+#[test]
+fn gpu_canvas2d_draw_composite_and_readback() {
+    let cid = 9001u64;
+    let cmds = vec![
+        Canvas2dCmd::ClearAll,
+        Canvas2dCmd::FillRect {
+            x: 0.0,
+            y: 0.0,
+            w: 160.0,
+            h: 120.0,
+            color: [17, 24, 39, 255],
+            xf: None,
+        },
+        Canvas2dCmd::FillRounded {
+            x: 50.0,
+            y: 30.0,
+            w: 60.0,
+            h: 60.0,
+            rx: 30.0,
+            ry: 30.0,
+            color: [239, 68, 68, 255],
+            xf: None,
+        },
+        Canvas2dCmd::StrokeRect {
+            x: 8.0,
+            y: 8.0,
+            w: 144.0,
+            h: 104.0,
+            line_width: 4.0,
+            color: [250, 204, 21, 255],
+            xf: None,
+        },
+        Canvas2dCmd::ClearRect {
+            x: 130.0,
+            y: 90.0,
+            w: 16.0,
+            h: 16.0,
+        },
+    ];
+    if !canvas2d_execute(cid, 160, 120, &cmds) {
+        return;
+    }
+    let Some((rw, rh, px)) = canvas2d_readback(cid) else {
+        panic!("canvas2d_readback failed");
+    };
+    assert_eq!((rw, rh), (160, 120));
+    let at = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 160 + x) * 4;
+        [px[i], px[i + 1], px[i + 2], px[i + 3]]
+    };
+    assert_eq!(at(80, 60), [239, 68, 68, 255], "red circle center");
+    assert_eq!(at(8, 8), [250, 204, 21, 255], "yellow stroke corner");
+    assert_eq!(at(138, 98), [0, 0, 0, 0], "cleared rect transparent");
+    assert_eq!(at(30, 30), [17, 24, 39, 255], "background fill");
+
+    // Composite the VRAM-resident canvas zero-copy into a page band.
+    let img = DecodedImage::new_gpu_canvas(160, 120, cid);
+    let items = vec![PaintItem::Image {
+        rect: Rect {
+            x: 20.0,
+            y: 20.0,
+            width: 160.0,
+            height: 120.0,
+        },
+        paint_rect: Rect {
+            x: 20.0,
+            y: 20.0,
+            width: 160.0,
+            height: 120.0,
+        },
+        image: img,
+        alpha: 1.0,
+    }];
+    let fonts = diting_layout::diting_fonts::font_book();
+    let mut out = Canvas::new_filled(200, 160, [0, 0, 255, 255]);
+    assert!(execute_band_gpu_force(&items, &fonts, &mut out, 0.0, 0.0));
+    let page_at = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 200 + x) * 4;
+        [
+            out.data[i],
+            out.data[i + 1],
+            out.data[i + 2],
+            out.data[i + 3],
+        ]
+    };
+    assert_eq!(
+        page_at(100, 80),
+        [239, 68, 68, 255],
+        "composited red circle"
+    );
+    assert_eq!(
+        page_at(158, 118),
+        [0, 0, 255, 255],
+        "cleared canvas window shows blue page background"
+    );
+    canvas2d_destroy(cid);
+}
+
+#[cfg(unix)]
+#[test]
+fn dmabuf_scm_rights_passes_real_fd_over_unix_socketpair() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+
+    let (tx, rx) = UnixStream::pair().expect("socketpair");
+    let mut tmp = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(std::env::temp_dir().join(format!("diting-scm-test-{}.bin", std::process::id())))
+        .expect("temp file");
+    tmp.write_all(b"diting-dmabuf-zero-copy").expect("write");
+    tmp.seek(SeekFrom::Start(0)).expect("seek");
+
+    let msg = b"{\"event\":\"opened\"}\n";
+    let sent = dmabuf::send_raw_fd_with_fds(tx.as_raw_fd(), msg, &[tmp.as_raw_fd()])
+        .expect("send_raw_fd_with_fds");
+    assert_eq!(sent, msg.len());
+
+    let mut buf = [0u8; 64];
+    let (n, fds) =
+        dmabuf::recv_raw_fd_with_fds(rx.as_raw_fd(), &mut buf, 2).expect("recv_raw_fd_with_fds");
+    assert_eq!(&buf[..n], msg);
+    assert_eq!(fds.len(), 1);
+
+    let mut received_file = std::fs::File::from(fds.into_iter().next().unwrap());
+    let mut contents = String::new();
+    received_file.read_to_string(&mut contents).expect("read");
+    assert_eq!(contents, "diting-dmabuf-zero-copy");
+    let _ = std::fs::remove_file(
+        std::env::temp_dir().join(format!("diting-scm-test-{}.bin", std::process::id())),
+    );
 }

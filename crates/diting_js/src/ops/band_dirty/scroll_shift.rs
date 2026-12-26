@@ -170,19 +170,56 @@ pub(super) fn try_scroll_shift(
         return None;
     }
 
-    let mut reuse = (strip_rects.len() == 1)
-        .then(|| state.rgba_pool.take())
-        .flatten();
-    let strips = strip_rects
-        .into_iter()
-        .map(|sr| DirtyStrip {
-            x: sr[0],
-            y: sr[1],
-            w: sr[2] - sr[0],
-            h: sr[3] - sr[1],
-            rgba: rasterize_region(items, sr, stamp, reuse.take()),
-        })
-        .collect();
+    #[cfg(feature = "gpu")]
+    let gpu_strips: Option<Vec<DirtyStrip>> = if strip_rects.len() > 1 {
+        let jobs: Vec<diting_gpu::DirtyRegionJob> = strip_rects
+            .iter()
+            .map(|&sr| diting_gpu::DirtyRegionJob {
+                dirty: sr,
+                raster: sr,
+            })
+            .collect();
+        let fonts = diting_layout::diting_fonts::font_book();
+        diting_gpu::execute_band_gpu_batch(items, &fonts, stamp.canvas_bg, dx, dy, &jobs)
+            .filter(|v| v.len() == strip_rects.len())
+            .map(|v| {
+                strip_rects
+                    .iter()
+                    .copied()
+                    .zip(v)
+                    .map(|(sr, rgba)| DirtyStrip {
+                        x: sr[0],
+                        y: sr[1],
+                        w: sr[2] - sr[0],
+                        h: sr[3] - sr[1],
+                        rgba,
+                    })
+                    .collect()
+            })
+    } else {
+        None
+    };
+    #[cfg(not(feature = "gpu"))]
+    let gpu_strips: Option<Vec<DirtyStrip>> = None;
+
+    let strips = match gpu_strips {
+        Some(s) => s,
+        None => {
+            let mut reuse = (strip_rects.len() == 1)
+                .then(|| state.rgba_pool.take())
+                .flatten();
+            strip_rects
+                .into_iter()
+                .map(|sr| DirtyStrip {
+                    x: sr[0],
+                    y: sr[1],
+                    w: sr[2] - sr[0],
+                    h: sr[3] - sr[1],
+                    rgba: rasterize_region(items, sr, stamp, reuse.take()),
+                })
+                .collect()
+        }
+    };
 
     state.stamp = Some(*stamp);
     if let Some((vs, ve)) = viewport_span

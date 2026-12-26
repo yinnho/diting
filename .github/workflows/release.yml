@@ -18,6 +18,11 @@ on:
         type: boolean
         required: false
         default: false
+      include_gpu_arm64:
+        description: "also build aarch64-unknown-linux-gnu with --features gpu (Pixel 5 Turnip / RK3566 Panfrost)"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -233,5 +238,56 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: diting-${{ matrix.target }}
+          path: diting-*.tar.gz
+          retention-days: 7
+
+  build-arm64-gpu:
+    if: github.event_name == 'workflow_dispatch' && inputs.include_gpu_arm64 == true
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Resolve ref to build
+        shell: bash
+        run: |
+          REF="${{ inputs.diting_ref }}"
+          if [ -z "$REF" ]; then REF="main"; fi
+          echo "DITING_REF=$REF" >>"$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.DITING_REF }}
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: "1.101.0"
+          targets: aarch64-unknown-linux-gnu
+      - name: Install Linux glibc GPU build deps
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libfontconfig1-dev cmake clang libclang-dev
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-v3-aarch64-unknown-linux-gnu-gpu
+      - name: Heal missing cached rusty_v8 archive
+        shell: bash
+        run: |
+          for base in target/release target/aarch64-unknown-linux-gnu/release; do
+            [ -d "$base" ] || continue
+            if [ ! -f "$base/gn_out/obj/librusty_v8.a" ] \
+              && [ ! -f "$base/build/gn_out/obj/librusty_v8.a" ]; then
+              rm -rf "$base/build/v8" "$base/build/v8-"* "$base/.fingerprint/v8-"*
+            fi
+          done
+      - name: Build ARM64 glibc+GPU binary
+        shell: bash
+        run: cargo build --release --locked -p diting-browser --features stealth,screenshot,gpu --target aarch64-unknown-linux-gnu
+      - name: Package ARM64 GPU artifact
+        shell: bash
+        run: |
+          case "$DITING_REF" in
+            v*) export GITHUB_REF="refs/tags/$DITING_REF" GITHUB_REF_NAME="$DITING_REF" ;;
+          esac
+          scripts/package_release.sh aarch64-unknown-linux-gnu-gpu "target/aarch64-unknown-linux-gnu/release/diting"
+          bash scripts/check_release_assets.sh
+      - name: Upload ARM64 GPU artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: diting-aarch64-unknown-linux-gnu-gpu
           path: diting-*.tar.gz
           retention-days: 7

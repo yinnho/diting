@@ -111,6 +111,14 @@ pub(crate) fn is_gpu_worthwhile(
             {
                 shaded_score += 1;
             }
+            PaintItem::Image { rect, image, .. }
+                if image.gpu_canvas_id().is_some()
+                    && (xf_depth > 0 || intersects_band(rect, x0, y0, x1, y1, 0.0)) =>
+            {
+                // GPU-resident `<canvas>` pixels already live in VRAM: composite
+                // directly on GPU instead of forcing a full-canvas readback to CPU.
+                return true;
+            }
             _ => {}
         }
     }

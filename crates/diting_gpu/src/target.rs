@@ -16,6 +16,7 @@ pub(crate) fn aligned_bytes_per_row(width: u32) -> u32 {
 pub(crate) struct RenderTargetPool {
     color_tex: Option<wgpu::Texture>,
     color_view: Option<wgpu::TextureView>,
+    color_linear_bg: Option<wgpu::BindGroup>,
     cap_w: u32,
     cap_h: u32,
 
@@ -37,6 +38,7 @@ impl RenderTargetPool {
         Self {
             color_tex: None,
             color_view: None,
+            color_linear_bg: None,
             cap_w: 0,
             cap_h: 0,
             blur_src_tex: None,
@@ -61,6 +63,8 @@ impl RenderTargetPool {
     pub(crate) fn ensure_color(
         &mut self,
         device: &wgpu::Device,
+        tex_sample_bgl: &wgpu::BindGroupLayout,
+        linear_sampler: &wgpu::Sampler,
         width: u32,
         height: u32,
     ) -> Option<(&wgpu::Texture, &wgpu::TextureView)> {
@@ -90,8 +94,23 @@ impl RenderTargetPool {
                 texture_binding_view_dimension: None,
             });
             let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("diting_gpu.color_linear_bg"),
+                layout: tex_sample_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(linear_sampler),
+                    },
+                ],
+            });
             self.color_tex = Some(tex);
             self.color_view = Some(view);
+            self.color_linear_bg = Some(bg);
             self.cap_w = alloc_w;
             self.cap_h = alloc_h;
         }
@@ -174,7 +193,9 @@ impl RenderTargetPool {
     ) -> Option<(
         &wgpu::Texture,
         &wgpu::TextureView,
+        &wgpu::BindGroup,
         &wgpu::Texture,
+        &wgpu::TextureView,
         &wgpu::BindGroup,
         &wgpu::TextureView,
         &wgpu::BindGroup,
@@ -182,11 +203,128 @@ impl RenderTargetPool {
         Some((
             self.color_tex.as_ref()?,
             self.color_view.as_ref()?,
+            self.color_linear_bg.as_ref()?,
             self.blur_src_tex.as_ref()?,
+            self.blur_src_view.as_ref()?,
             self.blur_src_bg.as_ref()?,
             self.blur_tmp_view.as_ref()?,
             self.blur_tmp_bg.as_ref()?,
         ))
+    }
+
+    /// Ensure the staging readback buffer holds at least `total_bytes`.
+    pub(crate) fn ensure_readback_bytes(
+        &mut self,
+        device: &wgpu::Device,
+        total_bytes: u64,
+    ) -> Option<&wgpu::Buffer> {
+        if total_bytes == 0 {
+            return None;
+        }
+        if self.readback_buf.is_none() || total_bytes > self.readback_cap {
+            let cap = total_bytes.max(self.readback_cap);
+            self.readback_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("diting_gpu.readback"),
+                size: cap,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }));
+            self.readback_cap = cap;
+        }
+        self.readback_buf.as_ref()
+    }
+
+    // Low-level texture-to-readback region copy helper mirroring wgpu copy descriptor fields.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_copy_region_to_readback(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        src_tex: &wgpu::Texture,
+        src_x: u32,
+        src_y: u32,
+        width: u32,
+        height: u32,
+        buf_offset: u64,
+        padded_bpr: u32,
+    ) -> bool {
+        let Some(readback_buf) = self.readback_buf.as_ref() else {
+            return false;
+        };
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: src_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: src_x,
+                    y: src_y,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: readback_buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: buf_offset,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        true
+    }
+
+    /// Map `0..total_bytes` of the staging readback buffer once and unpack
+    /// multiple `(buf_offset, width, height, padded_bpr)` slices in one wait.
+    pub(crate) fn finish_batch_readback(
+        &self,
+        device: &wgpu::Device,
+        total_bytes: u64,
+        slices: &[(u64, u32, u32, u32)],
+    ) -> Option<Vec<Vec<u8>>> {
+        let buf = self.readback_buf.as_ref()?;
+        let slice = buf.slice(0..total_bytes);
+        let (tx, rx) = mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        if device.poll(wgpu::PollType::wait_indefinitely()).is_err() {
+            buf.unmap();
+            return None;
+        }
+        let Ok(Ok(())) = rx.recv() else {
+            buf.unmap();
+            return None;
+        };
+        let Ok(mapped) = slice.get_mapped_range() else {
+            buf.unmap();
+            return None;
+        };
+        let mut results = Vec::with_capacity(slices.len());
+        for &(offset, width, height, padded_bpr) in slices {
+            let base = offset as usize;
+            let unpadded = (width as usize) * 4;
+            let padded = padded_bpr as usize;
+            let h = height as usize;
+            let mut out = vec![0u8; unpadded * h];
+            if unpadded == padded {
+                out.copy_from_slice(&mapped[base..base + unpadded * h]);
+            } else {
+                for row in 0..h {
+                    let s = base + row * padded;
+                    let d = row * unpadded;
+                    out[d..d + unpadded].copy_from_slice(&mapped[s..s + unpadded]);
+                }
+            }
+            results.push(out);
+        }
+        drop(mapped);
+        buf.unmap();
+        Some(results)
     }
 
     pub(crate) fn color_dims(&self) -> (u32, u32) {

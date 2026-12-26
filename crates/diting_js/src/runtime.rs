@@ -387,6 +387,8 @@ pub(crate) fn ensure_embedder_initialized() {
     diting_webidl::webidl::register_font_metrics_host(diting_webidl::webidl::FontMetricsHost {
         measure: crate::font_metrics::measure_text_host,
     });
+    #[cfg(feature = "gpu")]
+    diting_webidl::webidl::register_canvas_gpu_host(crate::ops::canvas_gpu_host());
 }
 
 impl JsRuntime {

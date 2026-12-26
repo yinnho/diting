@@ -35,6 +35,7 @@ pub mod convert {
 }
 
 // Public types needed by generated `webapi/*_gen.rs` tables and `diting_js`
+pub use canvas::canvas2d_gpu::{Canvas2dGpuOp, CanvasGpuHost, register_canvas_gpu_host};
 pub use canvas::canvas2d_text::{
     FontMeasureOut, FontMeasureReq, FontMetricsHost, register_font_metrics_host,
 };

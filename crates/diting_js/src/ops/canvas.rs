@@ -181,6 +181,226 @@ pub(crate) fn op_canvas_store(
     true
 }
 
+/// Register or bump a GPU-resident Canvas 2D backing texture without copying
+/// multi-megabyte RGBA8 buffers across V8 / CPU RAM.
+#[cfg(feature = "gpu")]
+#[diting_op]
+pub(crate) fn op_canvas_gpu_store(
+    state: &OpState,
+    nid: u32,
+    width: u32,
+    height: u32,
+    gpu_canvas_id: f64,
+) -> bool {
+    use diting_layout::DecodedImage;
+    if width == 0
+        || height == 0
+        || width > MAX_CANVAS_DIM
+        || height > MAX_CANVAS_DIM
+        || !gpu_canvas_id.is_finite()
+        || gpu_canvas_id < 1.0
+    {
+        return false;
+    }
+    let Some(pixels) = (width as usize).checked_mul(height as usize) else {
+        return false;
+    };
+    if pixels > MAX_CANVAS_PIXELS {
+        return false;
+    }
+    let gid = gpu_canvas_id as u64;
+    let gs = state.borrow::<SharedState>().clone();
+    let g = gs.borrow_mut();
+    let id = NodeId::new(nid);
+    let mut map = g.canvas_images.borrow_mut();
+    if let Some(dom) = g.dom.as_ref()
+        && !map.is_empty()
+    {
+        map.retain(|&cnid, _| cnid == id || dom.with_node(cnid, |_| ()).is_some());
+    }
+    if !map.contains_key(&id) && map.len() >= MAX_CANVAS_STORE_COUNT {
+        return false;
+    }
+    let can_bump = map.get(&id).is_some_and(|prev| {
+        prev.width == width && prev.height == height && prev.gpu_canvas_id() == Some(gid)
+    });
+    drop(map);
+    let is_main = g.dom.as_ref().is_none_or(|d| d.is_connected(id));
+    g.drop_canvas_paint(is_main);
+    let mut map = g.canvas_images.borrow_mut();
+    if !(can_bump
+        && map
+            .get_mut(&id)
+            .is_some_and(|prev| prev.try_bump_gpu_canvas(width, height, gid)))
+    {
+        map.insert(id, DecodedImage::new_gpu_canvas(width, height, gid));
+    }
+    true
+}
+
+/// Host bridge registered into `diting_webidl::webidl::register_canvas_gpu_host`
+/// so `CanvasRenderingContext2D` executes batched draws directly in VRAM.
+#[cfg(feature = "gpu")]
+pub(crate) fn canvas_gpu_host() -> diting_webidl::webidl::CanvasGpuHost {
+    fn is_available() -> bool {
+        diting_gpu::gpu_enabled_nonblocking()
+    }
+    fn is_ready() -> bool {
+        diting_gpu::gpu_is_initialized()
+    }
+    fn execute(
+        canvas_id: u64,
+        width: u32,
+        height: u32,
+        ops: &[diting_webidl::webidl::Canvas2dGpuOp],
+    ) -> bool {
+        use diting_webidl::webidl::Canvas2dGpuOp as Src;
+        let cmds: Vec<diting_gpu::Canvas2dCmd> = ops
+            .iter()
+            .map(|op| match op {
+                Src::ClearAll => diting_gpu::Canvas2dCmd::ClearAll,
+                Src::ClearRect { x, y, w, h } => diting_gpu::Canvas2dCmd::ClearRect {
+                    x: *x,
+                    y: *y,
+                    w: *w,
+                    h: *h,
+                },
+                Src::FillRect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    color,
+                    xf,
+                } => diting_gpu::Canvas2dCmd::FillRect {
+                    x: *x,
+                    y: *y,
+                    w: *w,
+                    h: *h,
+                    color: *color,
+                    xf: *xf,
+                },
+                Src::FillRounded {
+                    x,
+                    y,
+                    w,
+                    h,
+                    rx,
+                    ry,
+                    color,
+                    xf,
+                } => diting_gpu::Canvas2dCmd::FillRounded {
+                    x: *x,
+                    y: *y,
+                    w: *w,
+                    h: *h,
+                    rx: *rx,
+                    ry: *ry,
+                    color: *color,
+                    xf: *xf,
+                },
+                Src::StrokeRect {
+                    x,
+                    y,
+                    w,
+                    h,
+                    line_width,
+                    color,
+                    xf,
+                } => diting_gpu::Canvas2dCmd::StrokeRect {
+                    x: *x,
+                    y: *y,
+                    w: *w,
+                    h: *h,
+                    line_width: *line_width,
+                    color: *color,
+                    xf: *xf,
+                },
+                Src::BlitRgba {
+                    x,
+                    y,
+                    w,
+                    h,
+                    alpha,
+                    premul,
+                    rgba,
+                } => diting_gpu::Canvas2dCmd::BlitRgba {
+                    x: *x,
+                    y: *y,
+                    w: *w,
+                    h: *h,
+                    alpha: *alpha,
+                    premul: *premul,
+                    rgba: rgba.clone(),
+                },
+            })
+            .collect();
+        diting_gpu::canvas2d_execute(canvas_id, width, height, &cmds)
+    }
+    fn readback(canvas_id: u64) -> Option<(u32, u32, Vec<u8>)> {
+        diting_gpu::canvas2d_readback(canvas_id)
+    }
+    fn destroy(canvas_id: u64) {
+        diting_gpu::canvas2d_destroy(canvas_id);
+    }
+    diting_webidl::webidl::CanvasGpuHost {
+        is_available,
+        is_ready,
+        execute,
+        readback,
+        destroy,
+    }
+}
+
+/// If a CPU raster fallback is triggered on a page containing GPU-resident
+/// `<canvas>` items (e.g. a sibling `mix-blend-mode` element), materialize
+/// their pixels on demand so CPU painting stays 100% accurate.
+#[cfg(feature = "gpu")]
+pub(crate) fn materialize_gpu_canvas_items(
+    items: &[diting_layout::PaintItem],
+) -> Option<Vec<diting_layout::PaintItem>> {
+    let needs = items.iter().any(|it| {
+        matches!(
+            it,
+            diting_layout::PaintItem::Image { image, .. } if image.gpu_canvas_id().is_some()
+        )
+    });
+    if !needs {
+        return None;
+    }
+    let mut cache: std::collections::HashMap<u64, diting_layout::DecodedImage> =
+        std::collections::HashMap::new();
+    let out = items
+        .iter()
+        .map(|it| {
+            if let diting_layout::PaintItem::Image {
+                rect,
+                paint_rect,
+                image,
+                alpha,
+            } = it
+                && let Some(gid) = image.gpu_canvas_id()
+            {
+                let cpu_img = cache
+                    .entry(gid)
+                    .or_insert_with(|| match diting_gpu::canvas2d_readback(gid) {
+                        Some((w, h, rgba)) => diting_layout::DecodedImage::new(w, h, rgba),
+                        None => image.clone(),
+                    })
+                    .clone();
+                return diting_layout::PaintItem::Image {
+                    rect: *rect,
+                    paint_rect: *paint_rect,
+                    image: cpu_img,
+                    alpha: *alpha,
+                };
+            }
+            it.clone()
+        })
+        .collect();
+    Some(out)
+}
+
 /// A single-line swash raster for `fillText`: the same font book, shaper
 /// and raster cache the page painter uses, sized to the canvas font's px.
 /// `baseline` is the distance from the tile's top edge to the text

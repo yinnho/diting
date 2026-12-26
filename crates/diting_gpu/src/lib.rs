@@ -6,9 +6,12 @@
 //! returns `false` and callers fall back seamlessly to the multi-core CPU
 //! software rasterizer (`diting_layout::paint::execute_band_parallel`).
 
+mod canvas2d;
 mod context;
+pub mod dmabuf;
 mod encoder;
 mod shaders;
+mod surface;
 mod target;
 mod tex_cache;
 mod types;
@@ -19,7 +22,10 @@ mod tests;
 use diting_layout::paint::Canvas;
 use diting_layout::{FontBook, PaintItem};
 
+pub use canvas2d::Canvas2dCmd;
 pub use context::GpuInfo;
+pub use encoder::batch::DirtyRegionJob;
+pub use surface::GpuSurfaceId;
 
 /// Minimum pixel area worth dispatching to the GPU (smaller tiny dirty rects
 /// like a 23×34 score badge finish in ~20 µs on CPU without GPU readback cost).
@@ -28,6 +34,32 @@ const MIN_GPU_DISPATCH_PIXELS: usize = 16_384;
 /// Probe and return the active GPU backend status (used by `diting doctor`).
 pub fn gpu_info() -> GpuInfo {
     context::current_gpu_info()
+}
+
+/// Start initializing the GPU adapter and WGSL pipelines asynchronously on a
+/// background thread so subsequent paints and V8 Canvas2D calls never stall on
+/// cold shader compilation. Safe and idempotent to call repeatedly.
+pub fn warmup_gpu_async() {
+    context::warmup_gpu_async();
+}
+
+/// Non-blocking check for V8 hot paths (`canvas.getContext('2d')`, etc.) that
+/// must never block inside a strict script execution watchdog on cold GPU
+/// shader compilation.
+///
+/// - Returns `false` immediately when `DITING_GPU=0` or when GPU probing has
+///   already completed without finding a usable adapter.
+/// - Returns `true` immediately if the GPU is already initialized and usable.
+/// - If uninitialized, kicks off [`warmup_gpu_async`] and returns `true` so
+///   the caller can queue lightweight draw ops without blocking V8.
+pub fn gpu_enabled_nonblocking() -> bool {
+    context::gpu_enabled_nonblocking()
+}
+
+/// Returns `true` once one-time GPU device/pipeline initialization has finished
+/// (whether an adapter was found or not). Never blocks.
+pub fn gpu_is_initialized() -> bool {
+    context::gpu_is_initialized()
 }
 
 /// Replay `items` onto `out` using the hardware GPU backend when available and
@@ -70,8 +102,148 @@ pub fn execute_band_gpu_force(
         .unwrap_or(false)
 }
 
-/// Release cached GPU textures and offscreen render targets (reclaims VRAM on
-/// idle memory relief).
+/// Rasterize one or more dirty regions in a SINGLE GPU command submission and
+/// single staging readback wait, cropping each expanded `raster` region to its
+/// tight `dirty` rect directly on GPU hardware (zero CPU `crop_rgba`).
+///
+/// Returns `None` if GPU is unavailable, disabled, not worthwhile for these
+/// regions under `DITING_GPU=auto`, or an unsupported primitive appears.
+pub fn execute_band_gpu_batch(
+    items: &[PaintItem],
+    fonts: &FontBook,
+    canvas_bg: [u8; 4],
+    dx: f32,
+    dy: f32,
+    jobs: &[DirtyRegionJob],
+) -> Option<Vec<Vec<u8>>> {
+    if jobs.is_empty() {
+        return Some(Vec::new());
+    }
+    let mode = context::GpuMode::from_env();
+    if mode == context::GpuMode::Disabled {
+        return None;
+    }
+    if mode != context::GpuMode::Force {
+        let worthwhile = jobs.iter().any(|j| {
+            let rw = j.raster[2].saturating_sub(j.raster[0]) as usize;
+            let rh = j.raster[3].saturating_sub(j.raster[1]) as usize;
+            encoder::is_gpu_worthwhile(
+                items,
+                rw,
+                rh,
+                dx + j.raster[0] as f32,
+                dy + j.raster[1] as f32,
+            )
+        });
+        if !worthwhile {
+            return None;
+        }
+    }
+    context::with_renderer(|r| {
+        encoder::batch::render_dirty_batch_gpu(r, items, fonts, canvas_bg, dx, dy, jobs)
+    })
+    .flatten()
+}
+
+/// Render a full viewport frame into a persistent VRAM [`GpuSurfaceId`].
+/// When `readback` is `false`, returns `Some(Vec::new())` with zero GPU→CPU copy.
+#[allow(clippy::too_many_arguments)]
+pub fn surface_render_full(
+    surface_id: GpuSurfaceId,
+    width: u32,
+    height: u32,
+    items: &[PaintItem],
+    fonts: &FontBook,
+    canvas_bg: [u8; 4],
+    dx: f32,
+    dy: f32,
+    readback: bool,
+) -> Option<Vec<u8>> {
+    context::with_renderer(|r| {
+        encoder::batch::render_surface_full(
+            r, surface_id, width, height, items, fonts, canvas_bg, dx, dy, readback,
+        )
+    })
+    .flatten()
+}
+
+/// Apply dirty rects onto a persistent VRAM [`GpuSurfaceId`] in one submission.
+#[allow(clippy::too_many_arguments)]
+pub fn surface_apply_dirty_rects(
+    surface_id: GpuSurfaceId,
+    width: u32,
+    height: u32,
+    items: &[PaintItem],
+    fonts: &FontBook,
+    canvas_bg: [u8; 4],
+    dx: f32,
+    dy: f32,
+    jobs: &[DirtyRegionJob],
+    readback: bool,
+) -> Option<Vec<Vec<u8>>> {
+    context::with_renderer(|r| {
+        encoder::batch::render_surface_dirty_batch(
+            r, surface_id, width, height, items, fonts, canvas_bg, dx, dy, jobs, readback,
+        )
+    })
+    .flatten()
+}
+
+/// Shift surviving pixels of a persistent VRAM [`GpuSurfaceId`] on GPU and
+/// paint newly exposed edge `strips` in one submission.
+#[allow(clippy::too_many_arguments)]
+pub fn surface_scroll_shift(
+    surface_id: GpuSurfaceId,
+    width: u32,
+    height: u32,
+    shift_x: i32,
+    shift_y: i32,
+    items: &[PaintItem],
+    fonts: &FontBook,
+    canvas_bg: [u8; 4],
+    dx: f32,
+    dy: f32,
+    strips: &[[u32; 4]],
+    readback: bool,
+) -> Option<Vec<Vec<u8>>> {
+    context::with_renderer(|r| {
+        encoder::batch::render_surface_scroll_shift(
+            r, surface_id, width, height, shift_x, shift_y, items, fonts, canvas_bg, dx, dy,
+            strips, readback,
+        )
+    })
+    .flatten()
+}
+
+/// Read back the entire persistent VRAM surface into CPU RGBA8.
+pub fn surface_readback_full(surface_id: GpuSurfaceId) -> Option<(u32, u32, Vec<u8>)> {
+    context::with_renderer(|r| encoder::batch::readback_surface_full(r, surface_id)).flatten()
+}
+
+/// Execute a batch of Canvas 2D draw operations directly on a persistent VRAM
+/// texture identified by `canvas_id`.
+pub fn canvas2d_execute(canvas_id: u64, width: u32, height: u32, cmds: &[Canvas2dCmd]) -> bool {
+    context::with_renderer(|r| canvas2d::execute_canvas2d_gpu(r, canvas_id, width, height, cmds))
+        .unwrap_or(false)
+}
+
+/// Read back a GPU-resident Canvas 2D texture into CPU RGBA8 pixels on demand
+/// (for `getImageData`, `toDataURL`, `toBlob`, or CPU fallback).
+pub fn canvas2d_readback(canvas_id: u64) -> Option<(u32, u32, Vec<u8>)> {
+    context::with_renderer(|r| canvas2d::readback_canvas2d_gpu(r, canvas_id)).flatten()
+}
+
+/// Destroy a GPU-resident Canvas 2D texture (called on canvas resize/reset).
+pub fn canvas2d_destroy(canvas_id: u64) {
+    let _ = context::with_renderer(|r| r.canvases.remove(canvas_id));
+}
+
+/// Release a persistent VRAM surface owned by a closed compositor session.
+pub fn destroy_gpu_surface(surface_id: GpuSurfaceId) {
+    let _ = context::with_renderer(|r| r.surfaces.remove(surface_id));
+}
+
+/// Release cached GPU textures, persistent surfaces, and offscreen render targets.
 pub fn clear_gpu_caches() {
     context::clear_caches();
 }

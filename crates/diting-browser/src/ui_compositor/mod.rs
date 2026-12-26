@@ -13,6 +13,8 @@ pub const DEFAULT_UI_SOCKET: &str = "/run/diting-ui.sock";
 /// Environment variable overriding [`DEFAULT_UI_SOCKET`].
 pub const UI_SOCKET_ENV: &str = "DITING_UI_SOCKET";
 
+#[cfg(all(target_os = "linux", feature = "gpu"))]
+pub(crate) mod dmabuf_sink;
 #[cfg(feature = "screenshot")]
 mod host_bridge;
 #[cfg(feature = "screenshot")]
@@ -233,6 +235,9 @@ mod unix_server {
     }
 
     async fn handle_connection(stream: UnixStream, mut stop_rx: watch::Receiver<bool>) {
+        #[cfg(feature = "gpu")]
+        use std::os::fd::AsRawFd;
+
         let (read_half, mut write_half) = stream.into_split();
         let mut reader = BufReader::new(read_half);
         let (event_tx, mut event_rx) = mpsc::unbounded_channel::<CompositorEvent>();
@@ -243,6 +248,46 @@ mod unix_server {
                     continue;
                 };
                 line.push('\n');
+                #[cfg(feature = "gpu")]
+                if let CompositorEvent::Opened {
+                    dmabuf_fds: Some(ref fds),
+                    ..
+                } = ev
+                    && !fds.is_empty()
+                {
+                    let raw_fds: Vec<std::os::fd::RawFd> =
+                        fds.iter().map(AsRawFd::as_raw_fd).collect();
+                    let bytes = line.as_bytes();
+                    let mut sent = 0usize;
+                    let mut failed = false;
+                    while sent < bytes.len() {
+                        if write_half.writable().await.is_err() {
+                            failed = true;
+                            break;
+                        }
+                        let attach: &[std::os::fd::RawFd] = if sent == 0 { &raw_fds } else { &[] };
+                        match diting::diting_gpu::dmabuf::send_raw_fd_with_fds(
+                            write_half.as_ref().as_raw_fd(),
+                            &bytes[sent..],
+                            attach,
+                        ) {
+                            Ok(0) => {
+                                failed = true;
+                                break;
+                            }
+                            Ok(n) => sent += n,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                            Err(_) => {
+                                failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if failed {
+                        break;
+                    }
+                    continue;
+                }
                 if write_half.write_all(line.as_bytes()).await.is_err() {
                     break;
                 }

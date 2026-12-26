@@ -934,6 +934,7 @@ dependencies = [
  "bytemuck",
  "diting_css",
  "diting_layout",
+ "libc",
  "pollster",
  "rustc-hash 2.1.5",
  "tracing",

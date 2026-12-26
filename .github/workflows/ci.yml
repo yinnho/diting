@@ -124,7 +124,9 @@ jobs:
             rm -rf target/debug/build/v8 target/debug/build/v8-* target/debug/.fingerprint/v8-*
           fi
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --features stealth,screenshot -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets --features stealth,screenshot -- -D warnings
+          cargo clippy --workspace --all-targets --features stealth,screenshot,gpu -- -D warnings
       - name: Feature-combination compile gates
         # ARCHITECTURE.md R6: `--no-default-features` is the documented
         # acquisition-only face, and default features (with `authoring` and

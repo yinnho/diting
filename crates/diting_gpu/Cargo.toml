@@ -27,5 +27,8 @@ pollster = "1"
 rustc-hash = "2"
 tracing = "0.1"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [lints]
 workspace = true

@@ -14,6 +14,7 @@ pub(crate) const QUAD_KIND_SHADOW: u32 = 3;
 pub(crate) const FLAG_SHADOW_INSET: u32 = 1 << 0;
 pub(crate) const FLAG_CLIP_ROUNDED: u32 = 1 << 1;
 pub(crate) const FLAG_HAS_XF: u32 = 1 << 2;
+pub(crate) const FLAG_ALLOW_ZERO_ALPHA: u32 = 1 << 3;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -104,7 +105,20 @@ pub(crate) struct BlurUniform {
     pub params: [f32; 4],
     /// `[src_origin_y, tap_radius, flags_f32, 0.0]`.
     pub params2: [f32; 4],
-    /// Active copied source bounds `[copy_w, copy_h, 0.0, 0.0]` inside the pooled
-    /// blur texture so linear sampling clamps cleanly to `[0.5, copy - 0.5]`.
+    /// Active copied source bounds `[copy_w, copy_h, sample_scale, 0.0]` inside
+    /// the pooled blur texture (`sample_scale = 1.0` full-res, `0.5` half-res)
+    /// so linear sampling clamps cleanly to `[0.5, copy - 0.5]`.
     pub src_bounds: [f32; 4],
+}
+
+/// Uniform payload for `DOWNSAMPLE_WGSL` 2× premultiplied box downsample (48 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub(crate) struct DownsampleUniform {
+    /// `[dst_tex_w, dst_tex_h, src_tex_w, src_tex_h]`.
+    pub viewport: [f32; 4],
+    /// `[dst_w, dst_h, src_x, src_y]` (output covers `[0..dst_w, 0..dst_h]`).
+    pub dst_and_src: [f32; 4],
+    /// `[src_w, src_h, 0.0, 0.0]` (valid source region inside `color_tex`).
+    pub src_size: [f32; 4],
 }

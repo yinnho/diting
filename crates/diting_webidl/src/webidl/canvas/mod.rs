@@ -2,6 +2,7 @@
 
 pub(crate) mod canvas2d_draw;
 pub(crate) mod canvas2d_elem;
+pub(crate) mod canvas2d_gpu;
 pub(crate) mod canvas2d_raster;
 pub(crate) mod canvas2d_text;
 pub(crate) mod canvas_api;
