@@ -474,16 +474,22 @@ impl DomTree {
                         if in_shadow && !index.has_part_rules {
                             None
                         } else {
-                            let is_root = n.parent.is_some_and(|p| {
-                                p == inner.document
-                                    || (inner.generations.get(p.index()).copied()
-                                        == Some(p.generation())
-                                        && inner
-                                            .nodes
-                                            .get(p.index())
-                                            .and_then(|pn| pn.as_ref())
-                                            .is_some_and(|pn| pn.is_document()))
-                            });
+                            let is_root = match n.parent {
+                                Some(p) => {
+                                    p == inner.document
+                                        || (inner.generations.get(p.index()).copied()
+                                            == Some(p.generation())
+                                            && inner
+                                                .nodes
+                                                .get(p.index())
+                                                .and_then(|pn| pn.as_ref())
+                                                .is_some_and(|pn| pn.is_document()))
+                                }
+                                None => {
+                                    !inner.subdoc_roots.is_empty()
+                                        && inner.subdoc_roots.contains(&desc_id)
+                                }
+                            };
                             need_sort = index.buckets.probe_element(
                                 n,
                                 name.local.as_str(),

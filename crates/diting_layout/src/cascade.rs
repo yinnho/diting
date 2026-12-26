@@ -610,3 +610,148 @@ pub fn compute_styles_timed_within_cached(
         css_key,
     )
 }
+
+#[cfg(test)]
+mod within_incremental_tests {
+    use super::*;
+    use diting_dom::tree::{Attribute, NodeData};
+    use diting_html5ever::{LocalName, Namespace, QualName, ns};
+
+    fn mk_el(tag: &str, attrs: &[(&str, &str)]) -> NodeData {
+        NodeData::Element {
+            name: QualName::new(None, ns!(html), LocalName::from(tag)),
+            attrs: attrs
+                .iter()
+                .map(|(k, v)| Attribute {
+                    name: QualName::new(None, Namespace::default(), LocalName::from(*k)),
+                    value: (*v).to_string(),
+                })
+                .collect(),
+            template_contents: None,
+            mathml_annotation_xml_integration_point: false,
+            live_value: None,
+            live_checked: None,
+            live_indeterminate: false,
+        }
+    }
+
+    #[test]
+    fn compute_styles_timed_within_cached_matches_uncached_including_root_and_mutations() {
+        let tree = diting_dom::parse_html(
+            "<!DOCTYPE html><html><body><div id=\"host\" class=\"box\"></div></body></html>",
+        );
+        let iframe_root = tree.new_node(mk_el("html", &[]));
+        tree.set_subdoc_root(iframe_root, true);
+        let iframe_body = tree.new_node(mk_el("body", &[]));
+        let card = tree.new_node(mk_el("div", &[("class", "card")]));
+        let item = tree.new_node(mk_el("span", &[("class", "item")]));
+        tree.append_child(iframe_root, iframe_body);
+        tree.append_child(iframe_body, card);
+        tree.append_child(card, item);
+
+        let iframe_css = r#"
+            :root { --accent: rgb(10, 20, 30); color: rgb(1, 2, 3); }
+            .card { color: var(--accent); }
+            .card.hot { opacity: 0.5; }
+            .card:has(.flag) { width: 120px; }
+        "#;
+        let main_css = ".box { width: 200px; } .box.active { opacity: 0.25; }";
+        let (iframe_rules, iframe_kf) = diting_css::parse_stylesheet_timed(
+            iframe_css,
+            (800.0, 600.0),
+            diting_css::CssMediaType::Screen,
+        );
+        let (main_rules, main_kf) = diting_css::parse_stylesheet_timed(
+            main_css,
+            (800.0, 600.0),
+            diting_css::CssMediaType::Screen,
+        );
+
+        // Prime both main-doc and iframe cached cascades.
+        let main0 = compute_styles_timed(
+            &tree,
+            &main_rules,
+            &main_kf,
+            None,
+            &[],
+            (800.0, 600.0),
+            Some(1),
+        );
+        let sub0 = compute_styles_timed_within_cached(
+            &tree,
+            &iframe_rules,
+            &iframe_kf,
+            None,
+            iframe_root,
+            &[],
+            (400.0, 300.0),
+            Some(2),
+        );
+        let sub0_uncached = compute_styles_timed_within(
+            &tree,
+            &iframe_rules,
+            &iframe_kf,
+            None,
+            iframe_root,
+            &[],
+            (400.0, 300.0),
+        );
+        assert_eq!(sub0, sub0_uncached);
+        assert_eq!(
+            sub0.get(&iframe_root).and_then(|s| s.color),
+            Some(diting_css::Color(1, 2, 3, 255)),
+            ":root rule must apply to subdoc_root in within cascade"
+        );
+        assert_eq!(
+            sub0.get(&card).and_then(|s| s.color),
+            Some(diting_css::Color(10, 20, 30, 255)),
+            ":root custom property must inherit into subdoc_root descendants"
+        );
+
+        // Mutate iframe + interleave main-doc cascade: neither loses dirty stamps.
+        tree.set_attribute_noted(card, "class", "card hot");
+        tree.set_attribute_noted(item, "class", "item flag");
+        let host = tree.get_element_by_id("host").unwrap();
+        tree.set_attribute_noted(host, "class", "box active");
+
+        let main1 = compute_styles_timed(
+            &tree,
+            &main_rules,
+            &main_kf,
+            None,
+            &[],
+            (800.0, 600.0),
+            Some(1),
+        );
+        assert_ne!(
+            main0.get(&host).and_then(|s| s.opacity),
+            main1.get(&host).and_then(|s| s.opacity)
+        );
+
+        let sub1 = compute_styles_timed_within_cached(
+            &tree,
+            &iframe_rules,
+            &iframe_kf,
+            None,
+            iframe_root,
+            &[],
+            (400.0, 300.0),
+            Some(2),
+        );
+        let sub1_uncached = compute_styles_timed_within(
+            &tree,
+            &iframe_rules,
+            &iframe_kf,
+            None,
+            iframe_root,
+            &[],
+            (400.0, 300.0),
+        );
+        assert_eq!(sub1, sub1_uncached);
+        assert_eq!(sub1.get(&card).and_then(|s| s.opacity), Some(0.5));
+        assert_eq!(
+            sub1.get(&card).and_then(|s| s.width),
+            Some(diting_css::Length::Px(120.0))
+        );
+    }
+}

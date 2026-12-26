@@ -373,7 +373,7 @@ pub(crate) struct DomTreeInner {
     pub(crate) shadow_roots: FxHashMap<NodeId, ShadowRoot>,
     pub(crate) shadow_root_flags: FxHashMap<NodeId, ShadowRootFlags>,
     pub(crate) manual_slot_assignments: FxHashMap<NodeId, Vec<NodeId>>,
-    shadow_roots_by_host: FxHashMap<NodeId, NodeId>,
+    pub(crate) shadow_roots_by_host: FxHashMap<NodeId, NodeId>,
     /// Reverse index from `<template>`'s `template_contents` DocumentFragment
     /// back to its host `<template>` element (WHATWG DOM §4.2.4 host-including
     /// ancestor check: prevents `t.content.appendChild(t)` cycles).
@@ -521,8 +521,40 @@ pub(crate) struct DomTreeInner {
     /// compiled buckets + live hit sets for one selector list, valid while
     /// every mutation carried a stamp.
     match_cache: Option<MatchCacheBox>,
+    /// Isolated dirty registry for subtree-scoped incremental matching
+    /// (`rule_match_sets_within_incremental`), kept separate from `match_dirty`
+    /// so main-document and iframe cascades never steal each other's stamps.
+    pub(crate) within_match_dirty: MatchDirty,
+    /// Persisted rule-match state for one active subtree root (fabricated
+    /// iframe document), boxed so documents without iframes pay only 1 pointer.
+    pub(crate) within_match_cache: Option<Box<WithinMatchCache>>,
     /// The layout crate's cascade memo (opaque; see tree/caches.rs).
     style_memo: Option<Box<dyn std::any::Any>>,
+}
+
+/// Persisted rule-match state for [`DomTree::rule_match_sets_within_incremental`].
+pub(crate) struct WithinMatchCache {
+    pub(crate) root: NodeId,
+    pub(crate) subtree_count: usize,
+    pub(crate) cached_nodes: FxHashSet<NodeId>,
+    pub(crate) cache: MatchCacheBox,
+}
+
+impl DomTreeInner {
+    #[inline]
+    pub(crate) fn has_any_match_cache(&self) -> bool {
+        self.match_cache.is_some() || self.within_match_cache.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn stamp_match_dirty(&mut self, mut f: impl FnMut(&mut MatchDirty)) {
+        if self.match_cache.is_some() {
+            f(&mut self.match_dirty);
+        }
+        if self.within_match_cache.is_some() {
+            f(&mut self.within_match_dirty);
+        }
+    }
 }
 
 // Persisted match/cascade caches: tree/caches.rs (god-file ratchet).
@@ -615,6 +647,8 @@ impl DomTree {
                 base_ever: false,
                 match_dirty: MatchDirty::default(),
                 match_cache: None,
+                within_match_dirty: MatchDirty::default(),
+                within_match_cache: None,
                 style_memo: None,
             })),
         }
@@ -909,9 +943,21 @@ impl DomTree {
     pub fn set_subdoc_root(&self, node: NodeId, active: bool) {
         let mut inner = self.inner.borrow_mut();
         if active {
-            inner.subdoc_roots.insert(node);
+            if inner.subdoc_roots.insert(node) {
+                inner.stamp_match_dirty(|d| d.set_full());
+            }
         } else {
-            inner.subdoc_roots.remove(&node);
+            let removed = inner.subdoc_roots.remove(&node);
+            if inner
+                .within_match_cache
+                .as_ref()
+                .is_some_and(|c| c.root == node)
+            {
+                inner.within_match_cache = None;
+                inner.within_match_dirty.clear();
+            } else if removed {
+                inner.stamp_match_dirty(|d| d.set_full());
+            }
         }
     }
 
@@ -970,6 +1016,7 @@ impl DomTree {
         // The match buckets were (or will be) compiled under one quirks
         // spelling; a flip needs a rebuild.
         inner.match_dirty.full = true;
+        inner.within_match_dirty.full = true;
     }
 
     pub fn is_quirks(&self) -> bool {
@@ -1181,7 +1228,9 @@ impl DomTree {
         let mut inner = self.inner.borrow_mut();
         inner.style_memo = None;
         inner.match_cache = None;
-        inner.match_dirty = MatchDirty::default();
+        inner.match_dirty.clear();
+        inner.within_match_cache = None;
+        inner.within_match_dirty.clear();
     }
 }
 

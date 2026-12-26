@@ -193,7 +193,10 @@ pub(crate) fn build_cascade_buckets(
     let t_match;
     if shadow_ranges.is_empty() && (within_root.is_some() || !tree.has_connected_shadow_roots()) {
         let sets = match (within_root, css_key) {
-            (Some(root), _) => {
+            (Some(root), Some(key)) => {
+                tree.rule_match_sets_within_incremental(&rule_selectors, root, key)
+            }
+            (Some(root), None) => {
                 std::sync::Arc::new(tree.rule_match_sets_within(&rule_selectors, &[root]))
             }
             (None, Some(key)) => tree.rule_match_sets_incremental(&rule_selectors, key),

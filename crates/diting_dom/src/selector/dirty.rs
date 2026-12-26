@@ -88,6 +88,45 @@ impl MatchDirty {
         self.parent_zone_full = true;
     }
 
+    pub(crate) fn set_full(&mut self) {
+        self.overflow_to_full();
+    }
+
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(crate) fn any(&self) -> bool {
+        self.full
+            || self.freed
+            || self.structure
+            || self.state
+            || self.live
+            || !self.roots.is_empty()
+            || !self.purge_roots.is_empty()
+            || !self.classes.is_empty()
+            || !self.ids.is_empty()
+            || !self.attrs.is_empty()
+            || !self.elem_zones.is_empty()
+            || !self.parent_zones.is_empty()
+            || self.elem_zone_full
+            || self.parent_zone_full
+    }
+
+    pub(crate) fn note_purge(&mut self, id: NodeId) {
+        if self.full {
+            return;
+        }
+        if self.purge_roots.last() == Some(&id) {
+            return;
+        }
+        if self.purge_roots.len() >= DIRTY_VEC_CAP {
+            self.set_full();
+            return;
+        }
+        self.purge_roots.push(id);
+    }
+
     pub(crate) fn inserted(&mut self, root: NodeId) {
         self.structure = true;
         if self.full {
@@ -227,5 +266,19 @@ mod tests {
         assert!(d2.full);
         assert!(d2.classes.is_empty());
         assert!(d2.attrs.is_empty());
+
+        let mut d3 = MatchDirty::default();
+        assert!(!d3.any());
+        d3.note_purge(NodeId::new(1));
+        d3.note_purge(NodeId::new(1));
+        assert_eq!(d3.purge_roots.len(), 1);
+        assert!(d3.any());
+        for i in 2..=(DIRTY_VEC_CAP + 2) {
+            d3.note_purge(NodeId::new(i as u32));
+        }
+        assert!(d3.full);
+        assert!(d3.purge_roots.is_empty());
+        d3.clear();
+        assert!(!d3.any());
     }
 }

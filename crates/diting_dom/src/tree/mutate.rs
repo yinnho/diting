@@ -116,12 +116,15 @@ impl DomTree {
         // removal side. A parked state anchor returning with the subtree
         // flips `:hover`/`:focus` compounds on its new ancestors — state
         // rules re-match (the detach stamp may be one mutation ago).
-        if inner.match_cache.is_some() {
-            if super::state::state_anchor_within(&inner, child_id) {
-                inner.match_dirty.state = true;
-            }
-            inner.match_dirty.parent_zone(parent_id);
-            inner.match_dirty.inserted(child_id);
+        if inner.has_any_match_cache() {
+            let has_state = super::state::state_anchor_within(&inner, child_id);
+            inner.stamp_match_dirty(|d| {
+                if has_state {
+                    d.state = true;
+                }
+                d.parent_zone(parent_id);
+                d.inserted(child_id);
+            });
         }
         let anc = super::style_epoch::ancestor_info_inner(&inner, parent_id);
         if anc.connected {
@@ -227,12 +230,15 @@ impl DomTree {
 
         // Incremental match stamp, mirroring append_child's (state anchor
         // re-entering the document included).
-        if inner.match_cache.is_some() {
-            if super::state::state_anchor_within(&inner, new_sibling_id) {
-                inner.match_dirty.state = true;
-            }
-            inner.match_dirty.parent_zone(parent_id);
-            inner.match_dirty.inserted(new_sibling_id);
+        if inner.has_any_match_cache() {
+            let has_state = super::state::state_anchor_within(&inner, new_sibling_id);
+            inner.stamp_match_dirty(|d| {
+                if has_state {
+                    d.state = true;
+                }
+                d.parent_zone(parent_id);
+                d.inserted(new_sibling_id);
+            });
         }
         let anc = super::style_epoch::ancestor_info_inner(&inner, parent_id);
         if anc.connected {
@@ -364,12 +370,15 @@ impl DomTree {
                     anc.inside_style,
                 );
             }
-            if inner.match_cache.is_some() {
-                if super::state::state_anchor_within(&inner, node_id) {
-                    inner.match_dirty.state = true;
-                }
-                inner.match_dirty.parent_zone(parent_id);
-                inner.match_dirty.detached(node_id);
+            if inner.has_any_match_cache() {
+                let has_state = super::state::state_anchor_within(&inner, node_id);
+                inner.stamp_match_dirty(|d| {
+                    if has_state {
+                        d.state = true;
+                    }
+                    d.parent_zone(parent_id);
+                    d.detached(node_id);
+                });
             }
         }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
@@ -550,16 +559,25 @@ impl DomTree {
             if matches!(inner.nodes.get(id.index()), Some(Some(_))) {
                 inner.nodes[id.index()] = None;
                 inner.live_nodes -= 1;
-                if inner.match_cache.is_some() {
-                    if inner.match_dirty.purge_roots.last() != Some(&id) {
-                        inner.match_dirty.purge_roots.push(id);
-                    }
-                    if inner.hovered_node == Some(id)
+                inner.subdoc_roots.remove(&id);
+                if inner
+                    .within_match_cache
+                    .as_ref()
+                    .is_some_and(|c| c.root == id)
+                {
+                    inner.within_match_cache = None;
+                    inner.within_match_dirty.clear();
+                }
+                if inner.has_any_match_cache() {
+                    let is_state = inner.hovered_node == Some(id)
                         || inner.focused_node == Some(id)
-                        || inner.active_node == Some(id)
-                    {
-                        inner.match_dirty.state = true;
-                    }
+                        || inner.active_node == Some(id);
+                    inner.stamp_match_dirty(|d| {
+                        d.note_purge(id);
+                        if is_state {
+                            d.state = true;
+                        }
+                    });
                 }
                 // free_list carries raw slots; the generation advance is what
                 // retires every outstanding reference to the freed node.
@@ -742,16 +760,19 @@ impl DomTree {
         };
 
         link_child_at_end(&mut inner, parent_id, child_id, target_last);
-        if inner.match_cache.is_some() {
-            if let Some(op) = old_parent {
-                inner.match_dirty.parent_zone(op);
-                inner.match_dirty.detached(child_id);
-            }
-            if super::state::state_anchor_within(&inner, child_id) {
-                inner.match_dirty.state = true;
-            }
-            inner.match_dirty.parent_zone(parent_id);
-            inner.match_dirty.inserted(child_id);
+        if inner.has_any_match_cache() {
+            let has_state = super::state::state_anchor_within(&inner, child_id);
+            inner.stamp_match_dirty(|d| {
+                if let Some(op) = old_parent {
+                    d.parent_zone(op);
+                    d.detached(child_id);
+                }
+                if has_state {
+                    d.state = true;
+                }
+                d.parent_zone(parent_id);
+                d.inserted(child_id);
+            });
         }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
         true
@@ -786,7 +807,7 @@ impl DomTree {
             Some(p) => p.last_child,
             None => return false,
         };
-        let has_match_cache = inner.match_cache.is_some();
+        let has_match_cache = inner.has_any_match_cache();
         let anc = super::style_epoch::ancestor_info_inner(&inner, parent_id);
 
         // Detach the entire chain from `frag_id` in O(1).
@@ -823,10 +844,13 @@ impl DomTree {
                 None
             };
             if has_match_cache {
-                if super::state::state_anchor_within(&inner, kid) {
-                    inner.match_dirty.state = true;
-                }
-                inner.match_dirty.inserted(kid);
+                let has_state = super::state::state_anchor_within(&inner, kid);
+                inner.stamp_match_dirty(|d| {
+                    if has_state {
+                        d.state = true;
+                    }
+                    d.inserted(kid);
+                });
             }
             if anc.connected {
                 super::style_epoch::on_connected_subtree_attached(
@@ -841,8 +865,10 @@ impl DomTree {
             cur = next;
         }
         if has_match_cache {
-            inner.match_dirty.parent_zone(frag_id);
-            inner.match_dirty.parent_zone(parent_id);
+            inner.stamp_match_dirty(|d| {
+                d.parent_zone(frag_id);
+                d.parent_zone(parent_id);
+            });
         }
         if anc.connected {
             inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
@@ -913,7 +939,7 @@ impl DomTree {
         };
 
         let connected = Self::is_connected_inner(&inner, parent_id);
-        let has_match_cache = inner.match_cache.is_some();
+        let has_match_cache = inner.has_any_match_cache();
 
         // Case 0: no existing children (most common during fresh DOM construction).
         let Some(first_cid) = first_child else {
@@ -929,8 +955,10 @@ impl DomTree {
                     inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
                 }
                 if has_match_cache {
-                    inner.match_dirty.parent_zone(parent_id);
-                    inner.match_dirty.inserted(tn);
+                    inner.stamp_match_dirty(|d| {
+                        d.parent_zone(parent_id);
+                        d.inserted(tn);
+                    });
                 }
                 inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
             }
@@ -959,8 +987,10 @@ impl DomTree {
                     inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
                 }
                 if has_match_cache {
-                    inner.match_dirty.parent_zone(parent_id);
-                    inner.match_dirty.structure = true;
+                    inner.stamp_match_dirty(|d| {
+                        d.parent_zone(parent_id);
+                        d.structure = true;
+                    });
                 }
                 inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
                 return Some(connected);
@@ -985,11 +1015,13 @@ impl DomTree {
                 inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
             }
             if has_match_cache {
-                inner.match_dirty.parent_zone(parent_id);
-                inner.match_dirty.detached(first_cid);
-                if let Some(tn) = new_tn {
-                    inner.match_dirty.inserted(tn);
-                }
+                inner.stamp_match_dirty(|d| {
+                    d.parent_zone(parent_id);
+                    d.detached(first_cid);
+                    if let Some(tn) = new_tn {
+                        d.inserted(tn);
+                    }
+                });
             }
             inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
             return Some(connected);
@@ -1034,13 +1066,15 @@ impl DomTree {
             inner.structure_epoch_gen = inner.structure_epoch_gen.wrapping_add(1);
         }
         if has_match_cache {
-            inner.match_dirty.parent_zone(parent_id);
-            for cid in old_children {
-                inner.match_dirty.detached(cid);
-            }
-            if let Some(tn) = new_tn {
-                inner.match_dirty.inserted(tn);
-            }
+            inner.stamp_match_dirty(|d| {
+                d.parent_zone(parent_id);
+                for &cid in &old_children {
+                    d.detached(cid);
+                }
+                if let Some(tn) = new_tn {
+                    d.inserted(tn);
+                }
+            });
         }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
         Some(connected)

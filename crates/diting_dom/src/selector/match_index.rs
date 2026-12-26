@@ -12,6 +12,7 @@ use std::hash::Hasher as _;
 use std::sync::Arc;
 
 mod probe;
+mod within;
 
 pub(crate) use probe::RuleIndex;
 pub use probe::RuleMatchSets;
@@ -94,28 +95,20 @@ impl DomTree {
     }
 
     /// Subtree-scoped variant (fabricated iframe documents): probe only the
-    /// descendants of `roots`. The document-rooted probe never reaches an
-    /// orphan tree, so reusing it there would silently match no rule.
+    /// descendants of `roots` (crossing nested shadow roots iteratively). The
+    /// document-rooted probe never reaches an orphan tree, so reusing it there
+    /// would silently match no rule.
     pub fn rule_match_sets_within(
         &self,
         rule_selectors: &[&str],
         roots: &[NodeId],
     ) -> RuleMatchSets {
         let mut probe_ids: Vec<NodeId> = Vec::new();
-        for root in roots {
-            if self.with_node(*root, |n| n.is_element()).unwrap_or(false) {
-                probe_ids.push(*root);
-                if let Some(sr) = self.shadow_root(*root) {
-                    probe_ids.extend(self.descendants(sr));
-                }
+        {
+            let inner = self.borrow_inner();
+            for &root in roots {
+                within::collect_within_probe_ids_inner(&inner, root, &mut probe_ids, None);
             }
-            let desc = self.descendants(*root);
-            for &nid in &desc {
-                if let Some(sr) = self.shadow_root(nid) {
-                    probe_ids.extend(self.descendants(sr));
-                }
-            }
-            probe_ids.extend(desc);
         }
         self.rule_match_sets_probing(rule_selectors, probe_ids)
     }

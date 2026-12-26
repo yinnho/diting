@@ -56,13 +56,20 @@ impl DomTree {
             };
             if let Some(last_child_id) = last_child_id {
                 let mut inner = self.inner.borrow_mut();
-                if let Some(Some(node)) = inner.nodes.get_mut(last_child_id.index())
+                let appended = if let Some(Some(node)) = inner.nodes.get_mut(last_child_id.index())
                     && let NodeData::Text { contents } = &mut node.data
                 {
                     contents.push_str(text);
+                    true
+                } else {
+                    false
+                };
+                if appended {
                     // An empty text child turning non-empty flips :empty.
-                    inner.match_dirty.parent_zone(parent_id);
-                    inner.match_dirty.structure = true;
+                    inner.stamp_match_dirty(|d| {
+                        d.parent_zone(parent_id);
+                        d.structure = true;
+                    });
                     if !text.is_empty() && inner.stylesheet_elem_count > 0 {
                         let anc = super::style_epoch::ancestor_info_inner(&inner, parent_id);
                         if anc.connected && anc.inside_style {

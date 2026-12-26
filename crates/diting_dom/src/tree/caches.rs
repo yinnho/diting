@@ -3,7 +3,7 @@
 //! per-element cascade memo. Split from tree.rs (god-file ratchet,
 //! ARCHITECTURE.md §6 P2).
 
-use super::{DomTree, MatchCacheBox, MatchDirty, NodeId};
+use super::{DomTree, MatchCacheBox, MatchDirty, NodeId, WithinMatchCache};
 
 impl DomTree {
     /// Mark an element's selector matches stale without saying what
@@ -11,9 +11,7 @@ impl DomTree {
     /// use the scoped hooks instead (`note_attr_change` and friends).
     pub fn note_restyle(&self, _id: NodeId) {
         let mut inner = self.inner.borrow_mut();
-        if inner.match_cache.is_some() {
-            inner.match_dirty.full = true;
-        }
+        inner.stamp_match_dirty(|d| d.set_full());
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
     }
 
@@ -39,6 +37,33 @@ impl DomTree {
         self.inner.borrow_mut().match_cache = Some(cache);
     }
 
+    pub(crate) fn take_within_match_dirty(&self) -> MatchDirty {
+        std::mem::take(&mut self.inner.borrow_mut().within_match_dirty)
+    }
+
+    pub(crate) fn take_within_match_cache(&self) -> Option<Box<WithinMatchCache>> {
+        self.inner.borrow_mut().within_match_cache.take()
+    }
+
+    pub(crate) fn set_within_match_cache(&self, cache: Box<WithinMatchCache>) {
+        self.inner.borrow_mut().within_match_cache = Some(cache);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_within_match_cache(&self) -> bool {
+        self.inner.borrow().within_match_cache.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn within_match_dirty_any(&self) -> bool {
+        self.inner.borrow().within_match_dirty.any()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn match_dirty_any(&self) -> bool {
+        self.inner.borrow().match_dirty.any()
+    }
+
     /// Hand out the persisted cascade memo — opaque here, the dom crate
     /// cannot name ComputedStyle; every entry is keyed on its full inputs,
     /// so no mutation path needs to invalidate it. The caller puts it back
@@ -58,7 +83,7 @@ impl DomTree {
     pub fn note_attr_change(&self, id: NodeId, name: &str, old: Option<&str>, new: Option<&str>) {
         let mut inner = self.inner.borrow_mut();
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
-        if inner.match_cache.is_some() {
+        if inner.has_any_match_cache() {
             let parent = if inner.generations.get(id.index()).copied() == Some(id.generation()) {
                 inner
                     .nodes
@@ -68,8 +93,10 @@ impl DomTree {
             } else {
                 None
             };
-            inner.match_dirty.attr_change(name, old, new);
-            inner.match_dirty.attr_zone(id, parent);
+            inner.stamp_match_dirty(|d| {
+                d.attr_change(name, old, new);
+                d.attr_zone(id, parent);
+            });
         }
     }
 
@@ -90,7 +117,7 @@ impl DomTree {
         if inner.generations.get(id.index()).copied() != Some(id.generation()) {
             return (None, false);
         }
-        let has_match_cache = inner.match_cache.is_some();
+        let has_match_cache = inner.has_any_match_cache();
         let track_style_attr = name.eq_ignore_ascii_case("style");
         let is_id_attr = name == "id";
         let (old, parent, was_style_attr, now_style_attr, is_ss_elem) = {
@@ -116,10 +143,10 @@ impl DomTree {
         }
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
         if has_match_cache {
-            inner
-                .match_dirty
-                .attr_change(name, old.as_deref(), Some(value));
-            inner.match_dirty.attr_zone(id, parent);
+            inner.stamp_match_dirty(|d| {
+                d.attr_change(name, old.as_deref(), Some(value));
+                d.attr_zone(id, parent);
+            });
         }
         let style_attr_changed = was_style_attr != now_style_attr;
         let conn = if style_attr_changed || is_ss_elem {
@@ -207,16 +234,14 @@ impl DomTree {
     /// up the chain and every descendant-combinator subject under it).
     pub(crate) fn note_state_change(&self) {
         let mut inner = self.inner.borrow_mut();
-        if inner.match_cache.is_some() {
-            inner.match_dirty.state = true;
-        }
+        inner.stamp_match_dirty(|d| d.state = true);
     }
 
     /// A text node's data changed in place (`:empty` on its parent).
     pub fn note_text_change(&self, id: NodeId) {
         let mut inner = self.inner.borrow_mut();
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
-        if inner.match_cache.is_some() {
+        if inner.has_any_match_cache() {
             let parent = if inner.generations.get(id.index()).copied() == Some(id.generation()) {
                 inner
                     .nodes
@@ -226,10 +251,12 @@ impl DomTree {
             } else {
                 None
             };
-            if let Some(p) = parent {
-                inner.match_dirty.parent_zone(p);
-            }
-            inner.match_dirty.structure = true;
+            inner.stamp_match_dirty(|d| {
+                if let Some(p) = parent {
+                    d.parent_zone(p);
+                }
+                d.structure = true;
+            });
         }
     }
 
@@ -238,10 +265,10 @@ impl DomTree {
     /// `:user-valid`/`:user-invalid` and the other live-state rules).
     pub fn note_live_change(&self) {
         let mut inner = self.inner.borrow_mut();
-        if inner.match_cache.is_some() {
-            inner.match_dirty.live = true;
-            inner.match_dirty.state = true;
-        }
+        inner.stamp_match_dirty(|d| {
+            d.live = true;
+            d.state = true;
+        });
         inner.mutate_gen = inner.mutate_gen.wrapping_add(1);
         inner.epoch_gen = inner.epoch_gen.wrapping_add(1);
         inner.layout_epoch_gen = inner.layout_epoch_gen.wrapping_add(1);
