@@ -174,6 +174,19 @@ pub fn get_iframe_el<'s>(
     webidl::core::v8_util::priv_get_obj(scope, iframe_doc, b"diting#iframeEl")
 }
 
+/// Re-prototype a freshly constructed host WebIDL object onto an iframe
+/// window's realm-local mirror of its prototype so `instanceof` checks inside
+/// the iframe observe the iframe's own interface prototypes.
+#[inline]
+pub fn reproto_host_obj_to_iframe(
+    scope: &mut v8::PinScope<'_, '_>,
+    top_global: v8::Local<'_, v8::Object>,
+    win: v8::Local<'_, v8::Object>,
+    obj: v8::Local<'_, v8::Object>,
+) {
+    webidl::iframe::iframe_proto::reproto_host_obj_to_iframe(scope, top_global, win, obj);
+}
+
 pub use webidl::dom::domsmall_api::parse_xml_stylesheet_pseudo_attrs;
 pub use webidl::html::script_prep::{
     flush_written_defer_scripts, has_pending_written_defer_scripts,

@@ -415,6 +415,31 @@ impl Page {
             return;
         }
         self.init_js();
+        if let Some(js) = &mut self.js {
+            let now_epoch_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs_f64() * 1000.0)
+                .unwrap_or(0.0);
+            js.set_navigation_timing(diting_js::NavigationNetworkTiming {
+                nav_start_epoch_ms: now_epoch_ms,
+                fetch_elapsed_ms: 0.0,
+                is_http: false,
+                is_https: false,
+                response_status: 0,
+                nav_type: "navigate",
+                ..Default::default()
+            });
+            js.set_ready_state("loading");
+            js.set_ready_state("interactive");
+            js.dispatch_lifecycle_event(
+                diting_js::LifecycleTarget::Document,
+                "DOMContentLoaded",
+                true,
+                false,
+            );
+            js.set_ready_state("complete");
+            js.dispatch_lifecycle_event(diting_js::LifecycleTarget::Window, "load", false, false);
+        }
         let priv_preload_sources = self.privileged_preload_scripts.clone();
         let preload_sources = self.preload_scripts.clone();
         if let Some(js) = &mut self.js {
@@ -524,5 +549,65 @@ impl Page {
             .as_mut()
             .ok_or_else(|| "JS runtime unavailable".to_string())?;
         js.inspector_dispatch(call_id, message)
+    }
+}
+
+/// Assemble a [`diting_js::NavigationNetworkTiming`] from a committed document
+/// response and its task-local [`diting_net::progress::NavWireCapture`].
+pub(super) fn build_nav_network_timing(
+    nav_start_epoch_ms: f64,
+    t_fetch: std::time::Instant,
+    fetch_elapsed_ms: f64,
+    method: &str,
+    response: &diting_net::Response,
+    cap: &diting_net::progress::NavWireCapture,
+    content_type: Option<&str>,
+) -> diting_js::NavigationNetworkTiming {
+    let wm = cap.wire_meta.as_ref();
+    let elapsed_of = |at: Option<std::time::Instant>| -> Option<f64> {
+        at.map(|inst| inst.saturating_duration_since(t_fetch).as_secs_f64() * 1000.0)
+    };
+    let decoded_len = response.body.len() as u64;
+    let encoded_len = wm
+        .and_then(|m| m.encoded_body_size)
+        .map(|n| n as u64)
+        .or_else(|| {
+            response
+                .header("content-length")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+        })
+        .unwrap_or(decoded_len);
+    let is_http = matches!(response.url.scheme(), "http" | "https");
+    let nav_type = match method {
+        "GET_RELOAD" => "reload",
+        "GET_TRAVERSE" => "back_forward",
+        _ => "navigate",
+    };
+    let content_encoding = wm
+        .map(|m| m.content_encoding.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            response
+                .header("content-encoding")
+                .map(|v| v.trim().to_ascii_lowercase())
+        })
+        .unwrap_or_default();
+    diting_js::NavigationNetworkTiming {
+        nav_start_epoch_ms,
+        fetch_elapsed_ms,
+        is_http,
+        is_https: response.url.scheme() == "https",
+        from_cache: response.from_cache,
+        redirect_count: response.redirect_hops.len() as u32,
+        encoded_body_size: encoded_len,
+        decoded_body_size: decoded_len,
+        response_start_elapsed_ms: elapsed_of(wm.and_then(|m| m.final_response_headers_at)),
+        redirect_end_elapsed_ms: elapsed_of(cap.redirect_end_at),
+        first_interim_elapsed_ms: elapsed_of(wm.and_then(|m| m.first_interim_response_at)),
+        response_status: response.status,
+        nav_type,
+        next_hop_protocol: wm.map(|m| m.next_hop_protocol.clone()).unwrap_or_default(),
+        content_type: content_type.unwrap_or_default().to_string(),
+        content_encoding,
     }
 }

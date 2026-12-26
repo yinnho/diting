@@ -417,6 +417,7 @@ fn performance_timing_is_non_constant_monotonic_and_accepts_measured_nav() {
         redirect_count: 1,
         encoded_body_size: 4321,
         decoded_body_size: 9876,
+        ..Default::default()
     });
     let v: serde_json::Value =
         serde_json::from_str(rt.evaluate(probe).unwrap().as_str().unwrap()).unwrap();

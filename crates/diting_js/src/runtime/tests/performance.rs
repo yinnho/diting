@@ -535,3 +535,388 @@ fn performance_entry_constructors_exposed() {
         })
     );
 }
+
+#[test]
+fn performance_timing_all_21_keys_and_non_future_clock() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let v = rt
+        .evaluate(
+            r#"(function() {
+                const keys = [
+                    'navigationStart', 'unloadEventStart', 'unloadEventEnd',
+                    'redirectStart', 'redirectEnd', 'fetchStart',
+                    'domainLookupStart', 'domainLookupEnd', 'connectStart', 'connectEnd',
+                    'secureConnectionStart', 'requestStart', 'responseStart', 'responseEnd',
+                    'domLoading', 'domInteractive', 'domContentLoadedEventStart',
+                    'domContentLoadedEventEnd', 'domComplete', 'loadEventStart', 'loadEventEnd'
+                ];
+                const t = performance.timing;
+                const now = Date.now();
+                const allNumInt = keys.every(k => typeof t[k] === 'number' && Number.isInteger(t[k]));
+                const protoAll = keys.every(k => !!Object.getOwnPropertyDescriptor(PerformanceTiming.prototype, k));
+                const j = t.toJSON();
+                return {
+                    allNumInt,
+                    protoAll,
+                    ownCount: Object.getOwnPropertyNames(t).length,
+                    jsonCount: Object.keys(j).length,
+                    zeroed: t.unloadEventStart === 0 && t.unloadEventEnd === 0
+                        && t.redirectStart === 0 && t.redirectEnd === 0,
+                    notFuture: t.loadEventEnd > 0 && t.loadEventEnd <= now,
+                    mono: t.navigationStart <= t.fetchStart
+                        && t.fetchStart <= t.responseStart
+                        && t.responseStart <= t.responseEnd
+                        && t.responseEnd <= t.domInteractive
+                        && t.domInteractive <= t.loadEventEnd,
+                };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "allNumInt": true,
+            "protoAll": true,
+            "ownCount": 0,
+            "jsonCount": 21,
+            "zeroed": true,
+            "notFuture": true,
+            "mono": true
+        })
+    );
+}
+
+#[test]
+fn navigation_entry_live_duration_updates_after_load() {
+    let mut rt = setup_runtime("<html><body>hello</body></html>");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
+        * 1000.0;
+    rt.set_navigation_timing(crate::NavigationNetworkTiming {
+        nav_start_epoch_ms: now_ms - 50.0,
+        fetch_elapsed_ms: 20.0,
+        is_http: true,
+        is_https: false,
+        response_start_elapsed_ms: Some(12.0),
+        response_status: 200,
+        next_hop_protocol: "http/1.1".to_string(),
+        ..Default::default()
+    });
+    rt.set_ready_state("loading");
+    let early = rt
+        .evaluate(
+            r#"(function() {
+                window.__earlyNav = performance.getEntriesByType('navigation')[0];
+                return {
+                    dur: window.__earlyNav.duration,
+                    loadEnd: window.__earlyNav.loadEventEnd,
+                };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(early, serde_json::json!({ "dur": 0, "loadEnd": 0 }));
+
+    rt.set_ready_state("interactive");
+    rt.dispatch_lifecycle_event(
+        crate::LifecycleTarget::Document,
+        "DOMContentLoaded",
+        true,
+        false,
+    );
+    rt.set_ready_state("complete");
+    rt.dispatch_lifecycle_event(crate::LifecycleTarget::Window, "load", false, false);
+
+    let after = rt
+        .evaluate(
+            r#"(function() {
+                const n = window.__earlyNav;
+                const t = performance.timing;
+                return {
+                    sameObj: n === performance.getEntriesByType('navigation')[0],
+                    durPositive: n.duration > 0,
+                    durMatchesLoad: n.duration === n.loadEventEnd,
+                    jsonMatches: n.toJSON().duration === n.duration,
+                    notFuture: t.loadEventEnd <= Date.now(),
+                    mono: t.responseEnd <= t.domInteractive && t.domInteractive <= t.loadEventEnd,
+                };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        after,
+        serde_json::json!({
+            "sameObj": true,
+            "durPositive": true,
+            "durMatchesLoad": true,
+            "jsonMatches": true,
+            "notFuture": true,
+            "mono": true
+        })
+    );
+}
+
+#[test]
+fn navigation_timing_local_scheme_real_ttfb_and_nav_types() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
+        * 1000.0;
+
+    // 1. Local scheme (`data:` / `about:`): zero network splits, transferSize=0, proto=""
+    rt.set_navigation_timing(crate::NavigationNetworkTiming {
+        nav_start_epoch_ms: now_ms - 5.0,
+        fetch_elapsed_ms: 0.0,
+        is_http: false,
+        is_https: false,
+        response_status: 0,
+        nav_type: "navigate",
+        ..Default::default()
+    });
+    let local = rt
+        .evaluate(
+            r#"(function() {
+                const t = performance.timing;
+                const n = performance.getEntriesByType('navigation')[0];
+                return {
+                    zeroSplit: t.navigationStart === t.fetchStart
+                        && t.fetchStart === t.domainLookupStart
+                        && t.domainLookupStart === t.domainLookupEnd
+                        && t.domainLookupEnd === t.connectStart
+                        && t.connectStart === t.connectEnd
+                        && t.connectEnd === t.requestStart
+                        && t.requestStart === t.responseStart
+                        && t.responseStart === t.responseEnd
+                        && t.domLoading === t.responseEnd,
+                    tls: t.secureConnectionStart,
+                    redir: t.redirectStart + t.redirectEnd,
+                    xfer: n.transferSize,
+                    proto: n.nextHopProtocol,
+                    status: n.responseStatus,
+                    fetchRel: n.fetchStart,
+                };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        local,
+        serde_json::json!({
+            "zeroSplit": true,
+            "tls": 0,
+            "redir": 0,
+            "xfer": 0,
+            "proto": "",
+            "status": 0,
+            "fetchRel": 0
+        })
+    );
+
+    // 2. Real HTTP wire TTFB + interim 1xx + redirect + reload
+    rt.set_navigation_timing(crate::NavigationNetworkTiming {
+        nav_start_epoch_ms: now_ms - 140.0,
+        fetch_elapsed_ms: 120.0,
+        is_http: true,
+        is_https: true,
+        from_cache: false,
+        redirect_count: 1,
+        encoded_body_size: 2048,
+        decoded_body_size: 6144,
+        response_start_elapsed_ms: Some(75.0),
+        redirect_end_elapsed_ms: Some(25.0),
+        first_interim_elapsed_ms: Some(50.0),
+        response_status: 200,
+        nav_type: "reload",
+        next_hop_protocol: "h2".to_string(),
+        content_type: "application/xhtml+xml".to_string(),
+        content_encoding: "gzip".to_string(),
+    });
+    let reload = rt
+        .evaluate(
+            r#"(function() {
+                const t = performance.timing;
+                const n = performance.getEntriesByType('navigation')[0];
+                return {
+                    redirSpan: t.redirectEnd - t.redirectStart,
+                    respStartRel: n.responseStart,
+                    firstInterim: n.firstInterimResponseStart,
+                    finalHdr: n.finalResponseHeadersStart,
+                    respEndRel: n.responseEnd,
+                    navType: n.type,
+                    legacyType: performance.navigation.type,
+                    legacyRedir: performance.navigation.redirectCount,
+                    proto: n.nextHopProtocol,
+                    ct: n.contentType,
+                    ce: n.contentEncoding,
+                    status: n.responseStatus,
+                    xfer: n.transferSize,
+                };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        reload,
+        serde_json::json!({
+            "redirSpan": 25,
+            "respStartRel": 50,
+            "firstInterim": 50,
+            "finalHdr": 75,
+            "respEndRel": 120,
+            "navType": "reload",
+            "legacyType": 1,
+            "legacyRedir": 1,
+            "proto": "h2",
+            "ct": "application/xhtml+xml",
+            "ce": "gzip",
+            "status": 200,
+            "xfer": 2348
+        })
+    );
+
+    // 3. Cached back_forward navigation
+    rt.set_navigation_timing(crate::NavigationNetworkTiming {
+        nav_start_epoch_ms: now_ms - 10.0,
+        fetch_elapsed_ms: 2.0,
+        is_http: true,
+        is_https: false,
+        from_cache: true,
+        response_status: 200,
+        nav_type: "back_forward",
+        ..Default::default()
+    });
+    let bf = rt
+        .evaluate(
+            r#"(function() {
+                const n = performance.getEntriesByType('navigation')[0];
+                return {
+                    navType: n.type,
+                    legacyType: performance.navigation.type,
+                    delivery: n.deliveryType,
+                    xfer: n.transferSize,
+                };
+            })()"#,
+        )
+        .unwrap();
+    assert_eq!(
+        bf,
+        serde_json::json!({
+            "navType": "back_forward",
+            "legacyType": 2,
+            "delivery": "cache",
+            "xfer": 0
+        })
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn iframe_same_origin_and_sandboxed_xo_performance_timing() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let res = rt
+        .call_function_on_remote(
+            r#"async () => {
+                const tick = () => new Promise(r => setTimeout(r, 20));
+                const blank = document.createElement('iframe');
+                document.body.appendChild(blank);
+                const bt = blank.contentWindow.performance.timing;
+                const bn = blank.contentWindow.performance.getEntriesByType('navigation')[0];
+
+                const srcdoc = document.createElement('iframe');
+                srcdoc.srcdoc = '<!doctype html><html><body><p>ok</p></body></html>';
+                document.body.appendChild(srcdoc);
+
+                let xoMsg = null;
+                window.addEventListener('message', (e) => {
+                    if (e.data && e.data.tag === 'xo-perf') xoMsg = e.data;
+                });
+                const sb = document.createElement('iframe');
+                sb.setAttribute('sandbox', 'allow-scripts');
+                sb.srcdoc = '<!doctype html><html><body><script>' +
+                    'window.onload = function(){ setTimeout(function(){' +
+                    '  var t = performance.timing;' +
+                    '  parent.postMessage({' +
+                    '    tag: "xo-perf",' +
+                    '    navStart: t.navigationStart,' +
+                    '    loadEnd: t.loadEventEnd,' +
+                    '    jsonKeys: Object.keys(t.toJSON()).length,' +
+                    '    isolatedCtor: t.constructor === Object,' +
+                    '    navType: performance.navigation ? performance.navigation.type : -1,' +
+                    '    notFuture: t.loadEventEnd <= Date.now()' +
+                    '  }, "*");' +
+                    '}, 0); };' +
+                    '</script></body></html>';
+                document.body.appendChild(sb);
+
+                for (let i = 0; i < 10 && !xoMsg; i++) await tick();
+                const st = srcdoc.contentWindow.performance.timing;
+                const sn = srcdoc.contentWindow.performance.getEntriesByType('navigation')[0];
+                return JSON.stringify({
+                    blankProto: bt instanceof PerformanceTiming,
+                    blankOwn: Object.getOwnPropertyNames(bt).length,
+                    blankNavStart: bt.navigationStart > 0 && Number.isInteger(bt.navigationStart),
+                    blankTls: bt.secureConnectionStart,
+                    blankName: bn ? bn.name : '',
+                    blankXfer: bn ? bn.transferSize : -1,
+                    srcdocProto: st instanceof PerformanceTiming,
+                    srcdocOwn: Object.getOwnPropertyNames(st).length,
+                    srcdocName: sn ? sn.name : '',
+                    srcdocMono: st.navigationStart > 0
+                        && st.navigationStart <= st.responseEnd
+                        && st.responseEnd <= st.domInteractive
+                        && st.domInteractive <= st.loadEventEnd
+                        && st.loadEventEnd <= Date.now(),
+                    xoMsg,
+                });
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(res.value.unwrap().as_str().unwrap()).unwrap();
+    assert_eq!(v["blankProto"], true, "blank timing prototype: {v}");
+    assert_eq!(v["blankOwn"], 0, "blank timing zero own props: {v}");
+    assert_eq!(v["blankNavStart"], true, "blank navStart integer > 0: {v}");
+    assert_eq!(v["blankTls"], 0, "blank secureConnectionStart=0: {v}");
+    assert_eq!(v["blankName"], "about:blank", "blank nav entry name: {v}");
+    assert_eq!(v["blankXfer"], 0, "blank transferSize=0: {v}");
+    assert_eq!(v["srcdocProto"], true, "srcdoc timing prototype: {v}");
+    assert_eq!(v["srcdocOwn"], 0, "srcdoc timing zero own props: {v}");
+    assert_eq!(
+        v["srcdocName"], "about:srcdoc",
+        "srcdoc nav entry name: {v}"
+    );
+    assert_eq!(v["srcdocMono"], true, "srcdoc monotonic non-future: {v}");
+    assert!(
+        v["xoMsg"].is_object(),
+        "sandboxed iframe posted timing: {v}"
+    );
+    assert!(
+        v["xoMsg"]["navStart"].as_f64().unwrap_or(0.0) > 0.0,
+        "XO iframe navigationStart > 0: {v}"
+    );
+    assert!(
+        v["xoMsg"]["loadEnd"].as_f64().unwrap_or(0.0)
+            >= v["xoMsg"]["navStart"].as_f64().unwrap_or(0.0),
+        "XO iframe loadEventEnd >= navigationStart: {v}"
+    );
+    assert_eq!(
+        v["xoMsg"]["jsonKeys"], 21,
+        "XO timing toJSON has 21 keys: {v}"
+    );
+    assert_eq!(
+        v["xoMsg"]["isolatedCtor"], true,
+        "XO timing uses child Object: {v}"
+    );
+    assert_eq!(
+        v["xoMsg"]["navType"], 0,
+        "XO performance.navigation.type=0: {v}"
+    );
+    assert_eq!(
+        v["xoMsg"]["notFuture"], true,
+        "XO timing not future-dated: {v}"
+    );
+}

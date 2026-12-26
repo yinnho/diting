@@ -1006,9 +1006,14 @@ impl Page {
             .map(|d| d.as_secs_f64() * 1000.0)
             .unwrap_or(0.0);
         let t_fetch = std::time::Instant::now();
-        let response = self
-            .fetch_navigation_response(&url, url_str, method, body)
-            .await?;
+        let wire_capture = std::sync::Arc::new(std::sync::Mutex::new(
+            diting_net::progress::NavWireCapture::default(),
+        ));
+        let response = diting_net::progress::track_nav_wire_meta(
+            std::sync::Arc::clone(&wire_capture),
+            self.fetch_navigation_response(&url, url_str, method, body),
+        )
+        .await?;
         let fetch_ms = t_fetch.elapsed().as_micros();
         let t_parse = std::time::Instant::now();
 
@@ -1352,20 +1357,16 @@ impl Page {
         self.commit_navigation_history(method);
         self.init_js();
         if let Some(js) = self.js.as_mut() {
-            let decoded_len = response.body.len() as u64;
-            let encoded_len = response
-                .header("content-length")
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .unwrap_or(decoded_len);
-            js.set_navigation_timing(diting_js::NavigationNetworkTiming {
+            let cap = wire_capture.lock().map(|g| g.clone()).unwrap_or_default();
+            js.set_navigation_timing(super::realm::build_nav_network_timing(
                 nav_start_epoch_ms,
-                fetch_elapsed_ms: fetch_ms as f64 / 1000.0,
-                is_https: response.url.scheme() == "https",
-                from_cache: response.from_cache,
-                redirect_count: response.redirect_hops.len() as u32,
-                encoded_body_size: encoded_len,
-                decoded_body_size: decoded_len,
-            });
+                t_fetch,
+                fetch_ms as f64 / 1000.0,
+                method,
+                &response,
+                &cap,
+                content_type.as_deref(),
+            ));
         }
         if !doc_csp.is_empty()
             && let Some(js) = &self.js

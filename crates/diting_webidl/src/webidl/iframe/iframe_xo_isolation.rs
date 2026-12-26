@@ -851,6 +851,99 @@ fn build_xo_obj_proxy<'s>(
     v8::Proxy::new(cscope, target, handler)
 }
 
+fn build_xo_child_num_mirror<'s>(
+    cscope: &mut v8::PinScope<'s, '_>,
+    raw_src: Local<'_, v8::Object>,
+    keys: &[&str],
+) -> Local<'s, v8::Object> {
+    let dst = v8::Object::new(cscope);
+    let undef: Local<v8::Value> = v8::undefined(cscope).into();
+    let get_num_cb = |scope: &mut v8::PinScope<'_, '_>,
+                      args: v8::FunctionCallbackArguments<'_>,
+                      rv: v8::ReturnValue<'_, v8::Value>| {
+        diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |sc, args, mut rv| {
+            let Ok(pair) = Local::<v8::Array>::try_from(args.data()) else {
+                rv.set_double(0.0);
+                return;
+            };
+            let (Some(src), Some(key)) = (
+                pair.get_index(sc, 0).and_then(as_obj),
+                pair.get_index(sc, 1),
+            ) else {
+                rv.set_double(0.0);
+                return;
+            };
+            let n = src
+                .get(sc, key)
+                .and_then(|v| v.number_value(sc))
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+            rv.set_double(n);
+        });
+    };
+    for &k in keys {
+        let kv = v8_str(cscope, k);
+        let pair = v8::Array::new(cscope, 2);
+        pair.set_index(cscope, 0, raw_src.into());
+        pair.set_index(cscope, 1, kv.into());
+        if let Some(gf) = v8::Function::builder(get_num_cb)
+            .data(pair.into())
+            .length(0)
+            .build(cscope)
+        {
+            let mut desc = v8::PropertyDescriptor::new_from_get_set(gf.into(), undef);
+            desc.set_enumerable(true);
+            desc.set_configurable(true);
+            let _ = dst.define_property(cscope, kv.into(), &desc);
+        }
+    }
+    let keys_arr = v8::Array::new(cscope, keys.len() as i32);
+    for (i, &k) in keys.iter().enumerate() {
+        let kv = v8_str(cscope, k);
+        keys_arr.set_index(cscope, i as u32, kv.into());
+    }
+    let tj_data = v8::Array::new(cscope, 2);
+    tj_data.set_index(cscope, 0, raw_src.into());
+    tj_data.set_index(cscope, 1, keys_arr.into());
+    let to_json_cb = |scope: &mut v8::PinScope<'_, '_>,
+                      args: v8::FunctionCallbackArguments<'_>,
+                      rv: v8::ReturnValue<'_, v8::Value>| {
+        diting_runtime::op_reg::guard_v8_fn(scope, args, rv, |sc, args, mut rv| {
+            let out = v8::Object::new(sc);
+            if let Ok(pair) = Local::<v8::Array>::try_from(args.data())
+                && let (Some(src), Some(ks)) = (
+                    pair.get_index(sc, 0).and_then(as_obj),
+                    pair.get_index(sc, 1)
+                        .and_then(|v| Local::<v8::Array>::try_from(v).ok()),
+                )
+            {
+                for i in 0..ks.length() {
+                    let Some(kv) = ks.get_index(sc, i) else {
+                        continue;
+                    };
+                    let n = src
+                        .get(sc, kv)
+                        .and_then(|v| v.number_value(sc))
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(0.0);
+                    let nv = v8::Number::new(sc, n);
+                    let _ = out.set(sc, kv, nv.into());
+                }
+            }
+            rv.set(out.into());
+        });
+    };
+    if let Some(tj) = v8::Function::builder(to_json_cb)
+        .data(tj_data.into())
+        .length(0)
+        .build(cscope)
+    {
+        let k = v8_str(cscope, "toJSON");
+        let _ = dst.define_own_property(cscope, k.into(), tj.into(), PropertyAttribute::DONT_ENUM);
+    }
+    dst
+}
+
 /// Install fresh child-realm `navigator`, `screen`, `console`, `crypto`,
 /// `performance`, `location`, and `history` objects on a cross-origin/sandboxed
 /// iframe's `child_proxy`. Every object and function created here belongs to
@@ -994,7 +1087,15 @@ pub(super) fn install_isolated_child_globals(
     // Child-realm `performance` with 100us quantized monotonic `now()` (non-COI
     // cross-origin frame posture) plus isolated proxies for timing methods.
     let perf = v8::Object::new(cscope);
-    let perf_to = crate::webidl::perf::perf_api::clock_ms_now();
+    let raw_perf = crate::webidl::iframe::iframe_runner::iframe_backing_perf(cscope, win)
+        .or_else(|| prop_obj(cscope, top_global, "performance"));
+    let perf_to = raw_perf
+        .and_then(|rp| {
+            crate::webidl::fetch::blob_form::get_prop(cscope, rp, "timeOrigin")
+                .and_then(|v| v.number_value(cscope))
+                .filter(|n| n.is_finite() && *n > 0.0)
+        })
+        .unwrap_or_else(crate::webidl::perf::perf_api::clock_ms_now);
     let perf_state = v8::Array::new(cscope, 2);
     perf_state.set_index(cscope, 0, v8::Number::new(cscope, perf_to).into());
     perf_state.set_index(cscope, 1, v8::Number::new(cscope, 0.0).into());
@@ -1036,10 +1137,22 @@ pub(super) fn install_isolated_child_globals(
     }
     let tok = v8_str(cscope, "timeOrigin");
     let _ = perf.set(cscope, tok.into(), v8::Number::new(cscope, perf_to).into());
-    if let Some(raw_perf) =
-        prop_obj(cscope, win, "performance").or_else(|| prop_obj(cscope, top_global, "performance"))
-    {
+    if let Some(raw_perf) = raw_perf {
         crate::webidl::core::v8_util::priv_set(cscope, perf, b"diting#rawPerf", raw_perf.into());
+        if let Some(raw_timing) = prop_obj(cscope, raw_perf, "timing") {
+            let child_timing = build_xo_child_num_mirror(
+                cscope,
+                raw_timing,
+                &crate::webidl::perf::perf_entries::RESERVED_TIMING_ATTRS,
+            );
+            let tk = v8_str(cscope, "timing");
+            let _ = perf.set(cscope, tk.into(), child_timing.into());
+        }
+        if let Some(raw_nav) = prop_obj(cscope, raw_perf, "navigation") {
+            let child_nav = build_xo_child_num_mirror(cscope, raw_nav, &["type", "redirectCount"]);
+            let nk = v8_str(cscope, "navigation");
+            let _ = perf.set(cscope, nk.into(), child_nav.into());
+        }
         for m in [
             "getEntries",
             "getEntriesByType",

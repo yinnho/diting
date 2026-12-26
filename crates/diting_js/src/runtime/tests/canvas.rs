@@ -1089,3 +1089,562 @@ async fn canvasobjects_match_chrome_truth() {
         bad.join("\n")
     );
 }
+
+#[test]
+fn webgl_get_parameter_and_shader_precision_format() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let out = rt
+        .evaluate(
+            r#"(function () {
+                const c1 = document.createElement('canvas');
+                c1.width = 16; c1.height = 16;
+                const gl1 = c1.getContext('webgl');
+                const c2 = document.createElement('canvas');
+                c2.width = 16; c2.height = 16;
+                const gl2 = c2.getContext('webgl2');
+
+                const ditherDefault = gl1.getParameter(gl1.DITHER);
+                gl1.disable(gl1.DITHER);
+                const ditherOff = gl1.getParameter(gl1.DITHER);
+                const blendDefault = gl1.getParameter(gl1.BLEND);
+                gl1.enable(gl1.BLEND);
+                const blendOn = gl1.getParameter(gl1.BLEND);
+                gl1.disable(gl1.BLEND);
+                const blendOff = gl1.getParameter(gl1.BLEND);
+
+                const boolDefaults = [
+                    gl1.getParameter(gl1.POLYGON_OFFSET_FILL),
+                    gl1.getParameter(gl1.SAMPLE_ALPHA_TO_COVERAGE),
+                    gl1.getParameter(gl1.SAMPLE_COVERAGE),
+                    gl1.getParameter(gl1.SAMPLE_COVERAGE_INVERT),
+                    gl1.getParameter(gl1.STENCIL_TEST),
+                    gl1.getParameter(gl1.UNPACK_FLIP_Y_WEBGL),
+                    gl1.getParameter(gl1.UNPACK_PREMULTIPLY_ALPHA_WEBGL),
+                    gl2.getParameter(gl2.RASTERIZER_DISCARD),
+                    gl2.getParameter(gl2.TRANSFORM_FEEDBACK_PAUSED),
+                    gl2.getParameter(gl2.TRANSFORM_FEEDBACK_ACTIVE),
+                ];
+                gl1.pixelStorei(gl1.UNPACK_FLIP_Y_WEBGL, true);
+                const flipYAfter = gl1.getParameter(gl1.UNPACK_FLIP_Y_WEBGL);
+
+                const blendColor = gl1.getParameter(gl1.BLEND_COLOR);
+                const defaults = {
+                    blendColorIsF32: blendColor instanceof Float32Array,
+                    blendColorVals: Array.from(blendColor),
+                    blendEq: gl1.getParameter(gl1.BLEND_EQUATION) === gl1.FUNC_ADD,
+                    blendEqRgb: gl1.getParameter(gl1.BLEND_EQUATION_RGB) === gl1.FUNC_ADD,
+                    blendEqAlpha: gl1.getParameter(gl1.BLEND_EQUATION_ALPHA) === gl1.FUNC_ADD,
+                    blendSrcRgb: gl1.getParameter(gl1.BLEND_SRC_RGB) === gl1.ONE,
+                    blendSrcAlpha: gl1.getParameter(gl1.BLEND_SRC_ALPHA) === gl1.ONE,
+                    mipHint: gl1.getParameter(gl1.GENERATE_MIPMAP_HINT) === gl1.DONT_CARE,
+                    derivHint: gl2.getParameter(gl2.FRAGMENT_SHADER_DERIVATIVE_HINT) === gl2.DONT_CARE,
+                    sampleCovVal: gl1.getParameter(gl1.SAMPLE_COVERAGE_VALUE),
+                    stencilFunc: gl1.getParameter(gl1.STENCIL_FUNC) === gl1.ALWAYS,
+                    stencilBackFunc: gl1.getParameter(gl1.STENCIL_BACK_FUNC) === gl1.ALWAYS,
+                    stencilFail: gl1.getParameter(gl1.STENCIL_FAIL) === gl1.KEEP,
+                    stencilPassDepthFail: gl1.getParameter(gl1.STENCIL_PASS_DEPTH_FAIL) === gl1.KEEP,
+                    stencilPassDepthPass: gl1.getParameter(gl1.STENCIL_PASS_DEPTH_PASS) === gl1.KEEP,
+                    stencilBackPass: gl1.getParameter(gl1.STENCIL_BACK_PASS_DEPTH_PASS) === gl1.KEEP,
+                    stencilMask: gl1.getParameter(gl1.STENCIL_VALUE_MASK) === 0x7FFFFFFF,
+                    stencilWriteMask: gl1.getParameter(gl1.STENCIL_WRITEMASK) === 0x7FFFFFFF,
+                    stencilBackMask: gl1.getParameter(gl1.STENCIL_BACK_VALUE_MASK) === 0x7FFFFFFF,
+                    stencilBackWriteMask: gl1.getParameter(gl1.STENCIL_BACK_WRITEMASK) === 0x7FFFFFFF,
+                    unpackCs: gl1.getParameter(gl1.UNPACK_COLORSPACE_CONVERSION_WEBGL) === gl1.BROWSER_DEFAULT_WEBGL,
+                    readBufDefault: gl2.getParameter(gl2.READ_BUFFER) === gl2.BACK,
+                    drawBufDefault: gl2.getParameter(gl2.DRAW_BUFFER0) === gl2.BACK,
+                    clientWait: gl2.getParameter(gl2.MAX_CLIENT_WAIT_TIMEOUT_WEBGL),
+                    serverWait: gl2.getParameter(gl2.MAX_SERVER_WAIT_TIMEOUT),
+                };
+
+                const bindingsBefore = [
+                    gl1.getParameter(gl1.TEXTURE_BINDING_2D),
+                    gl1.getParameter(gl1.TEXTURE_BINDING_CUBE_MAP),
+                    gl1.getParameter(gl1.RENDERBUFFER_BINDING),
+                    gl2.getParameter(gl2.TEXTURE_BINDING_3D),
+                    gl2.getParameter(gl2.TEXTURE_BINDING_2D_ARRAY),
+                    gl2.getParameter(gl2.READ_FRAMEBUFFER_BINDING),
+                    gl2.getParameter(gl2.VERTEX_ARRAY_BINDING),
+                    gl2.getParameter(gl2.UNIFORM_BUFFER_BINDING),
+                    gl2.getParameter(gl2.COPY_READ_BUFFER_BINDING),
+                    gl2.getParameter(gl2.COPY_WRITE_BUFFER_BINDING),
+                    gl2.getParameter(gl2.PIXEL_PACK_BUFFER_BINDING),
+                    gl2.getParameter(gl2.PIXEL_UNPACK_BUFFER_BINDING),
+                    gl2.getParameter(gl2.SAMPLER_BINDING),
+                    gl2.getParameter(gl2.TRANSFORM_FEEDBACK_BINDING),
+                ].every(v => v === null);
+
+                const t2d = gl2.createTexture();
+                const t3d = gl2.createTexture();
+                const rb = gl2.createRenderbuffer();
+                const ubo = gl2.createBuffer();
+                const vao = gl2.createVertexArray();
+                const fbo = gl2.createFramebuffer();
+                gl2.activeTexture(gl2.TEXTURE3);
+                gl2.bindTexture(gl2.TEXTURE_2D, t2d);
+                gl2.bindTexture(gl2.TEXTURE_3D, t3d);
+                gl2.bindRenderbuffer(gl2.RENDERBUFFER, rb);
+                gl2.bindBuffer(gl2.UNIFORM_BUFFER, ubo);
+                gl2.bindVertexArray(vao);
+                gl2.bindFramebuffer(gl2.FRAMEBUFFER, fbo);
+                const bindingsAfter = {
+                    activeTex: gl2.getParameter(gl2.ACTIVE_TEXTURE) === gl2.TEXTURE3,
+                    tex2d: gl2.getParameter(gl2.TEXTURE_BINDING_2D) === t2d,
+                    tex3d: gl2.getParameter(gl2.TEXTURE_BINDING_3D) === t3d,
+                    rb: gl2.getParameter(gl2.RENDERBUFFER_BINDING) === rb,
+                    ubo: gl2.getParameter(gl2.UNIFORM_BUFFER_BINDING) === ubo,
+                    vao: gl2.getParameter(gl2.VERTEX_ARRAY_BINDING) === vao,
+                    drawFbo: gl2.getParameter(gl2.DRAW_FRAMEBUFFER_BINDING) === fbo,
+                    readFbo: gl2.getParameter(gl2.READ_FRAMEBUFFER_BINDING) === fbo,
+                    readBufFbo: gl2.getParameter(gl2.READ_BUFFER) === gl2.COLOR_ATTACHMENT0,
+                    drawBufFbo: gl2.getParameter(gl2.DRAW_BUFFER0) === gl2.COLOR_ATTACHMENT0,
+                };
+
+                const spfF = gl1.getShaderPrecisionFormat(gl1.FRAGMENT_SHADER, gl1.HIGH_FLOAT);
+                const spfI = gl1.getShaderPrecisionFormat(gl1.VERTEX_SHADER, gl1.MEDIUM_INT);
+                gl1.getError();
+                const spfBadShader = gl1.getShaderPrecisionFormat(0xDEAD, gl1.HIGH_FLOAT);
+                const spfBadShaderErr = gl1.getError();
+                const spfBadPrec = gl1.getShaderPrecisionFormat(gl1.FRAGMENT_SHADER, 0xDEAD);
+                const spfBadPrecErr = gl1.getError();
+                let spfIllegal = '';
+                try { WebGLRenderingContext.prototype.getShaderPrecisionFormat.call({}, gl1.VERTEX_SHADER, gl1.HIGH_FLOAT); }
+                catch (e) { spfIllegal = e.name; }
+                let spfGetterIllegal = '';
+                try { Object.getOwnPropertyDescriptor(WebGLShaderPrecisionFormat.prototype, 'rangeMin').get.call({}); }
+                catch (e) { spfGetterIllegal = e.name; }
+
+                return JSON.stringify({
+                    dither: [ditherDefault, ditherOff],
+                    blend: [blendDefault, blendOn, blendOff],
+                    boolDefaultsAllFalse: boolDefaults.every(v => v === false),
+                    flipYAfter,
+                    defaults,
+                    bindingsBefore,
+                    bindingsAfter,
+                    spf: {
+                        arity1: gl1.getShaderPrecisionFormat.length,
+                        arity2: gl2.getShaderPrecisionFormat.length,
+                        flt: [spfF.rangeMin, spfF.rangeMax, spfF.precision],
+                        intv: [spfI.rangeMin, spfI.rangeMax, spfI.precision],
+                        inst: spfF instanceof WebGLShaderPrecisionFormat,
+                        ownKeys: Object.keys(spfF).length,
+                        badShaderNull: spfBadShader === null,
+                        badShaderErr: spfBadShaderErr === gl1.INVALID_ENUM,
+                        badPrecNull: spfBadPrec === null,
+                        badPrecErr: spfBadPrecErr === gl1.INVALID_ENUM,
+                        illegal: spfIllegal,
+                        getterIllegal: spfGetterIllegal,
+                    },
+                });
+            })()"#,
+        )
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(out.as_str().unwrap()).unwrap();
+    assert_eq!(v["dither"], serde_json::json!([true, false]), "{v}");
+    assert_eq!(v["blend"], serde_json::json!([false, true, false]), "{v}");
+    assert_eq!(v["boolDefaultsAllFalse"], true, "{v}");
+    assert_eq!(v["flipYAfter"], true, "{v}");
+    assert_eq!(v["defaults"]["blendColorIsF32"], true, "{v}");
+    assert_eq!(
+        v["defaults"]["blendColorVals"],
+        serde_json::json!([0, 0, 0, 0]),
+        "{v}"
+    );
+    for key in [
+        "blendEq",
+        "blendEqRgb",
+        "blendEqAlpha",
+        "blendSrcRgb",
+        "blendSrcAlpha",
+        "mipHint",
+        "derivHint",
+        "stencilFunc",
+        "stencilBackFunc",
+        "stencilFail",
+        "stencilPassDepthFail",
+        "stencilPassDepthPass",
+        "stencilBackPass",
+        "stencilMask",
+        "stencilWriteMask",
+        "stencilBackMask",
+        "stencilBackWriteMask",
+        "unpackCs",
+        "readBufDefault",
+        "drawBufDefault",
+    ] {
+        assert_eq!(v["defaults"][key], true, "default {key}: {v}");
+    }
+    assert_eq!(v["defaults"]["sampleCovVal"], 1, "{v}");
+    assert_eq!(v["defaults"]["clientWait"], 0, "{v}");
+    assert_eq!(v["defaults"]["serverWait"], 0, "{v}");
+    assert_eq!(v["bindingsBefore"], true, "{v}");
+    for key in [
+        "activeTex",
+        "tex2d",
+        "tex3d",
+        "rb",
+        "ubo",
+        "vao",
+        "drawFbo",
+        "readFbo",
+        "readBufFbo",
+        "drawBufFbo",
+    ] {
+        assert_eq!(v["bindingsAfter"][key], true, "binding {key}: {v}");
+    }
+    assert_eq!(v["spf"]["arity1"], 2, "{v}");
+    assert_eq!(v["spf"]["arity2"], 2, "{v}");
+    assert_eq!(v["spf"]["flt"], serde_json::json!([127, 127, 23]), "{v}");
+    assert_eq!(v["spf"]["intv"], serde_json::json!([31, 30, 0]), "{v}");
+    assert_eq!(v["spf"]["inst"], true, "{v}");
+    assert_eq!(v["spf"]["ownKeys"], 0, "{v}");
+    assert_eq!(v["spf"]["badShaderNull"], true, "{v}");
+    assert_eq!(v["spf"]["badShaderErr"], true, "{v}");
+    assert_eq!(v["spf"]["badPrecNull"], true, "{v}");
+    assert_eq!(v["spf"]["badPrecErr"], true, "{v}");
+    assert_eq!(v["spf"]["illegal"], "TypeError", "{v}");
+    assert_eq!(v["spf"]["getterIllegal"], "TypeError", "{v}");
+}
+
+#[test]
+fn webgl2_readpixels_fbo_vao_clearbuffer_instanced_and_raster() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let out = rt
+        .evaluate(
+            r#"(function () {
+                const c = document.createElement('canvas');
+                c.width = 16; c.height = 16;
+                const gl = c.getContext('webgl2');
+
+                // 1. PACK_ALIGNMENT (4 vs 1 on gl.RGB) + 8th-arg dstOffset
+                gl.clearColor(1.0, 0.5, 0.25, 1.0);
+                gl.clear(gl.COLOR_BUFFER_BIT);
+                const rgb4 = new Uint8Array(24);
+                rgb4.fill(0xAA);
+                gl.readPixels(0, 0, 3, 2, gl.RGB, gl.UNSIGNED_BYTE, rgb4);
+                gl.pixelStorei(gl.PACK_ALIGNMENT, 1);
+                const rgb1 = new Uint8Array(18);
+                rgb1.fill(0xAA);
+                gl.readPixels(0, 0, 3, 2, gl.RGB, gl.UNSIGNED_BYTE, rgb1);
+                gl.pixelStorei(gl.PACK_ALIGNMENT, 4);
+                const offBuf = new Uint8Array(8);
+                offBuf.fill(7);
+                gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, offBuf, 4);
+
+                // 2. Split READ_FRAMEBUFFER / DRAW_FRAMEBUFFER + clearBufferfv(srcOffset)
+                gl.clearColor(1.0, 0.0, 0.0, 1.0);
+                gl.clear(gl.COLOR_BUFFER_BIT);
+                const fbo = gl.createFramebuffer();
+                gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fbo);
+                const fboSplitState = [
+                    gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING) === fbo,
+                    gl.getParameter(gl.READ_FRAMEBUFFER_BINDING) === null,
+                    gl.getParameter(gl.DRAW_BUFFER0) === gl.COLOR_ATTACHMENT0,
+                    gl.getParameter(gl.READ_BUFFER) === gl.BACK,
+                ];
+                gl.clearBufferfv(gl.COLOR, 0, new Float32Array([0, 0, 0, 0, 0.0, 1.0, 0.0, 1.0]), 4);
+                const pxDefaultRead = new Uint8Array(4);
+                gl.readPixels(4, 4, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pxDefaultRead);
+                gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fbo);
+                const pxFboRead = new Uint8Array(4);
+                gl.readPixels(4, 4, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pxFboRead);
+                gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+                // 3. isProgram / isBuffer / ATTACHED_SHADERS / delete*
+                const mkProg = (vsSrc, fsSrc) => {
+                    const p = gl.createProgram();
+                    const att0 = gl.getProgramParameter(p, gl.ATTACHED_SHADERS);
+                    const vs = gl.createShader(gl.VERTEX_SHADER);
+                    gl.shaderSource(vs, vsSrc);
+                    gl.compileShader(vs);
+                    gl.attachShader(p, vs);
+                    const att1 = gl.getProgramParameter(p, gl.ATTACHED_SHADERS);
+                    const fs = gl.createShader(gl.FRAGMENT_SHADER);
+                    gl.shaderSource(fs, fsSrc);
+                    gl.compileShader(fs);
+                    gl.attachShader(p, fs);
+                    const att2 = gl.getProgramParameter(p, gl.ATTACHED_SHADERS);
+                    gl.linkProgram(p);
+                    return { p, att: [att0, att1, att2] };
+                };
+                const { p: p1, att } = mkProg(
+                    'attribute vec2 aPos; void main(){ gl_Position = vec4(aPos, 0.0, 1.0); }',
+                    'precision mediump float; void main(){ gl_FragColor = vec4(0.9, 0.1, 0.2, 1.0); }'
+                );
+                const probeBuf = gl.createBuffer();
+                const isChecks = {
+                    isProg: gl.isProgram(p1),
+                    isBuf: gl.isBuffer(probeBuf),
+                    crossWrong: gl.isProgram(probeBuf),
+                    nullFalse: gl.isBuffer(null),
+                    objFalse: gl.isBuffer({}),
+                    attached: att,
+                };
+                gl.deleteBuffer(probeBuf);
+                const bufAfterDel = gl.isBuffer(probeBuf);
+
+                // 4. VAO isolation + drawArraysInstanced / drawElementsInstanced
+                gl.viewport(0, 0, 16, 16);
+                gl.clearColor(0.0, 0.0, 0.0, 1.0);
+                gl.clear(gl.COLOR_BUFFER_BIT);
+                gl.useProgram(p1);
+                const loc1 = gl.getAttribLocation(p1, 'aPos');
+
+                const vaoLeft = gl.createVertexArray();
+                const vboLeft = gl.createBuffer();
+                const eboLeft = gl.createBuffer();
+                gl.bindVertexArray(vaoLeft);
+                gl.bindBuffer(gl.ARRAY_BUFFER, vboLeft);
+                gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 0, -1, -1, 1, 0, 1]), gl.STATIC_DRAW);
+                gl.vertexAttribPointer(loc1, 2, gl.FLOAT, false, 0, 0);
+                gl.enableVertexAttribArray(loc1);
+                gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, eboLeft);
+                gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array([0, 1, 2, 1, 3, 2]), gl.STATIC_DRAW);
+
+                const vaoRight = gl.createVertexArray();
+                const vboRight = gl.createBuffer();
+                const eboRight = gl.createBuffer();
+                gl.bindVertexArray(vaoRight);
+                gl.bindBuffer(gl.ARRAY_BUFFER, vboRight);
+                gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0, -1, 1, -1, 0, 1, 1, 1]), gl.STATIC_DRAW);
+                gl.vertexAttribPointer(loc1, 2, gl.FLOAT, false, 0, 0);
+                gl.enableVertexAttribArray(loc1);
+                gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, eboRight);
+                gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array([0, 1, 2, 1, 3, 2]), gl.STATIC_DRAW);
+
+                gl.bindVertexArray(vaoLeft);
+                const vaoEboSwitched = gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING) === eboLeft;
+                // 0 instances => no-op
+                gl.drawArraysInstanced(gl.TRIANGLES, 0, 3, 0);
+                const pxZeroInst = new Uint8Array(4);
+                gl.readPixels(3, 3, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pxZeroInst);
+                // 2 instances => draws left triangle
+                gl.drawArraysInstanced(gl.TRIANGLES, 0, 3, 2);
+                const pxLeftAfterInst = new Uint8Array(4);
+                gl.readPixels(3, 3, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pxLeftAfterInst);
+                const pxRightStillBlack = new Uint8Array(4);
+                gl.readPixels(12, 3, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pxRightStillBlack);
+                // Switch to right VAO and drawElementsInstanced
+                gl.bindVertexArray(vaoRight);
+                const vaoEboRight = gl.getParameter(gl.ELEMENT_ARRAY_BUFFER_BINDING) === eboRight;
+                gl.drawElementsInstanced(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0, 1);
+                const pxRightAfterElem = new Uint8Array(4);
+                gl.readPixels(12, 3, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pxRightAfterElem);
+                gl.bindVertexArray(null);
+
+                // 5. Color uniform vs vec4(...) literal priority
+                const uNonCol = gl.getUniformLocation(p1, 'uLightDir');
+                gl.uniform3f(uNonCol, 0.0, 1.0, 0.0);
+                gl.clearColor(0, 0, 0, 1);
+                gl.clear(gl.COLOR_BUFFER_BIT);
+                gl.bindVertexArray(vaoLeft);
+                gl.drawArrays(gl.TRIANGLES, 0, 3);
+                const pxLitKept = new Uint8Array(4);
+                gl.readPixels(3, 3, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pxLitKept);
+
+                const uTint = gl.getUniformLocation(p1, 'uTintColor');
+                gl.uniform4f(uTint, 0.1, 0.8, 0.2, 1.0);
+                gl.drawArrays(gl.TRIANGLES, 0, 3);
+                const pxColorUni = new Uint8Array(4);
+                gl.readPixels(3, 3, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pxColorUni);
+                gl.bindVertexArray(null);
+
+                // 6. aColor registered BEFORE aPosition
+                const { p: pColPos } = mkProg(
+                    'attribute vec4 aColor; attribute vec2 aPosition; void main(){ gl_Position = vec4(aPosition, 0.0, 1.0); }',
+                    'precision mediump float; void main(){ gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }'
+                );
+                gl.useProgram(pColPos);
+                const colLoc = gl.getAttribLocation(pColPos, 'aColor');
+                const posLoc = gl.getAttribLocation(pColPos, 'aPosition');
+                const cBuf = gl.createBuffer();
+                gl.bindBuffer(gl.ARRAY_BUFFER, cBuf);
+                gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+                    0, 1, 0, 1,
+                    0, 1, 0, 1,
+                    0, 1, 0, 1,
+                ]), gl.STATIC_DRAW);
+                gl.vertexAttribPointer(colLoc, 4, gl.FLOAT, false, 0, 0);
+                gl.enableVertexAttribArray(colLoc);
+                const pBuf = gl.createBuffer();
+                gl.bindBuffer(gl.ARRAY_BUFFER, pBuf);
+                gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, 0, 1]), gl.STATIC_DRAW);
+                gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
+                gl.enableVertexAttribArray(posLoc);
+                gl.clearColor(0, 0, 0, 1);
+                gl.clear(gl.COLOR_BUFFER_BIT);
+                gl.drawArrays(gl.TRIANGLES, 0, 3);
+                const pxColBeforePos = new Uint8Array(4);
+                gl.readPixels(8, 6, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pxColBeforePos);
+
+                return JSON.stringify({
+                    rgb4Row0: Array.from(rgb4.slice(0, 3)),
+                    rgb4Pad: Array.from(rgb4.slice(9, 12)),
+                    rgb4Row1: Array.from(rgb4.slice(12, 15)),
+                    rgb1Row1: Array.from(rgb1.slice(9, 12)),
+                    offHead: Array.from(offBuf.slice(0, 4)),
+                    offTail: Array.from(offBuf.slice(4, 8)),
+                    fboSplitState,
+                    pxDefaultRead: Array.from(pxDefaultRead),
+                    pxFboRead: Array.from(pxFboRead),
+                    isChecks,
+                    bufAfterDel,
+                    vaoEboSwitched,
+                    vaoEboRight,
+                    pxZeroInst: Array.from(pxZeroInst),
+                    pxLeftAfterInst: Array.from(pxLeftAfterInst),
+                    pxRightStillBlack: Array.from(pxRightStillBlack),
+                    pxRightAfterElem: Array.from(pxRightAfterElem),
+                    pxLitKept: Array.from(pxLitKept),
+                    pxColorUni: Array.from(pxColorUni),
+                    colBeforePosLocs: [colLoc, posLoc],
+                    pxColBeforePos: Array.from(pxColBeforePos),
+                });
+            })()"#,
+        )
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(out.as_str().unwrap()).unwrap();
+    assert_eq!(v["rgb4Row0"], serde_json::json!([255, 128, 64]), "{v}");
+    assert_eq!(
+        v["rgb4Pad"],
+        serde_json::json!([0xAA, 0xAA, 0xAA]),
+        "PACK_ALIGNMENT=4 leaves 3 padding bytes untouched: {v}"
+    );
+    assert_eq!(v["rgb4Row1"], serde_json::json!([255, 128, 64]), "{v}");
+    assert_eq!(
+        v["rgb1Row1"],
+        serde_json::json!([255, 128, 64]),
+        "PACK_ALIGNMENT=1 packs row 1 immediately at byte 9: {v}"
+    );
+    assert_eq!(v["offHead"], serde_json::json!([7, 7, 7, 7]), "{v}");
+    assert_eq!(v["offTail"], serde_json::json!([255, 128, 64, 255]), "{v}");
+    assert_eq!(
+        v["fboSplitState"],
+        serde_json::json!([true, true, true, true]),
+        "{v}"
+    );
+    assert_eq!(
+        v["pxDefaultRead"],
+        serde_json::json!([255, 0, 0, 255]),
+        "{v}"
+    );
+    assert_eq!(v["pxFboRead"], serde_json::json!([0, 255, 0, 255]), "{v}");
+    assert_eq!(v["isChecks"]["isProg"], true, "{v}");
+    assert_eq!(v["isChecks"]["isBuf"], true, "{v}");
+    assert_eq!(v["isChecks"]["crossWrong"], false, "{v}");
+    assert_eq!(v["isChecks"]["nullFalse"], false, "{v}");
+    assert_eq!(v["isChecks"]["objFalse"], false, "{v}");
+    assert_eq!(
+        v["isChecks"]["attached"],
+        serde_json::json!([0, 1, 2]),
+        "{v}"
+    );
+    assert_eq!(v["bufAfterDel"], false, "{v}");
+    assert_eq!(v["vaoEboSwitched"], true, "{v}");
+    assert_eq!(v["vaoEboRight"], true, "{v}");
+    assert_eq!(v["pxZeroInst"], serde_json::json!([0, 0, 0, 255]), "{v}");
+    assert_eq!(
+        v["pxLeftAfterInst"],
+        serde_json::json!([229, 26, 51, 255]),
+        "{v}"
+    );
+    assert_eq!(
+        v["pxRightStillBlack"],
+        serde_json::json!([0, 0, 0, 255]),
+        "{v}"
+    );
+    assert_eq!(
+        v["pxRightAfterElem"],
+        serde_json::json!([229, 26, 51, 255]),
+        "{v}"
+    );
+    assert_eq!(
+        v["pxLitKept"],
+        serde_json::json!([229, 26, 51, 255]),
+        "non-color uniform must not override explicit vec4 literal: {v}"
+    );
+    assert_eq!(
+        v["pxColorUni"],
+        serde_json::json!([26, 204, 51, 255]),
+        "color-named uniform overrides literal: {v}"
+    );
+    assert_eq!(v["colBeforePosLocs"], serde_json::json!([0, 1]), "{v}");
+    assert_eq!(
+        v["pxColBeforePos"],
+        serde_json::json!([0, 255, 0, 255]),
+        "aColor before aPosition must still rasterize position with vertex color: {v}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn webgl_draw_image_2d_and_offscreen_convert_to_blob() {
+    let mut rt = setup_runtime("<html><body></body></html>");
+    let result = rt
+        .call_function_on_remote(
+            r#"async () => {
+                const wc = document.createElement('canvas');
+                wc.width = 32; wc.height = 32;
+                const gl = wc.getContext('webgl2');
+                gl.clearColor(0.2, 0.6, 0.8, 1.0);
+                gl.clear(gl.COLOR_BUFFER_BIT);
+
+                const c2 = document.createElement('canvas');
+                c2.width = 32; c2.height = 32;
+                const ctx2 = c2.getContext('2d');
+                ctx2.drawImage(wc, 0, 0);
+                const d = ctx2.getImageData(16, 16, 1, 1).data;
+
+                const bmp = await createImageBitmap(wc);
+                const c3 = document.createElement('canvas');
+                c3.width = 32; c3.height = 32;
+                const ctx3 = c3.getContext('2d');
+                ctx3.drawImage(bmp, 0, 0);
+                const dBmp = ctx3.getImageData(16, 16, 1, 1).data;
+
+                const oc = new OffscreenCanvas(32, 32);
+                const ogl = oc.getContext('webgl2');
+                ogl.clearColor(0.8, 0.2, 0.4, 1.0);
+                ogl.clear(ogl.COLOR_BUFFER_BIT);
+                const pngBlob = await oc.convertToBlob({ type: 'image/png' });
+                const pngBytes = new Uint8Array(await pngBlob.arrayBuffer());
+                const jpgBlob = await oc.convertToBlob({ type: 'image/jpeg', quality: 0.85 });
+                const jpgBytes = new Uint8Array(await jpgBlob.arrayBuffer());
+
+                return {
+                    px2d: [d[0], d[1], d[2], d[3]],
+                    pxBmp: [dBmp[0], dBmp[1], dBmp[2], dBmp[3]],
+                    pngIsBlob: pngBlob instanceof Blob,
+                    pngType: pngBlob.type,
+                    pngSize: pngBlob.size,
+                    pngMagic: [pngBytes[0], pngBytes[1], pngBytes[2], pngBytes[3]],
+                    jpgType: jpgBlob.type,
+                    jpgSize: jpgBlob.size,
+                    jpgMagic: [jpgBytes[0], jpgBytes[1], jpgBytes[2]],
+                };
+            }"#,
+            None,
+            &[],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    let v = result.value.unwrap();
+    assert_eq!(v["px2d"], serde_json::json!([51, 153, 204, 255]), "{v}");
+    assert_eq!(v["pxBmp"], serde_json::json!([51, 153, 204, 255]), "{v}");
+    assert_eq!(v["pngIsBlob"], serde_json::json!(true), "{v}");
+    assert_eq!(v["pngType"], serde_json::json!("image/png"), "{v}");
+    assert!(v["pngSize"].as_u64().unwrap() > 50, "{v}");
+    assert_eq!(
+        v["pngMagic"],
+        serde_json::json!([0x89, 0x50, 0x4E, 0x47]),
+        "OffscreenCanvas WebGL2 convertToBlob PNG magic: {v}"
+    );
+    assert_eq!(v["jpgType"], serde_json::json!("image/jpeg"), "{v}");
+    assert!(v["jpgSize"].as_u64().unwrap() > 50, "{v}");
+    assert_eq!(
+        v["jpgMagic"],
+        serde_json::json!([0xFF, 0xD8, 0xFF]),
+        "OffscreenCanvas WebGL2 convertToBlob JPEG magic: {v}"
+    );
+}

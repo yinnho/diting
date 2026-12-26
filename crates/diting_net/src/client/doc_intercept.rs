@@ -234,6 +234,7 @@ impl HttpClient {
                 mut wire_headers,
                 raw_headers_for_redir,
                 hop_via_proxy,
+                hop_wire_meta,
             ) = loop {
                 let ua = self.user_agent.read().await.clone();
                 let wire_profile = self.resolve_wire_profile(&ua);
@@ -312,6 +313,7 @@ impl HttpClient {
                 drop(in_flight);
 
                 let status = resp.status();
+                let hop_wire_meta = crate::extract_wire_response_meta(&resp);
                 crate::pipeline::absorb_set_cookies(
                     &self.cookie_jar,
                     resp.headers(),
@@ -399,6 +401,7 @@ impl HttpClient {
                                 initial_wire_headers.unwrap_or(wire_headers),
                                 raw_hdrs,
                                 via_proxy,
+                                hop_wire_meta,
                             );
                         }
                     }
@@ -410,6 +413,7 @@ impl HttpClient {
                     initial_wire_headers.unwrap_or(wire_headers),
                     raw_hdrs,
                     via_proxy,
+                    hop_wire_meta,
                 );
             };
 
@@ -421,6 +425,7 @@ impl HttpClient {
                 &mut redirects,
                 &mut redirect_hops,
             )? {
+                crate::progress::note_redirect_resolved();
                 record_redirect_hop_request(
                     &mut redirect_hops,
                     &method,
@@ -518,6 +523,7 @@ impl HttpClient {
                 via_proxy: hop_via_proxy,
             };
             fire_response_callbacks(callbacks, &method, ResourceType::Document, &response).await;
+            crate::progress::note_wire_meta(&hop_wire_meta);
             return Ok(response);
         }
 

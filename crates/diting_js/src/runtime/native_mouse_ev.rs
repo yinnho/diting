@@ -3,7 +3,7 @@
 
 use v8::Local;
 
-use super::native_interact::mark_trusted;
+use super::native_interact::{dispatch_native_event, frame_scope_of, mark_trusted};
 use super::native_mouse::{ancestor_iframes, get_native_ctor, map_to_el_frame};
 use super::subresource_boot::{get_obj, get_prop, s_val, set_prop};
 
@@ -88,7 +88,10 @@ pub(super) fn track_movement_xy(
                     .and_then(|v| v.number_value(scope))
                     .filter(|v| v.is_finite())
                     .unwrap_or(top_y);
-                ((top_x - px).round() as i32, (top_y - py).round() as i32)
+                (
+                    (top_x.round() as i32).saturating_sub(px.round() as i32),
+                    (top_y.round() as i32).saturating_sub(py.round() as i32),
+                )
             })
             .unwrap_or((0, 0))
     } else {
@@ -137,6 +140,48 @@ pub(super) fn resolve_iframe_drag_target<'s>(
     Some((down_target, ix, iy))
 }
 
+/// Re-prototype a freshly created event object onto `win`'s realm-local mirror
+/// prototype when `win` is an iframe window (`!win.same_value(global)`).
+#[inline]
+pub(super) fn reproto_if_iframe(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    win: Local<'_, v8::Object>,
+    ev: Local<'_, v8::Object>,
+) {
+    if !win.same_value(global.into()) {
+        diting_webidl::reproto_host_obj_to_iframe(scope, global, win, ev);
+    }
+}
+
+/// Dispatch a scrollbar-thumb `scroll` or `scrollend` `Event`, re-prototyping
+/// into the owning iframe realm when `el` belongs to a nested browsing context.
+pub(super) fn dispatch_thumb_scroll_ev(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    is_root: bool,
+    kind: &str,
+) {
+    let ev_t = if is_root {
+        get_obj(scope, el, "ownerDocument").unwrap_or_else(|| Local::new(scope, el))
+    } else {
+        Local::new(scope, el)
+    };
+    if let Some(ctor) = get_native_ctor(scope, global, "Event") {
+        let init = v8::Object::new(scope);
+        let bub = v8::Boolean::new(scope, is_root);
+        set_prop(scope, init, "bubbles", bub.into());
+        let sn = s_val(scope, kind);
+        if let Some(e) = ctor.new_instance(scope, &[sn.into(), init.into()]) {
+            if let Some((_, win)) = frame_scope_of(scope, global, el) {
+                reproto_if_iframe(scope, global, win, e);
+            }
+            let _ = dispatch_native_event(scope, global, ev_t, e);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_pointer_or_mouse_ev<'s>(
     scope: &mut v8::PinScope<'s, '_>,
@@ -148,7 +193,7 @@ pub(super) fn build_pointer_or_mouse_ev<'s>(
     composed: bool,
     win: Local<'_, v8::Object>,
     coords: MouseEventCoords,
-    button: u8,
+    button: i16,
     buttons: u64,
     detail: u64,
     modifiers: u64,
@@ -222,5 +267,7 @@ pub(super) fn build_pointer_or_mouse_ev<'s>(
     }
     let kv = s_val(scope, kind);
     let ev = ctor.new_instance(scope, &[kv.into(), init.into()])?;
-    Some(mark_trusted(scope, global, ev))
+    let ev = mark_trusted(scope, global, ev);
+    reproto_if_iframe(scope, global, win, ev);
+    Some(ev)
 }

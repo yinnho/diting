@@ -1293,3 +1293,831 @@ fn test_load_event_path_stops_at_document() {
     );
     assert_eq!(v["ping"], 1, "non-load events still propagate to window");
 }
+
+#[cfg(feature = "screenshot")]
+#[tokio::test(flavor = "current_thread")]
+async fn iframe_mouse_and_pointer_events_use_iframe_realm_prototypes() {
+    use super::super::{NativeMouseEvent, NativeMouseKind};
+    use std::time::Duration;
+
+    let mut rt = setup_runtime(r#"<!DOCTYPE html><html><body style="margin:0"></body></html>"#);
+    rt.evaluate(
+        r#"(() => {
+            const f = document.createElement('iframe');
+            f.id = 'f';
+            f.style.cssText = 'position:fixed;left:20px;top:30px;width:200px;height:200px;border:0;padding:0;margin:0;';
+            f.setAttribute('srcdoc', `<!DOCTYPE html><body style="margin:0;padding:0"><button id="btn" style="position:fixed;left:0;top:0;width:120px;height:120px">go</button><script>
+                const btn = document.getElementById('btn');
+                window.__log = [];
+                const types = [
+                    'pointerover', 'pointerenter', 'mouseover', 'mouseenter',
+                    'pointerdown', 'mousedown', 'focus', 'focusin',
+                    'gotpointercapture', 'pointermove', 'mousemove',
+                    'pointerup', 'mouseup', 'click', 'lostpointercapture'
+                ];
+                for (const t of types) {
+                    btn.addEventListener(t, (e) => {
+                        window.__log.push({
+                            type: e.type,
+                            ownPE: e instanceof PointerEvent,
+                            ownME: e instanceof MouseEvent,
+                            ownFE: e instanceof FocusEvent,
+                            ownE: e instanceof Event,
+                            topPE: e instanceof top.PointerEvent,
+                            topME: e instanceof top.MouseEvent,
+                            topFE: e instanceof top.FocusEvent,
+                            topE: e instanceof top.Event,
+                            trusted: e.isTrusted,
+                            docMatch: document === btn.ownerDocument,
+                        });
+                        if (t === 'pointerdown') {
+                            btn.setPointerCapture(e.pointerId);
+                        }
+                    });
+                }
+            </script></body>`);
+            document.body.appendChild(f);
+        })()"#,
+    )
+    .unwrap();
+    rt.resolve_promises_until(|_| false, 100).await;
+
+    rt.evaluate(
+        r#"(() => {
+            const topWin = globalThis;
+            const f = document.getElementById('f');
+            const btn = f.contentDocument.getElementById('btn');
+            topWin.__lostInFrameScope = false;
+            btn.addEventListener('lostpointercapture', () => {
+                topWin.__lostInFrameScope = (document === f.contentDocument);
+            });
+        })()"#,
+    )
+    .unwrap();
+
+    let timeout = Duration::from_secs(5);
+    rt.dispatch_mouse_event_native(
+        NativeMouseEvent {
+            kind: NativeMouseKind::Down,
+            x: 60.0,
+            y: 70.0,
+            button_code: 0,
+            buttons: 1,
+            click_count: 1,
+            modifiers: 0,
+        },
+        timeout,
+    )
+    .unwrap();
+    rt.dispatch_mouse_event_native(
+        NativeMouseEvent {
+            kind: NativeMouseKind::Move,
+            x: 65.0,
+            y: 75.0,
+            button_code: 0,
+            buttons: 1,
+            click_count: 0,
+            modifiers: 0,
+        },
+        timeout,
+    )
+    .unwrap();
+    rt.dispatch_mouse_event_native(
+        NativeMouseEvent {
+            kind: NativeMouseKind::Up,
+            x: 65.0,
+            y: 75.0,
+            button_code: 0,
+            buttons: 0,
+            click_count: 1,
+            modifiers: 0,
+        },
+        timeout,
+    )
+    .unwrap();
+
+    let raw = rt
+        .evaluate(
+            r#"JSON.stringify({
+                log: document.getElementById('f').contentWindow.__log,
+                stillCaptured: document.getElementById('f').contentDocument.getElementById('btn').hasPointerCapture(1),
+                lostInFrameScope: window.__lostInFrameScope,
+            })"#,
+        )
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(raw.as_str().unwrap()).unwrap();
+    assert_eq!(v["stillCaptured"], false, "capture released on Up: {v}");
+    assert_eq!(
+        v["lostInFrameScope"], true,
+        "lostpointercapture runs in captured element frame scope: {v}"
+    );
+    let log = v["log"].as_array().expect("log array");
+    let find = |ty: &str| {
+        log.iter()
+            .find(|e| e["type"].as_str() == Some(ty))
+            .unwrap_or_else(|| panic!("missing event {ty} in {log:?}"))
+    };
+    for ty in [
+        "pointerover",
+        "pointerenter",
+        "pointerdown",
+        "gotpointercapture",
+        "pointermove",
+        "pointerup",
+        "click",
+        "lostpointercapture",
+    ] {
+        let e = find(ty);
+        assert_eq!(e["ownPE"], true, "{ty} own PointerEvent: {e}");
+        assert_eq!(e["ownME"], true, "{ty} own MouseEvent: {e}");
+        assert_eq!(e["ownE"], true, "{ty} own Event: {e}");
+        assert_eq!(e["topPE"], false, "{ty} must not be top.PointerEvent: {e}");
+        assert_eq!(e["topME"], false, "{ty} must not be top.MouseEvent: {e}");
+        assert_eq!(e["topE"], false, "{ty} must not be top.Event: {e}");
+        assert_eq!(e["trusted"], true, "{ty} must be trusted: {e}");
+        assert_eq!(e["docMatch"], true, "{ty} docMatch: {e}");
+    }
+    for ty in [
+        "mouseover",
+        "mouseenter",
+        "mousedown",
+        "mousemove",
+        "mouseup",
+    ] {
+        let e = find(ty);
+        assert_eq!(e["ownME"], true, "{ty} own MouseEvent: {e}");
+        assert_eq!(e["ownE"], true, "{ty} own Event: {e}");
+        assert_eq!(e["topME"], false, "{ty} must not be top.MouseEvent: {e}");
+        assert_eq!(e["topE"], false, "{ty} must not be top.Event: {e}");
+        assert_eq!(e["trusted"], true, "{ty} must be trusted: {e}");
+    }
+    for ty in ["focus", "focusin"] {
+        let e = find(ty);
+        assert_eq!(e["ownFE"], true, "{ty} own FocusEvent: {e}");
+        assert_eq!(e["ownE"], true, "{ty} own Event: {e}");
+        assert_eq!(e["topFE"], false, "{ty} must not be top.FocusEvent: {e}");
+        assert_eq!(e["topE"], false, "{ty} must not be top.Event: {e}");
+        assert_eq!(e["trusted"], true, "{ty} must be trusted: {e}");
+    }
+    let idx = |ty: &str| {
+        log.iter()
+            .position(|e| e["type"].as_str() == Some(ty))
+            .unwrap()
+    };
+    assert!(
+        idx("click") < idx("lostpointercapture"),
+        "lostpointercapture fires after click on Up: {log:?}"
+    );
+}
+
+#[test]
+fn pointer_capture_long_coercion_recapture_and_disconnected_guard() {
+    let mut rt = setup_runtime(r#"<html><body><div id="a"></div><div id="b"></div></body></html>"#);
+    let raw = rt
+        .evaluate(
+            r#"(() => {
+                const a = document.getElementById('a');
+                const b = document.getElementById('b');
+                const events = [];
+                for (const [name, el] of [['a', a], ['b', b]]) {
+                    for (const t of ['gotpointercapture', 'lostpointercapture']) {
+                        el.addEventListener(t, (e) => {
+                            events.push({
+                                el: name,
+                                type: t,
+                                pid: e.pointerId,
+                                pidType: typeof e.pointerId,
+                                trusted: e.isTrusted,
+                                viewIsWin: e.view === window,
+                                hasNow: el.hasPointerCapture(e.pointerId),
+                            });
+                        });
+                    }
+                }
+
+                // 1. Disconnected element throws InvalidStateError DOMException.
+                const detached = document.createElement('div');
+                let detachedErr = null;
+                try {
+                    detached.setPointerCapture(1);
+                } catch (e) {
+                    detachedErr = [e instanceof DOMException, e.name];
+                }
+
+                // 2. Symbol throws TypeError on set/has/release.
+                const symErrs = [];
+                for (const fn of [
+                    () => a.setPointerCapture(Symbol()),
+                    () => a.hasPointerCapture(Symbol()),
+                    () => a.releasePointerCapture(Symbol()),
+                ]) {
+                    try {
+                        fn();
+                        symErrs.push('no-throw');
+                    } catch (e) {
+                        symErrs.push(e instanceof TypeError ? 'TypeError' : e.name);
+                    }
+                }
+
+                // 3. WebIDL long coercion: "7" -> 7, 7.9 -> 7, 2^32 + 7 -> 7.
+                a.setPointerCapture('7');
+                const hasNum = a.hasPointerCapture(7);
+                const hasFrac = a.hasPointerCapture(7.9);
+                const hasWrap = a.hasPointerCapture(4294967296 + 7);
+                // Re-capturing same id on same element is a no-op (no duplicate gotpointercapture).
+                a.setPointerCapture(7.4);
+                const countAfterSame = events.length;
+
+                // 4. Re-capturing on another element fires lostpointercapture on old BEFORE gotpointercapture on new.
+                b.setPointerCapture('7.9');
+                const hasAAfterTransfer = a.hasPointerCapture(7);
+                const hasBAfterTransfer = b.hasPointerCapture(7);
+
+                // 5. Poisoned PointerEvent / dispatchEvent cannot break capture release dispatch.
+                const origPE = window.PointerEvent;
+                window.PointerEvent = function () { throw new Error('poisoned ctor'); };
+                b.dispatchEvent = function () { throw new Error('poisoned dispatch'); };
+                b.releasePointerCapture(7.9);
+                window.PointerEvent = origPE;
+                delete b.dispatchEvent;
+                const hasBAfterRelease = b.hasPointerCapture(7);
+
+                return JSON.stringify({
+                    detachedErr,
+                    detachedHas: detached.hasPointerCapture(1),
+                    symErrs,
+                    hasNum,
+                    hasFrac,
+                    hasWrap,
+                    countAfterSame,
+                    hasAAfterTransfer,
+                    hasBAfterTransfer,
+                    hasBAfterRelease,
+                    events,
+                });
+            })()"#,
+        )
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(raw.as_str().unwrap()).unwrap();
+    assert_eq!(
+        v["detachedErr"],
+        serde_json::json!([true, "InvalidStateError"]),
+        "{v}"
+    );
+    assert_eq!(v["detachedHas"], false, "{v}");
+    assert_eq!(
+        v["symErrs"],
+        serde_json::json!(["TypeError", "TypeError", "TypeError"]),
+        "{v}"
+    );
+    assert_eq!(v["hasNum"], true, "{v}");
+    assert_eq!(v["hasFrac"], true, "{v}");
+    assert_eq!(v["hasWrap"], true, "{v}");
+    assert_eq!(
+        v["countAfterSame"], 1,
+        "no duplicate gotpointercapture: {v}"
+    );
+    assert_eq!(v["hasAAfterTransfer"], false, "{v}");
+    assert_eq!(v["hasBAfterTransfer"], true, "{v}");
+    assert_eq!(v["hasBAfterRelease"], false, "{v}");
+    assert_eq!(
+        v["events"],
+        serde_json::json!([
+            { "el": "a", "type": "gotpointercapture", "pid": 7, "pidType": "number", "trusted": true, "viewIsWin": true, "hasNow": true },
+            { "el": "a", "type": "lostpointercapture", "pid": 7, "pidType": "number", "trusted": true, "viewIsWin": true, "hasNow": false },
+            { "el": "b", "type": "gotpointercapture", "pid": 7, "pidType": "number", "trusted": true, "viewIsWin": true, "hasNow": true },
+            { "el": "b", "type": "lostpointercapture", "pid": 7, "pidType": "number", "trusted": true, "viewIsWin": true, "hasNow": false },
+        ]),
+        "{v}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pointer_capture_cleaned_up_on_iframe_navigation_and_detach() {
+    let mut rt = setup_runtime(r#"<html><body><div id="top-el"></div></body></html>"#);
+    rt.evaluate(
+        r#"(() => {
+            const f1 = document.createElement('iframe');
+            f1.id = 'f1';
+            f1.setAttribute('srcdoc', '<body><div id="a">a</div></body>');
+            document.body.appendChild(f1);
+
+            const f2 = document.createElement('iframe');
+            f2.id = 'f2';
+            f2.setAttribute('srcdoc', '<body><div id="b">b</div></body>');
+            document.body.appendChild(f2);
+        })()"#,
+    )
+    .unwrap();
+    rt.resolve_promises_until(|_| false, 100).await;
+
+    let before = rt
+        .evaluate_privileged(
+            r#"(() => {
+                const topEl = document.getElementById('top-el');
+                const f1 = document.getElementById('f1');
+                const f2 = document.getElementById('f2');
+                window.__a = f1.contentDocument.getElementById('a');
+                window.__b = f2.contentDocument.getElementById('b');
+                window.__lostNav = 0;
+                window.__lostDetach = 0;
+                window.__a.addEventListener('lostpointercapture', () => { window.__lostNav++; });
+                window.__b.addEventListener('lostpointercapture', () => { window.__lostDetach++; });
+                window.__a.setPointerCapture(11);
+                window.__b.setPointerCapture(12);
+                topEl.setPointerCapture(13);
+                const snap = {
+                    aCap: globalThis.__diting_cdp.pointerCaptureFor(11) === window.__a,
+                    bCap: globalThis.__diting_cdp.pointerCaptureFor(12) === window.__b,
+                    tCap: globalThis.__diting_cdp.pointerCaptureFor(13) === topEl,
+                };
+                f1.setAttribute('srcdoc', '<body><div id="a2">a2</div></body>');
+                f2.remove();
+                return JSON.stringify(snap);
+            })()"#,
+        )
+        .unwrap();
+    let bv: serde_json::Value = serde_json::from_str(before.as_str().unwrap()).unwrap();
+    assert_eq!(bv["aCap"], true, "{bv}");
+    assert_eq!(bv["bCap"], true, "{bv}");
+    assert_eq!(bv["tCap"], true, "{bv}");
+
+    rt.resolve_promises_until(|_| false, 100).await;
+
+    let after = rt
+        .evaluate_privileged(
+            r#"JSON.stringify({
+                for11: globalThis.__diting_cdp.pointerCaptureFor(11) === null,
+                for12: globalThis.__diting_cdp.pointerCaptureFor(12) === null,
+                for13: globalThis.__diting_cdp.pointerCaptureFor(13) === document.getElementById('top-el'),
+                aHas: window.__a.hasPointerCapture(11),
+                bHas: window.__b.hasPointerCapture(12),
+                lostNav: window.__lostNav,
+                lostDetach: window.__lostDetach,
+            })"#,
+        )
+        .unwrap();
+    let av: serde_json::Value = serde_json::from_str(after.as_str().unwrap()).unwrap();
+    assert_eq!(av["for11"], true, "capture cleaned up on iframe nav: {av}");
+    assert_eq!(
+        av["for12"], true,
+        "capture cleaned up on iframe detach: {av}"
+    );
+    assert_eq!(av["for13"], true, "unrelated top capture kept: {av}");
+    assert_eq!(av["aHas"], false, "{av}");
+    assert_eq!(av["bHas"], false, "{av}");
+    assert_eq!(av["lostNav"], 0, "no event fired on unloading doc: {av}");
+    assert_eq!(av["lostDetach"], 0, "no event fired on detached doc: {av}");
+}
+
+#[cfg(feature = "screenshot")]
+#[tokio::test(flavor = "current_thread")]
+async fn nested_iframe_pointer_capture_coordinate_mapping() {
+    use super::super::{NativeMouseEvent, NativeMouseKind};
+    use std::time::Duration;
+
+    let mut rt = setup_runtime(r#"<!DOCTYPE html><html><body style="margin:0"></body></html>"#);
+    rt.evaluate(
+        r#"(() => {
+            const outer = document.createElement('iframe');
+            outer.id = 'outer';
+            outer.style.cssText = 'position:fixed;left:40px;top:30px;width:300px;height:300px;border:0;padding:0;margin:0;';
+            outer.setAttribute(
+                'srcdoc',
+                '<!DOCTYPE html><body style="margin:0;padding:0"><iframe id="inner" style="position:fixed;left:20px;top:15px;width:200px;height:200px;border:0;padding:0;margin:0;"></iframe></body>'
+            );
+            document.body.appendChild(outer);
+        })()"#,
+    )
+    .unwrap();
+    rt.resolve_promises_until(|_| false, 100).await;
+
+    rt.evaluate(
+        r#"(() => {
+            const inner = document.getElementById('outer').contentDocument.getElementById('inner');
+            inner.setAttribute('srcdoc', `<!DOCTYPE html><body style="margin:0;padding:0">
+                <div id="box" style="position:fixed;left:0;top:0;width:80px;height:80px"></div>
+                <div id="host" style="position:fixed;left:0;top:100px;width:80px;height:80px"></div>
+                <script>
+                    const box = document.getElementById('box');
+                    window.__boxLog = [];
+                    for (const t of ['pointerdown', 'pointermove', 'pointerup', 'lostpointercapture']) {
+                        box.addEventListener(t, (e) => {
+                            window.__boxLog.push({
+                                type: t,
+                                x: Math.round(e.clientX),
+                                y: Math.round(e.clientY),
+                                ownPE: e instanceof PointerEvent,
+                                topPE: e instanceof top.PointerEvent,
+                            });
+                            if (t === 'pointerdown') box.setPointerCapture(e.pointerId);
+                        });
+                    }
+                    const sr = document.getElementById('host').attachShadow({ mode: 'open' });
+                    const cap = document.createElement('div');
+                    cap.id = 'cap';
+                    cap.style.cssText = 'position:fixed;left:0;top:0;width:80px;height:80px';
+                    sr.appendChild(cap);
+                    window.__shadowCap = cap;
+                    window.__shadowLog = [];
+                    for (const t of ['pointermove', 'pointerup', 'lostpointercapture']) {
+                        cap.addEventListener(t, (e) => {
+                            window.__shadowLog.push({
+                                type: t,
+                                x: Math.round(e.clientX),
+                                y: Math.round(e.clientY),
+                                ownPE: e instanceof PointerEvent,
+                                topPE: e instanceof top.PointerEvent,
+                            });
+                        });
+                    }
+                </script></body>`);
+        })()"#,
+    )
+    .unwrap();
+    rt.resolve_promises_until(|_| false, 100).await;
+
+    let timeout = Duration::from_secs(5);
+    // Part A: Down inside nested inner iframe #box (outer 40,30 + inner 20,15 = 60,45) -> (15, 15).
+    rt.dispatch_mouse_event_native(
+        NativeMouseEvent {
+            kind: NativeMouseKind::Down,
+            x: 75.0,
+            y: 60.0,
+            button_code: 0,
+            buttons: 1,
+            click_count: 1,
+            modifiers: 0,
+        },
+        timeout,
+    )
+    .unwrap();
+    // Drag outside both iframes to top (5, 5) -> captured #box maps to (-55, -40).
+    rt.dispatch_mouse_event_native(
+        NativeMouseEvent {
+            kind: NativeMouseKind::Move,
+            x: 5.0,
+            y: 5.0,
+            button_code: 0,
+            buttons: 1,
+            click_count: 0,
+            modifiers: 0,
+        },
+        timeout,
+    )
+    .unwrap();
+    rt.dispatch_mouse_event_native(
+        NativeMouseEvent {
+            kind: NativeMouseKind::Up,
+            x: 5.0,
+            y: 5.0,
+            button_code: 0,
+            buttons: 0,
+            click_count: 1,
+            modifiers: 0,
+        },
+        timeout,
+    )
+    .unwrap();
+
+    // Part B: ShadowRoot element inside nested inner iframe holds pointer capture.
+    rt.evaluate(
+        r#"(() => {
+            const innerWin = document.getElementById('outer').contentDocument.getElementById('inner').contentWindow;
+            innerWin.__shadowCap.setPointerCapture(1);
+        })()"#,
+    )
+    .unwrap();
+    rt.dispatch_mouse_event_native(
+        NativeMouseEvent {
+            kind: NativeMouseKind::Move,
+            x: 110.0,
+            y: 95.0,
+            button_code: 0,
+            buttons: 1,
+            click_count: 0,
+            modifiers: 0,
+        },
+        timeout,
+    )
+    .unwrap();
+    rt.dispatch_mouse_event_native(
+        NativeMouseEvent {
+            kind: NativeMouseKind::Up,
+            x: 120.0,
+            y: 105.0,
+            button_code: 0,
+            buttons: 0,
+            click_count: 1,
+            modifiers: 0,
+        },
+        timeout,
+    )
+    .unwrap();
+
+    let raw = rt
+        .evaluate(
+            r#"(() => {
+                const iw = document.getElementById('outer').contentDocument.getElementById('inner').contentWindow;
+                return JSON.stringify({
+                    boxLog: iw.__boxLog,
+                    shadowLog: iw.__shadowLog,
+                    shadowStillCap: iw.__shadowCap.hasPointerCapture(1),
+                });
+            })()"#,
+        )
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(raw.as_str().unwrap()).unwrap();
+    assert_eq!(v["shadowStillCap"], false, "{v}");
+    assert_eq!(
+        v["boxLog"],
+        serde_json::json!([
+            { "type": "pointerdown", "x": 15, "y": 15, "ownPE": true, "topPE": false },
+            { "type": "pointermove", "x": -55, "y": -40, "ownPE": true, "topPE": false },
+            { "type": "pointerup", "x": -55, "y": -40, "ownPE": true, "topPE": false },
+            { "type": "lostpointercapture", "x": 0, "y": 0, "ownPE": true, "topPE": false },
+        ]),
+        "{v}"
+    );
+    assert_eq!(
+        v["shadowLog"],
+        serde_json::json!([
+            { "type": "pointermove", "x": 50, "y": 50, "ownPE": true, "topPE": false },
+            { "type": "pointerup", "x": 60, "y": 60, "ownPE": true, "topPE": false },
+            { "type": "lostpointercapture", "x": 0, "y": 0, "ownPE": true, "topPE": false },
+        ]),
+        "{v}"
+    );
+}
+
+#[cfg(feature = "screenshot")]
+#[test]
+fn mouse_and_pointer_event_fields_modifiers_buttons_button_and_movement() {
+    use super::super::{NativeMouseEvent, NativeMouseKind};
+    use std::time::Duration;
+
+    let mut rt = setup_runtime(
+        r#"<!DOCTYPE html><html><body style="margin:0">
+            <div id="a" style="position:fixed;left:0;top:0;width:100px;height:100px">A</div>
+            <div id="b" style="position:fixed;left:100px;top:0;width:100px;height:100px">B</div>
+        </body></html>"#,
+    );
+    rt.evaluate(
+        r#"(() => {
+            window.__ev = [];
+            const types = [
+                'pointerover', 'pointerenter', 'pointerout', 'pointerleave',
+                'mouseover', 'mouseenter', 'mouseout', 'mouseleave',
+                'pointerdown', 'mousedown', 'pointermove', 'mousemove',
+                'pointerup', 'mouseup', 'auxclick', 'click',
+            ];
+            for (const id of ['a', 'b']) {
+                const el = document.getElementById(id);
+                for (const t of types) {
+                    el.addEventListener(t, (e) => {
+                        window.__ev.push({
+                            el: id,
+                            type: e.type,
+                            button: e.button,
+                            buttons: e.buttons,
+                            alt: e.altKey,
+                            ctrl: e.ctrlKey,
+                            meta: e.metaKey,
+                            shift: e.shiftKey,
+                            mx: e.movementX,
+                            my: e.movementY,
+                        });
+                    });
+                }
+            }
+        })()"#,
+    )
+    .unwrap();
+
+    let timeout = Duration::from_secs(5);
+    // 1. Down on #a at (50, 50) with Alt|Ctrl|Shift (1|2|8 = 11) and buttons=1.
+    rt.dispatch_mouse_event_native(
+        NativeMouseEvent {
+            kind: NativeMouseKind::Down,
+            x: 50.0,
+            y: 50.0,
+            button_code: 0,
+            buttons: 1,
+            click_count: 1,
+            modifiers: 1 | 2 | 8,
+        },
+        timeout,
+    )
+    .unwrap();
+    // 2. Five sub-pixel moves of +0.4 px each: 50.0 -> 52.0 (Meta|Shift = 12).
+    //    Sum of movementX/movementY must telescope to exact +2 (not drift to 0).
+    for step in 1..=5 {
+        let p = 50.0 + 0.4 * (step as f64);
+        rt.dispatch_mouse_event_native(
+            NativeMouseEvent {
+                kind: NativeMouseKind::Move,
+                x: p,
+                y: p,
+                button_code: 0,
+                buttons: 1,
+                click_count: 0,
+                modifiers: 4 | 8,
+            },
+            timeout,
+        )
+        .unwrap();
+    }
+    // 3. Move onto #b at (150, 50) with Ctrl (2) and buttons=1 -> tests hover leave/enter forwarding.
+    rt.dispatch_mouse_event_native(
+        NativeMouseEvent {
+            kind: NativeMouseKind::Move,
+            x: 150.0,
+            y: 50.0,
+            button_code: 0,
+            buttons: 1,
+            click_count: 0,
+            modifiers: 2,
+        },
+        timeout,
+    )
+    .unwrap();
+    // 4. Up back over #a at (50, 50) with Alt (1) -> hover_move on Up forwards buttons=0, modifiers=Alt.
+    rt.dispatch_mouse_event_native(
+        NativeMouseEvent {
+            kind: NativeMouseKind::Up,
+            x: 50.0,
+            y: 50.0,
+            button_code: 0,
+            buttons: 0,
+            click_count: 1,
+            modifiers: 1,
+        },
+        timeout,
+    )
+    .unwrap();
+    // 5. Right-button Down + Up on #b -> button=2 on pointerdown/mousedown/pointerup/mouseup/auxclick.
+    rt.dispatch_mouse_event_native(
+        NativeMouseEvent {
+            kind: NativeMouseKind::Down,
+            x: 150.0,
+            y: 50.0,
+            button_code: 2,
+            buttons: 2,
+            click_count: 1,
+            modifiers: 8,
+        },
+        timeout,
+    )
+    .unwrap();
+    rt.dispatch_mouse_event_native(
+        NativeMouseEvent {
+            kind: NativeMouseKind::Up,
+            x: 150.0,
+            y: 50.0,
+            button_code: 2,
+            buttons: 0,
+            click_count: 1,
+            modifiers: 8,
+        },
+        timeout,
+    )
+    .unwrap();
+
+    let raw = rt.evaluate("JSON.stringify(window.__ev)").unwrap();
+    let evs: Vec<serde_json::Value> = serde_json::from_str(raw.as_str().unwrap()).unwrap();
+
+    let find_first = |el: &str, ty: &str| {
+        evs.iter()
+            .find(|e| e["el"].as_str() == Some(el) && e["type"].as_str() == Some(ty))
+            .unwrap_or_else(|| panic!("missing {el}:{ty} in {evs:?}"))
+    };
+    for ty in ["pointerover", "pointerenter"] {
+        let e = find_first("a", ty);
+        assert_eq!(e["button"], -1, "{ty} button=-1: {e}");
+        assert_eq!(e["buttons"], 1, "{ty} buttons=1: {e}");
+        assert_eq!(
+            (
+                e["alt"].as_bool(),
+                e["ctrl"].as_bool(),
+                e["meta"].as_bool(),
+                e["shift"].as_bool(),
+            ),
+            (Some(true), Some(true), Some(false), Some(true)),
+            "{ty} modifiers: {e}"
+        );
+    }
+    for ty in ["mouseover", "mouseenter"] {
+        let e = find_first("a", ty);
+        assert_eq!(e["button"], 0, "{ty} button=0: {e}");
+        assert_eq!(e["buttons"], 1, "{ty} buttons=1: {e}");
+        assert_eq!(
+            (
+                e["alt"].as_bool(),
+                e["ctrl"].as_bool(),
+                e["meta"].as_bool(),
+                e["shift"].as_bool(),
+            ),
+            (Some(true), Some(true), Some(false), Some(true)),
+            "{ty} modifiers: {e}"
+        );
+    }
+
+    let a_pm: Vec<_> = evs
+        .iter()
+        .filter(|e| e["el"].as_str() == Some("a") && e["type"].as_str() == Some("pointermove"))
+        .collect();
+    let a_mm: Vec<_> = evs
+        .iter()
+        .filter(|e| e["el"].as_str() == Some("a") && e["type"].as_str() == Some("mousemove"))
+        .collect();
+    assert_eq!(a_pm.len(), 5, "{a_pm:?}");
+    assert_eq!(a_mm.len(), 5, "{a_mm:?}");
+    let sum_pm_x: i64 = a_pm.iter().map(|e| e["mx"].as_i64().unwrap()).sum();
+    let sum_pm_y: i64 = a_pm.iter().map(|e| e["my"].as_i64().unwrap()).sum();
+    let sum_mm_x: i64 = a_mm.iter().map(|e| e["mx"].as_i64().unwrap()).sum();
+    let sum_mm_y: i64 = a_mm.iter().map(|e| e["my"].as_i64().unwrap()).sum();
+    assert_eq!(
+        (sum_pm_x, sum_pm_y),
+        (2, 2),
+        "pointermove telescoping: {a_pm:?}"
+    );
+    assert_eq!(
+        (sum_mm_x, sum_mm_y),
+        (2, 2),
+        "mousemove telescoping: {a_mm:?}"
+    );
+    for e in &a_pm {
+        assert_eq!(e["button"], -1, "pointermove button=-1: {e}");
+        assert_eq!(e["buttons"], 1, "pointermove buttons=1: {e}");
+        assert_eq!(e["meta"], true, "{e}");
+        assert_eq!(e["shift"], true, "{e}");
+    }
+    for e in &a_mm {
+        assert_eq!(e["button"], 0, "mousemove button=0: {e}");
+        assert_eq!(e["buttons"], 1, "mousemove buttons=1: {e}");
+    }
+
+    for (el, ty, exp_btn) in [
+        ("a", "pointerout", -1),
+        ("a", "pointerleave", -1),
+        ("b", "pointerover", -1),
+        ("b", "pointerenter", -1),
+        ("a", "mouseout", 0),
+        ("a", "mouseleave", 0),
+        ("b", "mouseover", 0),
+        ("b", "mouseenter", 0),
+    ] {
+        let e = evs
+            .iter()
+            .find(|e| {
+                e["el"].as_str() == Some(el)
+                    && e["type"].as_str() == Some(ty)
+                    && e["ctrl"] == true
+                    && e["alt"] == false
+            })
+            .unwrap_or_else(|| panic!("missing Move transition {el}:{ty} in {evs:?}"));
+        assert_eq!(e["button"], exp_btn, "{el}:{ty}: {e}");
+        assert_eq!(e["buttons"], 1, "{el}:{ty}: {e}");
+    }
+    let b_pm = find_first("b", "pointermove");
+    assert_eq!(b_pm["button"], -1, "{b_pm}");
+    assert_eq!(
+        (b_pm["mx"].as_i64(), b_pm["my"].as_i64()),
+        (Some(98), Some(-2)),
+        "{b_pm}"
+    );
+
+    for (el, ty, exp_btn) in [
+        ("b", "pointerout", -1),
+        ("b", "pointerleave", -1),
+        ("a", "pointerover", -1),
+        ("a", "pointerenter", -1),
+        ("b", "mouseout", 0),
+        ("a", "mouseover", 0),
+    ] {
+        let e = evs
+            .iter()
+            .find(|e| {
+                e["el"].as_str() == Some(el)
+                    && e["type"].as_str() == Some(ty)
+                    && e["alt"] == true
+                    && e["ctrl"] == false
+            })
+            .unwrap_or_else(|| panic!("missing Up transition {el}:{ty} in {evs:?}"));
+        assert_eq!(e["button"], exp_btn, "Up {el}:{ty}: {e}");
+        assert_eq!(e["buttons"], 0, "Up {el}:{ty} buttons=0: {e}");
+    }
+
+    for (ty, exp_btns) in [
+        ("pointerdown", 2),
+        ("mousedown", 2),
+        ("pointerup", 0),
+        ("mouseup", 0),
+        ("auxclick", 0),
+    ] {
+        let e = find_first("b", ty);
+        assert_eq!(e["button"], 2, "right {ty}: {e}");
+        assert_eq!(e["buttons"], exp_btns, "right {ty}: {e}");
+        assert_eq!(e["shift"], true, "right {ty}: {e}");
+    }
+}

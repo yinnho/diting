@@ -11,7 +11,10 @@ use v8::Local;
 use super::webgl_ext::{
     PRIV_GL_ATTRS, PRIV_GL_CANVAS, PRIV_GL_SH_SRC, PRIV_GL_SH_TYPE, gl_base, gl_x_state,
 };
-pub(crate) use super::webgl_raster::{op_draw_arrays, op_draw_elements, op_read_pixels};
+pub(crate) use super::webgl_raster::{
+    op_draw_arrays, op_draw_arrays_instanced, op_draw_elements, op_draw_elements_instanced,
+    op_read_pixels,
+};
 use crate::webidl::core::v8_util::{
     as_obj, idx_bool, idx_f64, idx_i32, idx_obj, priv_get_val, priv_get_val_obj, priv_has_val,
     priv_set, prop_arr, prop_bool, prop_i32, prop_obj, prop_u32, set_prop_bool, set_prop_i32,
@@ -24,15 +27,28 @@ const MAX_GL_FB_BYTES: usize = 64 * 1024 * 1024;
 const MAX_GL_BUFFER_BYTES: usize = 32 * 1024 * 1024;
 
 pub(super) const PRIV_GL_BUF_DATA: &[u8] = b"diting#gl_buf_data";
-const PRIV_GL_PROG_VS: &[u8] = b"diting#gl_prog_vs";
-const PRIV_GL_PROG_FS: &[u8] = b"diting#gl_prog_fs";
+pub(super) const PRIV_GL_PROG_VS: &[u8] = b"diting#gl_prog_vs";
+pub(super) const PRIV_GL_PROG_FS: &[u8] = b"diting#gl_prog_fs";
 pub(super) const PRIV_GL_PROG_COLOR: &[u8] = b"diting#gl_prog_color";
 pub(super) const PRIV_GL_PROG_GRAD: &[u8] = b"diting#gl_prog_grad";
+pub(super) const PRIV_GL_PROG_HAS_LIT: &[u8] = b"diting#gl_prog_has_lit";
 pub(super) const PRIV_GL_PROG_UNIS: &[u8] = b"diting#gl_prog_unis";
 const PRIV_GL_PROG_ATTRS: &[u8] = b"diting#gl_prog_attrs";
+pub(super) const PRIV_GL_PROG_ATTR_NAMES: &[u8] = b"diting#gl_prog_attr_names";
 const PRIV_GL_UNI_NAME: &[u8] = b"diting#gl_uni_name";
 const PRIV_GL_UNI_PROG: &[u8] = b"diting#gl_uni_prog";
 const PRIV_GL_FBO_FB: &[u8] = b"diting#gl_fbo_fb";
+const PRIV_GL_VAO_VA: &[u8] = b"diting#gl_vao_va";
+const PRIV_GL_VAO_EBO: &[u8] = b"diting#gl_vao_ebo";
+
+pub(super) fn is_color_uniform_name(name: &str) -> bool {
+    let lo = name.to_ascii_lowercase();
+    lo.contains("col")
+        || lo.contains("clr")
+        || lo.contains("tint")
+        || lo.contains("rgb")
+        || lo.contains("frag")
+}
 
 fn canvas_dims(scope: &mut v8::PinScope<'_, '_>, base: Local<'_, v8::Value>) -> (i32, i32) {
     if let Some(c) = priv_get_val_obj(scope, base, PRIV_GL_CANVAS) {
@@ -69,8 +85,8 @@ fn ensure_fb_on<'s>(
     if byte_len > MAX_GL_FB_BYTES {
         return None;
     }
-    let cur_w = prop_i32(scope, holder, "_fbW").unwrap_or(-1);
-    let cur_h = prop_i32(scope, holder, "_fbH").unwrap_or(-1);
+    let cur_w = prop_i32_defined(scope, holder, "_fbW").unwrap_or(-1);
+    let cur_h = prop_i32_defined(scope, holder, "_fbH").unwrap_or(-1);
     if cur_w == w
         && cur_h == h
         && let Some(ab) = get_prop(scope, holder, "_fbAb")
@@ -92,14 +108,15 @@ fn ensure_fb_on<'s>(
     Some((w, h, ab))
 }
 
-pub(super) fn active_fb<'s>(
+fn active_fb_for<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     base: Local<'_, v8::Value>,
     xst: Local<'_, v8::Object>,
+    slot_key: &str,
 ) -> Option<(i32, i32, Local<'s, v8::ArrayBuffer>)> {
     let (w, h) = canvas_dims(scope, base);
     let has_alpha = context_has_alpha(scope, base);
-    if let Some(fbo) = prop_obj(scope, xst, "_boundFbo") {
+    if let Some(fbo) = prop_obj(scope, xst, slot_key) {
         let holder = match priv_get_val_obj(scope, fbo.into(), PRIV_GL_FBO_FB) {
             Some(o) => o,
             None => {
@@ -111,6 +128,46 @@ pub(super) fn active_fb<'s>(
         return ensure_fb_on(scope, holder, w, h, true);
     }
     ensure_fb_on(scope, xst, w, h, has_alpha)
+}
+
+pub(super) fn active_draw_fb<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    base: Local<'_, v8::Value>,
+    xst: Local<'_, v8::Object>,
+) -> Option<(i32, i32, Local<'s, v8::ArrayBuffer>)> {
+    active_fb_for(scope, base, xst, "_drawFbo")
+}
+
+pub(super) fn active_read_fb<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    base: Local<'_, v8::Value>,
+    xst: Local<'_, v8::Object>,
+) -> Option<(i32, i32, Local<'s, v8::ArrayBuffer>)> {
+    active_fb_for(scope, base, xst, "_readFbo")
+}
+
+fn active_va_holder<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    xst: Local<'s, v8::Object>,
+) -> Local<'s, v8::Object> {
+    prop_obj(scope, xst, "_boundVao").unwrap_or(xst)
+}
+
+pub(super) fn active_va_array<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    xst: Local<'s, v8::Object>,
+) -> Option<Local<'s, v8::Array>> {
+    let holder = active_va_holder(scope, xst);
+    priv_get_val(scope, holder.into(), PRIV_GL_VAO_VA)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+}
+
+pub(super) fn active_elem_buf<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    xst: Local<'s, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let holder = active_va_holder(scope, xst);
+    priv_get_val_obj(scope, holder.into(), PRIV_GL_VAO_EBO)
 }
 
 /// True when a WebGL context has never been cleared/drawn into and has default
@@ -252,24 +309,21 @@ pub(crate) fn op_clear_color(
     set_prop(scope, xst, "_clearColor", arr.into());
 }
 
-pub(crate) fn op_clear(
+fn clear_draw_fb_rgba(
     scope: &mut v8::PinScope<'_, '_>,
     base: Local<'_, v8::Value>,
     xst: Local<'_, v8::Object>,
-    mask: u32,
+    cc: [f64; 4],
 ) {
-    if (mask & 0x4000) == 0 {
-        return;
-    }
-    let Some((fb_w, fb_h, ab)) = active_fb(scope, base, xst) else {
+    let Some((fb_w, fb_h, ab)) = active_draw_fb(scope, base, xst) else {
         return;
     };
     if fb_w <= 0 || fb_h <= 0 {
         return;
     }
-    let cc = read_clear_color(scope, xst);
     let cm = read_color_mask(scope, xst);
-    let has_alpha = prop_obj(scope, xst, "_boundFbo").is_some() || context_has_alpha(scope, base);
+    let draw_fbo_bound = prop_obj(scope, xst, "_drawFbo").is_some();
+    let has_alpha = draw_fbo_bound || context_has_alpha(scope, base);
     let rgba = [
         f_to_u8(cc[0]),
         f_to_u8(cc[1]),
@@ -299,12 +353,59 @@ pub(crate) fn op_clear(
             }
         }
     }
-    set_prop_bool(scope, xst, "_fbDirty", true);
+    if !draw_fbo_bound {
+        set_prop_bool(scope, xst, "_fbDirty", true);
+    }
 }
 
-pub(crate) fn op_bind_buffer(
+pub(crate) fn op_clear(
     scope: &mut v8::PinScope<'_, '_>,
+    base: Local<'_, v8::Value>,
     xst: Local<'_, v8::Object>,
+    mask: u32,
+) {
+    if (mask & 0x4000) == 0 {
+        return;
+    }
+    let cc = read_clear_color(scope, xst);
+    clear_draw_fb_rgba(scope, base, xst, cc);
+}
+
+pub(crate) fn op_clear_bufferfv(
+    scope: &mut v8::PinScope<'_, '_>,
+    base: Local<'_, v8::Value>,
+    xst: Local<'_, v8::Object>,
+    args: &v8::FunctionCallbackArguments<'_>,
+) {
+    let buffer = args.get(0).uint32_value(scope).unwrap_or(0);
+    let drawbuffer = args.get(1).int32_value(scope).unwrap_or(-1);
+    if buffer != 0x1800 || drawbuffer != 0 {
+        return;
+    }
+    let Some(arr_obj) = as_obj(args.get(2)) else {
+        return;
+    };
+    let src_offset = if args.length() >= 4 {
+        args.get(3).uint32_value(scope).unwrap_or(0)
+    } else {
+        0
+    };
+    let mut vals = [0.0f64; 4];
+    for (i, slot) in vals.iter_mut().enumerate() {
+        if let Some(n) = arr_obj
+            .get_index(scope, src_offset.saturating_add(i as u32))
+            .and_then(|v| v.number_value(scope))
+            .filter(|n| n.is_finite())
+        {
+            *slot = n;
+        }
+    }
+    clear_draw_fb_rgba(scope, base, xst, vals);
+}
+
+pub(crate) fn op_bind_buffer<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    xst: Local<'s, v8::Object>,
     target: u32,
     buf_val: Local<'_, v8::Value>,
 ) {
@@ -315,7 +416,16 @@ pub(crate) fn op_bind_buffer(
     };
     match target {
         0x8892 => set_prop(scope, xst, "_arrBuf", val),
-        0x8893 => set_prop(scope, xst, "_elemBuf", val),
+        0x8893 => {
+            let holder = active_va_holder(scope, xst);
+            priv_set(scope, holder, PRIV_GL_VAO_EBO, val);
+        }
+        0x8A11 => set_prop(scope, xst, "_ubo", val),
+        0x8F36 => set_prop(scope, xst, "_copyReadBuf", val),
+        0x8F37 => set_prop(scope, xst, "_copyWriteBuf", val),
+        0x88EB => set_prop(scope, xst, "_packBuf", val),
+        0x88EC => set_prop(scope, xst, "_unpackBuf", val),
+        0x8C8E => set_prop(scope, xst, "_tfBuf", val),
         _ => {}
     }
 }
@@ -326,15 +436,98 @@ pub(crate) fn op_bind_framebuffer(
     target: u32,
     fbo_val: Local<'_, v8::Value>,
 ) {
-    if !matches!(target, 0x8D40 | 0x8CA9 | 0x8CA8) {
-        return;
-    }
     let val: Local<v8::Value> = if fbo_val.is_object() {
         fbo_val
     } else {
         v8::null(scope).into()
     };
-    set_prop(scope, xst, "_boundFbo", val);
+    match target {
+        0x8D40 => {
+            set_prop(scope, xst, "_drawFbo", val);
+            set_prop(scope, xst, "_readFbo", val);
+        }
+        0x8CA9 => set_prop(scope, xst, "_drawFbo", val),
+        0x8CA8 => set_prop(scope, xst, "_readFbo", val),
+        _ => {}
+    }
+}
+
+pub(crate) fn op_bind_texture(
+    scope: &mut v8::PinScope<'_, '_>,
+    xst: Local<'_, v8::Object>,
+    target: u32,
+    tex_val: Local<'_, v8::Value>,
+) {
+    let val: Local<v8::Value> = if tex_val.is_object() {
+        tex_val
+    } else {
+        v8::null(scope).into()
+    };
+    match target {
+        0x0DE1 => set_prop(scope, xst, "_tex2d", val),
+        0x8513 => set_prop(scope, xst, "_texCube", val),
+        0x806F => set_prop(scope, xst, "_tex3d", val),
+        0x8C1A => set_prop(scope, xst, "_tex2dArr", val),
+        _ => {}
+    }
+}
+
+pub(crate) fn op_bind_renderbuffer(
+    scope: &mut v8::PinScope<'_, '_>,
+    xst: Local<'_, v8::Object>,
+    target: u32,
+    rb_val: Local<'_, v8::Value>,
+) {
+    if target != 0x8D41 {
+        return;
+    }
+    let val: Local<v8::Value> = if rb_val.is_object() {
+        rb_val
+    } else {
+        v8::null(scope).into()
+    };
+    set_prop(scope, xst, "_rb", val);
+}
+
+pub(crate) fn op_active_texture(
+    scope: &mut v8::PinScope<'_, '_>,
+    xst: Local<'_, v8::Object>,
+    unit: u32,
+) {
+    if (0x84C0..=0x84DF).contains(&unit) {
+        set_prop_i32(scope, xst, "_activeTex", unit as i32);
+    }
+}
+
+pub(crate) fn op_bind_vertex_array(
+    scope: &mut v8::PinScope<'_, '_>,
+    xst: Local<'_, v8::Object>,
+    vao_val: Local<'_, v8::Value>,
+) {
+    let val: Local<v8::Value> = if vao_val.is_object() {
+        vao_val
+    } else {
+        v8::null(scope).into()
+    };
+    set_prop(scope, xst, "_boundVao", val);
+}
+
+fn bound_buffer_for_target<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    xst: Local<'s, v8::Object>,
+    target: u32,
+) -> Option<Local<'s, v8::Object>> {
+    match target {
+        0x8892 => prop_obj(scope, xst, "_arrBuf"),
+        0x8893 => active_elem_buf(scope, xst),
+        0x8A11 => prop_obj(scope, xst, "_ubo"),
+        0x8F36 => prop_obj(scope, xst, "_copyReadBuf"),
+        0x8F37 => prop_obj(scope, xst, "_copyWriteBuf"),
+        0x88EB => prop_obj(scope, xst, "_packBuf"),
+        0x88EC => prop_obj(scope, xst, "_unpackBuf"),
+        0x8C8E => prop_obj(scope, xst, "_tfBuf"),
+        _ => None,
+    }
 }
 
 fn copy_view_or_ab_bytes(
@@ -360,18 +553,13 @@ fn copy_view_or_ab_bytes(
     None
 }
 
-pub(crate) fn op_buffer_data(
-    scope: &mut v8::PinScope<'_, '_>,
-    xst: Local<'_, v8::Object>,
+pub(crate) fn op_buffer_data<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    xst: Local<'s, v8::Object>,
     target: u32,
     data_or_size: Local<'_, v8::Value>,
 ) {
-    let key = match target {
-        0x8892 => "_arrBuf",
-        0x8893 => "_elemBuf",
-        _ => return,
-    };
-    let Some(buf_obj) = prop_obj(scope, xst, key) else {
+    let Some(buf_obj) = bound_buffer_for_target(scope, xst, target) else {
         return;
     };
     if let Some(bytes) = copy_view_or_ab_bytes(scope, data_or_size) {
@@ -392,19 +580,14 @@ pub(crate) fn op_buffer_data(
     }
 }
 
-pub(crate) fn op_buffer_sub_data(
-    scope: &mut v8::PinScope<'_, '_>,
-    xst: Local<'_, v8::Object>,
+pub(crate) fn op_buffer_sub_data<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    xst: Local<'s, v8::Object>,
     target: u32,
     offset: usize,
     data: Local<'_, v8::Value>,
 ) {
-    let key = match target {
-        0x8892 => "_arrBuf",
-        0x8893 => "_elemBuf",
-        _ => return,
-    };
-    let Some(buf_obj) = prop_obj(scope, xst, key) else {
+    let Some(buf_obj) = bound_buffer_for_target(scope, xst, target) else {
         return;
     };
     let Some(bytes) = copy_view_or_ab_bytes(scope, data) else {
@@ -504,8 +687,9 @@ pub(crate) fn op_link_program(scope: &mut v8::PinScope<'_, '_>, prog_val: Local<
         .and_then(|s| priv_get_val(scope, s, PRIV_GL_SH_SRC))
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_default();
-    let color =
-        parse_glsl_vec4_literal(&fs_src).unwrap_or_else(|| hash_shader_color(&vs_src, &fs_src));
+    let lit = parse_glsl_vec4_literal(&fs_src);
+    let has_lit = lit.is_some();
+    let color = lit.unwrap_or_else(|| hash_shader_color(&vs_src, &fs_src));
     let has_grad =
         fs_src.contains("gl_FragCoord") || fs_src.contains("varying") || fs_src.contains("in vec");
     let arr = v8::Array::new(scope, 4);
@@ -516,6 +700,8 @@ pub(crate) fn op_link_program(scope: &mut v8::PinScope<'_, '_>, prog_val: Local<
     priv_set(scope, prog, PRIV_GL_PROG_COLOR, arr.into());
     let gv = v8::Boolean::new(scope, has_grad);
     priv_set(scope, prog, PRIV_GL_PROG_GRAD, gv.into());
+    let lv = v8::Boolean::new(scope, has_lit);
+    priv_set(scope, prog, PRIV_GL_PROG_HAS_LIT, lv.into());
 }
 
 pub(crate) fn op_use_program(
@@ -548,12 +734,24 @@ pub(crate) fn op_get_attrib_location(
             m
         }
     };
-    if let Some(existing) = prop_i32(scope, map, name) {
+    if let Some(existing) = prop_i32_defined(scope, map, name) {
         return existing;
     }
     let next = prop_i32(scope, map, "__next").unwrap_or(0).min(15);
     set_prop_i32(scope, map, name, next);
     set_prop_i32(scope, map, "__next", next + 1);
+    let names = match priv_get_val(scope, prog_val, PRIV_GL_PROG_ATTR_NAMES)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
+        Some(a) => a,
+        None => {
+            let a = v8::Array::new(scope, 16);
+            priv_set(scope, prog, PRIV_GL_PROG_ATTR_NAMES, a.into());
+            a
+        }
+    };
+    let ns = v8_str(scope, name);
+    names.set_index(scope, next as u32, ns.into());
     next
 }
 
@@ -638,22 +836,28 @@ pub(crate) fn op_set_uniform(
     set_prop(scope, unis, &name, out.into());
     if count >= 3 {
         set_prop_str(scope, unis, "__lastColorName", &name);
+        if is_color_uniform_name(&name) {
+            set_prop_str(scope, unis, "__lastColorHintName", &name);
+        }
     }
 }
 
 fn ensure_va_slot<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    xst: Local<'_, v8::Object>,
+    xst: Local<'s, v8::Object>,
     index: u32,
 ) -> Option<Local<'s, v8::Object>> {
     if index >= 16 {
         return None;
     }
-    let va = match prop_arr(scope, xst, "_va") {
+    let holder = active_va_holder(scope, xst);
+    let va = match priv_get_val(scope, holder.into(), PRIV_GL_VAO_VA)
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok())
+    {
         Some(a) => a,
         None => {
             let a = v8::Array::new(scope, 16);
-            set_prop(scope, xst, "_va", a.into());
+            priv_set(scope, holder, PRIV_GL_VAO_VA, a.into());
             a
         }
     };
@@ -670,9 +874,9 @@ fn ensure_va_slot<'s>(
     Some(slot)
 }
 
-pub(crate) fn op_vertex_attrib_pointer(
-    scope: &mut v8::PinScope<'_, '_>,
-    xst: Local<'_, v8::Object>,
+pub(crate) fn op_vertex_attrib_pointer<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    xst: Local<'s, v8::Object>,
     args: &v8::FunctionCallbackArguments<'_>,
 ) {
     let idx = args.get(0).uint32_value(scope).unwrap_or(0);
@@ -694,9 +898,9 @@ pub(crate) fn op_vertex_attrib_pointer(
     set_prop_i32(scope, slot, "offset", offset);
 }
 
-pub(crate) fn op_toggle_va(
-    scope: &mut v8::PinScope<'_, '_>,
-    xst: Local<'_, v8::Object>,
+pub(crate) fn op_toggle_va<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    xst: Local<'s, v8::Object>,
     index: u32,
     enabled: bool,
 ) {
@@ -746,7 +950,9 @@ pub(crate) fn op_is_enabled(
         0x0BE2 => prop_bool(scope, xst, "_blendOn"),
         0x0B71 => prop_bool(scope, xst, "_depthOn"),
         0x0B44 => prop_bool(scope, xst, "_cullOn"),
-        0x0BD0 => get_prop(scope, xst, "_ditherOn").is_none_or(|v| v.boolean_value(scope)),
+        0x0BD0 => get_prop(scope, xst, "_ditherOn")
+            .filter(|v| !v.is_undefined())
+            .is_none_or(|v| v.boolean_value(scope)),
         _ => false,
     }
 }
@@ -773,6 +979,14 @@ pub(crate) fn op_pixel_storei(
     match pname {
         0x0CF5 if matches!(param, 1 | 2 | 4 | 8) => set_prop_i32(scope, xst, "_unpackAlign", param),
         0x0D05 if matches!(param, 1 | 2 | 4 | 8) => set_prop_i32(scope, xst, "_packAlign", param),
+        0x9240 => set_prop_bool(scope, xst, "_unpackFlipY", param != 0),
+        0x9241 => set_prop_bool(scope, xst, "_unpackPremultiply", param != 0),
+        0x9243 if matches!(param, 0 | 0x9244) => {
+            set_prop_i32(scope, xst, "_unpackColorspace", param)
+        }
+        0x0D02 if param >= 0 => set_prop_i32(scope, xst, "_packRowLen", param),
+        0x0D03 if param >= 0 => set_prop_i32(scope, xst, "_packSkipRows", param),
+        0x0D04 if param >= 0 => set_prop_i32(scope, xst, "_packSkipPixels", param),
         _ => {}
     }
 }
@@ -789,14 +1003,60 @@ pub(crate) fn op_get_shader_source<'s>(
     v8_str(scope, "").into()
 }
 
+fn prop_obj_or_null<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    xst: Local<'_, v8::Object>,
+    key: &str,
+) -> Option<Local<'s, v8::Value>> {
+    let obj = prop_obj(scope, xst, key);
+    Some(
+        obj.map(Into::into)
+            .unwrap_or_else(|| v8::null(scope).into()),
+    )
+}
+
+pub(crate) fn prop_i32_defined(
+    scope: &mut v8::PinScope<'_, '_>,
+    obj: Local<'_, v8::Object>,
+    key: &str,
+) -> Option<i32> {
+    get_prop(scope, obj, key)
+        .filter(|v| v.is_number())
+        .and_then(|v| v.int32_value(scope))
+}
+
+fn prop_i32_val<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    xst: Local<'_, v8::Object>,
+    key: &str,
+    def: i32,
+) -> Option<Local<'s, v8::Value>> {
+    let v = prop_i32_defined(scope, xst, key).unwrap_or(def);
+    Some(v8::Integer::new(scope, v).into())
+}
+
+fn prop_bool_val<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    xst: Local<'_, v8::Object>,
+    key: &str,
+) -> Option<Local<'s, v8::Value>> {
+    let b = prop_bool(scope, xst, key);
+    Some(v8::Boolean::new(scope, b).into())
+}
+
 pub(crate) fn fb_param_override<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     global: Local<'_, v8::Object>,
     base: Local<'_, v8::Value>,
-    xst: Local<'_, v8::Object>,
+    xst: Local<'s, v8::Object>,
     pname: u32,
+    is_gl2: bool,
 ) -> Option<Local<'s, v8::Value>> {
     match pname {
+        0x0C11 | 0x0BE2 | 0x0B71 | 0x0B44 | 0x0BD0 => {
+            let on = op_is_enabled(scope, xst, pname);
+            Some(v8::Boolean::new(scope, on).into())
+        }
         0x0C22 => {
             // COLOR_CLEAR_VALUE
             let cc = read_clear_color(scope, xst);
@@ -829,34 +1089,55 @@ pub(crate) fn fb_param_override<'s>(
             }
             ctor.new_instance(scope, &[arr.into()]).map(Into::into)
         }
-        0x0CF5 => {
-            let v = prop_i32(scope, xst, "_unpackAlign").unwrap_or(4);
+        0x0CF5 => prop_i32_val(scope, xst, "_unpackAlign", 4),
+        0x0D05 => prop_i32_val(scope, xst, "_packAlign", 4),
+        0x9240 => prop_bool_val(scope, xst, "_unpackFlipY"),
+        0x9241 => prop_bool_val(scope, xst, "_unpackPremultiply"),
+        0x9243 => prop_i32_val(scope, xst, "_unpackColorspace", 0x9244),
+        0x0D02 if is_gl2 => prop_i32_val(scope, xst, "_packRowLen", 0),
+        0x0D03 if is_gl2 => prop_i32_val(scope, xst, "_packSkipRows", 0),
+        0x0D04 if is_gl2 => prop_i32_val(scope, xst, "_packSkipPixels", 0),
+        0x8B8D => prop_obj_or_null(scope, xst, "_curProg"),
+        0x8894 => prop_obj_or_null(scope, xst, "_arrBuf"),
+        0x8895 => {
+            let obj = active_elem_buf(scope, xst);
+            Some(
+                obj.map(Into::into)
+                    .unwrap_or_else(|| v8::null(scope).into()),
+            )
+        }
+        0x8CA6 => prop_obj_or_null(scope, xst, "_drawFbo"),
+        0x8069 => prop_obj_or_null(scope, xst, "_tex2d"),
+        0x8514 => prop_obj_or_null(scope, xst, "_texCube"),
+        0x8CA7 => prop_obj_or_null(scope, xst, "_rb"),
+        0x84E0 => prop_i32_val(scope, xst, "_activeTex", 0x84C0),
+        0x806A if is_gl2 => prop_obj_or_null(scope, xst, "_tex3d"),
+        0x8C1D if is_gl2 => prop_obj_or_null(scope, xst, "_tex2dArr"),
+        0x8CAA if is_gl2 => prop_obj_or_null(scope, xst, "_readFbo"),
+        0x85B5 if is_gl2 => prop_obj_or_null(scope, xst, "_boundVao"),
+        0x8A28 if is_gl2 => prop_obj_or_null(scope, xst, "_ubo"),
+        0x8F36 if is_gl2 => prop_obj_or_null(scope, xst, "_copyReadBuf"),
+        0x8F37 if is_gl2 => prop_obj_or_null(scope, xst, "_copyWriteBuf"),
+        0x88ED if is_gl2 => prop_obj_or_null(scope, xst, "_packBuf"),
+        0x88EF if is_gl2 => prop_obj_or_null(scope, xst, "_unpackBuf"),
+        0x8C8F if is_gl2 => prop_obj_or_null(scope, xst, "_tfBuf"),
+        0x8919 | 0x8E25 if is_gl2 => Some(v8::null(scope).into()),
+        0x0C02 if is_gl2 => {
+            let v = if prop_obj(scope, xst, "_readFbo").is_some() {
+                0x8CE0
+            } else {
+                0x0405
+            };
             Some(v8::Integer::new(scope, v).into())
         }
-        0x0D05 => {
-            let v = prop_i32(scope, xst, "_packAlign").unwrap_or(4);
+        0x8825 if is_gl2 => {
+            let v = if prop_obj(scope, xst, "_drawFbo").is_some() {
+                0x8CE0
+            } else {
+                0x0405
+            };
             Some(v8::Integer::new(scope, v).into())
         }
-        0x8B8D => Some(
-            prop_obj(scope, xst, "_curProg")
-                .map(Into::into)
-                .unwrap_or_else(|| v8::null(scope).into()),
-        ),
-        0x8894 => Some(
-            prop_obj(scope, xst, "_arrBuf")
-                .map(Into::into)
-                .unwrap_or_else(|| v8::null(scope).into()),
-        ),
-        0x8895 => Some(
-            prop_obj(scope, xst, "_elemBuf")
-                .map(Into::into)
-                .unwrap_or_else(|| v8::null(scope).into()),
-        ),
-        0x8CA6 => Some(
-            prop_obj(scope, xst, "_boundFbo")
-                .map(Into::into)
-                .unwrap_or_else(|| v8::null(scope).into()),
-        ),
         0x0D55 => {
             let bits = if context_has_alpha(scope, base) { 8 } else { 0 };
             Some(v8::Integer::new(scope, bits).into())

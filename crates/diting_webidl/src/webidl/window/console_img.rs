@@ -755,12 +755,41 @@ webidl_cb!(fn cb_oc_get_context(scope, global, args, mut rv) {
     rv.set_null();
 });
 
-webidl_cb!(fn cb_oc_convert_to_blob(scope, global, _, mut rv) {
+webidl_cb!(fn cb_oc_convert_to_blob(scope, global, args, mut rv) {
+    let opts_obj = (args.length() >= 1).then(|| as_obj(args.get(0))).flatten();
+    let type_val = opts_obj
+        .and_then(|o| get_prop(scope, o, "type"))
+        .unwrap_or_else(|| v8::undefined(scope).into());
+    let qual_val = opts_obj
+        .and_then(|o| get_prop(scope, o, "quality"))
+        .unwrap_or_else(|| v8::undefined(scope).into());
+    let encoded = crate::webidl::canvas::canvas2d_elem::encode_canvas_bytes(
+        scope,
+        global,
+        args.this(),
+        type_val,
+        qual_val,
+    );
     let blob_val: Local<'_, v8::Value> = prop_fn(scope, global, "Blob")
         .and_then(|ctor| {
-            let empty_s = v8_str(scope, "");
-            let parts = v8::Array::new_with_elements(scope, &[empty_s.into()]);
-            ctor.new_instance(scope, &[parts.into()]).map(|o| o.into())
+            if let Some(enc) = encoded {
+                let (bytes, mime) = match enc {
+                    crate::webidl::canvas::canvas2d_elem::EncodedCanvas::Jpeg(b) => {
+                        (b, "image/jpeg")
+                    }
+                    crate::webidl::canvas::canvas2d_elem::EncodedCanvas::Png(b) => (b, "image/png"),
+                };
+                let u8a = crate::webidl::fetch::fetch_helpers::vec_to_u8_array(scope, &bytes);
+                let parts = v8::Array::new_with_elements(scope, &[u8a.into()]);
+                let bopts = v8::Object::new(scope);
+                crate::webidl::core::v8_util::set_prop_str(scope, bopts, "type", mime);
+                ctor.new_instance(scope, &[parts.into(), bopts.into()])
+                    .map(Into::into)
+            } else {
+                let empty_s = v8_str(scope, "");
+                let parts = v8::Array::new_with_elements(scope, &[empty_s.into()]);
+                ctor.new_instance(scope, &[parts.into()]).map(Into::into)
+            }
         })
         .unwrap_or_else(|| v8::Object::new(scope).into());
     if let Some(resolver) = v8::PromiseResolver::new(scope) {
@@ -872,16 +901,20 @@ fn copy_canvas_rgba_to_bitmap(
         crate::webidl::core::v8_util::priv_set(scope, bmp, b"diting#ib_rgba", u8a.into());
         return;
     }
-    let Some(src_ctx) = prop_obj(scope, src_obj, "_ctx") else {
-        return;
+    let src_ab = if let Some(src_ctx) = prop_obj(scope, src_obj, "_ctx") {
+        crate::webidl::canvas::canvas2d_raster::c2d_state(scope, global, src_ctx).and_then(
+            |src_st| {
+                get_prop(scope, src_st, "ab")
+                    .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
+            },
+        )
+    } else if let Some(gl_ctx) = prop_obj(scope, src_obj, "_glCtx") {
+        crate::webidl::canvas::webgl_fb::webgl_framebuffer_bytes(scope, global, gl_ctx)
+            .map(|(_, _, ab)| ab)
+    } else {
+        None
     };
-    let Some(src_st) = crate::webidl::canvas::canvas2d_raster::c2d_state(scope, global, src_ctx)
-    else {
-        return;
-    };
-    let Some(src_ab) =
-        get_prop(scope, src_st, "ab").and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())
-    else {
+    let Some(src_ab) = src_ab else {
         return;
     };
     let bytes: Vec<u8> = src_ab

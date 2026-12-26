@@ -13,8 +13,8 @@ use super::native_interact::{
     dispatch_native_event, focus_text_entry, frame_scope_of, in_frame_scope, mark_trusted,
 };
 use super::native_mouse_ev::{
-    MouseEventCoords, build_pointer_or_mouse_ev, compute_screen_xy, resolve_iframe_drag_target,
-    track_movement_xy,
+    MouseEventCoords, build_pointer_or_mouse_ev, compute_screen_xy, dispatch_thumb_scroll_ev,
+    reproto_if_iframe, resolve_iframe_drag_target, track_movement_xy,
 };
 use super::native_mouse_forms::{
     listbox_select_mouse_down, range_mouse_down_ext, range_mouse_move, resize_handle_mouse_down,
@@ -201,6 +201,11 @@ pub(super) fn ancestor_iframes<'s>(
         let Some(c) = cur else {
             break;
         };
+        if let Some(ifr) = diting_webidl::get_iframe_el(scope, c) {
+            frames.push(ifr);
+            cur = Some(ifr);
+            continue;
+        }
         if get_bool(scope, c, "_isIframeDocRoot") {
             let Some(ifr) =
                 get_obj(scope, c, "_ownerDoc").and_then(|d| diting_webidl::get_iframe_el(scope, d))
@@ -212,13 +217,18 @@ pub(super) fn ancestor_iframes<'s>(
             continue;
         }
         let parent = get_obj(scope, c, "parentNode");
-        if parent.is_none()
-            && let Some(ifr) = get_obj(scope, c, "ownerDocument")
+        if parent.is_none() {
+            if let Some(host) = get_obj(scope, c, "host") {
+                cur = Some(host);
+                continue;
+            }
+            if let Some(ifr) = get_obj(scope, c, "ownerDocument")
                 .and_then(|d| diting_webidl::get_iframe_el(scope, d))
-        {
-            frames.push(ifr);
-            cur = Some(ifr);
-            continue;
+            {
+                frames.push(ifr);
+                cur = Some(ifr);
+                continue;
+            }
         }
         cur = parent;
     }
@@ -448,6 +458,7 @@ fn focus_text_entry_or_iframe(
                     });
                 if let Some(ev) = ev {
                     let ev = mark_trusted(tc, global, ev);
+                    reproto_if_iframe(tc, global, win, ev);
                     let _ = dispatch_native_event(tc, global, fe, ev);
                 }
                 if tc.has_caught() {
@@ -698,6 +709,8 @@ fn hover_move(
     next_el: Option<Local<'_, v8::Object>>,
     x: f64,
     y: f64,
+    buttons: u64,
+    modifiers: u64,
 ) {
     let screen = compute_screen_xy(scope, global, x, y);
     let prev = get_obj(scope, global, "__diting_hoverEl");
@@ -755,6 +768,7 @@ fn hover_move(
 
     for fam in 0..2 {
         let is_ptr = fam == 0;
+        let btn: i16 = if is_ptr { -1 } else { 0 };
         let (out_k, over_k, leave_k, enter_k) = if is_ptr {
             ("pointerout", "pointerover", "pointerleave", "pointerenter")
         } else {
@@ -765,8 +779,8 @@ fn hover_move(
             let ac_coords = MouseEventCoords::new(ac.0, ac.1, screen, (0, 0));
             in_frame_scope(scope, global, fsc, |s, win| {
                 if let Some(ev) = build_pointer_or_mouse_ev(
-                    s, global, is_ptr, out_k, true, true, true, win, ac_coords, 0, 0, 0, 0,
-                    rt_leave,
+                    s, global, is_ptr, out_k, true, true, true, win, ac_coords, btn, buttons, 0,
+                    modifiers, rt_leave,
                 ) {
                     let _ = dispatch_native_event(s, global, p, ev);
                 }
@@ -775,8 +789,8 @@ fn hover_move(
                 let fsc = frame_scope_of(scope, global, el);
                 in_frame_scope(scope, global, fsc, |s, win| {
                     if let Some(ev) = build_pointer_or_mouse_ev(
-                        s, global, is_ptr, leave_k, false, false, true, win, ac_coords, 0, 0, 0, 0,
-                        rt_leave,
+                        s, global, is_ptr, leave_k, false, false, true, win, ac_coords, btn,
+                        buttons, 0, modifiers, rt_leave,
                     ) {
                         let _ = dispatch_native_event(s, global, el, ev);
                     }
@@ -788,8 +802,8 @@ fn hover_move(
             let bc_coords = MouseEventCoords::new(bc.0, bc.1, screen, (0, 0));
             in_frame_scope(scope, global, fsc, |s, win| {
                 if let Some(ev) = build_pointer_or_mouse_ev(
-                    s, global, is_ptr, over_k, true, true, true, win, bc_coords, 0, 0, 0, 0,
-                    rt_enter,
+                    s, global, is_ptr, over_k, true, true, true, win, bc_coords, btn, buttons, 0,
+                    modifiers, rt_enter,
                 ) {
                     let _ = dispatch_native_event(s, global, n, ev);
                 }
@@ -798,8 +812,8 @@ fn hover_move(
                 let fsc = frame_scope_of(scope, global, el);
                 in_frame_scope(scope, global, fsc, |s, win| {
                     if let Some(ev) = build_pointer_or_mouse_ev(
-                        s, global, is_ptr, enter_k, false, false, true, win, bc_coords, 0, 0, 0, 0,
-                        rt_enter,
+                        s, global, is_ptr, enter_k, false, false, true, win, bc_coords, btn,
+                        buttons, 0, modifiers, rt_enter,
                     ) {
                         let _ = dispatch_native_event(s, global, el, ev);
                     }
@@ -908,6 +922,8 @@ impl JsRuntime {
                         if target_is_doc { None } else { Some(target) },
                         ev.x,
                         ev.y,
+                        ev.buttons,
+                        ev.modifiers,
                     );
                     if !target_is_doc {
                         press_active(tc, global, Some(target));
@@ -938,7 +954,7 @@ impl JsRuntime {
                             true,
                             win,
                             coords,
-                            ev.button_code,
+                            ev.button_code as i16,
                             ev.buttons,
                             ev.click_count,
                             ev.modifiers,
@@ -966,7 +982,7 @@ impl JsRuntime {
                                 false,
                                 win,
                                 coords,
-                                ev.button_code,
+                                ev.button_code as i16,
                                 ev.buttons,
                                 ev.click_count,
                                 ev.modifiers,
@@ -1010,6 +1026,7 @@ impl JsRuntime {
                     let nv_null = v8::null(tc);
                     set_prop(tc, global, "__diting_wheel_txn", nv_null.into());
                     if resize_handle_mouse_move(tc, global, ev.x, ev.y) {
+                        let _ = track_movement_xy(tc, global, ev.x, ev.y, false);
                         return;
                     }
                     if let Some(md) = get_obj(tc, global, "__diting_mouse_down")
@@ -1047,24 +1064,10 @@ impl JsRuntime {
                                 let sv = v8::Boolean::new(tc, true);
                                 set_prop(tc, md, "scrolled", sv.into());
                                 let is_root = get_bool(tc, md, "isRoot");
-                                let ev_t = if is_root {
-                                    get_obj(tc, el, "ownerDocument").unwrap_or(el)
-                                } else {
-                                    el
-                                };
-                                if let Some(ctor) = get_native_ctor(tc, global, "Event") {
-                                    let init = v8::Object::new(tc);
-                                    let bub = v8::Boolean::new(tc, is_root);
-                                    set_prop(tc, init, "bubbles", bub.into());
-                                    let sn = s_val(tc, "scroll");
-                                    if let Some(e) =
-                                        ctor.new_instance(tc, &[sn.into(), init.into()])
-                                    {
-                                        let _ = dispatch_native_event(tc, global, ev_t, e);
-                                    }
-                                }
+                                dispatch_thumb_scroll_ev(tc, global, el, is_root, "scroll");
                             }
                         }
+                        let _ = track_movement_xy(tc, global, ev.x, ev.y, false);
                         return;
                     }
                     let one = v8::Integer::new(tc, 1);
@@ -1112,6 +1115,8 @@ impl JsRuntime {
                         if target_is_doc { None } else { Some(target) },
                         ev.x,
                         ev.y,
+                        ev.buttons,
+                        ev.modifiers,
                     );
                     if target_is_doc {
                         let fsc = frame_scope_of(tc, global, target);
@@ -1148,7 +1153,7 @@ impl JsRuntime {
                             true,
                             win,
                             coords,
-                            0,
+                            -1,
                             ev.buttons,
                             0,
                             ev.modifiers,
@@ -1193,22 +1198,7 @@ impl JsRuntime {
                             let nv_null = v8::null(tc);
                             set_prop(tc, global, "__diting_mouse_down", nv_null.into());
                             if scrolled && let Some(el) = el {
-                                let ev_t = if is_root {
-                                    get_obj(tc, el, "ownerDocument").unwrap_or(el)
-                                } else {
-                                    el
-                                };
-                                if let Some(ctor) = get_native_ctor(tc, global, "Event") {
-                                    let init = v8::Object::new(tc);
-                                    let bub = v8::Boolean::new(tc, is_root);
-                                    set_prop(tc, init, "bubbles", bub.into());
-                                    let sn = s_val(tc, "scrollend");
-                                    if let Some(e) =
-                                        ctor.new_instance(tc, &[sn.into(), init.into()])
-                                    {
-                                        let _ = dispatch_native_event(tc, global, ev_t, e);
-                                    }
-                                }
+                                dispatch_thumb_scroll_ev(tc, global, el, is_root, "scrollend");
                             }
                             return;
                         }
@@ -1265,6 +1255,8 @@ impl JsRuntime {
                         if target_is_doc { None } else { Some(target) },
                         ev.x,
                         ev.y,
+                        0,
+                        ev.modifiers,
                     );
                     press_active(tc, global, None);
                     let fsc = frame_scope_of(tc, global, target);
@@ -1279,7 +1271,7 @@ impl JsRuntime {
                             true,
                             win,
                             coords,
-                            ev.button_code,
+                            ev.button_code as i16,
                             0,
                             ev.click_count,
                             ev.modifiers,
@@ -1309,7 +1301,7 @@ impl JsRuntime {
                                 false,
                                 win,
                                 coords,
-                                ev.button_code,
+                                ev.button_code as i16,
                                 0,
                                 ev.click_count,
                                 ev.modifiers,
@@ -1337,119 +1329,122 @@ impl JsRuntime {
                                     ev_ctor.new_instance(s, &[kv.into(), init.into()])
                                 {
                                     let cev = mark_trusted(s, global, cev);
+                                    reproto_if_iframe(s, global, win, cev);
                                     let _ = dispatch_native_event(s, global, rel, cev);
                                 }
                             }
                         }
-                        let Some(down) = down else {
-                            return;
-                        };
-                        let down_btn = get_prop(s, down, "button")
-                            .and_then(|v| v.int32_value(s))
-                            .unwrap_or(-1);
-                        if down_btn != ev.button_code as i32 {
-                            return;
-                        }
-                        let mut click_target = get_obj(s, down, "target");
-                        while let Some(ct) = click_target {
-                            if ct.same_value(target.into())
-                                || call_method(s, ct, "contains", &[target.into()])
-                                    .is_some_and(|v| v.boolean_value(s))
-                            {
-                                break;
+                        'click: {
+                            let Some(down) = down else {
+                                break 'click;
+                            };
+                            let down_btn = get_prop(s, down, "button")
+                                .and_then(|v| v.int32_value(s))
+                                .unwrap_or(-1);
+                            if down_btn != ev.button_code as i32 {
+                                break 'click;
                             }
-                            click_target = get_obj(s, ct, "parentElement");
-                        }
-                        let Some(click_target) = click_target else {
-                            return;
-                        };
-                        if is_disabled_form_ctrl(s, global, click_target) {
-                            return;
-                        }
-                        if ev.button_code != 0 {
-                            if let Some(aux) = build_pointer_or_mouse_ev(
+                            let mut click_target = get_obj(s, down, "target");
+                            while let Some(ct) = click_target {
+                                if ct.same_value(target.into())
+                                    || call_method(s, ct, "contains", &[target.into()])
+                                        .is_some_and(|v| v.boolean_value(s))
+                                {
+                                    break;
+                                }
+                                click_target = get_obj(s, ct, "parentElement");
+                            }
+                            let Some(click_target) = click_target else {
+                                break 'click;
+                            };
+                            if is_disabled_form_ctrl(s, global, click_target) {
+                                break 'click;
+                            }
+                            if ev.button_code != 0 {
+                                if let Some(aux) = build_pointer_or_mouse_ev(
+                                    s,
+                                    global,
+                                    true,
+                                    "auxclick",
+                                    true,
+                                    true,
+                                    true,
+                                    win,
+                                    coords,
+                                    ev.button_code as i16,
+                                    0,
+                                    ev.click_count,
+                                    ev.modifiers,
+                                    None,
+                                ) {
+                                    let _ = dispatch_native_event(s, global, click_target, aux);
+                                }
+                                break 'click;
+                            }
+                            if let Some(click) = build_pointer_or_mouse_ev(
                                 s,
                                 global,
                                 true,
-                                "auxclick",
+                                "click",
                                 true,
                                 true,
                                 true,
                                 win,
                                 coords,
-                                ev.button_code,
+                                0,
                                 0,
                                 ev.click_count,
                                 ev.modifiers,
                                 None,
                             ) {
-                                let _ = dispatch_native_event(s, global, click_target, aux);
-                            }
-                            return;
-                        }
-                        if let Some(click) = build_pointer_or_mouse_ev(
-                            s,
-                            global,
-                            true,
-                            "click",
-                            true,
-                            true,
-                            true,
-                            win,
-                            coords,
-                            0,
-                            0,
-                            ev.click_count,
-                            ev.modifiers,
-                            None,
-                        ) {
-                            if let Some(dt) = diting_webidl::global_priv_get(
-                                s,
-                                global,
-                                b"diting#g:dispatchTrustedClick",
-                            )
-                            .and_then(|v| Local::<v8::Function>::try_from(v).ok())
-                            {
-                                let multi = v8::Boolean::new(s, ev.click_count >= 3);
-                                let _ = dt.call(
+                                if let Some(dt) = diting_webidl::global_priv_get(
                                     s,
-                                    global.into(),
-                                    &[click_target.into(), click.into(), multi.into()],
-                                );
-                            } else {
-                                let _ = dispatch_native_event(s, global, click_target, click);
+                                    global,
+                                    b"diting#g:dispatchTrustedClick",
+                                )
+                                .and_then(|v| Local::<v8::Function>::try_from(v).ok())
+                                {
+                                    let multi = v8::Boolean::new(s, ev.click_count >= 3);
+                                    let _ = dt.call(
+                                        s,
+                                        global.into(),
+                                        &[click_target.into(), click.into(), multi.into()],
+                                    );
+                                } else {
+                                    let _ = dispatch_native_event(s, global, click_target, click);
+                                }
+                            }
+                            if ev.click_count == 2
+                                && let Some(dbl) = build_pointer_or_mouse_ev(
+                                    s,
+                                    global,
+                                    false,
+                                    "dblclick",
+                                    true,
+                                    true,
+                                    false,
+                                    win,
+                                    coords,
+                                    0,
+                                    0,
+                                    2,
+                                    ev.modifiers,
+                                    None,
+                                )
+                            {
+                                let _ = dispatch_native_event(s, global, click_target, dbl);
                             }
                         }
-                        if ev.click_count == 2
-                            && let Some(dbl) = build_pointer_or_mouse_ev(
+                        if cap.is_some() {
+                            let one = v8::Integer::new(s, 1);
+                            let _ = diting_webidl::global_priv_call(
                                 s,
                                 global,
-                                false,
-                                "dblclick",
-                                true,
-                                true,
-                                false,
-                                win,
-                                coords,
-                                0,
-                                0,
-                                2,
-                                ev.modifiers,
-                                None,
-                            )
-                        {
-                            let _ = dispatch_native_event(s, global, click_target, dbl);
+                                b"diting#g:pointerCaptureRelease",
+                                &[one.into()],
+                            );
                         }
                     });
-                    if cap.is_some() {
-                        let one = v8::Integer::new(tc, 1);
-                        let _ = diting_webidl::global_priv_call(
-                            tc,
-                            global,
-                            b"diting#g:pointerCaptureRelease",
-                            &[one.into()],
-                        );
-                    }
                 }
             }
             if tc.has_caught() {

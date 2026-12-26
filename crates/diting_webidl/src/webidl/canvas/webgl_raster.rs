@@ -8,8 +8,10 @@ use std::cell::Cell;
 use v8::Local;
 
 use super::webgl_fb::{
-    PRIV_GL_BUF_DATA, PRIV_GL_PROG_COLOR, PRIV_GL_PROG_GRAD, PRIV_GL_PROG_UNIS, active_fb,
-    context_has_alpha, f_to_u8, read_color_mask, read_viewport, scissor_bounds_top_down,
+    PRIV_GL_BUF_DATA, PRIV_GL_PROG_ATTR_NAMES, PRIV_GL_PROG_COLOR, PRIV_GL_PROG_GRAD,
+    PRIV_GL_PROG_HAS_LIT, PRIV_GL_PROG_UNIS, active_draw_fb, active_elem_buf, active_read_fb,
+    active_va_array, context_has_alpha, f_to_u8, is_color_uniform_name, read_color_mask,
+    read_viewport, scissor_bounds_top_down,
 };
 use crate::webidl::core::v8_util::{
     as_obj, idx_f64, idx_obj, priv_get_val, priv_get_val_obj, prop_arr, prop_bool, prop_i32,
@@ -125,19 +127,26 @@ fn active_draw_color(
         }
         has_grad = priv_get_val(scope, prog.into(), PRIV_GL_PROG_GRAD)
             .is_some_and(|v| v.boolean_value(scope));
-        if let Some(unis) = priv_get_val_obj(scope, prog.into(), PRIV_GL_PROG_UNIS)
-            && let Some(uname) = prop_str_lossy(scope, unis, "__lastColorName")
-            && let Some(uarr) = prop_arr(scope, unis, &uname)
-        {
-            let len = uarr.length();
-            if len >= 3 {
-                for (i, slot) in color.iter_mut().take(len as usize).enumerate() {
-                    if let Some(n) = idx_f64(scope, uarr, i as u32) {
-                        *slot = (n as f32).clamp(0.0, 1.0);
+        let has_lit = priv_get_val(scope, prog.into(), PRIV_GL_PROG_HAS_LIT)
+            .is_some_and(|v| v.boolean_value(scope));
+        if let Some(unis) = priv_get_val_obj(scope, prog.into(), PRIV_GL_PROG_UNIS) {
+            let picked = prop_str_lossy(scope, unis, "__lastColorHintName").or_else(|| {
+                prop_str_lossy(scope, unis, "__lastColorName")
+                    .filter(|nm| is_color_uniform_name(nm) || !has_lit)
+            });
+            if let Some(uname) = picked
+                && let Some(uarr) = prop_arr(scope, unis, &uname)
+            {
+                let len = uarr.length();
+                if len >= 3 {
+                    for (i, slot) in color.iter_mut().take(len as usize).enumerate() {
+                        if let Some(n) = idx_f64(scope, uarr, i as u32) {
+                            *slot = (n as f32).clamp(0.0, 1.0);
+                        }
                     }
-                }
-                if len == 3 {
-                    color[3] = 1.0;
+                    if len == 3 {
+                        color[3] = 1.0;
+                    }
                 }
             }
         }
@@ -298,27 +307,29 @@ fn raster_line(
     }
 }
 
-fn draw_indexed_list(
-    scope: &mut v8::PinScope<'_, '_>,
+fn draw_indexed_list<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
     base: Local<'_, v8::Value>,
-    xst: Local<'_, v8::Object>,
+    xst: Local<'s, v8::Object>,
     mode: u32,
     indices: &[usize],
 ) {
     if indices.is_empty() {
         return;
     }
-    let Some((fb_w, fb_h, ab)) = active_fb(scope, base, xst) else {
+    let Some((fb_w, fb_h, ab)) = active_draw_fb(scope, base, xst) else {
         return;
     };
     if fb_w <= 0 || fb_h <= 0 {
         return;
     }
-    let Some(va) = prop_arr(scope, xst, "_va") else {
+    let Some(va) = active_va_array(scope, xst) else {
         return;
     };
-    let mut pos_attr: Option<AttribData> = None;
-    let mut col_attr: Option<AttribData> = None;
+    let attr_names = prop_obj(scope, xst, "_curProg")
+        .and_then(|p| priv_get_val(scope, p.into(), PRIV_GL_PROG_ATTR_NAMES))
+        .and_then(|v| Local::<v8::Array>::try_from(v).ok());
+    let mut slots: Vec<(String, AttribData)> = Vec::new();
     for i in 0..16u32 {
         let Some(slot) = idx_obj(scope, va, i) else {
             continue;
@@ -326,28 +337,53 @@ fn draw_indexed_list(
         let Some(ad) = read_attrib_data(scope, slot) else {
             continue;
         };
-        if pos_attr.is_none() && ad.size >= 2 {
-            pos_attr = Some(ad);
-        } else if col_attr.is_none() && (ad.size == 3 || ad.size == 4) {
-            col_attr = Some(ad);
-        }
+        let nm = attr_names
+            .and_then(|a| a.get_index(scope, i))
+            .filter(|v| v.is_string())
+            .map(|v| v.to_rust_string_lossy(scope).to_ascii_lowercase())
+            .unwrap_or_default();
+        slots.push((nm, ad));
     }
-    let Some(pos) = pos_attr else {
+    let is_pos_name = |nm: &str| {
+        nm.contains("pos") || nm.contains("coord") || nm.contains("vert") || nm.contains("xy")
+    };
+    let is_col_name = |nm: &str| nm.contains("col") || nm.contains("clr") || nm.contains("rgb");
+    let mut pos_i = slots
+        .iter()
+        .position(|(nm, ad)| ad.size >= 2 && is_pos_name(nm));
+    let mut col_i = slots.iter().enumerate().find_map(|(idx, (nm, ad))| {
+        (Some(idx) != pos_i && (ad.size == 3 || ad.size == 4) && is_col_name(nm)).then_some(idx)
+    });
+    if pos_i.is_none() {
+        pos_i = slots
+            .iter()
+            .enumerate()
+            .find_map(|(idx, (_, ad))| (Some(idx) != col_i && ad.size >= 2).then_some(idx));
+    }
+    if col_i.is_none() {
+        col_i = slots.iter().enumerate().find_map(|(idx, (_, ad))| {
+            (Some(idx) != pos_i && (ad.size == 3 || ad.size == 4)).then_some(idx)
+        });
+    }
+    let Some(pos_idx) = pos_i else {
         return;
     };
+    let pos = &slots[pos_idx].1;
+    let col_attr = col_i.map(|idx| &slots[idx].1);
     let [vx, vy, vw, vh] = read_viewport(scope, base, xst);
     let (base_col, has_grad) = active_draw_color(scope, xst);
     let clip = scissor_bounds_top_down(scope, base, xst, fb_w, fb_h);
     let blend = prop_bool(scope, xst, "_blendOn");
     let cm = read_color_mask(scope, xst);
-    let has_alpha = prop_obj(scope, xst, "_boundFbo").is_some() || context_has_alpha(scope, base);
+    let draw_fbo_bound = prop_obj(scope, xst, "_drawFbo").is_some();
+    let has_alpha = draw_fbo_bound || context_has_alpha(scope, base);
 
     let fetch_vert = |vi: usize| -> ScreenVert {
         let nx = pos.read_comp(vi, 0);
         let ny = pos.read_comp(vi, 1);
         let sx = vx as f32 + (nx * 0.5 + 0.5) * vw as f32;
         let sy = fb_h as f32 - (vy as f32 + (ny * 0.5 + 0.5) * vh as f32);
-        let c = if let Some(ref ca) = col_attr {
+        let c = if let Some(ca) = col_attr {
             [
                 ca.read_comp(vi, 0).clamp(0.0, 1.0),
                 ca.read_comp(vi, 1).clamp(0.0, 1.0),
@@ -485,13 +521,15 @@ fn draw_indexed_list(
         }
         _ => {}
     }
-    set_prop_bool(scope, xst, "_fbDirty", true);
+    if !draw_fbo_bound {
+        set_prop_bool(scope, xst, "_fbDirty", true);
+    }
 }
 
-pub(crate) fn op_draw_arrays(
-    scope: &mut v8::PinScope<'_, '_>,
+pub(crate) fn op_draw_arrays<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
     base: Local<'_, v8::Value>,
-    xst: Local<'_, v8::Object>,
+    xst: Local<'s, v8::Object>,
     mode: u32,
     first: i32,
     count: i32,
@@ -505,10 +543,25 @@ pub(crate) fn op_draw_arrays(
     draw_indexed_list(scope, base, xst, mode, &indices);
 }
 
-pub(crate) fn op_draw_elements(
-    scope: &mut v8::PinScope<'_, '_>,
+pub(crate) fn op_draw_arrays_instanced<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
     base: Local<'_, v8::Value>,
-    xst: Local<'_, v8::Object>,
+    xst: Local<'s, v8::Object>,
+    mode: u32,
+    first: i32,
+    count: i32,
+    instance_count: i32,
+) {
+    if instance_count <= 0 {
+        return;
+    }
+    op_draw_arrays(scope, base, xst, mode, first, count);
+}
+
+pub(crate) fn op_draw_elements<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    base: Local<'_, v8::Value>,
+    xst: Local<'s, v8::Object>,
     mode: u32,
     count: i32,
     idx_type: u32,
@@ -517,7 +570,7 @@ pub(crate) fn op_draw_elements(
     if count <= 0 || offset < 0 {
         return;
     }
-    let Some(elem_buf) = prop_obj(scope, xst, "_elemBuf") else {
+    let Some(elem_buf) = active_elem_buf(scope, xst) else {
         return;
     };
     let Some(ab) = priv_get_val(scope, elem_buf.into(), PRIV_GL_BUF_DATA)
@@ -555,8 +608,26 @@ pub(crate) fn op_draw_elements(
     draw_indexed_list(scope, base, xst, mode, &indices);
 }
 
-/// Spec-compliant `gl.readPixels(x, y, width, height, format, type, dst)` with
-/// bottom-left WebGL origin mapping from the top-down RGBA8888 framebuffer.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn op_draw_elements_instanced<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    base: Local<'_, v8::Value>,
+    xst: Local<'s, v8::Object>,
+    mode: u32,
+    count: i32,
+    idx_type: u32,
+    offset: i32,
+    instance_count: i32,
+) {
+    if instance_count <= 0 {
+        return;
+    }
+    op_draw_elements(scope, base, xst, mode, count, idx_type, offset);
+}
+
+/// Spec-compliant `gl.readPixels(x, y, width, height, format, type, dst, dstOffset?)` with
+/// bottom-left WebGL origin mapping, `PACK_ALIGNMENT` / `PACK_ROW_LENGTH` / `PACK_SKIP_*`,
+/// and WebGL2 `dstOffset`.
 pub(crate) fn op_read_pixels(
     scope: &mut v8::PinScope<'_, '_>,
     base: Local<'_, v8::Value>,
@@ -572,17 +643,36 @@ pub(crate) fn op_read_pixels(
     if rw == 0 || rh == 0 || !dst_val.is_array_buffer_view() {
         return;
     }
+    let dst_off_elems = if args.length() >= 8 {
+        args.get(7).uint32_value(scope).unwrap_or(0) as usize
+    } else {
+        0
+    };
     let comps: usize = match format {
         0x1906 | 0x1903 => 1,
         0x8227 => 2,
         0x1907 => 3,
         _ => 4,
     };
-    let max_elems = (rw as usize)
-        .saturating_mul(rh as usize)
-        .saturating_mul(comps)
-        .min(16 * 1024 * 1024);
-    let fb_opt = active_fb(scope, base, xst);
+    let bpe = as_obj(dst_val)
+        .and_then(|o| prop_u32(scope, o, "BYTES_PER_ELEMENT"))
+        .unwrap_or(1)
+        .max(1) as usize;
+    let align = super::webgl_fb::prop_i32_defined(scope, xst, "_packAlign")
+        .unwrap_or(4)
+        .clamp(1, 8) as usize;
+    let pack_row_len = prop_i32(scope, xst, "_packRowLen").unwrap_or(0).max(0) as usize;
+    let skip_rows = prop_i32(scope, xst, "_packSkipRows").unwrap_or(0).max(0) as usize;
+    let skip_pixels = prop_i32(scope, xst, "_packSkipPixels").unwrap_or(0).max(0) as usize;
+    let row_elems = if pack_row_len > 0 {
+        pack_row_len
+    } else {
+        rw as usize
+    };
+    let row_bytes = row_elems.saturating_mul(comps).saturating_mul(bpe);
+    let row_stride_bytes = row_bytes.saturating_add(align - 1) & !(align - 1);
+    let row_stride_elems = row_stride_bytes / bpe;
+    let fb_opt = active_read_fb(scope, base, xst);
     let sample_rgba = |store: &[Cell<u8>], fb_w: i32, fb_h: i32, gx: i32, gy: i32| -> [u8; 4] {
         let src_y = fb_h - 1 - gy;
         if gx < 0 || gx >= fb_w || src_y < 0 || src_y >= fb_h {
@@ -603,30 +693,37 @@ pub(crate) fn op_read_pixels(
     let is_u8_view = dst_val.is_uint8_array() || dst_val.is_uint8_clamped_array();
     if is_u8_view && let Ok(view) = Local::<v8::ArrayBufferView>::try_from(dst_val) {
         let byte_off = view.byte_offset();
-        let byte_len = view.byte_length().min(max_elems);
+        let byte_len = view.byte_length();
         if let Some(dst_ab) = view.buffer(scope) {
             let dst_store = dst_ab.get_backing_store();
-            if let Some((fb_w, fb_h, fb_ab)) = fb_opt {
-                let fb_store = fb_ab.get_backing_store();
-                let mut out_i = 0usize;
-                'outer: for row in 0..rh {
-                    let gy = ry.saturating_add(row);
-                    for col in 0..rw {
-                        let gx = rx.saturating_add(col);
-                        let px = sample_rgba(&fb_store, fb_w, fb_h, gx, gy);
-                        for c in 0..comps {
-                            if out_i >= byte_len || byte_off + out_i >= dst_store.len() {
-                                break 'outer;
-                            }
-                            let byte = if format == 0x1906 { px[3] } else { px[c] };
-                            dst_store[byte_off + out_i].set(byte);
-                            out_i += 1;
-                        }
-                    }
+            let fb_meta = fb_opt.map(|(w, h, ab)| (w, h, ab.get_backing_store()));
+            for row in 0..(rh as usize) {
+                let dst_row_base = dst_off_elems
+                    .saturating_add(
+                        skip_rows
+                            .saturating_add(row)
+                            .saturating_mul(row_stride_bytes),
+                    )
+                    .saturating_add(skip_pixels.saturating_mul(comps));
+                if dst_row_base >= byte_len {
+                    break;
                 }
-            } else {
-                for i in 0..byte_len.min(dst_store.len().saturating_sub(byte_off)) {
-                    dst_store[byte_off + i].set(0);
+                let gy = ry.saturating_add(row as i32);
+                for col in 0..(rw as usize) {
+                    let gx = rx.saturating_add(col as i32);
+                    let px = match &fb_meta {
+                        Some((fb_w, fb_h, fb_store)) => sample_rgba(fb_store, *fb_w, *fb_h, gx, gy),
+                        None => [0, 0, 0, 0],
+                    };
+                    let pix_base = dst_row_base.saturating_add(col.saturating_mul(comps));
+                    for c in 0..comps {
+                        let rel = pix_base.saturating_add(c);
+                        if rel >= byte_len || byte_off + rel >= dst_store.len() {
+                            break;
+                        }
+                        let byte = if format == 0x1906 { px[3] } else { px[c] };
+                        dst_store[byte_off + rel].set(byte);
+                    }
                 }
             }
             return;
@@ -636,34 +733,39 @@ pub(crate) fn op_read_pixels(
     let is_float = dst_val.is_float32_array();
     if let Some(d) = as_obj(dst_val) {
         let len = prop_u32(scope, d, "length").unwrap_or(0) as usize;
-        let limit = len.min(max_elems);
-        if let Some((fb_w, fb_h, fb_ab)) = fb_opt {
-            let fb_store = fb_ab.get_backing_store();
-            let mut out_i = 0usize;
-            'outer2: for row in 0..rh {
-                let gy = ry.saturating_add(row);
-                for col in 0..rw {
-                    let gx = rx.saturating_add(col);
-                    let px = sample_rgba(&fb_store, fb_w, fb_h, gx, gy);
-                    for c in 0..comps {
-                        if out_i >= limit {
-                            break 'outer2;
-                        }
-                        let byte = if format == 0x1906 { px[3] } else { px[c] };
-                        let val: Local<v8::Value> = if is_float {
-                            v8::Number::new(scope, f64::from(byte) / 255.0).into()
-                        } else {
-                            v8::Integer::new(scope, i32::from(byte)).into()
-                        };
-                        d.set_index(scope, out_i as u32, val);
-                        out_i += 1;
-                    }
-                }
+        let fb_meta = fb_opt.map(|(w, h, ab)| (w, h, ab.get_backing_store()));
+        for row in 0..(rh as usize) {
+            let dst_row_base = dst_off_elems
+                .saturating_add(
+                    skip_rows
+                        .saturating_add(row)
+                        .saturating_mul(row_stride_elems),
+                )
+                .saturating_add(skip_pixels.saturating_mul(comps));
+            if dst_row_base >= len {
+                break;
             }
-        } else {
-            let zero = v8::Integer::new(scope, 0);
-            for i in 0..limit {
-                d.set_index(scope, i as u32, zero.into());
+            let gy = ry.saturating_add(row as i32);
+            for col in 0..(rw as usize) {
+                let gx = rx.saturating_add(col as i32);
+                let px = match &fb_meta {
+                    Some((fb_w, fb_h, fb_store)) => sample_rgba(fb_store, *fb_w, *fb_h, gx, gy),
+                    None => [0, 0, 0, 0],
+                };
+                let pix_base = dst_row_base.saturating_add(col.saturating_mul(comps));
+                for c in 0..comps {
+                    let elem_i = pix_base.saturating_add(c);
+                    if elem_i >= len {
+                        break;
+                    }
+                    let byte = if format == 0x1906 { px[3] } else { px[c] };
+                    let val: Local<v8::Value> = if is_float {
+                        v8::Number::new(scope, f64::from(byte) / 255.0).into()
+                    } else {
+                        v8::Integer::new(scope, i32::from(byte)).into()
+                    };
+                    d.set_index(scope, elem_i as u32, val);
+                }
             }
         }
     }

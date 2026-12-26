@@ -7810,3 +7810,379 @@ async fn navigation_stamps_real_measured_performance_timing() {
 
     assert!(mgr.close_and_wait(&sid).await);
 }
+
+/// Two-stage delayed HTTP response: 45ms before headers (TTFB) + 45ms before
+/// body completion must split `responseStart` and `responseEnd` cleanly, keep
+/// early-cached `PerformanceNavigationTiming.duration` live after `load`, and
+/// keep all 21 `performance.timing` keys integer and non-future.
+#[tokio::test]
+async fn navigation_two_stage_http_ttfb_and_body_timing() {
+    use std::io::{Read, Write};
+    let _net = crate::server::test_util::net_env_guard();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let body = "<!doctype html><html><head><title>TwoStage</title><script>window.__earlyNav = performance.getEntriesByType('navigation')[0];</script></head><body>two-stage</body></html>";
+    let body_len = body.len();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_nodelay(true);
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            let hdrs = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {body_len}\r\nconnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(hdrs.as_bytes());
+            let _ = stream.flush();
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let mut mgr = SessionManager::new();
+    let sid = mgr.create(
+        Some(&format!("http://127.0.0.1:{port}/two-stage")),
+        false,
+        vec![],
+        None,
+        None,
+        None,
+        false,
+        false,
+        None,
+    );
+
+    let raw = mgr
+        .send(&sid, |reply| SessionCommand::Eval {
+            script: r#"JSON.stringify((function(){
+                const t = performance.timing;
+                const n = performance.getEntriesByType('navigation')[0];
+                const e = window.__earlyNav;
+                return {
+                    ttfb: t.responseStart - t.navigationStart,
+                    bodyTransfer: t.responseEnd - t.responseStart,
+                    totalFetch: t.responseEnd - t.navigationStart,
+                    finalHdr: n ? n.finalResponseHeadersStart : -1,
+                    status: n ? n.responseStatus : -1,
+                    proto: n ? n.nextHopProtocol : '',
+                    ct: n ? n.contentType : '',
+                    navType: n ? n.type : '',
+                    earlySame: e === n,
+                    earlyDurOk: !!e && e.duration > 0 && e.duration === e.loadEventEnd,
+                    notFuture: t.loadEventEnd > 0 && t.loadEventEnd <= Date.now(),
+                    all21Int: Object.keys(t.toJSON()).length === 21
+                        && Object.values(t.toJSON()).every(v => Number.isInteger(v)),
+                };
+            })())"#
+                .to_string(),
+            timeout_ms: None,
+            reply,
+        })
+        .await
+        .unwrap();
+    let v: Value = serde_json::from_str(raw.as_str().expect("two-stage str")).expect("json");
+    assert!(
+        v["ttfb"].as_f64().unwrap_or(0.0) >= 30.0,
+        "responseStart - navigationStart must reflect ~45ms header delay: {v}"
+    );
+    assert!(
+        v["bodyTransfer"].as_f64().unwrap_or(0.0) >= 30.0,
+        "responseEnd - responseStart must reflect ~45ms body delay: {v}"
+    );
+    assert!(
+        v["totalFetch"].as_f64().unwrap_or(0.0) >= 70.0,
+        "total fetch span must reflect ~90ms two-stage delay: {v}"
+    );
+    assert!(
+        v["finalHdr"].as_f64().unwrap_or(0.0) >= 30.0,
+        "finalResponseHeadersStart must reflect real TTFB: {v}"
+    );
+    assert_eq!(v["status"], 200);
+    assert_eq!(v["proto"], "http/1.1");
+    assert_eq!(v["ct"], "text/html");
+    assert_eq!(v["navType"], "navigate");
+    assert_eq!(v["earlySame"], true);
+    assert_eq!(
+        v["earlyDurOk"], true,
+        "early-cached nav.duration must update after load: {v}"
+    );
+    assert_eq!(
+        v["notFuture"], true,
+        "loadEventEnd must not be future-dated: {v}"
+    );
+    assert_eq!(
+        v["all21Int"], true,
+        "all 21 timing fields must be integers: {v}"
+    );
+
+    assert!(mgr.close_and_wait(&sid).await);
+}
+
+/// `about:blank` and `SetContent` (`data:`) must report local non-HTTP timing:
+/// zero network splits, `secureConnectionStart === 0`, `transferSize === 0`,
+/// `nextHopProtocol === ""`, and non-future monotonic lifecycle timestamps.
+#[tokio::test]
+async fn set_content_and_about_blank_have_local_zero_network_timing() {
+    let _net = crate::server::test_util::net_env_guard();
+    let mut mgr = SessionManager::new();
+    let sid = mgr.create(
+        Some("about:blank"),
+        false,
+        vec![],
+        None,
+        None,
+        None,
+        false,
+        false,
+        None,
+    );
+
+    let probe = r#"JSON.stringify((function(){
+        const t = performance.timing;
+        const n = performance.getEntriesByType('navigation')[0];
+        return {
+            zeroNet: t.navigationStart > 0
+                && t.navigationStart === t.fetchStart
+                && t.fetchStart === t.domainLookupStart
+                && t.domainLookupStart === t.domainLookupEnd
+                && t.domainLookupEnd === t.connectStart
+                && t.connectStart === t.connectEnd
+                && t.connectEnd === t.requestStart
+                && t.requestStart === t.responseStart
+                && t.responseStart <= t.responseEnd
+                && t.domLoading === t.responseEnd,
+            tls: t.secureConnectionStart,
+            redir: t.redirectStart + t.redirectEnd,
+            xfer: n ? n.transferSize : -1,
+            proto: n ? n.nextHopProtocol : 'missing',
+            status: n ? n.responseStatus : -1,
+            monoLifecycle: t.responseEnd <= t.domInteractive
+                && t.domInteractive <= t.domContentLoadedEventEnd
+                && t.domContentLoadedEventEnd <= t.loadEventEnd
+                && t.loadEventEnd <= Date.now(),
+        };
+    })())"#;
+
+    let blank_raw = mgr
+        .send(&sid, |reply| SessionCommand::Eval {
+            script: probe.to_string(),
+            timeout_ms: None,
+            reply,
+        })
+        .await
+        .unwrap();
+    let blank_v: Value = serde_json::from_str(blank_raw.as_str().expect("blank str")).unwrap();
+    assert_eq!(
+        blank_v["zeroNet"], true,
+        "about:blank zero network splits: {blank_v}"
+    );
+    assert_eq!(blank_v["tls"], 0, "about:blank tls=0: {blank_v}");
+    assert_eq!(blank_v["redir"], 0, "about:blank redir=0: {blank_v}");
+    assert_eq!(blank_v["xfer"], 0, "about:blank transferSize=0: {blank_v}");
+    assert_eq!(
+        blank_v["proto"], "",
+        "about:blank nextHopProtocol='': {blank_v}"
+    );
+    assert_eq!(
+        blank_v["status"], 0,
+        "about:blank responseStatus=0: {blank_v}"
+    );
+    assert_eq!(
+        blank_v["monoLifecycle"], true,
+        "about:blank monotonic non-future: {blank_v}"
+    );
+
+    mgr.send(&sid, |reply| SessionCommand::SetContent {
+        html: "<!doctype html><html><head><title>Local</title></head><body>hi</body></html>"
+            .to_string(),
+        reply,
+    })
+    .await
+    .unwrap();
+
+    let sc_raw = mgr
+        .send(&sid, |reply| SessionCommand::Eval {
+            script: probe.to_string(),
+            timeout_ms: None,
+            reply,
+        })
+        .await
+        .unwrap();
+    let sc_v: Value = serde_json::from_str(sc_raw.as_str().expect("sc str")).unwrap();
+    assert_eq!(
+        sc_v["zeroNet"], true,
+        "SetContent zero network splits: {sc_v}"
+    );
+    assert_eq!(sc_v["tls"], 0, "SetContent tls=0: {sc_v}");
+    assert_eq!(sc_v["redir"], 0, "SetContent redir=0: {sc_v}");
+    assert_eq!(sc_v["xfer"], 0, "SetContent transferSize=0: {sc_v}");
+    assert_eq!(sc_v["proto"], "", "SetContent nextHopProtocol='': {sc_v}");
+    assert_eq!(
+        sc_v["monoLifecycle"], true,
+        "SetContent monotonic non-future: {sc_v}"
+    );
+
+    assert!(mgr.close_and_wait(&sid).await);
+}
+
+/// Delayed HTTP same-origin and sandboxed `<iframe>` loads must stamp measured
+/// TTFB + body timing onto each iframe's own `performance.timing` and
+/// `PerformanceNavigationTiming` without leaking parent prototypes into XO frames.
+#[tokio::test]
+async fn delayed_http_iframe_stamps_measured_timing() {
+    use std::io::{Read, Write};
+    let _net = crate::server::test_util::net_env_guard();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            std::thread::spawn(move || {
+                let _ = stream.set_nodelay(true);
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (body, delay_hdr_ms, delay_body_ms) = match path {
+                    "/child" => (
+                        "<!doctype html><html><body><p>same-origin-child</p></body></html>",
+                        50u64,
+                        100u64,
+                    ),
+                    "/xo_child" => (
+                        "<!doctype html><html><body><script>window.onload=function(){setTimeout(function(){var t=performance.timing;parent.postMessage({tag:'xo-http',navStart:t.navigationStart,ttfb:t.responseStart-t.navigationStart,bodyTransfer:t.responseEnd-t.responseStart,total:t.responseEnd-t.navigationStart,loadEnd:t.loadEventEnd,keys:Object.keys(t.toJSON()).length,isolated:t.constructor===Object},'*');},0);};</script></body></html>",
+                        50u64,
+                        100u64,
+                    ),
+                    _ => (
+                        "<!doctype html><html><body><script>window.__soReady=false;window.__xoData=null;window.addEventListener('message',function(e){if(e.data&&e.data.tag==='xo-http')window.__xoData=e.data;});</script><iframe id=\"so\" src=\"/child\" onload=\"window.__soReady=true\"></iframe><iframe id=\"sb\" sandbox=\"allow-scripts\" src=\"/xo_child\"></iframe></body></html>",
+                        0u64,
+                        0u64,
+                    ),
+                };
+                if delay_hdr_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_hdr_ms));
+                }
+                let hdrs = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(hdrs.as_bytes());
+                let _ = stream.flush();
+                if delay_body_ms > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_body_ms));
+                }
+                let _ = stream.write_all(body.as_bytes());
+                let _ = stream.flush();
+            });
+        }
+    });
+
+    let mut mgr = SessionManager::new();
+    let sid = mgr.create(
+        Some(&format!("http://127.0.0.1:{port}/parent")),
+        false,
+        vec![],
+        None,
+        None,
+        None,
+        false,
+        false,
+        None,
+    );
+
+    let mut settled = Value::Null;
+    for _ in 0..40 {
+        let raw = mgr
+            .send(&sid, |reply| SessionCommand::Eval {
+                script: r#"JSON.stringify((function(){
+                    if (!window.__soReady || !window.__xoData) return { ready: false };
+                    const cw = document.getElementById('so').contentWindow;
+                    const t = cw.performance.timing;
+                    const n = cw.performance.getEntriesByType('navigation')[0];
+                    return {
+                        ready: true,
+                        so: {
+                            ttfb: t.responseStart - t.navigationStart,
+                            bodyTransfer: t.responseEnd - t.responseStart,
+                            total: t.responseEnd - t.navigationStart,
+                            name: n ? n.name : '',
+                            status: n ? n.responseStatus : -1,
+                            proto: n ? n.nextHopProtocol : '',
+                            ownCount: Object.getOwnPropertyNames(t).length,
+                            notFuture: t.loadEventEnd > 0 && t.loadEventEnd <= Date.now(),
+                            mono: t.navigationStart <= t.responseStart
+                                && t.responseStart <= t.responseEnd
+                                && t.responseEnd <= t.domInteractive
+                                && t.domInteractive <= t.loadEventEnd,
+                        },
+                        xo: window.__xoData,
+                    };
+                })())"#
+                    .to_string(),
+                timeout_ms: None,
+                reply,
+            })
+            .await
+            .unwrap();
+        let v: Value = serde_json::from_str(raw.as_str().unwrap_or("{}")).unwrap_or(Value::Null);
+        if v["ready"] == true {
+            settled = v;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    assert_eq!(
+        settled["ready"], true,
+        "both delayed iframes must finish: {settled}"
+    );
+    assert!(
+        settled["so"]["ttfb"].as_f64().unwrap_or(0.0) >= 25.0,
+        "same-origin iframe TTFB must reflect ~40ms delay: {settled}"
+    );
+    assert!(
+        settled["so"]["bodyTransfer"].as_f64().unwrap_or(0.0) >= 20.0,
+        "same-origin iframe body transfer must reflect ~35ms delay: {settled}"
+    );
+    assert!(
+        settled["so"]["total"].as_f64().unwrap_or(0.0) >= 55.0,
+        "same-origin iframe total fetch must reflect ~75ms delay: {settled}"
+    );
+    assert!(
+        settled["so"]["name"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("/child"),
+        "same-origin iframe nav entry name must be /child: {settled}"
+    );
+    assert_eq!(settled["so"]["status"], 200);
+    assert_eq!(settled["so"]["proto"], "http/1.1");
+    assert_eq!(settled["so"]["ownCount"], 0);
+    assert_eq!(settled["so"]["notFuture"], true);
+    assert_eq!(settled["so"]["mono"], true);
+
+    assert!(
+        settled["xo"]["navStart"].as_f64().unwrap_or(0.0) > 0.0,
+        "sandboxed HTTP iframe must expose navigationStart > 0: {settled}"
+    );
+    assert!(
+        settled["xo"]["ttfb"].as_f64().unwrap_or(0.0) >= 25.0,
+        "sandboxed HTTP iframe TTFB must reflect ~40ms delay: {settled}"
+    );
+    assert!(
+        settled["xo"]["total"].as_f64().unwrap_or(0.0) >= 55.0,
+        "sandboxed HTTP iframe total fetch must reflect ~75ms delay: {settled}"
+    );
+    assert_eq!(settled["xo"]["keys"], 21);
+    assert_eq!(settled["xo"]["isolated"], true);
+
+    assert!(mgr.close_and_wait(&sid).await);
+}

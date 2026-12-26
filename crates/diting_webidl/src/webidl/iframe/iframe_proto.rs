@@ -525,6 +525,9 @@ pub(crate) fn cleanup_unloaded_iframe_doc(
             priv_set(scope, top_global, slot, nl);
         }
     }
+    crate::webidl::dom::events_handlers::release_pointer_capture_for_doc(
+        scope, top_global, old_doc,
+    );
     let Some(old_root) = prop_obj(scope, old_doc, "_root") else {
         return;
     };

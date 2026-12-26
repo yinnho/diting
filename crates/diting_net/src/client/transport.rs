@@ -817,6 +817,7 @@ impl HttpClient {
                             first_interim_response_at: None,
                             final_response_headers_at: None,
                         };
+                        crate::progress::note_wire_meta(&meta);
                         return Ok((cached, meta, true));
                     }
                     CacheLookup::Revalidate { cached, validators } => {
@@ -1063,6 +1064,7 @@ impl HttpClient {
                 if let Some(cbs) = spec.callbacks {
                     fire_response_callbacks(cbs, &method, spec.resource_type, &response).await;
                 }
+                crate::progress::note_wire_meta(&wire_meta);
                 return Ok((response, wire_meta, true));
             }
 
@@ -1081,6 +1083,7 @@ impl HttpClient {
                         from_cache: false,
                         via_proxy: actual_via_proxy,
                     };
+                    crate::progress::note_wire_meta(&wire_meta);
                     return Ok((response, wire_meta, false));
                 }
             } else if let Some(redirect) = crate::pipeline::resolve_redirect(
@@ -1091,6 +1094,7 @@ impl HttpClient {
                 &mut redirects,
                 &mut redirect_hops,
             )? {
+                crate::progress::note_redirect_resolved();
                 record_redirect_hop_request(&mut redirect_hops, &method, &wire_headers, send_body);
                 if let Some(rp_val) = resp
                     .headers()
@@ -1230,6 +1234,7 @@ impl HttpClient {
                                 &mut redirect_hops,
                             )?
                         {
+                            crate::progress::note_redirect_resolved();
                             record_redirect_hop_request(
                                 &mut redirect_hops,
                                 &method,
@@ -1330,6 +1335,7 @@ impl HttpClient {
                 fire_response_callbacks(cbs, &method, spec.resource_type, &response).await;
             }
 
+            crate::progress::note_wire_meta(&wire_meta);
             return Ok((response, wire_meta, false));
         }
 

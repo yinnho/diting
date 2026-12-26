@@ -314,12 +314,12 @@ webidl_cb!(fn cb_canvas_get_context(scope, global, args, mut rv) -> Option<()> {
     rv.set_null();
 });
 
-enum EncodedCanvas {
+pub(crate) enum EncodedCanvas {
     Jpeg(Vec<u8>),
     Png(Vec<u8>),
 }
 
-fn encode_canvas_bytes(
+pub(crate) fn encode_canvas_bytes(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
     canvas: Local<'_, v8::Object>,

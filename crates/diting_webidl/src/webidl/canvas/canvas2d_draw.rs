@@ -549,13 +549,18 @@ webidl_cb!(fn cb_c2d_draw_op(scope, args, mut rv) -> Option<()> {
                 let sh = prop_i32(scope, img, "height").unwrap_or(0);
                 let bytes = crate::webidl::fetch::fetch_helpers::read_bytes_from_val(scope, rgba_v);
                 (sw, sh, bytes)
-            } else {
-                let src_ctx = prop_obj(scope, img, "_ctx")?;
+            } else if let Some(src_ctx) = prop_obj(scope, img, "_ctx") {
                 let src_st = c2d_state(scope, global, src_ctx)?;
                 let sw = prop_i32(scope, src_st, "w").unwrap_or(0);
                 let sh = prop_i32(scope, src_st, "h").unwrap_or(0);
                 let src_ab = get_prop(scope, src_st, "ab")
                     .and_then(|v| Local::<v8::ArrayBuffer>::try_from(v).ok())?;
+                let copy: Vec<u8> = src_ab.get_backing_store().iter().map(Cell::get).collect();
+                (sw, sh, copy)
+            } else {
+                let gl_ctx = prop_obj(scope, img, "_glCtx")?;
+                let (sw, sh, src_ab) =
+                    super::webgl_fb::webgl_framebuffer_bytes(scope, global, gl_ctx)?;
                 let copy: Vec<u8> = src_ab.get_backing_store().iter().map(Cell::get).collect();
                 (sw, sh, copy)
             };

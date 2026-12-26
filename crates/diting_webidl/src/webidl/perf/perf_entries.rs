@@ -359,6 +359,19 @@ webidl_cb!(fn cb_pe_ctor(scope, args) {
     throw_illegal_ctor(scope, &args, "PerformanceEntry");
 });
 
+fn live_nav_duration(scope: &mut v8::PinScope<'_, '_>, bag: Local<'_, v8::Object>) -> Option<f64> {
+    if prop_str(scope, bag, "entryType").as_deref() != Some("navigation") {
+        return None;
+    }
+    let prt = prop_obj(scope, bag, "prt")?;
+    let t = prop_obj(scope, prt, "_liveTiming")?;
+    let nav0 = prop_f64(scope, prt, "_liveNav0").unwrap_or(0.0);
+    let load_end = get_prop(scope, t, "loadEventEnd")
+        .filter(|v| v.is_number())
+        .and_then(|v| v.number_value(scope))?;
+    (load_end > 0.0).then(|| (load_end - nav0).max(0.0))
+}
+
 webidl_cb!(fn cb_pe_acc(scope, global, args, mut rv) -> Option<()> {
     let (st, op) = read_op_st(scope, global, args.data())?;
     let Some(bag) = entry_bag(scope, st, args.this().into()) else {
@@ -372,6 +385,10 @@ webidl_cb!(fn cb_pe_acc(scope, global, args, mut rv) -> Option<()> {
             0
         };
         rv.set_int32(nid);
+        return None;
+    }
+    if op == 3 && let Some(dur) = live_nav_duration(scope, bag) {
+        rv.set_double(dur);
         return None;
     }
     let key = match op {
@@ -394,7 +411,14 @@ fn pe_to_json_obj<'s>(
     let bag = entry_bag(scope, st, this.into());
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     for k in ["name", "entryType", "startTime", "duration"] {
-        let v = bag.and_then(|b| get_prop(scope, b, k)).unwrap_or(undef);
+        let v = if k == "duration"
+            && let Some(b) = bag
+            && let Some(dur) = live_nav_duration(scope, b)
+        {
+            v8::Number::new(scope, dur).into()
+        } else {
+            bag.and_then(|b| get_prop(scope, b, k)).unwrap_or(undef)
+        };
         set_prop(scope, o, k, v);
     }
     let nid =
@@ -676,40 +700,18 @@ fn prt_to_json_obj<'s>(
     this: Local<'_, v8::Object>,
 ) -> Local<'s, v8::Object> {
     let o = pe_to_json_obj(scope, st, this);
-    for k in [
-        "initiatorType",
-        "deliveryType",
-        "nextHopProtocol",
-        "workerStart",
-        "redirectStart",
-        "redirectEnd",
-        "fetchStart",
-        "domainLookupStart",
-        "domainLookupEnd",
-        "connectStart",
-        "connectEnd",
-        "secureConnectionStart",
-        "requestStart",
-        "responseStart",
-        "responseEnd",
-        "transferSize",
-        "encodedBodySize",
-        "decodedBodySize",
-        "serverTiming",
-        "workerRouterEvaluationStart",
-        "workerCacheLookupStart",
-        "workerMatchedSourceType",
-        "workerFinalSourceType",
-        "workerMatchedRouterSource",
-        "workerFinalRouterSource",
-        "renderBlockingStatus",
-        "responseStatus",
-        "firstInterimResponseStart",
-        "finalResponseHeadersStart",
-        "contentEncoding",
-        "contentType",
-        "initiatorUrl",
-    ] {
+    #[rustfmt::skip]
+    const PRT_JSON_KEYS: &[&str] = &[
+        "initiatorType", "deliveryType", "nextHopProtocol", "workerStart", "redirectStart",
+        "redirectEnd", "fetchStart", "domainLookupStart", "domainLookupEnd", "connectStart",
+        "connectEnd", "secureConnectionStart", "requestStart", "responseStart", "responseEnd",
+        "transferSize", "encodedBodySize", "decodedBodySize", "serverTiming",
+        "workerRouterEvaluationStart", "workerCacheLookupStart", "workerMatchedSourceType",
+        "workerFinalSourceType", "workerMatchedRouterSource", "workerFinalRouterSource",
+        "renderBlockingStatus", "responseStatus", "firstInterimResponseStart",
+        "finalResponseHeadersStart", "contentEncoding", "contentType", "initiatorUrl",
+    ];
+    for &k in PRT_JSON_KEYS {
         if let Some(v) = get_prop(scope, this, k) {
             set_prop(scope, o, k, v);
         }
@@ -925,21 +927,13 @@ webidl_cb!(fn cb_pnav_to_json(scope, global, args, mut rv) -> Option<()> {
     }
     let this = args.this();
     let o = prt_to_json_obj(scope, st, this);
-    for k in [
-        "unloadEventStart",
-        "unloadEventEnd",
-        "domInteractive",
-        "domContentLoadedEventStart",
-        "domContentLoadedEventEnd",
-        "domComplete",
-        "loadEventStart",
-        "loadEventEnd",
-        "type",
-        "redirectCount",
-        "criticalCHRestart",
-        "activationStart",
-        "notRestoredReasons",
-    ] {
+    #[rustfmt::skip]
+    const PNAV_JSON_KEYS: &[&str] = &[
+        "unloadEventStart", "unloadEventEnd", "domInteractive", "domContentLoadedEventStart",
+        "domContentLoadedEventEnd", "domComplete", "loadEventStart", "loadEventEnd", "type",
+        "redirectCount", "criticalCHRestart", "activationStart", "notRestoredReasons",
+    ];
+    for &k in PNAV_JSON_KEYS {
         if let Some(v) = get_prop(scope, this, k) {
             set_prop(scope, o, k, v);
         }
@@ -1155,28 +1149,89 @@ pub(crate) fn install_perf_entries<'s>(
 }
 
 /// Real navigation network measurements collected by `Page::navigate_single`
-/// and stamped into `performance.timing` + `PerformanceNavigationTiming`.
-#[derive(Clone, Copy, Debug)]
+/// (and iframe fetches) and stamped into `performance.timing` +
+/// `PerformanceNavigationTiming`.
+#[derive(Clone, Debug)]
 pub struct NavigationNetworkTiming {
     pub nav_start_epoch_ms: f64,
     pub fetch_elapsed_ms: f64,
+    pub is_http: bool,
     pub is_https: bool,
     pub from_cache: bool,
     pub redirect_count: u32,
     pub encoded_body_size: u64,
     pub decoded_body_size: u64,
+    pub response_start_elapsed_ms: Option<f64>,
+    pub redirect_end_elapsed_ms: Option<f64>,
+    pub first_interim_elapsed_ms: Option<f64>,
+    pub response_status: u16,
+    pub nav_type: &'static str,
+    pub next_hop_protocol: String,
+    pub content_type: String,
+    pub content_encoding: String,
 }
 
-/// Stamp measured navigation start & HTTP fetch timings onto the realm's
-/// `performance.timing` / `performance.timeOrigin` / `PerformanceNavigationTiming`.
-pub fn stamp_navigation_network_timing(
+impl Default for NavigationNetworkTiming {
+    fn default() -> Self {
+        Self {
+            nav_start_epoch_ms: 0.0,
+            fetch_elapsed_ms: 0.0,
+            is_http: true,
+            is_https: false,
+            from_cache: false,
+            redirect_count: 0,
+            encoded_body_size: 0,
+            decoded_body_size: 0,
+            response_start_elapsed_ms: None,
+            redirect_end_elapsed_ms: None,
+            first_interim_elapsed_ms: None,
+            response_status: 200,
+            nav_type: "navigate",
+            next_hop_protocol: String::new(),
+            content_type: "text/html".to_string(),
+            content_encoding: String::new(),
+        }
+    }
+}
+
+/// Initialize an iframe/worker `Performance._timing` backed by
+/// `PerformanceTiming.prototype` + `liftSlot` with all 21 integer ms keys.
+pub(crate) fn init_iframe_timing_obj(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
-    info: NavigationNetworkTiming,
+    ps: Local<'_, v8::Object>,
+    clock_ms: f64,
 ) {
-    let Some(perf) = prop_obj(scope, global, "performance") else {
-        return;
-    };
+    let nav0 = clock_ms.floor().max(1.0);
+    let has_proto = prop_obj(scope, global, "PerformanceTiming").is_some();
+    let timing = object_create_proto(scope, global, "PerformanceTiming").unwrap_or_else(|| {
+        prop_obj(scope, ps, "_timing").unwrap_or_else(|| v8::Object::new(scope))
+    });
+    let timing_store = crate::webidl::core::runtime_shims::ensure_lift_slot(scope, timing);
+    for (i, &k) in RESERVED_TIMING_ATTRS.iter().enumerate() {
+        let v = if i == 0 || ((5..=14).contains(&i) && i != 10) {
+            nav0
+        } else {
+            0.0
+        };
+        set_prop_f64(scope, timing_store, k, v);
+        if !has_proto {
+            set_prop_f64(scope, timing, k, v);
+        }
+    }
+    set_prop(scope, ps, "_timing", timing.into());
+}
+
+/// Stamp measured navigation start & network/local fetch timings onto a
+/// specific `Performance` object (`window.performance` or an iframe's own
+/// `performance`).
+pub(crate) fn stamp_perf_network_timing_on(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    perf: Local<'_, v8::Object>,
+    info: NavigationNetworkTiming,
+    frame_url: Option<&str>,
+) {
     let Some(ps) = super::perf_api::perf_slot(scope, global, perf) else {
         return;
     };
@@ -1185,6 +1240,7 @@ pub fn stamp_navigation_network_timing(
     };
     let timing_store = crate::webidl::core::runtime_shims::ensure_lift_slot(scope, timing);
     let now_wall = crate::webidl::core::v8_util::date_now(scope, global);
+    let now_floor = now_wall.floor();
     let dur = info.fetch_elapsed_ms.max(0.0);
     let nav_origin_raw = if info.nav_start_epoch_ms.is_finite() && info.nav_start_epoch_ms > 0.0 {
         info.nav_start_epoch_ms.min(now_wall)
@@ -1193,55 +1249,128 @@ pub fn stamp_navigation_network_timing(
     };
     let nav_origin = (nav_origin_raw * 8.0).floor() / 8.0;
     let nav0 = nav_origin.floor();
-    let resp_end = (nav0 + dur).round().max(nav0).min(now_wall.ceil());
+    let resp_end = (nav0 + dur).round().max(nav0).min(now_floor.max(nav0));
     set_prop_f64(scope, ps, "_timeOrigin", nav_origin);
     set_prop_f64(scope, ps, "_lastNow", f64::NEG_INFINITY);
-    let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
-        st.perf_time_origin.set(nav_origin);
-        st.perf_last_now.set(f64::NEG_INFINITY);
-    });
+    if prop_obj(scope, global, "performance").is_some_and(|p| p == perf) {
+        let _ = crate::realm_state::with_active_realm_ref(scope, |st| {
+            st.perf_time_origin.set(nav_origin);
+            st.perf_last_now.set(f64::NEG_INFINITY);
+        });
+    }
+    if let Some(u) = frame_url {
+        set_prop_str(scope, ps, "_navUrl", u);
+    }
 
-    let (redir_s, redir_e, fetch_s) = if info.redirect_count > 0 && resp_end > nav0 + 2.0 {
-        let r_end = (nav0 + ((resp_end - nav0) * 0.25).floor().max(1.0)).min(resp_end);
-        (nav0, r_end, r_end)
-    } else {
-        (
-            0.0,
-            0.0,
-            (nav0 + ((resp_end - nav0) * 0.02).floor().min(2.0)).min(resp_end),
-        )
-    };
-    let net_dur = (resp_end - fetch_s).max(0.0);
-    let (dns_s, dns_e, conn_s, tls_s, conn_e, req_s, resp_s) = if info.from_cache || net_dur < 1.0 {
-        let rs = (fetch_s + (net_dur * 0.5).floor()).min(resp_end);
-        (fetch_s, fetch_s, fetch_s, 0.0, fetch_s, fetch_s, rs)
-    } else {
-        let dns_frac = 0.06 + super::navigator_subs::fp_rand(scope, global, 701) * 0.08;
-        let tcp_frac = 0.10 + super::navigator_subs::fp_rand(scope, global, 702) * 0.10;
-        let tls_frac = if info.is_https {
-            0.14 + super::navigator_subs::fp_rand(scope, global, 703) * 0.12
+    let mut redir_s = 0.0;
+    let mut redir_e = 0.0;
+    let mut fetch_s = nav0;
+    let (mut dns_s, mut dns_e, mut conn_s, mut tls_s, mut conn_e, mut req_s, mut resp_s) =
+        (nav0, nav0, nav0, 0.0, nav0, nav0, nav0);
+    let mut dom_loading = resp_end;
+    let mut final_hdr_rel = 0.0;
+    let mut first_interim_rel = 0.0;
+    let mut transfer = 0u64;
+    let mut proto = "";
+    let mut delivery = "";
+
+    if info.is_http {
+        if info.redirect_count > 0 {
+            if let Some(off) = info
+                .redirect_end_elapsed_ms
+                .filter(|v| v.is_finite() && *v >= 0.0)
+            {
+                redir_s = nav0;
+                redir_e = (nav0 + off).round().clamp(nav0, resp_end);
+                fetch_s = redir_e;
+            } else if resp_end > nav0 + 2.0 {
+                redir_s = nav0;
+                redir_e = (nav0 + ((resp_end - nav0) * 0.25).floor().max(1.0)).min(resp_end);
+                fetch_s = redir_e;
+            }
+        } else if !info.from_cache {
+            let cap = info
+                .response_start_elapsed_ms
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|off| (nav0 + off).round().clamp(nav0, resp_end))
+                .unwrap_or(resp_end);
+            fetch_s = (nav0 + ((cap - nav0) * 0.02).floor().min(2.0)).min(cap);
+        }
+        (dns_s, dns_e, conn_s, tls_s, conn_e, req_s) =
+            (fetch_s, fetch_s, fetch_s, 0.0, fetch_s, fetch_s);
+        let rs_meas = info
+            .response_start_elapsed_ms
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let (final_hdr_abs, first_int_abs, span, use_synth_ttfb) = if let Some(rs_off) = rs_meas {
+            let fh = (nav0 + rs_off).round().clamp(fetch_s, resp_end);
+            let fi = info
+                .first_interim_elapsed_ms
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|off| (nav0 + off).round().clamp(fetch_s, fh));
+            resp_s = fi.unwrap_or(fh);
+            (fh, fi, (resp_s - fetch_s).max(0.0), false)
         } else {
-            0.0
+            let net_dur = (resp_end - fetch_s).max(0.0);
+            resp_s = if info.from_cache {
+                fetch_s
+            } else {
+                (fetch_s + (net_dur * 0.5).floor()).min(resp_end)
+            };
+            (resp_s, None, net_dur, true)
         };
-        let ttfb_frac = 0.35 + super::navigator_subs::fp_rand(scope, global, 704) * 0.20;
-        let dns_e = (fetch_s + (net_dur * dns_frac).round()).min(resp_end);
-        let conn_s = dns_e;
-        let tcp_e = (conn_s + (net_dur * tcp_frac).round()).min(resp_end);
-        let (tls_s, conn_e) = if info.is_https {
-            let ce = (tcp_e + (net_dur * tls_frac).round()).min(resp_end);
-            (tcp_e, ce)
+        if !info.from_cache && span >= 1.0 {
+            let cap = if use_synth_ttfb { resp_end } else { resp_s };
+            let dns_f = 0.06 + super::navigator_subs::fp_rand(scope, global, 701) * 0.08;
+            let tcp_f = 0.10 + super::navigator_subs::fp_rand(scope, global, 702) * 0.10;
+            let tls_f = if info.is_https {
+                0.14 + super::navigator_subs::fp_rand(scope, global, 703) * 0.12
+            } else {
+                0.0
+            };
+            dns_e = (fetch_s + (span * dns_f).round()).min(cap);
+            conn_s = dns_e;
+            let tcp_e = (conn_s + (span * tcp_f).round()).min(cap);
+            (tls_s, conn_e) = if info.is_https {
+                (tcp_e, (tcp_e + (span * tls_f).round()).min(cap))
+            } else {
+                (0.0, tcp_e)
+            };
+            req_s = conn_e;
+            if use_synth_ttfb {
+                let ttfb_f = 0.35 + super::navigator_subs::fp_rand(scope, global, 704) * 0.20;
+                resp_s = (req_s + (span * ttfb_f).round()).max(req_s).min(resp_end);
+            }
+        }
+        let final_hdr_eff = if use_synth_ttfb {
+            resp_s
         } else {
-            (0.0, tcp_e)
+            final_hdr_abs
         };
-        let req_s = conn_e;
-        let resp_s = (req_s + (net_dur * ttfb_frac).round())
-            .max(req_s)
-            .min(resp_end);
-        (fetch_s, dns_e, conn_s, tls_s, conn_e, req_s, resp_s)
-    };
-    let dom_loading = resp_s.max(fetch_s).min(resp_end);
+        dom_loading = resp_s.max(fetch_s).min(resp_end);
+        final_hdr_rel = (final_hdr_eff - nav0).max(0.0);
+        first_interim_rel = first_int_abs.map_or(0.0, |v| (v - nav0).max(0.0));
+        transfer = if info.from_cache {
+            0
+        } else {
+            info.encoded_body_size.saturating_add(300)
+        };
+        proto = if !info.next_hop_protocol.is_empty() {
+            info.next_hop_protocol.as_str()
+        } else if info.from_cache {
+            ""
+        } else if info.is_https {
+            "h2"
+        } else {
+            "http/1.1"
+        };
+        if info.from_cache {
+            delivery = "cache";
+        }
+    }
     for (k, v) in [
         ("navigationStart", nav0),
+        ("unloadEventStart", 0.0),
+        ("unloadEventEnd", 0.0),
         ("redirectStart", redir_s),
         ("redirectEnd", redir_e),
         ("fetchStart", fetch_s),
@@ -1257,37 +1386,86 @@ pub fn stamp_navigation_network_timing(
     ] {
         set_prop_f64(scope, timing_store, k, v);
     }
+    let mut prev_floor = resp_end;
+    for &k in &RESERVED_TIMING_ATTRS[15..] {
+        if let Some(cur) = prop_f64(scope, timing_store, k).filter(|v| v.is_finite() && *v > 0.0) {
+            let clamped = cur.max(prev_floor);
+            set_prop_f64(scope, timing_store, k, clamped);
+            prev_floor = clamped;
+        }
+    }
+    let nav_type_str = match info.nav_type {
+        "reload" | "back_forward" | "prerender" => info.nav_type,
+        _ => "navigate",
+    };
+    let nav_type_code: u32 = match nav_type_str {
+        "reload" => 1,
+        "back_forward" => 2,
+        _ => 0,
+    };
     if let Some(nav_obj) = prop_obj(scope, ps, "_navigation") {
-        let rc = v8::Integer::new_from_unsigned(scope, info.redirect_count);
-        set_prop(scope, nav_obj, "redirectCount", rc.into());
+        let rc: Local<v8::Value> =
+            v8::Integer::new_from_unsigned(scope, info.redirect_count).into();
+        let tc: Local<v8::Value> = v8::Integer::new_from_unsigned(scope, nav_type_code).into();
+        let nav_store = crate::webidl::core::runtime_shims::ensure_lift_slot(scope, nav_obj);
+        set_prop(scope, nav_store, "redirectCount", rc);
+        set_prop(scope, nav_store, "type", tc);
+        let k_rc = v8_str(scope, "redirectCount");
+        if nav_obj.has_own_property(scope, k_rc.into()) == Some(true) {
+            set_prop(scope, nav_obj, "redirectCount", rc);
+            set_prop(scope, nav_obj, "type", tc);
+        }
     }
     let meta = v8::Object::new(scope);
-    let transfer = if info.from_cache {
-        0u64
+    for (k, v) in [
+        ("redirectCount", f64::from(info.redirect_count)),
+        ("transferSize", transfer as f64),
+        ("encodedBodySize", info.encoded_body_size as f64),
+        ("decodedBodySize", info.decoded_body_size as f64),
+        ("responseStatus", f64::from(info.response_status)),
+        ("finalResponseHeadersStart", final_hdr_rel),
+        ("firstInterimResponseStart", first_interim_rel),
+    ] {
+        set_prop_f64(scope, meta, k, v);
+    }
+    let ct = if info.content_type.is_empty() {
+        "text/html"
     } else {
-        info.encoded_body_size.saturating_add(300)
+        info.content_type.as_str()
     };
-    set_prop_f64(scope, meta, "redirectCount", f64::from(info.redirect_count));
-    set_prop_f64(scope, meta, "transferSize", transfer as f64);
-    set_prop_f64(
-        scope,
-        meta,
-        "encodedBodySize",
-        info.encoded_body_size as f64,
-    );
-    set_prop_f64(
-        scope,
-        meta,
-        "decodedBodySize",
-        info.decoded_body_size as f64,
-    );
-    set_prop_str(
-        scope,
-        meta,
-        "nextHopProtocol",
-        if info.is_https { "h2" } else { "http/1.1" },
-    );
+    for (k, v) in [
+        ("nextHopProtocol", proto),
+        ("deliveryType", delivery),
+        ("contentType", ct),
+        ("contentEncoding", info.content_encoding.as_str()),
+        ("type", nav_type_str),
+    ] {
+        set_prop_str(scope, meta, k, v);
+    }
     set_prop(scope, ps, "_navMeta", meta.into());
     let undef: Local<v8::Value> = v8::undefined(scope).into();
     set_prop(scope, ps, "_navEntry", undef);
+}
+
+/// Stamp measured navigation start & HTTP fetch timings onto the realm's
+/// `performance.timing` / `performance.timeOrigin` / `PerformanceNavigationTiming`.
+pub fn stamp_navigation_network_timing(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    info: NavigationNetworkTiming,
+) {
+    if let Some(perf) = prop_obj(scope, global, "performance") {
+        stamp_perf_network_timing_on(scope, global, perf, info, None);
+    }
+}
+
+/// Stamp measured navigation timing onto an iframe's own `Performance` object.
+pub(crate) fn stamp_iframe_network_timing(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    perf: Local<'_, v8::Object>,
+    info: NavigationNetworkTiming,
+    frame_url: &str,
+) {
+    stamp_perf_network_timing_on(scope, global, perf, info, Some(frame_url));
 }

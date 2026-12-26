@@ -4,8 +4,8 @@
 
 use crate::webidl::core::v8_util::{
     as_arr, as_obj, idx_arr, idx_bool, idx_i32, idx_obj, idx_str_lossy, idx_u32, priv_call,
-    priv_get, priv_set, prop_arr, prop_bool, prop_fn, prop_i32, prop_obj, prop_str, prop_u32,
-    set_prop_bool, set_prop_str,
+    priv_get, priv_get_obj, priv_set, prop_arr, prop_bool, prop_fn, prop_i32, prop_obj, prop_str,
+    prop_u32, set_prop_bool, set_prop_str,
 };
 use v8::{self, Local};
 
@@ -13,6 +13,173 @@ pub(crate) use super::iframe_runner_cb::cb_run_srcdoc_cb;
 use super::iframe_scripts as isc;
 use crate::webidl::dom::dom_wrap_sel::mk_fn;
 use crate::webidl::fetch::blob_form::{call_global, call_method, get_prop, set_prop, v8_str};
+
+pub(crate) const PRIV_IFRAME_BACKING_PERF: &[u8] = b"diting#iframeBackingPerf";
+
+/// Return the iframe's own backing `Performance` instance: own `win.performance`
+/// on same-origin frames, or the private `PRIV_IFRAME_BACKING_PERF` slot on
+/// cross-origin/sandboxed frames (never falling back to parent `performance`).
+pub(crate) fn iframe_backing_perf<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    win: Local<'_, v8::Object>,
+) -> Option<Local<'s, v8::Object>> {
+    let pk = v8_str(scope, "performance");
+    if win.has_own_property(scope, pk.into()) == Some(true)
+        && let Some(p) = prop_obj(scope, win, "performance")
+    {
+        return Some(p);
+    }
+    priv_get_obj(scope, win, PRIV_IFRAME_BACKING_PERF)
+}
+
+/// Ensure an iframe window owns a dedicated `Performance` backing object and
+/// record its navigation URL (plus local-scheme timing for non-HTTP documents).
+pub(crate) fn init_iframe_nav_url(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    iwin: Local<'_, v8::Object>,
+    url: &str,
+) {
+    let wperf = iframe_backing_perf(scope, iwin).or_else(|| {
+        let p = crate::webidl::perf::perf_api::create_iframe_performance(scope, global)?;
+        priv_set(scope, iwin, PRIV_IFRAME_BACKING_PERF, p.into());
+        Some(p)
+    });
+    let Some(wperf) = wperf else {
+        return;
+    };
+    let low = url.trim_start().to_ascii_lowercase();
+    if low.starts_with("http://") || low.starts_with("https://") {
+        let ps = crate::webidl::core::runtime_shims::ensure_lift_slot(scope, wperf);
+        set_prop_str(scope, ps, "_navUrl", url);
+        return;
+    }
+    let now_ms = crate::webidl::core::v8_util::date_now(scope, global);
+    let status = if low.starts_with("data:") || low.starts_with("blob:") {
+        200
+    } else {
+        0
+    };
+    crate::webidl::perf::perf_entries::stamp_iframe_network_timing(
+        scope,
+        global,
+        wperf,
+        crate::webidl::perf::perf_entries::NavigationNetworkTiming {
+            nav_start_epoch_ms: now_ms,
+            fetch_elapsed_ms: 0.0,
+            is_http: false,
+            is_https: false,
+            response_status: status,
+            nav_type: "navigate",
+            ..Default::default()
+        },
+        url,
+    );
+    if low.starts_with("about:blank") {
+        for phase in ["interactive", "dcl-end", "complete", "load-end"] {
+            crate::webidl::perf::perf_api::stamp_perf_lifecycle_timing(scope, global, wperf, phase);
+        }
+    }
+}
+
+/// Stamp measured HTTP/HTTPS fetch timing onto an iframe's own `Performance`
+/// object (same-origin, cross-origin, or sandboxed).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stamp_iframe_http_timing(
+    scope: &mut v8::PinScope<'_, '_>,
+    global: Local<'_, v8::Object>,
+    el: Local<'_, v8::Object>,
+    fin_url: &str,
+    t0: f64,
+    status: i32,
+    nav_flags: i32,
+    parsed: Option<Local<'_, v8::Object>>,
+    ct_essence: &str,
+) {
+    let Some(iwin) = prop_obj(scope, el, "_iframeWin") else {
+        return;
+    };
+    let Some(wperf) = iframe_backing_perf(scope, iwin) else {
+        return;
+    };
+    let (owner_perf, _, _) = crate::webidl::perf::perf_rt::owner_rt_context(scope, global, el);
+    let t_now = owner_perf
+        .or_else(|| prop_obj(scope, global, "performance"))
+        .and_then(|p| call_method(scope, p, "now", &[]))
+        .and_then(|v| v.number_value(scope))
+        .filter(|n| n.is_finite())
+        .unwrap_or(t0);
+    let fetch_elapsed_ms = (t_now - t0).max(0.0);
+    let now_wall = crate::webidl::core::v8_util::date_now(scope, global);
+    let nav_start_epoch_ms = (now_wall - fetch_elapsed_ms).max(1.0);
+    let read_opt_f64 = |sc: &mut v8::PinScope<'_, '_>, k: &str| -> Option<f64> {
+        parsed
+            .and_then(|p| get_prop(sc, p, k))
+            .and_then(|v| v.number_value(sc))
+            .filter(|n| n.is_finite() && *n >= 0.0)
+    };
+    let from_cache = parsed.is_some_and(|p| prop_bool(scope, p, "fromCache"));
+    let redirect_count = parsed
+        .and_then(|p| prop_u32(scope, p, "redirectCount"))
+        .unwrap_or(0);
+    let encoded_body_size = read_opt_f64(scope, "encodedBodySize")
+        .map(|n| n as u64)
+        .unwrap_or(0);
+    let decoded_body_size = read_opt_f64(scope, "decodedBodySize")
+        .map(|n| n as u64)
+        .unwrap_or(encoded_body_size);
+    let resp_start = read_opt_f64(scope, "finalResponseHeadersStartMs")
+        .or_else(|| read_opt_f64(scope, "responseStartMs"));
+    let redir_end = (redirect_count > 0)
+        .then(|| read_opt_f64(scope, "redirectEndMs"))
+        .flatten();
+    let first_interim = read_opt_f64(scope, "firstInterimResponseStartMs").filter(|&n| n > 0.0);
+    let next_hop_protocol = parsed
+        .and_then(|p| prop_str(scope, p, "nextHopProtocol"))
+        .unwrap_or_default();
+    let content_encoding = parsed
+        .and_then(|p| prop_str(scope, p, "contentEncoding"))
+        .unwrap_or_default();
+    let nav_type = if (nav_flags & 1) != 0 {
+        "reload"
+    } else if (nav_flags & 2) != 0 {
+        "back_forward"
+    } else {
+        "navigate"
+    };
+    let low = fin_url.trim_start().to_ascii_lowercase();
+    let is_http = low.starts_with("http://") || low.starts_with("https://");
+    let is_https = low.starts_with("https://");
+    let ct = if ct_essence.is_empty() {
+        "text/html".to_string()
+    } else {
+        ct_essence.to_string()
+    };
+    crate::webidl::perf::perf_entries::stamp_iframe_network_timing(
+        scope,
+        global,
+        wperf,
+        crate::webidl::perf::perf_entries::NavigationNetworkTiming {
+            nav_start_epoch_ms,
+            fetch_elapsed_ms,
+            is_http,
+            is_https,
+            from_cache,
+            redirect_count,
+            encoded_body_size,
+            decoded_body_size,
+            response_start_elapsed_ms: resp_start,
+            redirect_end_elapsed_ms: redir_end,
+            first_interim_elapsed_ms: first_interim,
+            response_status: status.clamp(0, i32::from(u16::MAX)) as u16,
+            nav_type,
+            next_hop_protocol,
+            content_type: ct,
+            content_encoding,
+        },
+        fin_url,
+    );
+}
 
 pub(crate) fn is_seq_live(
     scope: &mut v8::PinScope<'_, '_>,
@@ -568,7 +735,7 @@ pub(super) fn finish_srcdoc_load(
         let saved_inc = super::iframe_nav::swap_incumbent_window(scope, global, win.into());
         if is_seq_live(scope, el, seq) {
             set_prop_str(scope, doc, "_readyState", "complete");
-            if let Some(wperf) = prop_obj(scope, win, "performance") {
+            if let Some(wperf) = iframe_backing_perf(scope, win) {
                 crate::webidl::perf::perf_api::stamp_perf_lifecycle_timing(
                     scope, global, wperf, "complete",
                 );
@@ -598,7 +765,7 @@ pub(super) fn finish_srcdoc_load(
             if is_seq_live(scope, el, seq) {
                 let win_et = super::iframe_proxy::event_target_for_iframe_win(scope, global, win);
                 dispatch_frame_event(scope, ev_ctor, win_et, "load", false);
-                if let Some(wperf) = prop_obj(scope, win, "performance") {
+                if let Some(wperf) = iframe_backing_perf(scope, win) {
                     crate::webidl::perf::perf_api::stamp_perf_lifecycle_timing(
                         scope, global, wperf, "load-end",
                     );
@@ -718,7 +885,7 @@ pub(super) fn finish_srcdoc_dcl(
         }
         let saved_inc = super::iframe_nav::swap_incumbent_window(scope, global, win.into());
         set_prop_str(scope, doc, "_readyState", "interactive");
-        if let Some(wperf) = prop_obj(scope, win, "performance") {
+        if let Some(wperf) = iframe_backing_perf(scope, win) {
             crate::webidl::perf::perf_api::stamp_perf_lifecycle_timing(
                 scope,
                 global,
@@ -729,7 +896,7 @@ pub(super) fn finish_srcdoc_dcl(
         dispatch_frame_event(scope, ev_ctor, doc, "readystatechange", false);
         if is_seq_live(scope, el, seq) {
             dispatch_frame_event(scope, ev_ctor, doc, "DOMContentLoaded", true);
-            if let Some(wperf) = prop_obj(scope, win, "performance") {
+            if let Some(wperf) = iframe_backing_perf(scope, win) {
                 crate::webidl::perf::perf_api::stamp_perf_lifecycle_timing(
                     scope, global, wperf, "dcl-end",
                 );

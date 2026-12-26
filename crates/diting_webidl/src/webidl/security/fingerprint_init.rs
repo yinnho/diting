@@ -881,10 +881,11 @@ fn call_fp_rand(scope: &mut v8::PinScope<'_, '_>, global: Local<'_, v8::Object>,
 
 #[rustfmt::skip]
 const TIMING_KEYS: &[&str] = &[
-    "navigationStart", "fetchStart", "domainLookupStart", "domainLookupEnd", "connectStart",
-    "connectEnd", "secureConnectionStart", "requestStart", "responseStart", "responseEnd",
-    "domLoading", "domInteractive", "domContentLoadedEventStart", "domContentLoadedEventEnd",
-    "domComplete", "loadEventStart", "loadEventEnd",
+    "navigationStart", "unloadEventStart", "unloadEventEnd", "redirectStart", "redirectEnd",
+    "fetchStart", "domainLookupStart", "domainLookupEnd", "connectStart", "connectEnd",
+    "secureConnectionStart", "requestStart", "responseStart", "responseEnd", "domLoading",
+    "domInteractive", "domContentLoadedEventStart", "domContentLoadedEventEnd", "domComplete",
+    "loadEventStart", "loadEventEnd",
 ];
 
 fn set_or_install_hidden(
@@ -1091,7 +1092,7 @@ pub fn bake_diting_init_static(scope: &mut v8::PinScope<'_, '_>, global: Local<'
     let _ = priv_call(scope, global, b"diting#g:installViewportAccessors", &[]);
     ensure_hidden_runtime_obj_store(scope, global);
 
-    // Seed all 16 timing fields so `__diting_demote_own` bakes all 16 live
+    // Seed all 21 timing fields so `__diting_demote_own` bakes all 21 live
     // readonly getters onto `PerformanceTiming.prototype` backed by `liftSlot`.
     if let Some(perf) = prop_obj(scope, global, "performance") {
         let target = crate::webidl::core::runtime_shims::ensure_lift_slot(scope, perf);
@@ -1194,7 +1195,7 @@ pub fn run_diting_init(
     let load_s_off = dom_comp_off + r(657, 0.0, 3.0);
     let load_e_off = load_s_off + r(658, 1.0, 6.0);
     let lead = r(641, 2.0, 36.0);
-    let t0 = js_date_now(scope, global) - (resp_e_off + lead);
+    let t0 = (js_date_now(scope, global) - (load_e_off + lead)).floor();
     if let Some(perf) = prop_obj(scope, global, "performance") {
         let target = crate::webidl::core::runtime_shims::ensure_lift_slot(scope, perf);
         let noise_n = js_math_random(scope, global) * 0.1;
@@ -1205,6 +1206,10 @@ pub fn run_diting_init(
 
         let vals = [
             t0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
             t0 + fetch_off,
             t0 + dns_s_off,
             t0 + dns_e_off,

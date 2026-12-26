@@ -189,13 +189,19 @@ fn nav_timing<'s>(
     let extra = v8::Object::new(scope);
     let nav_meta = prop_obj(scope, ps, "_navMeta");
     set_prop_str(scope, extra, "initiatorType", "navigation");
-    let proto_s = nav_meta
-        .and_then(|m| get_prop(scope, m, "nextHopProtocol"))
-        .filter(|v| v.is_string())
-        .map(|v| v.to_rust_string_lossy(scope))
-        .unwrap_or_default();
-    set_prop_str(scope, extra, "nextHopProtocol", &proto_s);
-    set_prop_str(scope, extra, "type", "navigate");
+    for (k, def, allow_empty) in [
+        ("nextHopProtocol", "", true),
+        ("type", "navigate", false),
+        ("contentType", "text/html", false),
+        ("deliveryType", "", true),
+        ("contentEncoding", "", true),
+    ] {
+        let s = nav_meta
+            .and_then(|m| prop_str(scope, m, k))
+            .filter(|s| allow_empty || !s.is_empty())
+            .unwrap_or_else(|| def.to_string());
+        set_prop_str(scope, extra, k, &s);
+    }
     let z = v8::Integer::new(scope, 0);
     for k in [
         "redirectCount",
@@ -204,6 +210,9 @@ fn nav_timing<'s>(
         "transferSize",
         "encodedBodySize",
         "decodedBodySize",
+        "responseStatus",
+        "finalResponseHeadersStart",
+        "firstInterimResponseStart",
     ] {
         let v = nav_meta
             .and_then(|m| get_prop(scope, m, k))
@@ -211,8 +220,13 @@ fn nav_timing<'s>(
             .unwrap_or_else(|| z.into());
         set_prop(scope, extra, k, v);
     }
+    let resp_end_rel = read_rel(scope, "responseEnd");
     let fs_raw = read_rel(scope, "fetchStart");
-    let fs = if fs_raw == 0.0 { 1.0 } else { fs_raw };
+    let fs = if fs_raw == 0.0 && resp_end_rel > 0.0 && nav_meta.is_none() {
+        1.0
+    } else {
+        fs_raw
+    };
     set_prop_f64(scope, extra, "fetchStart", fs);
     for k in [
         "redirectStart",
@@ -239,11 +253,14 @@ fn nav_timing<'s>(
         set_prop(scope, extra, "_liveTiming", t_obj.into());
         set_prop_f64(scope, extra, "_liveNav0", nav0);
     }
-    set_prop_str(scope, extra, "contentType", "text/html");
-    let href = prop_obj(scope, global, "location")
-        .and_then(|l| get_prop(scope, l, "href"))
-        .filter(|v| v.boolean_value(scope))
-        .map(|v| v.to_rust_string_lossy(scope))
+    let href = prop_str(scope, ps, "_navUrl")
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            prop_obj(scope, global, "location")
+                .and_then(|l| get_prop(scope, l, "href"))
+                .filter(|v| v.boolean_value(scope))
+                .map(|v| v.to_rust_string_lossy(scope))
+        })
         .unwrap_or_default();
     let e = mint_nav(scope, global, st, &href, (load_end - nav0).max(0.0), extra)?;
     set_prop(scope, ps, "_navEntry", e.into());
@@ -1169,22 +1186,9 @@ pub(crate) fn create_iframe_performance<'s>(
         .filter(|n| n.is_finite() && *n > 0.0)
         .unwrap_or_else(|| now_epoch_ms(scope, global));
     if let Some(ps) = perf_slot(scope, global, perf) {
-        let to_v = v8::Number::new(scope, clock_ms);
-        let zero = v8::Number::new(scope, 0.0);
-        set_prop(scope, ps, "_timeOrigin", to_v.into());
-        set_prop(scope, ps, "_noise", zero.into());
-        if let Some(timing) = prop_obj(scope, ps, "_timing") {
-            let timing_store = crate::webidl::core::runtime_shims::ensure_lift_slot(scope, timing);
-            for target in [timing, timing_store] {
-                set_prop(scope, target, "navigationStart", to_v.into());
-                set_prop(scope, target, "domInteractive", zero.into());
-                set_prop(scope, target, "domContentLoadedEventStart", zero.into());
-                set_prop(scope, target, "domContentLoadedEventEnd", zero.into());
-                set_prop(scope, target, "domComplete", zero.into());
-                set_prop(scope, target, "loadEventStart", zero.into());
-                set_prop(scope, target, "loadEventEnd", zero.into());
-            }
-        }
+        set_prop_f64(scope, ps, "_timeOrigin", clock_ms);
+        set_prop_f64(scope, ps, "_noise", 0.0);
+        super::perf_entries::init_iframe_timing_obj(scope, global, ps, clock_ms);
     }
     Some(perf)
 }
@@ -1221,43 +1225,42 @@ pub(crate) fn stamp_perf_lifecycle_timing(
     let nav0 = prop_f64(scope, timing_store, "navigationStart")
         .filter(|&n| n > 0.0 && n.is_finite())
         .or_else(|| prop_f64(scope, ps, "_timeOrigin").filter(|&n| n > 0.0 && n.is_finite()))
-        .unwrap_or_else(clock_ms_now);
-    let now = clock_ms_now().max(nav0 + 0.5);
-    let nv: Local<v8::Value> = v8::Number::new(scope, now).into();
+        .unwrap_or_else(|| now_epoch_ms(scope, global))
+        .floor();
+    let floor_ms = prop_f64(scope, timing_store, "responseEnd")
+        .filter(|&n| n > 0.0 && n.is_finite())
+        .unwrap_or(nav0)
+        .max(nav0);
+    let now = now_epoch_ms(scope, global).floor().max(floor_ms);
     match phase {
         "interactive" => {
-            for target in [timing, timing_store] {
-                set_prop(scope, target, "domInteractive", nv);
-                set_prop(scope, target, "domContentLoadedEventStart", nv);
-            }
+            set_prop_f64(scope, timing_store, "domInteractive", now);
+            set_prop_f64(scope, timing_store, "domContentLoadedEventStart", now);
         }
         "dcl-end" => {
             let dcl_start = prop_f64(scope, timing_store, "domContentLoadedEventStart")
                 .filter(|&n| n > 0.0)
                 .unwrap_or(now);
-            let ev: Local<v8::Value> = v8::Number::new(scope, now.max(dcl_start)).into();
-            for target in [timing, timing_store] {
-                set_prop(scope, target, "domContentLoadedEventEnd", ev);
-            }
+            set_prop_f64(
+                scope,
+                timing_store,
+                "domContentLoadedEventEnd",
+                now.max(dcl_start),
+            );
         }
         "complete" => {
             let dcl_end = prop_f64(scope, timing_store, "domContentLoadedEventEnd")
                 .filter(|&n| n > 0.0)
                 .unwrap_or(now);
-            let cv: Local<v8::Value> = v8::Number::new(scope, now.max(dcl_end)).into();
-            for target in [timing, timing_store] {
-                set_prop(scope, target, "domComplete", cv);
-                set_prop(scope, target, "loadEventStart", cv);
-            }
+            let cur = now.max(dcl_end);
+            set_prop_f64(scope, timing_store, "domComplete", cur);
+            set_prop_f64(scope, timing_store, "loadEventStart", cur);
         }
         "load-end" => {
             let load_start = prop_f64(scope, timing_store, "loadEventStart")
                 .filter(|&n| n > 0.0)
                 .unwrap_or(now);
-            let ev: Local<v8::Value> = v8::Number::new(scope, now.max(load_start)).into();
-            for target in [timing, timing_store] {
-                set_prop(scope, target, "loadEventEnd", ev);
-            }
+            set_prop_f64(scope, timing_store, "loadEventEnd", now.max(load_start));
         }
         _ => {}
     }

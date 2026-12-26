@@ -98,6 +98,7 @@ pub(crate) fn build_iframe_doc_win_ct(
     };
     def_own_hidden(scope, el, "_iframeDoc", idoc.into());
     def_own_hidden(scope, el, "_iframeWin", iwin.into());
+    crate::webidl::iframe::iframe_runner::init_iframe_nav_url(scope, global, iwin, url);
     if let Some(proxy) = prop_obj(scope, el, "_iframeWinProxy") {
         crate::webidl::iframe::iframe_proxy::update_window_proxy_target(scope, proxy, iwin);
     }
@@ -1084,6 +1085,9 @@ webidl_cb!(pub(crate) fn cb_iframe_fetch_ok(scope, global, args) -> Option<()> {
             decoded_body
         };
         build_iframe_doc_win_ct(scope, global, el, &html, &fin_url, false, ct_essence);
+        crate::webidl::iframe::iframe_runner::stamp_iframe_http_timing(
+            scope, global, el, &fin_url, t0, status, nav_flags, parsed, ct_essence,
+        );
         if let Some(iwin) = prop_obj(scope, el, "_iframeWin") {
             let sw_entry = get_prop(scope, el, "_ditingPendingSwEntry")
                 .and_then(as_arr)

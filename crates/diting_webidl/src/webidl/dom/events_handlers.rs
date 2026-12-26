@@ -4,11 +4,11 @@
 //! - `on_handlers.js`
 //! - `pointer_touch.js`
 
-use crate::webidl::core::v8_util::{priv_call, priv_get_map, priv_set};
+use crate::webidl::core::v8_util::{priv_call, priv_get_map, priv_get_obj, priv_set};
 use v8::{self, Local, Name};
 
 use super::dom_shims_core::install_hidden_val;
-use crate::webidl::core::convert::{throw_type_error, unsigned_long};
+use crate::webidl::core::convert::{long, throw_dom_exception, throw_type_error, unsigned_long};
 use crate::webidl::core::value_families::{reflect_construct, require_args};
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
 use crate::webidl::finalize::finalize_window::{RawCb, make_native_fn};
@@ -352,6 +352,15 @@ fn ptr_cap_top_global<'s>(
         .unwrap_or(global)
 }
 
+fn coerce_ptr_id<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    val: Local<'_, v8::Value>,
+    prefix: &str,
+) -> Option<Local<'s, v8::Value>> {
+    let n = long(scope, val, prefix)?;
+    Some(v8::Integer::new(scope, n).into())
+}
+
 fn dispatch_pointer_capture_ev(
     scope: &mut v8::PinScope<'_, '_>,
     global: Local<'_, v8::Object>,
@@ -362,15 +371,44 @@ fn dispatch_pointer_capture_ev(
     v8::tc_scope!(let tc, scope);
     let g_loc = Local::new(tc, global);
     let top_global = ptr_cap_top_global(tc, g_loc);
-    if let Some(pe_ctor) = prop_fn(tc, top_global, "PointerEvent") {
+    let pe_ctor = priv_get_obj(tc, top_global, b"diting#g:inputNatives")
+        .and_then(|nat| prop_fn(tc, nat, "PointerEvent"))
+        .or_else(|| prop_fn(tc, top_global, "PointerEvent"));
+    if let Some(pe_ctor) = pe_ctor {
+        let iwin = prop_obj(tc, el, "ownerDocument")
+            .or_else(|| prop_obj(tc, el, "_ownerDoc"))
+            .and_then(|doc| priv_get_obj(tc, doc, b"diting#iframeEl"))
+            .and_then(|ifr| priv_get_obj(tc, ifr, b"diting#iframeWin"));
+        let target_win = iwin.unwrap_or(top_global);
         let t = v8_str(tc, ev_type);
         let init = v8::Object::new(tc);
         let tv = v8::Boolean::new(tc, true);
         set_prop(tc, init, "pointerId", id);
         set_prop(tc, init, "bubbles", tv.into());
         set_prop(tc, init, "composed", tv.into());
+        set_prop(tc, init, "view", target_win.into());
         if let Some(ev) = pe_ctor.new_instance(tc, &[t.into(), init.into()]) {
-            let _ = call_method(tc, el, "dispatchEvent", &[ev.into()]);
+            if let Some(st) = crate::native::event::state_of(tc, ev) {
+                let tr = v8::Boolean::new(tc, true);
+                st.set_index(tc, crate::native::event::S_TRUSTED, tr.into());
+            }
+            if let Some(w) = iwin {
+                crate::webidl::iframe::iframe_proto::reproto_host_obj_to_iframe(
+                    tc, top_global, w, ev,
+                );
+            }
+            let disp_fn = iwin
+                .and_then(|w| priv_get_obj(tc, w, b"diting#g:inputNatives"))
+                .and_then(|nat| prop_fn(tc, nat, "dispatchEvent"))
+                .or_else(|| {
+                    priv_get_obj(tc, top_global, b"diting#g:inputNatives")
+                        .and_then(|nat| prop_fn(tc, nat, "dispatchEvent"))
+                });
+            if let Some(df) = disp_fn {
+                let _ = df.call(tc, el.into(), &[ev.into()]);
+            } else {
+                let _ = call_method(tc, el, "dispatchEvent", &[ev.into()]);
+            }
         }
     }
     if tc.has_caught() {
@@ -384,7 +422,9 @@ webidl_cb!(fn cb_ptr_cap_for(scope, global, args, mut rv) {
         rv.set_null();
         return;
     };
-    let id = args.get(0);
+    let Some(id) = coerce_ptr_id(scope, args.get(0), "Failed to execute 'pointerCaptureFor'") else {
+        return;
+    };
     let Some(el_v) = map.get(scope, id) else {
         rv.set_null();
         return;
@@ -404,7 +444,7 @@ webidl_cb!(fn cb_ptr_cap_for(scope, global, args, mut rv) {
 webidl_cb!(fn cb_ptr_cap_release(scope, global, args) -> Option<()> {
     let top = ptr_cap_top_global(scope, global);
     let map = priv_get_map(scope, top, b"diting#s:ptr_caps")?;
-    let id = args.get(0);
+    let id = coerce_ptr_id(scope, args.get(0), "Failed to execute 'pointerCaptureRelease'")?;
     let el_v = map.get(scope, id)?;
     let el = as_obj(el_v)?;
     let _ = map.delete(scope, id);
@@ -421,11 +461,30 @@ webidl_cb!(fn cb_el_set_ptr_cap(scope, args) -> Option<()> {
     ) {
         return None;
     }
+    let id = coerce_ptr_id(
+        scope,
+        args.get(0),
+        "Failed to execute 'setPointerCapture' on 'Element'",
+    )?;
+    let this = args.this();
+    if !prop_bool(scope, this, "isConnected") {
+        throw_dom_exception(
+            scope,
+            "Failed to execute 'setPointerCapture' on 'Element': The element is not connected to a document.",
+            "InvalidStateError",
+        );
+        return None;
+    }
     let global = scope.get_current_context().global(scope);
     let top = ptr_cap_top_global(scope, global);
     let map = priv_get_map(scope, top, b"diting#s:ptr_caps")?;
-    let id = args.get(0);
-    let this = args.this();
+    if let Some(prev) = map.get(scope, id).and_then(as_obj) {
+        if prev.strict_equals(this.into()) {
+            return Some(());
+        }
+        let _ = map.delete(scope, id);
+        dispatch_pointer_capture_ev(scope, top, prev, "lostpointercapture", id);
+    }
     let _ = map.set(scope, id, this.into());
     dispatch_pointer_capture_ev(scope, top, this, "gotpointercapture", id);
 });
@@ -440,10 +499,14 @@ webidl_cb!(fn cb_el_release_ptr_cap(scope, args) -> Option<()> {
     ) {
         return None;
     }
+    let id = coerce_ptr_id(
+        scope,
+        args.get(0),
+        "Failed to execute 'releasePointerCapture' on 'Element'",
+    )?;
     let global = scope.get_current_context().global(scope);
     let top = ptr_cap_top_global(scope, global);
     let map = priv_get_map(scope, top, b"diting#s:ptr_caps")?;
-    let id = args.get(0);
     if map
         .get(scope, id)
         .is_some_and(|v| v.strict_equals(args.this().into()))
@@ -467,10 +530,17 @@ webidl_cb!(fn cb_el_has_ptr_cap(scope, args, mut rv) {
     ) {
         return;
     }
+    let Some(id) = coerce_ptr_id(
+        scope,
+        args.get(0),
+        "Failed to execute 'hasPointerCapture' on 'Element'",
+    ) else {
+        return;
+    };
     let global = scope.get_current_context().global(scope);
     let top = ptr_cap_top_global(scope, global);
     let has = priv_get_map(scope, top, b"diting#s:ptr_caps")
-        .and_then(|map| map.get(scope, args.get(0)))
+        .and_then(|map| map.get(scope, id))
         .is_some_and(|v| v.strict_equals(args.this().into()));
     rv.set_bool(has);
 });
@@ -884,6 +954,64 @@ pub(crate) fn has_active_pointer_captures(
     let g_loc = Local::new(scope, global);
     let top = ptr_cap_top_global(scope, g_loc);
     priv_get_map(scope, top, b"diting#s:ptr_caps").is_some_and(|m| m.size() > 0)
+}
+
+fn doc_is_or_within(
+    scope: &mut v8::PinScope<'_, '_>,
+    doc: Local<'_, v8::Object>,
+    ancestor_doc: Local<'_, v8::Object>,
+) -> bool {
+    let mut cur = Local::new(scope, doc);
+    for _ in 0..32 {
+        if cur.strict_equals(ancestor_doc.into()) {
+            return true;
+        }
+        let Some(next) = priv_get_obj(scope, cur, b"diting#iframeEl").and_then(|ifr| {
+            prop_obj(scope, ifr, "_ownerDoc").or_else(|| prop_obj(scope, ifr, "ownerDocument"))
+        }) else {
+            return false;
+        };
+        if next.strict_equals(cur.into()) {
+            return false;
+        }
+        cur = next;
+    }
+    false
+}
+
+pub(crate) fn release_pointer_capture_for_doc(
+    scope: &mut v8::PinScope<'_, '_>,
+    top_global: Local<'_, v8::Object>,
+    old_doc: Local<'_, v8::Object>,
+) {
+    v8::tc_scope!(let tc, scope);
+    let Some(map) = priv_get_map(tc, top_global, b"diting#s:ptr_caps") else {
+        return;
+    };
+    if map.size() == 0 {
+        return;
+    }
+    let arr = map.as_array(tc);
+    let len = arr.length();
+    let mut to_delete: Vec<Local<v8::Value>> = Vec::new();
+    let mut i = 0u32;
+    while i + 1 < len {
+        if let (Some(pid), Some(el_v)) = (arr.get_index(tc, i), arr.get_index(tc, i + 1))
+            && let Some(el) = as_obj(el_v)
+            && let Some(doc) =
+                prop_obj(tc, el, "_ownerDoc").or_else(|| prop_obj(tc, el, "ownerDocument"))
+            && doc_is_or_within(tc, doc, old_doc)
+        {
+            to_delete.push(pid);
+        }
+        i += 2;
+    }
+    for pid in to_delete {
+        let _ = map.delete(tc, pid);
+    }
+    if tc.has_caught() {
+        tc.reset();
+    }
 }
 
 pub(crate) fn release_pointer_capture_subtree(
