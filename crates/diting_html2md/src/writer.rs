@@ -523,12 +523,16 @@ impl<'a> Writer<'a> {
         self.line_digits = Some(0);
     }
 
-    pub(crate) fn append_table<Id: Copy>(&mut self, table: crate::table::Table<Id>) {
+    pub(crate) fn append_table<Id: Copy>(
+        &mut self,
+        table: crate::table::Table<Id>,
+        reader_tables: bool,
+    ) {
         self.flush_pending_text();
         self.flush_code();
         let allow_defer = self.desired.is_empty();
         let (flushed_prev, emitted) =
-            table.finish_or_defer(&mut self.pending_table_header, allow_defer);
+            table.finish_or_defer(&mut self.pending_table_header, allow_defer, reader_tables);
         if let Some(prev) = flushed_prev {
             self.block(prev, 2, 2);
         }

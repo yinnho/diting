@@ -456,6 +456,17 @@ async fn do_fetch_with_prefetch_inner(
     prefetched: Option<diting::diting_net::Response>,
 ) -> Result<FetchResponse> {
     let started = std::time::Instant::now();
+    // Retain a pre-JS copy of the prefetched HTTP document body so Tier-2 can
+    // still recover readable content if inline scripts wipe the live DOM or
+    // navigate away to a blank page (clearing `Page::response_bodies`).
+    let prefetched_backup = prefetched
+        .as_ref()
+        .filter(|r| r.body.len() >= 512)
+        .and_then(|r| {
+            let html = diting::diting_net::decode_devtools_body(&r.body, r.header("content-type"))
+                .unwrap_or_else(|| String::from_utf8_lossy(&r.body).into_owned());
+            (!html.trim().is_empty()).then_some((html, r.url.clone()))
+        });
     let proxy_configured = crate::config::proxy_from_env().is_some();
     let (mut page, browser, direct_leg) =
         navigate_with_recovery(&req, proxy_configured, started, prefetched).await?;
@@ -663,8 +674,15 @@ async fn do_fetch_with_prefetch_inner(
                 page.wait_for_rendered_markdown_with_options(&md_opts, content_budget)
                     .await
             };
-            if md.trim().is_empty() {
-                if let Some(rescued) = rescue_empty_from_pre_js_document(&mut page, &req) {
+            if let Some(min_rescue_len) =
+                should_rescue_wiped_live_dom(md.trim().len(), page.content().len())
+            {
+                if let Some(rescued) = rescue_empty_from_pre_js_document(
+                    &mut page,
+                    &req,
+                    prefetched_backup.as_ref(),
+                    min_rescue_len,
+                ) {
                     tracing::info!(
                         url = %req.url,
                         live_html_bytes = page.content().len(),
@@ -673,11 +691,13 @@ async fn do_fetch_with_prefetch_inner(
                     );
                     rescued
                 } else {
-                    tracing::warn!(
-                        url = %req.url,
-                        html_bytes = page.content().len(),
-                        "browser tier: page still has no markdown after grace"
-                    );
+                    if md.trim().is_empty() {
+                        tracing::warn!(
+                            url = %req.url,
+                            html_bytes = page.content().len(),
+                            "browser tier: page still has no markdown after grace"
+                        );
+                    }
                     md
                 }
             } else {
@@ -691,8 +711,15 @@ async fn do_fetch_with_prefetch_inner(
                 page.wait_for_rendered_text(req.selector.as_deref(), content_budget)
                     .await
             };
-            if text.trim().is_empty() {
-                if let Some(rescued) = rescue_empty_from_pre_js_document(&mut page, &req) {
+            if let Some(min_rescue_len) =
+                should_rescue_wiped_live_dom(text.trim().len(), page.content().len())
+            {
+                if let Some(rescued) = rescue_empty_from_pre_js_document(
+                    &mut page,
+                    &req,
+                    prefetched_backup.as_ref(),
+                    min_rescue_len,
+                ) {
                     tracing::info!(
                         url = %req.url,
                         live_html_bytes = page.content().len(),
@@ -701,11 +728,13 @@ async fn do_fetch_with_prefetch_inner(
                     );
                     rescued
                 } else {
-                    tracing::warn!(
-                        url = %req.url,
-                        html_bytes = page.content().len(),
-                        "browser tier: page still has no text after grace"
-                    );
+                    if text.trim().is_empty() {
+                        tracing::warn!(
+                            url = %req.url,
+                            html_bytes = page.content().len(),
+                            "browser tier: page still has no text after grace"
+                        );
+                    }
                     text
                 }
             } else {
@@ -972,12 +1001,30 @@ async fn do_fetch_with_prefetch_inner(
     })
 }
 
+/// Decide whether the live DOM after JS execution was emptied or wiped to a
+/// tiny shell, returning the minimum rescued-output length required to replace
+/// it with pre-JS static HTML extraction.
+fn should_rescue_wiped_live_dom(trimmed_len: usize, live_html_bytes: usize) -> Option<usize> {
+    if trimmed_len == 0 {
+        Some(1)
+    } else if trimmed_len < 40 && live_html_bytes <= 128 {
+        Some(200)
+    } else {
+        None
+    }
+}
+
 /// When inline scripts empty the live DOM (`document.write` overwrite, client
 /// redirect error, or broken hydration), recover readable content from the
-/// retained pre-JS `Document` HTTP response body. Never runs when the caller
-/// requested an explicit CSS `selector` (a non-matching selector must stay
-/// empty).
-fn rescue_empty_from_pre_js_document(page: &mut Page, req: &FetchRequest) -> Option<String> {
+/// retained pre-JS `Document` HTTP response body (or prefetched HTTP backup).
+/// Never runs when the caller requested an explicit CSS `selector` (a
+/// non-matching selector must stay empty).
+fn rescue_empty_from_pre_js_document(
+    page: &mut Page,
+    req: &FetchRequest,
+    prefetched_backup: Option<&(String, url::Url)>,
+    min_rescue_len: usize,
+) -> Option<String> {
     if req
         .selector
         .as_deref()
@@ -986,23 +1033,46 @@ fn rescue_empty_from_pre_js_document(page: &mut Page, req: &FetchRequest) -> Opt
         return None;
     }
     let nav_record = page.inner.navigation_record();
-    let doc_event = nav_record
+    let page_base = url::Url::parse(&page.url()).ok();
+    for doc_event in nav_record
         .events
         .iter()
         .rev()
-        .find(|ev| ev.resource_type == "Document")?;
-    let stored = page.inner.get_response_body(&doc_event.request_id)?;
-    if stored.base64_encoded || stored.body.trim().is_empty() {
-        return None;
+        .filter(|ev| ev.resource_type == "Document")
+    {
+        let Some(stored) = page.inner.get_response_body(&doc_event.request_id) else {
+            continue;
+        };
+        if stored.base64_encoded || stored.body.trim().is_empty() {
+            continue;
+        }
+        let base = url::Url::parse(&doc_event.url)
+            .ok()
+            .or_else(|| page_base.clone());
+        if let Some(out) = extract_pre_js_document_content(
+            &stored.body,
+            base.as_ref(),
+            &req.format,
+            req.full_document,
+            &req.exclude_selectors,
+        ) && out.trim().len() >= min_rescue_len
+        {
+            return Some(out);
+        }
     }
-    let base = url::Url::parse(&page.url()).ok();
-    extract_pre_js_document_content(
-        &stored.body,
-        base.as_ref(),
-        &req.format,
-        req.full_document,
-        &req.exclude_selectors,
-    )
+    if let Some((raw_html, base)) = prefetched_backup
+        && let Some(out) = extract_pre_js_document_content(
+            raw_html,
+            Some(base),
+            &req.format,
+            req.full_document,
+            &req.exclude_selectors,
+        )
+        && out.trim().len() >= min_rescue_len
+    {
+        return Some(out);
+    }
+    None
 }
 
 fn extract_pre_js_document_content(
@@ -1128,8 +1198,17 @@ async fn do_eval_inner(req: EvalRequest) -> Result<EvalResponse> {
 
 #[cfg(test)]
 mod pre_js_fallback_tests {
-    use super::extract_pre_js_document_content;
+    use super::{extract_pre_js_document_content, should_rescue_wiped_live_dom};
     use crate::OutputFormat;
+
+    #[test]
+    fn wiped_live_dom_rescue_threshold_requires_substantial_pre_js_fallback() {
+        assert_eq!(should_rescue_wiped_live_dom(0, 64), Some(1));
+        assert_eq!(should_rescue_wiped_live_dom(0, 4096), Some(1));
+        assert_eq!(should_rescue_wiped_live_dom(12, 80), Some(200));
+        assert_eq!(should_rescue_wiped_live_dom(12, 512), None);
+        assert_eq!(should_rescue_wiped_live_dom(60, 80), None);
+    }
 
     #[test]
     fn rescues_markdown_and_text_when_live_dom_was_emptied_by_scripts() {

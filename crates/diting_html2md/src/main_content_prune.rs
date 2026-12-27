@@ -118,14 +118,17 @@ pub(crate) fn is_unambiguous_ad_or_tracker<D: Dom + ?Sized>(
             return true;
         }
     }
-    // Non-media chrome/banner sub-frames (`scrolling="no"` without
-    // `allowfullscreen` that are either short banners `height <= 120` or load
+    // Non-media chrome/banner sub-frames (`scrolling="no"` or `frameborder="0"`
+    // without `allowfullscreen` that are short banners `height <= 120` or load
     // plain `.htm`/`.html` layout frames rather than a media player).
     let scrolling_no = dom
         .attribute(node, "scrolling")
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("no"));
-    if scrolling_no && dom.attribute(node, "allowfullscreen").is_none() {
-        if height.is_some_and(|px| px <= 120) {
+    let no_border = dom
+        .attribute(node, "frameborder")
+        .is_some_and(|v| v.trim() == "0");
+    if (scrolling_no || no_border) && dom.attribute(node, "allowfullscreen").is_none() {
+        if scrolling_no && height.is_some_and(|px| px <= 120) {
             return true;
         }
         if let Some(src) = dom.attribute(node, "src") {
@@ -137,7 +140,9 @@ pub(crate) fn is_unambiguous_ad_or_tracker<D: Dom + ?Sized>(
             let looks_media = path.contains("player")
                 || path.contains("embed")
                 || path.contains("video")
-                || path.contains("audio");
+                || path.contains("audio")
+                || path.contains("map")
+                || path.contains("chart");
             if !looks_media && (path.ends_with(".htm") || path.ends_with(".html")) {
                 return true;
             }
@@ -404,6 +409,240 @@ where
     false
 }
 
+/// True when a 2-column table with >= 3 rows has colon-terminated labels
+/// (`Key:` / `键：`) in column 0 across >= 75% of its rows — a structured
+/// key-value metadata table (e.g. package/bibliographic info) rather than a
+/// navigation menu.
+fn is_key_value_metadata_table<D: Dom + ?Sized>(
+    dom: &D,
+    table: D::NodeId,
+    pruned: &HashSet<D::NodeId>,
+) -> bool
+where
+    D::NodeId: Hash + Eq,
+{
+    let mut rows = 0usize;
+    let mut colon_rows = 0usize;
+    let mut sections = vec![table];
+    while let Some(container) = sections.pop() {
+        for child in dom.children(container) {
+            if pruned.contains(&child) {
+                continue;
+            }
+            match dom.node_kind(child) {
+                NodeKind::Element("thead" | "tbody" | "tfoot") => sections.push(child),
+                NodeKind::Element("tr") => {
+                    let mut cells = Vec::new();
+                    for c in dom.children(child) {
+                        if !pruned.contains(&c)
+                            && matches!(dom.node_kind(c), NodeKind::Element("td" | "th"))
+                        {
+                            cells.push(c);
+                        }
+                    }
+                    if cells.len() != 2 {
+                        continue;
+                    }
+                    rows += 1;
+                    let key_text = collect_bounded_text(dom, cells[0], 64, 120);
+                    let trimmed = key_text.trim();
+                    if !trimmed.is_empty()
+                        && trimmed.chars().count() <= 60
+                        && (trimmed.ends_with(':') || trimmed.ends_with('：'))
+                    {
+                        colon_rows += 1;
+                    }
+                    if rows >= 32 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    rows >= 3 && colon_rows * 4 >= rows * 3
+}
+
+/// Bounded plain-text extraction for structural boilerplate inspection.
+fn collect_bounded_text<D: Dom + ?Sized>(
+    dom: &D,
+    root: D::NodeId,
+    max_nodes: usize,
+    max_bytes: usize,
+) -> String {
+    let mut out = String::new();
+    let mut stack = vec![dom.children(root)];
+    let mut visits = 0usize;
+    while let Some(mut kids) = stack.pop() {
+        let Some(child) = kids.next() else {
+            continue;
+        };
+        stack.push(kids);
+        visits += 1;
+        if visits > max_nodes || out.len() >= max_bytes {
+            break;
+        }
+        match dom.node_kind(child) {
+            NodeKind::Text(t) => {
+                if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+                    out.push(' ');
+                }
+                out.push_str(t);
+            }
+            NodeKind::Element(
+                "head" | "script" | "style" | "noscript" | "noframes" | "template",
+            )
+            | NodeKind::Other => {}
+            NodeKind::Element(_) | NodeKind::Document => {
+                stack.push(dom.children(child));
+            }
+        }
+    }
+    out
+}
+
+/// True when a block without a `<footer>` tag is structurally a site-legal /
+/// copyright / ICP-registration footer block. Pruning these before
+/// `find_dominant_content_root` prevents copyright footers from outscoring
+/// short articles or photo captions.
+fn is_legal_or_copyright_footer_block<D: Dom + ?Sized>(dom: &D, node: D::NodeId, s: Stats) -> bool {
+    if s.has_h1 || s.has_heading || s.has_article || s.code || s.math || s.data_table {
+        return false;
+    }
+    if s.p_blocks > 2 || s.text < 16 || s.text > 1800 {
+        return false;
+    }
+    // Never classify an outer layout table/container holding nested `<table>`s
+    // as a standalone legal footer — let traversal descend to the footer row.
+    if contains_descendant_table(dom, node) {
+        return false;
+    }
+    let raw = collect_bounded_text(dom, node, 160, 2048);
+    if raw.is_empty() {
+        return false;
+    }
+    let lower = raw.to_ascii_lowercase();
+    let has_icp = lower.contains("icp备")
+        || lower.contains("icp证")
+        || raw.contains("公网安备")
+        || raw.contains("增值电信业务经营许可证")
+        || raw.contains("违法和不良信息举报")
+        || raw.contains("广播电视节目制作经营许可证")
+        || raw.contains("网络文化经营许可证");
+    if has_icp {
+        return true;
+    }
+    let has_copyright =
+        lower.contains("copyright") || raw.contains('©') || raw.contains("版权所有");
+    if !has_copyright {
+        return false;
+    }
+    let has_footer_companion = lower.contains("all rights reserved")
+        || raw.contains("复制必究")
+        || raw.contains("保留所有权利")
+        || lower.contains("e-mail")
+        || lower.contains("email")
+        || lower.contains("tel:")
+        || lower.contains("privacy policy")
+        || lower.contains("terms of")
+        || raw.contains("热线")
+        || raw.contains("客服")
+        || raw.contains("免责声明");
+    has_footer_companion || (s.p_blocks == 0 && s.text <= 400)
+}
+
+fn contains_descendant_table<D: Dom + ?Sized>(dom: &D, root: D::NodeId) -> bool {
+    let mut stack = vec![dom.children(root)];
+    let mut visits = 0usize;
+    while let Some(mut kids) = stack.pop() {
+        let Some(child) = kids.next() else {
+            continue;
+        };
+        stack.push(kids);
+        visits += 1;
+        if visits > 256 {
+            return false;
+        }
+        match dom.node_kind(child) {
+            NodeKind::Element("table") => return true,
+            NodeKind::Element(
+                "head" | "script" | "style" | "noscript" | "noframes" | "template",
+            )
+            | NodeKind::Text(_)
+            | NodeKind::Other => {}
+            NodeKind::Element(_) | NodeKind::Document => {
+                stack.push(dom.children(child));
+            }
+        }
+    }
+    false
+}
+
+/// True when a non-prose container consists overwhelmingly of identical
+/// repeated short UI labels (`>= 10` leaf blocks where distinct texts are at
+/// most 25% of total blocks, e.g. feature-comparison tick matrices or
+/// duplicated widget grids).
+fn is_repetitive_label_grid<D: Dom + ?Sized>(
+    dom: &D,
+    container: D::NodeId,
+    s: Stats,
+    pruned: &HashSet<D::NodeId>,
+) -> bool
+where
+    D::NodeId: Hash + Eq,
+{
+    if s.has_h1
+        || s.code
+        || s.math
+        || s.data_table
+        || s.p_blocks > 0
+        || s.link * 100 >= s.text * 50
+        || s.text < 400
+    {
+        return false;
+    }
+    let mut total = 0usize;
+    let mut unique: HashSet<String> = HashSet::new();
+    let mut work: Vec<(D::NodeId, usize)> = vec![(container, 0)];
+    let mut visits = 0usize;
+    while let Some((node, depth)) = work.pop() {
+        for child in dom.children(node) {
+            if pruned.contains(&child) {
+                continue;
+            }
+            visits += 1;
+            if visits > 512 {
+                break;
+            }
+            let NodeKind::Element(tag) = dom.node_kind(child) else {
+                continue;
+            };
+            if !matches!(tag, "div" | "li" | "span" | "section" | "p") {
+                continue;
+            }
+            let has_block_kids = dom.children(child).any(|gc| {
+                !pruned.contains(&gc)
+                    && matches!(
+                        dom.node_kind(gc),
+                        NodeKind::Element("div" | "li" | "ul" | "ol" | "section")
+                    )
+            });
+            if has_block_kids && depth < 4 {
+                work.push((child, depth + 1));
+            } else {
+                let txt = collect_bounded_text(dom, child, 16, 120);
+                let norm = txt.split_whitespace().collect::<Vec<_>>().join(" ");
+                let len = norm.chars().count();
+                if (4..=80).contains(&len) {
+                    total += 1;
+                    unique.insert(norm);
+                }
+            }
+        }
+    }
+    total >= 10 && unique.len().saturating_mul(4) <= total
+}
+
 /// A genuine data table has >= 2 rows and structured columns with real non-link
 /// values (`link < 60%`). Link-directory / file-listing / navbox tables
 /// (`link >= 60%`) are excluded so they can still be pruned cleanly.
@@ -434,6 +673,14 @@ where
     } else {
         s.effective_link_weight()
     };
+    if !shape.has_header
+        && shape.max_cols == 2
+        && shape.rows >= 3
+        && eff_link * 100 < eff_text * 70
+        && is_key_value_metadata_table(dom, table, pruned)
+    {
+        return true;
+    }
     // Headerless tables with >= 40% link text are typically navigation/directory
     // or contact/footer link grids rather than data tables.
     if !shape.has_header && eff_link * 100 >= eff_text * LINK_DENSE_PERCENT {
@@ -513,11 +760,20 @@ where
             continue;
         }
         total_blocks += 1;
-        if matches!(ctag, "div" | "article" | "section")
-            && s.p_blocks <= 1
-            && s.free() <= 220
-            && (s.has_linked_heading || s.linked_images > 0)
+        // Never mistake a post/question wrapper containing a genuine multi-paragraph
+        // or long prose body beside short vote/meta/comment chrome for a card grid.
+        if (s.p_blocks >= 2 && s.prose >= 200)
+            || s.prose >= 350
+            || (s.free() >= 350 && s.text > 0 && s.link * 100 < s.text * 25)
         {
+            return false;
+        }
+        let is_card_div = matches!(ctag, "div" | "article" | "section")
+            && s.p_blocks <= 1
+            && ((s.free() <= 220 && (s.has_linked_heading || s.linked_images > 0))
+                || (s.links >= 2 && s.text > 0 && s.link * 100 >= s.text * 35 && s.free() <= 260));
+        let is_block_link_card = ctag == "a" && s.text >= 15 && s.text <= 260;
+        if is_card_div || is_block_link_card {
             cards += 1;
         }
     }
@@ -529,11 +785,13 @@ pub(crate) fn prune_dense_boilerplate<D: Dom + ?Sized>(
     scope: D::NodeId,
     stats: &HashMap<D::NodeId, Stats>,
     pruned: &mut HashSet<D::NodeId>,
-) where
+) -> bool
+where
     D::NodeId: Hash + Eq,
 {
     let scope_s = stats.get(&scope).copied().unwrap_or_default();
     let scope_text = scope_s.text;
+    let mut dropped_legal_footer = false;
     let mut work = vec![(scope, 0usize)];
     let mut work_steps = 0usize;
     while let Some((id, depth)) = work.pop() {
@@ -574,6 +832,7 @@ pub(crate) fn prune_dense_boilerplate<D: Dom + ?Sized>(
             // citation, login, embed, or settings dialogs), never the page body.
             if tag == "div"
                 && !s.has_h1
+                && !s.code
                 && dom
                     .attribute(child, "role")
                     .is_some_and(|r| r.trim().eq_ignore_ascii_case("document"))
@@ -623,10 +882,30 @@ pub(crate) fn prune_dense_boilerplate<D: Dom + ?Sized>(
                 }
                 continue;
             }
-            // Never let a single boilerplate hit wipe >= 85% of a large
-            // link-directory/TOC page whose primary body IS a list of links.
-            if scope_text >= 5000 && s.text * 100 >= scope_text * 85 {
+            if matches!(tag, "div" | "section" | "ul" | "ol")
+                && is_repetitive_label_grid(dom, child, s, pruned)
+            {
+                pruned.insert(child);
+                continue;
+            }
+            // Never let a single boilerplate hit wipe the primary body of a
+            // link-directory/TOC page whose main content IS a list of links.
+            if (scope_text >= 5000 && s.text * 100 >= scope_text * 85)
+                || (scope_s.p_blocks == 0
+                    && scope_s.prose < 200
+                    && scope_text >= 2000
+                    && s.text * 100 >= scope_text * 55
+                    && tag != "form")
+            {
                 work.push((child, depth + 1));
+                continue;
+            }
+            if candidate
+                && !(scope_text >= 800 && s.text * 4 >= scope_text * 3)
+                && is_legal_or_copyright_footer_block(dom, child, s)
+            {
+                dropped_legal_footer = true;
+                pruned.insert(child);
                 continue;
             }
             if candidate && !s.code && !s.math {
@@ -682,7 +961,13 @@ pub(crate) fn prune_dense_boilerplate<D: Dom + ?Sized>(
                     work.push((child, depth + 1));
                     continue;
                 }
-                if s.data_table || (s.has_h1 && s.p_blocks >= 1) {
+                if s.data_table
+                    || (s.has_h1
+                        && (s.p_blocks >= 1
+                            || (scope_s.p_blocks == 0
+                                && matches!(tag, "div" | "section" | "center")
+                                && s.free() >= 15)))
+                {
                     work.push((child, depth + 1));
                     continue;
                 }
@@ -693,11 +978,11 @@ pub(crate) fn prune_dense_boilerplate<D: Dom + ?Sized>(
                     has_link_mass && eff_link * 100 >= eff_text * LINK_DENSE_HIGH_PERCENT;
                 let high_link_chrome = dense_65 && s.p_blocks == 0 && min_mass;
                 // Do not let moderate (40–64%) link density nuke a layout
-                // wrapper `<div>`/`<section>` that holds multi-paragraph prose
-                // beside a sidebar; descend so the sidebar itself is pruned.
+                // wrapper `<div>`/`<section>` that holds prose paragraphs
+                // beside a sidebar/menu; descend so the chrome itself is pruned.
                 let wrapper_holds_prose = matches!(tag, "div" | "section" | "center")
-                    && s.p_blocks >= 2
-                    && s.prose >= 250;
+                    && ((s.p_blocks >= 2 && s.prose >= 250)
+                        || (s.p_blocks >= 1 && (s.prose >= 80 || s.p_blocks == scope_s.p_blocks)));
                 let moderate_link_chrome = dense_40
                     && !wrapper_holds_prose
                     && free < LINK_DENSE_MAX_FREE_CHARS
@@ -754,4 +1039,5 @@ pub(crate) fn prune_dense_boilerplate<D: Dom + ?Sized>(
             work.push((child, depth + 1));
         }
     }
+    dropped_legal_footer
 }

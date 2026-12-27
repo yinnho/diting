@@ -210,8 +210,9 @@ pub fn full_markdown_len_upper_bound<D: Dom + ?Sized>(dom: &D, root: D::NodeId) 
         }
         match dom.node_kind(node) {
             NodeKind::Text(text) => {
-                // Text characters plus worst-case backslash escaping.
-                upper = upper.saturating_add(text.chars().count().saturating_mul(2));
+                // Text characters (2.5× weighted for CJK) plus worst-case backslash escaping.
+                upper = upper
+                    .saturating_add(crate::main_content::weighted_char_len(text).saturating_mul(2));
             }
             NodeKind::Element(tag) => {
                 if matches!(
@@ -238,11 +239,15 @@ pub fn full_markdown_len_upper_bound<D: Dom + ?Sized>(dom: &D, root: D::NodeId) 
                     "value",
                 ] {
                     if let Some(v) = dom.attribute(node, attr) {
-                        upper = upper.saturating_add(v.chars().count().saturating_mul(2));
+                        upper = upper.saturating_add(
+                            crate::main_content::weighted_char_len(v).saturating_mul(2),
+                        );
                     }
                 }
                 if let Some(cv) = dom.control_value(node) {
-                    upper = upper.saturating_add(cv.chars().count().saturating_mul(2));
+                    upper = upper.saturating_add(
+                        crate::main_content::weighted_char_len(cv).saturating_mul(2),
+                    );
                 }
                 if matches!(tag, "td" | "th") {
                     for span_attr in ["colspan", "rowspan"] {
@@ -294,13 +299,13 @@ where
 {
     let (hidden, summary) = crate::main_content::prune_structural_with_summary(dom, root, true);
     if hidden.is_empty() {
-        return converter.convert(dom, root);
+        return converter.convert_reader(dom, root);
     }
     let pruned_dom = Pruned::new(dom, hidden);
-    let pruned = converter.convert(&pruned_dom, root);
-    let pruned_len = pruned.trim().chars().count();
+    let pruned = converter.convert_reader(&pruned_dom, root);
+    let pruned_len = crate::main_content::weighted_char_len(pruned.trim());
     if pruned_len == 0 {
-        return converter.convert(dom, root);
+        return converter.convert_reader(dom, root);
     }
     if summary.has_substantive_retention(pruned_len) {
         return pruned;
@@ -310,8 +315,8 @@ where
     if should_keep_pruned(pruned_len, full_upper, has_landmark) {
         return pruned;
     }
-    let full = converter.convert(dom, root);
-    let full_len = full.trim().chars().count();
+    let full = converter.convert_reader(dom, root);
+    let full_len = crate::main_content::weighted_char_len(full.trim());
     if should_keep_pruned(pruned_len, full_len, has_landmark) {
         pruned
     } else {

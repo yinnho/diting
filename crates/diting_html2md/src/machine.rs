@@ -60,9 +60,15 @@ struct Machine<'a, D: Dom + ?Sized, Children> {
     aria_hidden_depth: usize,
     picture_sources: Vec<Option<&'a str>>,
     select_live: Vec<Option<&'a str>>,
+    reader_tables: bool,
 }
 
-pub(crate) fn convert<D: Dom + ?Sized>(dom: &D, root: D::NodeId, options: &Options) -> String {
+pub(crate) fn convert_with_mode<D: Dom + ?Sized>(
+    dom: &D,
+    root: D::NodeId,
+    options: &Options,
+    reader_tables: bool,
+) -> String {
     let mut machine = Machine {
         dom,
         options,
@@ -83,6 +89,7 @@ pub(crate) fn convert<D: Dom + ?Sized>(dom: &D, root: D::NodeId, options: &Optio
         aria_hidden_depth: 0,
         picture_sources: Vec::new(),
         select_live: Vec::new(),
+        reader_tables,
     };
     machine.run();
     machine.take_writer().into_string()
@@ -272,6 +279,7 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
             &self.anchor_targets,
             &mut self.emitted_anchors,
             formatting,
+            self.reader_tables,
         );
         self.writer().html(html, block);
     }
@@ -428,6 +436,7 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                             || matches!(self.dom.node_kind(c), NodeKind::Other)
                     });
                 if !skip_bare_hash_table_toggle
+                    && !(self.reader_tables && !self.tables.is_empty())
                     && let Some(href) = crate::media::link_href(self.dom, node)
                 {
                     let remaining = self.options.max_depth - depth;
@@ -527,14 +536,15 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
             "iframe" | "video" | "audio" if self.media(node, tag, depth) => return,
             "code" | "pre" => {
                 let remaining = self.options.max_depth - depth;
-                if subtree_has_link(self.dom, node, remaining)
-                    || (!self.anchor_targets.is_empty()
-                        && crate::anchors::contains(
-                            self.dom,
-                            node,
-                            remaining,
-                            &self.anchor_targets,
-                        ))
+                if !(self.reader_tables && !self.tables.is_empty() && tag == "code")
+                    && (subtree_has_link(self.dom, node, remaining)
+                        || (!self.anchor_targets.is_empty()
+                            && crate::anchors::contains(
+                                self.dom,
+                                node,
+                                remaining,
+                                &self.anchor_targets,
+                            )))
                 {
                     self.html(node, depth, tag == "pre");
                     return;
@@ -611,8 +621,13 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                         depth,
                         self.options.max_depth,
                     );
-                let complex_table =
-                    crate::html_fallback::needed(self.dom, node, depth, self.options.max_depth);
+                let complex_table = crate::html_fallback::needed_for_mode(
+                    self.dom,
+                    node,
+                    depth,
+                    self.options.max_depth,
+                    self.reader_tables,
+                );
                 if !presentation
                     && ((structural_table && complex_table)
                         || (!structural_table
@@ -623,7 +638,8 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                                 depth,
                                 self.options.max_depth,
                             ))
-                        || (structural_table
+                        || (!self.reader_tables
+                            && structural_table
                             && self.anchor_targets.has_header_ids()
                             && crate::anchors::contains_header_id(
                                 self.dom,
@@ -725,6 +741,9 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
     }
 
     fn emit_own_targets(&mut self, node: D::NodeId) {
+        if self.reader_tables && !self.tables.is_empty() {
+            return;
+        }
         for id in self.anchor_targets.targets(self.dom, node) {
             if self.emitted_anchors.insert(id.to_owned()) {
                 self.writer().anchor(id);
@@ -824,7 +843,8 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
             self.children(cell.node, cell.depth + 1);
         } else {
             let table = self.tables.pop().expect("table conversion is active");
-            self.writer().append_table(table);
+            let reader_tables = self.reader_tables;
+            self.writer().append_table(table, reader_tables);
             for node in targets {
                 self.emit_own_targets(node);
             }

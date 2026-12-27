@@ -19,7 +19,21 @@ impl Converter {
 
     /// Convert a subtree, borrowing the DOM for this call only.
     pub fn convert<D: Dom + ?Sized>(&self, dom: &D, root: D::NodeId) -> String {
-        let mut markdown = machine::convert(dom, root, &self.options);
+        self.convert_with_mode(dom, root, false)
+    }
+
+    /// Convert a subtree in main-content reader mode (clean semantic tables).
+    pub(crate) fn convert_reader<D: Dom + ?Sized>(&self, dom: &D, root: D::NodeId) -> String {
+        self.convert_with_mode(dom, root, true)
+    }
+
+    fn convert_with_mode<D: Dom + ?Sized>(
+        &self,
+        dom: &D,
+        root: D::NodeId,
+        reader_tables: bool,
+    ) -> String {
+        let mut markdown = machine::convert_with_mode(dom, root, &self.options, reader_tables);
         if self.options.hoist_fences {
             markdown = crate::fences::hoist(&markdown);
         }

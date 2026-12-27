@@ -21,12 +21,15 @@ use crate::cookies::{CookieJar, SendContext};
 
 /// Short-circuit response when `block_trackers` is enabled and `url`'s host is
 /// on the tracker blocklist (either neutered stub or empty status-0 drop).
+/// Top-level document navigations (`ResourceType::Document`) are never
+/// silently neutered so explicit navigation to a domain that happens to appear
+/// on a third-party tracker list still loads the user-requested page.
 pub(crate) fn maybe_block_tracker(
     block_trackers: bool,
     url: &Url,
     resource_type: ResourceType,
 ) -> Option<Response> {
-    if !block_trackers {
+    if !block_trackers || matches!(resource_type, ResourceType::Document) {
         return None;
     }
     let host = url.host_str()?;

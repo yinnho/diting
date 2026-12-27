@@ -26,6 +26,7 @@ const MAIN_MIN_CHARS: usize = 80;
 pub(crate) struct Stats {
     pub(crate) text: usize,
     pub(crate) link: usize,
+    pub(crate) cjk_free: usize,
     pub(crate) prose: usize,
     pub(crate) punct: usize,
     pub(crate) p_blocks: usize,
@@ -52,6 +53,15 @@ impl Stats {
         self.text.saturating_sub(self.link)
     }
 
+    /// Semantic non-link text length giving CJK/Hangul/Kana ideographs 2.5×
+    /// weight for dominant-container selection and short-article retention
+    /// (while keeping `prune_dense_boilerplate` thresholds calibrated on raw
+    /// character counts).
+    pub(crate) fn weighted_free(self) -> usize {
+        self.free()
+            .saturating_add(self.cjk_free.saturating_mul(3) / 2)
+    }
+
     /// Link weight including image-only links (`<a><img></a>`) and icon-only
     /// links (`<a><svg/></a>`) which carry zero text chars yet form thumbnail
     /// grids, carousels, and share toolbars.
@@ -69,9 +79,10 @@ impl Stats {
     /// Composite prose/content mass used to distinguish real document content
     /// from navigation, sidebars, widgets, and chrome.
     pub(crate) fn content_mass(self) -> usize {
-        let free = self.free();
+        let free = self.weighted_free();
         let math_bonus = if self.math { 200 } else { 0 };
         self.prose
+            .saturating_add(self.cjk_free.saturating_mul(3) / 2)
             .saturating_add(self.punct.saturating_mul(12))
             .saturating_add(self.code_chars)
             .saturating_add(self.data_table_free)
@@ -82,6 +93,7 @@ impl Stats {
     fn merge(&mut self, child: Self) {
         self.text = self.text.saturating_add(child.text);
         self.link = self.link.saturating_add(child.link);
+        self.cjk_free = self.cjk_free.saturating_add(child.cjk_free);
         self.prose = self.prose.saturating_add(child.prose);
         self.punct = self.punct.saturating_add(child.punct);
         self.p_blocks = self.p_blocks.saturating_add(child.p_blocks);
@@ -114,12 +126,46 @@ struct Frame<N> {
     stats: Stats,
 }
 
-fn count_punct_and_nonws(text: &str) -> (usize, usize) {
+pub(crate) fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3040}'..='\u{30FF}'
+            | '\u{3400}'..='\u{4DBF}'
+            | '\u{4E00}'..='\u{9FFF}'
+            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{F900}'..='\u{FAFF}'
+            | '\u{20000}'..='\u{2FA1F}'
+    )
+}
+
+/// Semantic character length with 2.5× weight for CJK/Hangul/Kana ideographs
+/// (each ideograph carries roughly 2.5× the information density of a Latin
+/// character, preventing short CJK articles from triggering full-body fallback).
+pub(crate) fn weighted_char_len(text: &str) -> usize {
+    let mut total = 0usize;
+    let mut cjk = 0usize;
+    for ch in text.chars() {
+        total += 1;
+        if is_cjk_char(ch) {
+            cjk += 1;
+        }
+    }
+    total
+        .saturating_mul(2)
+        .saturating_add(cjk.saturating_mul(3))
+        / 2
+}
+
+fn count_punct_and_nonws(text: &str) -> (usize, usize, usize) {
     let mut nonws = 0usize;
+    let mut cjk = 0usize;
     let mut punct = 0usize;
     for ch in text.chars() {
         if !ch.is_whitespace() {
             nonws += 1;
+            if is_cjk_char(ch) {
+                cjk += 1;
+            }
             if matches!(
                 ch,
                 '.' | ',' | ';' | '?' | '!' | '。' | '，' | '、' | '！' | '？' | '；'
@@ -128,7 +174,7 @@ fn count_punct_and_nonws(text: &str) -> (usize, usize) {
             }
         }
     }
-    (nonws, punct)
+    (nonws, cjk, punct)
 }
 
 fn contains_tex_math(text: &str) -> bool {
@@ -208,20 +254,38 @@ pub(crate) struct PruneSummary {
     pub(crate) retained_free: usize,
     pub(crate) retained_mass: usize,
     pub(crate) post_chrome_mass: usize,
+    pub(crate) dropped_text: usize,
+    pub(crate) dropped_link: usize,
+    pub(crate) dropped_legal_footer: bool,
+    pub(crate) retained_has_h1: bool,
     pub(crate) retained_has_signal: bool,
 }
 
 impl PruneSummary {
-    pub(crate) fn has_substantive_retention(self, pruned_len: usize) -> bool {
-        if pruned_len < 100 || self.retained_free < 60 || !self.retained_has_signal {
+    pub(crate) fn has_substantive_retention(self, pruned_weighted_len: usize) -> bool {
+        if !self.retained_has_signal {
             return false;
         }
-        // Keep pruned output when it retains a meaningful share of the
-        // non-chrome prose mass (so short articles on mega-menu sites never
-        // fall back to 30 KB of menus, while broken over-pruning still falls back).
-        self.post_chrome_mass == 0
-            || self.retained_mass * 4 >= self.post_chrome_mass
-            || self.retained_free >= 450
+        if pruned_weighted_len >= 100 && self.retained_free >= 60 {
+            // Keep pruned output when it retains a meaningful share of the
+            // non-chrome prose mass (so short articles on mega-menu sites never
+            // fall back to 30 KB of menus, while broken over-pruning still falls back).
+            return self.post_chrome_mass == 0
+                || self.retained_mass * 4 >= self.post_chrome_mass
+                || self.retained_free >= 450;
+        }
+        // Short articles / CJK captions surrounded by heavy link-chrome menus
+        // or legal footers: keep when the pruned output carries clear heading
+        // or paragraph signal and discarded mass was chrome/links/footer.
+        let discarded_is_chrome = (self.dropped_text >= 250
+            && self.dropped_link * 100 >= self.dropped_text * 40)
+            || (self.dropped_legal_footer && self.retained_has_h1);
+        pruned_weighted_len >= 40
+            && self.retained_free >= 20
+            && discarded_is_chrome
+            && (self.post_chrome_mass == 0
+                || self.retained_mass * 4 >= self.post_chrome_mass
+                || self.retained_free >= 120)
     }
 }
 
@@ -274,9 +338,11 @@ where
 
     // Pass 1: prune link-dense menus/lists/carousels, link-directory tables,
     // card feeds, and control-heavy forms inside `scope`.
-    if scope_stats.text >= MAIN_MIN_CHARS {
-        prune_dense_boilerplate(dom, scope, &stats, &mut pruned);
-    }
+    let dropped_legal_footer = if scope_stats.text >= MAIN_MIN_CHARS {
+        prune_dense_boilerplate(dom, scope, &stats, &mut pruned)
+    } else {
+        false
+    };
 
     // Pass 2: recompute post-prune stats inside `scope`.
     let mut rem_stats: HashMap<D::NodeId, Stats> = HashMap::new();
@@ -300,7 +366,7 @@ where
     // low-density/chrome siblings remain AND without ever discarding low-link
     // prose, code, math, or data-table siblings.
     let mut final_root = scope;
-    if rem_scope.free() >= 180
+    if rem_scope.weighted_free() >= 180
         && let Some(dense_root) =
             find_dominant_content_root(dom, scope, landmark_root.is_some(), &rem_stats, &pruned)
         && dense_root != scope
@@ -318,9 +384,13 @@ where
 
     let final_s = rem_stats.get(&final_root).copied().unwrap_or(rem_scope);
     let summary = PruneSummary {
-        retained_free: final_s.free(),
+        retained_free: final_s.weighted_free(),
         retained_mass: final_s.content_mass(),
         post_chrome_mass: rem_scope.content_mass(),
+        dropped_text: scope_stats.text.saturating_sub(final_s.text),
+        dropped_link: scope_stats.link.saturating_sub(final_s.link),
+        dropped_legal_footer,
+        retained_has_h1: final_s.has_h1,
         retained_has_signal: final_s.p_blocks > 0
             || final_s.has_heading
             || final_s.code
@@ -377,11 +447,12 @@ fn collect_stats<D: Dom + ?Sized>(
         let in_code = frame.in_code;
         match dom.node_kind(child) {
             NodeKind::Text(text) => {
-                let (n, p) = count_punct_and_nonws(text);
+                let (n, cjk, p) = count_punct_and_nonws(text);
                 frame.stats.text = frame.stats.text.saturating_add(n);
                 if in_link {
                     frame.stats.link = frame.stats.link.saturating_add(n);
                 } else {
+                    frame.stats.cjk_free = frame.stats.cjk_free.saturating_add(cjk);
                     frame.stats.punct = frame.stats.punct.saturating_add(p);
                 }
                 if in_code {
@@ -666,9 +737,17 @@ fn hide_ancestor_siblings<D: Dom + ?Sized>(
         if kept_h1_sib.is_some() {
             keep_title_used = true;
         }
-        for sib in sibs {
+        for (sib_idx, sib) in sibs.iter().copied().enumerate() {
+            let is_adjacent_data_table = cur_idx.is_some_and(|ci| sib_idx.abs_diff(ci) == 1)
+                && stats.get(&sib).is_some_and(|s| {
+                    s.data_table
+                        && s.data_table_free >= 40
+                        && s.text > 0
+                        && s.link * 100 < s.text * 65
+                });
             if sib != cur
                 && Some(sib) != kept_h1_sib
+                && !is_adjacent_data_table
                 && !matches!(dom.node_kind(sib), NodeKind::Other | NodeKind::Document)
             {
                 pruned.insert(sib);
@@ -716,9 +795,17 @@ fn hide_ancestor_siblings_in_scope<D: Dom + ?Sized>(
         if kept_h1_sib.is_some() {
             keep_title_used = true;
         }
-        for sib in sibs {
+        for (sib_idx, sib) in sibs.iter().copied().enumerate() {
+            let is_adjacent_data_table = cur_idx.is_some_and(|ci| sib_idx.abs_diff(ci) == 1)
+                && stats.get(&sib).is_some_and(|s| {
+                    s.data_table
+                        && s.data_table_free >= 40
+                        && s.text > 0
+                        && s.link * 100 < s.text * 65
+                });
             if sib != cur
                 && Some(sib) != kept_h1_sib
+                && !is_adjacent_data_table
                 && !matches!(dom.node_kind(sib), NodeKind::Other | NodeKind::Document)
             {
                 pruned.insert(sib);
@@ -811,17 +898,19 @@ where
             && outside_link * 100 < outside_text * 25;
 
         // Hard safety walls: NEVER descend past code, math, semantic data tables,
-        // or a substantive low-link `<article>` sibling.
+        // a vastly larger directory/index sibling, or a substantive low-link
+        // `<article>` sibling.
         if outside_code > 0
             || drops_math
             || drops_table
             || drops_prose_article
             || outside_table >= 20
+            || (outside_text >= 20_000 && top_s.text.saturating_mul(20) < outside_text)
         {
             break;
         }
         // Must retain a commanding share of overall scope prose mass.
-        if top_mass * 100 < total_mass * 65 || top_s.free() < 140 {
+        if top_mass * 100 < total_mass * 65 || top_s.weighted_free() < 140 {
             break;
         }
         // Check whether the combined dropped siblings look like real low-link
@@ -843,7 +932,12 @@ where
             let outside_is_chrome = (outside_text >= 200
                 && outside_link * 100 >= outside_text * 35)
                 || dropped_links >= 12
-                || dropped_controls >= 5;
+                || dropped_controls >= 5
+                || (outside_p_blocks == 0
+                    && outside_prose.saturating_mul(4) < top_s.prose
+                    && outside_text > 0
+                    && outside_link * 100 >= outside_text * 25
+                    && (dropped_links >= 6 || dropped_images >= 4));
             if !outside_is_chrome {
                 break;
             }
@@ -1055,5 +1149,99 @@ mod tests {
             md.contains("$\\ne\\ {}$") && md.contains("$\\therefore\\ {}$"),
             "TeX control-space before closing $ must stay math: {md}"
         );
+    }
+
+    #[test]
+    fn reader_tables_strip_cell_noise_preserve_direct_prose_and_promote_headerless_rows() {
+        let prose =
+            "Detailed analytical overview of the quarterly benchmarks and methodology. ".repeat(6);
+        let html = format!(
+            "<!doctype html><html><body><article>\
+             <h1>Benchmark Report</h1>\
+             <p>{prose}</p>\
+             <table><tbody>\
+               <tr><td><ul><li>depends</li></ul></td><td><ul><li>recommends</li></ul></td><td><ul><li>suggests</li></ul></td><td><ul><li>enhances</li></ul></td></tr>\
+             </tbody></table>\
+             <table><tbody>\
+               <tr><td><a href='/a'>Alpha</a></td><td>100 units measured</td></tr>\
+               <tr><td><a href='/b'>Beta</a></td><td>200 units measured</td></tr>\
+             </tbody></table>\
+             <table><tbody>\
+               <tr><td rowspan='2'><img src='/logo.gif' alt='Logo'></td><td colspan='2'><img src='/spacer.gif' alt='Spacer'></td></tr>\
+               <tr><td colspan='2'>\
+                 <p>First paragraph of the transcript.</p>\
+                 <p>Second paragraph of the transcript.</p>\
+                 <p>Third paragraph of the transcript.</p>\
+               </td></tr>\
+               <tr><td colspan='2'></td></tr>\
+               <tr><td></td><td><div><p>Wrapped cell <b>label</b> <a href='/x'>link</a><img src='/dot.gif' alt='phantom'> H<sub>2</sub>O</p></div></td></tr>\
+             </tbody></table>\
+             </article></body></html>"
+        );
+        let md = main_md(&html);
+        // 1-row compact headerless legend strip flattens instead of producing a header-only pipe table.
+        assert!(!md.contains("| - depends |"), "{md}");
+        assert!(md.contains("depends") && md.contains("enhances"), "{md}");
+        // Multi-row headerless pipe table promotes row 0 and unwraps links (no synthetic empty header).
+        assert!(!md.contains("|  |  |"), "{md}");
+        assert!(
+            md.contains(
+                "| Alpha | 100 units measured |\n| --- | --- |\n| Beta | 200 units measured |"
+            ),
+            "{md}"
+        );
+        // HTML fallback table drops all-empty rowspan header row, preserves colspan divider row,
+        // keeps direct multi-<p> prose cells, strips <div>/<p>/<a>/<b>/<img>+alt in wrapped cells,
+        // and keeps <sub>.
+        assert!(!md.contains("rowspan=\"2\""), "{md}");
+        assert!(
+            md.contains("<p>First paragraph of the transcript.</p>"),
+            "{md}"
+        );
+        assert!(md.contains("<tr><td colspan=\"2\"></td></tr>"), "{md}");
+        assert!(
+            md.contains("Wrapped cell label link H<sub>2</sub>O"),
+            "{md}"
+        );
+        assert!(!md.contains("phantom") && !md.contains("<b>"), "{md}");
+    }
+
+    #[test]
+    fn prunes_legal_footer_and_repetitive_matrix_while_keeping_cjk_short_article_and_kv_table() {
+        let repeated: String = (0..24)
+            .map(|i| {
+                let label = if i % 2 == 0 {
+                    "Feature tick active"
+                } else {
+                    "Image object recognition"
+                };
+                format!("<div>{label}</div>")
+            })
+            .collect();
+        let html = format!(
+            "<!doctype html><html><body>\
+             <nav>{}</nav>\
+             <div class='body'>\
+               <h1>简短中文科技新闻标题</h1>\
+               <p>科研团队今日发布新一代光学传感器原型，实测功耗降低三成，适用于边缘计算设备。</p>\
+               <table><tbody>\
+                 <tr><td>Title:</td><td><a href='/doc'>Optical Sensor Spec</a></td></tr>\
+                 <tr><td>Author:</td><td><a href='/author'>Research Lab</a></td></tr>\
+                 <tr><td>Date:</td><td>2026-05-01</td></tr>\
+               </tbody></table>\
+               <div>{repeated}</div>\
+             </div>\
+             <div>Copyright © 2026 Example Corp. All Rights Reserved. 京ICP备12345678号</div>\
+             </body></html>",
+            (1..=12)
+                .map(|i| format!("<a href='/nav/{i}'>导航菜单栏目{i}</a> "))
+                .collect::<String>()
+        );
+        let md = main_md(&html);
+        assert!(md.contains("简短中文科技新闻标题"), "{md}");
+        assert!(md.contains("新一代光学传感器原型"), "{md}");
+        assert!(md.contains("Optical Sensor Spec"), "{md}");
+        assert!(!md.contains("Image object recognition"), "{md}");
+        assert!(!md.contains("京ICP备12345678号"), "{md}");
     }
 }

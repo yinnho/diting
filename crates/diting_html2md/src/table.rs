@@ -351,6 +351,7 @@ impl<Id: Copy> Table<Id> {
         self,
         pending: &mut Option<PendingTableHeader>,
         allow_defer: bool,
+        reader_tables: bool,
     ) -> (Option<Output>, Option<Output>) {
         if self.content.iter().all(Output::is_empty) {
             return (None, None);
@@ -438,7 +439,15 @@ impl<Id: Copy> Table<Id> {
             return (None, Some(output.into()));
         }
         let flushed_prev = pending.take().map(PendingTableHeader::into_output);
-        if !has_header && is_trivial_headless_layout_table(&visible_rows, separators.len()) {
+        if !has_header
+            && (is_trivial_headless_layout_table(&visible_rows, separators.len())
+                || (reader_tables
+                    && visible_rows.len() == 1
+                    && separators.len() <= 6
+                    && visible_rows[0]
+                        .iter()
+                        .all(|c| c.trim().chars().count() <= 40)))
+        {
             let mut flat = String::new();
             for row in visible_rows {
                 for cell in row {
@@ -456,8 +465,9 @@ impl<Id: Copy> Table<Id> {
             }
             return (flushed_prev, Some(flat.into()));
         }
+        let promote_first_row = reader_tables && !has_header;
         let mut output = String::new();
-        if !has_header {
+        if !has_header && !promote_first_row {
             output.push('|');
             for _ in &separators {
                 output.push_str("  |");
@@ -469,7 +479,7 @@ impl<Id: Copy> Table<Id> {
                 output.push('\n');
             }
             write_row_cells(&mut output, row_cells);
-            if idx == 0 && has_header {
+            if idx == 0 && (has_header || promote_first_row) {
                 separator_row(&mut output, &separators);
             }
         }

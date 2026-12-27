@@ -235,6 +235,19 @@ fn stealth_client_block_trackers_defaults_on_env_releases() {
     assert!(!client.block_trackers, "env=0 unwelds tracker blocking");
 }
 
+#[test]
+fn maybe_block_tracker_never_neuters_top_level_document() {
+    let url = Url::parse("https://world.optimizely.com/articles/test").unwrap();
+    assert!(
+        crate::pipeline::maybe_block_tracker(true, &url, crate::ResourceType::Document).is_none(),
+        "explicit top-level navigation to a tracker-listed domain must not return an empty stub"
+    );
+    assert!(
+        crate::pipeline::maybe_block_tracker(true, &url, crate::ResourceType::Script).is_some(),
+        "third-party script subresource to a tracker-listed domain stays neutered"
+    );
+}
+
 // Live probe for the obscura#995 gate: with the default field on, a PGL
 // host never leaves the process (synthesized neutered response, no
 // request — 200-empty since the 2026-11-28 neuter; the retry-storm shape
@@ -252,7 +265,7 @@ async fn probe_blocklist_gate_live() {
     let url = Url::parse("https://www.googletagmanager.com/gtm.js").unwrap();
 
     let blocked = StealthHttpClient::new(Arc::new(CookieJar::new()))
-        .fetch(&url)
+        .fetch_subresource(&url, None)
         .await
         .expect("a blocked tracker returns a synthesized response, not an error");
     assert_eq!(
@@ -268,7 +281,7 @@ async fn probe_blocklist_gate_live() {
     // SAFETY: serialized test-only process env mutation.
     unsafe { std::env::set_var("DITING_BLOCK_TRACKERS", "0") };
     let released = StealthHttpClient::new(Arc::new(CookieJar::new()))
-        .fetch(&url)
+        .fetch_subresource(&url, None)
         .await
         .expect("released gate should reach the origin");
     // SAFETY: serialized test-only process env mutation.
