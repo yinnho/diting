@@ -11,6 +11,8 @@ mod fences;
 mod form;
 mod html_fallback;
 mod machine;
+mod main_content;
+mod main_content_prune;
 mod math;
 mod mathml;
 mod media;

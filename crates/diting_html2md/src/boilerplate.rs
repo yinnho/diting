@@ -6,60 +6,11 @@
 //! almost entirely anchor text. It never edits the DOM: [`Pruned`] is a view
 //! that hides the selected nodes.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::hash::Hash;
 
+use crate::main_content::{MAX_BOILERPLATE_DEPTH, MAX_BOILERPLATE_NODES};
 use crate::{Dom, NodeKind};
-
-/// A container is link-dense when at least this share of its visible text is
-/// anchor text and it carries little prose.
-const LINK_DENSE_PERCENT: usize = 40;
-const LINK_DENSE_MAX_FREE_CHARS: usize = 600;
-const MAIN_MIN_CHARS: usize = 200;
-const MAX_BOILERPLATE_DEPTH: usize = 1024;
-const MAX_BOILERPLATE_NODES: usize = 250_000;
-
-#[derive(Clone, Copy, Default)]
-struct Stats {
-    text: usize,
-    link: usize,
-    code: bool,
-    math: bool,
-}
-
-struct Frame<N> {
-    node: N,
-    in_link: bool,
-    in_article: bool,
-    kids: std::vec::IntoIter<N>,
-    stats: Stats,
-}
-
-fn is_chrome_landmark<D: Dom + ?Sized>(
-    dom: &D,
-    node: D::NodeId,
-    tag: &str,
-    in_article: bool,
-) -> bool {
-    if matches!(tag, "nav" | "footer" | "aside") {
-        return true;
-    }
-    if tag == "header" && !in_article {
-        return true;
-    }
-    dom.attribute(node, "role").is_some_and(|role| {
-        let role = role.trim();
-        [
-            "navigation",
-            "banner",
-            "contentinfo",
-            "complementary",
-            "search",
-        ]
-        .iter()
-        .any(|r| role.eq_ignore_ascii_case(r))
-    })
-}
 
 /// Select nodes to hide. `strip_chrome` additionally hides landmark chrome.
 pub fn prune_boilerplate<D: Dom + ?Sized>(
@@ -70,161 +21,7 @@ pub fn prune_boilerplate<D: Dom + ?Sized>(
 where
     D::NodeId: Hash + Eq,
 {
-    let mut pruned: HashSet<D::NodeId> = HashSet::new();
-    let mut stats: HashMap<D::NodeId, Stats> = HashMap::new();
-    let mut parent: HashMap<D::NodeId, D::NodeId> = HashMap::new();
-    let mut mains: Vec<D::NodeId> = Vec::new();
-    let mut articles: Vec<D::NodeId> = Vec::new();
-    let mut stack: Vec<Frame<D::NodeId>> = vec![Frame {
-        node: root,
-        in_link: false,
-        in_article: false,
-        kids: dom.children(root).collect::<Vec<_>>().into_iter(),
-        stats: Stats::default(),
-    }];
-    let mut visited = 0usize;
-    while let Some(frame) = stack.last_mut() {
-        let Some(child) = frame.kids.next() else {
-            let done = stack.pop().expect("frame");
-            stats.insert(done.node, done.stats);
-            if let Some(up) = stack.last_mut() {
-                up.stats.text += done.stats.text;
-                up.stats.link += done.stats.link;
-                up.stats.code |= done.stats.code;
-                up.stats.math |= done.stats.math;
-            }
-            continue;
-        };
-        visited += 1;
-        if visited > MAX_BOILERPLATE_NODES {
-            continue;
-        }
-        let in_link = frame.in_link;
-        let in_article = frame.in_article;
-        match dom.node_kind(child) {
-            NodeKind::Text(text) => {
-                let n = text.chars().filter(|c| !c.is_whitespace()).count();
-                frame.stats.text += n;
-                if in_link {
-                    frame.stats.link += n;
-                }
-            }
-            NodeKind::Element(tag) => {
-                if crate::visibility::is_hidden_aria_dialog(dom, child) {
-                    pruned.insert(child);
-                    continue;
-                }
-                if strip_chrome && is_chrome_landmark(dom, child, tag, in_article) {
-                    pruned.insert(child);
-                    continue;
-                }
-                if tag == "main"
-                    || dom
-                        .attribute(child, "role")
-                        .is_some_and(|r| r.trim().eq_ignore_ascii_case("main"))
-                {
-                    mains.push(child);
-                } else if tag == "article" {
-                    articles.push(child);
-                }
-                parent.insert(child, stack.last().expect("frame").node);
-                if stack.len() >= MAX_BOILERPLATE_DEPTH {
-                    continue;
-                }
-                let stats = Stats {
-                    code: matches!(tag, "pre" | "code"),
-                    math: crate::mathml::is_math_element(tag),
-                    ..Stats::default()
-                };
-                stack.push(Frame {
-                    node: child,
-                    in_link: in_link || tag == "a",
-                    in_article: in_article || matches!(tag, "article" | "main"),
-                    kids: dom.children(child).collect::<Vec<_>>().into_iter(),
-                    stats,
-                });
-            }
-            NodeKind::Document | NodeKind::Other => {}
-        }
-    }
-    let root_text = stats.get(&root).map_or(0, |s| s.text);
-    let candidate = if mains.len() == 1 {
-        mains.first().copied()
-    } else if mains.is_empty() && articles.len() == 1 {
-        articles.first().copied()
-    } else {
-        None
-    };
-    let main_root = candidate.filter(|id| {
-        let s = stats.get(id).copied().unwrap_or_default();
-        s.text >= MAIN_MIN_CHARS && s.text * 10 >= root_text
-    });
-    if let Some(main_id) = main_root {
-        // Hide every sibling along the ancestor chain of the main root.
-        let mut cur = main_id;
-        while let Some(&up) = parent.get(&cur) {
-            for sib in dom.children(up) {
-                if sib != cur && !matches!(dom.node_kind(sib), NodeKind::Other | NodeKind::Document)
-                {
-                    pruned.insert(sib);
-                }
-            }
-            cur = up;
-        }
-    }
-    if root_text >= MAIN_MIN_CHARS {
-        let mut work = vec![(main_root.unwrap_or(root), 0usize)];
-        let mut work_steps = 0usize;
-        while let Some((id, depth)) = work.pop() {
-            if depth >= MAX_BOILERPLATE_DEPTH {
-                continue;
-            }
-            for child in dom.children(id) {
-                work_steps += 1;
-                if work_steps > MAX_BOILERPLATE_NODES {
-                    break;
-                }
-                let NodeKind::Element(tag) = dom.node_kind(child) else {
-                    continue;
-                };
-                if pruned.contains(&child) || tag == "a" {
-                    continue;
-                }
-                let s = stats.get(&child).copied().unwrap_or_default();
-                let candidate = matches!(
-                    tag,
-                    "div"
-                        | "ul"
-                        | "ol"
-                        | "section"
-                        | "dl"
-                        | "p"
-                        | "span"
-                        | "table"
-                        | "center"
-                        | "form"
-                        | "li"
-                );
-                if candidate && s.text > 0 && !s.code && !s.math {
-                    let free = s.text - s.link;
-                    let dense = s.link * 100 >= s.text * LINK_DENSE_PERCENT;
-                    let list_like = matches!(tag, "ul" | "ol") && dense && s.text >= 20;
-                    // Large link-directory / navbox tables (>= 60% anchor text) are
-                    // navigation indexes rather than prose data tables.
-                    let link_table = tag == "table" && s.link * 100 >= s.text * 60 && s.text >= 100;
-                    if (dense && free < LINK_DENSE_MAX_FREE_CHARS && s.text >= 12)
-                        || list_like
-                        || link_table
-                    {
-                        pruned.insert(child);
-                        continue;
-                    }
-                }
-                work.push((child, depth + 1));
-            }
-        }
-    }
-    pruned
+    crate::main_content::prune_structural(dom, root, strip_chrome)
 }
 
 /// A [`Dom`] view that hides a precomputed set of nodes.
@@ -389,9 +186,11 @@ pub fn should_keep_pruned(pruned_len: usize, full_len: usize, has_landmark: bool
         return true;
     }
     if has_landmark {
-        return pruned_len >= 40 && (pruned_len * 10 >= full_len || full_len <= 1000);
+        return pruned_len >= 40
+            && (pruned_len >= 400 || pruned_len * 10 >= full_len || full_len <= 1000);
     }
-    (pruned_len >= 200 && pruned_len * 5 >= full_len)
+    pruned_len >= 600
+        || (pruned_len >= 200 && pruned_len * 5 >= full_len)
         || (pruned_len >= 40 && pruned_len * 2 >= full_len)
 }
 
@@ -415,7 +214,10 @@ pub fn full_markdown_len_upper_bound<D: Dom + ?Sized>(dom: &D, root: D::NodeId) 
                 upper = upper.saturating_add(text.chars().count().saturating_mul(2));
             }
             NodeKind::Element(tag) => {
-                if matches!(tag, "script" | "style" | "noscript" | "template" | "head") {
+                if matches!(
+                    tag,
+                    "script" | "style" | "noscript" | "noframes" | "template" | "head"
+                ) {
                     continue;
                 }
                 // Generous syntax overhead per element (brackets, pipes, headings,
@@ -490,7 +292,7 @@ pub fn convert_main_content<D: Dom + ?Sized>(
 where
     D::NodeId: Hash + Eq,
 {
-    let hidden = prune_boilerplate(dom, root, true);
+    let (hidden, summary) = crate::main_content::prune_structural_with_summary(dom, root, true);
     if hidden.is_empty() {
         return converter.convert(dom, root);
     }
@@ -499,6 +301,9 @@ where
     let pruned_len = pruned.trim().chars().count();
     if pruned_len == 0 {
         return converter.convert(dom, root);
+    }
+    if summary.has_substantive_retention(pruned_len) {
+        return pruned;
     }
     let has_landmark = has_main_landmark(&pruned_dom, root);
     let full_upper = full_markdown_len_upper_bound(dom, root);

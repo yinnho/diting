@@ -325,18 +325,13 @@ fn accept_candidate(
 ) -> bool {
     let content_start = start + delimiter;
     let content_end = end - delimiter;
+    let content = &text[content_start..content_end];
     let followed_by_digit = text.as_bytes().get(end).is_some_and(u8::is_ascii_digit);
     if content_start == content_end
-        || single_dollar
-            && (text[..content_end]
-                .chars()
-                .next_back()
-                .is_some_and(char::is_whitespace)
-                || followed_by_digit)
+        || single_dollar && (ends_with_unescaped_whitespace(content) || followed_by_digit)
     {
         return false;
     }
-    let content = &text[content_start..content_end];
     let span = &text[start..end];
     let has_resource = contains_markdown_resource(content);
     if has_resource && !span.starts_with('\\') {
@@ -349,6 +344,20 @@ fn accept_candidate(
     };
     candidates.push((start, end, normalized));
     true
+}
+
+fn ends_with_unescaped_whitespace(content: &str) -> bool {
+    let Some(last) = content.chars().next_back() else {
+        return false;
+    };
+    if !last.is_whitespace() {
+        return false;
+    }
+    // A TeX explicit control-space (`\ `) before the closing `$` is a valid
+    // math command, not stray trailing whitespace.
+    let before = &content[..content.len() - last.len_utf8()];
+    let trailing_backslashes = before.bytes().rev().take_while(|&b| b == b'\\').count();
+    trailing_backslashes % 2 == 0
 }
 
 fn contains_markdown_resource(text: &str) -> bool {

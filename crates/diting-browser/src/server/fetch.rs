@@ -664,13 +664,25 @@ async fn do_fetch_with_prefetch_inner(
                     .await
             };
             if md.trim().is_empty() {
-                tracing::warn!(
-                    url = %req.url,
-                    html_bytes = page.content().len(),
-                    "browser tier: page still has no markdown after grace"
-                );
+                if let Some(rescued) = rescue_empty_from_pre_js_document(&mut page, &req) {
+                    tracing::info!(
+                        url = %req.url,
+                        live_html_bytes = page.content().len(),
+                        rescued_chars = rescued.len(),
+                        "browser tier: live DOM empty after JS; rescued from pre-JS Document HTML"
+                    );
+                    rescued
+                } else {
+                    tracing::warn!(
+                        url = %req.url,
+                        html_bytes = page.content().len(),
+                        "browser tier: page still has no markdown after grace"
+                    );
+                    md
+                }
+            } else {
+                md
             }
-            md
         }
         OutputFormat::Text => {
             let text = if explicit_stage_settled {
@@ -680,13 +692,25 @@ async fn do_fetch_with_prefetch_inner(
                     .await
             };
             if text.trim().is_empty() {
-                tracing::warn!(
-                    url = %req.url,
-                    html_bytes = page.content().len(),
-                    "browser tier: page still has no text after grace"
-                );
+                if let Some(rescued) = rescue_empty_from_pre_js_document(&mut page, &req) {
+                    tracing::info!(
+                        url = %req.url,
+                        live_html_bytes = page.content().len(),
+                        rescued_chars = rescued.len(),
+                        "browser tier: live DOM empty after JS; rescued text from pre-JS Document HTML"
+                    );
+                    rescued
+                } else {
+                    tracing::warn!(
+                        url = %req.url,
+                        html_bytes = page.content().len(),
+                        "browser tier: page still has no text after grace"
+                    );
+                    text
+                }
+            } else {
+                text
             }
-            text
         }
     };
     // Export rendered HTML AFTER the SPA settle/wait above so `tables: true`
@@ -948,6 +972,60 @@ async fn do_fetch_with_prefetch_inner(
     })
 }
 
+/// When inline scripts empty the live DOM (`document.write` overwrite, client
+/// redirect error, or broken hydration), recover readable content from the
+/// retained pre-JS `Document` HTTP response body. Never runs when the caller
+/// requested an explicit CSS `selector` (a non-matching selector must stay
+/// empty).
+fn rescue_empty_from_pre_js_document(page: &mut Page, req: &FetchRequest) -> Option<String> {
+    if req
+        .selector
+        .as_deref()
+        .is_some_and(|sel| !sel.trim().is_empty())
+    {
+        return None;
+    }
+    let nav_record = page.inner.navigation_record();
+    let doc_event = nav_record
+        .events
+        .iter()
+        .rev()
+        .find(|ev| ev.resource_type == "Document")?;
+    let stored = page.inner.get_response_body(&doc_event.request_id)?;
+    if stored.base64_encoded || stored.body.trim().is_empty() {
+        return None;
+    }
+    let base = url::Url::parse(&page.url()).ok();
+    extract_pre_js_document_content(
+        &stored.body,
+        base.as_ref(),
+        &req.format,
+        req.full_document,
+        &req.exclude_selectors,
+    )
+}
+
+fn extract_pre_js_document_content(
+    raw_html: &str,
+    base: Option<&url::Url>,
+    format: &OutputFormat,
+    full_document: bool,
+    exclude_selectors: &[String],
+) -> Option<String> {
+    let out = match format {
+        OutputFormat::Markdown | OutputFormat::Citations => {
+            if full_document {
+                crate::html_md::parse_html_filtered(raw_html, base, exclude_selectors, false)
+            } else {
+                crate::html_md::parse_main_html_filtered(raw_html, base, exclude_selectors, false)
+            }
+        }
+        OutputFormat::Text => crate::html_md::extract_plain_text(raw_html),
+        OutputFormat::Html => return None,
+    };
+    (!out.trim().is_empty()).then_some(out)
+}
+
 /// Click an element by CSS selector using JS `element.click()` (blocking test helper).
 #[cfg(test)]
 pub fn do_click(req: ClickRequest) -> Result<ClickResponse> {
@@ -1046,4 +1124,56 @@ async fn do_eval_inner(req: EvalRequest) -> Result<EvalResponse> {
         url: page.url(),
         result,
     })
+}
+
+#[cfg(test)]
+mod pre_js_fallback_tests {
+    use super::extract_pre_js_document_content;
+    use crate::OutputFormat;
+
+    #[test]
+    fn rescues_markdown_and_text_when_live_dom_was_emptied_by_scripts() {
+        let html = "<!doctype html><html><body>\
+            <nav><a href='/'>Home</a></nav>\
+            <article><h1>News Bulletin</h1>\
+            <p>Weekly announcements and service schedule for the community. \
+            Please check the updated times for all weekend events and gatherings.</p></article>\
+            <script>document.write('');</script>\
+            </body></html>";
+        let base = url::Url::parse("https://church.example/news").unwrap();
+
+        let md_main =
+            extract_pre_js_document_content(html, Some(&base), &OutputFormat::Markdown, false, &[])
+                .expect("should rescue main markdown");
+        assert!(md_main.contains("# News Bulletin"), "{md_main}");
+        assert!(md_main.contains("Weekly announcements"), "{md_main}");
+        assert!(!md_main.contains("[Home]("), "{md_main}");
+
+        let md_full =
+            extract_pre_js_document_content(html, Some(&base), &OutputFormat::Markdown, true, &[])
+                .expect("should rescue full markdown");
+        assert!(
+            md_full.contains("[Home](https://church.example/)"),
+            "{md_full}"
+        );
+
+        let txt =
+            extract_pre_js_document_content(html, Some(&base), &OutputFormat::Text, false, &[])
+                .expect("should rescue plain text");
+        assert!(
+            txt.contains("News Bulletin") && txt.contains("Weekly announcements"),
+            "{txt}"
+        );
+
+        assert!(
+            extract_pre_js_document_content(
+                "<html><body><script>1+1</script></body></html>",
+                Some(&base),
+                &OutputFormat::Markdown,
+                false,
+                &[]
+            )
+            .is_none()
+        );
+    }
 }

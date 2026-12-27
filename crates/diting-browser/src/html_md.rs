@@ -10,8 +10,8 @@ use crate::dom_query::{self, DomTree, NodeData, NodeId, attr, text_joined};
 use diting::diting_dom::DomReadView;
 use diting::diting_dom::tree::Node;
 use diting_html2md::{
-    Converter, Dom, NodeKind, Options, Pruned, full_markdown_len_upper_bound, has_main_landmark,
-    parse_srcset, prune_boilerplate, resource_url_attributes, should_keep_pruned,
+    Converter, Dom, NodeKind, Options, Pruned, convert_main_content, parse_srcset,
+    resource_url_attributes,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -147,64 +147,67 @@ pub fn parse_main_dom_filtered(
         reference_links,
         ..Options::default()
     });
-    let dom_pruned_cfg = StaticDom {
+    let dom = StaticDom {
         view: &view,
-        strip_chrome: true,
         resolved_urls,
     };
-    let mut hidden = prune_boilerplate(&dom_pruned_cfg, root, false);
-    hidden.extend(excluded.iter().copied());
-    let (pruned_raw, has_landmark) = if hidden.is_empty() {
-        (
-            converter.convert(&dom_pruned_cfg, root),
-            has_main_landmark(&dom_pruned_cfg, root),
-        )
+    let out = if excluded.is_empty() {
+        convert_main_content(&converter, &dom, root)
     } else {
-        let pruned_view = Pruned::new(&dom_pruned_cfg, hidden);
-        (
-            converter.convert(&pruned_view, root),
-            has_main_landmark(&pruned_view, root),
-        )
+        convert_main_content(&converter, &Pruned::new(&dom, excluded), root)
     };
-    let format_md = |out: String| {
-        if out.is_empty() {
-            String::new()
-        } else if out.ends_with('\n') {
-            out
-        } else {
-            out + "\n"
-        }
-    };
-    let pruned = format_md(pruned_raw);
-    let pruned_len = pruned.trim().chars().count();
+    format_trailing_newline(out)
+}
 
-    let dom_full_cfg = StaticDom {
+fn format_trailing_newline(out: String) -> String {
+    if out.is_empty() {
+        String::new()
+    } else if out.ends_with('\n') {
+        out
+    } else {
+        out + "\n"
+    }
+}
+
+/// Extract plain visible text from an HTML document, skipping HTML5
+/// non-rendered elements (`<head>`, `<script>`, `<style>`, `<noscript>`,
+/// `<noframes>`, `<template>`, `[hidden]`, closed `<dialog>`, `[popover]`,
+/// and inline `display: none` / `visibility: hidden`).
+pub fn extract_plain_text(html: &str) -> String {
+    let doc = dom_query::parse_html(html);
+    let view = doc.read_view();
+    let dom = StaticDom {
         view: &view,
-        strip_chrome: false,
-        resolved_urls: dom_pruned_cfg.resolved_urls,
+        resolved_urls: HashMap::new(),
     };
-    if pruned_len > 0 {
-        let full_upper = if excluded.is_empty() {
-            full_markdown_len_upper_bound(&dom_full_cfg, root)
-        } else {
-            full_markdown_len_upper_bound(&Pruned::new(&dom_full_cfg, excluded.clone()), root)
-        };
-        if should_keep_pruned(pruned_len, full_upper, has_landmark) {
-            return pruned;
+    let mut out = String::new();
+    let mut stack = vec![view.document()];
+    let mut visited = 0usize;
+    while let Some(id) = stack.pop() {
+        visited += 1;
+        if visited > 250_000 {
+            break;
+        }
+        match dom.node_kind(id) {
+            NodeKind::Text(t) => {
+                let collapsed = t.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !collapsed.is_empty() {
+                    if !out.is_empty() && !out.ends_with([' ', '\n']) {
+                        out.push(' ');
+                    }
+                    out.push_str(&collapsed);
+                }
+            }
+            NodeKind::Element(_) | NodeKind::Document => {
+                let children: Vec<NodeId> = dom.children(id).collect();
+                for child in children.into_iter().rev() {
+                    stack.push(child);
+                }
+            }
+            NodeKind::Other => {}
         }
     }
-    let full_raw = if excluded.is_empty() {
-        converter.convert(&dom_full_cfg, root)
-    } else {
-        converter.convert(&Pruned::new(&dom_full_cfg, excluded), root)
-    };
-    let full = format_md(full_raw);
-    let full_len = full.trim().chars().count();
-    if should_keep_pruned(pruned_len, full_len, has_landmark) {
-        pruned
-    } else {
-        full
-    }
+    out
 }
 
 /// Convert an HTML document (or fragment) to markdown with explicit options.
@@ -215,7 +218,7 @@ pub fn parse_html_filtered(
     reference_links: bool,
 ) -> String {
     let doc = dom_query::parse_html(html);
-    parse_dom_with_options(&doc, false, base_url, exclude_selectors, reference_links)
+    parse_dom_with_options(&doc, base_url, exclude_selectors, reference_links)
 }
 
 /// Convert a pre-parsed [`DomTree`] to full-document markdown.
@@ -225,19 +228,18 @@ pub fn parse_dom_filtered(
     exclude_selectors: &[String],
     reference_links: bool,
 ) -> String {
-    parse_dom_with_options(doc, false, base_url, exclude_selectors, reference_links)
+    parse_dom_with_options(doc, base_url, exclude_selectors, reference_links)
 }
 
 fn parse_dom_with_options(
     doc: &DomTree,
-    strip_chrome: bool,
     base_url: Option<&Url>,
     exclude_selectors: &[String],
     reference_links: bool,
 ) -> String {
     let eff_base = effective_document_base(doc, base_url);
     let resolved_urls = collect_resolved_urls(doc, eff_base.as_ref());
-    let mut excluded: Vec<NodeId> = Vec::new();
+    let mut excluded: HashSet<NodeId> = HashSet::new();
     for raw_sel in exclude_selectors {
         let trimmed = raw_sel.trim();
         if trimmed.is_empty() {
@@ -250,7 +252,6 @@ fn parse_dom_with_options(
     let view = doc.read_view();
     let dom = StaticDom {
         view: &view,
-        strip_chrome,
         resolved_urls,
     };
     let root = view.document();
@@ -259,24 +260,12 @@ fn parse_dom_with_options(
         reference_links,
         ..Options::default()
     });
-    let mut hidden: HashSet<NodeId> = if strip_chrome {
-        prune_boilerplate(&dom, root, false)
-    } else {
-        HashSet::new()
-    };
-    hidden.extend(excluded);
-    let out = if hidden.is_empty() {
+    let out = if excluded.is_empty() {
         converter.convert(&dom, root)
     } else {
-        converter.convert(&Pruned::new(&dom, hidden), root)
+        converter.convert(&Pruned::new(&dom, excluded), root)
     };
-    if out.is_empty() {
-        String::new()
-    } else if out.ends_with('\n') {
-        out
-    } else {
-        out + "\n"
-    }
+    format_trailing_newline(out)
 }
 
 /// Extract structured JSON tables from HTML `<table>` elements (top-level tables
@@ -411,7 +400,6 @@ pub fn extract_links(html: &str, base_url: Option<&Url>) -> Vec<String> {
 
 struct StaticDom<'a> {
     view: &'a DomReadView<'a>,
-    strip_chrome: bool,
     resolved_urls: HashMap<(NodeId, &'static str), String>,
 }
 
@@ -420,9 +408,6 @@ impl<'a> StaticDom<'a> {
         if let Some(name) = node.as_element() {
             let tag = name.local.as_ref();
             if is_non_rendered_element(tag, node) {
-                return true;
-            }
-            if self.strip_chrome && is_page_chrome(tag, node, self.view) {
                 return true;
             }
         }
@@ -482,10 +467,13 @@ impl Dom for StaticDom<'_> {
 }
 
 /// HTML5 UA non-rendered elements (`<head>`, `<script>`, `<style>`, `<noscript>`,
-/// `<template>`, `[hidden]:not([hidden="until-found" i])`, closed `<dialog>`,
-/// `[popover]`, and inline `display: none` / `visibility: hidden`).
+/// `<noframes>`, `<template>`, `[hidden]:not([hidden="until-found" i])`, closed
+/// `<dialog>`, `[popover]`, and inline `display: none` / `visibility: hidden`).
 fn is_non_rendered_element(tag: &str, el: &Node) -> bool {
-    if matches!(tag, "head" | "script" | "style" | "noscript" | "template") {
+    if matches!(
+        tag,
+        "head" | "script" | "style" | "noscript" | "noframes" | "template"
+    ) {
         return true;
     }
     if let Some(h) = el.get_attribute("hidden")
@@ -523,29 +511,6 @@ fn has_inline_hidden_style(style: &str) -> bool {
             || (p.eq_ignore_ascii_case("visibility")
                 && (v.eq_ignore_ascii_case("hidden") || v.eq_ignore_ascii_case("collapse")))
     })
-}
-
-/// Unambiguous HTML5 / WAI-ARIA structural page chrome skipped by
-/// [`parse_main_html`] (zero site/CMS class or ID allowlists).
-fn is_page_chrome(tag: &str, el: &Node, view: &DomReadView<'_>) -> bool {
-    if matches!(tag, "nav" | "footer" | "aside") {
-        return true;
-    }
-    if tag == "header" && !has_ancestor_tag_in_view(view, el.parent, &["article", "main"]) {
-        return true;
-    }
-    if let Some(role) = el.get_attribute("role") {
-        let role = role.trim();
-        if role.eq_ignore_ascii_case("navigation")
-            || role.eq_ignore_ascii_case("banner")
-            || role.eq_ignore_ascii_case("contentinfo")
-            || role.eq_ignore_ascii_case("complementary")
-            || role.eq_ignore_ascii_case("search")
-        {
-            return true;
-        }
-    }
-    false
 }
 
 fn static_url_attr_key(name: &str) -> Option<&'static str> {
@@ -643,31 +608,6 @@ fn collect_resolved_urls(
         });
     }
     out
-}
-
-fn has_ancestor_tag_in_view(
-    view: &DomReadView<'_>,
-    mut cur: Option<NodeId>,
-    tags: &[&str],
-) -> bool {
-    let mut steps = 0usize;
-    let limit = view.node_slot_count();
-    while let Some(id) = cur {
-        steps += 1;
-        if steps > limit {
-            break;
-        }
-        let Some(node) = view.get(id) else {
-            break;
-        };
-        if let Some(name) = node.as_element()
-            && tags.contains(&name.local.as_ref())
-        {
-            return true;
-        }
-        cur = node.parent;
-    }
-    false
 }
 
 fn has_ancestor_tag_in_tree(doc: &DomTree, id: NodeId, tags: &[&str]) -> bool {
@@ -895,6 +835,31 @@ mod tests {
         assert_eq!(
             links,
             vec!["https://diting.aginx.net/a", "https://other.example/b"]
+        );
+    }
+
+    #[test]
+    fn noframes_is_suppressed_and_extract_plain_text_skips_non_rendered() {
+        let html = "<html><head><title>Ignored</title><style>body{}</style></head><body>\
+            <script>var x = 1;</script>\
+            <noframes><p>No frames fallback</p></noframes>\
+            <div hidden>Hidden note</div>\
+            <h1>Headline</h1><p>Visible paragraph text.</p>\
+            </body></html>";
+        let md = parse_html(html);
+        assert!(
+            md.contains("# Headline") && md.contains("Visible paragraph text."),
+            "{md}"
+        );
+        assert!(!md.contains("No frames fallback"), "{md}");
+        let txt = super::extract_plain_text(html);
+        assert!(
+            txt.contains("Headline") && txt.contains("Visible paragraph text."),
+            "{txt}"
+        );
+        assert!(
+            !txt.contains("No frames fallback") && !txt.contains("Hidden note"),
+            "{txt}"
         );
     }
 }

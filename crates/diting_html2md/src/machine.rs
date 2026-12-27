@@ -338,6 +338,7 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                     | "script"
                     | "style"
                     | "noscript"
+                    | "noframes"
                     | "template"
                     | "title"
                     | "pre"
@@ -372,7 +373,7 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                 }
                 return;
             }
-            "head" | "script" | "style" | "noscript" | "template" | "title" => return,
+            "head" | "script" | "style" | "noscript" | "noframes" | "template" | "title" => return,
             "br" => {
                 self.writer().hard_break();
                 return;
@@ -476,7 +477,10 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                     return;
                 }
                 let alt = crate::content::image_label(self.dom, node);
-                let title = self.dom.attribute(node, "title");
+                let title = self
+                    .dom
+                    .attribute(node, "title")
+                    .filter(|t| alt.is_empty() || t.trim() != alt.trim());
                 let pic_src = self.picture_sources.last().copied().flatten();
                 if let Some(src) = crate::media::source(self.dom, node, pic_src) {
                     // HTML5 §4.8.4.4.4: purely decorative standalone `data:image/`
@@ -609,15 +613,30 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
                     );
                 let complex_table =
                     crate::html_fallback::needed(self.dom, node, depth, self.options.max_depth);
-                if structural_table
-                    && (complex_table
-                        || (self.anchor_targets.has_header_ids()
+                if !presentation
+                    && ((structural_table && complex_table)
+                        || (!structural_table
+                            && complex_table
+                            && crate::html_fallback::requires_headless_table_html(
+                                self.dom,
+                                node,
+                                depth,
+                                self.options.max_depth,
+                            ))
+                        || (structural_table
+                            && self.anchor_targets.has_header_ids()
                             && crate::anchors::contains_header_id(
                                 self.dom,
                                 node,
                                 self.options.max_depth - depth,
                                 &self.anchor_targets,
                             )))
+                    && crate::html_fallback::has_cells(
+                        self.dom,
+                        node,
+                        depth,
+                        self.options.max_depth,
+                    )
                 {
                     self.html(node, depth, true);
                     return;
@@ -880,7 +899,7 @@ impl<'a, D: Dom + ?Sized, Children: Iterator<Item = D::NodeId>> Machine<'a, D, C
         }
         match self.dom.node_kind(node) {
             NodeKind::Text(text) => self.raw.push_str(text),
-            NodeKind::Element("script" | "style" | "template" | "noscript") => {}
+            NodeKind::Element("script" | "style" | "template" | "noscript" | "noframes") => {}
             // Inline code normalizes line endings to spaces. Keep explicit
             // breaks without converting descendant formatting into Markdown.
             NodeKind::Element("br") => self.raw.push('\n'),

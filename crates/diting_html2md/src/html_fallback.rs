@@ -10,7 +10,7 @@ fn skip_subtree(kind: NodeKind<'_>) -> bool {
         kind,
         NodeKind::Other
             | NodeKind::Text(_)
-            | NodeKind::Element("head" | "script" | "style" | "noscript" | "template")
+            | NodeKind::Element("head" | "script" | "style" | "noscript" | "noframes" | "template",)
     )
 }
 
@@ -58,6 +58,7 @@ pub(crate) fn needed<D: Dom + ?Sized>(
     depth: usize,
     limit: usize,
 ) -> bool {
+    let mut colspan2_cells = 0usize;
     any_descendant_element(dom, root, depth, limit, |node, tag, d| {
         if tag == "tr"
             && crate::table::is_empty_colspan_or_aux_thead_row(dom, node, d, limit, false)
@@ -93,6 +94,20 @@ pub(crate) fn needed<D: Dom + ?Sized>(
             }))
         {
             return Visit::Found;
+        }
+        // Multiple non-empty `colspan="2"` banner/section rows (e.g. infoboxes
+        // with >= 3 spanned banner rows) cannot be faithfully represented in a
+        // GFM pipe grid, while 1–2 grouped header/row spans remain pipe tables.
+        if matches!(tag, "td" | "th")
+            && dom
+                .attribute(node, "colspan")
+                .is_some_and(|v| v.trim() == "2")
+            && crate::table::cell_has_perceptible_content(dom, node, limit.saturating_sub(d), false)
+        {
+            colspan2_cells += 1;
+            if colspan2_cells >= 3 {
+                return Visit::Found;
+            }
         }
         Visit::Continue
     })
@@ -152,6 +167,66 @@ pub(crate) fn has_cells<D: Dom + ?Sized>(
         } else {
             Visit::Continue
         }
+    })
+}
+
+/// True when a headerless `<table>` (no `<th>`/`<thead>`/`<caption>`/`colspan`/
+/// `rowspan`/`role=table`) still has genuinely tabular HTML structure that
+/// cannot be flattened without losing layout/table fidelity: a nested `<table>`,
+/// `>= 2` rows containing `<pre>` (e.g. line-annotated code listings), or a
+/// structural heading/quote/rule (`h1`..`h6`, `blockquote`, `hr`) inside cells,
+/// while excluding 1-row syntax-highlighter `<pre>` gutter tables and 1-row
+/// `<ul>`/`<ol>` legend tables.
+pub(crate) fn requires_headless_table_html<D: Dom + ?Sized>(
+    dom: &D,
+    root: D::NodeId,
+    depth: usize,
+    limit: usize,
+) -> bool {
+    let mut pre_rows = 0usize;
+    let mut stack = vec![(dom.children(root), depth + 1, false)];
+    let mut visits = 0usize;
+    while let Some((mut children, d, in_pre_row)) = stack.pop() {
+        if d >= limit || visits > 8192 {
+            continue;
+        }
+        let Some(node) = children.next() else {
+            continue;
+        };
+        stack.push((children, d, in_pre_row));
+        visits += 1;
+        let kind = dom.node_kind(node);
+        if skip_subtree(kind) {
+            continue;
+        }
+        if let NodeKind::Element(tag) = kind {
+            if matches!(
+                tag,
+                "table" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "hr"
+            ) {
+                return true;
+            }
+            if tag == "tr" {
+                if row_contains_pre(dom, node, d, limit) {
+                    pre_rows += 1;
+                    if pre_rows >= 2 {
+                        return true;
+                    }
+                }
+                stack.push((dom.children(node), d + 1, true));
+                continue;
+            }
+            stack.push((dom.children(node), d + 1, in_pre_row));
+        }
+    }
+    false
+}
+
+fn row_contains_pre<D: Dom + ?Sized>(dom: &D, row: D::NodeId, depth: usize, limit: usize) -> bool {
+    any_descendant_element(dom, row, depth, limit, |_, tag, _| match tag {
+        "table" => Visit::SkipChildren,
+        "pre" => Visit::Found,
+        _ => Visit::Continue,
     })
 }
 
@@ -326,7 +401,8 @@ pub(crate) fn render<D: Dom + ?Sized>(
                         text_escaper.write(text, &mut output, mode);
                     }
                     NodeKind::Element(
-                        "head" | "title" | "script" | "style" | "noscript" | "template",
+                        "head" | "title" | "script" | "style" | "noscript" | "noframes"
+                        | "template",
                     )
                     | NodeKind::Other => {}
                     NodeKind::Element(tag) if crate::mathml::is_math_element(tag) => {
@@ -363,8 +439,24 @@ pub(crate) fn render<D: Dom + ?Sized>(
                     }
                     NodeKind::Element(tag) => {
                         if tag == "table" {
+                            if !table_modes.is_empty()
+                                && !table_has_perceptible_content(
+                                    dom,
+                                    node,
+                                    limit.saturating_sub(depth),
+                                )
+                            {
+                                continue;
+                            }
                             table_modes.push(crate::table::is_presentational(dom, node));
                             tasks.push(Task::EndTable);
+                        }
+                        if tag == "tr"
+                            && !table_modes.is_empty()
+                            && table_modes.last() == Some(&false)
+                            && is_empty_spacer_tr(dom, node, depth, limit)
+                        {
+                            continue;
                         }
                         if tag == "picture" {
                             picture_sources
@@ -512,8 +604,16 @@ pub(crate) fn render<D: Dom + ?Sized>(
                                     | "del"
                                     | "button"
                                     | "center"
+                                    | "form"
                             ) || (tag == "p" && !flags.keep_p)
                                 || (tag == "br" && !flags.keep_br));
+                        let hollow_cell_link = tag == "a"
+                            && !cell_flags.is_empty()
+                            && !code
+                            && !anchor_has_cell_content(dom, node, limit.saturating_sub(depth));
+                        if hollow_cell_link {
+                            continue;
+                        }
                         let retained = if expanded && matches!(tag, "colgroup" | "col") {
                             None
                         } else if expanded {
@@ -796,7 +896,10 @@ fn cell_prose_flags<D: Dom + ?Sized>(
         visits += 1;
         if let NodeKind::Element(tag) = dom.node_kind(node) {
             if tag == "table"
-                || matches!(tag, "head" | "script" | "style" | "noscript" | "template")
+                || matches!(
+                    tag,
+                    "head" | "script" | "style" | "noscript" | "noframes" | "template"
+                )
             {
                 continue;
             }
@@ -814,6 +917,184 @@ fn cell_prose_flags<D: Dom + ?Sized>(
     let keep_p = p_count >= 4;
     let keep_br = keep_p || br_count >= 4;
     CellFlags { keep_p, keep_br }
+}
+
+fn is_empty_spacer_tr<D: Dom + ?Sized>(
+    dom: &D,
+    row: D::NodeId,
+    depth: usize,
+    limit: usize,
+) -> bool {
+    if depth + 1 >= limit {
+        return false;
+    }
+    let cell_limit = limit.saturating_sub(depth + 1);
+    for child in dom.children(row) {
+        match dom.node_kind(child) {
+            NodeKind::Element("td" | "th") => {
+                if ["rowspan", "colspan"].iter().any(|attr| {
+                    dom.attribute(child, attr)
+                        .is_some_and(|span| crate::table::has_cell_span(attr, span))
+                }) {
+                    return false;
+                }
+                if fallback_cell_has_content(dom, child, cell_limit) {
+                    return false;
+                }
+            }
+            NodeKind::Text(t) if !t.chars().all(|c| c.is_whitespace() || c == '\u{00A0}') => {
+                return false;
+            }
+            NodeKind::Element(t)
+                if !matches!(
+                    t,
+                    "head" | "script" | "style" | "noscript" | "noframes" | "template"
+                ) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// True when a `<td>`/`<th>`/`<caption>` subtree emits perceptible content
+/// under `html_fallback::render` (ignoring empty-alt decorative `<img>` icons,
+/// `&nbsp;` spacers, and empty nested spacer tables).
+fn fallback_cell_has_content<D: Dom + ?Sized>(
+    dom: &D,
+    cell: D::NodeId,
+    remaining_limit: usize,
+) -> bool {
+    let mut stack = vec![(dom.children(cell), 1usize)];
+    let mut visits = 0usize;
+    while let Some((mut children, d)) = stack.pop() {
+        if d >= remaining_limit || visits > 1024 {
+            continue;
+        }
+        let Some(node) = children.next() else {
+            continue;
+        };
+        stack.push((children, d));
+        visits += 1;
+        match dom.node_kind(node) {
+            NodeKind::Text(t) if t.chars().any(|c| !c.is_whitespace() && c != '\u{00A0}') => {
+                return true;
+            }
+            NodeKind::Text(_) => {}
+            NodeKind::Element(
+                "head" | "script" | "style" | "noscript" | "noframes" | "template",
+            )
+            | NodeKind::Other => {}
+            NodeKind::Element("img") => {
+                if crate::math::image_tex(dom, node).is_some()
+                    || !crate::content::image_label(dom, node).is_empty()
+                    || dom
+                        .attribute(node, "title")
+                        .is_some_and(|t| !t.trim().is_empty())
+                {
+                    return true;
+                }
+            }
+            NodeKind::Element("input") => {
+                if crate::form::input_text(dom, node).is_some() {
+                    return true;
+                }
+            }
+            NodeKind::Element("textarea") => {
+                if dom
+                    .control_value(node)
+                    .is_some_and(|v| !v.trim().is_empty())
+                {
+                    return true;
+                }
+                stack.push((dom.children(node), d + 1));
+            }
+            NodeKind::Element(tag @ ("iframe" | "video" | "audio")) => {
+                if !crate::media::sources(dom, node, tag, d, remaining_limit).is_empty()
+                    || crate::media::poster(dom, node, tag).is_some()
+                {
+                    return true;
+                }
+                stack.push((dom.children(node), d + 1));
+            }
+            NodeKind::Element(tag) if crate::mathml::is_math_element(tag) => return true,
+            NodeKind::Element(_) => stack.push((dom.children(node), d + 1)),
+            NodeKind::Document => stack.push((dom.children(node), d + 1)),
+        }
+    }
+    false
+}
+
+fn table_has_perceptible_content<D: Dom + ?Sized>(
+    dom: &D,
+    table: D::NodeId,
+    remaining_limit: usize,
+) -> bool {
+    let mut stack = vec![(dom.children(table), 1usize)];
+    let mut visits = 0usize;
+    while let Some((mut children, d)) = stack.pop() {
+        if d >= remaining_limit || visits > 2048 {
+            continue;
+        }
+        let Some(node) = children.next() else {
+            continue;
+        };
+        stack.push((children, d));
+        visits += 1;
+        match dom.node_kind(node) {
+            NodeKind::Element("td" | "th" | "caption") => {
+                if fallback_cell_has_content(dom, node, remaining_limit.saturating_sub(d)) {
+                    return true;
+                }
+            }
+            NodeKind::Element("thead" | "tbody" | "tfoot" | "tr") => {
+                stack.push((dom.children(node), d + 1));
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn anchor_has_cell_content<D: Dom + ?Sized>(
+    dom: &D,
+    anchor: D::NodeId,
+    remaining_limit: usize,
+) -> bool {
+    let mut stack = vec![(dom.children(anchor), 1usize)];
+    let mut visits = 0usize;
+    while let Some((mut children, d)) = stack.pop() {
+        if d >= remaining_limit || visits > 256 {
+            continue;
+        }
+        let Some(node) = children.next() else {
+            continue;
+        };
+        stack.push((children, d));
+        visits += 1;
+        match dom.node_kind(node) {
+            NodeKind::Text(t) if !t.chars().all(char::is_whitespace) => return true,
+            NodeKind::Element("img") => {
+                if crate::math::image_tex(dom, node).is_some()
+                    || !crate::content::image_label(dom, node).is_empty()
+                    || dom
+                        .attribute(node, "title")
+                        .is_some_and(|t| !t.trim().is_empty())
+                {
+                    return true;
+                }
+            }
+            NodeKind::Element(tag) if crate::mathml::is_math_element(tag) => return true,
+            NodeKind::Element(
+                "head" | "script" | "style" | "noscript" | "noframes" | "template",
+            ) => {}
+            NodeKind::Element(_) => stack.push((dom.children(node), d + 1)),
+            _ => {}
+        }
+    }
+    false
 }
 
 fn begin_html_line(output: &mut String) {

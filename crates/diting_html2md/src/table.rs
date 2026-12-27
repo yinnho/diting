@@ -24,7 +24,7 @@ impl PendingTableHeader {
 const MAX_PIPE_COLSPAN: usize = 32;
 const MAX_PIPE_ROWSPAN: usize = 64;
 const MAX_PIPE_COLS: usize = 128;
-const MAX_PIPE_ROWS: usize = 4096;
+const MAX_PIPE_ROWS: usize = 16_384;
 const MAX_PIPE_CELLS: usize = 65_536;
 
 pub(crate) struct Table<Id> {
@@ -642,7 +642,8 @@ fn separator_row(output: &mut String, separators: &[&str]) {
 
 fn ignorable(kind: NodeKind<'_>) -> bool {
     match kind {
-        NodeKind::Other | NodeKind::Element("script" | "style" | "noscript" | "template") => true,
+        NodeKind::Other
+        | NodeKind::Element("script" | "style" | "noscript" | "noframes" | "template") => true,
         NodeKind::Text(text) => text.chars().all(is_space),
         _ => false,
     }
@@ -733,7 +734,9 @@ pub(crate) fn cell_has_perceptible_content<D: Dom + ?Sized>(
                 }
             }
             NodeKind::Other
-            | NodeKind::Element("head" | "script" | "style" | "noscript" | "template") => {}
+            | NodeKind::Element(
+                "head" | "script" | "style" | "noscript" | "noframes" | "template",
+            ) => {}
             NodeKind::Element(tag) => {
                 let node_aria_hidden = aria_hidden
                     || dom
