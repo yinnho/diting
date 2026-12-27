@@ -24,10 +24,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "screenshot")]
-use axum::extract::{
-    Path as AxumPath, State,
-    ws::{Message, WebSocket, WebSocketUpgrade},
-};
+use crate::ws_upgrade::{Message, WebSocket, WebSocketUpgrade, WebSocketUpgradeRejection};
+#[cfg(feature = "screenshot")]
+use axum::extract::{Path as AxumPath, State};
 #[cfg(feature = "screenshot")]
 use axum::response::Response;
 #[cfg(feature = "screenshot")]
@@ -296,7 +295,7 @@ pub fn preview_routes() -> Router {
             post(create_ui_session_handler)
                 .layer(axum::extract::DefaultBodyLimit::max(5 * 1024 * 1024)),
         )
-        .route("/ui/ws/:id", get(ui_ws_server_handler))
+        .route("/ui/ws/{id}", get(ui_ws_server_handler))
 }
 
 async fn ui_page_handler() -> Html<&'static str> {
@@ -584,7 +583,7 @@ mod enabled {
 
     pub(super) async fn ui_ws_server_handler(
         AxumPath(id): AxumPath<String>,
-        ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+        ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
     ) -> Response {
         let params = {
             let mut guard = UI_SESSIONS
@@ -631,7 +630,7 @@ mod enabled {
                     message: err,
                 };
                 if let Ok(text) = serde_json::to_string(&ev) {
-                    let _ = socket.send(Message::Text(text)).await;
+                    let _ = socket.send(Message::Text(text.into())).await;
                 }
                 return;
             }
@@ -671,7 +670,7 @@ mod enabled {
                                         render_ms,
                                         &png_bytes,
                                     );
-                                    if socket.send(Message::Binary(frame)).await.is_err() {
+                                    if socket.send(Message::Binary(frame.into())).await.is_err() {
                                         break;
                                     }
                                 }
@@ -682,14 +681,14 @@ mod enabled {
                                         message: format!("PNG frame encode failed: {err}"),
                                     };
                                     if let Ok(text) = serde_json::to_string(&err_ev) {
-                                        let _ = socket.send(Message::Text(text)).await;
+                                        let _ = socket.send(Message::Text(text.into())).await;
                                     }
                                 }
                             }
                         }
                         other => {
                             if let Ok(text) = serde_json::to_string(&other)
-                                && socket.send(Message::Text(text)).await.is_err()
+                                && socket.send(Message::Text(text.into())).await.is_err()
                             {
                                 break;
                             }
@@ -709,7 +708,7 @@ mod enabled {
                                 break;
                             }
                         }
-                        Some(Ok(Message::Pong(_) | Message::Binary(_))) => {}
+                        Some(Ok(Message::Pong(_) | Message::Binary(_) | Message::Frame(_))) => {}
                         Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
                             break;
                         }
@@ -740,7 +739,7 @@ mod enabled {
                     message: format!("invalid JSON command: {err}"),
                 };
                 if let Ok(text) = serde_json::to_string(&err_ev) {
-                    let _ = socket.send(Message::Text(text)).await;
+                    let _ = socket.send(Message::Text(text.into())).await;
                 }
                 return true;
             }
@@ -757,7 +756,7 @@ mod enabled {
                     message: "open command is not permitted over /ui WebSocket".to_string(),
                 };
                 if let Ok(text) = serde_json::to_string(&err_ev) {
-                    let _ = socket.send(Message::Text(text)).await;
+                    let _ = socket.send(Message::Text(text.into())).await;
                 }
                 true
             }

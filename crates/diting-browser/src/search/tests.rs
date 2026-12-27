@@ -12,6 +12,20 @@ use super::validate::looks_like_bing_news_url;
 use super::*;
 use crate::search::baidu::baidu_gpc_window;
 
+// ---- encode_query_component ----
+
+#[test]
+fn encode_query_component_matches_rfc3986_unreserved_set() {
+    // Unreserved characters `-`, `_`, `.`, `~` and ASCII alphanumerics stay literal.
+    assert_eq!(encode_query_component("en-US_v1.2~beta"), "en-US_v1.2~beta");
+    // Reserved/delimiter/whitespace/non-ASCII bytes are uppercase percent-encoded.
+    assert_eq!(
+        encode_query_component("rust lang + a&b=c/d"),
+        "rust%20lang%20%2B%20a%26b%3Dc%2Fd"
+    );
+    assert_eq!(encode_query_component("中文"), "%E4%B8%AD%E6%96%87");
+}
+
 // ---- normalize_url ----
 
 #[test]

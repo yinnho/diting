@@ -38,8 +38,8 @@ impl SearchEngine for BingImagesEngine {
             .saturating_sub(1)
             .saturating_mul(count)
             .saturating_add(1);
-        let enc = urlencoding::encode(query);
-        let lang = urlencoding::encode(&params.language);
+        let enc = super::encode_query_component(query);
+        let lang = super::encode_query_component(&params.language);
         let url = format!(
             "https://cn.bing.com/images/async?q={enc}&first={first}&count={count}&mmre=1&setlang={lang}"
         );

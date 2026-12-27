@@ -85,7 +85,7 @@ async fn search_and_resolve(
 ) -> Result<Vec<RawSearchResult>, SearchEngineError> {
     let search_url = format!(
         "https://weixin.sogou.com/weixin?type=2&query={}&page={}&ie=utf8",
-        urlencoding::encode(query),
+        super::encode_query_component(query),
         pageno,
     );
 

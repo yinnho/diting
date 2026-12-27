@@ -1,12 +1,13 @@
 //! CDP WebSocket upgrade handlers, socket event loop, command dispatch,
 //! and session event delivery helpers.
 
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+
+use crate::ws_upgrade::{Message, WebSocket, WebSocketUpgrade};
 
 use super::envelope::{self, event, fail};
 use super::hub::{self, Attached, Hub, Out, SessionSlot};
@@ -102,7 +103,7 @@ async fn run_socket(
             biased;
             frame = inbox.recv() => {
                 let Some(frame) = frame else { break };
-                if socket.send(Message::Text(frame)).await.is_err() {
+                if socket.send(Message::Text(frame.into())).await.is_err() {
                     break;
                 }
             }
@@ -113,7 +114,7 @@ async fn run_socket(
                 // `push.rs` before `flush_push_barrier` returned) so they always
                 // precede the command's JSON-RPC response on the wire.
                 while let Ok(frame) = inbox.try_recv() {
-                    if socket.send(Message::Text(frame)).await.is_err() {
+                    if socket.send(Message::Text(frame.into())).await.is_err() {
                         open = false;
                         break;
                     }
@@ -122,7 +123,7 @@ async fn run_socket(
                     break 'outer;
                 }
                 for frame in out.frames {
-                    if socket.send(Message::Text(frame)).await.is_err() {
+                    if socket.send(Message::Text(frame.into())).await.is_err() {
                         open = false;
                         break;
                     }
@@ -134,7 +135,7 @@ async fn run_socket(
             }
             message = socket.recv() => {
                 let text = match message {
-                    Some(Ok(Message::Text(text))) => text,
+                    Some(Ok(Message::Text(text))) => text.to_string(),
                     Some(Ok(Message::Ping(payload))) => {
                         let _ = socket.send(Message::Pong(payload)).await;
                         continue;

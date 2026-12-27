@@ -71,11 +71,11 @@ fn build_arxiv_search_expr(query: &str) -> String {
         .take(6)
         .collect();
     if clean.len() <= 1 {
-        return format!("all:{}", urlencoding::encode(query.trim()));
+        return format!("all:{}", super::encode_query_component(query.trim()));
     }
     clean
         .iter()
-        .map(|t| format!("all:{}", urlencoding::encode(t)))
+        .map(|t| format!("all:{}", super::encode_query_component(t)))
         .collect::<Vec<_>>()
         .join("+AND+")
 }

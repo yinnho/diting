@@ -48,7 +48,7 @@ impl SearchEngine for MdnEngine {
 fn search_url(query: &str, locale: &str, pageno: usize) -> String {
     format!(
         "https://developer.mozilla.org/api/v1/search?q={}&locale={}&page={}",
-        urlencoding::encode(query),
+        super::encode_query_component(query),
         locale,
         pageno.max(1),
     )

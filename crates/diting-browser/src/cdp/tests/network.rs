@@ -112,10 +112,10 @@ static PIXEL: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
 fn site() -> (axum::Router, Site) {
     let log = Site::default();
     let router = axum::Router::new()
-        .route("/page/:n", axum::routing::get(site_page))
-        .route("/pixel/:n.png", axum::routing::get(site_pixel))
-        .route("/sheet/:n.css", axum::routing::get(site_sheet))
-        .route("/script/:n.js", axum::routing::get(site_script))
+        .route("/page/{n}", axum::routing::get(site_page))
+        .route("/pixel/{name}", axum::routing::get(site_pixel))
+        .route("/sheet/{name}", axum::routing::get(site_sheet))
+        .route("/script/{name}", axum::routing::get(site_script))
         .route("/echo", axum::routing::get(site_echo))
         .route("/mismatch", axum::routing::get(site_mismatch))
         .with_state(log.clone());

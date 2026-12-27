@@ -392,7 +392,7 @@ server.serve_forever()
         .merge(
             Router::new()
                 .route("/plugins", get(plugins_list_handler))
-                .route("/plugins/:id/docs", get(plugin_docs_handler))
+                .route("/plugins/{id}/docs", get(plugin_docs_handler))
                 .with_state(mgr.clone()),
         )
         .layer(axum::middleware::from_fn_with_state(

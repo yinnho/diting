@@ -35,7 +35,7 @@ impl SearchEngine for NpmEngine {
         let from = params.pageno.saturating_sub(1).saturating_mul(10);
         let url = format!(
             "https://api.npms.io/v2/search?q={}&from={}&size=10",
-            urlencoding::encode(query),
+            super::encode_query_component(query),
             from,
         );
 

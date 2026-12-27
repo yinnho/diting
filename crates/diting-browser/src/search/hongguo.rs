@@ -80,7 +80,7 @@ fn build_rank_url(sub: &str, offset: Option<&str>, session: &str) -> String {
     for (k, v) in GUEST_DEVICE_PARAMS {
         qs.push_str(k);
         qs.push('=');
-        qs.push_str(&urlencoding::encode(v));
+        qs.push_str(&super::encode_query_component(v));
         qs.push('&');
     }
     for (k, v) in [
@@ -95,12 +95,12 @@ fn build_rank_url(sub: &str, offset: Option<&str>, session: &str) -> String {
     ] {
         qs.push_str(k);
         qs.push('=');
-        qs.push_str(&urlencoding::encode(v));
+        qs.push_str(&super::encode_query_component(v));
         qs.push('&');
     }
     if let Some(off) = offset {
         qs.push_str("offset=");
-        qs.push_str(&urlencoding::encode(off));
+        qs.push_str(&super::encode_query_component(off));
         qs.push('&');
     }
     qs.push_str("_rticket=");

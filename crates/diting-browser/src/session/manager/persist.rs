@@ -378,7 +378,7 @@ impl SessionManager {
     /// write-back; anonymous ones a snapshot under their id. Bounded per
     /// session and overall. Returns how many sessions were persisted.
     pub(crate) async fn flush_for_shutdown(&mut self) -> usize {
-        use futures::stream::{FuturesUnordered, StreamExt as _};
+        use futures_util::stream::{FuturesUnordered, StreamExt as _};
 
         // #65: with the store off or ephemeral (`:memory:` discarded at exit),
         // every capture is a no-op write — skip spending per-session shutdown

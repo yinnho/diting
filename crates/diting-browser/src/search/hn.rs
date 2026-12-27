@@ -25,7 +25,7 @@ impl HnEngine {
 fn search_url(query: &str, pageno: usize, cutoff_epoch: Option<i64>) -> String {
     let mut url = format!(
         "https://hn.algolia.com/api/v1/search?query={}&tags=story&hitsPerPage=10&page={}",
-        urlencoding::encode(query),
+        super::encode_query_component(query),
         pageno.saturating_sub(1),
     );
     if let Some(ts) = cutoff_epoch {

@@ -31,7 +31,7 @@ impl SearchEngine for BaiduEngine {
         let gpc = baidu_gpc_window(params.time_range);
         let url = format!(
             "https://www.baidu.com/s?wd={}&rn=10&pn={}&ie=utf-8{}",
-            urlencoding::encode(query),
+            super::encode_query_component(query),
             offset,
             gpc.as_deref().unwrap_or(""),
         );
@@ -233,7 +233,7 @@ fn repair_json_escapes(s: &str) -> String {
 }
 
 /// Baidu's `gpc` time-window parameter for the API's time_range vocabulary.
-/// URL-encoded by the caller's format! via urlencoding on the whole value —
+/// URL-encoded by the caller's format! via percent-encoding on the whole value —
 /// here we return the pre-encoded form the SERP expects.
 pub(crate) fn baidu_gpc_window(tr: Option<crate::search::SearchTimeRange>) -> Option<String> {
     let days = match tr? {
@@ -246,7 +246,7 @@ pub(crate) fn baidu_gpc_window(tr: Option<crate::search::SearchTimeRange>) -> Op
     let start_ms = now_ms.saturating_sub(days as u64 * 86_400_000);
     Some(format!(
         "&gpc={}",
-        urlencoding::encode(&format!("stf={start_ms}.{now_ms}|stftype=1"))
+        super::encode_query_component(&format!("stf={start_ms}.{now_ms}|stftype=1"))
     ))
 }
 

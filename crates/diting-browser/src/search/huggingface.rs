@@ -62,7 +62,7 @@ impl SearchEngine for HuggingFaceEngine {
         let url = format!(
             "https://huggingface.co/api/{}?search={}&direction=-1&limit=20",
             self.endpoint,
-            urlencoding::encode(query),
+            super::encode_query_component(query),
         );
 
         let body = super::get_direct_first(&url, HF_HEADERS, super::proxied_plain_client).await?;

@@ -44,9 +44,9 @@ impl SearchEngine for BingEngine {
         let html = if is_zh && crate::config::proxy_from_env().is_none() {
             let url = format!(
                 "https://cn.bing.com/search?q={}&count=10&offset={}&setlang={}{}",
-                urlencoding::encode(query),
+                super::encode_query_component(query),
                 offset,
-                urlencoding::encode(&params.language),
+                super::encode_query_component(&params.language),
                 qft,
             );
             super::plain_fetch(&self.client, &url).await?
@@ -54,9 +54,9 @@ impl SearchEngine for BingEngine {
             let cc = if is_zh { "" } else { "&cc=US" };
             let url = format!(
                 "https://www.bing.com/search?q={}&count=10&offset={}&setlang={}{}{}",
-                urlencoding::encode(query),
+                super::encode_query_component(query),
                 offset,
-                urlencoding::encode(&params.language),
+                super::encode_query_component(&params.language),
                 cc,
                 qft,
             );

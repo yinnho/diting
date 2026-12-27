@@ -76,6 +76,7 @@ mod verdict;
 #[cfg(test)]
 mod test_support;
 mod tmpl;
+mod ws_upgrade;
 
 pub use routers::acquisition::{
     ClickRequest, ClickResponse, EvalRequest, EvalResponse, FetchRequest, FetchResponse,
@@ -635,7 +636,7 @@ async fn async_main(nofile_raised: Option<(u64, u64)>) -> anyhow::Result<()> {
 
     let plugin_introspection = Router::new()
         .route("/plugins", get(plugins::plugins_list_handler))
-        .route("/plugins/:id/docs", get(plugins::plugin_docs_handler))
+        .route("/plugins/{id}/docs", get(plugins::plugin_docs_handler))
         .with_state(plugin_mgr.clone());
     let app = app
         .merge(plugin_introspection)
@@ -840,43 +841,43 @@ pub(crate) fn build_core_router() -> Router {
             "/flow/run",
             post(flow_run_handler).layer(axum::extract::DefaultBodyLimit::max(max_body_bytes())),
         )
-        .route("/session/:id/clone", post(session_clone_handler))
+        .route("/session/{id}/clone", post(session_clone_handler))
         .route("/import/curl", post(import_curl_handler))
         .route("/session/list", get(session_list_handler))
-        .route("/session/:id/navigate", post(session_navigate_handler))
+        .route("/session/{id}/navigate", post(session_navigate_handler))
         .route(
-            "/session/:id/preload",
+            "/session/{id}/preload",
             post(session_preload_handler)
                 .layer(axum::extract::DefaultBodyLimit::max(max_body_bytes())),
         )
-        .route("/session/:id/state", post(session_state_handler))
+        .route("/session/{id}/state", post(session_state_handler))
         .route(
-            "/session/:id/snapshot",
+            "/session/{id}/snapshot",
             get(session_snapshot_handler).post(session_snapshot_handler),
         )
-        .route("/session/:id/cookies", get(session_cookies_handler))
+        .route("/session/{id}/cookies", get(session_cookies_handler))
         .route(
-            "/session/:id/cookie_trace",
+            "/session/{id}/cookie_trace",
             get(session_cookie_trace_handler),
         )
-        .route("/session/:id/storage", get(session_storage_handler))
-        .route("/session/:id/console", get(session_console_handler))
-        .route("/session/:id/dialog", post(session_dialog_handler))
-        .route("/session/:id/export", get(session_export_handler))
-        .route("/session/:id/network", get(session_network_handler))
-        .route("/session/:id/net-watch", post(session_net_watch_handler))
+        .route("/session/{id}/storage", get(session_storage_handler))
+        .route("/session/{id}/console", get(session_console_handler))
+        .route("/session/{id}/dialog", post(session_dialog_handler))
+        .route("/session/{id}/export", get(session_export_handler))
+        .route("/session/{id}/network", get(session_network_handler))
+        .route("/session/{id}/net-watch", post(session_net_watch_handler))
         .route(
-            "/session/:id/net-watch/hits",
+            "/session/{id}/net-watch/hits",
             get(session_net_watch_hits_handler),
         )
-        .route("/session/:id/challenges", get(session_challenges_handler))
-        .route("/session/:id/verdict", get(session_verdict_handler))
-        .route("/session/:id/har", get(session_har_handler))
-        .route("/session/:id/click", post(session_click_handler))
-        .route("/session/:id/click_xy", post(session_click_xy_handler))
-        .route("/session/:id/drag", post(session_drag_handler))
+        .route("/session/{id}/challenges", get(session_challenges_handler))
+        .route("/session/{id}/verdict", get(session_verdict_handler))
+        .route("/session/{id}/har", get(session_har_handler))
+        .route("/session/{id}/click", post(session_click_handler))
+        .route("/session/{id}/click_xy", post(session_click_xy_handler))
+        .route("/session/{id}/drag", post(session_drag_handler))
         .route(
-            "/session/:id/input",
+            "/session/{id}/input",
             post(session_input_handler)
                 .layer(axum::extract::DefaultBodyLimit::max(max_body_bytes())),
         )
@@ -884,34 +885,34 @@ pub(crate) fn build_core_router() -> Router {
         // 2 MiB cap would reject real product images/videos outright. Accept
         // both `/files` and `/set_files` so callers never hit a surprise 404.
         .route(
-            "/session/:id/files",
+            "/session/{id}/files",
             post(session_set_files_handler)
                 .layer(axum::extract::DefaultBodyLimit::max(max_body_bytes())),
         )
         .route(
-            "/session/:id/set_files",
+            "/session/{id}/set_files",
             post(session_set_files_handler)
                 .layer(axum::extract::DefaultBodyLimit::max(max_body_bytes())),
         )
-        .route("/session/:id/scroll", post(session_scroll_handler))
-        .route("/session/:id/viewport", post(session_viewport_handler))
-        .route("/session/:id/screenshot", post(session_screenshot_handler))
+        .route("/session/{id}/scroll", post(session_scroll_handler))
+        .route("/session/{id}/viewport", post(session_viewport_handler))
+        .route("/session/{id}/screenshot", post(session_screenshot_handler))
         .route(
-            "/session/:id/live/ws",
+            "/session/{id}/live/ws",
             get(routers::live_ws::session_live_ws_handler),
         )
-        .route("/session/:id/qr", get(session_qr_handler))
-        .route("/session/:id/qr/live", get(session_qr_live_handler))
-        .route("/session/:id/wait", post(session_wait_handler))
+        .route("/session/{id}/qr", get(session_qr_handler))
+        .route("/session/{id}/qr/live", get(session_qr_live_handler))
+        .route("/session/{id}/wait", post(session_wait_handler))
         .route(
-            "/session/:id/eval",
+            "/session/{id}/eval",
             post(session_eval_handler)
                 .layer(axum::extract::DefaultBodyLimit::max(max_body_bytes())),
         )
         .route("/sessions", get(sessions_handler))
-        .route("/session/:id/close", post(session_close_handler))
+        .route("/session/{id}/close", post(session_close_handler))
         .route("/accounts", get(accounts_handler))
-        .route("/accounts/:name", delete(account_delete_handler))
+        .route("/accounts/{name}", delete(account_delete_handler))
         .route("/account/verify", post(account_verify_handler))
         .route("/account/login", post(account_login_handler))
         .route(

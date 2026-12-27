@@ -152,7 +152,7 @@ impl SearchEngine for DuckDuckGoEngine {
         };
         let url = format!(
             "https://html.duckduckgo.com/html/?q={}&page={}{}",
-            urlencoding::encode(query),
+            super::encode_query_component(query),
             page,
             df,
         );
@@ -237,7 +237,8 @@ fn extract_uddg(href: &str) -> String {
     };
     let rest = &href[start..];
     let end = rest.find('&').unwrap_or(rest.len());
-    urlencoding::decode(&rest[..end])
+    percent_encoding::percent_decode_str(&rest[..end])
+        .decode_utf8()
         .unwrap_or_default()
         .into_owned()
 }
@@ -302,8 +303,8 @@ mod tests {
     }
 
     /// Firecrawl #4375 parity: a malformed percent escape in one result URL
-    /// must not poison the page. `urlencoding::decode` is lossy (never
-    /// throws), so the bad URL survives as-is and siblings still parse.
+    /// must not poison the page. `percent_decode_str` leaves malformed escapes
+    /// intact (never throws), so the bad URL survives as-is and siblings still parse.
     #[test]
     fn malformed_percent_escape_does_not_poison_the_page() {
         let body = r#"<html><body>

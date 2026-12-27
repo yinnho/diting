@@ -402,7 +402,9 @@ async fn open_popup_context(
                 .strip_prefix("javascript:")
                 .or_else(|| url_bg.trim_start().strip_prefix("JAVASCRIPT:"))
             {
-                let decoded = urlencoding_decode_lossy(js_body);
+                let decoded = percent_encoding::percent_decode_str(js_body)
+                    .decode_utf8_lossy()
+                    .into_owned();
                 let _ = send_command(&eng_bg, |reply| SessionCommand::EvalRemote {
                     script: decoded,
                     await_promise: false,
@@ -457,34 +459,6 @@ async fn open_popup_context(
         });
     }
     Ok(())
-}
-
-fn urlencoding_decode_lossy(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

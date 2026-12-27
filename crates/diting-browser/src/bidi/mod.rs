@@ -26,11 +26,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, Path};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use tokio::sync::{Mutex, RwLock, mpsc};
+
+use crate::ws_upgrade::{Message, WebSocket, WebSocketUpgrade};
 
 use envelope::{BidiError, BidiOut, BidiSocketDispatcher, err_frame, ok_frame, parse_frame};
 pub(crate) use hub::BidiHub;
@@ -141,7 +142,7 @@ async fn run_bidi_socket(
             biased;
             frame = inbox.recv() => {
                 let Some(frame) = frame else { break };
-                if socket.send(Message::Text(frame)).await.is_err() {
+                if socket.send(Message::Text(frame.into())).await.is_err() {
                     break;
                 }
             }
@@ -149,7 +150,7 @@ async fn run_bidi_socket(
                 let Some(out) = out else { continue };
                 let mut open = true;
                 while let Ok(frame) = inbox.try_recv() {
-                    if socket.send(Message::Text(frame)).await.is_err() {
+                    if socket.send(Message::Text(frame.into())).await.is_err() {
                         open = false;
                         break;
                     }
@@ -158,7 +159,7 @@ async fn run_bidi_socket(
                     break 'outer;
                 }
                 for frame in out.frames {
-                    if socket.send(Message::Text(frame)).await.is_err() {
+                    if socket.send(Message::Text(frame.into())).await.is_err() {
                         open = false;
                         break;
                     }
@@ -169,7 +170,7 @@ async fn run_bidi_socket(
             }
             message = socket.recv() => {
                 let text = match message {
-                    Some(Ok(Message::Text(text))) => text,
+                    Some(Ok(Message::Text(text))) => text.to_string(),
                     Some(Ok(Message::Ping(payload))) => {
                         let _ = socket.send(Message::Pong(payload)).await;
                         continue;

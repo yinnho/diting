@@ -45,10 +45,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use tokio::sync::RwLock;
 use url::Url;
 
 use crate::SearchResultItem;
+
+/// RFC 3986 unreserved set excluded — byte-identical to `urlencoding::encode`.
+const UNRESERVED_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
+pub(crate) fn encode_query_component(s: &str) -> std::borrow::Cow<'_, str> {
+    utf8_percent_encode(s, UNRESERVED_ENCODE_SET).into()
+}
 
 // ---------------------------------------------------------------------------
 // Core types

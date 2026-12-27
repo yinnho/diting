@@ -44,7 +44,7 @@ impl SearchEngine for SogouEngine {
         };
         let url = format!(
             "https://www.sogou.com/web?query={}&page={}&ie=utf8{}",
-            urlencoding::encode(query),
+            super::encode_query_component(query),
             params.pageno,
             tsn,
         );

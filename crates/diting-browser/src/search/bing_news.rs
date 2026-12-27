@@ -39,10 +39,10 @@ impl SearchEngine for BingNewsEngine {
         let page = params.pageno.saturating_sub(1);
         let url = format!(
             "https://www.bing.com/news/infinitescrollajax?q={}&InfiniteScroll=1&first={}&SFX={}&form=PTFTNR&setlang={}",
-            urlencoding::encode(query),
+            super::encode_query_component(query),
             page * 10 + 1,
             page,
-            urlencoding::encode(&params.language),
+            super::encode_query_component(&params.language),
         );
         // time_range rides the server-side `qft` freshness window (same
         // mapping as SearXNG): day is "last hour" (interval 4) because Bing's

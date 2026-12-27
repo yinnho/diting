@@ -39,7 +39,7 @@ impl SearchEngine for GithubEngine {
         let page = params.pageno.max(1);
         let url = format!(
             "https://api.github.com/search/repositories?q={}&page={}&per_page=10",
-            urlencoding::encode(query),
+            super::encode_query_component(query),
             page,
         );
 

@@ -34,7 +34,7 @@ impl SearchEngine for StackExchangeEngine {
         let page = params.pageno.max(1);
         let url = format!(
             "https://api.stackexchange.com/2.3/search/advanced?order=desc&sort=relevance&q={}&site=stackoverflow&page={}&pagesize=10&filter=!nNPvSNVZJS",
-            urlencoding::encode(query),
+            super::encode_query_component(query),
             page,
         );
 

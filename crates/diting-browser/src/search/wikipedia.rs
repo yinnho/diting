@@ -57,7 +57,7 @@ impl SearchEngine for WikipediaEngine {
             "https://{}.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit=10&sroffset={}&srsearch={}",
             lang,
             offset,
-            urlencoding::encode(query),
+            super::encode_query_component(query),
         );
         // A CN-blocked request answers with an error page, not this JSON — the
         // search-array key is the blocked-target signature for the proxy retry.
@@ -101,7 +101,7 @@ fn parse_wikipedia_json(body: &str, lang: &str) -> Result<Vec<RawSearchResult>, 
         let url = format!(
             "https://{}.wikipedia.org/wiki/{}",
             lang,
-            urlencoding::encode(&title.replace(' ', "_"))
+            super::encode_query_component(&title.replace(' ', "_"))
         );
         // The snippet carries <span class="searchmatch"> highlight markup and
         // HTML entities — strip both before it reaches the merge layer.

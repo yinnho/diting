@@ -1373,8 +1373,11 @@ impl SessionManager {
             return;
         }
         if !waits.is_empty() {
-            let _ = tokio::time::timeout(Duration::from_secs(5), futures::future::join_all(waits))
-                .await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                futures_util::future::join_all(waits),
+            )
+            .await;
         }
         let still_empty = {
             let mgr = SESSIONS.lock().await;

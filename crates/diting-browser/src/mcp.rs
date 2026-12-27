@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use axum::{Router, body::Body};
-use futures::future::join_all;
+use futures_util::future::join_all;
 use http::{Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};

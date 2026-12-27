@@ -10,10 +10,10 @@
 //! face, R1b).
 
 use axum::extract::Path;
-use axum::extract::ws::{WebSocketUpgrade, rejection::WebSocketUpgradeRejection};
 use axum::response::{IntoResponse, Response};
 
 use crate::session::{self, SessionCommand};
+use crate::ws_upgrade::{WebSocketUpgrade, WebSocketUpgradeRejection};
 
 use super::sessions::session_err;
 
@@ -24,7 +24,7 @@ use diting::diting_js::{
 };
 
 #[cfg(feature = "screenshot")]
-use axum::extract::ws::{Message, WebSocket};
+use crate::ws_upgrade::{Message, WebSocket};
 #[cfg(feature = "screenshot")]
 use serde::Deserialize;
 #[cfg(feature = "screenshot")]
@@ -245,7 +245,7 @@ async fn run_live_ws(mut socket: WebSocket, session_id: String) {
                             break;
                         }
                     }
-                    Some(Ok(Message::Pong(_) | Message::Binary(_))) => {}
+                    Some(Ok(Message::Pong(_) | Message::Binary(_) | Message::Frame(_))) => {}
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                 }
             }
@@ -429,7 +429,7 @@ async fn poll_and_emit_frame(
             "challenge_box": meta.challenge_box,
         })
         .to_string();
-        if socket.send(Message::Text(meta_txt)).await.is_err() {
+        if socket.send(Message::Text(meta_txt.into())).await.is_err() {
             return PollOutcome::Close;
         }
         *last_meta = Some(meta);
@@ -449,7 +449,7 @@ async fn poll_and_emit_frame(
         payload.render_ms,
         &payload.png,
     );
-    if socket.send(Message::Binary(bin)).await.is_err() {
+    if socket.send(Message::Binary(bin.into())).await.is_err() {
         return PollOutcome::Close;
     }
     PollOutcome::FrameSent
@@ -490,7 +490,7 @@ async fn send_ws_error(
         "message": message,
     })
     .to_string();
-    socket.send(Message::Text(txt)).await.is_ok()
+    socket.send(Message::Text(txt.into())).await.is_ok()
 }
 
 /// Encode a 24-byte little-endian dirty-rect header followed by raw PNG bytes:

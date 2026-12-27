@@ -175,7 +175,7 @@ async fn prefetch_render_resources(
             Some((u.as_str().to_string(), Arc::new(resp.body)))
         }
     });
-    let map: PrefetchedResources = futures::future::join_all(futs)
+    let map: PrefetchedResources = futures_util::future::join_all(futs)
         .await
         .into_iter()
         .flatten()

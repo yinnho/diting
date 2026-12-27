@@ -144,10 +144,10 @@ fn routes_inner(seed_initial: bool) -> Router {
             "/json/new/",
             get(discovery::new_target).put(discovery::new_target),
         )
-        .route("/json/close/:id", get(discovery::close))
-        .route("/json/activate/:id", get(discovery::activate))
-        .route("/devtools/browser/:id", get(browser_ws))
-        .route("/devtools/page/:id", get(page_ws))
+        .route("/json/close/{id}", get(discovery::close))
+        .route("/json/activate/{id}", get(discovery::activate))
+        .route("/devtools/browser/{id}", get(browser_ws))
+        .route("/devtools/page/{id}", get(page_ws))
         .with_state(hub)
         .layer(axum::Extension(seed))
 }

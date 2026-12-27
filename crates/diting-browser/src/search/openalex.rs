@@ -30,7 +30,7 @@ impl OpenalexEngine {
 fn search_url(query: &str, pageno: usize) -> String {
     format!(
         "https://api.openalex.org/works?search={}&per-page=10&page={}",
-        urlencoding::encode(query),
+        super::encode_query_component(query),
         pageno.max(1),
     )
 }

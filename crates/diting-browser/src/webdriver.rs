@@ -26,7 +26,6 @@ use crate::session::{PageOp, SESSIONS, SessionCommand, close_session_and_wait, s
 /// Rejecting those with Axum's default 415 `text/plain` breaks standard clients.
 pub(super) struct WdJson(pub Value);
 
-#[axum::async_trait]
 impl<S: Send + Sync> FromRequest<S> for WdJson {
     type Rejection = Response;
 
@@ -211,62 +210,65 @@ fn routes_inner(bidi: Option<crate::bidi::BidiHub>) -> Router {
     }));
     let base = Router::new()
         .route(
-            "/session/:sid/timeouts",
+            "/session/{sid}/timeouts",
             get(get_timeouts).post(set_timeouts),
         )
-        .route("/session/:sid/url", get(get_url).post(set_url))
-        .route("/session/:sid/title", get(get_title))
-        .route("/session/:sid/source", get(get_source))
-        .route("/session/:sid/refresh", post(refresh))
-        .route("/session/:sid/back", post(go_back))
-        .route("/session/:sid/forward", post(go_forward))
+        .route("/session/{sid}/url", get(get_url).post(set_url))
+        .route("/session/{sid}/title", get(get_title))
+        .route("/session/{sid}/source", get(get_source))
+        .route("/session/{sid}/refresh", post(refresh))
+        .route("/session/{sid}/back", post(go_back))
+        .route("/session/{sid}/forward", post(go_forward))
         .route(
-            "/session/:sid/window",
+            "/session/{sid}/window",
             get(get_window).post(switch_window).delete(close_window),
         )
-        .route("/session/:sid/window/new", post(new_window))
-        .route("/session/:sid/window/handles", get(get_window_handles))
-        .route("/session/:sid/execute/sync", post(execute_sync))
-        .route("/session/:sid/execute/async", post(execute_async))
-        .route("/session/:sid/element", post(find_element))
-        .route("/session/:sid/elements", post(find_elements))
+        .route("/session/{sid}/window/new", post(new_window))
+        .route("/session/{sid}/window/handles", get(get_window_handles))
+        .route("/session/{sid}/execute/sync", post(execute_sync))
+        .route("/session/{sid}/execute/async", post(execute_async))
+        .route("/session/{sid}/element", post(find_element))
+        .route("/session/{sid}/elements", post(find_elements))
         .route(
-            "/session/:sid/element/:eid/element",
+            "/session/{sid}/element/{eid}/element",
             post(find_element_from),
         )
         .route(
-            "/session/:sid/element/:eid/elements",
+            "/session/{sid}/element/{eid}/elements",
             post(find_elements_from),
         )
-        .route("/session/:sid/element/:eid/click", post(element_click))
-        .route("/session/:sid/element/:eid/clear", post(element_clear))
-        .route("/session/:sid/element/:eid/value", post(element_value))
-        .route("/session/:sid/element/:eid/text", get(element_text))
-        .route("/session/:sid/element/:eid/name", get(element_name))
+        .route("/session/{sid}/element/{eid}/click", post(element_click))
+        .route("/session/{sid}/element/{eid}/clear", post(element_clear))
+        .route("/session/{sid}/element/{eid}/value", post(element_value))
+        .route("/session/{sid}/element/{eid}/text", get(element_text))
+        .route("/session/{sid}/element/{eid}/name", get(element_name))
         .route(
-            "/session/:sid/element/:eid/attribute/:name",
+            "/session/{sid}/element/{eid}/attribute/{name}",
             get(element_attribute),
         )
         .route(
-            "/session/:sid/element/:eid/property/:name",
+            "/session/{sid}/element/{eid}/property/{name}",
             get(element_property),
         )
-        .route("/session/:sid/element/:eid/selected", get(element_selected))
-        .route("/session/:sid/element/:eid/enabled", get(element_enabled))
         .route(
-            "/session/:sid/element/:eid/displayed",
+            "/session/{sid}/element/{eid}/selected",
+            get(element_selected),
+        )
+        .route("/session/{sid}/element/{eid}/enabled", get(element_enabled))
+        .route(
+            "/session/{sid}/element/{eid}/displayed",
             get(element_displayed),
         )
-        .route("/session/:sid/element/:eid/rect", get(element_rect))
+        .route("/session/{sid}/element/{eid}/rect", get(element_rect))
         .route(
-            "/session/:sid/cookie",
+            "/session/{sid}/cookie",
             get(get_cookies).post(add_cookie).delete(delete_all_cookies),
         )
-        .route("/session/:sid/cookie/:name", delete(delete_cookie))
-        .route("/session/:sid/alert/dismiss", post(no_such_alert))
-        .route("/session/:sid/alert/accept", post(no_such_alert))
+        .route("/session/{sid}/cookie/{name}", delete(delete_cookie))
+        .route("/session/{sid}/alert/dismiss", post(no_such_alert))
+        .route("/session/{sid}/alert/accept", post(no_such_alert))
         .route(
-            "/session/:sid/alert/text",
+            "/session/{sid}/alert/text",
             get(no_such_alert).post(no_such_alert),
         );
     if let Some(bidi_hub) = bidi {
@@ -275,14 +277,14 @@ fn routes_inner(bidi: Option<crate::bidi::BidiHub>) -> Router {
             post(new_session).get(crate::bidi::ws_standalone),
         )
         .route(
-            "/session/:sid",
+            "/session/{sid}",
             delete(delete_session).get(crate::bidi::ws_session),
         )
         .with_state(hub)
         .layer(axum::Extension(bidi_hub))
     } else {
         base.route("/session", post(new_session))
-            .route("/session/:sid", delete(delete_session))
+            .route("/session/{sid}", delete(delete_session))
             .with_state(hub)
     }
 }

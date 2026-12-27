@@ -44,7 +44,7 @@ impl SearchEngine for RubygemsEngine {
         // is a client-side slice (same shape as huggingface).
         let url = format!(
             "https://rubygems.org/api/v1/search.json?query={}",
-            urlencoding::encode(query),
+            super::encode_query_component(query),
         );
         let _ = params.pageno; // slicing below
 
