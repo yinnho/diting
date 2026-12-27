@@ -3,7 +3,6 @@
 
 use std::time::Duration;
 
-use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -13,7 +12,8 @@ use crate::session::{SessionCommand, send_command};
 
 use super::{
     MAX_WD_SEND_KEYS_BYTES, MAX_WD_SEND_KEYS_CHARS, WD_INTERACTION_TIMEOUT_MS, WD_REGISTRY_JS,
-    WdHub, active_engine, active_engine_and_timeouts, eval_val_priv_with_timeout, wd_err, wd_ok,
+    WdHub, WdJson, active_engine, active_engine_and_timeouts, eval_val_priv_with_timeout, wd_err,
+    wd_ok,
 };
 
 async fn find_impl(
@@ -126,7 +126,7 @@ async fn find_impl(
 pub(super) async fn find_element(
     State(hub): State<WdHub>,
     Path(sid): Path<String>,
-    Json(body): Json<Value>,
+    WdJson(body): WdJson,
 ) -> Response {
     find_impl(&hub, &sid, None, &body, false).await
 }
@@ -134,7 +134,7 @@ pub(super) async fn find_element(
 pub(super) async fn find_elements(
     State(hub): State<WdHub>,
     Path(sid): Path<String>,
-    Json(body): Json<Value>,
+    WdJson(body): WdJson,
 ) -> Response {
     find_impl(&hub, &sid, None, &body, true).await
 }
@@ -142,7 +142,7 @@ pub(super) async fn find_elements(
 pub(super) async fn find_element_from(
     State(hub): State<WdHub>,
     Path((sid, eid)): Path<(String, String)>,
-    Json(body): Json<Value>,
+    WdJson(body): WdJson,
 ) -> Response {
     find_impl(&hub, &sid, Some(&eid), &body, false).await
 }
@@ -150,7 +150,7 @@ pub(super) async fn find_element_from(
 pub(super) async fn find_elements_from(
     State(hub): State<WdHub>,
     Path((sid, eid)): Path<(String, String)>,
-    Json(body): Json<Value>,
+    WdJson(body): WdJson,
 ) -> Response {
     find_impl(&hub, &sid, Some(&eid), &body, true).await
 }
@@ -240,7 +240,7 @@ pub(super) async fn element_clear(
 pub(super) async fn element_value(
     State(hub): State<WdHub>,
     Path((sid, eid)): Path<(String, String)>,
-    Json(body): Json<Value>,
+    WdJson(body): WdJson,
 ) -> Response {
     let text = body
         .get("text")

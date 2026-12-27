@@ -118,6 +118,83 @@ pub(crate) struct BidiPendingDialog {
     pub resolver: std::sync::mpsc::SyncSender<(bool, Option<String>)>,
 }
 
+/// One discovered child `<iframe>` browsing context registered by `getTree`.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub(crate) struct BidiChildFrame {
+    pub frame_id: String,
+    pub parent_context_id: String,
+    pub top_context_id: String,
+    pub user_context: String,
+    pub url: String,
+    pub realm_id: String,
+    pub sandbox_realms: HashMap<String, String>,
+}
+
+/// Virtual headless client window state for `browser.getClientWindows` / `setClientWindowState`.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub(crate) struct BidiClientWindow {
+    pub id: String,
+    pub active: bool,
+    pub state: String,
+    pub x: i64,
+    pub y: i64,
+    pub width: u64,
+    pub height: u64,
+}
+
+/// Network body data collector registered via `network.addDataCollector`.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub(crate) struct BidiDataCollector {
+    pub id: String,
+    pub data_types: Vec<String>,
+    pub max_encoded_data_size: u64,
+    pub contexts: Option<Vec<String>>,
+    pub user_contexts: Option<Vec<String>>,
+}
+
+/// Collected network payload stored for `network.getData` / `disownData`.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub(crate) struct BidiCollectedBody {
+    pub collector_ids: Vec<String>,
+    pub context_id: String,
+    pub user_context: String,
+    pub data_type: String,
+    pub body: Vec<u8>,
+    pub is_utf8: bool,
+}
+
+/// Extensible per-session state for BiDi domains (child frames, client windows,
+/// extra headers, network data collectors, download behavior, event buffers).
+#[derive(Default)]
+#[allow(dead_code)]
+pub(crate) struct BidiSessionExtras {
+    pub child_frames: HashMap<String, BidiChildFrame>,
+    pub client_windows: HashMap<String, BidiClientWindow>,
+    pub client_window_order: Vec<String>,
+    pub download_behavior_global: Option<Value>,
+    pub download_behavior_by_uc: HashMap<String, Value>,
+    pub extra_headers_global: Vec<(String, String)>,
+    pub extra_headers_by_uc: HashMap<String, Vec<(String, String)>>,
+    pub extra_headers_by_ctx: HashMap<String, Vec<(String, String)>>,
+    pub data_collectors: HashMap<String, BidiDataCollector>,
+    pub collected_data: HashMap<String, BidiCollectedBody>,
+    pub log_buffer: Vec<(String, String, Value)>,
+    pub uc_accept_insecure: HashMap<String, bool>,
+    pub uc_unhandled_prompt: HashMap<String, Value>,
+}
+
+/// Per-context UI/window metadata.
+#[derive(Debug, Clone, Default)]
+#[allow(dead_code)]
+pub(crate) struct BidiContextMeta {
+    pub client_window: String,
+    pub active: bool,
+}
+
 /// One top-level BiDi browsing context mapped 1:1 to a Diting engine session
 /// (and Classic WebDriver window handle when backed by Classic WebDriver).
 #[allow(dead_code)] // Fields consumed across Wave 1 push/hub and Wave 2 domain handlers.
@@ -139,6 +216,7 @@ pub(crate) struct BidiContextSlot {
     pub push_task: Option<tokio::task::JoinHandle<()>>,
     pub dialog_task: Option<tokio::task::JoinHandle<()>>,
     pub fetch_task: Option<tokio::task::JoinHandle<()>>,
+    pub meta: BidiContextMeta,
 }
 
 /// Cloned lock-free handle to one browsing context for async domain commands.
@@ -146,6 +224,8 @@ pub(crate) struct BidiContextSlot {
 #[allow(dead_code)] // Consumed by Wave 2 domain commands without holding `BidiHub`.
 pub(crate) struct BidiContextRef {
     pub context_id: String,
+    pub top_context_id: String,
+    pub frame_id: Option<String>,
     pub engine_session: String,
     pub user_context: String,
     pub url: String,
@@ -162,6 +242,8 @@ pub(crate) struct BidiContextRef {
 #[allow(dead_code)] // Consumed by Wave 2 `script.rs`.
 pub(crate) struct BidiTargetRef {
     pub context_id: String,
+    pub top_context_id: String,
+    pub frame_id: Option<String>,
     pub engine_session: String,
     pub user_context: String,
     pub realm_id: String,
@@ -186,6 +268,7 @@ pub(crate) struct BidiSession {
     pub accept_insecure_certs: bool,
     pub unhandled_prompt_behavior: Value,
     pub cache_behavior_global: String,
+    pub extras: BidiSessionExtras,
 }
 
 #[derive(Default)]
@@ -208,7 +291,7 @@ impl BidiHubState {
 
     pub(crate) fn alloc_sub_id(&mut self) -> String {
         self.next_sub_id = self.next_sub_id.wrapping_add(1);
-        format!("sub-{}", self.next_sub_id)
+        uuid::Uuid::new_v4().to_string()
     }
 
     #[allow(dead_code)] // Used by Wave 2 `network.addIntercept`.
@@ -334,6 +417,11 @@ pub(crate) fn host_of(headers: &HeaderMap) -> String {
 
 /// Serialize a `BidiContextSlot` as W3C BiDi `browsingContext.Info`.
 pub(crate) fn context_info_json(slot: &BidiContextSlot) -> Value {
+    let cw = if slot.meta.client_window.is_empty() {
+        slot.context_id.as_str()
+    } else {
+        slot.meta.client_window.as_str()
+    };
     json!({
         "context": slot.context_id,
         "url": slot.url,
@@ -341,7 +429,7 @@ pub(crate) fn context_info_json(slot: &BidiContextSlot) -> Value {
         "parent": Value::Null,
         "children": [],
         "originalOpener": Value::Null,
-        "clientWindow": slot.context_id,
+        "clientWindow": cw,
     })
 }
 
@@ -368,7 +456,42 @@ pub(crate) fn realm_info_json(slot: &BidiContextSlot, sandbox: Option<&str>) -> 
     obj
 }
 
+/// Return true if `sub` matches `(method, context_opt, user_context_opt)`,
+/// treating subscriptions on a top-level navigable as covering descendant frames.
+pub(crate) fn subscription_matches_in_session(
+    session: &BidiSession,
+    sub: &BidiSubscription,
+    method: &str,
+    context_opt: Option<&str>,
+    user_context_opt: Option<&str>,
+) -> bool {
+    let module = method.split('.').next().unwrap_or("");
+    let event_match = sub.events.iter().any(|ev| ev == method || ev == module);
+    if !event_match {
+        return false;
+    }
+    if let Some(ref ctxs) = sub.contexts {
+        let Some(c) = context_opt else {
+            return false;
+        };
+        if ctxs.iter().any(|x| x == c) {
+            return true;
+        }
+        if let Some(child) = session.extras.child_frames.get(c) {
+            return ctxs
+                .iter()
+                .any(|x| x == &child.top_context_id || x == &child.parent_context_id);
+        }
+        return false;
+    }
+    if let Some(ref ucs) = sub.user_contexts {
+        return user_context_opt.is_some_and(|u| ucs.iter().any(|x| x == u));
+    }
+    true
+}
+
 /// Return true if `sub` matches `(method, context_opt, user_context_opt)`.
+#[allow(dead_code)]
 pub(crate) fn subscription_matches(
     sub: &BidiSubscription,
     method: &str,
@@ -398,10 +521,9 @@ pub(crate) fn has_event_subscriber_locked(
     user_context_opt: Option<&str>,
 ) -> bool {
     session.clients.values().any(|client| {
-        client
-            .subscriptions
-            .values()
-            .any(|sub| subscription_matches(sub, method, context_opt, user_context_opt))
+        client.subscriptions.values().any(|sub| {
+            subscription_matches_in_session(session, sub, method, context_opt, user_context_opt)
+        })
     })
 }
 
@@ -416,14 +538,46 @@ pub(crate) fn emit_event_locked(
 ) {
     let mut encoded: Option<String> = None;
     for client in session.clients.values() {
-        let matched = client
-            .subscriptions
-            .values()
-            .any(|sub| subscription_matches(sub, method, context_opt, user_context_opt));
+        let matched = client.subscriptions.values().any(|sub| {
+            subscription_matches_in_session(session, sub, method, context_opt, user_context_opt)
+        });
         if matched {
             let frame = encoded.get_or_insert_with(|| event_frame(method, params.clone()));
             let _ = client.outbox.send(frame.clone());
         }
+    }
+}
+
+/// Emit a BiDi event and buffer `log.entryAdded` entries for replay upon late
+/// `session.subscribe(["log.entryAdded"])`.
+#[allow(dead_code)]
+pub(crate) fn emit_and_buffer_log_locked(
+    session: &mut BidiSession,
+    context_id: &str,
+    user_context: &str,
+    params: Value,
+) {
+    let delivered = has_event_subscriber_locked(
+        session,
+        "log.entryAdded",
+        Some(context_id),
+        Some(user_context),
+    );
+    emit_event_locked(
+        session,
+        Some(context_id),
+        Some(user_context),
+        "log.entryAdded",
+        params.clone(),
+    );
+    if !delivered {
+        if session.extras.log_buffer.len() >= 100 {
+            session.extras.log_buffer.remove(0);
+        }
+        session
+            .extras
+            .log_buffer
+            .push((context_id.to_string(), user_context.to_string(), params));
     }
 }
 

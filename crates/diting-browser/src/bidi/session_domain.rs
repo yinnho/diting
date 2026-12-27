@@ -14,11 +14,11 @@ use tokio::sync::{RwLock, mpsc};
 
 use crate::context_registry::BrowserContextRegistry;
 
-use super::envelope::BidiError;
+use super::envelope::{BidiError, event_frame};
 use super::hub::{
     BidiClient, BidiHub, BidiQuotaGuard, BidiSession, BidiSubscription, DEFAULT_USER_CONTEXT,
     MAX_BIDI_SESSIONS, MAX_BIDI_TOTAL_CONTEXTS, close_bidi_session, create_bidi_context,
-    parse_accept_insecure_certs, parse_unhandled_prompt_behavior,
+    parse_accept_insecure_certs, parse_unhandled_prompt_behavior, subscription_matches_in_session,
 };
 
 /// Known W3C WebDriver BiDi module-level subscription prefixes.
@@ -29,6 +29,7 @@ const KNOWN_EVENTS: &[&str] = &[
     "browsingContext.contextCreated",
     "browsingContext.contextDestroyed",
     "browsingContext.navigationStarted",
+    "browsingContext.navigationCommitted",
     "browsingContext.fragmentNavigated",
     "browsingContext.historyUpdated",
     "browsingContext.domContentLoaded",
@@ -54,6 +55,59 @@ const KNOWN_EVENTS: &[&str] = &[
 /// Return true if `name` is a valid W3C WebDriver BiDi event name or module name.
 pub(crate) fn is_valid_event_or_module(name: &str) -> bool {
     KNOWN_MODULES.contains(&name) || KNOWN_EVENTS.contains(&name)
+}
+
+/// Validate and expand BiDi module/event names into deduplicated concrete event names.
+fn expand_events(raw: &[String]) -> Result<Vec<String>, BidiError> {
+    let mut expanded = Vec::new();
+    for name in raw {
+        if !is_valid_event_or_module(name) {
+            return Err(BidiError::invalid_argument(format!(
+                "unknown BiDi event or module: {name}"
+            )));
+        }
+        if KNOWN_MODULES.contains(&name.as_str()) {
+            let prefix = format!("{name}.");
+            for &ev in KNOWN_EVENTS {
+                if ev.starts_with(&prefix) && !expanded.iter().any(|x| x == ev) {
+                    expanded.push(ev.to_string());
+                }
+            }
+        } else if !expanded.iter().any(|x| x == name) {
+            expanded.push(name.clone());
+        }
+    }
+    Ok(expanded)
+}
+
+/// Resolve each requested browsing context (including child iframes) to its
+/// top-level navigable per W3C WebDriver BiDi `session.subscribe` semantics.
+fn resolve_top_level_contexts(
+    session: &BidiSession,
+    ctxs: &[String],
+) -> Result<Vec<String>, BidiError> {
+    let mut resolved = Vec::with_capacity(ctxs.len());
+    for c in ctxs {
+        if session.contexts.contains_key(c) {
+            if !resolved.contains(c) {
+                resolved.push(c.clone());
+            }
+        } else if let Some(child) = session.extras.child_frames.get(c) {
+            if !session.contexts.contains_key(&child.top_context_id) {
+                return Err(BidiError::no_such_frame(format!(
+                    "unknown browsing context: {c}"
+                )));
+            }
+            if !resolved.contains(&child.top_context_id) {
+                resolved.push(child.top_context_id.clone());
+            }
+        } else {
+            return Err(BidiError::no_such_frame(format!(
+                "unknown browsing context: {c}"
+            )));
+        }
+    }
+    Ok(resolved)
 }
 
 pub(crate) async fn dispatch(
@@ -167,6 +221,7 @@ pub(crate) async fn handle_new(
                 accept_insecure_certs,
                 unhandled_prompt_behavior: unhandled_prompt_behavior.clone(),
                 cache_behavior_global: "default".to_string(),
+                extras: Default::default(),
             },
         );
         // `_quota` drops here; session is now counted in `guard.sessions.len()` and
@@ -260,23 +315,17 @@ pub(crate) async fn handle_subscribe(
     let events_val = params
         .get("events")
         .ok_or_else(|| BidiError::invalid_argument("missing required 'events' parameter"))?;
-    let events = parse_string_list(events_val, "events", true)?;
-    for ev in &events {
-        if !is_valid_event_or_module(ev) {
-            return Err(BidiError::invalid_argument(format!(
-                "unknown BiDi event or module: {ev}"
-            )));
-        }
-    }
+    let raw_events = parse_string_list(events_val, "events", true)?;
+    let events = expand_events(&raw_events)?;
 
-    let contexts = match params.get("contexts") {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(parse_string_list(v, "contexts", true)?),
-    };
-    let user_contexts = match params.get("userContexts") {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(parse_string_list(v, "userContexts", true)?),
-    };
+    let contexts = params
+        .get("contexts")
+        .map(|v| parse_string_list(v, "contexts", true))
+        .transpose()?;
+    let user_contexts = params
+        .get("userContexts")
+        .map(|v| parse_string_list(v, "userContexts", true))
+        .transpose()?;
     if contexts.is_some() && user_contexts.is_some() {
         return Err(BidiError::invalid_argument(
             "'contexts' and 'userContexts' are mutually exclusive",
@@ -289,15 +338,10 @@ pub(crate) async fn handle_subscribe(
         .sessions
         .get_mut(&sid)
         .ok_or_else(|| BidiError::invalid_session_id("session not found"))?;
-    if let Some(ref ctxs) = contexts {
-        for c in ctxs {
-            if !session.contexts.contains_key(c) {
-                return Err(BidiError::no_such_frame(format!(
-                    "unknown browsing context: {c}"
-                )));
-            }
-        }
-    }
+    let normalized_contexts = contexts
+        .as_deref()
+        .map(|ctxs| resolve_top_level_contexts(session, ctxs))
+        .transpose()?;
     if let Some(ref ucs) = user_contexts {
         for uc in ucs {
             if !session.user_contexts.contains_key(uc) {
@@ -307,19 +351,68 @@ pub(crate) async fn handle_subscribe(
             }
         }
     }
+    if !session.clients.contains_key(&client_id) {
+        return Err(BidiError::invalid_session_id(
+            "client not attached to session",
+        ));
+    }
+    let new_sub = BidiSubscription {
+        id: sub_id.clone(),
+        events,
+        contexts: normalized_contexts,
+        user_contexts,
+    };
+
+    // Replay buffered `log.entryAdded` events matched by the new subscription
+    // (and not already covered by an existing subscription on this client).
+    let mut replayed_logs: Vec<Value> = Vec::new();
+    if !session.extras.log_buffer.is_empty()
+        && new_sub.events.iter().any(|ev| ev == "log.entryAdded")
+    {
+        let buf = std::mem::take(&mut session.extras.log_buffer);
+        let mut remaining = Vec::with_capacity(buf.len());
+        for (ctx_id, uc_id, entry_params) in buf {
+            let matches_new = subscription_matches_in_session(
+                session,
+                &new_sub,
+                "log.entryAdded",
+                Some(&ctx_id),
+                Some(&uc_id),
+            );
+            if matches_new {
+                let already_sub =
+                    session.clients[&client_id]
+                        .subscriptions
+                        .values()
+                        .any(|existing| {
+                            subscription_matches_in_session(
+                                session,
+                                existing,
+                                "log.entryAdded",
+                                Some(&ctx_id),
+                                Some(&uc_id),
+                            )
+                        });
+                if !already_sub {
+                    replayed_logs.push(entry_params);
+                }
+            } else {
+                remaining.push((ctx_id, uc_id, entry_params));
+            }
+        }
+        session.extras.log_buffer = remaining;
+    }
+
     let client = session
         .clients
         .get_mut(&client_id)
         .ok_or_else(|| BidiError::invalid_session_id("client not attached to session"))?;
-    client.subscriptions.insert(
-        sub_id.clone(),
-        BidiSubscription {
-            id: sub_id.clone(),
-            events,
-            contexts,
-            user_contexts,
-        },
-    );
+    client.subscriptions.insert(sub_id.clone(), new_sub);
+    for entry_params in replayed_logs {
+        let _ = client
+            .outbox
+            .send(event_frame("log.entryAdded", entry_params));
+    }
     Ok(json!({ "subscription": sub_id }))
 }
 
@@ -335,16 +428,11 @@ pub(crate) async fn handle_unsubscribe(
         .clone()
         .ok_or_else(|| BidiError::invalid_session_id("no active BiDi session"))?;
 
-    let has_subs = params.get("subscriptions").is_some();
-    let has_events = params.get("events").is_some();
-    if has_subs == has_events {
-        return Err(BidiError::invalid_argument(
-            "session.unsubscribe requires either 'subscriptions' or 'events'",
-        ));
-    }
-
-    if has_subs {
-        let sub_ids = parse_string_list(&params["subscriptions"], "subscriptions", true)?;
+    // Per W3C BiDi `session.UnsubscribeParameters` ordered choice,
+    // `subscriptions` (UnsubscribeByIDRequest) takes precedence over `events`
+    // (UnsubscribeByAttributesRequest) when both are provided.
+    if let Some(subs_val) = params.get("subscriptions") {
+        let sub_ids = parse_string_list(subs_val, "subscriptions", true)?;
         let mut guard = hub.lock().await;
         let session = guard
             .sessions
@@ -367,59 +455,60 @@ pub(crate) async fn handle_unsubscribe(
         return Ok(json!({}));
     }
 
-    let events = parse_string_list(&params["events"], "events", true)?;
-    for ev in &events {
-        if !is_valid_event_or_module(ev) {
-            return Err(BidiError::invalid_argument(format!(
-                "unknown BiDi event or module: {ev}"
-            )));
-        }
-    }
-    let contexts = match params.get("contexts") {
-        None | Some(Value::Null) => None,
-        Some(v) => Some(parse_string_list(v, "contexts", true)?),
+    let Some(events_val) = params.get("events") else {
+        return Err(BidiError::invalid_argument(
+            "session.unsubscribe requires 'subscriptions' or 'events'",
+        ));
     };
+    let raw_events = parse_string_list(events_val, "events", true)?;
+    let events = expand_events(&raw_events)?;
+    let contexts = params
+        .get("contexts")
+        .map(|v| parse_string_list(v, "contexts", true))
+        .transpose()?;
 
     let mut guard = hub.lock().await;
     let session = guard
         .sessions
         .get_mut(&sid)
         .ok_or_else(|| BidiError::invalid_session_id("session not found"))?;
-    if let Some(ref ctxs) = contexts {
-        for c in ctxs {
-            if !session.contexts.contains_key(c) {
-                return Err(BidiError::no_such_frame(format!(
-                    "unknown browsing context: {c}"
-                )));
-            }
-        }
-    }
+    let normalized_contexts = contexts
+        .as_deref()
+        .map(|ctxs| resolve_top_level_contexts(session, ctxs))
+        .transpose()?;
     let client = session
         .clients
         .get_mut(&client_id)
         .ok_or_else(|| BidiError::invalid_session_id("client not attached to session"))?;
 
-    // Remove matching events from subscriptions whose context scope matches.
-    let mut to_remove = Vec::new();
-    for (id, sub) in client.subscriptions.iter_mut() {
-        let scope_match = match (&contexts, &sub.contexts) {
+    let scope_matches = |sub: &BidiSubscription| -> bool {
+        match (&normalized_contexts, &sub.contexts) {
             (None, None) => sub.user_contexts.is_none(),
             (Some(want), Some(have)) => want.iter().all(|c| have.contains(c)),
             _ => false,
-        };
-        if scope_match {
-            sub.events.retain(|e| {
-                !events
-                    .iter()
-                    .any(|target| e == target || e.split('.').next().is_some_and(|m| m == target))
-            });
-            if sub.events.is_empty() {
-                to_remove.push(id.clone());
-            }
+        }
+    };
+
+    // Atomic check: every requested event must currently be subscribed in the
+    // target scope before mutating any subscription.
+    for target in &events {
+        let subscribed = client
+            .subscriptions
+            .values()
+            .any(|sub| scope_matches(sub) && sub.events.iter().any(|e| e == target));
+        if !subscribed {
+            return Err(BidiError::invalid_argument(format!(
+                "not subscribed to event: {target}"
+            )));
         }
     }
-    for id in to_remove {
-        client.subscriptions.remove(&id);
+
+    // Remove matching events from matching subscriptions while keeping the
+    // subscription ID registered until unsubscribed via `subscriptions`.
+    for sub in client.subscriptions.values_mut() {
+        if scope_matches(sub) {
+            sub.events.retain(|e| !events.iter().any(|t| t == e));
+        }
     }
     Ok(json!({}))
 }

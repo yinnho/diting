@@ -30,8 +30,9 @@ pub use commands::MAX_PAGE_RANGE_SEGMENTS;
 #[cfg(any(test, not(all(feature = "screenshot", feature = "authoring"))))]
 pub use commands::parse_pdf_page_ranges;
 pub use commands::{
-    CallOnRequest, CdpCookieOp, DragWaypoint, EmulateOp, HandleParts, InspectorHandle, PageOp,
-    PrintToPdfError, SameDocumentKind, ScrollDirection, SessionCommand, SessionEvent,
+    CallOnRequest, CdpCookieOp, DragWaypoint, EmulateOp, HandleParts, InspectorHandle,
+    PageNavigation, PageOp, PrintToPdfError, SameDocumentKind, ScrollDirection, SessionCommand,
+    SessionEvent,
 };
 pub(crate) use interact::{mouse_button_code, mouse_button_mask};
 pub use manager::{SESSIONS, SessionManager};

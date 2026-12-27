@@ -130,6 +130,7 @@ pub(crate) async fn attach_classic_session(
         accept_insecure_certs,
         unhandled_prompt_behavior,
         cache_behavior_global: "default".to_string(),
+        extras: Default::default(),
     };
 
     let mut guard = hub.lock().await;

@@ -1,6 +1,5 @@
 //! W3C WebDriver cookie endpoints split out of `webdriver.rs`.
 
-use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -8,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::session::{SessionCommand, send_command};
 
-use super::{WdHub, active_engine, eval_val, wd_err, wd_ok};
+use super::{WdHub, WdJson, active_engine, eval_val, wd_err, wd_ok};
 
 pub(super) async fn get_cookies(State(hub): State<WdHub>, Path(sid): Path<String>) -> Response {
     let engine = match active_engine(&hub, &sid).await {
@@ -44,7 +43,7 @@ pub(super) async fn get_cookies(State(hub): State<WdHub>, Path(sid): Path<String
 pub(super) async fn add_cookie(
     State(hub): State<WdHub>,
     Path(sid): Path<String>,
-    Json(body): Json<Value>,
+    WdJson(body): WdJson,
 ) -> Response {
     let engine = match active_engine(&hub, &sid).await {
         Ok(e) => e,

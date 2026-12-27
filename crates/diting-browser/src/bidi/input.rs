@@ -1,31 +1,36 @@
 //! W3C WebDriver BiDi `input` domain:
 //! `input.performActions`, `input.releaseActions`, `input.setFiles`.
 //!
-//! Lock discipline: `BidiHub` is NEVER held across `.await`.
+//! Lock discipline: `BidiHub` and `INPUT_STATES` are NEVER held across `.await`.
 
-use std::io::Read as _;
-use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+#[path = "input_validate.rs"]
+mod input_validate;
 
-use base64::Engine as _;
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
 use diting::diting_js::{
     NativeInputOp, NativeKeyEvent, NativeKeyKind, NativeMouseEvent, NativeMouseKind,
 };
 use serde_json::{Value, json};
 
-use crate::session::{SessionCommand, send_command};
+use crate::session::{SessionCommand, SessionError, send_command};
 
 use super::envelope::BidiError;
 use super::hub::{BidiContextRef, BidiHub, emit_console_calls, resolve_context};
 use super::remote_value::BIDI_SERIALIZE_HELPER_JS;
 
-const MAX_SAFE_JS_UINT: u64 = 9_007_199_254_740_991;
+use input_validate::{
+    ActionSource, ActionStep, ContextInputState, CtxGeom, JS_FRAME_AND_HIT_HELPERS,
+    JS_IS_DISABLED_HELPER, MAX_FILE_INPUT_COUNT, MappedKey, Origin, PointerProps, PointerType,
+    SourceKind, TouchBatchItem, build_touch_batch_js, buttons_mask, check_viewport_bounds,
+    js_opt_str, js_str, load_ctx_state, map_webdriver_key, modifiers_mask, parse_action_sources,
+    pointer_props_json, read_file_specs, save_ctx_state, take_ctx_state,
+};
+
 const MAX_TICK_SLEEP_MS: u64 = 30_000;
-const MAX_ACTION_SOURCES: usize = 256;
-const MAX_ACTION_TICKS: usize = 10_000;
 const INPUT_TIMEOUT_MS: u64 = 15_000;
-const MAX_FILE_INPUT_COUNT: usize = 256;
-const MAX_FILE_INPUT_BYTES: u64 = 128 * 1024 * 1024;
+const DBLCLICK_INTERVAL_MS: u64 = 550;
 
 /// Dispatch any `input.*` command for active session `sid`.
 pub(crate) async fn dispatch(
@@ -45,469 +50,976 @@ pub(crate) async fn dispatch(
 }
 
 // ---------------------------------------------------------------------------
-// Action AST & validation
+// Engine transport & origin geometry
 // ---------------------------------------------------------------------------
 
-#[derive(Debug)]
-enum Origin {
-    Viewport,
-    Pointer,
-    Element(String),
+#[derive(Clone, Copy)]
+struct ExecCtx<'a> {
+    hub: &'a BidiHub,
+    sid: &'a str,
+    ctx: &'a BidiContextRef,
 }
 
-enum SourceKind {
-    None,
-    Key,
-    Pointer,
-    Wheel,
-}
-
-#[derive(Debug)]
-enum ActionStep {
-    Pause(u64),
-    KeyDown(String),
-    KeyUp(String),
-    PointerDown(u32),
-    PointerUp(u32),
-    PointerMove {
-        x: f64,
-        y: f64,
-        duration: u64,
-        origin: Origin,
-    },
-    WheelScroll {
-        x: f64,
-        y: f64,
-        dx: f64,
-        dy: f64,
-        duration: u64,
-        origin: Origin,
-    },
-}
-
-fn opt_duration(o: &serde_json::Map<String, Value>) -> Result<u64, BidiError> {
-    match o.get("duration") {
-        None | Some(Value::Null) => Ok(0),
-        Some(v) => v
-            .as_u64()
-            .filter(|&n| n <= MAX_SAFE_JS_UINT)
-            .ok_or_else(|| BidiError::invalid_argument("duration must be non-negative integer")),
+fn map_session_err_for_input(err: SessionError) -> BidiError {
+    match err {
+        SessionError::NotFound(m) | SessionError::Expired(m) | SessionError::ThreadDied(m) => {
+            BidiError::no_such_frame(m)
+        }
+        other => BidiError::from_session_err(other),
     }
 }
 
-fn req_f64(o: &serde_json::Map<String, Value>, k: &str) -> Result<f64, BidiError> {
-    o.get(k)
-        .and_then(Value::as_f64)
-        .filter(|n| n.is_finite())
-        .ok_or_else(|| BidiError::invalid_argument(format!("'{k}' must be a finite number")))
-}
-
-fn parse_origin(val: Option<&Value>, allow_pointer: bool) -> Result<Origin, BidiError> {
-    match val {
-        None | Some(Value::Null) => Ok(Origin::Viewport),
-        Some(Value::String(s)) if s == "viewport" => Ok(Origin::Viewport),
-        Some(Value::String(s)) if s == "pointer" && allow_pointer => Ok(Origin::Pointer),
-        Some(Value::Object(o)) if o.get("type").and_then(Value::as_str) == Some("element") => {
-            let sid = o
-                .get("element")
-                .and_then(|e| e.get("sharedId"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| BidiError::invalid_argument("element origin missing sharedId"))?;
-            Ok(Origin::Element(sid.to_string()))
+async fn eval_priv_json(
+    ec: &ExecCtx<'_>,
+    script: String,
+    timeout_ms: u64,
+) -> Result<Value, BidiError> {
+    let (out, _, calls, _) = send_command(&ec.ctx.engine_session, |reply| {
+        SessionCommand::EvalRemotePrivileged {
+            script,
+            await_promise: false,
+            return_by_value: true,
+            timeout_ms: Some(timeout_ms),
+            reply,
         }
-        Some(_) => Err(BidiError::invalid_argument("invalid action origin")),
-    }
-}
-
-fn parse_step(kind: &SourceKind, kind_s: &str, raw: &Value) -> Result<ActionStep, BidiError> {
-    let o = raw
-        .as_object()
-        .ok_or_else(|| BidiError::invalid_argument("action must be an object"))?;
-    let atype = o
-        .get("type")
-        .and_then(Value::as_str)
-        .ok_or_else(|| BidiError::invalid_argument("action missing string 'type'"))?;
-    match (kind, atype) {
-        (_, "pause") => Ok(ActionStep::Pause(opt_duration(o)?)),
-        (SourceKind::Key, "keyDown" | "keyUp") => {
-            let v = o
-                .get("value")
-                .and_then(Value::as_str)
-                .filter(|s| s.chars().count() == 1)
-                .ok_or_else(|| {
-                    BidiError::invalid_argument("key action 'value' must be 1 Unicode character")
-                })?;
-            Ok(if atype == "keyDown" {
-                ActionStep::KeyDown(v.to_string())
-            } else {
-                ActionStep::KeyUp(v.to_string())
-            })
-        }
-        (SourceKind::Pointer, "pointerDown" | "pointerUp") => {
-            let b = o
-                .get("button")
-                .and_then(Value::as_u64)
-                .filter(|&n| n <= u32::MAX as u64)
-                .ok_or_else(|| BidiError::invalid_argument("button must be non-negative int"))?
-                as u32;
-            Ok(if atype == "pointerDown" {
-                ActionStep::PointerDown(b)
-            } else {
-                ActionStep::PointerUp(b)
-            })
-        }
-        (SourceKind::Pointer, "pointerMove") => Ok(ActionStep::PointerMove {
-            x: req_f64(o, "x")?,
-            y: req_f64(o, "y")?,
-            duration: opt_duration(o)?,
-            origin: parse_origin(o.get("origin"), true)?,
-        }),
-        (SourceKind::Wheel, "scroll") => Ok(ActionStep::WheelScroll {
-            x: req_f64(o, "x")?,
-            y: req_f64(o, "y")?,
-            dx: req_f64(o, "deltaX")?,
-            dy: req_f64(o, "deltaY")?,
-            duration: opt_duration(o)?,
-            origin: parse_origin(o.get("origin"), false)?,
-        }),
-        _ => Err(BidiError::invalid_argument(format!(
-            "invalid action '{atype}' for source '{kind_s}'"
-        ))),
-    }
-}
-
-fn parse_action_sources(val: &Value) -> Result<Vec<Vec<ActionStep>>, BidiError> {
-    let arr = val
-        .as_array()
-        .ok_or_else(|| BidiError::invalid_argument("'actions' must be an array"))?;
-    if arr.len() > MAX_ACTION_SOURCES {
-        return Err(BidiError::invalid_argument("too many action sources"));
-    }
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        let o = item
-            .as_object()
-            .ok_or_else(|| BidiError::invalid_argument("action source must be an object"))?;
-        if o.get("id").and_then(Value::as_str).is_none() {
-            return Err(BidiError::invalid_argument("action source missing 'id'"));
-        }
-        let kind_s = o
-            .get("type")
-            .and_then(Value::as_str)
-            .ok_or_else(|| BidiError::invalid_argument("action source missing 'type'"))?;
-        let kind = match kind_s {
-            "none" => SourceKind::None,
-            "key" => SourceKind::Key,
-            "pointer" => {
-                if let Some(p) = o.get("parameters") {
-                    let po = p
-                        .as_object()
-                        .ok_or_else(|| BidiError::invalid_argument("parameters must be object"))?;
-                    if let Some(pt) = po.get("pointerType")
-                        && !matches!(pt.as_str(), Some("mouse" | "pen" | "touch"))
-                    {
-                        return Err(BidiError::invalid_argument("invalid pointerType"));
-                    }
-                }
-                SourceKind::Pointer
-            }
-            "wheel" => SourceKind::Wheel,
-            other => {
-                return Err(BidiError::invalid_argument(format!(
-                    "unknown action source type: {other}"
-                )));
-            }
-        };
-        let list = o
-            .get("actions")
-            .and_then(Value::as_array)
-            .ok_or_else(|| BidiError::invalid_argument("source missing 'actions' array"))?;
-        if list.len() > MAX_ACTION_TICKS {
-            return Err(BidiError::invalid_argument("too many action ticks"));
-        }
-        let steps = list
-            .iter()
-            .map(|a| parse_step(&kind, kind_s, a))
-            .collect::<Result<Vec<_>, _>>()?;
-        out.push(steps);
-    }
-    Ok(out)
-}
-
-// ---------------------------------------------------------------------------
-// W3C WebDriver PUA key table (\u{E000}..\u{E05D}) & bitmasks
-// ---------------------------------------------------------------------------
-
-const WD_PUA_KEYS: &[(char, &str, &str, i64, bool)] = &[
-    ('\u{E000}', "Unidentified", "", 0, false),
-    ('\u{E001}', "Cancel", "Cancel", 3, false),
-    ('\u{E002}', "Help", "Help", 6, false),
-    ('\u{E003}', "Backspace", "Backspace", 8, false),
-    ('\u{E004}', "Tab", "Tab", 9, false),
-    ('\u{E005}', "Clear", "Numpad5", 12, false),
-    ('\u{E006}', "Enter", "Enter", 13, false),
-    ('\u{E007}', "Enter", "NumpadEnter", 13, false),
-    ('\u{E008}', "Shift", "ShiftLeft", 16, false),
-    ('\u{E009}', "Control", "ControlLeft", 17, false),
-    ('\u{E00A}', "Alt", "AltLeft", 18, false),
-    ('\u{E00B}', "Pause", "Pause", 19, false),
-    ('\u{E00C}', "Escape", "Escape", 27, false),
-    ('\u{E00D}', " ", "Space", 32, true),
-    ('\u{E00E}', "PageUp", "PageUp", 33, false),
-    ('\u{E00F}', "PageDown", "PageDown", 34, false),
-    ('\u{E010}', "End", "End", 35, false),
-    ('\u{E011}', "Home", "Home", 36, false),
-    ('\u{E012}', "ArrowLeft", "ArrowLeft", 37, false),
-    ('\u{E013}', "ArrowUp", "ArrowUp", 38, false),
-    ('\u{E014}', "ArrowRight", "ArrowRight", 39, false),
-    ('\u{E015}', "ArrowDown", "ArrowDown", 40, false),
-    ('\u{E016}', "Insert", "Insert", 45, false),
-    ('\u{E017}', "Delete", "Delete", 46, false),
-    ('\u{E018}', ";", "Semicolon", 186, true),
-    ('\u{E019}', "=", "Equal", 187, true),
-    ('\u{E01A}', "0", "Numpad0", 96, true),
-    ('\u{E01B}', "1", "Numpad1", 97, true),
-    ('\u{E01C}', "2", "Numpad2", 98, true),
-    ('\u{E01D}', "3", "Numpad3", 99, true),
-    ('\u{E01E}', "4", "Numpad4", 100, true),
-    ('\u{E01F}', "5", "Numpad5", 101, true),
-    ('\u{E020}', "6", "Numpad6", 102, true),
-    ('\u{E021}', "7", "Numpad7", 103, true),
-    ('\u{E022}', "8", "Numpad8", 104, true),
-    ('\u{E023}', "9", "Numpad9", 105, true),
-    ('\u{E024}', "*", "NumpadMultiply", 106, true),
-    ('\u{E025}', "+", "NumpadAdd", 107, true),
-    ('\u{E026}', ",", "NumpadComma", 108, true),
-    ('\u{E027}', "-", "NumpadSubtract", 109, true),
-    ('\u{E028}', ".", "NumpadDecimal", 110, true),
-    ('\u{E029}', "/", "NumpadDivide", 111, true),
-    ('\u{E031}', "F1", "F1", 112, false),
-    ('\u{E032}', "F2", "F2", 113, false),
-    ('\u{E033}', "F3", "F3", 114, false),
-    ('\u{E034}', "F4", "F4", 115, false),
-    ('\u{E035}', "F5", "F5", 116, false),
-    ('\u{E036}', "F6", "F6", 117, false),
-    ('\u{E037}', "F7", "F7", 118, false),
-    ('\u{E038}', "F8", "F8", 119, false),
-    ('\u{E039}', "F9", "F9", 120, false),
-    ('\u{E03A}', "F10", "F10", 121, false),
-    ('\u{E03B}', "F11", "F11", 122, false),
-    ('\u{E03C}', "F12", "F12", 123, false),
-    ('\u{E03D}', "Meta", "MetaLeft", 91, false),
-    ('\u{E040}', "ZenkakuHankaku", "Backquote", 229, false),
-    ('\u{E050}', "Shift", "ShiftRight", 16, false),
-    ('\u{E051}', "Control", "ControlRight", 17, false),
-    ('\u{E052}', "Alt", "AltRight", 18, false),
-    ('\u{E053}', "Meta", "MetaRight", 93, false),
-    ('\u{E054}', "PageUp", "Numpad9", 33, false),
-    ('\u{E055}', "PageDown", "Numpad3", 34, false),
-    ('\u{E056}', "End", "Numpad1", 35, false),
-    ('\u{E057}', "Home", "Numpad7", 36, false),
-    ('\u{E058}', "ArrowLeft", "Numpad4", 37, false),
-    ('\u{E059}', "ArrowUp", "Numpad8", 38, false),
-    ('\u{E05A}', "ArrowRight", "Numpad6", 39, false),
-    ('\u{E05B}', "ArrowDown", "Numpad2", 40, false),
-    ('\u{E05C}', "Insert", "Numpad0", 45, false),
-    ('\u{E05D}', "Delete", "NumpadDecimal", 46, false),
-];
-
-fn map_webdriver_key(raw: &str) -> (String, String, i64, bool) {
-    let ch = raw.chars().next().unwrap_or('\0');
-    if let Some(&(_, k, c, vk, p)) = WD_PUA_KEYS.iter().find(|&&(u, ..)| u == ch) {
-        return (k.into(), c.into(), vk, p);
-    }
-    match ch {
-        '\r' | '\n' => ("Enter".into(), "Enter".into(), 13, false),
-        '\t' => ("Tab".into(), "Tab".into(), 9, false),
-        ' ' => (" ".into(), "Space".into(), 32, true),
-        'a'..='z' => {
-            let up = ch.to_ascii_uppercase();
-            (ch.to_string(), format!("Key{up}"), up as i64, true)
-        }
-        'A'..='Z' => (ch.to_string(), format!("Key{ch}"), ch as i64, true),
-        '0'..='9' => (ch.to_string(), format!("Digit{ch}"), ch as i64, true),
-        _ => {
-            let (code, vk) = match ch {
-                '-' | '_' => ("Minus", 189),
-                '=' | '+' => ("Equal", 187),
-                '[' | '{' => ("BracketLeft", 219),
-                ']' | '}' => ("BracketRight", 221),
-                '\\' | '|' => ("Backslash", 220),
-                ';' | ':' => ("Semicolon", 186),
-                '\'' | '"' => ("Quote", 222),
-                '`' | '~' => ("Backquote", 192),
-                ',' | '<' => ("Comma", 188),
-                '.' | '>' => ("Period", 190),
-                '/' | '?' => ("Slash", 191),
-                _ => ("", ch as i64),
-            };
-            (ch.to_string(), code.into(), vk, !ch.is_control())
-        }
-    }
-}
-
-fn modifiers_mask(pressed_keys: &[String]) -> i64 {
-    pressed_keys.iter().fold(0i64, |acc, k| {
-        acc | match k.chars().next() {
-            Some('\u{E00A}' | '\u{E052}') => 1,
-            Some('\u{E009}' | '\u{E051}') => 2,
-            Some('\u{E03D}' | '\u{E053}') => 4,
-            Some('\u{E008}' | '\u{E050}') => 8,
-            _ => 0,
-        }
-    })
-}
-
-fn buttons_mask(pressed_buttons: &[u32]) -> u64 {
-    pressed_buttons.iter().fold(0u64, |acc, &b| {
-        acc | match b {
-            0 => 1,
-            1 => 4,
-            2 => 2,
-            3 => 8,
-            4 => 16,
-            _ => 0,
-        }
-    })
-}
-
-fn js_str(s: &str) -> String {
-    serde_json::to_string(s)
-        .unwrap_or_else(|_| "\"\"".into())
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
-}
-
-// ---------------------------------------------------------------------------
-// Dispatch helpers
-// ---------------------------------------------------------------------------
-
-async fn dispatch_op(
-    hub: &BidiHub,
-    sid: &str,
-    ctx: &BidiContextRef,
-    op: NativeInputOp,
-) -> Result<(), BidiError> {
-    let (_, calls, _) = send_command(&ctx.engine_session, |reply| SessionCommand::DispatchInput {
-        op: Box::new(op),
-        timeout_ms: Some(INPUT_TIMEOUT_MS),
-        reply,
     })
     .await
-    .map_err(BidiError::from_session_err)?;
-    emit_console_calls(hub, sid, &ctx.context_id, calls).await;
+    .map_err(map_session_err_for_input)?;
+    emit_console_calls(ec.hub, ec.sid, &ec.ctx.context_id, calls).await;
+    if let Some(exc) = out.exception {
+        return Err(BidiError::unknown_error(exc.text()));
+    }
+    Ok(out.info.value.unwrap_or(Value::Null))
+}
+
+async fn dispatch_op(ec: &ExecCtx<'_>, op: NativeInputOp) -> Result<(), BidiError> {
+    let (_, calls, _) = send_command(&ec.ctx.engine_session, |reply| {
+        SessionCommand::DispatchInput {
+            op: Box::new(op),
+            timeout_ms: Some(INPUT_TIMEOUT_MS),
+            reply,
+        }
+    })
+    .await
+    .map_err(map_session_err_for_input)?;
+    emit_console_calls(ec.hub, ec.sid, &ec.ctx.context_id, calls).await;
     Ok(())
 }
 
-async fn dispatch_key(
-    hub: &BidiHub,
-    sid: &str,
-    ctx: &BidiContextRef,
+async fn resolve_origin_point(
+    ec: &ExecCtx<'_>,
+    origin: &Origin,
+    cur_xy: (f64, f64),
+    xy: (f64, f64),
+) -> Result<(CtxGeom, f64, f64), BidiError> {
+    let fid_lit = js_opt_str(ec.ctx.frame_id.as_deref());
+    let sid_lit = match origin {
+        Origin::Element(s) => js_str(s),
+        _ => "null".to_string(),
+    };
+    let script = format!(
+        "(function(){{var __fid={fid_lit},__sid={sid_lit};{JS_FRAME_AND_HIT_HELPERS}\
+         var __vw=__tWin.innerWidth||(__tDoc.documentElement&&__tDoc.documentElement.clientWidth)||1280;\
+         var __vh=__tWin.innerHeight||(__tDoc.documentElement&&__tDoc.documentElement.clientHeight)||720;\
+         if(__sid===null)return{{ox:__ox,oy:__oy,vw:__vw,vh:__vh}};\
+         var __wd=__c&&__c.wdReg,__el=(__wd&&__wd.map&&__wd.map[__sid])||null;\
+         if(!__el&&__tWin!==globalThis&&__tWin.__diting_cdp&&__tWin.__diting_cdp.wdReg&&__tWin.__diting_cdp.wdReg.map)\
+           __el=__tWin.__diting_cdp.wdReg.map[__sid]||null;\
+         if(!__el||__el.nodeType!==1||__el.isConnected===false||typeof __el.getBoundingClientRect!=='function')\
+           return{{__err:'no_such_element'}};\
+         var __rects=typeof __el.getClientRects==='function'?__el.getClientRects():null,__r=null;\
+         if(__rects&&__rects.length>0){{\
+           for(var __i=0;__i<__rects.length;__i++)if(__rects[__i].width!==0&&__rects[__i].height!==0){{__r=__rects[__i];break;}}\
+           if(!__r)__r=__rects[0];\
+         }}\
+         if(!__r)__r=__el.getBoundingClientRect();\
+         var __rl=Math.min(__r.left,__r.right),__rr=Math.max(__r.left,__r.right);\
+         var __rt=Math.min(__r.top,__r.bottom),__rb=Math.max(__r.top,__r.bottom);\
+         var __cl=Math.max(0,__rl),__cr=Math.min(__vw,__rr),__ct=Math.max(0,__rt),__cb=Math.min(__vh,__rb);\
+         var __cx=(__cl<__cr)?(__cl+__cr)/2:(__rl+__rr)/2,__cy=(__ct<__cb)?(__ct+__cb)/2:(__rt+__rb)/2;\
+         return{{ox:__ox,oy:__oy,vw:__vw,vh:__vh,cx:__cx,cy:__cy}};}})()"
+    );
+    let val = eval_priv_json(ec, script, 5_000).await?;
+    if let Some(err) = val.get("__err").and_then(Value::as_str) {
+        return match err {
+            "no_such_frame" => Err(BidiError::no_such_frame(format!(
+                "unknown browsing context: {}",
+                ec.ctx.context_id
+            ))),
+            _ => Err(BidiError::new(
+                "no such element",
+                "unknown or non-element origin",
+            )),
+        };
+    }
+    let geom = CtxGeom {
+        ox: val.get("ox").and_then(Value::as_f64).unwrap_or(0.0),
+        oy: val.get("oy").and_then(Value::as_f64).unwrap_or(0.0),
+        vw: val.get("vw").and_then(Value::as_f64).unwrap_or(1280.0),
+        vh: val.get("vh").and_then(Value::as_f64).unwrap_or(720.0),
+    };
+    let (tx, ty) = match origin {
+        Origin::Viewport => xy,
+        Origin::Pointer => (cur_xy.0 + xy.0, cur_xy.1 + xy.1),
+        Origin::Element(_) => (
+            val.get("cx").and_then(Value::as_f64).unwrap_or(0.0) + xy.0,
+            val.get("cy").and_then(Value::as_f64).unwrap_or(0.0) + xy.1,
+        ),
+    };
+    Ok((geom, tx, ty))
+}
+
+async fn query_ctx_geom(ec: &ExecCtx<'_>) -> Result<CtxGeom, BidiError> {
+    let (geom, _, _) = resolve_origin_point(ec, &Origin::Viewport, (0.0, 0.0), (0.0, 0.0)).await?;
+    Ok(geom)
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard dispatch (location, repeat, Shift, Ctrl/Meta Cut/Copy/Paste)
+// ---------------------------------------------------------------------------
+
+async fn dispatch_key_js(
+    ec: &ExecCtx<'_>,
+    kind: NativeKeyKind,
+    mapped: &MappedKey,
+    modifiers: i64,
+    repeat: bool,
+) -> Result<bool, BidiError> {
+    let fid_lit = js_opt_str(ec.ctx.frame_id.as_deref());
+    let ev_type = if kind == NativeKeyKind::KeyUp {
+        "keyup"
+    } else {
+        "keydown"
+    };
+    let (key_lit, code_lit) = (js_str(&mapped.key), js_str(&mapped.code));
+    let (alt, ctrl, meta, shift) = (
+        (modifiers & 1) != 0,
+        (modifiers & 2) != 0,
+        (modifiers & 4) != 0,
+        (modifiers & 8) != 0,
+    );
+    let send_press =
+        kind == NativeKeyKind::KeyDown && mapped.printable && (modifiers & 0b0111) == 0;
+    let is_enter = kind == NativeKeyKind::KeyDown && mapped.key == "Enter";
+    let script = format!(
+        "(function(){{var __fid={fid_lit};{JS_FRAME_AND_HIT_HELPERS}\
+         var el=__tDoc.activeElement;\
+         for(var i=0;el&&i<32;i++){{\
+           var sr=el.shadowRoot||el._shadowRoot;if(sr&&sr.activeElement){{el=sr.activeElement;continue;}}\
+           if(!__fid&&el.tagName==='IFRAME'){{\
+             var fh=__c&&__c.iframeHandles?__c.iframeHandles(el,true):null,id=(fh&&fh.doc)||el.contentDocument;\
+             if(id){{__tDoc=id;__tWin=(fh&&fh.win)||el.contentWindow||__tWin;el=id.activeElement;continue;}}\
+           }}break;}}\
+         var tgt=el||__tDoc.body||__tDoc.documentElement||__tDoc,KC=__tWin.KeyboardEvent||KeyboardEvent;\
+         var base={{key:{key_lit},code:{code_lit},location:{loc},bubbles:true,cancelable:true,composed:true,view:__tWin,\
+           altKey:{alt},ctrlKey:{ctrl},metaKey:{meta},shiftKey:{shift},repeat:{repeat},keyCode:{vk},charCode:0,which:{vk}}};\
+         var notPrev=tgt.dispatchEvent(__mk(new KC('{ev_type}',base))),shouldInsert=false;\
+         if(notPrev&&{send_press}){{\
+           var cc=({key_lit}).charCodeAt(0)||0;\
+           shouldInsert=tgt.dispatchEvent(__mk(new KC('keypress',Object.assign({{}},base,{{keyCode:cc,charCode:cc,which:cc}}))));\
+         }}else if(notPrev&&{is_enter}){{\
+           tgt.dispatchEvent(__mk(new KC('keypress',Object.assign({{}},base,{{keyCode:13,charCode:13,which:13}}))));\
+         }}\
+         return{{notPrev:notPrev,shouldInsert:shouldInsert}};}})()",
+        loc = mapped.location,
+        vk = mapped.vk,
+    );
+    let val = eval_priv_json(ec, script, INPUT_TIMEOUT_MS).await?;
+    if val.get("__err").and_then(Value::as_str) == Some("no_such_frame") {
+        return Err(BidiError::no_such_frame(format!(
+            "unknown browsing context: {}",
+            ec.ctx.context_id
+        )));
+    }
+    if val
+        .get("shouldInsert")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        && !mapped.key.is_empty()
+    {
+        dispatch_op(
+            ec,
+            NativeInputOp::InsertText {
+                text: mapped.key.clone(),
+            },
+        )
+        .await?;
+    }
+    Ok(val.get("notPrev").and_then(Value::as_bool).unwrap_or(true))
+}
+
+async fn handle_clipboard_shortcut(
+    ec: &ExecCtx<'_>,
+    cmd: char,
+    clipboard: &mut String,
+) -> Result<(), BidiError> {
+    let fid_lit = js_opt_str(ec.ctx.frame_id.as_deref());
+    match cmd {
+        'c' | 'x' => {
+            let do_cut = cmd == 'x';
+            let script = format!(
+                "(function(){{var __fid={fid_lit};{JS_FRAME_AND_HIT_HELPERS}\
+                 var el=__tDoc.activeElement;\
+                 for(var i=0;el&&i<32;i++){{var sr=el.shadowRoot||el._shadowRoot;if(sr&&sr.activeElement){{el=sr.activeElement;continue;}}break;}}\
+                 if(el&&(el.tagName==='INPUT'||el.tagName==='TEXTAREA')){{\
+                   var v=String(el.value||''),s=typeof el.selectionStart==='number'?el.selectionStart:0,\
+                       e=typeof el.selectionEnd==='number'?el.selectionEnd:s;\
+                   if(e<s){{var tmp=s;s=e;e=tmp;}}\
+                   var sel=v.slice(s,e);\
+                   if({do_cut}&&e>s&&!el.disabled&&!el.readOnly){{\
+                     el.value=v.slice(0,s)+v.slice(e);try{{el.setSelectionRange(s,s);}}catch(_){{}}\
+                     var IC=__tWin.InputEvent||__tWin.Event||Event;\
+                     el.dispatchEvent(__mk(new IC('input',{{bubbles:true,composed:true,inputType:'deleteByCut'}})));\
+                   }}return{{text:sel}};}}\
+                 var gs=__tWin.getSelection?__tWin.getSelection():null;\
+                 return{{text:gs?String(gs.toString()||''):''}};}})()"
+            );
+            let val = eval_priv_json(ec, script, 5_000).await?;
+            if let Some(t) = val.get("text").and_then(Value::as_str)
+                && !t.is_empty()
+            {
+                *clipboard = t.to_string();
+            }
+        }
+        'v' if !clipboard.is_empty() => {
+            dispatch_op(
+                ec,
+                NativeInputOp::InsertText {
+                    text: clipboard.clone(),
+                },
+            )
+            .await?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+async fn dispatch_key_step(
+    ec: &ExecCtx<'_>,
     kind: NativeKeyKind,
     raw: &str,
     modifiers: i64,
+    repeat: bool,
+    clipboard: &mut String,
 ) -> Result<(), BidiError> {
-    let (key, code, vk, printable) = map_webdriver_key(raw);
-    let text = if kind == NativeKeyKind::KeyDown && printable && (modifiers & 0b0111) == 0 {
-        key.clone()
+    let mapped = map_webdriver_key(raw, (modifiers & 8) != 0);
+    let shortcut =
+        if kind == NativeKeyKind::KeyDown && (modifiers & 0b0110) != 0 && (modifiers & 0b0001) == 0
+        {
+            match mapped.key.as_str() {
+                "c" | "C" => Some('c'),
+                "x" | "X" => Some('x'),
+                "v" | "V" => Some('v'),
+                _ => None,
+            }
+        } else {
+            None
+        };
+    if let Some(cmd) = shortcut {
+        if dispatch_key_js(ec, kind, &mapped, modifiers, repeat).await? {
+            handle_clipboard_shortcut(ec, cmd, clipboard).await?;
+        }
+        return Ok(());
+    }
+    if mapped.location != 0 || repeat || ec.ctx.frame_id.is_some() {
+        let _ = dispatch_key_js(ec, kind, &mapped, modifiers, repeat).await?;
+        return Ok(());
+    }
+    let text = if kind == NativeKeyKind::KeyDown && mapped.printable && (modifiers & 0b0111) == 0 {
+        mapped.key.clone()
     } else {
         String::new()
     };
     dispatch_op(
-        hub,
-        sid,
-        ctx,
+        ec,
         NativeInputOp::Key(NativeKeyEvent {
             kind,
-            key,
-            code,
+            key: mapped.key,
+            code: mapped.code,
             text,
             modifiers,
-            vk,
+            vk: mapped.vk,
             commands: Vec::new(),
         }),
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+// ---------------------------------------------------------------------------
+// Mouse, Pen, Touch, and Wheel dispatch
+// ---------------------------------------------------------------------------
+
 async fn dispatch_mouse(
-    hub: &BidiHub,
-    sid: &str,
-    ctx: &BidiContextRef,
+    ec: &ExecCtx<'_>,
     kind: NativeMouseKind,
-    x: f64,
-    y: f64,
-    button: u32,
-    buttons: u64,
-    click_count: u64,
-    modifiers: u64,
+    xy: (f64, f64),
+    btn_btns: (u32, u64),
+    cc_mods: (u64, u64),
 ) -> Result<(), BidiError> {
     dispatch_op(
-        hub,
-        sid,
-        ctx,
+        ec,
         NativeInputOp::Mouse(NativeMouseEvent {
             kind,
-            x,
-            y,
-            button_code: button.min(4) as u8,
-            buttons,
-            click_count,
-            modifiers,
+            x: xy.0,
+            y: xy.1,
+            button_code: btn_btns.0.min(4) as u8,
+            buttons: btn_btns.1,
+            click_count: cc_mods.0,
+            modifiers: cc_mods.1,
         }),
     )
     .await
 }
 
-async fn resolve_origin_xy(
-    hub: &BidiHub,
-    sid: &str,
-    ctx: &BidiContextRef,
-    origin: &Origin,
-    cur_xy: (f64, f64),
-    x: f64,
-    y: f64,
-) -> Result<(f64, f64), BidiError> {
-    match origin {
-        Origin::Viewport => Ok((x, y)),
-        Origin::Pointer => Ok((cur_xy.0 + x, cur_xy.1 + y)),
-        Origin::Element(shared_id) => {
-            let sid_lit = js_str(shared_id);
-            let script = format!(
-                "(function(){{{BIDI_SERIALIZE_HELPER_JS}var el=__bidiLookupShared({sid_lit});\
-                 if(!el||el.nodeType!==1||typeof el.getBoundingClientRect!=='function')return{{__err:1}};\
-                 var r=el.getBoundingClientRect();return{{cx:r.left+r.width/2,cy:r.top+r.height/2}};}})()"
-            );
-            let (out, _, calls, _) = send_command(&ctx.engine_session, |reply| {
-                SessionCommand::EvalRemotePrivileged {
-                    script,
-                    await_promise: false,
-                    return_by_value: true,
-                    timeout_ms: Some(5000),
-                    reply,
-                }
-            })
-            .await
-            .map_err(BidiError::from_session_err)?;
-            emit_console_calls(hub, sid, &ctx.context_id, calls).await;
-            let val = out.info.value.unwrap_or(Value::Null);
-            if val.get("__err").is_some() {
-                return Err(BidiError::no_such_node(format!(
-                    "unknown or detached element: {shared_id}"
-                )));
-            }
-            let cx = val.get("cx").and_then(Value::as_f64).unwrap_or(0.0);
-            let cy = val.get("cy").and_then(Value::as_f64).unwrap_or(0.0);
-            Ok((cx + x, cy + y))
-        }
+async fn dispatch_contextmenu_js(
+    ec: &ExecCtx<'_>,
+    xy: (f64, f64),
+    btn_btns: (u32, u64),
+    modifiers: i64,
+    suppress_click: bool,
+) -> Result<(), BidiError> {
+    let fid_lit = js_opt_str(ec.ctx.frame_id.as_deref());
+    let (alt, ctrl, meta, shift) = (
+        (modifiers & 1) != 0,
+        (modifiers & 2) != 0,
+        (modifiers & 4) != 0,
+        (modifiers & 8) != 0,
+    );
+    let script = format!(
+        "(function(){{var __fid={fid_lit};{JS_FRAME_AND_HIT_HELPERS}\
+         if({suppress_click}){{try{{globalThis.__diting_mouse_down=null;}}catch(_){{}}}}\
+         var tgt=__hitEl({x},{y}),MC=__tWin.MouseEvent||MouseEvent;\
+         tgt.dispatchEvent(__mk(new MC('contextmenu',{{bubbles:true,cancelable:true,composed:true,view:__tWin,\
+           clientX:{x},clientY:{y},button:{b},buttons:{bs},altKey:{alt},ctrlKey:{ctrl},metaKey:{meta},shiftKey:{shift}}})));\
+         return true;}})()",
+        x = xy.0,
+        y = xy.1,
+        b = btn_btns.0,
+        bs = btn_btns.1,
+    );
+    let _ = eval_priv_json(ec, script, 5_000).await?;
+    Ok(())
+}
+
+async fn select_block_for_tripleclick_js(
+    ec: &ExecCtx<'_>,
+    xy: (f64, f64),
+) -> Result<(), BidiError> {
+    let fid_lit = js_opt_str(ec.ctx.frame_id.as_deref());
+    let script = format!(
+        "(function(){{var __fid={fid_lit};{JS_FRAME_AND_HIT_HELPERS}\
+         var sel=__tWin.getSelection?__tWin.getSelection():null;\
+         if(!sel||String(sel.toString()||'').length>0)return false;\
+         var tgt=__hitEl({x},{y});if(!tgt||tgt.nodeType!==1)return false;\
+         var r=__tDoc.createRange();r.selectNodeContents(tgt);sel.removeAllRanges();sel.addRange(r);return true;}})()",
+        x = xy.0,
+        y = xy.1,
+    );
+    let _ = eval_priv_json(ec, script, 5_000).await?;
+    Ok(())
+}
+
+async fn dispatch_pen_js(
+    ec: &ExecCtx<'_>,
+    events: &[(&str, Value)],
+    xy: (f64, f64),
+) -> Result<(), BidiError> {
+    let fid_lit = js_opt_str(ec.ctx.frame_id.as_deref());
+    let spec: Vec<Value> = events
+        .iter()
+        .map(|(ty, init)| json!({ "type": ty, "init": init }))
+        .collect();
+    let spec_lit = serde_json::to_string(&spec).unwrap_or_else(|_| "[]".into());
+    let script = format!(
+        "(function(){{var __fid={fid_lit};{JS_FRAME_AND_HIT_HELPERS}\
+         var tgt=__hitEl({x},{y}),PC=__tWin.PointerEvent||PointerEvent,list={spec_lit};\
+         for(var i=0;i<list.length;i++){{\
+           var it=list[i],t=it.type,nb=(t==='pointerenter'||t==='pointerleave');\
+           tgt.dispatchEvent(__mk(new PC(t,Object.assign({{bubbles:!nb,cancelable:!nb,composed:!nb,view:__tWin}},it.init))));\
+         }}return true;}})()",
+        x = xy.0,
+        y = xy.1,
+    );
+    let val = eval_priv_json(ec, script, INPUT_TIMEOUT_MS).await?;
+    if val.get("__err").and_then(Value::as_str) == Some("no_such_frame") {
+        return Err(BidiError::no_such_frame(format!(
+            "unknown browsing context: {}",
+            ec.ctx.context_id
+        )));
     }
+    Ok(())
+}
+
+async fn dispatch_touch_batch_js(
+    ec: &ExecCtx<'_>,
+    phase: &str,
+    items: &[TouchBatchItem],
+    modifiers: i64,
+) -> Result<(), BidiError> {
+    let script = build_touch_batch_js(ec.ctx.frame_id.as_deref(), phase, items, modifiers);
+    let val = eval_priv_json(ec, script, INPUT_TIMEOUT_MS).await?;
+    if val.get("__err").and_then(Value::as_str) == Some("no_such_frame") {
+        return Err(BidiError::no_such_frame(format!(
+            "unknown browsing context: {}",
+            ec.ctx.context_id
+        )));
+    }
+    Ok(())
+}
+
+async fn dispatch_wheel_step(
+    ec: &ExecCtx<'_>,
+    geom: CtxGeom,
+    xy: (f64, f64),
+    delta: (i64, i64),
+    modifiers: i64,
+) -> Result<(), BidiError> {
+    if modifiers == 0 {
+        return dispatch_op(
+            ec,
+            NativeInputOp::Wheel {
+                x: geom.ox + xy.0,
+                y: geom.oy + xy.1,
+                dx: delta.0 as f64,
+                dy: delta.1 as f64,
+            },
+        )
+        .await;
+    }
+    let fid_lit = js_opt_str(ec.ctx.frame_id.as_deref());
+    let (alt, ctrl, meta, shift) = (
+        (modifiers & 1) != 0,
+        (modifiers & 2) != 0,
+        (modifiers & 4) != 0,
+        (modifiers & 8) != 0,
+    );
+    let script = format!(
+        "(function(){{var __fid={fid_lit};{JS_FRAME_AND_HIT_HELPERS}\
+         var tgt=__hitEl({x},{y}),WC=__tWin.WheelEvent||WheelEvent;\
+         tgt.dispatchEvent(__mk(new WC('wheel',{{bubbles:true,cancelable:true,composed:true,view:__tWin,\
+           clientX:{x},clientY:{y},deltaX:{dx},deltaY:{dy},deltaZ:0,deltaMode:0,\
+           altKey:{alt},ctrlKey:{ctrl},metaKey:{meta},shiftKey:{shift}}})));return true;}})()",
+        x = xy.0,
+        y = xy.1,
+        dx = delta.0,
+        dy = delta.1,
+    );
+    let _ = eval_priv_json(ec, script, INPUT_TIMEOUT_MS).await?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
 // input.performActions & input.releaseActions
 // ---------------------------------------------------------------------------
+
+enum InterpAction {
+    PointerMove {
+        src_id: String,
+        pt: PointerType,
+        geom: CtxGeom,
+        start: (f64, f64),
+        target: (f64, f64),
+        duration: u64,
+        props: PointerProps,
+    },
+    WheelScroll {
+        geom: CtxGeom,
+        xy: (f64, f64),
+        delta: (i64, i64),
+        prev: (i64, i64),
+        duration: u64,
+    },
+}
+
+struct TickState<'a> {
+    state: &'a mut ContextInputState,
+    pressed_keys: &'a mut Vec<String>,
+    pressed_buttons: &'a mut Vec<u32>,
+}
+
+async fn dispatch_pointer_move_at(
+    ec: &ExecCtx<'_>,
+    ts: &mut TickState<'_>,
+    move_spec: (&str, PointerType, CtxGeom, (f64, f64), PointerProps),
+) -> Result<(), BidiError> {
+    let (src_id, pt, geom, (tx, ty), props) = move_spec;
+    let ps = ts.state.ensure_pointer(src_id, pt);
+    let moved = (tx - ps.x).abs() >= 1e-9 || (ty - ps.y).abs() >= 1e-9;
+    (ps.x, ps.y) = (tx, ty);
+    let (is_down, pid, ptr_btns) = (
+        !ps.pressed_buttons.is_empty(),
+        ps.pointer_id,
+        buttons_mask(&ps.pressed_buttons),
+    );
+    let mods = modifiers_mask(ts.pressed_keys);
+    match pt {
+        PointerType::Mouse if moved => {
+            dispatch_mouse(
+                ec,
+                NativeMouseKind::Move,
+                (geom.ox + tx, geom.oy + ty),
+                (0, buttons_mask(ts.pressed_buttons)),
+                (0, mods as u64),
+            )
+            .await
+        }
+        PointerType::Pen if is_down => {
+            let init = pointer_props_json("pen", pid, (tx, ty), (-1, ptr_btns), mods, props, 0.5);
+            dispatch_pen_js(ec, &[("pointermove", init)], (tx, ty)).await
+        }
+        PointerType::Touch if is_down => {
+            let init = pointer_props_json("touch", pid, (tx, ty), (-1, 1), mods, props, 0.5);
+            let item = TouchBatchItem {
+                pointer_id: pid,
+                x: tx,
+                y: ty,
+                init,
+            };
+            dispatch_touch_batch_js(ec, "move", &[item], mods).await
+        }
+        _ => Ok(()),
+    }
+}
+
+async fn exec_touch_tick_batch(
+    ec: &ExecCtx<'_>,
+    sources: &[ActionSource],
+    tick: usize,
+    is_down: bool,
+    ts: &mut TickState<'_>,
+) -> Result<(), BidiError> {
+    let mods = modifiers_mask(ts.pressed_keys);
+    let mut items = Vec::new();
+    for src in sources {
+        if src.kind != SourceKind::Pointer(PointerType::Touch) {
+            continue;
+        }
+        match (is_down, src.steps.get(tick)) {
+            (true, Some(ActionStep::PointerDown { button, props })) => {
+                let (ptr_id, px, py, newly_pressed) = {
+                    let ps = ts.state.ensure_pointer(&src.id, PointerType::Touch);
+                    let newly = !ps.pressed_buttons.contains(button);
+                    if newly {
+                        ps.pressed_buttons.push(*button);
+                    }
+                    (ps.pointer_id, ps.x, ps.y, newly)
+                };
+                if newly_pressed {
+                    ts.state.press_order.push((src.id.clone(), *button));
+                }
+                if !ts.pressed_buttons.contains(button) {
+                    ts.pressed_buttons.push(*button);
+                }
+                let init = pointer_props_json(
+                    "touch",
+                    ptr_id,
+                    (px, py),
+                    (*button as i32, 1),
+                    mods,
+                    *props,
+                    0.5,
+                );
+                items.push(TouchBatchItem {
+                    pointer_id: ptr_id,
+                    x: px,
+                    y: py,
+                    init,
+                });
+            }
+            (false, Some(ActionStep::PointerUp { button })) => {
+                let (ptr_id, px, py) = {
+                    let ps = ts.state.ensure_pointer(&src.id, PointerType::Touch);
+                    ps.pressed_buttons.retain(|b| b != button);
+                    (ps.pointer_id, ps.x, ps.y)
+                };
+                ts.state
+                    .press_order
+                    .retain(|(id, b)| !(id == &src.id && b == button));
+                let init = pointer_props_json(
+                    "touch",
+                    ptr_id,
+                    (px, py),
+                    (*button as i32, 0),
+                    mods,
+                    PointerProps::default(),
+                    0.0,
+                );
+                items.push(TouchBatchItem {
+                    pointer_id: ptr_id,
+                    x: px,
+                    y: py,
+                    init,
+                });
+            }
+            _ => {}
+        }
+    }
+    if !is_down {
+        ts.state.recompute_pressed_buttons(ts.pressed_buttons);
+    }
+    dispatch_touch_batch_js(ec, if is_down { "down" } else { "up" }, &items, mods).await
+}
+
+async fn exec_non_touch_pointer_down(
+    ec: &ExecCtx<'_>,
+    src_id: &str,
+    pt: PointerType,
+    btn_props: (u32, PointerProps),
+    ts: &mut TickState<'_>,
+) -> Result<(), BidiError> {
+    let (button, props) = btn_props;
+    let geom = query_ctx_geom(ec).await?;
+    let ps = ts.state.ensure_pointer(src_id, pt);
+    let (px, py, pid) = (ps.x, ps.y, ps.pointer_id);
+    let same_pos = (px - ps.last_down_xy.0).abs() <= 4.0 && (py - ps.last_down_xy.1).abs() <= 4.0;
+    let within_dbl = ps
+        .last_down_time
+        .is_some_and(|t| t.elapsed() < Duration::from_millis(DBLCLICK_INTERVAL_MS));
+    ps.click_count = if ps.last_down_button == Some(button) && same_pos && within_dbl {
+        ps.click_count + 1
+    } else {
+        1
+    };
+    ps.last_down_time = Some(Instant::now());
+    ps.last_down_xy = (px, py);
+    ps.last_down_button = Some(button);
+    let click_count = ps.click_count;
+    if !ps.pressed_buttons.contains(&button) {
+        ps.pressed_buttons.push(button);
+        ts.state.press_order.push((src_id.to_string(), button));
+    }
+    if !ts.pressed_buttons.contains(&button) {
+        ts.pressed_buttons.push(button);
+    }
+    let (mods, btns) = (
+        modifiers_mask(ts.pressed_keys),
+        buttons_mask(ts.pressed_buttons),
+    );
+    if pt == PointerType::Pen {
+        let over = pointer_props_json(
+            "pen",
+            pid,
+            (px, py),
+            (-1, 0),
+            mods,
+            PointerProps::default(),
+            0.0,
+        );
+        let down = pointer_props_json(
+            "pen",
+            pid,
+            (px, py),
+            (button as i32, btns),
+            mods,
+            props,
+            0.5,
+        );
+        dispatch_pen_js(
+            ec,
+            &[
+                ("pointerover", over.clone()),
+                ("pointerenter", over),
+                ("pointerdown", down),
+            ],
+            (px, py),
+        )
+        .await
+    } else {
+        dispatch_mouse(
+            ec,
+            NativeMouseKind::Down,
+            (geom.ox + px, geom.oy + py),
+            (button, btns),
+            (click_count, mods as u64),
+        )
+        .await?;
+        let mac_ctrl = cfg!(target_os = "macos") && button == 0 && (mods & 2) != 0;
+        if button == 2 || mac_ctrl {
+            dispatch_contextmenu_js(ec, (px, py), (button, btns), mods, mac_ctrl).await?;
+        }
+        Ok(())
+    }
+}
+
+async fn exec_non_touch_pointer_up(
+    ec: &ExecCtx<'_>,
+    src_id: &str,
+    pt: PointerType,
+    button: u32,
+    ts: &mut TickState<'_>,
+) -> Result<(), BidiError> {
+    let geom = query_ctx_geom(ec).await?;
+    let ps = ts.state.ensure_pointer(src_id, pt);
+    let (px, py, pid, click_count) = (ps.x, ps.y, ps.pointer_id, ps.click_count);
+    ps.pressed_buttons.retain(|b| *b != button);
+    ts.state
+        .press_order
+        .retain(|(id, b)| !(id == src_id && *b == button));
+    ts.state.recompute_pressed_buttons(ts.pressed_buttons);
+    let (mods, btns) = (
+        modifiers_mask(ts.pressed_keys),
+        buttons_mask(ts.pressed_buttons),
+    );
+    if pt == PointerType::Pen {
+        let up = pointer_props_json(
+            "pen",
+            pid,
+            (px, py),
+            (button as i32, btns),
+            mods,
+            PointerProps::default(),
+            0.0,
+        );
+        dispatch_pen_js(ec, &[("pointerup", up)], (px, py)).await
+    } else {
+        dispatch_mouse(
+            ec,
+            NativeMouseKind::Up,
+            (geom.ox + px, geom.oy + py),
+            (button, btns),
+            (click_count.max(1), mods as u64),
+        )
+        .await?;
+        let mac_ctrl = cfg!(target_os = "macos") && (mods & 2) != 0;
+        if button == 0 && click_count == 3 && !mac_ctrl {
+            select_block_for_tripleclick_js(ec, (px, py)).await?;
+        }
+        Ok(())
+    }
+}
+
+async fn run_interpolated_tick(
+    ec: &ExecCtx<'_>,
+    mut interp: Vec<InterpAction>,
+    max_tick_sleep: u64,
+    ts: &mut TickState<'_>,
+) -> Result<(), BidiError> {
+    let max_dur = interp
+        .iter()
+        .map(|a| match a {
+            InterpAction::PointerMove { duration, .. }
+            | InterpAction::WheelScroll { duration, .. } => *duration,
+        })
+        .max()
+        .unwrap_or(0);
+    let steps = (max_dur / 40).clamp(2, 10) as usize;
+    let tick_start = Instant::now();
+    for step_idx in 1..=steps {
+        let frac = (step_idx as f64) / (steps as f64);
+        let mods = modifiers_mask(ts.pressed_keys);
+        for item in &mut interp {
+            match item {
+                InterpAction::PointerMove {
+                    src_id,
+                    pt,
+                    geom,
+                    start,
+                    target,
+                    duration,
+                    props,
+                } => {
+                    let af = if step_idx == steps || *duration == 0 {
+                        1.0
+                    } else {
+                        ((frac * max_dur as f64) / (*duration as f64)).min(1.0)
+                    };
+                    let xy = (
+                        start.0 + (target.0 - start.0) * af,
+                        start.1 + (target.1 - start.1) * af,
+                    );
+                    dispatch_pointer_move_at(ec, ts, (src_id, *pt, *geom, xy, *props)).await?;
+                }
+                InterpAction::WheelScroll {
+                    geom,
+                    xy,
+                    delta,
+                    prev,
+                    duration,
+                } => {
+                    let af = if step_idx == steps || *duration == 0 {
+                        1.0
+                    } else {
+                        ((frac * max_dur as f64) / (*duration as f64)).min(1.0)
+                    };
+                    let cur = (
+                        ((delta.0 as f64) * af).round() as i64,
+                        ((delta.1 as f64) * af).round() as i64,
+                    );
+                    let step_d = (cur.0 - prev.0, cur.1 - prev.1);
+                    *prev = cur;
+                    if step_d.0 != 0 || step_d.1 != 0 {
+                        dispatch_wheel_step(ec, *geom, *xy, step_d, mods).await?;
+                    }
+                }
+            }
+        }
+        if step_idx < steps {
+            let target_ms = (max_dur * step_idx as u64) / steps as u64;
+            let elapsed_ms = tick_start.elapsed().as_millis() as u64;
+            if target_ms > elapsed_ms {
+                tokio::time::sleep(Duration::from_millis(target_ms - elapsed_ms)).await;
+            }
+        }
+    }
+    let elapsed_ms = tick_start.elapsed().as_millis() as u64;
+    if max_tick_sleep > elapsed_ms {
+        tokio::time::sleep(Duration::from_millis(max_tick_sleep - elapsed_ms)).await;
+    }
+    Ok(())
+}
+
+async fn execute_tick(
+    ec: &ExecCtx<'_>,
+    sources: &[ActionSource],
+    tick: usize,
+    ts: &mut TickState<'_>,
+) -> Result<(), BidiError> {
+    let max_tick_sleep = sources
+        .iter()
+        .filter_map(|s| s.steps.get(tick))
+        .map(|st| match st {
+            ActionStep::Pause(d)
+            | ActionStep::PointerMove { duration: d, .. }
+            | ActionStep::WheelScroll { duration: d, .. } => *d,
+            _ => 0,
+        })
+        .max()
+        .unwrap_or(0)
+        .min(MAX_TICK_SLEEP_MS);
+
+    let (mut touch_downs_done, mut touch_ups_done) = (false, false);
+    let mut interp: Vec<InterpAction> = Vec::new();
+
+    for src in sources {
+        let Some(step) = src.steps.get(tick) else {
+            continue;
+        };
+        match step {
+            ActionStep::Pause(_) => {}
+            ActionStep::KeyDown(v) => {
+                let repeat = ts.pressed_keys.iter().any(|k| k == v);
+                if !repeat {
+                    ts.pressed_keys.push(v.clone());
+                }
+                let mods = modifiers_mask(ts.pressed_keys);
+                dispatch_key_step(
+                    ec,
+                    NativeKeyKind::KeyDown,
+                    v,
+                    mods,
+                    repeat,
+                    &mut ts.state.clipboard,
+                )
+                .await?;
+            }
+            ActionStep::KeyUp(v) => {
+                if ts.pressed_keys.iter().any(|k| k == v) {
+                    ts.pressed_keys.retain(|k| k != v);
+                    let mods = modifiers_mask(ts.pressed_keys);
+                    dispatch_key_step(
+                        ec,
+                        NativeKeyKind::KeyUp,
+                        v,
+                        mods,
+                        false,
+                        &mut ts.state.clipboard,
+                    )
+                    .await?;
+                }
+            }
+            ActionStep::PointerDown { button, props } => {
+                let SourceKind::Pointer(pt) = src.kind else {
+                    continue;
+                };
+                if pt == PointerType::Touch {
+                    if !touch_downs_done {
+                        touch_downs_done = true;
+                        exec_touch_tick_batch(ec, sources, tick, true, ts).await?;
+                    }
+                } else {
+                    exec_non_touch_pointer_down(ec, &src.id, pt, (*button, *props), ts).await?;
+                }
+            }
+            ActionStep::PointerUp { button } => {
+                let SourceKind::Pointer(pt) = src.kind else {
+                    continue;
+                };
+                if pt == PointerType::Touch {
+                    if !touch_ups_done {
+                        touch_ups_done = true;
+                        exec_touch_tick_batch(ec, sources, tick, false, ts).await?;
+                    }
+                } else {
+                    exec_non_touch_pointer_up(ec, &src.id, pt, *button, ts).await?;
+                }
+            }
+            ActionStep::PointerMove {
+                x,
+                y,
+                duration,
+                origin,
+                props,
+            } => {
+                let SourceKind::Pointer(pt) = src.kind else {
+                    continue;
+                };
+                let cur_xy = {
+                    let ps = ts.state.ensure_pointer(&src.id, pt);
+                    (ps.x, ps.y)
+                };
+                let (geom, tx, ty) = resolve_origin_point(ec, origin, cur_xy, (*x, *y)).await?;
+                check_viewport_bounds(geom, tx, ty)?;
+                if *duration > 0 {
+                    interp.push(InterpAction::PointerMove {
+                        src_id: src.id.clone(),
+                        pt,
+                        geom,
+                        start: cur_xy,
+                        target: (tx, ty),
+                        duration: (*duration).min(MAX_TICK_SLEEP_MS),
+                        props: *props,
+                    });
+                } else {
+                    dispatch_pointer_move_at(ec, ts, (&src.id, pt, geom, (tx, ty), *props)).await?;
+                }
+            }
+            ActionStep::WheelScroll {
+                x,
+                y,
+                dx,
+                dy,
+                duration,
+                origin,
+            } => {
+                let (geom, tx, ty) =
+                    resolve_origin_point(ec, origin, (0.0, 0.0), (*x as f64, *y as f64)).await?;
+                check_viewport_bounds(geom, tx, ty)?;
+                if *duration > 0 {
+                    interp.push(InterpAction::WheelScroll {
+                        geom,
+                        xy: (tx, ty),
+                        delta: (*dx, *dy),
+                        prev: (0, 0),
+                        duration: (*duration).min(MAX_TICK_SLEEP_MS),
+                    });
+                } else {
+                    let mods = modifiers_mask(ts.pressed_keys);
+                    dispatch_wheel_step(ec, geom, (tx, ty), (*dx, *dy), mods).await?;
+                }
+            }
+        }
+    }
+
+    if !interp.is_empty() {
+        run_interpolated_tick(ec, interp, max_tick_sleep, ts).await
+    } else {
+        if max_tick_sleep > 0 {
+            tokio::time::sleep(Duration::from_millis(max_tick_sleep)).await;
+        }
+        Ok(())
+    }
+}
 
 pub(crate) async fn handle_perform_actions(
     hub: &BidiHub,
@@ -517,7 +1029,6 @@ pub(crate) async fn handle_perform_actions(
     let context_id = params
         .get("context")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
         .ok_or_else(|| BidiError::invalid_argument("missing required string 'context'"))?;
     let actions_val = params
         .get("actions")
@@ -531,160 +1042,51 @@ pub(crate) async fn handle_perform_actions(
             .sessions
             .get(sid)
             .ok_or_else(|| BidiError::invalid_session_id("session not found"))?;
-        let slot = session.contexts.get(context_id).ok_or_else(|| {
+        let slot = session.contexts.get(&ctx.top_context_id).ok_or_else(|| {
             BidiError::no_such_frame(format!("unknown browsing context: {context_id}"))
         })?;
         (slot.pressed_keys.clone(), slot.pressed_buttons.clone())
     };
-
-    let mut ptr_pos = vec![(0.0f64, 0.0f64); sources.len()];
-    let max_ticks = sources.iter().map(Vec::len).max().unwrap_or(0);
+    let mut state = load_ctx_state(sid, &ctx.context_id);
+    let max_ticks = sources.iter().map(|s| s.steps.len()).max().unwrap_or(0);
+    let ec = ExecCtx {
+        hub,
+        sid,
+        ctx: &ctx,
+    };
     let mut exec_res: Result<(), BidiError> = Ok(());
 
-    'ticks: for tick in 0..max_ticks {
-        let mut sleep_ms = 0u64;
-        for steps in &sources {
-            if let Some(step) = steps.get(tick) {
-                let d = match step {
-                    ActionStep::Pause(d)
-                    | ActionStep::PointerMove { duration: d, .. }
-                    | ActionStep::WheelScroll { duration: d, .. } => *d,
-                    _ => 0,
-                };
-                sleep_ms = sleep_ms.max(d);
-            }
+    for tick in 0..max_ticks {
+        if tick > 0
+            && let Err(e) = resolve_context(hub, sid, context_id).await
+        {
+            exec_res = Err(e);
+            break;
         }
-        sleep_ms = sleep_ms.min(MAX_TICK_SLEEP_MS);
-
-        for (src_idx, steps) in sources.iter().enumerate() {
-            let Some(step) = steps.get(tick) else {
-                continue;
-            };
-            let res = match step {
-                ActionStep::Pause(_) => Ok(()),
-                ActionStep::KeyDown(v) => {
-                    if !pressed_keys.iter().any(|k| k == v) {
-                        pressed_keys.push(v.clone());
-                    }
-                    let mods = modifiers_mask(&pressed_keys);
-                    dispatch_key(hub, sid, &ctx, NativeKeyKind::KeyDown, v, mods).await
-                }
-                ActionStep::KeyUp(v) => {
-                    pressed_keys.retain(|k| k != v);
-                    let mods = modifiers_mask(&pressed_keys);
-                    dispatch_key(hub, sid, &ctx, NativeKeyKind::KeyUp, v, mods).await
-                }
-                ActionStep::PointerMove { x, y, origin, .. } => {
-                    match resolve_origin_xy(hub, sid, &ctx, origin, ptr_pos[src_idx], *x, *y).await
-                    {
-                        Err(e) => Err(e),
-                        Ok((tx, ty))
-                            if !tx.is_finite() || !ty.is_finite() || tx < 0.0 || ty < 0.0 =>
-                        {
-                            Err(BidiError::move_target_out_of_bounds(format!(
-                                "pointer target ({tx}, {ty}) out of bounds"
-                            )))
-                        }
-                        Ok((tx, ty)) => {
-                            ptr_pos[src_idx] = (tx, ty);
-                            dispatch_mouse(
-                                hub,
-                                sid,
-                                &ctx,
-                                NativeMouseKind::Move,
-                                tx,
-                                ty,
-                                0,
-                                buttons_mask(&pressed_buttons),
-                                0,
-                                modifiers_mask(&pressed_keys) as u64,
-                            )
-                            .await
-                        }
-                    }
-                }
-                ActionStep::PointerDown(btn) => {
-                    if !pressed_buttons.contains(btn) {
-                        pressed_buttons.push(*btn);
-                    }
-                    let (px, py) = ptr_pos[src_idx];
-                    dispatch_mouse(
-                        hub,
-                        sid,
-                        &ctx,
-                        NativeMouseKind::Down,
-                        px,
-                        py,
-                        *btn,
-                        buttons_mask(&pressed_buttons),
-                        1,
-                        modifiers_mask(&pressed_keys) as u64,
-                    )
-                    .await
-                }
-                ActionStep::PointerUp(btn) => {
-                    pressed_buttons.retain(|b| b != btn);
-                    let (px, py) = ptr_pos[src_idx];
-                    dispatch_mouse(
-                        hub,
-                        sid,
-                        &ctx,
-                        NativeMouseKind::Up,
-                        px,
-                        py,
-                        *btn,
-                        buttons_mask(&pressed_buttons),
-                        1,
-                        modifiers_mask(&pressed_keys) as u64,
-                    )
-                    .await
-                }
-                ActionStep::WheelScroll {
-                    x,
-                    y,
-                    dx,
-                    dy,
-                    origin,
-                    ..
-                } => match resolve_origin_xy(hub, sid, &ctx, origin, (0.0, 0.0), *x, *y).await {
-                    Err(e) => Err(e),
-                    Ok((tx, ty)) => {
-                        dispatch_op(
-                            hub,
-                            sid,
-                            &ctx,
-                            NativeInputOp::Wheel {
-                                x: tx,
-                                y: ty,
-                                dx: *dx,
-                                dy: *dy,
-                            },
-                        )
-                        .await
-                    }
-                },
-            };
-            if let Err(e) = res {
-                exec_res = Err(e);
-                break 'ticks;
-            }
-        }
-        if sleep_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+        let mut ts = TickState {
+            state: &mut state,
+            pressed_keys: &mut pressed_keys,
+            pressed_buttons: &mut pressed_buttons,
+        };
+        if let Err(e) = execute_tick(&ec, &sources, tick, &mut ts).await {
+            exec_res = Err(e);
+            break;
         }
     }
 
-    {
+    let live_sids: HashSet<String> = {
         let mut guard = hub.lock().await;
         if let Some(slot) = guard
             .sessions
             .get_mut(sid)
-            .and_then(|s| s.contexts.get_mut(context_id))
+            .and_then(|s| s.contexts.get_mut(&ctx.top_context_id))
         {
             slot.pressed_keys = pressed_keys;
             slot.pressed_buttons = pressed_buttons;
         }
-    }
+        guard.sessions.keys().cloned().collect()
+    };
+    save_ctx_state(sid, &ctx.context_id, state, &live_sids);
 
     exec_res?;
     Ok(json!({}))
@@ -698,42 +1100,112 @@ pub(crate) async fn handle_release_actions(
     let context_id = params
         .get("context")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
         .ok_or_else(|| BidiError::invalid_argument("missing required string 'context'"))?;
     let ctx = resolve_context(hub, sid, context_id).await?;
-    let (mut keys, mut buttons) = {
+    let (mut keys, mut buttons, live_sids) = {
         let mut guard = hub.lock().await;
         let session = guard
             .sessions
             .get_mut(sid)
             .ok_or_else(|| BidiError::invalid_session_id("session not found"))?;
-        let slot = session.contexts.get_mut(context_id).ok_or_else(|| {
-            BidiError::no_such_frame(format!("unknown browsing context: {context_id}"))
-        })?;
+        let slot = session
+            .contexts
+            .get_mut(&ctx.top_context_id)
+            .ok_or_else(|| {
+                BidiError::no_such_frame(format!("unknown browsing context: {context_id}"))
+            })?;
         (
             std::mem::take(&mut slot.pressed_keys),
             std::mem::take(&mut slot.pressed_buttons),
+            guard.sessions.keys().cloned().collect::<HashSet<_>>(),
         )
     };
+    let mut state = take_ctx_state(sid, &ctx.context_id, &live_sids);
+    let ec = ExecCtx {
+        hub,
+        sid,
+        ctx: &ctx,
+    };
+    let geom = query_ctx_geom(&ec).await.unwrap_or(CtxGeom {
+        ox: 0.0,
+        oy: 0.0,
+        vw: 1280.0,
+        vh: 720.0,
+    });
 
+    while let Some((src_id, btn)) = state.press_order.pop() {
+        let Some(ps) = state.pointers.get_mut(&src_id) else {
+            continue;
+        };
+        let (pt, pid, px, py) = (ps.pointer_type, ps.pointer_id, ps.x, ps.y);
+        ps.pressed_buttons.retain(|b| *b != btn);
+        buttons.retain(|b| *b != btn);
+        let mods = modifiers_mask(&keys);
+        match pt {
+            PointerType::Mouse => {
+                let _ = dispatch_mouse(
+                    &ec,
+                    NativeMouseKind::Up,
+                    (geom.ox + px, geom.oy + py),
+                    (btn, buttons_mask(&buttons)),
+                    (1, mods as u64),
+                )
+                .await;
+            }
+            PointerType::Pen => {
+                let up = pointer_props_json(
+                    "pen",
+                    pid,
+                    (px, py),
+                    (btn as i32, 0),
+                    mods,
+                    PointerProps::default(),
+                    0.0,
+                );
+                let _ = dispatch_pen_js(&ec, &[("pointerup", up)], (px, py)).await;
+            }
+            PointerType::Touch => {
+                let init = pointer_props_json(
+                    "touch",
+                    pid,
+                    (px, py),
+                    (btn as i32, 0),
+                    mods,
+                    PointerProps::default(),
+                    0.0,
+                );
+                let item = TouchBatchItem {
+                    pointer_id: pid,
+                    x: px,
+                    y: py,
+                    init,
+                };
+                let _ = dispatch_touch_batch_js(&ec, "up", &[item], mods).await;
+            }
+        }
+    }
     while let Some(btn) = buttons.pop() {
         let _ = dispatch_mouse(
-            hub,
-            sid,
-            &ctx,
+            &ec,
             NativeMouseKind::Up,
-            0.0,
-            0.0,
-            btn,
-            buttons_mask(&buttons),
-            1,
-            modifiers_mask(&keys) as u64,
+            (geom.ox, geom.oy),
+            (btn, buttons_mask(&buttons)),
+            (1, modifiers_mask(&keys) as u64),
         )
         .await;
     }
+    let mut dummy_clip = String::new();
     while let Some(raw_key) = keys.pop() {
         let mods = modifiers_mask(&keys);
-        let _ = dispatch_key(hub, sid, &ctx, NativeKeyKind::KeyUp, &raw_key, mods).await;
+        let _ = dispatch_key_step(
+            &ec,
+            NativeKeyKind::KeyUp,
+            &raw_key,
+            mods,
+            false,
+            &mut dummy_clip,
+        )
+        .await;
     }
     Ok(json!({}))
 }
@@ -741,112 +1213,6 @@ pub(crate) async fn handle_release_actions(
 // ---------------------------------------------------------------------------
 // input.setFiles
 // ---------------------------------------------------------------------------
-
-fn check_host_file_allowed(path: &Path) -> Result<PathBuf, BidiError> {
-    let raw_s = path.to_string_lossy();
-    if raw_s.is_empty() || raw_s.contains('\0') {
-        return Err(BidiError::invalid_argument("invalid file path"));
-    }
-    let allow_all = diting::diting_net::client::allow_file_access();
-    let allowed_roots: Vec<PathBuf> = if allow_all {
-        Vec::new()
-    } else {
-        let mut roots = Vec::new();
-        let tmp = std::env::temp_dir();
-        if let Ok(c) = std::fs::canonicalize(&tmp) {
-            roots.push(c);
-        }
-        roots.push(tmp);
-        if let Ok(dir) = std::env::var("DITING_UPLOAD_DIR")
-            && !dir.is_empty()
-        {
-            let p = PathBuf::from(&dir);
-            if let Ok(c) = std::fs::canonicalize(&p) {
-                roots.push(c);
-            }
-            roots.push(p);
-        }
-        roots
-    };
-
-    if !allow_all {
-        let mut norm = PathBuf::new();
-        for comp in path.components() {
-            match comp {
-                Component::ParentDir => {
-                    norm.pop();
-                }
-                Component::CurDir => {}
-                other => norm.push(other.as_os_str()),
-            }
-        }
-        if !allowed_roots.iter().any(|r| norm.starts_with(r)) {
-            return Err(BidiError::unable_to_set_file_input(format!(
-                "file path outside allowed upload root: {raw_s}"
-            )));
-        }
-    }
-
-    let canon = std::fs::canonicalize(path)
-        .map_err(|e| BidiError::unable_to_set_file_input(format!("cannot access {raw_s}: {e}")))?;
-    if !allow_all && !allowed_roots.iter().any(|r| canon.starts_with(r)) {
-        return Err(BidiError::unable_to_set_file_input(format!(
-            "resolved path outside allowed upload root: {raw_s}"
-        )));
-    }
-    let meta = std::fs::metadata(&canon)
-        .map_err(|e| BidiError::unable_to_set_file_input(format!("cannot stat {raw_s}: {e}")))?;
-    if !meta.is_file() {
-        return Err(BidiError::unable_to_set_file_input(format!(
-            "path is not a regular file: {raw_s}"
-        )));
-    }
-    Ok(canon)
-}
-
-fn read_file_specs(paths: Vec<String>) -> Result<Vec<Value>, BidiError> {
-    let mut total = 0u64;
-    let mut specs = Vec::with_capacity(paths.len());
-    for raw_path in &paths {
-        let path = Path::new(raw_path);
-        let canon = check_host_file_allowed(path)?;
-        let file = std::fs::File::open(&canon)
-            .map_err(|e| BidiError::unable_to_set_file_input(format!("read {raw_path}: {e}")))?;
-        let meta = file
-            .metadata()
-            .map_err(|e| BidiError::unable_to_set_file_input(format!("stat {raw_path}: {e}")))?;
-        let rem = MAX_FILE_INPUT_BYTES.saturating_sub(total);
-        if !meta.is_file() || meta.len() > rem {
-            return Err(BidiError::unable_to_set_file_input(
-                "file unreadable or too large",
-            ));
-        }
-        let mut bytes = Vec::new();
-        file.take(rem.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .map_err(|e| BidiError::unable_to_set_file_input(format!("read {raw_path}: {e}")))?;
-        total = total.saturating_add(bytes.len() as u64);
-        if total > MAX_FILE_INPUT_BYTES {
-            return Err(BidiError::unable_to_set_file_input(
-                "selected files exceed 128 MiB",
-            ));
-        }
-        let last_modified = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as i64);
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("file")
-            .to_string();
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-        let mime = diting::mime::from_path_opt(path).unwrap_or("");
-        specs.push(json!({ "name": name, "content_base64": b64, "last_modified": last_modified, "mime": mime }));
-    }
-    Ok(specs)
-}
 
 pub(crate) async fn handle_set_files(
     hub: &BidiHub,
@@ -856,13 +1222,12 @@ pub(crate) async fn handle_set_files(
     let context_id = params
         .get("context")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
         .ok_or_else(|| BidiError::invalid_argument("missing required string 'context'"))?;
     let shared_id = params
         .get("element")
+        .and_then(Value::as_object)
         .and_then(|e| e.get("sharedId"))
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
         .ok_or_else(|| BidiError::invalid_argument("missing element.sharedId string"))?;
     let raw_files = params
         .get("files")
@@ -881,38 +1246,26 @@ pub(crate) async fn handle_set_files(
         .collect::<Result<_, _>>()?;
 
     let ctx = resolve_context(hub, sid, context_id).await?;
-    let sid_lit = js_str(shared_id);
+    let ec = ExecCtx {
+        hub,
+        sid,
+        ctx: &ctx,
+    };
+    let (fid_lit, sid_lit) = (js_opt_str(ctx.frame_id.as_deref()), js_str(shared_id));
     let check_js = format!(
-        "(function(){{{BIDI_SERIALIZE_HELPER_JS}var el=__bidiLookupShared({sid_lit});\
+        "(function(){{{BIDI_SERIALIZE_HELPER_JS}var __fid={fid_lit};{JS_FRAME_AND_HIT_HELPERS}{JS_IS_DISABLED_HELPER}\
+         var el=(__bidiWd&&__bidiWd.map&&__bidiWd.map[{sid_lit}])||null;\
+         if(!el&&__tWin!==globalThis&&__tWin.__diting_cdp&&__tWin.__diting_cdp.wdReg&&__tWin.__diting_cdp.wdReg.map)\
+           el=__tWin.__diting_cdp.wdReg.map[{sid_lit}]||null;\
          if(!el)return{{__err:'no_such_node'}};\
-         if(el.nodeType!==1||el.tagName!=='INPUT'||(el.getAttribute('type')||'').toLowerCase()!=='file')return{{__err:'not_file'}};\
-         if(el.disabled)return{{__err:'disabled'}};return{{multiple:!!el.multiple}};}})()"
+         if(el.nodeType!==1)return{{__err:'no_such_element'}};\
+         if(el.tagName!=='INPUT'||(el.getAttribute('type')||'').toLowerCase()!=='file')return{{__err:'not_file'}};\
+         if(__isFileInputDisabled(el))return{{__err:'disabled'}};\
+         return{{multiple:!!el.multiple}};}})()"
     );
-    let (chk, _, c1, _) = send_command(&ctx.engine_session, |reply| {
-        SessionCommand::EvalRemotePrivileged {
-            script: check_js,
-            await_promise: false,
-            return_by_value: true,
-            timeout_ms: Some(5000),
-            reply,
-        }
-    })
-    .await
-    .map_err(BidiError::from_session_err)?;
-    emit_console_calls(hub, sid, &ctx.context_id, c1).await;
-    let chk_val = chk.info.value.unwrap_or(Value::Null);
+    let chk_val = eval_priv_json(&ec, check_js, 5_000).await?;
     if let Some(err) = chk_val.get("__err").and_then(Value::as_str) {
-        return match err {
-            "no_such_node" => Err(BidiError::no_such_node(format!(
-                "unknown element: {shared_id}"
-            ))),
-            "disabled" => Err(BidiError::unable_to_set_file_input(
-                "file input is disabled",
-            )),
-            _ => Err(BidiError::unable_to_set_file_input(
-                "element is not <input type=\"file\">",
-            )),
-        };
+        return Err(map_set_files_js_err(err, context_id, shared_id));
     }
     if paths.len() > 1
         && !chk_val
@@ -930,18 +1283,31 @@ pub(crate) async fn handle_set_files(
         .map_err(|e| BidiError::unknown_error(format!("file read task failed: {e}")))??;
     let specs_lit = serde_json::to_string(&specs).unwrap_or_else(|_| "[]".into());
     let apply_js = format!(
-        "(function(){{{BIDI_SERIALIZE_HELPER_JS}var el=__bidiLookupShared({sid_lit});\
+        "(function(){{{BIDI_SERIALIZE_HELPER_JS}var __fid={fid_lit};{JS_FRAME_AND_HIT_HELPERS}{JS_IS_DISABLED_HELPER}\
+         var el=(__bidiWd&&__bidiWd.map&&__bidiWd.map[{sid_lit}])||null;\
+         if(!el&&__tWin!==globalThis&&__tWin.__diting_cdp&&__tWin.__diting_cdp.wdReg&&__tWin.__diting_cdp.wdReg.map)\
+           el=__tWin.__diting_cdp.wdReg.map[{sid_lit}]||null;\
          if(!el)return{{__err:'no_such_node'}};\
-         if(el.nodeType!==1||el.tagName!=='INPUT'||(el.getAttribute('type')||'').toLowerCase()!=='file'||el.disabled)return{{__err:'unable'}};\
-         var specs={specs_lit},prevLen=el.files?el.files.length:0,dt=new DataTransfer();\
-         for(var i=0;i<specs.length;i++){{var s=specs[i],bin=atob(s.content_base64||''),b=new Uint8Array(bin.length);\
-         for(var j=0;j<bin.length;j++)b[j]=bin.charCodeAt(j);\
-         var o={{type:String(s.mime||'')}};if(s.last_modified!=null)o.lastModified=Number(s.last_modified);\
-         dt.items.add(new File([b],String(s.name||'file'),o));}}\
-         el.files=dt.files;\
-         var mk=(globalThis.__diting_cdp&&globalThis.__diting_cdp.markTrusted)||function(e){{return e;}};\
-         if(specs.length===0&&prevLen===0){{el.dispatchEvent(mk(new Event('cancel',{{bubbles:true}})));}}\
-         else{{el.dispatchEvent(mk(new Event('input',{{bubbles:true}})));el.dispatchEvent(mk(new Event('change',{{bubbles:true}})));}}\
+         if(el.nodeType!==1)return{{__err:'no_such_element'}};\
+         if(el.tagName!=='INPUT'||(el.getAttribute('type')||'').toLowerCase()!=='file'||__isFileInputDisabled(el))return{{__err:'unable'}};\
+         var specs={specs_lit},newPaths=specs.map(function(s){{return String(s.path||'');}});\
+         var fpMap=__bidiWd.__filePaths||(__bidiWd.__filePaths=new WeakMap());\
+         var curLen=el.files?el.files.length:0,prevPaths=curLen===0?[]:(fpMap.get(el)||null),same=false;\
+         if(prevPaths&&prevPaths.length===newPaths.length){{\
+           same=true;for(var k=0;k<newPaths.length;k++)if(prevPaths[k]!==newPaths[k]){{same=false;break;}}\
+         }}\
+         var EC=__tWin.Event||Event;\
+         if(same){{el.dispatchEvent(__mk(new EC('cancel',{{bubbles:true,cancelable:false}})));return{{ok:true}};}}\
+         var DTC=__tWin.DataTransfer||DataTransfer,FC=__tWin.File||File,U8=__tWin.Uint8Array||Uint8Array,dt=new DTC();\
+         for(var i=0;i<specs.length;i++){{\
+           var s=specs[i],bin=atob(s.content_base64||''),b=new U8(bin.length);\
+           for(var j=0;j<bin.length;j++)b[j]=bin.charCodeAt(j);\
+           var o={{type:String(s.mime||'')}};if(s.last_modified!=null)o.lastModified=Number(s.last_modified);\
+           dt.items.add(new FC([b],String(s.name||'file'),o));\
+         }}\
+         el.files=dt.files;fpMap.set(el,newPaths);\
+         el.dispatchEvent(__mk(new EC('input',{{bubbles:true,composed:true}})));\
+         el.dispatchEvent(__mk(new EC('change',{{bubbles:true}})));\
          return{{ok:true}};}})()"
     );
     let (app, _, c2, _) = send_command(&ctx.engine_session, |reply| {
@@ -954,7 +1320,7 @@ pub(crate) async fn handle_set_files(
         }
     })
     .await
-    .map_err(BidiError::from_session_err)?;
+    .map_err(map_session_err_for_input)?;
     emit_console_calls(hub, sid, &ctx.context_id, c2).await;
     if let Some(exc) = app.exception {
         return Err(BidiError::unable_to_set_file_input(exc.text()));
@@ -966,16 +1332,25 @@ pub(crate) async fn handle_set_files(
         .and_then(|v| v.get("__err"))
         .and_then(Value::as_str)
     {
-        return match err {
-            "no_such_node" => Err(BidiError::no_such_node(format!(
-                "unknown element: {shared_id}"
-            ))),
-            _ => Err(BidiError::unable_to_set_file_input(
-                "failed to set file input",
-            )),
-        };
+        return Err(map_set_files_js_err(err, context_id, shared_id));
     }
     Ok(json!({}))
+}
+
+fn map_set_files_js_err(err: &str, context_id: &str, shared_id: &str) -> BidiError {
+    match err {
+        "no_such_frame" => {
+            BidiError::no_such_frame(format!("unknown browsing context: {context_id}"))
+        }
+        "no_such_node" => BidiError::no_such_node(format!("unknown element: {shared_id}")),
+        "no_such_element" => BidiError::new(
+            "no such element",
+            format!("node is not an Element: {shared_id}"),
+        ),
+        "disabled" => BidiError::unable_to_set_file_input("file input is disabled"),
+        "not_file" => BidiError::unable_to_set_file_input("element is not <input type=\"file\">"),
+        _ => BidiError::unable_to_set_file_input("failed to set file input"),
+    }
 }
 
 #[cfg(test)]
@@ -984,30 +1359,60 @@ mod tests {
 
     #[test]
     fn pua_key_mapping_and_modifier_masks() {
-        let (k, c, vk, pr) = map_webdriver_key("\u{E006}");
+        let m1 = map_webdriver_key("\u{E006}", false);
         assert_eq!(
-            (k.as_str(), c.as_str(), vk, pr),
-            ("Enter", "Enter", 13, false)
+            (
+                m1.key.as_str(),
+                m1.code.as_str(),
+                m1.location,
+                m1.vk,
+                m1.printable
+            ),
+            ("Enter", "Enter", 0, 13, false)
         );
-        let (k2, c2, vk2, pr2) = map_webdriver_key("\u{E00D}");
+        let m2 = map_webdriver_key("\u{E00D}", false);
         assert_eq!(
-            (k2.as_str(), c2.as_str(), vk2, pr2),
-            (" ", "Space", 32, true)
+            (
+                m2.key.as_str(),
+                m2.code.as_str(),
+                m2.location,
+                m2.vk,
+                m2.printable
+            ),
+            (" ", "Space", 0, 32, true)
         );
-        let (k3, c3, vk3, pr3) = map_webdriver_key("\u{E012}");
+        let m3 = map_webdriver_key("\u{E012}", false);
         assert_eq!(
-            (k3.as_str(), c3.as_str(), vk3, pr3),
-            ("ArrowLeft", "ArrowLeft", 37, false)
+            (
+                m3.key.as_str(),
+                m3.code.as_str(),
+                m3.location,
+                m3.vk,
+                m3.printable
+            ),
+            ("ArrowLeft", "ArrowLeft", 0, 37, false)
         );
-        let (k4, c4, vk4, pr4) = map_webdriver_key("a");
+        let m4 = map_webdriver_key("a", false);
         assert_eq!(
-            (k4.as_str(), c4.as_str(), vk4, pr4),
-            ("a", "KeyA", 65, true)
+            (
+                m4.key.as_str(),
+                m4.code.as_str(),
+                m4.location,
+                m4.vk,
+                m4.printable
+            ),
+            ("a", "KeyA", 0, 65, true)
         );
-        let (k5, c5, vk5, pr5) = map_webdriver_key("\u{E03C}");
+        let m5 = map_webdriver_key("\u{E03C}", false);
         assert_eq!(
-            (k5.as_str(), c5.as_str(), vk5, pr5),
-            ("F12", "F12", 123, false)
+            (
+                m5.key.as_str(),
+                m5.code.as_str(),
+                m5.location,
+                m5.vk,
+                m5.printable
+            ),
+            ("F12", "F12", 0, 123, false)
         );
 
         assert_eq!(
@@ -1049,7 +1454,6 @@ mod tests {
         ]));
         assert_eq!(ok.unwrap().len(), 3);
 
-        // Negative duration -> invalid argument.
         assert_eq!(
             parse_action_sources(&json!([{
                 "type": "none",
@@ -1060,7 +1464,6 @@ mod tests {
             .error,
             "invalid argument"
         );
-        // Multi-char key value -> invalid argument.
         assert_eq!(
             parse_action_sources(&json!([{
                 "type": "key",
@@ -1071,14 +1474,12 @@ mod tests {
             .error,
             "invalid argument"
         );
-        // Unknown source type -> invalid argument.
         assert_eq!(
             parse_action_sources(&json!([{ "type": "gamepad", "id": "g", "actions": [] }]))
                 .unwrap_err()
                 .error,
             "invalid argument"
         );
-        // Wheel pointer origin -> invalid argument.
         assert_eq!(
             parse_action_sources(&json!([{
                 "type": "wheel",

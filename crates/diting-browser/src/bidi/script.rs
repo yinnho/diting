@@ -9,61 +9,40 @@
 //! Security & realm invariants:
 //! - Unprivileged user expressions and `functionDeclaration` NEVER see
 //!   `globalThis.__diting_cdp`: main-world execution runs via unprivileged
-//!   `EvalRemote` / `CallOn`, sandbox execution delegates to native
-//!   `evalIsolatedWorld` / `callIsolatedWorld` (which drop privilege via
-//!   `without_cdp_bridge_privileged` before compiling user code), and
-//!   channel-bearing preload scripts drop privilege via `EventTarget` before
-//!   evaluating the JSON-escaped `functionDeclaration`.
+//!   `CallOn` (with `with_internal_codegen_allowed` for CSP compliance and
+//!   saved pristine `eval`), child-iframe / sandbox execution delegates to
+//!   native `evalInFrame` / `callInFrame` / `evalIsolatedWorld` /
+//!   `callIsolatedWorld` (which drop privilege via `without_cdp_bridge_privileged`
+//!   before compiling user code), and channel-bearing preload scripts drop
+//!   privilege via `EventTarget` before evaluating the JSON-escaped declaration.
 //! - `BidiHub` lock is NEVER held across `.await`.
+
+#[path = "script_helpers.rs"]
+mod script_helpers;
 
 use std::collections::HashMap;
 
-use diting::diting_js::runtime::{EvalOutcome, ExceptionInfo, RemoteObjectInfo};
+use diting::diting_js::runtime::EvalOutcome;
 use serde_json::{Value, json};
 
-use crate::session::{CallOnRequest, HandleParts, PageOp, SessionCommand, send_command};
+use crate::session::{PageOp, SessionCommand, send_command};
 
 use super::envelope::BidiError;
 use super::hub::{self, BidiHub, BidiInitScript, BidiTargetRef};
-use super::remote_value::{BIDI_SERIALIZE_HELPER_JS, BidiChannelBinding, local_value_to_js_expr};
+use super::remote_value::{BidiChannelBinding, local_value_to_js_expr_for_realm};
+use script_helpers::{
+    ENSURE_ISO_PROTO_JS, EvalSerOpts, SERIALIZE_TIMEOUT_MS, build_exception_details,
+    build_frame_eval_decl, build_non_main_call_decl, build_sandbox_eval_decl, call_on_cmd,
+    child_realm_info_json, eval_remote, inv, js_string_literal, opt_array_capped, opt_str,
+    parse_eval_ser_opts, parse_opt_non_empty_list, primitive_exception_text,
+    primitive_info_to_remote_value, realm_info_with_uc, release_object_id, req_bool, req_str,
+    resolve_script_target, sandbox_world_id, serialize_outcome_info, sync_child_frames_for_session,
+    target_handle_bucket, user_activation_js,
+};
 
-const MAX_SAFE_JS_UINT: u64 = 9_007_199_254_740_991;
 const MAX_CALL_ARGUMENTS: usize = 1024;
 const MAX_PRELOAD_ARGUMENTS: usize = 256;
 const MAX_DISOWN_HANDLES: usize = 4096;
-const SERIALIZE_TIMEOUT_MS: u64 = 15_000;
-
-/// Lazy isolated-world prototype proxy installer for BiDi sandboxes when CDP's
-/// `POPUP_HOOK_JS` is not mounted on the tab; hooks native `world_membrane`.
-const ENSURE_ISO_PROTO_JS: &str = r#"if(__c&&typeof __c.getIsoProto!=='function'){var _O=Object,_gopd=_O.getOwnPropertyDescriptor,_gopn=_O.getOwnPropertyNames,_gpo=_O.getPrototypeOf,_cr=_O.create,_ho=_O.prototype.hasOwnProperty,_S=Set,_sA=_S.prototype.add,_sH=_S.prototype.has,_sE=_S.prototype.forEach,_P=Proxy,_rG=Reflect.get,_rD=Reflect.defineProperty,_rO=Reflect.ownKeys,_fS=Function.prototype.toString,_cl=Function.prototype.call.bind(Function.prototype.call),_bd=Function.prototype.call.bind(Function.prototype.bind),_b=new _S();var _aP=function(o){if(!o)return;var ks=_gopn(o);for(var i=0;i<ks.length;i++)if(ks[i].indexOf('__diting')!==0)_cl(_sA,_b,ks[i]);};if(typeof Window==='function')_aP(Window.prototype);if(typeof EventTarget==='function')_aP(EventTarget.prototype);var _gks=_gopn(globalThis);for(var _i=0;_i<_gks.length;_i++){var _k=_gks[_i];if(_k.indexOf('__diting')===0)continue;var _d=_gopd(globalThis,_k);if(!_d)continue;if(!_d.enumerable)_cl(_sA,_b,_k);else if(_d.get){try{if(_cl(_fS,_d.get).indexOf('[native code]')!==-1)_cl(_sA,_b,_k);}catch(e){}}else if(typeof _d.value==='function'){try{if(_cl(_fS,_d.value).indexOf('[native code]')!==-1)_cl(_sA,_b,_k);}catch(e){}}}['undefined','NaN','Infinity','eval','window','self','globalThis','top','parent','frames','document','location','navigator','history','screen','console','performance','crypto','localStorage','sessionStorage','caches','indexedDB','visualViewport','CSS','isSecureContext','origin','devicePixelRatio','innerWidth','innerHeight','outerWidth','outerHeight','scrollX','scrollY','pageXOffset','pageYOffset','screenX','screenY','screenLeft','screenTop','name','status','closed','length','opener','frameElement','customElements','speechSynthesis','navigation','scheduler','trustedTypes','cookieStore','setTimeout','clearTimeout','setInterval','clearInterval','requestAnimationFrame','cancelAnimationFrame','requestIdleCallback','cancelIdleCallback','queueMicrotask','structuredClone','fetch','atob','btoa','getComputedStyle','matchMedia','getSelection','scrollTo','scroll','scrollBy','postMessage','reportError','createImageBitmap','alert','confirm','prompt','open','close','focus','blur','print','stop','find','addEventListener','removeEventListener','dispatchEvent'].forEach(function(k){_cl(_sA,_b,k);});__c.isoBuiltins=_b;__c.getIsoProto=function(id,hw0){var __gw=__c.iso_worlds||(__c.iso_worlds=_cr(null));if(__gw[id])return __gw[id];var hw=hw0||globalThis,bag=_cr(null),bnd=_cr(null),_op=_O.prototype;var ok=function(p){return typeof p==='string'&&p.indexOf('__diting')!==0&&_cl(_sH,_b,p);};var fd=function(o,p){for(var c=o;c&&c!==_op;c=_gpo(c)){var d=_gopd(c,p);if(d)return d;}};var wf=function(p,v){return(typeof v==='function'&&!('prototype' in v)&&!(p.length>0&&p.charCodeAt(0)>=65&&p.charCodeAt(0)<=90))?(bnd[p]||(bnd[p]=_bd(v,hw))):v;};var pp=new _P(bag,{has:function(t,p){return _cl(_ho,t,p)||(typeof p!=='symbol'&&ok(p))||(p in t);},get:function(t,p,r){return _cl(_ho,t,p)?t[p]:typeof p==='symbol'?_rG(t,p,r):ok(p)?wf(p,_rG(hw,p,hw)):(p in t)?_rG(t,p,r):undefined;},set:function(t,p,v,r){if(r&&r!==pp){if(p==='location'||p==='name'||p==='status'){var d=fd(hw,p);if(d&&typeof d.set==='function'){_cl(d.set,hw,v);return true;}}return _rD(r,p,{value:v,writable:true,enumerable:true,configurable:true});}t[p]=v;return true;},deleteProperty:function(t,p){delete t[p];return true;},getOwnPropertyDescriptor:function(t,p){if(_cl(_ho,t,p))return _gopd(t,p);if(typeof p!=='string'||!ok(p))return undefined;var d=fd(hw,p);if(!d)return undefined;return{value:d.get?_cl(d.get,hw):wf(p,'value' in d?d.value:_rG(hw,p,hw)),writable:true,enumerable:!!d.enumerable,configurable:true};},ownKeys:function(t){var o=_rO(t),s=new _S(o);_cl(_sE,_b,function(k){if(!_cl(_sH,s,k)){_cl(_sA,s,k);o.push(k);}});return o;}});bag.__hostWin=hw;__gw[id]=pp;delete bag.__hostWin;return pp;};}"#;
-
-type RemoteReplyVal = (
-    EvalOutcome,
-    Option<RemoteObjectInfo>,
-    Vec<(String, String, String)>,
-    bool,
-);
-
-fn inv(msg: impl Into<String>) -> BidiError {
-    BidiError::invalid_argument(msg)
-}
-
-fn opt_array_capped<'a>(
-    params: &'a Value,
-    key: &str,
-    max: usize,
-) -> Result<&'a [Value], BidiError> {
-    let Some(v) = params.get(key) else {
-        return Ok(&[]);
-    };
-    let arr = v
-        .as_array()
-        .ok_or_else(|| inv(format!("'{key}' must be an array")))?;
-    if arr.len() > max {
-        return Err(inv(format!("'{key}' exceeds maximum length ({max})")));
-    }
-    Ok(arr)
-}
 
 /// Dispatch any `script.*` command for active session `sid`.
 pub(crate) async fn dispatch(
@@ -85,353 +64,6 @@ pub(crate) async fn dispatch(
     }
 }
 
-#[derive(Debug, Clone)]
-struct EvalSerOpts {
-    max_depth: Option<u64>,
-    max_dom_depth: Option<u64>,
-    include_shadow_tree: String,
-    ownership: String,
-}
-
-fn js_string_literal(s: &str) -> String {
-    serde_json::to_string(s)
-        .unwrap_or_else(|_| "\"\"".to_string())
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
-}
-
-/// Deterministic positive V8 isolated-world id for a BiDi sandbox name,
-/// disjoint from CDP's sequential world ids (`1, 2, ...`).
-fn sandbox_world_id(sandbox: &str) -> i64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in sandbox.as_bytes() {
-        h = (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3);
-    }
-    1_000_000_000_i64 + (h % 1_000_000_000) as i64
-}
-
-async fn eval_remote(
-    engine: &str,
-    script: String,
-    (await_promise, return_by_value, timeout_ms, privileged): (bool, bool, Option<u64>, bool),
-) -> Result<RemoteReplyVal, BidiError> {
-    send_command(engine, |reply| {
-        if privileged {
-            SessionCommand::EvalRemotePrivileged {
-                script,
-                await_promise,
-                return_by_value,
-                timeout_ms,
-                reply,
-            }
-        } else {
-            SessionCommand::EvalRemote {
-                script,
-                await_promise,
-                return_by_value,
-                timeout_ms,
-                reply,
-            }
-        }
-    })
-    .await
-    .map_err(BidiError::from_session_err)
-}
-
-async fn call_on_cmd(
-    engine: &str,
-    declaration: String,
-    object_id: Option<String>,
-    (await_promise, return_by_value, timeout_ms, privileged): (bool, bool, Option<u64>, bool),
-) -> Result<RemoteReplyVal, BidiError> {
-    let args = CallOnRequest {
-        declaration,
-        object_id,
-        arguments: Vec::new(),
-        by_value: false,
-        await_promise,
-        return_by_value,
-        timeout_ms,
-        receiver: None,
-        arg_ids: Vec::new(),
-    };
-    send_command(engine, |reply| {
-        if privileged {
-            SessionCommand::CallOnPrivileged { args, reply }
-        } else {
-            SessionCommand::CallOn { args, reply }
-        }
-    })
-    .await
-    .map_err(BidiError::from_session_err)
-}
-
-async fn release_object_id(engine: &str, oid: &str) {
-    let mut it = oid.split('.');
-    let realm = it.next().and_then(|s| s.parse::<i64>().ok());
-    let number = it.next().and_then(|s| s.parse::<i64>().ok());
-    let canonical = realm.is_some() && number.is_some() && it.next().is_none();
-    let _ = send_command(engine, |reply| SessionCommand::ReleaseObject {
-        object_id: oid.to_string(),
-        parts: HandleParts::Parts {
-            realm,
-            number,
-            canonical,
-        },
-        reply,
-    })
-    .await;
-}
-
-fn req_str<'a>(params: &'a Value, key: &str) -> Result<&'a str, BidiError> {
-    params
-        .get(key)
-        .and_then(Value::as_str)
-        .ok_or_else(|| inv(format!("missing string '{key}'")))
-}
-
-fn opt_str<'a>(params: &'a Value, key: &str) -> Result<Option<&'a str>, BidiError> {
-    match params.get(key).filter(|v| !v.is_null()) {
-        None => Ok(None),
-        Some(v) => v
-            .as_str()
-            .map(Some)
-            .ok_or_else(|| inv(format!("'{key}' must be a string"))),
-    }
-}
-
-fn req_bool(params: &Value, key: &str) -> Result<bool, BidiError> {
-    params
-        .get(key)
-        .and_then(Value::as_bool)
-        .ok_or_else(|| inv(format!("missing boolean '{key}'")))
-}
-
-fn opt_depth(
-    opts: &serde_json::Map<String, Value>,
-    key: &str,
-    default: Option<u64>,
-) -> Result<Option<u64>, BidiError> {
-    match opts.get(key) {
-        None => Ok(default),
-        Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_u64()
-            .filter(|&n| n <= MAX_SAFE_JS_UINT)
-            .map(Some)
-            .ok_or_else(|| inv(format!("'{key}' must be a non-negative safe integer"))),
-    }
-}
-
-fn parse_opt_non_empty_list(params: &Value, field: &str) -> Result<Option<Vec<String>>, BidiError> {
-    let Some(val) = params.get(field).filter(|v| !v.is_null()) else {
-        return Ok(None);
-    };
-    let arr = val
-        .as_array()
-        .filter(|a| !a.is_empty())
-        .ok_or_else(|| inv(format!("'{field}' must be a non-empty array")))?;
-    arr.iter()
-        .map(|item| {
-            item.as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .ok_or_else(|| {
-                    inv(format!(
-                        "every entry in '{field}' must be a non-empty string"
-                    ))
-                })
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map(Some)
-}
-
-fn parse_eval_ser_opts(params: &Value) -> Result<EvalSerOpts, BidiError> {
-    let ownership = match params.get("resultOwnership") {
-        None => "none",
-        Some(v) => match v.as_str() {
-            Some(s @ ("none" | "root")) => s,
-            _ => return Err(inv("'resultOwnership' must be 'none' or 'root'")),
-        },
-    }
-    .to_string();
-    let (mut max_depth, mut max_dom_depth, mut include_shadow_tree) = (None, Some(0), "none");
-    if let Some(raw_opts) = params.get("serializationOptions") {
-        let opts = raw_opts
-            .as_object()
-            .ok_or_else(|| inv("'serializationOptions' must be an object"))?;
-        max_depth = opt_depth(opts, "maxObjectDepth", None)?;
-        max_dom_depth = opt_depth(opts, "maxDomDepth", Some(0))?;
-        if let Some(v) = opts.get("includeShadowTree") {
-            include_shadow_tree = match v.as_str() {
-                Some(s @ ("none" | "open" | "all")) => s,
-                _ => return Err(inv("'includeShadowTree' must be 'none', 'open', or 'all'")),
-            };
-        }
-    }
-    if params
-        .get("userActivation")
-        .is_some_and(|v| !v.is_boolean())
-    {
-        return Err(inv("'userActivation' must be a boolean"));
-    }
-    Ok(EvalSerOpts {
-        max_depth,
-        max_dom_depth,
-        include_shadow_tree: include_shadow_tree.to_string(),
-        ownership,
-    })
-}
-
-/// Resolve `params["target"]` via `hub::resolve_target`, atomically emitting
-/// `script.realmCreated` on the first creation of any `{ context, sandbox }`.
-async fn resolve_script_target(
-    hub: &BidiHub,
-    sid: &str,
-    params: &Value,
-) -> Result<BidiTargetRef, BidiError> {
-    let target = params
-        .get("target")
-        .ok_or_else(|| inv("missing required 'target' parameter"))?;
-    let obj = target
-        .as_object()
-        .ok_or_else(|| inv("'target' must be an object"))?;
-    if obj.get("realm").is_some_and(|rv| !rv.is_string()) {
-        return Err(inv("'realm' must be a string"));
-    }
-    if !obj.contains_key("realm")
-        && let Some(cid) = obj.get("context").and_then(Value::as_str)
-        && let Some(sb) = obj
-            .get("sandbox")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-    {
-        let mut guard = hub.lock().await;
-        if let Some(session) = guard.sessions.get_mut(sid)
-            && let Some(slot) = session.contexts.get_mut(cid)
-            && !slot.sandbox_realms.contains_key(sb)
-        {
-            slot.sandbox_realms
-                .insert(sb.to_string(), hub::new_realm_id());
-            let uc = slot.user_context.clone();
-            let info = hub::realm_info_json(slot, Some(sb));
-            hub::emit_event_locked(session, Some(cid), Some(&uc), "script.realmCreated", info);
-        }
-    }
-    hub::resolve_target(hub, sid, target).await
-}
-
-fn primitive_info_to_remote_value(info: &RemoteObjectInfo) -> Value {
-    match info.js_type.as_str() {
-        "undefined" => json!({ "type": "undefined" }),
-        "object" if info.subtype.as_deref() == Some("null") => json!({ "type": "null" }),
-        "boolean" => {
-            json!({ "type": "boolean", "value": info.value.as_ref().and_then(Value::as_bool).unwrap_or(false) })
-        }
-        "string" => {
-            json!({ "type": "string", "value": info.value.as_ref().and_then(Value::as_str).unwrap_or(&info.description) })
-        }
-        "number" => info
-            .unserializable_value
-            .as_ref()
-            .map(|s| json!({ "type": "number", "value": s }))
-            .or_else(|| {
-                info.value
-                    .as_ref()
-                    .map(|v| json!({ "type": "number", "value": v }))
-            })
-            .unwrap_or_else(|| json!({ "type": "number", "value": 0 })),
-        "bigint" => {
-            let raw = info
-                .unserializable_value
-                .as_deref()
-                .unwrap_or(&info.description);
-            json!({ "type": "bigint", "value": raw.strip_suffix('n').unwrap_or(raw) })
-        }
-        "symbol" => json!({ "type": "symbol" }),
-        "function" => json!({ "type": "function" }),
-        _ => json!({ "type": "undefined" }),
-    }
-}
-
-async fn serialize_outcome_info(
-    engine: &str,
-    info: &RemoteObjectInfo,
-    opts: &EvalSerOpts,
-    context_id: &str,
-) -> Result<Value, BidiError> {
-    let Some(ref oid) = info.object_id else {
-        return Ok(primitive_info_to_remote_value(info));
-    };
-    let opts_json = json!({
-        "maxDepth": opts.max_depth.map(|n| n.min(64)),
-        "maxDomDepth": opts.max_dom_depth.map(|n| n.min(32)),
-        "includeShadowTree": opts.include_shadow_tree,
-        "ownership": opts.ownership,
-        "contextId": context_id,
-    });
-    let decl = format!(
-        "function(){{\"use strict\";{BIDI_SERIALIZE_HELPER_JS}return __bidiSerialize(this,{opts_json});}}"
-    );
-    let res = call_on_cmd(
-        engine,
-        decl,
-        Some(oid.clone()),
-        (false, true, Some(SERIALIZE_TIMEOUT_MS), true),
-    )
-    .await;
-    release_object_id(engine, oid).await;
-    let (wrapped, _, _, _) = res?;
-    if let Some(ex) = wrapped.exception {
-        return Err(BidiError::unknown_error(format!(
-            "failed to serialize RemoteValue: {}",
-            ex.description
-        )));
-    }
-    Ok(wrapped
-        .info
-        .value
-        .unwrap_or_else(|| json!({ "type": "undefined" })))
-}
-
-fn build_exception_details(exc: &ExceptionInfo, exception_rv: Value) -> (Value, String) {
-    let text = if !exc.description.is_empty() {
-        exc.description.clone()
-    } else {
-        exc.text().to_string()
-    };
-    let (line_num, col_num) = exc
-        .own_frame()
-        .map(|f| (f.line.saturating_sub(1), f.column.saturating_sub(1)))
-        .unwrap_or((0, 0));
-    let call_frames: Vec<Value> = exc
-        .frames
-        .iter()
-        .map(|f| {
-            let fn_name = f.text.trim().split_once(" (").map_or("", |(h, _)| h);
-            let url = if matches!(f.script.as_str(), "<anonymous>" | "<script>") {
-                ""
-            } else {
-                f.script.as_str()
-            };
-            json!({
-                "columnNumber": f.column.saturating_sub(1),
-                "functionName": fn_name,
-                "lineNumber": f.line.saturating_sub(1),
-                "url": url,
-            })
-        })
-        .collect();
-    let details = json!({
-        "columnNumber": col_num,
-        "exception": exception_rv,
-        "lineNumber": line_num,
-        "stackTrace": { "callFrames": call_frames },
-        "text": text,
-    });
-    (details, text)
-}
-
 async fn finish_eval_outcome(
     hub: &BidiHub,
     sid: &str,
@@ -440,51 +72,42 @@ async fn finish_eval_outcome(
     calls: Vec<(String, String, String)>,
     opts: &EvalSerOpts,
 ) -> Result<Value, BidiError> {
-    hub::emit_console_calls(hub, sid, &target.context_id, calls).await;
+    super::log::emit_script_console_calls(hub, sid, target, calls).await;
     if let Some(exc) = outcome.exception {
-        let exc_rv = serialize_outcome_info(
-            &target.engine_session,
-            &outcome.info,
-            opts,
-            &target.context_id,
-        )
-        .await
-        .unwrap_or_else(|_| {
-            if exc.is_error {
-                json!({ "type": "error" })
-            } else if !exc.description.is_empty() {
-                json!({ "type": "string", "value": exc.description })
-            } else {
-                primitive_info_to_remote_value(&outcome.info)
+        if exc.description.contains("__DITING_BIDI_NO_SUCH_FRAME__") {
+            if let Some(ref oid) = outcome.info.object_id {
+                release_object_id(&target.engine_session, oid).await;
             }
-        });
-        let (details, text) = build_exception_details(&exc, exc_rv);
-        let entry = super::log::javascript_exception_to_log_entry(
-            &text,
-            &target.context_id,
-            &target.realm_id,
-            hub::now_millis(),
-        );
-        hub::emit_event(
-            hub,
-            sid,
-            Some(&target.context_id),
-            Some(&target.user_context),
-            "log.entryAdded",
-            entry,
-        )
-        .await;
+            return Err(BidiError::no_such_frame(format!(
+                "browsing context detached: {}",
+                target.context_id
+            )));
+        }
+        let (exc_rv, custom_text) =
+            match serialize_outcome_info(&target.engine_session, &outcome.info, opts, target, true)
+                .await
+            {
+                Ok(pair) => pair,
+                Err(_) => {
+                    let fallback_rv = if exc.is_error {
+                        json!({ "type": "error" })
+                    } else if !exc.description.is_empty() {
+                        json!({ "type": "string", "value": exc.description })
+                    } else {
+                        primitive_info_to_remote_value(&outcome.info)
+                    };
+                    let fb_txt = primitive_exception_text(&outcome.info, &exc.description);
+                    (fallback_rv, Some(fb_txt))
+                }
+            };
+        let (details, text, stack_trace) = build_exception_details(&exc, exc_rv, custom_text);
+        super::log::emit_script_exception_log(hub, sid, target, &text, Some(stack_trace)).await;
         return Ok(
             json!({ "type": "exception", "realm": target.realm_id, "exceptionDetails": details }),
         );
     }
-    let result = serialize_outcome_info(
-        &target.engine_session,
-        &outcome.info,
-        opts,
-        &target.context_id,
-    )
-    .await?;
+    let (result, _) =
+        serialize_outcome_info(&target.engine_session, &outcome.info, opts, target, false).await?;
     Ok(json!({ "type": "success", "realm": target.realm_id, "result": result }))
 }
 
@@ -497,25 +120,68 @@ pub(crate) async fn handle_evaluate(
     let await_promise = req_bool(params, "awaitPromise")?;
     let opts = parse_eval_ser_opts(params)?;
     let target = resolve_script_target(hub, sid, params).await?;
-    let (script, privileged) = if let Some(ref sb) = target.sandbox {
-        let wid = sandbox_world_id(sb);
-        let expr_lit = js_string_literal(&expression);
-        // `evalIsolatedWorld` drops privilege via `without_cdp_bridge_privileged`.
-        (
-            format!(
-                "(function(){{var __c=globalThis.__diting_cdp;{ENSURE_ISO_PROTO_JS}var __p=__c.getIsoProto({wid},globalThis);return __c.evalIsolatedWorld({wid},null,__p,{expr_lit});}})()"
-            ),
-            true,
+
+    let (outcome, _, calls, _) = if let Some(ref fid) = target.frame_id {
+        let decl = build_frame_eval_decl(
+            fid,
+            target.sandbox.as_deref(),
+            &expression,
+            opts.user_activation,
+        );
+        call_on_cmd(
+            &target.engine_session,
+            decl,
+            None,
+            (await_promise, false, None, true),
         )
+        .await?
+    } else if let Some(ref sb) = target.sandbox {
+        let decl = build_sandbox_eval_decl(sb, &expression, opts.user_activation);
+        call_on_cmd(
+            &target.engine_session,
+            decl,
+            None,
+            (await_promise, false, None, true),
+        )
+        .await?
     } else {
-        (expression, false)
+        // Main world: fetch pristine `eval` (saved at bootstrap before any page
+        // override) and optionally set `userActivation`, then invoke via
+        // unprivileged `CallOn` (which enables `with_internal_codegen_allowed`
+        // for CSP while dropping `globalThis.__diting_cdp` privilege).
+        let ua_js = user_activation_js("globalThis", opts.user_activation);
+        let grab_decl = format!(
+            "function(){{{ua_js}var __c=globalThis.__diting_cdp;var __B=__c&&__c.wdReg&&__c.wdReg.__bidiBuiltins;return (__B&&typeof __B.evalFn==='function')?__B.evalFn:globalThis.eval;}}"
+        );
+        let (grab_out, _, grab_calls, _) = call_on_cmd(
+            &target.engine_session,
+            grab_decl,
+            None,
+            (false, false, Some(SERIALIZE_TIMEOUT_MS), true),
+        )
+        .await?;
+        super::log::emit_script_console_calls(hub, sid, &target, grab_calls).await;
+        if let Some(eoid) = grab_out.info.object_id {
+            let expr_lit = js_string_literal(&expression);
+            let decl = format!("function(){{var __e=this;return __e({expr_lit});}}");
+            let run_res = call_on_cmd(
+                &target.engine_session,
+                decl,
+                Some(eoid.clone()),
+                (await_promise, false, None, false),
+            )
+            .await;
+            release_object_id(&target.engine_session, &eoid).await;
+            run_res?
+        } else {
+            eval_remote(
+                &target.engine_session,
+                expression,
+                (await_promise, false, None, false),
+            )
+            .await?
+        }
     };
-    let (outcome, _, calls, _) = eval_remote(
-        &target.engine_session,
-        script,
-        (await_promise, false, None, privileged),
-    )
-    .await?;
     finish_eval_outcome(hub, sid, &target, outcome, calls, &opts).await
 }
 
@@ -527,89 +193,145 @@ pub(crate) async fn handle_call_function(
     let function_decl = req_str(params, "functionDeclaration")?.to_string();
     let await_promise = req_bool(params, "awaitPromise")?;
     let opts = parse_eval_ser_opts(params)?;
-
-    let mut channels: Vec<BidiChannelBinding> = Vec::new();
-    let this_expr = params
-        .get("this")
-        .map(|v| local_value_to_js_expr(v, &mut channels))
-        .transpose()?;
-    let arg_exprs = opt_array_capped(params, "arguments", MAX_CALL_ARGUMENTS)?
-        .iter()
-        .map(|item| local_value_to_js_expr(item, &mut channels))
-        .collect::<Result<Vec<_>, _>>()?;
-
+    let raw_args = opt_array_capped(params, "arguments", MAX_CALL_ARGUMENTS)?;
+    let raw_this = params.get("this");
     let target = resolve_script_target(hub, sid, params).await?;
-    // Step 1 (privileged): materialize `{ thisVal, argsArr }` (`sharedId`, `handle`, `channel`).
-    let setup_oid = if this_expr.is_some() || !arg_exprs.is_empty() {
-        let setup_script = format!(
-            "(function(){{return {{thisVal:({}),argsArr:[{}]}};}})()",
-            this_expr.as_deref().unwrap_or("undefined"),
-            arg_exprs.join(",")
+
+    let bucket = target_handle_bucket(&target);
+    let is_main = target.frame_id.is_none() && target.sandbox.is_none();
+    let mut channels: Vec<BidiChannelBinding> = Vec::new();
+    let mut refs: Vec<String> = Vec::new();
+
+    // W3C BiDi: deserialize `arguments` BEFORE `this`.
+    let arg_exprs = raw_args
+        .iter()
+        .map(|item| {
+            local_value_to_js_expr_for_realm(
+                item,
+                &bucket,
+                is_main,
+                if is_main { None } else { Some(&mut refs) },
+                &mut channels,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let this_expr = raw_this
+        .map(|v| {
+            local_value_to_js_expr_for_realm(
+                v,
+                &bucket,
+                is_main,
+                if is_main { None } else { Some(&mut refs) },
+                &mut channels,
+            )
+        })
+        .transpose()?;
+
+    if is_main {
+        let setup_oid = if this_expr.is_some() || !arg_exprs.is_empty() || opts.user_activation {
+            let ua_js = user_activation_js("globalThis", opts.user_activation);
+            let setup_decl = format!(
+                "function(){{{ua_js}var __c=globalThis.__diting_cdp;var __B=__c&&__c.wdReg&&__c.wdReg.__bidiBuiltins;var __a=[{}];var __t=({});return {{argsArr:__a,thisVal:__t}};}}",
+                arg_exprs.join(","),
+                this_expr.as_deref().unwrap_or("undefined"),
+            );
+            let (setup_out, _, setup_calls, _) = call_on_cmd(
+                &target.engine_session,
+                setup_decl,
+                None,
+                (false, false, Some(SERIALIZE_TIMEOUT_MS), true),
+            )
+            .await?;
+            super::log::emit_script_console_calls(hub, sid, &target, setup_calls).await;
+            if let Some(ex) = setup_out.exception {
+                if let Some(ref oid) = setup_out.info.object_id {
+                    release_object_id(&target.engine_session, oid).await;
+                }
+                return Err(map_deser_exception(&ex.description));
+            }
+            setup_out.info.object_id
+        } else {
+            None
+        };
+
+        let recv_args = if setup_oid.is_some() {
+            "this.thisVal,this.argsArr"
+        } else {
+            "undefined,[]"
+        };
+        let decl = format!(
+            "function(){{var __diting_bidi_fn=(\n{function_decl}\n);if(typeof __diting_bidi_fn!=='function')throw new TypeError('Given expression does not evaluate to a function');return __diting_bidi_fn.apply({recv_args});}}"
         );
-        let (setup_out, _, setup_calls, _) = eval_remote(
+        let run_res = call_on_cmd(
             &target.engine_session,
-            setup_script,
+            decl,
+            setup_oid.clone(),
+            (await_promise, false, None, false),
+        )
+        .await;
+        if let Some(ref soid) = setup_oid {
+            release_object_id(&target.engine_session, soid).await;
+        }
+        let (outcome, _, calls, _) = run_res?;
+        return finish_eval_outcome(hub, sid, &target, outcome, calls, &opts).await;
+    }
+
+    // Non-main realm (sandbox or child iframe): resolve only `sharedId`/`handle`/`channel`
+    // leaves in main world first, then materialize containers inside the target realm.
+    let setup_oid = if !refs.is_empty() {
+        let setup_decl = format!("function(){{return [{}];}}", refs.join(","));
+        let (setup_out, _, setup_calls, _) = call_on_cmd(
+            &target.engine_session,
+            setup_decl,
+            None,
             (false, false, Some(SERIALIZE_TIMEOUT_MS), true),
         )
         .await?;
-        hub::emit_console_calls(hub, sid, &target.context_id, setup_calls).await;
+        super::log::emit_script_console_calls(hub, sid, &target, setup_calls).await;
         if let Some(ex) = setup_out.exception {
             if let Some(ref oid) = setup_out.info.object_id {
                 release_object_id(&target.engine_session, oid).await;
             }
-            if ex.description.contains("__DITING_BIDI_NO_SUCH_NODE__") {
-                return Err(BidiError::no_such_node(
-                    "sharedId node not found or detached",
-                ));
-            }
-            if ex.description.contains("__DITING_BIDI_NO_SUCH_HANDLE__") {
-                return Err(BidiError::no_such_handle("unknown remote handle"));
-            }
-            return Err(inv(format!(
-                "failed to deserialize callFunction arguments: {}",
-                ex.description
-            )));
+            return Err(map_deser_exception(&ex.description));
         }
         setup_out.info.object_id
     } else {
         None
     };
 
-    // Step 2 (unprivileged): invoke `functionDeclaration` in main world or sandbox.
-    let recv_args = if setup_oid.is_some() {
-        "this.thisVal,this.argsArr"
-    } else {
-        "undefined,[]"
-    };
-    let (decl, privileged) = if let Some(ref sb) = target.sandbox {
-        let (wid, decl_lit) = (sandbox_world_id(sb), js_string_literal(&function_decl));
-        (
-            format!(
-                "function(){{var __c=globalThis.__diting_cdp;{ENSURE_ISO_PROTO_JS}var __p=__c.getIsoProto({wid},globalThis);return __c.callIsolatedWorld({wid},null,__p,{decl_lit},{recv_args});}}"
-            ),
-            true,
-        )
-    } else {
-        (
-            format!(
-                "function(){{var __diting_bidi_fn=(\n{function_decl}\n);if(typeof __diting_bidi_fn!=='function')throw new TypeError('Given expression does not evaluate to a function');return __diting_bidi_fn.apply({recv_args});}}"
-            ),
-            false,
-        )
-    };
+    let decl = build_non_main_call_decl(
+        target.frame_id.as_deref(),
+        target.sandbox.as_deref(),
+        &function_decl,
+        this_expr.as_deref(),
+        &arg_exprs,
+        setup_oid.is_some(),
+        opts.user_activation,
+    );
     let run_res = call_on_cmd(
         &target.engine_session,
         decl,
         setup_oid.clone(),
-        (await_promise, false, None, privileged),
+        (await_promise, false, None, true),
     )
     .await;
     if let Some(ref soid) = setup_oid {
         release_object_id(&target.engine_session, soid).await;
     }
     let (outcome, _, calls, _) = run_res?;
-    // Step 3 (privileged): serialize result or exception and forward console/channel calls.
     finish_eval_outcome(hub, sid, &target, outcome, calls, &opts).await
+}
+
+fn map_deser_exception(desc: &str) -> BidiError {
+    if desc.contains("__DITING_BIDI_NO_SUCH_NODE__") {
+        BidiError::no_such_node("sharedId node not found or detached")
+    } else if desc.contains("__DITING_BIDI_NO_SUCH_HANDLE__") {
+        BidiError::no_such_handle("unknown remote handle")
+    } else {
+        inv(format!(
+            "failed to deserialize callFunction arguments: {desc}"
+        ))
+    }
 }
 
 pub(crate) async fn handle_get_realms(
@@ -626,6 +348,8 @@ pub(crate) async fn handle_get_realms(
     {
         return Err(inv(format!("invalid realm type: {t}")));
     }
+    sync_child_frames_for_session(hub, sid).await?;
+
     let guard = hub.lock().await;
     let session = guard
         .sessions
@@ -633,6 +357,7 @@ pub(crate) async fn handle_get_realms(
         .ok_or_else(|| BidiError::invalid_session_id("session not found"))?;
     if let Some(ref cid) = context_filter
         && !session.contexts.contains_key(cid)
+        && !session.extras.child_frames.contains_key(cid)
     {
         return Err(BidiError::no_such_frame(format!(
             "unknown browsing context: {cid}"
@@ -642,17 +367,46 @@ pub(crate) async fn handle_get_realms(
         return Ok(json!({ "realms": [] }));
     }
     let mut realms = Vec::new();
-    let cids: Vec<&str> = match context_filter.as_deref() {
-        Some(cid) => vec![cid],
-        None => session.context_order.iter().map(String::as_str).collect(),
-    };
-    for cid in cids {
+    if let Some(ref cid) = context_filter {
         if let Some(slot) = session.contexts.get(cid) {
-            realms.push(hub::realm_info_json(slot, None));
+            realms.push(realm_info_with_uc(slot, None));
             let mut sbs: Vec<&String> = slot.sandbox_realms.keys().collect();
             sbs.sort();
             for sb in sbs {
-                realms.push(hub::realm_info_json(slot, Some(sb)));
+                realms.push(realm_info_with_uc(slot, Some(sb)));
+            }
+        } else if let Some(child) = session.extras.child_frames.get(cid) {
+            realms.push(child_realm_info_json(child, None));
+            let mut sbs: Vec<&String> = child.sandbox_realms.keys().collect();
+            sbs.sort();
+            for sb in sbs {
+                realms.push(child_realm_info_json(child, Some(sb)));
+            }
+        }
+    } else {
+        for cid in &session.context_order {
+            if let Some(slot) = session.contexts.get(cid) {
+                realms.push(realm_info_with_uc(slot, None));
+                let mut sbs: Vec<&String> = slot.sandbox_realms.keys().collect();
+                sbs.sort();
+                for sb in sbs {
+                    realms.push(realm_info_with_uc(slot, Some(sb)));
+                }
+                let mut kids: Vec<&hub::BidiChildFrame> = session
+                    .extras
+                    .child_frames
+                    .values()
+                    .filter(|cf| cf.top_context_id == *cid)
+                    .collect();
+                kids.sort_by(|a, b| a.frame_id.cmp(&b.frame_id));
+                for child in kids {
+                    realms.push(child_realm_info_json(child, None));
+                    let mut csbs: Vec<&String> = child.sandbox_realms.keys().collect();
+                    csbs.sort();
+                    for sb in csbs {
+                        realms.push(child_realm_info_json(child, Some(sb)));
+                    }
+                }
             }
         }
     }
@@ -679,8 +433,6 @@ fn compile_init_script_source(
     }
     if !channel_fn_exprs.is_empty() {
         let (decl_lit, args_js) = (js_string_literal(function_decl), channel_fn_exprs.join(","));
-        // Mint channel emitters while privileged, then drop privilege through
-        // `EventTarget.dispatchEvent` before compiling the JSON-escaped declaration.
         return (
             format!(
                 "(function(){{var __a=[{args_js}];var __d={decl_lit};var __et=new EventTarget();__et.addEventListener('__r',function(){{var __f=(0,eval)('('+__d+'\\n)');if(typeof __f==='function')__f.apply(globalThis,__a);}});__et.dispatchEvent(new Event('__r'));}})();"
@@ -703,6 +455,19 @@ pub(crate) async fn handle_add_preload_script(
 ) -> Result<Value, BidiError> {
     let function_decl = req_str(params, "functionDeclaration")?.to_string();
     let raw_args = opt_array_capped(params, "arguments", MAX_PRELOAD_ARGUMENTS)?.to_vec();
+    let contexts = parse_opt_non_empty_list(params, "contexts")?;
+    let user_contexts = parse_opt_non_empty_list(params, "userContexts")?;
+    if contexts.is_some() && user_contexts.is_some() {
+        return Err(inv("'contexts' and 'userContexts' are mutually exclusive"));
+    }
+    let sandbox = opt_str(params, "sandbox")?
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let bucket = match sandbox.as_deref() {
+        Some(sb) => format!("sb:{sb}"),
+        None => "__main__".to_string(),
+    };
+
     let mut channels: Vec<BidiChannelBinding> = Vec::new();
     let mut channel_fn_exprs = Vec::with_capacity(raw_args.len());
     for arg in &raw_args {
@@ -715,19 +480,32 @@ pub(crate) async fn handle_add_preload_script(
         {
             return Err(inv("preload script arguments must have type 'channel'"));
         }
-        channel_fn_exprs.push(local_value_to_js_expr(arg, &mut channels)?);
+        channel_fn_exprs.push(local_value_to_js_expr_for_realm(
+            arg,
+            &bucket,
+            false,
+            None,
+            &mut channels,
+        )?);
     }
 
-    let contexts = parse_opt_non_empty_list(params, "contexts")?;
-    let user_contexts = parse_opt_non_empty_list(params, "userContexts")?;
-    if contexts.is_some() && user_contexts.is_some() {
-        return Err(inv("'contexts' and 'userContexts' are mutually exclusive"));
-    }
-    let sandbox = opt_str(params, "sandbox")?
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
     let (compiled_source, needs_priv) =
         compile_init_script_source(&function_decl, &channel_fn_exprs, sandbox.as_deref());
+
+    // If any specified `contexts` entry is not a top-level context, sync child
+    // frames so non-top-level iframe ids yield `invalid argument` per W3C BiDi.
+    let need_frame_sync = if let Some(ref ctxs) = contexts {
+        let guard = hub.lock().await;
+        guard.sessions.get(sid).is_some_and(|s| {
+            ctxs.iter()
+                .any(|c| !s.contexts.contains_key(c) && !s.extras.child_frames.contains_key(c))
+        })
+    } else {
+        false
+    };
+    if need_frame_sync {
+        sync_child_frames_for_session(hub, sid).await?;
+    }
 
     let (script_id, targets): (String, Vec<(String, String)>) = {
         let mut guard = hub.lock().await;
@@ -736,6 +514,11 @@ pub(crate) async fn handle_add_preload_script(
             .get(sid)
             .ok_or_else(|| BidiError::invalid_session_id("session not found"))?;
         for cid in contexts.iter().flatten() {
+            if session.extras.child_frames.contains_key(cid) {
+                return Err(inv(
+                    "preload script 'contexts' must only contain top-level browsing contexts",
+                ));
+            }
             if !session.contexts.contains_key(cid) {
                 return Err(BidiError::no_such_frame(format!(
                     "unknown browsing context: {cid}"
@@ -811,10 +594,7 @@ pub(crate) async fn handle_remove_preload_script(
     sid: &str,
     params: &Value,
 ) -> Result<Value, BidiError> {
-    let script_id = req_str(params, "script")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| inv("missing non-empty string 'script'"))?;
+    let script_id = req_str(params, "script")?;
     let to_remove: Vec<(String, String)> = {
         let mut guard = hub.lock().await;
         let session = guard
@@ -871,13 +651,15 @@ pub(crate) async fn handle_disown(
     if handles.is_empty() {
         return Ok(json!({}));
     }
+    let bucket_lit = js_string_literal(&target_handle_bucket(&target));
     let handles_json = serde_json::to_string(&handles).unwrap_or_else(|_| "[]".to_string());
-    let script = format!(
-        "(function(){{var __m=globalThis.__diting_bidi_handles;var __hs={handles_json};if(__m instanceof Map){{for(var i=0;i<__hs.length;i++)__m.delete(__hs[i]);}}return true;}})()"
+    let decl = format!(
+        "function(){{var __c=globalThis.__diting_cdp;var __w=__c&&__c.wdReg;var __B=__w&&__w.__bidiBuiltins;var __m=(__w&&typeof __w.__bidiGetRealmHandles==='function')?__w.__bidiGetRealmHandles({bucket_lit}):globalThis.__diting_bidi_handles;var __hs={handles_json};if(__m){{for(var i=0;i<__hs.length;i++){{if(__B&&__B.MapDelete)__B.MapDelete.call(__m,__hs[i]);else if(typeof __m.delete==='function')__m.delete(__hs[i]);}}}}return true;}}"
     );
-    let _ = eval_remote(
+    let _ = call_on_cmd(
         &target.engine_session,
-        script,
+        decl,
+        None,
         (false, true, Some(SERIALIZE_TIMEOUT_MS), true),
     )
     .await;

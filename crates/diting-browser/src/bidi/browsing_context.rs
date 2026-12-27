@@ -5,33 +5,119 @@
 //!
 //! Lock discipline: `BidiHub` is NEVER held across `.await`.
 
-use std::collections::HashSet;
-use std::sync::Arc;
+#[path = "browsing_context_extra.rs"]
+mod browsing_context_extra;
 
-#[cfg(feature = "screenshot")]
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-#[cfg(feature = "screenshot")]
-use diting::diting_js::ops::blit_rgba_clipped;
-#[cfg(feature = "screenshot")]
-use diting::diting_layout::image::{DecodedImage, encode_jpeg_rgb, encode_png_rgba};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use crate::session::{EmulateOp, PageOp, SameDocumentKind, SessionCommand, send_command};
 
+use self::browsing_context_extra::{
+    create_bidi_context_ex, drive_child_nav, handle_capture_screenshot, handle_locate_nodes,
+    handle_print,
+};
 use super::envelope::BidiError;
 use super::hub::{
-    BidiContextRef, BidiHub, BidiSession, DEFAULT_USER_CONTEXT, close_bidi_context,
-    create_bidi_context, emit_console_calls, emit_event, emit_event_locked, new_realm_id,
+    BidiChildFrame, BidiContextRef, BidiContextSlot, BidiHub, BidiSession, DEFAULT_USER_CONTEXT,
+    close_bidi_context, emit_console_calls, emit_event, emit_event_locked, new_realm_id,
     now_millis, realm_info_json, resolve_context,
 };
-use super::remote_value::BIDI_SERIALIZE_HELPER_JS;
 
 type Res = Result<Value, BidiError>;
 type FrameTriple = (String, String, String);
 type NetEvents = Vec<diting::diting_browser::page::NetworkEvent>;
 type ConsoleCalls = Vec<(String, String, String)>;
 const MAX_SAFE_UINT: u64 = 9_007_199_254_740_991;
+const MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
+const MIN_SAFE_INT: i64 = -9_007_199_254_740_991;
+const MAX_BIDI_NAV_URL_LEN: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, Copy, Default)]
+struct UcViewportOverride {
+    viewport: Option<(u32, u32)>,
+    dpr: Option<f64>,
+}
+
+type UcViewportMap = HashMap<(String, String), UcViewportOverride>;
+
+fn uc_viewports() -> &'static StdMutex<UcViewportMap> {
+    static MAP: OnceLock<StdMutex<UcViewportMap>> = OnceLock::new();
+    MAP.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn uc_viewport_get(sid: &str, uc: &str) -> Option<UcViewportOverride> {
+    let map = uc_viewports().lock().unwrap_or_else(|e| e.into_inner());
+    map.get(&(sid.to_string(), uc.to_string())).copied()
+}
+
+fn uc_viewport_update(
+    sid: &str,
+    ucs: &[String],
+    vp: Option<Option<(u32, u32)>>,
+    dpr: Option<Option<f64>>,
+    live_sids: &HashSet<String>,
+) {
+    let mut map = uc_viewports().lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|(s, _), _| live_sids.contains(s));
+    for uc in ucs {
+        let key = (sid.to_string(), uc.clone());
+        let entry = map.entry(key.clone()).or_default();
+        if let Some(v) = vp {
+            entry.viewport = v;
+        }
+        if let Some(d) = dpr {
+            entry.dpr = d;
+        }
+        if entry.viewport.is_none() && entry.dpr.is_none() {
+            map.remove(&key);
+        }
+    }
+}
+
+fn effective_cw(slot: &BidiContextSlot) -> String {
+    if slot.meta.client_window.is_empty() {
+        slot.context_id.clone()
+    } else {
+        slot.meta.client_window.clone()
+    }
+}
+
+/// Update `document.visibilityState`, `document.hidden`, and `document.hasFocus`
+/// on an engine session without clearing `document.activeElement`.
+async fn set_doc_vis_focus(eng: &str, visible: Option<bool>, focused: bool) {
+    let foc = if focused { "true" } else { "false" };
+    let vis_js = match visible {
+        Some(true) => {
+            "var ns='visible',nh=false,ch=document.visibilityState!==ns;\
+             Object.defineProperty(document,'visibilityState',{value:ns,configurable:true,enumerable:true});\
+             Object.defineProperty(document,'hidden',{value:nh,configurable:true,enumerable:true});\
+             if(ch)document.dispatchEvent(new Event('visibilitychange'));"
+        }
+        Some(false) => {
+            "var ns='hidden',nh=true,ch=document.visibilityState!==ns;\
+             Object.defineProperty(document,'visibilityState',{value:ns,configurable:true,enumerable:true});\
+             Object.defineProperty(document,'hidden',{value:nh,configurable:true,enumerable:true});\
+             if(ch)document.dispatchEvent(new Event('visibilitychange'));"
+        }
+        None => "",
+    };
+    let focus_call = if focused {
+        "if(typeof window.focus==='function')window.focus();"
+    } else {
+        ""
+    };
+    let script = format!(
+        "(function(){{try{{\
+         Object.defineProperty(document,'hasFocus',{{value:function(){{return {foc};}},configurable:true,writable:true}});\
+         {vis_js}{focus_call}\
+         }}catch(e){{}}}})()"
+    );
+    let _ = eval_quick(eng, script).await;
+}
 
 struct NavGuard(Arc<watch::Sender<bool>>);
 impl NavGuard {
@@ -85,6 +171,11 @@ fn req_str<'a>(p: &'a Value, k: &str) -> Result<&'a str, BidiError> {
     p.get(k)
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
+        .ok_or_else(|| bad_arg(format!("missing required string '{k}'")))
+}
+fn req_str_any<'a>(p: &'a Value, k: &str) -> Result<&'a str, BidiError> {
+    p.get(k)
+        .and_then(Value::as_str)
         .ok_or_else(|| bad_arg(format!("missing required string '{k}'")))
 }
 fn opt_as<'a, T>(
@@ -173,9 +264,48 @@ async fn query_viewport(eng: &str) -> (f32, f32, f64) {
     (n(0, 1280.0) as f32, n(1, 720.0) as f32, n(2, 1.0))
 }
 
-fn ctx_info(cid: &str, url: &str, uc: &str, parent: Option<&str>, kids: Value, win: &str) -> Value {
+/// Build a root-level `browsingContext.Info` entry (always includes `parent`).
+fn ctx_info_root(
+    cid: &str,
+    url: &str,
+    uc: &str,
+    parent: Option<&str>,
+    kids: Value,
+    win: &str,
+) -> Value {
     let par = parent.map(Value::from).unwrap_or(Value::Null);
     json!({"context": cid, "url": url, "userContext": uc, "parent": par, "children": kids, "originalOpener": Value::Null, "clientWindow": win})
+}
+
+/// Build a nested child `browsingContext.Info` entry (omits `parent` per spec).
+fn ctx_info_child(cid: &str, url: &str, uc: &str, kids: Value, win: &str) -> Value {
+    json!({"context": cid, "url": url, "userContext": uc, "children": kids, "originalOpener": Value::Null, "clientWindow": win})
+}
+
+fn build_kids<'a>(
+    pid: &'a str,
+    wu: (&str, &str),
+    all: &'a [FrameTriple],
+    max_d: Option<u64>,
+    vis: &mut HashSet<&'a str>,
+) -> Value {
+    if max_d == Some(0) {
+        return Value::Null;
+    }
+    if vis.len() > 32 {
+        return Value::Array(Vec::new());
+    }
+    let nd = max_d.map(|m| m.saturating_sub(1));
+    let mut out = Vec::new();
+    for (fid, fpid, url) in all {
+        if fpid != pid || !vis.insert(fid.as_str()) {
+            continue;
+        }
+        let kids = build_kids(fid, wu, all, nd, vis);
+        vis.remove(fid.as_str());
+        out.push(ctx_info_child(fid, url, wu.1, kids, wu.0));
+    }
+    Value::Array(out)
 }
 
 async fn list_child_frames(hub: &BidiHub, sid: &str, cid: &str, eng: &str) -> Vec<FrameTriple> {
@@ -201,77 +331,209 @@ async fn list_child_frames(hub: &BidiHub, sid: &str, cid: &str, eng: &str) -> Ve
     out
 }
 
-fn build_kids<'a>(
-    pid: &'a str,
-    wu: (&str, &str),
-    all: &'a [FrameTriple],
-    max_d: Option<u64>,
-    vis: &mut HashSet<&'a str>,
-) -> Value {
-    if max_d == Some(0) {
-        return Value::Null;
-    }
-    if vis.len() > 32 {
-        return Value::Array(Vec::new());
-    }
-    let nd = max_d.map(|m| m.saturating_sub(1));
-    let mut out = Vec::new();
-    for (fid, fpid, url) in all {
-        if fpid != pid || !vis.insert(fid.as_str()) {
-            continue;
-        }
-        let kids = build_kids(fid, wu, all, nd, vis);
-        vis.remove(fid.as_str());
-        out.push(ctx_info(fid, url, wu.1, Some(fpid), kids, wu.0));
-    }
-    Value::Array(out)
-}
-
-async fn top_node(
+/// Discover child iframes in `top_cid`, upsert into `session.extras.child_frames`
+/// (preserving existing `realm_id`/`sandbox_realms` and pruning stale entries),
+/// and optionally emit `contextCreated` + navigation lifecycle events.
+async fn sync_child_frames(
     hub: &BidiHub,
     sid: &str,
-    t: &(String, String, String, String),
-    max_d: Option<u64>,
-) -> Value {
-    let (cid, eng, uc, url) = t;
+    top_cid: &str,
+    eng: &str,
+    emit_events: bool,
+) -> Vec<FrameTriple> {
+    let frames = list_child_frames(hub, sid, top_cid, eng).await;
+    let live_ids: HashSet<&str> = frames.iter().map(|(fid, _, _)| fid.as_str()).collect();
+    let ts = now_millis();
+
+    let mut g = hub.lock().await;
+    let Some(session) = g.sessions.get_mut(sid) else {
+        return frames;
+    };
+    let Some(slot) = session.contexts.get(top_cid) else {
+        return frames;
+    };
+    let (uc, cw) = (slot.user_context.clone(), effective_cw(slot));
+
+    session
+        .extras
+        .child_frames
+        .retain(|fid, cf| cf.top_context_id != top_cid || live_ids.contains(fid.as_str()));
+
+    let mut newly_created: Vec<FrameTriple> = Vec::new();
+    for (fid, pid, url) in &frames {
+        if let Some(existing) = session.extras.child_frames.get_mut(fid) {
+            existing.parent_context_id = pid.clone();
+            existing.top_context_id = top_cid.to_string();
+            existing.user_context = uc.clone();
+            existing.url = url.clone();
+        } else {
+            session.extras.child_frames.insert(
+                fid.clone(),
+                BidiChildFrame {
+                    frame_id: fid.clone(),
+                    parent_context_id: pid.clone(),
+                    top_context_id: top_cid.to_string(),
+                    user_context: uc.clone(),
+                    url: url.clone(),
+                    realm_id: new_realm_id(),
+                    sandbox_realms: HashMap::new(),
+                },
+            );
+            newly_created.push((fid.clone(), pid.clone(), url.clone()));
+        }
+    }
+
+    if emit_events && !newly_created.is_empty() {
+        for (fid, pid, url) in &newly_created {
+            let planned = url != "about:blank";
+            let created = json!({
+                "context": fid, "url": "about:blank", "userContext": uc, "parent": pid,
+                "children": Value::Null, "originalOpener": Value::Null,
+                "clientWindow": cw, "hasPlannedNavigation": planned,
+            });
+            emit_event_locked(
+                session,
+                Some(fid),
+                Some(&uc),
+                "browsingContext.contextCreated",
+                created,
+            );
+            if planned {
+                let child_nav = uuid::Uuid::new_v4().to_string();
+                let ev = json!({
+                    "context": fid, "navigation": child_nav, "timestamp": ts,
+                    "url": url, "userContext": uc,
+                });
+                for m in [
+                    "browsingContext.navigationStarted",
+                    "browsingContext.navigationCommitted",
+                    "browsingContext.domContentLoaded",
+                    "browsingContext.load",
+                ] {
+                    emit_event_locked(session, Some(fid), Some(&uc), m, ev.clone());
+                }
+            }
+        }
+    }
+    frames
+}
+
+/// Remove all previously registered child frames of `top_cid` on cross-document
+/// navigation, emitting `browsingContext.contextDestroyed` and `script.realmDestroyed`.
+fn drain_old_child_frames_locked(session: &mut BidiSession, top_cid: &str, uc: &str, cw: &str) {
+    let old: Vec<BidiChildFrame> = session
+        .extras
+        .child_frames
+        .values()
+        .filter(|cf| cf.top_context_id == top_cid)
+        .cloned()
+        .collect();
+    if old.is_empty() {
+        return;
+    }
+    session
+        .extras
+        .child_frames
+        .retain(|_, cf| cf.top_context_id != top_cid);
+    let triples: Vec<FrameTriple> = old
+        .iter()
+        .map(|cf| {
+            (
+                cf.frame_id.clone(),
+                cf.parent_context_id.clone(),
+                cf.url.clone(),
+            )
+        })
+        .collect();
+    for cf in &old {
+        emit_event_locked(
+            session,
+            Some(&cf.frame_id),
+            Some(uc),
+            "script.realmDestroyed",
+            json!({ "realm": cf.realm_id }),
+        );
+    }
+    for cf in &old {
+        if cf.parent_context_id == top_cid {
+            let mut vis = HashSet::from([cf.frame_id.as_str()]);
+            let kids = build_kids(&cf.frame_id, (cw, uc), &triples, None, &mut vis);
+            let info = ctx_info_root(&cf.frame_id, &cf.url, uc, Some(top_cid), kids, cw);
+            emit_event_locked(
+                session,
+                Some(&cf.frame_id),
+                Some(uc),
+                "browsingContext.contextDestroyed",
+                info,
+            );
+        }
+    }
+}
+
+struct TopSnap {
+    cid: String,
+    eng: String,
+    uc: String,
+    url: String,
+    cw: String,
+}
+
+async fn top_node(hub: &BidiHub, sid: &str, t: &TopSnap, max_d: Option<u64>) -> Value {
     let kids = if max_d == Some(0) {
         Value::Null
     } else {
-        let fs = list_child_frames(hub, sid, cid, eng).await;
-        let mut vis = HashSet::from([cid.as_str()]);
-        build_kids(cid, (cid, uc), &fs, max_d, &mut vis)
+        let fs = sync_child_frames(hub, sid, &t.cid, &t.eng, false).await;
+        let mut vis = HashSet::from([t.cid.as_str()]);
+        build_kids(&t.cid, (&t.cw, &t.uc), &fs, max_d, &mut vis)
     };
-    ctx_info(cid, url, uc, None, kids, cid)
+    ctx_info_root(&t.cid, &t.url, &t.uc, None, kids, &t.cw)
 }
 
 pub(crate) async fn handle_get_tree(hub: &BidiHub, sid: &str, p: &Value) -> Res {
     let (max_d, root) = (opt_u64(p, "maxDepth")?, opt_str(p, "root")?);
-    let tops: Vec<(String, String, String, String)> = {
+    let (tops, hint_top): (Vec<TopSnap>, Option<String>) = {
         let g = hub.lock().await;
         let s = g.sessions.get(sid).ok_or_else(no_sess)?;
+        let hint = root
+            .and_then(|r| s.extras.child_frames.get(r))
+            .map(|cf| cf.top_context_id.clone());
         let mut v = Vec::with_capacity(s.context_order.len());
         for c in &s.context_order {
             if let Some(x) = s.contexts.get(c) {
-                v.push((
-                    x.context_id.clone(),
-                    x.engine_session.clone(),
-                    x.user_context.clone(),
-                    x.url.clone(),
-                ));
+                v.push(TopSnap {
+                    cid: x.context_id.clone(),
+                    eng: x.engine_session.clone(),
+                    uc: x.user_context.clone(),
+                    url: x.url.clone(),
+                    cw: effective_cw(x),
+                });
             }
         }
-        v
+        (v, hint)
     };
     if let Some(rid) = root {
-        if let Some(top) = tops.iter().find(|t| t.0 == rid) {
+        if let Some(top) = tops.iter().find(|t| t.cid == rid) {
             return Ok(json!({ "contexts": [top_node(hub, sid, top, max_d).await] }));
         }
-        for (cid, eng, uc, _) in &tops {
-            let fs = list_child_frames(hub, sid, cid, eng).await;
+        let mut ordered: Vec<&TopSnap> = Vec::with_capacity(tops.len());
+        if let Some(ref h) = hint_top
+            && let Some(t) = tops.iter().find(|t| &t.cid == h)
+        {
+            ordered.push(t);
+        }
+        for t in &tops {
+            if hint_top.as_deref() != Some(t.cid.as_str()) {
+                ordered.push(t);
+            }
+        }
+        for t in ordered {
+            let fs = sync_child_frames(hub, sid, &t.cid, &t.eng, false).await;
             if let Some((fid, fpid, url)) = fs.iter().find(|x| x.0 == rid) {
                 let mut vis = HashSet::from([fid.as_str()]);
-                let kids = build_kids(fid, (cid, uc), &fs, max_d, &mut vis);
-                return Ok(json!({ "contexts": [ctx_info(fid, url, uc, Some(fpid), kids, cid)] }));
+                let kids = build_kids(fid, (&t.cw, &t.uc), &fs, max_d, &mut vis);
+                return Ok(json!({
+                    "contexts": [ctx_info_root(fid, url, &t.uc, Some(fpid), kids, &t.cw)]
+                }));
             }
         }
         return Err(no_frame(rid));
@@ -291,58 +553,131 @@ pub(crate) async fn handle_create(hub: &BidiHub, sid: &str, p: &Value) -> Res {
     let ref_ctx = opt_str(p, "referenceContext")?;
     let uc_p = opt_str(p, "userContext")?;
     let bg = opt_bool(p, "background")?.unwrap_or(false);
-    let uc = {
+    let (uc, ref_cw) = {
         let g = hub.lock().await;
         let s = g.sessions.get(sid).ok_or_else(no_sess)?;
-        if let Some(rcid) = ref_ctx {
-            let rs = s.contexts.get(rcid).ok_or_else(|| no_frame(rcid))?;
-            if uc_p.is_some_and(|u| u != rs.user_context) {
-                return Err(bad_arg("userContext conflicts with referenceContext"));
+        let (resolved_uc, cw_opt) = if let Some(rcid) = ref_ctx {
+            if s.extras.child_frames.contains_key(rcid) {
+                return Err(bad_arg("referenceContext must be a top-level context"));
             }
-            rs.user_context.clone()
+            let rs = s.contexts.get(rcid).ok_or_else(|| no_frame(rcid))?;
+            let chosen_uc = uc_p.unwrap_or(&rs.user_context).to_string();
+            let cw = if kind == "tab" {
+                Some(effective_cw(rs))
+            } else {
+                None
+            };
+            (chosen_uc, cw)
         } else {
-            uc_p.unwrap_or(DEFAULT_USER_CONTEXT).to_string()
+            (uc_p.unwrap_or(DEFAULT_USER_CONTEXT).to_string(), None)
+        };
+        if !s.user_contexts.contains_key(&resolved_uc) {
+            return Err(BidiError::no_such_user_context(format!(
+                "unknown userContext: {resolved_uc}"
+            )));
         }
+        (resolved_uc, cw_opt)
     };
-    let (context_id, _) = create_bidi_context(hub, sid, &uc, bg).await?;
-    Ok(json!({ "context": context_id }))
+    let context_id = create_bidi_context_ex(hub, sid, &uc, kind, ref_cw, bg).await?;
+    Ok(json!({ "context": context_id, "userContext": uc }))
 }
 
 pub(crate) async fn handle_close(hub: &BidiHub, sid: &str, p: &Value) -> Res {
-    let cid = req_str(p, "context")?;
+    let cid = req_str_any(p, "context")?;
     let _ = opt_bool(p, "promptUnload")?;
+    {
+        let g = hub.lock().await;
+        let s = g.sessions.get(sid).ok_or_else(no_sess)?;
+        if s.extras.child_frames.contains_key(cid) {
+            return Err(bad_arg("cannot close a non-top-level browsing context"));
+        }
+    }
     close_bidi_context(hub, sid, cid).await?;
+    {
+        let mut g = hub.lock().await;
+        if let Some(s) = g.sessions.get_mut(sid) {
+            s.extras
+                .child_frames
+                .retain(|_, cf| cf.top_context_id != cid);
+            let live_cws: HashSet<String> = s.contexts.values().map(effective_cw).collect();
+            s.extras.client_windows.retain(|k, _| live_cws.contains(k));
+            s.extras
+                .client_window_order
+                .retain(|k| live_cws.contains(k));
+        }
+    }
     Ok(json!({}))
 }
 
 pub(crate) async fn handle_activate(hub: &BidiHub, sid: &str, p: &Value) -> Res {
-    let ctx = resolve_context(hub, sid, req_str(p, "context")?).await?;
-    let _ = eval_quick(
-        &ctx.engine_session,
-        "typeof window.focus==='function'&&window.focus()".into(),
-    )
-    .await;
+    let cid = req_str_any(p, "context")?;
+    let ctx = resolve_context(hub, sid, cid).await?;
+    if ctx.frame_id.is_some() {
+        return Err(bad_arg("cannot activate a non-top-level browsing context"));
+    }
+    let demotes: Vec<(String, bool)> = {
+        let mut g = hub.lock().await;
+        let s = g.sessions.get_mut(sid).ok_or_else(no_sess)?;
+        let target_cw = s
+            .contexts
+            .get(&ctx.context_id)
+            .map(effective_cw)
+            .ok_or_else(|| no_frame(&ctx.context_id))?;
+        let mut out = Vec::new();
+        for (id, slot) in &mut s.contexts {
+            if id == &ctx.context_id {
+                slot.meta.active = true;
+            } else {
+                slot.meta.active = false;
+                out.push((slot.engine_session.clone(), effective_cw(slot) == target_cw));
+            }
+        }
+        for (wid, win) in &mut s.extras.client_windows {
+            win.active = wid == &target_cw;
+        }
+        out
+    };
+    for (eng, same_win) in demotes {
+        let vis = if same_win { Some(false) } else { None };
+        set_doc_vis_focus(&eng, vis, false).await;
+    }
+    set_doc_vis_focus(&ctx.engine_session, Some(true), true).await;
     Ok(json!({}))
 }
 
-fn map_nav_err(err: &'static str) -> BidiError {
-    if err.contains("file://") {
-        BidiError::unsupported_operation(err)
-    } else {
-        bad_arg(err)
-    }
+enum NavTarget {
+    Load(String),
+    UnsupportedScheme(String),
 }
 
-fn resolve_nav_url(raw: &str, base_url: &str) -> Result<String, BidiError> {
+fn resolve_nav_target(raw: &str, base_url: &str) -> Result<NavTarget, BidiError> {
     let t = raw.trim();
     if t.is_empty() {
         return Err(bad_arg("URL must not be empty"));
     }
-    crate::server::validate_url_framing(t).map_err(bad_arg)?;
+    if t.len() > MAX_BIDI_NAV_URL_LEN || t.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(bad_arg(
+            "invalid URL: exceeds length limit or contains control characters",
+        ));
+    }
+    if t.eq_ignore_ascii_case("about:blank")
+        || t.get(..12)
+            .is_some_and(|p| p.eq_ignore_ascii_case("about:blank#"))
+    {
+        return Ok(NavTarget::Load(t.to_string()));
+    }
     let allow_file = diting::diting_net::client::allow_file_access();
-    match crate::server::validate_nav_url(t, allow_file) {
-        Ok(()) => Ok(t.to_string()),
-        Err(err) => {
+    match url::Url::parse(t) {
+        Ok(parsed) => match parsed.scheme() {
+            "http" | "https" | "data" => Ok(NavTarget::Load(t.to_string())),
+            "file" if allow_file => Ok(NavTarget::Load(t.to_string())),
+            "file" => Err(BidiError::unsupported_operation(
+                "file:// navigation is disabled",
+            )),
+            "javascript" | "vbscript" => Err(bad_arg("unsupported URL scheme")),
+            _ => Ok(NavTarget::UnsupportedScheme(t.to_string())),
+        },
+        Err(_) => {
             let has_scheme = t
                 .split(['/', '?', '#'])
                 .next()
@@ -353,12 +688,96 @@ fn resolve_nav_url(raw: &str, base_url: &str) -> Result<String, BidiError> {
                 && let Ok(joined) = base.join(t)
             {
                 let s = joined.to_string();
-                crate::server::validate_nav_url(&s, allow_file).map_err(map_nav_err)?;
-                return Ok(s);
+                if s.len() > MAX_BIDI_NAV_URL_LEN || s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                    return Err(bad_arg(
+                        "invalid URL: exceeds length limit or contains control characters",
+                    ));
+                }
+                return Ok(NavTarget::Load(s));
             }
-            Err(map_nav_err(err))
+            Err(bad_arg("invalid navigation URL"))
         }
     }
+}
+
+#[cfg(test)]
+fn resolve_nav_url(raw: &str, base_url: &str) -> Result<String, BidiError> {
+    match resolve_nav_target(raw, base_url)? {
+        NavTarget::Load(u) => Ok(u),
+        NavTarget::UnsupportedScheme(_) => Err(bad_arg("unsupported URL scheme")),
+    }
+}
+
+/// True when navigating from `cur_url` to `target_url` is a same-document
+/// fragment navigation (`target_url` has `#...` and shares the pre-fragment URL).
+fn is_same_doc_fragment(cur_url: &str, target_url: &str) -> bool {
+    if cur_url.is_empty() || !target_url.contains('#') {
+        return false;
+    }
+    let base_cur = cur_url.split('#').next().unwrap_or(cur_url);
+    let base_tgt = target_url.split('#').next().unwrap_or(target_url);
+    !base_cur.is_empty() && !base_cur.eq_ignore_ascii_case("about:blank") && base_cur == base_tgt
+}
+
+/// Perform a same-document fragment navigation on a top-level or child context.
+async fn drive_fragment_nav(
+    hub: &BidiHub,
+    sid: &str,
+    ctx: &BidiContextRef,
+    target_url: String,
+) -> Res {
+    let nav_id = uuid::Uuid::new_v4().to_string();
+    let same_exact = ctx.url == target_url;
+    let hash_part = target_url
+        .find('#')
+        .map(|i| &target_url[i..])
+        .unwrap_or("#");
+    let hash_lit = js_json(&Value::String(hash_part.to_string()));
+    let url_lit = js_json(&Value::String(target_url.clone()));
+
+    let script = if let Some(ref fid) = ctx.frame_id {
+        let fid_lit = js_json(&Value::String(fid.clone()));
+        format!(
+            "(function(){{\
+             var c=globalThis.__diting_cdp,f=c&&c.findIframeById&&c.findIframeById({fid_lit});\
+             if(!f)return false;\
+             var h=c.iframeHandles?c.iframeHandles(f,true):null,w=(h&&h.win)||f.contentWindow;\
+             if(!w||!w.location)return false;\
+             if({same_exact}){{w.location.replace({url_lit});}}else{{w.location.hash={hash_lit};}}\
+             return true;}})()"
+        )
+    } else {
+        format!(
+            "(function(){{try{{if({same_exact}){{window.location.replace({url_lit});}}else{{window.location.hash={hash_lit};}}return true;}}catch(e){{return false;}}}})()"
+        )
+    };
+    let _ = eval_quick(&ctx.engine_session, script).await;
+
+    let ts = now_millis();
+    {
+        let mut g = hub.lock().await;
+        if let Some(s) = g.sessions.get_mut(sid) {
+            if let Some(ref fid) = ctx.frame_id {
+                if let Some(cf) = s.extras.child_frames.get_mut(fid) {
+                    cf.url = target_url.clone();
+                }
+            } else if let Some(slot) = s.contexts.get_mut(&ctx.context_id) {
+                slot.url = target_url.clone();
+            }
+            let ev = json!({
+                "context": ctx.context_id, "navigation": nav_id, "timestamp": ts,
+                "url": target_url, "userContext": ctx.user_context,
+            });
+            emit_event_locked(
+                s,
+                Some(&ctx.context_id),
+                Some(&ctx.user_context),
+                "browsingContext.fragmentNavigated",
+                ev,
+            );
+        }
+    }
+    Ok(json!({ "navigation": nav_id, "url": target_url }))
 }
 
 struct NavLanded {
@@ -380,16 +799,29 @@ async fn finish_nav(
 ) -> Res {
     let (nav, target_url, is_hist) = meta;
     let (nav_res, rows, calls) = data;
-    let (ts, cid) = (now_millis(), &ctx.context_id);
+    let (ts, cid, uc) = (now_millis(), &ctx.context_id, &ctx.user_context);
     let emit = |s: &BidiSession, m: &str, p: Value| {
-        emit_event_locked(s, Some(cid), Some(&ctx.user_context), m, p);
+        emit_event_locked(s, Some(cid), Some(uc), m, p);
     };
+    let mut should_sync_children = false;
     let out = {
         let mut g = hub.lock().await;
+        let jar = g
+            .sessions
+            .get(sid)
+            .and_then(|s| s.user_contexts.get(uc))
+            .and_then(|rk| g.contexts_reg.jar(rk));
         let res = if let Some(s) = g.sessions.get_mut(sid) {
             if !is_hist {
                 for row in &rows {
-                    for (m, p) in super::network::project_network_event(row, cid, Some(&nav), ts) {
+                    for (m, p) in super::network::project_network_event_with_ctx(
+                        row,
+                        cid,
+                        Some(uc),
+                        Some(&nav),
+                        ts,
+                        jar.as_deref(),
+                    ) {
                         emit(s, m, p);
                     }
                 }
@@ -400,6 +832,14 @@ async fn finish_nav(
                         .filter(|u| !u.is_empty())
                         .unwrap_or(target_url);
                     let (mut old_r, mut new_r) = (None, None);
+                    if !landed.same_doc {
+                        let cw = s
+                            .contexts
+                            .get(cid)
+                            .map(effective_cw)
+                            .unwrap_or_else(|| cid.clone());
+                        drain_old_child_frames_locked(s, cid, uc, &cw);
+                    }
                     if let Some(slot) = s.contexts.get_mut(cid) {
                         slot.url = url.clone();
                         slot.title = landed.title;
@@ -410,17 +850,19 @@ async fn finish_nav(
                         }
                     }
                     if landed.same_doc {
-                        let ev = json!({"context": cid, "timestamp": ts, "url": url});
+                        let ev =
+                            json!({"context": cid, "timestamp": ts, "url": url, "userContext": uc});
                         emit(s, "browsingContext.historyUpdated", ev);
                     } else {
                         if let (Some(old), Some(rinfo)) = (old_r, new_r) {
                             emit(s, "script.realmDestroyed", json!({"realm": old}));
                             emit(s, "script.realmCreated", rinfo);
                         }
-                        let b =
-                            json!({"context": cid, "navigation": nav, "timestamp": ts, "url": url});
+                        let b = json!({"context": cid, "navigation": nav, "timestamp": ts, "url": url, "userContext": uc});
+                        emit(s, "browsingContext.navigationCommitted", b.clone());
                         if landed.dcl {
                             emit(s, "browsingContext.domContentLoaded", b.clone());
+                            should_sync_children = true;
                         }
                         if landed.load {
                             emit(s, "browsingContext.load", b);
@@ -433,11 +875,11 @@ async fn finish_nav(
                         let (ev, p) = match kind {
                             SameDocumentKind::Fragment => (
                                 "browsingContext.fragmentNavigated",
-                                json!({"context": cid, "navigation": Value::Null, "timestamp": ts, "url": sd}),
+                                json!({"context": cid, "navigation": Value::Null, "timestamp": ts, "url": sd, "userContext": uc}),
                             ),
                             SameDocumentKind::History => (
                                 "browsingContext.historyUpdated",
-                                json!({"context": cid, "timestamp": ts, "url": sd}),
+                                json!({"context": cid, "timestamp": ts, "url": sd, "userContext": uc}),
                             ),
                         };
                         emit(s, ev, p);
@@ -451,7 +893,7 @@ async fn finish_nav(
                     Ok(res)
                 }
                 Err(msg) => {
-                    let ev = json!({"context": cid, "navigation": nav, "timestamp": ts, "url": target_url});
+                    let ev = json!({"context": cid, "navigation": nav, "timestamp": ts, "url": target_url, "userContext": uc});
                     emit(s, "browsingContext.navigationFailed", ev);
                     Err(BidiError::unknown_error(msg))
                 }
@@ -463,12 +905,23 @@ async fn finish_nav(
         res
     };
     emit_console_calls(hub, sid, cid, calls).await;
+    let has_dialog = ctx
+        .pending_dialog
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some();
+    if should_sync_children && !has_dialog {
+        let _ = sync_child_frames(hub, sid, cid, &ctx.engine_session, !is_hist).await;
+    }
     out
 }
 
 async fn drive_nav(hub: &BidiHub, sid: &str, ctx: &BidiContextRef, url: String, wait: &str) -> Res {
     let nav_id = uuid::Uuid::new_v4().to_string();
-    let started = json!({"context": ctx.context_id, "navigation": nav_id, "timestamp": now_millis(), "url": url});
+    let started = json!({
+        "context": ctx.context_id, "navigation": nav_id, "timestamp": now_millis(),
+        "url": url, "userContext": ctx.user_context,
+    });
     emit_ctx(hub, sid, ctx, "browsingContext.navigationStarted", started).await;
     let guard = NavGuard::arm(Arc::clone(&ctx.nav_commit_in_flight));
     let (park, eng) = (wait != "complete", &ctx.engine_session);
@@ -485,7 +938,7 @@ async fn drive_nav(hub: &BidiHub, sid: &str, ctx: &BidiContextRef, url: String, 
                 NavLanded {
                     url: resp.url,
                     title: resp.title.unwrap_or_default(),
-                    same_doc: false,
+                    same_doc: resp.same_document,
                     dcl,
                     load: dcl && !resp.has_inflight_iframes && !resp.has_pending_parser_media,
                     post_same_doc: resp.post_load_same_doc,
@@ -504,14 +957,42 @@ async fn drive_nav(hub: &BidiHub, sid: &str, ctx: &BidiContextRef, url: String, 
 }
 
 pub(crate) async fn handle_navigate(hub: &BidiHub, sid: &str, p: &Value) -> Res {
-    let cid = req_str(p, "context")?;
+    let cid = req_str_any(p, "context")?;
     let raw = p
         .get("url")
         .and_then(Value::as_str)
         .ok_or_else(|| bad_arg("missing url"))?;
     let wait = parse_wait(p)?;
     let ctx = resolve_context(hub, sid, cid).await?;
-    drive_nav(hub, sid, &ctx, resolve_nav_url(raw, &ctx.url)?, wait).await
+    let target_url = match resolve_nav_target(raw, &ctx.url)? {
+        NavTarget::Load(u) => u,
+        NavTarget::UnsupportedScheme(u) => {
+            let nav_id = uuid::Uuid::new_v4().to_string();
+            let ev = json!({
+                "context": ctx.context_id, "navigation": nav_id, "timestamp": now_millis(),
+                "url": u, "userContext": ctx.user_context,
+            });
+            emit_ctx(
+                hub,
+                sid,
+                &ctx,
+                "browsingContext.navigationStarted",
+                ev.clone(),
+            )
+            .await;
+            emit_ctx(hub, sid, &ctx, "browsingContext.navigationFailed", ev).await;
+            return Err(BidiError::unknown_error(format!(
+                "unsupported URL scheme: {u}"
+            )));
+        }
+    };
+    if let Some(ref fid) = ctx.frame_id {
+        return drive_child_nav(hub, sid, &ctx, fid, target_url, wait, false).await;
+    }
+    if is_same_doc_fragment(&ctx.url, &target_url) {
+        return drive_fragment_nav(hub, sid, &ctx, target_url).await;
+    }
+    drive_nav(hub, sid, &ctx, target_url, wait).await
 }
 
 async fn set_cache_disabled(eng: &str, disabled: bool) {
@@ -520,11 +1001,28 @@ async fn set_cache_disabled(eng: &str, disabled: bool) {
 }
 
 pub(crate) async fn handle_reload(hub: &BidiHub, sid: &str, p: &Value) -> Res {
-    let cid = req_str(p, "context")?;
+    let cid = req_str_any(p, "context")?;
     let ic = opt_bool(p, "ignoreCache")?.unwrap_or(false);
     let wait = parse_wait(p)?;
     let ctx = resolve_context(hub, sid, cid).await?;
     let eng = &ctx.engine_session;
+    if let Some(ref fid) = ctx.frame_id {
+        let fid_lit = js_json(&Value::String(fid.clone()));
+        let js = format!(
+            "(function(){{var c=globalThis.__diting_cdp,f=c&&c.findIframeById&&c.findIframeById({fid_lit});\
+             if(!f)return null;var h=c.iframeHandles?c.iframeHandles(f,true):null;\
+             return (h&&h.win&&h.win.location&&h.win.location.href)||(h&&h.doc&&h.doc.URL)||'';}})()"
+        );
+        let probed = eval_quick(eng, js).await;
+        if matches!(probed, Some(Value::Null)) {
+            return Err(no_frame(fid));
+        }
+        let url = probed
+            .and_then(|v| v.as_str().map(str::to_string))
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| ctx.url.clone());
+        return drive_child_nav(hub, sid, &ctx, fid, url, wait, true).await;
+    }
     let url = send_command(eng, |reply| SessionCommand::Url { reply })
         .await
         .ok()
@@ -547,18 +1045,24 @@ pub(crate) async fn handle_reload(hub: &BidiHub, sid: &str, p: &Value) -> Res {
 }
 
 pub(crate) async fn handle_traverse_history(hub: &BidiHub, sid: &str, p: &Value) -> Res {
-    let cid = req_str(p, "context")?;
+    let cid = req_str_any(p, "context")?;
     let delta = p
         .get("delta")
         .and_then(Value::as_i64)
+        .filter(|&n| (MIN_SAFE_INT..=MAX_SAFE_INT).contains(&n))
         .ok_or_else(|| bad_arg("invalid delta"))?;
     let ctx = resolve_context(hub, sid, cid).await?;
+    if ctx.frame_id.is_some() {
+        return Err(bad_arg(
+            "cannot traverse history on a non-top-level browsing context",
+        ));
+    }
     let eng = &ctx.engine_session;
     let (entries, cur) = send_command(eng, |reply| SessionCommand::NavigationHistory { reply })
         .await
         .map_err(BidiError::from_session_err)?;
     let target = (cur as i128) + (delta as i128);
-    if target < 0 || target >= (entries.len() as i128) {
+    if !(0..entries.len() as i128).contains(&target) {
         return Err(BidiError::no_such_history_entry(format!(
             "delta {delta} out of bounds"
         )));
@@ -603,7 +1107,7 @@ pub(crate) async fn handle_set_viewport(hub: &BidiHub, sid: &str, p: &Value) -> 
         Some(v) => {
             let list: Vec<String> =
                 serde_json::from_value(v.clone()).map_err(|_| bad_arg("invalid userContexts"))?;
-            if list.is_empty() || list.iter().any(String::is_empty) {
+            if list.is_empty() {
                 return Err(bad_arg("invalid userContexts"));
             }
             Some(list)
@@ -639,6 +1143,9 @@ pub(crate) async fn handle_set_viewport(hub: &BidiHub, sid: &str, p: &Value) -> 
         let g = hub.lock().await;
         let s = g.sessions.get(sid).ok_or_else(no_sess)?;
         if let Some(cid) = ctx_opt {
+            if s.extras.child_frames.contains_key(cid) {
+                return Err(bad_arg("setViewport requires a top-level browsing context"));
+            }
             vec![
                 s.contexts
                     .get(cid)
@@ -653,6 +1160,8 @@ pub(crate) async fn handle_set_viewport(hub: &BidiHub, sid: &str, p: &Value) -> 
                     "unknown userContext: {uc}"
                 )));
             }
+            let live_sids: HashSet<String> = g.sessions.keys().cloned().collect();
+            uc_viewport_update(sid, ucs, vp, dpr, &live_sids);
             s.contexts
                 .values()
                 .filter(|x| ucs.iter().any(|u| u == &x.user_context))
@@ -661,7 +1170,14 @@ pub(crate) async fn handle_set_viewport(hub: &BidiHub, sid: &str, p: &Value) -> 
         }
     };
     for eng in engines {
+        let mut keep_dpr = None;
         if vp == Some(None) {
+            if dpr.is_none() {
+                let prev = query_viewport(&eng).await.2;
+                if (prev - 1.0).abs() > 1e-6 {
+                    keep_dpr = Some(prev);
+                }
+            }
             let op = EmulateOp::ClearDeviceMetrics;
             send_command(&eng, |reply| SessionCommand::Emulate { op, reply })
                 .await
@@ -670,12 +1186,13 @@ pub(crate) async fn handle_set_viewport(hub: &BidiHub, sid: &str, p: &Value) -> 
         if vp.flatten().is_some()
             || (vp != Some(None) && dpr.is_some())
             || matches!(dpr, Some(Some(_)))
+            || keep_dpr.is_some()
         {
             let (cw, ch, cd) = query_viewport(&eng).await;
             let (width, height) = vp.flatten().map_or((cw, ch), |(w, h)| (w as f32, h as f32));
             let ratio = match dpr {
                 Some(d) => d.unwrap_or(0.0),
-                None => cd,
+                None => keep_dpr.unwrap_or(cd),
             };
             let op = EmulateOp::DeviceMetrics {
                 width,
@@ -693,384 +1210,8 @@ pub(crate) async fn handle_set_viewport(hub: &BidiHub, sid: &str, p: &Value) -> 
     Ok(json!({}))
 }
 
-#[cfg(not(feature = "screenshot"))]
-pub(crate) async fn handle_capture_screenshot(_: &BidiHub, _: &str, _: &Value) -> Res {
-    Err(BidiError::unsupported_operation(
-        "screenshot feature disabled",
-    ))
-}
-
-#[cfg(feature = "screenshot")]
-pub(crate) async fn handle_capture_screenshot(hub: &BidiHub, sid: &str, p: &Value) -> Res {
-    let cid = req_str(p, "context")?;
-    let whole = match opt_str(p, "origin")? {
-        None | Some("viewport") => false,
-        Some("document") => true,
-        Some(o) => return Err(bad_arg(format!("invalid origin: {o}"))),
-    };
-    let jpeg_q = match opt_obj(p, "format")? {
-        None => None,
-        Some(fv) => {
-            let q = opt_f64(fv, "quality")?;
-            if q.is_some_and(|n| !n.is_finite() || !(0.0..=1.0).contains(&n)) {
-                return Err(bad_arg("format.quality must be in 0..=1"));
-            }
-            match req_str(fv, "type")? {
-                "image/png" => None,
-                "image/jpeg" => Some((q.unwrap_or(0.9) * 100.0).round().clamp(1.0, 100.0) as u8),
-                "image/webp" => {
-                    return Err(BidiError::unsupported_operation("image/webp not supported"));
-                }
-                o => return Err(bad_arg(format!("unsupported format.type: {o}"))),
-            }
-        }
-    };
-    let ctx = resolve_context(hub, sid, cid).await?;
-    let eng = &ctx.engine_session;
-    let dpr = query_viewport(eng).await.2.clamp(1.0, 3.0);
-    let clip_rect = match opt_obj(p, "clip")? {
-        None => None,
-        Some(cv) => match req_str(cv, "type")? {
-            "box" => {
-                let nf = |k| {
-                    opt_f64(cv, k)?
-                        .filter(|n| n.is_finite())
-                        .ok_or_else(|| bad_arg(k))
-                };
-                let (x, y, w, h) = (nf("x")?, nf("y")?, nf("width")?, nf("height")?);
-                if w < 0.0 || h < 0.0 {
-                    return Err(bad_arg("clip size must be non-negative"));
-                }
-                if w == 0.0 || h == 0.0 {
-                    return Err(bad_cap("zero-sized clip"));
-                }
-                Some((x, y, w, h))
-            }
-            "element" => {
-                let sh = req_str(cv.get("element").unwrap_or(&Value::Null), "sharedId")?;
-                let lit = js_json(&Value::String(sh.into()));
-                let js = format!(
-                    "(function(){{{BIDI_SERIALIZE_HELPER_JS}var e=__bidiLookupShared({lit});if(!e||e.nodeType!==1||typeof e.getBoundingClientRect!=='function')return{{__err:1}};var r=e.getBoundingClientRect();return{{x:r.left,y:r.top,w:r.width,h:r.height,sx:window.scrollX||0,sy:window.scrollY||0}};}})()"
-                );
-                let v = eval_priv(hub, sid, &ctx.context_id, eng, js, 5000).await?;
-                if v.get("__err").is_some() {
-                    return Err(BidiError::no_such_node(format!("unknown element: {sh}")));
-                }
-                let f = |k| v.get(k).and_then(Value::as_f64).unwrap_or(0.0);
-                let (w, h) = (f("w"), f("h"));
-                if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
-                    return Err(bad_cap("element has zero dimensions"));
-                }
-                let (ox, oy) = if whole {
-                    (f("sx"), f("sy"))
-                } else {
-                    (0.0, 0.0)
-                };
-                Some((f("x") + ox, f("y") + oy, w, h))
-            }
-            o => return Err(bad_arg(format!("invalid clip.type: {o}"))),
-        },
-    };
-    let out_img = match clip_rect {
-        None => capture_and_composite(eng, whole, dpr, None).await?,
-        Some((cx, cy, cw, ch)) => {
-            let (cut_x, cut_y) = ((cx * dpr).round() as i32, (cy * dpr).round() as i32);
-            let cut_w = ((cw * dpr).round() as u32).max(1);
-            let cut_h = ((ch * dpr).round() as u32).max(1);
-            if u64::from(cut_w).saturating_mul(u64::from(cut_h)) > 64 * 1024 * 1024 {
-                return Err(bad_cap("clip exceeds pixel limit"));
-            }
-            if whole {
-                let (ix0, iy0) = (cx.max(0.0), cy.max(0.0));
-                let (iw, ih) = (cx + cw - ix0, cy + ch - iy0);
-                if iw <= 0.0 || ih <= 0.0 {
-                    DecodedImage::new(cut_w, cut_h, vec![255u8; (cut_w * cut_h * 4) as usize])
-                } else {
-                    let c2 = iw.clamp(1.0, 16_000.0) as f32;
-                    let c3 = ih.clamp(1.0, 16_000.0) as f32;
-                    let cc = (ix0 as f32, iy0 as f32, c2, c3);
-                    let img = capture_and_composite(eng, true, dpr, Some(cc)).await?;
-                    let rx = cut_x - (cc.0 as f64 * dpr).round() as i32;
-                    let ry = cut_y - (cc.1 as f64 * dpr).round() as i32;
-                    if (rx, ry, img.width, img.height) == (0, 0, cut_w, cut_h) {
-                        img
-                    } else {
-                        crop_rgba(&img, rx, ry, cut_w, cut_h)
-                    }
-                }
-            } else {
-                let img = capture_and_composite(eng, false, dpr, None).await?;
-                crop_rgba(&img, cut_x, cut_y, cut_w, cut_h)
-            }
-        }
-    };
-    let b64 = tokio::task::spawn_blocking(move || encode_shot(out_img, jpeg_q))
-        .await
-        .map_err(|e| bad_cap(format!("encode task failed: {e}")))?
-        .map_err(bad_cap)?;
-    Ok(json!({ "data": b64 }))
-}
-
-#[cfg(feature = "screenshot")]
-fn encode_shot(img: DecodedImage, jpeg_q: Option<u8>) -> Result<String, String> {
-    let bytes = match jpeg_q {
-        None => encode_png_rgba(img.width, img.height, &img.rgba)?,
-        Some(q) => {
-            let mut rgb = Vec::with_capacity((img.width * img.height * 3) as usize);
-            for px in img.rgba.as_chunks::<4>().0 {
-                let (a, inv) = (px[3] as u16, 255 - px[3] as u16);
-                let c = |v: u8| ((v as u16 * a + 255 * inv) / 255) as u8;
-                rgb.extend_from_slice(&[c(px[0]), c(px[1]), c(px[2])]);
-            }
-            let mut jpeg = Vec::new();
-            encode_jpeg_rgb(&mut jpeg, &rgb, img.width, img.height, q)
-                .map_err(|e| format!("jpeg encode failed: {e}"))?;
-            jpeg
-        }
-    };
-    Ok(STANDARD.encode(bytes))
-}
-
-#[cfg(feature = "screenshot")]
-async fn capture_and_composite(
-    eng: &str,
-    full_page: bool,
-    dpr: f64,
-    clip: Option<(f32, f32, f32, f32)>,
-) -> Result<DecodedImage, BidiError> {
-    let origin = clip.map_or((0.0, 0.0), |c| (c.0 as f64, c.1 as f64));
-    let cap = send_command(eng, |reply| SessionCommand::CaptureRgba {
-        full_page,
-        scale: dpr as f32,
-        clip,
-        reply,
-    })
-    .await;
-    let (w, h, rgba) = cap.map_err(|e| bad_cap(BidiError::from_session_err(e).message))?;
-    let mut img = DecodedImage::new(w, h, rgba);
-    let wjs = if full_page { "true" } else { "false" };
-    let js = format!(
-        "(function(){{var ls=document.querySelectorAll('iframe'),c=globalThis.__diting_cdp,sx=window.scrollX||0,sy=window.scrollY||0,out=[];for(var i=0;i<ls.length;i++){{var f=ls[i],d=null;try{{d=f.contentDocument;}}catch(_){{}}if(!d||!d.documentElement)continue;var r=f.getBoundingClientRect();if(!r||r.width<=0||r.height<=0)continue;var h=c&&c.iframeHandles?c.iframeHandles(f):null,id=(h&&h.doc)||d,re=(id&&id._root)||d.documentElement,n=re&&globalThis._nodeId?globalThis._nodeId(re):null;if(n!=null)out.push([r.left+({wjs}?sx:0),r.top+({wjs}?sy:0),Math.round(r.width),Math.round(r.height),n]);}}return out;}})()"
-    );
-    let rows: Vec<(f64, f64, f64, f64, u32)> = eval_quick(eng, js)
-        .await
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
-    let (bw, bh) = (img.width as usize, img.height as usize);
-    for (x, y, cw, ch, nid) in rows.into_iter().take(32) {
-        if !x.is_finite() || !y.is_finite() || cw <= 0.0 || ch <= 0.0 {
-            continue;
-        }
-        let cwf = (cw as f32).clamp(1.0, 4096.0);
-        let chf = (ch as f32).clamp(1.0, 4096.0);
-        let mut eff = (dpr as f32).clamp(0.1, 4.0);
-        let est = ((cwf * eff).ceil() as u64).saturating_mul((chf * eff).ceil() as u64);
-        if est > 16_777_216 {
-            eff = (eff as f64 * (16_777_216.0 / est as f64).sqrt()).max(0.1) as f32;
-        }
-        let cmd = send_command(eng, |reply| SessionCommand::SubdocRaster {
-            root_nid: nid,
-            width: cwf,
-            height: chf,
-            scale: eff,
-            reply,
-        });
-        if let Ok(Some((sw, sh, src))) = cmd.await {
-            let dst = Arc::make_mut(&mut img.rgba);
-            let dx = ((x - origin.0) * dpr).round() as i64;
-            let dy = ((y - origin.1) * dpr).round() as i64;
-            blit_rgba_clipped(dst, bw, bh, &src, sw as usize, sh as usize, dx, dy);
-        }
-    }
-    Ok(img)
-}
-
-#[cfg(feature = "screenshot")]
-fn crop_rgba(src: &DecodedImage, cx: i32, cy: i32, cw: u32, ch: u32) -> DecodedImage {
-    let (lx, ly) = (cx.min(0).unsigned_abs(), cy.min(0).unsigned_abs());
-    let (sx, sy) = (cx.max(0) as usize, cy.max(0) as usize);
-    let copy_w = cw
-        .saturating_sub(lx)
-        .min(src.width.saturating_sub(sx as u32)) as usize;
-    let copy_h = ch
-        .saturating_sub(ly)
-        .min(src.height.saturating_sub(sy as u32)) as usize;
-    let mut rgba = vec![255u8; (cw as usize).saturating_mul(ch as usize).saturating_mul(4)];
-    let row_b = copy_w.saturating_mul(4);
-    for r in 0..copy_h {
-        let from = ((sy + r) * src.width as usize + sx) * 4;
-        let to = ((ly as usize + r) * cw as usize + lx as usize) * 4;
-        if row_b > 0 && from + row_b <= src.rgba.len() && to + row_b <= rgba.len() {
-            rgba[to..to + row_b].copy_from_slice(&src.rgba[from..from + row_b]);
-        }
-    }
-    DecodedImage::new(cw, ch, rgba)
-}
-
-#[cfg(not(all(feature = "screenshot", feature = "authoring")))]
-pub(crate) async fn handle_print(_: &BidiHub, _: &str, _: &Value) -> Res {
-    Err(BidiError::unsupported_operation(
-        "print requires screenshot and authoring features",
-    ))
-}
-
-#[cfg(all(feature = "screenshot", feature = "authoring"))]
-pub(crate) async fn handle_print(hub: &BidiHub, sid: &str, p: &Value) -> Res {
-    use crate::session::PrintToPdfError;
-    let cid = req_str(p, "context")?;
-    let _ = (opt_bool(p, "background")?, opt_bool(p, "shrinkToFit")?);
-    let landscape = match opt_str(p, "orientation")? {
-        None | Some("portrait") => false,
-        Some("landscape") => true,
-        Some(o) => return Err(bad_arg(format!("invalid orientation: {o}"))),
-    };
-    let scale = opt_f64(p, "scale")?.unwrap_or(1.0);
-    if !scale.is_finite() || !(0.1..=2.0).contains(&scale) {
-        return Err(bad_arg("scale must be in 0.1..=2.0"));
-    }
-    let cm = |obj: Option<&Value>, k: &str, def: f64, pos: bool| -> Result<f64, BidiError> {
-        let n = obj.map_or(Ok(None), |o| opt_f64(o, k))?.unwrap_or(def);
-        if !n.is_finite() || n > 2540.0 || if pos { n <= 0.0 } else { n < 0.0 } {
-            return Err(bad_arg(format!("invalid print '{k}'")));
-        }
-        Ok(n / 2.54)
-    };
-    let (m, pg) = (opt_obj(p, "margin")?, opt_obj(p, "page")?);
-    let (mt, mb) = (cm(m, "top", 1.0, false)?, cm(m, "bottom", 1.0, false)?);
-    let (ml, mr) = (cm(m, "left", 1.0, false)?, cm(m, "right", 1.0, false)?);
-    let (pw, ph) = (
-        cm(pg, "width", 21.59, true)?,
-        cm(pg, "height", 27.94, true)?,
-    );
-    let page_ranges = match p.get("pageRanges") {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::Array(arr)) => {
-            let mut out = Vec::with_capacity(arr.len());
-            for v in arr {
-                let s = v.as_str().map(str::to_string).or_else(|| {
-                    v.as_u64()
-                        .filter(|&n| (1..=MAX_SAFE_UINT).contains(&n))
-                        .map(|n| n.to_string())
-                });
-                out.push(s.ok_or_else(|| bad_arg("invalid pageRanges entry"))?);
-            }
-            out.join(",")
-        }
-        _ => return Err(bad_arg("pageRanges must be array")),
-    };
-    let (paper_w_in, paper_h_in) = if landscape { (ph, pw) } else { (pw, ph) };
-    let ctx = resolve_context(hub, sid, cid).await?;
-    let cmd = send_command(&ctx.engine_session, |reply| SessionCommand::PrintToPdf {
-        paper_w_in,
-        paper_h_in,
-        margin_top: mt,
-        margin_bottom: mb,
-        margin_left: ml,
-        margin_right: mr,
-        scale,
-        page_ranges,
-        reply,
-    });
-    let pdf = cmd
-        .await
-        .map_err(BidiError::from_session_err)?
-        .map_err(|e| match e {
-            PrintToPdfError::InvalidParams(m) | PrintToPdfError::Refused(m) => bad_arg(m),
-            PrintToPdfError::Failed(m) => BidiError::unknown_error(m),
-        })?;
-    let b64 = tokio::task::spawn_blocking(move || STANDARD.encode(&pdf))
-        .await
-        .map_err(|e| BidiError::unknown_error(format!("PDF encode failed: {e}")))?;
-    Ok(json!({ "data": b64 }))
-}
-
-const LOCATE_JS: &str = concat!(
-    "var roots=[];if(cfg.startNodes){for(var si=0;si<cfg.startNodes.length;si++){var sn=__bidiLookupShared(cfg.startNodes[si]);if(!sn)return{__err:'no_such_node',__msg:'unknown startNode'};roots.push(sn);}}else{roots.push(document);}",
-    "var found=[],seen=new Set(),cap=cfg.maxNodeCount||0;function add(n){if(!n||seen.has(n))return;seen.add(n);found.push(n);}var loc=cfg.locator;",
-    "if(loc.type==='css'){for(var ri=0;ri<roots.length;ri++){var r=roots[ri];if(typeof r.querySelectorAll!=='function')continue;var list;try{list=r.querySelectorAll(loc.value);}catch(e){return{__err:'invalid_selector',__msg:String(e&&e.message||e)};}for(var i=0;i<list.length;i++){add(list[i]);if(cap&&found.length>=cap)break;}if(cap&&found.length>=cap)break;}}",
-    "else if(loc.type==='xpath'){for(var ri=0;ri<roots.length;ri++){var snap;try{snap=document.evaluate(loc.value,roots[ri],null,7,null);}catch(e){return{__err:'invalid_selector',__msg:String(e&&e.message||e)};}for(var i=0;i<snap.snapshotLength;i++){add(snap.snapshotItem(i));if(cap&&found.length>=cap)break;}if(cap&&found.length>=cap)break;}}",
-    "else if(loc.type==='innerText'){var nd=loc.ignoreCase?loc.value.toLowerCase():loc.value,pt=loc.matchType==='partial',md=loc.maxDepth;function hit(el){var t=((typeof el.innerText==='string')?el.innerText:(el.textContent||'')).trim();if(loc.ignoreCase)t=t.toLowerCase();return pt?t.indexOf(nd)!==-1:t===nd;}function walk(n,d){if(!n||(cap&&found.length>=cap))return false;var ch=false,ks=n.children||[];if(md==null||d<md){for(var i=0;i<ks.length;i++){if(walk(ks[i],d+1))ch=true;}}if(ch)return true;if(n.nodeType===1&&hit(n)){add(n);return true;}return false;}for(var ri=0;ri<roots.length;ri++){var st=roots[ri].nodeType===9?(roots[ri].body||roots[ri].documentElement):roots[ri];if(st)walk(st,0);}}",
-    "else if(loc.type==='context'){var tg=(__bidiC&&typeof __bidiC.findIframeById==='function')?__bidiC.findIframeById(loc.context):null;if(tg){for(var ri=0;ri<roots.length;ri++){var r=roots[ri];if(r===document||r===tg||(typeof r.contains==='function'&&r.contains(tg))){add(tg);break;}}}}",
-    "else if(loc.type==='accessibility'){var rm={button:'button',textarea:'textbox',img:'img',nav:'navigation',main:'main',aside:'complementary',ul:'list',ol:'list',li:'listitem',table:'table',tr:'row',td:'cell',th:'columnheader',form:'form',dialog:'dialog',article:'article',option:'option',progressbar:'progressbar'},im={checkbox:'checkbox',radio:'radio',button:'button',submit:'button',reset:'button',search:'searchbox',number:'spinbutton',range:'slider'};function roleOf(e){var x=e.getAttribute&&e.getAttribute('role');if(x)return x.trim().split(/\\s+/)[0].toLowerCase();var t=(e.localName||'').toLowerCase();if(rm[t])return rm[t];if(t==='a'&&e.hasAttribute('href'))return'link';if(t==='select')return e.multiple?'listbox':'combobox';if(/^h[1-6]$/.test(t))return'heading';if(t==='input')return im[(e.getAttribute('type')||'text').toLowerCase()]||'textbox';return'';}function nameOf(e){var lb=e.getAttribute&&e.getAttribute('aria-labelledby');if(lb){var ps=lb.trim().split(/\\s+/).map(function(id){var x=document.getElementById(id);return x?(x.textContent||'').trim():'';}).filter(Boolean);if(ps.length)return ps.join(' ');}var al=e.getAttribute&&e.getAttribute('aria-label');if(al!=null&&al.trim()!=='')return al.trim();if(e.id){var l=document.querySelector('label[for='+JSON.stringify(e.id)+']');if(l)return(l.textContent||'').trim();}var alt=e.getAttribute&&e.getAttribute('alt');if(alt!=null&&alt.trim()!=='')return alt.trim();if((e.localName||'').toLowerCase()==='input'){var it=(e.getAttribute('type')||'text').toLowerCase();if((it==='button'||it==='submit'||it==='reset')&&e.value)return String(e.value).trim();var ph=e.getAttribute('placeholder');if(ph)return ph.trim();}var tl=e.getAttribute&&e.getAttribute('title');if(tl!=null&&tl.trim()!=='')return tl.trim();return(e.innerText!=null?e.innerText:(e.textContent||'')).trim();}var wr=loc.role!=null?String(loc.role).toLowerCase():null,wn=loc.name!=null?String(loc.name):null;for(var ri=0;ri<roots.length;ri++){var ls=typeof roots[ri].querySelectorAll==='function'?roots[ri].querySelectorAll('*'):[];for(var i=0;i<ls.length;i++){var e=ls[i];if(wr!==null&&roleOf(e)!==wr)continue;if(wn!==null&&nameOf(e)!==wn)continue;if(wr===null&&wn===null&&!roleOf(e))continue;add(e);if(cap&&found.length>=cap)break;}if(cap&&found.length>=cap)break;}}",
-    "var nodes=[];for(var fi=0;fi<found.length;fi++)nodes.push(__bidiSerialize(found[fi],cfg.serOpts));return{nodes:nodes};"
-);
-
-pub(crate) async fn handle_locate_nodes(hub: &BidiHub, sid: &str, p: &Value) -> Res {
-    let (cid, max_count) = (req_str(p, "context")?, opt_u64(p, "maxNodeCount")?);
-    if max_count == Some(0) {
-        return Err(bad_arg("maxNodeCount must be >= 1"));
-    }
-    let start_ids: Option<Vec<String>> = match p.get("startNodes") {
-        None | Some(Value::Null) => None,
-        Some(Value::Array(arr)) if !arr.is_empty() => Some(
-            arr.iter()
-                .map(|x| req_str(x, "sharedId").map(str::to_string))
-                .collect::<Result<Vec<_>, _>>()?,
-        ),
-        _ => return Err(bad_arg("startNodes must be non-empty array")),
-    };
-    let loc = opt_obj(p, "locator")?.ok_or_else(|| bad_arg("missing locator"))?;
-    let lv = || {
-        loc.get("value")
-            .and_then(Value::as_str)
-            .ok_or_else(|| bad_arg("value"))
-    };
-    let loc_spec = match loc.get("type").and_then(Value::as_str) {
-        Some(t @ ("css" | "xpath")) => json!({"type": t, "value": lv()?}),
-        Some("innerText") => {
-            let mt = match opt_str(loc, "matchType")? {
-                None | Some("full") => "full",
-                Some("partial") => "partial",
-                Some(o) => return Err(bad_arg(format!("invalid matchType: {o}"))),
-            };
-            let ic = opt_bool(loc, "ignoreCase")?.unwrap_or(false);
-            json!({"type": "innerText", "value": lv()?, "ignoreCase": ic, "matchType": mt, "maxDepth": opt_u64(loc, "maxDepth")?})
-        }
-        Some("context") => {
-            let c = req_str(loc.get("value").unwrap_or(&Value::Null), "context")?;
-            json!({"type": "context", "context": c})
-        }
-        Some("accessibility") => {
-            let vv = opt_obj(loc, "value")?.ok_or_else(|| bad_arg("accessibility value"))?;
-            json!({"type": "accessibility", "name": opt_str(vv, "name")?, "role": opt_str(vv, "role")?})
-        }
-        _ => return Err(bad_arg("unsupported or missing locator.type")),
-    };
-    let (mut md, mut mo, mut sh) = (Some(0u64), None, "none");
-    if let Some(v) = opt_obj(p, "serializationOptions")? {
-        md = match v.get("maxDomDepth") {
-            None => Some(0),
-            Some(Value::Null) => None,
-            _ => opt_u64(v, "maxDomDepth")?,
-        };
-        mo = opt_u64(v, "maxObjectDepth")?;
-        sh = match opt_str(v, "includeShadowTree")? {
-            None | Some("none") => "none",
-            Some("open") => "open",
-            Some("all") => "all",
-            Some(o) => return Err(bad_arg(format!("invalid includeShadowTree: {o}"))),
-        };
-    }
-    let ctx = resolve_context(hub, sid, cid).await?;
-    let cfg = js_json(&json!({
-        "locator": loc_spec, "maxNodeCount": max_count, "startNodes": start_ids,
-        "serOpts": {"maxDepth": mo, "maxDomDepth": md, "includeShadowTree": sh, "ownership": "none", "contextId": ctx.context_id}
-    }));
-    let js = format!("(function(){{{BIDI_SERIALIZE_HELPER_JS}var cfg={cfg};{LOCATE_JS}}})()");
-    let val = eval_priv(hub, sid, &ctx.context_id, &ctx.engine_session, js, 10_000).await?;
-    if let Some(err) = val.get("__err").and_then(Value::as_str) {
-        let msg = val.get("__msg").and_then(Value::as_str).unwrap_or(err);
-        return Err(match err {
-            "no_such_node" => BidiError::no_such_node(msg),
-            "invalid_selector" => BidiError::invalid_selector(msg),
-            _ => BidiError::unknown_error(msg),
-        });
-    }
-    Ok(json!({ "nodes": val.get("nodes").cloned().unwrap_or_else(|| Value::Array(Vec::new())) }))
-}
-
 pub(crate) async fn handle_user_prompt(hub: &BidiHub, sid: &str, p: &Value) -> Res {
-    let cid = req_str(p, "context")?;
+    let cid = req_str_any(p, "context")?;
     let accept = opt_bool(p, "accept")?.unwrap_or(true);
     let text = opt_str(p, "userText")?.map(str::to_string);
     if text.as_deref().is_some_and(|s| s.len() > 1024 * 1024) {
@@ -1083,9 +1224,20 @@ pub(crate) async fn handle_user_prompt(hub: &BidiHub, sid: &str, p: &Value) -> R
         .unwrap_or_else(|e| e.into_inner())
         .take()
         .ok_or_else(|| BidiError::no_such_alert("no active user prompt"))?;
-    let _ = dlg.resolver.send((accept, text.clone()));
-    let mut pl = json!({"context": ctx.context_id, "accepted": accept, "type": dlg.kind});
-    if let Some(t) = text {
+    let send_text = if accept && dlg.kind == "prompt" {
+        Some(text.clone().unwrap_or_default())
+    } else {
+        text.clone()
+    };
+    let _ = dlg.resolver.send((accept, send_text));
+    let mut pl = json!({
+        "context": ctx.context_id, "accepted": accept, "type": dlg.kind,
+        "userContext": ctx.user_context,
+    });
+    if accept
+        && dlg.kind == "prompt"
+        && let Some(t) = text
+    {
         pl["userText"] = json!(t);
     }
     emit_ctx(hub, sid, &ctx, "browsingContext.userPromptClosed", pl).await;
@@ -1122,6 +1274,18 @@ mod tests {
                 .error,
             "invalid argument"
         );
+        assert!(matches!(
+            resolve_nav_target("thisprotocoldoesnotexist://", "about:blank").unwrap(),
+            NavTarget::UnsupportedScheme(_)
+        ));
+        assert!(is_same_doc_fragment(
+            "https://example.com/p",
+            "https://example.com/p#foo"
+        ));
+        assert!(!is_same_doc_fragment(
+            "https://example.com/p#foo",
+            "https://example.com/p"
+        ));
         assert_eq!(parse_wait(&json!({})).unwrap(), "none");
         assert_eq!(
             parse_wait(&json!({"wait": "interactive"})).unwrap(),
@@ -1161,6 +1325,7 @@ mod tests {
             &mut HashSet::from(["top"]),
         );
         assert_eq!(d1[0]["context"], "f1");
+        assert!(d1[0].get("parent").is_none());
         assert_eq!(d1[0]["children"], Value::Null);
         let d2 = build_kids(
             "top",
@@ -1170,6 +1335,47 @@ mod tests {
             &mut HashSet::from(["top"]),
         );
         assert_eq!(d2[0]["children"][0]["context"], "f2");
+        assert!(d2[0]["children"][0].get("parent").is_none());
         assert_eq!(d2[0]["children"][0]["children"], json!([]));
+    }
+
+    #[cfg(feature = "screenshot")]
+    #[test]
+    fn screenshot_image_size_and_format_helpers() {
+        use super::browsing_context_extra::{
+            compute_scaled_size, parse_screenshot_format, resize_rgba,
+        };
+        use diting::diting_layout::image::DecodedImage;
+
+        assert_eq!(
+            compute_scaled_size(1920, 2000, Some(960), None),
+            (960, 1000)
+        );
+        assert_eq!(
+            compute_scaled_size(1920, 2000, None, Some(1000)),
+            (960, 1000)
+        );
+        assert_eq!(
+            compute_scaled_size(1920, 2000, Some(960), Some(500)),
+            (480, 500)
+        );
+        assert_eq!(compute_scaled_size(100, 80, Some(50), None), (50, 40));
+        assert_eq!(compute_scaled_size(100, 80, Some(101), Some(81)), (100, 80));
+
+        let src = DecodedImage::new(4, 4, vec![120u8; 4 * 4 * 4]);
+        let dst = resize_rgba(&src, 2, 2);
+        assert_eq!((dst.width, dst.height), (2, 2));
+        assert_eq!(dst.rgba.len(), 2 * 2 * 4);
+        assert_eq!(dst.rgba[0], 120);
+
+        assert_eq!(
+            parse_screenshot_format(&json!({"format": {"type": "IMAGE/JPEG"}})).unwrap(),
+            Some(90)
+        );
+        assert_eq!(
+            parse_screenshot_format(&json!({"format": {"type": "image/invalid"}})).unwrap(),
+            None
+        );
+        assert!(parse_screenshot_format(&json!({"format": {}})).is_err());
     }
 }

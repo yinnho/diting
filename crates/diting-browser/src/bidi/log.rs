@@ -1,6 +1,10 @@
-//! W3C WebDriver BiDi `log` module (event projection for `log.entryAdded`).
+//! W3C WebDriver BiDi `log` module (event projection and buffered dispatch for
+//! `log.entryAdded` and script-scoped `script.message`).
 
 use serde_json::{Value, json};
+
+use super::hub::{self, BidiHub, BidiTargetRef};
+use super::remote_value::{BIDI_CHANNEL_PREFIX, BIDI_LOG_PREFIX};
 
 /// Map a console method/level name to W3C WebDriver BiDi `(level, method)`.
 fn map_console_level_and_method(raw: &str) -> (&'static str, &'static str) {
@@ -58,9 +62,6 @@ fn build_console_args(method: &str, text: &str) -> Vec<Value> {
     if text.is_empty() && matches!(method, "clear" | "groupEnd") {
         return Vec::new();
     }
-    // Support an optional structured internal JSON console envelope
-    // `{"__diting_console_args":[...]}` if emitted by future helpers, while
-    // keeping ordinary text (including user-logged JSON strings) untouched.
     if text.starts_with("{\"__diting_console_args\":")
         && let Ok(parsed) = serde_json::from_str::<Value>(text)
         && let Some(arr) = parsed
@@ -72,31 +73,137 @@ fn build_console_args(method: &str, text: &str) -> Vec<Value> {
     vec![json!({ "type": "string", "value": text })]
 }
 
+fn patch_empty_window_contexts(val: &mut Value, context_id: &str, depth: usize) {
+    if depth > 32 {
+        return;
+    }
+    match val {
+        Value::Object(map) => {
+            if map.get("type").and_then(Value::as_str) == Some("window")
+                && let Some(Value::Object(vmap)) = map.get_mut("value")
+                && vmap.get("context").and_then(Value::as_str) == Some("")
+            {
+                vmap.insert("context".to_string(), Value::String(context_id.to_string()));
+            }
+            for child in map.values_mut() {
+                patch_empty_window_contexts(child, context_id, depth + 1);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                patch_empty_window_contexts(child, context_id, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn build_source(context_id: &str, realm_id: &str, user_context: Option<&str>) -> Value {
+    let mut source = json!({
+        "realm": realm_id,
+        "context": context_id,
+    });
+    if let Some(uc) = user_context {
+        source["userContext"] = json!(uc);
+    }
+    source
+}
+
 /// Map an engine console entry `(level, text, url)` into a W3C WebDriver BiDi
-/// `log.ConsoleLogEntry` payload for `log.entryAdded`.
+/// `log.ConsoleLogEntry` or `log.JavascriptLogEntry` payload for `log.entryAdded`.
 ///
 /// Returns `None` for non-console internal levels (such as `"dialog"`) and
 /// internal NUL-prefixed engine/CDP/BiDi sentinel frames.
+#[allow(dead_code)] // Compatibility wrapper for callers without `userContext`.
 pub(crate) fn console_event_to_log_entry(
+    level: &str,
+    text: &str,
+    url: &str,
+    context_id: &str,
+    realm_id: &str,
+    timestamp_ms: u64,
+) -> Option<Value> {
+    console_event_to_log_entry_with_uc(level, text, url, context_id, realm_id, None, timestamp_ms)
+}
+
+/// Full variant of [`console_event_to_log_entry`] that also attaches
+/// `source.userContext` when known.
+pub(crate) fn console_event_to_log_entry_with_uc(
     level: &str,
     text: &str,
     _url: &str,
     context_id: &str,
     realm_id: &str,
+    user_context: Option<&str>,
     timestamp_ms: u64,
 ) -> Option<Value> {
     if level == "dialog" || text.starts_with('\0') {
         return None;
     }
+    if let Some(rest) = text.strip_prefix(BIDI_LOG_PREFIX)
+        && let Ok(Value::Object(mut env)) = serde_json::from_str::<Value>(rest)
+    {
+        let source = build_source(context_id, realm_id, user_context);
+        let kind = env
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("console")
+            .to_string();
+        let entry_text = env
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let stack_trace = env.remove("stackTrace").filter(|v| v.is_object());
+        if kind == "javascript" {
+            let mut out = json!({
+                "type": "javascript",
+                "level": "error",
+                "source": source,
+                "text": entry_text,
+                "timestamp": timestamp_ms,
+            });
+            if let Some(st) = stack_trace {
+                out["stackTrace"] = st;
+            }
+            return Some(out);
+        }
+        let raw_method = env.get("method").and_then(Value::as_str).unwrap_or(level);
+        let (default_lvl, norm_method) = map_console_level_and_method(raw_method);
+        let norm_method = norm_method.to_string();
+        let bidi_level = env
+            .get("level")
+            .and_then(Value::as_str)
+            .filter(|l| matches!(*l, "debug" | "info" | "warn" | "error"))
+            .unwrap_or(default_lvl)
+            .to_string();
+        let mut args = env
+            .remove("args")
+            .filter(|v| v.is_array())
+            .unwrap_or_else(|| Value::Array(Vec::new()));
+        patch_empty_window_contexts(&mut args, context_id, 0);
+        let mut out = json!({
+            "type": "console",
+            "level": bidi_level,
+            "source": source,
+            "text": entry_text,
+            "timestamp": timestamp_ms,
+            "method": norm_method,
+            "args": args,
+        });
+        if let Some(st) = stack_trace {
+            out["stackTrace"] = st;
+        }
+        return Some(out);
+    }
+
     let (bidi_level, method) = map_console_level_and_method(level);
     let args = build_console_args(method, text);
+    let source = build_source(context_id, realm_id, user_context);
     Some(json!({
         "type": "console",
         "level": bidi_level,
-        "source": {
-            "realm": realm_id,
-            "context": context_id,
-        },
+        "source": source,
         "text": text,
         "timestamp": timestamp_ms,
         "method": method,
@@ -106,22 +213,127 @@ pub(crate) fn console_event_to_log_entry(
 
 /// Build a W3C WebDriver BiDi `log.JavascriptLogEntry` payload (`type: "javascript"`,
 /// `level: "error"`) for uncaught JavaScript exceptions.
+#[allow(dead_code)] // Retained for callers without `userContext` / `stackTrace`.
 pub(crate) fn javascript_exception_to_log_entry(
     text: &str,
     context_id: &str,
     realm_id: &str,
     timestamp_ms: u64,
 ) -> Value {
-    json!({
+    javascript_exception_to_log_entry_full(text, context_id, realm_id, None, None, timestamp_ms)
+}
+
+/// Full variant of [`javascript_exception_to_log_entry`] supporting
+/// `source.userContext` and `stackTrace`.
+pub(crate) fn javascript_exception_to_log_entry_full(
+    text: &str,
+    context_id: &str,
+    realm_id: &str,
+    user_context: Option<&str>,
+    stack_trace: Option<Value>,
+    timestamp_ms: u64,
+) -> Value {
+    let source = build_source(context_id, realm_id, user_context);
+    let mut out = json!({
         "type": "javascript",
         "level": "error",
-        "source": {
-            "realm": realm_id,
-            "context": context_id,
-        },
+        "source": source,
         "text": text,
         "timestamp": timestamp_ms,
-    })
+    });
+    if let Some(st) = stack_trace {
+        out["stackTrace"] = st;
+    }
+    out
+}
+
+/// Emit drained console & channel calls for a resolved script target (supporting
+/// top-level contexts, child iframes, and sandboxes), routing `log.entryAdded`
+/// through `hub::emit_and_buffer_log_locked` so late subscribers replay buffered logs.
+pub(crate) async fn emit_script_console_calls(
+    hub: &BidiHub,
+    sid: &str,
+    target: &BidiTargetRef,
+    calls: Vec<(String, String, String)>,
+) {
+    if calls.is_empty() {
+        return;
+    }
+    let ts = hub::now_millis();
+    let mut guard = hub.lock().await;
+    let Some(session) = guard.sessions.get_mut(sid) else {
+        return;
+    };
+    for (level, text, url) in calls {
+        if let Some(rest) = text.strip_prefix(BIDI_CHANNEL_PREFIX) {
+            if let Ok(payload) = serde_json::from_str::<Value>(rest)
+                && let Some(channel) = payload.get("channel").and_then(Value::as_str)
+            {
+                let mut data = payload
+                    .get("value")
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "type": "undefined" }));
+                patch_empty_window_contexts(&mut data, &target.context_id, 0);
+                hub::emit_event_locked(
+                    session,
+                    Some(&target.context_id),
+                    Some(&target.user_context),
+                    "script.message",
+                    json!({
+                        "channel": channel,
+                        "data": data,
+                        "source": {
+                            "realm": target.realm_id,
+                            "context": target.context_id,
+                            "userContext": target.user_context,
+                        }
+                    }),
+                );
+            }
+            continue;
+        }
+        if text.starts_with('\0') {
+            continue;
+        }
+        if let Some(entry) = console_event_to_log_entry_with_uc(
+            &level,
+            &text,
+            &url,
+            &target.context_id,
+            &target.realm_id,
+            Some(&target.user_context),
+            ts,
+        ) {
+            hub::emit_and_buffer_log_locked(
+                session,
+                &target.context_id,
+                &target.user_context,
+                entry,
+            );
+        }
+    }
+}
+
+/// Emit and buffer a `log.JavascriptLogEntry` for an uncaught script exception.
+pub(crate) async fn emit_script_exception_log(
+    hub: &BidiHub,
+    sid: &str,
+    target: &BidiTargetRef,
+    text: &str,
+    stack_trace: Option<Value>,
+) {
+    let entry = javascript_exception_to_log_entry_full(
+        text,
+        &target.context_id,
+        &target.realm_id,
+        Some(&target.user_context),
+        stack_trace,
+        hub::now_millis(),
+    );
+    let mut guard = hub.lock().await;
+    if let Some(session) = guard.sessions.get_mut(sid) {
+        hub::emit_and_buffer_log_locked(session, &target.context_id, &target.user_context, entry);
+    }
 }
 
 #[cfg(test)]
@@ -177,6 +389,66 @@ mod tests {
             );
             assert_eq!(ev["args"], json!([{ "type": "string", "value": "msg" }]));
         }
+    }
+
+    #[test]
+    fn decodes_structured_console_and_javascript_envelopes() {
+        let raw = format!(
+            "{BIDI_LOG_PREFIX}{}",
+            json!({
+                "type": "console",
+                "level": "info",
+                "method": "info",
+                "text": "foo 42",
+                "args": [
+                    { "type": "string", "value": "foo" },
+                    { "type": "number", "value": 42 },
+                    { "type": "window", "value": { "context": "" } }
+                ],
+                "stackTrace": { "callFrames": [{ "columnNumber": 1, "functionName": "f", "lineNumber": 2, "url": "https://a/" }] }
+            })
+        );
+        let ev = console_event_to_log_entry_with_uc(
+            "log",
+            &raw,
+            "",
+            "ctx-9",
+            "rlm-9",
+            Some("default"),
+            100,
+        )
+        .expect("decoded console entry");
+        assert_eq!(ev["type"], "console");
+        assert_eq!(ev["method"], "info");
+        assert_eq!(ev["level"], "info");
+        assert_eq!(ev["text"], "foo 42");
+        assert_eq!(ev["source"]["userContext"], "default");
+        assert_eq!(ev["args"][2]["value"]["context"], "ctx-9");
+        assert_eq!(ev["stackTrace"]["callFrames"][0]["functionName"], "f");
+
+        let js_raw = format!(
+            "{BIDI_LOG_PREFIX}{}",
+            json!({
+                "type": "javascript",
+                "level": "error",
+                "text": "Error: boom",
+                "stackTrace": { "callFrames": [] }
+            })
+        );
+        let jev = console_event_to_log_entry_with_uc(
+            "log",
+            &js_raw,
+            "",
+            "ctx-9",
+            "rlm-9",
+            Some("default"),
+            101,
+        )
+        .expect("decoded javascript entry");
+        assert_eq!(jev["type"], "javascript");
+        assert_eq!(jev["level"], "error");
+        assert_eq!(jev["text"], "Error: boom");
+        assert_eq!(jev["source"]["userContext"], "default");
     }
 
     #[test]

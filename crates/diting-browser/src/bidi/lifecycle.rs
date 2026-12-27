@@ -16,7 +16,8 @@ use super::envelope::BidiError;
 use super::hub::{
     BidiContextRef, BidiContextSlot, BidiEngineCancelGuard, BidiHub, BidiPendingDialog,
     BidiPendingFetch, BidiQuotaGuard, BidiTargetRef, MAX_BIDI_TOTAL_CONTEXTS, context_info_json,
-    emit_event_locked, new_context_id, new_realm_id, now_millis, realm_info_json,
+    emit_and_buffer_log_locked, emit_event_locked, new_context_id, new_realm_id, now_millis,
+    realm_info_json,
 };
 use super::remote_value::{BIDI_BOOTSTRAP_JS, BIDI_CHANNEL_PREFIX};
 
@@ -32,16 +33,40 @@ pub(crate) async fn resolve_context(
         .sessions
         .get(sid)
         .ok_or_else(|| BidiError::invalid_session_id("session not found"))?;
-    let slot = session.contexts.get(context_id).ok_or_else(|| {
-        BidiError::no_such_frame(format!("unknown browsing context: {context_id}"))
-    })?;
+    let (slot, frame_id, effective_ctx_id, effective_url, effective_realm) =
+        if let Some(slot) = session.contexts.get(context_id) {
+            (
+                slot,
+                None,
+                slot.context_id.clone(),
+                slot.url.clone(),
+                slot.realm_id.clone(),
+            )
+        } else if let Some(child) = session.extras.child_frames.get(context_id) {
+            let slot = session.contexts.get(&child.top_context_id).ok_or_else(|| {
+                BidiError::no_such_frame(format!("unknown browsing context: {context_id}"))
+            })?;
+            (
+                slot,
+                Some(child.frame_id.clone()),
+                child.frame_id.clone(),
+                child.url.clone(),
+                child.realm_id.clone(),
+            )
+        } else {
+            return Err(BidiError::no_such_frame(format!(
+                "unknown browsing context: {context_id}"
+            )));
+        };
     Ok(BidiContextRef {
-        context_id: slot.context_id.clone(),
+        context_id: effective_ctx_id,
+        top_context_id: slot.context_id.clone(),
+        frame_id,
         engine_session: slot.engine_session.clone(),
         user_context: slot.user_context.clone(),
-        url: slot.url.clone(),
+        url: effective_url,
         title: slot.title.clone(),
-        realm_id: slot.realm_id.clone(),
+        realm_id: effective_realm,
         nav_commit_in_flight: Arc::clone(&slot.nav_commit_in_flight),
         nav_barrier: Arc::clone(&slot.nav_barrier),
         pending_fetches: Arc::clone(&slot.pending_fetches),
@@ -69,6 +94,8 @@ pub(crate) async fn resolve_target(
             if slot.realm_id == realm {
                 return Ok(BidiTargetRef {
                     context_id: slot.context_id.clone(),
+                    top_context_id: slot.context_id.clone(),
+                    frame_id: None,
                     engine_session: slot.engine_session.clone(),
                     user_context: slot.user_context.clone(),
                     realm_id: slot.realm_id.clone(),
@@ -79,6 +106,37 @@ pub(crate) async fn resolve_target(
                 if rid == realm {
                     return Ok(BidiTargetRef {
                         context_id: slot.context_id.clone(),
+                        top_context_id: slot.context_id.clone(),
+                        frame_id: None,
+                        engine_session: slot.engine_session.clone(),
+                        user_context: slot.user_context.clone(),
+                        realm_id: rid.clone(),
+                        sandbox: Some(sb.clone()),
+                    });
+                }
+            }
+        }
+        for child in session.extras.child_frames.values() {
+            let Some(slot) = session.contexts.get(&child.top_context_id) else {
+                continue;
+            };
+            if child.realm_id == realm {
+                return Ok(BidiTargetRef {
+                    context_id: child.frame_id.clone(),
+                    top_context_id: slot.context_id.clone(),
+                    frame_id: Some(child.frame_id.clone()),
+                    engine_session: slot.engine_session.clone(),
+                    user_context: slot.user_context.clone(),
+                    realm_id: child.realm_id.clone(),
+                    sandbox: None,
+                });
+            }
+            for (sb, rid) in &child.sandbox_realms {
+                if rid == realm {
+                    return Ok(BidiTargetRef {
+                        context_id: child.frame_id.clone(),
+                        top_context_id: slot.context_id.clone(),
+                        frame_id: Some(child.frame_id.clone()),
                         engine_session: slot.engine_session.clone(),
                         user_context: slot.user_context.clone(),
                         realm_id: rid.clone(),
@@ -102,19 +160,47 @@ pub(crate) async fn resolve_target(
                 .to_string(),
         ),
     };
-    let slot = session.contexts.get_mut(context_id).ok_or_else(|| {
-        BidiError::no_such_frame(format!("unknown browsing context: {context_id}"))
-    })?;
+    if let Some(slot) = session.contexts.get_mut(context_id) {
+        let realm_id = match sandbox.as_deref() {
+            Some(sb) if !sb.is_empty() => slot
+                .sandbox_realms
+                .entry(sb.to_string())
+                .or_insert_with(new_realm_id)
+                .clone(),
+            _ => slot.realm_id.clone(),
+        };
+        return Ok(BidiTargetRef {
+            context_id: slot.context_id.clone(),
+            top_context_id: slot.context_id.clone(),
+            frame_id: None,
+            engine_session: slot.engine_session.clone(),
+            user_context: slot.user_context.clone(),
+            realm_id,
+            sandbox: sandbox.filter(|s| !s.is_empty()),
+        });
+    }
+    let Some(child) = session.extras.child_frames.get_mut(context_id) else {
+        return Err(BidiError::no_such_frame(format!(
+            "unknown browsing context: {context_id}"
+        )));
+    };
     let realm_id = match sandbox.as_deref() {
-        Some(sb) if !sb.is_empty() => slot
+        Some(sb) if !sb.is_empty() => child
             .sandbox_realms
             .entry(sb.to_string())
             .or_insert_with(new_realm_id)
             .clone(),
-        _ => slot.realm_id.clone(),
+        _ => child.realm_id.clone(),
     };
+    let top_id = child.top_context_id.clone();
+    let fid = child.frame_id.clone();
+    let slot = session.contexts.get(&top_id).ok_or_else(|| {
+        BidiError::no_such_frame(format!("unknown browsing context: {context_id}"))
+    })?;
     Ok(BidiTargetRef {
-        context_id: slot.context_id.clone(),
+        context_id: fid.clone(),
+        top_context_id: slot.context_id.clone(),
+        frame_id: Some(fid),
         engine_session: slot.engine_session.clone(),
         user_context: slot.user_context.clone(),
         realm_id,
@@ -136,10 +222,17 @@ pub(crate) async fn resolve_user_context_jar(
         .get(sid)
         .ok_or_else(|| BidiError::invalid_session_id("session not found"))?;
     let (uc_id, engine_opt) = if let Some(cid) = context_id {
-        let slot = session
-            .contexts
-            .get(cid)
-            .ok_or_else(|| BidiError::no_such_frame(format!("unknown browsing context: {cid}")))?;
+        let slot = if let Some(s) = session.contexts.get(cid) {
+            s
+        } else if let Some(child) = session.extras.child_frames.get(cid) {
+            session.contexts.get(&child.top_context_id).ok_or_else(|| {
+                BidiError::no_such_frame(format!("unknown browsing context: {cid}"))
+            })?
+        } else {
+            return Err(BidiError::no_such_frame(format!(
+                "unknown browsing context: {cid}"
+            )));
+        };
         (slot.user_context.clone(), Some(slot.engine_session.clone()))
     } else {
         let uc = user_context.unwrap_or(&session.default_user_context);
@@ -316,6 +409,10 @@ pub(crate) async fn build_armed_context_slot(
     .await;
 
     BidiContextSlot {
+        meta: super::hub::BidiContextMeta {
+            client_window: context_id.clone(),
+            active: true,
+        },
         context_id,
         engine_session,
         user_context: user_context.to_string(),
@@ -599,8 +696,8 @@ pub(crate) async fn emit_console_calls(
         return;
     }
     let ts = now_millis();
-    let guard = hub.lock().await;
-    let Some(session) = guard.sessions.get(sid) else {
+    let mut guard = hub.lock().await;
+    let Some(session) = guard.sessions.get_mut(sid) else {
         return;
     };
     let Some(slot) = session.contexts.get(context_id) else {
@@ -628,6 +725,7 @@ pub(crate) async fn emit_console_calls(
                         "source": {
                             "realm": realm_id,
                             "context": context_id,
+                            "userContext": uc,
                         }
                     }),
                 );
@@ -637,16 +735,16 @@ pub(crate) async fn emit_console_calls(
         if text.starts_with('\0') {
             continue;
         }
-        if let Some(entry) =
-            super::log::console_event_to_log_entry(&level, &text, &url, context_id, &realm_id, ts)
-        {
-            emit_event_locked(
-                session,
-                Some(context_id),
-                Some(&uc),
-                "log.entryAdded",
-                entry,
-            );
+        if let Some(entry) = super::log::console_event_to_log_entry_with_uc(
+            &level,
+            &text,
+            &url,
+            context_id,
+            &realm_id,
+            Some(&uc),
+            ts,
+        ) {
+            emit_and_buffer_log_locked(session, context_id, &uc, entry);
         }
     }
 }

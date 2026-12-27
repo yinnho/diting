@@ -3,24 +3,73 @@
 //! - `storage.setCookie`
 //! - `storage.deleteCookies`
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use diting::diting_net::CookieJar;
-use diting::diting_net::cookies::{CookieInfo, domain_matches_host};
+use diting::diting_net::cookies::{CookieInfo, domain_matches_host, http_date};
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::server::validation::has_control_chars;
-use crate::server::{CookieValidationError, validate_cookie_fields};
+use crate::server::validation::{MAX_COOKIE_PATH_LEN, has_control_chars};
 
 use super::envelope::BidiError;
-use super::hub::{BidiHub, resolve_context, resolve_user_context_jar};
+use super::hub::{BidiHub, resolve_user_context_jar};
 
 /// Maximum JS safe integer (`2^53 - 1`), upper bound for W3C BiDi `js-uint`.
 const MAX_SAFE_JS_UINT: u64 = 9_007_199_254_740_991;
 const MAX_COOKIE_VALUE_BYTES: usize = 64 * 1024;
+const MAX_DEFAULT_SAME_SITE_ENTRIES: usize = 8192;
+
+type DefaultSameSiteKey = (u64, String, String, String);
+
+fn default_same_site_set() -> &'static StdMutex<HashSet<DefaultSameSiteKey>> {
+    static SET: OnceLock<StdMutex<HashSet<DefaultSameSiteKey>>> = OnceLock::new();
+    SET.get_or_init(|| StdMutex::new(HashSet::new()))
+}
+
+fn norm_cookie_path(path: &str) -> &str {
+    if path.is_empty() { "/" } else { path }
+}
+
+fn mark_default_same_site(jar_id: u64, domain: &str, name: &str, path: &str, is_default: bool) {
+    let key = (
+        jar_id,
+        domain.trim().trim_start_matches('.').to_ascii_lowercase(),
+        name.to_string(),
+        norm_cookie_path(path).to_string(),
+    );
+    if let Ok(mut set) = default_same_site_set().lock() {
+        if is_default {
+            if set.len() >= MAX_DEFAULT_SAME_SITE_ENTRIES {
+                set.clear();
+            }
+            set.insert(key);
+        } else {
+            set.remove(&key);
+        }
+    }
+}
+
+fn clear_default_same_site_jar(jar_id: u64) {
+    if let Ok(mut set) = default_same_site_set().lock() {
+        set.retain(|k| k.0 != jar_id);
+    }
+}
+
+fn is_default_same_site(jar_id: u64, c: &CookieInfo) -> bool {
+    let key = (
+        jar_id,
+        c.domain.trim().trim_start_matches('.').to_ascii_lowercase(),
+        c.name.clone(),
+        norm_cookie_path(&c.path).to_string(),
+    );
+    default_same_site_set()
+        .lock()
+        .is_ok_and(|set| set.contains(&key))
+}
 
 fn inv(msg: impl Into<String>) -> BidiError {
     BidiError::invalid_argument(msg)
@@ -121,7 +170,7 @@ impl CookieFilter {
             && self.expiry.is_none()
     }
 
-    fn matches(&self, c: &CookieInfo) -> bool {
+    fn matches(&self, jar_id: u64, c: &CookieInfo) -> bool {
         if let Some(ref name) = self.name
             && &c.name != name
         {
@@ -141,11 +190,7 @@ impl CookieFilter {
             return false;
         }
         if let Some(ref path) = self.path {
-            let got = if c.path.is_empty() {
-                "/"
-            } else {
-                c.path.as_str()
-            };
+            let got = norm_cookie_path(&c.path);
             if got != path.as_str() {
                 return false;
             }
@@ -166,7 +211,7 @@ impl CookieFilter {
             return false;
         }
         if let Some(ss) = self.same_site
-            && bidi_same_site(&c.same_site) != ss
+            && bidi_same_site(jar_id, c) != ss
         {
             return false;
         }
@@ -180,9 +225,21 @@ impl CookieFilter {
 }
 
 fn parse_js_uint(val: &Value, field: &str) -> Result<u64, BidiError> {
-    val.as_u64()
-        .filter(|&n| n <= MAX_SAFE_JS_UINT)
-        .ok_or_else(|| inv(format!("'{field}' must be a non-negative safe integer")))
+    if let Some(n) = val.as_u64() {
+        return (n <= MAX_SAFE_JS_UINT)
+            .then_some(n)
+            .ok_or_else(|| inv(format!("'{field}' must be a non-negative safe integer")));
+    }
+    if let Some(f) = val.as_f64()
+        && f.is_finite()
+        && f.fract() == 0.0
+        && (0.0..=MAX_SAFE_JS_UINT as f64).contains(&f)
+    {
+        return Ok(f as u64);
+    }
+    Err(inv(format!(
+        "'{field}' must be a non-negative safe integer"
+    )))
 }
 
 fn parse_bidi_same_site_filter(val: &Value) -> Result<&'static str, BidiError> {
@@ -191,8 +248,9 @@ fn parse_bidi_same_site_filter(val: &Value) -> Result<&'static str, BidiError> {
         .ok_or_else(|| inv("'sameSite' must be a string"))?
     {
         "strict" => Ok("strict"),
-        "lax" | "default" => Ok("lax"),
+        "lax" => Ok("lax"),
         "none" => Ok("none"),
+        "default" => Ok("default"),
         other => Err(inv(format!("invalid sameSite value: {other}"))),
     }
 }
@@ -316,29 +374,13 @@ async fn resolve_partition(
             })
         }
         PartitionSpec::Context(cid) => {
-            let ctx = resolve_context(hub, sid, &cid).await?;
             let (uc_id, jar, _engine) =
                 resolve_user_context_jar(hub, sid, None, Some(&cid)).await?;
-            let parsed_http = Url::parse(&ctx.url)
-                .ok()
-                .filter(|u| matches!(u.scheme(), "http" | "https"));
-            if let Some(u) = parsed_http
-                && let Some(host) = u.host_str()
-            {
-                let origin = diting::whatwg_url_origin_str(&ctx.url)
-                    .unwrap_or_else(|| u.origin().ascii_serialization());
-                Ok(ResolvedPartition {
-                    jar,
-                    partition_key: json!({ "userContext": uc_id, "sourceOrigin": origin }),
-                    origin_host: Some(host.to_string()),
-                })
-            } else {
-                Ok(ResolvedPartition {
-                    jar,
-                    partition_key: json!({ "userContext": uc_id }),
-                    origin_host: None,
-                })
-            }
+            Ok(ResolvedPartition {
+                jar,
+                partition_key: json!({ "userContext": uc_id }),
+                origin_host: None,
+            })
         }
         PartitionSpec::StorageKey {
             user_context,
@@ -379,11 +421,16 @@ fn cookie_matches_origin_host(c: &CookieInfo, origin_host: &str) -> bool {
     }
 }
 
-fn bidi_same_site(raw: &str) -> &'static str {
-    if raw.eq_ignore_ascii_case("strict") {
+fn bidi_same_site(jar_id: u64, c: &CookieInfo) -> &'static str {
+    if c.same_site.eq_ignore_ascii_case("strict") {
         "strict"
-    } else if raw.eq_ignore_ascii_case("none") {
+    } else if c.same_site.eq_ignore_ascii_case("none") {
         "none"
+    } else if c.same_site.is_empty()
+        || c.same_site.eq_ignore_ascii_case("default")
+        || is_default_same_site(jar_id, c)
+    {
+        "default"
     } else {
         "lax"
     }
@@ -396,12 +443,8 @@ fn cookie_expiry_secs(c: &CookieInfo) -> Option<u64> {
     c.expires.filter(|&t| t > 0).map(|t| t as u64)
 }
 
-fn cookie_to_bidi_json(c: &CookieInfo) -> Value {
-    let path = if c.path.is_empty() {
-        "/"
-    } else {
-        c.path.as_str()
-    };
+fn cookie_to_bidi_json(jar_id: u64, c: &CookieInfo) -> Value {
+    let path = norm_cookie_path(&c.path);
     let mut obj = json!({
         "name": c.name,
         "value": { "type": "string", "value": c.value },
@@ -410,12 +453,110 @@ fn cookie_to_bidi_json(c: &CookieInfo) -> Value {
         "size": c.name.len() + c.value.len(),
         "httpOnly": c.http_only,
         "secure": c.secure,
-        "sameSite": bidi_same_site(&c.same_site),
+        "sameSite": bidi_same_site(jar_id, c),
     });
     if let Some(exp) = cookie_expiry_secs(c) {
         obj["expiry"] = json!(exp);
     }
     obj
+}
+
+fn validate_bidi_cookie_fields(
+    name: &str,
+    value: &str,
+    raw_domain: &str,
+    path: &str,
+    secure: bool,
+    host_only: bool,
+    same_site: &str,
+) -> Result<String, &'static str> {
+    if name.is_empty() && value.is_empty() {
+        return Err("cookie name and value cannot both be empty");
+    }
+    if has_control_chars(name)
+        || has_control_chars(value)
+        || has_control_chars(path)
+        || has_control_chars(raw_domain)
+        || name.contains(';')
+        || name.contains('=')
+        || value.contains(';')
+        || path.contains(';')
+        || raw_domain.contains(';')
+        || path.len() > MAX_COOKIE_PATH_LEN
+    {
+        return Err("cookie contains invalid characters");
+    }
+    if name.is_empty() {
+        let lower_val = value.trim_start().to_ascii_lowercase();
+        if lower_val.starts_with("__host-") || lower_val.starts_with("__secure-") {
+            return Err("nameless cookie value cannot start with __Host- or __Secure-");
+        }
+    }
+    let domain = raw_domain
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    if domain.is_empty() || diting::diting_net::site::is_known_public_suffix(&domain) {
+        return Err("cookie domain is missing, malformed, or a public suffix");
+    }
+    if same_site.eq_ignore_ascii_case("none") && !secure {
+        return Err("SameSite=None cookies require Secure");
+    }
+    if name
+        .get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case("__Secure-"))
+        && !secure
+    {
+        return Err("__Secure- cookies require Secure");
+    }
+    if name
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("__Host-"))
+        && (!secure || !host_only || path != "/")
+    {
+        return Err("__Host- cookies require Secure, Path=/, and no Domain attribute");
+    }
+    Ok(domain)
+}
+
+fn set_cookie_via_seeded(jar: &CookieJar, info: &CookieInfo) -> Result<(), BidiError> {
+    let url_host = if info.domain.contains(':') && !info.domain.starts_with('[') {
+        format!("[{}]", info.domain)
+    } else {
+        info.domain.clone()
+    };
+    let synth_url = Url::parse(&format!("https://{url_host}/"))
+        .map_err(|_| BidiError::unable_to_set_cookie("invalid cookie domain"))?;
+    let mut line = format!("{}={}; Path={}", info.name, info.value, info.path);
+    if info.host_only == Some(false) {
+        line.push_str(&format!("; Domain={}", info.domain));
+    }
+    if info.secure {
+        line.push_str("; Secure");
+    }
+    if info.http_only {
+        line.push_str("; HttpOnly");
+    }
+    if !info.same_site.is_empty() {
+        line.push_str(&format!("; SameSite={}", info.same_site));
+    }
+    if let Some(exp) = info.expires
+        && let Some(date) = http_date(exp)
+    {
+        line.push_str(&format!("; Expires={date}"));
+    }
+    jar.set_cookie_seeded(&line, &synth_url);
+    let stored = jar.get_all_cookies().into_iter().any(|c| {
+        c.name == info.name
+            && c.domain.eq_ignore_ascii_case(&info.domain)
+            && norm_cookie_path(&c.path) == norm_cookie_path(&info.path)
+    });
+    if !stored {
+        return Err(BidiError::unable_to_set_cookie(
+            "cookie rejected by cookie store",
+        ));
+    }
+    Ok(())
 }
 
 fn now_secs() -> u64 {
@@ -432,6 +573,7 @@ pub(crate) async fn handle_get_cookies(
 ) -> Result<Value, BidiError> {
     let filter = parse_cookie_filter(params)?;
     let part = resolve_partition(hub, sid, parse_partition(params)?).await?;
+    let jar_id = part.jar.isolation_id();
 
     let mut cookies: Vec<CookieInfo> = part
         .jar
@@ -441,7 +583,7 @@ pub(crate) async fn handle_get_cookies(
             part.origin_host
                 .as_deref()
                 .is_none_or(|h| cookie_matches_origin_host(c, h))
-                && filter.matches(c)
+                && filter.matches(jar_id, c)
         })
         .collect();
     cookies.sort_by(|a, b| {
@@ -450,7 +592,10 @@ pub(crate) async fn handle_get_cookies(
             .then_with(|| a.path.cmp(&b.path))
             .then_with(|| a.name.cmp(&b.name))
     });
-    let out: Vec<Value> = cookies.iter().map(cookie_to_bidi_json).collect();
+    let out: Vec<Value> = cookies
+        .iter()
+        .map(|c| cookie_to_bidi_json(jar_id, c))
+        .collect();
     Ok(json!({ "cookies": out, "partitionKey": part.partition_key }))
 }
 
@@ -493,16 +638,16 @@ pub(crate) async fn handle_set_cookie(
             .as_bool()
             .ok_or_else(|| inv("cookie 'secure' must be a boolean"))?,
     };
-    let same_site = match obj.get("sameSite").filter(|v| !v.is_null()) {
-        None => "",
+    let (same_site, is_default_ss) = match obj.get("sameSite").filter(|v| !v.is_null()) {
+        None => ("", true),
         Some(v) => match v
             .as_str()
             .ok_or_else(|| inv("cookie 'sameSite' must be a string"))?
         {
-            "strict" => "Strict",
-            "lax" => "Lax",
-            "none" => "None",
-            "default" => "",
+            "strict" => ("Strict", false),
+            "lax" => ("Lax", false),
+            "none" => ("None", false),
+            "default" => ("", true),
             other => return Err(inv(format!("invalid cookie sameSite: {other}"))),
         },
     };
@@ -512,6 +657,7 @@ pub(crate) async fn handle_set_cookie(
     };
 
     let part = resolve_partition(hub, sid, parse_partition(params)?).await?;
+    let jar_id = part.jar.isolation_id();
 
     if !path.starts_with('/') {
         return Err(BidiError::unable_to_set_cookie(
@@ -519,27 +665,22 @@ pub(crate) async fn handle_set_cookie(
         ));
     }
     let host_only = !raw_domain.trim().starts_with('.');
-    let domain = match validate_cookie_fields(
-        name, &value, raw_domain, path, secure, host_only, same_site, None,
-    ) {
-        Ok(d) => d,
-        Err(CookieValidationError::InvalidArgument(msg))
-        | Err(CookieValidationError::InvalidDomain(msg)) => {
-            return Err(BidiError::unable_to_set_cookie(msg));
-        }
-    };
+    let domain =
+        validate_bidi_cookie_fields(name, &value, raw_domain, path, secure, host_only, same_site)
+            .map_err(BidiError::unable_to_set_cookie)?;
 
     if let Some(exp) = expiry
         && exp <= now_secs()
     {
         part.jar.delete_cookies_filtered(name, &domain, Some(path));
+        mark_default_same_site(jar_id, &domain, name, path, false);
         return Ok(json!({ "partitionKey": part.partition_key }));
     }
 
     let info = CookieInfo {
         name: name.to_string(),
         value,
-        domain,
+        domain: domain.clone(),
         path: path.to_string(),
         secure,
         http_only,
@@ -548,11 +689,14 @@ pub(crate) async fn handle_set_cookie(
         expires_f64: expiry.map(|e| e as f64),
         host_only: Some(host_only),
     };
-    if part.jar.set_cookies_from_cdp_checked(vec![info]) == 0 {
+    if name.bytes().any(|b| b.is_ascii_whitespace()) {
+        set_cookie_via_seeded(&part.jar, &info)?;
+    } else if part.jar.set_cookies_from_cdp_checked(vec![info]) == 0 {
         return Err(BidiError::unable_to_set_cookie(
             "cookie rejected by cookie store",
         ));
     }
+    mark_default_same_site(jar_id, &domain, name, path, is_default_ss);
     Ok(json!({ "partitionKey": part.partition_key }))
 }
 
@@ -563,18 +707,21 @@ pub(crate) async fn handle_delete_cookies(
 ) -> Result<Value, BidiError> {
     let filter = parse_cookie_filter(params)?;
     let part = resolve_partition(hub, sid, parse_partition(params)?).await?;
+    let jar_id = part.jar.isolation_id();
 
     if part.origin_host.is_none() && filter.is_empty() {
         part.jar.clear();
+        clear_default_same_site_jar(jar_id);
     } else {
         for c in part.jar.get_all_cookies() {
             let host_ok = part
                 .origin_host
                 .as_deref()
                 .is_none_or(|h| cookie_matches_origin_host(&c, h));
-            if host_ok && filter.matches(&c) {
+            if host_ok && filter.matches(jar_id, &c) {
                 part.jar
                     .delete_cookies_filtered(&c.name, &c.domain, Some(&c.path));
+                mark_default_same_site(jar_id, &c.domain, &c.name, &c.path, false);
             }
         }
     }
@@ -584,11 +731,12 @@ pub(crate) async fn handle_delete_cookies(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::sync::Mutex as StdMutex;
     use tokio::sync::{Mutex, Notify, watch};
 
     use super::*;
-    use crate::bidi::hub::{BidiContextSlot, BidiHubState, BidiSession, DEFAULT_USER_CONTEXT};
+    use crate::bidi::hub::{
+        BidiChildFrame, BidiContextSlot, BidiHubState, BidiSession, DEFAULT_USER_CONTEXT,
+    };
     use crate::context_registry::BrowserContextRegistry;
 
     async fn test_hub(sid: &str) -> BidiHub {
@@ -634,6 +782,7 @@ mod tests {
                 push_task: None,
                 dialog_task: None,
                 fetch_task: None,
+                meta: Default::default(),
             }
         };
         let mut contexts = HashMap::new();
@@ -660,6 +809,7 @@ mod tests {
                 accept_insecure_certs: false,
                 unhandled_prompt_behavior: json!("dismiss"),
                 cache_behavior_global: "default".to_string(),
+                extras: Default::default(),
             },
         );
         drop(guard);
@@ -738,7 +888,8 @@ mod tests {
         .await
         .unwrap();
 
-        // Context partition c1 filters by example.com origin and includes sourceOrigin.
+        // Context partition c1 spans c1's userContext cookie store (including
+        // cookies on domains other than c1's active document host per W3C BiDi).
         let got_c1 = handle_get_cookies(
             &hub,
             "s1",
@@ -746,12 +897,9 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(
-            got_c1["partitionKey"],
-            json!({"userContext": "default", "sourceOrigin": "https://example.com"})
-        );
+        assert_eq!(got_c1["partitionKey"], json!({"userContext": "default"}));
         let cks = got_c1["cookies"].as_array().unwrap();
-        assert_eq!(cks.len(), 2);
+        assert_eq!(cks.len(), 3);
         let ck_a = cks.iter().find(|c| c["name"] == "a").unwrap();
         assert_eq!(ck_a["value"], json!({"type": "string", "value": "val1"}));
         assert_eq!(ck_a["size"], 5);
@@ -870,5 +1018,139 @@ mod tests {
             .error,
             "unable to set cookie"
         );
+        // Fractional float expiry rejected.
+        assert_eq!(
+            handle_set_cookie(
+                &hub,
+                "s1",
+                &json!({"cookie": {"name": "k", "value": {"type": "string", "value": "v"}, "domain": "example.com", "expiry": 0.5}})
+            )
+            .await
+            .unwrap_err()
+            .error,
+            "invalid argument"
+        );
+    }
+
+    #[tokio::test]
+    async fn storage_bidi_wpt_edge_cases() {
+        let hub = test_hub("s2").await;
+        // Register a child iframe under c1.
+        {
+            let mut guard = hub.lock().await;
+            let session = guard.sessions.get_mut("s2").unwrap();
+            session.extras.child_frames.insert(
+                "iframe-1".to_string(),
+                BidiChildFrame {
+                    frame_id: "iframe-1".to_string(),
+                    parent_context_id: "c1".to_string(),
+                    top_context_id: "c1".to_string(),
+                    user_context: DEFAULT_USER_CONTEXT.to_string(),
+                    url: "https://other.test/frame".to_string(),
+                    realm_id: "realm-iframe-1".to_string(),
+                    sandbox_realms: HashMap::new(),
+                },
+            );
+        }
+
+        let future_f64 = (now_secs() + 3600) as f64;
+        // Whole-number float expiry (e.g. Python time.mktime) + empty name.
+        handle_set_cookie(
+            &hub,
+            "s2",
+            &json!({
+                "cookie": {
+                    "name": "",
+                    "value": {"type": "string", "value": "nameless"},
+                    "domain": "example.com",
+                    "secure": true,
+                    "sameSite": "none",
+                    "expiry": future_f64
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Special symbols + interior spaces in name.
+        let sym_name = r#"cookie name with special symbols !@#$%&*()_+-{}[]|\:"'<>,.?/`~"#;
+        handle_set_cookie(
+            &hub,
+            "s2",
+            &json!({
+                "cookie": {
+                    "name": sym_name,
+                    "value": {"type": "string", "value": "val"},
+                    "domain": "example.com",
+                    "secure": true,
+                    "sameSite": "none"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        // sameSite: "default" preserved distinctly from "lax".
+        handle_set_cookie(
+            &hub,
+            "s2",
+            &json!({
+                "cookie": {
+                    "name": "ss_def",
+                    "value": {"type": "string", "value": "d"},
+                    "domain": "example.com",
+                    "secure": true,
+                    "sameSite": "default"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        handle_set_cookie(
+            &hub,
+            "s2",
+            &json!({
+                "cookie": {
+                    "name": "ss_lax",
+                    "value": {"type": "string", "value": "l"},
+                    "domain": "example.com",
+                    "secure": true,
+                    "sameSite": "lax"
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        // Child iframe context partition resolves cleanly.
+        let from_iframe = handle_get_cookies(
+            &hub,
+            "s2",
+            &json!({"partition": {"type": "context", "context": "iframe-1"}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            from_iframe["partitionKey"],
+            json!({"userContext": "default"})
+        );
+        let names: Vec<&str> = from_iframe["cookies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&""));
+        assert!(names.contains(&sym_name));
+        assert!(names.contains(&"ss_def"));
+        assert!(names.contains(&"ss_lax"));
+
+        let only_def = handle_get_cookies(&hub, "s2", &json!({"filter": {"sameSite": "default"}}))
+            .await
+            .unwrap();
+        let def_list = only_def["cookies"].as_array().unwrap();
+        assert_eq!(def_list.len(), 1);
+        assert_eq!(def_list[0]["name"], "ss_def");
+        assert_eq!(def_list[0]["sameSite"], "default");
     }
 }

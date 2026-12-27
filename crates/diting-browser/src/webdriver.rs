@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use axum::extract::{Path, State};
+use axum::body::Bytes;
+use axum::extract::{FromRequest, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -16,7 +17,41 @@ use axum::{Json, Router};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
-use crate::session::{SESSIONS, SessionCommand, close_session_and_wait, send_command};
+use crate::session::{PageOp, SESSIONS, SessionCommand, close_session_and_wait, send_command};
+
+/// Content-Type-agnostic JSON body extractor for W3C WebDriver Classic.
+///
+/// Per W3C WebDriver §6.1 (and WPT `tools/webdriver/webdriver/transport.py`),
+/// clients frequently omit `Content-Type: application/json` on POST requests.
+/// Rejecting those with Axum's default 415 `text/plain` breaks standard clients.
+pub(super) struct WdJson(pub Value);
+
+#[axum::async_trait]
+impl<S: Send + Sync> FromRequest<S> for WdJson {
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let bytes = Bytes::from_request(req, state).await.map_err(|e| {
+            wd_err(
+                StatusCode::BAD_REQUEST,
+                "invalid argument",
+                &format!("failed to read request body: {e}"),
+            )
+        })?;
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Self(json!({})));
+        }
+        serde_json::from_slice::<Value>(&bytes)
+            .map(Self)
+            .map_err(|e| {
+                wd_err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid argument",
+                    &format!("invalid JSON body: {e}"),
+                )
+            })
+    }
+}
 
 const MAX_WD_SESSIONS: usize = 64;
 const MAX_WD_WINDOWS: usize = 64;
@@ -227,7 +262,13 @@ fn routes_inner(bidi: Option<crate::bidi::BidiHub>) -> Router {
             "/session/:sid/cookie",
             get(get_cookies).post(add_cookie).delete(delete_all_cookies),
         )
-        .route("/session/:sid/cookie/:name", delete(delete_cookie));
+        .route("/session/:sid/cookie/:name", delete(delete_cookie))
+        .route("/session/:sid/alert/dismiss", post(no_such_alert))
+        .route("/session/:sid/alert/accept", post(no_such_alert))
+        .route(
+            "/session/:sid/alert/text",
+            get(no_such_alert).post(no_such_alert),
+        );
     if let Some(bidi_hub) = bidi {
         base.route(
             "/session",
@@ -424,7 +465,7 @@ async fn active_handle_and_bidi(
 async fn new_session(
     State(hub): State<WdHub>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    WdJson(body): WdJson,
 ) -> Response {
     reap_stale_wd_sessions(&hub).await;
     let ws_requested = crate::bidi::hub::parse_web_socket_url_requested(&body);
@@ -482,6 +523,13 @@ async fn new_session(
         }
     };
     let mut engine_guard = WdEngineCancelGuard(Some(engine));
+    if accept_insecure && let Some(eng) = engine_guard.0.as_deref() {
+        let _ = send_command(eng, |reply| SessionCommand::Page {
+            op: PageOp::IgnoreCertErrors { ignore: true },
+            reply,
+        })
+        .await;
+    }
     let handle = uuid::Uuid::new_v4().simple().to_string();
     let (bidi_attach, committed_engine_for_bidi, ctx_for_bidi) = {
         let mut guard = hub.lock().await;
@@ -600,7 +648,7 @@ async fn get_timeouts(State(hub): State<WdHub>, Path(sid): Path<String>) -> Resp
 async fn set_timeouts(
     State(hub): State<WdHub>,
     Path(sid): Path<String>,
-    Json(body): Json<Value>,
+    WdJson(body): WdJson,
 ) -> Response {
     let mut guard = hub.lock().await;
     let Some(s) = guard.sessions.get_mut(&sid) else {
@@ -636,7 +684,7 @@ async fn get_url(State(hub): State<WdHub>, Path(sid): Path<String>) -> Response 
 async fn set_url(
     State(hub): State<WdHub>,
     Path(sid): Path<String>,
-    Json(body): Json<Value>,
+    WdJson(body): WdJson,
 ) -> Response {
     let (engine, timeouts) = match active_engine_and_timeouts(&hub, &sid).await {
         Ok(v) => v,
@@ -815,7 +863,7 @@ async fn get_window_handles(State(hub): State<WdHub>, Path(sid): Path<String>) -
 async fn switch_window(
     State(hub): State<WdHub>,
     Path(sid): Path<String>,
-    Json(body): Json<Value>,
+    WdJson(body): WdJson,
 ) -> Response {
     let Some(handle) = body.get("handle").and_then(Value::as_str) else {
         return wd_err(
@@ -842,7 +890,7 @@ async fn switch_window(
 async fn new_window(
     State(hub): State<WdHub>,
     Path(sid): Path<String>,
-    Json(body): Json<Value>,
+    WdJson(body): WdJson,
 ) -> Response {
     reap_stale_wd_sessions(&hub).await;
     let kind = body.get("type").and_then(Value::as_str).unwrap_or("tab");
@@ -1232,7 +1280,7 @@ async fn execute_wd_script(hub: &WdHub, sid: &str, body: &Value, is_async: bool)
 async fn execute_sync(
     State(hub): State<WdHub>,
     Path(sid): Path<String>,
-    Json(body): Json<Value>,
+    WdJson(body): WdJson,
 ) -> Response {
     execute_wd_script(&hub, &sid, &body, false).await
 }
@@ -1240,9 +1288,20 @@ async fn execute_sync(
 async fn execute_async(
     State(hub): State<WdHub>,
     Path(sid): Path<String>,
-    Json(body): Json<Value>,
+    WdJson(body): WdJson,
 ) -> Response {
     execute_wd_script(&hub, &sid, &body, true).await
+}
+
+async fn no_such_alert(State(hub): State<WdHub>, Path(sid): Path<String>) -> Response {
+    if let Err(r) = active_engine(&hub, &sid).await {
+        return r;
+    }
+    wd_err(
+        StatusCode::NOT_FOUND,
+        "no such alert",
+        "no open user prompt",
+    )
 }
 
 mod cookies;

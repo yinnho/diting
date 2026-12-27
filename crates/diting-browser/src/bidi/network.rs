@@ -1,11 +1,16 @@
 //! W3C WebDriver BiDi `network` module: event projection, URL pattern matching,
-//! request/response/auth interception commands, and cache behavior control.
+//! request/response/auth interception commands, cache behavior control,
+//! extra HTTP headers, and network data collection.
+
+#[path = "network_extra.rs"]
+mod network_extra;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use diting::diting_browser::page::NetworkEvent;
-use diting::diting_net::{InterceptResolution as Res, InterceptedRequest};
+use diting::diting_net::{CookieJar, InterceptResolution as Res, InterceptedRequest};
 use serde_json::{Map, Value, json};
 
 use crate::server::validate_nav_url;
@@ -16,23 +21,41 @@ use super::envelope::BidiError;
 use super::hub::{BidiHub, BidiNetworkIntercept, BidiPendingFetch, BidiUrlPattern};
 use super::storage::{parse_bytes_value, parse_bytes_value_string};
 
+pub(crate) use network_extra::{
+    PHASE_AUTH_REQUIRED, PHASE_BEFORE_REQUEST, PHASE_RESPONSE_STARTED,
+    fetch_response_bytes_from_engine, has_emitted_phase, has_matching_collector,
+    intercept_order_seq, mark_emitted_phase, mark_request_body_collected,
+    merge_extra_headers_for_slot, store_collected_data_locked, was_request_body_collected,
+};
+use network_extra::{
+    build_request_cookies, canonical_status_text, note_projected_nav_row, parse_auth_challenges,
+    register_intercept_order, remember_reason_phrase, resource_type_dest_and_initiator,
+    split_auth_header_values, take_emitted_phases, take_reason_phrase, unregister_intercept_order,
+    update_doc_emitted_url,
+};
+
 const MAX_INTERCEPTS_PER_SESSION: usize = 128;
 const MAX_URL_PATTERNS: usize = 256;
-const MAX_BIDI_HEADERS: usize = 256;
-const MAX_HEADER_VALUE_BYTES: usize = 64 * 1024;
+pub(super) const MAX_BIDI_HEADERS: usize = 256;
+pub(super) const MAX_HEADER_VALUE_BYTES: usize = 64 * 1024;
 const MAX_BIDI_BODY_BYTES: usize = 16 * 1024 * 1024;
 const TIMING_KEYS: &str = "timeOrigin requestTime redirectStart redirectEnd fetchStart \
     dnsStart dnsEnd connectStart connectEnd tlsStart requestStart responseStart responseEnd";
 
-type BidiRes = Result<Value, BidiError>;
+pub(super) type BidiRes = Result<Value, BidiError>;
 type ParsedHeaders = (Option<HashMap<String, String>>, Vec<String>);
-type ParsedResponse = (Option<u16>, Option<HashMap<String, String>>, Vec<String>);
+type ParsedResponse = (
+    Option<u16>,
+    Option<String>,
+    Option<HashMap<String, String>>,
+    Vec<String>,
+);
 
-fn inv(msg: impl Into<String>) -> BidiError {
+pub(super) fn inv(msg: impl Into<String>) -> BidiError {
     BidiError::invalid_argument(msg)
 }
 
-fn no_sess() -> BidiError {
+pub(super) fn no_sess() -> BidiError {
     BidiError::invalid_session_id("session not found")
 }
 
@@ -48,7 +71,7 @@ fn req_str<'a>(v: &'a Value, k: &str, non_empty: bool) -> Result<&'a str, BidiEr
 }
 
 fn opt_str<'a>(v: &'a Value, k: &str) -> Result<Option<&'a str>, BidiError> {
-    let Some(x) = v.get(k).filter(|x| !x.is_null()) else {
+    let Some(x) = v.get(k) else {
         return Ok(None);
     };
     x.as_str()
@@ -57,7 +80,7 @@ fn opt_str<'a>(v: &'a Value, k: &str) -> Result<Option<&'a str>, BidiError> {
 }
 
 fn opt_arr<'a>(v: &'a Value, k: &str, max: usize) -> Result<Option<&'a [Value]>, BidiError> {
-    let Some(x) = v.get(k).filter(|x| !x.is_null()) else {
+    let Some(x) = v.get(k) else {
         return Ok(None);
     };
     let a = x
@@ -70,10 +93,16 @@ fn opt_arr<'a>(v: &'a Value, k: &str, max: usize) -> Result<Option<&'a [Value]>,
 }
 
 fn opt_body(v: &Value) -> Result<Option<Vec<u8>>, BidiError> {
-    match v.get("body").filter(|x| !x.is_null()) {
+    match v.get("body") {
         None => Ok(None),
         Some(x) => parse_bytes_value(x, MAX_BIDI_BODY_BYTES).map(Some),
     }
+}
+
+fn is_internal_header(name: &str) -> bool {
+    name.as_bytes()
+        .get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"__diting_"))
 }
 
 /// Dispatch any `network.*` command for active session `sid`.
@@ -87,26 +116,127 @@ pub(crate) async fn dispatch(hub: &BidiHub, sid: &str, method: &str, params: &Va
         "network.failRequest" => handle_fail_request(hub, sid, params).await,
         "network.continueWithAuth" => handle_continue_with_auth(hub, sid, params).await,
         "network.setCacheBehavior" => handle_set_cache_behavior(hub, sid, params).await,
+        "network.setExtraHeaders" => {
+            network_extra::handle_set_extra_headers(hub, sid, params).await
+        }
+        "network.addDataCollector" => {
+            network_extra::handle_add_data_collector(hub, sid, params).await
+        }
+        "network.removeDataCollector" => {
+            network_extra::handle_remove_data_collector(hub, sid, params).await
+        }
+        "network.getData" => network_extra::handle_get_data(hub, sid, params).await,
+        "network.disownData" => network_extra::handle_disown_data(hub, sid, params).await,
         _ => Err(BidiError::unknown_command(format!(
             "unknown network command: {method}"
         ))),
     }
 }
 
-/// Convert a header map to W3C BiDi `network.Header` list.
+/// Convert a header map to W3C BiDi `network.Header` list, stripping internal
+/// `__diting_*` sentinels and splitting multi-value `Set-Cookie`,
+/// `WWW-Authenticate`, and `Proxy-Authenticate` headers into distinct entries.
 pub(crate) fn headers_to_bidi(headers: &HashMap<String, String>) -> Vec<Value> {
-    let mut keys: Vec<&String> = headers.keys().collect();
+    let mut keys: Vec<&String> = headers.keys().filter(|k| !is_internal_header(k)).collect();
     keys.sort();
-    keys.into_iter()
-        .map(|k| json!({ "name": k, "value": { "type": "string", "value": headers[k] } }))
-        .collect()
+    let mut out = Vec::with_capacity(keys.len());
+    for k in keys {
+        let val = &headers[k];
+        if k.eq_ignore_ascii_case("set-cookie") {
+            for line in val.split('\n') {
+                out.push(json!({
+                    "name": "Set-Cookie",
+                    "value": { "type": "string", "value": line }
+                }));
+            }
+        } else if k.eq_ignore_ascii_case("www-authenticate") {
+            let parts = split_auth_header_values(val);
+            if parts.is_empty() {
+                out.push(json!({
+                    "name": "WWW-Authenticate",
+                    "value": { "type": "string", "value": val }
+                }));
+            } else {
+                for part in parts {
+                    out.push(json!({
+                        "name": "WWW-Authenticate",
+                        "value": { "type": "string", "value": part }
+                    }));
+                }
+            }
+        } else if k.eq_ignore_ascii_case("proxy-authenticate") {
+            let parts = split_auth_header_values(val);
+            if parts.is_empty() {
+                out.push(json!({
+                    "name": "Proxy-Authenticate",
+                    "value": { "type": "string", "value": val }
+                }));
+            } else {
+                for part in parts {
+                    out.push(json!({
+                        "name": "Proxy-Authenticate",
+                        "value": { "type": "string", "value": part }
+                    }));
+                }
+            }
+        } else {
+            out.push(json!({
+                "name": k,
+                "value": { "type": "string", "value": val }
+            }));
+        }
+    }
+    out
+}
+
+fn has_unescaped_urlpattern_special(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if matches!(bytes[i], b'*' | b'(' | b')' | b'{' | b'}') {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn unescape_urlpattern(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            } else {
+                out.push('\\');
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Match a URL string against a W3C BiDi `network.UrlPattern`.
 pub(crate) fn url_pattern_matches_bidi(pattern: &BidiUrlPattern, raw_url: &str) -> bool {
+    let Ok(u) = url::Url::parse(raw_url) else {
+        return false;
+    };
     match pattern {
         BidiUrlPattern::String(pat) => {
-            pat == raw_url || diting::diting_net::url_pattern_matches(pat, raw_url)
+            let Ok(p) = url::Url::parse(pat) else {
+                return false;
+            };
+            p.scheme() == u.scheme()
+                && p.host_str() == u.host_str()
+                && p.port_or_known_default() == u.port_or_known_default()
+                && p.path() == u.path()
+                && p.query().unwrap_or("") == u.query().unwrap_or("")
         }
         BidiUrlPattern::Pattern {
             protocol,
@@ -115,9 +245,6 @@ pub(crate) fn url_pattern_matches_bidi(pattern: &BidiUrlPattern, raw_url: &str) 
             pathname,
             search,
         } => {
-            let Ok(u) = url::Url::parse(raw_url) else {
-                return false;
-            };
             let got_port = u
                 .port_or_known_default()
                 .map(|n| n.to_string())
@@ -139,7 +266,7 @@ pub(crate) fn url_pattern_matches_bidi(pattern: &BidiUrlPattern, raw_url: &str) 
                         norm = format!("/{pn}");
                         &norm
                     };
-                    u.path() == w || diting::diting_net::url_pattern_matches(w, u.path())
+                    u.path() == w
                 })
                 && search
                     .as_deref()
@@ -148,28 +275,47 @@ pub(crate) fn url_pattern_matches_bidi(pattern: &BidiUrlPattern, raw_url: &str) 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_request_data(
     id: &str,
     url: &str,
     method: &str,
     hdrs: &HashMap<String, String>,
     body: usize,
+    resource_type: &str,
+    jar: Option<&CookieJar>,
+    fallback_to_jar: bool,
 ) -> Value {
     let timings: Map<String, Value> = TIMING_KEYS
         .split_whitespace()
         .map(|k| (k.into(), json!(0)))
         .collect();
-    let h_sz: usize = hdrs.iter().map(|(k, v)| k.len() + v.len() + 4).sum();
+    let h_sz: usize = hdrs
+        .iter()
+        .filter(|(k, _)| !is_internal_header(k))
+        .map(|(k, v)| k.len() + v.len() + 4)
+        .sum();
+    let (destination, initiator_type) = resource_type_dest_and_initiator(resource_type);
+    let initiator_type_val = initiator_type.map_or(Value::Null, |s| Value::String(s.to_string()));
+    let cookies = build_request_cookies(url, hdrs, jar, fallback_to_jar);
     json!({
-        "request": id, "url": url, "method": method, "headers": headers_to_bidi(hdrs),
-        "cookies": [], "headersSize": h_sz, "bodySize": body, "timings": Value::Object(timings),
+        "request": id,
+        "url": url,
+        "method": method,
+        "headers": headers_to_bidi(hdrs),
+        "cookies": cookies,
+        "destination": destination,
+        "initiatorType": initiator_type_val,
+        "headersSize": h_sz,
+        "bodySize": body,
+        "timings": Value::Object(timings),
     })
 }
 
 fn resp_json(
     url: &str,
     st: u16,
-    txt: &str,
+    txt_override: Option<&str>,
     cache: bool,
     hdrs: &HashMap<String, String>,
     body: Option<usize>,
@@ -182,99 +328,292 @@ fn resp_json(
                 .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
                 .map(|(_, v)| v.split(';').next().unwrap_or("").trim().to_string())
                 .unwrap_or_default();
-            (m, hdrs.iter().map(|(k, v)| k.len() + v.len() + 4).sum(), b)
+            let hs: usize = hdrs
+                .iter()
+                .filter(|(k, _)| !is_internal_header(k))
+                .map(|(k, v)| k.len() + v.len() + 4)
+                .sum();
+            (m, hs, b)
         }
     };
-    json!({
-        "url": url, "protocol": "http/1.1", "status": st, "statusText": txt,
-        "fromCache": cache, "headers": headers_to_bidi(hdrs), "mimeType": mime,
-        "bytesReceived": b_sz + h_sz, "headersSize": h_sz, "bodySize": b_sz,
+    let status_text = txt_override.unwrap_or_else(|| canonical_status_text(st));
+    let mut obj = json!({
+        "url": url,
+        "protocol": "http/1.1",
+        "status": st,
+        "statusText": status_text,
+        "fromCache": cache,
+        "headers": headers_to_bidi(hdrs),
+        "mimeType": mime,
+        "bytesReceived": b_sz + h_sz,
+        "headersSize": h_sz,
+        "bodySize": b_sz,
         "content": { "size": b_sz },
-    })
+    });
+    if matches!(st, 401 | 407) {
+        obj["authChallenges"] = Value::Array(parse_auth_challenges(st, hdrs));
+    }
+    obj
+}
+
+fn initiator_for_resource_type(rt: &str) -> &'static str {
+    match rt {
+        "Fetch" | "XHR" | "Script" => "script",
+        "Document" => "other",
+        _ => "parser",
+    }
 }
 
 /// Project one finished engine [`NetworkEvent`] into W3C BiDi `network.*` events
 /// (`network.beforeRequestSent`, followed by `network.responseStarted` +
-/// `network.responseCompleted`, or `network.fetchError` on failure).
-pub(crate) fn project_network_event(
+/// `network.responseCompleted`, or `network.fetchError` on failure), with
+/// `userContext` tagging and live `CookieJar` cookie projection.
+pub(crate) fn project_network_event_with_ctx(
     row: &NetworkEvent,
     context_id: &str,
+    user_context: Option<&str>,
     navigation_id: Option<&str>,
     timestamp_ms: u64,
+    jar: Option<&CookieJar>,
 ) -> Vec<(&'static str, Value)> {
+    if navigation_id.is_some() {
+        note_projected_nav_row(row, context_id);
+    }
     let nav = navigation_id.map_or(Value::Null, |s| Value::String(s.to_string()));
-    let bsz = row.post_data.as_ref().map_or(0, String::len);
-    let url = if row.final_url.is_empty() {
-        &row.url
+    let is_doc = row.resource_type == "Document";
+    let final_url = if !row.final_url.is_empty() {
+        row.final_url.as_str()
+    } else if let Some(last) = row.redirects.last() {
+        last.url.as_str()
     } else {
-        &row.final_url
+        row.url.as_str()
     };
-    let req = build_request_data(&row.request_id, url, &row.method, &row.headers, bsz);
-    let base = json!({
-        "context": context_id, "isBlocked": false, "navigation": nav,
-        "redirectCount": row.redirects.len(), "request": req, "timestamp": timestamp_ms,
+    let emitted = take_emitted_phases(&row.request_id, context_id, final_url, is_doc);
+    let custom_rp = take_reason_phrase(&row.request_id, context_id, final_url, is_doc);
+    let init = initiator_for_resource_type(&row.resource_type);
+    let mut events = Vec::new();
+
+    // 1. Emit intermediate redirect hops (redirectCount: 0..N-1).
+    for (idx, hop) in row.redirects.iter().enumerate() {
+        let hop_url = if idx == 0 {
+            row.url.as_str()
+        } else {
+            row.redirects[idx - 1].url.as_str()
+        };
+        let hop_method = hop.request_method.as_deref().unwrap_or(&row.method);
+        let hop_hdrs = hop.request_headers.as_ref().unwrap_or(&row.headers);
+        let hop_bsz = hop.request_post_data.as_ref().map_or(0, String::len);
+        let req = build_request_data(
+            &row.request_id,
+            hop_url,
+            hop_method,
+            hop_hdrs,
+            hop_bsz,
+            &row.resource_type,
+            jar,
+            false,
+        );
+        let mut base = json!({
+            "context": context_id,
+            "isBlocked": false,
+            "navigation": nav,
+            "redirectCount": idx,
+            "request": req,
+            "timestamp": timestamp_ms,
+        });
+        if let Some(uc) = user_context {
+            base["userContext"] = json!(uc);
+        }
+        if idx > 0 || (emitted & PHASE_BEFORE_REQUEST) == 0 {
+            let mut before = base.clone();
+            before["initiator"] = json!({ "type": init });
+            events.push(("network.beforeRequestSent", before));
+        }
+        let mut resp_ev = base;
+        resp_ev["response"] = resp_json(hop_url, hop.status, None, false, &hop.headers, Some(0));
+        events.push(("network.responseStarted", resp_ev.clone()));
+        events.push(("network.responseCompleted", resp_ev));
+    }
+
+    // 2. Final hop (redirectCount == row.redirects.len()).
+    let bsz = row.post_data.as_ref().map_or(0, String::len);
+    let req = build_request_data(
+        &row.request_id,
+        final_url,
+        &row.method,
+        &row.headers,
+        bsz,
+        &row.resource_type,
+        jar,
+        false,
+    );
+    let mut base = json!({
+        "context": context_id,
+        "isBlocked": false,
+        "navigation": nav,
+        "redirectCount": row.redirects.len(),
+        "request": req,
+        "timestamp": timestamp_ms,
     });
-    let init = match row.resource_type.as_str() {
-        "Fetch" | "XHR" | "Script" => "script",
-        "Document" => "other",
-        _ => "parser",
-    };
-    let mut before = base.clone();
-    before["initiator"] = json!({ "type": init });
-    let mut events = vec![("network.beforeRequestSent", before)];
+    if let Some(uc) = user_context {
+        base["userContext"] = json!(uc);
+    }
+    let skip_final_before = row.redirects.is_empty() && (emitted & PHASE_BEFORE_REQUEST) != 0;
+    if !skip_final_before {
+        let mut before = base.clone();
+        before["initiator"] = json!({ "type": init });
+        events.push(("network.beforeRequestSent", before));
+    }
     let mut ev = base;
     if row.status == 0 && (row.error.is_some() || row.failure.is_some()) {
         ev["errorText"] = json!(row.error.as_deref().unwrap_or("net::ERR_FAILED"));
         events.push(("network.fetchError", ev));
     } else {
         let rh = &row.response_headers;
-        ev["response"] = resp_json(url, row.status, "", row.from_cache, rh, Some(row.body_size));
-        events.push(("network.responseStarted", ev.clone()));
+        ev["response"] = resp_json(
+            final_url,
+            row.status,
+            custom_rp.as_deref(),
+            row.from_cache,
+            rh,
+            Some(row.body_size),
+        );
+        if (emitted & PHASE_RESPONSE_STARTED) == 0 {
+            events.push(("network.responseStarted", ev.clone()));
+        }
+        if matches!(row.status, 401 | 407)
+            && (emitted & PHASE_AUTH_REQUIRED) == 0
+            && !parse_auth_challenges(row.status, rh).is_empty()
+        {
+            events.push(("network.authRequired", ev.clone()));
+        }
         events.push(("network.responseCompleted", ev));
     }
     events
 }
 
-/// Build a blocked `network.beforeRequestSent` / `network.responseStarted` /
-/// `network.authRequired` event frame for an intercepted engine request.
-pub(crate) fn blocked_request_event(
+#[allow(clippy::too_many_arguments)]
+fn pause_event_payload(
     req: &InterceptedRequest,
     request_id: &str,
     context_id: &str,
+    user_context: Option<&str>,
     phase: &str,
-    intercepts: &[String],
+    intercepts: Option<&[String]>,
     timestamp_ms: u64,
+    jar: Option<&CookieJar>,
 ) -> (&'static str, Value) {
     let bsz = req.post_data.as_ref().map_or(0, Vec::len);
-    let rdata = build_request_data(request_id, &req.url, &req.method, &req.headers, bsz);
+    let fallback_to_jar = phase == "beforeRequestSent" && req.resource_type != "Document";
+    let rdata = build_request_data(
+        request_id,
+        &req.url,
+        &req.method,
+        &req.headers,
+        bsz,
+        &req.resource_type,
+        jar,
+        fallback_to_jar,
+    );
     let mut base = json!({
-        "context": context_id, "isBlocked": true, "intercepts": intercepts,
-        "navigation": Value::Null, "redirectCount": req.redirect_hops.len(),
-        "request": rdata, "timestamp": timestamp_ms,
+        "context": context_id,
+        "isBlocked": intercepts.is_some(),
+        "navigation": Value::Null,
+        "redirectCount": req.redirect_hops.len(),
+        "request": rdata,
+        "timestamp": timestamp_ms,
     });
+    if let Some(ics) = intercepts {
+        base["intercepts"] = json!(ics);
+    }
+    if let Some(uc) = user_context {
+        base["userContext"] = json!(uc);
+    }
     let empty = HashMap::new();
     let rh = req.response_headers.as_ref().unwrap_or(&empty);
     match phase {
         "responseStarted" => {
             let sz = Some(req.response_body.as_ref().map_or(0, Vec::len));
             let st = req.response_status.unwrap_or(200);
-            base["response"] = resp_json(&req.url, st, "", false, rh, sz);
+            base["response"] = resp_json(&req.url, st, None, false, rh, sz);
             ("network.responseStarted", base)
         }
         "authRequired" => {
             let st = req.response_status.unwrap_or(401);
-            base["response"] = resp_json(&req.url, st, "Unauthorized", false, rh, None);
+            base["response"] = resp_json(&req.url, st, None, false, rh, None);
             ("network.authRequired", base)
         }
         _ => {
-            base["initiator"] = json!({ "type": "other" });
+            base["initiator"] = json!({ "type": initiator_for_resource_type(&req.resource_type) });
             ("network.beforeRequestSent", base)
         }
     }
 }
 
+/// Build a blocked `network.beforeRequestSent` / `network.responseStarted` /
+/// `network.authRequired` event frame for an intercepted engine request.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn blocked_request_event(
+    req: &InterceptedRequest,
+    request_id: &str,
+    context_id: &str,
+    user_context: Option<&str>,
+    phase: &str,
+    intercepts: &[String],
+    timestamp_ms: u64,
+    jar: Option<&CookieJar>,
+) -> (&'static str, Value) {
+    pause_event_payload(
+        req,
+        request_id,
+        context_id,
+        user_context,
+        phase,
+        Some(intercepts),
+        timestamp_ms,
+        jar,
+    )
+}
+
+/// Build an unblocked (`isBlocked: false`) event frame emitted at pause time
+/// when interception is armed on the context but the current phase did not
+/// block this request.
+pub(crate) fn unblocked_pause_event(
+    req: &InterceptedRequest,
+    request_id: &str,
+    context_id: &str,
+    user_context: Option<&str>,
+    phase: &str,
+    timestamp_ms: u64,
+    jar: Option<&CookieJar>,
+) -> (&'static str, Value) {
+    pause_event_payload(
+        req,
+        request_id,
+        context_id,
+        user_context,
+        phase,
+        None,
+        timestamp_ms,
+        jar,
+    )
+}
+
 fn is_http_token_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+pub(super) fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.is_ascii()
+        && name.bytes().all(is_http_token_byte)
+        && !is_internal_header(name)
+}
+
+pub(super) fn is_valid_header_value(val: &str) -> bool {
+    !val.contains(['\r', '\n', '\0'])
+        && !val.starts_with([' ', '\t'])
+        && !val.ends_with([' ', '\t'])
 }
 
 fn insert_combined_header(map: &mut HashMap<String, String>, name: String, value: String) {
@@ -314,14 +653,7 @@ fn parse_optional_headers(params: &Value) -> Result<ParsedHeaders, BidiError> {
             return Err(inv("header must be object"));
         }
         let (name, val) = (req_str(item, "name", true)?, req_bytes_str(item)?);
-        let internal = name
-            .get(..9)
-            .is_some_and(|p| p.eq_ignore_ascii_case("__diting_"));
-        if !name.is_ascii()
-            || !name.bytes().all(is_http_token_byte)
-            || internal
-            || val.contains(['\r', '\n', '\0'])
-        {
+        if !is_valid_header_name(name) || !is_valid_header_value(&val) {
             return Err(inv(format!("invalid HTTP header '{name}'")));
         }
         if name.eq_ignore_ascii_case("set-cookie") {
@@ -359,9 +691,9 @@ fn parse_optional_set_cookie_headers(params: &Value) -> Result<Vec<String>, Bidi
         let (name, val) = parse_cookie_pair(item)?;
         let mut line = format!("{name}={val}");
         for (k, attr, cap, ok0) in [
-            ("domain", "; Domain=", 255, false),
-            ("path", "; Path=", 4096, true),
-            ("expiry", "; Expires=", 128, true),
+            ("domain", ";Domain=", 255, false),
+            ("path", ";Path=", 4096, true),
+            ("expiry", ";Expires=", 128, true),
         ] {
             if let Some(s) = opt_str(item, k)? {
                 if (!ok0 && s.is_empty())
@@ -375,12 +707,12 @@ fn parse_optional_set_cookie_headers(params: &Value) -> Result<Vec<String>, Bidi
                 line.push_str(s);
             }
         }
-        if let Some(v) = item.get("maxAge").filter(|v| !v.is_null()) {
+        if let Some(v) = item.get("maxAge") {
             let ma = v.as_i64().ok_or_else(|| inv("invalid cookie 'maxAge'"))?;
-            line.push_str(&format!("; Max-Age={ma}"));
+            line.push_str(&format!(";Max-Age={ma}"));
         }
-        for (k, flag) in [("secure", "; Secure"), ("httpOnly", "; HttpOnly")] {
-            if let Some(v) = item.get(k).filter(|v| !v.is_null())
+        for (k, flag) in [("secure", ";Secure"), ("httpOnly", ";HttpOnly")] {
+            if let Some(v) = item.get(k)
                 && v.as_bool()
                     .ok_or_else(|| inv(format!("invalid cookie '{k}'")))?
             {
@@ -389,9 +721,9 @@ fn parse_optional_set_cookie_headers(params: &Value) -> Result<Vec<String>, Bidi
         }
         if let Some(ss) = opt_str(item, "sameSite")? {
             line.push_str(match ss {
-                "strict" => "; SameSite=Strict",
-                "lax" => "; SameSite=Lax",
-                "none" => "; SameSite=None",
+                "strict" => ";SameSite=Strict",
+                "lax" => ";SameSite=Lax",
+                "none" => ";SameSite=None",
                 "default" => "",
                 _ => return Err(inv("invalid cookie sameSite")),
             });
@@ -412,9 +744,8 @@ fn parse_optional_contexts(params: &Value) -> Result<Option<Vec<String>>, BidiEr
     for x in arr {
         out.push(
             x.as_str()
-                .filter(|s| !s.is_empty())
                 .ok_or_else(|| inv("invalid context id"))?
-                .into(),
+                .to_string(),
         );
     }
     Ok(Some(out))
@@ -432,21 +763,10 @@ fn parse_url_patterns(params: &Value) -> Result<Vec<BidiUrlPattern>, BidiError> 
         match req_str(item, "type", false)? {
             "string" => {
                 let pat = req_str(item, "pattern", true)?;
-                if pat.len() > MAX_STANDARD_URL_LEN || has_control_chars(pat) {
-                    return Err(inv("invalid URL pattern"));
-                }
-                let mut ok = url::Url::parse(pat).is_ok();
-                if !ok && pat.contains('*') {
-                    let s = pat
-                        .strip_prefix("*://")
-                        .map_or_else(|| pat.to_string(), |r| format!("http://{r}"))
-                        .replace(":*/", ":80/");
-                    let s = s
-                        .strip_suffix(":*")
-                        .map_or(s.clone(), |p| format!("{p}:80"));
-                    ok = url::Url::parse(&s).is_ok();
-                }
-                if !ok {
+                if pat.len() > MAX_STANDARD_URL_LEN
+                    || has_control_chars(pat)
+                    || url::Url::parse(pat).is_err()
+                {
                     return Err(inv("malformed URL pattern"));
                 }
                 out.push(BidiUrlPattern::String(pat.to_string()));
@@ -456,14 +776,17 @@ fn parse_url_patterns(params: &Value) -> Result<Vec<BidiUrlPattern>, BidiError> 
                     let Some(s) = opt_str(item, k)? else {
                         return Ok(None);
                     };
-                    if s.len() > MAX_STANDARD_URL_LEN || has_control_chars(s) {
+                    if s.len() > MAX_STANDARD_URL_LEN
+                        || has_control_chars(s)
+                        || has_unescaped_urlpattern_special(s)
+                    {
                         return Err(inv(format!("invalid '{k}'")));
                     }
                     Ok(Some(s.to_string()))
                 };
-                let (protocol, hostname, port) = (f("protocol")?, f("hostname")?, f("port")?);
-                let (pathname, search) = (f("pathname")?, f("search")?);
-                let bad_proto = protocol.as_deref().is_some_and(|p| {
+                let (raw_proto, raw_host, raw_port) = (f("protocol")?, f("hostname")?, f("port")?);
+                let (raw_path, raw_search) = (f("pathname")?, f("search")?);
+                let bad_proto = raw_proto.as_deref().is_some_and(|p| {
                     let s = p.strip_suffix(':').unwrap_or(p);
                     s.is_empty()
                         || !s.as_bytes()[0].is_ascii_alphabetic()
@@ -471,6 +794,16 @@ fn parse_url_patterns(params: &Value) -> Result<Vec<BidiUrlPattern>, BidiError> 
                             .bytes()
                             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
                 });
+                let protocol = raw_proto;
+                let file_with_host = protocol.as_deref().is_some_and(|p| {
+                    p.strip_suffix(':')
+                        .unwrap_or(p)
+                        .eq_ignore_ascii_case("file")
+                }) && raw_host.is_some();
+                let hostname = raw_host.map(|h| unescape_urlpattern(&h));
+                let port = raw_port.map(|p| unescape_urlpattern(&p));
+                let pathname = raw_path.map(|pn| unescape_urlpattern(&pn));
+                let search = raw_search.map(|s| unescape_urlpattern(&s));
                 let bad_host = hostname
                     .as_deref()
                     .is_some_and(|h| h.is_empty() || url::Host::parse(h).is_err());
@@ -483,7 +816,7 @@ fn parse_url_patterns(params: &Value) -> Result<Vec<BidiUrlPattern>, BidiError> 
                     .as_deref()
                     .is_some_and(|pn| pn.contains(['?', '#']));
                 let bad_search = search.as_deref().is_some_and(|s| s.contains('#'));
-                if bad_proto || bad_host || bad_port || bad_path || bad_search {
+                if bad_proto || file_with_host || bad_host || bad_port || bad_path || bad_search {
                     return Err(inv("invalid structured urlPattern"));
                 }
                 out.push(BidiUrlPattern::Pattern {
@@ -511,7 +844,7 @@ fn parse_password_credentials(val: &Value) -> Result<(String, String), BidiError
 }
 
 fn parse_response_parts(params: &Value) -> Result<ParsedResponse, BidiError> {
-    let status = match params.get("statusCode").filter(|v| !v.is_null()) {
+    let status = match params.get("statusCode") {
         None => None,
         Some(v) => Some(
             v.as_u64()
@@ -519,11 +852,15 @@ fn parse_response_parts(params: &Value) -> Result<ParsedResponse, BidiError> {
                 .ok_or_else(|| inv("invalid 'statusCode'"))? as u16,
         ),
     };
-    if opt_str(params, "reasonPhrase")?
-        .is_some_and(|rp| rp.len() > 1024 || rp.contains(['\r', '\n', '\0']))
-    {
-        return Err(inv("invalid 'reasonPhrase'"));
-    }
+    let reason_phrase = match opt_str(params, "reasonPhrase")? {
+        None => None,
+        Some(rp) => {
+            if rp.len() > 1024 || rp.contains(['\r', '\n', '\0']) {
+                return Err(inv("invalid 'reasonPhrase'"));
+            }
+            Some(rp.to_string())
+        }
+    };
     let (mut headers, mut set_cookies) = parse_optional_headers(params)?;
     let extra = parse_optional_set_cookie_headers(params)?;
     if !extra.is_empty() {
@@ -533,12 +870,12 @@ fn parse_response_parts(params: &Value) -> Result<ParsedResponse, BidiError> {
         }
         set_cookies.extend(extra);
     }
-    Ok((status, headers, set_cookies))
+    Ok((status, reason_phrase, headers, set_cookies))
 }
 
 struct PoppedFetch {
     pending: BidiPendingFetch,
-    jar: Option<Arc<diting::diting_net::CookieJar>>,
+    jar: Option<Arc<CookieJar>>,
     wants_response: bool,
 }
 
@@ -588,7 +925,9 @@ async fn pop_pending_fetch(
         let cid = &pending.context_id;
         let wants = pending.phase == "beforeRequestSent"
             && sess.intercepts.values().any(|ic| {
-                ic.phases.iter().any(|p| p == "responseStarted")
+                ic.phases
+                    .iter()
+                    .any(|p| p == "responseStarted" || p == "authRequired")
                     && ic
                         .contexts
                         .as_deref()
@@ -628,28 +967,29 @@ pub(crate) async fn handle_add_intercept(hub: &BidiHub, sid: &str, params: &Valu
     let url_patterns = parse_url_patterns(params)?;
     let id = {
         let mut guard = hub.lock().await;
-        let sess = guard.sessions.get(sid).ok_or_else(no_sess)?;
-        if let Some(ref ctxs) = contexts
-            && let Some(bad) = ctxs.iter().find(|c| !sess.contexts.contains_key(*c))
-        {
-            return Err(BidiError::no_such_frame(format!("unknown context: {bad}")));
+        let sess = guard.sessions.get_mut(sid).ok_or_else(no_sess)?;
+        if let Some(ref ctxs) = contexts {
+            for cid in ctxs {
+                if sess.extras.child_frames.contains_key(cid) {
+                    return Err(inv(format!("context '{cid}' is not a top-level context")));
+                }
+                if !sess.contexts.contains_key(cid) {
+                    return Err(BidiError::no_such_frame(format!("unknown context: {cid}")));
+                }
+            }
         }
         if sess.intercepts.len() >= MAX_INTERCEPTS_PER_SESSION {
             return Err(BidiError::unknown_error("maximum intercepts reached"));
         }
-        let id = guard.alloc_intercept_id();
+        let id = uuid::Uuid::new_v4().to_string();
+        register_intercept_order(&id);
         let ic = BidiNetworkIntercept {
             id: id.clone(),
             phases,
             contexts: contexts.clone(),
             url_patterns,
         };
-        guard
-            .sessions
-            .get_mut(sid)
-            .expect("checked")
-            .intercepts
-            .insert(id.clone(), ic);
+        sess.intercepts.insert(id.clone(), ic);
         id
     };
     super::push::ensure_fetch_armed(hub, sid, contexts.as_deref()).await;
@@ -657,7 +997,7 @@ pub(crate) async fn handle_add_intercept(hub: &BidiHub, sid: &str, params: &Valu
 }
 
 pub(crate) async fn handle_remove_intercept(hub: &BidiHub, sid: &str, params: &Value) -> BidiRes {
-    let id = req_str(params, "intercept", true)?;
+    let id = req_str(params, "intercept", false)?;
     {
         let mut guard = hub.lock().await;
         let sess = guard.sessions.get_mut(sid).ok_or_else(no_sess)?;
@@ -666,13 +1006,14 @@ pub(crate) async fn handle_remove_intercept(hub: &BidiHub, sid: &str, params: &V
                 "unknown intercept: {id}"
             )));
         }
+        unregister_intercept_order(id);
     }
     super::push::disarm_fetch_if_unused(hub, sid).await;
     Ok(json!({}))
 }
 
 pub(crate) async fn handle_continue_request(hub: &BidiHub, sid: &str, params: &Value) -> BidiRes {
-    let req_id = req_str(params, "request", true)?;
+    let req_id = req_str(params, "request", false)?;
     let allow_file = diting::diting_net::client::allow_file_access();
     let mut url = None;
     if let Some(u) = opt_str(params, "url")? {
@@ -705,22 +1046,23 @@ pub(crate) async fn handle_continue_request(hub: &BidiHub, sid: &str, params: &V
         url.as_deref(),
     )
     .await?;
+    if let Some(ref u) = url
+        && popped.pending.request.resource_type == "Document"
+    {
+        update_doc_emitted_url(req_id, u);
+    }
     if let Some(pairs) = cookies {
         let orig = &popped.pending.request.headers;
         let map = headers.get_or_insert_with(|| {
             orig.iter()
-                .filter(|(k, _)| {
-                    !k.get(..9)
-                        .is_some_and(|p| p.eq_ignore_ascii_case("__diting_"))
-                })
+                .filter(|(k, _)| !is_internal_header(k))
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect()
         });
-        if pairs.is_empty() {
-            map.retain(|k, _| !k.eq_ignore_ascii_case("cookie"));
-        } else {
+        map.retain(|k, _| !k.eq_ignore_ascii_case("cookie"));
+        if !pairs.is_empty() {
             let line: Vec<String> = pairs.into_iter().map(|(n, v)| format!("{n}={v}")).collect();
-            insert_combined_header(map, "Cookie".into(), line.join("; "));
+            map.insert("Cookie".into(), line.join("; "));
         }
     }
     if popped.wants_response {
@@ -738,9 +1080,9 @@ pub(crate) async fn handle_continue_request(hub: &BidiHub, sid: &str, params: &V
 }
 
 pub(crate) async fn handle_continue_response(hub: &BidiHub, sid: &str, params: &Value) -> BidiRes {
-    let req_id = req_str(params, "request", true)?;
-    let (status, mut headers, set_cookies) = parse_response_parts(params)?;
-    let creds = match params.get("credentials").filter(|v| !v.is_null()) {
+    let req_id = req_str(params, "request", false)?;
+    let (status, reason_phrase, mut headers, set_cookies) = parse_response_parts(params)?;
+    let creds = match params.get("credentials") {
         None => None,
         Some(v) => Some(parse_password_credentials(v)?),
     };
@@ -752,16 +1094,37 @@ pub(crate) async fn handle_continue_response(hub: &BidiHub, sid: &str, params: &
         None,
     )
     .await?;
-    if popped.pending.phase == "authRequired"
-        && let Some((u, p)) = creds
-    {
-        return popped.finish(Res::Auth {
-            username: Some(u),
-            password: Some(p),
-            cancel: false,
-        });
+    if popped.pending.phase == "authRequired" {
+        return match creds {
+            Some((u, p)) => popped.finish(Res::Auth {
+                username: Some(u),
+                password: Some(p),
+                cancel: false,
+            }),
+            None => popped.finish(Res::Auth {
+                username: Some(String::new()),
+                password: Some(String::new()),
+                cancel: false,
+            }),
+        };
+    }
+    if let Some(rp) = reason_phrase {
+        remember_reason_phrase(
+            req_id,
+            &popped.pending.context_id,
+            &popped.pending.request.url,
+            popped.pending.request.resource_type == "Document",
+            rp,
+        );
     }
     popped.apply_cookies(&set_cookies);
+    if let Some(ref mut map) = headers
+        && map.is_empty()
+    {
+        // Engine ignores empty response-header maps on `Continue`, so insert a
+        // stripped internal sentinel to clear original server headers.
+        map.insert("__diting_clear_headers".into(), "1".into());
+    }
     if let Some(code) = status {
         headers
             .get_or_insert_with(HashMap::new)
@@ -776,10 +1139,29 @@ pub(crate) async fn handle_continue_response(hub: &BidiHub, sid: &str, params: &
 }
 
 pub(crate) async fn handle_provide_response(hub: &BidiHub, sid: &str, params: &Value) -> BidiRes {
-    let req_id = req_str(params, "request", true)?;
-    let (status, headers, set_cookies) = parse_response_parts(params)?;
-    let body = opt_body(params)?.unwrap_or_default();
+    let req_id = req_str(params, "request", false)?;
+    let (status, reason_phrase, headers, set_cookies) = parse_response_parts(params)?;
+    let body_opt = opt_body(params)?;
+    let has_override =
+        status.is_some() || headers.is_some() || body_opt.is_some() || !set_cookies.is_empty();
+    let body = body_opt.unwrap_or_default();
     let popped = pop_pending_fetch(hub, sid, req_id, None, None).await?;
+    if popped.pending.phase == "authRequired" && !has_override {
+        return popped.finish(Res::Auth {
+            username: Some(String::new()),
+            password: Some(String::new()),
+            cancel: false,
+        });
+    }
+    if let Some(rp) = reason_phrase {
+        remember_reason_phrase(
+            req_id,
+            &popped.pending.context_id,
+            &popped.pending.request.url,
+            popped.pending.request.resource_type == "Document",
+            rp,
+        );
+    }
     popped.apply_cookies(&set_cookies);
     let (status, headers) = (status.unwrap_or(200), headers.unwrap_or_default());
     popped.finish(Res::Fulfill {
@@ -790,7 +1172,14 @@ pub(crate) async fn handle_provide_response(hub: &BidiHub, sid: &str, params: &V
 }
 
 pub(crate) async fn handle_fail_request(hub: &BidiHub, sid: &str, params: &Value) -> BidiRes {
-    let popped = pop_pending_fetch(hub, sid, req_str(params, "request", true)?, None, None).await?;
+    let popped = pop_pending_fetch(
+        hub,
+        sid,
+        req_str(params, "request", false)?,
+        Some(&["beforeRequestSent", "responseStarted"]),
+        None,
+    )
+    .await?;
     popped.finish(Res::Fail {
         reason: "BlockedByClient".into(),
     })
@@ -798,36 +1187,51 @@ pub(crate) async fn handle_fail_request(hub: &BidiHub, sid: &str, params: &Value
 
 pub(crate) async fn handle_continue_with_auth(hub: &BidiHub, sid: &str, params: &Value) -> BidiRes {
     let (req_id, action) = (
-        req_str(params, "request", true)?,
+        req_str(params, "request", false)?,
         req_str(params, "action", true)?,
     );
-    let res = match action {
-        "continue" => {
+    let (res, is_default) = match action {
+        "provideCredentials" => {
             let cv = params
                 .get("credentials")
                 .ok_or_else(|| inv("missing 'credentials'"))?;
             let (u, p) = parse_password_credentials(cv)?;
-            Res::Auth {
-                username: Some(u),
-                password: Some(p),
-                cancel: false,
-            }
+            (
+                Res::Auth {
+                    username: Some(u),
+                    password: Some(p),
+                    cancel: false,
+                },
+                false,
+            )
         }
         "cancel" | "default" => {
-            if params.get("credentials").is_some_and(|v| !v.is_null()) {
-                return Err(inv("'credentials' only valid for 'continue'"));
+            if params.get("credentials").is_some() {
+                return Err(inv("'credentials' only valid for 'provideCredentials'"));
             }
-            Res::Auth {
-                username: None,
-                password: None,
-                cancel: action == "cancel",
-            }
+            (
+                Res::Auth {
+                    username: None,
+                    password: None,
+                    cancel: action == "cancel",
+                },
+                action == "default",
+            )
         }
         _ => return Err(inv("invalid continueWithAuth action")),
     };
-    pop_pending_fetch(hub, sid, req_id, Some(&["authRequired"]), None)
-        .await?
-        .finish(res)
+    let popped = pop_pending_fetch(hub, sid, req_id, Some(&["authRequired"]), None).await?;
+    if is_default {
+        // W3C BiDi `action: "default"` delegates to a native auth prompt; keep
+        // the request briefly paused rather than immediately completing 401.
+        let resolver = popped.pending.request.resolver;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            let _ = resolver.send(res);
+        });
+        return Ok(json!({}));
+    }
+    popped.finish(res)
 }
 
 pub(crate) async fn handle_set_cache_behavior(hub: &BidiHub, sid: &str, params: &Value) -> BidiRes {
@@ -844,6 +1248,9 @@ pub(crate) async fn handle_set_cache_behavior(hub: &BidiHub, sid: &str, params: 
             let mut seen = HashSet::with_capacity(ctxs.len());
             let mut out = Vec::with_capacity(ctxs.len());
             for cid in ctxs {
+                if sess.extras.child_frames.contains_key(cid) {
+                    return Err(inv(format!("context '{cid}' is not a top-level context")));
+                }
                 let slot = sess
                     .contexts
                     .get(cid)
@@ -910,6 +1317,7 @@ mod tests {
             push_task: None,
             dialog_task: None,
             fetch_task: None,
+            meta: Default::default(),
         };
         let mut contexts = HashMap::new();
         contexts.insert(ctx_id.to_string(), slot);
@@ -930,6 +1338,7 @@ mod tests {
                 accept_insecure_certs: false,
                 unhandled_prompt_behavior: json!("dismiss"),
                 cache_behavior_global: "default".to_string(),
+                extras: Default::default(),
             },
         );
         drop(guard);
@@ -1013,9 +1422,61 @@ mod tests {
             .error,
             "no such frame"
         );
-        assert_eq!(handle_add_intercept(&hub, "s1", &json!({"phases": ["beforeRequestSent"], "urlPatterns": [{"type": "string", "pattern": "not-a-url"}]})).await.unwrap_err().error, "invalid argument");
-        assert_eq!(handle_add_intercept(&hub, "s1", &json!({"phases": ["beforeRequestSent"], "urlPatterns": [{"type": "pattern", "port": "abc"}]})).await.unwrap_err().error, "invalid argument");
-        assert_eq!(handle_add_intercept(&hub, "s1", &json!({"phases": ["beforeRequestSent"], "urlPatterns": [{"type": "pattern", "hostname": "bad/host"}]})).await.unwrap_err().error, "invalid argument");
+        assert_eq!(
+            handle_add_intercept(
+                &hub,
+                "s1",
+                &json!({"phases": ["beforeRequestSent"], "urlPatterns": [{"type": "string", "pattern": "not-a-url"}]})
+            )
+            .await
+            .unwrap_err()
+            .error,
+            "invalid argument"
+        );
+        assert_eq!(
+            handle_add_intercept(
+                &hub,
+                "s1",
+                &json!({"phases": ["beforeRequestSent"], "urlPatterns": [{"type": "pattern", "port": "abc"}]})
+            )
+            .await
+            .unwrap_err()
+            .error,
+            "invalid argument"
+        );
+        assert_eq!(
+            handle_add_intercept(
+                &hub,
+                "s1",
+                &json!({"phases": ["beforeRequestSent"], "urlPatterns": [{"type": "pattern", "hostname": "bad/host"}]})
+            )
+            .await
+            .unwrap_err()
+            .error,
+            "invalid argument"
+        );
+        assert_eq!(
+            handle_add_intercept(
+                &hub,
+                "s1",
+                &json!({"phases": ["beforeRequestSent"], "urlPatterns": [{"type": "pattern", "pathname": "*"}]})
+            )
+            .await
+            .unwrap_err()
+            .error,
+            "invalid argument"
+        );
+        assert_eq!(
+            handle_add_intercept(
+                &hub,
+                "s1",
+                &json!({"phases": ["beforeRequestSent"], "urlPatterns": [{"type": "pattern", "protocol": "file", "hostname": "example.com"}]})
+            )
+            .await
+            .unwrap_err()
+            .error,
+            "invalid argument"
+        );
 
         let added = handle_add_intercept(
             &hub,
@@ -1024,7 +1485,7 @@ mod tests {
                 "phases": ["beforeRequestSent", "responseStarted"],
                 "contexts": ["c1"],
                 "urlPatterns": [
-                    {"type": "string", "pattern": "https://example.com/*"},
+                    {"type": "string", "pattern": "https://example.com/path"},
                     {"type": "pattern", "protocol": "https", "hostname": "example.com", "port": "443"}
                 ]
             }),
@@ -1032,6 +1493,7 @@ mod tests {
         .await
         .unwrap();
         let ic_id = added["intercept"].as_str().unwrap().to_string();
+        assert!(uuid::Uuid::parse_str(&ic_id).is_ok());
         assert_eq!(
             handle_remove_intercept(&hub, "s1", &json!({"intercept": ic_id}))
                 .await
@@ -1077,10 +1539,25 @@ mod tests {
         )
         .await;
         assert_eq!(
-            handle_continue_request(&hub, "s1", &json!({"request": "r1", "headers": [{"name": "X-A", "value": {"type": "string", "value": "bad\r\n"}}]}))
-                .await
-                .unwrap_err()
-                .error,
+            handle_continue_request(
+                &hub,
+                "s1",
+                &json!({"request": "r1", "headers": [{"name": "X-A", "value": {"type": "string", "value": "bad\r\n"}}]})
+            )
+            .await
+            .unwrap_err()
+            .error,
+            "invalid argument"
+        );
+        assert_eq!(
+            handle_continue_request(
+                &hub,
+                "s1",
+                &json!({"request": "r1", "headers": [{"name": "X-A", "value": {"type": "string", "value": " leading"}}]})
+            )
+            .await
+            .unwrap_err()
+            .error,
             "invalid argument"
         );
         assert_eq!(
@@ -1154,7 +1631,7 @@ mod tests {
                 );
                 assert_eq!(
                     h.get("Set-Cookie").map(String::as_str),
-                    Some("resp_ck=v1; Path=/")
+                    Some("resp_ck=v1;Path=/")
                 );
             }
             other => panic!("expected Continue, got {other:?}"),
@@ -1229,16 +1706,27 @@ mod tests {
         )
         .await;
         assert_eq!(
-            handle_continue_with_auth(&hub, "s1", &json!({"request": "r5", "action": "continue"}))
+            handle_fail_request(&hub, "s1", &json!({"request": "r5"}))
                 .await
                 .unwrap_err()
                 .error,
             "invalid argument"
         );
+        assert_eq!(
+            handle_continue_with_auth(
+                &hub,
+                "s1",
+                &json!({"request": "r5", "action": "provideCredentials"})
+            )
+            .await
+            .unwrap_err()
+            .error,
+            "invalid argument"
+        );
         handle_continue_with_auth(
             &hub,
             "s1",
-            &json!({"request": "r5", "action": "continue", "credentials": {"type": "password", "username": "u", "password": "p"}}),
+            &json!({"request": "r5", "action": "provideCredentials", "credentials": {"type": "password", "username": "u", "password": "p"}}),
         )
         .await
         .unwrap();
@@ -1269,6 +1757,13 @@ mod tests {
         ));
 
         assert_eq!(
+            handle_fail_request(&hub, "s1", &json!({"request": ""}))
+                .await
+                .unwrap_err()
+                .error,
+            "no such request"
+        );
+        assert_eq!(
             handle_fail_request(&hub, "s1", &json!({"request": "missing"}))
                 .await
                 .unwrap_err()
@@ -1278,7 +1773,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn set_cache_behavior_validation() {
+    async fn set_cache_behavior_and_data_collector_validation() {
         let hub = test_hub_with_session("s1", "c1").await;
         assert_eq!(
             handle_set_cache_behavior(&hub, "s1", &json!({"cacheBehavior": "bogus"}))
@@ -1308,6 +1803,119 @@ mod tests {
             .unwrap_err()
             .error,
             "no such frame"
+        );
+
+        // Data collector lifecycle & validation.
+        assert_eq!(
+            dispatch(
+                &hub,
+                "s1",
+                "network.addDataCollector",
+                &json!({"dataTypes": [], "maxEncodedDataSize": 100})
+            )
+            .await
+            .unwrap_err()
+            .error,
+            "invalid argument"
+        );
+        assert_eq!(
+            dispatch(
+                &hub,
+                "s1",
+                "network.addDataCollector",
+                &json!({"dataTypes": ["response"], "maxEncodedDataSize": 0})
+            )
+            .await
+            .unwrap_err()
+            .error,
+            "invalid argument"
+        );
+        let added = dispatch(
+            &hub,
+            "s1",
+            "network.addDataCollector",
+            &json!({"dataTypes": ["request", "response"], "maxEncodedDataSize": 1024}),
+        )
+        .await
+        .unwrap();
+        let cid = added["collector"].as_str().unwrap().to_string();
+        {
+            let mut g = hub.lock().await;
+            let s = g.sessions.get_mut("s1").unwrap();
+            store_collected_data_locked(s, "req-1", "c1", "default", "response", b"hello".to_vec());
+        }
+        let got = dispatch(
+            &hub,
+            "s1",
+            "network.getData",
+            &json!({"request": "req-1", "dataType": "response", "collector": cid, "disown": true}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, json!({"bytes": {"type": "string", "value": "hello"}}));
+        assert_eq!(
+            dispatch(
+                &hub,
+                "s1",
+                "network.getData",
+                &json!({"request": "req-1", "dataType": "response"})
+            )
+            .await
+            .unwrap_err()
+            .error,
+            "no such network data"
+        );
+        assert_eq!(
+            dispatch(
+                &hub,
+                "s1",
+                "network.removeDataCollector",
+                &json!({"collector": cid})
+            )
+            .await
+            .unwrap(),
+            json!({})
+        );
+        assert_eq!(
+            dispatch(
+                &hub,
+                "s1",
+                "network.removeDataCollector",
+                &json!({"collector": cid})
+            )
+            .await
+            .unwrap_err()
+            .error,
+            "no such network collector"
+        );
+    }
+
+    #[test]
+    fn auth_challenges_and_canonical_status_text() {
+        assert_eq!(canonical_status_text(203), "Non-Authoritative Information");
+        assert_eq!(canonical_status_text(200), "OK");
+        let hdrs = HashMap::from([(
+            "www-authenticate".to_string(),
+            "Basic REALM=\"testrealm\", Digest realm=\"other\"".to_string(),
+        )]);
+        let ch = parse_auth_challenges(401, &hdrs);
+        assert_eq!(
+            ch,
+            vec![
+                json!({"scheme": "Basic", "realm": "testrealm"}),
+                json!({"scheme": "Digest", "realm": "other"})
+            ]
+        );
+        let bidi_hdrs = headers_to_bidi(&HashMap::from([
+            ("set-cookie".to_string(), "a=1\nb=2".to_string()),
+            ("__diting_internal".to_string(), "x".to_string()),
+        ]));
+        assert_eq!(
+            bidi_hdrs,
+            vec![
+                json!({"name": "Set-Cookie", "value": {"type": "string", "value": "a=1"}}),
+                json!({"name": "Set-Cookie", "value": {"type": "string", "value": "b=2"}}),
+            ]
         );
     }
 }
