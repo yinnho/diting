@@ -37,6 +37,8 @@ pub(crate) const WORKER_MAIN_ONLY: &[&str] = &[
     "HashChangeEvent", "PageTransitionEvent", "DOMImplementation", "IDBEnvironment", "Database",
     "UIEvent", "FocusEvent", "MouseEvent", "WheelEvent", "InputEvent", "KeyboardEvent",
     "CompositionEvent", "VTTCue", "VTTRegion", "fetchLater", "FetchLaterResult",
+    "ModelContext", "Tool", "ToolActivatedEvent", "ToolCancelEvent", "ToolExecutionError",
+    "ToolManager", "ToolSource", "toolManager",
 ];
 
 #[rustfmt::skip]

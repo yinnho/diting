@@ -13,23 +13,24 @@ use super::core_d2::{
     str_seq, stringify_checked, to_signal, validate_schema, visible,
 };
 use super::{
-    Arr, CTOR_ET, CTOR_TM, MAX_TOOL_META_BYTES, Obj, PRIV_DOC_TM, PRIV_TM_STATE, PRIV_TS_STATE,
-    REALM_CDP_INV, REALM_CDP_LAST, REALM_LIVE, REALM_SOURCES, REC_CDP_SENT, REC_NAME, ST_DOC,
-    ST_MC, ST_TM, ST_TM_ON_TOOLACTIVATED, ST_TM_ON_TOOLCANCEL, ST_TOOLS, Scope, TD_CALLER, Val,
-    active, add_ev_once, attach_noop_catch, ctors_arr, dex, fail_dex, fail_range, fail_type,
+    Arr, CTOR_CLEAR_TIMEOUT, CTOR_ET, CTOR_SET_TIMEOUT, CTOR_TM, MAX_TOOL_META_BYTES, Obj,
+    PRIV_DOC_TM, PRIV_TM_STATE, PRIV_TS_STATE, REALM_CDP_INV, REALM_CDP_LAST, REALM_LIVE,
+    REALM_SOURCES, REC_CDP_SENT, REC_NAME, ST_DOC, ST_MC, ST_TM, ST_TM_ON_TOOLACTIVATED,
+    ST_TM_ON_TOOLCANCEL, ST_TOOLS, ST_WAIT_COUNT, Scope, TD_CALLER, Val, active, add_ev_once,
+    attach_noop_catch, ctors_arr, dex, error_d2, fail_dex, fail_range, fail_type,
     fire_event_on_target, forms_d2, frame_el_of, frame_id_of, get_or_init_realm, get_realm, later,
-    mk_cb, need_mc_state, need_tm_state, need_ts_state, p_resolve_noop, realm_of, state_of_doc,
-    tool_data_of,
+    mk_cb, need_mc_state, need_tm_state, need_ts_state, promise_resolve_val, realm_of,
+    state_of_doc, tool_data_of,
 };
 use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::core::dispatch::unwrap_platform_proxy;
 use crate::webidl::core::v8_util::{
-    as_arr, as_fn, as_obj, as_str, get_priv_val, idx_arr, idx_bool, idx_fn, idx_map, idx_obj,
-    idx_set, idx_str_lossy, istr, prop_bool, prop_fn, prop_obj, rejected_promise, set_priv_val,
-    set_prop_bool, set_prop_str, webidl_cb,
+    as_arr, as_fn, as_obj, as_str, get_priv_val, idx_arr, idx_bool, idx_fn, idx_i32, idx_map,
+    idx_obj, idx_set, idx_str_lossy, istr, prop_bool, prop_fn, prop_obj, rejected_promise,
+    set_priv_val, set_prop_bool, set_prop_str, webidl_cb,
 };
 use crate::webidl::core::value_families::reflect_construct;
-use crate::webidl::fetch::blob_form::{call_global, get_prop, v8_str};
+use crate::webidl::fetch::blob_form::{get_prop, v8_str};
 use crate::webidl::iframe::iframe_context::{
     ensure_child_context_for_win, existing_child_context_for_win, unwrap_iframe_win,
 };
@@ -37,12 +38,14 @@ use crate::webidl::iframe::iframe_nav::{active_incumbent_window, frame_el_of_win
 use crate::webidl::iframe::iframe_proxy::unwrap_window_proxy_el;
 use crate::webidl::iframe::iframe_win_native::current_realm_win;
 use crate::webmcp::{compare_tool_names, normalize_secure_origin};
+use crate::worker_wire::{CrossRealmCloneFail, clone_between_realms};
 
 const WHAT_TM_REGISTER: &str = "Failed to execute 'registerTool' on 'ToolManager'";
 const WHAT_TM_WAIT: &str = "Failed to execute 'waitForToolsUntil' on 'ToolManager'";
 const WHAT_TS_CTOR: &str = "Failed to construct 'ToolSource'";
+const WAIT_TIMEOUT_MS: i32 = 5_000;
 
-// ToolSource state array (`ts[PRIV_TS_STATE]`, len 10)
+// ToolSource state array (`ts[PRIV_TS_STATE]`, len 11)
 const TS_OBJ: u32 = 0;
 const TS_OBS_ST: u32 = 1;
 const TS_SOURCE_PROXY: u32 = 2;
@@ -53,6 +56,7 @@ const TS_LAST_RECS: u32 = 6; // Array of last visible rec arrays
 const TS_ONCHANGE: u32 = 7; // Function | null
 const TS_ABORTED: u32 = 8; // bool
 const TS_PENDING: u32 = 9; // bool (coalesced refresh queued)
+const TS_READY: u32 = 10; // bool (PR #440 ToolSource.ready)
 
 const EFFECT_HINTS: &[&str] = &["unknown", "none", "modifies", "consequential"];
 const OUTPUT_TRUST_HINTS: &[&str] = &["unknown", "trusted", "untrusted"];
@@ -68,7 +72,7 @@ const LEGACY_ANNOTATION_KEYS: [&str; 4] = [
 // Cross-realm JSON parse, structuredClone, and FrozenArray helpers
 // ============================================================================
 
-fn target_context_for_state<'s>(
+pub(super) fn target_context_for_state<'s>(
     s: &mut Scope<'s, '_>,
     g: Obj<'_>,
     st: Arr<'_>,
@@ -103,38 +107,17 @@ pub(super) fn parse_json_in_realm<'s>(
     v8::json::parse(s, json_st)
 }
 
-pub(super) fn structured_clone_in_realm<'s>(
+pub(super) fn structured_clone_in_realm_checked<'s>(
     s: &mut Scope<'s, '_>,
     g: Obj<'_>,
-    st: Arr<'_>,
+    src_st: Arr<'_>,
+    dst_st: Arr<'_>,
     val: Val<'_>,
-) -> Option<Val<'s>> {
-    if let Some(ctx) = target_context_for_state(s, g, st) {
-        let (cloned_g, exc_g) = {
-            v8::scope!(let hs, s);
-            let cscope = &mut v8::ContextScope::new(hs, ctx);
-            v8::tc_scope!(let tc, cscope);
-            let cg = ctx.global(tc);
-            let vl = Local::new(tc, val);
-            let res = prop_fn(tc, cg, "structuredClone")
-                .and_then(|f| f.call(tc, cg.into(), &[vl]))
-                .or_else(|| call_global(tc, g, "structuredClone", &[vl]));
-            if tc.has_caught() {
-                let ex = tc.exception().map(|e| v8::Global::new(tc, e));
-                tc.reset();
-                (None, ex)
-            } else {
-                (res.map(|v| v8::Global::new(tc, v)), None)
-            }
-        };
-        if let Some(eg) = exc_g {
-            let ex = Local::new(s, &eg);
-            s.throw_exception(ex);
-            return None;
-        }
-        return cloned_g.map(|cg| Local::new(s, &cg));
-    }
-    call_global(s, g, "structuredClone", &[val])
+) -> Result<Val<'s>, CrossRealmCloneFail> {
+    let (same_origin, same_site) = error_d2::doc_relation(s, g, src_st, dst_st);
+    let target_ctx = target_context_for_state(s, g, dst_st);
+    let val_l = Local::new(s, val);
+    clone_between_realms(s, g, target_ctx, val_l, same_origin, same_site, false)
 }
 
 pub(super) fn make_empty_obj_in_realm<'s>(
@@ -236,6 +219,91 @@ webidl_cb!(pub(super) fn cb_tm_handler_set(scope, args) -> Option<()> {
     }
 });
 
+pub(super) fn track_wait_for_tools_until(
+    s: &mut Scope<'_, '_>,
+    g: Obj<'_>,
+    st: Arr<'_>,
+    arg0: Val<'_>,
+) {
+    let Some(prom) = promise_resolve_val(s, arg0) else {
+        return;
+    };
+    let cur = idx_i32(s, st, ST_WAIT_COUNT).unwrap_or(0);
+    st.set_index(
+        s,
+        ST_WAIT_COUNT,
+        v8::Integer::new(s, cur.saturating_add(1)).into(),
+    );
+    notify_tool_sources_for_state(s, g, st);
+
+    let ctx_elems: [Val; 3] = [
+        Local::new(s, st).into(),
+        v8::Boolean::new(s, false).into(),
+        v8::undefined(s).into(),
+    ];
+    let ctx = v8::Array::new_with_elements(s, &ctx_elems);
+    let (Some(ok_cb), Some(err_cb)) = (
+        mk_cb(s, cb_wait_settle, 0, Some(ctx.into())),
+        mk_cb(s, cb_wait_settle, 0, Some(ctx.into())),
+    ) else {
+        let now = idx_i32(s, st, ST_WAIT_COUNT).unwrap_or(0);
+        st.set_index(
+            s,
+            ST_WAIT_COUNT,
+            v8::Integer::new(s, now.saturating_sub(1)).into(),
+        );
+        return;
+    };
+    let _ = prom.then2(s, ok_cb, err_cb);
+
+    if let Some(to_cb) = mk_cb(s, cb_wait_settle, 0, Some(ctx.into())) {
+        let st_fn = ctors_arr(s, g)
+            .and_then(|c| idx_fn(s, c, CTOR_SET_TIMEOUT))
+            .or_else(|| prop_fn(s, g, "setTimeout"));
+        if let Some(tf) = st_fn {
+            let (u, ms): (Val, Val) = (
+                v8::undefined(s).into(),
+                v8::Integer::new(s, WAIT_TIMEOUT_MS).into(),
+            );
+            v8::tc_scope!(let tc, s);
+            if let Some(tid) = tf.call(tc, u, &[to_cb.into(), ms]) {
+                ctx.set_index(tc, 2, tid);
+            }
+            if tc.has_caught() {
+                tc.reset();
+            }
+        }
+    }
+}
+
+webidl_cb!(pub(super) fn cb_wait_settle(scope, global, args) -> Option<()> {
+    let ctx = as_arr(args.data())?;
+    if idx_bool(scope, ctx, 1) {
+        return None;
+    }
+    ctx.set_index(scope, 1, v8::Boolean::new(scope, true).into());
+    if let Some(tid) = ctx.get_index(scope, 2).filter(|v| !v.is_undefined()) {
+        let ct_fn = ctors_arr(scope, global)
+            .and_then(|c| idx_fn(scope, c, CTOR_CLEAR_TIMEOUT))
+            .or_else(|| prop_fn(scope, global, "clearTimeout"));
+        if let Some(cf) = ct_fn {
+            let u: Val = v8::undefined(scope).into();
+            v8::tc_scope!(let tc, scope);
+            let _ = cf.call(tc, u, &[tid]);
+            if tc.has_caught() {
+                tc.reset();
+            }
+        }
+    }
+    let st = idx_arr(scope, ctx, 0)?;
+    let cur = idx_i32(scope, st, ST_WAIT_COUNT).unwrap_or(0);
+    let next = cur.saturating_sub(1);
+    st.set_index(scope, ST_WAIT_COUNT, v8::Integer::new(scope, next).into());
+    if next == 0 {
+        notify_tool_sources_for_state(scope, global, st);
+    }
+});
+
 webidl_cb!(pub(super) fn cb_tm_wait_for_tools_until(scope, global, args) -> Option<()> {
     let st = need_tm_state(scope, args.this().into())?;
     if args.length() < 1 {
@@ -251,7 +319,7 @@ webidl_cb!(pub(super) fn cb_tm_wait_for_tools_until(scope, global, args) -> Opti
         return None;
     }
     if check_policy(scope, global, st, WHAT_TM_WAIT) {
-        p_resolve_noop(scope, args.get(0));
+        track_wait_for_tools_until(scope, global, st, args.get(0));
     }
 });
 
@@ -649,9 +717,12 @@ fn refresh_tool_source(s: &mut Scope<'_, '_>, g: Obj<'_>, ts_st: Arr<'_>) {
             .collect()
     });
     let mut matched: Vec<(String, Arr, Arr)> = Vec::new();
+    let mut tdoc_active = false;
+    let mut wait_count = 0i32;
     if let Some(tdoc) = current_source_doc(s, g, fe_opt)
         && active(s, tdoc)
     {
+        tdoc_active = true;
         {
             v8::tc_scope!(let tc, s);
             let _ = for_doc(tc, g, tdoc);
@@ -662,22 +733,35 @@ fn refresh_tool_source(s: &mut Scope<'_, '_>, g: Obj<'_>, ts_st: Arr<'_>) {
                 tc.reset();
             }
         }
-        if let Some(tst) = state_of_doc(s, tdoc)
-            && let Some(tools) = idx_map(s, tst, ST_TOOLS)
-        {
-            for rec in map_values_arr(s, tools) {
-                if visible(s, g, rec, obs_st, OriginFilter::Set(from_rust.as_ref())) {
-                    let name = idx_str_lossy(s, rec, REC_NAME).unwrap_or_default();
-                    matched.push((name, rec, tst));
+        if let Some(tst) = state_of_doc(s, tdoc) {
+            wait_count = idx_i32(s, tst, ST_WAIT_COUNT).unwrap_or(0);
+            if let Some(tools) = idx_map(s, tst, ST_TOOLS) {
+                for rec in map_values_arr(s, tools) {
+                    if visible(s, g, rec, obs_st, OriginFilter::Set(from_rust.as_ref())) {
+                        let name = idx_str_lossy(s, rec, REC_NAME).unwrap_or_default();
+                        matched.push((name, rec, tst));
+                    }
                 }
             }
         }
     }
     matched.sort_by(|a, b| compare_tool_names(&a.0, &b.0));
     let new_recs: Vec<Arr> = matched.iter().map(|(_, r, _)| *r).collect();
-    let unchanged =
-        idx_arr(s, ts_st, TS_LAST_RECS).is_some_and(|prev| recs_equal(s, prev, &new_recs));
-    if unchanged {
+    // PR #440 privacy invariant: `ready` is always `false` while `tools` is empty.
+    let doc_ready = tdoc_active && wait_count == 0;
+    let next_ready = !matched.is_empty() && doc_ready;
+    let tools_changed =
+        !idx_arr(s, ts_st, TS_LAST_RECS).is_some_and(|prev| recs_equal(s, prev, &new_recs));
+    let ready_changed = idx_bool(s, ts_st, TS_READY) != next_ready;
+    if !tools_changed && !ready_changed {
+        return;
+    }
+    ts_st.set_index(s, TS_READY, v8::Boolean::new(s, next_ready).into());
+    if !tools_changed {
+        // Ready-only transition: fire `change` WITHOUT replacing `ts_st[TS_TOOLS]`.
+        if let Some(ts_obj) = idx_obj(s, ts_st, TS_OBJ) {
+            fire_event_on_target(s, g, ts_obj, Some(obs_st), "Event", "change", None);
+        }
         return;
     }
     let rec_vals: Vec<Val> = new_recs.iter().map(|r| (*r).into()).collect();
@@ -730,6 +814,31 @@ pub(super) fn notify_tool_sources_for_state(s: &mut Scope<'_, '_>, g: Obj<'_>, o
     }
 }
 
+/// Synchronously stops all `ToolSource`s whose observer document (`TS_OBS_ST`)
+/// is being unloaded/detached, clearing `tools` and `ready` without firing `change`.
+pub(super) fn stop_tool_sources_for_observer(s: &mut Scope<'_, '_>, g: Obj<'_>, obs_st: Arr<'_>) {
+    let Some(sources) = get_realm(s, g).and_then(|r| idx_set(s, r, REALM_SOURCES)) else {
+        return;
+    };
+    if sources.size() == 0 {
+        return;
+    }
+    let snap = sources.as_array(s);
+    for i in 0..snap.length() {
+        let Some(ts_st) = idx_arr(s, snap, i) else {
+            continue;
+        };
+        if idx_arr(s, ts_st, TS_OBS_ST).is_some_and(|o| o.strict_equals(obs_st.into())) {
+            ts_st.set_index(s, TS_ABORTED, v8::Boolean::new(s, true).into());
+            ts_st.set_index(s, TS_READY, v8::Boolean::new(s, false).into());
+            let empty = make_frozen_array_in_realm(s, g, obs_st, &[]);
+            ts_st.set_index(s, TS_TOOLS, empty.into());
+            ts_st.set_index(s, TS_LAST_RECS, v8::Array::new(s, 0).into());
+            let _ = sources.delete(s, ts_st.into());
+        }
+    }
+}
+
 webidl_cb!(pub(super) fn cb_ts_refresh(scope, global, args) -> Option<()> {
     let ts_st = as_arr(args.data())?;
     ts_st.set_index(scope, TS_PENDING, v8::Boolean::new(scope, false).into());
@@ -757,11 +866,15 @@ webidl_cb!(pub(super) fn cb_ts_abort(scope, global, args) -> Option<()> {
         let _ = sources.delete(scope, ts_st.into());
     }
     let had_tools = idx_arr(scope, ts_st, TS_TOOLS).is_some_and(|a| a.length() > 0);
+    let had_ready = idx_bool(scope, ts_st, TS_READY);
+    ts_st.set_index(scope, TS_READY, v8::Boolean::new(scope, false).into());
     if let Some(obs_st) = idx_arr(scope, ts_st, TS_OBS_ST) {
         let empty = make_frozen_array_in_realm(scope, global, obs_st, &[]);
         ts_st.set_index(scope, TS_TOOLS, empty.into());
         ts_st.set_index(scope, TS_LAST_RECS, v8::Array::new(scope, 0).into());
-        if had_tools && idx_obj(scope, obs_st, ST_DOC).is_some_and(|d| active(scope, d)) {
+        if (had_tools || had_ready)
+            && idx_obj(scope, obs_st, ST_DOC).is_some_and(|d| active(scope, d))
+        {
             later(scope, global, cb_ts_fire_change, Some(ts_st.into()));
         }
     }
@@ -840,7 +953,7 @@ webidl_cb!(pub(super) fn cb_ts_ctor(scope, global, args, mut rv) -> Option<()> {
     let empty_tools = make_frozen_array_in_realm(scope, global, obs_st, &[]);
     let already_aborted = signal.is_some_and(|sig| prop_bool(scope, sig, "aborted"));
     let null_v: Val = v8::null(scope).into();
-    let elems: [Val; 10] = [
+    let elems: [Val; 11] = [
         ts_obj.into(),
         obs_st.into(),
         source_val,
@@ -850,6 +963,7 @@ webidl_cb!(pub(super) fn cb_ts_ctor(scope, global, args, mut rv) -> Option<()> {
         v8::Array::new(scope, 0).into(),
         null_v,
         v8::Boolean::new(scope, already_aborted).into(),
+        v8::Boolean::new(scope, false).into(),
         v8::Boolean::new(scope, false).into(),
     ];
     let ts_st = v8::Array::new_with_elements(scope, &elems);
@@ -883,6 +997,11 @@ webidl_cb!(pub(super) fn cb_ts_tools_get(scope, args, mut rv) -> Option<()> {
         .get_index(scope, TS_TOOLS)
         .unwrap_or_else(|| v8::Array::new(scope, 0).into());
     rv.set(val);
+});
+
+webidl_cb!(pub(super) fn cb_ts_ready_get(scope, args, mut rv) -> Option<()> {
+    let ts_st = need_ts_state(scope, args.this().into())?;
+    rv.set_bool(idx_bool(scope, ts_st, TS_READY));
 });
 
 webidl_cb!(pub(super) fn cb_ts_onchange_get(scope, args, mut rv) -> Option<()> {

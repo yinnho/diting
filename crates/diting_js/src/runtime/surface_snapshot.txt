@@ -1,4 +1,4 @@
-[globals] 1250
+[globals] 1251
 G AbortController
 G AbortSignal
 G AbsoluteOrientationSensor
@@ -829,6 +829,7 @@ G ToggleEvent
 G Tool
 G ToolActivatedEvent
 G ToolCancelEvent
+G ToolExecutionError
 G ToolManager
 G ToolSource
 G Touch
@@ -2165,8 +2166,9 @@ P ToggleEvent :: constructor,newState,oldState,source
 P Tool :: annotations,constructor,description,execute,inputSchema,name,origin,outputSchema,source,title
 P ToolActivatedEvent :: constructor,toolName
 P ToolCancelEvent :: constructor,toolName
+P ToolExecutionError :: cause,constructor
 P ToolManager :: constructor,ontoolactivated,ontoolcancel,registerTool,waitForToolsUntil
-P ToolSource :: constructor,onchange,source,tools
+P ToolSource :: constructor,onchange,ready,source,tools
 P Touch :: clientX,clientY,constructor,force,identifier,pageX,pageY,radiusX,radiusY,rotationAngle,screenX,screenY,target
 P TouchEvent :: altKey,changedTouches,constructor,ctrlKey,metaKey,shiftKey,targetTouches,touches
 P TouchList :: constructor,item,length

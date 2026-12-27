@@ -3,11 +3,11 @@
 use std::sync::Arc;
 use v8::{Local, ValueDeserializerHelper, ValueSerializerHelper};
 
-use super::decode::decode_payload;
+use super::decode::{decode_payload, decode_payload_opts};
 use super::extra::{parse_transfer_list, read_image_bitmap_rgba};
 use super::{
-    MAX_IN_REALM_DEPTH, MAX_WIRE_BYTES, MAX_WIRE_DEPTH, MAX_WIRE_NODES, NodeId,
-    ScDeserializerDelegate, ScSabSerializerDelegate, ScSerializerDelegate, TypedArrayKind,
+    CrossRealmCloneFail, MAX_IN_REALM_DEPTH, MAX_WIRE_BYTES, MAX_WIRE_DEPTH, MAX_WIRE_NODES,
+    NodeId, ScDeserializerDelegate, ScSabSerializerDelegate, ScSerializerDelegate, TypedArrayKind,
     WireNode, WirePayload, WireVal, copy_ab_bytes, get_ctor, get_ctor_obj, read_wtf16,
     throw_range_err,
 };
@@ -42,6 +42,7 @@ struct WireEncoder<'s> {
     api: &'static str,
     max_depth: usize,
     has_wasm_module: bool,
+    has_opfs_handle: bool,
 }
 
 impl<'s> WireEncoder<'s> {
@@ -58,6 +59,7 @@ impl<'s> WireEncoder<'s> {
                 MAX_WIRE_DEPTH
             },
             has_wasm_module: false,
+            has_opfs_handle: false,
         }
     }
 
@@ -487,6 +489,7 @@ impl<'s> WireEncoder<'s> {
 
         // OPFS FileSystemHandle (verified via unforgeable v8::Private slots)
         if let Some((origin, path, kind)) = opfs::read_opfs_handle_meta(scope, obj) {
+            self.has_opfs_handle = true;
             let id = self
                 .alloc_and_mark(
                     scope,
@@ -743,6 +746,30 @@ impl<'s> WireEncoder<'s> {
                     },
                 )
                 .ok_or(())?;
+            return Ok(Some(WireVal::Node(id)));
+        }
+
+        // ToolExecutionError (must run before DOMException since it subclasses DOMException)
+        if let Some(cause_val) = crate::webidl::dom::webmcp_api::read_tee_cause(scope, obj) {
+            let message = match get_prop(scope, obj, "message").and_then(|v| v.to_string(scope)) {
+                Some(s) => self.read_charged_wtf16(scope, s).ok_or(())?,
+                None => Arc::from([]),
+            };
+            let id = self
+                .alloc_and_mark(
+                    scope,
+                    seen,
+                    val,
+                    WireNode::ToolExecutionError {
+                        message: message.clone(),
+                        cause: WireVal::Undefined,
+                    },
+                )
+                .ok_or(())?;
+            let cause = self
+                .encode_val(scope, global, cause_val, seen, depth + 1)
+                .ok_or(())?;
+            self.set_node(id, WireNode::ToolExecutionError { message, cause });
             return Ok(Some(WireVal::Node(id)));
         }
 
@@ -1377,6 +1404,65 @@ pub(super) fn clone_in_realm_with_options_impl<'s>(
         ports_arr.set_index(scope, idx as u32, (*new_port).into());
     }
     Some((cloned, ports_arr, has_wasm))
+}
+
+pub(super) fn clone_between_realms_impl<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    top_global: Local<'_, v8::Object>,
+    target_ctx: Option<Local<'s, v8::Context>>,
+    value: Local<'s, v8::Value>,
+    same_origin: bool,
+    same_site: bool,
+    strip_error_stacks: bool,
+) -> Result<Local<'s, v8::Value>, CrossRealmCloneFail> {
+    let seen = v8::Map::new(scope);
+    let mut enc = WireEncoder::new(EncodeMode::InRealm, "structuredClone");
+    let root = enc
+        .encode_val(scope, top_global, value, seen, 0)
+        .ok_or(CrossRealmCloneFail::Serialize)?;
+    if (enc.has_opfs_handle && !same_origin) || (enc.has_wasm_module && !same_site) {
+        return Err(CrossRealmCloneFail::Deserialize);
+    }
+    let payload = WirePayload {
+        nodes: enc.nodes,
+        root,
+        ports: Vec::new(),
+        stream_ports: Vec::new(),
+    };
+    if let Some(ctx) = target_ctx {
+        let decoded_g = {
+            v8::scope!(let hs, scope);
+            let cscope = &mut v8::ContextScope::new(hs, ctx);
+            let cg = ctx.global(cscope);
+            let opaque_l: Vec<Local<v8::Value>> =
+                enc.opaque.iter().map(|v| Local::new(cscope, *v)).collect();
+            decode_payload_opts(
+                cscope,
+                cg,
+                &payload,
+                &[],
+                &[],
+                &opaque_l,
+                MAX_IN_REALM_DEPTH,
+                strip_error_stacks,
+            )
+            .map(|v| v8::Global::new(cscope, v))
+        };
+        return decoded_g
+            .map(|g| Local::new(scope, &g))
+            .ok_or(CrossRealmCloneFail::Deserialize);
+    }
+    decode_payload_opts(
+        scope,
+        top_global,
+        &payload,
+        &[],
+        &[],
+        &enc.opaque,
+        MAX_IN_REALM_DEPTH,
+        strip_error_stacks,
+    )
+    .ok_or(CrossRealmCloneFail::Deserialize)
 }
 
 pub(super) fn serialize_for_storage_impl<'s>(

@@ -210,6 +210,10 @@ pub enum WireNode {
         name: String,
         message: Arc<[u16]>,
     },
+    ToolExecutionError {
+        message: Arc<[u16]>,
+        cause: WireVal,
+    },
     Error {
         ctor: String,
         has_message: bool,
@@ -326,6 +330,10 @@ impl WirePayload {
                 WireNode::DomException { name, message } => {
                     name.len().saturating_add(message.len().saturating_mul(2))
                 }
+                WireNode::ToolExecutionError { message, cause } => message
+                    .len()
+                    .saturating_mul(2)
+                    .saturating_add(val_bytes(cause)),
                 WireNode::Error {
                     ctor,
                     message,
@@ -435,6 +443,40 @@ pub(crate) fn clone_in_realm_with_options<'s>(
         transfer_or_opts,
         allow_seq,
         target_win,
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CrossRealmCloneFail {
+    /// Serialization failed (uncloneable value, throwing getter, depth/budget).
+    Serialize,
+    /// Deserialization failed in the target realm (cross-origin OPFS handle,
+    /// cross-site `WebAssembly.Module`, or unexposed interface).
+    Deserialize,
+}
+
+/// Structured-clones `value` using `top_global` for canonical host brand checks,
+/// enforces cross-origin `OpfsHandle` / cross-site `WebAssembly.Module` rules,
+/// and decodes directly inside `target_ctx` (or `scope` when `None`), optionally
+/// stripping `.stack` from all decoded `Error` objects.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn clone_between_realms<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    top_global: Local<'_, v8::Object>,
+    target_ctx: Option<Local<'s, v8::Context>>,
+    value: Local<'s, v8::Value>,
+    same_origin: bool,
+    same_site: bool,
+    strip_error_stacks: bool,
+) -> Result<Local<'s, v8::Value>, CrossRealmCloneFail> {
+    encode::clone_between_realms_impl(
+        scope,
+        top_global,
+        target_ctx,
+        value,
+        same_origin,
+        same_site,
+        strip_error_stacks,
     )
 }
 

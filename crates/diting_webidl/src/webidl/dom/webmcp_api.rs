@@ -10,12 +10,15 @@
 
 #[path = "webmcp_core.rs"]
 mod core_d2;
+#[path = "webmcp_error.rs"]
+mod error_d2;
 #[path = "webmcp_forms.rs"]
 mod forms_d2;
 #[path = "webmcp_manager.rs"]
 mod manager_d2;
 #[path = "webmcp_origin.rs"]
 mod origin_d2;
+pub(crate) use error_d2::{make_tool_execution_error_v8_str, read_tee_cause, set_tee_cause};
 use origin_d2::{
     active, frame_el_of, frame_id_of, origin_of, policy_ok, same_origin_docs, same_tree, top_of,
 };
@@ -73,6 +76,7 @@ const CTOR_ABORT_CTRL: u32 = 6;
 const CTOR_SET_TIMEOUT: u32 = 7;
 const CTOR_TM: u32 = 8;
 const CTOR_NAV_SENTINEL: u32 = 9;
+const CTOR_CLEAR_TIMEOUT: u32 = 10;
 
 // Lazy realm state array (`global[PRIV_REALM]`, len 5)
 const REALM_LIVE: u32 = 0;
@@ -81,7 +85,7 @@ const REALM_CDP_LAST: u32 = 2;
 const REALM_CDP_INV: u32 = 3;
 const REALM_SOURCES: u32 = 4;
 
-// Per-document state array (`mc[PRIV_MC_STATE]` / `tm[PRIV_TM_STATE]`, len 15)
+// Per-document state array (`mc[PRIV_MC_STATE]` / `tm[PRIV_TM_STATE]`, len 16)
 const ST_MC: u32 = 0;
 const ST_DOC: u32 = 1;
 const ST_WIN: u32 = 2;
@@ -97,6 +101,7 @@ const ST_PENDING: u32 = 11;
 const ST_TM: u32 = 12;
 const ST_TM_ON_TOOLACTIVATED: u32 = 13;
 const ST_TM_ON_TOOLCANCEL: u32 = 14;
+const ST_WAIT_COUNT: u32 = 15;
 
 const FLAG_UNLOADED: i32 = 1 << 0;
 const FLAG_DETACHED: i32 = 1 << 1;
@@ -186,11 +191,14 @@ crate::webidl::core::v8_util::ext_refs!(=>
     manager_d2::cb_ts_ctor,
     manager_d2::cb_ts_source_get,
     manager_d2::cb_ts_tools_get,
+    manager_d2::cb_ts_ready_get,
     manager_d2::cb_ts_onchange_get,
     manager_d2::cb_ts_onchange_set,
     manager_d2::cb_ts_refresh,
     manager_d2::cb_ts_abort,
     manager_d2::cb_ts_fire_change,
+    manager_d2::cb_wait_settle,
+    error_d2::cb_tee_cause_get,
 );
 
 // ============================================================================
@@ -435,12 +443,6 @@ fn promise_resolve_val<'s>(s: &mut Scope<'s, '_>, val: Val<'_>) -> Option<Local<
     let r = v8::PromiseResolver::new(s)?;
     let _ = r.resolve(s, val);
     Some(r.get_promise(s))
-}
-
-fn p_resolve_noop(s: &mut Scope<'_, '_>, val: Val<'_>) {
-    if let Some(p) = promise_resolve_val(s, val) {
-        attach_noop_catch(s, p.into());
-    }
 }
 
 fn add_ev_once(s: &mut Scope<'_, '_>, target: Obj<'_>, ty: &str, cb: FnL<'_>) {
@@ -1312,6 +1314,10 @@ pub fn install_webmcp(scope: &mut Scope<'_, '_>, global: Obj<'_>) {
         let tools_k: Local<Name> = istr(scope, b"tools").into();
         define_accessor(scope, &h, ts_proto, tools_k, tools_gf, None, true, true);
 
+        let ready_gf = make_native_fn(scope, manager_d2::cb_ts_ready_get, "get ready", 0, None);
+        let ready_k: Local<Name> = istr(scope, b"ready").into();
+        define_accessor(scope, &h, ts_proto, ready_k, ready_gf, None, true, true);
+
         let oc_gf = make_native_fn(
             scope,
             manager_d2::cb_ts_onchange_get,
@@ -1332,12 +1338,14 @@ pub fn install_webmcp(scope: &mut Scope<'_, '_>, global: Obj<'_>) {
         seal_iface(scope, ts_ctor, ts_proto);
     });
 
+    error_d2::install_tool_execution_error(scope, global, &h);
+
     let undef: Val = v8::undefined(scope).into();
     let et_dispatch = get_proto(scope, global, "EventTarget")
         .and_then(|(_, p)| get_prop(scope, p, "dispatchEvent"))
         .unwrap_or(undef);
     let nav_sym: Val = v8::Symbol::new(scope, None).into();
-    let ctors_elems: [Val; 10] = [
+    let ctors_elems: [Val; 11] = [
         ctor_obj.into(),
         tool_ctor_opt.map_or(undef, Into::into),
         get_prop(scope, global, "EventTarget").unwrap_or(undef),
@@ -1348,6 +1356,7 @@ pub fn install_webmcp(scope: &mut Scope<'_, '_>, global: Obj<'_>) {
         get_prop(scope, global, "setTimeout").unwrap_or(undef),
         tm_ctor_opt.map_or(undef, Into::into),
         nav_sym,
+        get_prop(scope, global, "clearTimeout").unwrap_or(undef),
     ];
     let ctors = v8::Array::new_with_elements(scope, &ctors_elems);
     set_priv_val(scope, global, PRIV_CTORS, ctors.into());

@@ -2005,3 +2005,386 @@ async fn test_webmcp_p03_schema_popup_and_initial_blank_replacement() {
         })
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_webmcp_tool_execution_error_surface_and_capture() {
+    let mut rt = setup_runtime(
+        r#"<!DOCTYPE html><html><body>
+            <form id="decl_f" toolautosubmit toolname="decl_reject" tooldescription="Declarative reject">
+                <input name="q" type="text">
+                <button type="submit">Go</button>
+            </form>
+            <iframe id="child"></iframe>
+        </body></html>"#,
+    );
+    rt.set_url("https://example.test/");
+    let out = rt
+        .evaluate_remote(
+            r#"(async () => {
+                const mc = document.modelContext;
+                const registerAndGet = async (name, execute) => {
+                    const ac = new AbortController();
+                    await mc.registerTool({ name, description: `tool ${name}`, execute }, { signal: ac.signal });
+                    const tools = await mc.getTools();
+                    return { tool: tools.find(t => t.name === name), ac };
+                };
+                const execErr = async (name, makeReason) => {
+                    const { tool, ac } = await registerAndGet(name, async () => { throw makeReason(); });
+                    const err = await mc.executeTool(tool).then(() => null, e => e);
+                    ac.abort();
+                    return err;
+                };
+
+                // 1. Interface surface & non-constructibility & brand check.
+                const protoChainOk = Object.getPrototypeOf(ToolExecutionError.prototype) === DOMException.prototype
+                    && Object.getPrototypeOf(ToolExecutionError) === DOMException;
+                let ctorThrows = false;
+                try { new ToolExecutionError('x'); } catch (e) { ctorThrows = e instanceof TypeError; }
+                let brandThrows = false;
+                try {
+                    Object.getOwnPropertyDescriptor(ToolExecutionError.prototype, 'cause')
+                        .get.call(new DOMException('x'));
+                } catch (e) { brandThrows = e instanceof TypeError; }
+                const cw = document.getElementById('child').contentWindow;
+                const childProtoOk = typeof cw.ToolExecutionError === 'function'
+                    && Object.getPrototypeOf(cw.ToolExecutionError.prototype) === cw.DOMException.prototype;
+
+                // 2. Error, TypeError, nested cause, Error subclass, DOMException, primitives, uncloneable.
+                const errPlain = await execErr('e_plain', () => new Error('future date'));
+                const plainOk = errPlain instanceof ToolExecutionError
+                    && errPlain instanceof DOMException
+                    && errPlain.name === 'ToolExecutionError'
+                    && errPlain.code === 0
+                    && errPlain.message === 'future date'
+                    && String(errPlain) === 'ToolExecutionError: future date'
+                    && errPlain.cause instanceof Error
+                    && Object.getPrototypeOf(errPlain.cause) === Error.prototype
+                    && !('cause' in errPlain.cause);
+
+                const origType = new TypeError('bad type');
+                const errType = await execErr('e_type', () => origType);
+                const typeOk = errType.cause instanceof TypeError
+                    && errType.cause !== origType
+                    && errType.cause.message === 'bad type';
+
+                const errChain = await execErr('e_chain',
+                    () => new RangeError('outer', { cause: new SyntaxError('inner') }));
+                const chainOk = errChain.message === 'outer'
+                    && errChain.cause instanceof RangeError
+                    && errChain.cause.cause instanceof SyntaxError
+                    && errChain.cause.cause.message === 'inner';
+
+                class ValidationError extends Error {
+                    constructor(m) { super(m); this.name = 'ValidationError'; this.field = 'x'; }
+                }
+                const errSub = await execErr('e_sub', () => new ValidationError('bad field'));
+                const subOk = errSub.message === 'bad field'
+                    && Object.getPrototypeOf(errSub.cause) === Error.prototype
+                    && errSub.cause.name === 'Error'
+                    && !('field' in errSub.cause);
+
+                const errDom = await execErr('e_dom', () => new DOMException('missing', 'NotFoundError'));
+                const domOk = errDom.name === 'ToolExecutionError'
+                    && errDom.message === 'missing'
+                    && errDom.cause instanceof DOMException
+                    && errDom.cause.name === 'NotFoundError';
+
+                const errStr = await execErr('e_str', () => 'raw text');
+                const errObj = await execErr('e_obj', () => ({ code: 7 }));
+                const errUndef = await execErr('e_undef', () => undefined);
+                const errNull = await execErr('e_null', () => null);
+                const errFn = await execErr('e_fn', () => function uncloneable() {});
+                const errBadCause = await execErr('e_badc', () => new Error('msg', { cause: () => {} }));
+                const primAndUncloneOk = errStr.message === 'raw text' && errStr.cause === 'raw text'
+                    && errObj.message === '[object Object]' && errObj.cause.code === 7
+                    && errUndef.message === 'undefined' && errUndef.cause === undefined
+                    && errNull.message === 'null' && errNull.cause === null
+                    && errFn.message === String(function uncloneable() {}) && errFn.cause === undefined
+                    && errBadCause.message === 'msg' && errBadCause.cause === undefined;
+
+                // 3. Message getter throw & read-before-serialize order.
+                const errThrowGet = await execErr('e_tget', () => ({ get message() { throw new Error('g'); } }));
+                let reads = 0;
+                const errChanging = await execErr('e_chg', () => ({
+                    get message() { return ++reads === 1 ? 'first read' : 'second read'; },
+                }));
+                const getterOrderOk = errThrowGet.message === '' && errThrowGet.cause === undefined
+                    && reads === 2 && errChanging.message === 'first read' && errChanging.cause.message === 'second read';
+
+                // 4. Stack stripping across Object/Array/Map/Set/Error.cause/ToolExecutionError.cause.
+                const mkOwnerErr = new Function('m', 'o', 'return new Error(m, o);\n//# sourceURL=tool-owner.js');
+                const rich = {
+                    error: mkOwnerErr('o'),
+                    array: [mkOwnerErr('a')],
+                    map: new Map([[mkOwnerErr('mk'), mkOwnerErr('mv')]]),
+                    set: new Set([mkOwnerErr('s')]),
+                    chain: mkOwnerErr('c1', { cause: mkOwnerErr('c2') }),
+                };
+                const origHasStack = String(rich.error.stack).includes('tool-owner.js');
+                const errStacks = await execErr('e_stacks', () => rich);
+                const [[mk, mv]] = errStacks.cause.map;
+                const [sv] = errStacks.cause.set;
+                const allStripped = [errStacks.cause.error, errStacks.cause.array[0], mk, mv, sv,
+                    errStacks.cause.chain, errStacks.cause.chain.cause]
+                    .every(c => c instanceof Error && !String(c.stack).includes('tool-owner.js'));
+                const origStillHasStack = String(rich.error.stack).includes('tool-owner.js');
+
+                // 5. Sync throw + Tool.execute() + structuredClone + mutable cause DataCloneError + chaining.
+                const { tool: syncTool, ac: syncAc } = await registerAndGet('e_sync', () => { throw new TypeError('sync'); });
+                const syncErr = await mc.executeTool(syncTool).then(() => null, e => e);
+                const viaToolExec = await syncTool.execute({}).then(() => null, e => e);
+                syncAc.abort();
+                const syncOk = syncErr instanceof ToolExecutionError && syncErr.message === 'sync' && syncErr.cause instanceof TypeError
+                    && viaToolExec instanceof ToolExecutionError && viaToolExec.cause instanceof TypeError;
+
+                const clonedErr = structuredClone(errChain);
+                const clonedNoCause = structuredClone(errFn);
+                const cloneOk = clonedErr !== errChain && clonedErr instanceof ToolExecutionError
+                    && clonedErr.cause instanceof RangeError && clonedErr.cause !== errChain.cause
+                    && clonedErr.cause.cause instanceof SyntaxError
+                    && clonedNoCause instanceof ToolExecutionError && clonedNoCause.cause === undefined;
+
+                const mutErr = await execErr('e_mut', () => ({ ok: 1 }));
+                mutErr.cause.fn = () => {};
+                let mutCloneName = null;
+                try { structuredClone(mutErr); } catch (e) { mutCloneName = e && e.name; }
+
+                const { tool: innerT, ac: innerAc } = await registerAndGet('e_in', async () => { throw { message: 'in' }; });
+                const { tool: outerT, ac: outerAc } = await registerAndGet('e_out', async () => {
+                    const ie = await mc.executeTool(innerT).then(() => null, e => e);
+                    ie.cause.added = mkOwnerErr('added');
+                    throw ie;
+                });
+                const chainedErr = await mc.executeTool(outerT).then(() => null, e => e);
+                outerAc.abort();
+                innerAc.abort();
+                const nestedTeeOk = chainedErr instanceof ToolExecutionError
+                    && chainedErr.message === 'in'
+                    && chainedErr.cause instanceof ToolExecutionError
+                    && chainedErr.cause.cause.added instanceof Error
+                    && !String(chainedErr.cause.cause.added.stack).includes('tool-owner.js');
+
+                // 6. Abort reason & unserializable result & declarative respondWith rejection stay unchanged.
+                const { tool: abortT, ac: abortAc } = await registerAndGet('e_ab', (_in, { signal }) =>
+                    new Promise((_res, rej) => signal.addEventListener('abort', () => rej(new Error('tool')))));
+                const callAc = new AbortController();
+                const abP = mc.executeTool(abortT, {}, { signal: callAc.signal });
+                callAc.abort('caller-reason');
+                const abortRes = await abP.then(() => null, e => e);
+                abortAc.abort();
+
+                const { tool: circT, ac: circAc } = await registerAndGet('e_circ', () => { const a = {}; a.a = a; return a; });
+                const circErr = await mc.executeTool(circT).then(() => null, e => e);
+                circAc.abort();
+
+                const form = document.getElementById('decl_f');
+                form.addEventListener('submit', e => {
+                    e.preventDefault();
+                    e.respondWith(Promise.reject('decl-fail'));
+                }, { once: true });
+                const declTools = await mc.getTools();
+                const declTool = declTools.find(t => t.name === 'decl_reject');
+                const declErr = await mc.executeTool(declTool, { q: 'hi' }).then(() => null, e => e);
+
+                // 7. Detaching tool iframe inside reason.message getter must not crash.
+                const detIframe = document.createElement('iframe');
+                document.body.appendChild(detIframe);
+                const detDoc = detIframe.contentDocument;
+                await detDoc.modelContext.registerTool({
+                    name: 'detach_during_reject',
+                    description: 'detaches iframe inside message getter',
+                    execute: () => Promise.reject({
+                        get message() {
+                            detIframe.remove();
+                            return 'detached';
+                        },
+                    }),
+                });
+                const detTool = (await mc.getTools()).find(t => t.name === 'detach_during_reject');
+                let detachSettled = false;
+                await mc.executeTool(detTool).catch(() => { detachSettled = true; });
+
+                return {
+                    protoChainOk, ctorThrows, brandThrows, childProtoOk,
+                    plainOk, typeOk, chainOk, subOk, domOk, primAndUncloneOk,
+                    getterOrderOk, origHasStack, allStripped, origStillHasStack,
+                    syncOk, cloneOk, mutCloneName, nestedTeeOk,
+                    abortRes,
+                    circErrName: circErr && circErr.name,
+                    declErrName: declErr && declErr.name,
+                    declIsNotTee: !(declErr instanceof ToolExecutionError),
+                    detachSettled,
+                };
+            })()"#,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.value.unwrap(),
+        serde_json::json!({
+            "protoChainOk": true,
+            "ctorThrows": true,
+            "brandThrows": true,
+            "childProtoOk": true,
+            "plainOk": true,
+            "typeOk": true,
+            "chainOk": true,
+            "subOk": true,
+            "domOk": true,
+            "primAndUncloneOk": true,
+            "getterOrderOk": true,
+            "origHasStack": true,
+            "allStripped": true,
+            "origStillHasStack": true,
+            "syncOk": true,
+            "cloneOk": true,
+            "mutCloneName": "DataCloneError",
+            "nestedTeeOk": true,
+            "abortRes": "caller-reason",
+            "circErrName": "OperationError",
+            "declErrName": "OperationError",
+            "declIsNotTee": true,
+            "detachSettled": true,
+        })
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn test_webmcp_tool_source_ready_lifecycle() {
+    let mut rt = setup_runtime("<!DOCTYPE html><html><body></body></html>");
+    rt.set_url("https://example.test/");
+    let out = rt
+        .evaluate_remote(
+            r#"(async () => {
+                // Brand check on ToolSource.prototype.ready getter.
+                let readyBrandThrows = false;
+                try {
+                    Object.getOwnPropertyDescriptor(ToolSource.prototype, 'ready').get.call({});
+                } catch (e) { readyBrandThrows = e instanceof TypeError; }
+
+                const ac = new AbortController();
+                const ts = new ToolSource(window, { signal: ac.signal });
+                const initialReady = ts.ready;
+                const initialLen = ts.tools.length;
+
+                const events = [];
+                const nextChange = () => new Promise(resolve => {
+                    ts.addEventListener('change', () => resolve({ tools: ts.tools, ready: ts.ready }), { once: true });
+                });
+                ts.addEventListener('change', () => events.push({ len: ts.tools.length, ready: ts.ready }));
+
+                // 1. Privacy rule: empty source with waitForToolsUntil settling fires NO change & stays ready=false.
+                let resolveEmptyWait;
+                window.toolManager.waitForToolsUntil(new Promise(r => { resolveEmptyWait = r; }));
+                await new Promise(r => setTimeout(r, 20));
+                resolveEmptyWait();
+                await new Promise(r => setTimeout(r, 20));
+                const emptyEventsCount = events.length;
+                const emptyReadyAfterWait = ts.ready;
+
+                // 2. Registering a tool while no wait is pending sets tools + ready=true in one change.
+                const toolAc = new AbortController();
+                const pReg = nextChange();
+                await window.toolManager.registerTool({
+                    name: 'alpha',
+                    execute: () => 'ok',
+                    signal: toolAc.signal,
+                });
+                const regSnap = await pReg;
+                const toolsAfterReg = regSnap.tools;
+                const regOk = regSnap.ready === true && toolsAfterReg.length === 1 && Object.isFrozen(toolsAfterReg);
+
+                // 3. Overlapping waitForToolsUntil transitions ready true -> false preserving exact `tools` identity.
+                let resolveW1, rejectW2;
+                const pWaitStart = nextChange();
+                window.toolManager.waitForToolsUntil(new Promise(r => { resolveW1 = r; }));
+                document.modelContext.waitForToolsUntil(new Promise((_r, rej) => { rejectW2 = rej; }));
+                const waitStartSnap = await pWaitStart;
+                const waitStartOk = waitStartSnap.ready === false && waitStartSnap.tools === toolsAfterReg;
+
+                // Settling only w1 keeps ready=false (no premature change).
+                const countBeforeW1 = events.length;
+                resolveW1();
+                await new Promise(r => setTimeout(r, 20));
+                const w1StillWaiting = ts.ready === false && events.length === countBeforeW1;
+
+                // Rejecting w2 finishes all waits -> ready flips false -> true preserving exact `tools` identity!
+                const pWaitDone = nextChange();
+                rejectW2(new Error('wait failed'));
+                const waitDoneSnap = await pWaitDone;
+                const waitDoneOk = waitDoneSnap.ready === true && waitDoneSnap.tools === toolsAfterReg;
+
+                // 4. Registering a second tool during an active wait updates tools with ready=false,
+                //    then settling wait flips ready=true keeping the new FrozenArray identical.
+                let resolveW3;
+                const pW3Start = nextChange();
+                window.toolManager.waitForToolsUntil(new Promise(r => { resolveW3 = r; }));
+                await pW3Start;
+
+                const toolAc2 = new AbortController();
+                const pReg2 = nextChange();
+                await window.toolManager.registerTool({
+                    name: 'beta',
+                    execute: () => 'ok2',
+                    signal: toolAc2.signal,
+                });
+                const reg2Snap = await pReg2;
+                const reg2DuringWaitOk = reg2Snap.ready === false
+                    && reg2Snap.tools.length === 2
+                    && reg2Snap.tools !== toolsAfterReg;
+
+                const pW3Done = nextChange();
+                resolveW3();
+                const w3DoneSnap = await pW3Done;
+                const w3DoneOk = w3DoneSnap.ready === true && w3DoneSnap.tools === reg2Snap.tools;
+
+                // 5. Aborting ToolSource resets ready=false and tools=[] synchronously and fires change.
+                const pAbort = nextChange();
+                ac.abort();
+                const syncAfterAbort = ts.ready === false && ts.tools.length === 0;
+                const abortSnap = await pAbort;
+                const abortOk = syncAfterAbort && abortSnap.ready === false && abortSnap.tools.length === 0;
+
+                toolAc.abort();
+                toolAc2.abort();
+
+                return {
+                    readyBrandThrows,
+                    initialReady,
+                    initialLen,
+                    emptyEventsCount,
+                    emptyReadyAfterWait,
+                    regOk,
+                    waitStartOk,
+                    w1StillWaiting,
+                    waitDoneOk,
+                    reg2DuringWaitOk,
+                    w3DoneOk,
+                    abortOk,
+                };
+            })()"#,
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        out.value.unwrap(),
+        serde_json::json!({
+            "readyBrandThrows": true,
+            "initialReady": false,
+            "initialLen": 0,
+            "emptyEventsCount": 0,
+            "emptyReadyAfterWait": false,
+            "regOk": true,
+            "waitStartOk": true,
+            "w1StillWaiting": true,
+            "waitDoneOk": true,
+            "reg2DuringWaitOk": true,
+            "w3DoneOk": true,
+            "abortOk": true,
+        })
+    );
+}

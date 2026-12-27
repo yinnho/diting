@@ -4,10 +4,10 @@ use v8::{Local, ValueDeserializerHelper};
 
 use super::{
     MAX_WIRE_BYTES, MAX_WIRE_DEPTH, MAX_WIRE_NODES, NodeId, ScDeserializerDelegate, WireNode,
-    WirePayload, WireVal, get_ctor, make_ab_from_bytes, make_wtf16, throw_range_err,
+    WirePayload, WireVal, get_ctor, get_ctor_obj, make_ab_from_bytes, make_wtf16, throw_range_err,
 };
 use crate::webidl::core::convert::new_dom_exception;
-use crate::webidl::fetch::blob_form::{set_prop, v8_str};
+use crate::webidl::fetch::blob_form::{get_prop, set_prop, v8_str};
 use crate::webidl::storage::opfs;
 use crate::webidl::streams::message_port;
 use crate::webidl::worker::clone_helpers::mint_image_bitmap_dims;
@@ -63,6 +63,29 @@ pub(super) fn decode_payload<'s>(
     opaque: &[Local<'s, v8::Value>],
     max_depth: usize,
 ) -> Option<Local<'s, v8::Value>> {
+    decode_payload_opts(
+        scope,
+        global,
+        payload,
+        rx_ports,
+        rx_stream_ports,
+        opaque,
+        max_depth,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // Structured-clone wire decoder with stack-stripping option
+pub(super) fn decode_payload_opts<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    global: Local<'_, v8::Object>,
+    payload: &WirePayload,
+    rx_ports: &[Local<'s, v8::Object>],
+    rx_stream_ports: &[Local<'s, v8::Object>],
+    opaque: &[Local<'s, v8::Value>],
+    max_depth: usize,
+    strip_error_stacks: bool,
+) -> Option<Local<'s, v8::Value>> {
     let mut built: Vec<Option<Local<'s, v8::Value>>> = vec![None; payload.nodes.len()];
     decode_val(
         scope,
@@ -75,6 +98,7 @@ pub(super) fn decode_payload<'s>(
         &mut built,
         0,
         max_depth,
+        strip_error_stacks,
     )
 }
 
@@ -90,6 +114,7 @@ fn decode_val<'s>(
     built: &mut [Option<Local<'s, v8::Value>>],
     depth: usize,
     max_depth: usize,
+    strip_error_stacks: bool,
 ) -> Option<Local<'s, v8::Value>> {
     if depth >= max_depth {
         throw_range_err(scope, "Maximum call stack size exceeded");
@@ -119,6 +144,7 @@ fn decode_val<'s>(
             built,
             depth,
             max_depth,
+            strip_error_stacks,
         ),
     }
 }
@@ -137,6 +163,7 @@ fn decode_leaf_node<'s>(
     built: &mut [Option<Local<'s, v8::Value>>],
     depth: usize,
     max_depth: usize,
+    strip_error_stacks: bool,
 ) -> Option<Local<'s, v8::Value>> {
     let inst: Local<v8::Value> = match node {
         WireNode::ArrayBuffer(bytes) => make_ab_from_bytes(scope, bytes).into(),
@@ -170,6 +197,7 @@ fn decode_leaf_node<'s>(
                 built,
                 depth + 1,
                 max_depth,
+                strip_error_stacks,
             )?;
             let ctor = get_ctor(scope, global, kind.ctor_name())?;
             let off_v = v8::Number::new(scope, *byte_offset as f64);
@@ -193,6 +221,7 @@ fn decode_leaf_node<'s>(
                 built,
                 depth + 1,
                 max_depth,
+                strip_error_stacks,
             )?;
             let ctor = get_ctor(scope, global, "DataView")?;
             let off_v = v8::Number::new(scope, *byte_offset as f64);
@@ -212,6 +241,7 @@ fn decode_leaf_node<'s>(
                 built,
                 depth + 1,
                 max_depth,
+                strip_error_stacks,
             )?;
             let ab = Local::<v8::ArrayBuffer>::try_from(buf_v).ok()?;
             let ctx = scope.get_current_context();
@@ -455,6 +485,7 @@ fn decode_node<'s>(
     built: &mut [Option<Local<'s, v8::Value>>],
     depth: usize,
     max_depth: usize,
+    strip_error_stacks: bool,
 ) -> Option<Local<'s, v8::Value>> {
     if depth >= max_depth {
         throw_range_err(scope, "Maximum call stack size exceeded");
@@ -479,6 +510,7 @@ fn decode_node<'s>(
                     built,
                     depth + 1,
                     max_depth,
+                    strip_error_stacks,
                 )?;
                 arr.set_index(scope, i as u32, iv);
             }
@@ -486,6 +518,37 @@ fn decode_node<'s>(
             let copy = mk_fl.call(scope, global.into(), &[arr.into()])?;
             built[id] = Some(copy);
             Some(copy)
+        }
+        WireNode::ToolExecutionError { message, cause } => {
+            // [Exposed=Window, SecureContext]: fail deserialization in Workers
+            // (fires `messageerror`) or non-secure contexts.
+            if get_ctor_obj(scope, global, "ToolExecutionError").is_none()
+                || get_prop(scope, global, "isSecureContext").is_some_and(|v| v.is_false())
+            {
+                return None;
+            }
+            let msg_s = make_wtf16(scope, message);
+            let undef: Local<v8::Value> = v8::undefined(scope).into();
+            let tee_obj = crate::webidl::dom::webmcp_api::make_tool_execution_error_v8_str(
+                scope, global, msg_s, undef,
+            )?;
+            let tee_v: Local<v8::Value> = tee_obj.into();
+            built[id] = Some(tee_v);
+            let cause_v = decode_val(
+                scope,
+                global,
+                cause,
+                nodes,
+                rx_ports,
+                rx_stream_ports,
+                opaque,
+                built,
+                depth + 1,
+                max_depth,
+                strip_error_stacks,
+            )?;
+            crate::webidl::dom::webmcp_api::set_tee_cause(scope, tee_obj, cause_v);
+            Some(tee_v)
         }
         WireNode::Error {
             ctor,
@@ -504,7 +567,10 @@ fn decode_node<'s>(
             };
             let err_v: Local<v8::Value> = err_obj.into();
             built[id] = Some(err_v);
-            if let Some(st_units) = stack {
+            if strip_error_stacks {
+                let sk = v8_str(scope, "stack");
+                let _ = err_obj.delete(scope, sk.into());
+            } else if let Some(st_units) = stack {
                 let sk = v8_str(scope, "stack");
                 let sv = make_wtf16(scope, st_units);
                 let mut d = v8::PropertyDescriptor::new_from_value_writable(sv.into(), true);
@@ -524,6 +590,7 @@ fn decode_node<'s>(
                     built,
                     depth + 1,
                     max_depth,
+                    strip_error_stacks,
                 )?;
                 let ck = v8_str(scope, "cause");
                 let mut d = v8::PropertyDescriptor::new_from_value_writable(cv, true);
@@ -554,6 +621,7 @@ fn decode_node<'s>(
                     built,
                     depth + 1,
                     max_depth,
+                    strip_error_stacks,
                 )?;
                 let vv = decode_val(
                     scope,
@@ -566,6 +634,7 @@ fn decode_node<'s>(
                     built,
                     depth + 1,
                     max_depth,
+                    strip_error_stacks,
                 )?;
                 if let WireVal::Number(idx_f) = k_wire {
                     let ks = v8_str(scope, &(*idx_f as u32).to_string());
@@ -595,6 +664,7 @@ fn decode_node<'s>(
                     built,
                     depth + 1,
                     max_depth,
+                    strip_error_stacks,
                 )?;
                 let _ = obj.create_data_property(scope, kv.into(), vv);
             }
@@ -616,6 +686,7 @@ fn decode_node<'s>(
                     built,
                     depth + 1,
                     max_depth,
+                    strip_error_stacks,
                 )?;
                 let vv = decode_val(
                     scope,
@@ -628,6 +699,7 @@ fn decode_node<'s>(
                     built,
                     depth + 1,
                     max_depth,
+                    strip_error_stacks,
                 )?;
                 let _ = m.set(scope, kv, vv);
             }
@@ -649,6 +721,7 @@ fn decode_node<'s>(
                     built,
                     depth + 1,
                     max_depth,
+                    strip_error_stacks,
                 )?;
                 let _ = s.add(scope, iv);
             }
@@ -666,6 +739,7 @@ fn decode_node<'s>(
             built,
             depth,
             max_depth,
+            strip_error_stacks,
         ),
     }
 }

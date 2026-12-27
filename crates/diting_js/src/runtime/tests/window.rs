@@ -1448,6 +1448,7 @@ async fn window_own_property_face_matches_chrome_truth() {
         "Tool",
         "ToolActivatedEvent",
         "ToolCancelEvent",
+        "ToolExecutionError",
         "ToolManager",
         "ToolSource",
         "toolManager",

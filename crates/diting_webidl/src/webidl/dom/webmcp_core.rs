@@ -9,7 +9,7 @@
 use crate::webidl::core::v8_util::{
     as_arr, as_fn, as_obj, as_str, get_priv_val, idx_arr, idx_bool, idx_f64, idx_fn, idx_i32,
     idx_map, idx_obj, idx_set, idx_str_lossy, istr, priv_get_fn, prop_bool, prop_fn, prop_obj,
-    prop_str_lossy, rejected_promise, set_priv_val, set_prop_bool, set_prop_str, webidl_cb,
+    rejected_promise, set_priv_val, set_prop_bool, set_prop_str, webidl_cb,
 };
 use std::collections::HashSet;
 
@@ -21,12 +21,12 @@ use super::{
     PRIV_TOOL_DATA, REALM_CDP_INV, REALM_CDP_LAST, REALM_CDP_SEQ, REALM_LIVE, REC_ANNOTATIONS,
     REC_CDP_SENT, REC_DESCRIPTION, REC_EXECUTE, REC_EXPOSED, REC_HAS_NLP, REC_IS_DECL, REC_NAME,
     REC_OUTPUT_SCHEMA, REC_SCHEMA, REC_STATE, REC_TITLE, ST_DOC, ST_FLAGS, ST_INCOMING,
-    ST_OUTGOING, ST_TOOLS, Scope, TD_ORIGIN, TD_OWNER, TD_REC, Val, WHAT_EXECUTE, active,
-    add_ev_once, ctors_arr, dex, emit_cdp_event, fail_dex, fail_range, fail_type, fire_event,
-    flag_has, flag_set, forms_d2, frame_el_of, frame_id_of, get_or_init_realm, get_realm,
-    is_dom_exception_for_realm, later, manager_d2, mk_cb, nav_sentinel, need_mc_state, origin_of,
-    p_resolve_noop, policy_ok, promise_resolve_val, realm_of, rm_ev_tc, same_origin_docs,
-    same_tree, schedule_microtask, settle_promise_in_realm, state_of_doc, tool_data_of, win_of_doc,
+    ST_OUTGOING, ST_TOOLS, ST_WAIT_COUNT, Scope, TD_ORIGIN, TD_OWNER, TD_REC, Val, WHAT_EXECUTE,
+    active, add_ev_once, ctors_arr, dex, emit_cdp_event, error_d2, fail_dex, fail_range, fail_type,
+    fire_event, flag_has, flag_set, forms_d2, frame_el_of, frame_id_of, get_or_init_realm,
+    get_realm, later, manager_d2, mk_cb, nav_sentinel, need_mc_state, origin_of, policy_ok,
+    promise_resolve_val, realm_of, rm_ev_tc, same_origin_docs, same_tree, schedule_microtask,
+    settle_promise_in_realm, state_of_doc, tool_data_of, win_of_doc,
 };
 use crate::webidl::core::convert::throw_type_error;
 use crate::webidl::core::dispatch::unwrap_platform_proxy;
@@ -34,6 +34,7 @@ use crate::webidl::crypto::crypto_keys::as_resolver;
 use crate::webidl::dom::event_hooks::is_instance_of_ctor;
 use crate::webidl::fetch::blob_form::{call_method, get_prop, set_prop, v8_str};
 use crate::webmcp::{compare_tool_names, normalize_secure_origin, validate_tool_name};
+use crate::worker_wire::CrossRealmCloneFail;
 
 const MAX_EXPOSED_ORIGINS: usize = 64;
 const MAX_CONCURRENT_INVOCATIONS: usize = 64;
@@ -135,7 +136,7 @@ pub(super) fn for_doc<'s>(s: &mut Scope<'s, '_>, g: Obj<'_>, doc: Obj<'_>) -> Op
         .or_else(|| fe.and_then(|f| prop_obj(s, f, "_iframeWin")))
         .unwrap_or(g_loc);
     let (null_v, undef): (Val, Val) = (v8::null(s).into(), v8::undefined(s).into());
-    let elems: [Val; 15] = [
+    let elems: [Val; 16] = [
         mc.into(),
         doc_l.into(),
         win.into(),
@@ -151,6 +152,7 @@ pub(super) fn for_doc<'s>(s: &mut Scope<'s, '_>, g: Obj<'_>, doc: Obj<'_>) -> Op
         null_v,
         null_v,
         null_v,
+        v8::Integer::new(s, 0).into(),
     ];
     let st = v8::Array::new_with_elements(s, &elems);
     set_priv_val(s, mc, PRIV_MC_STATE, st.into());
@@ -597,7 +599,7 @@ webidl_cb!(pub(super) fn cb_mc_wait_for_tools_until(scope, global, args) -> Opti
         return None;
     }
     if check_policy(scope, global, st, WHAT_WAIT) {
-        p_resolve_noop(scope, args.get(0));
+        manager_d2::track_wait_for_tools_until(scope, global, st, args.get(0));
     }
 });
 
@@ -1006,36 +1008,6 @@ pub(super) fn inv_cancel_now(s: &mut Scope<'_, '_>, g: Obj<'_>, inv: Arr<'_>, re
     later(s, g, cb_inv_cancel_later, Some(inv.into()));
 }
 
-fn map_tool_error<'s>(
-    s: &mut Scope<'s, '_>,
-    g: Obj<'_>,
-    st: Arr<'_>,
-    rec: Arr<'_>,
-    err: Val<'_>,
-    fallback: &str,
-) -> Val<'s> {
-    if idx_bool(s, rec, REC_IS_DECL)
-        && is_dom_exception_for_realm(s, g, Some(st), err)
-        && let Some(eo) = as_obj(err)
-    {
-        let ename = prop_str_lossy(s, eo, "name").unwrap_or_default();
-        if matches!(
-            ename.as_str(),
-            "DataError" | "AbortError" | "InvalidStateError" | "OperationError"
-        ) {
-            let emsg = prop_str_lossy(s, eo, "message").unwrap_or_default();
-            return dex(s, g, &emsg, &ename, Some(st));
-        }
-    }
-    dex(
-        s,
-        g,
-        &format!("{WHAT_EXECUTE}: {fallback}"),
-        "OperationError",
-        Some(st),
-    )
-}
-
 pub(super) fn execute_tool_core<'s>(
     s: &mut Scope<'s, '_>,
     g: Obj<'_>,
@@ -1054,6 +1026,16 @@ pub(super) fn execute_tool_core<'s>(
         return None;
     }
     let (rec, tst) = (idx_arr(s, entry, TD_REC)?, idx_arr(s, entry, TD_OWNER)?);
+    if !is_tool_execute && !idx_bool(s, rec, REC_HAS_NLP) {
+        return fail_exec(
+            s,
+            g,
+            what,
+            "InvalidStateError",
+            "the tool does not have natural language properties.",
+            st,
+        );
+    }
     let name_v = rec.get_index(s, REC_NAME)?;
     let origin_str = idx_str_lossy(s, entry, TD_ORIGIN).unwrap_or_default();
     let structured = is_tool_execute && !idx_bool(s, rec, REC_HAS_NLP);
@@ -1064,7 +1046,20 @@ pub(super) fn execute_tool_core<'s>(
             if as_obj(input_val).is_none() {
                 return fail_type(s, &format!("{what}: input is not an object."));
             }
-            as_obj(manager_d2::structured_clone_in_realm(s, g, tst, input_val)?)?
+            match manager_d2::structured_clone_in_realm_checked(s, g, st, tst, input_val) {
+                Ok(v) => as_obj(v)?,
+                Err(CrossRealmCloneFail::Serialize) => return None,
+                Err(CrossRealmCloneFail::Deserialize) => {
+                    return fail_exec(
+                        s,
+                        g,
+                        what,
+                        "DataCloneError",
+                        "input could not be deserialized in the tool's realm.",
+                        st,
+                    );
+                }
+            }
         }
     } else {
         let arg_text = if input_val.is_undefined() {
@@ -1243,7 +1238,8 @@ pub(super) fn execute_tool_core<'s>(
         if !active(s, tst_doc) {
             inv_fail_detached(s, g, inv, st);
         } else {
-            let out = map_tool_error(s, g, st, rec, err, "the tool threw an exception.");
+            let out =
+                error_d2::map_tool_error(s, g, st, tst, rec, err, "the tool threw an exception.");
             inv_fail_error(s, g, inv, out, "the tool threw an exception");
         }
         return Some(prom.into());
@@ -1339,8 +1335,12 @@ webidl_cb!(pub(super) fn cb_inv_cancel_later(scope, global, args) -> Option<()> 
 
 webidl_cb!(pub(super) fn cb_inv_fulfilled(scope, global, args) -> Option<()> {
     let inv = as_arr(args.data())?;
+    if idx_bool(scope, inv, INV_SETTLED) {
+        return None;
+    }
     let st = idx_arr(scope, inv, INV_ST)?;
-    let tst_doc = idx_arr(scope, inv, INV_TST).and_then(|t| idx_obj(scope, t, ST_DOC));
+    let tst = idx_arr(scope, inv, INV_TST)?;
+    let tst_doc = idx_obj(scope, tst, ST_DOC);
     if tst_doc.is_some_and(|d| !active(scope, d)) {
         inv_fail_detached(scope, global, inv, st);
         return None;
@@ -1352,27 +1352,31 @@ webidl_cb!(pub(super) fn cb_inv_fulfilled(scope, global, args) -> Option<()> {
         inv_done(scope, global, inv, true, n, "Completed", Some(("output", n)));
         return None;
     }
-    let res: Option<(Val, Val)> = {
+    let res: Result<(Val, Val), CrossRealmCloneFail> = {
         v8::tc_scope!(let tc, scope);
         let out = match mode {
             1 => {
                 if raw.is_undefined() {
                     let n: Val = v8::null(tc).into();
-                    Some((n, istr(tc, b"null").into()))
+                    Ok((n, istr(tc, b"null").into()))
                 } else {
-                    serialize_result_json(tc, raw).and_then(|jst| {
-                        manager_d2::parse_json_in_realm(tc, global, st, jst)
-                            .map(|v| (v, jst.into()))
-                    })
+                    serialize_result_json(tc, raw)
+                        .and_then(|jst| {
+                            manager_d2::parse_json_in_realm(tc, global, st, jst)
+                                .map(|v| (v, jst.into()))
+                        })
+                        .ok_or(CrossRealmCloneFail::Serialize)
                 }
             }
-            2 => manager_d2::structured_clone_in_realm(tc, global, st, raw)
+            2 => manager_d2::structured_clone_in_realm_checked(tc, global, tst, st, raw)
                 .map(|v| (v, v8::null(tc).into())),
-            _ => to_execute_tool_string(tc, global, raw).map(|v| (v, v)),
+            _ => to_execute_tool_string(tc, global, raw)
+                .map(|v| (v, v))
+                .ok_or(CrossRealmCloneFail::Serialize),
         };
         if tc.has_caught() {
             tc.reset();
-            None
+            Err(CrossRealmCloneFail::Serialize)
         } else {
             out
         }
@@ -1381,22 +1385,33 @@ webidl_cb!(pub(super) fn cb_inv_fulfilled(scope, global, args) -> Option<()> {
         inv_fail_detached(scope, global, inv, st);
         return None;
     }
-    if let Some((val, cdp_out)) = res {
-        inv_done(scope, global, inv, true, val, "Completed", Some(("output", cdp_out)));
-    } else {
-        let what = if mode == 0 {
-            WHAT_EXECUTE
-        } else {
-            WHAT_TOOL_EXECUTE
-        };
-        let msg = format!("{what}: the tool result is not serializable.");
-        let exc = dex(scope, global, &msg, "OperationError", Some(st));
-        inv_fail_error(scope, global, inv, exc, "the tool result is not serializable");
+    match res {
+        Ok((val, cdp_out)) => {
+            inv_done(scope, global, inv, true, val, "Completed", Some(("output", cdp_out)));
+        }
+        Err(CrossRealmCloneFail::Deserialize) => {
+            let msg = format!("{WHAT_TOOL_EXECUTE}: the tool result could not be deserialized.");
+            let exc = dex(scope, global, &msg, "DataCloneError", Some(st));
+            inv_fail_error(scope, global, inv, exc, "the tool result could not be deserialized");
+        }
+        Err(CrossRealmCloneFail::Serialize) => {
+            let what = if mode == 0 {
+                WHAT_EXECUTE
+            } else {
+                WHAT_TOOL_EXECUTE
+            };
+            let msg = format!("{what}: the tool result is not serializable.");
+            let exc = dex(scope, global, &msg, "OperationError", Some(st));
+            inv_fail_error(scope, global, inv, exc, "the tool result is not serializable");
+        }
     }
 });
 
 webidl_cb!(pub(super) fn cb_inv_rejected(scope, global, args) -> Option<()> {
     let inv = as_arr(args.data())?;
+    if idx_bool(scope, inv, INV_SETTLED) {
+        return None;
+    }
     let (Some(st), Some(tst), Some(rec)) = (
         idx_arr(scope, inv, INV_ST),
         idx_arr(scope, inv, INV_TST),
@@ -1408,7 +1423,7 @@ webidl_cb!(pub(super) fn cb_inv_rejected(scope, global, args) -> Option<()> {
         inv_fail_detached(scope, global, inv, st);
         return None;
     }
-    let out = map_tool_error(scope, global, st, rec, args.get(0), "the tool rejected.");
+    let out = error_d2::map_tool_error(scope, global, st, tst, rec, args.get(0), "the tool rejected.");
     inv_fail_error(scope, global, inv, out, "the tool rejected");
 });
 
@@ -1430,6 +1445,7 @@ pub(super) fn on_unload_doc(s: &mut Scope<'_, '_>, g: Obj<'_>, doc: Obj<'_>, is_
     if let Some(tools) = idx_map(s, st, ST_TOOLS) {
         tools.clear();
     }
+    st.set_index(s, ST_WAIT_COUNT, v8::Integer::new(s, 0).into());
     for (slot, is_outgoing) in [(ST_OUTGOING, true), (ST_INCOMING, false)] {
         let Some(set) = idx_set(s, st, slot) else {
             continue;
@@ -1455,5 +1471,6 @@ pub(super) fn on_unload_doc(s: &mut Scope<'_, '_>, g: Obj<'_>, doc: Obj<'_>, is_
             }
         }
     }
+    manager_d2::stop_tool_sources_for_observer(s, g, st);
     manager_d2::notify_tool_sources_for_state(s, g, st);
 }
