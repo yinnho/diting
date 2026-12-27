@@ -25,12 +25,20 @@ use input_validate::{
     JS_IS_DISABLED_HELPER, MAX_FILE_INPUT_COUNT, MappedKey, Origin, PointerProps, PointerType,
     SourceKind, TouchBatchItem, build_touch_batch_js, buttons_mask, check_viewport_bounds,
     js_opt_str, js_str, load_ctx_state, map_webdriver_key, modifiers_mask, parse_action_sources,
-    pointer_props_json, read_file_specs, save_ctx_state, take_ctx_state,
+    pointer_props_json, read_file_specs, remove_ctx_state, save_ctx_state, take_ctx_state,
 };
 
 const MAX_TICK_SLEEP_MS: u64 = 30_000;
 const INPUT_TIMEOUT_MS: u64 = 15_000;
 const DBLCLICK_INTERVAL_MS: u64 = 550;
+
+/// Clear cached per-context pointer/wheel/key input state (e.g. on cross-document
+/// navigation or context close so reused frame IDs start with fresh coordinates).
+pub(crate) fn clear_input_state_for_contexts(sid: &str, ctx_ids: &[String]) {
+    for cid in ctx_ids {
+        remove_ctx_state(sid, cid);
+    }
+}
 
 /// Dispatch any `input.*` command for active session `sid`.
 pub(crate) async fn dispatch(
@@ -203,8 +211,9 @@ async fn dispatch_key_js(
     let is_enter = kind == NativeKeyKind::KeyDown && mapped.key == "Enter";
     let script = format!(
         "(function(){{var __fid={fid_lit};{JS_FRAME_AND_HIT_HELPERS}\
-         var el=__tDoc.activeElement;\
+         var el=__tDoc.activeElement,inClosed=false;\
          for(var i=0;el&&i<32;i++){{\
+           if(el._shadowRoot&&!el.shadowRoot)inClosed=true;\
            var sr=el.shadowRoot||el._shadowRoot;if(sr&&sr.activeElement){{el=sr.activeElement;continue;}}\
            if(!__fid&&el.tagName==='IFRAME'){{\
              var fh=__c&&__c.iframeHandles?__c.iframeHandles(el,true):null,id=(fh&&fh.doc)||el.contentDocument;\
@@ -213,14 +222,28 @@ async fn dispatch_key_js(
          var tgt=el||__tDoc.body||__tDoc.documentElement||__tDoc,KC=__tWin.KeyboardEvent||KeyboardEvent;\
          var base={{key:{key_lit},code:{code_lit},location:{loc},bubbles:true,cancelable:true,composed:true,view:__tWin,\
            altKey:{alt},ctrlKey:{ctrl},metaKey:{meta},shiftKey:{shift},repeat:{repeat},keyCode:{vk},charCode:0,which:{vk}}};\
-         var notPrev=tgt.dispatchEvent(__mk(new KC('{ev_type}',base))),shouldInsert=false;\
+         var notPrev=tgt.dispatchEvent(__mk(new KC('{ev_type}',base))),shouldInsert=false,insertedInJs=false;\
          if(notPrev&&{send_press}){{\
            var cc=({key_lit}).charCodeAt(0)||0;\
            shouldInsert=tgt.dispatchEvent(__mk(new KC('keypress',Object.assign({{}},base,{{keyCode:cc,charCode:cc,which:cc}}))));\
+           if(shouldInsert&&inClosed&&(tgt.tagName==='INPUT'||tgt.tagName==='TEXTAREA')&&!tgt.disabled&&!tgt.readOnly){{\
+             var ch={key_lit},v=String(tgt.value||'');\
+             var s=typeof tgt.selectionStart==='number'?tgt.selectionStart:v.length;\
+             var e=typeof tgt.selectionEnd==='number'?tgt.selectionEnd:s;\
+             if(e<s){{var tmp=s;s=e;e=tmp;}}\
+             var IC=__tWin.InputEvent||__tWin.Event||Event;\
+             var biOk=tgt.dispatchEvent(__mk(new IC('beforeinput',{{bubbles:true,cancelable:true,composed:true,data:ch,inputType:'insertText'}})));\
+             if(biOk){{\
+               tgt.value=v.slice(0,s)+ch+v.slice(e);\
+               try{{tgt.setSelectionRange(s+ch.length,s+ch.length);}}catch(_){{}}\
+               tgt.dispatchEvent(__mk(new IC('input',{{bubbles:true,composed:true,data:ch,inputType:'insertText'}})));\
+             }}\
+             insertedInJs=true;\
+           }}\
          }}else if(notPrev&&{is_enter}){{\
            tgt.dispatchEvent(__mk(new KC('keypress',Object.assign({{}},base,{{keyCode:13,charCode:13,which:13}}))));\
          }}\
-         return{{notPrev:notPrev,shouldInsert:shouldInsert}};}})()",
+         return{{notPrev:notPrev,shouldInsert:shouldInsert&&!insertedInJs}};}})()",
         loc = mapped.location,
         vk = mapped.vk,
     );
@@ -322,7 +345,17 @@ async fn dispatch_key_step(
         }
         return Ok(());
     }
-    if mapped.location != 0 || repeat || ec.ctx.frame_id.is_some() {
+    let in_closed_shadow = if mapped.location == 0 && !repeat && ec.ctx.frame_id.is_none() {
+        let probe = "(function(){try{var e=document.activeElement;for(var i=0;e&&i<32;i++){if(e._shadowRoot&&!e.shadowRoot)return true;var s=e.shadowRoot||e._shadowRoot;if(s&&s.activeElement){e=s.activeElement;continue;}break;}}catch(_){}return false;})()";
+        eval_priv_json(ec, probe.to_string(), 2_000)
+            .await
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    if mapped.location != 0 || repeat || ec.ctx.frame_id.is_some() || in_closed_shadow {
         let _ = dispatch_key_js(ec, kind, &mapped, modifiers, repeat).await?;
         return Ok(());
     }
@@ -475,7 +508,7 @@ async fn dispatch_wheel_step(
     delta: (i64, i64),
     modifiers: i64,
 ) -> Result<(), BidiError> {
-    if modifiers == 0 {
+    if modifiers == 0 && ec.ctx.frame_id.is_none() {
         return dispatch_op(
             ec,
             NativeInputOp::Wheel {
@@ -496,10 +529,39 @@ async fn dispatch_wheel_step(
     );
     let script = format!(
         "(function(){{var __fid={fid_lit};{JS_FRAME_AND_HIT_HELPERS}\
-         var tgt=__hitEl({x},{y}),WC=__tWin.WheelEvent||WheelEvent;\
-         tgt.dispatchEvent(__mk(new WC('wheel',{{bubbles:true,cancelable:true,composed:true,view:__tWin,\
+         var tgt=__hitEl({x},{y}),WC=__tWin.WheelEvent||WheelEvent,EC=__tWin.Event||Event;\
+         var notPrev=tgt.dispatchEvent(__mk(new WC('wheel',{{bubbles:true,cancelable:true,composed:true,view:__tWin,\
            clientX:{x},clientY:{y},deltaX:{dx},deltaY:{dy},deltaZ:0,deltaMode:0,\
-           altKey:{alt},ctrlKey:{ctrl},metaKey:{meta},shiftKey:{shift}}})));return true;}})()",
+           altKey:{alt},ctrlKey:{ctrl},metaKey:{meta},shiftKey:{shift}}})));\
+         if(notPrev&&({dx}!==0||{dy}!==0)){{\
+           var se=__tDoc.scrollingElement||__tDoc.documentElement||__tDoc.body;\
+           var cur=tgt,scrolled=null;\
+           for(var i=0;cur&&cur.nodeType===1&&cur!==se&&i<64;i++,cur=cur.parentElement){{\
+             var cs=__tWin.getComputedStyle?__tWin.getComputedStyle(cur):null;\
+             var ox=cs?cs.overflowX:'',oy=cs?cs.overflowY:'';\
+             var canX=({dx}!==0)&&(ox==='auto'||ox==='scroll')&&(cur.scrollWidth>cur.clientWidth);\
+             var canY=({dy}!==0)&&(oy==='auto'||oy==='scroll')&&(cur.scrollHeight>cur.clientHeight);\
+             if(canX||canY){{\
+               var bx=cur.scrollLeft||0,by=cur.scrollTop||0;\
+               var nx=Math.max(0,Math.min(cur.scrollWidth-cur.clientWidth,bx+{dx}));\
+               var ny=Math.max(0,Math.min(cur.scrollHeight-cur.clientHeight,by+{dy}));\
+               cur.scrollLeft=nx;cur.scrollTop=ny;\
+               if(cur.scrollLeft!==bx||cur.scrollTop!==by){{scrolled=cur;break;}}\
+             }}\
+           }}\
+           if(!scrolled&&se){{\
+             var sbx=se.scrollLeft||0,sby=se.scrollTop||0;\
+             var maxX=Math.max(0,(se.scrollWidth||0)-(__tWin.innerWidth||se.clientWidth||0));\
+             var maxY=Math.max(0,(se.scrollHeight||0)-(__tWin.innerHeight||se.clientHeight||0));\
+             se.scrollLeft=Math.max(0,Math.min(maxX,sbx+{dx}));\
+             se.scrollTop=Math.max(0,Math.min(maxY,sby+{dy}));\
+             if(se.scrollLeft!==sbx||se.scrollTop!==sby)scrolled=__tDoc;\
+           }}\
+           if(scrolled){{\
+             var isDoc=(scrolled===__tDoc);\
+             scrolled.dispatchEvent(__mk(new EC('scroll',{{bubbles:isDoc,cancelable:false}})));\
+           }}\
+         }}return true;}})()",
         x = xy.0,
         y = xy.1,
         dx = delta.0,

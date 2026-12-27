@@ -28,9 +28,10 @@ pub(crate) use network_extra::{
     merge_extra_headers_for_slot, store_collected_data_locked, was_request_body_collected,
 };
 use network_extra::{
-    build_request_cookies, canonical_status_text, note_projected_nav_row, parse_auth_challenges,
-    register_intercept_order, remember_reason_phrase, resource_type_dest_and_initiator,
-    split_auth_header_values, take_emitted_phases, take_reason_phrase, unregister_intercept_order,
+    build_request_cookies_with_override, canonical_status_text, note_projected_nav_row,
+    parse_auth_challenges, register_intercept_order, remember_cookie_override,
+    remember_reason_phrase, resource_type_dest_and_initiator, split_auth_header_values,
+    take_cookie_override, take_emitted_phases, take_reason_phrase, unregister_intercept_order,
     update_doc_emitted_url,
 };
 
@@ -285,6 +286,7 @@ fn build_request_data(
     resource_type: &str,
     jar: Option<&CookieJar>,
     fallback_to_jar: bool,
+    cookie_override: Option<&HashSet<String>>,
 ) -> Value {
     let timings: Map<String, Value> = TIMING_KEYS
         .split_whitespace()
@@ -297,7 +299,8 @@ fn build_request_data(
         .sum();
     let (destination, initiator_type) = resource_type_dest_and_initiator(resource_type);
     let initiator_type_val = initiator_type.map_or(Value::Null, |s| Value::String(s.to_string()));
-    let cookies = build_request_cookies(url, hdrs, jar, fallback_to_jar);
+    let cookies =
+        build_request_cookies_with_override(url, hdrs, jar, fallback_to_jar, cookie_override);
     json!({
         "request": id,
         "url": url,
@@ -390,6 +393,7 @@ pub(crate) fn project_network_event_with_ctx(
     };
     let emitted = take_emitted_phases(&row.request_id, context_id, final_url, is_doc);
     let custom_rp = take_reason_phrase(&row.request_id, context_id, final_url, is_doc);
+    let cookie_ov = take_cookie_override(&row.request_id, context_id, final_url, is_doc);
     let init = initiator_for_resource_type(&row.resource_type);
     let mut events = Vec::new();
 
@@ -412,6 +416,7 @@ pub(crate) fn project_network_event_with_ctx(
             &row.resource_type,
             jar,
             false,
+            None,
         );
         let mut base = json!({
             "context": context_id,
@@ -446,6 +451,7 @@ pub(crate) fn project_network_event_with_ctx(
         &row.resource_type,
         jar,
         false,
+        cookie_ov.as_ref(),
     );
     let mut base = json!({
         "context": context_id,
@@ -514,6 +520,7 @@ fn pause_event_payload(
         &req.resource_type,
         jar,
         fallback_to_jar,
+        None,
     );
     let mut base = json!({
         "context": context_id,
@@ -1051,7 +1058,22 @@ pub(crate) async fn handle_continue_request(hub: &BidiHub, sid: &str, params: &V
     {
         update_doc_emitted_url(req_id, u);
     }
+    let mut explicit_cookie_names: Option<HashSet<String>> = None;
+    if let Some(ref hdrs) = headers
+        && let Some((_, ck_val)) = hdrs.iter().find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+    {
+        explicit_cookie_names = Some(
+            ck_val
+                .split(';')
+                .filter_map(|p| p.trim().split_once('=').map(|(n, _)| n.trim()))
+                .filter(|n| !n.is_empty())
+                .map(str::to_string)
+                .collect(),
+        );
+    }
     if let Some(pairs) = cookies {
+        let names: HashSet<String> = pairs.iter().map(|(n, _)| n.clone()).collect();
+        explicit_cookie_names = Some(names);
         let orig = &popped.pending.request.headers;
         let map = headers.get_or_insert_with(|| {
             orig.iter()
@@ -1064,6 +1086,16 @@ pub(crate) async fn handle_continue_request(hub: &BidiHub, sid: &str, params: &V
             let line: Vec<String> = pairs.into_iter().map(|(n, v)| format!("{n}={v}")).collect();
             map.insert("Cookie".into(), line.join("; "));
         }
+    }
+    if let Some(names) = explicit_cookie_names {
+        let eff_url = url.as_deref().unwrap_or(&popped.pending.request.url);
+        remember_cookie_override(
+            req_id,
+            &popped.pending.context_id,
+            eff_url,
+            popped.pending.request.resource_type == "Document",
+            names,
+        );
     }
     if popped.wants_response {
         let h = headers.get_or_insert_with(|| {

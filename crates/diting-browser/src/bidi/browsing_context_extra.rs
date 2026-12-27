@@ -20,9 +20,9 @@ use crate::session::{EmulateOp, PageOp, SESSIONS, SessionCommand, send_command};
 use super::super::envelope::BidiError;
 use super::super::hub::{
     BidiClientWindow, BidiContextRef, BidiEngineCancelGuard, BidiHub, BidiQuotaGuard,
-    MAX_BIDI_TOTAL_CONTEXTS, build_armed_context_slot, emit_console_calls, emit_event_locked,
-    install_bidi_init_script_on_context, new_context_id, new_realm_id, now_millis, realm_info_json,
-    resolve_context, teardown_context_slot,
+    MAX_BIDI_TOTAL_CONTEXTS, build_armed_context_slot, child_realm_info_json_hub,
+    emit_console_calls, emit_event_locked, install_bidi_init_script_on_context, new_context_id,
+    new_realm_id, now_millis, realm_info_json, resolve_context, teardown_context_slot,
 };
 use super::super::remote_value::BIDI_SERIALIZE_HELPER_JS;
 #[cfg(feature = "screenshot")]
@@ -59,7 +59,7 @@ pub(super) async fn create_bidi_context_ex(
         accept_insecure_certs: bool,
         cache_bypass: bool,
         has_intercepts: bool,
-        init_scripts: Vec<(String, String)>,
+        init_scripts: Vec<(String, String, bool)>,
         inherited_cw: Option<String>,
     }
 
@@ -75,7 +75,7 @@ pub(super) async fn create_bidi_context_ex(
             ))
         })?;
         let quota = BidiQuotaGuard::reserve_context(&guard)?;
-        let init_scripts: Vec<(String, String)> = session
+        let init_scripts: Vec<(String, String, bool)> = session
             .bidi_init_scripts
             .values()
             .filter(|sc| {
@@ -85,7 +85,7 @@ pub(super) async fn create_bidi_context_ex(
                         .as_ref()
                         .is_none_or(|ucs| ucs.iter().any(|u| u == user_context))
             })
-            .map(|sc| (sc.id.clone(), sc.compiled_source.clone()))
+            .map(|sc| (sc.id.clone(), sc.compiled_source.clone(), sc.needs_priv))
             .collect();
         let inherited_cw = if kind == "tab" {
             ref_cw.or_else(|| {
@@ -161,26 +161,33 @@ pub(super) async fn create_bidi_context_ex(
         .await;
     }
 
-    if let Some(ov) = uc_viewport_get(sid, user_context)
-        && (ov.viewport.is_some() || ov.dpr.is_some())
-    {
-        let (cw, ch, _) = query_viewport(&engine).await;
-        let (width, height) = ov.viewport.map_or((cw, ch), |(w, h)| (w as f32, h as f32));
-        let op = EmulateOp::DeviceMetrics {
-            width,
-            height,
-            mobile: false,
-            ratio: ov.dpr.unwrap_or(0.0),
-            panel: None,
-            orientation: None,
-        };
-        let _ = send_command(&engine, |reply| SessionCommand::Emulate { op, reply }).await;
-    }
+    let (width, height, ratio) = if let Some(ov) = uc_viewport_get(sid, user_context) {
+        let (w, h) = ov
+            .viewport
+            .map_or((1280.0, 720.0), |(w, h)| (w as f32, h as f32));
+        (w, h, ov.dpr.unwrap_or(1.0))
+    } else {
+        (1280.0, 720.0, 1.0)
+    };
+    let op = EmulateOp::DeviceMetrics {
+        width,
+        height,
+        mobile: false,
+        ratio,
+        panel: None,
+        orientation: None,
+    };
+    let _ = send_command(&engine, |reply| SessionCommand::Emulate { op, reply }).await;
 
     let context_id = new_context_id();
     let mut installed_scripts = Vec::new();
-    for (script_id, src) in prep.init_scripts {
-        let eng_script_id = format!("bidi:{script_id}:{context_id}");
+    for (script_id, src, needs_priv) in prep.init_scripts {
+        let pfx = if needs_priv {
+            "__diting_bidi_preload"
+        } else {
+            "bidi"
+        };
+        let eng_script_id = format!("{pfx}:{script_id}:{context_id}");
         if install_bidi_init_script_on_context(&engine, eng_script_id.clone(), src)
             .await
             .is_ok()
@@ -331,33 +338,28 @@ pub(super) async fn drive_child_nav(
          var waitMode={wait_lit},isReload={reload_lit},target={url_lit};\
          var prevSeq=Number(f._iframeLoadSeq||0),done=false;\
          var startNav=function(){{\
-           if(isReload){{if(w&&w.location&&typeof w.location.reload==='function')w.location.reload();else f.src=target;}}\
-           else if(w&&w.location&&typeof w.location.assign==='function')w.location.assign(target);\
-           else f.src=target;\
+           try{{\
+             if(isReload){{if(w&&w.location&&typeof w.location.reload==='function')w.location.reload();else f.src=target;}}\
+             else if(w&&w.location&&typeof w.location.assign==='function')w.location.assign(target);\
+             else f.src=target;\
+           }}catch(_){{f.src=target;}}\
          }};\
-         if(waitMode==='none'){{startNav();return{{ok:true,url:target}};}}\
+         if(waitMode==='none'){{startNav();return{{ok:true}};}}\
          return new Promise(function(resolve){{\
            var timer=null;\
-           var finish=function(){{\
+           var finish=function(res){{\
              if(done)return;done=true;if(timer)clearTimeout(timer);\
              try{{f.removeEventListener('load',onLoad);f.removeEventListener('error',onErr);}}catch(_){{}}\
-             if(c.findIframeById&&!c.findIframeById({fid_lit})){{resolve({{__err:'aborted'}});return;}}\
-             if(f._iframeBlocked){{resolve({{__err:'blocked'}});return;}}\
-             var h2=c.iframeHandles?c.iframeHandles(f,true):null;\
-             var actual=(h2&&h2.win&&h2.win.location&&h2.win.location.href)||(h2&&h2.doc&&h2.doc.URL)||target;\
-             resolve({{ok:true,url:actual||target}});\
+             if(!f.isConnected){{resolve({{__err:'aborted'}});return;}}\
+             resolve(res||{{ok:true}});\
            }};\
-           var onLoad=function(){{finish();}};\
-           var onErr=function(){{\
-             if(done)return;done=true;if(timer)clearTimeout(timer);\
-             try{{f.removeEventListener('load',onLoad);f.removeEventListener('error',onErr);}}catch(_){{}}\
-             resolve({{__err:'failed'}});\
-           }};\
+           var onLoad=function(){{finish({{ok:true}});}};\
+           var onErr=function(){{finish({{__err:'failed'}});}};\
            try{{f.addEventListener('load',onLoad,{{once:true}});f.addEventListener('error',onErr,{{once:true}});}}catch(_){{}}\
            startNav();if(done)return;\
-           if(f._iframeBlocked){{finish();return;}}\
-           if(target==='about:blank'&&Number(f._iframeLoadSeq||0)===prevSeq){{setTimeout(finish,10);return;}}\
-           timer=setTimeout(finish,8000);\
+           if(f._iframeBlocked){{finish({{__err:'blocked'}});return;}}\
+           if(target==='about:blank'&&Number(f._iframeLoadSeq||0)===prevSeq){{setTimeout(function(){{finish({{ok:true}});}},10);return;}}\
+           timer=setTimeout(function(){{finish({{ok:true}});}},4000);\
          }});}})()"
     );
 
@@ -366,7 +368,7 @@ pub(super) async fn drive_child_nav(
             script,
             await_promise: true,
             return_by_value: true,
-            timeout_ms: Some(15_000),
+            timeout_ms: Some(10_000),
             reply,
         }
     })
@@ -379,7 +381,7 @@ pub(super) async fn drive_child_nav(
             "url": target_url, "userContext": ctx.user_context,
         })
     };
-    let (landed_url, calls) = match eval_res {
+    let calls = match eval_res {
         Ok((out, _, calls, _)) => {
             if let Some(exc) = out.exception {
                 emit_console_calls(hub, sid, &ctx.top_context_id, calls).await;
@@ -396,13 +398,7 @@ pub(super) async fn drive_child_nav(
                     BidiError::unknown_error(format!("child frame navigation {err}"))
                 });
             }
-            let url = val
-                .get("url")
-                .and_then(Value::as_str)
-                .filter(|u| !u.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| target_url.clone());
-            (url, calls)
+            calls
         }
         Err(e) => {
             emit_ctx(hub, sid, ctx, "browsingContext.navigationFailed", fail_ev()).await;
@@ -410,22 +406,60 @@ pub(super) async fn drive_child_nav(
         }
     };
 
+    let landed_url = if wait == "none" {
+        target_url.clone()
+    } else {
+        let probe_js = format!(
+            "(function(){{\
+             var c=globalThis.__diting_cdp,f=c&&c.findIframeById&&c.findIframeById({fid_lit});\
+             if(!f)return{{__err:'aborted'}};\
+             if(f._iframeBlocked)return{{__err:'blocked'}};\
+             var h=c.iframeHandles?c.iframeHandles(f,true):null;\
+             var u=(h&&h.win&&h.win.location&&h.win.location.href)||(h&&h.doc&&h.doc.URL)||'';\
+             return{{url:u}};}})()"
+        );
+        let probe = eval_quick(&ctx.engine_session, probe_js).await;
+        if let Some(err) = probe
+            .as_ref()
+            .and_then(|v| v.get("__err"))
+            .and_then(Value::as_str)
+        {
+            emit_console_calls(hub, sid, &ctx.top_context_id, calls).await;
+            emit_ctx(hub, sid, ctx, "browsingContext.navigationFailed", fail_ev()).await;
+            return Err(BidiError::unknown_error(format!(
+                "child frame navigation {err}"
+            )));
+        }
+        probe
+            .as_ref()
+            .and_then(|v| v.get("url"))
+            .and_then(Value::as_str)
+            .filter(|u| !u.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| target_url.clone())
+    };
+
     {
         let mut g = hub.lock().await;
         if let Some(s) = g.sessions.get_mut(sid) {
-            let (old_r, new_r) = if let Some(cf) = s.extras.child_frames.get_mut(fid) {
+            let (old_r, old_sbs, new_r) = if let Some(cf) = s.extras.child_frames.get_mut(fid) {
                 cf.url = landed_url.clone();
                 let old = std::mem::replace(&mut cf.realm_id, new_realm_id());
-                cf.sandbox_realms.clear();
-                let origin =
-                    diting::whatwg_url_origin_str(&cf.url).unwrap_or_else(|| "null".to_string());
-                let rinfo = json!({
-                    "realm": cf.realm_id, "origin": origin, "type": "window", "context": cf.frame_id,
-                });
-                (Some(old), Some(rinfo))
+                let sbs: Vec<String> = cf.sandbox_realms.drain().map(|(_, r)| r).collect();
+                let rinfo = child_realm_info_json_hub(cf, None);
+                (Some(old), sbs, Some(rinfo))
             } else {
-                (None, None)
+                (None, Vec::new(), None)
             };
+            for sb_r in old_sbs {
+                emit_event_locked(
+                    s,
+                    Some(fid),
+                    Some(&ctx.user_context),
+                    "script.realmDestroyed",
+                    json!({ "realm": sb_r }),
+                );
+            }
             if let (Some(old), Some(rinfo)) = (old_r, new_r) {
                 emit_event_locked(
                     s,
@@ -798,6 +832,7 @@ async fn capture_child_frame(
          var g=c.iframeHostGeom?c.iframeHostGeom(f,''):null,cw=0,ch=0,scx=1;\
          if(g&&g.length>=15&&g[2]>0&&g[3]>0){{cw=g[2];ch=g[3];scx=Math.hypot(g[4],g[5])||1;}}\
          else{{var r=f.getBoundingClientRect();cw=r.width;ch=r.height;}}\
+         try{{for(var pz=f;pz&&pz.nodeType===1;pz=pz.parentElement){{var zcs=getComputedStyle(pz),zv=parseFloat(zcs&&zcs.zoom);if(zv&&isFinite(zv)&&zv>0&&zv!==1)scx*=zv;}}}}catch(_){{}}\
          if(cw<=0||ch<=0)return{{__err:2}};\
          var de=d.documentElement,bd=d.body;\
          var dw=Math.max(cw,de?de.scrollWidth||0:0,bd?bd.scrollWidth||0:0);\
@@ -948,10 +983,11 @@ async fn capture_and_composite(
     dpr: f64,
     clip: Option<(f32, f32, f32, f32)>,
 ) -> Result<DecodedImage, BidiError> {
+    let raster_scale = dpr.max(1.0);
     let origin = clip.map_or((0.0, 0.0), |c| (c.0 as f64, c.1 as f64));
     let cap = send_command(eng, |reply| SessionCommand::CaptureRgba {
         full_page,
-        scale: dpr as f32,
+        scale: raster_scale as f32,
         clip,
         reply,
     })
@@ -989,7 +1025,14 @@ async fn capture_and_composite(
         .await
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default();
-    composite_rows(eng, &mut img, rows, dpr, origin).await;
+    composite_rows(eng, &mut img, rows, raster_scale, origin).await;
+    if dpr < 1.0 {
+        let dw = ((img.width as f64) * dpr).round().max(1.0) as u32;
+        let dh = ((img.height as f64) * dpr).round().max(1.0) as u32;
+        img = tokio::task::spawn_blocking(move || resize_rgba(&img, dw, dh))
+            .await
+            .map_err(|e| bad_cap(format!("dpr downscale failed: {e}")))?;
+    }
     Ok(img)
 }
 
@@ -1110,23 +1153,24 @@ pub(super) async fn handle_print(hub: &BidiHub, sid: &str, p: &Value) -> Res {
 // ---------------------------------------------------------------------------
 
 const LOCATE_JS: &str = concat!(
-    "var __call=(__bidiC&&__bidiC.fnCall)||Function.prototype.call.bind(Function.prototype.call);",
+    "var __bb=__bidiWd&&__bidiWd.__bidiBuiltins;",
+    "var __call=(__bb&&__bb.FnCall&&__bb.FnApply)?function(f,t){var a=[];for(var i=2;i<arguments.length;i++)a[a.length]=arguments[i];return __bb.FnCall.call(__bb.FnApply,f,t,a);}:((__bidiC&&__bidiC.fnCall)||Function.prototype.call.bind(Function.prototype.call));",
     "var __cpGet=__bidiC&&__bidiC.isoCleanProtoGet;",
     "var __nodeP=__cpGet&&typeof Node==='function'&&Node.prototype?__cpGet(Node.prototype):null;",
     "var __elP=__cpGet&&typeof Element==='function'&&Element.prototype?__cpGet(Element.prototype):null;",
     "var __dfP=__cpGet&&typeof DocumentFragment==='function'&&DocumentFragment.prototype?__cpGet(DocumentFragment.prototype):null;",
     "var __docP=__cpGet&&typeof Document==='function'&&Document.prototype?__cpGet(Document.prototype):null;",
     "var __heP=__cpGet&&typeof HTMLElement==='function'&&HTMLElement.prototype?__cpGet(HTMLElement.prototype):null;",
-    "var __ntG=__nodeP&&__nodeP.nodeType&&__nodeP.nodeType.get;",
-    "var __tcG=__nodeP&&__nodeP.textContent&&__nodeP.textContent.get;",
-    "var __lnG=__elP&&__elP.localName&&__elP.localName.get;",
-    "var __elChG=__elP&&__elP.children&&__elP.children.get;",
-    "var __dfChG=__dfP&&__dfP.children&&__dfP.children.get;",
-    "var __itG=__heP&&__heP.innerText&&__heP.innerText.get;",
-    "var __elQsa=__elP&&__elP.querySelectorAll&&__elP.querySelectorAll.value;",
-    "var __dfQsa=__dfP&&__dfP.querySelectorAll&&__dfP.querySelectorAll.value;",
-    "var __docQsa=__docP&&__docP.querySelectorAll&&__docP.querySelectorAll.value;",
-    "var __docEval=__docP&&__docP.evaluate&&__docP.evaluate.value;",
+    "var __ntG=(__bb&&__bb.gNodeType)||(__nodeP&&__nodeP.nodeType&&__nodeP.nodeType.get);",
+    "var __tcG=(__bb&&__bb.gTextContent)||(__nodeP&&__nodeP.textContent&&__nodeP.textContent.get);",
+    "var __lnG=(__bb&&__bb.gLocalName)||(__elP&&__elP.localName&&__elP.localName.get);",
+    "var __elChG=(__bb&&__bb.gElChildren)||(__elP&&__elP.children&&__elP.children.get);",
+    "var __dfChG=(__bb&&__bb.gDfChildren)||(__dfP&&__dfP.children&&__dfP.children.get);",
+    "var __itG=(__bb&&__bb.gInnerText)||(__heP&&__heP.innerText&&__heP.innerText.get);",
+    "var __elQsa=(__bb&&__bb.elQsa)||(__elP&&__elP.querySelectorAll&&__elP.querySelectorAll.value);",
+    "var __dfQsa=(__bb&&__bb.dfQsa)||(__dfP&&__dfP.querySelectorAll&&__dfP.querySelectorAll.value);",
+    "var __docQsa=(__bb&&__bb.docQsa)||(__docP&&__docP.querySelectorAll&&__docP.querySelectorAll.value);",
+    "var __docEval=(__bb&&__bb.docEval)||(__docP&&__docP.evaluate&&__docP.evaluate.value);",
     "function gNt(n){try{return __ntG?(__call(__ntG,n)|0):(n.nodeType|0);}catch(_){return n.nodeType|0;}}",
     "function gCh(n){var nt=gNt(n);try{if(nt===1&&__elChG)return __call(__elChG,n);if(nt===11&&__dfChG)return __call(__dfChG,n);}catch(_){}return n.children||[];}",
     "function gTc(n){try{return __tcG?__call(__tcG,n):n.textContent;}catch(_){return n.textContent;}}",

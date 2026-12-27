@@ -178,6 +178,17 @@ pub(crate) async fn run_session_actor_task(
                     crate::server::inject_cookies(&browser, &cookies, target);
                 }
                 let mut page = browser.new_page().await.expect("failed to create session page");
+                let resp_capture = super::super::state::ResponseMetaRing::default();
+                {
+                    let cap = resp_capture.clone();
+                    page.inner.on_response(std::sync::Arc::new(move |_req, resp| {
+                        let raw_body = (!resp.body.is_empty()
+                            && resp.body.len() <= 2 * 1024 * 1024
+                            && !resp.body.is_ascii())
+                        .then(|| resp.body.clone());
+                        cap.push(resp.url.as_str(), resp.status, resp.from_cache, raw_body);
+                    }));
+                }
                 // An interactive session paints, hits, and reads real rects.
                 page.inner
                     .set_layout_policy(diting::diting_browser::LayoutPolicy::OnDemand);
@@ -359,6 +370,7 @@ pub(crate) async fn run_session_actor_task(
                     console_ring,
                     console_subs: Vec::new(),
                     net_seen: 0,
+                    resp_capture,
                     pages_loaded,
                     last_nav_error,
                     last_nav_failure: None,
@@ -538,7 +550,7 @@ pub(crate) async fn run_session_actor_task(
                                 });
                             }
                             drain_console_publish(&mut actor.page, &mut actor.console_ring, &mut actor.console_subs);
-                            publish_network(&mut actor.page, &mut actor.net_seen, &mut actor.console_subs);
+                            publish_network(&mut actor.page, &mut actor.net_seen, &mut actor.console_subs, Some(&actor.resp_capture));
                             actor.poll_pending_awaits().await;
                             if quiescent {
                                 drain_budget = 0;
@@ -1029,6 +1041,8 @@ struct SessionActor {
     console_subs: Vec<tokio::sync::mpsc::Sender<super::super::commands::SessionEvent>>,
     /// The last request row pushed or claimed (`NetworkEvent::seq`).
     net_seen: u64,
+    /// Passive `on_response` metadata ring (`from_cache` + lossless raw bytes).
+    resp_capture: super::super::state::ResponseMetaRing,
     /// Page budget counter (rate.rs): every page this session walks.
     pages_loaded: u32,
     /// Kept until the next navigation succeeds (#80).

@@ -3,8 +3,8 @@
 
 use serde_json::{Value, json};
 
-use super::hub::{self, BidiHub, BidiTargetRef};
-use super::remote_value::{BIDI_CHANNEL_PREFIX, BIDI_LOG_PREFIX};
+use super::hub::{self, BidiHub, BidiSession, BidiTargetRef};
+use super::remote_value::{BIDI_CHANNEL_PREFIX, BIDI_EV_PREFIX, BIDI_LOG_PREFIX};
 
 /// Map a console method/level name to W3C WebDriver BiDi `(level, method)`.
 fn map_console_level_and_method(raw: &str) -> (&'static str, &'static str) {
@@ -247,6 +247,199 @@ pub(crate) fn javascript_exception_to_log_entry_full(
     out
 }
 
+/// Consume an internal BiDi DOM event envelope emitted via `BIDI_EV_PREFIX`
+/// (`historyUpdated`, `fragmentNavigated`, `fileDialog`, `popup`, `windowClose`,
+/// `cookieDefaultSS`) while holding `BidiHub`, returning any async action to run
+/// immediately after dropping the lock.
+pub(crate) fn handle_bidi_internal_ev_locked(
+    session: &mut BidiSession,
+    context_id: &str,
+    uc: &str,
+    rest: &str,
+    ts: u64,
+) -> Option<super::popup::BidiAsyncAction> {
+    let Ok(payload) = serde_json::from_str::<Value>(rest) else {
+        return None;
+    };
+    let ev_name = payload.get("e").and_then(Value::as_str)?;
+    let url = payload
+        .get("u")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let target_ctx = payload
+        .get("c")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(context_id);
+    if matches!(ev_name, "historyUpdated" | "fragmentNavigated") && !url.is_empty() {
+        if let Some(slot) = session.contexts.get_mut(target_ctx) {
+            slot.url = url.clone();
+            slot.meta.last_sd_url = url.clone();
+            slot.meta.last_sd_ts_ms = ts;
+        } else if let Some(cf) = session.extras.child_frames.get_mut(target_ctx) {
+            cf.url = url.clone();
+        }
+    }
+    match ev_name {
+        "historyUpdated" => {
+            hub::emit_event_locked(
+                session,
+                Some(target_ctx),
+                Some(uc),
+                "browsingContext.historyUpdated",
+                json!({
+                    "context": target_ctx,
+                    "timestamp": ts,
+                    "url": url,
+                    "userContext": uc,
+                }),
+            );
+            None
+        }
+        "fragmentNavigated" => {
+            hub::emit_event_locked(
+                session,
+                Some(target_ctx),
+                Some(uc),
+                "browsingContext.fragmentNavigated",
+                json!({
+                    "context": target_ctx,
+                    "navigation": Value::Null,
+                    "timestamp": ts,
+                    "url": url,
+                    "userContext": uc,
+                }),
+            );
+            None
+        }
+        "fileDialog" => {
+            let multiple = payload.get("m").and_then(Value::as_bool).unwrap_or(false);
+            let mut ev = json!({
+                "context": target_ctx,
+                "multiple": multiple,
+                "userContext": uc,
+            });
+            if let Some(sid_str) = payload
+                .get("s")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                ev["element"] = json!({ "sharedId": sid_str });
+            }
+            hub::emit_event_locked(
+                session,
+                Some(target_ctx),
+                Some(uc),
+                "input.fileDialogOpened",
+                ev,
+            );
+            None
+        }
+        "popup" => {
+            let popup_id = payload
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(hub::new_context_id);
+            let resolved_url = payload
+                .get("r")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let features = payload
+                .get("feat")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let from_target_blank = payload.get("tb").and_then(Value::as_bool).unwrap_or(false);
+            Some(super::popup::BidiAsyncAction::OpenPopup {
+                opener_id: target_ctx.to_string(),
+                popup_id,
+                raw_url: url,
+                resolved_url,
+                features,
+                from_target_blank,
+            })
+        }
+        "windowClose" => {
+            let close_id = payload
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(target_ctx)
+                .to_string();
+            Some(super::popup::BidiAsyncAction::CloseContext {
+                context_id: close_id,
+            })
+        }
+        "cookieDefaultSS" => {
+            let name = payload
+                .get("n")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let domain = payload
+                .get("d")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let path = payload
+                .get("p")
+                .and_then(Value::as_str)
+                .unwrap_or("/")
+                .to_string();
+            if name.is_empty() || domain.is_empty() {
+                None
+            } else {
+                Some(super::popup::BidiAsyncAction::DocCookieDefaultSameSite {
+                    context_id: target_ctx.to_string(),
+                    domain,
+                    name,
+                    path,
+                })
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Resolve any iframe context override (`"c": frameId`) embedded inside a
+/// `BIDI_LOG_PREFIX` envelope against `session.extras.child_frames`, then build
+/// the W3C BiDi `log.entryAdded` payload.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_and_build_log_entry_locked(
+    session: &BidiSession,
+    level: &str,
+    text: &str,
+    url: &str,
+    default_ctx: &str,
+    default_realm: &str,
+    uc: &str,
+    ts: u64,
+) -> Option<(String, String, Value)> {
+    let mut ctx_id = default_ctx.to_string();
+    let mut realm_id = default_realm.to_string();
+    if let Some(rest) = text.strip_prefix(BIDI_LOG_PREFIX)
+        && let Ok(Value::Object(ref env)) = serde_json::from_str::<Value>(rest)
+        && let Some(fid) = env
+            .get("c")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    {
+        if let Some(cf) = session.extras.child_frames.get(fid) {
+            ctx_id = cf.frame_id.clone();
+            realm_id = cf.realm_id.clone();
+        } else {
+            ctx_id = fid.to_string();
+        }
+    }
+    let entry =
+        console_event_to_log_entry_with_uc(level, text, url, &ctx_id, &realm_id, Some(uc), ts)?;
+    Some((ctx_id, realm_id, entry))
+}
+
 /// Emit drained console & channel calls for a resolved script target (supporting
 /// top-level contexts, child iframes, and sandboxes), routing `log.entryAdded`
 /// through `hub::emit_and_buffer_log_locked` so late subscribers replay buffered logs.
@@ -260,57 +453,71 @@ pub(crate) async fn emit_script_console_calls(
         return;
     }
     let ts = hub::now_millis();
-    let mut guard = hub.lock().await;
-    let Some(session) = guard.sessions.get_mut(sid) else {
-        return;
-    };
-    for (level, text, url) in calls {
-        if let Some(rest) = text.strip_prefix(BIDI_CHANNEL_PREFIX) {
-            if let Ok(payload) = serde_json::from_str::<Value>(rest)
-                && let Some(channel) = payload.get("channel").and_then(Value::as_str)
-            {
-                let mut data = payload
-                    .get("value")
-                    .cloned()
-                    .unwrap_or_else(|| json!({ "type": "undefined" }));
-                patch_empty_window_contexts(&mut data, &target.context_id, 0);
-                hub::emit_event_locked(
-                    session,
-                    Some(&target.context_id),
-                    Some(&target.user_context),
-                    "script.message",
-                    json!({
-                        "channel": channel,
-                        "data": data,
-                        "source": {
-                            "realm": target.realm_id,
-                            "context": target.context_id,
-                            "userContext": target.user_context,
-                        }
-                    }),
-                );
+    let mut async_actions = Vec::new();
+    {
+        let mut guard = hub.lock().await;
+        let Some(session) = guard.sessions.get_mut(sid) else {
+            return;
+        };
+        for (level, text, url) in calls {
+            if let Some(rest) = text.strip_prefix(BIDI_CHANNEL_PREFIX) {
+                if let Ok(payload) = serde_json::from_str::<Value>(rest)
+                    && let Some(channel) = payload.get("channel").and_then(Value::as_str)
+                {
+                    let mut data = payload
+                        .get("value")
+                        .cloned()
+                        .unwrap_or_else(|| json!({ "type": "undefined" }));
+                    patch_empty_window_contexts(&mut data, &target.context_id, 0);
+                    hub::emit_event_locked(
+                        session,
+                        Some(&target.context_id),
+                        Some(&target.user_context),
+                        "script.message",
+                        json!({
+                            "channel": channel,
+                            "data": data,
+                            "source": {
+                                "realm": target.realm_id,
+                                "context": target.context_id,
+                                "userContext": target.user_context,
+                            }
+                        }),
+                    );
+                }
+                continue;
             }
-            continue;
-        }
-        if text.starts_with('\0') {
-            continue;
-        }
-        if let Some(entry) = console_event_to_log_entry_with_uc(
-            &level,
-            &text,
-            &url,
-            &target.context_id,
-            &target.realm_id,
-            Some(&target.user_context),
-            ts,
-        ) {
-            hub::emit_and_buffer_log_locked(
+            if let Some(rest) = text.strip_prefix(BIDI_EV_PREFIX) {
+                if let Some(act) = handle_bidi_internal_ev_locked(
+                    session,
+                    &target.context_id,
+                    &target.user_context,
+                    rest,
+                    ts,
+                ) {
+                    async_actions.push(act);
+                }
+                continue;
+            }
+            if text.starts_with('\0') {
+                continue;
+            }
+            if let Some((log_ctx, _log_realm, entry)) = resolve_and_build_log_entry_locked(
                 session,
+                &level,
+                &text,
+                &url,
                 &target.context_id,
+                &target.realm_id,
                 &target.user_context,
-                entry,
-            );
+                ts,
+            ) {
+                hub::emit_and_buffer_log_locked(session, &log_ctx, &target.user_context, entry);
+            }
         }
+    }
+    if !async_actions.is_empty() {
+        super::popup::run_async_actions(hub, sid, async_actions).await;
     }
 }
 
@@ -465,5 +672,103 @@ mod tests {
                 "timestamp": 99,
             })
         );
+    }
+
+    #[test]
+    fn internal_dom_envelopes_parse_popup_close_file_dialog_and_cookie() {
+        use super::super::popup::BidiAsyncAction;
+        let mut session = BidiSession {
+            id: "s1".to_string(),
+            is_standalone: true,
+            default_user_context: "default".to_string(),
+            user_contexts: Default::default(),
+            contexts: Default::default(),
+            context_order: Vec::new(),
+            clients: Default::default(),
+            intercepts: Default::default(),
+            bidi_init_scripts: Default::default(),
+            accept_insecure_certs: false,
+            unhandled_prompt_behavior: Value::Null,
+            cache_behavior_global: "default".to_string(),
+            extras: Default::default(),
+        };
+        session.extras.child_frames.insert(
+            "iframe-1".to_string(),
+            super::hub::BidiChildFrame {
+                frame_id: "iframe-1".to_string(),
+                parent_context_id: "top-1".to_string(),
+                top_context_id: "top-1".to_string(),
+                user_context: "default".to_string(),
+                url: "https://example.com/frame".to_string(),
+                realm_id: "realm-iframe-1".to_string(),
+                sandbox_realms: Default::default(),
+            },
+        );
+
+        let pop_act = handle_bidi_internal_ev_locked(
+            &mut session,
+            "top-1",
+            "default",
+            r#"{"e":"popup","id":"pop-9","u":"https://ex/p","r":"https://ex/p","feat":"popup","tb":false}"#,
+            100,
+        );
+        assert!(matches!(
+            pop_act,
+            Some(BidiAsyncAction::OpenPopup { ref opener_id, ref popup_id, .. })
+                if opener_id == "top-1" && popup_id == "pop-9"
+        ));
+
+        let close_act = handle_bidi_internal_ev_locked(
+            &mut session,
+            "pop-9",
+            "default",
+            r#"{"e":"windowClose"}"#,
+            101,
+        );
+        assert!(matches!(
+            close_act,
+            Some(BidiAsyncAction::CloseContext { ref context_id }) if context_id == "pop-9"
+        ));
+
+        let ck_act = handle_bidi_internal_ev_locked(
+            &mut session,
+            "top-1",
+            "default",
+            r#"{"e":"cookieDefaultSS","n":"foo","d":"example.com","p":"/"}"#,
+            102,
+        );
+        assert!(matches!(
+            ck_act,
+            Some(BidiAsyncAction::DocCookieDefaultSameSite { ref name, ref domain, .. })
+                if name == "foo" && domain == "example.com"
+        ));
+
+        // Child iframe console log resolves frame_id + child realm_id.
+        let frame_log = format!(
+            "{BIDI_LOG_PREFIX}{}",
+            json!({
+                "type": "console",
+                "level": "info",
+                "method": "log",
+                "text": "from iframe",
+                "c": "iframe-1",
+                "args": [{"type": "string", "value": "from iframe"}]
+            })
+        );
+        let (ctx, rlm, entry) = resolve_and_build_log_entry_locked(
+            &session,
+            "log",
+            &frame_log,
+            "",
+            "top-1",
+            "realm-top",
+            "default",
+            200,
+        )
+        .expect("resolved iframe console log");
+        assert_eq!(ctx, "iframe-1");
+        assert_eq!(rlm, "realm-iframe-1");
+        assert_eq!(entry["source"]["context"], "iframe-1");
+        assert_eq!(entry["source"]["realm"], "realm-iframe-1");
     }
 }

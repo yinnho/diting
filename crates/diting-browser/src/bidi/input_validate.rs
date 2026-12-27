@@ -214,6 +214,12 @@ pub(super) fn save_ctx_state(
     }
 }
 
+pub(super) fn remove_ctx_state(sid: &str, ctx_id: &str) {
+    if let Ok(mut m) = input_states().lock() {
+        m.remove(&(sid.to_string(), ctx_id.to_string()));
+    }
+}
+
 pub(super) fn take_ctx_state(
     sid: &str,
     ctx_id: &str,

@@ -16,9 +16,10 @@ use crate::context_registry::BrowserContextRegistry;
 
 use super::envelope::{BidiError, event_frame};
 use super::hub::{
-    BidiClient, BidiHub, BidiQuotaGuard, BidiSession, BidiSubscription, DEFAULT_USER_CONTEXT,
-    MAX_BIDI_SESSIONS, MAX_BIDI_TOTAL_CONTEXTS, close_bidi_session, create_bidi_context,
-    parse_accept_insecure_certs, parse_unhandled_prompt_behavior, subscription_matches_in_session,
+    BidiChildFrame, BidiClient, BidiHub, BidiQuotaGuard, BidiSession, BidiSubscription,
+    DEFAULT_USER_CONTEXT, MAX_BIDI_SESSIONS, MAX_BIDI_TOTAL_CONTEXTS, child_realm_info_json_hub,
+    close_bidi_session, create_bidi_context, parse_accept_insecure_certs,
+    parse_unhandled_prompt_behavior, realm_info_json, subscription_matches_in_session,
 };
 
 /// Known W3C WebDriver BiDi module-level subscription prefixes.
@@ -242,6 +243,11 @@ pub(crate) async fn handle_new(
     } else {
         "linux"
     };
+    let reported_upb = if unhandled_prompt_behavior.is_null() {
+        json!("dismiss and notify")
+    } else {
+        unhandled_prompt_behavior
+    };
     Ok(json!({
         "sessionId": sid,
         "capabilities": {
@@ -252,7 +258,7 @@ pub(crate) async fn handle_new(
             "setWindowRect": true,
             "userAgent": diting::env_knobs::default_user_agent(),
             "proxy": {},
-            "unhandledPromptBehavior": unhandled_prompt_behavior,
+            "unhandledPromptBehavior": reported_upb,
         }
     }))
 }
@@ -332,6 +338,14 @@ pub(crate) async fn handle_subscribe(
         ));
     }
 
+    let want_ctx_replay = events
+        .iter()
+        .any(|ev| ev == "browsingContext.contextCreated");
+    let want_realm_replay = events.iter().any(|ev| ev == "script.realmCreated");
+    if want_ctx_replay || want_realm_replay {
+        let _ = super::script::sync_child_frames_for_session_pub(hub, &sid).await;
+    }
+
     let mut guard = hub.lock().await;
     let sub_id = guard.alloc_sub_id();
     let session = guard
@@ -363,8 +377,170 @@ pub(crate) async fn handle_subscribe(
         user_contexts,
     };
 
+    // W3C BiDi remote-end subscribe steps for `browsingContext.contextCreated`
+    // and `script.realmCreated`: emit existing contexts/realms matched by `new_sub`
+    // and not already covered by an existing subscription on this client.
+    let mut replay_frames: Vec<(&'static str, Value)> = Vec::new();
+    let already_covered = |session: &BidiSession, ev: &str, ctx_id: &str, uc: &str| -> bool {
+        session.clients[&client_id]
+            .subscriptions
+            .values()
+            .any(|existing| {
+                subscription_matches_in_session(session, existing, ev, Some(ctx_id), Some(uc))
+            })
+    };
+    if want_ctx_replay {
+        fn collect_child_ctx_events(
+            session: &BidiSession,
+            new_sub: &BidiSubscription,
+            scope_ids: (&str, &str, &str, &str),
+            already_covered: &dyn Fn(&BidiSession, &str, &str, &str) -> bool,
+            out: &mut Vec<(&'static str, Value)>,
+            depth: usize,
+        ) {
+            let (parent_id, top_cid, uc, cw) = scope_ids;
+            if depth > 32 {
+                return;
+            }
+            let mut kids: Vec<&BidiChildFrame> = session
+                .extras
+                .child_frames
+                .values()
+                .filter(|cf| cf.top_context_id == top_cid && cf.parent_context_id == parent_id)
+                .collect();
+            kids.sort_by(|a, b| a.frame_id.cmp(&b.frame_id));
+            for cf in kids {
+                let matches = subscription_matches_in_session(
+                    session,
+                    new_sub,
+                    "browsingContext.contextCreated",
+                    Some(&cf.frame_id),
+                    Some(uc),
+                );
+                if matches
+                    && !already_covered(session, "browsingContext.contextCreated", &cf.frame_id, uc)
+                {
+                    out.push((
+                        "browsingContext.contextCreated",
+                        json!({
+                            "context": cf.frame_id,
+                            "url": cf.url,
+                            "userContext": uc,
+                            "parent": cf.parent_context_id,
+                            "children": Value::Null,
+                            "originalOpener": Value::Null,
+                            "clientWindow": cw,
+                            "hasPlannedNavigation": false,
+                        }),
+                    ));
+                }
+                collect_child_ctx_events(
+                    session,
+                    new_sub,
+                    (&cf.frame_id, top_cid, uc, cw),
+                    already_covered,
+                    out,
+                    depth + 1,
+                );
+            }
+        }
+        for cid in &session.context_order {
+            let Some(slot) = session.contexts.get(cid) else {
+                continue;
+            };
+            let uc = slot.user_context.as_str();
+            let cw = if slot.meta.client_window.is_empty() {
+                slot.context_id.as_str()
+            } else {
+                slot.meta.client_window.as_str()
+            };
+            let matches = subscription_matches_in_session(
+                session,
+                &new_sub,
+                "browsingContext.contextCreated",
+                Some(cid),
+                Some(uc),
+            );
+            if matches && !already_covered(session, "browsingContext.contextCreated", cid, uc) {
+                replay_frames.push((
+                    "browsingContext.contextCreated",
+                    json!({
+                        "context": slot.context_id,
+                        "url": slot.url,
+                        "userContext": uc,
+                        "parent": Value::Null,
+                        "children": Value::Null,
+                        "originalOpener": slot.meta.original_opener,
+                        "clientWindow": cw,
+                        "hasPlannedNavigation": false,
+                    }),
+                ));
+            }
+            collect_child_ctx_events(
+                session,
+                &new_sub,
+                (cid, cid, uc, cw),
+                &already_covered,
+                &mut replay_frames,
+                0,
+            );
+        }
+    }
+    if want_realm_replay {
+        for cid in &session.context_order {
+            let Some(slot) = session.contexts.get(cid) else {
+                continue;
+            };
+            let uc = slot.user_context.as_str();
+            let matches_top = subscription_matches_in_session(
+                session,
+                &new_sub,
+                "script.realmCreated",
+                Some(cid),
+                Some(uc),
+            );
+            if matches_top && !already_covered(session, "script.realmCreated", cid, uc) {
+                replay_frames.push(("script.realmCreated", realm_info_json(slot, None)));
+                let mut sbs: Vec<&String> = slot.sandbox_realms.keys().collect();
+                sbs.sort();
+                for sb in sbs {
+                    replay_frames.push(("script.realmCreated", realm_info_json(slot, Some(sb))));
+                }
+            }
+            let mut kids: Vec<&BidiChildFrame> = session
+                .extras
+                .child_frames
+                .values()
+                .filter(|cf| cf.top_context_id == *cid)
+                .collect();
+            kids.sort_by(|a, b| a.frame_id.cmp(&b.frame_id));
+            for cf in kids {
+                let matches_k = subscription_matches_in_session(
+                    session,
+                    &new_sub,
+                    "script.realmCreated",
+                    Some(&cf.frame_id),
+                    Some(uc),
+                );
+                if matches_k && !already_covered(session, "script.realmCreated", &cf.frame_id, uc) {
+                    replay_frames
+                        .push(("script.realmCreated", child_realm_info_json_hub(cf, None)));
+                    let mut sbs: Vec<&String> = cf.sandbox_realms.keys().collect();
+                    sbs.sort();
+                    for sb in sbs {
+                        replay_frames.push((
+                            "script.realmCreated",
+                            child_realm_info_json_hub(cf, Some(sb)),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     // Replay buffered `log.entryAdded` events matched by the new subscription
-    // (and not already covered by an existing subscription on this client).
+    // (and not already covered by an existing subscription on this client),
+    // skipping any entries whose context has since been destroyed.
     let mut replayed_logs: Vec<Value> = Vec::new();
     if !session.extras.log_buffer.is_empty()
         && new_sub.events.iter().any(|ev| ev == "log.entryAdded")
@@ -372,6 +548,11 @@ pub(crate) async fn handle_subscribe(
         let buf = std::mem::take(&mut session.extras.log_buffer);
         let mut remaining = Vec::with_capacity(buf.len());
         for (ctx_id, uc_id, entry_params) in buf {
+            if !session.contexts.contains_key(&ctx_id)
+                && !session.extras.child_frames.contains_key(&ctx_id)
+            {
+                continue;
+            }
             let matches_new = subscription_matches_in_session(
                 session,
                 &new_sub,
@@ -408,6 +589,9 @@ pub(crate) async fn handle_subscribe(
         .get_mut(&client_id)
         .ok_or_else(|| BidiError::invalid_session_id("client not attached to session"))?;
     client.subscriptions.insert(sub_id.clone(), new_sub);
+    for (ev_method, ev_params) in replay_frames {
+        let _ = client.outbox.send(event_frame(ev_method, ev_params));
+    }
     for entry_params in replayed_logs {
         let _ = client
             .outbox

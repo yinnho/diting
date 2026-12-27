@@ -34,6 +34,16 @@ fn norm_cookie_path(path: &str) -> &str {
     if path.is_empty() { "/" } else { path }
 }
 
+pub(crate) fn mark_default_same_site_pub(
+    jar_id: u64,
+    domain: &str,
+    name: &str,
+    path: &str,
+    is_default: bool,
+) {
+    mark_default_same_site(jar_id, domain, name, path, is_default);
+}
+
 fn mark_default_same_site(jar_id: u64, domain: &str, name: &str, path: &str, is_default: bool) {
     let key = (
         jar_id,
@@ -445,10 +455,15 @@ fn cookie_expiry_secs(c: &CookieInfo) -> Option<u64> {
 
 fn cookie_to_bidi_json(jar_id: u64, c: &CookieInfo) -> Value {
     let path = norm_cookie_path(&c.path);
+    let domain = if c.host_only == Some(false) && !c.domain.starts_with('.') {
+        format!(".{}", c.domain)
+    } else {
+        c.domain.clone()
+    };
     let mut obj = json!({
         "name": c.name,
         "value": { "type": "string", "value": c.value },
-        "domain": c.domain,
+        "domain": domain,
         "path": path,
         "size": c.name.len() + c.value.len(),
         "httpOnly": c.http_only,
@@ -1152,5 +1167,26 @@ mod tests {
         assert_eq!(def_list.len(), 1);
         assert_eq!(def_list[0]["name"], "ss_def");
         assert_eq!(def_list[0]["sameSite"], "default");
+
+        // Domain cookies (host_only == Some(false)) serialize with a leading dot
+        // while host-only cookies keep their bare domain.
+        let domain_ck = CookieInfo {
+            name: "dom".to_string(),
+            value: "1".to_string(),
+            domain: "example.com".to_string(),
+            path: "/".to_string(),
+            expires: None,
+            expires_f64: None,
+            http_only: false,
+            secure: false,
+            same_site: "Lax".to_string(),
+            host_only: Some(false),
+        };
+        let host_ck = CookieInfo {
+            host_only: Some(true),
+            ..domain_ck.clone()
+        };
+        assert_eq!(cookie_to_bidi_json(0, &domain_ck)["domain"], ".example.com");
+        assert_eq!(cookie_to_bidi_json(0, &host_ck)["domain"], "example.com");
     }
 }

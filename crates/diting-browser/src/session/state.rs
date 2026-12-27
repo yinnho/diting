@@ -218,6 +218,100 @@ pub(crate) fn drain_console_publish(
     });
 }
 
+/// Passive per-session ring fed by `Page::on_response` to recover true HTTP
+/// cache-hit flags (`from_cache`) and lossless non-ASCII wire bytes for
+/// WebDriver BiDi `network.*` events and `network.getData`.
+#[derive(Clone, Default)]
+pub(crate) struct ResponseMetaRing {
+    inner: std::sync::Arc<std::sync::Mutex<ResponseMetaRingState>>,
+}
+
+#[derive(Default)]
+struct ResponseMetaRingState {
+    entries: std::collections::VecDeque<CapturedRespMeta>,
+    raw_by_req_id: std::collections::VecDeque<(String, Vec<u8>)>,
+}
+
+struct CapturedRespMeta {
+    url: String,
+    status: u16,
+    from_cache: bool,
+    consumed: bool,
+    raw_body: Option<Vec<u8>>,
+}
+
+const MAX_RESP_META_ENTRIES: usize = 128;
+const MAX_RAW_BODY_BY_REQ: usize = 64;
+
+impl ResponseMetaRing {
+    pub(crate) fn push(&self, url: &str, status: u16, from_cache: bool, raw_body: Option<Vec<u8>>) {
+        if let Ok(mut st) = self.inner.lock() {
+            if st.entries.len() >= MAX_RESP_META_ENTRIES {
+                st.entries.pop_front();
+            }
+            st.entries.push_back(CapturedRespMeta {
+                url: url.to_string(),
+                status,
+                from_cache,
+                consumed: false,
+                raw_body,
+            });
+        }
+    }
+
+    /// Reconcile drained `NetworkEvent` rows against observed wire/cache
+    /// responses, setting `row.from_cache` and indexing any non-ASCII raw body
+    /// under `row.request_id`.
+    pub(crate) fn enrich_rows(&self, rows: &mut [diting::diting_browser::page::NetworkEvent]) {
+        if rows.is_empty() {
+            return;
+        }
+        let Ok(mut st) = self.inner.lock() else {
+            return;
+        };
+        for row in rows.iter_mut() {
+            let final_url = if !row.final_url.is_empty() {
+                row.final_url.as_str()
+            } else if let Some(last) = row.redirects.last() {
+                last.url.as_str()
+            } else {
+                row.url.as_str()
+            };
+            let matched = st.entries.iter_mut().find(|e| {
+                !e.consumed && e.status == row.status && (e.url == final_url || e.url == row.url)
+            });
+            if let Some(entry) = matched {
+                entry.consumed = true;
+                if entry.from_cache {
+                    row.from_cache = true;
+                }
+                if let Some(raw) = entry.raw_body.take()
+                    && !row.request_id.is_empty()
+                {
+                    let req_id = row.request_id.clone();
+                    st.raw_by_req_id.retain(|(id, _)| id != &req_id);
+                    if st.raw_by_req_id.len() >= MAX_RAW_BODY_BY_REQ {
+                        st.raw_by_req_id.pop_front();
+                    }
+                    st.raw_by_req_id.push_back((req_id, raw));
+                }
+            }
+        }
+        while st.entries.front().is_some_and(|e| e.consumed) {
+            st.entries.pop_front();
+        }
+    }
+
+    pub(crate) fn get_raw_body(&self, request_id: &str) -> Option<Vec<u8>> {
+        let st = self.inner.lock().ok()?;
+        st.raw_by_req_id
+            .iter()
+            .rev()
+            .find(|(id, _)| id == request_id)
+            .map(|(_, b)| b.clone())
+    }
+}
+
 /// Push the request rows nobody has claimed since `seen` to every
 /// subscriber, and move `seen` past them. Only the idle pump calls this:
 /// a face that must tell the rows in order (`NavigateCdp`) claims them
@@ -226,6 +320,7 @@ pub(crate) fn publish_network(
     page: &mut Page,
     seen: &mut u64,
     subs: &mut Vec<mpsc::Sender<SessionEvent>>,
+    capture: Option<&ResponseMetaRing>,
 ) {
     if subs.is_empty() {
         return;
@@ -235,6 +330,9 @@ pub(crate) fn publish_network(
         return;
     };
     *seen = last;
+    if let Some(cap) = capture {
+        cap.enrich_rows(&mut rows);
+    }
     for row in &mut rows {
         if row.resource_type == "Fetch"
             && let Some((_, dest)) = row
@@ -677,5 +775,62 @@ mod tests {
         shared.set_live_url("");
         assert_eq!(shared.live_url(), "about:blank");
         assert_eq!(NavFrameShared::default().live_url(), "about:blank");
+    }
+
+    #[test]
+    fn response_meta_ring_enriches_from_cache_and_raw_non_ascii_body() {
+        let ring = super::ResponseMetaRing::default();
+        let raw = vec![0xc3, 0x28, 0xff];
+        ring.push("https://example.com/cached", 200, true, Some(raw.clone()));
+        ring.push("https://example.com/cached", 200, false, None);
+
+        let mut rows = vec![
+            diting::diting_browser::page::NetworkEvent {
+                seq: 1,
+                nav: 0,
+                request_id: "req-1".to_string(),
+                url: "https://example.com/cached".to_string(),
+                method: "GET".to_string(),
+                resource_type: "Fetch".to_string(),
+                status: 200,
+                headers: Default::default(),
+                response_headers: Default::default(),
+                body_size: 3,
+                timestamp: 0.0,
+                error: None,
+                failure: None,
+                final_url: "https://example.com/cached".to_string(),
+                redirects: Vec::new(),
+                started: None,
+                from_cache: false,
+                post_data: None,
+            },
+            diting::diting_browser::page::NetworkEvent {
+                seq: 2,
+                nav: 0,
+                request_id: "req-2".to_string(),
+                url: "https://example.com/cached".to_string(),
+                method: "GET".to_string(),
+                resource_type: "Fetch".to_string(),
+                status: 200,
+                headers: Default::default(),
+                response_headers: Default::default(),
+                body_size: 0,
+                timestamp: 0.0,
+                error: None,
+                failure: None,
+                final_url: "https://example.com/cached".to_string(),
+                redirects: Vec::new(),
+                started: None,
+                from_cache: false,
+                post_data: None,
+            },
+        ];
+
+        ring.enrich_rows(&mut rows);
+        assert!(rows[0].from_cache);
+        assert!(!rows[1].from_cache);
+        assert_eq!(ring.get_raw_body("req-1").as_deref(), Some(raw.as_slice()));
+        assert!(ring.get_raw_body("req-2").is_none());
     }
 }

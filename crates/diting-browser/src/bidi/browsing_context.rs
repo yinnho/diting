@@ -146,6 +146,12 @@ pub(crate) async fn dispatch(hub: &BidiHub, sid: &str, method: &str, p: &Value) 
         "browsingContext.print" => handle_print(hub, sid, p).await,
         "browsingContext.reload" => handle_reload(hub, sid, p).await,
         "browsingContext.setViewport" => handle_set_viewport(hub, sid, p).await,
+        "browsingContext.startScreencast" => {
+            super::screencast::handle_start_screencast(hub, sid, p).await
+        }
+        "browsingContext.stopScreencast" => {
+            super::screencast::handle_stop_screencast(hub, sid, p).await
+        }
         "browsingContext.traverseHistory" => handle_traverse_history(hub, sid, p).await,
         _ => Err(BidiError::unknown_command(format!(
             "unknown command: {method}"
@@ -309,7 +315,7 @@ fn build_kids<'a>(
 }
 
 async fn list_child_frames(hub: &BidiHub, sid: &str, cid: &str, eng: &str) -> Vec<FrameTriple> {
-    let js = "(function(){var c=globalThis.__diting_cdp;return c&&typeof c.listFrames==='function'?c.listFrames():[];})()";
+    let js = "(function(){var c=globalThis.__diting_cdp;var a=c&&typeof c.listFrames==='function'?c.listFrames():[];var fh=c&&c.wdReg&&c.wdReg.__bidiInstallFrameHooks;if(typeof fh==='function'&&c.findIframeById&&c.iframeHandles){for(var i=0;i<a.length;i++){var id=a[i]&&a[i].frameId;if(!id)continue;try{var fe=c.findIframeById(id),h=fe?c.iframeHandles(fe,true):null;if(h&&h.win)fh(h.win,id);}catch(e){}}}return a;})()";
     let Ok(Value::Array(arr)) = eval_priv(hub, sid, cid, eng, js.into(), 1500).await else {
         return Vec::new();
     };
@@ -420,7 +426,12 @@ async fn sync_child_frames(
 
 /// Remove all previously registered child frames of `top_cid` on cross-document
 /// navigation, emitting `browsingContext.contextDestroyed` and `script.realmDestroyed`.
-fn drain_old_child_frames_locked(session: &mut BidiSession, top_cid: &str, uc: &str, cw: &str) {
+fn drain_old_child_frames_locked(
+    session: &mut BidiSession,
+    top_cid: &str,
+    uc: &str,
+    cw: &str,
+) -> Vec<String> {
     let old: Vec<BidiChildFrame> = session
         .extras
         .child_frames
@@ -429,7 +440,7 @@ fn drain_old_child_frames_locked(session: &mut BidiSession, top_cid: &str, uc: &
         .cloned()
         .collect();
     if old.is_empty() {
-        return;
+        return Vec::new();
     }
     session
         .extras
@@ -446,6 +457,15 @@ fn drain_old_child_frames_locked(session: &mut BidiSession, top_cid: &str, uc: &
         })
         .collect();
     for cf in &old {
+        for sb_r in cf.sandbox_realms.values() {
+            emit_event_locked(
+                session,
+                Some(&cf.frame_id),
+                Some(uc),
+                "script.realmDestroyed",
+                json!({ "realm": sb_r }),
+            );
+        }
         emit_event_locked(
             session,
             Some(&cf.frame_id),
@@ -468,6 +488,7 @@ fn drain_old_child_frames_locked(session: &mut BidiSession, top_cid: &str, uc: &
             );
         }
     }
+    old.into_iter().map(|cf| cf.frame_id).collect()
 }
 
 struct TopSnap {
@@ -476,6 +497,7 @@ struct TopSnap {
     uc: String,
     url: String,
     cw: String,
+    opener: Option<String>,
 }
 
 async fn top_node(hub: &BidiHub, sid: &str, t: &TopSnap, max_d: Option<u64>) -> Value {
@@ -486,7 +508,27 @@ async fn top_node(hub: &BidiHub, sid: &str, t: &TopSnap, max_d: Option<u64>) -> 
         let mut vis = HashSet::from([t.cid.as_str()]);
         build_kids(&t.cid, (&t.cw, &t.uc), &fs, max_d, &mut vis)
     };
-    ctx_info_root(&t.cid, &t.url, &t.uc, None, kids, &t.cw)
+    let mut info = ctx_info_root(&t.cid, &t.url, &t.uc, None, kids, &t.cw);
+    if let Some(ref op) = t.opener {
+        info["originalOpener"] = json!(op);
+    }
+    info
+}
+
+/// Drive a popup's planned initial navigation through the standard BiDi
+/// `browsingContext.navigate` pipeline (`wait: "complete"`).
+pub(crate) async fn navigate_popup_url(
+    hub: &BidiHub,
+    sid: &str,
+    context_id: &str,
+    url: &str,
+) -> Res {
+    handle_navigate(
+        hub,
+        sid,
+        &json!({ "context": context_id, "url": url, "wait": "complete" }),
+    )
+    .await
 }
 
 pub(crate) async fn handle_get_tree(hub: &BidiHub, sid: &str, p: &Value) -> Res {
@@ -506,6 +548,7 @@ pub(crate) async fn handle_get_tree(hub: &BidiHub, sid: &str, p: &Value) -> Res 
                     uc: x.user_context.clone(),
                     url: x.url.clone(),
                     cw: effective_cw(x),
+                    opener: x.meta.original_opener.clone(),
                 });
             }
         }
@@ -584,16 +627,23 @@ pub(crate) async fn handle_create(hub: &BidiHub, sid: &str, p: &Value) -> Res {
 
 pub(crate) async fn handle_close(hub: &BidiHub, sid: &str, p: &Value) -> Res {
     let cid = req_str_any(p, "context")?;
-    let _ = opt_bool(p, "promptUnload")?;
-    {
+    let prompt_unload = opt_bool(p, "promptUnload")?.unwrap_or(false);
+    let closed_cw = {
         let g = hub.lock().await;
         let s = g.sessions.get(sid).ok_or_else(no_sess)?;
         if s.extras.child_frames.contains_key(cid) {
             return Err(bad_arg("cannot close a non-top-level browsing context"));
         }
+        s.contexts.get(cid).map(effective_cw)
+    };
+    if prompt_unload {
+        let ctx = resolve_context(hub, sid, cid).await?;
+        if !check_beforeunload_prompt(hub, sid, &ctx).await? {
+            return Ok(json!({}));
+        }
     }
     close_bidi_context(hub, sid, cid).await?;
-    {
+    let reactivate_eng: Option<String> = {
         let mut g = hub.lock().await;
         if let Some(s) = g.sessions.get_mut(sid) {
             s.extras
@@ -604,7 +654,39 @@ pub(crate) async fn handle_close(hub: &BidiHub, sid: &str, p: &Value) -> Res {
             s.extras
                 .client_window_order
                 .retain(|k| live_cws.contains(k));
+            if !s.contexts.values().any(|slot| slot.meta.active) {
+                let pick = closed_cw
+                    .as_deref()
+                    .and_then(|cw| {
+                        s.context_order
+                            .iter()
+                            .rev()
+                            .find(|id| s.contexts.get(*id).is_some_and(|sl| effective_cw(sl) == cw))
+                            .cloned()
+                    })
+                    .or_else(|| s.context_order.last().cloned());
+                if let Some(next_id) = pick
+                    && let Some(slot) = s.contexts.get_mut(&next_id)
+                {
+                    slot.meta.active = true;
+                    let next_cw = effective_cw(slot);
+                    let eng = slot.engine_session.clone();
+                    for (wid, win) in &mut s.extras.client_windows {
+                        win.active = wid == &next_cw;
+                    }
+                    Some(eng)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
         }
+    };
+    if let Some(eng) = reactivate_eng {
+        set_doc_vis_focus(&eng, Some(true), true).await;
     }
     Ok(json!({}))
 }
@@ -651,7 +733,23 @@ enum NavTarget {
 }
 
 fn resolve_nav_target(raw: &str, base_url: &str) -> Result<NavTarget, BidiError> {
-    let t = raw.trim();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(bad_arg("URL must not be empty"));
+    }
+    // WHATWG URL Standard §4.3: strip ASCII tabs and newlines (\t, \n, \r) before parsing.
+    let cleaned: std::borrow::Cow<'_, str> =
+        if trimmed.bytes().any(|b| matches!(b, b'\t' | b'\n' | b'\r')) {
+            std::borrow::Cow::Owned(
+                trimmed
+                    .chars()
+                    .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+                    .collect(),
+            )
+        } else {
+            std::borrow::Cow::Borrowed(trimmed)
+        };
+    let t = cleaned.trim();
     if t.is_empty() {
         return Err(bad_arg("URL must not be empty"));
     }
@@ -743,15 +841,18 @@ async fn drive_fragment_nav(
              if(!f)return false;\
              var h=c.iframeHandles?c.iframeHandles(f,true):null,w=(h&&h.win)||f.contentWindow;\
              if(!w||!w.location)return false;\
-             if({same_exact}){{w.location.replace({url_lit});}}else{{w.location.hash={hash_lit};}}\
+             globalThis.__diting_bidi_frag_cmd=true;\
+             try{{if({same_exact}){{w.location.replace({url_lit});}}else{{w.location.hash={hash_lit};}}}}finally{{globalThis.__diting_bidi_frag_cmd=false;}}\
              return true;}})()"
         )
     } else {
         format!(
-            "(function(){{try{{if({same_exact}){{window.location.replace({url_lit});}}else{{window.location.hash={hash_lit};}}return true;}}catch(e){{return false;}}}})()"
+            "(function(){{globalThis.__diting_bidi_frag_cmd=true;try{{if({same_exact}){{window.location.replace({url_lit});}}else{{window.location.hash={hash_lit};}}return true;}}catch(e){{return false;}}finally{{globalThis.__diting_bidi_frag_cmd=false;}}}})()"
         )
     };
+    let _nav_guard = NavGuard::arm(Arc::clone(&ctx.nav_commit_in_flight));
     let _ = eval_quick(&ctx.engine_session, script).await;
+    drop(_nav_guard);
 
     let ts = now_millis();
     {
@@ -831,21 +932,23 @@ async fn finish_nav(
                     let mut url = Some(landed.url)
                         .filter(|u| !u.is_empty())
                         .unwrap_or(target_url);
-                    let (mut old_r, mut new_r) = (None, None);
+                    let (mut old_r, mut old_sbs, mut new_r) = (None, Vec::new(), None);
                     if !landed.same_doc {
                         let cw = s
                             .contexts
                             .get(cid)
                             .map(effective_cw)
                             .unwrap_or_else(|| cid.clone());
-                        drain_old_child_frames_locked(s, cid, uc, &cw);
+                        let mut cleared = drain_old_child_frames_locked(s, cid, uc, &cw);
+                        cleared.push(cid.clone());
+                        super::input::clear_input_state_for_contexts(sid, &cleared);
                     }
                     if let Some(slot) = s.contexts.get_mut(cid) {
                         slot.url = url.clone();
                         slot.title = landed.title;
                         if !landed.same_doc {
                             old_r = Some(std::mem::replace(&mut slot.realm_id, new_realm_id()));
-                            slot.sandbox_realms.clear();
+                            old_sbs = slot.sandbox_realms.drain().map(|(_, r)| r).collect();
                             new_r = Some(realm_info_json(slot, None));
                         }
                     }
@@ -854,6 +957,9 @@ async fn finish_nav(
                             json!({"context": cid, "timestamp": ts, "url": url, "userContext": uc});
                         emit(s, "browsingContext.historyUpdated", ev);
                     } else {
+                        for sb_r in old_sbs {
+                            emit(s, "script.realmDestroyed", json!({"realm": sb_r}));
+                        }
                         if let (Some(old), Some(rinfo)) = (old_r, new_r) {
                             emit(s, "script.realmDestroyed", json!({"realm": old}));
                             emit(s, "script.realmCreated", rinfo);
@@ -916,22 +1022,107 @@ async fn finish_nav(
     out
 }
 
-async fn drive_nav(hub: &BidiHub, sid: &str, ctx: &BidiContextRef, url: String, wait: &str) -> Res {
-    let nav_id = uuid::Uuid::new_v4().to_string();
-    let started = json!({
-        "context": ctx.context_id, "navigation": nav_id, "timestamp": now_millis(),
-        "url": url, "userContext": ctx.user_context,
-    });
-    emit_ctx(hub, sid, ctx, "browsingContext.navigationStarted", started).await;
-    let guard = NavGuard::arm(Arc::clone(&ctx.nav_commit_in_flight));
-    let (park, eng) = (wait != "complete", &ctx.engine_session);
+/// HTML §7.4.6.4 + W3C BiDi `beforeunload` prompt check. Returns `Ok(true)` if
+/// unloading should proceed, `Ok(false)` if canceled by the user prompt.
+async fn check_beforeunload_prompt(
+    hub: &BidiHub,
+    sid: &str,
+    ctx: &BidiContextRef,
+) -> Result<bool, BidiError> {
+    if ctx.url.is_empty() || ctx.url.eq_ignore_ascii_case("about:blank") {
+        return Ok(true);
+    }
+    let probe_js = "(function(){try{\
+        var ua=navigator&&navigator.userActivation;\
+        if(ua&&!ua.hasBeenActive)return false;\
+        var ev=new Event('beforeunload',{cancelable:true});\
+        var rv='';var setRv=false;\
+        try{Object.defineProperty(ev,'returnValue',{get:function(){return rv;},set:function(v){rv=String(v);if(rv!=='')setRv=true;},configurable:true});}catch(_){}\
+        window.dispatchEvent(ev);\
+        return !!(ev.defaultPrevented||setRv);\
+    }catch(_){return false;}})()";
+    let wants_prompt = eval_quick(&ctx.engine_session, probe_js.into())
+        .await
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !wants_prompt {
+        return Ok(true);
+    }
+    let (handler, wait_rx) = {
+        let guard = hub.lock().await;
+        let session = guard.sessions.get(sid).ok_or_else(no_sess)?;
+        let upb = session
+            .extras
+            .uc_unhandled_prompt
+            .get(&ctx.user_context)
+            .unwrap_or(&session.unhandled_prompt_behavior);
+        let handler = super::push::resolve_prompt_handler(upb, "beforeunload");
+        let opened = json!({
+            "context": ctx.context_id,
+            "type": "beforeunload",
+            "message": "",
+            "handler": handler,
+            "userContext": ctx.user_context,
+        });
+        emit_event_locked(
+            session,
+            Some(&ctx.context_id),
+            Some(&ctx.user_context),
+            "browsingContext.userPromptOpened",
+            opened,
+        );
+        if handler == "ignore" {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<(bool, Option<String>)>(1);
+            if let Ok(mut pending) = ctx.pending_dialog.lock() {
+                *pending = Some(super::hub::BidiPendingDialog {
+                    kind: "beforeunload".to_string(),
+                    message: String::new(),
+                    default_prompt: String::new(),
+                    resolver: tx,
+                });
+            }
+            (handler, Some(rx))
+        } else {
+            let accepted = handler == "accept";
+            emit_event_locked(
+                session,
+                Some(&ctx.context_id),
+                Some(&ctx.user_context),
+                "browsingContext.userPromptClosed",
+                json!({
+                    "context": ctx.context_id,
+                    "accepted": accepted,
+                    "type": "beforeunload",
+                    "userContext": ctx.user_context,
+                }),
+            );
+            (handler, None)
+        }
+    };
+    if let Some(rx) = wait_rx {
+        let accepted = tokio::task::spawn_blocking(move || rx.recv())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .is_some_and(|(acc, _)| acc);
+        Ok(accepted)
+    } else {
+        Ok(handler == "accept")
+    }
+}
+
+async fn run_top_nav_cdp(
+    eng: &str,
+    url: &str,
+    park: bool,
+) -> (Result<NavLanded, String>, NetEvents, ConsoleCalls) {
     let reply = send_command(eng, |reply| SessionCommand::NavigateCdp {
-        url: url.clone(),
+        url: url.to_string(),
         park,
         reply,
     })
     .await;
-    let data = match reply {
+    match reply {
         Ok((r, rows, _, calls)) => (
             r.map(|resp| {
                 let dcl = !resp.parser_parked;
@@ -952,8 +1143,94 @@ async fn drive_nav(hub: &BidiHub, sid: &str, ctx: &BidiContextRef, url: String, 
             Vec::new(),
             Vec::new(),
         ),
-    };
-    finish_nav(hub, sid, ctx, guard, (nav_id, url, false), data).await
+    }
+}
+
+async fn drive_nav(
+    hub: &BidiHub,
+    sid: &str,
+    ctx: &BidiContextRef,
+    url: String,
+    wait: &str,
+    reset_cache_after: bool,
+) -> Res {
+    if !check_beforeunload_prompt(hub, sid, ctx).await? {
+        if reset_cache_after {
+            set_cache_disabled(&ctx.engine_session, false).await;
+        }
+        return Err(BidiError::unknown_error(
+            "navigation canceled by beforeunload prompt",
+        ));
+    }
+    let nav_id = uuid::Uuid::new_v4().to_string();
+    let started = json!({
+        "context": ctx.context_id, "navigation": nav_id, "timestamp": now_millis(),
+        "url": url, "userContext": ctx.user_context,
+    });
+    emit_ctx(hub, sid, ctx, "browsingContext.navigationStarted", started).await;
+    if wait == "none" {
+        let guard = NavGuard::arm(Arc::clone(&ctx.nav_commit_in_flight));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let hub_bg = hub.clone();
+        let sid_bg = sid.to_string();
+        let ctx_bg = ctx.clone();
+        let nav_bg = nav_id.clone();
+        let url_bg = url.clone();
+        tokio::spawn(async move {
+            let data = run_top_nav_cdp(&ctx_bg.engine_session, &url_bg, true).await;
+            let res = finish_nav(
+                &hub_bg,
+                &sid_bg,
+                &ctx_bg,
+                guard,
+                (nav_bg, url_bg, false),
+                data,
+            )
+            .await;
+            if reset_cache_after {
+                let still_bypass = hub_bg
+                    .lock()
+                    .await
+                    .sessions
+                    .get(&sid_bg)
+                    .is_some_and(|s| s.cache_behavior_global == "bypass");
+                if !still_bypass {
+                    set_cache_disabled(&ctx_bg.engine_session, false).await;
+                }
+            }
+            let _ = tx.send(res);
+        });
+        return match tokio::time::timeout(std::time::Duration::from_millis(80), rx).await {
+            Ok(Ok(res)) => res,
+            _ => Ok(json!({ "navigation": nav_id, "url": url })),
+        };
+    }
+
+    let load_fut = ctx.nav_barrier.notified();
+    tokio::pin!(load_fut);
+    if wait == "complete" {
+        load_fut.as_mut().enable();
+    }
+    let guard = NavGuard::arm(Arc::clone(&ctx.nav_commit_in_flight));
+    let data = run_top_nav_cdp(&ctx.engine_session, &url, false).await;
+    let need_wait_load =
+        wait == "complete" && matches!(&data.0, Ok(l) if !l.same_doc && l.dcl && !l.load);
+    let out = finish_nav(hub, sid, ctx, guard, (nav_id, url, false), data).await;
+    if reset_cache_after {
+        let still_bypass = hub
+            .lock()
+            .await
+            .sessions
+            .get(sid)
+            .is_some_and(|s| s.cache_behavior_global == "bypass");
+        if !still_bypass {
+            set_cache_disabled(&ctx.engine_session, false).await;
+        }
+    }
+    if out.is_ok() && need_wait_load {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(30), load_fut).await;
+    }
+    out
 }
 
 pub(crate) async fn handle_navigate(hub: &BidiHub, sid: &str, p: &Value) -> Res {
@@ -992,7 +1269,7 @@ pub(crate) async fn handle_navigate(hub: &BidiHub, sid: &str, p: &Value) -> Res 
     if is_same_doc_fragment(&ctx.url, &target_url) {
         return drive_fragment_nav(hub, sid, &ctx, target_url).await;
     }
-    drive_nav(hub, sid, &ctx, target_url, wait).await
+    drive_nav(hub, sid, &ctx, target_url, wait, false).await
 }
 
 async fn set_cache_disabled(eng: &str, disabled: bool) {
@@ -1037,11 +1314,7 @@ pub(crate) async fn handle_reload(hub: &BidiHub, sid: &str, p: &Value) -> Res {
     if toggled {
         set_cache_disabled(eng, true).await;
     }
-    let res = drive_nav(hub, sid, &ctx, url, wait).await;
-    if toggled && !bypass(&*hub.lock().await) {
-        set_cache_disabled(eng, false).await;
-    }
-    res
+    drive_nav(hub, sid, &ctx, url, wait, toggled).await
 }
 
 pub(crate) async fn handle_traverse_history(hub: &BidiHub, sid: &str, p: &Value) -> Res {
@@ -1170,30 +1443,18 @@ pub(crate) async fn handle_set_viewport(hub: &BidiHub, sid: &str, p: &Value) -> 
         }
     };
     for eng in engines {
-        let mut keep_dpr = None;
-        if vp == Some(None) {
-            if dpr.is_none() {
-                let prev = query_viewport(&eng).await.2;
-                if (prev - 1.0).abs() > 1e-6 {
-                    keep_dpr = Some(prev);
-                }
-            }
-            let op = EmulateOp::ClearDeviceMetrics;
-            send_command(&eng, |reply| SessionCommand::Emulate { op, reply })
-                .await
-                .map_err(BidiError::from_session_err)?;
-        }
-        if vp.flatten().is_some()
-            || (vp != Some(None) && dpr.is_some())
-            || matches!(dpr, Some(Some(_)))
-            || keep_dpr.is_some()
-        {
-            let (cw, ch, cd) = query_viewport(&eng).await;
-            let (width, height) = vp.flatten().map_or((cw, ch), |(w, h)| (w as f32, h as f32));
-            let ratio = match dpr {
-                Some(d) => d.unwrap_or(0.0),
-                None => keep_dpr.unwrap_or(cd),
-            };
+        let (cw, ch, cd) = query_viewport(&eng).await;
+        let (width, height) = match vp {
+            Some(Some((w, h))) => (w as f32, h as f32),
+            Some(None) => (1280.0f32, 720.0f32),
+            None => (cw, ch),
+        };
+        let ratio = match dpr {
+            Some(Some(d)) => d,
+            Some(None) => 1.0,
+            None => cd,
+        };
+        if vp.is_some() || dpr.is_some() {
             let op = EmulateOp::DeviceMetrics {
                 width,
                 height,
@@ -1377,5 +1638,19 @@ mod tests {
             None
         );
         assert!(parse_screenshot_format(&json!({"format": {}})).is_err());
+    }
+
+    #[test]
+    fn resolve_nav_target_strips_whatwg_tab_cr_lf_and_rejects_other_controls() {
+        let multiline_data = "data:text/html,\n  <p>hi</p>\r\n\t";
+        let NavTarget::Load(resolved) = resolve_nav_target(multiline_data, "about:blank").unwrap()
+        else {
+            panic!("expected NavTarget::Load");
+        };
+        assert!(!resolved.contains('\n'));
+        assert!(!resolved.contains('\r'));
+        assert!(!resolved.contains('\t'));
+        assert!(resolved.starts_with("data:text/html,"));
+        assert!(resolve_nav_target("https://example.com/\x07bad", "about:blank").is_err());
     }
 }

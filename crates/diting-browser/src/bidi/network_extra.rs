@@ -284,11 +284,12 @@ fn cookie_info_to_bidi_json(c: &CookieInfo) -> Value {
 /// Build the W3C BiDi `request.cookies` array for `raw_url` from outbound
 /// `Cookie` header names cross-referenced against `jar` (or directly from `jar`
 /// when `fallback_to_jar` is true at `beforeRequestSent` pause time).
-pub(crate) fn build_request_cookies(
+pub(crate) fn build_request_cookies_with_override(
     raw_url: &str,
     headers: &HashMap<String, String>,
     jar: Option<&CookieJar>,
     fallback_to_jar: bool,
+    cookie_override: Option<&HashSet<String>>,
 ) -> Vec<Value> {
     let (Some(jar), Ok(u)) = (jar, Url::parse(raw_url)) else {
         return Vec::new();
@@ -300,16 +301,20 @@ pub(crate) fn build_request_cookies(
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
         .map(|(_, v)| v.as_str());
-    let header_names: Option<HashSet<String>> = match cookie_hdr {
-        Some(raw) => Some(
-            raw.split(';')
-                .filter_map(|p| p.trim().split_once('=').map(|(n, _)| n.trim()))
-                .filter(|n| !n.is_empty())
-                .map(str::to_string)
-                .collect(),
-        ),
-        None if fallback_to_jar => None,
-        None => return Vec::new(),
+    let header_names: Option<HashSet<String>> = if let Some(ov) = cookie_override {
+        Some(ov.clone())
+    } else {
+        match cookie_hdr {
+            Some(raw) => Some(
+                raw.split(';')
+                    .filter_map(|p| p.trim().split_once('=').map(|(n, _)| n.trim()))
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+            ),
+            None if fallback_to_jar => None,
+            None => return Vec::new(),
+        }
     };
     let (now, is_https, req_path) = (
         now_secs(),
@@ -457,6 +462,35 @@ impl<V: Clone> DocScopedMap<V> {
 fn phase_dedup() -> &'static StdMutex<DocScopedMap<u8>> {
     static STATE: OnceLock<StdMutex<DocScopedMap<u8>>> = OnceLock::new();
     STATE.get_or_init(|| StdMutex::new(DocScopedMap::default()))
+}
+
+fn cookie_overrides() -> &'static StdMutex<DocScopedMap<HashSet<String>>> {
+    static STATE: OnceLock<StdMutex<DocScopedMap<HashSet<String>>>> = OnceLock::new();
+    STATE.get_or_init(|| StdMutex::new(DocScopedMap::default()))
+}
+
+pub(crate) fn remember_cookie_override(
+    request_id: &str,
+    context_id: &str,
+    url: &str,
+    is_doc: bool,
+    names: HashSet<String>,
+) {
+    if let Ok(mut st) = cookie_overrides().lock() {
+        st.upsert(request_id, context_id, url, is_doc, |_| names.clone());
+    }
+}
+
+pub(crate) fn take_cookie_override(
+    request_id: &str,
+    context_id: &str,
+    url: &str,
+    is_doc: bool,
+) -> Option<HashSet<String>> {
+    cookie_overrides()
+        .lock()
+        .ok()
+        .and_then(|mut st| st.take(request_id, context_id, url, is_doc))
 }
 
 fn reason_phrases() -> &'static StdMutex<DocScopedMap<String>> {

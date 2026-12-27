@@ -11,7 +11,7 @@
 /// `Proxy` / `Proxy.revocable` for `type: "proxy"` detection, installs the
 /// pristine `__bidiSer` / `__bidiToJson` serializer on `wdReg`, and installs
 /// the structured BiDi `console` + uncaught-error bridge.
-pub(crate) const BIDI_BOOTSTRAP_JS: &str = r#"(function(){
+const BIDI_BOOTSTRAP_JS_HEAD: &str = r#"(function(){
 var __c = globalThis.__diting_cdp;
 if (__c) {
   if (!__c.wdReg) {
@@ -99,6 +99,7 @@ var _StrLastIndexOf = String.prototype.lastIndexOf;
 var _MathMax = Math.max;
 var _ParseInt = parseInt;
 var _FnCall = Function.prototype.call;
+var _FnApply = Function.prototype.apply;
 var _ReflectConstruct = Reflect.construct;
 var _EvalFn = globalThis.eval;
 var _PerfNow = (typeof performance === 'object' && performance && typeof performance.now === 'function')
@@ -200,6 +201,19 @@ __B.RegExp = _RegExp;
 __B.BigInt = _BigInt;
 __B.Error = _Error;
 __B.SymbolToString = _SymToStr;
+__B.PromiseThen = _PromiseProto.then;
+__B.FnCall = _FnCall;
+__B.FnApply = _FnApply;
+__B.gNodeType = _gNodeType;
+__B.gTextContent = _gget(globalThis.Node, 'textContent');
+__B.gLocalName = _gLocalName;
+__B.gElChildren = _gget(globalThis.Element, 'children');
+__B.gDfChildren = _gget(globalThis.DocumentFragment, 'children');
+__B.gInnerText = _gget(globalThis.HTMLElement, 'innerText');
+__B.elQsa = globalThis.Element && globalThis.Element.prototype && globalThis.Element.prototype.querySelectorAll;
+__B.dfQsa = globalThis.DocumentFragment && globalThis.DocumentFragment.prototype && globalThis.DocumentFragment.prototype.querySelectorAll;
+__B.docQsa = globalThis.Document && globalThis.Document.prototype && globalThis.Document.prototype.querySelectorAll;
+__B.docEval = globalThis.Document && globalThis.Document.prototype && globalThis.Document.prototype.evaluate;
 __B.evalFn = _EvalFn;
 __B.proxies = _proxies;
 __wd.__bidiBuiltins = __B;
@@ -406,13 +420,28 @@ function __ser(v, opts) {
     return frameWins;
   }
 
+  var _popupWinCtx = __wd.__bidiPopupWins || (__wd.__bidiPopupWins = new _WMap());
   function matchWinCtx(x) {
     if (x === globalThis) return topCtxId;
+    try {
+      var pcid = _FnCall.call(_WMapGet, _popupWinCtx, x);
+      if (pcid) return pcid;
+    } catch (e) {}
     var fw = loadFrames();
     for (var i = 0; i < fw.length; i++) {
       if ((fw[i][0] && x === fw[i][0]) || (fw[i][1] && x === fw[i][1])) return fw[i][2];
     }
     return null;
+  }
+
+  function matchFrameLocation(x) {
+    try { if (x === globalThis.location) return true; } catch (e) {}
+    var fw = loadFrames();
+    for (var i = 0; i < fw.length; i++) {
+      try { if (fw[i][0] && x === fw[i][0].location) return true; } catch (e) {}
+      try { if (fw[i][1] && x === fw[i][1].location) return true; } catch (e) {}
+    }
+    return false;
   }
 
   function getShadowRootOf(el) {
@@ -421,7 +450,9 @@ function __ser(v, opts) {
     var c = globalThis.__diting_cdp;
     if (c && typeof c.callInFrame === 'function') {
       var od = _gOwnerDoc ? _safeCall(_gOwnerDoc, el) : null;
+      if (!od) { try { od = el.ownerDocument; } catch (e) {} }
       var ow = od && _gDocView ? _safeCall(_gDocView, od) : null;
+      if (!ow && od) { try { ow = od.defaultView; } catch (e) {} }
       if (ow && ow !== globalThis) {
         try {
           var sr0 = c.callInFrame(ow, 'function(){return this.shadowRoot;}', el, []);
@@ -477,10 +508,19 @@ function __ser(v, opts) {
       return 0;
     }
     if (tag && tag !== '[object Object]' && !_protoHas(x, _NodeProto)) {
-      try {
-        var nt2 = x.nodeType;
-        if (typeof nt2 === 'number' && nt2 >= 1 && nt2 <= 12 && typeof x.nodeName === 'string') return nt2;
-      } catch (e) {}
+      var looksDomNode = tag === '[object Document]' || tag === '[object HTMLDocument]'
+        || tag === '[object XMLDocument]' || tag === '[object ShadowRoot]'
+        || tag === '[object DocumentFragment]' || tag === '[object Text]'
+        || tag === '[object Comment]' || tag === '[object CDATASection]'
+        || tag === '[object DocumentType]' || tag === '[object ProcessingInstruction]'
+        || (_FnCall.call(_StrIndexOf, tag, '[object HTML') === 0 && _FnCall.call(_StrIndexOf, tag, 'Element]') !== -1)
+        || (_FnCall.call(_StrIndexOf, tag, '[object SVG') === 0 && _FnCall.call(_StrIndexOf, tag, 'Element]') !== -1);
+      if (looksDomNode) {
+        try {
+          var nt2 = x.nodeType;
+          if (typeof nt2 === 'number' && nt2 >= 1 && nt2 <= 12 && typeof x.nodeName === 'string') return nt2;
+        } catch (e) {}
+      }
     }
     return 0;
   }
@@ -824,7 +864,7 @@ function __ser(v, opts) {
     }
 
     // Non-Node WebIDL platform objects serialize as `{ type: "object" }` WITHOUT `value`.
-    if (_PLATFORM_TAGS[tag]) {
+    if (_PLATFORM_TAGS[tag] || matchFrameLocation(x)) {
       var plo = mkObj();
       plo.type = 'object';
       if (isRoot && ownership === 'root') plo.handle = __allocHandle(x, bucket);
@@ -919,6 +959,18 @@ function _parseStack(stackStr, skipCount) {
     var url = _FnCall.call(_StrSlice, beforeC, 0, prevC);
     if (url === '<anonymous>' || url === '<eval-script>' || url === '<script>') url = '';
     else if (href && _FnCall.call(_StrIndexOf, url, 'inline-') === 0) url = href;
+    else {
+      var _hIdx = _FnCall.call(_StrLastIndexOf, url, '#inline-');
+      if (_hIdx !== -1) {
+        var _sfx = _FnCall.call(_StrSlice, url, _hIdx + 8);
+        var _allD = _sfx.length > 0;
+        for (var _di = 0; _di < _sfx.length; _di++) {
+          var _dc = _FnCall.call(_StrCharCodeAt, _sfx, _di);
+          if (_dc < 48 || _dc > 57) { _allD = false; break; }
+        }
+        if (_allD) url = _FnCall.call(_StrSlice, url, 0, _hIdx);
+      }
+    }
     if (fnName === '<anonymous>') fnName = '';
     var fr = _OCreate(null);
     fr.columnNumber = _NumIsNaN(col) ? 0 : _MathMax(0, col - 1);
@@ -956,12 +1008,19 @@ function _emitBidiLog(payload) {
   _origConLog(_LOG_PFX + s);
 }
 
-function __installConsoleOn(win) {
+var _conFrameMap = new _WMap();
+function __installConsoleOn(win, frameId) {
   if (!win || !win.console || typeof win.console !== 'object') return;
   var con = win.console;
+  if (typeof frameId === 'string' && frameId) {
+    try { _FnCall.call(_WMapSet, _conFrameMap, con, frameId); } catch (e) {}
+  }
   if (_FnCall.call(_WSetHas, _conWrapped, con)) return;
   _FnCall.call(_WSetAdd, _conWrapped, con);
   if (win !== globalThis) _wrapProxyOn(win);
+  function _curFid() {
+    try { return _FnCall.call(_WMapGet, _conFrameMap, con) || ''; } catch (e) { return ''; }
+  }
   var lastUncaught = null;
   if (typeof win.addEventListener === 'function') {
     try {
@@ -978,6 +1037,8 @@ function __installConsoleOn(win) {
         je.type = 'javascript';
         je.level = 'error';
         je.text = msg;
+        var fid = _curFid();
+        if (fid) je.c = fid;
         var jst = _OCreate(null);
         jst.callFrames = st;
         je.stackTrace = jst;
@@ -1029,6 +1090,8 @@ function __installConsoleOn(win) {
     ev.method = method;
     ev.text = txt;
     ev.args = serArgs;
+    var fid = _curFid();
+    if (fid) ev.c = fid;
     var stObj = _OCreate(null);
     stObj.callFrames = _parseStack(stk, 2);
     ev.stackTrace = stObj;
@@ -1043,6 +1106,8 @@ function __installConsoleOn(win) {
     ev.level = level;
     ev.method = method;
     ev.text = txt;
+    var fid2 = _curFid();
+    if (fid2) ev.c = fid2;
     var sargs = [];
     var s0 = _OCreate(null); s0.type = 'string'; s0.value = txt;
     sargs[0] = s0;
@@ -1130,7 +1195,17 @@ function __installConsoleOn(win) {
 }
 __wd.__bidiInstallConsole = __installConsoleOn;
 __installConsoleOn(globalThis);
-})();"#;
+"#;
+
+/// Assemble the full privileged document-start bootstrap script by appending
+/// `dom_hooks_js::BIDI_DOM_HOOKS_BODY_JS` inside the pristine bootstrap IIFE.
+pub(crate) fn bidi_bootstrap_script() -> String {
+    format!(
+        "{}\n{}\n}})();",
+        BIDI_BOOTSTRAP_JS_HEAD,
+        super::super::dom_hooks_js::BIDI_DOM_HOOKS_BODY_JS
+    )
+}
 
 /// Compact JS serializer helper defining `__bidiSerialize(val, opts)`,
 /// `__bidiSerializeJson(val, opts)`, `__bidiLookupShared(id)`,

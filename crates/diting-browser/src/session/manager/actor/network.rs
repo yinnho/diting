@@ -231,9 +231,18 @@ impl SessionActor {
             resp.has_pending_parser_media = self.page.inner.spawn_pending_parser_media();
             resp.parser_parked = self.page.inner.has_parked_navigation();
         }
-        let rows = self.page.inner.network_events_since(self.net_seen);
+        let mut rows = self.page.inner.network_events_since(self.net_seen);
         if let Some(last) = rows.last() {
             self.net_seen = last.seq;
+        }
+        self.resp_capture.enrich_rows(&mut rows);
+        let downloads = self.page.inner.take_downloads();
+        if !downloads.is_empty() && !self.console_subs.is_empty() {
+            for dl in downloads {
+                let ev = SessionEvent::Download(Box::new(dl));
+                self.console_subs
+                    .retain(|sub| super::super::super::state::try_publish_event(sub, ev.clone()));
+            }
         }
         let failure = self.last_nav_failure.take().unwrap_or(NetFailure::Other);
         let calls =
@@ -260,6 +269,7 @@ impl SessionActor {
             &mut self.page,
             &mut self.net_seen,
             &mut self.console_subs,
+            Some(&self.resp_capture),
         );
         self.console_subs.retain(|sub| {
             super::super::super::state::try_publish_event(
@@ -287,6 +297,7 @@ impl SessionActor {
             &mut self.page,
             &mut self.net_seen,
             &mut self.console_subs,
+            Some(&self.resp_capture),
         );
         if fired_load {
             self.console_subs.retain(|sub| {
@@ -317,10 +328,11 @@ impl SessionActor {
                 Err(format!("navigation failed: {e}"))
             }
         };
-        let rows = self.page.inner.network_events_since(self.net_seen);
+        let mut rows = self.page.inner.network_events_since(self.net_seen);
         if let Some(last) = rows.last() {
             self.net_seen = last.seq;
         }
+        self.resp_capture.enrich_rows(&mut rows);
         let failure = self.last_nav_failure.take().unwrap_or(NetFailure::Other);
         let calls =
             super::super::super::state::drain_console(&mut self.page, &mut self.console_ring);
@@ -344,7 +356,17 @@ impl SessionActor {
             Result<Option<diting::diting_browser::page::StoredResponseBody>, String>,
         >,
     ) {
-        let _ = reply.send(Ok(self.page.inner.get_response_body(&request_id)));
+        let mut stored = self.page.inner.get_response_body(&request_id);
+        if let Some(ref mut sb) = stored
+            && !sb.base64_encoded
+            && let Some(raw) = self.resp_capture.get_raw_body(&request_id)
+            && (std::str::from_utf8(&raw).is_err() || sb.body.as_bytes() != raw.as_slice())
+        {
+            use base64::Engine as _;
+            sb.body = base64::engine::general_purpose::STANDARD.encode(&raw);
+            sb.base64_encoded = true;
+        }
+        let _ = reply.send(Ok(stored));
     }
 
     pub(super) async fn on_fetch_blocking_stylesheet(
@@ -499,10 +521,11 @@ impl SessionActor {
             return;
         }
         let downloads = self.page.inner.take_downloads();
-        let rows = self.page.inner.network_events_since(self.net_seen);
+        let mut rows = self.page.inner.network_events_since(self.net_seen);
         if let Some(last) = rows.last() {
             self.net_seen = last.seq;
         }
+        self.resp_capture.enrich_rows(&mut rows);
         if !downloads.is_empty() {
             let nav_ev = SessionEvent::Navigated(Box::new(PageNavigation {
                 landed: None,
@@ -623,7 +646,12 @@ impl SessionActor {
             &mut self.console_ring,
             &mut self.console_subs,
         );
-        super::publish_network(&mut self.page, &mut self.net_seen, &mut self.console_subs);
+        super::publish_network(
+            &mut self.page,
+            &mut self.net_seen,
+            &mut self.console_subs,
+            Some(&self.resp_capture),
+        );
         self.publish_file_choosers();
         self.poll_pending_awaits().await;
     }

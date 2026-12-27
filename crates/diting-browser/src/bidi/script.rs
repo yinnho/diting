@@ -44,6 +44,15 @@ const MAX_CALL_ARGUMENTS: usize = 1024;
 const MAX_PRELOAD_ARGUMENTS: usize = 256;
 const MAX_DISOWN_HANDLES: usize = 4096;
 
+/// Public wrapper for sibling BiDi domains (`session.subscribe` remote-end steps)
+/// to discover live child `<iframe>` contexts before enumerating contexts/realms.
+pub(crate) async fn sync_child_frames_for_session_pub(
+    hub: &BidiHub,
+    sid: &str,
+) -> Result<(), BidiError> {
+    sync_child_frames_for_session(hub, sid).await
+}
+
 /// Dispatch any `script.*` command for active session `sid`.
 pub(crate) async fn dispatch(
     hub: &BidiHub,
@@ -145,42 +154,28 @@ pub(crate) async fn handle_evaluate(
         )
         .await?
     } else {
-        // Main world: fetch pristine `eval` (saved at bootstrap before any page
-        // override) and optionally set `userActivation`, then invoke via
-        // unprivileged `CallOn` (which enables `with_internal_codegen_allowed`
-        // for CSP while dropping `globalThis.__diting_cdp` privilege).
-        let ua_js = user_activation_js("globalThis", opts.user_activation);
-        let grab_decl = format!(
-            "function(){{{ua_js}var __c=globalThis.__diting_cdp;var __B=__c&&__c.wdReg&&__c.wdReg.__bidiBuiltins;return (__B&&typeof __B.evalFn==='function')?__B.evalFn:globalThis.eval;}}"
-        );
-        let (grab_out, _, grab_calls, _) = call_on_cmd(
-            &target.engine_session,
-            grab_decl,
-            None,
-            (false, false, Some(SERIALIZE_TIMEOUT_MS), true),
-        )
-        .await?;
-        super::log::emit_script_console_calls(hub, sid, &target, grab_calls).await;
-        if let Some(eoid) = grab_out.info.object_id {
-            let expr_lit = js_string_literal(&expression);
-            let decl = format!("function(){{var __e=this;return __e({expr_lit});}}");
-            let run_res = call_on_cmd(
+        // Main world: optionally apply `userActivation` via privileged call,
+        // then evaluate directly as a top-level unprivileged V8 Script so
+        // `let`/`const`/`class` create global lexical bindings, `var` creates
+        // non-configurable globals, and `window.eval` overrides cannot hijack it.
+        if opts.user_activation {
+            let ua_js = user_activation_js("globalThis", true);
+            let ua_decl = format!("function(){{{ua_js}}}");
+            let (_, _, ua_calls, _) = call_on_cmd(
                 &target.engine_session,
-                decl,
-                Some(eoid.clone()),
-                (await_promise, false, None, false),
+                ua_decl,
+                None,
+                (false, false, Some(SERIALIZE_TIMEOUT_MS), true),
             )
-            .await;
-            release_object_id(&target.engine_session, &eoid).await;
-            run_res?
-        } else {
-            eval_remote(
-                &target.engine_session,
-                expression,
-                (await_promise, false, None, false),
-            )
-            .await?
+            .await?;
+            super::log::emit_script_console_calls(hub, sid, &target, ua_calls).await;
         }
+        eval_remote(
+            &target.engine_session,
+            expression,
+            (await_promise, false, None, false),
+        )
+        .await?
     };
     finish_eval_outcome(hub, sid, &target, outcome, calls, &opts).await
 }
@@ -584,6 +579,7 @@ pub(crate) async fn handle_add_preload_script(
             user_contexts,
             sandbox,
             compiled_source,
+            needs_priv,
         },
     );
     Ok(json!({ "script": script_id }))

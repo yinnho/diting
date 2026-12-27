@@ -317,7 +317,7 @@ pub(super) async fn sync_child_frames_for_session(
             .collect()
     };
 
-    let list_decl = "function(){var c=globalThis.__diting_cdp;var a=(c&&typeof c.listFrames==='function')?c.listFrames():[];var t=c&&c.wdReg&&c.wdReg.__bidiToJson;return typeof t==='function'?t(a):a;}";
+    let list_decl = "function(){var c=globalThis.__diting_cdp;var a=(c&&typeof c.listFrames==='function')?c.listFrames():[];var fh=c&&c.wdReg&&c.wdReg.__bidiInstallFrameHooks;if(typeof fh==='function'&&c.findIframeById&&c.iframeHandles){for(var i=0;i<a.length;i++){var id=a[i]&&a[i].frameId;if(!id)continue;try{var fe=c.findIframeById(id),h=fe?c.iframeHandles(fe,true):null;if(h&&h.win)fh(h.win,id);}catch(e){}}}var t=c&&c.wdReg&&c.wdReg.__bidiToJson;return typeof t==='function'?t(a):a;}";
     type ChildFrameRow = (String, String, String);
     let mut discovered: Vec<(String, String, Vec<ChildFrameRow>)> = Vec::new();
     for (top_cid, engine, uc) in tops {
@@ -494,9 +494,9 @@ pub(super) fn user_activation_js(win_expr: &str, enabled: bool) -> String {
     )
 }
 
-fn install_frame_console_js(win_expr: &str) -> String {
+fn install_frame_console_js(win_expr: &str, fid_lit: &str) -> String {
     format!(
-        "try{{var __wdr=__c&&__c.wdReg;if(__wdr&&typeof __wdr.__bidiInstallConsole==='function')__wdr.__bidiInstallConsole({win_expr});}}catch(e){{}}"
+        "try{{var __wdr=__c&&__c.wdReg;if(__wdr&&typeof __wdr.__bidiInstallFrameHooks==='function')__wdr.__bidiInstallFrameHooks({win_expr},{fid_lit});else if(__wdr&&typeof __wdr.__bidiInstallConsole==='function')__wdr.__bidiInstallConsole({win_expr},{fid_lit});}}catch(e){{}}"
     )
 }
 
@@ -505,7 +505,7 @@ pub(super) fn build_sandbox_eval_decl(sb: &str, expression: &str, user_activatio
     let expr_lit = js_string_literal(expression);
     let ua_js = user_activation_js("globalThis", user_activation);
     format!(
-        "function(){{var __c=globalThis.__diting_cdp;{ua_js}{ENSURE_ISO_PROTO_JS}var __p=__c.getIsoProto({wid},globalThis);return __c.evalIsolatedWorld({wid},null,__p,{expr_lit});}}"
+        "function(){{var __c=globalThis.__diting_cdp;{ua_js}{ENSURE_ISO_PROTO_JS}var __p=__c.getIsoProto({wid},globalThis);if(!__p.__bidiConBound){{__p.__bidiConBound=true;try{{__c.callIsolatedWorld({wid},null,__p,'function(c){{try{{Object.defineProperty(globalThis,\"console\",{{value:c,writable:true,configurable:true,enumerable:true}});}}catch(e){{}}}}',undefined,[globalThis.console]);}}catch(e){{}}}}return __c.evalIsolatedWorld({wid},null,__p,{expr_lit});}}"
     )
 }
 
@@ -517,7 +517,7 @@ pub(super) fn build_frame_eval_decl(
 ) -> String {
     let fid_lit = js_string_literal(fid);
     let expr_lit = js_string_literal(expression);
-    let con_js = install_frame_console_js("__w");
+    let con_js = install_frame_console_js("__w", &fid_lit);
     let ua_js = user_activation_js("__w", user_activation);
     if let Some(sb) = sandbox {
         let wid = sandbox_world_id(&format!("{fid}\0{sb}"));
@@ -551,7 +551,7 @@ pub(super) fn build_non_main_call_decl(
         (Some(fid), Some(sb)) => {
             let fid_lit = js_string_literal(fid);
             let wid = sandbox_world_id(&format!("{fid}\0{sb}"));
-            let con_js = install_frame_console_js("__w");
+            let con_js = install_frame_console_js("__w", &fid_lit);
             let ua_js = user_activation_js("__w", user_activation);
             format!(
                 "function(){{var __c=globalThis.__diting_cdp;var __f=__c&&__c.findIframeById&&__c.findIframeById({fid_lit});if(!__f)throw new Error('__DITING_BIDI_NO_SUCH_FRAME__');var __h=__c.iframeHandles?__c.iframeHandles(__f,true):null;var __d=(__h&&__h.doc)||__f.contentDocument;var __w=(__h&&__h.win)||__f.contentWindow;if(!__w||!__d)throw new Error('__DITING_BIDI_NO_SUCH_FRAME__');{con_js}{ua_js}{ENSURE_ISO_PROTO_JS}var __p=__c.getIsoProto({wid},__w);var __isoDoc=__p.document||__d;return __c.callIsolatedWorld({wid},__isoDoc,__p,{wrapper_lit},undefined,{pass_args});}}"
@@ -559,7 +559,7 @@ pub(super) fn build_non_main_call_decl(
         }
         (Some(fid), None) => {
             let fid_lit = js_string_literal(fid);
-            let con_js = install_frame_console_js("__w");
+            let con_js = install_frame_console_js("__w", &fid_lit);
             let ua_js = user_activation_js("__w", user_activation);
             format!(
                 "function(){{var __c=globalThis.__diting_cdp;var __f=__c&&__c.findIframeById&&__c.findIframeById({fid_lit});if(!__f)throw new Error('__DITING_BIDI_NO_SUCH_FRAME__');var __h=__c.iframeHandles?__c.iframeHandles(__f,true):null;var __w=(__h&&__h.win)||__f.contentWindow;if(!__w)throw new Error('__DITING_BIDI_NO_SUCH_FRAME__');{con_js}{ua_js}return __c.callInFrame(__w,{wrapper_lit},undefined,{pass_args});}}"
@@ -569,7 +569,7 @@ pub(super) fn build_non_main_call_decl(
             let wid = sandbox_world_id(sb);
             let ua_js = user_activation_js("globalThis", user_activation);
             format!(
-                "function(){{var __c=globalThis.__diting_cdp;{ua_js}{ENSURE_ISO_PROTO_JS}var __p=__c.getIsoProto({wid},globalThis);return __c.callIsolatedWorld({wid},null,__p,{wrapper_lit},undefined,{pass_args});}}"
+                "function(){{var __c=globalThis.__diting_cdp;{ua_js}{ENSURE_ISO_PROTO_JS}var __p=__c.getIsoProto({wid},globalThis);if(!__p.__bidiConBound){{__p.__bidiConBound=true;try{{__c.callIsolatedWorld({wid},null,__p,'function(c){{try{{Object.defineProperty(globalThis,\"console\",{{value:c,writable:true,configurable:true,enumerable:true}});}}catch(e){{}}}}',undefined,[globalThis.console]);}}catch(e){{}}}}return __c.callIsolatedWorld({wid},null,__p,{wrapper_lit},undefined,{pass_args});}}"
             )
         }
         (None, None) => unreachable!("main world uses unprivileged CallOn"),
@@ -706,8 +706,12 @@ pub(super) async fn serialize_outcome_info(
         )));
     }
     let parsed = match wrapped.info.value {
-        Some(Value::String(s)) => serde_json::from_str::<Value>(&s)
-            .map_err(|e| BidiError::unknown_error(format!("invalid serialized JSON: {e}")))?,
+        Some(Value::String(s)) => match serde_json::from_str::<Value>(&s) {
+            Ok(v) => v,
+            Err(orig_err) => parse_deep_json_value(&s).map_err(|_| {
+                BidiError::unknown_error(format!("invalid serialized JSON: {orig_err}"))
+            })?,
+        },
         Some(other) => other,
         None => json!({ "type": "undefined" }),
     };
@@ -749,6 +753,11 @@ pub(super) fn build_exception_details(
                 "<anonymous>" | "<script>" | "<eval-script>"
             ) {
                 ""
+            } else if let Some((base, sfx)) = f.script.rsplit_once("#inline-")
+                && !sfx.is_empty()
+                && sfx.bytes().all(|b| b.is_ascii_digit())
+            {
+                base
             } else {
                 f.script.as_str()
             };
@@ -769,4 +778,220 @@ pub(super) fn build_exception_details(
         "text": text,
     });
     (details, text, stack_trace)
+}
+
+/// Iterative (non-recursive) JSON parser used as a fallback when a deeply
+/// nested BiDi RemoteValue exceeds `serde_json`'s default 128-level recursion
+/// cap (e.g. `script/evaluate/nesting_depth.py::test_nested_arrays`).
+/// Capped at 2048 levels and delegates scalar tokens to `serde_json::from_str`.
+fn parse_deep_json_value(input: &str) -> Result<Value, &'static str> {
+    const MAX_DEPTH: usize = 2048;
+    enum Frame {
+        Array(Vec<Value>),
+        Object(serde_json::Map<String, Value>, Option<String>),
+    }
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut expect_value = true;
+    let mut root: Option<Value> = None;
+
+    let skip_ws = |idx: &mut usize| {
+        while *idx < len && matches!(bytes[*idx], b' ' | b'\t' | b'\r' | b'\n') {
+            *idx += 1;
+        }
+    };
+    let scan_string = |idx: &mut usize| -> Result<String, &'static str> {
+        let start = *idx;
+        if *idx >= len || bytes[*idx] != b'"' {
+            return Err("expected string");
+        }
+        *idx += 1;
+        let mut esc = false;
+        while *idx < len {
+            let b = bytes[*idx];
+            *idx += 1;
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                return serde_json::from_str::<String>(&input[start..*idx])
+                    .map_err(|_| "invalid string");
+            }
+        }
+        Err("unterminated string")
+    };
+
+    loop {
+        skip_ws(&mut i);
+        if expect_value {
+            if i >= len {
+                return Err("unexpected eof");
+            }
+            match bytes[i] {
+                b'[' => {
+                    if stack.len() >= MAX_DEPTH {
+                        return Err("max depth exceeded");
+                    }
+                    i += 1;
+                    skip_ws(&mut i);
+                    if i < len && bytes[i] == b']' {
+                        i += 1;
+                        let val = Value::Array(Vec::new());
+                        if !push_deep_val(&mut stack, &mut root, val)? {
+                            return Err("unexpected value");
+                        }
+                        expect_value = false;
+                    } else {
+                        stack.push(Frame::Array(Vec::new()));
+                    }
+                }
+                b'{' => {
+                    if stack.len() >= MAX_DEPTH {
+                        return Err("max depth exceeded");
+                    }
+                    i += 1;
+                    skip_ws(&mut i);
+                    if i < len && bytes[i] == b'}' {
+                        i += 1;
+                        let val = Value::Object(serde_json::Map::new());
+                        if !push_deep_val(&mut stack, &mut root, val)? {
+                            return Err("unexpected value");
+                        }
+                        expect_value = false;
+                    } else {
+                        let key = scan_string(&mut i)?;
+                        skip_ws(&mut i);
+                        if i >= len || bytes[i] != b':' {
+                            return Err("expected colon");
+                        }
+                        i += 1;
+                        stack.push(Frame::Object(serde_json::Map::new(), Some(key)));
+                    }
+                }
+                b'"' => {
+                    let s = scan_string(&mut i)?;
+                    if !push_deep_val(&mut stack, &mut root, Value::String(s))? {
+                        return Err("unexpected value");
+                    }
+                    expect_value = false;
+                }
+                _ => {
+                    let start = i;
+                    while i < len
+                        && !matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n' | b',' | b']' | b'}')
+                    {
+                        i += 1;
+                    }
+                    let val: Value =
+                        serde_json::from_str(&input[start..i]).map_err(|_| "invalid scalar")?;
+                    if !push_deep_val(&mut stack, &mut root, val)? {
+                        return Err("unexpected value");
+                    }
+                    expect_value = false;
+                }
+            }
+        } else if stack.is_empty() {
+            if i < len {
+                return Err("trailing tokens");
+            }
+            return root.ok_or("empty input");
+        } else {
+            if i >= len {
+                return Err("unexpected eof");
+            }
+            match bytes[i] {
+                b',' => {
+                    i += 1;
+                    skip_ws(&mut i);
+                    match stack.last_mut() {
+                        Some(Frame::Array(_)) => {
+                            expect_value = true;
+                        }
+                        Some(Frame::Object(_, key_slot)) => {
+                            if key_slot.is_some() {
+                                return Err("unexpected comma");
+                            }
+                            let key = scan_string(&mut i)?;
+                            skip_ws(&mut i);
+                            if i >= len || bytes[i] != b':' {
+                                return Err("expected colon");
+                            }
+                            i += 1;
+                            *key_slot = Some(key);
+                            expect_value = true;
+                        }
+                        None => return Err("unexpected comma"),
+                    }
+                }
+                b']' => {
+                    i += 1;
+                    let Some(Frame::Array(arr)) = stack.pop() else {
+                        return Err("mismatched ]");
+                    };
+                    if !push_deep_val(&mut stack, &mut root, Value::Array(arr))? {
+                        return Err("unexpected value");
+                    }
+                }
+                b'}' => {
+                    i += 1;
+                    let Some(Frame::Object(map, None)) = stack.pop() else {
+                        return Err("mismatched }");
+                    };
+                    if !push_deep_val(&mut stack, &mut root, Value::Object(map))? {
+                        return Err("unexpected value");
+                    }
+                }
+                _ => return Err("unexpected token"),
+            }
+        }
+    }
+
+    fn push_deep_val(
+        stack: &mut [Frame],
+        root: &mut Option<Value>,
+        val: Value,
+    ) -> Result<bool, &'static str> {
+        match stack.last_mut() {
+            Some(Frame::Array(arr)) => {
+                arr.push(val);
+                Ok(true)
+            }
+            Some(Frame::Object(map, key_slot)) => {
+                let k = key_slot.take().ok_or("missing object key")?;
+                map.insert(k, val);
+                Ok(true)
+            }
+            None => {
+                if root.is_some() {
+                    return Ok(false);
+                }
+                *root = Some(val);
+                Ok(true)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_deeply_nested_remote_value_arrays_beyond_serde_limit() {
+        let mut s = String::from(r#"{"type":"number","value":42}"#);
+        for _ in 0..220 {
+            s = format!(r#"{{"type":"array","value":[{s}]}}"#);
+        }
+        assert!(serde_json::from_str::<Value>(&s).is_err());
+        let parsed = parse_deep_json_value(&s).expect("deep JSON must parse");
+        let mut cur = &parsed;
+        for _ in 0..220 {
+            assert_eq!(cur["type"], "array");
+            cur = &cur["value"][0];
+        }
+        assert_eq!(cur, &json!({"type": "number", "value": 42}));
+    }
 }

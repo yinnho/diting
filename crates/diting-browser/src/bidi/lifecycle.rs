@@ -14,12 +14,13 @@ use crate::session::{PageOp, SESSIONS, SessionCommand, close_session_and_wait, s
 
 use super::envelope::BidiError;
 use super::hub::{
-    BidiContextRef, BidiContextSlot, BidiEngineCancelGuard, BidiHub, BidiPendingDialog,
-    BidiPendingFetch, BidiQuotaGuard, BidiTargetRef, MAX_BIDI_TOTAL_CONTEXTS, context_info_json,
+    BidiChildFrame, BidiContextRef, BidiContextSlot, BidiEngineCancelGuard, BidiHub,
+    BidiPendingDialog, BidiPendingFetch, BidiQuotaGuard, BidiSession, BidiTargetRef,
+    MAX_BIDI_TOTAL_CONTEXTS, context_info_json, context_info_with_children,
     emit_and_buffer_log_locked, emit_event_locked, new_context_id, new_realm_id, now_millis,
     realm_info_json,
 };
-use super::remote_value::{BIDI_BOOTSTRAP_JS, BIDI_CHANNEL_PREFIX};
+use super::remote_value::{BIDI_CHANNEL_PREFIX, BIDI_EV_PREFIX, bidi_bootstrap_script};
 
 /// Snapshot a browsing context's lock-free handle (`BidiContextRef`).
 #[allow(dead_code)] // Consumed by Wave 2 domain commands.
@@ -303,6 +304,7 @@ pub(crate) fn unblock_context_pauses(
 /// Tear down a removed context slot outside `BidiHub` lock.
 pub(crate) async fn teardown_context_slot(slot: BidiContextSlot, close_engine: bool) {
     unblock_context_pauses(&slot.pending_fetches, &slot.pending_dialog);
+    slot.nav_barrier.notify_waiters();
     if let Some(h) = slot.push_task {
         h.abort();
     }
@@ -338,7 +340,7 @@ async fn arm_context_hooks(
     let _ = send_command(engine_session, |reply| SessionCommand::Page {
         op: PageOp::AddInitScript {
             identifier: "__diting_bidi_bootstrap".to_string(),
-            source: BIDI_BOOTSTRAP_JS.to_string(),
+            source: bidi_bootstrap_script(),
             run_immediately: true,
         },
         reply,
@@ -379,6 +381,24 @@ async fn arm_context_hooks(
     (push_task, dialog_task, fetch_task)
 }
 
+/// Install a lightweight document-start init script recording whether
+/// `unhandledPromptBehavior.file == "ignore"` for this context.
+pub(crate) async fn install_file_prompt_cfg(engine_session: &str, file_ignore: bool) {
+    let src = format!(
+        "globalThis.__diting_bidi_file_ignore={};",
+        if file_ignore { "true" } else { "false" }
+    );
+    let _ = send_command(engine_session, |reply| SessionCommand::Page {
+        op: PageOp::AddInitScript {
+            identifier: "__diting_bidi_file_cfg".to_string(),
+            source: src,
+            run_immediately: true,
+        },
+        reply,
+    })
+    .await;
+}
+
 /// Arm bootstrap, dialog, optional fetch, and push listeners on an engine tab
 /// and assemble its [`BidiContextSlot`]. Must be called outside `BidiHub` lock.
 pub(crate) async fn build_armed_context_slot(
@@ -389,6 +409,20 @@ pub(crate) async fn build_armed_context_slot(
     user_context: &str,
     arm_fetch: bool,
 ) -> BidiContextSlot {
+    let file_ignore_opt = {
+        let guard = hub.lock().await;
+        guard.sessions.get(sid).map(|session| {
+            let upb = session
+                .extras
+                .uc_unhandled_prompt
+                .get(user_context)
+                .unwrap_or(&session.unhandled_prompt_behavior);
+            super::push::resolve_prompt_handler(upb, "file") == "ignore"
+        })
+    };
+    if let Some(fi) = file_ignore_opt {
+        install_file_prompt_cfg(&engine_session, fi).await;
+    }
     let realm_id = new_realm_id();
     let (nav_tx, _) = watch::channel(false);
     let nav_tx = Arc::new(nav_tx);
@@ -412,6 +446,7 @@ pub(crate) async fn build_armed_context_slot(
         meta: super::hub::BidiContextMeta {
             client_window: context_id.clone(),
             active: true,
+            ..Default::default()
         },
         context_id,
         engine_session,
@@ -454,7 +489,7 @@ pub(crate) async fn create_bidi_context(
         accept_insecure_certs: bool,
         cache_bypass: bool,
         has_intercepts: bool,
-        init_scripts: Vec<(String, String)>,
+        init_scripts: Vec<(String, String, bool)>,
     }
 
     let prep = {
@@ -472,7 +507,7 @@ pub(crate) async fn create_bidi_context(
             ))
         })?;
         let quota = BidiQuotaGuard::reserve_context(&guard)?;
-        let init_scripts: Vec<(String, String)> = session
+        let init_scripts: Vec<(String, String, bool)> = session
             .bidi_init_scripts
             .values()
             .filter(|sc| {
@@ -482,7 +517,7 @@ pub(crate) async fn create_bidi_context(
                         .as_ref()
                         .is_none_or(|ucs| ucs.iter().any(|u| u == user_context))
             })
-            .map(|sc| (sc.id.clone(), sc.compiled_source.clone()))
+            .map(|sc| (sc.id.clone(), sc.compiled_source.clone(), sc.needs_priv))
             .collect();
         CreatePrep {
             _quota: quota,
@@ -533,11 +568,28 @@ pub(crate) async fn create_bidi_context(
         })
         .await;
     }
+    let _ = send_command(&engine, |reply| SessionCommand::Emulate {
+        op: crate::session::EmulateOp::DeviceMetrics {
+            width: 1280.0,
+            height: 720.0,
+            mobile: false,
+            ratio: 1.0,
+            panel: None,
+            orientation: None,
+        },
+        reply,
+    })
+    .await;
 
     let context_id = new_context_id();
     let mut installed_scripts = Vec::new();
-    for (script_id, src) in prep.init_scripts {
-        let eng_script_id = format!("bidi:{script_id}:{context_id}");
+    for (script_id, src, needs_priv) in prep.init_scripts {
+        let pfx = if needs_priv {
+            "__diting_bidi_preload"
+        } else {
+            "bidi"
+        };
+        let eng_script_id = format!("{pfx}:{script_id}:{context_id}");
         if install_bidi_init_script_on_context(&engine, eng_script_id.clone(), src)
             .await
             .is_ok()
@@ -603,14 +655,122 @@ pub(crate) async fn create_bidi_context(
     Ok((context_id, "about:blank".to_string()))
 }
 
-/// Close one browsing context inside `sid`, emitting `browsingContext.contextDestroyed`.
+fn build_destroyed_children(
+    parent_id: &str,
+    cw: &str,
+    uc: &str,
+    kids: &[BidiChildFrame],
+    depth: usize,
+) -> Value {
+    if depth > 32 {
+        return Value::Array(Vec::new());
+    }
+    let mut out = Vec::new();
+    for cf in kids {
+        if cf.parent_context_id == parent_id {
+            let sub = build_destroyed_children(&cf.frame_id, cw, uc, kids, depth + 1);
+            out.push(json!({
+                "context": cf.frame_id,
+                "url": cf.url,
+                "userContext": uc,
+                "children": sub,
+                "originalOpener": Value::Null,
+                "clientWindow": cw,
+            }));
+        }
+    }
+    Value::Array(out)
+}
+
+fn emit_destroyed_context_and_realms_locked(session: &mut BidiSession, slot: &BidiContextSlot) {
+    let cid = slot.context_id.as_str();
+    let uc = slot.user_context.clone();
+    let cw = if slot.meta.client_window.is_empty() {
+        cid
+    } else {
+        slot.meta.client_window.as_str()
+    };
+    let mut kids: Vec<BidiChildFrame> = session
+        .extras
+        .child_frames
+        .values()
+        .filter(|cf| cf.top_context_id == cid)
+        .cloned()
+        .collect();
+    kids.sort_by(|a, b| a.frame_id.cmp(&b.frame_id));
+    let kid_ids: std::collections::HashSet<&str> =
+        kids.iter().map(|k| k.frame_id.as_str()).collect();
+    session
+        .extras
+        .log_buffer
+        .retain(|(c, _, _)| c != cid && !kid_ids.contains(c.as_str()));
+    let children_val = build_destroyed_children(cid, cw, &uc, &kids, 0);
+    let info = context_info_with_children(slot, children_val);
+    session
+        .extras
+        .child_frames
+        .retain(|_, cf| cf.top_context_id != cid);
+    for cf in &kids {
+        for sb_r in cf.sandbox_realms.values() {
+            emit_event_locked(
+                session,
+                Some(&cf.frame_id),
+                Some(&uc),
+                "script.realmDestroyed",
+                json!({ "realm": sb_r }),
+            );
+        }
+        emit_event_locked(
+            session,
+            Some(&cf.frame_id),
+            Some(&uc),
+            "script.realmDestroyed",
+            json!({ "realm": cf.realm_id }),
+        );
+    }
+    for sb_r in slot.sandbox_realms.values() {
+        emit_event_locked(
+            session,
+            Some(cid),
+            Some(&uc),
+            "script.realmDestroyed",
+            json!({ "realm": sb_r }),
+        );
+    }
+    emit_event_locked(
+        session,
+        Some(cid),
+        Some(&uc),
+        "script.realmDestroyed",
+        json!({ "realm": slot.realm_id }),
+    );
+    for sc in session.extras.screencasts.values_mut() {
+        if sc.context_id == cid {
+            sc.abort_task();
+        }
+    }
+    session
+        .extras
+        .screencasts
+        .retain(|_, sc| sc.context_id != cid);
+    emit_event_locked(
+        session,
+        Some(cid),
+        Some(&uc),
+        "browsingContext.contextDestroyed",
+        info,
+    );
+}
+
+/// Close one browsing context inside `sid`, emitting `script.realmDestroyed`
+/// and `browsingContext.contextDestroyed`.
 #[allow(dead_code)] // Called by Wave 2 `browsingContext.close` and `browser.removeUserContext`.
 pub(crate) async fn close_bidi_context(
     hub: &BidiHub,
     sid: &str,
     context_id: &str,
 ) -> Result<(), BidiError> {
-    let slot = {
+    let (slot, cleared_ids) = {
         let mut guard = hub.lock().await;
         let session = guard
             .sessions
@@ -623,17 +783,18 @@ pub(crate) async fn close_bidi_context(
         for sc in session.bidi_init_scripts.values_mut() {
             sc.engine_script_ids.remove(context_id);
         }
-        let info = context_info_json(&slot);
-        let uc = slot.user_context.clone();
-        emit_event_locked(
-            session,
-            Some(context_id),
-            Some(&uc),
-            "browsingContext.contextDestroyed",
-            info,
-        );
-        slot
+        let mut ids: Vec<String> = session
+            .extras
+            .child_frames
+            .values()
+            .filter(|cf| cf.top_context_id == context_id)
+            .map(|cf| cf.frame_id.clone())
+            .collect();
+        ids.push(context_id.to_string());
+        emit_destroyed_context_and_realms_locked(session, &slot);
+        (slot, ids)
     };
+    super::input::clear_input_state_for_contexts(sid, &cleared_ids);
     teardown_context_slot(slot, true).await;
     Ok(())
 }
@@ -650,15 +811,7 @@ pub(crate) async fn close_bidi_session(hub: &BidiHub, sid: &str) -> bool {
         let order = std::mem::take(&mut session.context_order);
         for cid in order {
             if let Some(slot) = session.contexts.remove(&cid) {
-                let info = context_info_json(&slot);
-                let uc = slot.user_context.clone();
-                emit_event_locked(
-                    &session,
-                    Some(&cid),
-                    Some(&uc),
-                    "browsingContext.contextDestroyed",
-                    info,
-                );
+                emit_destroyed_context_and_realms_locked(&mut session, &slot);
                 slots.push(slot);
             }
         }
@@ -696,55 +849,65 @@ pub(crate) async fn emit_console_calls(
         return;
     }
     let ts = now_millis();
-    let mut guard = hub.lock().await;
-    let Some(session) = guard.sessions.get_mut(sid) else {
-        return;
-    };
-    let Some(slot) = session.contexts.get(context_id) else {
-        return;
-    };
-    let realm_id = slot.realm_id.clone();
-    let uc = slot.user_context.clone();
-    for (level, text, url) in calls {
-        if let Some(rest) = text.strip_prefix(BIDI_CHANNEL_PREFIX) {
-            if let Ok(payload) = serde_json::from_str::<Value>(rest)
-                && let Some(channel) = payload.get("channel").and_then(Value::as_str)
-            {
-                let data = payload
-                    .get("value")
-                    .cloned()
-                    .unwrap_or_else(|| json!({ "type": "undefined" }));
-                emit_event_locked(
-                    session,
-                    Some(context_id),
-                    Some(&uc),
-                    "script.message",
-                    json!({
-                        "channel": channel,
-                        "data": data,
-                        "source": {
-                            "realm": realm_id,
-                            "context": context_id,
-                            "userContext": uc,
-                        }
-                    }),
-                );
+    let mut async_actions = Vec::new();
+    {
+        let mut guard = hub.lock().await;
+        let Some(session) = guard.sessions.get_mut(sid) else {
+            return;
+        };
+        let Some(slot) = session.contexts.get(context_id) else {
+            return;
+        };
+        let realm_id = slot.realm_id.clone();
+        let uc = slot.user_context.clone();
+        for (level, text, url) in calls {
+            if let Some(rest) = text.strip_prefix(BIDI_CHANNEL_PREFIX) {
+                if let Ok(payload) = serde_json::from_str::<Value>(rest)
+                    && let Some(channel) = payload.get("channel").and_then(Value::as_str)
+                {
+                    let data = payload
+                        .get("value")
+                        .cloned()
+                        .unwrap_or_else(|| json!({ "type": "undefined" }));
+                    emit_event_locked(
+                        session,
+                        Some(context_id),
+                        Some(&uc),
+                        "script.message",
+                        json!({
+                            "channel": channel,
+                            "data": data,
+                            "source": {
+                                "realm": realm_id,
+                                "context": context_id,
+                                "userContext": uc,
+                            }
+                        }),
+                    );
+                }
+                continue;
             }
-            continue;
+            if let Some(rest) = text.strip_prefix(BIDI_EV_PREFIX) {
+                if let Some(act) =
+                    super::log::handle_bidi_internal_ev_locked(session, context_id, &uc, rest, ts)
+                {
+                    async_actions.push(act);
+                }
+                continue;
+            }
+            if text.starts_with('\0') {
+                continue;
+            }
+            if let Some((target_ctx, _target_realm, entry)) =
+                super::log::resolve_and_build_log_entry_locked(
+                    session, &level, &text, &url, context_id, &realm_id, &uc, ts,
+                )
+            {
+                emit_and_buffer_log_locked(session, &target_ctx, &uc, entry);
+            }
         }
-        if text.starts_with('\0') {
-            continue;
-        }
-        if let Some(entry) = super::log::console_event_to_log_entry_with_uc(
-            &level,
-            &text,
-            &url,
-            context_id,
-            &realm_id,
-            Some(&uc),
-            ts,
-        ) {
-            emit_and_buffer_log_locked(session, context_id, &uc, entry);
-        }
+    }
+    if !async_actions.is_empty() {
+        super::popup::run_async_actions(hub, sid, async_actions).await;
     }
 }

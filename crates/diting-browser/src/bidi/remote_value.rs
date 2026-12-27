@@ -14,11 +14,16 @@ mod remote_value_js;
 use serde_json::{Map, Value};
 
 use super::envelope::BidiError;
-pub(crate) use remote_value_js::{BIDI_BOOTSTRAP_JS, BIDI_SERIALIZE_HELPER_JS};
+pub(crate) use remote_value_js::{BIDI_SERIALIZE_HELPER_JS, bidi_bootstrap_script};
 
 /// Sentinel console prefix emitted by BiDi channel functions and intercepted
 /// by `bidi::push` / `bidi::script` to emit `script.message` events.
 pub(crate) const BIDI_CHANNEL_PREFIX: &str = "\u{0}__diting_bidi_ch__:";
+
+/// Internal sentinel console prefix emitted by BiDi document-start DOM hooks
+/// (`historyUpdated`, `fragmentNavigated`, popups, etc.) and consumed by
+/// `bidi::log`, `bidi::lifecycle`, and `bidi::push`.
+pub(crate) const BIDI_EV_PREFIX: &str = "\u{0}__diting_bidi_ev__:";
 
 /// Non-NUL console envelope prefix emitted by the BiDi document-start console
 /// wrapper and decoded by `bidi::log::console_event_to_log_entry*` into full

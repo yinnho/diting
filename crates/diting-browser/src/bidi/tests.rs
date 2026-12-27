@@ -785,7 +785,10 @@ async fn bidi_e2e_fast_lane_network_intercept_dialog_storage_and_security() {
 
     let mut client = BidiTestClient::connect(&format!("ws://{addr}/session")).await;
     client
-        .call_ok("session.new", json!({"capabilities": {}}))
+        .call_ok(
+            "session.new",
+            json!({"capabilities": {"alwaysMatch": {"unhandledPromptBehavior": {"default": "ignore"}}}}),
+        )
         .await;
     client
         .call_ok(

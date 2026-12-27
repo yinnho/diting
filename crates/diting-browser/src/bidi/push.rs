@@ -29,7 +29,7 @@ use super::hub::{
     BidiHub, BidiPendingDialog, BidiPendingFetch, PendingDialogSlot, PendingFetchMap,
     emit_event_locked, has_event_subscriber_locked, new_realm_id, now_millis, realm_info_json,
 };
-use super::remote_value::BIDI_CHANNEL_PREFIX;
+use super::remote_value::{BIDI_CHANNEL_PREFIX, BIDI_EV_PREFIX};
 
 static BIDI_FETCH_SEQ: AtomicU64 = AtomicU64::new(1);
 const MAX_PENDING_FETCHES_PER_CONTEXT: usize = 1024;
@@ -179,16 +179,12 @@ async fn handle_push_navigated_event(
     engine_session: &str,
     nav: PageNavigation,
     ts: u64,
-) -> bool {
+) -> Option<Option<String>> {
     let nav_id = uuid::Uuid::new_v4().to_string();
     let (uc, to_fetch): (String, Vec<(String, usize)>) = {
         let mut guard = hub.lock().await;
-        let Some(session) = guard.sessions.get_mut(sid) else {
-            return false;
-        };
-        let Some(slot) = session.contexts.get(context_id) else {
-            return false;
-        };
+        let session = guard.sessions.get_mut(sid)?;
+        let slot = session.contexts.get(context_id)?;
         let uc = slot.user_context.clone();
         let mut fetch_list = Vec::new();
         if !nav.history {
@@ -231,11 +227,9 @@ async fn handle_push_navigated_event(
 
     let mut guard = hub.lock().await;
     let state = &mut *guard;
-    let Some(session) = state.sessions.get_mut(sid) else {
-        return false;
-    };
+    let session = state.sessions.get_mut(sid)?;
     if !session.contexts.contains_key(context_id) {
-        return false;
+        return None;
     }
     for (req_id, bytes) in fetched_bodies {
         super::network::store_collected_data_locked(
@@ -261,15 +255,24 @@ async fn handle_push_navigated_event(
         }
     }
     if let Some((url, title)) = nav.landed {
-        let (old_realm, new_realm_info) = {
+        let (old_realm, old_sbs, new_realm_info) = {
             let slot = session.contexts.get_mut(context_id).expect("checked");
             let old = slot.realm_id.clone();
+            let sbs: Vec<String> = slot.sandbox_realms.drain().map(|(_, r)| r).collect();
             slot.url = url.clone();
             slot.title = title;
             slot.realm_id = new_realm_id();
-            slot.sandbox_realms.clear();
-            (old, realm_info_json(slot, None))
+            (old, sbs, realm_info_json(slot, None))
         };
+        for sb_r in old_sbs {
+            emit_event_locked(
+                session,
+                Some(context_id),
+                Some(&uc),
+                "script.realmDestroyed",
+                json!({ "realm": sb_r }),
+            );
+        }
         emit_event_locked(
             session,
             Some(context_id),
@@ -289,7 +292,22 @@ async fn handle_push_navigated_event(
             "navigation": nav_id,
             "timestamp": ts,
             "url": url,
+            "userContext": uc,
         });
+        emit_event_locked(
+            session,
+            Some(context_id),
+            Some(&uc),
+            "browsingContext.navigationStarted",
+            nav_payload.clone(),
+        );
+        emit_event_locked(
+            session,
+            Some(context_id),
+            Some(&uc),
+            "browsingContext.navigationCommitted",
+            nav_payload.clone(),
+        );
         emit_event_locked(
             session,
             Some(context_id),
@@ -315,10 +333,42 @@ async fn handle_push_navigated_event(
                 "navigation": nav_id,
                 "timestamp": ts,
                 "url": unreachable_url,
+                "userContext": uc,
             }),
         );
+    } else if !nav.history
+        && let Some(att_row) = nav.rows.iter().rev().find(|r| {
+            r.resource_type == "Document"
+                && super::downloads::is_attachment_disposition(&r.response_headers)
+        })
+    {
+        let effective_nav_ctx = {
+            let slot = &session.contexts[context_id];
+            if slot.url == "about:blank"
+                && let Some(ref opener) = slot.meta.original_opener
+                && session.contexts.contains_key(opener)
+            {
+                opener.as_str()
+            } else {
+                context_id
+            }
+        };
+        emit_event_locked(
+            session,
+            Some(effective_nav_ctx),
+            Some(&uc),
+            "browsingContext.navigationStarted",
+            json!({
+                "context": effective_nav_ctx,
+                "navigation": nav_id,
+                "timestamp": ts,
+                "url": att_row.url,
+                "userContext": uc,
+            }),
+        );
+        return Some(Some(nav_id));
     }
-    true
+    Some(None)
 }
 
 /// Subscribe to `engine_session` events and spawn the BiDi projection task for
@@ -345,6 +395,7 @@ pub(crate) async fn spawn_context_push(
     let engine_session_owned = engine_session.to_string();
 
     let handle = tokio::spawn(async move {
+        let mut last_attachment_nav: Option<String> = None;
         while let Some(event) = events.recv().await {
             if let SessionEvent::Barrier(slot) = event {
                 if let Ok(mut g) = slot.lock()
@@ -375,7 +426,7 @@ pub(crate) async fn spawn_context_push(
                     continue;
                 }
                 SessionEvent::Navigated(nav) => {
-                    if !handle_push_navigated_event(
+                    match handle_push_navigated_event(
                         &hub,
                         &sid,
                         &context_id,
@@ -385,158 +436,166 @@ pub(crate) async fn spawn_context_push(
                     )
                     .await
                     {
+                        Some(att_nav) => last_attachment_nav = att_nav,
+                        None => break,
+                    }
+                    continue;
+                }
+                SessionEvent::Download(dl) => {
+                    let nav_opt = last_attachment_nav.take();
+                    if !super::downloads::handle_page_download(
+                        &hub,
+                        &sid,
+                        &context_id,
+                        *dl,
+                        nav_opt,
+                        ts,
+                    )
+                    .await
+                    {
                         break;
                     }
                     continue;
                 }
                 other => {
-                    let mut guard = hub.lock().await;
-                    let Some(session) = guard.sessions.get_mut(&sid) else {
-                        break;
-                    };
-                    if !session.contexts.contains_key(&context_id) {
-                        break;
-                    }
-                    match other {
-                        SessionEvent::Console { level, text, url } => {
-                            let (realm_id, uc) = {
-                                let slot = &session.contexts[&context_id];
-                                (slot.realm_id.clone(), slot.user_context.clone())
-                            };
-                            if let Some(rest) = text.strip_prefix(BIDI_CHANNEL_PREFIX) {
-                                if let Ok(payload) = serde_json::from_str::<Value>(rest)
-                                    && let Some(channel) =
-                                        payload.get("channel").and_then(Value::as_str)
+                    let mut pending_action = None;
+                    {
+                        let mut guard = hub.lock().await;
+                        let Some(session) = guard.sessions.get_mut(&sid) else {
+                            break;
+                        };
+                        if !session.contexts.contains_key(&context_id) {
+                            break;
+                        }
+                        match other {
+                            SessionEvent::Console { level, text, url } => {
+                                let (realm_id, uc) = {
+                                    let slot = &session.contexts[&context_id];
+                                    (slot.realm_id.clone(), slot.user_context.clone())
+                                };
+                                if let Some(rest) = text.strip_prefix(BIDI_CHANNEL_PREFIX) {
+                                    if let Ok(payload) = serde_json::from_str::<Value>(rest)
+                                        && let Some(channel) =
+                                            payload.get("channel").and_then(Value::as_str)
+                                    {
+                                        let data = payload
+                                            .get("value")
+                                            .cloned()
+                                            .unwrap_or_else(|| json!({ "type": "undefined" }));
+                                        emit_event_locked(
+                                            session,
+                                            Some(&context_id),
+                                            Some(&uc),
+                                            "script.message",
+                                            json!({
+                                                "channel": channel,
+                                                "data": data,
+                                                "source": {
+                                                    "realm": realm_id,
+                                                    "context": context_id,
+                                                    "userContext": uc,
+                                                }
+                                            }),
+                                        );
+                                    }
+                                    continue;
+                                }
+                                if let Some(rest) = text.strip_prefix(BIDI_EV_PREFIX) {
+                                    pending_action = super::log::handle_bidi_internal_ev_locked(
+                                        session,
+                                        &context_id,
+                                        &uc,
+                                        rest,
+                                        ts,
+                                    );
+                                } else if !text.starts_with('\0')
+                                    && let Some((target_ctx, _target_realm, entry)) =
+                                        super::log::resolve_and_build_log_entry_locked(
+                                            session,
+                                            &level,
+                                            &text,
+                                            &url,
+                                            &context_id,
+                                            &realm_id,
+                                            &uc,
+                                            ts,
+                                        )
                                 {
-                                    let data = payload
-                                        .get("value")
-                                        .cloned()
-                                        .unwrap_or_else(|| json!({ "type": "undefined" }));
-                                    emit_event_locked(
+                                    super::hub::emit_and_buffer_log_locked(
                                         session,
-                                        Some(&context_id),
-                                        Some(&uc),
-                                        "script.message",
-                                        json!({
-                                            "channel": channel,
-                                            "data": data,
-                                            "source": {
-                                                "realm": realm_id,
+                                        &target_ctx,
+                                        &uc,
+                                        entry,
+                                    );
+                                }
+                            }
+                            SessionEvent::SameDocument { url, kind } => {
+                                let (uc, dup) = {
+                                    let slot =
+                                        session.contexts.get_mut(&context_id).expect("checked");
+                                    let is_dup = slot.meta.last_sd_url == url
+                                        && ts.saturating_sub(slot.meta.last_sd_ts_ms) < 500;
+                                    slot.url = url.clone();
+                                    if !is_dup {
+                                        slot.meta.last_sd_url = url.clone();
+                                        slot.meta.last_sd_ts_ms = ts;
+                                    }
+                                    (slot.user_context.clone(), is_dup)
+                                };
+                                if dup {
+                                    continue;
+                                }
+                                match kind {
+                                    SameDocumentKind::Fragment => {
+                                        emit_event_locked(
+                                            session,
+                                            Some(&context_id),
+                                            Some(&uc),
+                                            "browsingContext.fragmentNavigated",
+                                            json!({
                                                 "context": context_id,
+                                                "navigation": Value::Null,
+                                                "timestamp": ts,
+                                                "url": url,
                                                 "userContext": uc,
-                                            }
-                                        }),
-                                    );
+                                            }),
+                                        );
+                                    }
+                                    SameDocumentKind::History => {
+                                        emit_event_locked(
+                                            session,
+                                            Some(&context_id),
+                                            Some(&uc),
+                                            "browsingContext.historyUpdated",
+                                            json!({
+                                                "context": context_id,
+                                                "timestamp": ts,
+                                                "url": url,
+                                                "userContext": uc,
+                                            }),
+                                        );
+                                    }
                                 }
-                                continue;
                             }
-                            // Never leak internal NUL-prefixed CDP / frame / binding / cargs sentinels.
-                            if text.starts_with('\0') {
-                                continue;
-                            }
-                            if let Some(entry) = super::log::console_event_to_log_entry_with_uc(
-                                &level,
-                                &text,
-                                &url,
-                                &context_id,
-                                &realm_id,
-                                Some(&uc),
-                                ts,
-                            ) {
-                                super::hub::emit_and_buffer_log_locked(
+                            SessionEvent::WriteNav => {
+                                let (url, uc) = {
+                                    let slot = &session.contexts[&context_id];
+                                    (slot.url.clone(), slot.user_context.clone())
+                                };
+                                let payload = json!({
+                                    "context": context_id,
+                                    "navigation": Value::Null,
+                                    "timestamp": ts,
+                                    "url": url,
+                                    "userContext": uc,
+                                });
+                                emit_event_locked(
                                     session,
-                                    &context_id,
-                                    &uc,
-                                    entry,
+                                    Some(&context_id),
+                                    Some(&uc),
+                                    "browsingContext.domContentLoaded",
+                                    payload.clone(),
                                 );
-                            }
-                        }
-                        SessionEvent::SameDocument { url, kind } => {
-                            let uc = {
-                                let slot = session.contexts.get_mut(&context_id).expect("checked");
-                                slot.url = url.clone();
-                                slot.user_context.clone()
-                            };
-                            match kind {
-                                SameDocumentKind::Fragment => {
-                                    emit_event_locked(
-                                        session,
-                                        Some(&context_id),
-                                        Some(&uc),
-                                        "browsingContext.fragmentNavigated",
-                                        json!({
-                                            "context": context_id,
-                                            "navigation": Value::Null,
-                                            "timestamp": ts,
-                                            "url": url,
-                                        }),
-                                    );
-                                }
-                                SameDocumentKind::History => {
-                                    emit_event_locked(
-                                        session,
-                                        Some(&context_id),
-                                        Some(&uc),
-                                        "browsingContext.historyUpdated",
-                                        json!({
-                                            "context": context_id,
-                                            "timestamp": ts,
-                                            "url": url,
-                                        }),
-                                    );
-                                }
-                            }
-                        }
-                        SessionEvent::WriteNav => {
-                            let (url, uc) = {
-                                let slot = &session.contexts[&context_id];
-                                (slot.url.clone(), slot.user_context.clone())
-                            };
-                            let payload = json!({
-                                "context": context_id,
-                                "navigation": Value::Null,
-                                "timestamp": ts,
-                                "url": url,
-                            });
-                            emit_event_locked(
-                                session,
-                                Some(&context_id),
-                                Some(&uc),
-                                "browsingContext.domContentLoaded",
-                                payload.clone(),
-                            );
-                            emit_event_locked(
-                                session,
-                                Some(&context_id),
-                                Some(&uc),
-                                "browsingContext.load",
-                                payload,
-                            );
-                        }
-                        SessionEvent::ParserTailSettled {
-                            title,
-                            has_inflight_iframes,
-                            has_pending_parser_media,
-                        } => {
-                            let (url, uc) = {
-                                let slot = session.contexts.get_mut(&context_id).expect("checked");
-                                slot.title = title;
-                                (slot.url.clone(), slot.user_context.clone())
-                            };
-                            let payload = json!({
-                                "context": context_id,
-                                "navigation": Value::Null,
-                                "timestamp": ts,
-                                "url": url,
-                            });
-                            emit_event_locked(
-                                session,
-                                Some(&context_id),
-                                Some(&uc),
-                                "browsingContext.domContentLoaded",
-                                payload.clone(),
-                            );
-                            if !has_inflight_iframes && !has_pending_parser_media {
                                 emit_event_locked(
                                     session,
                                     Some(&context_id),
@@ -545,42 +604,92 @@ pub(crate) async fn spawn_context_push(
                                     payload,
                                 );
                             }
-                        }
-                        SessionEvent::ParserMediaSettled => {
-                            let (url, uc) = {
-                                let slot = &session.contexts[&context_id];
-                                (slot.url.clone(), slot.user_context.clone())
-                            };
-                            emit_event_locked(
-                                session,
-                                Some(&context_id),
-                                Some(&uc),
-                                "browsingContext.load",
-                                json!({
+                            SessionEvent::ParserTailSettled {
+                                title,
+                                has_inflight_iframes,
+                                has_pending_parser_media,
+                            } => {
+                                let (url, uc, barrier) = {
+                                    let slot =
+                                        session.contexts.get_mut(&context_id).expect("checked");
+                                    slot.title = title;
+                                    (
+                                        slot.url.clone(),
+                                        slot.user_context.clone(),
+                                        Arc::clone(&slot.nav_barrier),
+                                    )
+                                };
+                                let payload = json!({
                                     "context": context_id,
                                     "navigation": Value::Null,
                                     "timestamp": ts,
                                     "url": url,
-                                }),
-                            );
+                                    "userContext": uc,
+                                });
+                                emit_event_locked(
+                                    session,
+                                    Some(&context_id),
+                                    Some(&uc),
+                                    "browsingContext.domContentLoaded",
+                                    payload.clone(),
+                                );
+                                if !has_inflight_iframes && !has_pending_parser_media {
+                                    emit_event_locked(
+                                        session,
+                                        Some(&context_id),
+                                        Some(&uc),
+                                        "browsingContext.load",
+                                        payload,
+                                    );
+                                    barrier.notify_waiters();
+                                }
+                            }
+                            SessionEvent::ParserMediaSettled => {
+                                let (url, uc, barrier) = {
+                                    let slot = &session.contexts[&context_id];
+                                    (
+                                        slot.url.clone(),
+                                        slot.user_context.clone(),
+                                        Arc::clone(&slot.nav_barrier),
+                                    )
+                                };
+                                emit_event_locked(
+                                    session,
+                                    Some(&context_id),
+                                    Some(&uc),
+                                    "browsingContext.load",
+                                    json!({
+                                        "context": context_id,
+                                        "navigation": Value::Null,
+                                        "timestamp": ts,
+                                        "url": url,
+                                        "userContext": uc,
+                                    }),
+                                );
+                                barrier.notify_waiters();
+                            }
+                            SessionEvent::FileChooserOpened { mode, .. } => {
+                                let uc = session.contexts[&context_id].user_context.clone();
+                                emit_event_locked(
+                                    session,
+                                    Some(&context_id),
+                                    Some(&uc),
+                                    "input.fileDialogOpened",
+                                    json!({
+                                        "context": context_id,
+                                        "multiple": mode == "selectMultiple",
+                                        "userContext": uc,
+                                    }),
+                                );
+                            }
+                            SessionEvent::Barrier(_)
+                            | SessionEvent::Network(_)
+                            | SessionEvent::Navigated(_)
+                            | SessionEvent::Download(_) => {}
                         }
-                        SessionEvent::FileChooserOpened { mode, .. } => {
-                            let uc = session.contexts[&context_id].user_context.clone();
-                            emit_event_locked(
-                                session,
-                                Some(&context_id),
-                                Some(&uc),
-                                "input.fileDialogOpened",
-                                json!({
-                                    "context": context_id,
-                                    "multiple": mode == "selectMultiple",
-                                }),
-                            );
-                        }
-                        SessionEvent::Download(_)
-                        | SessionEvent::Barrier(_)
-                        | SessionEvent::Network(_)
-                        | SessionEvent::Navigated(_) => {}
+                    }
+                    if let Some(act) = pending_action {
+                        super::popup::run_async_actions(&hub, &sid, vec![act]).await;
                     }
                 }
             }
@@ -591,6 +700,11 @@ pub(crate) async fn spawn_context_push(
 
 /// Resolve W3C BiDi `unhandledPromptBehavior` into `"accept"`, `"dismiss"`, or `"ignore"`.
 pub(crate) fn resolve_prompt_handler(policy: &Value, kind: &str) -> &'static str {
+    let default_for_kind = match kind {
+        "file" => "ignore",
+        "beforeunload" | "beforeUnload" => "accept",
+        _ => "dismiss",
+    };
     let raw = if let Some(s) = policy.as_str() {
         s
     } else if let Some(obj) = policy.as_object() {
@@ -601,9 +715,9 @@ pub(crate) fn resolve_prompt_handler(policy: &Value, kind: &str) -> &'static str
         obj.get(key)
             .and_then(Value::as_str)
             .or_else(|| obj.get("default").and_then(Value::as_str))
-            .unwrap_or("dismiss")
+            .unwrap_or(default_for_kind)
     } else {
-        "dismiss"
+        default_for_kind
     };
     match raw {
         "accept" | "accept and notify" => "accept",
@@ -673,19 +787,12 @@ pub(crate) fn spawn_dialog_listener(
                     Some(&uc),
                 );
                 if has_sub {
-                    if let Ok(mut pending) = pending_dialog.lock() {
-                        *pending = Some(BidiPendingDialog {
-                            kind: pause.kind.clone(),
-                            message: pause.message.clone(),
-                            default_prompt: pause.default_prompt.clone(),
-                            resolver: pause.resolver.clone(),
-                        });
-                    }
                     let mut payload = json!({
                         "context": context_id,
                         "type": pause.kind,
                         "message": pause.message,
                         "handler": handler,
+                        "userContext": uc,
                     });
                     if pause.kind == "prompt" {
                         payload["defaultValue"] = json!(pause.default_prompt);
@@ -697,11 +804,37 @@ pub(crate) fn spawn_dialog_listener(
                         "browsingContext.userPromptOpened",
                         payload,
                     );
+                }
+                if handler == "ignore" {
+                    if let Ok(mut pending) = pending_dialog.lock() {
+                        *pending = Some(BidiPendingDialog {
+                            kind: pause.kind.clone(),
+                            message: pause.message.clone(),
+                            default_prompt: pause.default_prompt.clone(),
+                            resolver: pause.resolver.clone(),
+                        });
+                    }
                     None
                 } else {
                     let accept = handler == "accept";
                     let text =
                         (accept && pause.kind == "prompt").then(|| pause.default_prompt.clone());
+                    let mut closed = json!({
+                        "context": context_id,
+                        "accepted": accept,
+                        "type": pause.kind,
+                        "userContext": uc,
+                    });
+                    if let Some(ref t) = text {
+                        closed["userText"] = json!(t);
+                    }
+                    emit_event_locked(
+                        session,
+                        Some(&context_id),
+                        Some(&uc),
+                        "browsingContext.userPromptClosed",
+                        closed,
+                    );
                     Some((accept, text))
                 }
             };
@@ -1083,4 +1216,47 @@ pub(crate) fn spawn_fetch_listener(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_prompt_handler_applies_w3c_bidi_per_type_defaults() {
+        // Unspecified capability (`Value::Null`): file => ignore, beforeunload => accept, others => dismiss.
+        assert_eq!(resolve_prompt_handler(&Value::Null, "file"), "ignore");
+        assert_eq!(
+            resolve_prompt_handler(&Value::Null, "beforeunload"),
+            "accept"
+        );
+        assert_eq!(resolve_prompt_handler(&Value::Null, "alert"), "dismiss");
+        assert_eq!(resolve_prompt_handler(&Value::Null, "confirm"), "dismiss");
+        assert_eq!(resolve_prompt_handler(&Value::Null, "prompt"), "dismiss");
+
+        // String shorthand applies across all prompt types including file.
+        assert_eq!(resolve_prompt_handler(&json!("accept"), "file"), "accept");
+        assert_eq!(
+            resolve_prompt_handler(&json!("accept and notify"), "file"),
+            "accept"
+        );
+        assert_eq!(resolve_prompt_handler(&json!("dismiss"), "file"), "dismiss");
+        assert_eq!(
+            resolve_prompt_handler(&json!("dismiss and notify"), "file"),
+            "dismiss"
+        );
+        assert_eq!(resolve_prompt_handler(&json!("ignore"), "alert"), "ignore");
+
+        // Object policy prefers type key, then `default`, then per-type W3C default.
+        let obj = json!({"file": "ignore", "default": "accept"});
+        assert_eq!(resolve_prompt_handler(&obj, "file"), "ignore");
+        assert_eq!(resolve_prompt_handler(&obj, "alert"), "accept");
+        let only_alert = json!({"alert": "accept"});
+        assert_eq!(resolve_prompt_handler(&only_alert, "file"), "ignore");
+        assert_eq!(
+            resolve_prompt_handler(&only_alert, "beforeunload"),
+            "accept"
+        );
+        assert_eq!(resolve_prompt_handler(&only_alert, "alert"), "accept");
+    }
 }

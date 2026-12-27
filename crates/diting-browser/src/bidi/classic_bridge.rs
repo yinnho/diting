@@ -64,8 +64,8 @@ pub(crate) fn parse_accept_insecure_certs(body: &Value) -> bool {
     false
 }
 
-/// Extract `unhandledPromptBehavior` from W3C `capabilities` (defaults to
-/// `"dismiss and notify"`).
+/// Extract `unhandledPromptBehavior` from W3C `capabilities` (`Value::Null`
+/// when unspecified so per-prompt W3C BiDi defaults apply, e.g. `file: "ignore"`).
 pub(crate) fn parse_unhandled_prompt_behavior(body: &Value) -> Value {
     let caps = body.get("capabilities").unwrap_or(body);
     if let Some(v) = caps
@@ -85,7 +85,7 @@ pub(crate) fn parse_unhandled_prompt_behavior(body: &Value) -> Value {
             }
         }
     }
-    json!("dismiss and notify")
+    Value::Null
 }
 
 /// Attach a newly created Classic WebDriver session (`webSocketUrl: true`) to
@@ -102,6 +102,23 @@ pub(crate) async fn attach_classic_session(
 ) {
     let reg_key = format!("classic:{sid}:{DEFAULT_USER_CONTEXT}");
     isolated_ctx.id = reg_key.clone();
+    // Ensure a deterministic DPR = 1.0 on the upgraded Classic session so
+    // screenshot / viewport measurements never vary with random stealth personas.
+    let _ = send_command(&engine_session, |reply| SessionCommand::Emulate {
+        op: crate::session::EmulateOp::DeviceMetrics {
+            width: 1280.0,
+            height: 720.0,
+            mobile: false,
+            ratio: 1.0,
+            panel: None,
+            orientation: None,
+        },
+        reply,
+    })
+    .await;
+    let file_ignore =
+        super::push::resolve_prompt_handler(&unhandled_prompt_behavior, "file") == "ignore";
+    super::lifecycle::install_file_prompt_cfg(&engine_session, file_ignore).await;
     let slot = build_armed_context_slot(
         hub,
         &sid,
@@ -151,7 +168,7 @@ pub(crate) async fn attach_classic_window(
         let Some(session) = guard.sessions.get(sid) else {
             return;
         };
-        let scripts: Vec<(String, String)> = session
+        let scripts: Vec<(String, String, bool)> = session
             .bidi_init_scripts
             .values()
             .filter(|sc| {
@@ -161,7 +178,7 @@ pub(crate) async fn attach_classic_window(
                         .as_ref()
                         .is_none_or(|ucs| ucs.iter().any(|u| u == DEFAULT_USER_CONTEXT))
             })
-            .map(|sc| (sc.id.clone(), sc.compiled_source.clone()))
+            .map(|sc| (sc.id.clone(), sc.compiled_source.clone(), sc.needs_priv))
             .collect();
         (
             !session.intercepts.is_empty(),
@@ -187,8 +204,13 @@ pub(crate) async fn attach_classic_window(
     }
 
     let mut installed = Vec::new();
-    for (sc_id, src) in init_scripts {
-        let eng_id = format!("bidi:{sc_id}:{handle}");
+    for (sc_id, src, needs_priv) in init_scripts {
+        let pfx = if needs_priv {
+            "__diting_bidi_preload"
+        } else {
+            "bidi"
+        };
+        let eng_id = format!("{pfx}:{sc_id}:{handle}");
         if install_bidi_init_script_on_context(&engine_session, eng_id.clone(), src)
             .await
             .is_ok()
@@ -260,6 +282,55 @@ pub(crate) async fn detach_classic_window(hub: &BidiHub, sid: &str, handle: &str
         }
         let info = context_info_json(&slot);
         let uc = slot.user_context.clone();
+        session
+            .extras
+            .log_buffer
+            .retain(|(cid, _, _)| cid != handle);
+        let old_kids: Vec<_> = session
+            .extras
+            .child_frames
+            .values()
+            .filter(|cf| cf.top_context_id == handle)
+            .cloned()
+            .collect();
+        session
+            .extras
+            .child_frames
+            .retain(|_, cf| cf.top_context_id != handle);
+        for cf in &old_kids {
+            for sb_r in cf.sandbox_realms.values() {
+                emit_event_locked(
+                    session,
+                    Some(&cf.frame_id),
+                    Some(&uc),
+                    "script.realmDestroyed",
+                    json!({ "realm": sb_r }),
+                );
+            }
+            emit_event_locked(
+                session,
+                Some(&cf.frame_id),
+                Some(&uc),
+                "script.realmDestroyed",
+                json!({ "realm": cf.realm_id }),
+            );
+        }
+        for sb_r in slot.sandbox_realms.values() {
+            emit_event_locked(
+                session,
+                Some(handle),
+                Some(&uc),
+                "script.realmDestroyed",
+                json!({ "realm": sb_r }),
+            );
+        }
+        emit_event_locked(
+            session,
+            Some(handle),
+            Some(&uc),
+            "script.realmDestroyed",
+            json!({ "realm": slot.realm_id }),
+        );
         emit_event_locked(
             session,
             Some(handle),
@@ -302,11 +373,20 @@ pub(crate) async fn emit_classic_nav_event(hub: &BidiHub, sid: &str, handle: &st
         return;
     };
     let old_realm = slot.realm_id.clone();
+    let old_sbs: Vec<String> = slot.sandbox_realms.drain().map(|(_, r)| r).collect();
     slot.url = url.to_string();
     slot.realm_id = new_realm_id();
-    slot.sandbox_realms.clear();
     let new_realm_info = realm_info_json(slot, None);
     let uc = slot.user_context.clone();
+    for sb_r in old_sbs {
+        emit_event_locked(
+            session,
+            Some(handle),
+            Some(&uc),
+            "script.realmDestroyed",
+            json!({ "realm": sb_r }),
+        );
+    }
     emit_event_locked(
         session,
         Some(handle),

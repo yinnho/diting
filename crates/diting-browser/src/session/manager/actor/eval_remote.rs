@@ -44,14 +44,20 @@ fn is_valid_unserializable_value(text: &str) -> bool {
 
 const ATTACH_AWAIT_FN: &str = "function(id) {\
     var c = globalThis.__diting_cdp;\
-    var m = (c && c.paTable) || (c && (c.paTable = Object.create(null)));\
+    var b = c && c.wdReg && c.wdReg.__bidiBuiltins;\
+    var oc = (b && b.ObjectCreate) || Object.create;\
+    var m = (c && c.paTable) || (c && (c.paTable = oc(null)));\
     if (!m) return false;\
-    var s = { d: false, ok: false, v: undefined };\
+    var s = oc(null);\
+    s.d = false; s.ok = false; s.v = undefined;\
     m[id] = s;\
-    Promise.prototype.then.call(this,\
-        function(v) { s.d = true; s.ok = true; s.v = v; },\
-        function(e) { s.d = true; s.ok = false; s.v = e; }\
-    );\
+    var onOk = function(v) { s.d = true; s.ok = true; s.v = v; };\
+    var onErr = function(e) { s.d = true; s.ok = false; s.v = e; };\
+    if (b && b.FnCall && b.PromiseThen) {\
+        b.FnCall.call(b.PromiseThen, this, onOk, onErr);\
+    } else {\
+        Promise.prototype.then.call(this, onOk, onErr);\
+    }\
     return s.d;\
 }";
 
@@ -144,7 +150,12 @@ impl SessionActor {
             &mut self.console_ring,
             &mut self.console_subs,
         );
-        super::publish_network(&mut self.page, &mut self.net_seen, &mut self.console_subs);
+        super::publish_network(
+            &mut self.page,
+            &mut self.net_seen,
+            &mut self.console_subs,
+            Some(&self.resp_capture),
+        );
         let now0 = Instant::now();
         let deadline = now0
             .checked_add(Duration::from_millis(timeout_ms.min(300_000)))
@@ -243,7 +254,12 @@ impl SessionActor {
                 forward_xhr_hints(&mut calls, &mut self.console_subs);
                 let write_nav = self.page.inner.take_pending_write_nav();
                 let outcome = settled.map(|(outcome, pre)| (outcome, pre, calls, write_nav));
-                super::publish_network(&mut self.page, &mut self.net_seen, &mut self.console_subs);
+                super::publish_network(
+                    &mut self.page,
+                    &mut self.net_seen,
+                    &mut self.console_subs,
+                    Some(&self.resp_capture),
+                );
                 self.publish_file_choosers();
                 if !self.console_subs.is_empty()
                     && !self.page.inner.has_pending_history_jump()
@@ -381,7 +397,12 @@ impl SessionActor {
         forward_xhr_hints(&mut calls, &mut self.console_subs);
         let write_nav = self.page.inner.take_pending_write_nav();
         let outcome = outcome.map(|(outcome, pre)| (outcome, pre, calls, write_nav));
-        super::publish_network(&mut self.page, &mut self.net_seen, &mut self.console_subs);
+        super::publish_network(
+            &mut self.page,
+            &mut self.net_seen,
+            &mut self.console_subs,
+            Some(&self.resp_capture),
+        );
         self.publish_file_choosers();
         // A pushState the evaluation just ran is the page's move already —
         // adopt it before replying so `flush_push_barrier` delivers
@@ -422,7 +443,12 @@ impl SessionActor {
         let mut calls = drain_console(&mut self.page, &mut self.console_ring);
         forward_xhr_hints(&mut calls, &mut self.console_subs);
         let write_nav = self.page.inner.take_pending_write_nav();
-        super::publish_network(&mut self.page, &mut self.net_seen, &mut self.console_subs);
+        super::publish_network(
+            &mut self.page,
+            &mut self.net_seen,
+            &mut self.console_subs,
+            Some(&self.resp_capture),
+        );
         self.publish_file_choosers();
         if !self.console_subs.is_empty()
             && !self.page.inner.has_pending_history_jump()
@@ -553,7 +579,12 @@ impl SessionActor {
         forward_xhr_hints(&mut calls, &mut self.console_subs);
         let write_nav = self.page.inner.take_pending_write_nav();
         let outcome = outcome.map(|(outcome, pre)| (outcome, pre, calls, write_nav));
-        super::publish_network(&mut self.page, &mut self.net_seen, &mut self.console_subs);
+        super::publish_network(
+            &mut self.page,
+            &mut self.net_seen,
+            &mut self.console_subs,
+            Some(&self.resp_capture),
+        );
         self.publish_file_choosers();
         // A pushState the evaluation just ran is the page's move already —
         // adopt it before replying so `flush_push_barrier` delivers

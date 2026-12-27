@@ -96,6 +96,7 @@ pub(crate) struct BidiInitScript {
     pub user_contexts: Option<Vec<String>>,
     pub sandbox: Option<String>,
     pub compiled_source: String,
+    pub needs_priv: bool,
 }
 
 /// Off-actor pending intercepted request waiting for `network.continueRequest` /
@@ -185,6 +186,7 @@ pub(crate) struct BidiSessionExtras {
     pub log_buffer: Vec<(String, String, Value)>,
     pub uc_accept_insecure: HashMap<String, bool>,
     pub uc_unhandled_prompt: HashMap<String, Value>,
+    pub screencasts: HashMap<String, super::screencast::BidiScreencast>,
 }
 
 /// Per-context UI/window metadata.
@@ -193,6 +195,9 @@ pub(crate) struct BidiSessionExtras {
 pub(crate) struct BidiContextMeta {
     pub client_window: String,
     pub active: bool,
+    pub original_opener: Option<String>,
+    pub last_sd_url: String,
+    pub last_sd_ts_ms: u64,
 }
 
 /// One top-level BiDi browsing context mapped 1:1 to a Diting engine session
@@ -415,8 +420,8 @@ pub(crate) fn host_of(headers: &HeaderMap) -> String {
         .to_string()
 }
 
-/// Serialize a `BidiContextSlot` as W3C BiDi `browsingContext.Info`.
-pub(crate) fn context_info_json(slot: &BidiContextSlot) -> Value {
+/// Serialize a `BidiContextSlot` as W3C BiDi `browsingContext.Info` with explicit `children`.
+pub(crate) fn context_info_with_children(slot: &BidiContextSlot, children: Value) -> Value {
     let cw = if slot.meta.client_window.is_empty() {
         slot.context_id.as_str()
     } else {
@@ -427,13 +432,18 @@ pub(crate) fn context_info_json(slot: &BidiContextSlot) -> Value {
         "url": slot.url,
         "userContext": slot.user_context,
         "parent": Value::Null,
-        "children": [],
-        "originalOpener": Value::Null,
+        "children": children,
+        "originalOpener": slot.meta.original_opener,
         "clientWindow": cw,
     })
 }
 
-/// Build W3C BiDi `script.WindowRealmInfo` JSON for a browsing context's default realm.
+/// Serialize a `BidiContextSlot` as W3C BiDi `browsingContext.Info`.
+pub(crate) fn context_info_json(slot: &BidiContextSlot) -> Value {
+    context_info_with_children(slot, json!([]))
+}
+
+/// Build W3C BiDi `script.WindowRealmInfo` JSON for a browsing context's realm.
 pub(crate) fn realm_info_json(slot: &BidiContextSlot, sandbox: Option<&str>) -> Value {
     let origin = diting::whatwg_url_origin_str(&slot.url).unwrap_or_else(|| "null".to_string());
     let realm_id = match sandbox {
@@ -449,6 +459,31 @@ pub(crate) fn realm_info_json(slot: &BidiContextSlot, sandbox: Option<&str>) -> 
         "origin": origin,
         "type": "window",
         "context": slot.context_id,
+        "userContext": slot.user_context,
+    });
+    if let Some(sb) = sandbox {
+        obj["sandbox"] = json!(sb);
+    }
+    obj
+}
+
+/// Build W3C BiDi `script.WindowRealmInfo` JSON for a child iframe's realm.
+pub(crate) fn child_realm_info_json_hub(child: &BidiChildFrame, sandbox: Option<&str>) -> Value {
+    let origin = diting::whatwg_url_origin_str(&child.url).unwrap_or_else(|| "null".to_string());
+    let realm_id = match sandbox {
+        Some(sb) => child
+            .sandbox_realms
+            .get(sb)
+            .cloned()
+            .unwrap_or_else(|| child.realm_id.clone()),
+        None => child.realm_id.clone(),
+    };
+    let mut obj = json!({
+        "realm": realm_id,
+        "origin": origin,
+        "type": "window",
+        "context": child.frame_id,
+        "userContext": child.user_context,
     });
     if let Some(sb) = sandbox {
         obj["sandbox"] = json!(sb);
